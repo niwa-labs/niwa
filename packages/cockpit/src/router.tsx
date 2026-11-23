@@ -1,7 +1,7 @@
 /** The cockpit's routes: the home page, the journal, and one route for each page the loaded modules registered. */
 
 import { useEffect, useRef } from "react";
-import { PageView, useRegistry, type RegisteredPage } from "@niwa-labs/cockpit-sdk";
+import { matchPath, PageView, useRegistry, type RegisteredPage } from "@niwa-labs/cockpit-sdk";
 import {
   createRootRoute,
   createRoute,
@@ -42,7 +42,22 @@ declare module "@tanstack/react-router" {
 
 function HomePage() {
   const search = useSearch({ strict: false }) as Record<string, string>;
-  return <Home project={search.project ?? ""} />;
+  const registry = useRegistry();
+  const project = search.project ?? "";
+  const address = search.panel;
+  if (address?.startsWith("/") && !address.startsWith("//")) {
+    for (const page of registry.pages) {
+      if (page.panel !== "home") continue;
+      const params = matchPath(page.path, address);
+      if (params) {
+        return <Home project={project} panel={{
+          address,
+          content: <PageView page={page} params={params} search={{}} />,
+        }} />;
+      }
+    }
+  }
+  return <Home project={project} />;
 }
 
 function Panel({ children, title }: { children: React.ReactNode; title: string }) {
@@ -75,9 +90,9 @@ function RoutedPage({ page }: { page: RegisteredPage }) {
   const behind = useRouterState({ select: (state) => state.location.state.deskBehind });
   const registry = useRegistry();
   const view = <PageView page={page} params={params} search={search} />;
-  if (!page.panel || !behind || !behind.startsWith("/") || behind.startsWith("//")) return view;
+  if (page.panel !== true || !behind || !behind.startsWith("/") || behind.startsWith("//")) return view;
   const url = new URL(behind, "http://localhost");
-  const source = registry.pages.find((p) => !p.panel && p.path === url.pathname);
+  const source = registry.pages.find((p) => p.panel !== true && p.path === url.pathname);
   const query = parseSearch(url.search);
   const background =
     url.pathname === "/" ? (

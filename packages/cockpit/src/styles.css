@@ -148,6 +148,26 @@
 .desk-columns > * {
   min-width: 0;
 }
+.desk-home-chat {
+  position: sticky;
+  top: 5rem;
+  align-self: start;
+  display: flex;
+  flex-direction: column;
+  height: calc(100dvh - 6rem);
+  min-height: 20rem;
+}
+.desk-home-chat > .desk-commands {
+  max-height: 40%;
+  overflow-y: auto;
+}
+@media (max-width: 800px) {
+  .desk-home-chat {
+    position: static;
+    grid-row: 1;
+    height: min(70dvh, 40rem);
+  }
+}
 .desk-page :is(small, dt),
 .desk-section :is(small, time),
 .desk-group h3 {

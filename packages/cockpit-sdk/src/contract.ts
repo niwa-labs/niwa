@@ -64,8 +64,8 @@ export type PageSpec<P extends string = string> = {
   path: P;
   title: string;
   component: ComponentType<PageProps<P>>;
-  /** Open above the referring list. A direct URL still opens as its own page. */
-  panel?: boolean;
+  /** Open above the referring list, or in the home sidebar with "home". Direct URLs open their own page. */
+  panel?: boolean | "home";
   /** Render the registered page title together with its available commands. */
   commandHeading?: boolean;
   commands?: readonly import("./commands.tsx").PageCommand[] | ((props: PageProps<P>) => readonly import("./commands.tsx").PageCommand[]);

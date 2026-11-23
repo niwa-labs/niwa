@@ -35,7 +35,7 @@ export type RegisteredPage = {
   component: ComponentType<PageProps>;
   commandHeading?: boolean;
   commands?: PageSpec["commands"];
-  panel?: boolean;
+  panel?: PageSpec["panel"];
   nav: NavEntry | undefined;
 };
 
@@ -126,7 +126,7 @@ export function draftContext(plugin: string, services: Services): { ctx: PluginC
           title: page.title,
           component: page.component as ComponentType<PageProps>,
           nav: page.nav,
-          ...(page.panel && { panel: true }),
+          ...(page.panel && { panel: page.panel }),
           ...(page.commandHeading && { commandHeading: true }),
           ...(page.commands && { commands: page.commands }),
         });

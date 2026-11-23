@@ -8,26 +8,31 @@ import {
   type HomeTileProps,
   type RegisteredContribution,
 } from "@niwa-labs/cockpit-sdk";
-import { useState, useCallback } from "react";
+import { useState, useCallback, type ReactNode } from "react";
 
 type Part = RegisteredContribution<HomeTileProps>;
-function MainTile({
+function HomeTile({
+  place,
   part,
   project,
   report,
 }: {
+  place: "home.main" | "home.tile";
   part: Part;
   project: string;
   report: (key: string, dirs: readonly string[]) => void;
 }) {
   const reportProjects = useCallback(
-    (dirs: readonly string[]) => report(part.plugin + "/" + part.key, dirs),
-    [report, part],
+    (dirs: readonly string[]) => report(place + "/" + part.plugin + "/" + part.key, dirs),
+    [report, place, part],
   );
-  return <SlotPart place="home.main" contribution={part} props={{ project, reportProjects }} />;
+  return <SlotPart place={place} contribution={part} props={{ project, reportProjects }} />;
 }
 
-export function Home({ project = "" }: { project?: string }) {
+export function Home({ project = "", panel }: {
+  project?: string;
+  panel?: { address: string; content: ReactNode };
+}) {
   const main = useSlot("home.main");
   const side = useSlot("home.tile");
   const navigate = useNavigate();
@@ -37,6 +42,7 @@ export function Home({ project = "" }: { project?: string }) {
     setSources((old) => (old[key] === dirs ? old : { ...old, [key]: dirs }));
   }, []);
   const directories = [...new Set(Object.values(sources).flat())].sort();
+  const overview = project ? "/?project=" + encodeURIComponent(project) : "/";
   return (
     <div data-slot="home" className="desk-page">
       <PageHeading title="Ход запусков" meta={<a href="/journal">Журнал · {seq}</a>}>
@@ -64,16 +70,29 @@ export function Home({ project = "" }: { project?: string }) {
       <div className="desk-columns">
         <div>
           {main.map((part) => (
-            <MainTile key={part.plugin + "/" + part.key} part={part} project={project} report={report} />
+            <HomeTile key={part.plugin + "/" + part.key} place="home.main" part={part} project={project} report={report} />
           ))}
         </div>
-        {side.length > 0 && (
-          <aside aria-label="Сводка">
-            <Slot name="home.tile" props={{ project }} />
+        {(side.length > 0 || panel) && (
+          <aside aria-label={panel ? "Чат сессии" : "Сводка"} className={panel ? "desk-home-chat" : undefined}>
+            <div hidden={panel !== undefined}>
+              {side.map((part) => (
+                <HomeTile key={part.plugin + "/" + part.key} place="home.tile" part={part} project={project} report={report} />
+              ))}
+            </div>
+            {panel && <>
+              <div className="desk-tools">
+                <button className="desk-disclose" type="button" onClick={() => navigate(overview, { replace: true })}>
+                  ← К сводке
+                </button>
+                <a href={panel.address}>Открыть сессию</a>
+              </div>
+              {panel.content}
+            </>}
           </aside>
         )}
       </div>
-      {!main.length && !side.length && <p>Подключённые плагины пока не добавили разделов на пульт.</p>}
+      {!main.length && !side.length && !panel && <p>Подключённые плагины пока не добавили разделов на пульт.</p>}
     </div>
   );
 }

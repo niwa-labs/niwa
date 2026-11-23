@@ -6,7 +6,7 @@ import { createMemoryHistory } from "@tanstack/react-router";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
-import { definePlugin } from "@niwa-labs/cockpit-sdk";
+import { definePlugin, PageLink } from "@niwa-labs/cockpit-sdk";
 
 import { bootCockpit, CockpitApp, type BootOptions, type Cockpit } from "../src/boot.tsx";
 import { fetching, json, module, seen, type Seen } from "./support.ts";
@@ -71,6 +71,51 @@ async function open(at: string, options: BootOptions): Promise<{ cockpit: Cockpi
 function Fine() {
   return <p>a page</p>;
 }
+
+test("a home session replaces only the sidebar and keeps the project filter", async () => {
+  const plugins: Plugins = {
+    alpha: definePlugin({
+      id: "alpha",
+      setup(ctx) {
+        ctx.pages.add({ path: "/sessions/$sessionId", title: "Сессия", panel: "home",
+          component: ({ params }) => <p>Чат {params.sessionId}</p> });
+        ctx.slots.register("home.main", { key: "runs", component: () =>
+          <div data-test="tracks"><PageLink to="/sessions/s-1">Агент на дорожке</PageLink></div> });
+        ctx.slots.register("home.tile", { key: "sessions", component: () =>
+          <PageLink to="/sessions/s-2">Самостоятельная сессия</PageLink> });
+      },
+    }),
+  };
+  const { cockpit, container } = await open("/?project=%2Fwork%2Falpha", stubs(plugins, seen()));
+  const tracks = container.querySelector('[data-test="tracks"]');
+  const nav = container.querySelector("nav");
+  const sidebar = container.querySelector("aside");
+  expect(sidebar?.getAttribute("aria-label")).toBe("Сводка");
+  const click = async (selector: string) => {
+    const link = container.querySelector<HTMLElement>(selector);
+    if (!link) throw new Error("Missing test element: " + selector);
+    await act(async () => link.click());
+  };
+  await click('[data-test="tracks"] a');
+  expect(cockpit.router.history.location.pathname).toBe("/");
+  expect(new URLSearchParams(cockpit.router.history.location.search).get("project")).toBe("/work/alpha");
+  expect(container.querySelector('[data-test="tracks"]')).toBe(tracks);
+  expect(container.querySelector("nav")).toBe(nav);
+  expect(container.querySelector("aside")).toBe(sidebar);
+  expect(sidebar?.getAttribute("aria-label")).toBe("Чат сессии");
+  expect(sidebar?.textContent).toContain("Чат s-1");
+  expect(sidebar?.querySelector("div[hidden]")?.textContent).toContain("Самостоятельная сессия");
+  await click("aside button.desk-disclose");
+  expect(sidebar?.getAttribute("aria-label")).toBe("Сводка");
+  await click('aside a[href="/sessions/s-2"]');
+  expect(sidebar?.textContent).toContain("Чат s-2");
+  await act(async () => cockpit.router.history.back());
+  expect(sidebar?.getAttribute("aria-label")).toBe("Сводка");
+
+  const direct = await open("/sessions/s-2", stubs(plugins, seen()));
+  expect(direct.container.querySelector("aside")).toBeNull();
+  expect(direct.container.textContent).toContain("Чат s-2");
+});
 
 test("the icon of a page is drawn beside its label in the navigation, and an icon that throws does not take the navigation down", async () => {
   const saw = seen();

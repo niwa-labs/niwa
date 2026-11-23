@@ -18,6 +18,7 @@ export default definePlugin({
     ctx.pages.add({
       path: "/sessions/$sessionId",
       title: "Сессия",
+      panel: "home",
       commands: ({ params }) => [
         { action: "session.send", label: "Отправить сообщение", preset: { session: params.sessionId } },
         { action: "session.resume", label: "Продолжить сессию", preset: { session: params.sessionId } },
@@ -26,7 +27,7 @@ export default definePlugin({
       component: SessionPage,
     });
     if (ctx.viewer.can("session.list"))
-      ctx.slots.register("home.main", { key: "sessions", order: 20, component: SessionsTile });
+      ctx.slots.register("home.tile", { key: "sessions", order: 5, component: SessionsTile });
     ctx.entities.register("session", {
       label: "Сессия",
       prefix: "s",

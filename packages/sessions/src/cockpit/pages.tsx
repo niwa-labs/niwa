@@ -64,7 +64,8 @@ export function SessionsTile({ project, reportProjects }: HomeTileProps) {
   const sessions = useCall(listAction, { managedOnly: true, limit: 500 }, { refreshOn: { types: ["session.*"] } });
   const dirs = useMemo(() => [...new Set(sessions.data?.sessions.flatMap(s => s.cwd ? [s.cwd] : []))], [sessions.data]);
   useEffect(() => reportProjects?.(dirs), [dirs, reportProjects]);
-  const rows = sessions.data?.sessions.filter(s => !s.run && (!project || s.cwd === project)).slice(0, 30);
+  const independent = sessions.data?.sessions.filter(s => !s.run && (!project || s.cwd === project));
+  const rows = independent?.toSorted((a, b) => Number(b.state === "running") - Number(a.state === "running")).slice(0, 6);
   return <PageSection title="Самостоятельные сессии">
     {sessions.error ? <p role="alert">{sessions.error.message}</p> : !rows ? <p>Загружаю…</p> : rows.length ? <ul>{rows.map(s => <SessionRow key={s.ref} entry={s} />)}</ul> : <p>Нет сессий вне запусков.</p>}
     <PageLink to="/sessions">Все сессии →</PageLink></PageSection>;

@@ -138,6 +138,45 @@ run("the cockpit app in a browser", () => {
     await page.context().close();
   }, 60_000);
 
+  test("the desk opens a session transcript in its right column", async () => {
+    const page = await open();
+    const id = "s-123abc";
+    try {
+      await page.route("**/api/call", async (route) => {
+        const { action, input } = route.request().postDataJSON();
+        if (action === "session.list") {
+          await route.fulfill({ json: { total: 1, sessions: [
+            { id, ref: "fixture sidebar", title: "Рабочая сессия", state: "running", cwd: "/work/alpha" },
+          ] } });
+        } else if (action === "session.read" && input.session === id) {
+          await route.fulfill({ json: { records: [{ kind: "assistant", text: "Ответ из сессии" }] } });
+        } else if (action === "session.get" && input.id === id) {
+          await route.fulfill({ json: { state: "running" } });
+        } else {
+          await route.continue();
+        }
+      });
+      await page.goto(web.url + "/?project=%2Fwork%2Falpha");
+      const navigation = page.getByRole("navigation", { name: "Pages" });
+      const runs = page.locator('[data-slot="runs-tile"]');
+      const session = page.getByRole("complementary", { name: "Сводка" }).getByRole("link", { name: /Рабочая сессия/ });
+      await session.click();
+      const sidebar = page.getByRole("complementary", { name: "Чат сессии" });
+      await sidebar.getByRole("log").getByText("Ответ из сессии").waitFor();
+      expect(await runs.isVisible()).toBe(true);
+      expect(await navigation.isVisible()).toBe(true);
+      const current = new URL(page.url());
+      expect(current.pathname).toBe("/");
+      expect(current.searchParams.get("project")).toBe("/work/alpha");
+      expect((await sidebar.boundingBox())!.x).toBeGreaterThan((await runs.boundingBox())!.x);
+      await sidebar.getByRole("button", { name: "К сводке" }).click();
+      await session.waitFor();
+      expect(new URL(page.url()).searchParams.has("panel")).toBe(false);
+    } finally {
+      await page.context().close();
+    }
+  }, 60_000);
+
   test("the runs page keeps the directory view", async () => {
     const page = await open("/runs");
     await page.waitForSelector('[data-slot="run-block"]');
