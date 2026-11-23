@@ -3,7 +3,7 @@ import { PageLink, useCall, useViewer, type HomeTileProps } from "@niwa-labs/coc
 import { useEffect, useMemo } from "react";
 import { runsAction, type RunEntry } from "./actions.ts";
 import { catalogueEvents } from "./catalogue-actions.ts";
-import { MiniPhaseTrack, CopyValue } from "@niwa-labs/ui-kit";
+import { CopyValue } from "@niwa-labs/ui-kit";
 import { IsolationMark } from "./isolation-mark.tsx";
 import { RunTrack } from "./track.tsx";
 import { RunCommands } from "./run-commands.tsx";
@@ -103,14 +103,6 @@ export function DashboardRuns({ project, reportProjects }: HomeTileProps) {
                   <div className="desk-tools">
                     <PageLink to={"/runs/" + r.run}>{r.name}</PageLink>
                     <IsolationMark boxed={r.boxed} subject="Сценарий" />
-                    {r.phases && (
-                      <MiniPhaseTrack
-                        phases={r.phases.map((p) => ({
-                          ...p,
-                          activity: p.state === "current" && key === "waiting" ? "timer" : undefined,
-                        }))}
-                      />
-                    )}
                     <small title={r.directory}>
                       {r.directory?.split("/").filter(Boolean).at(-1)} ·{" "}
                       {new Date(r.requestedAt).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" })}
@@ -118,7 +110,7 @@ export function DashboardRuns({ project, reportProjects }: HomeTileProps) {
                     <CopyValue value={r.run}/>
                     <RunCommands run={r.run} state={r.state} workflow={r.workflow} compact />
                   </div>
-                  {key === "finished" ? <p>{runSummary(r)}</p> : <RunTrack entry={r} />}
+                  <RunTrack entry={r} waiting={key === "waiting"} />
                 </article>
               ))}
             {key === "finished" && <PageLink to="/runs">Все запуски →</PageLink>}

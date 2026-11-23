@@ -25,13 +25,18 @@ export interface ExecutionStep {
 }
 export function MiniPhaseTrack({
   phases,
+  renderDetail,
 }: {
   phases: readonly { title: string; state: "done" | "current" | "ahead"; activity?: Activity | undefined }[];
+  renderDetail?: (title: string) => ReactNode;
 }) {
   return (
     <span className="nw-mini" aria-label="Фазы">
       {phases.map((p) => (
-        <span key={p.title}><i data-state={p.state} data-activity={p.activity} aria-label={WORK_STATE_LABEL[p.state === "ahead" ? "pending" : p.state === "current" ? "running" : "done"]} />{p.title}</span>
+        <span key={p.title}>
+          <i data-state={p.state} data-activity={p.activity} aria-label={WORK_STATE_LABEL[p.state === "ahead" ? "pending" : p.state === "current" ? "running" : "done"]} />
+          <span>{p.title}{renderDetail?.(p.title)}</span>
+        </span>
       ))}
     </span>
   );

@@ -255,6 +255,30 @@
   border-left: 3px solid var(--tone);
   margin: 0.4rem 0;
 }
+.desk-run-phase-track {
+  overflow-x: auto;
+  margin-block: 0.45rem;
+}
+.desk-run-phase-track .nw-mini {
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: start;
+  gap: 0.65rem;
+}
+.desk-run-phase-track .nw-mini > span {
+  min-width: 8rem;
+  max-width: 15rem;
+  flex: 0 0 auto;
+  gap: 0.4rem;
+  align-items: baseline;
+  border-inline-start: 1px solid var(--border);
+  padding-inline-start: 0.45rem;
+}
+.desk-phase-agents {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
 .desk-run > .desk-tools > a:first-child,
 .desk-card > a:first-child {
   font-size: 17px;

@@ -6,7 +6,7 @@ import {
   ActivityLabel,
   stepPause, StepPauseLabel,
   DataValue,
-  ExecutionTrack,
+  ExecutionTrack, MiniPhaseTrack,
   type Activity,
   type ExecutionMoment,
   type ExecutionPhase,
@@ -178,33 +178,54 @@ export function InspectedTrack({ inspection, detail = false, chronological = fal
   );
 }
 
-export function RunTrack({ entry }: { entry: RunEntry }) {
+export function RunTrack({ entry, waiting }: { entry: RunEntry; waiting: boolean }) {
   const viewer = useViewer();
   const inspection = useCall(
     inspectAction,
     { run: entry.run },
-    { enabled: viewer.can(inspectAction), refreshOn: catalogueEvents },
+    { enabled: entry.state !== "finished" && viewer.can(inspectAction), refreshOn: catalogueEvents },
   );
   const data = inspection.data;
-  const topics = new Map<string, string>();
-  if (data) {
-    for (const moment of workflowTimeline(data).flat()) {
-      if (moment.session && moment.topic) topics.set(moment.session.id, moment.topic);
+  const phases = entry.phases ?? data?.phases ?? [];
+  const agentsByPhase = new Map<string | undefined, Map<string, Moment>>();
+  data && workflowTimeline(data).forEach((moments, index) => {
+    const title = data.phases[index]?.title;
+    const agents = new Map<string, Moment>();
+    for (const moment of moments) {
+      if (moment.session) agents.set(moment.session.id, moment);
+    }
+    agentsByPhase.set(title, agents);
+  });
+  const phaseTitles = new Set(phases.map((phase) => phase.title));
+  const otherAgents = new Map<string, Moment>();
+  for (const [title, agents] of agentsByPhase) {
+    if (title === undefined || !phaseTitles.has(title)) {
+      for (const [id, moment] of agents) otherAgents.set(id, moment);
     }
   }
-  const sessions = data?.sessions.toReversed()
-    .toSorted((a, b) => Number(!!a.end) - Number(!!b.end)).slice(0, 4) ?? [];
+  const agentLinks = (agents: Map<string, Moment> | undefined) => agents?.size
+    ? <span className="desk-phase-agents">{[...agents].map(([id, { topic, session }]) => (
+        <PageLink key={id} to={"/sessions/" + encodeURIComponent(id)}>
+          {topic ?? "Сессия"} · {session?.ref.split(" ", 1)[0]}
+        </PageLink>
+      ))}</span>
+    : undefined;
   const request = data?.status.requests;
   const requestAddress = request?.length === 1 ? "/requests/" + encodeURIComponent(request[0]!) : "/requests";
   return (
     <>
+      {phases.length > 0 && <div className="desk-run-phase-track">
+        <MiniPhaseTrack
+          phases={phases.map((phase) => ({
+            ...phase,
+            activity: phase.state === "current" && waiting ? "timer" : undefined,
+          }))}
+          renderDetail={(title) => agentLinks(agentsByPhase.get(title))}
+        />
+      </div>}
       <div className="desk-tools">
         {entry.requests ? <PageLink to={requestAddress}>Ждут ответа · {entry.requests}</PageLink> : runSummary(entry)}
-        {sessions.map((session) => (
-          <PageLink key={session.id} to={"/sessions/" + encodeURIComponent(session.id)}>
-            {topics.get(session.id) ?? "Сессия"} · {session.ref.split(" ", 1)[0]}
-          </PageLink>
-        ))}
+        {agentLinks(otherAgents)}
       </div>
     </>
   );

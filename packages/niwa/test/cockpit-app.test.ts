@@ -124,6 +124,11 @@ run("the cockpit app in a browser", () => {
     await waiting.getByLabel("Фазы").waitFor();
     expect(await waiting.locator(".nw-track").count()).toBe(0);
     expect(await waiting.getByLabel("Фазы").innerText()).toContain("Build");
+    const [plan, build] = await waiting.getByLabel("Фазы").locator(":scope > span").all();
+    const planBox = (await plan!.boundingBox())!;
+    const buildBox = (await build!.boundingBox())!;
+    expect(buildBox.x).toBeGreaterThan(planBox.x);
+    expect(buildBox.y).toBeCloseTo(planBox.y, 0);
     await waiting.getByRole("link", { name: "ship", exact: true }).click();
     const detail = page.getByRole("complementary", { name: "Запуск" });
     await detail.locator('[data-slot="run-page"] .nw-track[data-detail="false"]').waitFor();
