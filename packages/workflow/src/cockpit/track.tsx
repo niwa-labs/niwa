@@ -1,12 +1,10 @@
-import { SessionSandboxBadge } from "@niwa-labs/cockpit-sdk";
-import { IsolationMark } from "./isolation-mark.tsx";
 import { runSummary } from "./run-summary.ts";
 import { EntityLink, PageLink, useCall, useViewer } from "@niwa-labs/cockpit-sdk";
 import {
   ActivityLabel,
   stepPause, StepPauseLabel,
   DataValue,
-  ExecutionTrack, HorizontalPhaseTrack,
+  ExecutionTrack, HorizontalPhaseTrack, WorkflowAgentMarker,
   type Activity,
   type ExecutionMoment,
   type ExecutionPhase,
@@ -40,6 +38,15 @@ const schedule = {
   output: z.object({ timers: z.array(z.object({ name: z.string(), nextDue: z.number().nullable() })) }),
 };
 type Timers = z.infer<typeof schedule.output>["timers"];
+function useRunTimers(open: readonly Step[]): Timers {
+  const viewer = useViewer();
+  const schedules = useCall(
+    schedule,
+    {},
+    { enabled: viewer.can(schedule) && open.some((s) => s.timerName !== undefined), refreshOn: { types: ["timer.*"] } },
+  );
+  return schedules.data?.timers ?? [];
+}
 function executionStep(s: Step, status: Inspection["status"], timers: Timers, answerStep: Step | undefined, sessions: Inspection["sessions"], moment?: Moment): ExecutionStep {
   const kind = kindOf(s);
   const live =
@@ -58,10 +65,7 @@ function executionStep(s: Step, status: Inspection["status"], timers: Timers, an
     {moment && !moment.session && s.session && <> · <EntityLink entity={{ kind: "session", id: s.session }} short /></>}
   </span>;
   const session = s.session && !moment && sessions.find((row) => row.id === s.session);
-  if (s.session && !moment) title = <span className="inline-flex flex-col items-start gap-1"><span className="inline-flex items-center gap-1">
-    <EntityLink entity={{ kind: "session", id: s.session }} label={label} />
-    <IsolationMark boxed={session ? session.boxed : undefined} subject="Сессия" />
-  </span>{session && <SessionSandboxBadge session={session.ref} />}</span>;
+  if (s.session && !moment) title = <EntityLink entity={{ kind: "session", id: s.session }} label={label} />;
   if (s.id === answerStep?.id)
     title = <PageLink to={"/requests/" + encodeURIComponent(status.requests[0]!)}>Ответить · {label}</PageLink>;
   const scheduled =
@@ -80,18 +84,22 @@ function executionStep(s: Step, status: Inspection["status"], timers: Timers, an
     start: Date.parse(s.startedAt),
     end: s.endedAt ? Date.parse(s.endedAt) : undefined,
     due: Number.isFinite(due) ? due : undefined,
+    boxed: session && session.boxed || undefined,
   };
+}
+
+function WorkflowAgentLink({ session, topic }: { session: NonNullable<Moment["session"]>; topic?: string | undefined }) {
+  return <PageLink to={"/sessions/" + encodeURIComponent(session.id)}>
+    {topic ?? "Сессия"} · {session.ref.split(" ", 1)[0]}
+  </PageLink>;
 }
 
 function SessionHeading({ moment }: { moment: Moment & { session: NonNullable<Moment["session"]> } }) {
   const { session, topic, boundary } = moment;
-  const harness = session.ref.split(" ", 1)[0]!;
-  const label = topic ? topic + " · " + harness : "Сессия · " + harness;
   return <div className="nw-session-heading">
-    {(boundary === "start" || boundary === "continuation") &&
-      <SessionSandboxBadge session={session.ref} />}
-    <h4><EntityLink entity={{ kind: "session", id: session.id }} label={label} /></h4>
-    {boundary === "start" && !moment.step && <span>Сессия открыта</span>}
+    <WorkflowAgentMarker boxed={session.boxed} />
+    <h4><WorkflowAgentLink session={session} topic={topic} /></h4>
+    {boundary === "start" && !moment.step && <span className="nw-session-event">Сессия открыта</span>}
   </div>;
 }
 
@@ -112,13 +120,7 @@ export function InspectedTrack({ inspection, detail = false, chronological = fal
   const { status } = inspection;
   const all = [...inspection.steps, ...inspection.phases.flatMap((p) => p.steps)];
   const open = all.filter((s) => !s.historical && !s.endedAt && s.status === "running");
-  const viewer = useViewer();
-  const schedules = useCall(
-    schedule,
-    {},
-    { enabled: viewer.can(schedule) && open.some((s) => s.timerName !== undefined), refreshOn: { types: ["timer.*"] } },
-  );
-  const timers = schedules.data?.timers ?? [];
+  const timers = useRunTimers(open);
   const activity = runActivity(status, open);
   const questions = open.filter(step => kindOf(step) === "question");
   const answerStep = status.state === "running" && !status.manualPause && status.requests.length === 1 && questions.length === 1
@@ -129,7 +131,7 @@ export function InspectedTrack({ inspection, detail = false, chronological = fal
     return {
       id: step?.id ?? session?.id + "/" + boundary,
       at: moment.at,
-      session: session && { id: session.id, boxed: session.boxed, boundary },
+      session: session && { id: session.id, boundary },
       step: step && executionStep(step, status, timers, answerStep, inspection.sessions, moment),
       heading: session && boundary && (boundary !== "end"
         ? <SessionHeading moment={{ ...moment, session }} />
@@ -176,26 +178,26 @@ export function InspectedTrack({ inspection, detail = false, chronological = fal
   );
 }
 
-function previewSteps(moments: readonly Moment[], data: Inspection): ExecutionStep[] {
+function previewSteps(moments: readonly Moment[], data: Inspection, timers: Timers): ExecutionStep[] {
   const agents = new Map<string, ExecutionStep>();
   const actions: ExecutionStep[] = [];
   for (const moment of moments) {
     const { session, step, topic } = moment;
     if (session) {
       if (!step && agents.has(session.id)) continue;
-      const item = step && executionStep(step, data.status, [], undefined, data.sessions, moment);
+      const item = step && executionStep(step, data.status, timers, undefined, data.sessions, moment);
+      if (agents.get(session.id)?.activity && !item?.activity) continue;
       agents.set(session.id, {
         id: session.id,
-        title: <PageLink to={"/sessions/" + encodeURIComponent(session.id)}>
-          {topic ?? "Сессия"} · {session.ref.split(" ", 1)[0]}
-        </PageLink>,
+        title: <WorkflowAgentLink session={session} topic={topic} />,
+        boxed: session.boxed,
         kind: "agent",
         state: item ? item.state : session.end ? "done" : "pending",
         activity: item ? item.activity : undefined,
         start: Date.parse(session.startedAt),
       });
     } else if (step && !step.historical) {
-      actions.push(executionStep(step, data.status, [], undefined, data.sessions, moment));
+      actions.push(executionStep(step, data.status, timers, undefined, data.sessions, moment));
     }
   }
   return [...agents.values(), ...actions].sort((a, b) => a.start - b.start);
@@ -209,27 +211,34 @@ export function RunTrack({ entry, waiting }: { entry: RunEntry; waiting: boolean
     { enabled: entry.state !== "finished" && viewer.can(inspectAction), refreshOn: catalogueEvents },
   );
   const data = inspection.data;
+  const open = data ? [...data.steps, ...data.phases.flatMap(p => p.steps)]
+    .filter(s => !s.historical && !s.endedAt && s.status === "running") : [];
+  const timers = useRunTimers(open);
+  const activity = data ? runActivity(data.status, open)
+    : entry.requests ? "human" : entry.state === "paused" ? "paused" : waiting ? "timer" : entry.state === "running" ? "starting" : undefined;
   const byPhase = new Map<string, ExecutionStep[]>();
   const timelines = data && workflowTimeline(data);
   if (data && timelines) data.phases.forEach((phase, index) => {
-    byPhase.set(phase.title, previewSteps(timelines[index] ?? [], data));
+    byPhase.set(phase.title, previewSteps(timelines[index] ?? [], data, timers));
   });
   const phases: ExecutionPhase[] = (entry.phases ?? data?.phases ?? []).map(phase => ({
     id: phase.title,
     title: phase.title,
     detail: phase.detail,
     state: phase.state === "done" ? "done" : phase.state === "ahead" ? "pending" : entry.state === "running" ? "running" : entry.state === "paused" ? "waiting" : "stopped",
-    activity: phase.state === "current" && waiting ? "timer" : undefined,
+    activity: phase.state === "current" ? activity : undefined,
     steps: byPhase.get(phase.title) ?? [],
   }));
-  const loose = data && timelines ? previewSteps(timelines.at(-1) ?? [], data) : [];
+  const loose = data && timelines ? previewSteps(timelines.at(-1) ?? [], data, timers) : [];
   if (loose.length) phases.push({ id: "", title: phases.length ? "Шаги вне фаз" : "Шаги", state: "unknown", steps: loose });
   const request = data?.status.requests;
   const requestAddress = request?.length === 1 ? "/requests/" + encodeURIComponent(request[0]!) : "/requests";
   return <>
     {phases.length > 0 && <HorizontalPhaseTrack phases={phases} />}
     <div className="desk-tools">
-      {entry.requests ? <PageLink to={requestAddress}>Ждут ответа · {entry.requests}</PageLink> : runSummary(entry)}
+      <ActivityLabel activity={activity}>
+        {entry.requests ? <PageLink to={requestAddress}>Ждут ответа · {entry.requests}</PageLink> : runSummary(entry)}
+      </ActivityLabel>
     </div>
   </>;
 }

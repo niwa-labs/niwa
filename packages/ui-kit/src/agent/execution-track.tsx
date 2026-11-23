@@ -22,6 +22,7 @@ export interface ExecutionStep {
   start: number;
   end?: number | undefined;
   due?: number | undefined;
+  boxed?: boolean | undefined;
 }
 export function MiniPhaseTrack({
   phases,
@@ -54,7 +55,7 @@ export interface ExecutionMoment {
   at: string;
   step?: ExecutionStep | undefined;
   heading?: ReactNode;
-  session?: { id: string; boxed?: boolean | undefined; boundary?: "start" | "end" | "continuation" | "reference" | undefined } | undefined;
+  session?: { id: string; boundary?: "start" | "end" | "continuation" | "reference" | undefined } | undefined;
 }
 const marks: Record<WorkState, string> = {
   pending: "○",
@@ -109,14 +110,22 @@ function Countdown({ at }: { at: number }) {
   );
 }
 
-function Branch({ step, full, first, last, as: Tag = "li" }: {
-  step: ExecutionStep; full: boolean; first: number; last: number; as?: "li" | "div";
+export function WorkflowAgentMarker({ boxed }: { boxed?: boolean | undefined }) {
+  const label = boxed ? "Агент в песочнице" : "Агент";
+  return <span className="nw-agent-marker" data-slot="workflow-agent-marker"
+    data-boxed={boxed || undefined} role="img" aria-label={label} title={label}>A</span>;
+}
+
+function Branch({ step, full, first, last, technical = false, as: Tag = "li" }: {
+  step: ExecutionStep; full: boolean; first: number; last: number; technical?: boolean; as?: "li" | "div";
 }) {
   const icon = { agent: "A", question: "?", timer: "◷", wait: "◷", action: "⌘" }[step.kind];
   return (
     <Tag className="nw-branch" data-kind={step.kind} data-activity={step.activity}>
       <div className="nw-step">
-        <i aria-hidden>{icon}</i>
+        {step.kind === "agent" && !technical
+          ? <WorkflowAgentMarker boxed={step.boxed} />
+          : <i aria-hidden>{technical ? "·" : icon}</i>}
         <span>
           {step.title}
           {step.activity === "timer" && step.due !== undefined && <Countdown at={step.due} />}
@@ -177,11 +186,8 @@ export function WorkflowTimeline({ moments }: { moments: ExecutionMoment[] }) {
   const columns = Math.max(0, ...rows.map(({ lane, before, after }) => Math.max(lane + 1, before.length, after.length)));
   const clock = new Intl.DateTimeFormat("ru", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
   return <ol className="nw-timeline" aria-label="Хронология действий сценария">
-    {rows.map(({ moment, lane, before, after }, rowIndex) => {
+    {rows.map(({ moment, lane, before, after }) => {
       const date = new Date(moment.at);
-      const session = moment.session;
-      const joinsBefore = session && rows[rowIndex - 1]?.moment.session?.id === session.id;
-      const joinsAfter = session && rows[rowIndex + 1]?.moment.session?.id === session.id;
       return <li key={moment.id} className="nw-moment" data-session={moment.session?.id} data-boundary={moment.session?.boundary}>
         <time dateTime={moment.at} title={date.toLocaleString("ru")}>{clock.format(date)}</time>
         <span className="nw-moment-rails" aria-hidden="true">
@@ -194,23 +200,16 @@ export function WorkflowTimeline({ moments }: { moments: ExecutionMoment[] }) {
             {i === lane && <i />}
           </span>)}
         </span>
-        <TimelineMomentContent moment={moment} joinsBefore={joinsBefore ?? false} joinsAfter={joinsAfter ?? false} />
+        <TimelineMomentContent moment={moment} />
       </li>;
     })}
   </ol>;
 }
 
-function TimelineMomentContent({ moment, joinsBefore, joinsAfter }: {
-  moment: ExecutionMoment;
-  joinsBefore: boolean;
-  joinsAfter: boolean;
-}) {
-  return <div className="nw-moment-content"
-    data-track-kind={moment.session ? (moment.session.boxed ? "sandbox" : "session") : "workflow"}
-    data-joins-before={joinsBefore || undefined}
-    data-joins-after={joinsAfter || undefined}>
+function TimelineMomentContent({ moment }: { moment: ExecutionMoment }) {
+  return <div className="nw-moment-content" data-track-kind={moment.session ? "session" : "workflow"}>
     {moment.heading}
-    {moment.step && <Branch as="div" step={moment.step} full={false} first={0} last={0} />}
+    {moment.step && <Branch as="div" step={moment.step} full={false} first={0} last={0} technical={!!moment.session} />}
   </div>;
 }
 

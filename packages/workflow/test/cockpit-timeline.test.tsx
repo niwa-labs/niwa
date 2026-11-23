@@ -130,15 +130,9 @@ test("Tower keeps agent links on the compact desk and its chronological axis in 
     requestedAt: inspection.origin.requestedAt, about: "done", requests: 0,
   }] });
   queries.setQueryData(callKey(inspectAction, { run: inspection.run }), inspection);
-  for (const session of inspection.sessions) {
-    queries.setQueryData(callKey("niwa.records.read", { types: ["session.marked"], filter: { session: session.ref }, tail: 1 }),
-      { records: [{ data: { mark: session.id } }] });
-    queries.setQueryData(callKey("niwa.records.read", { types: ["session.box.manifest"], filter: { mark: session.id }, tail: 1 }),
-      { records: [{ data: { mark: session.id, sandbox: "tower-" + session.id } }] });
-  }
   const host = httpHostClient();
   const services = {
-    host, viewer: createViewer({ id: "owner", owner: true, actions: [runsAction.name, inspectAction.name, "niwa.records.read"] }),
+    host, viewer: createViewer({ id: "owner", owner: true, actions: [runsAction.name, inspectAction.name] }),
     records: createRecordStream(host),
   };
   const { registry } = await loadPlugins([{ id: "sessions", load: async () => ({ default: definePlugin({
@@ -160,10 +154,12 @@ test("Tower keeps agent links on the compact desk and its chronological axis in 
   expect(markup.match(/class="nw-timeline"/g)).toHaveLength(1);
   expect(markup.match(/data-boundary="start"/g)).toHaveLength(3);
   expect(markup.match(/data-boundary="end"/g)).toHaveLength(3);
-  expect(markup.match(/data-slot="sandbox-badge"/g)).toHaveLength(3);
-  expect(markup).toContain('data-track-kind="sandbox"');
-  expect(markup).toContain('data-track-kind="session"');
-  expect(markup).toContain('data-joins-before="true"');
+  expect(desk.match(/data-slot="workflow-agent-marker" data-boxed="true"/g)).toHaveLength(1);
+  expect(markup.match(/data-slot="workflow-agent-marker"/g)).toHaveLength(3);
+  expect(markup.match(/data-slot="workflow-agent-marker" data-boxed="true"/g)).toHaveLength(1);
+  const shortly = markup.match(/<li[^>]*><time[^>]*>[^<]+<\/time>(?:(?!<li).)*Поручение отправлено/);
+  expect(shortly?.[0]).toContain('data-track-kind="session"');
+  expect(shortly?.[0]).not.toContain('data-slot="workflow-agent-marker"');
   expect(markup.match(/Поручение отправлено/g)).toHaveLength(3);
   expect(markup.match(/Ответ получен/g)).toHaveLength(2);
   expect(markup.match(/Сессия закрыта/g)).toHaveLength(3);

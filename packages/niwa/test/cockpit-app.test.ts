@@ -494,8 +494,36 @@ run("the cockpit app in a browser", () => {
       phase("Check"); await parallel([()=>sleep("1h",{label:"one"}),()=>sleep("2h",{label:"two"})]);
     });`);
     const { run } = await host.call(workflowStart, { file, label:"parallel timers" });
-    const page = await open("/runs/"+run);
+    const page = await open();
     try {
+      const track = page.locator("[data-slot=run-row]")
+        .filter({ has: page.locator('a[href="/runs/' + run + '"]') }).getByLabel("Фазы");
+      await track.locator(".nw-countdown").first().waitFor();
+      expect(await track.locator(".nw-countdown").count()).toBe(2);
+      const branch = track.locator('.nw-branch[data-activity="timer"]').first();
+      expect(await branch.evaluate(el => getComputedStyle(el, "::before").animationDuration)).toBe("1.1s");
+      await page.route("**/api/call", async route => {
+        const { action, input } = route.request().postDataJSON();
+        if (action !== "workflow.inspect" || input.run !== run) return route.continue();
+        const response = await route.fetch();
+        const inspection = await response.json();
+        const current = inspection.phases.find((phase: { title: string }) => phase.title === "Check");
+        const step = current.steps.find((step: { waitEvent?: string }) => step.waitEvent === "timer.slept");
+        if (step) {
+          step.action = "fixture.work";
+          delete step.waitEvent;
+        }
+        await route.fulfill({ response, json: inspection });
+      });
+      await page.reload();
+      const working = track.locator('.nw-branch[data-activity="working"]').first();
+      await working.waitFor();
+      expect(await working.evaluate(el => getComputedStyle(el, "::before").animationName)).toBe("nw-across");
+      expect(await working.locator("em").evaluate(el => getComputedStyle(el).animationName)).toBe("nw-spin");
+      expect(await track.locator(".nw-phase:has(.nw-branch[data-activity=working]) .nw-node")
+        .evaluate(el => getComputedStyle(el).animationName)).toBe("nw-pulse");
+      await page.unroute("**/api/call");
+      await page.goto(web.url + "/runs/" + run);
       await page.getByText("⑂ Параллельные ветки").waitFor();
       const clocks = page.locator(".nw-countdown");
       expect(await clocks.count()).toBe(2);
