@@ -16,6 +16,21 @@ test("turns keep their order and say who spoke", () => {
   ]);
 });
 
+test("chat draws a structured text answer with its Markdown and line breaks", () => {
+  const answer = "Короткий итог.\n\n- Проверки прошли\n- Отчёт готов";
+  const raw = JSON.stringify({ answer });
+  const reply = { kind: "assistant", text: raw, model: "GLM-5.4" } as const;
+  expect(itemsOf([reply])).toMatchObject([
+    { kind: "turn", role: "assistant", text: answer, model: "GLM-5.4" },
+  ]);
+  expect(reply.text).toBe(raw);
+
+  for (const text of [JSON.stringify({ answer, status: "ok" }), '{"answer":["one"]}', '{"answer":""}', '{"answer":', "```json\n" + raw + "\n```"]) {
+    expect(itemsOf([{ kind: "assistant", text }])).toMatchObject([{ kind: "turn", text }]);
+  }
+  expect(itemsOf([{ kind: "user", text: raw }])).toMatchObject([{ kind: "turn", text: raw }]);
+});
+
 test("chat hides marked metadata and injected text, while preserving the messages and tool output", () => {
   const records = [
     { kind: "unknown", metadata: true },

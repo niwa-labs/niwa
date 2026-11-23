@@ -17,6 +17,25 @@ function userText(record: Extract<TranscriptRecord, { kind: "user" }>): string {
   return text + record.text.slice(cursor);
 }
 
+/** A structured text reply can be stored by the harness as a JSON answer envelope. */
+function assistantText(text: string): string {
+  const candidate = text.trim();
+  if (!candidate.startsWith("{") || !candidate.endsWith("}")) return text;
+
+  let value: unknown;
+  try {
+    value = JSON.parse(candidate);
+  } catch {
+    return text;
+  }
+  if (value !== null && typeof value === "object" && Object.keys(value).length === 1 &&
+      Object.hasOwn(value, "answer") && "answer" in value &&
+      typeof value.answer === "string" && value.answer.trim() !== "") {
+    return value.answer;
+  }
+  return text;
+}
+
 /**
  * The items of a transcript, in order. A tool result joins the call it answers by the call's id, wherever it lies after it; a
  * call with no result yet is running; a result whose call is not in the page (it lies before the window) stands alone.
@@ -37,7 +56,7 @@ export function itemsOf(records: readonly TranscriptRecord[]): TranscriptItem[] 
         return;
       }
       case "assistant":
-        items.push({ kind: "turn", key, role: "assistant", text: record.text, model: record.model });
+        items.push({ kind: "turn", key, role: "assistant", text: assistantText(record.text), model: record.model });
         return;
       case "thinking":
         items.push({ kind: "note", key, label: "Thinking", collapsible: !record.redacted && !!record.text, text: record.redacted ? "Kept sealed by the harness." : record.text });

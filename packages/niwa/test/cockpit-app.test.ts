@@ -156,7 +156,8 @@ run("the cockpit app in a browser", () => {
             { id, ref: "fixture sidebar", title: "Рабочая сессия", state: "running", cwd: "/work/alpha" },
           ] } });
         } else if (action === "session.read" && input.session === id) {
-          await route.fulfill({ json: { records: [{ kind: "assistant", text: "Ответ из сессии" }] } });
+          const text = JSON.stringify({ answer: "Ответ из сессии\n\n- Проверки прошли" });
+          await route.fulfill({ json: { records: [{ kind: "assistant", text }] } });
         } else if (action === "session.get" && input.id === id) {
           await route.fulfill({ json: { state: "running" } });
         } else {
@@ -169,7 +170,9 @@ run("the cockpit app in a browser", () => {
       const session = page.getByRole("complementary", { name: "Сводка" }).getByRole("link", { name: /Рабочая сессия/ });
       await session.click();
       const sidebar = page.getByRole("complementary", { name: "Сессия" });
-      await sidebar.getByRole("log").getByText("Ответ из сессии").waitFor();
+      const transcript = sidebar.getByRole("log");
+      await transcript.getByText("Ответ из сессии", { exact: true }).waitFor();
+      expect(await transcript.getByRole("listitem").getByText("Проверки прошли", { exact: true }).count()).toBe(1);
       expect(await runs.isVisible()).toBe(true);
       expect(await navigation.isVisible()).toBe(true);
       const current = new URL(page.url());
