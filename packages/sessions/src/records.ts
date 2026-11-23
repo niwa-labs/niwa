@@ -25,6 +25,8 @@ import {
 } from "@niwa-labs/harness";
 import { BoxAccessSchema, BoxManifestSchema, SessionBoxSchema } from "@niwa-labs/sandbox";
 
+import { RetryEffectSchema, SessionRetryCancelled, SessionRetryScheduled, SessionRetryStopped } from "./retry.ts";
+import { TurnFailureSchema } from "@niwa-labs/harness";
 import { NiwaSessionIdSchema, SessionRefSchema } from "./identity.ts";
 import type { DeliveryReceipt } from "@niwa-labs/harness";
 
@@ -51,6 +53,7 @@ export interface SessionSendOutput {
 }
 
 const LaunchContext = {
+  retry: RetryEffectSchema.optional(),
   execution: z.string().optional(),
   run: z.string().min(1).optional(),
   parentSession: SessionRefSchema.optional(),
@@ -333,7 +336,11 @@ export const SessionInputSettled = record(
     session: SessionRefSchema,
     operation: z.string().min(1),
     outcome: InputOutcomeSchema,
-    track: z.object({ schema: JsonSchemaValue.optional() }).optional(),
+    track: z.object({
+      schema: JsonSchemaValue.optional(),
+      retry: RetryEffectSchema.optional(),
+      lineage: z.object({ logicalTurn: z.number().int().positive(), attempt: z.number().int().min(2).max(10) }).optional(),
+    }).optional(),
   }),
 );
 
@@ -346,6 +353,7 @@ export const SessionTurnResult = record(
     how: TurnEnding,
     answer: z.string().optional(),
     diagnostic: z.string().optional(),
+    failure: TurnFailureSchema.optional(),
   }),
 );
 
@@ -403,6 +411,9 @@ export const SESSION_TYPES = [
   SessionInputSending,
   SessionInputSettled,
   SessionTurnResult,
+  SessionRetryScheduled,
+  SessionRetryCancelled,
+  SessionRetryStopped,
   SessionStartReserved,
   SessionStartNamed,
   SessionStartUnsent,

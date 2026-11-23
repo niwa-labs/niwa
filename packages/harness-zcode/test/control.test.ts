@@ -588,6 +588,34 @@ test("a turn ends as completed when it was answered, and as failed when it ran o
   expect(outcomeOf(await signsOf(control(), "script"))).toBe("failed");
 });
 
+test("a provider rate limit survives both direct and reconciled wire endings", async () => {
+  const check = async () => {
+    const events = await signsOf(control(), "fail rate limit");
+    expect(events.find((event) => event.kind === "turn-ended")).toMatchObject({
+      outcome: "failed", failure: { kind: "rate-limit", retryAfterMs: 725 },
+    });
+  };
+  await check();
+  await writeFile(join(dir, "uncorrelated-rate-limit"), "");
+  await check();
+});
+
+test("the confirmed projection decides retryability when an uncorrelated error has the same text", async () => {
+  await writeFile(join(dir, "uncorrelated-rate-limit"), "");
+  const genericNotice = join(dir, "generic-notification-error");
+  await writeFile(genericNotice, "");
+  const typed = await signsOf(control(), "fail rate limit");
+  expect(typed.find((event) => event.kind === "turn-ended")).toMatchObject({
+    outcome: "failed", failure: { kind: "rate-limit", retryAfterMs: 725 },
+  });
+  await rm(genericNotice);
+  await writeFile(join(dir, "generic-projection-error"), "");
+  const generic = await signsOf(control(), "fail rate limit");
+  expect(generic.find((event) => event.kind === "turn-ended")).toMatchObject({
+    outcome: "failed", failure: { kind: "harness" },
+  });
+});
+
 test("a turn that was cut ends as failed", async () => {
   const c = control();
   const { session } = await c.start({ prompt: promptFromText("hang"), cwd: dir });

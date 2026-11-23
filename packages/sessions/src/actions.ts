@@ -7,12 +7,14 @@
  */
 
 import { z } from "zod";
+import { TurnEffectsSchema } from "./retry.ts";
 
 import { JsonSchemaValue, actionRef, getRef, Address } from "@niwa-labs/core";
 import {
   AssistantRecordSchema,
   CompactionRecordSchema,
   DeliveryReceiptSchema,
+  TurnFailureSchema,
   NestedRecordSchema,
   HarnessIdSchema,
   HarnessKindSchema,
@@ -233,6 +235,8 @@ const SessionStartFields = z.object({
   harness: z.string().min(1),
   /** The prompt: plain text becomes one volatile section. */
   prompt: PromptInputSchema,
+  /** Effects for tracked turns in this session, including the first prompt. */
+  effects: TurnEffectsSchema.optional(),
   /** The model the session runs, for its whole life; the instance's own when absent. */
   model: z.string().min(1).optional(),
   /** The effort the session thinks with, for its whole life; the kind says which levels it takes. */
@@ -315,6 +319,7 @@ export const sessionResume = actionRef("session.resume", {
 });
 
 const TurnSendInput = z.object({
+  effects: TurnEffectsSchema.optional(),
   session: SessionRefInput,
   message: z.string(),
   into: z.literal("turn").optional(),
@@ -348,7 +353,7 @@ export const sessionTurnSend = actionRef("session.turn-send", {
 export const TurnSettledResult = z.discriminatedUnion("status", [
   z.object({ status: z.literal("completed"), value: z.json() }),
   z.object({ status: z.literal("handled") }),
-  z.object({ status: z.literal("ended"), how: TurnEnding.exclude(["completed"]), diagnostic: z.string().optional() }),
+  z.object({ status: z.literal("ended"), how: TurnEnding.exclude(["completed"]), diagnostic: z.string().optional(), failure: TurnFailureSchema.optional() }),
   z.object({ status: z.literal("no-answer") }),
   z.object({ status: z.literal("invalid-answer") }),
 ]);

@@ -117,7 +117,8 @@ function turn(content, inputId) {
   lastError = undefined;
   const turnId = existsSync(dir + "/no-turn-id") ? undefined : nativeTurnId;
   const partial = content.startsWith("fail") && existsSync(dir + "/partial-failure-start");
-  const terminalInputId = content === "stray" || partial || (turnId === undefined && !existsSync(dir + "/terminal-input-id"))
+  const uncorrelated = content === "fail rate limit" && existsSync(dir + "/uncorrelated-rate-limit");
+  const terminalInputId = content === "stray" || partial || uncorrelated || (turnId === undefined && !existsSync(dir + "/terminal-input-id"))
     ? undefined : inputId;
   transcript.push(message("user", content, userId));
   askClient("session/requestRuntimePreferences", { sessionId: session, scope: "user-execution" });
@@ -143,11 +144,13 @@ function turn(content, inputId) {
     active = undefined;
     activeTurnId = undefined;
     status = name === "turn.failed" ? "error" : "idle";
-    lastError = payload.error;
+    const genericError = { type: "execution", message: payload.error?.message };
+    lastError = uncorrelated && existsSync(dir + "/generic-projection-error") ? genericError : payload.error;
+    if (uncorrelated && existsSync(dir + "/generic-notification-error")) payload = { ...payload, error: genericError };
     // What the turn wrote into the transcript: its answer, unless it left none.
     const written = content.startsWith("empty") || name !== "turn.completed" ? undefined : content.startsWith("silent") ? "from the transcript" : payload.response;
     if (written !== undefined && written !== "") transcript.push(message("assistant", written, "msg-assistant-" + turnNumber, userId));
-    const notify = () => event(name, { ...payload, inputId: terminalInputId }, content === "stray" || partial ? undefined : turnId);
+    const notify = () => event(name, { ...payload, inputId: terminalInputId }, content === "stray" || partial || uncorrelated ? undefined : turnId);
     if (content === "first" && existsSync(dir + "/hold-first-terminal")) {
       firstTerminal = notify;
       log("first-idle", true);
@@ -157,7 +160,12 @@ function turn(content, inputId) {
     if (existsSync(dir + "/hold-failure")) {
       while (!existsSync(dir + "/release-failure")) await Bun.sleep(10);
     }
-    settle("turn.failed", { error: { type: "execution", message: "model exploded" } });
+    const error = content === "fail rate limit"
+      ? { type: "provider", message: "rate limit", code: "model_rate_limited",
+          attribution: { source: "provider", reason: "rate_limited", providerErrorCode: "1302", statusCode: 429, retryable: true },
+          data: { retryAfterMs: 725 } }
+      : { type: "execution", message: "model exploded" };
+    settle("turn.failed", { error });
   }, 50);
   const response = content.includes("give the fenced word")
     ? "Here it is: \`\`\`json\\n{\\"word\\":\\"fenced\\"}\\n\`\`\`"

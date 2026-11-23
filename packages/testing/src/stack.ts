@@ -10,6 +10,7 @@ import type { Plugin } from "@niwa-labs/plugin";
 import { messages } from "@niwa-labs/messages";
 import { requests } from "@niwa-labs/requests";
 import { sessions } from "@niwa-labs/sessions";
+import type { SandboxHost } from "@niwa-labs/sandbox";
 import type { HarnessBinding } from "@niwa-labs/harness";
 import { tasks } from "@niwa-labs/tasks";
 import { timers } from "@niwa-labs/timer";
@@ -21,6 +22,7 @@ import type { FakeHarness } from "./fake-harness.ts";
 export interface BaseStackOptions {
   /** The harnesses the sessions module serves; by default one fake harness. */
   readonly harnesses?: readonly HarnessBinding[];
+  readonly sandbox?: SandboxHost;
 }
 
 /** The base stack, and the fake harness it serves when no harnesses were given. */
@@ -40,7 +42,7 @@ export function baseStack(options: BaseStackOptions = {}): BaseStack {
   const fake = options.harnesses === undefined ? fakeHarness() : undefined;
   const harnesses = options.harnesses ?? (fake === undefined ? [] : [fake.binding]);
   return {
-    plugins: [messages(), requests(), tasks(), timers([]), sessions({ harnesses })],
+    plugins: [messages(), requests(), tasks(), timers([]), sessions({ harnesses, ...(options.sandbox === undefined ? {} : { sandbox: options.sandbox }) })],
     fake,
   };
 }

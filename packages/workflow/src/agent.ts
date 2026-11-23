@@ -17,7 +17,7 @@ import type { WorktreeOptionGiven } from "@niwa-labs/git/records";
 import { PromptSchema, SessionModeSchema, ToolsModeSchema, blocksOf, withBlocks } from "@niwa-labs/harness";
 import type { OptionBlocks } from "@niwa-labs/harness";
 import { SessionBoxSchema } from "@niwa-labs/sandbox";
-import { SUBMIT_ANSWER_ACTION, harnessGet, sessionAsk, sessionEnd, sessionStart } from "@niwa-labs/sessions/records";
+import { SUBMIT_ANSWER_ACTION, TurnEffectsSchema, harnessGet, sessionAsk, sessionEnd, sessionStart } from "@niwa-labs/sessions/records";
 import { z } from "zod";
 
 import { agentActionName } from "./language.ts";
@@ -67,6 +67,7 @@ const agentFields = (launch: HarnessLaunch) =>
     worktree: WorktreeOption.optional(),
     /** The JSON Schema the answer must pass. Absent: the answer is text. */
     schema: JsonSchemaValue.optional(),
+    effects: TurnEffectsSchema.optional(),
     /** How long, in milliseconds, a turn of the session may go with no progress before it counts as stuck. */
     stuckAfter: z.number().int().positive().optional(),
     /** The session's box access, or a request for a plain session. */
@@ -163,6 +164,9 @@ export function sessionAgent(harness: string, launch: HarnessLaunch = {}): Actio
     effect: "write",
     world: "local",
     run: async (input, ctx) => {
+      if (input.prompt !== undefined && input.effects !== undefined) {
+        throw new Error("an agent call with a prompt does not accept session effects; use a tracked send");
+      }
       await requireOwnBlock(harness, input, ctx);
       const answerSchema = input.schema ?? ANSWER_SCHEMA;
       if (input.worktree !== undefined && !isObjectSchema(answerSchema)) {
@@ -174,6 +178,7 @@ export function sessionAgent(harness: string, launch: HarnessLaunch = {}): Actio
       const started = await ctx.step(sessionStart, {
         harness,
         prompt: "",
+        ...(input.effects === undefined ? {} : { effects: input.effects }),
         ...(input.model === undefined ? {} : { model: input.model }),
         ...(input.effort === undefined ? {} : { effort: input.effort }),
         ...(input.tools === undefined ? {} : { tools: input.tools }),

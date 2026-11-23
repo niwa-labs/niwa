@@ -155,6 +155,13 @@ export type VariantName = z.output<typeof VariantNameSchema>;
 export const TurnOutcomeSchema = z.enum(["completed", "failed", "unknown"]);
 export type TurnOutcome = z.output<typeof TurnOutcomeSchema>;
 
+/** A machine-readable failure reported by a harness for a turn. */
+export const TurnFailureSchema = z.object({
+  kind: z.enum(["rate-limit", "provider", "harness"]),
+  retryAfterMs: z.number().int().nonnegative().optional(),
+});
+export type TurnFailure = z.output<typeof TurnFailureSchema>;
+
 /** A sign of life. */
 export const LifeEventSchema = z.discriminatedUnion("kind", [
   z.object({
@@ -169,6 +176,7 @@ export const LifeEventSchema = z.discriminatedUnion("kind", [
     outcome: TurnOutcomeSchema.optional(),
     /** Safe diagnostic supplied by the harness when a turn reports an error. */
     diagnostic: z.string().optional(),
+    failure: TurnFailureSchema.optional(),
     /** The final assistant answer from this turn, when the harness provides it. */
     answer: z.string().optional(),
     /** Read a fallback answer by a reference captured from this turn. Called only for tracked turns. */

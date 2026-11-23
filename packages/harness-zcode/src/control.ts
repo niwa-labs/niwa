@@ -63,7 +63,7 @@ import type {
 import { LIVE_PROCESS_REFUSAL, spawnAgent } from "@niwa-labs/sandbox";
 import type { AgentProcess, BoxRequest } from "@niwa-labs/sandbox";
 
-import { notificationAction, requestAction } from "./dispatch.ts";
+import { notificationAction, requestAction, zcodeTurnFailure } from "./dispatch.ts";
 import type { Answered, TurnEnd } from "./dispatch.ts";
 import { SessionMessageSchema } from "./protocol/generated/zcode-protocol.ts";
 import type { RequestPermissionParams, RequestUserInputParams } from "./protocol/generated/zcode-protocol.ts";
@@ -209,7 +209,7 @@ const SessionReadResultSchema = z.object({
     sessionId: z.string().min(1),
     status: z.enum(["idle", "running", "waiting", "paused", "completed", "error"]),
     currentTurnId: z.string().min(1).optional(),
-    lastError: z.object({ type: z.string().min(1), message: z.string().min(1) }).optional(),
+    lastError: z.looseObject({ type: z.string().min(1), message: z.string().min(1) }).optional(),
   }),
   messages: z.array(z.unknown()),
   runtime: z.object({
@@ -829,7 +829,9 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
       for (const end of candidates) {
         if (end.outcome === "completed" && last.info.error === undefined && last.info.finish !== "tool-calls"
           && (end.response === "" || end.response === response)) return { outcome: "completed", response };
-        if (end.outcome === "failed" && end.error !== undefined && last.info.error?.["message"] === end.error) return end;
+        if (end.outcome === "failed" && end.error !== undefined && last.info.error?.["message"] === end.error) {
+          return { ...end, failure: zcodeTurnFailure(last.info.error) };
+        }
       }
     }
     return undefined;
@@ -855,7 +857,10 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
           && (start.turnId === undefined || projection.currentTurnId === start.turnId);
         if (idle) {
           if (start.turnId !== undefined && projection.status === "error" && projection.lastError !== undefined) {
-            endTurn(session, { outcome: "failed", response: "", error: projection.lastError.message });
+            const error = projection.lastError;
+            // The projection identifies the failed turn. An uncorrelated notification can repeat
+            // its error text even when its provider details belong to a different turn.
+            endTurn(session, { outcome: "failed", response: "", error: error.message, failure: zcodeTurnFailure(error) });
             return;
           }
           if (start.messageId === undefined) break;
@@ -918,6 +923,7 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
     const messageId = session.nativeTurnStart?.messageId;
     session.emit({
       kind: "turn-ended", turn: session.turn, at, outcome: end.outcome === "completed" ? "completed" : "failed", answer: end.response,
+      ...(end.failure === undefined ? {} : { failure: end.failure }),
       ...(messageId === undefined ? {} : { readAnswer: () => turnAnswer(session, messageId) }),
     });
     session.settleTurn({ ...end, messageId });

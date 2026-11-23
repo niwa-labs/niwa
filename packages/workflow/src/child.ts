@@ -26,7 +26,7 @@ import type { Question } from "@niwa-labs/core";
 import { WorktreeOption } from "@niwa-labs/git/records";
 import { blocksOf, promptFromText } from "@niwa-labs/harness";
 import type { OptionBlocks } from "@niwa-labs/harness";
-import type { CallOptions, Duration, ScriptSession, SessionPrompt } from "@niwa-labs/script";
+import type { CallOptions, Duration, ScriptRetryEffect, ScriptSession, SessionPrompt } from "@niwa-labs/script";
 import { sessionTurnSend, sessionTurnWait, sessionTurnWaitMany } from "@niwa-labs/sessions/records";
 
 import { choiceQuestion, confirmQuestion, formQuestion, multiQuestion, textQuestion } from "./ask.ts";
@@ -248,6 +248,7 @@ function launch(opts: AgentOptions, prompt?: SessionPrompt): Promise<unknown> {
   let worktree: WorktreeOption | undefined;
   let stuckAfter: number | undefined;
   try {
+    if (prompt !== undefined && opts.effects !== undefined) throw new TypeError("ask does not accept session effects; use session().send()");
     stuckAfter = opts.stuckAfter === undefined ? undefined : durationMs(opts.stuckAfter);
     schema = opts.schema === undefined ? undefined : answerSchema(opts.schema);
     blocks = blocksOf(opts, AGENT_REQUEST_FIELDS);
@@ -263,6 +264,7 @@ function launch(opts: AgentOptions, prompt?: SessionPrompt): Promise<unknown> {
         ...(opts.harness === undefined ? {} : { harness: opts.harness }),
         ...(opts.label === undefined ? {} : { label: opts.label }),
         ...(opts.tools === undefined ? {} : { tools: opts.tools }),
+        ...(opts.effects === undefined ? {} : { effects: [...opts.effects] }),
         ...(opts.visible === undefined ? {} : { visible: opts.visible }),
         ...(opts.model === undefined ? {} : { model: opts.model }),
         ...(opts.effort === undefined ? {} : { effort: opts.effort }),
@@ -318,12 +320,13 @@ async function openSession(options: AgentOptions): Promise<ScriptSession> {
       return schema.parseAsync(output.value);
     });
   };
-  const sendTurn = (prompt: SessionPrompt, opts: CallOptions & { schema?: z.ZodType } = {}) => order(async () => {
+  const sendTurn = (prompt: SessionPrompt, opts: CallOptions & { schema?: z.ZodType; effects?: readonly ScriptRetryEffect[] } = {}) => order(async () => {
     const schema = opts.schema;
     const message = typeof prompt === "string" ? prompt : prompt.sections.map((part) => part.text).join("\n\n");
     const { handle } = sessionTurnSend.output.parse(await callOf(sessionTurnSend.name, {
       session: id,
       message,
+      ...(opts.effects === undefined ? {} : { effects: opts.effects }),
       ...(schema === undefined ? {} : { schema: answerSchema(schema) }),
     }, opts));
     const answer = {
@@ -378,7 +381,7 @@ globals.session = (options: AgentOptions) => {
       const session = await open();
       return opts?.schema === undefined ? session.ask(prompt, opts) : session.ask(prompt, { ...opts, schema: opts.schema });
     },
-    send: async (prompt: SessionPrompt, opts?: CallOptions & { schema?: z.ZodType }) => {
+    send: async (prompt: SessionPrompt, opts?: CallOptions & { schema?: z.ZodType; effects?: readonly ScriptRetryEffect[] }) => {
       const session = await open();
       return opts === undefined ? session.send(prompt) : session.send(prompt, opts);
     },

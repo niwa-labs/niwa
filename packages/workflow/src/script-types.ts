@@ -39,6 +39,7 @@ interface NiwaTurn<T> {
   /** Returns the answer, or rejects on timeout or terminal failure. The handle can be waited on again. */
   wait(options?: NiwaCallOptions & { timeout?: NiwaDuration }): Promise<T>;
 }
+interface NiwaRetryEffect { readonly name: "retry"; readonly maxAttempts: number }
 interface NiwaSession {
   readonly id: string;
   readonly ref: string;
@@ -46,13 +47,13 @@ interface NiwaSession {
   readonly worktree?: Omit<NiwaSessionWorktree, "changed">;
   ask<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: { schema: S; label?: string }): Promise<import("zod").z.output<S>>;
   ask(prompt: NiwaPrompt, options?: { label?: string }): Promise<{ answer: string }>;
-  send<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { schema: S }): Promise<NiwaTurn<import("zod").z.output<S>>>;
-  send(prompt: NiwaPrompt, options?: NiwaCallOptions & { schema?: undefined }): Promise<NiwaTurn<string>>;
-  send<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { schema?: S }): Promise<NiwaTurn<string | import("zod").z.output<S>>>;
+  send<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; schema: S }): Promise<NiwaTurn<import("zod").z.output<S>>>;
+  send(prompt: NiwaPrompt, options?: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; schema?: undefined }): Promise<NiwaTurn<string>>;
+  send<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; schema?: S }): Promise<NiwaTurn<string | import("zod").z.output<S>>>;
   end(options?: NiwaCallOptions): Promise<void>;
 }
 /** How one turn of a group wait ended: its answer, or the reason there is none. */
-type NiwaTurnOutcome<T> = { status: "completed"; value: T } | { status: "ended"; how: "interrupted" | "failed" | "unknown" } | { status: "handled" } | { status: "no-answer" } | { status: "invalid-answer" };
+type NiwaTurnOutcome<T> = { status: "completed"; value: T } | { status: "ended"; how: "interrupted" | "failed" | "unknown"; diagnostic?: string; failure?: { kind: "rate-limit" | "provider" | "harness"; retryAfterMs?: number } } | { status: "handled" } | { status: "no-answer" } | { status: "invalid-answer" };
 /** One turn of a group wait that settled: its index among the handles given, the handle, and how it ended. */
 interface NiwaTurnDone<T> { readonly index: number; readonly turn: NiwaTurn<T>; readonly result: NiwaTurnOutcome<T> }
 /** One turn of a group wait still running: its index among the handles given, and the handle, to wait on again. */
@@ -83,6 +84,7 @@ type NiwaWorktreeOption = true | { repo?: string; base?: string; description?: s
 type NiwaBoxItem = string | { read: string } | { write: string } | { net: string };
 /** What ask({ box }) takes: items added to the host's default (allow), or put instead of it (only). Beyond the default takes the run's box.* rules. */
 type NiwaSessionBox = false | { allow: NiwaBoxItem[] } | { only: NiwaBoxItem[] };
+type NiwaAskSessionOptions = NiwaSessionOptions & { effects?: never };
 declare function session(options: NiwaSessionOptions): Pick<NiwaSession, "ask" | "send" | "end"> & PromiseLike<NiwaSession>;
 declare function agent(name: "agent.tell" extends keyof NiwaActions ? string : never): { tell(text: string, options?: NiwaCallOptions): Promise<{ message: string }> };
 /** Sleep; a replay does not sleep from the start. */
@@ -92,10 +94,10 @@ type NiwaAskId<T> = T extends string ? T : T extends { id: infer I extends strin
 type NiwaAskOptions = { timeout?: NiwaDuration; label?: string };
 /** Ask a model with ask(options, prompt), or the owner with a named method. Each owner question gives a typed value. A cancel or no answer within the timeout throws AskCancelled or AskExpired, which the script may catch; uncaught, the run waits for a revision or a cancel. */
 declare const ask: {
-  <S extends import("zod").z.ZodObject | import("zod").z.ZodRecord>(options: NiwaSessionOptions & { schema: S; worktree: NonNullable<NiwaSessionOptions["worktree"]> }, prompt: NiwaPrompt): Promise<import("zod").z.output<S> & { worktree?: NiwaSessionWorktree }>;
-  (options: NiwaSessionOptions & { schema?: undefined; worktree: NonNullable<NiwaSessionOptions["worktree"]> }, prompt: NiwaPrompt): Promise<{ answer: string; worktree?: NiwaSessionWorktree }>;
-  <S extends import("zod").z.ZodType>(options: NiwaSessionOptions & { schema: S; worktree?: undefined }, prompt: NiwaPrompt): Promise<import("zod").z.output<S>>;
-  (options: NiwaSessionOptions & { schema?: undefined; worktree?: undefined }, prompt: NiwaPrompt): Promise<{ answer: string }>;
+  <S extends import("zod").z.ZodObject | import("zod").z.ZodRecord>(options: NiwaAskSessionOptions & { schema: S; worktree: NonNullable<NiwaSessionOptions["worktree"]> }, prompt: NiwaPrompt): Promise<import("zod").z.output<S> & { worktree?: NiwaSessionWorktree }>;
+  (options: NiwaAskSessionOptions & { schema?: undefined; worktree: NonNullable<NiwaSessionOptions["worktree"]> }, prompt: NiwaPrompt): Promise<{ answer: string; worktree?: NiwaSessionWorktree }>;
+  <S extends import("zod").z.ZodType>(options: NiwaAskSessionOptions & { schema: S; worktree?: undefined }, prompt: NiwaPrompt): Promise<import("zod").z.output<S>>;
+  (options: NiwaAskSessionOptions & { schema?: undefined; worktree?: undefined }, prompt: NiwaPrompt): Promise<{ answer: string }>;
   choice<const O extends readonly NiwaAskOption[]>(text: string, options: O, opts?: NiwaAskOptions): Promise<NiwaAskId<O[number]>>;
   multi<const O extends readonly NiwaAskOption[]>(text: string, options: O, opts?: NiwaAskOptions): Promise<NiwaAskId<O[number]>[]>;
   confirm(text: string, opts?: NiwaAskOptions): Promise<boolean>;
@@ -232,7 +234,7 @@ function blocksTyping(names: readonly OptionsBlock[], own: OptionsBlock | undefi
  */
 function agentTyping(description: readonly ActionDescription[], callable: ReadonlySet<string>, blocks: ReadonlyMap<string, HarnessBlock>): string {
   const names = blockNames(blocks);
-  const common = `{ label?: string; visible?: string[]; tools?: "all" | "niwa-only" | { allow: readonly string[] }; mode?: "ask" | "auto" | "full"; cwd?: string; worktree?: NiwaWorktreeOption; stuckAfter?: NiwaDuration; box?: NiwaSessionBox }`;
+  const common = `{ label?: string; visible?: string[]; tools?: "all" | "niwa-only" | { allow: readonly string[] }; mode?: "ask" | "auto" | "full"; cwd?: string; worktree?: NiwaWorktreeOption; stuckAfter?: NiwaDuration; box?: NiwaSessionBox; effects?: readonly NiwaRetryEffect[] }`;
   const hosted = description.filter((action) => harnessOfAction(action.name) !== undefined);
   const served = hosted.filter((action) => callable.has(action.name));
   const variants =

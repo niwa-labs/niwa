@@ -35,7 +35,7 @@ export interface ScriptTurn<T> {
 /** How one turn of a group wait ended: its answer, or the reason there is none. */
 export type ScriptTurnOutcome<T> =
   | { status: "completed"; value: T }
-  | { status: "ended"; how: "interrupted" | "failed" | "unknown" }
+  | { status: "ended"; how: "interrupted" | "failed" | "unknown"; diagnostic?: string; failure?: { kind: "rate-limit" | "provider" | "harness"; retryAfterMs?: number } }
   | { status: "handled" }
   | { status: "no-answer" }
   | { status: "invalid-answer" };
@@ -61,6 +61,7 @@ export interface ScriptTurnsWaited<T extends readonly ScriptTurn<any>[] = readon
 }
 /** The value a list of turn handles answers with: the union of the value types of its handles. */
 export type TurnValue<T extends readonly ScriptTurn<any>[]> = T[number] extends ScriptTurn<infer V> ? V : never;
+export interface ScriptRetryEffect { readonly name: "retry"; readonly maxAttempts: number }
 export interface ScriptSession {
   readonly id: string;
   readonly ref: string;
@@ -68,9 +69,9 @@ export interface ScriptSession {
   readonly worktree?: Omit<AskWorktree, "changed">;
   ask<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: { schema: S; label?: string }): Promise<import("zod").z.output<S>>;
   ask(prompt: SessionPrompt, options?: { label?: string }): Promise<{ answer: string }>;
-  send<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { schema: S }): Promise<ScriptTurn<import("zod").z.output<S>>>;
-  send(prompt: SessionPrompt, options?: CallOptions & { schema?: undefined }): Promise<ScriptTurn<string>>;
-  send<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { schema?: S }): Promise<ScriptTurn<string | import("zod").z.output<S>>>;
+  send<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; schema: S }): Promise<ScriptTurn<import("zod").z.output<S>>>;
+  send(prompt: SessionPrompt, options?: CallOptions & { effects?: readonly ScriptRetryEffect[]; schema?: undefined }): Promise<ScriptTurn<string>>;
+  send<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; schema?: S }): Promise<ScriptTurn<string | import("zod").z.output<S>>>;
   end(options?: CallOptions): Promise<void>;
 }
 
@@ -108,6 +109,13 @@ export interface SessionOptions {
   pi?: Record<string, never>;
   zcode?: Record<string, never>;
 }
+
+export interface TrackedSessionOptions extends SessionOptions {
+  /** Defaults for tracked sends into the session. */
+  effects?: readonly ScriptRetryEffect[];
+}
+
+type AskSessionOptions = SessionOptions & { effects?: never };
 
 /** An option of `ask.choice` and `ask.multi`: the id alone, or the id with how it is shown. */
 export type AskOption = string | { id: string; label?: string; description?: string };
@@ -280,7 +288,7 @@ export interface ScriptApi {
   call(name: string, input: unknown, opts?: CallOptions): Promise<any>;
   /** `niwa.task.create(input, { label })` is `call("task.create", input, { label })`; the wrappers are generated. */
   niwa: ActionGroup;
-  session(options: SessionOptions): Pick<ScriptSession, "ask" | "send" | "end"> & PromiseLike<ScriptSession>;
+  session(options: TrackedSessionOptions): Pick<ScriptSession, "ask" | "send" | "end"> & PromiseLike<ScriptSession>;
   /**
    * Group waits over turn handles `session.send` returned. One call and one deadline cover the whole
    * group; nothing is sent, consumed or cancelled, and a handle either answer names can be waited for
@@ -321,10 +329,10 @@ export interface ScriptApi {
    * `AskCancelled` or `AskExpired`, which the script may catch.
    */
   ask: {
-    <S extends import("zod").z.ZodObject | import("zod").z.ZodRecord>(options: SessionOptions & { schema: S; worktree: NonNullable<SessionOptions["worktree"]> }, prompt: SessionPrompt): Promise<import("zod").z.output<S> & { worktree?: AskWorktree }>;
-    (options: SessionOptions & { schema?: undefined; worktree: NonNullable<SessionOptions["worktree"]> }, prompt: SessionPrompt): Promise<{ answer: string; worktree?: AskWorktree }>;
-    <S extends import("zod").z.ZodType>(options: SessionOptions & { schema: S; worktree?: undefined }, prompt: SessionPrompt): Promise<import("zod").z.output<S>>;
-    (options: SessionOptions & { schema?: undefined; worktree?: undefined }, prompt: SessionPrompt): Promise<{ answer: string }>;
+    <S extends import("zod").z.ZodObject | import("zod").z.ZodRecord>(options: AskSessionOptions & { schema: S; worktree: NonNullable<SessionOptions["worktree"]> }, prompt: SessionPrompt): Promise<import("zod").z.output<S> & { worktree?: AskWorktree }>;
+    (options: AskSessionOptions & { schema?: undefined; worktree: NonNullable<SessionOptions["worktree"]> }, prompt: SessionPrompt): Promise<{ answer: string; worktree?: AskWorktree }>;
+    <S extends import("zod").z.ZodType>(options: AskSessionOptions & { schema: S; worktree?: undefined }, prompt: SessionPrompt): Promise<import("zod").z.output<S>>;
+    (options: AskSessionOptions & { schema?: undefined; worktree?: undefined }, prompt: SessionPrompt): Promise<{ answer: string }>;
     choice<const O extends readonly AskOption[]>(text: string, options: O, opts?: AskCallOptions): Promise<AskOptionId<O[number]>>;
     multi<const O extends readonly AskOption[]>(text: string, options: O, opts?: AskCallOptions): Promise<AskOptionId<O[number]>[]>;
     confirm(text: string, opts?: AskCallOptions): Promise<boolean>;

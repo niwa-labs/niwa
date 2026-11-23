@@ -80,6 +80,12 @@ class FakeControl implements SessionControl {
    */
   startHold: Promise<void> | undefined;
 
+  /**
+   * While set, a send waits for it after the harness took the message as a turn: the turn runs
+   * before niwa has the receipt that names it.
+   */
+  sendHold: Promise<void> | undefined;
+
   async start(options: StartOptions): Promise<StartedSession> {
     this.starts.push(options);
     const session = sessionId(harnessId(HARNESS), this.named);
@@ -105,6 +111,7 @@ class FakeControl implements SessionControl {
     if (this.busy) return { status: "queued" };
     this.busy = true;
     this.turn += 1;
+    if (this.sendHold !== undefined) await this.sendHold;
     return { status: "started", turn: this.turn };
   }
 
@@ -866,6 +873,55 @@ test("an interrupt that ended no turn does not make the next turn end as interru
   control.pushLife({ kind: "turn-ended", turn: 1 });
   await eventually(() => turnNumbers(records, "session.turn-ended").length === 1);
   expect(endings(records)).toEqual(["completed"]);
+});
+
+test("an interrupt confirmed before the host hears of the start of the turn still ends that turn as interrupted", async () => {
+  const control = new FakeControl();
+  const { niwa, records } = await serve(control, installation({ interrupt: true }));
+  await call(niwa, "session.start", { harness: HARNESS, prompt: "" });
+  const send = (operation: string) =>
+    call<{ handle: { session: string; operation: string; turn?: number } }>(niwa, "session.turn-send", { session: SESSION, message: "go", operation });
+  // The receipt names turn 1. The harness reported nothing of it yet.
+  const going = await send("late-start");
+  expect(going.handle.turn).toBe(1);
+  await call(niwa, "session.interrupt", { session: SESSION });
+  control.pushLife({ kind: "turn-started", turn: 1 });
+  control.pushLife({ kind: "turn-ended", turn: 1 });
+  await eventually(() => turnNumbers(records, "session.turn-ended").length === 1);
+  expect(endings(records)).toEqual(["interrupted"]);
+  expect(await call(niwa, "session.turn-wait", { ...going.handle, timeoutMs: 0 })).toEqual({ status: "ended", how: "interrupted" });
+
+  // The interrupt ended that turn only: the turn asked for afterwards is an ordinary one.
+  control.endTurn();
+  await send("after-the-interrupt");
+  control.pushLife({ kind: "turn-started", turn: 2 });
+  control.pushLife({ kind: "turn-ended", turn: 2 });
+  await eventually(() => turnNumbers(records, "session.turn-ended").length === 2);
+  expect(endings(records)).toEqual(["interrupted", "completed"]);
+});
+
+test("an interrupt confirmed while the harness runs a tracked message that niwa holds no receipt for ends its turn", async () => {
+  const control = new FakeControl();
+  let release: () => void = () => {};
+  control.sendHold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const { niwa, records } = await serve(control, installation({ interrupt: true }));
+  await call(niwa, "session.start", { harness: HARNESS, prompt: "" });
+  const sending = call<{ handle: { session: string; operation: string; turn?: number } }>(niwa, "session.turn-send", {
+    session: SESSION, message: "go", operation: "held-receipt",
+  });
+  await eventually(() => control.sent.length === 1, 10_000, "the harness was not asked");
+
+  // The harness confirmed the interrupt before niwa could tell which turn the message made.
+  await call(niwa, "session.interrupt", { session: SESSION });
+  control.pushLife({ kind: "turn-started", turn: 1 });
+  control.pushLife({ kind: "turn-ended", turn: 1 });
+  release();
+  const sent = await sending;
+  await eventually(() => turnNumbers(records, "session.turn-ended").length === 1);
+  expect(endings(records)).toEqual(["interrupted"]);
+  expect(await call(niwa, "session.turn-wait", { ...sent.handle, timeoutMs: 0 })).toEqual({ status: "ended", how: "interrupted" });
 });
 
 test("the throttled activity record keeps the latest tool name of its window", async () => {

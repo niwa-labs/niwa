@@ -247,13 +247,32 @@ test("the result of a turn decides how it ended: only success completes, a stop 
 test("a failed turn says what the server said; a request that was resolved is named by the ids the server gave", () => {
   const failed = readNotification("session/event", envelope("turn.failed", EVENT_PAYLOADS["turn.failed"]));
   if (failed.kind !== "known" || failed.notification.method !== "session/event") throw new Error("not read");
-  expect(sessionEventAction(failed.notification.params)).toEqual({ do: "end-turn", end: { outcome: "failed", response: "", error: "boom" } });
+  expect(sessionEventAction(failed.notification.params)).toEqual({ do: "end-turn", end: { outcome: "failed", response: "", error: "boom", failure: { kind: "harness" } } });
   const resolved = readNotification("session/event", envelope("permission.resolved", { requestId: "r1", toolCallId: "c1" }));
   if (resolved.kind !== "known" || resolved.notification.method !== "session/event") throw new Error("not read");
   expect(sessionEventAction(resolved.notification.params)).toEqual({ do: "stop-asking", requestId: "r1", toolCallId: "c1", detail: "permission.resolved" });
   const input = readNotification("session/event", envelope("userInput.resolved", { requestId: "r2" }));
   if (input.kind !== "known" || input.notification.method !== "session/event") throw new Error("not read");
   expect(sessionEventAction(input.notification.params)).toEqual({ do: "stop-asking", requestId: "r2", toolCallId: undefined, detail: "userInput.resolved" });
+});
+
+test("ZCode provider rate limits carry structured retry metadata", () => {
+  const classify = (error: Record<string, unknown>) => {
+    const read = readNotification("session/event", envelope("turn.failed", {
+      error: { type: "execution", message: "provider rejected the request", ...error }, turnPhase: "execution",
+    }));
+    if (read.kind !== "known" || read.notification.method !== "session/event") throw new Error("not read");
+    const action = sessionEventAction(read.notification.params);
+    if (action.do !== "end-turn") throw new Error("not ended");
+    return action.end.failure;
+  };
+  expect(classify({ attribution: { source: "provider", statusCode: 429, retryable: true }, data: { retryAfterMs: 725 } }))
+    .toEqual({ kind: "rate-limit", retryAfterMs: 725 });
+  expect(classify({ code: "model_rate_limited", attribution: { source: "provider", providerErrorCode: "1302" } }))
+    .toEqual({ kind: "rate-limit" });
+  expect(classify({ code: "model_rate_limited", attribution: { source: "provider", providerErrorCode: "1304", retryable: false } }))
+    .toEqual({ kind: "provider" });
+  expect(classify({ attribution: { source: "provider", statusCode: 401 } })).toEqual({ kind: "provider" });
 });
 
 test("a session event framed as { event } by some bundles is read as the event it holds", () => {

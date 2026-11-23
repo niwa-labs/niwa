@@ -86,6 +86,7 @@ export {
 } from "./confirm.ts";
 export type { HarnessConfirmAnswer } from "./confirm.ts";
 export { harnessSupports } from "./support.ts";
+export { RetryEffectSchema, TurnEffectsSchema, SESSION_RETRY, SessionRetryCancelled, SessionRetryScheduled, SessionRetryStopped, sessionRetryContinue } from "./retry.ts";
 export {
   Compacted,
   InsertReportOutputSchema,

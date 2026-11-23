@@ -6,6 +6,8 @@
  */
 
 import { assertNever } from "@niwa-labs/core";
+import type { TurnFailure } from "@niwa-labs/harness";
+import { z } from "zod";
 
 import type { Notification, RequestAnswer, RequestMethod, ServerRequest, SessionEvent } from "./protocol/index.ts";
 import type { NotificationSessionEventTurnCompleted, RequestPermissionParams, RequestUserInputParams } from "./protocol/generated/zcode-protocol.ts";
@@ -15,6 +17,35 @@ export interface TurnEnd {
   readonly outcome: "completed" | "cancelled" | "failed";
   readonly response: string;
   readonly error?: string;
+  readonly failure?: TurnFailure;
+}
+
+const ErrorDetails = z.object({
+  type: z.string().optional(),
+  code: z.string().optional(),
+  retryable: z.boolean().optional(),
+  attribution: z.object({
+    source: z.string().optional(),
+    reason: z.string().optional(),
+    statusCode: z.number().optional(),
+    providerErrorCode: z.string().optional(),
+    retryable: z.boolean().optional(),
+  }).optional(),
+  data: z.object({ retryAfterMs: z.number().int().nonnegative().optional() }).optional().catch(undefined),
+});
+
+/** Translate ZCode's provider attribution and Z.AI model error codes. */
+export function zcodeTurnFailure(error: unknown): TurnFailure {
+  const parsed = ErrorDetails.safeParse(error);
+  if (!parsed.success) return { kind: "harness" };
+  const { attribution, code, type, retryable, data } = parsed.data;
+  const rateLimit = attribution?.statusCode === 429 || attribution?.reason === "rate_limited"
+    || code === "model_rate_limited" || type === "model_rate_limited"
+    || ["1302", "1303", "1305"].includes(attribution?.providerErrorCode ?? code ?? "");
+  if (rateLimit && (attribution?.retryable ?? retryable) !== false) {
+    return { kind: "rate-limit", ...(data?.retryAfterMs === undefined ? {} : { retryAfterMs: data.retryAfterMs }) };
+  }
+  return { kind: rateLimit || attribution?.source === "provider" ? "provider" : "harness" };
 }
 
 /** What the control side does with a notification. */
@@ -56,7 +87,7 @@ export function sessionEventAction(event: SessionEvent): EventAction {
     case "turn.completed":
       return { do: "end-turn", end: turnEndOf(event.payload?.resultType, event.payload?.response ?? "") };
     case "turn.failed":
-      return { do: "end-turn", end: { outcome: "failed", response: "", error: event.payload?.error.message ?? "the turn failed" } };
+      return { do: "end-turn", end: { outcome: "failed", response: "", error: event.payload?.error.message ?? "the turn failed", failure: zcodeTurnFailure(event.payload?.error) } };
     // The server says it no longer waits for a request when it resolves it, by whom or why: that is all niwa sees of a cancel.
     case "permission.resolved":
       return { do: "stop-asking", requestId: event.payload?.requestId, toolCallId: event.payload?.toolCallId, detail: event.type };

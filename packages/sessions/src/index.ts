@@ -99,6 +99,7 @@ import type {
   SessionInfo,
   SessionReading,
   ToolAllowance,
+  TurnFailure,
   VisibleActions,
 } from "@niwa-labs/harness";
 import { BoxRefused, PLAIN_CHILD_RULE, admit, boxManifest, onBoxManifest, requireSandbox, sandbox as sandboxHost, sandboxOf } from "@niwa-labs/sandbox";
@@ -112,6 +113,7 @@ import { REVERSE_TYPES, installReverse } from "./reverse.ts";
 import { askNonNative, questionText, submitAnswerAction, SUBMIT_ANSWER_ACTION } from "./ask.ts";
 import { SessionCatalog } from "./catalog.ts";
 import type { SessionEntry } from "./catalog.ts";
+import { SESSION_RETRY, SessionRetryCancelled, SessionRetryScheduled, SessionRetryStopped, sessionRetryContinue } from "./retry.ts";
 import { SessionRefSchema, sessionOf, sessionRef } from "./identity.ts";
 import type { NiwaSessionId, SessionRef } from "./identity.ts";
 import { HarnessCaps } from "./caps.ts";
@@ -283,6 +285,13 @@ export interface NiwaMcp {
 const NIWA_MCP_NAME = "niwa";
 
 /**
+ * What was going in a session when its harness confirmed an interrupt: the turns the harness
+ * accepted that niwa wrote no end for, and the tracked inputs it was handed that answered no
+ * receipt yet.
+ */
+type GoingTurns = { turns: Set<number>; inputs: Set<string> };
+
+/**
  * The ids niwa gave the sessions it started, each with the pointer it names, from the journal.
  *
  * The seed of an id is the operation of the starting call, which is the start of the record's own id.
@@ -329,8 +338,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
   /** The sessions `session.end` ended: their end is written once, by it, not again when their stream closes. */
   const ending = new Set<SessionRef>();
   const closing = new Map<SessionRef, Promise<void>>();
-  // The sessions niwa was asked to interrupt: their next turn end is written as interrupted.
-  const interrupting = new Set<SessionRef>();
+  // The sessions niwa was asked to interrupt, with what was going in each when its harness
+  // confirmed it: the end of those turns is written as interrupted. The host can be behind the
+  // harness — the receipt of a send, or the start of a turn, can reach it after the confirmation —
+  // so what is kept is what had been handed to the harness by then, and nothing handed after it.
+  const interrupting = new Map<SessionRef, GoingTurns>();
   // The numbering of each session's turns. A harness counts its turns from 1 in each process: the
   // journal's last number is where a process that was launched again goes on, so a turn is known
   // by the same number in its records and in the receipt of a message sent into it.
@@ -453,10 +465,19 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     // The last record before this host served: turns that began by then ran in processes of another host.
     let servedAfter = seq(0);
     const openingSeq = () => api.journal?.()?.openingSeq ?? servedAfter;
-    const pendingTracked = new Map<SessionRef, Set<Promise<void>>>();
+    let shuttingDown = false;
+    let retryNow = Date.now;
+    // The tracked sends whose outcome is not written yet, by session, each with the operation it was made under.
+    const pendingTracked = new Map<SessionRef, Set<{ done: Promise<void>; operation: string }>>();
+    const interruptsRunning = new Map<SessionRef, Promise<{ interrupted: boolean }>>();
+    const waitForInterrupt = async (ref: SessionRef) => {
+      // A refused interrupt leaves the turn free to settle normally.
+      await interruptsRunning.get(ref)?.catch(() => undefined);
+    };
     type SendOutput = z.output<typeof sessionSend.output>;
     const sendsRunning = new Map<string, { digest: string; answer: Promise<SendOutput> }>();
-    api.service(() => {
+    api.service((service) => {
+      retryNow = service.now;
       servedAfter = api.journal?.()?.last() ?? seq(0);
       return () => {};
     });
@@ -485,6 +506,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     api.service(() => {
       const stopped = new Set<SessionControl>();
       return async (): Promise<void> => {
+        shuttingDown = true;
         for (const binding of bindings) {
           const control = binding.control;
           if (control === undefined || stopped.has(control)) continue;
@@ -610,8 +632,15 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 activeAt = -Infinity;
                 pending = undefined;
                 pendingTool = undefined;
-                // An interrupt that ended no turn says nothing about the turn that begins now.
-                interrupting.delete(ref);
+                // An interrupt that ended no turn says nothing about the turn that begins now. One that was
+                // confirmed while this turn was going ends it, even when the start of the turn is what
+                // reaches the host after the confirmation.
+                const going = interrupting.get(ref);
+                if (going !== undefined && wasGoing(ref, going, turn)) {
+                  // The turn the interrupt ended is named by its start: the retry of it is cancelled before
+                  // the harness reports the end.
+                  await cancelRetry(ref, trackedTurn(ref, turn), turn, (data) => api.emit(SessionRetryCancelled, data));
+                } else interrupting.delete(ref);
                 await api.emit(SessionTurnStarted, { session: ref, turn });
                 break;
               }
@@ -619,11 +648,24 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               case "turn-discarded": {
                 const turn = numbered(ref, event.turn);
                 const discarded = event.kind === "turn-discarded";
-                const how = discarded ? "failed" : interrupting.delete(ref) ? "interrupted" : (event.outcome ?? "completed");
-                // A fast turn can end before its send receipt reaches the journal.
-                await Promise.all(pendingTracked.get(ref) ?? []);
+                // The receipt binds this physical completion to the tracked operation. An interrupt
+                // can arrive while the completion is waiting for that receipt.
+                await Promise.all([...pendingTracked.get(ref) ?? []].map((pending) => pending.done));
+                await waitForInterrupt(ref);
+                const tracked = trackedTurn(ref, turn);
+                if (tracked?.retry !== undefined && api.journal?.()?.find({ type: SessionTurnResult.name, field: "session", equals: ref })
+                  .some((row) => SessionTurnResult.schema.parse(row.data).turn === turn)) break;
+                const logicalTurn = tracked?.lineage?.logicalTurn ?? turn;
+                const cancelled = tracked?.retry !== undefined && retryCancelled(ref, logicalTurn);
+                // The interrupt ends a turn that was going when the harness confirmed it, and no turn
+                // asked for afterwards. A turn that no tracked send made cannot be told from the one it
+                // ended: the next one to end is written as interrupted, as it always was.
+                const going = interrupting.get(ref);
+                const interrupted = !discarded && going !== undefined && (tracked === undefined || wasGoing(ref, going, turn));
+                if (!discarded) interrupting.delete(ref);
+                const how = discarded ? "failed" : interrupted || cancelled ? "interrupted" : (event.outcome ?? "completed");
                 const data = { session: ref, turn, how } as const;
-                if (trackedTurn(ref, turn)) {
+                if (tracked !== undefined) {
                   let answer: string | undefined;
                   if (event.kind === "turn-ended" && how === "completed") {
                     answer = event.answer;
@@ -632,9 +674,17 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                     }
                   }
                   const diagnostic = event.kind === "turn-ended" && (how === "failed" || how === "unknown") ? event.diagnostic : undefined;
-                  const result = { ...data, ...(answer === undefined ? {} : { answer }), ...(diagnostic === undefined ? {} : { diagnostic }) };
+                  const failure = event.kind === "turn-ended" && how === "failed" ? event.failure : undefined;
+                  const result = { ...data, ...(answer === undefined ? {} : { answer }), ...(diagnostic === undefined ? {} : { diagnostic }), ...(failure === undefined ? {} : { failure }) };
                   if (discarded) await api.emit(SessionTurnResult, result);
-                  else await api.emitAll([{ type: SessionTurnEnded, data }, { type: SessionTurnResult, data: result }]);
+                  else {
+                    const retry = failure === undefined ? undefined : planRetry(ref, turn, tracked, failure);
+                    const records = [{ type: SessionTurnEnded, data }, { type: SessionTurnResult, data: result }] as const;
+                    if (retry !== undefined) await api.emitAll([...records, { type: SessionRetryScheduled, data: retry }]);
+                    else if (interrupted && tracked.retry !== undefined && !cancelled) {
+                      await api.emitAll([...records, { type: SessionRetryCancelled, data: { session: ref, logicalTurn } }]);
+                    } else await api.emitAll(records);
+                  }
                 } else if (!discarded) {
                   await api.emit(SessionTurnEnded, data);
                 }
@@ -684,7 +734,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             }
           }
           // The control side closes the stream of a session only when the session is over.
-          if (!ending.has(ref)) await api.emit(SessionEnded, { session: ref, reason: "the control side closed the session" });
+          if (!ending.has(ref) && !(shuttingDown && pendingRetries(ref).length > 0)) await api.emit(SessionEnded, { session: ref, reason: "the control side closed the session" });
         } catch {
           // The stream stopped, or the host closed. What was written stays; the state of the
           // session reads as unknown from here on.
@@ -1074,11 +1124,46 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       (api.journal?.()?.find({ type: SessionInputSettled.name, field: "session", equals: ref }) ?? []).flatMap((row) => {
         const data = SessionInputSettled.schema.parse(row.data);
         return data.outcome.status === "accepted" && data.outcome.receipt.turn !== undefined
-          ? [{ turn: data.outcome.receipt.turn, track: data.track }]
+          ? [{ turn: data.outcome.receipt.turn, operation: data.operation, track: data.track }]
           : [];
       });
-    const trackedTurn = (ref: SessionRef, turn: number) =>
-      acceptedTurns(ref).some((input) => input.turn === turn && input.track !== undefined);
+    /** The accepted input that made a turn of a session: the tracked one, should more than one name it. */
+    const turnOwner = (ref: SessionRef, turn: number) => {
+      const owners = acceptedTurns(ref).filter((input) => input.turn === turn);
+      return owners.find((input) => input.track !== undefined) ?? owners[0];
+    };
+    const trackedTurn = (ref: SessionRef, turn: number) => turnOwner(ref, turn)?.track;
+
+    /** The tracked sends of a session that were handed to its harness and answered no receipt yet. */
+    const unanswered = (ref: SessionRef): Set<string> =>
+      new Set([...pendingTracked.get(ref) ?? []].map((pending) => pending.operation));
+    /**
+     * What is going in a session: the turns its harness accepted that niwa wrote no end for, and
+     * the tracked inputs it was handed that answered no receipt yet — a send, or the first prompt
+     * of a start. An interrupt ends these, and nothing the harness is handed after it.
+     */
+    const goingOf = (ref: SessionRef): GoingTurns => {
+      const written = new Set((api.journal?.()?.find({ type: SessionTurnResult.name, field: "session", equals: ref }) ?? [])
+        .map((row) => SessionTurnResult.schema.parse(row.data).turn));
+      return {
+        turns: new Set(acceptedTurns(ref).flatMap(({ turn }) => written.has(turn) ? [] : [turn])),
+        inputs: new Set([
+          ...unanswered(ref),
+          ...[...startsRunning.keys()].filter((operation) => reservationOf(operation)?.named === ref),
+        ]),
+      };
+    };
+    /**
+     * Whether a turn was going when the interrupt of its session was confirmed. The receipt that
+     * names the turn of a send can be written after the confirmation, and the start of the turn
+     * can reach the host after both: a turn that no receipt names yet is one of the sends that
+     * were going then and are unanswered still.
+     */
+    const wasGoing = (ref: SessionRef, going: GoingTurns, turn: number): boolean => {
+      const owner = turnOwner(ref, turn);
+      if (owner === undefined) return [...going.inputs].some((operation) => unanswered(ref).has(operation));
+      return going.turns.has(turn) || going.inputs.has(owner.operation);
+    };
 
     const inputOf = (ref: SessionRef, operation: string): { seq: ReturnType<typeof seq>; digest: string; outcome?: InputOutcome; track?: TrackedSend } | undefined => {
       const journal = api.journal?.();
@@ -1099,6 +1184,74 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         })
         .at(-1);
       return { ...sent, outcome: settled?.outcome, track: settled?.track };
+    };
+
+    type ScheduledRetry = z.output<typeof SessionRetryScheduled.schema>;
+    const retryRows = (ref: SessionRef, journal = api.journal?.()) =>
+      (journal?.find({ type: SessionRetryScheduled.name, field: "session", equals: ref }) ?? [])
+        .map((row) => SessionRetryScheduled.schema.parse(row.data));
+    const retryStopped = (retry: ScheduledRetry, journal = api.journal?.()) =>
+      (journal?.find({ type: SessionRetryStopped.name, field: "operation", equals: retry.operation }) ?? [])
+        .map((row) => SessionRetryStopped.schema.parse(row.data)).find((row) => row.session === retry.session);
+    const retryCancelled = (ref: SessionRef, logicalTurn: number, journal = api.journal?.()) =>
+      (journal?.find({ type: SessionRetryCancelled.name, field: "session", equals: ref }) ?? [])
+        .some((row) => SessionRetryCancelled.schema.parse(row.data).logicalTurn === logicalTurn);
+    /**
+     * The logical turn of a retry that an interrupt ended is cancelled as soon as the host can name
+     * the turn — when the harness confirms, when the receipt of the send comes, or when the start of
+     * the turn reaches the host — and not only when its end does: nothing is retried if the host
+     * starts again before the harness reports that end. Whoever names the turn first writes it.
+     */
+    const cancelRetry = async (
+      ref: SessionRef, track: TrackedSend | undefined, turn: number | undefined,
+      write: (data: { session: SessionRef; logicalTurn: number }) => Promise<unknown>,
+    ): Promise<void> => {
+      if (turn === undefined || track?.retry === undefined) return;
+      const logicalTurn = track.lineage?.logicalTurn ?? turn;
+      if (!retryCancelled(ref, logicalTurn)) await write({ session: ref, logicalTurn });
+    };
+    const pendingRetries = (ref: SessionRef) => retryRows(ref).filter((retry) =>
+      inputOf(ref, retry.operation)?.outcome?.status !== "accepted" &&
+      retryStopped(retry) === undefined && !retryCancelled(ref, retry.logicalTurn));
+
+    const interruptibleRetryTurns = (ref: SessionRef): number[] => {
+      const journal = api.journal?.();
+      if (journal === undefined) return [];
+      const settled = new Set(journal.find({ type: SessionTurnResult.name, field: "session", equals: ref })
+        .map((row) => SessionTurnResult.schema.parse(row.data).turn));
+      const logicalTurns = new Set<number>();
+      for (const retry of retryRows(ref, journal)) {
+        if (retryStopped(retry, journal) !== undefined) continue;
+        const sent = inputOf(ref, retry.operation);
+        if (sent?.outcome?.status !== "accepted") {
+          logicalTurns.add(retry.logicalTurn);
+        } else if (sent.seq > openingSeq() && sent.outcome.receipt.turn !== undefined && !settled.has(sent.outcome.receipt.turn)) {
+          logicalTurns.add(retry.logicalTurn);
+        }
+      }
+      const started = journal.find({ type: SessionTurnStarted.name, field: "session", equals: ref }).at(-1);
+      if (started !== undefined && started.seq > openingSeq()) {
+        const { turn } = SessionTurnStarted.schema.parse(started.data);
+        const track = trackedTurn(ref, turn);
+        if (track?.retry !== undefined && !settled.has(turn)) logicalTurns.add(track.lineage?.logicalTurn ?? turn);
+      }
+      return [...logicalTurns].filter((turn) => !retryCancelled(ref, turn, journal));
+    };
+
+    const planRetry = (ref: SessionRef, turn: number, track: TrackedSend, failure: TurnFailure): ScheduledRetry | undefined => {
+      const attempt = track.lineage?.attempt ?? 1;
+      if (track.retry === undefined || attempt >= track.retry.maxAttempts || ending.has(ref) || ended(ref)) return undefined;
+      const logicalTurn = track.lineage?.logicalTurn ?? turn;
+      if (retryCancelled(ref, logicalTurn) || retryRows(ref).some((row) => row.previousTurn === turn)) return undefined;
+      const delay = api.offers(SESSION_RETRY)[0]?.value.delay(failure, attempt);
+      if (delay === undefined || delay < 0) return undefined;
+      const dueAt = retryNow() + delay;
+      if (!Number.isSafeInteger(dueAt)) return undefined;
+      return {
+        session: ref, logicalTurn, previousTurn: turn, attempt: attempt + 1,
+        operation: `session-retry:${createHash("sha256").update(stableJson([ref, logicalTurn, attempt + 1])).digest("hex")}`,
+        dueAt, failure,
+      };
     };
 
     /**
@@ -1297,6 +1450,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         run: async (input, ctx) => {
           // The prompt is an input under an operation: a retry with it answers the session it made.
           const operation = input.operation ?? ctx.operationId;
+          if (operation.startsWith("session-retry:")) throw new SessionRefusal("operation-conflict", "this operation prefix is reserved for session retries");
           const digest = createHash("sha256").update(stableJson([ctx.caller.kind === "client" ? ctx.caller.principal ?? ctx.caller.id : ctx.caller.kind, input])).digest("hex");
           const conflict = () => new SessionRefusal("operation-conflict", `operation "${operation}" was another input of a session`);
           // A retry while the start runs waits for it: the harness is asked once.
@@ -1326,6 +1480,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               run: reserved.run,
               execution: reserved.execution,
               parentSession: reserved.parentSession,
+              ...(reserved.retry === undefined ? {} : { retry: reserved.retry }),
               boxAccess: reserved.boxAccess,
               disabledTools: reserved.disabledTools,
               effort: input.effort,
@@ -1361,6 +1516,10 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       digest: string,
     ): Promise<z.output<typeof sessionStart.output>> => {
       const control = controlFor(bindings, input.harness, "start");
+      const retry = input.effects?.[0];
+      if (retry !== undefined && api.offers(SESSION_RETRY).length !== 1) {
+        throw new SessionRefusal("retry-unavailable", "retry requires one installed retry provider");
+      }
       // The first turn is a tracked turn when the harness takes the prompt: check the schema before anything is made.
       if (input.schema !== undefined) z.fromJSONSchema(input.schema);
       // A schema shapes the answer to the first prompt: a prompt with no text starts no turn, so
@@ -1425,7 +1584,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const mark = randomUUID();
       const boxed = launch.boxed;
       const boxAccess = boxed === undefined ? undefined : { only: boxed.plan.request.items.map(({ item }) => item) };
-      const context = { run, execution, parentSession, disabledTools: [...visible.disabledTools], boxAccess, tools: run === undefined && parent === undefined ? input.tools : tools };
+      const context = {
+        run, execution, parentSession, ...(retry === undefined ? {} : { retry }),
+        disabledTools: [...visible.disabledTools], boxAccess,
+        tools: run === undefined && parent === undefined ? input.tools : tools,
+      };
       // A harness at its ceiling takes the start once one of its turns ends.
       const slot = await caps.admit(instance.id);
       // Written before the harness is asked: from here on a retry never asks it again.
@@ -1509,8 +1672,16 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           operation,
         };
       }
-      const track: TrackedSend = input.schema === undefined ? {} : { schema: input.schema };
+      const track: TrackedSend = {
+        ...(input.schema === undefined ? {} : { schema: input.schema }),
+        ...(retry === undefined ? {} : { retry }),
+      };
       await ctx.emit(SessionInputSettled, { session: ref, operation, outcome: { status: "accepted", receipt: first }, track });
+      // The receipt names the turn of a first prompt that an interrupt of the session was confirmed over
+      // while the start ran: the turn ends as interrupted, and nothing of it is retried.
+      if (interrupting.get(ref)?.inputs.has(operation)) {
+        await cancelRetry(ref, track, first.turn, (data) => ctx.emit(SessionRetryCancelled, data));
+      }
       follow(control, ref, id);
       return {
         session: issued,
@@ -1522,10 +1693,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       };
     };
 
-    api.action(
-      action(sessionResume, {
-        // The harness takes the session on again: a resume that was cut off may have
-        // happened, so it is not made again.
+    const resumeAction = (check?: () => void) => action(sessionResume, {
+        // A resume that was cut off may have happened, so it is not made again.
         recovery: "do-not-repeat",
         effect: "write",
         world: "local",
@@ -1541,16 +1710,20 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             // with: the session is the same, and so are its tools, its box and its rights.
             const restored = lastLaunchOf(ref);
             const owned = startedOf(ref);
-            if (owned?.run !== undefined && (ended(ref) || restored === undefined || sessionGrantClosed(restored.mark))) {
-              throw new SessionRefusal("ended-session", "the run-owned session no longer has a live grant");
+            const reuseGrant = check !== undefined || owned?.run !== undefined;
+            check?.();
+            if (reuseGrant && (ended(ref) || restored === undefined || sessionGrantClosed(restored.mark))) {
+              throw new SessionRefusal("ended-session", "the session no longer has a live grant");
             }
-            const issuer = owned?.run === undefined ? ctx.caller : restored?.parent ?? callerOf(principalOf("run", owned.run));
+            const issuer = owned?.run === undefined
+              ? check === undefined ? ctx.caller : restored?.parent ?? ctx.caller
+              : restored?.parent ?? callerOf(principalOf("run", owned.run));
             const requested = input.visible === undefined ? restored?.request : {
               ...input.visible, disabledTools: [...new Set([...(owned?.disabledTools ?? []), ...(input.visible.disabledTools ?? [])])],
             };
             const visible = visibleFor(id.harness, callsOf(requested));
             let rules = grantOfSession(issuer, requested, visible);
-            if (owned?.run !== undefined && restored !== undefined) {
+            if (reuseGrant && restored !== undefined) {
               const kept = narrow(restored.rules, specsOf(rules), { irreversible: (name) => api.effectOf(name) === "irreversible" });
               if ("refused" in kept) throw new SessionRefusal("wider-than-session", "a resumed session cannot widen its grant");
               rules = kept.rules;
@@ -1563,20 +1736,22 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             if (gone) restart(ref);
             // The directory the session was started in: a harness that loads a session by it needs the same one.
             const startedIn = restored?.cwd ?? startedOf(ref)?.cwd;
-            const request = owned?.box === false || owned?.run === undefined ? owned?.box : owned.boxAccess;
+            const inheritedBox = reuseGrant ? owned?.boxAccess : undefined;
+            const request = owned?.box === false || !reuseGrant ? owned?.box : inheritedBox;
             if (launches) requirePlainChild(request, issuer);
-            const launch = launches ? await launchFor(rules, startedIn, id.harness, request, issuer, owned?.run === undefined ? undefined : owned.boxAccess) : undefined;
+            const launch = launches ? await launchFor(rules, startedIn, id.harness, request, issuer, inheritedBox) : undefined;
             // A process launched again keeps the tools the session was started with, within its grant.
             const tools = launch === undefined ? undefined : toolsOfSession(startedOf(ref)?.tools, launch.tools);
             // Relaunch the same run-owned principal, including its current grant
             // and children. A second identity could outlive a later narrowing.
-            const mark = owned?.run !== undefined && restored !== undefined ? restored.mark : randomUUID();
-            if (owned?.run !== undefined && restored !== undefined) {
+            const mark = reuseGrant && restored !== undefined ? restored.mark : randomUUID();
+            if (reuseGrant && restored !== undefined) {
               const current = api.rights(callerOf(principalOf("session", mark)));
               if (sessionGrantClosed(mark) || current === "unlimited" || stableJson(specsOf(current)) !== stableJson(specsOf(restored.rules))) {
                 throw new SessionRefusal("grant-changed", "the session grant changed while it was resuming");
               }
             }
+            check?.();
             const token = tokenFor(mark, rules, issuer);
             const servers = launches ? serversOf(visible.actions, mark, token) : undefined;
             // The session is named already: the pairing is written before the harness takes it
@@ -1586,8 +1761,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             const mode = started?.mode;
             // The session starts again with the model the harness named for it, not the alias it was asked for.
             const model = modelOf(ref);
-            await recording(mark, id.harness, launch, ctx, () =>
-              control.resume(id, {
+            await recording(mark, id.harness, launch, ctx, () => {
+              check?.();
+              return control.resume(id, {
                 ...(mode === undefined ? {} : { mode }),
                 ...(model === undefined ? {} : { model }),
                 ...blocksOfSession(started),
@@ -1596,11 +1772,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 ...(launches && requested !== undefined ? { visible } : {}),
                 ...(servers === undefined ? {} : { servers }),
                 env: { [TOKEN_ENV]: token, ...launchEnv(launch) },
-                reverse: reverse.handlerFor(rules, owned?.run === undefined ? starterOf(ctx.caller) : owner, ownToolPrefix(visible.actions)),
+                reverse: reverse.handlerFor(rules, owned?.run === undefined ? starterOf(issuer) : owner, ownToolPrefix(visible.actions)),
                 ...launchOptions(launch, mark),
                 ...(tools === undefined ? {} : { tools }),
-              }),
-            );
+              });
+            });
             slot?.reached(ref, { status: "started" });
             follow(control, ref, id);
             return { resumed: true };
@@ -1609,12 +1785,26 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             throw error;
           }
         },
-      }),
-    );
+    });
+    api.action(resumeAction());
 
-    const send = async (input: z.output<typeof sessionSend.input>, ctx: ActionContext): Promise<SendOutput> => {
+    const send = async (
+      input: z.output<typeof sessionSend.input>, ctx: ActionContext,
+      retrying?: { track: TrackedSend; check(): void },
+    ): Promise<SendOutput> => {
       const { ref, id, control } = controlOf(input.session, "send", ctx.caller);
-      const track: TrackedSend | undefined = input.schema !== undefined ? { schema: input.schema } : input.track ? {} : undefined;
+      const retry = input.effects === undefined && input.into === undefined && (input.track || input.schema !== undefined)
+        ? startedOf(ref)?.retry : input.effects?.[0];
+      if (retrying === undefined && retry !== undefined && (api.offers(SESSION_RETRY).length !== 1 || input.into !== undefined)) {
+        throw new SessionRefusal("retry-unavailable", "retry requires one installed retry provider and a new tracked turn");
+      }
+      if (retrying === undefined && input.operation?.startsWith("session-retry:")) {
+        throw new SessionRefusal("operation-conflict", "this operation prefix is reserved for session retries");
+      }
+      const track: TrackedSend | undefined = retrying?.track ?? (retry !== undefined || input.schema !== undefined || input.track ? {
+        ...(input.schema === undefined ? {} : { schema: input.schema }),
+        ...(retry === undefined ? {} : { retry }),
+      } : undefined);
       const operation = input.operation ?? (track === undefined ? undefined : ctx.operationId);
       const answerOf = (receipt: DeliveryReceipt): SendOutput => ({
         receipt,
@@ -1628,6 +1818,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         : `${input.message}\n\nReturn only JSON that matches this JSON Schema:\n${stableJson(input.schema)}`;
       const deliver = async (slot: Slot): Promise<DeliveryReceipt> => {
         try {
+          if (retrying !== undefined) await waitForInterrupt(ref);
+          retrying?.check();
           const receipt = await control.send(id, message, input.into === undefined ? undefined : { into: input.into });
           slot.reached(ref, receipt);
           return receipt.turn === undefined ? receipt : { ...receipt, turn: numbered(ref, receipt.turn) };
@@ -1661,27 +1853,38 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const run = async (): Promise<SendOutput> => {
         // Wait for capacity before writing an intent that would otherwise mean possibly sent.
         const slot = await caps.admit(id.harness, ref);
-        await ctx.emit(SessionInputSending, { session: ref, operation, digest }).catch((error: unknown) => {
+        try {
+          if (retrying !== undefined) await waitForInterrupt(ref);
+          retrying?.check();
+          await ctx.emit(SessionInputSending, { session: ref, operation, digest });
+        } catch (error) {
           slot.release();
           throw error;
-        });
-        const pending = pendingTracked.get(ref) ?? new Set<Promise<void>>();
+        }
+        const pending = pendingTracked.get(ref) ?? new Set<{ done: Promise<void>; operation: string }>();
         const done = Promise.withResolvers<void>();
-        if (track !== undefined) {
-          pending.add(done.promise);
+        const waiting = track === undefined ? undefined : { done: done.promise, operation };
+        if (waiting !== undefined) {
+          pending.add(waiting);
           pendingTracked.set(ref, pending);
         }
         try {
           const outcome = await outcomeOf(deliver(slot));
           await ctx.emit(SessionInputSettled, { session: ref, operation, outcome, ...(track === undefined ? {} : { track }) });
+          // The receipt names the turn of a send that an interrupt of the session was confirmed over while it
+          // had no receipt: the turn ends as interrupted, and nothing of it is retried.
+          if (track !== undefined && interrupting.get(ref)?.inputs.has(operation)) {
+            await cancelRetry(ref, track, outcome.status === "accepted" ? outcome.receipt.turn : undefined,
+              (data) => ctx.emit(SessionRetryCancelled, data));
+          }
           switch (outcome.status) {
             case "accepted": return answerOf(outcome.receipt);
             case "unsent": throw new InputNotSent(id.harness, "send", outcome.reason);
             case "possibly-sent": throw new InputPossiblySent(id.harness, "send", outcome.reason);
           }
         } finally {
-          if (track !== undefined) {
-            pending.delete(done.promise);
+          if (waiting !== undefined) {
+            pending.delete(waiting);
             if (pending.size === 0) pendingTracked.delete(ref);
             done.resolve();
           }
@@ -1695,6 +1898,64 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         sendsRunning.delete(key);
       }
     };
+
+    api.action(action(sessionRetryContinue, {
+      recovery: "repeat-with-key",
+      effect: "write",
+      world: "local",
+      run: async ({ session: ref, operation }, ctx) => {
+        if (ctx.caller.kind !== "handler" || ctx.caller.handler !== "retry/continue") {
+          throw new SessionRefusal("retry-unavailable", "only the retry handler can dispatch a scheduled continuation");
+        }
+        const retry = retryRows(ref).find((row) => row.operation === operation);
+        // The registered handler only reaches this action after replaying its durable wake.
+        if (retry === undefined || retryStopped(retry) !== undefined || retryCancelled(ref, retry.logicalTurn)) {
+          return { dispatched: false };
+        }
+        const previous = inputOf(ref, operation);
+        if (previous?.outcome?.status === "accepted") return { dispatched: true };
+        const track = trackedTurn(ref, retry.previousTurn);
+        const stop = async (reason: z.output<typeof SessionRetryStopped.schema>["reason"]) => {
+          if (retryStopped(retry) === undefined && !retryCancelled(ref, retry.logicalTurn) && !ended(ref)) {
+            const { dueAt: _dueAt, failure: _failure, ...link } = retry;
+            await ctx.emit(SessionRetryStopped, { ...link, reason });
+          }
+          return { dispatched: false };
+        };
+        const mark = lastLaunchOf(ref)?.mark;
+        const closed = () => ending.has(ref) || ended(ref) || (mark !== undefined && sessionGrantClosed(mark));
+        const newer = () => (api.journal?.()?.find({ type: SessionTurnStarted.name, field: "session", equals: ref }) ?? [])
+          .some((row) => SessionTurnStarted.schema.parse(row.data).turn > retry.previousTurn) ||
+          acceptedTurns(ref).some(({ turn }) => turn > retry.previousTurn);
+        if (closed()) return stop("interrupted");
+        if (newer()) return stop("superseded");
+        if (track === undefined || previous !== undefined) return stop("dispatch-failed");
+        const check = () => {
+          ctx.signal?.throwIfAborted();
+          if (closed() || retryCancelled(ref, retry.logicalTurn) || retryStopped(retry) !== undefined || newer()) {
+            throw new SessionRefusal("retry-unavailable", "the session changed before retry dispatch");
+          }
+        };
+        try {
+          const { id, control } = controlOf(ref, "send", ctx.caller);
+          const state = await control.state(id);
+          await waitForInterrupt(ref);
+          check();
+          if (state === "running") return stop("superseded");
+          if (state === "unknown") {
+            if (mark === undefined) return stop("dispatch-failed");
+            await resumeAction(check).run({ session: ref }, ctx);
+          }
+          const { receipt } = await send({ session: ref, message: "Продолжай", operation, schema: track.schema }, ctx, {
+            track: { ...track, lineage: { logicalTurn: retry.logicalTurn, attempt: retry.attempt } },
+            check,
+          });
+          return receipt.turn === undefined ? stop("dispatch-failed") : { dispatched: true };
+        } catch {
+          return stop(closed() ? "interrupted" : newer() ? "superseded" : "dispatch-failed");
+        }
+      },
+    }));
 
     const sendTracked = async (input: z.output<typeof sessionTurnSend.input>, ctx: ActionContext) => {
       const { receipt, handle } = await send({ ...input, track: true }, ctx);
@@ -1715,11 +1976,27 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const turn = sent.outcome.receipt.turn;
       if (sent.outcome.receipt.status === "handled") return { status: "handled" };
       if (turn === undefined) return { status: "ended", how: "unknown" };
+      if (sent.track?.retry !== undefined && retryCancelled(ref, sent.track.lineage?.logicalTurn ?? turn, journal)) {
+        return { status: "ended", how: "interrupted" };
+      }
       const result = journal.find({ type: SessionTurnResult.name, field: "session", equals: ref })
         .map((row) => SessionTurnResult.schema.parse(row.data)).find((row) => row.turn === turn);
       if (result !== undefined) {
+        const retry = sent.track?.retry === undefined ? undefined : retryRows(ref, journal).find((row) => row.previousTurn === turn);
+        if (retry !== undefined) {
+          const stopped = retryStopped(retry, journal);
+          if (stopped?.reason === "interrupted") return { status: "ended", how: "interrupted" };
+          const next = stopped === undefined ? inputOf(ref, retry.operation) : undefined;
+          if (stopped?.reason === "dispatch-failed" || (next?.outcome?.status === "accepted" && next.outcome.receipt.turn === undefined)) {
+            return { status: "ended", how: "unknown", diagnostic: "the continuation could not be confirmed" };
+          }
+          if (next?.outcome?.status === "accepted") return settledOf(ref, next, journal);
+          if (stopped === undefined) return ended(ref) ? { status: "ended", how: "interrupted" } : undefined;
+        }
         if (result.how !== "completed") return {
-          status: "ended", how: result.how, ...(result.diagnostic === undefined ? {} : { diagnostic: result.diagnostic }),
+          status: "ended", how: result.how,
+          ...(result.diagnostic === undefined ? {} : { diagnostic: result.diagnostic }),
+          ...(result.failure === undefined ? {} : { failure: result.failure }),
         };
         if (result.answer === undefined || result.answer.trim() === "") return { status: "no-answer" };
         if (sent.track?.schema === undefined) return { status: "completed", value: result.answer };
@@ -1735,6 +2012,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         return parsed.success ? { status: "completed", value: z.json().parse(parsed.data) } : { status: "invalid-answer" };
       }
 
+      if (sent.track?.retry !== undefined && ended(ref)) return { status: "ended", how: "interrupted" };
       const after = sent.seq;
       if (after <= openingSeq() || !followed.has(ref) || turn <= countOf(ref).offset ||
         journal.find({ type: SessionEnded.name, field: "session", equals: ref, after }).length > 0) {
@@ -1864,15 +2142,36 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         world: "local",
         run: async (input, ctx) => {
           // Refused before anything is attempted: niwa does not emulate an interrupt.
-          const { ref, id, control } = controlOf(input.session, "interrupt", ctx.caller);
-          interrupting.add(ref);
+          const ref = refOf(input.session);
+          authorizeControl(ref, ctx.caller);
+          const running = interruptsRunning.get(ref);
+          if (running !== undefined) return running;
+          const interrupt = async () => {
+            const retries = interruptibleRetryTurns(ref);
+            let needsControl = true;
+            if (pendingRetries(ref).length > 0) {
+              const { control, id } = controlOf(ref, "send", ctx.caller);
+              needsControl = (await control.state(id)) === "running";
+            }
+            if (needsControl) {
+              const { control, id } = controlOf(ref, "interrupt", ctx.caller);
+              await control.interrupt(id);
+              interrupting.set(ref, goingOf(ref));
+            }
+            if (retries.length > 0) {
+              await ctx.emitAll(retries.map((logicalTurn) => ({
+                type: SessionRetryCancelled, data: { session: ref, logicalTurn },
+              })));
+            }
+            return { interrupted: true };
+          };
+          const outcome = interrupt();
+          interruptsRunning.set(ref, outcome);
           try {
-            await control.interrupt(id);
-          } catch (error) {
-            interrupting.delete(ref);
-            throw error;
+            return await outcome;
+          } finally {
+            interruptsRunning.delete(ref);
           }
-          return { interrupted: true };
         },
       }),
     );
@@ -1899,7 +2198,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             try {
               if (control !== undefined && instanceOf(bindings, id.harness).sides.control?.interrupt === true &&
                   await control.state(id).catch(() => "unknown") === "running") {
-                interrupting.add(ref);
+                interrupting.set(ref, goingOf(ref));
                 await control.interrupt(id).catch(() => interrupting.delete(ref));
               }
               await control?.close?.(id);
