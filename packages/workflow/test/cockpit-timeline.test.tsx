@@ -6,6 +6,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 import { inspectAction, runsAction } from "../src/cockpit/actions.ts";
 import { DashboardRuns } from "../src/cockpit/dashboard.tsx";
+import { RunPage } from "../src/cockpit/run-page.tsx";
 import { workflowStepLabel, workflowTimeline } from "../src/cockpit/timeline.ts";
 import { inspectRun } from "../src/inspect.ts";
 import { PhaseEntered, RunFinished, RunId, RunRequested, RunStarted, StepPhase } from "../src/records.ts";
@@ -120,11 +121,11 @@ test("Tower phases order lifecycle and receipt events across overlaps and preser
   expect(workflowStepLabel({ ...waited, status: "cancelled" }, "missions")).toBe("Ожидание ответа · отменено");
 });
 
-test("the home card renders Tower on one axis with keyboard links and one sandbox badge per session", async () => {
+test("Tower keeps agent links on the compact desk and its chronological axis in the run panel", async () => {
   const inspection = tower();
   const queries = new QueryClient();
   queries.setQueryData(callKey(runsAction, {}), { entries: [{
-    run: inspection.run, name: "Tower prestudy", state: "finished",
+    run: inspection.run, name: "Tower prestudy", state: "paused",
     requestedAt: inspection.origin.requestedAt, about: "done", requests: 0,
   }] });
   queries.setQueryData(callKey(inspectAction, { run: inspection.run }), inspection);
@@ -143,13 +144,17 @@ test("the home card renders Tower on one axis with keyboard links and one sandbo
     id: "sessions",
     setup: ctx => ctx.entities.register("session", { label: "Сессия", prefix: "s", href: id => "/sessions/" + id }),
   }) }) }], services);
-  const markup = renderToStaticMarkup(
+  const render = (view: React.ReactNode) => renderToStaticMarkup(
     <QueryClientProvider client={queries}>
       <CockpitProvider runtime={{ ...services, registry, navigator: { navigate() {} }, reportFault() {} }}>
-        <DashboardRuns project="" />
+        {view}
       </CockpitProvider>
     </QueryClientProvider>,
   );
+  const desk = render(<DashboardRuns project="" />);
+  expect(desk).not.toContain('class="nw-timeline"');
+  expect(desk).toContain('href="/sessions/s-a795ed"');
+  const markup = render(<RunPage params={{ runId: inspection.run }} search={{}} inHomePanel />);
   expect(markup.match(/class="nw-timeline"/g)).toHaveLength(1);
   expect(markup.match(/data-boundary="start"/g)).toHaveLength(3);
   expect(markup.match(/data-boundary="end"/g)).toHaveLength(3);
