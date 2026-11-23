@@ -62,20 +62,28 @@ export function SlotItem<K extends SlotName>(props: { name: K; itemKey: string; 
 }
 
 /** A registered page with its parameters, inside its module's boundary. */
-export function PageView({ page, params, search }: { page: RegisteredPage; params: Readonly<Record<string, string>>; search: SearchParams }) {
+type ViewProps = {
+  page: RegisteredPage;
+  params: Readonly<Record<string, string>>;
+  search: SearchParams;
+  inHomePanel?: boolean;
+};
+
+export function PageView(props: ViewProps) {
+  const { page, params, search } = props;
   const resetKey = JSON.stringify([params, search]);
   return (
     <PluginBoundary plugin={page.plugin} place={page.path} resetKey={resetKey}>
-      <PageContent key={resetKey} page={page} params={params} search={search} />
+      <PageContent key={resetKey} {...props} />
     </PluginBoundary>
   );
 }
 
-function PageContent({ page, params, search }: { page: RegisteredPage; params: Readonly<Record<string, string>>; search: SearchParams }) {
+function PageContent({ page, ...props }: ViewProps) {
   const Page = page.component;
-  const commands = typeof page.commands === "function" ? page.commands({ params, search }) : page.commands;
-  if(page.commandHeading) return <article className="desk-page"><PageHeading title={page.title}>{commands && <PageCommands commands={commands}/>}</PageHeading><Page params={params} search={search}/></article>;
-  return <>{commands && <PageCommands commands={commands} />}<Page params={params} search={search} /></>;
+  const commands = typeof page.commands === "function" ? page.commands(props) : page.commands;
+  if(page.commandHeading) return <article className="desk-page"><PageHeading title={page.title}>{commands && <PageCommands commands={commands}/>}</PageHeading><Page {...props}/></article>;
+  return <>{commands && <PageCommands commands={commands} />}<Page {...props} /></>;
 }
 
 /** The address of an entity's page, from a reference or a prefixed id. */

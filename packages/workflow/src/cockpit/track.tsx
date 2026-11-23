@@ -185,27 +185,27 @@ export function RunTrack({ entry }: { entry: RunEntry }) {
     { run: entry.run },
     { enabled: viewer.can(inspectAction), refreshOn: catalogueEvents },
   );
-  if (inspection.data) return <InspectedTrack inspection={inspection.data} chronological />;
-  const phases: ExecutionPhase[] = (entry.phases ?? []).map((p) => ({
-    id: p.title,
-    title: p.title,
-    detail: p.detail,
-    state:
-      p.state === "ahead"
-        ? "pending"
-        : p.state === "done"
-          ? "done"
-          : entry.state === "paused"
-            ? "waiting"
-            : entry.state === "finished"
-              ? "stopped"
-              : "running",
-    steps: [],
-  }));
+  const data = inspection.data;
+  const topics = new Map<string, string>();
+  if (data) {
+    for (const moment of workflowTimeline(data).flat()) {
+      if (moment.session && moment.topic) topics.set(moment.session.id, moment.topic);
+    }
+  }
+  const sessions = data?.sessions.toReversed()
+    .toSorted((a, b) => Number(!!a.end) - Number(!!b.end)).slice(0, 4) ?? [];
+  const request = data?.status.requests;
+  const requestAddress = request?.length === 1 ? "/requests/" + encodeURIComponent(request[0]!) : "/requests";
   return (
     <>
-      {!!phases.length && <ExecutionTrack phases={phases} />}
-      <p>{entry.requests ? <PageLink to="/requests">Ждут ответа · {entry.requests}</PageLink> : inspection.error?.message ?? runSummary(entry)}</p>
+      <div className="desk-tools">
+        {entry.requests ? <PageLink to={requestAddress}>Ждут ответа · {entry.requests}</PageLink> : runSummary(entry)}
+        {sessions.map((session) => (
+          <PageLink key={session.id} to={"/sessions/" + encodeURIComponent(session.id)}>
+            {topics.get(session.id) ?? "Сессия"} · {session.ref.split(" ", 1)[0]}
+          </PageLink>
+        ))}
+      </div>
     </>
   );
 }

@@ -135,10 +135,10 @@ export async function bootCockpit(options: BootOptions = {}): Promise<Cockpit> {
       navigator: {
         navigate: (to, opts) => {
           const location = router.history.location;
-          const target = loaded.registry.pages.find(page => page.panel && matchPath(page.path, to));
+          const target = loaded.registry.pages.find(page => (page.panel || page.homePanel) && matchPath(page.path, to));
           const state = target?.panel === true ? { deskBehind: location.state.deskBehind ?? location.href } : {};
           let address = to;
-          if (target?.panel === "home" && location.pathname === "/") {
+          if (target?.homePanel && location.pathname === "/") {
             const search = new URLSearchParams(location.search);
             search.set("panel", to);
             address = "/?" + search.toString();

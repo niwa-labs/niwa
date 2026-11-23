@@ -31,7 +31,7 @@ function HomeTile({
 
 export function Home({ project = "", panel }: {
   project?: string;
-  panel?: { address: string; content: ReactNode };
+  panel?: { address: string; title: string; scroll: boolean; content: ReactNode };
 }) {
   const main = useSlot("home.main");
   const side = useSlot("home.tile");
@@ -74,7 +74,7 @@ export function Home({ project = "", panel }: {
           ))}
         </div>
         {(side.length > 0 || panel) && (
-          <aside aria-label={panel ? "Чат сессии" : "Сводка"} className={panel ? "desk-home-chat" : undefined}>
+          <aside aria-label={panel?.title ?? "Сводка"} className={panel ? "desk-home-chat" : undefined}>
             <div hidden={panel !== undefined}>
               {side.map((part) => (
                 <HomeTile key={part.plugin + "/" + part.key} place="home.tile" part={part} project={project} report={report} />
@@ -85,9 +85,9 @@ export function Home({ project = "", panel }: {
                 <button className="desk-disclose" type="button" onClick={() => navigate(overview, { replace: true })}>
                   ← К сводке
                 </button>
-                <a href={panel.address}>Открыть сессию</a>
+                <a href={panel.address}>Открыть отдельно</a>
               </div>
-              {panel.content}
+              {panel.scroll ? <div className="desk-home-detail">{panel.content}</div> : panel.content}
             </>}
           </aside>
         )}

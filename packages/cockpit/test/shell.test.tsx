@@ -77,7 +77,7 @@ test("a home session replaces only the sidebar and keeps the project filter", as
     alpha: definePlugin({
       id: "alpha",
       setup(ctx) {
-        ctx.pages.add({ path: "/sessions/$sessionId", title: "Сессия", panel: "home",
+        ctx.pages.add({ path: "/sessions/$sessionId", title: "Сессия", homePanel: "fit",
           component: ({ params }) => <p>Чат {params.sessionId}</p> });
         ctx.slots.register("home.main", { key: "runs", component: () =>
           <div data-test="tracks"><PageLink to="/sessions/s-1">Агент на дорожке</PageLink></div> });
@@ -102,7 +102,7 @@ test("a home session replaces only the sidebar and keeps the project filter", as
   expect(container.querySelector('[data-test="tracks"]')).toBe(tracks);
   expect(container.querySelector("nav")).toBe(nav);
   expect(container.querySelector("aside")).toBe(sidebar);
-  expect(sidebar?.getAttribute("aria-label")).toBe("Чат сессии");
+  expect(sidebar?.getAttribute("aria-label")).toBe("Сессия");
   expect(sidebar?.textContent).toContain("Чат s-1");
   expect(sidebar?.querySelector("div[hidden]")?.textContent).toContain("Самостоятельная сессия");
   await click("aside button.desk-disclose");

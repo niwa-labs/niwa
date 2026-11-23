@@ -3,7 +3,7 @@ import { PageLink, useCall, useViewer, type HomeTileProps } from "@niwa-labs/coc
 import { useEffect, useMemo } from "react";
 import { runsAction, type RunEntry } from "./actions.ts";
 import { catalogueEvents } from "./catalogue-actions.ts";
-import { ActivityLabel, MiniPhaseTrack, CopyValue } from "@niwa-labs/ui-kit";
+import { MiniPhaseTrack, CopyValue } from "@niwa-labs/ui-kit";
 import { IsolationMark } from "./isolation-mark.tsx";
 import { RunTrack } from "./track.tsx";
 import { RunCommands } from "./run-commands.tsx";
@@ -91,43 +91,37 @@ export function DashboardRuns({ project, reportProjects }: HomeTileProps) {
             </h3>
             {entries
               .toSorted((a, b) => b.requestedAt.localeCompare(a.requestedAt))
-              .map((r, index) => {
-                const compact = entries.length > 4 && index >= 3;
-                return (
-                  <article
-                    data-slot="run-row"
-                    data-kind={key}
-                    key={r.run}
-                    className={compact ? "desk-run compact-run" : "desk-run"}
-                  >
-                    <div className="desk-tools">
-                      <PageLink to={"/runs/" + r.run}>{r.name}</PageLink>
-                      <IsolationMark boxed={r.boxed} subject="Сценарий" />
-                      {compact && r.phases && (
-                        <MiniPhaseTrack
-                          phases={r.phases.map((p) => ({
-                            ...p,
-                            activity: p.state === "current" && key === "waiting" ? "timer" : undefined,
-                          }))}
-                        />
-                      )}
-                      <small title={r.directory}>
-                        {r.directory?.split("/").filter(Boolean).at(-1)} ·{" "}
-                        {new Date(r.requestedAt).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" })}
-                      </small>
-                      <CopyValue value={r.run}/>
-                      <RunCommands run={r.run} state={r.state} workflow={r.workflow} compact={compact} />
-                    </div>
-                    {compact ? (
-                      <ActivityLabel activity={key === "waiting" ? "timer" : key === "running" ? "working" : undefined}>
-                        {r.requests ? <PageLink to="/requests">Ждут ответа · {r.requests}</PageLink> : runSummary(r)}
-                      </ActivityLabel>
-                    ) : (
-                      <RunTrack entry={r} />
+              .filter((r) => key !== "finished" || r.name !== "session-digest" || runSummary(r) !== "Выполнен")
+              .slice(0, key === "finished" ? 3 : entries.length)
+              .map((r) => (
+                <article
+                  data-slot="run-row"
+                  data-kind={key}
+                  key={r.run}
+                  className="desk-run compact-run"
+                >
+                  <div className="desk-tools">
+                    <PageLink to={"/runs/" + r.run}>{r.name}</PageLink>
+                    <IsolationMark boxed={r.boxed} subject="Сценарий" />
+                    {r.phases && (
+                      <MiniPhaseTrack
+                        phases={r.phases.map((p) => ({
+                          ...p,
+                          activity: p.state === "current" && key === "waiting" ? "timer" : undefined,
+                        }))}
+                      />
                     )}
-                  </article>
-                );
-              })}
+                    <small title={r.directory}>
+                      {r.directory?.split("/").filter(Boolean).at(-1)} ·{" "}
+                      {new Date(r.requestedAt).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" })}
+                    </small>
+                    <CopyValue value={r.run}/>
+                    <RunCommands run={r.run} state={r.state} workflow={r.workflow} compact />
+                  </div>
+                  {key === "finished" ? <p>{runSummary(r)}</p> : <RunTrack entry={r} />}
+                </article>
+              ))}
+            {key === "finished" && <PageLink to="/runs">Все запуски →</PageLink>}
           </section>
         );
       })}

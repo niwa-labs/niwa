@@ -47,12 +47,14 @@ function HomePage() {
   const address = search.panel;
   if (address?.startsWith("/") && !address.startsWith("//")) {
     for (const page of registry.pages) {
-      if (page.panel !== "home") continue;
+      if (!page.homePanel) continue;
       const params = matchPath(page.path, address);
       if (params) {
         return <Home project={project} panel={{
           address,
-          content: <PageView page={page} params={params} search={{}} />,
+          title: page.title,
+          scroll: page.homePanel === "scroll",
+          content: <PageView page={page} params={params} search={{}} inHomePanel />,
         }} />;
       }
     }

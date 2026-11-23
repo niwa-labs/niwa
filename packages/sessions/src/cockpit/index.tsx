@@ -18,7 +18,7 @@ export default definePlugin({
     ctx.pages.add({
       path: "/sessions/$sessionId",
       title: "Сессия",
-      panel: "home",
+      homePanel: "fit",
       commands: ({ params }) => [
         { action: "session.send", label: "Отправить сообщение", preset: { session: params.sessionId } },
         { action: "session.resume", label: "Продолжить сессию", preset: { session: params.sessionId } },

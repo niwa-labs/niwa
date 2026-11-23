@@ -49,6 +49,7 @@ export function createViewer(spec: { id: string; owner: boolean; actions: Iterab
 export type PageProps<P extends string = string> = {
   params: PathParams<P>;
   search: SearchParams;
+  inHomePanel?: boolean;
 };
 
 export type NavEntry = {
@@ -64,8 +65,10 @@ export type PageSpec<P extends string = string> = {
   path: P;
   title: string;
   component: ComponentType<PageProps<P>>;
-  /** Open above the referring list, or in the home sidebar with "home". Direct URLs open their own page. */
-  panel?: boolean | "home";
+  /** Open above the referring list. A direct URL opens its own page. */
+  panel?: boolean;
+  /** On the home page, fit an interactive view or give a long detail view a scroll area. */
+  homePanel?: "fit" | "scroll";
   /** Render the registered page title together with its available commands. */
   commandHeading?: boolean;
   commands?: readonly import("./commands.tsx").PageCommand[] | ((props: PageProps<P>) => readonly import("./commands.tsx").PageCommand[]);

@@ -157,6 +157,10 @@
   height: calc(100dvh - 6rem);
   min-height: 20rem;
 }
+.desk-home-detail {
+  min-height: 0;
+  overflow: auto;
+}
 .desk-home-chat > .desk-commands {
   max-height: 40%;
   overflow-y: auto;

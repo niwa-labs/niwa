@@ -121,7 +121,14 @@ run("the cockpit app in a browser", () => {
     const page = await open();
     await page.waitForSelector(".desk-strip button[data-kind=decision]");
     const waiting = page.locator('[data-slot="run-row"]').filter({has:page.locator('a[href^="/requests/"]')}).first();
-    await waiting.locator(".nw-track").waitFor();
+    await waiting.getByLabel("Фазы").waitFor();
+    expect(await waiting.locator(".nw-track").count()).toBe(0);
+    expect(await waiting.getByLabel("Фазы").innerText()).toContain("Build");
+    await waiting.getByRole("link", { name: "ship", exact: true }).click();
+    const detail = page.getByRole("complementary", { name: "Запуск" });
+    await detail.locator('[data-slot="run-page"] .nw-track[data-detail="false"]').waitFor();
+    expect(await waiting.locator(".nw-track").count()).toBe(0);
+    await detail.getByRole("button", { name: "К сводке" }).click();
     const isolation = waiting.getByRole("img", { name: "Сценарий · без песочницы" });
     await isolation.focus();
     await page.getByRole("tooltip").filter({ hasText: "Сценарий · без песочницы" }).waitFor();
@@ -161,7 +168,7 @@ run("the cockpit app in a browser", () => {
       const runs = page.locator('[data-slot="runs-tile"]');
       const session = page.getByRole("complementary", { name: "Сводка" }).getByRole("link", { name: /Рабочая сессия/ });
       await session.click();
-      const sidebar = page.getByRole("complementary", { name: "Чат сессии" });
+      const sidebar = page.getByRole("complementary", { name: "Сессия" });
       await sidebar.getByRole("log").getByText("Ответ из сессии").waitFor();
       expect(await runs.isVisible()).toBe(true);
       expect(await navigation.isVisible()).toBe(true);

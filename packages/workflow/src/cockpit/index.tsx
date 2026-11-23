@@ -32,7 +32,7 @@ export default definePlugin({
   id: "workflow",
   setup(ctx) {
     ctx.pages.add({ path: "/runs", title: "Запуски", nav: { order: 10 }, component: RunsPage });
-    ctx.pages.add({ path: "/runs/$runId", panel: true, title: "Запуск", component: RunPage });
+    ctx.pages.add({ path: "/runs/$runId", panel: true, homePanel: "scroll", title: "Запуск", component: RunPage });
     ctx.pages.add({ path: "/workflows", title: "Сценарии", nav: { order: 9 }, component: WorkflowCatalogue });
     ctx.pages.add({ path: "/workflows/launch", panel: true, title: "Запустить workflow", component: LaunchPage });
     ctx.pages.add({ path: "/workflows/$workflowId", panel: true, title: "Сценарий", component: WorkflowDetails });
