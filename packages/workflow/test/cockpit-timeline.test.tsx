@@ -52,11 +52,11 @@ function tower() {
     add(StepPhase.name, { run, phase, key });
     return intent(key, action, input);
   }
-  function open(topic: string, id: string) {
+  function open(topic: string, id: string, box?: false) {
     const ref = "codex-sol fake-" + id;
     const launch = call(topic, "session.start.codex-sol");
     const nested = intent("label:" + topic + ".step-1", "session.start", {});
-    nested.emit(SessionStarted.name, { run, id, session: ref });
+    nested.emit(SessionStarted.name, { run, id, session: ref, ...(box === false ? { box } : {}) });
     nested.finish({ session: id, ref });
     launch.finish({ session: id, ref });
     return { id, ref, topic };
@@ -77,7 +77,7 @@ function tower() {
   const missions = open("missions", "s-a795ed");
   send(missions);
   const missionsWait = wait(missions);
-  const limits = open("limits", "s-d550d1");
+  const limits = open("limits", "s-d550d1", false);
   send(limits);
   const limitsWait = wait(limits);
   call("limits-send", "niwa.now", {}, "p1.2.").finish(42);
@@ -124,6 +124,8 @@ test("Tower phases order lifecycle and receipt events across overlaps and preser
 test("Tower keeps agent links on the compact desk and its chronological axis in the run panel", async () => {
   const inspection = tower();
   inspection.sessions[0]!.boxed = true;
+  expect(inspection.sessions.find(session => session.id === "s-d550d1")?.boxed).toBe(false);
+  expect(inspection.sessions.find(session => session.id === "s-03a28c")?.boxed).toBeUndefined();
   const queries = new QueryClient();
   queries.setQueryData(callKey(runsAction, {}), { entries: [{
     run: inspection.run, name: "Tower prestudy", state: "paused",
@@ -154,9 +156,13 @@ test("Tower keeps agent links on the compact desk and its chronological axis in 
   expect(markup.match(/class="nw-timeline"/g)).toHaveLength(1);
   expect(markup.match(/data-boundary="start"/g)).toHaveLength(3);
   expect(markup.match(/data-boundary="end"/g)).toHaveLength(3);
-  expect(desk.match(/data-slot="workflow-agent-marker" data-boxed="true"/g)).toHaveLength(1);
+  expect(desk.match(/data-slot="workflow-agent-marker" data-mode="boxed"/g)).toHaveLength(1);
   expect(markup.match(/data-slot="workflow-agent-marker"/g)).toHaveLength(3);
-  expect(markup.match(/data-slot="workflow-agent-marker" data-boxed="true"/g)).toHaveLength(1);
+  expect(markup.match(/data-slot="workflow-agent-marker" data-mode="boxed"/g)).toHaveLength(1);
+  for (const view of [desk, markup]) {
+    expect(view).toContain('aria-label="Агент · без песочницы"');
+    expect(view).toContain('aria-label="Агент · нет данных об изоляции"');
+  }
   const shortly = markup.match(/<li[^>]*><time[^>]*>[^<]+<\/time>(?:(?!<li).)*Поручение отправлено/);
   expect(shortly?.[0]).toContain('data-track-kind="session"');
   expect(shortly?.[0]).not.toContain('data-slot="workflow-agent-marker"');

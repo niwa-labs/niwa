@@ -1,5 +1,6 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { WORK_STATE_LABEL, type WorkState } from "./state.tsx";
+import { Tooltip, TooltipContent, TooltipTrigger } from "../ui/tooltip.tsx";
 
 /** Motion describes what is happening now. Settled work carries no activity. */
 export type Activity = "working" | "human" | "timer" | "paused" | "starting";
@@ -111,9 +112,20 @@ function Countdown({ at }: { at: number }) {
 }
 
 export function WorkflowAgentMarker({ boxed }: { boxed?: boolean | undefined }) {
-  const label = boxed ? "Агент в песочнице" : "Агент";
-  return <span className="nw-agent-marker" data-slot="workflow-agent-marker"
-    data-boxed={boxed || undefined} role="img" aria-label={label} title={label}>A</span>;
+  const mode = boxed === true ? "boxed" : boxed === false ? "plain" : "unknown";
+  const label = {
+    boxed: "Агент · в песочнице",
+    plain: "Агент · без песочницы",
+    unknown: "Агент · нет данных об изоляции",
+  }[mode];
+  return <Tooltip>
+    <TooltipTrigger render={<span />} className="nw-agent-marker" data-slot="workflow-agent-marker"
+      data-mode={mode} tabIndex={0} role="img" aria-label={label}>
+      A
+      {mode !== "boxed" && <small className="nw-agent-isolation-sign" aria-hidden="true">{mode === "plain" ? "↗" : "?"}</small>}
+    </TooltipTrigger>
+    <TooltipContent role="tooltip">{label}</TooltipContent>
+  </Tooltip>;
 }
 
 function Branch({ step, full, first, last, technical = false, as: Tag = "li" }: {

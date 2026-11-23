@@ -101,7 +101,7 @@ export const Inspection = z.object({
     id: z.string(),
     ref: z.string(),
     parentSession: z.string().optional(),
-    boxed: z.literal(true).optional(),
+    boxed: z.boolean().optional(),
     startedAt: z.string(),
     startSequence: z.number().optional(),
     end: z.object({ at: z.string(), sequence: z.number(), record: z.string() }).optional(),

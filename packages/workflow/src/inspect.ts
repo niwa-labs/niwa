@@ -62,7 +62,7 @@ export const WorkflowInspection = z.object({
     finishedAt: ReceivedAt.optional(),
   }),
   sessions: z.array(z.object({
-    boxed: z.literal(true).optional(), id: NiwaSessionIdSchema, ref: z.string(),
+    boxed: z.boolean().optional(), id: NiwaSessionIdSchema, ref: z.string(),
     parentSession: z.string().optional(), startedAt: ReceivedAt,
     startSequence: z.number().optional(),
     end: z.object({ at: ReceivedAt, sequence: z.number(), record: z.string() }).optional(),
@@ -191,12 +191,13 @@ export function inspectRun(journal: JournalReader, run: RunId, artifacts?: Artif
       const session = OwnedSession.parse(row.data);
       const lastMark = journal.find({ type: SessionMarked.name, field: "session", equals: session.session }).at(-1);
       const mark = lastMark && SessionMarked.schema.parse(lastMark.data).mark;
-      const boxed = mark && journal.find({ type: SessionBoxManifest.name, field: "mark", equals: mark }).length > 0;
+      const manifested = mark && journal.find({ type: SessionBoxManifest.name, field: "mark", equals: mark }).length > 0;
+      const boxed = manifested ? true : session.box === false ? false : undefined;
       const end = identities.get(session.session) === session.id
         ? journal.find({ type: SessionEnded.name, field: "session", equals: session.session, after: row.seq })[0]
         : undefined;
       return {
-        ...(boxed && { boxed: true as const }), id: session.id, ref: session.session, parentSession: session.parentSession,
+        ...(boxed === undefined ? {} : { boxed }), id: session.id, ref: session.session, parentSession: session.parentSession,
         startedAt: at(row), startSequence: row.seq,
         ...(end && { end: { at: at(end), sequence: end.seq, record: end.id } }),
       };

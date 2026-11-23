@@ -267,6 +267,7 @@
   list-style: none;
 }
 .nw-agent-marker {
+  position: relative;
   display: inline-grid;
   place-items: center;
   align-self: center;
@@ -278,10 +279,24 @@
   color: var(--background);
   font: 700 13px/1 system-ui;
 }
-.nw-agent-marker[data-boxed] {
+.nw-agent-marker[data-mode="boxed"] {
   outline: 1px solid var(--primary);
   outline-offset: 2px;
   margin-inline: 3px;
+}
+.nw-agent-marker:focus-visible {
+  box-shadow: 0 0 0 2px var(--ring);
+}
+.nw-agent-isolation-sign {
+  position: absolute;
+  inset: auto -0.15rem -0.12rem auto;
+  line-height: 1;
+  font-size: 9px;
+  min-width: 0.65rem;
+  text-align: center;
+  color: var(--foreground);
+  background: var(--card);
+  border-radius: 0.15rem;
 }
 .nw-timeline .nw-moment-content[data-track-kind="workflow"] {
   margin-block: 0.15rem;

@@ -64,7 +64,7 @@ function executionStep(s: Step, status: Inspection["status"], timers: Timers, an
     {moment && s.historical && <small>Предыдущая попытка</small>}
     {moment && !moment.session && s.session && <> · <EntityLink entity={{ kind: "session", id: s.session }} short /></>}
   </span>;
-  const session = s.session && !moment && sessions.find((row) => row.id === s.session);
+  const session = s.session && !moment ? sessions.find((row) => row.id === s.session) : undefined;
   if (s.session && !moment) title = <EntityLink entity={{ kind: "session", id: s.session }} label={label} />;
   if (s.id === answerStep?.id)
     title = <PageLink to={"/requests/" + encodeURIComponent(status.requests[0]!)}>Ответить · {label}</PageLink>;
@@ -84,7 +84,7 @@ function executionStep(s: Step, status: Inspection["status"], timers: Timers, an
     start: Date.parse(s.startedAt),
     end: s.endedAt ? Date.parse(s.endedAt) : undefined,
     due: Number.isFinite(due) ? due : undefined,
-    boxed: session && session.boxed || undefined,
+    boxed: session?.boxed,
   };
 }
 

@@ -150,6 +150,51 @@ run("the cockpit app in a browser", () => {
     await page.context().close();
   }, 60_000);
 
+  test("agent isolation distinguishes three states and exposes a keyboard tooltip in both views", async () => {
+    const page = await open();
+    try {
+      const row = page.locator('[data-slot="run-row"]').filter({ hasText: "ship" }).first();
+      const link = row.getByRole("link", { name: "ship", exact: true });
+      const address = (await link.getAttribute("href"))!;
+      await page.route("**/api/call", async route => {
+        const { action, input } = route.request().postDataJSON();
+        if (action !== "workflow.inspect" || input.run !== address.split("/").at(-1)) return route.continue();
+        const response = await route.fetch();
+        const inspection = await response.json();
+        const phase = inspection.phases.find((phase: { title: string }) => phase.title === "Plan");
+        const at = inspection.origin.requestedAt;
+        for (const [index, boxed] of [true, false, undefined].entries()) {
+          const id = "s-abcd0" + index;
+          inspection.sessions.push({ id, ref: "fixture agent-" + index, startedAt: at, boxed });
+          phase.steps.push({
+            ...phase.steps[0],
+            id: "fixture-start-" + index,
+            key: "fixture-" + index,
+            label: "Agent " + index,
+            action: "session.start",
+            session: id,
+          });
+        }
+        await route.fulfill({ response, json: inspection });
+      });
+      await page.reload();
+      const plain = "Агент · без песочницы";
+      for (const name of ["Агент · в песочнице", plain, "Агент · нет данных об изоляции"]) {
+        await row.getByRole("img", { name, exact: true }).waitFor();
+      }
+      await page.keyboard.press("Tab");
+      await row.getByRole("img", { name: plain, exact: true }).focus();
+      await page.getByRole("tooltip").filter({ hasText: plain }).waitFor({ timeout: 5000 });
+      await link.click();
+      const panel = page.getByRole("complementary", { name: "Запуск" });
+      await page.keyboard.press("Tab");
+      await panel.getByRole("img", { name: plain, exact: true }).focus();
+      await page.getByRole("tooltip").filter({ hasText: plain }).waitFor({ timeout: 5000 });
+    } finally {
+      await page.context().close();
+    }
+  }, 60_000);
+
   test("the desk opens a session transcript in its right column", async () => {
     const page = await open();
     const id = "s-123abc";
