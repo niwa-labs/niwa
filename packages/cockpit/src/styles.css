@@ -255,29 +255,58 @@
   border-left: 3px solid var(--tone);
   margin: 0.4rem 0;
 }
-.desk-run-phase-track {
-  overflow-x: auto;
-  margin-block: 0.45rem;
-}
-.desk-run-phase-track .nw-mini {
-  display: inline-flex;
+.nw-track.nw-track-horizontal {
   flex-wrap: nowrap;
-  align-items: start;
-  gap: 0.65rem;
+  overflow-x: auto;
+  list-style: none;
 }
-.desk-run-phase-track .nw-mini > span {
-  min-width: 8rem;
-  max-width: 15rem;
-  flex: 0 0 auto;
-  gap: 0.4rem;
-  align-items: baseline;
-  border-inline-start: 1px solid var(--border);
-  padding-inline-start: 0.45rem;
+.nw-track-horizontal > .nw-phase {
+  flex-basis: clamp(9rem, 22%, 15rem);
 }
-.desk-phase-agents {
-  display: flex;
-  flex-direction: column;
-  gap: 0.15rem;
+.nw-track-horizontal .nw-branches {
+  list-style: none;
+}
+.nw-timeline .nw-moment-content[data-track-kind] {
+  --frame-line: var(--border);
+  margin-inline-start: 0;
+  padding: 0.3rem 0.55rem;
+  border: 1px solid var(--frame-line);
+  border-radius: 0.35rem;
+  background: var(--card);
+}
+.nw-timeline .nw-moment-content[data-track-kind="workflow"] {
+  margin-block: 0.15rem;
+  border-style: dashed;
+}
+.nw-timeline .nw-moment-content[data-track-kind="sandbox"] {
+  --frame-line: color-mix(in srgb, var(--primary) 52%, var(--border));
+  background: color-mix(in srgb, var(--primary) 8%, var(--card));
+}
+.nw-timeline .nw-moment-content[data-track-kind="session"] {
+  background: var(--muted);
+}
+.nw-timeline .nw-moment-content[data-joins-before] {
+  border-block-start: 0;
+  border-start-start-radius: 0;
+  border-start-end-radius: 0;
+}
+.nw-timeline .nw-moment-content[data-joins-after] {
+  border-block-end: 0;
+  border-end-start-radius: 0;
+  border-end-end-radius: 0;
+}
+.nw-timeline .nw-moment-content[data-track-kind="sandbox"] [data-slot="sandbox-badge"] {
+  flex-basis: 100%;
+  border: 0;
+  padding: 0;
+  background: transparent;
+}
+.nw-timeline .nw-moment[data-session] .nw-branch[data-kind="agent"] .nw-step > i {
+  width: 0.4rem;
+  height: 0.4rem;
+  border-radius: 50%;
+  background: var(--primary);
+  font-size: 0;
 }
 .desk-run > .desk-tools > a:first-child,
 .desk-card > a:first-child {

@@ -25,17 +25,15 @@ export interface ExecutionStep {
 }
 export function MiniPhaseTrack({
   phases,
-  renderDetail,
 }: {
   phases: readonly { title: string; state: "done" | "current" | "ahead"; activity?: Activity | undefined }[];
-  renderDetail?: (title: string) => ReactNode;
 }) {
   return (
     <span className="nw-mini" aria-label="Фазы">
       {phases.map((p) => (
         <span key={p.title}>
           <i data-state={p.state} data-activity={p.activity} aria-label={WORK_STATE_LABEL[p.state === "ahead" ? "pending" : p.state === "current" ? "running" : "done"]} />
-          <span>{p.title}{renderDetail?.(p.title)}</span>
+          {p.title}
         </span>
       ))}
     </span>
@@ -56,7 +54,7 @@ export interface ExecutionMoment {
   at: string;
   step?: ExecutionStep | undefined;
   heading?: ReactNode;
-  session?: { id: string; boundary?: "start" | "end" | "continuation" | "reference" | undefined } | undefined;
+  session?: { id: string; boxed?: boolean | undefined; boundary?: "start" | "end" | "continuation" | "reference" | undefined } | undefined;
 }
 const marks: Record<WorkState, string> = {
   pending: "○",
@@ -153,7 +151,7 @@ function Branch({ step, full, first, last, as: Tag = "li" }: {
   );
 }
 
-function Timeline({ moments }: { moments: ExecutionMoment[] }) {
+export function WorkflowTimeline({ moments }: { moments: ExecutionMoment[] }) {
   const reserved: Array<string | undefined> = [];
   const active = new Set<string>();
   const lastUse = new Map(moments.flatMap((moment, index) => moment.session ? [[moment.session.id, index] as const] : []));
@@ -179,8 +177,11 @@ function Timeline({ moments }: { moments: ExecutionMoment[] }) {
   const columns = Math.max(0, ...rows.map(({ lane, before, after }) => Math.max(lane + 1, before.length, after.length)));
   const clock = new Intl.DateTimeFormat("ru", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
   return <ol className="nw-timeline" aria-label="Хронология действий сценария">
-    {rows.map(({ moment, lane, before, after }) => {
+    {rows.map(({ moment, lane, before, after }, rowIndex) => {
       const date = new Date(moment.at);
+      const session = moment.session;
+      const joinsBefore = session && rows[rowIndex - 1]?.moment.session?.id === session.id;
+      const joinsAfter = session && rows[rowIndex + 1]?.moment.session?.id === session.id;
       return <li key={moment.id} className="nw-moment" data-session={moment.session?.id} data-boundary={moment.session?.boundary}>
         <time dateTime={moment.at} title={date.toLocaleString("ru")}>{clock.format(date)}</time>
         <span className="nw-moment-rails" aria-hidden="true">
@@ -193,13 +194,24 @@ function Timeline({ moments }: { moments: ExecutionMoment[] }) {
             {i === lane && <i />}
           </span>)}
         </span>
-        <div className="nw-moment-content">
-          {moment.heading}
-          {moment.step && <Branch as="div" step={moment.step} full={false} first={0} last={0} />}
-        </div>
+        <TimelineMomentContent moment={moment} joinsBefore={joinsBefore ?? false} joinsAfter={joinsAfter ?? false} />
       </li>;
     })}
   </ol>;
+}
+
+function TimelineMomentContent({ moment, joinsBefore, joinsAfter }: {
+  moment: ExecutionMoment;
+  joinsBefore: boolean;
+  joinsAfter: boolean;
+}) {
+  return <div className="nw-moment-content"
+    data-track-kind={moment.session ? (moment.session.boxed ? "sandbox" : "session") : "workflow"}
+    data-joins-before={joinsBefore || undefined}
+    data-joins-after={joinsAfter || undefined}>
+    {moment.heading}
+    {moment.step && <Branch as="div" step={moment.step} full={false} first={0} last={0} />}
+  </div>;
 }
 
 function PhaseSteps({ steps, detail, observedAt }: {
@@ -244,6 +256,16 @@ function DetailedTrack({ phases, observedAt }: { phases: ExecutionPhase[]; obser
   </section>;
 }
 
+/** Compact phase columns with branches, for overviews that need the entire plan on one axis. */
+export function HorizontalPhaseTrack({ phases }: { phases: readonly ExecutionPhase[] }) {
+  return <ol className="nw-track nw-track-horizontal" aria-label="Фазы">
+    {phases.map(phase => <li className="nw-phase" key={phase.id} title={phase.detail}>
+      <div className="nw-phase-title"><Node phase={phase} />{phase.title}</div>
+      <PhaseSteps steps={phase.steps} detail={false} />
+    </li>)}
+  </ol>;
+}
+
 export function ExecutionTrack({ phases, looseSteps = [], looseTimeline, detail = false, observedAt }: {
   looseSteps?: ExecutionStep[];
   looseTimeline?: ExecutionMoment[] | undefined;
@@ -256,13 +278,13 @@ export function ExecutionTrack({ phases, looseSteps = [], looseTimeline, detail 
     <ol className="nw-track" data-detail="false" aria-label="Ход выполнения">
       {phases.map(p => <li className="nw-phase" key={p.id} data-activity={p.activity}>
         <div className="nw-phase-title"><Node phase={p} />{p.title}</div>
-        {p.timeline?.length ? <Timeline moments={p.timeline} /> :
+        {p.timeline?.length ? <WorkflowTimeline moments={p.timeline} /> :
           <PhaseSteps steps={p.steps} detail={false} observedAt={observedAt} />}
       </li>)}
     </ol>)}
     {looseSteps.length > 0 && <section className="nw-loose-steps" aria-label="Шаги вне фаз">
       <h3>{phases.length ? "Шаги вне фаз" : "Шаги"}</h3>
-      {looseTimeline?.length ? <Timeline moments={looseTimeline} /> :
+      {looseTimeline?.length ? <WorkflowTimeline moments={looseTimeline} /> :
         <PhaseSteps steps={looseSteps} detail={detail} observedAt={observedAt} />}
     </section>}
   </>;

@@ -123,6 +123,7 @@ test("Tower phases order lifecycle and receipt events across overlaps and preser
 
 test("Tower keeps agent links on the compact desk and its chronological axis in the run panel", async () => {
   const inspection = tower();
+  inspection.sessions[0]!.boxed = true;
   const queries = new QueryClient();
   queries.setQueryData(callKey(runsAction, {}), { entries: [{
     run: inspection.run, name: "Tower prestudy", state: "paused",
@@ -152,6 +153,7 @@ test("Tower keeps agent links on the compact desk and its chronological axis in 
     </QueryClientProvider>,
   );
   const desk = render(<DashboardRuns project="" />);
+  expect(desk).toContain('class="nw-track nw-track-horizontal"');
   expect(desk).not.toContain('class="nw-timeline"');
   expect(desk).toContain('href="/sessions/s-a795ed"');
   const markup = render(<RunPage params={{ runId: inspection.run }} search={{}} inHomePanel />);
@@ -159,6 +161,9 @@ test("Tower keeps agent links on the compact desk and its chronological axis in 
   expect(markup.match(/data-boundary="start"/g)).toHaveLength(3);
   expect(markup.match(/data-boundary="end"/g)).toHaveLength(3);
   expect(markup.match(/data-slot="sandbox-badge"/g)).toHaveLength(3);
+  expect(markup).toContain('data-track-kind="sandbox"');
+  expect(markup).toContain('data-track-kind="session"');
+  expect(markup).toContain('data-joins-before="true"');
   expect(markup.match(/Поручение отправлено/g)).toHaveLength(3);
   expect(markup.match(/Ответ получен/g)).toHaveLength(2);
   expect(markup.match(/Сессия закрыта/g)).toHaveLength(3);
@@ -168,5 +173,6 @@ test("Tower keeps agent links on the compact desk and its chronological axis in 
   expect(markup).not.toContain(">missions-send<");
   const general = markup.match(/<li class="nw-moment"><time.*?limits-send<\/a>/);
   expect(general?.[0]).toContain('nw-moment-axis" data-mark="true"');
+  expect(general?.[0]).toContain('data-track-kind="workflow"');
   expect(general?.[0]?.match(/data-before="true" data-after="true"/g)).toHaveLength(2);
 });

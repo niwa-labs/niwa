@@ -122,9 +122,9 @@ run("the cockpit app in a browser", () => {
     await page.waitForSelector(".desk-strip button[data-kind=decision]");
     const waiting = page.locator('[data-slot="run-row"]').filter({has:page.locator('a[href^="/requests/"]')}).first();
     await waiting.getByLabel("Фазы").waitFor();
-    expect(await waiting.locator(".nw-track").count()).toBe(0);
+    expect(await waiting.locator(".nw-timeline").count()).toBe(0);
     expect(await waiting.getByLabel("Фазы").innerText()).toContain("Build");
-    const [plan, build] = await waiting.getByLabel("Фазы").locator(":scope > span").all();
+    const [plan, build] = await waiting.getByLabel("Фазы").locator(":scope > li").all();
     const planBox = (await plan!.boundingBox())!;
     const buildBox = (await build!.boundingBox())!;
     expect(buildBox.x).toBeGreaterThan(planBox.x);
@@ -132,7 +132,7 @@ run("the cockpit app in a browser", () => {
     await waiting.getByRole("link", { name: "ship", exact: true }).click();
     const detail = page.getByRole("complementary", { name: "Запуск" });
     await detail.locator('[data-slot="run-page"] .nw-track[data-detail="false"]').waitFor();
-    expect(await waiting.locator(".nw-track").count()).toBe(0);
+    expect(await waiting.locator(".nw-timeline").count()).toBe(0);
     await detail.getByRole("button", { name: "К сводке" }).click();
     const isolation = waiting.getByRole("img", { name: "Сценарий · без песочницы" });
     await isolation.focus();

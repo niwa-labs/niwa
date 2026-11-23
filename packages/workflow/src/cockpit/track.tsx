@@ -6,7 +6,7 @@ import {
   ActivityLabel,
   stepPause, StepPauseLabel,
   DataValue,
-  ExecutionTrack, MiniPhaseTrack,
+  ExecutionTrack, HorizontalPhaseTrack,
   type Activity,
   type ExecutionMoment,
   type ExecutionPhase,
@@ -88,12 +88,10 @@ function SessionHeading({ moment }: { moment: Moment & { session: NonNullable<Mo
   const harness = session.ref.split(" ", 1)[0]!;
   const label = topic ? topic + " · " + harness : "Сессия · " + harness;
   return <div className="nw-session-heading">
+    {(boundary === "start" || boundary === "continuation") &&
+      <SessionSandboxBadge session={session.ref} />}
     <h4><EntityLink entity={{ kind: "session", id: session.id }} label={label} /></h4>
-    {boundary === "start" && <>
-      <IsolationMark boxed={session.boxed} subject="Сессия" />
-      <SessionSandboxBadge session={session.ref} />
-      {!moment.step && <span>Сессия открыта</span>}
-    </>}
+    {boundary === "start" && !moment.step && <span>Сессия открыта</span>}
   </div>;
 }
 
@@ -131,7 +129,7 @@ export function InspectedTrack({ inspection, detail = false, chronological = fal
     return {
       id: step?.id ?? session?.id + "/" + boundary,
       at: moment.at,
-      session: session && { id: session.id, boundary },
+      session: session && { id: session.id, boxed: session.boxed, boundary },
       step: step && executionStep(step, status, timers, answerStep, inspection.sessions, moment),
       heading: session && boundary && (boundary !== "end"
         ? <SessionHeading moment={{ ...moment, session }} />
@@ -178,6 +176,31 @@ export function InspectedTrack({ inspection, detail = false, chronological = fal
   );
 }
 
+function previewSteps(moments: readonly Moment[], data: Inspection): ExecutionStep[] {
+  const agents = new Map<string, ExecutionStep>();
+  const actions: ExecutionStep[] = [];
+  for (const moment of moments) {
+    const { session, step, topic } = moment;
+    if (session) {
+      if (!step && agents.has(session.id)) continue;
+      const item = step && executionStep(step, data.status, [], undefined, data.sessions, moment);
+      agents.set(session.id, {
+        id: session.id,
+        title: <PageLink to={"/sessions/" + encodeURIComponent(session.id)}>
+          {topic ?? "Сессия"} · {session.ref.split(" ", 1)[0]}
+        </PageLink>,
+        kind: "agent",
+        state: item ? item.state : session.end ? "done" : "pending",
+        activity: item ? item.activity : undefined,
+        start: Date.parse(session.startedAt),
+      });
+    } else if (step && !step.historical) {
+      actions.push(executionStep(step, data.status, [], undefined, data.sessions, moment));
+    }
+  }
+  return [...agents.values(), ...actions].sort((a, b) => a.start - b.start);
+}
+
 export function RunTrack({ entry, waiting }: { entry: RunEntry; waiting: boolean }) {
   const viewer = useViewer();
   const inspection = useCall(
@@ -186,47 +209,27 @@ export function RunTrack({ entry, waiting }: { entry: RunEntry; waiting: boolean
     { enabled: entry.state !== "finished" && viewer.can(inspectAction), refreshOn: catalogueEvents },
   );
   const data = inspection.data;
-  const phases = entry.phases ?? data?.phases ?? [];
-  const agentsByPhase = new Map<string | undefined, Map<string, Moment>>();
-  data && workflowTimeline(data).forEach((moments, index) => {
-    const title = data.phases[index]?.title;
-    const agents = new Map<string, Moment>();
-    for (const moment of moments) {
-      if (moment.session) agents.set(moment.session.id, moment);
-    }
-    agentsByPhase.set(title, agents);
+  const byPhase = new Map<string, ExecutionStep[]>();
+  const timelines = data && workflowTimeline(data);
+  if (data && timelines) data.phases.forEach((phase, index) => {
+    byPhase.set(phase.title, previewSteps(timelines[index] ?? [], data));
   });
-  const phaseTitles = new Set(phases.map((phase) => phase.title));
-  const otherAgents = new Map<string, Moment>();
-  for (const [title, agents] of agentsByPhase) {
-    if (title === undefined || !phaseTitles.has(title)) {
-      for (const [id, moment] of agents) otherAgents.set(id, moment);
-    }
-  }
-  const agentLinks = (agents: Map<string, Moment> | undefined) => agents?.size
-    ? <span className="desk-phase-agents">{[...agents].map(([id, { topic, session }]) => (
-        <PageLink key={id} to={"/sessions/" + encodeURIComponent(id)}>
-          {topic ?? "Сессия"} · {session?.ref.split(" ", 1)[0]}
-        </PageLink>
-      ))}</span>
-    : undefined;
+  const phases: ExecutionPhase[] = (entry.phases ?? data?.phases ?? []).map(phase => ({
+    id: phase.title,
+    title: phase.title,
+    detail: phase.detail,
+    state: phase.state === "done" ? "done" : phase.state === "ahead" ? "pending" : entry.state === "running" ? "running" : entry.state === "paused" ? "waiting" : "stopped",
+    activity: phase.state === "current" && waiting ? "timer" : undefined,
+    steps: byPhase.get(phase.title) ?? [],
+  }));
+  const loose = data && timelines ? previewSteps(timelines.at(-1) ?? [], data) : [];
+  if (loose.length) phases.push({ id: "", title: phases.length ? "Шаги вне фаз" : "Шаги", state: "unknown", steps: loose });
   const request = data?.status.requests;
   const requestAddress = request?.length === 1 ? "/requests/" + encodeURIComponent(request[0]!) : "/requests";
-  return (
-    <>
-      {phases.length > 0 && <div className="desk-run-phase-track">
-        <MiniPhaseTrack
-          phases={phases.map((phase) => ({
-            ...phase,
-            activity: phase.state === "current" && waiting ? "timer" : undefined,
-          }))}
-          renderDetail={(title) => agentLinks(agentsByPhase.get(title))}
-        />
-      </div>}
-      <div className="desk-tools">
-        {entry.requests ? <PageLink to={requestAddress}>Ждут ответа · {entry.requests}</PageLink> : runSummary(entry)}
-        {agentLinks(otherAgents)}
-      </div>
-    </>
-  );
+  return <>
+    {phases.length > 0 && <HorizontalPhaseTrack phases={phases} />}
+    <div className="desk-tools">
+      {entry.requests ? <PageLink to={requestAddress}>Ждут ответа · {entry.requests}</PageLink> : runSummary(entry)}
+    </div>
+  </>;
 }
