@@ -380,7 +380,9 @@ for await (const chunk of Bun.stdin.stream()) {
               : { content: { type: "text", text } }),
           } } });
         structuredPrompt = message.params.prompt[0].text;
-        const result = { jsonrpc: "2.0", id: message.id, result: { stopReason: scenario.stopReason ?? "end_turn" } };
+        const result = scenario.error
+          ? { jsonrpc: "2.0", id: message.id, error: scenario.error }
+          : { jsonrpc: "2.0", id: message.id, result: { stopReason: scenario.stopReason ?? "end_turn" } };
         const frames = [...scenario.updates.map(args => update(...args)), result];
         // Exercise split ACP frames and the last update adjacent to the prompt result.
         const wire = frames.map(frame => JSON.stringify(frame) + "\\n").join("");
@@ -580,6 +582,23 @@ test("structured Ncode ask rejects a token limit even with schema-valid text", a
   await expect(control.ask(session, { prompt: promptFromText("ask"), schema: z.object({ answer: z.string() }) }))
     .rejects.toThrow(/max_tokens/);
   expect(existsSync(join(dir, "history.log"))).toBe(false);
+});
+
+test.each([
+  [{ stopReason: "max_tokens" }, "ACP stopped the turn: max_tokens"],
+  [{ stopReason: "invalid fixture" }, "ACP returned no recognized stop reason"],
+  [{ error: { code: -32603, message: "private fixture payload" } }, "ACP rejected the prompt (RPC code -32603)"],
+])("a failed Ncode turn exposes only a safe diagnostic (%p)", async (response, diagnostic) => {
+  control = await fakeControl({ lineage: "fork" });
+  await writeFile(join(dir, "structured-scenario"), JSON.stringify({
+    ...response, updates: [["partial answer", "partial"]],
+  }));
+  const { session } = await control.start({ prompt: promptFromText(""), cwd: dir });
+  const ended = firstTurnEnded(control.life(session));
+  await control.send(session, "run a turn");
+  expect((await ended).at(-1)).toEqual({
+    kind: "turn-ended", turn: 1, at: expect.any(Number), outcome: "failed", diagnostic,
+  });
 });
 
 test("a message behind a running turn is queued with the turn it will run as, and runs after it", async () => {

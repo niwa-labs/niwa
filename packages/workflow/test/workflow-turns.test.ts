@@ -68,11 +68,13 @@ class FakeControl implements SessionControl {
   }
 
   /** End the oldest open turn: with the answer, completed, or failed when there is none. */
-  settle(answer?: string): void {
+  settle(answer?: string, diagnostic?: string): void {
     const next = this.open.shift();
     const stream = next === undefined ? undefined : this.streams.get(next.native);
     if (next === undefined || stream === undefined) return;
-    if (answer === undefined) stream.enqueue({ kind: "turn-ended", turn: next.turn, outcome: "failed" });
+    if (answer === undefined) {
+      stream.enqueue({ kind: "turn-ended", turn: next.turn, outcome: "failed", ...(diagnostic === undefined ? {} : { diagnostic }) });
+    }
     else stream.enqueue({ kind: "turn-ended", turn: next.turn, answer });
   }
 
@@ -198,6 +200,26 @@ test("turns.first wakes on the first settlement and turns.all waits for every on
       failed: "ended",
     },
   });
+}, 30_000);
+
+test("a failed turn puts its diagnostic in the journal and the workflow pause", async () => {
+  const { host, home, control } = await served();
+  const file = await scriptIn(home, "failed-turn.ts", [
+    `export default workflow({ uses: ${JSON.stringify(USES)}, output: z.string() }, async () => {`,
+    '  const worker = session({ harness: "fake-harness", label: "worker" });',
+    '  const turn = await worker.send("work", { label: "send" });',
+    '  return turn.wait({ label: "wait" });',
+    "});",
+  ]);
+  const { run } = await host.call(START, { file }) as { run: string };
+  await eventually(async () => (await host.records.read()).some((row) => row.type === "session.turn-started"), 20_000);
+  const diagnostic = "ACP stopped the turn: max_tokens";
+  control.settle(undefined, diagnostic);
+  expect(await statusOf(host, run)).toMatchObject({ state: "paused", reason: `session turn 1: failed (${diagnostic})` });
+  const records = await host.records.read();
+  for (const type of ["session.turn-ended", "session.turn-result"]) {
+    expect(records.find((row) => row.type === type)?.data).toMatchObject({ how: "failed", diagnostic });
+  }
 }, 30_000);
 
 test("a local refinement that rejects one answer marks that handle invalid and keeps its siblings", async () => {

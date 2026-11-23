@@ -343,7 +343,11 @@ async function openSession(options: AgentOptions): Promise<ScriptSession> {
           error.name = "SessionTurnTimedOut";
           throw error;
         }
-        throw new Error(`${turn}: ${result.status === "ended" ? result.how : result.status}`);
+        if (result.status === "ended") {
+          const diagnostic = result.diagnostic === undefined ? "" : ` (${result.diagnostic})`;
+          throw new Error(`${turn}: ${result.how}${diagnostic}`);
+        }
+        throw new Error(`${turn}: ${result.status}`);
       },
     };
     // The schema of the answer is what `wait` and a group wait parse the value with: it stays off the wire.

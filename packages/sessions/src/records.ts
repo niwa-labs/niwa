@@ -144,6 +144,7 @@ export const SessionTurnEnded = record(
      * how has none: it reads as completed.
      */
     how: TurnEnding.optional(),
+    diagnostic: z.string().optional(),
   }),
 );
 

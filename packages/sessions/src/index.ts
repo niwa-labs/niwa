@@ -664,7 +664,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 const interrupted = !discarded && going !== undefined && (tracked === undefined || wasGoing(ref, going, turn));
                 if (!discarded) interrupting.delete(ref);
                 const how = discarded ? "failed" : interrupted || cancelled ? "interrupted" : (event.outcome ?? "completed");
-                const data = { session: ref, turn, how } as const;
+                const diagnostic = event.kind === "turn-ended" && (how === "failed" || how === "unknown")
+                  ? event.diagnostic : undefined;
+                const data = { session: ref, turn, how, ...(diagnostic === undefined ? {} : { diagnostic }) } as const;
                 if (tracked !== undefined) {
                   let answer: string | undefined;
                   if (event.kind === "turn-ended" && how === "completed") {
@@ -673,9 +675,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                       answer = await event.readAnswer().catch(() => undefined);
                     }
                   }
-                  const diagnostic = event.kind === "turn-ended" && (how === "failed" || how === "unknown") ? event.diagnostic : undefined;
                   const failure = event.kind === "turn-ended" && how === "failed" ? event.failure : undefined;
-                  const result = { ...data, ...(answer === undefined ? {} : { answer }), ...(diagnostic === undefined ? {} : { diagnostic }), ...(failure === undefined ? {} : { failure }) };
+                  const result = { ...data, ...(answer === undefined ? {} : { answer }), ...(failure === undefined ? {} : { failure }) };
                   if (discarded) await api.emit(SessionTurnResult, result);
                   else {
                     const retry = failure === undefined ? undefined : planRetry(ref, turn, tracked, failure);

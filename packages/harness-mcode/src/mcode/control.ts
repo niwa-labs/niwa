@@ -592,19 +592,27 @@ class AcpSession {
   }
 
   /** The turn is over, however it ended: say how, and release those who wait for the idle. */
-  private settle(outcome: TurnOutcome, answer?: string): void {
+  private settle(outcome: TurnOutcome, details: { answer?: string; diagnostic?: string }): void {
     this.running = false;
     this.held = undefined;
     // The turn is over: nothing it asked is waited for any more.
     this.cancelAsking();
-    this.emit({ kind: "turn-ended", turn: this.current, at: Date.now(), outcome, ...(answer === undefined ? {} : { answer }) });
+    this.emit({ kind: "turn-ended", turn: this.current, at: Date.now(), outcome, ...details });
     for (const waiter of this.idleWaiters.splice(0)) waiter();
   }
 
   /** The agent answered the prompt: the turn ended. */
   endTurn(result: TurnResult): void {
     // Only an answer that says the turn ended of itself completed it; a cancel, a refusal or a limit did not.
-    this.settle(result.stopReason === STOP_TURN ? "completed" : "failed", this.structured ? undefined : result.text);
+    if (result.stopReason === STOP_TURN) {
+      this.settle("completed", this.structured ? {} : { answer: result.text });
+    } else {
+      this.settle("failed", {
+        diagnostic: result.stopReason === "unknown"
+          ? "ACP returned no recognized stop reason"
+          : `ACP stopped the turn: ${result.stopReason}`,
+      });
+    }
     const waiters = this.turnWaiters;
     this.turnWaiters = undefined;
     waiters?.resolve(result);
@@ -615,9 +623,9 @@ class AcpSession {
    * The turn did not end with an answer: the agent refused the prompt, or it ran out of time. It
    * failed, unless nobody can tell what became of it.
    */
-  failTurn(reason: Error, outcome: TurnOutcome = "failed"): void {
+  failTurn(reason: Error, diagnostic: string, outcome: TurnOutcome = "failed"): void {
     this.emit({ kind: "activity", at: Date.now(), detail: `the turn failed: ${reason.message}` });
-    this.settle(outcome);
+    this.settle(outcome, { diagnostic });
     const waiters = this.turnWaiters;
     this.turnWaiters = undefined;
     waiters?.reject(reason);
@@ -690,7 +698,7 @@ class AcpSession {
             this.follow(this.current, cancelledAt);
             return;
           }
-          this.failTurn(overdue);
+          this.failTurn(overdue, "The turn timed out");
         }, this.cancelGraceMs);
       }, this.turnTimeoutMs);
       const waiters: TurnWaiters = {
@@ -745,13 +753,19 @@ class AcpSession {
   promptAnswered(turn: number, outcome: RpcOutcome): void {
     if (turn !== this.current || !this.running) return;
     if (!outcome.ok) {
-      // A prompt the agent answered with an error is not a turn that ended.
-      this.failTurn(outcome.code === undefined ? new Error(outcome.error) : new AgentRefusal(outcome.error, outcome.code, outcome.dispatch));
+      // RPC error text can include provider payloads. Keep only the protocol code in the journal.
+      const reason = outcome.code === undefined
+        ? new Error(outcome.error)
+        : new AgentRefusal(outcome.error, outcome.code, outcome.dispatch);
+      const diagnostic = outcome.code !== undefined
+        ? `ACP rejected the prompt (RPC code ${outcome.code})`
+        : outcome.timedOut ? "ACP did not answer the prompt in time" : "ACP could not deliver the prompt";
+      this.failTurn(reason, diagnostic);
       return;
     }
     if (this.overdue !== undefined) {
       // The answer to a prompt that was cancelled for its time: the turn is over now, and it failed.
-      this.failTurn(this.overdue);
+      this.failTurn(this.overdue, "The turn timed out");
       return;
     }
     const result = isRecord(outcome.result) ? outcome.result : {};
@@ -1579,6 +1593,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
         if (!mine()) return;
         session.failTurn(
           new Error(`the turn status could not be read: ${error instanceof Error ? error.message : String(error)}`),
+          "ACP could not report the status of the turn",
           "unknown",
         );
         return;
@@ -1588,7 +1603,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       // either ("local_session_busy").
       if (status.activeTurn === null) {
         // A turn that was cancelled for its time was not answered: it is over, and it failed.
-        if (cancelled !== undefined) session.failTurn(new Error("the turn did not end in time"));
+        if (cancelled !== undefined) session.failTurn(new Error("the turn did not end in time"), "The turn timed out");
         else session.endTurn({ stopReason: STOP_TURN, text: "", chunks: 0, messages: 0 });
         return;
       }
@@ -1640,7 +1655,9 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     } catch (error) {
       // The input took the line and failed it: the message did not go out, and the turn it began never ran.
       const reason = error instanceof Error ? error.message : String(error);
-      if (session.running && session.current === turn) session.failTurn(new Error(`the prompt could not be written: ${reason}`));
+      if (session.running && session.current === turn) {
+        session.failTurn(new Error(`the prompt could not be written: ${reason}`), "ACP could not write the prompt");
+      }
       throw new InputNotSent(harnessId, "send", reason);
     }
     if (accepted === "slow") {
