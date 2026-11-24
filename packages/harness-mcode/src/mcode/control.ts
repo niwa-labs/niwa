@@ -78,6 +78,7 @@ import {
   TURN_STATUS,
   TURN_RESULT,
   TURN_ID_META,
+  NativeTurnFailure,
   NativeTurnResult,
   TurnStatusResult,
   ncodeMarks,
@@ -777,7 +778,15 @@ class AcpSession {
         }
         return;
       }
-      // RPC error text can include provider payloads. Keep only the protocol code in the journal.
+      if (this.nativeTurnId !== undefined) {
+        const failure = NativeTurnFailure.safeParse(data);
+        if (failure.success && failure.data.turnId === this.nativeTurnId) {
+          const diagnostic = failure.data.reason ?? "Ncode recorded the turn as failed";
+          this.failTurn(new Error(diagnostic), diagnostic);
+          return;
+        }
+      }
+      // Generic RPC error text can include provider payloads. Keep only the protocol code in the journal.
       const reason = outcome.code === undefined
         ? new Error(outcome.error)
         : new AgentRefusal(outcome.error, outcome.code, outcome.dispatch);
@@ -1633,7 +1642,8 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
         return;
       }
       if (result?.status === "failed" || result?.status === "aborted") {
-        const reason = `Ncode recorded the turn as ${result.status}`;
+        const reason = (result.status === "failed" ? result.reason : undefined)
+          ?? `Ncode recorded the turn as ${result.status}`;
         session.failTurn(new Error(reason), reason);
         return;
       }

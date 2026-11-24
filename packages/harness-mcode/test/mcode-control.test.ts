@@ -19,6 +19,7 @@ import { chmod, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promise
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { z } from "zod";
+import { actionName } from "@niwa-labs/core";
 
 import {
   HarnessInstanceRegistry,
@@ -42,7 +43,15 @@ import {
 import { homeNameOfProfile, homeOfProfile } from "../src/mcode/paths.ts";
 import { mcode, mcodeKind } from "../src/mcode/index.ts";
 import { ncode, ncodeKind } from "../src/ncode/index.ts";
-import { eventually, tempDir, live } from "@niwa-labs/testing";
+import {
+  createNiwa,
+  eventually,
+  live,
+  openBoxes,
+  sessions,
+  tempDir,
+  tempHome,
+} from "@niwa-labs/testing";
 import { onSpawn, resolveProfile } from "@niwa-labs/sandbox";
 
 let dir = "";
@@ -312,9 +321,11 @@ for await (const chunk of Bun.stdin.stream()) {
     else if (message.method === "mcode/session/turn_result") {
       appendFileSync(${JSON.stringify(join(dir, "result.log"))}, JSON.stringify(message.params) + "\\n");
       const ready = existsSync(${JSON.stringify(join(dir, "release"))});
+      const failurePath = ${JSON.stringify(join(dir, "failure-reason"))};
       const result = message.params.turnId !== detachedTurnId ? { status: "missing" }
-        : ready ? { status: "completed", answer: JSON.stringify({ word: "recovered" }) }
-        : { status: "pending" };
+        : !ready ? { status: "pending" }
+        : existsSync(failurePath) ? { status: "failed", reason: readFileSync(failurePath, "utf8") }
+        : { status: "completed", answer: JSON.stringify({ word: "recovered" }) };
       send({ jsonrpc: "2.0", id: message.id, result });
     }
     else if (message.method === "mcode/session/steer") {
@@ -380,6 +391,14 @@ for await (const chunk of Bun.stdin.stream()) {
     }
     else if (message.method === "session/prompt") {
       appendFileSync(${JSON.stringify(join(dir, "prompts.log"))}, JSON.stringify(message.params) + "\\n");
+      if (message.params.prompt[0].text.startsWith("fail-native")) {
+        const turnId = message.params._meta["minimax-code/turnId"];
+        const reason = readFileSync(${JSON.stringify(join(dir, "failure-reason"))}, "utf8");
+        send({ jsonrpc: "2.0", id: message.id, error: {
+          code: -32603, message: "Raw RPC details", data: { code: "turn_failed", turnId, reason },
+        } });
+        continue;
+      }
       if (message.params.prompt[0].text.startsWith("detach")) {
         detachedTurnId = message.params._meta["minimax-code/turnId"];
         send({ jsonrpc: "2.0", id: message.id, error: {
@@ -546,6 +565,50 @@ test("Ncode recovers the same detached turn before sending the queued prompt", a
     if (event.kind === "turn-ended" && event.turn === next.turn) break;
   }
   expect((await readFile(promptLog, "utf8")).trim().split("\n")).toHaveLength(2);
+});
+
+test.each(["fail-native", "detach"])("Ncode %s failure reaches the journal through ACP", async (prompt) => {
+  control = await fakeControl({ lineage: "fork", files: ["turn-result"] });
+  const home = await tempHome();
+  const host = createNiwa({ home: home.path });
+  const instance = ncode({ id: "mcode-fake" }).instance;
+  host.use(sessions({ harnesses: [{ instance, control }], sandbox: openBoxes() }));
+  const reason = "terminated: Response body length does not match content-length header";
+  try {
+    await writeFile(join(dir, "failure-reason"), reason);
+    await host.serve();
+    const { session, ref } = await host.call(actionName("session.start"), {
+      harness: "mcode-fake", cwd: dir, prompt: "",
+    }) as { session: string; ref: string };
+    const { handle } = await host.call(actionName("session.turn-send"), { session, message: prompt }) as { handle: object };
+    if (prompt === "detach") {
+      await eventually(() => existsSync(join(dir, "result.log")));
+      expect((await host.records.read()).some((row) => row.type === "session.turn-ended")).toBe(false);
+      await writeFile(join(dir, "release"), "");
+    }
+    expect(await host.call(actionName("session.turn-wait"), { ...handle, timeoutMs: 5000 }))
+      .toEqual({ status: "ended", how: "failed", diagnostic: reason });
+    await expect(host.call(actionName("session.ask"), {
+      session, prompt, schema: { type: "string" },
+    })).rejects.toThrow(reason);
+    await eventually(async () => (await host.records.read()).filter((row) => row.type === "session.turn-ended").length === 2);
+    const records = await host.records.read();
+    expect(records.filter((row) => row.type === "session.turn-ended").map((row) => row.data))
+      .toEqual([1, 2].map((turn) => ({ session: ref, turn, how: "failed", diagnostic: reason })));
+    expect(records.filter((row) => row.type === "session.turn-result").map((row) => row.data))
+      .toEqual([{ session: ref, turn: 1, how: "failed", diagnostic: reason }]);
+
+    if (prompt === "detach") {
+      const prompts = (await readFile(join(dir, "prompts.log"), "utf8")).trim().split("\n");
+      const lookups = (await readFile(join(dir, "result.log"), "utf8")).trim().split("\n");
+      expect(prompts).toHaveLength(2);
+      expect(new Set(lookups.map((line) => JSON.parse(line).turnId)))
+        .toEqual(new Set(prompts.map((line) => JSON.parse(line)._meta["minimax-code/turnId"])));
+    }
+  } finally {
+    await host.close();
+    await home.cleanup();
+  }
 });
 
 test("structured Ncode ask keeps final message deltas together without consulting history", async () => {
