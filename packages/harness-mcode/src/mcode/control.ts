@@ -76,6 +76,9 @@ import {
   SessionToolsResult as SessionToolsResultSchema,
   TOOL_POLICY_META,
   TURN_STATUS,
+  TURN_RESULT,
+  TURN_ID_META,
+  NativeTurnResult,
   TurnStatusResult,
   ncodeMarks,
   refusesSessionMode,
@@ -239,7 +242,7 @@ const STDERR_TAIL_CHARS = 2_000;
 const EXTENSION_META = { [EXTENSIONS_META]: { version: 1, notifications: true } } as const;
 
 /** Whether an initialize reply advertises one of the extension methods (the fork's included). */
-function servesMethod(reply: Record<string, unknown>, method: McodeMethod | typeof TURN_STATUS | typeof SESSION_TOOLS): boolean {
+function servesMethod(reply: Record<string, unknown>, method: McodeMethod | typeof TURN_STATUS | typeof TURN_RESULT | typeof SESSION_TOOLS): boolean {
   const meta = McodeInitializeMeta.safeParse(reply["_meta"]);
   return meta.success && meta.data[EXTENSIONS_META].methods.includes(method);
 }
@@ -414,6 +417,9 @@ class AcpSession {
    * active, whichever client started it.
    */
   statusable = false;
+  nativeTurnId: string | undefined;
+  recoveringNativeTurn = false;
+  recoverDetached: ((turn: number, nativeTurnId: string) => void) | undefined;
   /** Whether the child is gone. */
   ended = false;
   /** Whether a stop was asked for: no more writes. */
@@ -573,6 +579,8 @@ class AcpSession {
 
   beginTurn(turn: number, structured = false): void {
     this.current = turn;
+    this.nativeTurnId = this.recoverDetached ? randomUUID() : undefined;
+    this.recoveringNativeTurn = false;
     this.running = true;
     this.overdue = undefined;
     this.text = "";
@@ -592,9 +600,9 @@ class AcpSession {
   }
 
   /** The turn is over, however it ended: say how, and release those who wait for the idle. */
-  private settle(outcome: TurnOutcome, details: { answer?: string; diagnostic?: string }): void {
+  private settle(outcome: TurnOutcome, details: { answer?: string; diagnostic?: string }, held?: string): void {
     this.running = false;
-    this.held = undefined;
+    this.held = held;
     // The turn is over: nothing it asked is waited for any more.
     this.cancelAsking();
     this.emit({ kind: "turn-ended", turn: this.current, at: Date.now(), outcome, ...details });
@@ -623,9 +631,10 @@ class AcpSession {
    * The turn did not end with an answer: the agent refused the prompt, or it ran out of time. It
    * failed, unless nobody can tell what became of it.
    */
-  failTurn(reason: Error, diagnostic: string, outcome: TurnOutcome = "failed"): void {
+  failTurn(reason: Error, diagnostic: string, outcome: TurnOutcome = "failed", held?: string): void {
     this.emit({ kind: "activity", at: Date.now(), detail: `the turn failed: ${reason.message}` });
-    this.settle(outcome, { diagnostic });
+    if (held !== undefined) this.dropQueue(held);
+    this.settle(outcome, { diagnostic }, held);
     const waiters = this.turnWaiters;
     this.turnWaiters = undefined;
     waiters?.reject(reason);
@@ -634,7 +643,7 @@ class AcpSession {
 
   /** A message that waited becomes the next turn. */
   private drain(): void {
-    if (this.ended || this.stopping) return;
+    if (this.ended || this.stopping || this.held !== undefined) return;
     const next = this.queued.shift();
     if (next === undefined) return;
     this.beginTurn(next.turn, next.structured);
@@ -733,7 +742,11 @@ class AcpSession {
     let failed: { readonly dispatch: Dispatch; readonly error: string } | undefined;
     this.client.send(
       "session/prompt",
-      { sessionId: this.nativeId, prompt: [{ type: "text", text }] },
+      {
+        sessionId: this.nativeId,
+        prompt: [{ type: "text", text }],
+        ...(this.nativeTurnId === undefined ? {} : { _meta: { [TURN_ID_META]: this.nativeTurnId } }),
+      },
       (outcome) => {
         // A line the child's input refused, or failed on, is told before `send` returns.
         if (!outcome.ok && (outcome.dispatch === "unsent" || (outcome.dispatch === "uncertain" && outcome.code === undefined && outcome.timedOut === undefined))) {
@@ -753,6 +766,17 @@ class AcpSession {
   promptAnswered(turn: number, outcome: RpcOutcome): void {
     if (turn !== this.current || !this.running) return;
     if (!outcome.ok) {
+      const data = outcome.data;
+      if (isRecord(data) && data["code"] === "turn_detached" &&
+        this.recoverDetached && this.nativeTurnId !== undefined) {
+        if (data["turnId"] !== this.nativeTurnId) {
+          const reason = "Ncode detached a different turn than the one Niwa sent";
+          this.failTurn(new Error(reason), reason, "unknown", reason);
+        } else {
+          this.recoverDetached(turn, this.nativeTurnId);
+        }
+        return;
+      }
       // RPC error text can include provider payloads. Keep only the protocol code in the journal.
       const reason = outcome.code === undefined
         ? new Error(outcome.error)
@@ -1354,8 +1378,17 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     }
     session.steerable = servesSteer(initialized);
     session.statusable = servesMethod(initialized, TURN_STATUS);
+    if (lineage === "fork" && servesMethod(initialized, TURN_RESULT)) {
+      session.recoverDetached = (turn, nativeTurnId) => void followNativeTurn(session, turn, nativeTurnId);
+    }
     if (session.statusable) {
-      session.follow = (turn, cancelledAt) => void followForeignTurn(session, turn, cancelledAt);
+      session.follow = (turn, cancelledAt) => {
+        if (session.recoverDetached && session.nativeTurnId) {
+          session.recoverDetached(turn, session.nativeTurnId);
+        } else {
+          void followForeignTurn(session, turn, cancelledAt);
+        }
+      };
     }
 
     // An exact tool set rides the fork's own ACP capability: a build that does not advertise
@@ -1554,7 +1587,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     } catch (error) {
       // An agent that advertises the request and cannot answer it is one that cannot say: the
       // resume goes on without it, and nothing is assumed.
-      if (session.ended || session.stopping) throw error;
+      if (session.ended || session.stopping || session.recoverDetached !== undefined) throw error;
       session.emit({
         kind: "activity",
         at: Date.now(),
@@ -1565,7 +1598,52 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     if (status.activeTurn === null) return;
     const turn = session.reserveTurn();
     session.beginTurn(turn);
-    void followForeignTurn(session, turn);
+    if (session.recoverDetached && status.activeTurn.busyReason === "turn") {
+      session.nativeTurnId = status.activeTurn.turnId;
+      session.recoverDetached(turn, status.activeTurn.turnId);
+    } else {
+      session.nativeTurnId = undefined;
+      void followForeignTurn(session, turn);
+    }
+  }
+
+  /** Resolve only the original turn. A failed inspection cannot make the session writable. */
+  async function followNativeTurn(session: AcpSession, turn: number, nativeTurnId: string): Promise<void> {
+    if (session.recoveringNativeTurn) return;
+    session.recoveringNativeTurn = true;
+    const deadline = Date.now() + turnTimeoutMs + cancelGraceMs;
+    const current = () => !session.ended && !session.stopping && session.running && session.current === turn;
+    while (current()) {
+      let result: ReturnType<typeof NativeTurnResult.parse> | undefined;
+      try {
+        result = NativeTurnResult.parse(await request(
+          session, TURN_RESULT, { sessionId: session.nativeId, turnId: nativeTurnId }, "the native turn result",
+        ));
+      } catch {
+        // The query can fail while the original turn still runs.
+      }
+      if (!current()) return;
+      if (result?.status === "completed") {
+        if (session.overdue !== undefined) session.failTurn(session.overdue, "The turn timed out");
+        else if (result.answer === null) {
+          session.failTurn(new Error("Ncode recorded no final answer"), "Ncode recorded no final answer");
+        } else {
+          session.endTurn({ stopReason: STOP_TURN, text: result.answer, chunks: 1, messages: 1 });
+        }
+        return;
+      }
+      if (result?.status === "failed" || result?.status === "aborted") {
+        const reason = `Ncode recorded the turn as ${result.status}`;
+        session.failTurn(new Error(reason), reason);
+        return;
+      }
+      if (Date.now() >= deadline) {
+        const reason = "Ncode did not confirm the result of the original turn";
+        session.failTurn(new Error(reason), reason, "unknown", reason);
+        return;
+      }
+      await sleep(FOREIGN_TURN_POLL_MS);
+    }
   }
 
   /**

@@ -267,6 +267,7 @@ let buffer = "";
 let active;
 let model;
 let structuredPrompt;
+let detachedTurnId;
 const structuredScenario = new URL("structured-scenario", import.meta.url);
 appendFileSync(${JSON.stringify(join(dir, "argv.log"))}, JSON.stringify(process.argv.slice(2)) + "\\n");
 appendFileSync(${JSON.stringify(join(dir, "env.log"))}, JSON.stringify({ mode: process.env.MCODE_SERVER_MODE, id: process.env.NIWA_ID }) + "\\n");
@@ -290,6 +291,7 @@ for await (const chunk of Bun.stdin.stream()) {
         // The file "tools-method" makes the fake a build with the fork's tool policy capability.
         ...(existsSync(${JSON.stringify(join(dir, "tools-method"))}) ? ["mcode/session/tools"] : []),
       ];
+      if (existsSync(${JSON.stringify(join(dir, "turn-result"))})) methods.push("mcode/session/turn_result");
       const meta = methods.length > 0 ? { "minimax-code/extensions": { version: 1, methods, notifications: [] } } : undefined;
       send({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: 1, _meta: meta } });
     }
@@ -306,6 +308,14 @@ for await (const chunk of Bun.stdin.stream()) {
       const busy = existsSync(${JSON.stringify(join(dir, "foreign-turn"))}) || active !== undefined;
       appendFileSync(${JSON.stringify(join(dir, "status.log"))}, (busy ? "busy" : "idle") + "\\n");
       send({ jsonrpc: "2.0", id: message.id, result: { activeTurn: busy ? { turnId: "t0", busyReason: "turn", locallyOwned: true } : null, latestActivity: null, queue: { pendingCount: 0, paused: false } } });
+    }
+    else if (message.method === "mcode/session/turn_result") {
+      appendFileSync(${JSON.stringify(join(dir, "result.log"))}, JSON.stringify(message.params) + "\\n");
+      const ready = existsSync(${JSON.stringify(join(dir, "release"))});
+      const result = message.params.turnId !== detachedTurnId ? { status: "missing" }
+        : ready ? { status: "completed", answer: JSON.stringify({ word: "recovered" }) }
+        : { status: "pending" };
+      send({ jsonrpc: "2.0", id: message.id, result });
     }
     else if (message.method === "mcode/session/steer") {
       // The file "steer-refuse" is what the fork answers a steer it did not deliver: invalid params.
@@ -370,6 +380,13 @@ for await (const chunk of Bun.stdin.stream()) {
     }
     else if (message.method === "session/prompt") {
       appendFileSync(${JSON.stringify(join(dir, "prompts.log"))}, JSON.stringify(message.params) + "\\n");
+      if (message.params.prompt[0].text.startsWith("detach")) {
+        detachedTurnId = message.params._meta["minimax-code/turnId"];
+        send({ jsonrpc: "2.0", id: message.id, error: {
+          code: -32603, message: "Lost stream", data: { code: "turn_detached", turnId: detachedTurnId },
+        } });
+        continue;
+      }
       if (existsSync(structuredScenario)) {
         const scenario = JSON.parse(readFileSync(structuredScenario, "utf8"));
         const update = (text, messageId, sessionUpdate = "agent_message_chunk", sessionId = "fake-1", _meta) =>
@@ -509,6 +526,27 @@ async function fakeControl(options?: {
     ...(options?.turnTimeoutMs === undefined ? {} : { turnTimeoutMs: options.turnTimeoutMs }),
   });
 }
+
+test("Ncode recovers the same detached turn before sending the queued prompt", async () => {
+  control = await fakeControl({ lineage: "fork", files: ["turn-result"] });
+  const { session } = await control.start({ prompt: promptFromText(""), cwd: dir });
+  const ask = control.ask(session, { prompt: promptFromText("detach"), schema: z.object({ word: z.string() }) });
+  const resultLog = join(dir, "result.log");
+  for (let tries = 0; !existsSync(resultLog) && tries < 100; tries++) await Bun.sleep(20);
+  const next = await control.send(session, { prompt: promptFromText("next") });
+  expect(next.status).toBe("queued");
+  const promptLog = join(dir, "prompts.log");
+  const [first] = (await readFile(promptLog, "utf8")).trim().split("\n");
+  const [lookup] = (await readFile(resultLog, "utf8")).trim().split("\n");
+  expect(JSON.parse(lookup!).turnId).toBe(JSON.parse(first!)._meta["minimax-code/turnId"]);
+  const turns = control.life(session);
+  await writeFile(join(dir, "release"), "");
+  expect((await ask).value).toEqual({ word: "recovered" });
+  for await (const event of turns) {
+    if (event.kind === "turn-ended" && event.turn === next.turn) break;
+  }
+  expect((await readFile(promptLog, "utf8")).trim().split("\n")).toHaveLength(2);
+});
 
 test("structured Ncode ask keeps final message deltas together without consulting history", async () => {
   control = await fakeControl({ lineage: "fork" });
