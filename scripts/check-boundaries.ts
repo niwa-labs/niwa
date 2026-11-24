@@ -76,6 +76,7 @@ const NIWA_CORE_GRAPH: Record<string, PackageSpec> = {
   "@niwa-labs/harness": lib({ ...CONTRACTS, "@niwa-labs/sandbox": "*" }),
   "@niwa-labs/acp": lib({ ...CONTRACTS, "@niwa-labs/harness": "*" }),
   "@niwa-labs/harness-claude": lib({ ...KIND_DEPS, "@niwa-labs/acp": "*" }),
+  "@niwa-labs/harness-deepseek": lib({ ...KIND_DEPS, "@niwa-labs/acp": "*" }),
   "@niwa-labs/harness-mcode": lib({ ...KIND_DEPS, "@niwa-labs/acp": "*" }),
   "@niwa-labs/harness-codex": lib(KIND_DEPS),
   "@niwa-labs/harness-pi": lib(KIND_DEPS),

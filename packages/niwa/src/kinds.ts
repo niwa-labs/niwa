@@ -10,6 +10,7 @@
  * - `claude-code` — Claude Code, over the Agent Client Protocol, with an insert side;
  * - `claude-sdk` — the Claude Agent SDK, over the SDK itself;
  * - `codex` — Codex, over `codex app-server`;
+ * - `deepseek` — the DeepSeek Harness, over the Agent Client Protocol;
  * - `mcode` — MiniMax Code (the published build), over the Agent Client Protocol;
  * - `ncode` — the owner's fork of MiniMax Code, over the same protocol and the same files;
  * - `opencode` — OpenCode v2, over its per-session HTTP server through the typed client;
@@ -25,6 +26,9 @@ export type { ClaudeSdkInstanceOptions, ClaudeSdkOptions } from "@niwa-labs/harn
 
 export { CODEX_OPTIONS, codex, codexKind, codexSides } from "@niwa-labs/harness-codex";
 export type { CodexInstanceOptions, CodexOptions, CodexReadingOptions } from "@niwa-labs/harness-codex";
+
+export { DEEPSEEK_OPTIONS, deepseek, deepseekKind, deepseekSides } from "@niwa-labs/harness-deepseek";
+export type { DeepSeekInstanceOptions, DeepSeekOptions } from "@niwa-labs/harness-deepseek";
 
 export { mcode, mcodeKind, mcodeSides } from "@niwa-labs/harness-mcode";
 export type { McodeInstanceOptions, McodeOptions, McodeReadingOptions } from "@niwa-labs/harness-mcode";

@@ -207,6 +207,20 @@
         "json-schema-to-zod": "2.8.1",
       },
     },
+    "packages/harness-deepseek": {
+      "name": "@niwa-labs/harness-deepseek",
+      "version": "0.1.0",
+      "dependencies": {
+        "@niwa-labs/acp": "workspace:*",
+        "@niwa-labs/core": "workspace:*",
+        "@niwa-labs/harness": "workspace:*",
+        "@niwa-labs/sandbox": "workspace:*",
+        "zod": "^4.6.7",
+      },
+      "devDependencies": {
+        "@niwa-labs/testing": "workspace:*",
+      },
+    },
     "packages/harness-mcode": {
       "name": "@niwa-labs/harness-mcode",
       "version": "0.1.0",
@@ -351,6 +365,7 @@
         "@niwa-labs/harness": "workspace:*",
         "@niwa-labs/harness-claude": "workspace:*",
         "@niwa-labs/harness-codex": "workspace:*",
+        "@niwa-labs/harness-deepseek": "workspace:*",
         "@niwa-labs/harness-mcode": "workspace:*",
         "@niwa-labs/harness-opencode": "workspace:*",
         "@niwa-labs/harness-pi": "workspace:*",
@@ -935,6 +950,8 @@
     "@niwa-labs/harness-claude": ["@niwa-labs/harness-claude@workspace:packages/harness-claude"],
 
     "@niwa-labs/harness-codex": ["@niwa-labs/harness-codex@workspace:packages/harness-codex"],
+
+    "@niwa-labs/harness-deepseek": ["@niwa-labs/harness-deepseek@workspace:packages/harness-deepseek"],
 
     "@niwa-labs/harness-mcode": ["@niwa-labs/harness-mcode@workspace:packages/harness-mcode"],
 

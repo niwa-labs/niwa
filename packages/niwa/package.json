@@ -27,6 +27,7 @@
     "@niwa-labs/harness": "workspace:*",
     "@niwa-labs/harness-claude": "workspace:*",
     "@niwa-labs/harness-codex": "workspace:*",
+    "@niwa-labs/harness-deepseek": "workspace:*",
     "@niwa-labs/harness-mcode": "workspace:*",
     "@niwa-labs/harness-opencode": "workspace:*",
     "@niwa-labs/harness-pi": "workspace:*",
