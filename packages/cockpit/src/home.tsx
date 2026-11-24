@@ -8,7 +8,7 @@ import {
   type HomeTileProps,
   type RegisteredContribution,
 } from "@niwa-labs/cockpit-sdk";
-import { useState, useCallback, type ReactNode } from "react";
+import { useState, useCallback, useLayoutEffect, useRef, type ReactNode } from "react";
 
 type Part = RegisteredContribution<HomeTileProps>;
 function HomeTile({
@@ -36,6 +36,27 @@ export function Home({ project = "", panel }: {
   const main = useSlot("home.main");
   const side = useSlot("home.tile");
   const navigate = useNavigate();
+  const panelRef = useRef<HTMLElement>(null);
+  const panelAddress = panel?.address;
+  useLayoutEffect(() => {
+    const aside = panelRef.current;
+    if (!panelAddress || !aside) return;
+    const fitPanel = () => {
+      const top = Math.max(0, aside.getBoundingClientRect().top);
+      aside.style.setProperty("--desk-panel-top", top + "px");
+    };
+    fitPanel();
+    const layout = new ResizeObserver(fitPanel);
+    if (aside.parentElement) layout.observe(aside.parentElement);
+    window.addEventListener("scroll", fitPanel, { passive: true });
+    window.addEventListener("resize", fitPanel);
+    return () => {
+      layout.disconnect();
+      window.removeEventListener("scroll", fitPanel);
+      window.removeEventListener("resize", fitPanel);
+      aside.style.removeProperty("--desk-panel-top");
+    };
+  }, [panelAddress]);
   const [sources, setSources] = useState<Record<string, readonly string[]>>({});
   const { seq } = useStreamStatus();
   const report = useCallback((key: string, dirs: readonly string[]) => {
@@ -74,7 +95,7 @@ export function Home({ project = "", panel }: {
           ))}
         </div>
         {(side.length > 0 || panel) && (
-          <aside aria-label={panel?.title ?? "Сводка"} className={panel ? "desk-home-chat" : undefined}>
+          <aside ref={panelRef} aria-label={panel?.title ?? "Сводка"} className={panel ? "desk-home-chat" : undefined}>
             <div hidden={panel !== undefined}>
               {side.map((part) => (
                 <HomeTile key={part.plugin + "/" + part.key} place="home.tile" part={part} project={project} report={report} />

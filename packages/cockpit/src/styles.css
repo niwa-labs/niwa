@@ -149,13 +149,15 @@
   min-width: 0;
 }
 .desk-home-chat {
+  --desk-panel-height: max(0px, calc(100dvh - var(--desk-panel-top, 5rem) - 1rem));
   position: sticky;
   top: 5rem;
   align-self: start;
   display: flex;
   flex-direction: column;
-  height: calc(100dvh - 6rem);
-  min-height: 20rem;
+  height: var(--desk-panel-height);
+  min-height: 0;
+  overflow: auto;
 }
 .desk-home-detail {
   min-height: 0;
@@ -169,7 +171,7 @@
   .desk-home-chat {
     position: static;
     grid-row: 1;
-    height: min(70dvh, 40rem);
+    height: min(70dvh, 40rem, var(--desk-panel-height));
   }
 }
 .desk-page :is(small, dt),

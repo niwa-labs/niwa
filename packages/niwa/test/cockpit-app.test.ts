@@ -199,6 +199,7 @@ run("the cockpit app in a browser", () => {
     const page = await open();
     const id = "s-123abc";
     try {
+      await page.setViewportSize({ width: 1100, height: 540 });
       await page.route("**/api/call", async (route) => {
         const { action, input } = route.request().postDataJSON();
         if (action === "session.list") {
@@ -207,7 +208,10 @@ run("the cockpit app in a browser", () => {
           ] } });
         } else if (action === "session.read" && input.session === id) {
           const text = JSON.stringify({ answer: "Ответ из сессии\n\n- Проверки прошли" });
-          await route.fulfill({ json: { records: [{ kind: "assistant", text }] } });
+          await route.fulfill({ json: { records: [
+            { kind: "assistant", text },
+            { kind: "assistant", text: "\n\n" + "Длинный ответ в боковой панели.\n\n".repeat(45) },
+          ] } });
         } else if (action === "session.get" && input.id === id) {
           await route.fulfill({ json: { state: "running" } });
         } else {
@@ -229,6 +233,15 @@ run("the cockpit app in a browser", () => {
       expect(current.pathname).toBe("/");
       expect(current.searchParams.get("project")).toBe("/work/alpha");
       expect((await sidebar.boundingBox())!.x).toBeGreaterThan((await runs.boundingBox())!.x);
+      for (const height of [540, 460]) {
+        await page.setViewportSize({ width: 1100, height });
+        await page.waitForFunction(() => {
+          const panel = document.querySelector(".desk-home-chat");
+          const log = panel?.querySelector('[role="log"]');
+          return panel && log && panel.getBoundingClientRect().bottom <= window.innerHeight &&
+            log.getBoundingClientRect().bottom <= window.innerHeight && log.scrollHeight > log.clientHeight;
+        });
+      }
       await sidebar.getByRole("button", { name: "К сводке" }).click();
       await session.waitFor();
       expect(new URL(page.url()).searchParams.has("panel")).toBe(false);
