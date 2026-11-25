@@ -1,4 +1,4 @@
-import { AccessGranted, principalOf, recordId, recordTypeName, runIdOfPrincipal } from "@niwa-labs/core";
+import { AccessGranted, OWNER, OWNER_GRANT_ID, principalOf, recordId, recordTypeName, runIdOfPrincipal } from "@niwa-labs/core";
 import type { JournalReader, Principal, StoredRecord } from "@niwa-labs/core";
 import { z } from "zod";
 
@@ -50,6 +50,7 @@ export function plainWorkflow(journal: JournalReader, principal: Principal): boo
 
     const parent = grant === undefined ? undefined : AccessGranted.schema.parse(grant.data).parent;
     if (parent === undefined) return true;
+    if (parent.grant === OWNER_GRANT_ID && parent.principal.kind === OWNER.kind && parent.principal.id === OWNER.id) return true;
     principal = parent.principal;
     grant = journal.get(recordId(parent.grant));
     if (grant === undefined || !isGrantOf(grant, principal)) return false;

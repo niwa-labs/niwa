@@ -20,7 +20,7 @@ import { harnessId, machineId } from "@niwa-labs/harness";
 import type { Harness, LifeEvent, SessionControl, SessionId, StartOptions } from "@niwa-labs/harness";
 import { onSpawn, spawnAgent, useSandbox } from "@niwa-labs/sandbox";
 import { SessionBoxManifest, SessionMarked, SessionStarted, SessionStartReserved, sessionStart } from "@niwa-labs/sessions/records";
-import { createNiwa, sessions, eventually, openBoxes, tempHome, unconfined } from "@niwa-labs/testing";
+import { connectAsOwner, createNiwa, sessions, eventually, openBoxes, tempHome, unconfined } from "@niwa-labs/testing";
 import type { Host } from "@niwa-labs/testing";
 import { RunFinished, workflow, workflowCheck, workflowRegister, workflowStart } from "../src/index.ts";
 import type { RunStatus } from "../src/status.ts";
@@ -178,7 +178,9 @@ test("child session and standalone ask require both plain workflow isolation and
       '});',
     ]);
 
-    const plain = await host.call(workflowStart, { file: await script("plain", true, true), box: false, wait: true, timeoutMs: 20_000 });
+    const owner = await connectAsOwner(home);
+    const plain = await owner.call(workflowStart, { file: await script("plain", true, true), box: false, wait: true, timeoutMs: 20_000 })
+      .finally(() => owner.close());
     expect(plain.outcome).toEqual({ status: "done", result: ["closed", "answer"] });
     expect(launches).toEqual([undefined, undefined]);
     for (const options of asked) {
