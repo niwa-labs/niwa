@@ -1093,8 +1093,8 @@ export function workflow(opts: WorkflowOptions = {}) {
         stopRun(run);
         // The agents it started are not left working for nobody.
         for (const session of sessionsOf(journal(), facts.invocations)) {
-          await ctx.step.outcome(sessionInterrupt, { session });
-          await ctx.step.outcome(sessionEnd, { session, reason: `the run ${run} that started it was cancelled` });
+          await ctx.step.outcome(sessionInterrupt, { session, workflowCleanup: true });
+          await ctx.step.outcome(sessionEnd, { session, reason: `the run ${run} that started it was cancelled`, workflowCleanup: true });
         }
         // What the run asked is not left open: the owner is not asked about a run that ended, and a
         // session that was asked through a request is no longer waited for. The cancel is made as the
@@ -1144,7 +1144,7 @@ export function workflow(opts: WorkflowOptions = {}) {
           const reason = input.reason ?? "stopped by the owner";
           await ctx.step(CANCEL_STEPS_ACTION, { invocation: latest.invocation, prefixes: [at], ...(except.length === 0 ? {} : { except }), reason });
           const held = heldBy(journal(), latest.invocation, [at], except);
-          for (const session of held.sessions) await ctx.step.outcome(sessionEnd, { session, reason });
+          for (const session of held.sessions) await ctx.step.outcome(sessionEnd, { session, reason, workflowCleanup: true });
           for (const mark of held.marks) await ctx.step.outcome(actionName("access.grant.close"), { principal: principalOf("session", mark), reason });
           for (const child of held.children) await cancelTree(child, ctx);
           return { run, finished: false };

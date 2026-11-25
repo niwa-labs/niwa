@@ -20,6 +20,7 @@ import type { BoxAccess, SandboxHost } from "@niwa-labs/sandbox";
 import { boxRules, proc } from "@niwa-labs/proc";
 import { requests } from "@niwa-labs/requests";
 import { insertPlugin, sessions } from "@niwa-labs/sessions";
+import type { EnvironmentContextOptions } from "@niwa-labs/sessions";
 import { tasks } from "@niwa-labs/tasks";
 import { timers } from "@niwa-labs/timer";
 import { workflow } from "@niwa-labs/workflow";
@@ -49,6 +50,8 @@ export interface DefaultCompositionOptions {
   readonly box?: { readonly sessions?: BoxAccess; readonly proc?: BoxAccess };
   /** The agents of the host, the harness of each role and the default agent of `niwa agent attach`. */
   readonly agents?: AgentOptions;
+  /** Enable the sessions launch environment context for this host. */
+  readonly environmentContext?: EnvironmentContextOptions;
   readonly git?: GitOptions;
   readonly workflow?: WorkflowOptions;
   /**
@@ -69,6 +72,7 @@ export function defaultComposition(options: DefaultCompositionOptions): Plugin[]
   const client = process.env.NIWA_CLIENT_BIN;
   const made = sessions({
     harnesses: options.harnesses,
+    environmentContext: options.environmentContext,
     sandbox: boxes,
     worktreeFor: registeredWorktree,
     ...(options.box?.sessions === undefined ? {} : { box: options.box.sessions }),

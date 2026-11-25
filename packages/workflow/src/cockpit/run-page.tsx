@@ -69,6 +69,46 @@ function RunSessions({ sessions }: { sessions: Inspection["sessions"] }) {
   );
 }
 
+const CAUSES: Record<NonNullable<Inspection["diagnosis"]>["cause"], string> = {
+  queued: "Ожидает запуска",
+  running: "Выполняется",
+  waiting: "Ожидает события",
+  "waiting-for-owner": "Ожидает ответа на запрос",
+  held: "Запись приостановлена",
+  "manual-pause": "Пауза по запросу",
+  deadline: "Истёк срок выполнения",
+  "handler-version-unavailable": "Версия обработчика недоступна",
+  "replay-mismatch": "Журнал расходится с исполняемым кодом",
+  "step-failed": "Шаг завершился ошибкой",
+  "step-denied": "Шагу отказано в доступе",
+  "step-outcome-unknown": "Исход шага неизвестен",
+  "workflow-paused": "Сценарий приостановлен",
+  "handler-paused": "Обработчик приостановлен",
+  completed: "Завершён",
+  failed: "Завершён с ошибкой",
+  cancelled: "Отменён",
+};
+
+function RunDiagnosis({ diagnosis }: { diagnosis: Inspection["diagnosis"] }) {
+  if (diagnosis === undefined) return null;
+  return (
+    <section aria-label="Диагностика запуска" className="rounded-lg border p-3 text-sm">
+      <h3 className="font-semibold">{CAUSES[diagnosis.cause]}</h3>
+      {diagnosis.reason && <p>{diagnosis.reason}</p>}
+      {diagnosis.step && <p>{diagnosis.step.action} · {diagnosis.step.key} {diagnosis.step.error}</p>}
+      <PageLink to={"/journal?record=" + encodeURIComponent(diagnosis.record)}>Запись в журнале</PageLink>
+      {diagnosis.uncertainEffects.length > 0 && (
+        <details>
+          <summary>Действия с неопределённым эффектом ({diagnosis.uncertainEffects.length})</summary>
+          <ul>{diagnosis.uncertainEffects.map(({ key, action, record }) =>
+            <li key={record}><PageLink to={"/journal?record=" + encodeURIComponent(record)}>{action} · {key}</PageLink></li>
+          )}</ul>
+        </details>
+      )}
+    </section>
+  );
+}
+
 export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId">) {
   const run = params.runId;
   const viewer = useViewer();
@@ -114,6 +154,7 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
       <InspectedTrack key={run} inspection={inspection.data} detail={!inHomePanel} chronological={inHomePanel} />
       {status.outcome?.status === "done" && status.outcome.result !== undefined && <details open><summary>Результат</summary><DataValue value={status.outcome.result}/></details>}
       {viewer.owner && origin.sourceSeq && <a className="text-sm underline" target="_blank" rel="noreferrer" href={"/api/source?seq=" + origin.sourceSeq}>Открыть исходник этого запуска ↗</a>}
+      <RunDiagnosis diagnosis={inspection.data.diagnosis} />
       <details className="nw-plan-controls"><summary>Управление фазами и шагами</summary>
       <PhasePlan
         phases={phases}

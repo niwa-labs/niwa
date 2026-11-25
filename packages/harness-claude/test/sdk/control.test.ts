@@ -381,6 +381,30 @@ test("the effort of the instance is the default of a session that names none", a
   }
 });
 
+test("trusted launch instructions append to the preset through start, ask and cold resume", async () => {
+  const fake = fakeSdkQuery();
+  const harness = harnessId("claude-sdk-context");
+  const control = new ClaudeSdkControl({ harness, query: fake.query });
+  const cold = new ClaudeSdkControl({ harness, query: fake.query });
+  const systemAppend = "Trusted launch instructions";
+  const systemPrompt = { type: "preset", preset: "claude_code", append: systemAppend };
+  try {
+    const { session: id } = await control.start({ prompt: promptFromText("An ordinary task"), systemAppend });
+    expect(fake.asked().at(-1)?.systemPrompt).toEqual(systemPrompt);
+    await control.ask(id, { schema: z.string(), prompt: promptFromText("Ordinary question") });
+    expect(fake.asked().at(-1)?.systemPrompt).toEqual(systemPrompt);
+    await control.close(id);
+    await control.resume(id, { systemAppend: undefined, prompt: promptFromText("Without the earlier instructions") });
+    expect(fake.asked().at(-1)?.systemPrompt).toBeUndefined();
+    await control.dispose();
+    await cold.resume(id, { systemAppend, prompt: promptFromText("Follow up") });
+    expect(fake.asked().at(-1)?.systemPrompt).toEqual(systemPrompt);
+  } finally {
+    await control.dispose();
+    await cold.dispose();
+  }
+});
+
 test("a working mode is the SDK's permission mode: ask is default, auto is auto, full is bypassPermissions; only full runs without asking", async () => {
   const fake = fakeSdkQuery();
   const control = new ClaudeSdkControl({ harness: harnessId("claude-sdk-fake"), query: fake.query });

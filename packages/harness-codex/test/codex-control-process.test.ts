@@ -96,7 +96,7 @@ process.stdin.on("data", (chunk) => {
     }
     if (frame.method === "initialize") send({ id: frame.id, result: {} });
     else if (frame.method === "thread/start") send({ id: frame.id, result: { thread: { id: "${THREAD}" }, model: process.env.FAKE_MODEL } });
-    else if (frame.method === "thread/resume") send({ id: frame.id, result: { thread: { id: frame.params.threadId }, model: process.env.FAKE_MODEL } });
+    else if (frame.method === "thread/resume") send({ id: frame.id, result: { thread: { id: frame.params.threadId, status: process.env.FAKE_THREAD_STATUS ? { type: process.env.FAKE_THREAD_STATUS } : undefined }, model: process.env.FAKE_MODEL } });
     else if (frame.method === "turn/start") {
       if (mode === "die") process.exit(1);
       if (mode === "refuse-first" && !refused) {
@@ -614,6 +614,25 @@ test("an ask is answered by the end of its own turn, not by the end of another",
 
 /** A session this control side does not hold, named by its thread. */
 const cold = sessionId(HarnessIdSchema.parse("codex-fake"), "99999999-2222-3333-4444-555555555555");
+
+test("a new owner attaches a saved Codex thread only after an idle response", async () => {
+  const codex = control();
+  try {
+    process.env.FAKE_THREAD_STATUS = "active";
+    await expect(codex.attachIdle!(cold, {})).rejects.toThrow("confirmed idle");
+    expect(await codex.state(cold)).toBe("unknown");
+
+    process.env.FAKE_THREAD_STATUS = "idle";
+    await codex.attachIdle!(cold, {});
+    expect(await codex.state(cold)).toBe("idle");
+    await expect(codex.attachIdle!(cold, {})).rejects.toThrow("already has a process");
+    expect((await requests()).filter(frame => frame.method === "thread/resume").map(frame => frame.params.threadId))
+      .toEqual([cold.native, cold.native]);
+    expect(await startedTurns()).toEqual([]);
+  } finally {
+    delete process.env.FAKE_THREAD_STATUS;
+  }
+});
 
 test("resumes of one thread that overlap share one process, so the thread has one writer", async () => {
   process.env.FAKE_MODE = "hold";

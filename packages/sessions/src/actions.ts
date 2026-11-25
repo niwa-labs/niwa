@@ -407,14 +407,14 @@ export const sessionAskAndWait = actionRef("session.ask-and-wait", {
 
 export const sessionInterrupt = actionRef("session.interrupt", {
   description: "Interrupts the running turn of a session. It happens only on an explicit request, and only where the harness declares it can.",
-  input: z.object({ session: SessionRefInput }),
+  input: z.object({ session: SessionRefInput, workflowCleanup: z.boolean().optional() }),
   output: z.object({ interrupted: z.boolean() }),
 });
 
 export const sessionEnd = actionRef("session.end", {
   description:
     "Ends a session: a turn it runs is interrupted where the harness can, its process is let go where the harness holds one, and its end is written with the reason. A session that already ended is left as it is.",
-  input: z.object({ session: SessionRefInput, reason: z.string().min(1) }),
+  input: z.object({ session: SessionRefInput, reason: z.string().min(1), mark: z.string().optional(), workflowCleanup: z.boolean().optional() }),
   output: z.object({ ended: z.boolean() }),
 });
 

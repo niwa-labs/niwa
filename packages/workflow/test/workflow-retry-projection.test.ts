@@ -10,7 +10,7 @@ import { WAIT_NAME } from "../src/bridge.ts";
 import { PhaseEntered, RunFinished, RunId, RunRequested, RunStarted, StepPhase } from "../src/records.ts";
 import { runEntry, statusOf } from "../src/status.ts";
 
-function fixture() {
+function fixture(start = true) {
   const run = RunId.parse("run-58a60f");
   let invocation = "workflow/fixture";
   const records: StoredRecord[] = [];
@@ -34,7 +34,7 @@ function fixture() {
   const file = "example.js";
   const phases = [{ title: "agent" }, { title: "parallel wait" }];
   add(RunRequested.name, { run, file, args: {}, phases });
-  add(RunStarted.name, { run, file, args: {}, phases });
+  if (start) add(RunStarted.name, { run, file, args: {}, phases });
   const agent = "p1.0.label:ask";
   const parallel = "p1.1.label:event";
   add(PhaseEntered.name, { run, branch: "p1.0", phase: "agent" });
@@ -44,7 +44,7 @@ function fixture() {
   function intent(key: string, action: string, input: unknown, attempt = 1) {
     const operationId = invocation + "/" + key + (attempt === 1 ? "" : "#" + attempt);
     const base = invocation + "/step/" + key + (attempt === 1 ? "" : "/attempt/" + attempt);
-    add(CORE_TYPES.stepIntent, { key, action, input, operationId }, base + "/intent");
+    add(CORE_TYPES.stepIntent, { key, action, input, operationId, ...(action === "test.write" ? { effect: "write" } : {}) }, base + "/intent");
     return {
       session: (id: string) => add(SessionStarted.name, { run, id, session: "codex-sol native-" + id }, operationId + "/emit/1"),
       end: (status: string, value?: unknown) => add(CORE_TYPES.stepOutcome, { key, outcome: { status, value } }, base + "/outcome"),
@@ -58,15 +58,41 @@ function fixture() {
     launch.end("completed");
     return owner;
   }
-  function restart() {
-    invocation = "workflow/restart";
-    add(RunRequested.name, { run, file, args: {}, phases });
+  function restart(execution?: string) {
+    invocation = "workflow/" + (execution ?? "restart");
+    add(RunRequested.name, { run, file, args: {}, phases, execution });
     add(RunStarted.name, { run, file, args: {}, phases });
     add(PhaseEntered.name, { run, branch: "p1.0", phase: "agent" });
     add(StepPhase.name, { run, key: agent, phase: "agent" });
   }
   return { run, journal, add, intent, startAgent, agent, parallel, restart };
 }
+
+test("inspection explains kernel refusal before the workflow callback starts", () => {
+  const { run, journal, add } = fixture(false);
+  const requested = journal.find({ type: RunRequested.name }).at(-1)!;
+  const invocation = "inv:workflow/workflow.run.requested:" + requested.id;
+  add(CORE_TYPES.invocationAdmitted, { invocation, handler: "workflow/workflow.run.requested", record: requested.id }, invocation);
+  add(CORE_TYPES.invocationState, { invocation, state: "paused", reason: "plugin version unavailable: fixture" }, "kernel-refusal");
+  expect(inspectRun(journal, run)?.diagnosis).toMatchObject({
+    cause: "handler-version-unavailable", invocation, record: "kernel-refusal",
+  });
+  add(CORE_TYPES.invocationState, { invocation, state: "done", reason: "cancelled" }, "kernel-cancel");
+  const cancelled = inspectRun(journal, run);
+  expect(cancelled?.diagnosis).toMatchObject({ cause: "cancelled", record: "kernel-cancel" });
+  expect(cancelled?.origin.finishedAt).toBe(cancelled?.observedAt);
+});
+
+test("unknown writes retain the execution that first attempted them across revisions", () => {
+  const { run, journal, intent, restart } = fixture();
+  restart("second-execution");
+  intent("publish", "test.write", {}).end("unknown");
+  restart("third-execution");
+  expect(inspectRun(journal, run)?.diagnosis).toMatchObject({
+    execution: "third-execution",
+    uncertainEffects: [{ execution: "second-execution", action: "test.write", key: "publish", reason: "unknown" }],
+  });
+});
 
 test("retry keeps both session attempts and ignores a still-open wait owned by the unknown attempt", () => {
   const { run, journal, add, intent, startAgent, agent, parallel } = fixture();

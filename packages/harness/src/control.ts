@@ -318,6 +318,8 @@ export const DEFAULT_TURN_TIMEOUT_MS = 6 * 60 * 60 * 1000;
  * kind the session is of, checked by niwa before the start: a control side reads its own block.
  */
 export interface StartOptions {
+  /** Host-authorized system sections, independent of the caller's prompt. */
+  readonly systemAppend?: string;
   /** The options block of the session's kind (`{ claude: { advisor: false } }`), checked by niwa before the start. */
   readonly blocks?: OptionBlocks;
   /**
@@ -361,6 +363,8 @@ export interface StartOptions {
  * process that is launched again is launched as the first one was.
  */
 export interface ResumeOptions {
+  /** Host-authorized append for a cold launch. A live process keeps its instructions. */
+  readonly systemAppend?: string;
   /** The options block the session was started with, by name. */
   readonly blocks?: OptionBlocks;
   /** The mode the session was started in, for a process that is launched again: a session keeps its mode. */
@@ -402,6 +406,13 @@ export interface StartedSession {
 
 /** An operation the harness cannot do is refused by name, never emulated (capabilities.ts). */
 export interface SessionControl {
+  /** Instruction channels this adapter can install and the point at which it can name a session. */
+  readonly contextChannels?: {
+    readonly turnContext: boolean;
+    readonly emptyStart: boolean;
+    readonly systemAppend?: { readonly start: boolean; readonly coldResume: boolean };
+  };
+
   /**
    * Starts a session. Until the harness names it there is no session, only a start in progress
    * whose result is that id.
@@ -416,6 +427,13 @@ export interface SessionControl {
   start(options: StartOptions): Promise<StartedSession>;
 
   resume(id: SessionId, options?: ResumeOptions): Promise<void>;
+
+  /**
+   * Attach the exact saved session in a fresh process with new launch authority.
+   * Refuse live writers and unconfirmed idle state. Send no prompt and release
+   * any new process on failure. Only sides that can prove these conditions implement it.
+   */
+  attachIdle?(id: SessionId, options: Omit<ResumeOptions, "prompt">): Promise<void>;
 
   /**
    * Sends into a session and says what happened to the message. A send that fails says how far the

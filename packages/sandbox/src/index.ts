@@ -55,6 +55,7 @@ export {
   homePath,
   onBoxManifest,
   onSpawn,
+  prepareBox,
   requireBox,
   sandboxOf,
   spawnAgent,

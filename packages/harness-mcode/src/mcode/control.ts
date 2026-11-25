@@ -1352,6 +1352,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     existing: string | undefined,
     servers: readonly McpServerSpec[] | undefined,
     tools?: ToolsMode,
+    requireIdle = false,
   ): Promise<string> {
     const initialized = await request(
       session,
@@ -1378,6 +1379,9 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     }
     session.steerable = servesSteer(initialized);
     session.statusable = servesMethod(initialized, TURN_STATUS);
+    if (requireIdle && !session.statusable) {
+      throw unavailable("resume", "the exact native session could not be confirmed idle");
+    }
     if (lineage === "fork" && servesMethod(initialized, TURN_RESULT)) {
       session.recoverDetached = (turn, nativeTurnId) => void followNativeTurn(session, turn, nativeTurnId);
     }
@@ -1431,6 +1435,8 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       throw new Error("the agent named another session than the one that was resumed");
     }
     session.named(reported);
+    // Establish idle before issuing config changes to the loaded conversation.
+    if (requireIdle) await confirmIdle(session);
     session.toolAllow = toolAllow;
     if (existing !== undefined && toolAllow === undefined && lineage === "fork" && servesMethod(initialized, SESSION_TOOLS)) {
       const listing = SessionToolsResultSchema.parse(
@@ -1577,6 +1583,13 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
   /** The fork's `turn_status` of a session; a reply not of the shape fails like a refusal. */
   async function turnStatus(session: AcpSession): Promise<TurnStatus> {
     return TurnStatusResult.parse(await request(session, TURN_STATUS, { sessionId: session.nativeId }, "the turn status"));
+  }
+
+  async function confirmIdle(session: AcpSession): Promise<void> {
+    const status = await turnStatus(session);
+    if (status.activeTurn !== null || status.queue.pendingCount > 0 || status.queue.paused) {
+      throw unavailable("resume", "the exact native session could not be confirmed idle");
+    }
   }
 
   async function adoptActiveTurn(session: AcpSession): Promise<void> {
@@ -1834,6 +1847,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     resumeOptions: ResumeOptions | undefined,
     lastCwd: string | undefined,
     text: string,
+    requireIdle = false,
   ): Promise<void> {
     const mode = modeOf(resumeOptions?.mode, options.mode, MCODE_LAUNCH);
     requireLaunch(harnessId, MCODE_LAUNCH, { mode });
@@ -1856,15 +1870,16 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     const fresh = await startProcess("resume", resumeOptions?.cwd ?? lastCwd ?? process.cwd(), plan);
     fresh.reverse = resumeOptions?.reverse;
     try {
-      const nativeId = await handshake(fresh, resumeOptions?.model ?? defaultModel, defaultEffort, mode, id.native, resumeOptions?.servers, tools);
+      const nativeId = await handshake(fresh, resumeOptions?.model ?? defaultModel, defaultEffort, mode, id.native, resumeOptions?.servers, tools, requireIdle);
       if (typeof tools === "object") await verifyToolPolicyHeld(fresh, tools.allow, "resume", resumeOptions?.servers);
       // The session may still have a turn running: the one that was cut off with the process
       // that sent it. What comes next waits behind it.
-      await adoptActiveTurn(fresh);
+      if (requireIdle) await confirmIdle(fresh);
+      else await adoptActiveTurn(fresh);
       sessions.set(nativeId, fresh);
       if (text.length > 0) await turnOn(fresh, text, "resume");
     } catch (error) {
-      await stopSession(fresh);
+      await stopSession(fresh, !requireIdle);
       throw refusal("resume", error);
     }
   }
@@ -1872,6 +1887,22 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
   // -- the control side -----------------------------------------------------
 
   return {
+    contextChannels: { turnContext: true, emptyStart: true },
+    ...(lineage !== "fork" ? {} : {
+      async attachIdle(id: SessionId, plan: Omit<ResumeOptions, "prompt">): Promise<void> {
+        if (disposed || sessions.has(id.native) || resuming.has(id.native)) {
+          throw unavailable("resume", "the session already has a process or a launch");
+        }
+        checkTools("resume", plan.visible, plan.tools);
+        const work = resumeCold(id, plan, undefined, "", true);
+        resuming.set(id.native, work);
+        try {
+          await work;
+        } finally {
+          if (resuming.get(id.native) === work) resuming.delete(id.native);
+        }
+      },
+    }),
     async start(startOptions: StartOptions): Promise<StartedSession> {
       if (disposed) throw unavailable("start", "the control side is closed");
       checkTools("start", startOptions.visible, startOptions.tools);
@@ -2081,14 +2112,14 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
   };
 
   /** Stop one child: an in-protocol cancel, then SIGTERM to the group, then SIGKILL. */
-  async function stopSession(session: AcpSession): Promise<void> {
+  async function stopSession(session: AcpSession, cancelTurn = true): Promise<void> {
     owned.delete(session);
     forget(session);
     const child = session.child;
     const gone = (): boolean => child.exitCode !== null || child.signalCode !== null;
     if (!gone() && !session.stopping) {
       // The polite way first, while writes still go out: the agent stops the turn itself.
-      if (session.nativeId !== "") session.notify("session/cancel", { sessionId: session.nativeId });
+      if (cancelTurn && session.nativeId !== "") session.notify("session/cancel", { sessionId: session.nativeId });
       session.stopping = true;
     }
     // Everyone waiting is released now: a stop does not leave a call hanging.

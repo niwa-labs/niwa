@@ -73,7 +73,7 @@ import { MessageStream } from "./stream.ts";
  * its box, its servers, its directory, its tool switches and its effort. A question over the
  * session and a process launched again are given the same.
  */
-type ProcessPlan = Pick<StartOptions, "env" | "tools" | "box" | "reverse" | "servers" | "cwd" | "visible"> & {
+type ProcessPlan = Pick<StartOptions, "systemAppend" | "env" | "tools" | "box" | "reverse" | "servers" | "cwd" | "visible"> & {
   readonly mode: SessionMode;
   readonly claude: ClaudeOptions;
   readonly effort: string | undefined;
@@ -457,6 +457,8 @@ class LiveSession {
 
 /** The control side of the Claude Agent SDK. */
 export class ClaudeSdkControl implements SessionControl {
+  readonly contextChannels = { turnContext: true, emptyStart: false, systemAppend: { start: true, coldResume: true } };
+
   readonly #harness: HarnessId;
   readonly #model: string | undefined;
   readonly #effort: string | undefined;
@@ -529,6 +531,7 @@ export class ClaudeSdkControl implements SessionControl {
     requireLaunch(this.#harness, CLAUDE_SDK_LAUNCH, { model, effort, mode });
     await requireBox(options.box);
     const plan: ProcessPlan = {
+      systemAppend: options.systemAppend,
       env: options.env,
       tools: options.tools,
       box: options.box,
@@ -799,6 +802,7 @@ export class ClaudeSdkControl implements SessionControl {
 
   /** The options of the SDK, built from what the caller asked for. */
   #sdkOptions(model: string | undefined, system: string, plan: ProcessPlan): ProcessSdkOptions {
+    const append = [system, plan.systemAppend].filter(Boolean).join("\n\n");
     const claude = claudeEnv(plan.claude);
     const home = claudeHomeEnv(this.#home);
     const env = Object.keys(home).length === 0 && Object.keys(claude).length === 0 ? plan.env : { ...home, ...plan.env, ...claude };
@@ -818,9 +822,9 @@ export class ClaudeSdkControl implements SessionControl {
       // The process is born in the funnel, like every other.
       spawnClaudeCodeProcess: (spawnOptions) => this.#spawn(spawnOptions, plan),
       // Constant and stable sections are the system prompt, so the cacheable prefix stays stable.
-      ...(system === ""
+      ...(append === ""
         ? {}
-        : { systemPrompt: { type: "preset", preset: "claude_code", append: system } }),
+        : { systemPrompt: { type: "preset", preset: "claude_code", append } }),
       ...(plan.visible === undefined || plan.visible.disabledTools.length === 0
         ? {}
         : { disallowedTools: [...plan.visible.disabledTools] }),
@@ -1006,7 +1010,7 @@ export class ClaudeSdkControl implements SessionControl {
       if (options?.tools !== undefined || options?.box !== undefined) {
         throw new Unsupported(this.#harness, "control", "resume", LIVE_PROCESS_REFUSAL);
       }
-      if (system !== "" || (visible?.disabledTools.length ?? 0) > 0) {
+      if (system !== "" || options?.systemAppend || (visible?.disabledTools.length ?? 0) > 0) {
         throw new Unsupported(
           this.#harness,
           "control",
@@ -1029,6 +1033,7 @@ export class ClaudeSdkControl implements SessionControl {
     // names, niwa records them, else the ones this side held).
     const before = this.#plans.get(id.native);
     const plan: ProcessPlan = {
+      systemAppend: options !== undefined && Object.hasOwn(options, "systemAppend") ? options.systemAppend : before?.systemAppend,
       env: options?.env,
       tools: options?.tools,
       box: options?.box,

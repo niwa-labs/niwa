@@ -98,9 +98,9 @@ export class SessionCatalog {
       const ref = refOf(record);
       if (ref === undefined) continue;
       if (LIFE_TYPES.includes(record.type)) life.set(ref, [...(life.get(ref) ?? []), record]);
-      if (record.type === SessionStarted.name && !starts.has(ref)) {
+      if (record.type === SessionStarted.name) {
         const started = SessionStarted.schema.safeParse(record.data);
-        if (started.success) starts.set(ref, { ...started.data, at: record.at });
+        if (started.success && (!starts.has(ref) || started.data.recovered !== undefined)) starts.set(ref, { ...started.data, at: record.at });
       }
       if (record.type === SessionActivity.name) activity.set(ref, record.at);
       if (record.type === SessionModel.name) {

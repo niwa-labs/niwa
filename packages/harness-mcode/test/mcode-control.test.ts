@@ -462,6 +462,7 @@ for await (const chunk of Bun.stdin.stream()) {
     } else if (message.method === undefined && message.id === "perm-1") {
       appendFileSync(${JSON.stringify(join(dir, "permission.log"))}, JSON.stringify(message.result) + "\\n");
     } else if (message.method === "session/cancel") {
+      appendFileSync(${JSON.stringify(join(dir, "cancel.log"))}, "cancel\\n");
       // The file "deaf" makes the daemon ignore the cancel: the turn stays held.
       if (existsSync(${JSON.stringify(join(dir, "deaf"))})) continue;
       const cut = active;
@@ -842,6 +843,29 @@ test("the registry advertises isolation only for a fork executable with both ACP
   await expect(upstream.control!.resume(sessionId(harnessId("upstream"), "fake-1"), { cwd: dir, tools: "niwa-only" }))
     .rejects.toMatchObject({ code: "Unsupported" });
   expect(existsSync(join(dir, "argv.log"))).toBe(false);
+});
+
+test("Ncode cold attachment requires a successful idle check and never submits a prompt", async () => {
+  control = await fakeControl({ lineage: "fork", files: ["foreign-turn"] });
+  const { session: id } = await control.start({ prompt: promptFromText(""), cwd: dir });
+  await expect(control.attachIdle!(id, { cwd: dir })).rejects.toThrow("already has a process");
+  await control.stop(id);
+  await rm(join(dir, "cancel.log"), { force: true });
+  await rm(join(dir, "config.log"), { force: true });
+  await expect(control.attachIdle!(id, { cwd: dir })).rejects.toThrow("confirmed idle");
+  expect(await control.state(id)).toBe("unknown");
+  expect(existsSync(join(dir, "cancel.log"))).toBe(false);
+  expect(existsSync(join(dir, "config.log"))).toBe(false);
+
+  await rm(join(dir, "foreign-turn"));
+  await writeFile(join(dir, "status-error"), "");
+  await expect(control.attachIdle!(id, { cwd: dir })).rejects.toThrow("Method not found");
+  expect(await control.state(id)).toBe("unknown");
+
+  await rm(join(dir, "status-error"));
+  await control.attachIdle!(id, { cwd: dir });
+  expect(await control.state(id)).toBe("idle");
+  expect((await sessionRequestsOf()).slice(1).map(params => params.sessionId)).toEqual([id.native, id.native, id.native]);
 });
 
 test("an isolated fork starts and cold-resumes with both gates and the supplied MCP servers", async () => {

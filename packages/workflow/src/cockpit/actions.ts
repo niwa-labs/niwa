@@ -7,6 +7,7 @@
  */
 
 import { z } from "zod";
+import { WorkflowDiagnosis } from "../diagnosis-schema.ts";
 
 export const RunState = z.enum(["running", "paused", "finished"]);
 
@@ -65,6 +66,7 @@ export type Step = z.infer<typeof Step>;
 const PhaseState = z.enum(["done", "current", "ahead"]);
 
 export const Inspection = z.object({
+  diagnosis: WorkflowDiagnosis.optional(),
   observedAt: z.string().optional(),
   run: z.string(),
   status: z.object({

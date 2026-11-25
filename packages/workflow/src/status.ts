@@ -346,6 +346,14 @@ export function statusOf(journal: JournalReader, run: string): RunStatus {
   };
 }
 
+export function runInvocationFor(journal: JournalReader, requested: StoredRecord | undefined, started: StoredRecord | undefined): string | undefined {
+  if (started?.actor.kind === "handler") return String(started.actor.invocation);
+  if (requested === undefined) return undefined;
+  const admitted = journal.find({ type: CORE_TYPES.invocationAdmitted, field: "record", equals: requested.id })
+    .find(row => (row.data as { handler?: string }).handler === `workflow/${RunRequested.name}`);
+  return admitted === undefined ? undefined : String(admitted.id);
+}
+
 function stateOf(journal: JournalReader, run: string): RunStatus {
   const requests = openRequestsOf(journal, run);
   const requested = journal.find({ type: RunRequested.name, field: "run", equals: run }).at(-1);
@@ -358,7 +366,7 @@ function stateOf(journal: JournalReader, run: string): RunStatus {
     return { run, state: "finished", outcome: data.outcome, requests };
   }
   const started = journal.find({ type: RunStarted.name, field: "run", equals: run, after }).at(-1);
-  const invocation = started?.actor.kind === "handler" ? String(started.actor.invocation) : undefined;
+  const invocation = runInvocationFor(journal, requested, started);
   const last = invocation === undefined ? undefined : journal.find({ type: CORE_TYPES.invocationState, field: "invocation", equals: invocation }).at(-1);
   const state = last === undefined ? undefined : InvocationState.safeParse(last.data);
   if (state?.success !== true || invocation === undefined) {

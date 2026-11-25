@@ -5,6 +5,9 @@ import type { ArtifactStore, JournalReader, RecordTypeName, Seq, StoredRecord } 
 import { requestAsk } from "@niwa-labs/requests/records";
 import { NiwaSessionIdSchema, SessionBoxManifest, SessionEnded, SessionMarked, SessionRefInput, SessionStarted, sessionAskAndWait, sessionEnd, sessionSend, sessionTurnWait } from "@niwa-labs/sessions/records";
 import { SleepRequested } from "@niwa-labs/timer/records";
+import { WorkflowDiagnosis } from "./diagnosis-schema.ts";
+import { diagnoseWorkflow } from "./diagnosis.ts";
+import type { WorkflowExecutionAttempts } from "./diagnosis.ts";
 import { WAIT_NAME } from "./bridge.ts";
 import { nestedKey, readAttempts } from "./attempts.ts";
 import { z } from "zod";
@@ -47,6 +50,7 @@ export type WorkflowStep = z.infer<typeof WorkflowStep>;
 export const WorkflowInspection = z.object({
   run: RunId,
   status: RunStatus,
+  diagnosis: WorkflowDiagnosis.optional(),
   observedAt: ReceivedAt.optional(),
   origin: z.object({
     file: z.string(),
@@ -135,11 +139,14 @@ function startedSession(journal: JournalReader, invocation: string, intent: Stor
 
 export function inspectRun(journal: JournalReader, run: RunId, artifacts?: ArtifactStore): WorkflowInspection | undefined {
   const forRun = (type: RecordTypeName) => journal.find({ type, field: "run", equals: run });
-  const requested = forRun(RunRequested.name).at(-1);
+  const requests = forRun(RunRequested.name);
+  const requested = requests.at(-1);
   if (requested === undefined) return undefined;
   const starts = forRun(RunStarted.name);
   const started = starts.findLast((row) => row.seq > requested.seq);
-  const finished = forRun(RunFinished.name).findLast((row) => row.seq > requested.seq);
+  const execution = RunRequested.schema.parse(requested.data).execution ?? run;
+  const finished = forRun(RunFinished.name).findLast((row) =>
+    row.seq > requested.seq && (RunFinished.schema.parse(row.data).execution ?? run) === execution);
   const status = statusOf(journal, run);
   const { file, args, label, workflow, version, installation, directory } = RunRequested.schema.parse(requested.data);
   // The phase of each step, by its invocation and its key.
@@ -166,10 +173,19 @@ export function inspectRun(journal: JournalReader, run: RunId, artifacts?: Artif
   const cancellation = finished !== undefined && status.outcome?.status === "cancelled" ? finished : undefined;
   let ended = finished;
   let observed: number = finished?.at ?? requested.at;
+  let requestIndex = 0;
+  const executions: WorkflowExecutionAttempts[] = [];
   for (const start of starts) {
     if (start.actor.kind !== "handler") continue;
     const invocation = start.actor.invocation;
-    const projected = invocationSteps(journal, invocation, start === started ? cancellation : undefined, start !== started || status.state === "finished", identities, artifacts);
+    const attempts = readAttempts(journal, invocation);
+    const projected = invocationSteps(journal, invocation, start === started ? cancellation : undefined, start !== started || status.state === "finished", identities, artifacts, attempts);
+    while (requests[requestIndex + 1] !== undefined && requests[requestIndex + 1]!.seq < start.seq) requestIndex++;
+    const preceding = requests[requestIndex];
+    const startExecution = preceding !== undefined && preceding.seq < start.seq
+      ? RunRequested.schema.parse(preceding.data).execution ?? run
+      : run;
+    executions.push({ start, attempts: attempts.attempts, execution: startExecution });
     observed = Math.max(observed, start.at, projected.observed);
     if (start === started && status.outcome?.status === "cancelled") ended ??= projected.cancelled;
     for (const { step } of projected.steps) {
@@ -180,11 +196,16 @@ export function inspectRun(journal: JournalReader, run: RunId, artifacts?: Artif
       (phases.find((one) => one.title === phase)?.steps ?? steps).push(step);
     }
   }
+  const diagnosed = diagnoseWorkflow(journal, status, requested, started, finished, executions);
+  observed = Math.max(observed, diagnosed.observed);
+  const finishedAt = ended ? at(ended)
+    : status.outcome?.status === "cancelled" ? new Date(diagnosed.observed).toISOString() : undefined;
   return {
     run,
     status,
+    diagnosis: diagnosed.diagnosis,
     observedAt: new Date(observed).toISOString(),
-    origin: { file, args, ...(started && { sourceSeq: started.seq }), label, workflow, version, installation, directory, requestedAt: at(requested), startedAt: started && at(started), finishedAt: ended && at(ended) },
+    origin: { file, args, ...(started && { sourceSeq: started.seq }), label, workflow, version, installation, directory, requestedAt: at(requested), startedAt: started && at(started), finishedAt },
     phases,
     steps,
     sessions: sessionRows.map((row) => {
@@ -212,12 +233,12 @@ function invocationSteps(
   terminal: boolean,
   identities: ReadonlyMap<string, WorkflowStep["session"]>,
   artifacts: ArtifactStore | undefined,
+  { attempts, outcomes, authorized }: ReturnType<typeof readAttempts>,
 ): { steps: Array<{ row: StoredRecord; step: WorkflowStep }>; cancelled?: StoredRecord; observed: number } {
   const rows = (type: RecordTypeName) => journal.find({ type, field: "invocation", equals: invocation });
   const stateRow = rows(CORE_TYPES.invocationState).at(-1);
   const state = stateRow === undefined ? undefined : State.parse(stateRow.data);
   const cancelled = cancelledByRun ?? (state?.state === "done" && state.reason === "cancelled" ? stateRow : undefined);
-  const { attempts, outcomes, authorized } = readAttempts(journal, invocation);
   const owners = new Map<string, { step: WorkflowStep; outcomeSeq?: Seq; current: boolean }>();
   const steps: Array<{ row: StoredRecord; step: WorkflowStep }> = [];
   let observed = Math.max(stateRow?.at ?? 0, attempts.at(-1)?.row.at ?? 0);

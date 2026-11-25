@@ -97,3 +97,8 @@ export {
   SessionEndedByHarness,
 } from "./insert-plugin.ts";
 export type { InsertReportOutput } from "./insert-plugin.ts";
+
+export { SessionRecoveryClaimed, SessionRecoveryDiagnosis, sessionRecover, sessionRecoveryInspect } from "./recovery.ts";
+
+export { EnvironmentSnapshot, SESSION_ENVIRONMENT_CONTEXT, SessionEnvironmentInput, SessionEnvironmentPrepared, SessionEnvironmentReady } from "./environment.ts";
+export type { EnvironmentContextOptions, EnvironmentContextProvider, EnvironmentSection } from "./environment.ts";

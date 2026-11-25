@@ -18,7 +18,7 @@ import type { Readable } from "node:stream";
 
 import { nono } from "./nono.ts";
 import { BoxRefused, keychainReadRefusal, listenRefusal, requireSandbox, socketBindRefusals } from "./sandbox.ts";
-import type { LaunchedBox, Sandbox, SandboxManifest, SandboxName } from "./sandbox.ts";
+import type { BoxPolicy, LaunchedBox, Sandbox, SandboxManifest, SandboxName } from "./sandbox.ts";
 import { boxSpec } from "./spec.ts";
 import type { BoxSpec, BoxSpecInput } from "./spec.ts";
 import { srt } from "./srt.ts";
@@ -33,6 +33,8 @@ export interface BoxRequest {
   readonly spec: BoxSpecInput;
   /** Whoever asked for the box, so the manifest of its launch can be told from another's: it goes on to the record. */
   readonly mark?: string;
+  /** The policy described to the agent before launch. Refuse any drift at the funnel. */
+  readonly expected?: { readonly cwd: string; readonly policy?: BoxPolicy; readonly temp?: string };
 }
 
 /** Why a resume that reuses a running process cannot take new tools or a new box. */
@@ -171,7 +173,7 @@ function inherited(unset: readonly string[]): Record<string, string> {
  * only what is listed: `HOME` and `PATH` so the harness can find itself, then the spec's own, then
  * the session's additions.
  */
-function boxedSpec(launch: AgentLaunch, box: BoxRequest): BoxSpec {
+function boxedSpec(launch: Pick<AgentLaunch, "cwd" | "env">, box: BoxRequest): BoxSpec {
   const given = boxSpec(box.spec);
   return boxSpec({
     ...given,
@@ -388,8 +390,8 @@ function announce(launch: AgentLaunch, argv: readonly string[], sandbox: Sandbox
   for (const listener of spawnListeners) listener(event);
 }
 
-/** The spec with its environment, the manifest made from it, and the listeners told: all before anything starts. */
-async function admitBox(launch: AgentLaunch, request: BoxRequest, probeAfterManifest = false): Promise<{ sandbox: Sandbox; spec: BoxSpec }> {
+/** Resolve the same spec and adapter manifest used by the process funnel, without spawning. */
+export function prepareBox(launch: Pick<AgentLaunch, "cwd" | "env">, request: BoxRequest) {
   const sandbox = sandboxOf(request.sandbox);
   const spec = boxedSpec(launch, request);
   const manifest = sandbox.manifest(spec);
@@ -398,7 +400,17 @@ async function admitBox(launch: AgentLaunch, request: BoxRequest, probeAfterMani
   const keychain = keychainReadRefusal(spec, manifest);
   if (keychain !== undefined) refusals.push(keychain);
   if (listener !== undefined) refusals.push(listener);
+  if (request.expected !== undefined && (manifest.cwd !== request.expected.cwd || manifest.env.TMPDIR !== request.expected.temp ||
+      JSON.stringify(manifest.policy) !== JSON.stringify(request.expected.policy))) {
+    refusals.push({ code: "adapter", message: "the box policy changed after the environment context was prepared" });
+  }
   if (refusals.length > 0) throw new BoxRefused(refusals, sandbox.name);
+  return { sandbox, spec, manifest };
+}
+
+/** Tell the manifest listeners before spawning the prepared spec. */
+async function admitBox(launch: AgentLaunch, request: BoxRequest, probeAfterManifest = false): Promise<{ sandbox: Sandbox; spec: BoxSpec }> {
+  const { sandbox, spec, manifest } = prepareBox(launch, request);
   if (probeAfterManifest) await requireSandbox(sandbox);
   const record: BoxRecord = {
     harness: launch.harness,

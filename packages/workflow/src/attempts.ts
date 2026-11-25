@@ -8,6 +8,7 @@ const Intent = z.object({
   action: z.string(),
   operationId: z.string(),
   input: z.unknown().optional(),
+  effect: z.enum(["read", "record", "write", "irreversible"]).optional(),
   recovery: z.enum(["repeat", "repeat-with-key", "do-not-repeat"]).optional(),
 });
 const Resolution = z.object({ key: z.string(), choice: z.enum(["retry", "skip", "cancel"]), attempt: z.number().int() });

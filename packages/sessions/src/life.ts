@@ -51,6 +51,7 @@ export function lifeOf(records: readonly StoredRecord[], bootedAt: Timestamp): L
   let opened = -1;
   let closed = -1;
   for (const record of records) {
+    if (record.type === SessionStarted.name) opened = closed = -1;
     if (record.type === SessionTurnStarted.name) opened = record.seq;
     if (record.type === SessionTurnEnded.name) closed = record.seq;
   }

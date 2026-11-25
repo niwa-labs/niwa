@@ -996,7 +996,72 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
 
   // -- the contract ---------------------------------------------------------
 
+  async function resume(id: SessionId, resumeOptions?: ResumeOptions, requireIdle = false): Promise<void> {
+    const text = resumeOptions?.prompt === undefined ? "" : promptText(resumeOptions.prompt);
+    const config = codexConfig(
+      harnessId,
+      "resume",
+      resumeOptions?.servers,
+      resumeOptions?.visible,
+    );
+
+    // A held session continues in its own child: a second child would be a second writer. The
+    // launches of one thread follow one another, so the second sees what the first made.
+    const session = await launchAlone(id.native, async (): Promise<LiveSession> => {
+      const held = sessions.get(id.native);
+      if (requireIdle && held !== undefined) throw unavailable("resume", "the session already has a process");
+      if (held !== undefined && !held.ended && !held.stopping) {
+        if (resumeOptions?.tools !== undefined || resumeOptions?.box !== undefined) {
+          throw new Unsupported(harnessId, "control", "resume", LIVE_PROCESS_REFUSAL);
+        }
+        // The thread was given its config when it started, and it cannot take another one.
+        // The same config is no change at all; a different one is refused, never dropped.
+        if (config !== undefined && !sameConfig(config, held.config)) {
+          throw new Unsupported(
+            harnessId,
+            "control",
+            "resume",
+            "a running session cannot take another server or tool set",
+          );
+        }
+        // The one who resumes names where its reverse requests go from now on.
+        if (resumeOptions?.reverse !== undefined) held.reverse = resumeOptions.reverse;
+        return held;
+      }
+
+      const spawned = await spawnSession(undefined, resumeOptions ?? {}, "resume");
+      spawned.reverse = resumeOptions?.reverse;
+      try {
+        const resumed = await call(spawned, "thread/resume", {
+          ...threadParams(resumeOptions?.model ?? defaultModel, config, modeOf(resumeOptions?.mode, options.mode, CODEX_LAUNCH)),
+          threadId: id.native,
+        });
+        if (!resumed.ok) throw unavailable("resume", resumed.error ?? "the CLI did not resume the thread");
+        if (idOf(asRecord(resumed.result).thread) !== id.native) {
+          throw unavailable("resume", "the CLI did not resume the thread that was asked for");
+        }
+        if (requireIdle && asRecord(asRecord(asRecord(resumed.result).thread).status).type !== "idle") {
+          throw unavailable("resume", "the exact native session could not be confirmed idle");
+        }
+        if (disposed || spawned.ended) throw unavailable("resume", spawned.failure ?? "the session did not outlive its resume");
+        reportModel(spawned, resumed.result);
+      } catch (error) {
+        await stopSession(spawned);
+        throw error;
+      }
+
+      spawned.nativeId = id.native;
+      spawned.config = config;
+      spawned.effort = defaultEffort === "" ? undefined : defaultEffort;
+      sessions.set(id.native, spawned);
+      return spawned;
+    });
+    // The turn of the prompt is not part of the launch: it runs after the next resume may start.
+    if (text !== "") await runTurn(session, id.native, text);
+  }
+
   return {
+    contextChannels: { turnContext: true, emptyStart: true },
     async start(startOptions: StartOptions): Promise<StartedSession> {
       // The config is built before the child is spawned: a tool Codex cannot switch off is
       // refused before anything is attempted.
@@ -1062,65 +1127,8 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
       }
     },
 
-    async resume(id: SessionId, resumeOptions?: ResumeOptions): Promise<void> {
-      const text = resumeOptions?.prompt === undefined ? "" : promptText(resumeOptions.prompt);
-      const config = codexConfig(
-        harnessId,
-        "resume",
-        resumeOptions?.servers,
-        resumeOptions?.visible,
-      );
-
-      // A held session continues in its own child: a second child would be a second writer. The
-      // launches of one thread follow one another, so the second sees what the first made.
-      const session = await launchAlone(id.native, async (): Promise<LiveSession> => {
-        const held = sessions.get(id.native);
-        if (held !== undefined && !held.ended && !held.stopping) {
-          if (resumeOptions?.tools !== undefined || resumeOptions?.box !== undefined) {
-            throw new Unsupported(harnessId, "control", "resume", LIVE_PROCESS_REFUSAL);
-          }
-          // The thread was given its config when it started, and it cannot take another one.
-          // The same config is no change at all; a different one is refused, never dropped.
-          if (config !== undefined && !sameConfig(config, held.config)) {
-            throw new Unsupported(
-              harnessId,
-              "control",
-              "resume",
-              "a running session cannot take another server or tool set",
-            );
-          }
-          // The one who resumes names where its reverse requests go from now on.
-          if (resumeOptions?.reverse !== undefined) held.reverse = resumeOptions.reverse;
-          return held;
-        }
-
-        const spawned = await spawnSession(undefined, resumeOptions ?? {}, "resume");
-        spawned.reverse = resumeOptions?.reverse;
-        try {
-          const resumed = await call(spawned, "thread/resume", {
-            ...threadParams(resumeOptions?.model ?? defaultModel, config, modeOf(resumeOptions?.mode, options.mode, CODEX_LAUNCH)),
-            threadId: id.native,
-          });
-          if (!resumed.ok) throw unavailable("resume", resumed.error ?? "the CLI did not resume the thread");
-          if (idOf(asRecord(resumed.result).thread) !== id.native) {
-            throw unavailable("resume", "the CLI did not resume the thread that was asked for");
-          }
-          if (disposed || spawned.ended) throw unavailable("resume", spawned.failure ?? "the session did not outlive its resume");
-          reportModel(spawned, resumed.result);
-        } catch (error) {
-          await stopSession(spawned);
-          throw error;
-        }
-
-        spawned.nativeId = id.native;
-        spawned.config = config;
-        spawned.effort = defaultEffort === "" ? undefined : defaultEffort;
-        sessions.set(id.native, spawned);
-        return spawned;
-      });
-      // The turn of the prompt is not part of the launch: it runs after the next resume may start.
-      if (text !== "") await runTurn(session, id.native, text);
-    },
+    resume,
+    attachIdle: (id, plan) => resume(id, plan, true),
 
     async send(id: SessionId, message: string, sendOptions?: SendOptions): Promise<DeliveryReceipt> {
       const session = sessions.get(id.native);

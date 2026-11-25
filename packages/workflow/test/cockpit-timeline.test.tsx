@@ -124,6 +124,10 @@ test("Tower phases order lifecycle and receipt events across overlaps and preser
 test("Tower keeps agent links on the compact desk and its chronological axis in the run panel", async () => {
   const inspection = tower();
   inspection.sessions[0]!.boxed = true;
+  inspection.diagnosis!.uncertainEffects.push({
+    execution: inspection.run, key: "publish", action: "fixture.publish", operation: "operation",
+    record: "effect/evidence", reason: "unknown",
+  });
   expect(inspection.sessions.find(session => session.id === "s-d550d1")?.boxed).toBe(false);
   expect(inspection.sessions.find(session => session.id === "s-03a28c")?.boxed).toBeUndefined();
   const queries = new QueryClient();
@@ -153,6 +157,9 @@ test("Tower keeps agent links on the compact desk and its chronological axis in 
   expect(desk).not.toContain('class="nw-timeline"');
   expect(desk).toContain('href="/sessions/s-a795ed"');
   const markup = render(<RunPage params={{ runId: inspection.run }} search={{}} inHomePanel />);
+  expect(markup).toContain('aria-label="Диагностика запуска"');
+  expect(markup).toContain('Действия с неопределённым эффектом (1)');
+  expect(markup).toContain('href="/journal?record=effect%2Fevidence"');
   expect(markup.match(/class="nw-timeline"/g)).toHaveLength(1);
   expect(markup.match(/data-boundary="start"/g)).toHaveLength(3);
   expect(markup.match(/data-boundary="end"/g)).toHaveLength(3);

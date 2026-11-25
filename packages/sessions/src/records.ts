@@ -74,6 +74,8 @@ export const SessionStarted = record(
     /** The session that was started: the harness and the id it gave. */
     session: SessionRefSchema,
     ...LaunchContext,
+    /** A new independent lifetime of the same native session. The original start remains its lineage. */
+    recovered: z.object({ operation: z.string(), evidence: z.string(), run: z.string(), execution: z.string() }).optional(),
     /** The id niwa gave it, issued from the starting call. */
     id: NiwaSessionIdSchema,
     /** The working directory it was started in, when it was given one. */
