@@ -73,6 +73,8 @@ harness's own subagents. Your private todo list is not a niwa task.
    the actions it needs. The session runs in a box: the host's default (its project and the
    toolchains) and its own installation's profile. `box: {"allow": ["bun", {"write": "../out"}]}`
    gives it more, within your `box.*` rules; `box: {"only": [{"read": "."}]}` gives it less.
+   Nono refuses a box when an allowed directory contains a path another profile closes. Use a
+   non-overlapping reference copy, or choose grants that do not include the closed path.
 3. `session.start` returns the session id `s-...`, a receipt (delivered, queued, started or handled) and,
    when the prompt began a turn, a `handle`. A receipt is not the answer: wait for that exact turn with
    `session.turn-wait` and the handle (a timeout leaves the turn running, so the same handle waits again),
