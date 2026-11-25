@@ -170,14 +170,17 @@
   --moment-center: 17px;
   --moment-lane-width: clamp(9px, 2vw, 16px);
   --moment-line: color-mix(in srgb, var(--primary) 65%, var(--border));
+  display: grid;
+  grid-template-columns: max-content max-content minmax(0, 1fr);
+  column-gap: 5px;
   list-style: none;
   margin: 4px 0 0;
   padding: 0;
 }
 .nw-moment {
   display: grid;
-  grid-template-columns: max-content max-content minmax(0, 1fr);
-  column-gap: 5px;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
   min-height: 34px;
 }
 .nw-moment > time {
@@ -243,7 +246,7 @@
 .nw-session-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; font-size: 12px; }
 .nw-session-heading h4 { margin: 0; font: 600 13px/1.4 system-ui; }
 @media (max-width: 600px) {
-  .nw-moment { column-gap: 3px; }
+  .nw-timeline { column-gap: 3px; }
   .nw-moment > time { font-size: 10px; }
   .nw-moment[data-session]:not([data-boundary]) .nw-moment-content { padding-inline-start: 4px; }
 }

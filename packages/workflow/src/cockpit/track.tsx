@@ -208,13 +208,16 @@ export function RunTrack({ entry, waiting }: { entry: RunEntry; waiting: boolean
   const inspection = useCall(
     inspectAction,
     { run: entry.run },
-    { enabled: entry.state !== "finished" && viewer.can(inspectAction), refreshOn: catalogueEvents },
+    { enabled: viewer.can(inspectAction), refreshOn: catalogueEvents },
   );
-  const data = inspection.data;
+  const finished = entry.state === "finished";
+  // The list and the inspection refresh independently. A finished row must not
+  // render the cached active track while its final inspection is in flight.
+  const data = finished && inspection.data?.status.state !== "finished" ? undefined : inspection.data;
   const open = data ? [...data.steps, ...data.phases.flatMap(p => p.steps)]
     .filter(s => !s.historical && !s.endedAt && s.status === "running") : [];
   const timers = useRunTimers(open);
-  const activity = data ? runActivity(data.status, open)
+  const activity = finished ? undefined : data ? runActivity(data.status, open)
     : entry.requests ? "human" : entry.state === "paused" ? "paused" : waiting ? "timer" : entry.state === "running" ? "starting" : undefined;
   const byPhase = new Map<string, ExecutionStep[]>();
   const timelines = data && workflowTimeline(data);
@@ -237,7 +240,7 @@ export function RunTrack({ entry, waiting }: { entry: RunEntry; waiting: boolean
     {phases.length > 0 && <HorizontalPhaseTrack phases={phases} />}
     <div className="desk-tools">
       <ActivityLabel activity={activity}>
-        {entry.requests ? <PageLink to={requestAddress}>Ждут ответа · {entry.requests}</PageLink> : runSummary(entry)}
+        {!finished && entry.requests ? <PageLink to={requestAddress}>Ждут ответа · {entry.requests}</PageLink> : runSummary(entry)}
       </ActivityLabel>
     </div>
   </>;

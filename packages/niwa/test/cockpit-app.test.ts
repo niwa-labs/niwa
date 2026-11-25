@@ -15,7 +15,7 @@ import { join } from "node:path";
 
 import { buildCockpit, cockpitApp } from "@niwa-labs/cockpit";
 import { harnessId, sessionId } from "@niwa-labs/harness";
-import { requestAsk, requestGet, requests } from "@niwa-labs/requests";
+import { requestAnswer, requestAsk, requestGet, requests } from "@niwa-labs/requests";
 import { RequestAnswered } from "@niwa-labs/requests/records";
 import { SessionTurnStarted, sessionRef } from "@niwa-labs/sessions/records";
 import { baseStack, connectAsOwner, createNiwa, eventually, tempHome } from "@niwa-labs/testing";
@@ -607,6 +607,72 @@ run("the cockpit app in a browser", () => {
       await host.call(workflowCancel, { run });
     }
   }, 60_000);
+
+  for (const terminal of ["done", "cancelled"] as const) {
+    test(`a ${terminal} run drops cached activity and fetches its final track`, async () => {
+      const directory = "/work/" + terminal;
+      const file = join(workDir, terminal + "-track.js");
+      await writeFile(file, `export default workflow({ phases: [{ title: "Track" }], output: z.boolean() }, async () => {
+        phase("Track");
+        return await ask.confirm("Finish this run?");
+      });`);
+      const { run } = await host.call(workflowStart, { file, directory, label: terminal + "-track" });
+      const page = await open();
+      let releaseInspection!: () => void;
+      const finalInspection = new Promise<void>(resolve => { releaseInspection = resolve; });
+      try {
+        await page.route("**/api/call", async route => {
+          const { action, input } = route.request().postDataJSON();
+          if (action !== "workflow.inspect" || input.run !== run) return route.continue();
+          const response = await route.fetch();
+          const inspection = await response.json();
+          const finished = inspection.status.state === "finished";
+          if (finished) await finalInspection;
+          else {
+            inspection.status.state = terminal === "cancelled" ? "paused" : "running";
+            inspection.status.requests = [];
+          }
+          const at = inspection.origin.requestedAt;
+          inspection.phases[0].steps = [{
+            id: "fixture-step",
+            key: "fixture",
+            label: finished ? "Final agent step" : "Active agent step",
+            action: "session.start.ncode-flash",
+            startedAt: at,
+            status: finished ? terminal === "done" ? "completed" : "cancelled" : "running",
+          }];
+          await route.fulfill({ response, json: inspection });
+        });
+        await page.goto(web.url + "/?project=" + encodeURIComponent(directory));
+        const row = page.locator('[data-slot="run-row"]').filter({ hasText: terminal + "-track" });
+        await row.getByText("Active agent step").waitFor();
+        await row.locator(`.nw-activity[data-activity="${terminal === "done" ? "working" : "paused"}"]`).waitFor();
+
+        if (terminal === "done") {
+          const owner = await connectAsOwner(workDir);
+          try {
+            await eventually(async () => (await owner.call(workflowInspect, { run })).status.requests.length === 1);
+            const request = (await owner.call(workflowInspect, { run })).status.requests[0]!;
+            await owner.call(requestAnswer, { id: request, answer: { ids: ["yes"] } });
+          } finally {
+            await owner.close();
+          }
+        } else {
+          await host.call(workflowCancel, { run });
+        }
+        await row.getByText(terminal === "done" ? "Выполнен" : "Остановлен", { exact: true }).waitFor();
+        expect(await row.locator("[data-activity]").count()).toBe(0);
+        expect(await row.getByText("Active agent step").count()).toBe(0);
+
+        releaseInspection();
+        await row.getByText("Final agent step").waitFor();
+        expect(await row.locator("[data-activity]").count()).toBe(0);
+      } finally {
+        releaseInspection();
+        await page.context().close();
+      }
+    }, 60_000);
+  }
 
   test("one copy of React serves the app and the modules, and nothing was refused or failed", async () => {
     const page = await open("/runs");
