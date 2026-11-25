@@ -27,6 +27,7 @@ import {
   InputNotSent,
   modeOf,
   requireLaunch,
+  AskAnswerValidationError,
   Unavailable,
   Unsupported,
   DEFAULT_TURN_TIMEOUT_MS,
@@ -649,7 +650,9 @@ export class ClaudeSdkControl implements SessionControl {
         try {
           const result = await this.#runTurn(session);
           const raw = result.structured_output ?? parseJson(result.result);
-          return { session: id, value: options.schema.parse(raw), at: timestamp(Date.now()) };
+          const answer = options.schema.safeParse(raw);
+          if (!answer.success) throw new AskAnswerValidationError(this.#harness, answer.error.issues);
+          return { session: id, value: answer.data, at: timestamp(Date.now()) };
         } finally {
           session.stop("the question is over");
         }

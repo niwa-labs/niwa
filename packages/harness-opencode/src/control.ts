@@ -30,6 +30,7 @@ import {
   InputNotSent,
   inputFailure,
   ProtocolNameSchema,
+  AskAnswerValidationError,
   Unavailable,
   Unsupported,
   modeOf,
@@ -1382,7 +1383,8 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
       if (text.trim() === "") throw unavailable("ask", "the turn left no answer");
       const checked = askOptions.schema.safeParse(parseJson(text));
       if (!checked.success) {
-        throw unavailable("ask", `the answer did not pass the schema: ${checked.error.issues.map((issue) => issue.path.join(".")).join(", ")}`);
+        throw new AskAnswerValidationError(harnessId, checked.error.issues,
+          `the answer did not pass the schema: ${checked.error.issues.map((issue) => issue.path.join(".")).join(", ")}`);
       }
       return { session: id, value: checked.data, at: timestamp(Date.now()) };
     },

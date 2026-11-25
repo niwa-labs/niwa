@@ -49,6 +49,7 @@ import {
   unknownVariantSigns,
   modeOf,
   requireLaunch,
+  AskAnswerValidationError,
   Unavailable,
   Unsupported,
   HarnessIdSchema,
@@ -1204,6 +1205,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
           failure ??= error;
         }
       }
+      if (failure instanceof z.ZodError) throw new AskAnswerValidationError(harnessId, failure.issues);
       throw failure;
     },
 

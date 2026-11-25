@@ -26,6 +26,7 @@ import { z } from "zod";
 import { assertNever, NotSent, timestamp } from "@niwa-labs/core";
 import type { Answer, Question } from "@niwa-labs/core";
 import {
+  AskAnswerValidationError,
   InputNotSent,
   InputPossiblySent,
   describeToolsMode,
@@ -2029,8 +2030,8 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       const checked = schema.safeParse(parsed.value);
       if (checked.success) return { session: id, value: checked.data, at: timestamp(Date.now()) };
 
-      throw unavailable(
-        "ask",
+      throw new AskAnswerValidationError(
+        harnessId, checked.error.issues,
         `the answer did not pass the schema: ${issueKinds(checked.error)}; ACP ${answerShape(parsed)}, ${result.text.length} chars, ${result.chunks} text chunks, ${result.messages} named messages`,
       );
     },

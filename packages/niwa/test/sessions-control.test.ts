@@ -29,6 +29,7 @@ import type {
   SessionMode,
 } from "@niwa-labs/harness";
 import {
+  AskAnswerValidationError,
   ProtocolNameSchema,
   VariantNameSchema,
   harnessId,
@@ -58,6 +59,7 @@ class FakeControl implements SessionControl {
   readonly sent: string[] = [];
   /** What a native ask answers with. */
   nativeAnswer: unknown = undefined;
+  onNativeAsk?: (id: SessionId, options: AskOptions<unknown>) => unknown;
   private busy = false;
   private turn = 0;
   private readonly lifeQueue: LifeEvent[] = [];
@@ -125,7 +127,8 @@ class FakeControl implements SessionControl {
 
   async ask<T>(id: SessionId, options: AskOptions<T>): Promise<AskAnswer<T>> {
     this.asks.push(options as AskOptions<unknown>);
-    return { session: id, value: this.nativeAnswer as T, at: Date.now() as never };
+    const value = this.onNativeAsk ? this.onNativeAsk(id, options as AskOptions<unknown>) : this.nativeAnswer;
+    return { session: id, value: value as T, at: Date.now() as never };
   }
 
   /** The signs of life are what the test pushes; the stream stays open. */
@@ -528,6 +531,29 @@ test("a native ask returns the value that passed the schema and refuses one that
 
   control.nativeAnswer = { answer: 42 };
   await expect(ask()).rejects.toBeInstanceOf(ValidationError);
+  expect(control.asks).toHaveLength(5);
+  expect(control.asks.slice(2).map(({ prompt }) => prompt.sections[0]?.text)).toEqual(["good?", "good?", "good?"]);
+  const feedback = control.asks[2]!.prompt.sections.at(-1)!.text;
+  expect(feedback).toContain('"path": [\n      "answer"');
+  expect(feedback).toContain('"expected": "string"');
+});
+
+test("a native ask corrects the answer in the same session and stops on the first valid reply", async () => {
+  const control = new FakeControl();
+  const { niwa } = await serve(control, installation({ structuredOutput: true }));
+  control.onNativeAsk = (id, { prompt }) => {
+    expect(id.native).toBe("session-1");
+    if (control.asks.length === 1) {
+      const invalid = z.object({ answer: z.string() }).safeParse({ answer: 42 });
+      if (!invalid.success) throw new AskAnswerValidationError(id.harness, invalid.error.issues);
+    }
+    expect(prompt.sections[0]?.text).toBe("original request");
+    expect(prompt.sections.at(-1)?.text).toContain("invalid_type");
+    return { answer: "corrected" };
+  };
+  expect(await call(niwa, "session.ask", { session: SESSION, prompt: "original request", schema: SCHEMA }))
+    .toEqual({ value: { answer: "corrected" } });
+  expect(control.asks).toHaveLength(2);
 });
 
 test("without structured output the session submits the answer by the request id", async () => {

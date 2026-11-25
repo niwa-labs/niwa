@@ -69,6 +69,7 @@ import { fileURLToPath } from "node:url";
 import type { ActionContext, Caller, Grant, JournalReader, JsonValue, Timestamp, Token } from "@niwa-labs/core";
 import type { Plugin, CallerBinding } from "@niwa-labs/plugin";
 import {
+  AskAnswerValidationError,
   DeliveryReceiptSchema,
   HarnessInstanceRegistry,
   InputNotSent,
@@ -2551,32 +2552,48 @@ ${message}`,
           const { ref, id, control } = controlOf(input.session, "ask", ctx.caller);
           checkActiveControl(ref, ctx.caller);
           const schema = z.fromJSONSchema(input.schema);
-          const prompt = input.prompt;
           if (supports(instanceOf(bindings, id.harness), "control", "structuredOutput")) {
-            // The answer is a turn of the session: a harness at its ceiling takes it once one of its turns ends.
-            const slot = await caps.admit(id.harness, ref);
-            const answer = await (async () => {
-              checkActiveControl(ref, ctx.caller);
-              if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
-              return launchEnvironment.input(ctx, ref, ctx.operationId, hasTurn(prompt), text => {
+            const maxRetries = 3;
+            let prompt = input.prompt;
+            let validation: AskAnswerValidationError | ValidationError | undefined;
+            for (let retry = 0; ; retry++) {
+              ctx.signal?.throwIfAborted();
+              const slot = await caps.admit(id.harness, ref);
+              try {
+                ctx.signal?.throwIfAborted();
+                if (validation && (shuttingDown || closing.has(ref) || ended(ref) ||
+                  interruptsRunning.has(ref) || interrupting.has(ref))) throw validation;
                 checkActiveControl(ref, ctx.caller);
                 if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
-                return control.ask(id, { schema, prompt: withTurnContext(prompt, text), ...blocksOfSession(startedOf(ref)) });
-              });
-            })().finally(() => slot.release());
-            // The harness said the answer is structured; niwa checks it all the same.
-            const parsed = schema.safeParse(answer.value);
-            if (!parsed.success) {
-              throw new ValidationError(`the answer of the session "${ref}" does not pass its schema`, parsed.error.issues);
+                const answer = await launchEnvironment.input(ctx, ref, ctx.operationId, hasTurn(prompt), text => {
+                  checkActiveControl(ref, ctx.caller);
+                  if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
+                  return control.ask(id, { schema, prompt: withTurnContext(prompt, text), ...blocksOfSession(startedOf(ref)) });
+                });
+                const parsed = schema.safeParse(answer.value);
+                if (parsed.success) return { value: parsed.data };
+                validation = new ValidationError(`the answer of the session "${ref}" does not pass its schema`, parsed.error.issues);
+              } catch (error) {
+                if (!(error instanceof AskAnswerValidationError) || error === validation) throw error;
+                validation = error;
+              } finally {
+                slot.release();
+              }
+              if (retry === maxRetries) throw validation;
+              prompt = { sections: [...input.prompt.sections, {
+                id: "answer-schema-retry",
+                tier: "volatile",
+                text: "Your previous answer did not match the requested schema. Repeat the answer to the original request using the work already completed. Correct these validation issues:\n" +
+                  JSON.stringify(validation.issues, null, 2),
+              }] };
             }
-            return { value: parsed.data };
           }
           // The harness cannot answer natively: the question niwa asks of the session is a
           // request, and the answer comes back through `submit-answer`. The request waits, and
           // the wait survives a restart.
           const value = await askNonNative(ctx, {
             to: { kind: "session", harness: id.harness, id: id.native },
-            prompt,
+            prompt: input.prompt,
             schema,
           });
           return { value };

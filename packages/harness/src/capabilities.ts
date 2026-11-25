@@ -147,6 +147,13 @@ export class Unavailable extends Error {
   }
 }
 
+/** The turn completed, but its answer did not validate against the requested schema. */
+export class AskAnswerValidationError extends Unavailable {
+  constructor(harness: Harness["id"], readonly issues: z.ZodError["issues"], detail?: string) {
+    super(harness, "control", "ask", detail ?? "the answer did not pass the schema");
+  }
+}
+
 /** Whether the instance declares the ability. */
 export function supports<S extends HarnessSide>(
   instance: Harness,

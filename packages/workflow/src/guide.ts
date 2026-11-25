@@ -70,8 +70,9 @@ Calling actions:
   Without schema the call gives { answer }, the text. The schema goes to the host as JSON Schema and is part of the
   step. A finished one-shot question with the same prompt and harness reuses its recorded answer without
   asking again. An answer that does not pass the schema is never returned: a harness with structured output
-  has the call fail (the run pauses for a retry, a skip or a cancel), and for the others the session is told what
-  was wrong when it submits, and answers again. A rule JSON Schema cannot say (a .refine, a .transform that
+  gets up to three correction turns in the same session, with the original prompt and the validation issues.
+  If all are invalid, the call fails and the run pauses. For other harnesses the session is told what was wrong
+  when it submits, and answers again. A rule JSON Schema cannot say (a .refine, a .transform that
   needs code) is checked only in the script, after the step is recorded: a replay gives the same recorded answer, so
   a failure of such a rule repeats until the call gets a new label or another schema.
 

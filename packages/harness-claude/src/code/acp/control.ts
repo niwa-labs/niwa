@@ -58,6 +58,7 @@ import {
   inputFailure,
   DEFAULT_TURN_TIMEOUT_MS,
   unknownVariantSigns,
+  AskAnswerValidationError,
   Unavailable,
   Unsupported,
   modeOf,
@@ -1421,8 +1422,9 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
         throw unavailable("ask", `the agent ended the question with ${answered.stopReason}`);
       }
 
-      const value = askOptions.schema.parse(parseJson(answered.text));
-      return { session: id, value, at: timestamp(Date.now()) };
+      const answer = askOptions.schema.safeParse(parseJson(answered.text));
+      if (!answer.success) throw new AskAnswerValidationError(harnessId, answer.error.issues);
+      return { session: id, value: answer.data, at: timestamp(Date.now()) };
     },
 
     life(id: SessionId): AsyncIterable<LifeEvent> {

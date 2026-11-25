@@ -371,6 +371,7 @@ export type {
 } from "./instance.ts";
 
 export {
+  AskAnswerValidationError,
   ControlCapabilitiesSchema,
   InsertCapabilitiesSchema,
   ReadingCapabilitiesSchema,
