@@ -171,7 +171,7 @@ export const RunPaused = record(
     /** The step it paused on, when it paused on one. */
     key: z.string().optional(),
     /** The choices an owner may answer with. */
-    choices: z.array(z.enum(["retry", "skip", "cancel"])).optional(),
+    choices: z.array(z.enum(["retry", "skip", "cancel", "recheck"])).optional(),
   }),
 );
 

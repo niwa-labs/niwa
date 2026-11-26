@@ -133,6 +133,7 @@ import {
   invocationId,
   abortSteps,
   runInvocation,
+  recheckCompletes,
   stepKey,
   openJournal,
 } from "@niwa-labs/core/journal";
@@ -614,7 +615,7 @@ const ResolveInput = z
     invocation: z.string().optional(),
     /** Instead of the invocation: the run whose one paused invocation it is. */
     run: z.string().optional(),
-    choice: z.enum(["retry", "skip", "cancel"]),
+    choice: z.enum(["retry", "skip", "cancel", "recheck"]),
     key: z.string().optional(),
   })
   .refine((input) => (input.invocation === undefined) !== (input.run === undefined), "give the invocation (id, or a unique start or end of it), or the run whose paused invocation it is");
@@ -1573,7 +1574,7 @@ class Niwa implements Host {
    */
   private resolveAction(): AnyAction {
     return action(RESOLVE_ACTION, {
-      description: "Answer a paused invocation: retry the step, skip it, or cancel the invocation.",
+      description: "Answer a paused invocation: retry the step, skip it, cancel the invocation, or recheck how a step that was cut off ended. A recheck is recorded only when the step's actions can now complete it from their evidence; it never calls the step again.",
       input: ResolveInput,
       output: z.object({ resolved: z.boolean() }),
       // The answer is written as a record and the invocation runs again with it: the choice
@@ -1615,6 +1616,11 @@ class Niwa implements Host {
               ? `step ${key} is a wait: it can only be cancelled, not ${input.choice}`
               : `the pause of invocation "${named}" does not offer ${input.choice}: it offers ${offered.join(", ")}`,
           );
+        }
+        // A recheck that the evidence would not complete is refused before anything is written: the
+        // step stays unknown, and the pause stays as it was.
+        if (input.choice === "recheck" && !(await recheckCompletes(this.deps(journal), spec.invocation, key, ctx.caller))) {
+          return { resolved: false };
         }
         // The answer carries the attempt it answers, so it applies to that run and not to later ones.
         const attempt = attemptsOf(journal, spec.invocation, key) - 1;

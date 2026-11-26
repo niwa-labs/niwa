@@ -116,12 +116,15 @@ export function attemptOperationId(
   return (attempt === 0 ? plain : `${plain}#${attempt + 1}`) as OperationId;
 }
 
-/** The id of the intent, the decision or the outcome record of one attempt of one step. */
+/**
+ * The id of the intent, the decision or the outcome record of one attempt of one step. The
+ * `recheck` record is the outcome a recheck found for an attempt that had ended unknown.
+ */
 export function attemptRecordId(
   invocation: InvocationId,
   key: StepKey,
   attempt: number,
-  kind: "intent" | "decision" | "outcome",
+  kind: "intent" | "decision" | "outcome" | "recheck",
 ): RecordId {
   return recordId(
     attempt === 0

@@ -6,7 +6,7 @@
 //   2. the handler calls the action "effect", which blocks on the gate "g1"
 //   3. kill the host with SIGKILL — a real crash, in the middle of the call
 //   4. spawn the host again: the step has an intent and no outcome
-//   5. the invocation is paused, and the pause offers retry, skip, cancel
+//   5. the invocation is paused, and the pause offers retry, skip, cancel, recheck (refused: no check)
 //   6. the test calls "niwa.invocation.resolve" with "retry": the action is called again
 //   7. the same, with "skip": the action is not called again and the code continues
 //
@@ -86,7 +86,8 @@ test("crash in a call that must not be repeated: the invocation pauses, and retr
   const run = await pausedAfterCrash();
   try {
     const paused = lastState(run.seen);
-    expect(paused?.choices).toEqual(["retry", "skip", "cancel"]);
+    // The outcome is unknown, so a recheck is offered too; the action has no check, so it finds nothing.
+    expect(paused?.choices).toEqual(["retry", "skip", "cancel", "recheck"]);
     expect(paused?.key).toBe("1");
 
     // The step's outcome is "unknown", and the action was called at most once.
@@ -98,6 +99,7 @@ test("crash in a call that must not be repeated: the invocation pauses, and retr
 
     // The owner chooses retry: the step is called again, and the invocation finishes.
     const client = await connectAsOwner(run.homePath);
+    expect(await client.call(RESOLVE, { invocation: invocationOf(run.seen), choice: "recheck" })).toEqual({ resolved: false });
     await client.call(RESOLVE, { invocation: invocationOf(run.seen), choice: "retry" });
     await eventually(
       () => lastState(run.seen)?.state === "done",

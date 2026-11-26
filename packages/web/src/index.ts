@@ -328,8 +328,9 @@ async function route(context: Context, request: Request): Promise<Response> {
     case "/resolve":
       return post(request, ResolveBody, async (body) => {
         try {
-          await api.call(actionName(RESOLVE_ACTION), body);
-          return json(200, { resolved: true });
+          // A recheck that finds nothing to complete the step with is answered, and resolves nothing.
+          const answered = await api.call(actionName(RESOLVE_ACTION), body) as { resolved?: unknown } | undefined;
+          return json(200, { resolved: answered?.resolved !== false });
         } catch (error) {
           return refused(error, `the invocation was not answered: ${errorText(error)}`);
         }
@@ -553,7 +554,7 @@ async function journalEvents(api: NiwaApi, query: RecordQuery, streams: Set<() =
 
 const ResolveBody = z.object({
   invocation: z.string().min(1),
-  choice: z.enum(["retry", "skip", "cancel"]),
+  choice: z.enum(["retry", "skip", "cancel", "recheck"]),
   key: z.string().optional(),
 });
 

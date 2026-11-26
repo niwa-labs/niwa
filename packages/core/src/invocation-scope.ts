@@ -73,11 +73,26 @@ export function offeredChoices(
   invocation: InvocationId | string,
   paused: { readonly choices?: readonly string[] | undefined; readonly key?: string | undefined },
 ): PauseChoice[] {
-  const recorded = paused.choices === undefined ? PAUSE_CHOICES : PAUSE_CHOICES.filter((choice) => paused.choices?.includes(choice));
   const key = paused.key === undefined || paused.key === "" ? undefined : stepKey(paused.key);
+  // A recheck is for a step whose last attempt ended unknown, whatever the pause recorded: a pause
+  // written before rechecks existed did not list it.
+  const unknown = key !== undefined && lastOutcomeStatus(journal, invocation as InvocationId, key) === "unknown";
+  const recorded = PAUSE_CHOICES.filter((choice) =>
+    choice === "recheck" ? unknown : paused.choices === undefined || paused.choices.includes(choice));
   const intent = key === undefined ? undefined : journal.get(attemptRecordId(invocation as InvocationId, key, 0, "intent"));
   const waited = (intent?.data as { action?: unknown } | undefined)?.action === WAIT_ACTION;
-  return recorded.filter((choice) => choice === "cancel" || (!waited && (choice === "retry" || key !== undefined)));
+  return recorded.filter((choice) =>
+    choice === "cancel" ||
+    (!waited && (choice === "retry" || key !== undefined)));
+}
+
+/** The status of the outcome of a step's last attempt, when it has one. */
+function lastOutcomeStatus(journal: JournalReader, invocation: InvocationId, key: StepKey): unknown {
+  let attempt = 0;
+  while (journal.get(attemptRecordId(invocation, key, attempt + 1, "intent")) !== undefined) attempt += 1;
+  const outcome = journal.get(attemptRecordId(invocation, key, attempt, "recheck")) ??
+    journal.get(attemptRecordId(invocation, key, attempt, "outcome"));
+  return (outcome?.data as { outcome?: { status?: unknown } } | undefined)?.outcome?.status;
 }
 
 /** The names of the pseudo-actions the clock and the random numbers record as their intent. */

@@ -1004,13 +1004,20 @@ export function workflow(opts: WorkflowOptions = {}) {
               throw new RunRefusal("not-paused", `the run "${run}" is not paused on a step: there is nothing to ${input.choice}`);
             }
             // Only what the pause offers: a skip of a pause on no step would run the script again, as a retry does.
-            if (!(paused.choices ?? []).includes(input.choice)) {
+            const offered = paused.choices ?? [];
+            if (!offered.includes(input.choice)) {
               throw new RunRefusal(
                 "choice-not-offered",
-                `the pause of the run "${run}" does not offer ${input.choice}: it offers ${(paused.choices ?? []).join(", ")}`,
+                `the pause of the run "${run}" does not offer ${input.choice}: it offers ${offered.join(", ")}`,
               );
             }
-            await ctx.step(RESOLVE_ACTION, { invocation: paused.invocation, choice: input.choice });
+            const answered = await ctx.step(RESOLVE_ACTION, { invocation: paused.invocation, choice: input.choice });
+            if (input.choice === "recheck" && (answered as { resolved?: unknown } | undefined)?.resolved !== true) {
+              throw new RunRefusal(
+                "recheck-unknown",
+                `the step the run "${run}" paused on is still unknown: nothing its actions can read now completes it`,
+              );
+            }
             return { run, finished: input.choice === "cancel" };
           }
           // The run may only be started again when the invocation that is going has ended. A run

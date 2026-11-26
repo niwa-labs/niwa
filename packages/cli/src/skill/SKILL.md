@@ -140,6 +140,8 @@ read them.
 5. Follow the run `run-...` with `workflow.inspect` or `workflow.wait`. History is in
    `workflow.runs` and `workflow.stats`.
 6. A failure pauses the run: answer it with `workflow.resume --run <run> --choice retry|skip|cancel`.
+   A step cut off by a restart ends unknown; `--choice recheck` completes it only from evidence its
+   actions read now (a session's receipt), calls nothing again, and is refused when there is none.
    To change the script, edit the file and `workflow.revise --run <run> --file <file>`; finished
    steps keep their results. Do not start a fresh run to get past a pause.
 7. `workflow.install` is a subscription, not a run: it makes niwa start a run by itself for every

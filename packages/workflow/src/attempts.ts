@@ -11,7 +11,7 @@ const Intent = z.object({
   effect: z.enum(["read", "record", "write", "irreversible"]).optional(),
   recovery: z.enum(["repeat", "repeat-with-key", "do-not-repeat"]).optional(),
 });
-const Resolution = z.object({ key: z.string(), choice: z.enum(["retry", "skip", "cancel"]), attempt: z.number().int() });
+const Resolution = z.object({ key: z.string(), choice: z.enum(["retry", "skip", "cancel", "recheck"]), attempt: z.number().int() });
 const AskEnd = z.object({ outcome: z.object({ status: z.literal("completed"), value: z.object({ ended: z.enum(["cancelled", "expired"]) }) }) });
 
 // Nested actions and waits use the parent attempt's key as their namespace.
@@ -56,7 +56,8 @@ export function readAttempts(journal: JournalReader, invocation: string) {
     const parentKey = nestedKey.exec(key)?.[1];
     // An explicit script label can look like a nested key. Its authorization identifies it.
     const parent = parentKey === undefined || authorized.has(key + "~auth") ? undefined : owners.get(parentKey);
-    const outcome = outcomes.get(row.id.replace(/\/intent$/, "/outcome"));
+    // A recheck's outcome stands in for the unknown one it found an answer for.
+    const outcome = outcomes.get(row.id.replace(/\/intent$/, "/recheck")) ?? outcomes.get(row.id.replace(/\/intent$/, "/outcome"));
     const askEnd = action === requestAsk.name ? outcomes.get(invocation + "/step/" + key + "~ended/outcome") : undefined;
     const nextIntent = next.get(row.id);
     const askStatus = askEnd !== undefined && askEnd.seq > row.seq && (nextIntent === undefined || askEnd.seq < nextIntent)

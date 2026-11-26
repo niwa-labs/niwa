@@ -130,6 +130,13 @@ export interface ActionSpec<I, O, In = I> {
   idempotent?: boolean;
   /** The action destroys or overwrites something. An irreversible action always does. */
   destructive?: boolean;
+  /**
+   * Every effect of a call is a step it makes inside itself. A cut-off call is then entered again
+   * when a nested call it made was cut off and that call's check now completes it: the nested
+   * steps replay, and nothing the call did is done twice. Absent, a cut-off call is judged by its
+   * own check and its recovery contract only.
+   */
+  reentersOnNestedCheck?: boolean;
   /** The `@target` of a call, for the rules of a grant that name one. */
   target?(input: I): string | undefined;
   /** The body: what the action actually does. */
@@ -247,7 +254,7 @@ export function action<I, O, In = I>(
   if (world !== undefined && !WORLDS.includes(world)) {
     throw new TypeError(`action "${key}": world must be one of ${WORLDS.join(", ")}, got ${describe(world)}`);
   }
-  for (const flag of ["idempotent", "destructive"] as const) {
+  for (const flag of ["idempotent", "destructive", "reentersOnNestedCheck"] as const) {
     const value = spec[flag];
     if (value !== undefined && typeof value !== "boolean") {
       throw new TypeError(`action "${key}": ${flag} must be a boolean, got ${describe(value)}`);
@@ -276,6 +283,7 @@ export function action<I, O, In = I>(
     ...(world === undefined ? {} : { world }),
     ...(spec.idempotent === undefined ? {} : { idempotent: spec.idempotent }),
     ...(spec.destructive === undefined ? {} : { destructive: spec.destructive }),
+    ...(spec.reentersOnNestedCheck === undefined ? {} : { reentersOnNestedCheck: spec.reentersOnNestedCheck }),
     ...(targetOf === undefined ? {} : { target: targetOf }),
     ...(classify === undefined ? {} : { classify }),
     // The wrapper is what makes the promise total: a synchronous body and a synchronous throw

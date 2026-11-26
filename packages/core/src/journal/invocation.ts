@@ -217,6 +217,8 @@ interface RunContext {
   quiet: boolean;
   /** The steps that are being run right now, by key: a second call under a key joins the first. */
   readonly flights: Map<StepKey, Flight>;
+  /** The steps whose cut-off attempt is being rechecked: their outcome goes to the recheck record. */
+  readonly rechecking: Set<StepKey>;
 }
 
 /**
@@ -315,6 +317,7 @@ export async function runInvocation(deps: RunnerDeps, inv: InvocationSpec): Prom
     failure: undefined,
     quiet: inv.woken === true && latestState(deps.journal, inv.id) === "waiting",
     flights: new Map(),
+    rechecking: new Set(),
   };
   const step = makeStep(ctx);
   if (!ctx.quiet) writeState(ctx, "running");
@@ -661,7 +664,13 @@ async function runStepOnce<I, O, In = I>(
   const attempt = choice === "retry" ? attempts : Math.max(attempts - 1, 0);
   const operation = attemptOperationId(ctx.invocation, key, attempt);
   const intent = ctx.deps.journal.get(attemptRecordId(ctx.invocation, key, attempt, "intent"));
-  const recorded = ctx.deps.journal.get(attemptRecordId(ctx.invocation, key, attempt, "outcome"));
+  // The owner said recheck: the attempt ended unknown, and what a recheck found stands in for that
+  // outcome once it is recorded. Until then the step is judged again as a call that was cut off.
+  const recheckOf = choice === "recheck" ? ctx.deps.journal.get(attemptRecordId(ctx.invocation, key, attempt, "outcome")) : undefined;
+  const rechecking = recheckOf !== undefined && readOutcome<O>(ctx, recheckOf.data).status === "unknown";
+  const recorded = rechecking
+    ? ctx.deps.journal.get(attemptRecordId(ctx.invocation, key, attempt, "recheck"))
+    : ctx.deps.journal.get(attemptRecordId(ctx.invocation, key, attempt, "outcome"));
   const decision = ctx.deps.journal.get(
     attemptRecordId(ctx.invocation, key, attempt, "decision"),
   );
@@ -767,37 +776,55 @@ async function runStepOnce<I, O, In = I>(
   // nested call, and the answer reaches it there. Such a call is entered again as well, or its
   // recovery contract would judge a call that was never cut off.
   const suspended = suspendedInWait(ctx, key, attempt) || suspendedInNestedStep(ctx, key, attempt);
-  if (!suspended && !answeredInNestedStep(ctx, key, attempt)) {
+  // A call whose nested call was cut off and checks complete now is entered again, as a waiting call
+  // is: only an action that makes every effect a nested step allows it.
+  let reentered = false;
+  if (rechecking || (!suspended && !answeredInNestedStep(ctx, key, attempt))) {
     // An intent without an outcome: the call was cut off. The action's own check is asked first,
     // because it knows whether the effect happened.
     const checked = await checkOutcome(action, operation, { caller });
-    if (checked.status === "completed") {
+    if (rechecking && checked.status !== "completed") {
+      // A recheck never calls again: it records what the evidence now completes, or leaves the step
+      // as it was, unknown, and writes nothing.
+      if (!(action.reentersOnNestedCheck === true && (await nestedCheckCompletes(ctx, key, attempt, caller)))) {
+        return { key, outcome: readOutcome<O>(ctx, recheckOf.data) };
+      }
+      ctx.rechecking.add(key);
+      reentered = true;
+    } else if (checked.status === "completed") {
+      if (rechecking) ctx.rechecking.add(key);
       // What the check found is the value of the step, so it is read as the output is.
       const value = action.output.safeParse(checked.value);
       if (!value.success) {
+        if (rechecking) {
+          ctx.rechecking.delete(key);
+          return { key, outcome: readOutcome<O>(ctx, recheckOf.data) };
+        }
         const error = describeIssues(`output of ${action.name} does not match its schema`, value.error.issues);
         return settle<O>(ctx, key, { status: "failed", error, effectPossible: true }, attempt);
       }
       return settle<O>(ctx, key, { status: "completed", value: value.data }, attempt);
-    }
-    if (checked.status !== "unknown") {
+    } else if (checked.status !== "unknown") {
       return settle<O>(ctx, key, checked, attempt);
-    }
-
-    // The check could not say, so the recovery contract decides: the one the call was made under,
-    // which is what the other side was promised, not the one the code declares now.
-    if (recoveryOf(intent) === "do-not-repeat") {
+    } else if (action.reentersOnNestedCheck === true && (await nestedCheckCompletes(ctx, key, attempt, caller))) {
+      reentered = true;
+    } else if (recoveryOf(intent) === "do-not-repeat") {
+      // The check could not say, so the recovery contract decides: the one the call was made under,
+      // which is what the other side was promised, not the one the code declares now.
       return settle<O>(ctx, key, { status: "unknown" }, attempt);
     }
   }
 
   // The call may already have happened, so nothing is known about it.
-  if (!parsed.success) return settle<O>(ctx, key, { status: "unknown" }, attempt);
+  if (!parsed.success) {
+    if (recheckOf !== undefined && rechecking) return { key, outcome: readOutcome<O>(ctx, recheckOf.data) };
+    return settle<O>(ctx, key, { status: "unknown" }, attempt);
+  }
 
   // Entering a waiting call again is not a new call to the outside: the decision it was
   // made with stands. When no adjust changed the input, the intercepts are not asked again and the
   // call goes on with the input in hand: the journal holds its JSON, not the value itself.
-  const latest = suspended ? latestDecision(ctx, key, attempt) : undefined;
+  const latest = suspended || reentered ? latestDecision(ctx, key, attempt) : undefined;
   const stands = latest === undefined ? undefined : readDecision(latest);
   if (stands !== undefined && !stands.denied && stableJson(stands.final) === stableJson(stands.requested)) {
     return callAction(ctx, as, key, action, parsed.data, operation, attempt);
@@ -890,6 +917,73 @@ function suspendedInNestedStep(ctx: RunContext, key: StepKey, attempt: number): 
     if (suspendedInWait(ctx, nested, attempts - 1)) return true;
     if (suspendedInNestedStep(ctx, nested, attempts - 1)) return true;
   }
+}
+
+/**
+ * Whether a call this attempt made inside itself was cut off and its action's check now completes it.
+ *
+ * The call that made it was cut off too, but not before its nested call did its work: the session
+ * that was asked may have answered after the host stopped, and the nested action can tell from
+ * evidence it reads. Then the call that made it is entered again, so the nested call settles from
+ * its check and the rest of the call goes on; it is not judged by its own recovery contract. A
+ * check that cannot say leaves the call to be judged as before.
+ */
+function nestedCheckCompletes(ctx: RunContext, key: StepKey, attempt: number, caller: Caller): Promise<boolean> {
+  return nestedCallCompletes(ctx.deps, ctx.invocation, key, attempt, caller);
+}
+
+/** `nestedCheckCompletes` on the journal and the actions alone: the host asks it before it records a recheck. */
+async function nestedCallCompletes(
+  deps: Pick<RunnerDeps, "journal" | "resolveAction">,
+  invocation: InvocationId,
+  key: StepKey,
+  attempt: number,
+  caller: Caller,
+): Promise<boolean> {
+  for (let ordinal = 1; ; ordinal += 1) {
+    const nested = actionStepKey(key, attempt, ordinal);
+    const attempts = attemptsOf(deps.journal, invocation, nested);
+    if (attempts === 0) return false;
+    const last = attempts - 1;
+    const intent = deps.journal.get(attemptRecordId(invocation, nested, last, "intent"));
+    const outcome = deps.journal.get(attemptRecordId(invocation, nested, last, "outcome"));
+    if (intent !== undefined && outcome === undefined) {
+      const named = (intent.data as { action?: unknown }).action;
+      const action = typeof named === "string" ? deps.resolveAction(named) : undefined;
+      if (action?.check !== undefined) {
+        const checked = await checkOutcome(action, attemptOperationId(invocation, nested, last), { caller });
+        if (checked.status === "completed") return true;
+      }
+      if (await nestedCallCompletes(deps, invocation, nested, last, caller)) return true;
+    }
+  }
+}
+
+/**
+ * Whether a recheck of a step that ended unknown would complete it now: the step's own action
+ * checks it complete, or a call it made inside itself was cut off and its check completes it. A
+ * recheck that would not is not recorded, so a recheck that finds nothing writes nothing.
+ */
+export async function recheckCompletes(
+  deps: Pick<RunnerDeps, "journal" | "resolveAction">,
+  invocation: InvocationId,
+  key: StepKey,
+  caller: Caller,
+): Promise<boolean> {
+  const attempt = attemptsOf(deps.journal, invocation, key) - 1;
+  if (attempt < 0) return false;
+  const intent = deps.journal.get(attemptRecordId(invocation, key, attempt, "intent"));
+  const outcome = deps.journal.get(attemptRecordId(invocation, key, attempt, "outcome"));
+  if (intent === undefined || (outcome?.data as { outcome?: { status?: unknown } } | undefined)?.outcome?.status !== "unknown") {
+    return false;
+  }
+  const named = (intent.data as { action?: unknown }).action;
+  const action = typeof named === "string" ? deps.resolveAction(named) : undefined;
+  if (action === undefined) return false;
+  const checked = await checkOutcome(action, attemptOperationId(invocation, key, attempt), { caller });
+  if (checked.status === "completed") return true;
+  if (action.reentersOnNestedCheck !== true) return false;
+  return await nestedCallCompletes(deps, invocation, key, attempt, caller);
 }
 
 /**
@@ -1309,7 +1403,8 @@ function intentRecord(
 
 /** The outcome of a step: what came of it, for good. */
 function outcomeRecord<O>(ctx: RunContext, key: StepKey, outcome: Outcome<O>, attempt: number): NewRecord {
-  return recordOf(ctx, attemptRecordId(ctx.invocation, key, attempt, "outcome"), CORE_TYPES.stepOutcome, {
+  const kind = ctx.rechecking.has(key) ? "recheck" : "outcome";
+  return recordOf(ctx, attemptRecordId(ctx.invocation, key, attempt, kind), CORE_TYPES.stepOutcome, {
     invocation: ctx.invocation,
     key,
     outcome: keptOutcome(outcome, ctx.deps.artifacts),

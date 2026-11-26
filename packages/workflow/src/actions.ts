@@ -73,8 +73,12 @@ export const RunInput = z.object({ run: z.string() });
 /** Run again the steps from one on: a step key, the key prefix of a branch or a scope, or the title of a phase. */
 const From = z.string().min(1);
 export const ResumeInput = RunInput.extend({
-  /** Answer the pause of the run: retry the step it paused on, skip it, or cancel the run. Without it the run is started again from the top. */
-  choice: z.enum(["retry", "skip", "cancel"]).optional(),
+  /**
+   * Answer the pause of the run: retry the step it paused on, skip it, cancel the run, or recheck
+   * how the step ended when it was cut off. A recheck completes the step only from evidence its
+   * actions read now, and calls nothing again. Without it the run is started again from the top.
+   */
+  choice: z.enum(["retry", "skip", "cancel", "recheck"]).optional(),
   /** Started again from the top, run the steps from this one on instead of taking them from the earlier start. */
   from: From.optional(),
 });
