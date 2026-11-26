@@ -11,7 +11,7 @@ import { expect, test } from "bun:test";
 import { mkdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 
-import { action } from "@niwa-labs/core";
+import { TOKEN_ENV, action } from "@niwa-labs/core";
 import { createNiwa } from "@niwa-labs/host";
 import { plugin } from "@niwa-labs/plugin";
 import { tempHome } from "@niwa-labs/testing";
@@ -41,8 +41,11 @@ async function withHost(run: (home: string, cwd: string) => Promise<void>): Prom
 }
 
 async function cli(home: string, cwd: string, args: string[]): Promise<unknown> {
+  // The CLI speaks as the owner of the test's home: a token of the session that runs the test is not its own.
+  const { [TOKEN_ENV]: _session, ...env } = process.env;
   const child = Bun.spawn([process.execPath, new URL("../bin/niwa.ts", import.meta.url).pathname, "--home", home, "--json", ...args], {
     cwd,
+    env,
     stdout: "pipe",
     stderr: "pipe",
   });
