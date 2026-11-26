@@ -209,10 +209,16 @@ export type TurnStatusResult = z.output<typeof TurnStatusResult>;
 
 export const TURN_RESULT = "mcode/session/turn_result";
 export const TURN_ID_META = "minimax-code/turnId";
+const NativeFailureReason = z.string().trim().min(1).max(1024).nullable();
+export const NativeTurnFailure = z.object({
+  code: z.literal("turn_failed"),
+  turnId: z.string(),
+  reason: NativeFailureReason,
+});
 export const NativeTurnResult = z.discriminatedUnion("status", [
   z.object({ status: z.literal("pending") }),
   z.object({ status: z.literal("missing") }),
   z.object({ status: z.literal("completed"), answer: z.string().nullable() }),
-  z.object({ status: z.literal("failed") }),
+  z.object({ status: z.literal("failed"), reason: NativeFailureReason }),
   z.object({ status: z.literal("aborted") }),
 ]);
