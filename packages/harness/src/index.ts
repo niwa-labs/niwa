@@ -509,6 +509,7 @@ export { BundledProgramSchema, findBundled, manifestVersion } from "./bundled.ts
 export type { BundledProgram } from "./bundled.ts";
 export type {
   AskAnswer,
+  AskReceipt,
   AskOptions,
   DeliveryReceipt,
   LifeEvent,

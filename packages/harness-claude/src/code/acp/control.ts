@@ -29,6 +29,9 @@
  *   do its work; a policy that says no says no.
  */
 
+import { homedir } from "node:os";
+import { join } from "node:path";
+
 import { z } from "zod";
 
 import type { Answer, Question, QuestionOption } from "@niwa-labs/core";
@@ -82,6 +85,7 @@ import {
   claudeToolName,
 } from "./protocol.ts";
 import { claudeHomeEnv, claudePrivateEnv, claudeTempEnv, claudeToolsOff } from "../needs.ts";
+import { RECEIPTS_DIR_ENV, finalSegmentOf, parseAnswerJson, readReceipt, receiptMeta, receiptsDirOf } from "./receipts.ts";
 import type { ClaudeBoxedApiKey } from "../needs.ts";
 
 /**
@@ -279,6 +283,8 @@ interface QueuedMessage {
   readonly text: string;
   /** The turn this message will run as. */
   readonly turn: number;
+  /** The receipt key of a question's prompt, which the session's process records the end under. */
+  readonly receipt?: string;
   /** A question waits for the answer of its turn; a plain message does not. */
   readonly ask?: {
     readonly resolve: (turn: ClaudeAcpTurn) => void;
@@ -523,6 +529,8 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
 
   /** The harness id, as the identity type wants it. */
   const harnessId = HarnessIdSchema.parse(options.harness);
+  /** Where the processes of this side keep the receipts of questions: under the home they may write in. */
+  const receiptsDir = receiptsDirOf(options.home ?? join(homedir(), ".claude"));
 
   /** The sessions this control side owns, by native id. */
   const sessions = new Map<string, LiveSession>();
@@ -939,6 +947,8 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
       ...claudeTempEnv(plan.box !== undefined, plan.env),
       // The adapter passes its environment to Claude Code. A session's own options stand over the instance's.
       ...claudeEnv({ ...options.claude, ...claudeBlockOf(plan.blocks) }),
+      // Last, so nothing above moves it: the process keeps its receipts where `askReceipt` reads them.
+      [RECEIPTS_DIR_ENV]: receiptsDir,
     };
 
     /**
@@ -1137,12 +1147,12 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
    * The turn ends at the agent's answer and nowhere else. A turn cut off before it did not
    * end, it stopped.
    */
-  async function runTurn(session: LiveSession, text: string, ability: string): Promise<ClaudeAcpTurn> {
+  async function runTurn(session: LiveSession, text: string, ability: string, receipt?: string): Promise<ClaudeAcpTurn> {
     if (session.busy) throw unavailable(ability, "a turn is already running");
     session.turn += 1;
     const turn = session.turn;
     beginTurn(session, turn);
-    return await prompt(session, text, turn);
+    return await prompt(session, text, turn, receipt);
   }
 
   /**
@@ -1150,12 +1160,12 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
    * two prompts at once, so a prompt never goes into a busy session. The result of the turn is
    * waited for.
    */
-  function turnOn(session: LiveSession, text: string, ability: string): Promise<ClaudeAcpTurn> {
-    if (!session.busy) return runTurn(session, text, ability);
+  function turnOn(session: LiveSession, text: string, ability: string, receipt?: string): Promise<ClaudeAcpTurn> {
+    if (!session.busy) return runTurn(session, text, ability, receipt);
     session.turn += 1;
     const turn = session.turn;
     return new Promise<ClaudeAcpTurn>((resolve, reject) => {
-      session.queue.push({ text, turn, ask: { resolve, reject } });
+      session.queue.push({ text, turn, ...(receipt === undefined ? {} : { receipt }), ask: { resolve, reject } });
     });
   }
 
@@ -1417,14 +1427,22 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
       }
       // A busy session takes the question after what runs and what already waits, as its own
       // turn: the question is a queued turn whose answer is waited for.
-      const answered = await turnOn(session, text, "ask");
+      const answered = await turnOn(session, text, "ask", askOptions.receipt);
       if (answered.stopReason !== STOP_TURN) {
         throw unavailable("ask", `the agent ended the question with ${answered.stopReason}`);
       }
 
-      const answer = askOptions.schema.safeParse(parseJson(answered.text));
+      const answer = askOptions.schema.safeParse(parseAnswerJson(answered.text));
       if (!answer.success) throw new AskAnswerValidationError(harnessId, answer.error.issues);
       return { session: id, value: answer.data, at: timestamp(Date.now()) };
+    },
+
+    async askReceipt(id: SessionId, receipt: string) {
+      // The receipt is the process's own: it is read from the home the process is bound to, and it
+      // is read whether or not this side holds the session, because the process may outlive a host.
+      const found = readReceipt(receiptsDir, receipt, id.native);
+      if (found === undefined) return undefined;
+      return { stopReason: found.stopReason, value: parseAnswerJson(found.answer), at: timestamp(found.at) };
     },
 
     life(id: SessionId): AsyncIterable<LifeEvent> {
@@ -1578,13 +1596,7 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
    * last segment is. When the turn ended on a tool call, the segment before it is the answer.
    */
   function finalSegment(session: LiveSession): string {
-    for (let index = session.segmentStarts.length - 1; index >= 0; index -= 1) {
-      const start = session.segmentStarts[index];
-      if (start === undefined) continue;
-      const segment = session.text.slice(start).trim();
-      if (segment !== "") return segment;
-    }
-    return session.text.trim();
+    return finalSegmentOf(session.text, session.segmentStarts);
   }
 
   /** Send the message that waited behind the turn that just ended. */
@@ -1595,7 +1607,7 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
     // The queued message begins its own turn, and the turn is announced like any other. A turn
     // that fails drains the next one itself, so the queue never stalls.
     beginTurn(session, next.turn);
-    const answered = prompt(session, next.text, next.turn);
+    const answered = prompt(session, next.text, next.turn, next.receipt);
     if (next.ask === undefined) void answered.catch(() => {});
     else void answered.then(next.ask.resolve, next.ask.reject);
   }
@@ -1606,8 +1618,8 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
    * The turn ends at the agent's answer and nowhere else: a turn cut off before it did not end,
    * it stopped.
    */
-  async function prompt(session: LiveSession, message: string, turn: number): Promise<ClaudeAcpTurn> {
-    return await startPrompt(session, message, turn).finish();
+  async function prompt(session: LiveSession, message: string, turn: number, receipt?: string): Promise<ClaudeAcpTurn> {
+    return await startPrompt(session, message, turn, receipt).finish();
   }
 
   /**
@@ -1619,6 +1631,7 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
     session: LiveSession,
     message: string,
     turn: number,
+    receipt?: string,
   ): { readonly failed: { readonly dispatch: Dispatch; readonly reason: string } | undefined; readonly finish: () => Promise<ClaudeAcpTurn> } {
     // The client settles a call it could not write inside `send`, before it returns.
     let writing = true;
@@ -1626,7 +1639,11 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
     const answer = new Promise<RpcOutcome>((resolve) => {
       session.client.send(
         "session/prompt",
-        { sessionId: session.nativeId, prompt: [{ type: "text", text: message }] },
+        {
+          sessionId: session.nativeId,
+          prompt: [{ type: "text", text: message }],
+          ...(receipt === undefined ? {} : { _meta: receiptMeta(receipt) }),
+        },
         (outcome) => {
           if (writing) refused = outcome;
           resolve(outcome);
@@ -1766,24 +1783,4 @@ function schemaText(schema: Record<string, unknown>): string {
     JSON.stringify(schema, null, 2),
     "```",
   ].join("\n");
-}
-
-/** Parse a JSON text, or nothing when it is not JSON. */
-function parseJson(text: string | undefined): unknown {
-  if (text === undefined || text === "") return undefined;
-  const trimmed = text.trim();
-  try {
-    return JSON.parse(trimmed) as unknown;
-  } catch {
-    // The answer may be wrapped in a fenced block.
-    const fenced = /```(?:json)?\s*([\s\S]*?)```/.exec(trimmed);
-    if (fenced !== null && fenced[1] !== undefined) {
-      try {
-        return JSON.parse(fenced[1].trim()) as unknown;
-      } catch {
-        return undefined;
-      }
-    }
-    return undefined;
-  }
 }

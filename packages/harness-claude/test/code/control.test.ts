@@ -21,6 +21,7 @@ import {
   type ClaudeCodeSessionControl,
 } from "../../src/code/control.ts";
 
+import { receiptsDirOf, writeReceipt } from "../../src/code/acp/receipts.ts";
 import { tempDir, live } from "@niwa-labs/testing";
 
 let dir = "";
@@ -195,6 +196,33 @@ test("ACP exposes a safe proxy denial after the session is named", async () => {
   const events = await collect(control.life(session), (seen) => kinds(seen).includes("turn-ended:1"));
   expect(events.find((event) => event.kind === "turn-ended")).toMatchObject({ outcome: "unknown", diagnostic: "network denied" });
   expect(JSON.stringify(events)).not.toContain(privateText);
+});
+
+test("a question with a receipt key asks the process to keep how its turn ended, and reads it back", async () => {
+  const home = join(dir, "claude-home");
+  control = claudeCodeControl({
+    harness: "fake",
+    home,
+    command: [await fakeAgent({ turnMs: 50, firstMs: 200, word: true })],
+  });
+  const { session: id } = await control.start({ prompt: promptFromText("one") });
+  // The question waits behind the first turn and keeps its key in the queue.
+  const answer = await control.ask(id, {
+    schema: z.object({ word: z.string() }),
+    prompt: promptFromText("word?"),
+    receipt: "inv/call-1.step-2#0",
+  });
+  expect(answer.value.word).toBe("ok");
+  const prompts = (await readFile(join(dir, "prompts.log"), "utf8")).trim().split("\n").map((line) => JSON.parse(line) as { _meta?: unknown });
+  expect(prompts[0]?._meta).toBeUndefined();
+  expect(prompts[1]?._meta).toEqual({ niwa: { receipt: "inv/call-1.step-2#0" } });
+
+  // The fake agent keeps no receipt: none is read, and text in the log is never taken for one.
+  expect(await control.askReceipt?.(id, "inv/call-1.step-2#0")).toBeUndefined();
+  writeReceipt(receiptsDirOf(home), {
+    version: 1, key: "inv/call-1.step-2#0", sessionId: String(id.native), stopReason: "end_turn", answer: '{"word":"kept"}', at: 7,
+  });
+  expect(await control.askReceipt?.(id, "inv/call-1.step-2#0")).toEqual({ stopReason: "end_turn", value: { word: "kept" }, at: 7 });
 });
 
 const repliesOf = async (): Promise<unknown[]> =>

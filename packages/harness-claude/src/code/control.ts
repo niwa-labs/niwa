@@ -22,6 +22,7 @@ import { fileURLToPath } from "node:url";
 
 import type {
   AskAnswer,
+  AskReceipt,
   AskOptions,
   DeliveryReceipt,
   LifeEvent,
@@ -233,6 +234,7 @@ export function claudeCodeControl(options: ClaudeCodeControlOptions): ClaudeCode
     interrupt: (id: SessionId): Promise<void> => control.interrupt(id),
     ask: <T>(id: SessionId, askOptions: AskOptions<T>): Promise<AskAnswer<T>> =>
       control.ask(id, askOptions),
+    askReceipt: async (id: SessionId, receipt: string): Promise<AskReceipt | undefined> => await control.askReceipt?.(id, receipt),
     life: (id: SessionId): AsyncIterable<LifeEvent> => control.life(id),
     state: (id: SessionId): Promise<SessionState> => control.state(id),
     close: (id: SessionId): Promise<void> => control.close(id),

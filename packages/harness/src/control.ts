@@ -289,6 +289,25 @@ export interface AskOptions<T> {
    * session calls it with this id. A harness that answers natively does not need it.
    */
   readonly question?: string;
+  /**
+   * A key the harness keeps with how the question's turn ended, where a side can.
+   *
+   * The process of a session may outlive the host that asked it. A host that starts again reads
+   * the receipt under this key (`askReceipt`) to learn whether the turn ended and what it answered,
+   * instead of taking text in the session's log for an answer.
+   */
+  readonly receipt?: string;
+}
+
+/**
+ * How the turn of a question ended, as the session's own process recorded it when the agent
+ * answered the prompt: the stop reason the agent gave, and the answer the turn ended with, read
+ * from JSON as `ask` reads it (`undefined` when the text is not JSON).
+ */
+export interface AskReceipt {
+  readonly stopReason: string;
+  readonly value: unknown;
+  readonly at: Timestamp;
 }
 
 export interface AskAnswer<T> {
@@ -452,6 +471,13 @@ export interface SessionControl {
    * the answer comes after those turns, never instead of them.
    */
   ask<T>(id: SessionId, options: AskOptions<T>): Promise<AskAnswer<T>>;
+
+  /**
+   * The receipt the session's process kept for a question asked with `receipt`, when it kept one.
+   * Undefined says nothing about the turn: it may still run, or it ended without a receipt. Only a
+   * side whose process records the end of a prompt implements it.
+   */
+  askReceipt?(id: SessionId, receipt: string): Promise<AskReceipt | undefined>;
 
   /**
    * Signs of life, as they happen.
