@@ -161,6 +161,9 @@ export function sessionAgent(harness: string, launch: HarnessLaunch = {}): Actio
     output: AgentOutput,
     // A session is started and asked: a call that was cut off may have done both.
     recovery: "do-not-repeat",
+    // Every effect is a nested step: a call cut off while the session it asked worked on is entered
+    // again once the question's own check completes it from the session's receipt.
+    reentersOnNestedCheck: true,
     effect: "write",
     world: "local",
     run: async (input, ctx) => {

@@ -64,6 +64,7 @@ import {
   toolNameOf,
   valueSchemaOf,
 } from "@niwa-labs/core";
+import { CORE_TYPES } from "@niwa-labs/core";
 import { COCKPIT_MODULE, plugin, bindingOf } from "@niwa-labs/plugin";
 import { fileURLToPath } from "node:url";
 import type { ActionContext, Caller, Grant, JournalReader, JsonValue, Timestamp, Token } from "@niwa-labs/core";
@@ -98,6 +99,7 @@ import type {
   Prompt,
   SessionControl,
   SessionId,
+  AskReceipt,
   SessionInfo,
   SessionReading,
   ToolAllowance,
@@ -2553,7 +2555,7 @@ ${message}`,
           checkActiveControl(ref, ctx.caller);
           const schema = z.fromJSONSchema(input.schema);
           if (supports(instanceOf(bindings, id.harness), "control", "structuredOutput")) {
-            const maxRetries = 3;
+            const maxRetries = ASK_RETRIES;
             let prompt = input.prompt;
             let validation: AskAnswerValidationError | ValidationError | undefined;
             for (let retry = 0; ; retry++) {
@@ -2568,7 +2570,12 @@ ${message}`,
                 const answer = await launchEnvironment.input(ctx, ref, ctx.operationId, hasTurn(prompt), text => {
                   checkActiveControl(ref, ctx.caller);
                   if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
-                  return control.ask(id, { schema, prompt: withTurnContext(prompt, text), ...blocksOfSession(startedOf(ref)) });
+                  return control.ask(id, {
+                    schema,
+                    prompt: withTurnContext(prompt, text),
+                    receipt: askReceiptKey(ctx.operationId, retry),
+                    ...blocksOfSession(startedOf(ref)),
+                  });
                 });
                 const parsed = schema.safeParse(answer.value);
                 if (parsed.success) return { value: parsed.data };
@@ -2598,11 +2605,51 @@ ${message}`,
           });
           return { value };
         },
+        // A question cut off by a restart may still be answered by the session's process, which
+        // outlives the host. Only the receipt that process kept when the agent answered the prompt
+        // says how the turn ended; text in the session's log does not.
+        check: async (operation) => {
+          const journal = api.journal?.();
+          const intent = journal?.find({ type: CORE_TYPES.stepIntent, field: "operationId", equals: operation }).at(-1);
+          const asked = sessionAsk.input.safeParse((intent?.data as { input?: unknown } | undefined)?.input);
+          if (!asked.success) return { status: "unknown" };
+          let id: SessionId;
+          try {
+            id = sessionOf(refOf(asked.data.session));
+          } catch {
+            return { status: "unknown" };
+          }
+          const control = bindings.find((binding) => binding.instance.id === id.harness)?.control;
+          if (control?.askReceipt === undefined) return { status: "unknown" };
+          // The question is asked again when its answer did not pass the schema: the last prompt
+          // that ended is the one whose receipt counts.
+          let receipt: AskReceipt | undefined;
+          for (let retry = 0; retry <= ASK_RETRIES; retry++) {
+            const found = await control.askReceipt(id, askReceiptKey(operation, retry));
+            if (found === undefined) break;
+            receipt = found;
+          }
+          if (receipt === undefined) return { status: "unknown" };
+          if (receipt.stopReason !== "end_turn") {
+            return { status: "failed", error: `the agent ended the question with ${receipt.stopReason}` };
+          }
+          const parsed = z.fromJSONSchema(asked.data.schema).safeParse(receipt.value);
+          // An answer that does not pass would have been asked again: what came of that is not known.
+          return parsed.success ? { status: "completed", value: { value: parsed.data } } : { status: "unknown" };
+        },
       }),
     );
   });
 
   return Object.assign(made, { bind });
+}
+
+/** How many times a question whose answer did not pass its schema is asked again. */
+const ASK_RETRIES = 3;
+
+/** The receipt key of one prompt of a question: its operation and which try it is. */
+function askReceiptKey(operation: string, retry: number): string {
+  return `${operation}#ask-${retry}`;
 }
 
 /** The sessions plugin: a plugin that also says what address a session's own client speaks as. */
