@@ -16,7 +16,7 @@ import type {
 import { LIVE_PROCESS_REFUSAL, realPlace } from "@niwa-labs/sandbox";
 
 import { permissionAsk } from "./permission.ts";
-import { DEEPSEEK_ACP_ARGS, DeepSeekRequestFailed, openDeepSeek } from "./protocol.ts";
+import { DEEPSEEK_ACP_ARGS, DeepSeekRequestFailed, failureText, openDeepSeek } from "./protocol.ts";
 import type { DeepSeekConnection, DeepSeekTurnOutcome } from "./protocol.ts";
 import { DSH_BIN_ENV, dshHome } from "./profile.ts";
 
@@ -241,8 +241,9 @@ export function deepseekControl(
       const completed = outcome.ok && stopReason === "end_turn";
       const diagnostic = outcome.ok
         ? stopReason === "cancelled" ? "DeepSeek cancelled the turn" : `DeepSeek stopped the turn: ${stopReason ?? "unknown"}`
-        : outcome.code !== undefined ? `DeepSeek rejected the prompt (RPC code ${outcome.code})`
-          : outcome.timedOut ? "DeepSeek did not finish the turn in time" : "The ACP connection closed during prompt delivery";
+        : failureText(outcome.code !== undefined ? `DeepSeek rejected the prompt (RPC code ${outcome.code})`
+          : outcome.timedOut ? "DeepSeek did not finish the turn in time" : "The ACP connection closed during prompt delivery",
+        { error: outcome.error, ...(outcome.code !== undefined ? { data: outcome.data } : {}), stderr: session.wire.stderrTail });
       session.cancelPermissions();
       session.emit({
         kind: "turn-ended", turn: turn.number, at: Date.now(),
@@ -263,9 +264,9 @@ export function deepseekControl(
 
   function confirmDelivery(result: DeepSeekTurnOutcome): void {
     if (result.outcome.ok) return;
-    const { code, dispatch } = result.outcome;
+    const { code, dispatch, error, data } = result.outcome;
     throw inputFailure(harness, "send", dispatch, code === undefined
-      ? "the prompt write was not confirmed" : `DeepSeek rejected the prompt (RPC code ${code})`);
+      ? "the prompt write was not confirmed" : failureText(`DeepSeek rejected the prompt (RPC code ${code})`, { error, data }));
   }
 
   async function deliver(session: Session, text: string): Promise<DeliveryReceipt> {

@@ -91,6 +91,34 @@ const DEFAULT_STOP_GRACE_MS = 5_000;
 /** The most bytes one line of the output stream may hold. */
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 
+/** How much of the child's stderr is kept to explain a failure. */
+const STDERR_TAIL_CHARS = 4096;
+
+/** How much of an error's `data` is quoted in its message. */
+const ERROR_DATA_CHARS = 2048;
+
+/**
+ * The words of a failure: what the agent said and what it wrote to stderr, so the reason
+ * reaches the journal and is not left behind in the child.
+ */
+export function failureText(base: string, detail: { readonly error?: string; readonly data?: unknown; readonly stderr?: string }): string {
+  const parts = [base];
+  const said = detail.error?.trim();
+  if (said) parts[0] = `${base}: ${said}`;
+  if (detail.data !== undefined) {
+    let data: string;
+    try {
+      data = typeof detail.data === "string" ? detail.data : JSON.stringify(detail.data);
+    } catch {
+      data = String(detail.data);
+    }
+    if (data && data !== said) parts.push(`data: ${data.slice(0, ERROR_DATA_CHARS)}`);
+  }
+  const stderr = detail.stderr?.trim();
+  if (stderr) parts.push(`stderr: ${stderr}`);
+  return parts.join("\n");
+}
+
 /**
  * A failure of a request, and how far it got: only an `uncertain` one may have been done.
  */
@@ -344,6 +372,19 @@ export class DeepSeekAcpSession {
   /** Why the child died, when it died badly. */
   failure?: string;
 
+  /** The last bytes the child wrote to its stderr: the diagnostic a failure is told with. */
+  #stderr = "";
+
+  /** Keep the end of the child's stderr, bounded, for the failures that need it. */
+  noteStderr(chunk: string): void {
+    this.#stderr = (this.#stderr + chunk).slice(-STDERR_TAIL_CHARS);
+  }
+
+  /** The end of the child's stderr, trimmed, or nothing when it wrote none. */
+  get stderrTail(): string {
+    return this.#stderr.trim();
+  }
+
   /** The text the agent produced in the turn that is running, or in the last one. */
   text = "";
 
@@ -568,7 +609,8 @@ export class DeepSeekAcpTransport {
     session.onOverflow = () => session.end("DeepSeek exceeded the ACP frame limit");
     // The stderr of the child is kept apart from the JSON-RPC: it is a diagnostic, never a
     // frame of the protocol.
-    child.stderr?.resume();
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => session.noteStderr(chunk));
     // A write to a dead child is reported by the closing child, not as an unhandled event.
     child.stdin?.on("error", () => {});
     // The child is gone: every call in flight fails at once, and nothing waits for an
@@ -578,7 +620,7 @@ export class DeepSeekAcpTransport {
     });
     child.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
       const how = signal === null ? `code ${String(code)}` : `signal ${signal}`;
-      session.end(`DeepSeek exited with ${how}`);
+      session.end(failureText(`DeepSeek exited with ${how}`, { stderr: session.stderrTail }));
     });
     return session;
   }
@@ -599,9 +641,13 @@ export class DeepSeekAcpTransport {
     if (session.ended) throw new DeepSeekRequestFailed("the agent process is gone", "unsent");
     const outcome = await session.client.request(method, params, timeoutMs === undefined ? {} : { timeoutMs });
     if (outcome.ok) return isRecord(outcome.result) ? outcome.result : {};
-    if (outcome.code !== undefined) throw new DeepSeekRefused(`${label} rejected by DeepSeek (RPC code ${outcome.code})`, outcome.code, outcome.dispatch);
-    if (outcome.timedOut === true) throw new DeepSeekRequestFailed(`${label} did not finish in time`, "uncertain");
-    throw new DeepSeekRequestFailed(`${label} lost its ACP connection`, outcome.dispatch);
+    const stderr = session.stderrTail;
+    if (outcome.code !== undefined) {
+      const text = failureText(`${label} rejected by DeepSeek (RPC code ${outcome.code})`, { error: outcome.error, data: outcome.data, stderr });
+      throw new DeepSeekRefused(text, outcome.code, outcome.dispatch);
+    }
+    if (outcome.timedOut === true) throw new DeepSeekRequestFailed(failureText(`${label} did not finish in time`, { stderr }), "uncertain");
+    throw new DeepSeekRequestFailed(failureText(`${label} lost its ACP connection`, { error: outcome.error, stderr }), outcome.dispatch);
   }
 
   /**
@@ -894,6 +940,8 @@ export function deepSeekAcpTransport(options: DeepSeekAcpOptions): DeepSeekAcpTr
 export interface DeepSeekConnection {
   readonly nativeId: string;
   readonly ended: boolean;
+  /** The end of the child's stderr, for the diagnostic of a failed turn. */
+  readonly stderrTail: string;
   initialize(): Promise<void>;
   create(servers?: readonly McpServerSpec[]): Promise<void>;
   resume(native: string, servers?: readonly McpServerSpec[]): Promise<void>;
@@ -926,6 +974,7 @@ export async function openDeepSeek(options: DeepSeekAcpOptions & {
   return {
     get nativeId() { return session.nativeId; },
     get ended() { return session.ended; },
+    get stderrTail() { return session.stderrTail; },
     initialize: () => transport.initialize(session),
     create: (servers) => open(servers),
     resume: (native, servers) => open(servers, native),
