@@ -35,6 +35,7 @@ import {
   deepseekSides,
   dshHome,
 } from "../src/index.ts";
+import { enclosingManifests } from "../src/profile.ts";
 
 /** A directory with a program in it that prints the version it was given. */
 async function fakeBinary(dir: string, name: string, version: string): Promise<string> {
@@ -365,6 +366,21 @@ test("the finding is run with the environment of the machine it looks in", async
     const env: DiscoverEnv = { PATH: bin, HOME: root };
     const { proposals } = await discover([deepseekKind], env);
     expect(proposals[0]?.binary?.path).toBe(join(bin, "dsh"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the box reads the package.json files above the DSH home, so Node can resolve the profile's plugins", async () => {
+  const root = await tempDir("deepseek-manifests");
+  try {
+    const home = join(root, "user", ".dsh");
+    await mkdir(join(home, "profiles", "acp"), { recursive: true });
+    await writeFile(join(root, "user", "package.json"), "{}");
+    const found = enclosingManifests(home);
+    expect(found).toContain(join(root, "user", "package.json"));
+    expect(found).not.toContain(join(home, "package.json"));
+    expect(found.every((path) => path.endsWith("/package.json"))).toBe(true);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

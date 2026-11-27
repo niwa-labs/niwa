@@ -14,7 +14,7 @@
  * deployment that names another endpoint says so itself, through the installation's `net`.
  */
 
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
@@ -65,11 +65,26 @@ export function deepseekProfile(home: string, program: string): BoxProfile {
     const programPaths = bin(program);
     const dependencyRoot = dedicatedDependencyRoot(programPaths);
     return {
-      read: [...programPaths, ...bin("node"), ...(dependencyRoot ? [dependencyRoot] : [])],
+      read: [...programPaths, ...bin("node"), ...(dependencyRoot ? [dependencyRoot] : []), ...enclosingManifests(home)],
       write: [home],
       net: [DEEPSEEK_API_HOST],
     };
   };
+}
+
+/**
+ * The `package.json` files above the home, those that exist. Node looks for the package scope of a
+ * profile's imports by walking up from the home: a manifest it finds but may not read fails the
+ * import of every plugin of the profile, where a missing one is passed by. Only the files are opened,
+ * never their directories.
+ */
+export function enclosingManifests(home: string): string[] {
+  const found: string[] = [];
+  for (let dir = dirname(home); ; dir = dirname(dir)) {
+    const manifest = join(dir, "package.json");
+    if (existsSync(manifest)) found.push(manifest);
+    if (dirname(dir) === dir) return found;
+  }
 }
 
 /** A dedicated npm prefix may hoist DSH's runtime dependencies beside the package. */
