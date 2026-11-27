@@ -215,7 +215,8 @@ test("only the abilities that are implemented are declared", () => {
   expect(deepseekSides.control?.resume).toBe(true);
   expect(deepseekSides.control?.send).toBe(true);
   expect(deepseekSides.control?.interrupt).toBe(true);
-  expect(deepseekSides.control?.ask).toBe(false);
+  // `ask` is declared without `structuredOutput`: the session answers through `submit-answer`.
+  expect(deepseekSides.control?.ask).toBe(true);
 
   // A native structured answer, an effort level and a hold on the tool set are not served.
   expect(deepseekSides.control?.structuredOutput).toBe(false);
@@ -231,7 +232,7 @@ test("only the abilities that are implemented are declared", () => {
   expect(DEEPSEEK_CAPABILITIES.control.resume).toEqual({ supported: true, status: "admitted" });
   expect(DEEPSEEK_CAPABILITIES.control.send).toEqual({ supported: true, status: "admitted" });
   expect(DEEPSEEK_CAPABILITIES.control.interrupt).toEqual({ supported: true, status: "admitted" });
-  expect(DEEPSEEK_CAPABILITIES.control.ask).toEqual({ supported: false });
+  expect(DEEPSEEK_CAPABILITIES.control.ask).toEqual({ supported: true, status: "admitted" });
   expect(DEEPSEEK_CAPABILITIES.control.launch.model).toEqual({ supported: true, status: "admitted" });
 
   // The insert side does not exist either.

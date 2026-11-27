@@ -21,8 +21,9 @@ import { afterEach, expect, test } from "bun:test";
 import { chmod, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { harnessId, promptFromText, sessionId, type LifeEvent, type SessionId } from "@niwa-labs/harness";
+import { Unsupported, harnessId, promptFromText, sessionId, type LifeEvent, type SessionId } from "@niwa-labs/harness";
 import { eventually, tempDir } from "@niwa-labs/testing";
+import { z } from "zod";
 
 import { deepseekControl } from "../src/control.ts";
 import type { DeepSeekSessionControl } from "../src/control.ts";
@@ -311,6 +312,18 @@ function turnOf(events: readonly LifeEvent[], kind: "turn-started" | "turn-ended
 function endsOf(events: readonly LifeEvent[]): number {
   return events.filter((event) => event.kind === "turn-ended").length;
 }
+
+test("ask is declared without structured output: the control side refuses a native ask and names submit-answer", async () => {
+  control = await fakeControl();
+  const started = await control.start({ prompt: promptFromText("answer:hello"), cwd: dir });
+  const refused = await control
+    .ask(started.session, { schema: z.string(), prompt: promptFromText("answer with a word") })
+    .catch((error: unknown) => error);
+  expect(refused).toBeInstanceOf(Unsupported);
+  expect((refused as Error).message).toContain("submit-answer");
+  // The refusal touches nothing: the turn the start began is the only one the bridge was given.
+  expect(await promptsOf(1)).toHaveLength(1);
+});
 
 test("the start names the session before the first prompt goes out, and an empty start leaves it idle", async () => {
   control = await fakeControl();

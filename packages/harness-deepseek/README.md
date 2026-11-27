@@ -76,7 +76,7 @@ A kind whose binary is nowhere is named in `missing`, with the reason.
 | `control.resume` | admitted | `session/resume` brings the session back by its native id |
 | `control.send` | admitted | `session/prompt` is a full request, so its answer ends the turn |
 | `control.interrupt` | admitted | `session/cancel` is the prompt-owned cancellation path |
-| `control.ask` | unsupported | ACP has no native question action for this harness |
+| `control.ask` | admitted | with no structured output of its own, a session is asked by a request and answers through niwa's `submit-answer` action (the niwa MCP server it is given), as pi's does |
 | `control.launch.model` | admitted | the model is a config option of the category `model` |
 | `control.structuredOutput` | unsupported | a turn ends with a stop reason, never with a value that passed a schema |
 | `control.launch.effort` | unsupported | the bridge serves a `reasoning_effort` option, but Niwa chooses no effort per session |

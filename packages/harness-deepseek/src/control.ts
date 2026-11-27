@@ -349,7 +349,10 @@ export function deepseekControl(
     },
 
     async ask() {
-      throw unsupported("ask", "DeepSeek has no native structured question support");
+      throw unsupported(
+        "ask",
+        "DeepSeek has no structured output: niwa asks a DeepSeek session through a request, which the session answers with niwa's `submit-answer` action",
+      );
     },
 
     async *life(id) {

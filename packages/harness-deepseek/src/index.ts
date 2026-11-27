@@ -12,8 +12,9 @@
  * receipts of the turns and the outcome of a turn, and never reads the journal itself.
  *
  * What the bridge does not serve is named rather than emulated: reading the history, inserting a
- * prompt, a native `session.ask`, a native structured answer, the choice of an effort level and a
- * hold on the tool set are all unsupported.
+ * prompt, a native structured answer, the choice of an effort level and a hold on the tool set are
+ * all unsupported. A question is still asked: with no structured output of its own, a session is
+ * asked by a request and answers through niwa's `submit-answer` action, as pi's does.
  *
  * The compatibility of an installation is settled by the handshake, not by a version: the version
  * of the CLI and the version of the protocol are two different things, and only the handshake says
@@ -55,14 +56,20 @@ export const DSH_BINARY = "dsh";
  */
 export const DEEPSEEK_MODES = ["ask"] as const;
 
-/** DeepSeek provides direct session control over ACP. */
+/**
+ * DeepSeek provides direct session control over ACP.
+ *
+ * `ask` is declared and `structuredOutput` is not: a turn ends with a stop reason, never with a value
+ * that passed a schema, so niwa asks a session by a request, and the session answers it through the
+ * `submit-answer` action of the niwa MCP server it is given.
+ */
 export const deepseekSides: SideCapabilities = {
   control: {
     start: true,
     resume: true,
     send: true,
     interrupt: true,
-    ask: false,
+    ask: true,
     structuredOutput: false,
     launch: DEEPSEEK_LAUNCH,
     tools: { niwaOnly: false, allow: false },
@@ -82,7 +89,7 @@ export const DEEPSEEK_CAPABILITIES: KindCapabilities = {
     resume: ADMITTED,
     send: ADMITTED,
     interrupt: ADMITTED,
-    ask: UNSUPPORTED,
+    ask: ADMITTED,
     structuredOutput: UNSUPPORTED,
     launch: { model: ADMITTED, effort: [], modes: [...DEEPSEEK_MODES] },
     tools: { niwaOnly: UNSUPPORTED, allow: UNSUPPORTED },
