@@ -30,6 +30,26 @@ export type Confinement =
     readonly scratch: string;
   };
 
+/**
+ * Files a program looks for up the directory tree from where it works, when they exist: the planner
+ * grants each one that is there, as a file, and never the directories on the way. A file that is
+ * there but closed to the box fails the program where a missing one is passed by.
+ */
+export interface AncestorProbe {
+  /** The directory to start from (inclusive), absolute or under `~`. */
+  readonly from: string;
+  /** The file names to look for in each directory. A name that is a directory there is skipped. */
+  readonly names: readonly string[];
+  /** The last directory to look in (inclusive). Default: the root of the file system. */
+  readonly until?: string;
+}
+
+/**
+ * What Node reads walking up from `from` to find the scope of a module: the `package.json` that
+ * exists, found but unreadable fails every import of the profile under it.
+ */
+export const nodeResolution = (from: string): AncestorProbe => ({ from, names: ["package.json"] });
+
 /** The confinement of a process that runs in no box. */
 export const UNBOXED: Confinement = { boxed: false };
 

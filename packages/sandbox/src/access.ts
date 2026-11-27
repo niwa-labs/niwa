@@ -24,6 +24,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 import { z } from "zod";
 
+import type { AncestorProbe } from "./confinement.ts";
 import { covers, homeExpanded, linkPlace, programPaths, realPlace, resolveProfile } from "./profile.ts";
 import type { BoxProfile, ResolvedProfile } from "./profile.ts";
 import { catalog } from "./profiles.ts";
@@ -270,6 +271,7 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
   const net: { host: string; from: Origin }[] = [];
   let listen: ListenNeed | undefined;
   const unixSocketBind = new Map<string, { dir: string; from: Origin }>();
+  const probes: { probe: AncestorProbe; from: Origin }[] = [];
 
   const resolved = new Map<string, ResolvedProfile>();
   const profileOf = (name: string, profile: BoxProfile): ResolvedProfile => {
@@ -327,6 +329,7 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
       const place = realPlace(UnixSocketBindDirSchema.parse(dir), home);
       if (!unixSocketBind.has(place)) unixSocketBind.set(place, { dir: place, from });
     }
+    for (const probe of profile.probes ?? []) probes.push({ probe, from });
     takenPaths.push(...profile.read, ...profile.write);
   };
   if (input.owner !== undefined && ownerOrigin !== undefined) {
@@ -463,6 +466,17 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
     }
   }
 
+  // The probes, once every other path is known: each existing file they find is read, unless a path
+  // of the box already covers it, and a closed one is left out and said so.
+  for (const { probe, from } of probes) {
+    for (const file of ancestorFiles(probe, home)) {
+      if (paths.some((one) => covers(one.path, file))) continue;
+      const inside = closedAt(file);
+      if (inside !== undefined) skipped.push({ place: file, from: `probe:${from}`, why: `it lies in ${inside.path}, which is closed` });
+      else paths.push({ path: file, mode: "read", from: `probe:${from}` });
+    }
+  }
+
   for (const place of new Set([cwd, ...paths.map((one) => realPlace(one.path))])) {
     const inside = closedAt(place);
     if (inside) {
@@ -498,6 +512,26 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
     rules,
     refusals,
   };
+}
+
+/**
+ * The files a probe names that exist, nearest first, as real paths. Only files: a directory of
+ * that name is skipped, and a link counts by what it points at.
+ */
+function ancestorFiles(probe: AncestorProbe, home: string): string[] {
+  const found: string[] = [];
+  const stop = probe.until === undefined ? undefined : realPlace(probe.until, home);
+  for (let dir = realPlace(probe.from, home); ; dir = dirname(dir)) {
+    for (const name of probe.names) {
+      const file = join(dir, name);
+      try {
+        if (statSync(file, { throwIfNoEntry: false })?.isFile()) found.push(realPlace(file, home));
+      } catch {
+        // A place that cannot be inspected is none the box can be promised.
+      }
+    }
+    if (dir === stop || dirname(dir) === dir) return found;
+  }
 }
 
 /** The needs with each path once, writable when any need writes it, from the first that named it. */

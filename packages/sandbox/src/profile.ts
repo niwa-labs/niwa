@@ -10,6 +10,7 @@ import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
+import type { AncestorProbe } from "./confinement.ts";
 import { KeychainReadSchema, LoopbackListenSchema, UnixSocketBindSchema } from "./spec.ts";
 import type { LoopbackListen, UnixSocketBind } from "./spec.ts";
 
@@ -25,6 +26,8 @@ export interface ProfilePaths {
   readonly keychainRead?: readonly string[];
   /** Directories for Unix socket bind. The session temp directory is resolved at launch planning. */
   readonly unixSocketBind?: readonly UnixSocketBind[];
+  /** Files looked for up the tree, granted when they exist (`nodeResolution(home)`). */
+  readonly probes?: readonly AncestorProbe[];
 }
 
 /** What a profile is resolved against: the machine it runs on. */
@@ -54,6 +57,7 @@ export interface ResolvedProfile {
   readonly unixSocketBind?: readonly UnixSocketBind[];
   /** The paths `bin` gave: programs and their packages, which are never closed to other boxes. */
   readonly programs: readonly string[];
+  readonly probes?: readonly AncestorProbe[];
 }
 
 /** A path with `~` made the home directory. */
@@ -159,6 +163,11 @@ export function resolveProfile(profile: BoxProfile, of: string, machine: { home:
       unixSocketBind: bind.data.map((entry) => entry === "sessionTemp" ? entry : { dir: realPlace(entry.dir, machine.home) }),
     }),
     ...(keychain.data?.length ? { keychainRead: keychain.data } : {}),
+    ...(paths.probes?.length ? { probes: paths.probes.map((probe) => ({
+      ...probe,
+      from: checked([probe.from], machine.home, of)[0] as string,
+      ...(probe.until === undefined ? {} : { until: checked([probe.until], machine.home, of)[0] as string }),
+    })) } : {}),
     programs: [...new Set(programs)],
   };
 }

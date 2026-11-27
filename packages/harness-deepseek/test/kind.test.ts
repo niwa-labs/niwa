@@ -16,13 +16,13 @@
 //      `full` are refused by name
 
 import { expect, test } from "bun:test";
-import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { discover, Unsupported, harnessId, requireLaunch, requireOwnBlocks, requireTools } from "@niwa-labs/harness";
 import type { DiscoverEnv, KindOptions, OptionBlocks } from "@niwa-labs/harness";
-import { realPlace, resolveProfile } from "@niwa-labs/sandbox";
+import { nodeResolution, realPlace, resolveProfile, sandbox } from "@niwa-labs/sandbox";
 import { tempDir } from "@niwa-labs/testing";
 
 import {
@@ -35,7 +35,6 @@ import {
   deepseekSides,
   dshHome,
 } from "../src/index.ts";
-import { enclosingManifests } from "../src/profile.ts";
 
 /** A directory with a program in it that prints the version it was given. */
 async function fakeBinary(dir: string, name: string, version: string): Promise<string> {
@@ -371,16 +370,26 @@ test("the finding is run with the environment of the machine it looks in", async
   }
 });
 
-test("the box reads the package.json files above the DSH home, so Node can resolve the profile's plugins", async () => {
+test("the profile declares a node-resolution probe from its home, and the planner grants the package.json files above it as files", async () => {
   const root = await tempDir("deepseek-manifests");
   try {
-    const home = join(root, "user", ".dsh");
+    const real = await realpath(root);
+    const home = join(real, "user", ".dsh");
     await mkdir(join(home, "profiles", "acp"), { recursive: true });
-    await writeFile(join(root, "user", "package.json"), "{}");
-    const found = enclosingManifests(home);
-    expect(found).toContain(join(root, "user", "package.json"));
-    expect(found).not.toContain(join(home, "package.json"));
-    expect(found.every((path) => path.endsWith("/package.json"))).toBe(true);
+    await writeFile(join(real, "user", "package.json"), "{}");
+    await writeFile(join(home, "package.json"), "{}");
+    const profile = deepseekKind.bind({ id: "ds", home }).profile ?? {};
+    expect(resolveProfile(profile, "ds", { home: real, env: process.env }).probes).toEqual([nodeResolution(home)]);
+
+    const host = sandbox();
+    host.install("ds", profile);
+    await mkdir(join(real, "work"));
+    const plan = host.plan({ cwd: join(real, "work"), defaults: { allow: [] }, owner: "ds", network: true });
+    const probed = plan.paths.filter((need) => need.from === "probe:harness:ds");
+    expect(probed).toContainEqual({ path: join(real, "user", "package.json"), mode: "read", from: "probe:harness:ds" });
+    // Inside the home, which the box writes whole, there is nothing more to grant.
+    expect(plan.paths.some((need) => need.path === join(home, "package.json") && need.from.startsWith("probe:"))).toBe(false);
+    expect(probed.every((need) => need.path.endsWith("/package.json"))).toBe(true);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

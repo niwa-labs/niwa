@@ -14,11 +14,11 @@
  * deployment that names another endpoint says so itself, through the installation's `net`.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
-import { realPlace } from "@niwa-labs/sandbox";
+import { nodeResolution, realPlace } from "@niwa-labs/sandbox";
 import type { BoxProfile } from "@niwa-labs/sandbox";
 
 /** The directory the harness keeps its state in when nothing says otherwise: `~/.dsh`. */
@@ -65,26 +65,14 @@ export function deepseekProfile(home: string, program: string): BoxProfile {
     const programPaths = bin(program);
     const dependencyRoot = dedicatedDependencyRoot(programPaths);
     return {
-      read: [...programPaths, ...bin("node"), ...(dependencyRoot ? [dependencyRoot] : []), ...enclosingManifests(home)],
+      read: [...programPaths, ...bin("node"), ...(dependencyRoot ? [dependencyRoot] : [])],
       write: [home],
       net: [DEEPSEEK_API_HOST],
+      // Node walks up from the home for the package scope of every plugin of a profile: a
+      // `package.json` it finds but may not read fails their imports, where a missing one is passed by.
+      probes: [nodeResolution(home)],
     };
   };
-}
-
-/**
- * The `package.json` files above the home, those that exist. Node looks for the package scope of a
- * profile's imports by walking up from the home: a manifest it finds but may not read fails the
- * import of every plugin of the profile, where a missing one is passed by. Only the files are opened,
- * never their directories.
- */
-export function enclosingManifests(home: string): string[] {
-  const found: string[] = [];
-  for (let dir = dirname(home); ; dir = dirname(dir)) {
-    const manifest = join(dir, "package.json");
-    if (existsSync(manifest)) found.push(manifest);
-    if (dirname(dir) === dir) return found;
-  }
 }
 
 /** A dedicated npm prefix may hoist DSH's runtime dependencies beside the package. */
