@@ -22,6 +22,8 @@ import type {
   DeliveryReceipt,
   LifeEvent,
   McpServerSpec,
+  Posture,
+  Approval,
   Prompt,
   ResumeOptions,
   SendOptions,
@@ -56,7 +58,7 @@ import {
   sessionId as makeSessionId,
 } from "@niwa-labs/harness";
 import { LIVE_PROCESS_REFUSAL, sandboxOf, spawnAgent } from "@niwa-labs/sandbox";
-import type { AgentProcess } from "@niwa-labs/sandbox";
+import type { AgentProcess, BoxRequest } from "@niwa-labs/sandbox";
 
 import { incomingOf, incomingOfDrifted } from "./incoming.ts";
 import type { EndedTurn, Incoming } from "./incoming.ts";
@@ -94,6 +96,42 @@ const THREAD_MODES = {
   auto: { approvalPolicy: "on-request", sandbox: "workspace-write" },
   full: { approvalPolicy: "never", sandbox: "danger-full-access" },
 } as const satisfies Record<SessionMode, { approvalPolicy: string; sandbox: string }>;
+
+/**
+ * What an approval is to Codex when niwa's box is the only confinement. Codex asks `on-request`
+ * only when its own sandbox is in the way, and with none it asks for nothing (checked against
+ * 0.172: a command ran unasked under `externalSandbox`), so `ask` is `untrusted`, which asks
+ * before anything that is not known safe, whatever the sandbox. `edits-auto` keeps Codex's
+ * `on-request` and `never` asks nothing.
+ */
+const BOXED_APPROVAL = {
+  ask: "untrusted",
+  "edits-auto": "on-request",
+  never: "never",
+} as const satisfies Record<Approval, string>;
+
+/**
+ * What a thread and its turns are told when the posture turns Codex's own sandbox off: the thread
+ * has no sandbox (`danger-full-access`, the one mode a thread takes for it) and every turn says the
+ * sandbox is external (`externalSandbox`), so Codex starts no Seatbelt of its own: one nested in
+ * niwa's box fails with `sandbox_apply: Operation not permitted`. The box is the reach, the approval
+ * is the one the posture resolved. The network of the policy says what the box lets through: open
+ * when the box names any host, restricted when it names none.
+ */
+export interface OuterBox {
+  readonly thread: { readonly approvalPolicy: string; readonly sandbox: "danger-full-access" };
+  readonly turn: { readonly type: "externalSandbox"; readonly networkAccess: "enabled" | "restricted" };
+}
+
+/** The outer box of a launch whose posture turns the inner sandbox off; undefined for any other launch. */
+export function outerBoxOf(plan: { readonly posture?: Posture; readonly box?: BoxRequest }): OuterBox | undefined {
+  const { posture, box } = plan;
+  if (posture === undefined || posture.inner !== "off") return undefined;
+  return {
+    thread: { approvalPolicy: BOXED_APPROVAL[posture.approval], sandbox: "danger-full-access" },
+    turn: { type: "externalSandbox", networkAccess: (box?.spec.net ?? []).length > 0 ? "enabled" : "restricted" },
+  };
+}
 
 /** The network is open inside the workspace-write sandbox of `auto`; Codex closes it by default. */
 const AUTO_NETWORK = { "sandbox_workspace_write.network_access": true } as const;
@@ -233,6 +271,8 @@ class LiveSession {
   effort: string | undefined;
   /** The config the thread was started with; a held thread cannot take another one. */
   config: Record<string, unknown> | undefined;
+  /** What the box says to every turn of the thread, when the posture turned Codex's own sandbox off. */
+  outerBox: OuterBox | undefined;
   nextId = 1;
   /** Where this session's reverse requests go, when it has been given a place for them. */
   reverse: ReverseHandler | undefined;
@@ -818,6 +858,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
     const params: Record<string, unknown> = { threadId, input: [{ type: "text", text }] };
     if (outputSchema !== undefined) params.outputSchema = outputSchema;
     if (session.effort !== undefined) params.effort = session.effort;
+    if (session.outerBox !== undefined) params.sandboxPolicy = session.outerBox.turn;
     const started = await call(session, "turn/start", params);
     if (session.ended) {
       wait.cancel();
@@ -980,11 +1021,12 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
     model: string | undefined,
     config: Record<string, unknown> | undefined,
     mode: SessionMode,
+    outer?: OuterBox,
   ): Record<string, unknown> {
-    const params: Record<string, unknown> = { ...THREAD_MODES[mode] };
+    const params: Record<string, unknown> = { ...(outer?.thread ?? THREAD_MODES[mode]) };
     if (model !== undefined && model !== "") params.model = model;
     // Nothing to set means no config at all.
-    const given = mode === "auto" ? { ...config, ...AUTO_NETWORK } : config;
+    const given = mode === "auto" && outer === undefined ? { ...config, ...AUTO_NETWORK } : config;
     if (given !== undefined) params.config = given;
     return params;
   }
@@ -1032,9 +1074,11 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
 
       const spawned = await spawnSession(undefined, resumeOptions ?? {}, "resume");
       spawned.reverse = resumeOptions?.reverse;
+      const outer = outerBoxOf(resumeOptions ?? {});
+      spawned.outerBox = outer;
       try {
         const resumed = await call(spawned, "thread/resume", {
-          ...threadParams(resumeOptions?.model ?? defaultModel, config, modeOf(resumeOptions?.mode, options.mode, CODEX_LAUNCH)),
+          ...threadParams(resumeOptions?.model ?? defaultModel, config, modeOf(resumeOptions?.mode, options.mode, CODEX_LAUNCH), outer),
           threadId: id.native,
         });
         if (!resumed.ok) throw unavailable("resume", resumed.error ?? "the CLI did not resume the thread");
@@ -1078,9 +1122,11 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
       );
       const session = await spawnSession(startOptions.cwd, startOptions);
       session.reverse = startOptions.reverse;
+      const outer = outerBoxOf(startOptions);
+      session.outerBox = outer;
       try {
         const started = await call(session, "thread/start", {
-          ...threadParams(model, config, mode),
+          ...threadParams(model, config, mode, outer),
           cwd: startOptions.cwd ?? process.cwd(),
         });
         if (!started.ok) throw unavailable("start", started.error ?? "the CLI did not start a thread");

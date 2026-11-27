@@ -89,12 +89,11 @@ function defaultHome(): string {
 }
 
 /**
- * Codex always confines its commands with a sandbox of its own. Boxed, the box is the confinement
- * and the posture says the inner one is off.
- *
- * TODO(confinement step 3): the posture is declared here but the control side does not apply it
- * yet (the thread keeps its own sandbox, as before); step 3 reproduces the nested EPERM live and
- * makes the thread run `danger-full-access` when the posture says `off`.
+ * Codex always confines its commands with a sandbox of its own, and macOS refuses one nested in
+ * niwa's box (`sandbox_apply: Operation not permitted`: Codex then asks to run the command outside
+ * its sandbox). Boxed, the box is the confinement and the posture says the inner one is off; the
+ * control side then starts the thread without a sandbox and tells every turn it is an
+ * `externalSandbox` (see `outerBoxOf`). The approval is the mode's, and the only gate inside the box.
  */
 const codexConfinement: HarnessConfinement = {
   inner: "os-always",

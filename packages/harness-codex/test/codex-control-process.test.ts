@@ -4,7 +4,7 @@
  * not complete is not a success, and no process of the child's group outlives the control side.
  */
 
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmod, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,7 +13,7 @@ import { z } from "zod";
 
 import { HarnessIdSchema, InputNotSent, InputPossiblySent, modelName, promptFromText, sessionId, type LifeEvent, Unavailable, Unsupported } from "@niwa-labs/harness";
 import type { SessionId } from "@niwa-labs/harness";
-import { codexControl } from "../src/control.ts";
+import { codexControl, outerBoxOf } from "../src/control.ts";
 import type { CodexControlOptions, CodexSessionControl } from "../src/control.ts";
 import { codex, codexKind } from "../src/index.ts";
 import { onBoxManifest } from "@niwa-labs/sandbox";
@@ -1309,4 +1309,93 @@ test.skipIf(process.platform !== "darwin")("a macOS nono launch uses the system 
   } finally {
     off();
   }
+});
+
+// -- confinement: Codex inside niwa's box ----------------------------------
+
+const BOXED_POSTURE = (approval: "ask" | "edits-auto" | "never") => ({
+  inner: "off" as const,
+  approval,
+  launch: {},
+  enforcedBy: { reach: "box" as const, approval: "harness" as const },
+});
+
+const lastOf = async (method: string) => (await requests()).filter((frame) => frame.method === method).at(-1);
+
+describe("a posture that turns the inner sandbox off", () => {
+  test("a boxed thread has no sandbox of its own and every turn says the sandbox is external, with the approval the posture resolved", async () => {
+    process.env.FAKE_MODE = "ok";
+    const codex = control();
+    const policies = [
+      ["ask", "untrusted"],
+      ["edits-auto", "on-request"],
+      ["never", "never"],
+    ] as const;
+    for (const [approval, policy] of policies) {
+      const box = { sandbox: unconfined("nono"), spec: { cwd: dir, env: {}, net: ["api.openai.com"] } };
+      await codex.start({ prompt: promptFromText("go"), cwd: dir, env: { FAKE_DIR: dir }, box, posture: BOXED_POSTURE(approval) });
+      const thread = await lastOf("thread/start");
+      expect(thread?.params).toMatchObject({ approvalPolicy: policy, sandbox: "danger-full-access" });
+      // No network config of the workspace-write sandbox: there is none.
+      expect(thread?.params.config).toBeUndefined();
+      expect((await lastOf("turn/start"))?.params.sandboxPolicy).toEqual({ type: "externalSandbox", networkAccess: "enabled" });
+    }
+    await codex.dispose();
+  });
+
+  test("the network of the policy is restricted when the box names no host", async () => {
+    process.env.FAKE_MODE = "ok";
+    const codex = control();
+    const box = { sandbox: unconfined("nono"), spec: { cwd: dir, env: {} } };
+    await codex.start({ prompt: promptFromText("go"), cwd: dir, env: { FAKE_DIR: dir }, box, posture: BOXED_POSTURE("ask") });
+    expect((await lastOf("turn/start"))?.params.sandboxPolicy).toEqual({ type: "externalSandbox", networkAccess: "restricted" });
+    await codex.dispose();
+  });
+
+  test("a resumed boxed thread and a later turn keep it, and the mode alone no longer chooses the sandbox", async () => {
+    process.env.FAKE_MODE = "ok";
+    const codex = control();
+    const box = { sandbox: unconfined("nono"), spec: { cwd: dir, env: {}, net: ["api.openai.com"] } };
+    const { session: id } = await codex.start({ prompt: promptFromText(""), cwd: dir, env: { FAKE_DIR: dir }, box, posture: BOXED_POSTURE("ask"), mode: "ask" });
+    await codex.stop(id);
+    await codex.resume(id, { prompt: promptFromText("again"), env: { FAKE_DIR: dir }, box, posture: BOXED_POSTURE("edits-auto"), mode: "auto" });
+    expect((await lastOf("thread/resume"))?.params).toMatchObject({ approvalPolicy: "on-request", sandbox: "danger-full-access" });
+    expect((await lastOf("thread/resume"))?.params.config).toBeUndefined();
+    expect((await lastOf("turn/start"))?.params.sandboxPolicy).toMatchObject({ type: "externalSandbox" });
+    await codex.dispose();
+  });
+
+  test("an unboxed launch is as it was: the mode's thread, no policy on the turn, whether or not it has a posture", async () => {
+    process.env.FAKE_MODE = "ok";
+    const codex = control();
+    const unboxed = { inner: "on" as const, approval: "ask" as const, launch: {}, enforcedBy: { reach: "harness" as const, approval: "harness" as const } };
+    for (const posture of [undefined, unboxed]) {
+      await codex.start({ prompt: promptFromText("go"), env: { FAKE_DIR: dir }, mode: "ask", ...(posture === undefined ? {} : { posture }) });
+      expect((await lastOf("thread/start"))?.params).toMatchObject({ approvalPolicy: "on-request", sandbox: "read-only" });
+      expect((await lastOf("turn/start"))?.params.sandboxPolicy).toBeUndefined();
+    }
+    await codex.dispose();
+  });
+});
+
+describe("the posture of Codex", () => {
+  const confinement = codexKind.confinement!;
+  const boxed = { boxed: true, adapter: "nono", mechanism: "seatbelt", nesting: "forbidden", readMode: "allow-list", write: [], net: "hosts", scratch: "/tmp" } as const;
+
+  test("declares an OS sandbox it always runs, which a box turns off and the mode only chooses the approval of", () => {
+    expect(confinement.inner).toBe("os-always");
+    for (const [mode, approval] of [["ask", "ask"], ["auto", "edits-auto"], ["full", "never"]] as const) {
+      expect(confinement.resolve({ mode, confinement: boxed, home: "/h" })).toMatchObject({ inner: "off", approval, enforcedBy: { reach: "box" } });
+      expect(confinement.resolve({ mode, confinement: { boxed: false }, home: "/h" })).toMatchObject({ inner: "on", approval, enforcedBy: { reach: "harness" } });
+    }
+  });
+
+  test("the outer box is nothing without a posture or with its sandbox on", () => {
+    expect(outerBoxOf({})).toBeUndefined();
+    expect(outerBoxOf({ posture: { ...BOXED_POSTURE("ask"), inner: "on" } })).toBeUndefined();
+    expect(outerBoxOf({ posture: BOXED_POSTURE("ask") })).toEqual({
+      thread: { approvalPolicy: "untrusted", sandbox: "danger-full-access" },
+      turn: { type: "externalSandbox", networkAccess: "restricted" },
+    });
+  });
 });
