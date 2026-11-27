@@ -11,7 +11,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 
-import type { BoxNeeds, Confinement } from "@niwa-labs/sandbox";
+import type { BoxProfile, Confinement } from "@niwa-labs/sandbox";
 
 import type { SessionMode } from "./capabilities.ts";
 
@@ -78,11 +78,12 @@ export function resolvePosture(
 }
 
 /**
- * The needs of the MCP servers a session is given, by origin (`mcp:<name>`): what each server
- * declares it reads, runs and reaches in the box. A server that declares none adds none.
+ * The profiles of the MCP servers a session is given, by origin (`mcp:<name>`): what each server
+ * declares it reads, runs and reaches in the box, as a profile or the name of one. A server that
+ * declares none adds none.
  */
-export function mcpBoxNeeds(servers: readonly { readonly name: string; readonly box?: BoxNeeds }[] | undefined): { readonly origin: string; readonly needs: BoxNeeds }[] {
-  return (servers ?? []).flatMap((server) => (server.box === undefined ? [] : [{ origin: `mcp:${server.name}`, needs: server.box }]));
+export function mcpBoxProfiles(servers: readonly { readonly name: string; readonly box?: BoxProfile | string }[] | undefined): { readonly origin: string; readonly profile: BoxProfile | string }[] {
+  return (servers ?? []).flatMap((server) => (server.box === undefined ? [] : [{ origin: `mcp:${server.name}`, profile: server.box }]));
 }
 
 /** Writes the files a posture's launch names, so the process finds them where its arguments say. */

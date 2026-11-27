@@ -17,7 +17,7 @@ import { history } from "@niwa-labs/history";
 import { messages } from "@niwa-labs/messages";
 import type { CallerBinding, Plugin } from "@niwa-labs/plugin";
 import { sandbox } from "@niwa-labs/sandbox";
-import type { BoxAccess, BoxNeeds, BoxProfile, SandboxHost } from "@niwa-labs/sandbox";
+import type { BoxAccess, BoxProfile, SandboxHost } from "@niwa-labs/sandbox";
 import { boxRules, proc } from "@niwa-labs/proc";
 import { requests } from "@niwa-labs/requests";
 import { insertPlugin, sessions } from "@niwa-labs/sessions";
@@ -79,8 +79,8 @@ export function defaultComposition(options: DefaultCompositionOptions): Plugin[]
     ...(options.box?.sessions === undefined ? {} : { box: options.box.sessions }),
     // The server declares what it reads in a box itself: a host needs no `niwa-mcp` profile for it.
     niwaMcp: client
-      ? { command: client.bin, args: ["--home", options.home, "mcp"], box: niwaMcpNeeds() }
-      : { command: process.execPath, args: [NIWA_CLI, "--home", options.home, "mcp"], box: niwaMcpNeeds() },
+      ? { command: client.bin, args: ["--home", options.home, "mcp"], box: niwaMcpProfile() }
+      : { command: process.execPath, args: [NIWA_CLI, "--home", options.home, "mcp"], box: niwaMcpProfile() },
   });
   const agents = agentsModule({
     ...options.agents,
@@ -115,21 +115,14 @@ function installedClient(env: NodeJS.ProcessEnv = process.env): { readonly bin: 
 }
 
 /**
- * What niwa's own MCP server reads inside a session's box: the installed client the host runs it
- * from, else this checkout. The server's spec carries it, and sessions add it to the box of every
- * session that is given the server.
+ * The box profile of niwa's own MCP server: what it reads inside a session's box, the installed
+ * client the host runs it from, else this checkout. The server's spec carries it, and sessions add
+ * it to the box of every session that is given the server. A host that still names the `niwa-mcp`
+ * profile (`~/.niwa/host.ts`) may keep it: it is redundant, as the server declares this itself.
  */
-export function niwaMcpNeeds(env: NodeJS.ProcessEnv = process.env): BoxNeeds {
+export function niwaMcpProfile(env: NodeJS.ProcessEnv = process.env): BoxProfile {
   const client = installedClient(env);
   if (client !== undefined) return { read: [client.bin, client.root] };
   const checkout = resolve(dirname(NIWA_CLI), "../../..");
   return { read: [join(checkout, "packages"), join(checkout, "node_modules")] };
-}
-
-/**
- * The same needs as a profile, for a host that still names the `niwa-mcp` profile (`~/.niwa/host.ts`):
- * it keeps working, and is redundant, as the server declares these needs itself.
- */
-export function niwaMcpProfile(env: NodeJS.ProcessEnv = process.env): BoxProfile {
-  return { read: [...(niwaMcpNeeds(env).read ?? [])] };
 }

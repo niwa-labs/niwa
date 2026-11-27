@@ -2,7 +2,7 @@
 //
 // What it proves:
 //   1. a profile is paths, or a function of the machine; `bin` finds a program, its real path and its package
-//   2. the catalog has git, node, bun, npm, cargo and uv; a host adds or replaces profiles by name
+//   2. the catalog has git, node, bun, npm, cargo, uv and uv; a host adds or replaces profiles by name
 //   3. a box gets the paths of the profiles it takes; every other profile's paths are closed to it,
 //      programs excepted, and a profile two installations share stays open to both
 //   4. a path asked for never opens a place another profile keeps: it is refused, naming the profile
@@ -231,7 +231,7 @@ test("admission requires an exact applied listener and records its provenance", 
 
 test("a profile is paths or a function of the machine, and bin finds a program, its real path and its package", () => {
   const plain = resolveProfile({ read: ["~/.gitconfig"], write: ["/x/cache"] }, "plain", { home: "/home/u", env: {} });
-  expect(plain).toEqual({ read: ["/home/u/.gitconfig"], write: ["/x/cache"], net: [], programs: [] });
+  expect(plain).toEqual({ use: [], read: ["/home/u/.gitconfig"], write: ["/x/cache"], net: [], programs: [] });
   const found = resolveProfile(({ bin }) => ({ read: bin("tool") }), "found", { home: "/home/u", env: { PATH: at("bin") } });
   const pkg = at("lib", "node_modules", "@acme", "tool");
   expect(found.read).toEqual([at("bin", "tool"), join(pkg, "bin", "tool.js"), pkg]);
@@ -253,13 +253,13 @@ test("a program reached through a directory link keeps both paths without granti
   expect(allows(plan, at("bin"))).toBe(false);
 });
 
-test("the catalog holds git, node, bun, npm, cargo and uv; a host adds and replaces profiles, with names it can check", () => {
+test("the catalog holds git, node, bun, npm, cargo, uv and uv; a host adds and replaces profiles, with names it can check", () => {
   expect(Object.keys(catalog).sort()).toEqual(["bun", "cargo", "git", "node", "npm", "uv"]);
   expect(sandbox().names()).toEqual(["git", "node", "bun", "npm", "cargo", "uv"]);
-  const own = sandbox({ profiles: { pnpm: { write: ["~/Library/pnpm/store"] }, git: { read: ["/etc/gitconfig"] } } });
-  expect(own.names()).toContain("pnpm");
-  const plan = own.plan({ cwd: at("work"), defaults: { allow: ["git", "pnpm"] }, network: false });
-  expect(allows(plan, join(homedir(), "Library", "pnpm", "store"), "write")).toBe(true);
+  const own = sandbox({ profiles: { yarn: { write: ["~/Library/yarn/store"] }, git: { read: ["/etc/gitconfig"] } } });
+  expect(own.names()).toContain("yarn");
+  const plan = own.plan({ cwd: at("work"), defaults: { allow: ["git", "yarn"] }, network: false });
+  expect(allows(plan, join(homedir(), "Library", "yarn", "store"), "write")).toBe(true);
   expect(allows(plan, "/private/etc/gitconfig") || allows(plan, "/etc/gitconfig")).toBe(true);
   expect(() => sandbox({ profiles: { "Bad Name": {} } })).toThrow(/profile name/);
 });

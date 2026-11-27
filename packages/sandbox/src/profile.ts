@@ -4,6 +4,9 @@
  * A profile is the places a program reads, writes and reaches. It is a plain object, or a
  * function of the machine it is resolved on (`home`, the environment, and `bin` to find a
  * program). It says nothing of what its paths hold: a profile is taken whole or not at all.
+ *
+ * Profiles compose: `use` names other profiles (and the built-in `"project"` and `"toolchains"`),
+ * and taking a profile takes everything it uses. A role is a profile that only uses others.
  */
 
 import { realpathSync } from "node:fs";
@@ -16,6 +19,11 @@ import type { LoopbackListen, UnixSocketBind } from "./spec.ts";
 
 /** What a profile names: the places read and written and the network access needed. */
 export interface ProfilePaths {
+  /**
+   * Profiles this one takes along, by name: the catalog's, the host's, `"project"` and
+   * `"toolchains"`. The planner expands them recursively; a cycle or an unknown name is refused.
+   */
+  readonly use?: readonly string[];
   readonly read?: readonly string[];
   readonly write?: readonly string[];
   /** Outbound hosts. */
@@ -49,6 +57,8 @@ export type BoxProfile = ProfilePaths | ((context: ProfileContext) => ProfilePat
 
 /** A profile resolved on a machine: every path absolute, and the paths that are programs told apart. */
 export interface ResolvedProfile {
+  /** The names of the profiles this one uses, not yet expanded. */
+  readonly use: readonly string[];
   readonly read: readonly string[];
   readonly write: readonly string[];
   readonly net: readonly string[];
@@ -148,6 +158,10 @@ export function resolveProfile(profile: BoxProfile, of: string, machine: { home:
     },
   };
   const paths = typeof profile === "function" ? profile(context) : profile;
+  const use = paths.use ?? [];
+  if (!Array.isArray(use) || use.some((name) => typeof name !== "string" || name === "")) {
+    throw new TypeError(`profile ${of}: use names profiles as non-empty strings`);
+  }
   const listen = LoopbackListenSchema.optional().safeParse(paths.listen);
   if (!listen.success) throw new TypeError(`profile ${of}: invalid TCP loopback listener`, { cause: listen.error });
   const bind = UnixSocketBindSchema.array().optional().safeParse(paths.unixSocketBind);
@@ -155,6 +169,7 @@ export function resolveProfile(profile: BoxProfile, of: string, machine: { home:
   const keychain = KeychainReadSchema.safeParse(paths.keychainRead);
   if (!keychain.success) throw new TypeError(`profile ${of}: invalid keychainRead`, { cause: keychain.error });
   return {
+    use: [...use],
     read: checked(paths.read, machine.home, of),
     write: checked(paths.write, machine.home, of),
     net: [...(paths.net ?? [])],

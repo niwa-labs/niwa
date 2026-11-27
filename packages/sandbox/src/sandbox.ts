@@ -123,11 +123,12 @@ export class SandboxUnavailable extends Error {
 /** Why a box was refused: one reason, with what it is about. */
 export interface BoxRefusal {
   /**
-   * `unknown-profile`: a name no profile has. `closed`: a place another box's profile or the closed
+   * `unknown-profile`: a name no profile has, asked for or used by another profile. `profile-cycle`:
+   * profiles that use each other. `closed`: a place another box's profile or the closed
    * list keeps. `not-granted`: wider than the host's default, and no rule of the grant covers it.
    * `no-network`: network access was asked for and disabled. `adapter`: the sandbox cannot hold it.
    */
-  readonly code: "unknown-profile" | "closed" | "not-granted" | "no-network" | "adapter";
+  readonly code: "unknown-profile" | "profile-cycle" | "closed" | "not-granted" | "no-network" | "adapter";
   readonly message: string;
   /** The rule of a grant that would cover what was refused. */
   readonly rule?: string;

@@ -94,13 +94,14 @@ export const zcodeKind = defineHarnessKind<ZcodeInstanceOptions>({
   detect: ZCODE_DETECTION,
   options: ZCODE_OPTIONS,
   home: () => join(homedir(), ".zcode"),
-  // Its launcher, the runtime it runs on, and its home (sessions, their database, sign-in and
+  // Its launcher, the runtime it runs on (the `node` profile), and its home (sessions, their database, sign-in and
   // configuration). Its model endpoint depends on the provider: the installation names it (`net`).
   // Installations using the browser broker opt in to binding in their private session temp.
   profile: {
     status: "admitted",
     of: ({ home, control }) => ({ bin }) => ({
-      read: [...bin(control?.binary ?? "zcode"), ...bin("node")],
+      use: ["node"],
+      read: bin(control?.binary ?? "zcode"),
       write: installationWrites(home),
     }),
   },

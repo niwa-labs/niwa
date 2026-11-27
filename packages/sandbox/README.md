@@ -11,9 +11,20 @@ directories. The exact-path connect list (`sockets`) and TCP listeners
 (`listen`) are separate. srt and Niwa's Linux nono adapter refuse scoped Unix
 socket bind requests.
 
-- A **profile** is the access a program needs: `{ read?, write?, net?, listen?, unixSocketBind? }`, or a function of
-  `{ home, env, bin }` (`bin(name)` gives the program's path, its real path and its package root).
+- A **profile** is the access a program needs: `{ use?, read?, write?, net?, probes?, listen?, unixSocketBind? }`, or a
+  function of `{ home, env, bin }` (`bin(name)` gives the program's path, its real path and its package root).
   `@niwa-labs/sandbox/profiles` is the catalog: `git`, `node`, `bun`, `npm`, `cargo`, `uv`.
+- Profiles **compose** through `use`: it names other profiles (the catalog's, the host's, `"project"`,
+  `"toolchains"`), and taking a profile takes its closure. A role is a profile that only uses (`{ use: ["project",
+  "git", "npm"] }`); a runtime is used rather than listed (`npm` is `{ use: ["node"], ... }`). The planner expands
+  `use` recursively, refuses a cycle (`profile cycle: a › b › a`) and an unknown name (`profile:a uses b, which is no
+  profile`), and records each path with its chain of origin (`profile:dev › build › runtime`), as the manifest,
+  `explain` and denial hints show it. A grant rule is asked once, for the name the box asked for
+  (`box.use@dev`), not per profile of the closure; a default that names a role makes its closure free to ask for.
+  What a profile writes stays closed to boxes that take none of the profiles that use it: closure is per leaf.
+- A harness installation's profile and an MCP server's `box` are profiles too: inline or, for an MCP server, by name.
+  The server's profile (`McpServerSpec.box`, recorded as `mcp:<name>`) is taken like a profile of the launch: no rule
+  of a grant, and no other profile may close its paths.
 - `sandbox({ adapter?, profiles?, closed? })` is a host's sandbox: the catalog, the host's own
   profiles (their names typed by augmenting `BoxProfiles`), and the profile of every harness
   installation, given by the sessions module.

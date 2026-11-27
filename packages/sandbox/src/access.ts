@@ -7,6 +7,12 @@
  * `only` replaces it. The host's sandbox (`sandbox({ profiles })`) knows every profile: the catalog,
  * the host's own, and the profile of each harness installation.
  *
+ * Profiles compose. A profile may `use` others (and `"project"`, `"toolchains"`): taking it takes
+ * its closure, and every path of the closure is recorded with the chain it came by (`profile:coder
+ * › npm`). A role is such a profile. A cycle or an unknown name in `use` is refused. A
+ * grant rule is asked once, for the name the box asked for (`box.use@coder`), not for each profile
+ * of its closure; what each profile of the closure keeps closed to other boxes still holds.
+ *
  * The plan holds three things. The paths the box may use, each with where it came from, are
  * guaranteed to be reachable. The closed paths are guaranteed not to be: every path a profile names
  * is closed to every box that did not take that profile, and so is the closed list (the user's keys
@@ -24,7 +30,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 import { z } from "zod";
 
-import type { AncestorProbe, BoxNeeds } from "./confinement.ts";
+import type { AncestorProbe } from "./confinement.ts";
 import { covers, homeExpanded, linkPlace, programPaths, realPlace, resolveProfile } from "./profile.ts";
 import type { BoxProfile, ResolvedProfile } from "./profile.ts";
 import { catalog } from "./profiles.ts";
@@ -154,11 +160,12 @@ export interface PlanInput {
   /** Places the box writes whatever the request says, with where each came from. */
   readonly writes?: readonly { readonly path: string; readonly from: Origin }[];
   /**
-   * What the launch itself brings along, by who declared it (`mcp:niwa`): a server it starts, an
-   * overlay it writes. The declarer is trusted by the host that gives it, so no rule of the
-   * grant is needed; each need is a place of the box, recorded with its origin.
+   * The profiles the launch itself brings along, by who declared them (`mcp:niwa`): a server it
+   * starts, an overlay it writes. A profile is given inline or by name. The declarer is trusted by
+   * the host that gives it, so no rule of the grant is needed; each path is a place of the box,
+   * recorded with its origin, and no other profile may close it.
    */
-  readonly needs?: readonly { readonly origin: Origin; readonly needs: BoxNeeds }[];
+  readonly profiles?: readonly { readonly origin: Origin; readonly profile: BoxProfile | string }[];
   /** The private directory allocated for this launch and passed as its TMPDIR. */
   readonly sessionTemp?: string;
   /** Places closed to the box besides the profiles' and the built-in list (niwa's own). */
@@ -232,6 +239,7 @@ export function sandbox(options: SandboxOptions = {}): SandboxHost {
   const profiles = new Map<string, BoxProfile>(Object.entries(catalog));
   for (const [name, profile] of Object.entries(options.profiles ?? {})) {
     if (!PROFILE_NAME.test(name)) throw new TypeError(`a profile name is lower-case letters, digits, ".", "_" and "-": ${JSON.stringify(name)}`);
+    if (name === "project" || name === "toolchains") throw new TypeError(`${JSON.stringify(name)} is built in and cannot name a profile`);
     if (profile !== undefined) profiles.set(name, profile);
   }
   const installations = new Map<string, BoxProfile>();
@@ -297,18 +305,69 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
     return found;
   };
 
-  // Every profile, resolved once: the ones taken give their paths, the others close theirs.
+  // Every profile, resolved once: the ones taken (and the ones they use) give their paths, the others close theirs.
   const known = registry.profiles;
   const unknown = (name: string) => `${name} is no profile; the known ones are ${[...known.keys()].sort().join(", ")}, "project" and "toolchains"`;
   const taken = new Set<string>();
-  for (const { item } of request.items) {
-    if (typeof item !== "string" || item === "project" || item === "toolchains") continue;
-    if (known.has(item)) taken.add(item);
-    else refusals.push({ code: "unknown-profile", message: unknown(item) });
-  }
   const ownerOrigin = input.owner === undefined ? undefined : `harness:${input.owner}`;
   let keychainRead: readonly string[] | undefined;
   const takenPaths: string[] = [];
+
+  /** A profile and what it uses, expanded: each profile with the chain it was reached by. */
+  interface Closure {
+    readonly leaves: { readonly name: string | undefined; readonly origin: Origin; readonly resolved: ResolvedProfile }[];
+    readonly builtins: { readonly name: "project" | "toolchains"; readonly origin: Origin }[];
+  }
+  const reported = new Set<string>();
+  const refuseOnce = (code: BoxRefusal["code"], message: string) => {
+    if (reported.has(message)) return;
+    reported.add(message);
+    refusals.push({ code, message });
+  };
+  const expand = (origin: Origin, name: string | undefined, profile: BoxProfile): Closure => {
+    const leaves: Closure["leaves"][number][] = [];
+    const builtins: Closure["builtins"][number][] = [];
+    const visited = new Set<string>(name === undefined ? [] : [name]);
+    const walk = (at: Origin, stack: readonly string[], resolvedProfile: ResolvedProfile) => {
+      for (const used of resolvedProfile.use) {
+        const chain = [...stack, used];
+        if (used === "project" || used === "toolchains") {
+          builtins.push({ name: used, origin: `${at} › ${used}` });
+        } else if (stack.includes(used)) {
+          refuseOnce("profile-cycle", `profile cycle: ${chain.join(" › ")}`);
+        } else if (!known.has(used)) {
+          refuseOnce("unknown-profile", `${at} uses ${used}, which is no profile; the known ones are ${[...known.keys()].sort().join(", ")}, "project" and "toolchains"`);
+        } else if (!visited.has(used)) {
+          visited.add(used);
+          const child = `${at} › ${used}`;
+          const resolvedChild = profileOf(`profile:${used}`, known.get(used) as BoxProfile);
+          leaves.push({ name: used, origin: child, resolved: resolvedChild });
+          walk(child, chain, resolvedChild);
+        }
+      }
+    };
+    const top = profileOf(name === undefined ? origin : `profile:${name}`, profile);
+    leaves.push({ name, origin, resolved: top });
+    walk(origin, name === undefined ? [] : [name], top);
+    return { leaves, builtins };
+  };
+  const named = new Map<string, Closure>();
+  const closureOfName = (name: string): Closure => {
+    let found = named.get(name);
+    if (found === undefined) {
+      found = expand(`profile:${name}`, name, known.get(name) as BoxProfile);
+      named.set(name, found);
+    }
+    return found;
+  };
+
+  const closures: { readonly origin: Origin; readonly closure: Closure }[] = [];
+  const pendingBuiltins: Closure["builtins"][number][] = [];
+  for (const { item } of request.items) {
+    if (typeof item !== "string" || item === "project" || item === "toolchains") continue;
+    if (known.has(item)) closures.push({ origin: `profile:${item}`, closure: closureOfName(item) });
+    else refusals.push({ code: "unknown-profile", message: unknown(item) });
+  }
   const addProfile = (from: Origin, profile: ResolvedProfile) => {
     for (const path of profile.read) paths.push({ path, mode: "read", from });
     for (const path of profile.write) paths.push({ path, mode: "write", from });
@@ -338,27 +397,26 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
     for (const probe of profile.probes ?? []) probes.push({ probe, from });
     takenPaths.push(...profile.read, ...profile.write);
   };
+  const takeClosure = (closure: Closure) => {
+    for (const leaf of closure.leaves) {
+      if (leaf.name !== undefined) taken.add(leaf.name);
+      addProfile(leaf.origin, leaf.resolved);
+    }
+    pendingBuiltins.push(...closure.builtins);
+  };
   if (input.owner !== undefined && ownerOrigin !== undefined) {
     const own = registry.installations.get(input.owner);
     if (own !== undefined) {
-      const profile = profileOf(ownerOrigin, own);
-      keychainRead = profile.keychainRead;
-      addProfile(ownerOrigin, profile);
+      const closure = expand(ownerOrigin, undefined, own);
+      keychainRead = closure.leaves[0]?.resolved.keychainRead;
+      takeClosure(closure);
     }
   }
   // What the launch brings along: taken like a profile, whose paths no other profile may close.
-  for (const { origin, needs } of input.needs ?? []) {
-    addProfile(origin, profileOf(origin, ({ bin }) => ({
-      read: [...(needs.read ?? []), ...(needs.programs ?? []).flatMap((program) => bin(program))],
-      write: [...(needs.write ?? [])],
-      net: [...(needs.net ?? [])],
-      ...(needs.probes === undefined ? {} : { probes: needs.probes }),
-    })));
+  for (const { origin, profile } of input.profiles ?? []) {
+    takeClosure(expand(origin, undefined, typeof profile === "string" ? { use: [profile] } : profile));
   }
-  for (const name of taken) {
-    const profile = known.get(name);
-    if (profile !== undefined) addProfile(`profile:${name}`, profileOf(`profile:${name}`, profile));
-  }
+  for (const { closure } of closures) takeClosure(closure);
 
   // Closed: what every other profile names (but its programs), unless a profile taken names it too.
   const closed: { path: string; from: Origin }[] = [];
@@ -369,7 +427,7 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
   // The toolchains take what each profile of the catalog reads (its program, its configuration), never
   // what it writes: a tool runs, its caches and its credentials stay its own. A host's own profiles
   // are not theirs to open: what one reads may be a token.
-  const withToolchains = request.items.some(({ item }) => item === "toolchains");
+  const withToolchains = request.items.some(({ item }) => item === "toolchains") || pendingBuiltins.some(({ name }) => name === "toolchains");
   for (const [from, profile] of others) {
     const of = profileOf(from, profile);
     const read = withToolchains && from.startsWith("profile:") && registry.catalog.has(from.slice("profile:".length)) ? [] : of.read;
@@ -396,47 +454,62 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
 
   // The items: what each gives, and whether the host's default already gave it.
   const defaults = request.mode === "allow" ? request.items.filter((one) => one.from === "host") : merged(input.defaults, undefined).items;
+  const closureOfDefault = (item: AccessItemInput): Closure | undefined =>
+    typeof item === "string" && item !== "project" && item !== "toolchains" && known.has(item) ? closureOfName(item) : undefined;
   const defaultPlaces = (mode: "read" | "write"): string[] =>
     defaults.flatMap(({ item }) => {
       if (item === "project") return [cwd];
       if (typeof item === "string") {
-        const profile = known.get(item);
-        if (profile === undefined) return [];
-        const of = profileOf(`profile:${item}`, profile);
-        return mode === "read" ? [...of.read, ...of.write, ...of.programs] : [...of.write];
+        const closure = closureOfDefault(item);
+        if (closure === undefined) return [];
+        return [
+          ...closure.leaves.flatMap(({ resolved: of }) => (mode === "read" ? [...of.read, ...of.write, ...of.programs] : [...of.write])),
+          ...(closure.builtins.some(({ name }) => name === "project") ? [cwd] : []),
+        ];
       }
       if ("net" in item) return [];
       if ("write" in item) return [placeOf(item.write, cwd, home)];
       return mode === "read" ? [placeOf(item.read, cwd, home)] : [];
     });
-  const defaultNames = new Set(defaults.flatMap(({ item }) => (typeof item === "string" ? [item] : [])));
+  const defaultNames = new Set(defaults.flatMap(({ item }) => {
+    if (typeof item !== "string") return [];
+    const closure = closureOfDefault(item);
+    return [item, ...(closure?.leaves.flatMap(({ name }) => (name === undefined ? [] : [name])) ?? []), ...(closure?.builtins.map(({ name }) => name) ?? [])];
+  }));
   const defaultHosts = new Set(defaults.flatMap(({ item }) => (typeof item === "object" && "net" in item ? [item.net] : [])));
   const rules: string[] = [];
   const needs = (free: boolean, rule: string) => {
     if (!free && !rules.includes(rule)) rules.push(rule);
   };
 
+  const grantProject = (from: Origin) => {
+    if (input.noProject !== undefined) skipped.push({ place: cwd, from, why: input.noProject });
+    else paths.push({ path: cwd, mode: "write", from });
+  };
+  const grantToolchains = (from: Origin) => {
+    for (const [name, profile] of known) {
+      if (!registry.catalog.has(name)) continue;
+      const of = profileOf(`profile:${name}`, profile);
+      for (const path of of.read) if (!of.write.some((written) => covers(written, path))) paths.push({ path, mode: "read", from });
+    }
+    for (const place of toolchains(env, home, [...known.keys()])) {
+      const inside = closedAt(place.path);
+      const holds = closed.find((one) => covers(place.path, one.path));
+      if (place.path === "/" || covers(place.path, home)) skipped.push({ place: place.path, from, why: "it holds the home directory" });
+      else if (inside !== undefined) skipped.push({ place: place.path, from, why: `it lies in ${inside.path}, which is closed` });
+      else if (holds !== undefined && !place.program) skipped.push({ place: place.path, from, why: `it holds ${holds.path}, which is closed` });
+      else paths.push({ path: place.path, mode: "read", from });
+    }
+  };
+
   const metadataAccess: PathNeed[] = [];
   for (const { item, from } of request.items) {
     const fromCall = from === "call";
     if (item === "project") {
-      if (input.noProject !== undefined) skipped.push({ place: cwd, from: "project", why: input.noProject });
-      else paths.push({ path: cwd, mode: "write", from: "project" });
+      grantProject("project");
       if (fromCall) needs(defaultNames.has("project"), "box.use@project");
     } else if (item === "toolchains") {
-      for (const [name, profile] of known) {
-        if (!registry.catalog.has(name)) continue;
-        const of = profileOf(`profile:${name}`, profile);
-        for (const path of of.read) if (!of.write.some((written) => covers(written, path))) paths.push({ path, mode: "read", from: "toolchains" });
-      }
-      for (const place of toolchains(env, home, [...known.keys()])) {
-        const inside = closedAt(place.path);
-        const holds = closed.find((one) => covers(place.path, one.path));
-        if (place.path === "/" || covers(place.path, home)) skipped.push({ place: place.path, from: "toolchains", why: "it holds the home directory" });
-        else if (inside !== undefined) skipped.push({ place: place.path, from: "toolchains", why: `it lies in ${inside.path}, which is closed` });
-        else if (holds !== undefined && !place.program) skipped.push({ place: place.path, from: "toolchains", why: `it holds ${holds.path}, which is closed` });
-        else paths.push({ path: place.path, mode: "read", from: "toolchains" });
-      }
+      grantToolchains("toolchains");
       if (fromCall) needs(defaultNames.has("toolchains"), "box.use@toolchains");
     } else if (typeof item === "string") {
       if (fromCall && known.has(item)) needs(defaultNames.has(item), `box.use@${item}`);
@@ -466,6 +539,10 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
       if (fromCall) needs(free, rule);
       if (!fromCall || free || input.holdsRule?.(rule) !== false) metadataAccess.push({ path: place, mode, from });
     }
+  }
+  for (const { name, origin } of pendingBuiltins) {
+    if (name === "project") grantProject(origin);
+    else grantToolchains(origin);
   }
   for (const write of input.writes ?? []) paths.push({ path: realPlace(write.path, home), mode: "write", from: write.from });
   const writesProject = paths.some((need) => need.mode === "write" && covers(need.path, cwd));

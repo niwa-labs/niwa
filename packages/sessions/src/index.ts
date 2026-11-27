@@ -76,7 +76,7 @@ import {
   InputPossiblySent,
   failureStderr,
   blocksOf,
-  mcpBoxNeeds,
+  mcpBoxProfiles,
   modeOf,
   outcomeOf,
   requireAbility,
@@ -111,7 +111,7 @@ import type {
   VisibleActions,
 } from "@niwa-labs/harness";
 import { BoxRefused, PLAIN_CHILD_RULE, UNBOXED, admit, boxManifest, confinementOf, denialHints, onBoxManifest, requireSandbox, sandbox as sandboxHost, sandboxOf } from "@niwa-labs/sandbox";
-import type { BoxAccess, BoxAccessInput, BoxNeeds, BoxPlan, BoxRequest, BoxView, Confinement, DenialHint, SandboxHost, SessionBoxInput } from "@niwa-labs/sandbox";
+import type { BoxAccess, BoxProfile, BoxAccessInput, BoxPlan, BoxRequest, BoxView, Confinement, DenialHint, SandboxHost, SessionBoxInput } from "@niwa-labs/sandbox";
 import { RequestCreated, requestOpen } from "@niwa-labs/requests/records";
 
 import { heldRule, inheritedLaunch, isLaunchRule, toolsOfGrant, toolsOfSession } from "./box.ts";
@@ -295,9 +295,9 @@ export interface NiwaMcp {
   readonly args: readonly string[];
   /**
    * What the server reads and runs inside a session's box (the client it is started from). Niwa's
-   * own server is trusted: its needs join the box as they are, with no rule of a grant.
+   * own server is trusted: its profile joins the box as it is, with no rule of a grant.
    */
-  readonly box?: BoxNeeds;
+  readonly box?: BoxProfile | string;
 }
 
 /** The name the niwa MCP server is known by in a session. */
@@ -420,8 +420,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     if (actions.length === 0) return undefined;
     return [niwaServer(actions, { NIWA_VISIBLE: actions.join(","), NIWA_SESSION_MARK: mark, [TOKEN_ENV]: token })];
   };
-  /** What the servers a session is given need in its box, by server (`mcp:niwa`): none when it is given none. */
-  const serverNeedsOf = (actions: readonly string[]) => actions.length === 0 ? [] : mcpBoxNeeds([niwaServer(actions, {})]);
+  /** The profiles of the servers a session is given, by server (`mcp:niwa`): none when it is given none. */
+  const serverProfilesOf = (actions: readonly string[]) => actions.length === 0 ? [] : mcpBoxProfiles([niwaServer(actions, {})]);
 
   /**
    * What a harness names the tools of niwa's own server (`mcp__<server>__<tool>`), for a session that is given the
@@ -1075,7 +1075,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     const launchFor = async (rules: Grant, cwd: string | undefined, harness: string, request: SessionBoxInput | undefined, caller: Caller, defaults: BoxAccessInput | BoxAccess = boxDefault, mode?: SessionMode, actions: readonly string[] = []): Promise<Launch> => {
       const tools = toolsOfGrant(rules);
       if (request === false) return { tools, posture: postureOf(harness, mode, UNBOXED) };
-      const needs = serverNeedsOf(actions);
+      const serverProfiles = serverProfilesOf(actions);
       const adapter = sandboxOf(boxes.adapter ?? "srt");
       const temp = realpathSync(mkdtempSync(join(tmpdir(), "niwa-box-")));
       const rights = api.rights(caller);
@@ -1088,7 +1088,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           request,
           holdsRule: (needed) => heldRule(rights, needed) !== undefined,
           owner: harness,
-          needs,
+          profiles: serverProfiles,
           sessionTemp: temp,
           writes: [{ path: temp, from: "temp" }],
           closed: [...closedPlacesOf(api.home()), api.secrets.dir].map((path) => ({ path, from: "niwa" })),

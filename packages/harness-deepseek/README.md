@@ -95,7 +95,7 @@ policy. DeepSeek sends one-time approval requests through ACP to the Niwa owner.
 
 A session of this kind needs, inside a box:
 
-- the program `dsh`, and the Node runtime it runs on;
+- the program `dsh`, and the Node runtime it runs on (its profile `use`s the catalog's `node`);
 - the package it was installed in;
 - its own home, to write: the profiles it boots, the sessions it persists, its cache and the
   credentials file beside them;

@@ -6,6 +6,10 @@
  * closed, but for what the profile reads (its program, its configuration) when the box takes the
  * toolchains: a tool runs there, and what it writes stays closed. The catalog is small on purpose:
  * a host or a plugin adds the tools it needs with `sandbox({ profiles })`.
+ *
+ * A profile may `use` others: a tool that runs on a runtime names it (`use: ["node"]`) rather than
+ * listing its paths. Taking a profile takes what it uses; what each of them writes stays closed to
+ * the boxes that take none of them.
  */
 
 import type { BoxProfile } from "./profile.ts";
@@ -39,7 +43,8 @@ export const bun: BoxProfile = ({ home, env, bin }) => ({
  * take npm does not read it, toolchains or not.
  */
 export const npm: BoxProfile = ({ home, env, bin }) => ({
-  read: [...bin("npm"), ...bin("node")],
+  use: ["node"],
+  read: bin("npm"),
   write: [env["npm_config_cache"] ?? env["NPM_CONFIG_CACHE"] ?? `${home}/.npm`, env["NPM_CONFIG_USERCONFIG"] ?? `${home}/.npmrc`],
 });
 
@@ -59,4 +64,4 @@ export const uv: BoxProfile = ({ home, env, bin }) => ({
 });
 
 /** Every profile of the catalog, by its name. */
-export const catalog = { git, node, bun, npm, cargo, uv } as const satisfies Readonly<Record<string, BoxProfile>>;
+export const catalog = { git, node, bun, npm, cargo, uv, } as const satisfies Readonly<Record<string, BoxProfile>>;

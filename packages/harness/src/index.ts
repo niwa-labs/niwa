@@ -382,7 +382,7 @@ export type {
   MachineId,
 } from "./instance.ts";
 
-export { approvalOf, mcpBoxNeeds, nativePosture, resolvePosture, writeLaunchFiles } from "./confinement.ts";
+export { approvalOf, mcpBoxProfiles, nativePosture, resolvePosture, writeLaunchFiles } from "./confinement.ts";
 export type { Approval, HarnessConfinement, Posture } from "./confinement.ts";
 
 export {

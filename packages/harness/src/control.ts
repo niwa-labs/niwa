@@ -9,7 +9,7 @@ import type { Timestamp } from "@niwa-labs/core";
 
 import type { SessionMode } from "./capabilities.ts";
 import type { Posture } from "./confinement.ts";
-import type { BoxNeeds, BoxRequest } from "@niwa-labs/sandbox";
+import type { BoxProfile, BoxRequest } from "@niwa-labs/sandbox";
 import type { OptionBlocks } from "./options.ts";
 import type { SessionId } from "./reading.ts";
 import type { ReverseHandler } from "./reverse.ts";
@@ -100,10 +100,12 @@ export interface McpServerSpec {
    */
   readonly tools?: readonly string[];
   /**
-   * What the server needs inside the session's box: the places it reads, the programs it runs.
-   * It is for niwa's planner, not for the harness: no dialect carries it.
+   * What the server needs inside the session's box, as a box profile: the name of one (`"node"`),
+   * or one given inline (`{ use: ["node"], read: [...] }`). The planner takes it like a profile,
+   * with no rule of a grant, and no other profile may close its paths. It is for niwa's planner,
+   * not for the harness: no dialect carries it.
    */
-  readonly box?: BoxNeeds;
+  readonly box?: BoxProfile | string;
 }
 
 /**

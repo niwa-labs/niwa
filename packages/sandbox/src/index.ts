@@ -47,7 +47,7 @@ export type {
 export { MAX_HINTS, DenialHintSchema, explain, denialHints, reproduce, shellLine, shellWord } from "./diagnose.ts";
 export type { BoxView, DenialHint } from "./diagnose.ts";
 export { UNBOXED, confinementOf, nodeResolution } from "./confinement.ts";
-export type { AncestorProbe, BoxNeeds, Confinement } from "./confinement.ts";
+export type { AncestorProbe, Confinement } from "./confinement.ts";
 export { programPaths, realPlace, resolveProfile } from "./profile.ts";
 export type { BoxProfile, ProfileContext, ProfilePaths, ResolvedProfile } from "./profile.ts";
 export { srt } from "./srt.ts";

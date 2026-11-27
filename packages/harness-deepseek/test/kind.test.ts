@@ -180,10 +180,10 @@ test("the profile of an installation holds its program, the runtime and its own 
     const binding = deepseek({ id: "deepseek-a", home, control: { program: ["/opt/homebrew/bin/dsh"] } });
     const profile = resolveProfile(binding.profile ?? {}, "deepseek-a", { home: root, env: { PATH: "/opt/homebrew/bin" } });
 
-    // The program of the installation and the runtime it runs on.
+    // The program of the installation, and the runtime it runs on: the `node` profile, which it uses.
     expect(profile.read).toContain("/opt/homebrew/bin/dsh");
     expect(profile.programs).toContain("/opt/homebrew/bin/dsh");
-    expect(profile.read).toContain("/opt/homebrew/bin/node");
+    expect(profile.use).toEqual(["node"]);
 
     // Its own home is written, and the home of the user is not.
     expect(profile.write).toEqual([realPlace(home)]);
