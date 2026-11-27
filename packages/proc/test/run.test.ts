@@ -52,7 +52,9 @@ test("a run's box writes its cwd and a temp directory in it, reaches nothing, an
     expect(sandbox.specs).toHaveLength(1);
     const temp = spec?.env["TMPDIR"] ?? "";
     expect(temp.startsWith(`${cwd}/`)).toBe(true);
-    expect(spec?.write.map(String).sort()).toEqual([cwd, temp].sort());
+    // A version manager's shim on the PATH (proto) needs its scratch directory and caches: the one write the toolchains give.
+    const scratch = /\/\.proto\/(temp|cache)$|wasmtime$/;
+    expect(spec?.write.map(String).filter((path) => !scratch.test(path)).sort()).toEqual([cwd, temp].sort());
     expect(spec?.net).toEqual([]);
     expect(Object.keys(spec?.env ?? {}).sort()).toEqual(["HOME", "MODE", "NPM_CONFIG_USERCONFIG", "PATH", "TEMP", "TMP", "TMPDIR"]);
     expect(spec?.env["HOME"]).toBe(homedir());

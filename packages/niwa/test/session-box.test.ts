@@ -300,7 +300,6 @@ test("the manifest is recorded before the process, with the request, the paths a
       { item: "project", from: "host" },
       { item: "toolchains", from: "host" },
       { item: "git", from: "host" },
-      { item: "build", from: "host" },
       { item: { read: "/opt/niwa-data" }, from: "call" },
       { item: { write: join(dir, "out") }, from: "call" },
     ],

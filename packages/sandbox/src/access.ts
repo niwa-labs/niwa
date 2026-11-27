@@ -238,9 +238,13 @@ export const ALWAYS_CLOSED: readonly string[] = [
   "~/.ssh", "~/.aws", "~/.gnupg", "~/Library/Keychains",
   "~/.netrc", "~/.kube", "~/.config/gcloud", "~/.azure",
   // Shell histories hold what was typed, tokens included.
-  "~/.zsh_history", "~/.bash_history",
+  "~/.zsh_history", "~/.bash_history", "~/.local/share/fish/fish_history", "~/.psql_history", "~/.python_history", "~/.node_repl_history",
   // Browser profiles: cookies and saved passwords.
   "~/Library/Application Support/Google/Chrome", "~/Library/Application Support/Firefox", "~/Library/Application Support/BraveSoftware",
+  "~/Library/Application Support/Arc", "~/Library/Application Support/Microsoft Edge", "~/Library/Application Support/YandexBrowser",
+  "~/Library/Safari", "~/Library/Cookies",
+  // Other tools' secrets.
+  "~/.pgpass", "~/.vault-token", "~/.config/hub", "~/.config/rclone",
   // Password managers.
   "~/Library/Application Support/1Password", "~/Library/Group Containers/2BUA8C4S2C.com.1password", "~/.config/op",
   "~/Library/Application Support/Bitwarden",
@@ -321,7 +325,7 @@ export function sandbox(options: SandboxOptions = {}): SandboxHost {
       installations.set(owner, profile);
     },
     plan(input) {
-      const plan = planBox(input, { profiles, catalog: new Set(Object.keys(catalog)), installations, closed: extraClosed });
+      const plan = planBox(input, { profiles, builtins: catalog, catalog: new Set(Object.keys(catalog)), installations, closed: extraClosed });
       return warnings.length === 0 ? plan : { ...plan, skipped: [...warnings.map((why) => ({ place: "profiles", from: "host", why })), ...plan.skipped] };
     },
   };
@@ -362,16 +366,20 @@ export function overlapOf(
   all: ReadonlyMap<string, BoxProfile>,
   machine: { home: string; env: Readonly<Record<string, string | undefined>> },
 ): string | undefined {
-  const placesOf = (given: BoxProfile, of: string) => {
+  const placesOf = (given: BoxProfile, of: string, sensitiveSide = false) => {
     const resolved = resolveProfile(given, of, machine);
-    return { sensitive: resolved.sensitive, places: [...resolved.read, ...resolved.write].filter((path) => !resolved.programs.includes(path)).map((path) => realPlace(path, machine.home)) };
+    // What a sensitive profile's program is (a binary anyone may run) is no secret; every place of
+    // any other profile counts, a program found through `bin` included: `bin("/home/u/.npmrc")` names it.
+    const own = [...resolved.read, ...resolved.config, ...resolved.write];
+    const places = (sensitiveSide ? own.filter((path) => !resolved.programs.includes(path)) : own).map((path) => realPlace(path, machine.home));
+    return { sensitive: resolved.sensitive, places };
   };
   try {
     const mine = placesOf(profile, name);
     if (mine.sensitive) return undefined;
     for (const [other, given] of all) {
       if (other === name) continue;
-      const theirs = placesOf(given, other);
+      const theirs = placesOf(given, other, true);
       if (!theirs.sensitive) continue;
       for (const place of mine.places) {
         const hit = theirs.places.find((one) => covers(one, place) || covers(place, one));
@@ -397,6 +405,8 @@ export function lintProfiles(
 
 interface Registry {
   readonly profiles: ReadonlyMap<string, BoxProfile>;
+  /** The built-in of each catalog name, as the host's override found it: the toolchains read only what this names. */
+  readonly builtins: Readonly<Record<string, BoxProfile>>;
   /** The names of the catalog's profiles, whose read side the toolchains take. */
   readonly catalog: ReadonlySet<string>;
   readonly installations: ReadonlyMap<string, BoxProfile>;
@@ -435,7 +445,9 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
       found = {
         ...given,
         read: [...new Set(given.read.map(place))],
+        config: [...new Set(given.config.map(place))],
         write: [...new Set(given.write.map(place))],
+        runtimeWrites: [...new Set(given.runtimeWrites.map((path) => realPlace(path, home)))],
         programs: [...new Set(given.programs.flatMap((path) => [place(path), path]))],
       };
       resolved.set(name, found);
@@ -513,6 +525,19 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
     };
     const top = profileOf(name === undefined ? origin : `profile:${name}`, profile, how.strict === true);
     if (name !== undefined) check(origin, name, top);
+    if (how.restricted === true) {
+      // A harness or MCP profile is no sensitive profile: it may not name a place one names, nor an
+      // ancestor of it, whatever the way it names it (a path, or a program given by its path).
+      for (const [other, given] of known) {
+        if (!isSensitive(other)) continue;
+        const theirs = profileOf(`profile:${other}`, given);
+        const theirPlaces = [...theirs.read, ...theirs.config, ...theirs.write].filter((path) => !theirs.programs.includes(path));
+        for (const path of [...top.read, ...top.config, ...top.write]) {
+          const hit = theirPlaces.find((one) => covers(one, path) || covers(path, one));
+          if (hit !== undefined) refuseOnce(quiet, "sensitive", `${origin} names ${path}, which the sensitive profile ${other} names (${hit}): a harness or MCP profile cannot`);
+        }
+      }
+    }
     leaves.push({ name, origin, resolved: top });
     walk(origin, name === undefined ? [] : [name], top);
     return { leaves, builtins };
@@ -538,7 +563,9 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
   }
   const addProfile = (from: Origin, profile: ResolvedProfile) => {
     for (const path of profile.read) paths.push({ path, mode: "read", from });
+    for (const path of profile.config) paths.push({ path, mode: "read", from });
     for (const path of profile.write) paths.push({ path, mode: "write", from });
+    for (const path of profile.runtimeWrites) paths.push({ path, mode: "write", from });
     for (const path of profile.programs) if (!profile.read.includes(path)) paths.push({ path, mode: "read", from });
     for (const host of profile.net) {
       if (input.network) net.push({ host, from });
@@ -563,7 +590,7 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
       if (!unixSocketBind.has(place)) unixSocketBind.set(place, { dir: place, from });
     }
     for (const probe of profile.probes ?? []) probes.push({ probe, from });
-    takenPaths.push(...profile.read, ...profile.write);
+    takenPaths.push(...profile.read, ...profile.config, ...profile.write);
   };
   const takeClosure = (closure: Closure) => {
     for (const leaf of closure.leaves) {
@@ -604,22 +631,39 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
   const resolvedOthers = others.map(([from, profile]) => [from, profileOf(from, profile)] as const);
   const programsOfAll = new Set(resolvedOthers.flatMap(([, of]) => of.programs));
   const closedEnv: { name: string; value: string; from: Origin }[] = [];
+  // What the toolchains open of a catalog profile is what the built-in itself reads, never a host
+  // override's own reads, nor its configuration (it may hold a token).
+  const builtinReads = (from: string): ReadonlySet<string> => {
+    const name = from.slice("profile:".length);
+    const builtin = from.startsWith("profile:") && withToolchains ? registry.builtins[name] : undefined;
+    const base = builtin === undefined ? undefined : profileOf(`builtin:${name}`, builtin);
+    return new Set(base === undefined || base.sensitive ? [] : base.read);
+  };
   for (const [from, of] of resolvedOthers) {
-    const read = withToolchains && !of.sensitive && from.startsWith("profile:") && registry.catalog.has(from.slice("profile:".length)) ? [] : of.read;
-    for (const path of [...read, ...of.write]) {
+    const opened = builtinReads(from);
+    let shut = false;
+    for (const path of [...of.read, ...of.config, ...of.write]) {
+      if (opened.has(path)) continue;
       if (programsOfAll.has(path)) continue;
       if (takenPaths.some((mine) => covers(mine, path) && (mine === path || !of.sensitive))) continue;
       closed.push({ path, from });
+      shut = true;
     }
-    for (const [name, value] of Object.entries(of.closedEnv)) if (!closedEnv.some((one) => one.name === name)) closedEnv.push({ name, value, from });
+    // Only a box the file is closed to is pointed away from it.
+    if (shut) for (const [name, value] of Object.entries(of.closedEnv)) if (!closedEnv.some((one) => one.name === name)) closedEnv.push({ name, value, from });
   }
   // The closed list: open only where the box names a place in it, from the host's default or a call.
   const explicitWrites = request.items.flatMap(({ item }) => typeof item === "object" && "write" in item ? [placeOf(item.write, cwd, home)] : []);
   const explicit = request.items.flatMap(({ item }) =>
     typeof item === "object" && !("net" in item) ? [placeOf("read" in item ? item.read : item.write, cwd, home)] : [],
   );
+  // Tools that follow XDG_CONFIG_HOME or their own variable keep their secrets there too.
+  const moved = [
+    ...(env["XDG_CONFIG_HOME"] ? ["gcloud", "hub", "rclone", "op"].map((name) => `${env["XDG_CONFIG_HOME"]}/${name}`) : []),
+    ...(env["CLOUDSDK_CONFIG"] ? [env["CLOUDSDK_CONFIG"]] : []),
+  ];
   const always = [
-    ...[...ALWAYS_CLOSED, ...registry.closed].map((path) => ({ path: realPlace(path, home), from: "closed" })),
+    ...[...ALWAYS_CLOSED, ...registry.closed, ...moved].map((path) => ({ path: realPlace(path, home), from: "closed" })),
     ...(input.closed ?? []).map((one) => ({ path: realPlace(one.path, home), from: one.from })),
   ];
   for (const one of always) {
@@ -667,9 +711,13 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
     for (const [name, profile] of known) {
       if (!registry.catalog.has(name)) continue;
       const of = profileOf(`profile:${name}`, profile);
-      // A sensitive profile's places are never the toolchains'. Its program is read like any other.
-      if (!of.sensitive) for (const path of of.read) if (!of.write.some((written) => covers(written, path))) paths.push({ path, mode: "read", from });
+      // A sensitive profile's places are never the toolchains', nor is any configuration, nor what a host's override
+      // reads beyond the built-in. A program is read like any other, the override's included.
+      const builtin = profileOf(`builtin:${name}`, registry.builtins[name] ?? profile);
+      if (!builtin.sensitive) for (const path of builtin.read) if (!builtin.write.some((written) => covers(written, path))) paths.push({ path, mode: "read", from });
       for (const path of of.programs) paths.push({ path, mode: "read", from });
+      // The one write of the toolchains: what a version manager's shim needs to start (proto's scratch directory and cache).
+      for (const path of of.runtimeWrites) paths.push({ path, mode: "write", from });
     }
     for (const place of toolchains(env, home, [...known.keys()])) {
       const inside = closedAt(place.path);

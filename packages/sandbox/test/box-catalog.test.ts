@@ -148,7 +148,12 @@ test("the tools follow their environment variables, with defaults under the home
   expect(resolve("pnpm").write).toEqual(expect.arrayContaining(["/home/u/Library/pnpm/store", "/home/u/.local/share/pnpm/store"]));
   expect(resolve("pnpm").use).toEqual(["node"]);
   expect(resolve("python", { PIP_CACHE_DIR: "/c/pip" }).write).toContain("/c/pip");
-  expect(resolve("python").read).toEqual(expect.arrayContaining([at("bin", "python3"), "/home/u/.config/pip", "/home/u/Library/Application Support/pip", "/home/u/.pip"]));
+  expect(resolve("python").read).toContain(at("bin", "python3"));
+  expect(resolve("python").config).toEqual(["/home/u/.config/pip", "/home/u/Library/Application Support/pip", "/home/u/.pip"]);
+  expect(resolve("pnpm").config).toEqual(["/home/u/Library/Preferences/pnpm", "/home/u/.config/pnpm"]);
+  expect(resolve("yarn").config).toEqual(["/home/u/.yarnrc"]);
+  expect(resolve("bun").config).toEqual(["/home/u/.bunfig.toml"]);
+  expect(resolve("cargo", { CARGO_HOME: "/cg" }).config).toEqual(["/cg/config.toml", "/cg/config"]);
   expect(resolve("go", { GOMODCACHE: "/m", GOCACHE: "/c", GOENV: "/e" })).toMatchObject({ write: ["/m", "/c"], read: expect.arrayContaining(["/e"]) });
   expect(resolve("go", { GOPATH: "/a:/b" }).write).toContain("/a/pkg/mod");
   expect(resolve("deno", { DENO_DIR: "/d" }).write).toContain("/d");
@@ -247,4 +252,93 @@ test("an installation's keychain services merge across the profiles it uses", ()
   const made = sandbox({ profiles: { keyed: { keychainRead: ["svc-b"] } } });
   made.install("agent", { use: ["keyed"], keychainRead: ["svc-a"] });
   expect(made.plan({ ...base(), owner: "agent" }).keychainRead).toEqual(["svc-a", "svc-b"]);
+});
+
+test("a program named by its path cannot smuggle a sensitive place past the lint", () => {
+  const dir = at("secret");
+  mkdirSync(dir);
+  writeFileSync(join(dir, "token"), "x");
+  const lint = lintProfiles(new Map<string, BoxProfile>([
+    ["vault", { sensitive: true, read: [join(dir, "token")] }],
+    ["smuggler", ({ bin }) => ({ read: bin(join(dir, "token")) })],
+  ]), { home: "/home/u", env: { PATH: at("bin") } });
+  expect(lint).toHaveLength(1);
+  expect(lint[0]).toContain("smuggler");
+  expect(lint[0]).toContain("sensitive profile vault");
+});
+
+test("harness and MCP profiles are linted against the sensitive profiles", () => {
+  const made = sandbox({ profiles: { "vault-auth": { sensitive: true, read: [at("vault", "token")] } } });
+  made.install("agent", { write: [at("vault")] });
+  const plan = made.plan({ ...base(), owner: "agent" });
+  expect(plan.refusals[0]).toMatchObject({ code: "sensitive" });
+  expect(plan.refusals[0]?.message).toContain("harness:agent names");
+  expect(plan.refusals[0]?.message).toContain("vault-auth");
+  const mcp = made.plan({ ...base(), profiles: [{ origin: "mcp:srv", profile: { read: [at("vault", "token")] } }] });
+  expect(mcp.refusals[0]?.message).toContain("mcp:srv names");
+  expect(made.plan({ ...base(), profiles: [{ origin: "mcp:srv", profile: { read: [at("other")] } }] }).refusals).toEqual([]);
+});
+
+test("the toolchains open only what the built-in reads: not a host override's extra reads, nor any configuration", () => {
+  const made = sandbox({ profiles: { git: (_context, base) => ({ ...base, read: [...(base.read ?? []), at("token.conf")] }) } });
+  const plan = made.plan({ ...base(), request: { allow: ["toolchains"] } });
+  expect(plan.paths.some((need) => need.path === at("token.conf"))).toBe(false);
+  expect(plan.closed).toContainEqual({ path: at("token.conf"), from: "profile:git" });
+  expect(plan.paths.some((need) => need.path.endsWith("/.gitconfig"))).toBe(true);
+  // The configuration of the tools stays closed to a box that does not take them, toolchains or not.
+  const home = realpathSync(homedir());
+  for (const [file, from] of [[".bunfig.toml", "profile:bun"], [".yarnrc", "profile:yarn"]] as const) {
+    expect(plan.closed).toContainEqual({ path: join(home, file), from });
+    expect(plan.paths.some((need) => need.path === join(home, file))).toBe(false);
+  }
+  const taking = made.plan({ ...base(), request: { allow: ["bun"] } });
+  expect(taking.paths).toContainEqual({ path: join(home, ".bunfig.toml"), mode: "read", from: "profile:bun" });
+});
+
+test("closedEnv is set only where the file is closed", () => {
+  const withToolchains = sandbox().plan({ ...base(), request: { allow: ["toolchains"] } });
+  // git's configuration is open through the toolchains: no reason to point git away from it.
+  expect(withToolchains.closedEnv?.some((one) => one.name === "GIT_CONFIG_GLOBAL") ?? false).toBe(false);
+  expect(withToolchains.closedEnv?.some((one) => one.name === "NPM_CONFIG_USERCONFIG")).toBe(true);
+});
+
+test("the closed list holds more browsers, histories and tool secrets, and follows XDG_CONFIG_HOME", () => {
+  for (const path of ["~/Library/Application Support/Arc", "~/Library/Application Support/Microsoft Edge", "~/Library/Application Support/YandexBrowser",
+    "~/Library/Safari", "~/Library/Cookies", "~/.pgpass", "~/.vault-token", "~/.config/hub", "~/.config/rclone",
+    "~/.local/share/fish/fish_history", "~/.psql_history", "~/.python_history", "~/.node_repl_history"]) {
+    expect(ALWAYS_CLOSED).toContain(path);
+  }
+  const saved = process.env["XDG_CONFIG_HOME"];
+  process.env["XDG_CONFIG_HOME"] = at("xdg");
+  try {
+    const plan = sandbox().plan({ ...base() });
+    expect(plan.closed.some((one) => one.path === at("xdg", "gcloud"))).toBe(true);
+  } finally {
+    if (saved === undefined) delete process.env["XDG_CONFIG_HOME"];
+    else process.env["XDG_CONFIG_HOME"] = saved;
+  }
+});
+
+test("a version manager's shim reaches what it reads: proto's plugins, tools by their own names, asdf's plugin, pyenv's libexec, mise's configuration", () => {
+  const proto = at("proto2");
+  mkdirSync(join(proto, "shims"), { recursive: true });
+  writeFileSync(join(proto, "shims", "pnpm"), "#!/bin/sh\n", { mode: 0o755 });
+  const found = programPaths("pnpm", { PATH: join(proto, "shims"), PROTO_HOME: proto }, "/home/u");
+  expect(found).toEqual(expect.arrayContaining([join(proto, "tools", "pnpm"), join(proto, "plugins"), join(proto, "bin"), join(proto, "shims"), "/home/u/.prototools"]));
+  const npm = at("proto3");
+  mkdirSync(join(npm, "shims"), { recursive: true });
+  writeFileSync(join(npm, "shims", "npm"), "#!/bin/sh\n", { mode: 0o755 });
+  expect(programPaths("npm", { PATH: join(npm, "shims"), PROTO_HOME: npm }, "/home/u")).toEqual(expect.arrayContaining([join(npm, "tools", "npm"), join(npm, "tools", "node")]));
+  const asdf = at("asdf");
+  mkdirSync(join(asdf, "shims"), { recursive: true });
+  writeFileSync(join(asdf, "shims", "node"), "#!/bin/sh\n", { mode: 0o755 });
+  expect(programPaths("node", { PATH: join(asdf, "shims"), ASDF_DATA_DIR: asdf }, "/home/u")).toContain(join(asdf, "plugins", "node"));
+  const pyenv = at("pyenv");
+  mkdirSync(join(pyenv, "shims"), { recursive: true });
+  writeFileSync(join(pyenv, "shims", "python3"), "#!/bin/sh\n", { mode: 0o755 });
+  expect(programPaths("python3", { PATH: join(pyenv, "shims"), PYENV_ROOT: pyenv }, "/home/u")).toEqual(expect.arrayContaining([join(pyenv, "libexec"), join(pyenv, "plugins"), join(pyenv, "versions")]));
+  const mise = at("mise");
+  mkdirSync(join(mise, "shims"), { recursive: true });
+  writeFileSync(join(mise, "shims", "node"), "#!/bin/sh\n", { mode: 0o755 });
+  expect(programPaths("node", { PATH: join(mise, "shims"), MISE_DATA_DIR: mise, XDG_CONFIG_HOME: "/x/cfg" }, "/home/u")).toContain("/x/cfg/mise");
 });

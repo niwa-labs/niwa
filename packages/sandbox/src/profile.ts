@@ -29,6 +29,11 @@ export interface ProfilePaths {
    */
   readonly use?: readonly string[];
   readonly read?: readonly string[];
+  /**
+   * Configuration the profile reads that may hold a token (a package manager's rc, `config.toml`,
+   * `pip.conf`): read by the boxes that take the profile, and not opened by the toolchains.
+   */
+  readonly config?: readonly string[];
   readonly write?: readonly string[];
   /** Outbound hosts. */
   readonly net?: readonly string[];
@@ -56,7 +61,7 @@ export interface ProfilePaths {
 
 /** The keys a profile may carry. */
 export const PROFILE_KEYS: ReadonlySet<string> = new Set([
-  "use", "read", "write", "net", "listen", "keychainRead", "unixSocketBind", "probes", "sensitive", "closedEnv",
+  "use", "read", "config", "write", "net", "listen", "keychainRead", "unixSocketBind", "probes", "sensitive", "closedEnv",
 ]);
 
 /** What a profile is resolved against: the machine it runs on. */
@@ -85,6 +90,10 @@ export type HostProfile = ProfilePaths | ((context: ProfileContext, base: Profil
 
 /** A profile resolved on a machine: every path absolute, and the paths that are programs told apart. */
 export interface ResolvedProfile {
+  /** What a version manager's shim writes to run the programs the profile found (proto's temp and cache). */
+  readonly runtimeWrites: readonly string[];
+  /** The token-bearing configuration: read by whoever takes the profile, never by the toolchains alone. */
+  readonly config: readonly string[];
   /** The names of the profiles this one uses, not yet expanded. */
   readonly use: readonly string[];
   readonly read: readonly string[];
@@ -149,33 +158,59 @@ function packageRoot(real: string): string | undefined {
   return end > parts.length ? undefined : parts.slice(0, end).join(sep);
 }
 
-/** What a version manager's shim runs, by the name of the shim: the tool whose versions the manager stores. */
+/** Names a shim has besides its own, where one tool is installed under another's name (npm comes with node). */
 const TOOL_OF: Readonly<Record<string, string>> = {
-  npm: "node", npx: "node", corepack: "node", node: "node", bunx: "bun", uvx: "uv",
+  npm: "node", npx: "node", corepack: "node", bunx: "bun", uvx: "uv",
   pip: "python", pip3: "python", python3: "python", gofmt: "go", pnpx: "pnpm",
 };
 
+type Env = Readonly<Record<string, string | undefined>>;
+
 /**
- * The version managers `bin` knows: where each keeps its shims, and where it keeps the installed
- * versions the shims run. A shim is a launcher that reads the manager's data at run time, so the
- * installed tool has to be readable beside it. Nothing here writes: installing a version replaces
- * programs every box runs, and happens on the host.
+ * The version managers `bin` knows: where each keeps its shims, the installed versions the shims
+ * run, and what else a shim reads at run time (plugins, configuration). A shim is a launcher that
+ * reads the manager's data, so the installed tool has to be readable beside it. Nothing here
+ * grants a write: installing a version replaces programs every box runs, and happens on the host.
  */
-const MANAGERS: readonly { readonly root: readonly [string, string]; readonly shims: readonly string[]; readonly store: string; readonly perTool: boolean }[] = [
-  { root: ["PROTO_HOME", ".proto"], shims: ["shims", "bin"], store: "tools", perTool: true },
-  { root: ["ASDF_DATA_DIR", ".asdf"], shims: ["shims"], store: "installs", perTool: true },
-  { root: ["MISE_DATA_DIR", ".local/share/mise"], shims: ["shims"], store: "installs", perTool: true },
-  { root: ["VOLTA_HOME", ".volta"], shims: ["bin"], store: "tools", perTool: false },
-  { root: ["PYENV_ROOT", ".pyenv"], shims: ["shims"], store: "versions", perTool: false },
+const MANAGERS: readonly {
+  readonly root: readonly [string, string];
+  readonly shims: readonly string[];
+  /** The directory of the installed versions, and whether each tool has a directory of its own in it. */
+  readonly store: string;
+  readonly perTool: boolean;
+  /** What the shim reads besides the versions, for the tool it runs. */
+  readonly extra: (root: string, tools: readonly string[], env: Env, home: string) => string[];
+}[] = [
+  {
+    root: ["PROTO_HOME", ".proto"], shims: ["shims", "bin"], store: "tools", perTool: true,
+    // Its shims, its plugins that say how to run a tool, its own program, and the pins of the user.
+    extra: (root, _tools, _env, home) => [join(root, "shims"), join(root, "bin"), join(root, "plugins"), join(home, ".prototools")],
+  },
+  {
+    root: ["ASDF_DATA_DIR", ".asdf"], shims: ["shims"], store: "installs", perTool: true,
+    extra: (root, tools, _env, home) => [...tools.map((tool) => join(root, "plugins", tool)), join(home, ".tool-versions")],
+  },
+  {
+    root: ["MISE_DATA_DIR", ".local/share/mise"], shims: ["shims"], store: "installs", perTool: true,
+    extra: (_root, _tools, env, home) => [join(env["XDG_CONFIG_HOME"] || join(home, ".config"), "mise")],
+  },
+  { root: ["VOLTA_HOME", ".volta"], shims: ["bin"], store: "tools", perTool: false, extra: () => [] },
+  {
+    root: ["PYENV_ROOT", ".pyenv"], shims: ["shims"], store: "versions", perTool: false,
+    extra: (root) => [join(root, "libexec"), join(root, "plugins"), join(root, "version")],
+  },
 ];
 
-function managerPaths(name: string, found: string, real: string, env: Readonly<Record<string, string | undefined>>, home: string): string[] {
+function managerPaths(name: string, found: string, real: string, env: Env, home: string): string[] {
   const out: string[] = [];
-  const tool = TOOL_OF[basename(name)] ?? basename(name);
+  const own = basename(name);
+  // A tool is looked for under its own name and the one it comes with: proto stores npm and pnpm apart from node.
+  const tools = [...new Set([own, TOOL_OF[own] ?? own])];
   for (const manager of MANAGERS) {
     const root = env[manager.root[0]] || join(home, manager.root[1]);
     if (manager.shims.some((dir) => [found, real].some((path) => path.startsWith(join(root, dir) + sep)))) {
-      out.push(manager.perTool ? join(root, manager.store, tool) : join(root, manager.store));
+      out.push(...(manager.perTool ? tools.map((tool) => join(root, manager.store, tool)) : [join(root, manager.store)]));
+      out.push(...manager.extra(root, tools, env, home));
     }
   }
   // cargo and rustc are proxies of rustup: the toolchains they pick live in its home.
@@ -184,11 +219,32 @@ function managerPaths(name: string, found: string, real: string, env: Readonly<R
 }
 
 /**
+ * What a manager's shim writes when it runs: proto creates its `temp` and fills its `cache` on every
+ * run, and fails without them; its plugins are WebAssembly that wasmtime compiles into a cache of its own.
+ * Scratch and caches: the compiled cache is code a later run loads, so this is a poisoning risk the
+ * toolchains accept for proto only.
+ */
+export function managerWrites(name: string, env: Env, home: string): string[] {
+  const found = isAbsolute(name) ? name : Bun.which(name, { PATH: env["PATH"] ?? "" });
+  if (found === null) return [];
+  const root = env["PROTO_HOME"] || join(home, ".proto");
+  let real = found;
+  try {
+    real = realpathSync(found);
+  } catch {
+    return [];
+  }
+  return [found, real].some((path) => [join(root, "shims"), join(root, "bin")].some((dir) => path.startsWith(dir + sep)))
+    ? [join(root, "temp"), join(root, "cache"), join(home, "Library", "Caches", "BytecodeAlliance.wasmtime"), join(env["XDG_CACHE_HOME"] || join(home, ".cache"), "wasmtime")]
+    : [];
+}
+
+/**
  * A program on the PATH of `env`, or a program, runtime or installed package given by its absolute
  * path: where it is, its real path, its package, and the store of the version manager that shims
  * it (proto, asdf, mise, volta, pyenv; rustup for cargo and rustc). Nothing when it is not there.
  */
-export function programPaths(name: string, env: Readonly<Record<string, string | undefined>>, home: string = env["HOME"] || homedir()): string[] {
+export function programPaths(name: string, env: Env, home: string = env["HOME"] || homedir()): string[] {
   const found = isAbsolute(name) ? name : Bun.which(name, { PATH: env["PATH"] ?? "" });
   if (found === null) return [];
   let real: string;
@@ -218,12 +274,14 @@ export function resolveProfile(
   options: { readonly strict?: boolean } = {},
 ): ResolvedProfile {
   const programs: string[] = [];
+  const runtimeWrites: string[] = [];
   const context: ProfileContext = {
     home: machine.home,
     env: machine.env,
     bin(name) {
       const paths = programPaths(name, machine.env, machine.home);
       programs.push(...paths);
+      runtimeWrites.push(...managerWrites(name, machine.env, machine.home));
       return paths;
     },
   };
@@ -251,7 +309,9 @@ export function resolveProfile(
     sensitive: paths.sensitive === true,
     closedEnv: closedEnv.data,
     read: checked(paths.read, machine.home, of),
+    config: checked(paths.config, machine.home, of),
     write: checked(paths.write, machine.home, of),
+    runtimeWrites: [...new Set(runtimeWrites)],
     net: [...(paths.net ?? [])],
     ...(listen.data === undefined ? {} : { listen: listen.data }),
     ...(bind.data === undefined ? {} : {

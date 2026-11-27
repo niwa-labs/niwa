@@ -7,7 +7,7 @@ The root entry holds the plugins and their factories; `@niwa-labs/sessions/recor
 ## The box of a session
 
 Every session niwa starts runs in a box of the host's sandbox (`sessions({ sandbox: sandbox({ adapter, profiles }) })`,
-srt by default). The box is the host's default (`box`, by default `{ allow: ["project", "toolchains", "git", "build"] }`), what the
+srt by default). The box is the host's default (`box`, by default `{ allow: ["project", "toolchains", "git"] }`), what the
 start asks for (`session.start { box: { allow } }` adds to it, `{ only }` replaces it), and always the profile of the
 installation the session runs on, a temp directory of its own (`TMPDIR`) and the host's socket. The places of every
 other installation, of every profile it did not take, the user's keys and niwa's own journal and secrets are closed

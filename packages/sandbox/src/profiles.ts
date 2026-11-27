@@ -6,6 +6,14 @@
  * is sensitive. `net-<registry>` holds hosts only, named by registry, as several tools share one.
  * Composites (`js`, `build`, `install`, ...) only `use` leaves; none holds a sensitive one.
  *
+ * `config` names what may hold a token and is not a credential file proper (a package manager's rc,
+ * `config.toml`, `pip.conf`): only a box that takes the tool reads it, the toolchains do not open it.
+ *
+ * `build` and `install` write caches and stores whose contents later run as code (corepack, the pnpm
+ * store, cargo's registry sources, uv's Pythons, the Go build cache): a box that takes them can
+ * poison what the host and other boxes run. They are not in the shipped defaults; ask for them, or
+ * let a host choose them.
+ *
  * A box that takes a profile gets its places; a box that does not finds them closed, but for what
  * the profile reads (its program, its configuration) when the box takes the toolchains: a tool
  * runs there, and what it writes stays closed. A host or a plugin adds the tools it needs with
@@ -62,7 +70,8 @@ export const pnpm: BoxProfile = ({ home, env, bin }) => {
   const pnpmHome = env["PNPM_HOME"] ?? `${home}/Library/pnpm`;
   return {
     use: ["node"],
-    read: [...bin("pnpm"), ...bin("pnpx"), `${home}/Library/Preferences/pnpm`, `${xdgConfig(home, env)}/pnpm`],
+    read: [...bin("pnpm"), ...bin("pnpx")],
+    config: [`${home}/Library/Preferences/pnpm`, `${xdgConfig(home, env)}/pnpm`],
     write: [
       ...(env["npm_config_store_dir"] ? [env["npm_config_store_dir"]] : [`${pnpmHome}/store`, `${xdgData(home, env)}/pnpm/store`]),
       `${home}/Library/Caches/pnpm`,
@@ -75,7 +84,8 @@ export const pnpm: BoxProfile = ({ home, env, bin }) => {
 /** yarn: the program, its legacy configuration and its caches. `.yarnrc.yml` is `npm-auth`'s. */
 export const yarn: BoxProfile = ({ home, env, bin }) => ({
   use: ["node"],
-  read: [...bin("yarn"), `${home}/.yarnrc`],
+  read: bin("yarn"),
+  config: [`${home}/.yarnrc`],
   write: [
     env["YARN_CACHE_FOLDER"] ?? `${home}/Library/Caches/Yarn`,
     env["YARN_GLOBAL_FOLDER"] ?? `${home}/.yarn/berry`,
@@ -85,7 +95,8 @@ export const yarn: BoxProfile = ({ home, env, bin }) => ({
 
 /** bun: the runtime, its configuration and its install cache. */
 export const bun: BoxProfile = ({ home, env, bin }) => ({
-  read: [...bin("bun"), ...bin("bunx"), `${home}/.bunfig.toml`],
+  read: [...bin("bun"), ...bin("bunx")],
+  config: [`${home}/.bunfig.toml`],
   write: [env["BUN_INSTALL_CACHE_DIR"] ?? `${env["BUN_INSTALL"] ?? `${home}/.bun`}/install/cache`],
 });
 
@@ -104,8 +115,9 @@ export const cargo: BoxProfile = ({ home, env, bin }) => {
   return {
     read: [
       ...bin("cargo"), ...bin("rustc"), ...bin("rustfmt"), ...bin("cargo-clippy"), ...bin("clippy-driver"),
-      `${cargoHome}/config.toml`, `${cargoHome}/config`, env["RUSTUP_HOME"] ?? `${home}/.rustup`,
+      env["RUSTUP_HOME"] ?? `${home}/.rustup`,
     ],
+    config: [`${cargoHome}/config.toml`, `${cargoHome}/config`],
     write: [`${cargoHome}/registry`, `${cargoHome}/git`, `${cargoHome}/.package-cache`, `${cargoHome}/.package-cache-mutate`, `${cargoHome}/.global-cache`],
   };
 };
@@ -114,6 +126,8 @@ export const cargo: BoxProfile = ({ home, env, bin }) => {
 export const python: BoxProfile = ({ home, env, bin }) => ({
   read: [
     ...bin("python3"), ...bin("python"), ...bin("pip3"), ...bin("pip"),
+  ],
+  config: [
     `${xdgConfig(home, env)}/pip`, `${home}/Library/Application Support/pip`, `${home}/.pip`,
     ...(env["PIP_CONFIG_FILE"] ? [env["PIP_CONFIG_FILE"]] : []),
   ],

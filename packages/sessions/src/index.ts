@@ -383,7 +383,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
   // The host's sandbox: every installation's profile is given to it, so each is closed to every other box.
   const boxes = options.sandbox ?? sandboxHost();
   for (const binding of bindings) if (binding.profile !== undefined) boxes.install(binding.instance.id, binding.profile);
-  const boxDefault: BoxAccess = options.box ?? { allow: ["project", "toolchains", "git", "build"] };
+  const boxDefault: BoxAccess = options.box ?? { allow: ["project", "toolchains", "git"] };
 
   /**
    * The MCP servers a session is given, from the actions it may see.

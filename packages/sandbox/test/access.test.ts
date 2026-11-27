@@ -231,7 +231,7 @@ test("admission requires an exact applied listener and records its provenance", 
 
 test("a profile is paths or a function of the machine, and bin finds a program, its real path and its package", () => {
   const plain = resolveProfile({ read: ["~/.gitconfig"], write: ["/x/cache"] }, "plain", { home: "/home/u", env: {} });
-  expect(plain).toEqual({ use: [], sensitive: false, closedEnv: {}, read: ["/home/u/.gitconfig"], write: ["/x/cache"], net: [], programs: [] });
+  expect(plain).toEqual({ use: [], sensitive: false, closedEnv: {}, config: [], runtimeWrites: [], read: ["/home/u/.gitconfig"], write: ["/x/cache"], net: [], programs: [] });
   const found = resolveProfile(({ bin }) => ({ read: bin("tool") }), "found", { home: "/home/u", env: { PATH: at("bin") } });
   const pkg = at("lib", "node_modules", "@acme", "tool");
   expect(found.read).toEqual([at("bin", "tool"), join(pkg, "bin", "tool.js"), pkg]);

@@ -25,6 +25,15 @@ socket bind requests.
   `"project"` or `"toolchains"`; an MCP profile (`McpServerSpec.box`) holds only the keys of a profile. The toolchains
   never open a sensitive leaf's places (its program is read like any). A longest-path rule keeps a file a sensitive
   profile names closed to a box that took a profile naming its directory.
+- **`config`** on a profile is token-bearing configuration (a package manager's rc, `~/.bunfig.toml`, cargo's
+  `config.toml`, `pip.conf`): the boxes that take the tool read it, the toolchains never open it. What a host
+  override of a built-in reads beyond the built-in is not opened by the toolchains either.
+- **Cache poisoning.** `build` and `install` (and the tools in them) write caches and stores whose contents later
+  run as code: corepack, the pnpm store, cargo's registry sources, uv's Pythons, the Go build cache. A box that
+  takes them can poison what the host and other boxes execute. They are not in the shipped defaults (sessions
+  `["project","toolchains","git"]`, proc `["toolchains","git"]`): ask for them, or let a host choose them.
+- A harness or MCP profile is also checked against the sensitive profiles: naming a place one names (or its
+  ancestor) is refused with both named. So is a program given by its path (`bin("/home/u/.npmrc")`) in any profile.
 - **`closedEnv`** on a leaf is the environment of the boxes that do not take it, steering a tool off the closed file
   (a closed file fails with EPERM, which tools take as fatal): `npm-auth` sets `NPM_CONFIG_USERCONFIG=/dev/null`, `git`
   sets `GIT_CONFIG_GLOBAL=/dev/null`. A value the launch sets itself wins.
@@ -34,8 +43,13 @@ socket bind requests.
   replace; it cannot clear `sensitive`). A host profile with a reserved name, or naming a place a sensitive profile
   names, is left out (the host still starts): `host.warnings()` lists it and every plan's `skipped` says so;
   `host.sources()` says whether a profile is `built-in`, `host` or `host-override`.
-- `ctx.bin(name)` also reaches the store of the version manager that shims a program (proto, asdf, mise, volta,
-  pyenv) and the home of rustup for `cargo`/`rustc`. Nothing grants a store for writing.
+- `ctx.bin(name)` also reaches what the shim of a version manager reads: proto's tools (by their own names, npm and
+  pnpm apart from node), plugins, `bin`, `shims` and `~/.prototools`; asdf's plugin; mise's configuration; pyenv's
+  libexec and plugins; and the home of rustup for `cargo`/`rustc`. A proto shim also needs proto's `temp` and
+  `cache` and wasmtime's cache written, which the toolchains grant (the one write they give, a poisoning risk of
+  its own). Nothing grants a store for writing. Checked under `nono` on macOS: a proto shim still fails there
+  (its WebAssembly plugin load is refused with EPERM), while the real binary it points to runs; put the real
+  directory first on PATH, or override the tool's profile as an owner's host does.
 - The plan records `closure` (the profiles each requested name resolved to), kept in the manifest, so an audit shows
   what a grant by name gave when a host redefines a profile.
 - Profiles **compose** through `use`: it names other profiles (the catalog's, the host's, `"project"`,
