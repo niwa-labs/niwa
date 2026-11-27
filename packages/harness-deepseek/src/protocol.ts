@@ -28,7 +28,8 @@
  * level, and a hold on the tool set. The transport says so rather than emulating it.
  */
 
-import { isAbsolute, resolve } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
 import { Writable } from "node:stream";
 
 import { AcpClient } from "@niwa-labs/acp";
@@ -541,6 +542,43 @@ export class DeepSeekAcpSession {
 }
 
 /**
+ * The overlay a boxed session boots with. The harness confines each command with its own
+ * `sandbox-exec`, and macOS refuses a sandbox nested in niwa's box, so every command failed with
+ * `spawn EPERM`. The box is the confinement: the harness's own is turned off, and it still asks
+ * before it acts.
+ */
+const BOXED_PATCH = `# Written by niwa for boxed sessions: niwa's box confines the harness.
+- id: sandbox-policy
+  config:
+    mode: danger-full-access
+- id: permission
+  config:
+    defaultPreset: boxed
+    presets:
+      read-only:
+        sandbox: read-only
+        approval: ask
+      workspace-write:
+        sandbox: workspace-write
+        approval: ask
+      danger-full-access:
+        sandbox: danger-full-access
+        approval: never
+      boxed:
+        sandbox: danger-full-access
+        approval: ask
+`;
+
+/** Write the boxed overlay into the home, the one place a boxed session reads and writes, and name it. */
+function boxedPatch(home: string): string {
+  const dir = join(home, "niwa");
+  const path = join(dir, "boxed.patch.yml");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path, BOXED_PATCH);
+  return path;
+}
+
+/**
  * The transport of the DeepSeek Harness: it starts the child, holds the conversation, and
  * gives the answers back.
  */
@@ -598,15 +636,17 @@ export class DeepSeekAcpTransport {
     box?: BoxRequest,
   ): Promise<DeepSeekAcpSession> {
     const launch = this.launchOf(cwd, env);
+    const boxed = box ?? this.#options.box;
+    const args = boxed === undefined ? launch.args : [...launch.args, "--patch", boxedPatch(this.#options.home)];
     const child = await spawnAgent({
       harness: this.#options.harness,
       program: launch.program,
-      args: [...launch.args],
+      args: [...args],
       cwd: launch.cwd,
       env: { ...launch.env },
       unset: this.#options.unsetEnv,
       detached: true,
-      box: box ?? this.#options.box,
+      box: boxed,
     });
     const session = new DeepSeekAcpSession(child, this.#options.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS, MAX_FRAME_BYTES);
     child.stdout?.setEncoding("utf8");
