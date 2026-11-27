@@ -1028,7 +1028,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
      */
     const postureOf = (harness: string, mode: SessionMode | undefined, confinement: Confinement): Posture => {
       const binding = bindings.find((one) => one.instance.id === harness);
-      if (binding === undefined) throw new Error(`harness "${harness}" is not known`);
+      if (binding === undefined) {
+        // Unboxed, an unknown kind keeps its old path: the start reports it where it always did.
+        if (!confinement.boxed) return resolvePosture(undefined, { mode: mode ?? "auto", confinement, home: "" }) as Posture;
+        throw new Error(`harness "${harness}" is not known`);
+      }
       const effective = modeOf(mode, undefined, binding.instance.sides.control?.launch ?? { model: false, effort: [], modes: [] });
       const resolved = resolvePosture(binding.confinement, { mode: effective, confinement, home: binding.instance.home });
       if ("refuse" in resolved) throw new SessionRefusal("confinement-refused", `${harness} cannot be launched in this box: ${resolved.refuse}`);

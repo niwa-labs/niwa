@@ -535,8 +535,11 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
  */
 function ancestorFiles(probe: AncestorProbe, home: string): string[] {
   const found: string[] = [];
-  const stop = probe.until === undefined ? undefined : realPlace(probe.until, home);
-  for (let dir = realPlace(probe.from, home); ; dir = dirname(dir)) {
+  const start = realPlace(probe.from, home);
+  const until = probe.until === undefined ? undefined : realPlace(probe.until, home);
+  // A limit that does not hold the start is no limit to stop at: the walk then stays at the start.
+  const stop = until === undefined ? undefined : start === until || start.startsWith(until.endsWith("/") ? until : `${until}/`) ? until : start;
+  for (let dir = start; ; dir = dirname(dir)) {
     for (const name of probe.names) {
       const file = join(dir, name);
       try {
