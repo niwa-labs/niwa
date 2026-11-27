@@ -24,7 +24,7 @@
  *   an ordered list of `{ name, value }` pairs.
  *
  * What is *not* here, because the bridge does not serve it: the transcript of a session, the
- * insertion of a prompt, `session.ask`, a native structured answer, the choice of an effort
+ * insertion of a prompt, a native structured answer, the choice of an effort
  * level, and a hold on the tool set. The transport says so rather than emulating it.
  */
 
@@ -39,57 +39,14 @@ import { spawnAgent } from "@niwa-labs/sandbox";
 import type { AgentProcess, BoxRequest } from "@niwa-labs/sandbox";
 
 import { boxedPosture } from "./confinement.ts";
+import { DSH_HOME_ENV } from "./profile.ts";
+import { CALL_TIMEOUT_MS, CLOSE_TIMEOUT_MS, HANDSHAKE_TIMEOUT_MS, STOP_GRACE_MS } from "./timeouts.ts";
 
 /** The ACP protocol version this side speaks. */
 export const DEEPSEEK_ACP_VERSION = 1;
 
 /** The arguments the `acp` profile is booted with, after the program. */
 export const DEEPSEEK_ACP_ARGS: readonly string[] = ["--profile", "acp"];
-
-/** The environment variable that pins the home of a DeepSeek Harness installation. */
-export const DEEPSEEK_HOME_ENV = "DSH_HOME";
-
-/**
- * What the bridge of the DeepSeek Harness does not serve.
- *
- * Each of these is named, so that a caller is told it is not supported rather than finding
- * out that a promise was broken: the transport refuses them by name, and never emulates
- * them.
- *
- * - `history`: the bridge keeps the history in its own journal, and serves no read of it.
- *   A resume brings the session back without replaying the transcript.
- * - `insert`: there is no way to insert a prompt into a session that is running.
- * - `ask`: there is no native `session.ask`; a question is asked in a turn, like any other.
- * - `structured`: a turn ends with a stop reason, never with a value that passed a schema.
- * - `effort`: the bridge serves a `reasoning_effort` option, but niwa does not choose one
- *   per session: the effort is not a launch parameter of this side.
- * - `tools`: nothing holds a session to an exact set of tools.
- */
-export const DEEPSEEK_UNSUPPORTED = {
-  history: true,
-  insert: true,
-  ask: true,
-  structured: true,
-  effort: true,
-  tools: true,
-} as const;
-
-/**
- * The name of an ability the bridge does not serve.
- */
-export type DeepSeekUnsupported = keyof typeof DEEPSEEK_UNSUPPORTED;
-
-/** How long one call waits for its answer, in milliseconds. */
-const DEFAULT_CALL_TIMEOUT_MS = 60_000;
-
-/** How long the handshake waits, in milliseconds: it is one round trip, not a turn. */
-const DEFAULT_HANDSHAKE_TIMEOUT_MS = 30_000;
-
-/** How long the closing round trip waits, in milliseconds. */
-const DEFAULT_CLOSE_TIMEOUT_MS = 10_000;
-
-/** How long a graceful stop waits before the hard kill, in milliseconds. */
-const DEFAULT_STOP_GRACE_MS = 5_000;
 
 /** The most bytes one line of the output stream may hold. */
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
@@ -125,6 +82,15 @@ export function failureText(base: string, detail: { readonly error?: string; rea
   return parts.join("\n");
 }
 
+/** What the agent said when it rejected `what` with an RPC error code, with the detail of the failure. */
+export function rejectionText(
+  what: string,
+  code: number,
+  detail: { readonly error?: string; readonly data?: unknown; readonly stderr?: string },
+): string {
+  return failureText(`${what} rejected by DeepSeek (RPC code ${code})`, detail);
+}
+
 /**
  * A failure of a request, and how far it got: only an `uncertain` one may have been done.
  */
@@ -157,11 +123,7 @@ export class DeepSeekRefused extends DeepSeekRequestFailed {
  * The handshake did not hold: the peer is not an ACP v1 agent this side can talk to.
  */
 export class DeepSeekIncompatible extends Error {
-  constructor(
-    message: string,
-    /** What the peer said of itself, when it said anything. */
-    readonly peer?: string,
-  ) {
+  constructor(message: string) {
     super(message);
     this.name = "DeepSeekIncompatible";
   }
@@ -172,10 +134,6 @@ export class DeepSeekIncompatible extends Error {
  * of the call that carried the prompt.
  */
 export interface DeepSeekTurnOutcome {
-  /** Whether the prompt was written out to the agent. */
-  readonly written: boolean;
-  /** Whether the agent answered the prompt with a result. */
-  readonly delivered: boolean;
   /** The agent's answer to the prompt, when it answered one. */
   readonly outcome: RpcOutcome;
   /** Why the turn ended, when the agent said so. */
@@ -206,14 +164,8 @@ export interface DeepSeekAcpOptions {
    */
   readonly home: string;
 
-  /** The model the session talks to, when the caller does not choose one per start. */
-  readonly model?: string;
-
   /** The environment of the session's own process, on top of the one it inherits. */
   readonly env?: Readonly<Record<string, string>>;
-
-  /** Names removed from the inherited environment before the additions go on. */
-  readonly unsetEnv?: readonly string[];
 
   /** The box the session's process runs in, when the caller asks for one. */
   readonly box?: Parameters<typeof spawnAgent>[0]["box"];
@@ -235,18 +187,6 @@ export interface DeepSeekAcpOptions {
 
   /** How long a graceful stop waits before the hard kill, in milliseconds. */
   readonly stopGraceMs?: number;
-}
-
-/**
- * What the transport tells the control side about a session.
- */
-export interface DeepSeekSessionFacts {
-  /** The id the agent gave the session: the native id DeepSeek keeps its journal under. */
-  readonly nativeId: string;
-  /** Whether the session was brought back with `session/resume` rather than `session/new`. */
-  readonly resumed: boolean;
-  /** The model the session really runs, when the agent named one. */
-  readonly model?: string;
 }
 
 /**
@@ -384,9 +324,6 @@ export class DeepSeekAcpSession {
   /** Whether the child is gone. */
   ended = false;
 
-  /** Why the child died, when it died badly. */
-  failure?: string;
-
   /** The last bytes the child wrote to its stderr: the diagnostic a failure is told with. */
   #stderr = "";
 
@@ -405,15 +342,6 @@ export class DeepSeekAcpSession {
 
   /** The turn that is running, when one is. */
   running = false;
-
-  /**
-   * Whether the prompt of the running turn was written out.
-   *
-   * The control side is told this apart from the outcome of the turn: a prompt that was
-   * written may still have been taken for nothing, and a turn that failed is not the same
-   * as a prompt that never left.
-   */
-  promptWritten = false;
 
   /** Whether the next line written out is the prompt of a turn. */
   pendingPrompt = false;
@@ -448,7 +376,7 @@ export class DeepSeekAcpSession {
   /**
    * One line to the child: the JSON-RPC goes to stdout of the child, never to its stderr.
    *
-   * A prompt that left is recorded as written, whatever the agent makes of it: the fact
+   * A prompt that left is reported as written, whatever the agent makes of it: the fact
    * that it was written is what the control side needs, and it is known here and nowhere
    * else.
    */
@@ -461,10 +389,7 @@ export class DeepSeekAcpSession {
       const confirm = this.onPromptWritten;
       input.write(`${line}\n`, (error) => {
         if (error) this.end("could not write to DeepSeek");
-        else if (prompt) {
-          this.promptWritten = true;
-          confirm?.();
-        }
+        else if (prompt) confirm?.();
       });
       return "accepted";
     } catch {
@@ -543,7 +468,6 @@ export class DeepSeekAcpSession {
   end(reason: string): void {
     if (this.ended) return;
     this.ended = true;
-    this.failure = reason;
     this.client.close(reason);
     this.onEnd?.(reason);
   }
@@ -587,7 +511,7 @@ export class DeepSeekAcpTransport {
         // and the settings of that installation and of no other.
         ...this.#options.env,
         ...env,
-        [DEEPSEEK_HOME_ENV]: home,
+        [DSH_HOME_ENV]: home,
         DSH_PERMISSION_MODE: "workspace-write",
       },
     };
@@ -617,11 +541,10 @@ export class DeepSeekAcpTransport {
       args: [...args],
       cwd: launch.cwd,
       env: { ...launch.env, ...posture?.launch.env },
-      unset: this.#options.unsetEnv,
       detached: true,
       box: boxed,
     });
-    const session = new DeepSeekAcpSession(child, this.#options.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS, MAX_FRAME_BYTES);
+    const session = new DeepSeekAcpSession(child, this.#options.callTimeoutMs ?? CALL_TIMEOUT_MS, MAX_FRAME_BYTES);
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (chunk: string) => session.client.feed(chunk));
     child.stdout?.once("end", () => session.end("DeepSeek closed its ACP output"));
@@ -662,7 +585,7 @@ export class DeepSeekAcpTransport {
     if (outcome.ok) return isRecord(outcome.result) ? outcome.result : {};
     const stderr = session.stderr;
     const failure = outcome.code !== undefined
-      ? new DeepSeekRefused(failureText(`${label} rejected by DeepSeek (RPC code ${outcome.code})`, { error: outcome.error, data: outcome.data, stderr }), outcome.code, outcome.dispatch)
+      ? new DeepSeekRefused(rejectionText(label, outcome.code, { error: outcome.error, data: outcome.data, stderr }), outcome.code, outcome.dispatch)
       : outcome.timedOut === true
         ? new DeepSeekRequestFailed(failureText(`${label} did not finish in time`, { stderr }), "uncertain")
         : new DeepSeekRequestFailed(failureText(`${label} lost its ACP connection`, { error: outcome.error, stderr }), outcome.dispatch);
@@ -670,31 +593,8 @@ export class DeepSeekAcpTransport {
     throw failure;
   }
 
-  /**
-   * The handshake, and the session it opens.
-   *
-   * The order is fixed: `initialize`, then `session/new` or `session/resume`, then the
-   * model. The version and the capabilities are checked *before* a session is asked for, so
-   * a peer that cannot serve this side never gets a session it would have to keep.
-   */
-  async handshake(
-    session: DeepSeekAcpSession,
-    options: {
-      readonly cwd: string;
-      readonly servers: readonly McpServerSpec[] | undefined;
-      readonly model: string | undefined;
-      /** The native id of the session to bring back, when it is a resume. */
-      readonly resume?: string;
-    },
-  ): Promise<DeepSeekSessionFacts> {
-    await this.initialize(session);
-    const answer = await this.openSession(session, options);
-    const model = (await this.applyModel(session, modelOptionOf(answer.configOptions), options.model))?.currentValue;
-    return { nativeId: answer.sessionId, resumed: options.resume !== undefined, ...(model === undefined ? {} : { model }) };
-  }
-
   async initialize(session: DeepSeekAcpSession): Promise<void> {
-    const handshakeTimeoutMs = this.#options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+    const handshakeTimeoutMs = this.#options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS;
     const initialized = await this.request(
       session,
       "initialize",
@@ -730,7 +630,7 @@ export class DeepSeekAcpTransport {
     session: DeepSeekAcpSession,
     options: { readonly cwd: string; readonly servers?: readonly McpServerSpec[]; readonly resume?: string },
   ): Promise<SessionAnswer> {
-    const handshakeTimeoutMs = this.#options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
+    const handshakeTimeoutMs = this.#options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS;
     const params: Record<string, unknown> = {
       cwd: options.cwd,
       mcpServers: mcpServersOf(options.servers),
@@ -801,7 +701,7 @@ export class DeepSeekAcpTransport {
    * delivery is confirmed, and the stop reason is the agent's own.
    *
    * Two facts are told apart, because they are not the same thing: whether the prompt was
-   * *written* (`written`), and what became of the call that carried it (`outcome`). A
+   * *written* (`onWritten`), and what became of the call that carried it (`outcome`). A
    * prompt that was written and then failed may still have run; a prompt that was never
    * written did not. The control side is told the first as it happens, and the second when
    * the call settles.
@@ -817,8 +717,7 @@ export class DeepSeekAcpTransport {
   ): Promise<DeepSeekTurnOutcome> {
     session.running = true;
     session.text = "";
-    session.promptWritten = false;
-    // The next line out is the prompt: the write records it as written.
+    // The next line out is the prompt: its write is reported through `onWritten`.
     session.pendingPrompt = true;
     session.onPromptWritten = options.onWritten;
     try {
@@ -832,8 +731,6 @@ export class DeepSeekAcpTransport {
       const stopReason = reason === "end_turn" || reason === "cancelled" || reason === "refusal" ||
         reason === "max_tokens" || reason === "max_turn_requests" ? reason : undefined;
       return {
-        written: session.promptWritten || outcome.ok || (!outcome.ok && outcome.code !== undefined),
-        delivered: outcome.ok,
         outcome,
         ...(stopReason === undefined ? {} : { stopReason }),
         text: session.text,
@@ -863,13 +760,13 @@ export class DeepSeekAcpTransport {
     if (!session.ended && session.nativeId !== "") {
       try {
         await this.request(session, "session/close", { sessionId: session.nativeId }, "session/close",
-          this.#options.closeTimeoutMs ?? DEFAULT_CLOSE_TIMEOUT_MS);
+          this.#options.closeTimeoutMs ?? CLOSE_TIMEOUT_MS);
       } catch {
         // Still close stdin and reap a peer that did not answer.
       }
     }
     this.#closeInput(session.child);
-    if (!await this.#waitForClose(session.child, this.#options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS)) {
+    if (!await this.#waitForClose(session.child, this.#options.stopGraceMs ?? STOP_GRACE_MS)) {
       await this.stop(session);
     }
     session.end("the session was closed");
@@ -893,7 +790,7 @@ export class DeepSeekAcpTransport {
    * go is killed.
    */
   async stop(session: DeepSeekAcpSession): Promise<void> {
-    const graceMs = this.#options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS;
+    const graceMs = this.#options.stopGraceMs ?? STOP_GRACE_MS;
     this.cancel(session);
     const child = session.child;
     if (child.pid !== undefined) {
@@ -969,7 +866,7 @@ export interface DeepSeekConnection {
   prompt(text: string, options: { timeoutMs: number; onWritten: () => void }): Promise<DeepSeekTurnOutcome>;
   cancel(): void;
   close(): Promise<void>;
-  terminate(): Promise<void>;
+  stop(): Promise<void>;
   reply(id: AgentRequest["id"], result: Record<string, unknown>): void;
   refuse(id: AgentRequest["id"], code: number, message: string): void;
 }
@@ -1005,7 +902,7 @@ export async function openDeepSeek(options: DeepSeekAcpOptions & {
     prompt: (text, turn) => transport.prompt(session, text, turn),
     cancel: () => transport.cancel(session),
     close: () => transport.close(session),
-    terminate: () => transport.stop(session),
+    stop: () => transport.stop(session),
     reply: (id, result) => { session.client.reply(id, result); },
     refuse: (id, code, message) => { session.client.refuse(id, code, message); },
   };

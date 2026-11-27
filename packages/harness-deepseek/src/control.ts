@@ -15,14 +15,31 @@ import type {
 } from "@niwa-labs/harness";
 import { LIVE_PROCESS_REFUSAL, realPlace } from "@niwa-labs/sandbox";
 
-import { permissionAsk } from "./permission.ts";
-import { DEEPSEEK_ACP_ARGS, DeepSeekRequestFailed, failureText, openDeepSeek } from "./protocol.ts";
+import { CANCELLED, permissionAsk } from "./permission.ts";
+import { DEEPSEEK_ACP_ARGS, DeepSeekRequestFailed, failureText, openDeepSeek, rejectionText } from "./protocol.ts";
 import type { DeepSeekConnection, DeepSeekTurnOutcome } from "./protocol.ts";
 import { DSH_BIN_ENV, dshHome } from "./profile.ts";
+import {
+  CANCEL_GRACE_MS, PROMPT_WRITE_CONFIRM_MS, SESSION_CLOSE_TIMEOUT_MS, SESSION_STOP_GRACE_MS,
+} from "./timeouts.ts";
 
-export const DEEPSEEK_LAUNCH: LaunchCapabilities = { model: true, effort: [], modes: ["ask"] };
-const TOOLS = { niwaOnly: false, allow: false };
-const CANCELLED = { outcome: { outcome: "cancelled" } };
+/**
+ * The working modes a DeepSeek session can be started in.
+ *
+ * `ask` is the only one: the harness of DeepSeek pins its own sandbox mode and its own approval
+ * policy (`DSH_PERMISSION_MODE`), and the mode of a session is not a parameter its ACP bridge
+ * takes. The modes of niwa that mean "work freely" and "full access" are therefore refused by
+ * name, before a session is started.
+ */
+export const DEEPSEEK_MODES = ["ask"] as const;
+
+export const DEEPSEEK_LAUNCH: LaunchCapabilities = { model: true, effort: [], modes: [...DEEPSEEK_MODES] };
+
+/** The tool modes DeepSeek can hold a session to, beyond `all`: none. */
+export const DEEPSEEK_TOOLS = { niwaOnly: false, allow: false };
+
+/** The reply to a permission request of the agent that ends without an answer. */
+const CANCELLED_REPLY = { outcome: CANCELLED };
 
 export interface DeepSeekControlOptions {
   readonly program?: readonly string[];
@@ -106,8 +123,8 @@ export function deepseekControl(
   const [binary, ...args] = deepseekProgram(instance, options);
   const transportOptions = {
     harness, binary, args, home: dshHome(instance.home), env: options.env,
-    callTimeoutMs: options.callTimeoutMs, stopGraceMs: options.stopGraceMs ?? 500,
-    closeTimeoutMs: options.callTimeoutMs ?? 5_000,
+    callTimeoutMs: options.callTimeoutMs, stopGraceMs: options.stopGraceMs ?? SESSION_STOP_GRACE_MS,
+    closeTimeoutMs: options.callTimeoutMs ?? SESSION_CLOSE_TIMEOUT_MS,
   };
   const sessions = new Map<string, Session>();
   const remembered = new Map<string, { cwd: string; model?: string }>();
@@ -120,7 +137,7 @@ export function deepseekControl(
 
   function validate(ability: string, plan: Pick<ResumeOptions, "tools" | "mode" | "visible" | "blocks">, effort?: string): void {
     if (disposed) throw unavailable(ability, "the control side is closed");
-    requireTools(harness, TOOLS, plan.tools);
+    requireTools(harness, DEEPSEEK_TOOLS, plan.tools);
     requireLaunch(harness, DEEPSEEK_LAUNCH, { mode: plan.mode, effort });
     if (plan.visible?.disabledTools?.length) throw unsupported(ability, "DeepSeek cannot disable individual tools");
     if (plan.blocks && Object.keys(plan.blocks).some((name) => name !== "deepseek")) {
@@ -140,12 +157,12 @@ export function deepseekControl(
       !("sessionId" in params) || params.sessionId !== wire.nativeId ||
       !session.active || session.closing || !session.reverse || session.pending.has(id)
     ) {
-      wire.reply(id, CANCELLED);
+      wire.reply(id, CANCELLED_REPLY);
       return;
     }
     const controller = new AbortController();
     session.pending.set(id, controller);
-    const cancel = () => wire.reply(id, CANCELLED);
+    const cancel = () => wire.reply(id, CANCELLED_REPLY);
     controller.signal.addEventListener("abort", cancel, { once: true });
     try {
       const ask = permissionAsk(params);
@@ -153,7 +170,7 @@ export function deepseekControl(
         question: ask.question, raw: { method, params }, signal: controller.signal,
       });
       if (!controller.signal.aborted) {
-        wire.reply(id, "cancelled" in answer ? CANCELLED : { outcome: ask.outcomeOf(answer) });
+        wire.reply(id, "cancelled" in answer ? CANCELLED_REPLY : { outcome: ask.outcomeOf(answer) });
       }
     } catch {
       if (!controller.signal.aborted) cancel();
@@ -181,7 +198,7 @@ export function deepseekControl(
     session.closing = Promise.resolve().then(async () => {
       session.cancelPermissions();
       for (const turn of session.queue.splice(0)) session.emit({ kind: "turn-discarded", turn: turn.number });
-      if (lost) await session.wire.terminate();
+      if (lost) await session.wire.stop();
       else await session.wire.close();
       await session.active?.done;
       session.finish();
@@ -244,9 +261,10 @@ export function deepseekControl(
       const completed = outcome.ok && stopReason === "end_turn";
       const diagnostic = outcome.ok
         ? stopReason === "cancelled" ? "DeepSeek cancelled the turn" : `DeepSeek stopped the turn: ${stopReason ?? "unknown"}`
-        : failureText(outcome.code !== undefined ? `DeepSeek rejected the prompt (RPC code ${outcome.code})`
-          : outcome.timedOut ? "DeepSeek did not finish the turn in time" : "The ACP connection closed during prompt delivery",
-        { error: outcome.error, ...(outcome.code !== undefined ? { data: outcome.data } : {}), stderr: session.wire.stderr });
+        : outcome.code !== undefined
+          ? rejectionText("the prompt", outcome.code, { error: outcome.error, data: outcome.data, stderr: session.wire.stderr })
+          : failureText(outcome.timedOut ? "DeepSeek did not finish the turn in time" : "The ACP connection closed during prompt delivery",
+            { error: outcome.error, stderr: session.wire.stderr });
       session.cancelPermissions();
       session.emit({
         kind: "turn-ended", turn: turn.number, at: Date.now(),
@@ -259,7 +277,7 @@ export function deepseekControl(
       if (next) void run(session, next).catch(() => undefined);
       return outcome.ok && stopReason === "cancelled";
     });
-    return beforeDeadline(Promise.race([written, result.then(confirmDelivery)]), options.callTimeoutMs ?? 30_000, () => {
+    return beforeDeadline(Promise.race([written, result.then(confirmDelivery)]), options.callTimeoutMs ?? PROMPT_WRITE_CONFIRM_MS, () => {
       void closeSession(session, true);
       throw inputFailure(harness, "send", "uncertain", "DeepSeek did not confirm the prompt write");
     });
@@ -269,7 +287,7 @@ export function deepseekControl(
     if (result.outcome.ok) return;
     const { code, dispatch, error, data } = result.outcome;
     throw inputFailure(harness, "send", dispatch, code === undefined
-      ? "the prompt write was not confirmed" : failureText(`DeepSeek rejected the prompt (RPC code ${code})`, { error, data }));
+      ? "the prompt write was not confirmed" : rejectionText("the prompt", code, { error, data }));
   }
 
   async function deliver(session: Session, text: string): Promise<DeliveryReceipt> {
@@ -341,7 +359,7 @@ export function deepseekControl(
       if (!session || session.closing || !turn?.done) throw unavailable("interrupt", "there is no running turn");
       session.wire.cancel();
       session.cancelPermissions();
-      const cancelled = await beforeDeadline(turn.done, options.cancelGraceMs ?? 5_000, () => {
+      const cancelled = await beforeDeadline(turn.done, options.cancelGraceMs ?? CANCEL_GRACE_MS, () => {
         void closeSession(session, true);
         return false;
       });

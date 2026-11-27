@@ -44,7 +44,8 @@ const DETAIL_CHARS = 500;
  */
 const REJECT_ONLY: QuestionOption = { id: OptionIdSchema.parse("cancel"), label: "Cancel", flavor: "reject_once" };
 
-const CANCELLED: PermissionOutcome = { outcome: "cancelled" };
+/** The outcome of a permission request that ends without an answer. */
+export const CANCELLED: PermissionOutcome = { outcome: "cancelled" };
 
 /** One option the agent offered, as it comes. */
 const OfferedSchema = z.object({

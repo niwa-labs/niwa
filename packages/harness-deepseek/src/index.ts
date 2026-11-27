@@ -25,12 +25,13 @@ import { ADMITTED, NO_INSERT, NoOptions, UNSUPPORTED, defineHarnessKind, harness
 import type { HarnessBinding, InstanceOptions, KindCapabilities, LaunchCapabilities, SideCapabilities } from "@niwa-labs/harness";
 
 import { deepseekConfinement } from "./confinement.ts";
-import { DEEPSEEK_LAUNCH, deepseekControl, deepseekProgram } from "./control.ts";
+import { DEEPSEEK_LAUNCH, DEEPSEEK_MODES, DEEPSEEK_TOOLS, deepseekControl, deepseekProgram } from "./control.ts";
 import type { DeepSeekControlOptions, DeepSeekSessionControl } from "./control.ts";
 import { DSH_BIN_ENV, DSH_HOME_ENV, deepseekProfile, dshHome } from "./profile.ts";
+import { DEEPSEEK_ACP_ARGS } from "./protocol.ts";
 
 export { boxedPosture, deepseekConfinement } from "./confinement.ts";
-export { DEEPSEEK_LAUNCH, deepseekControl } from "./control.ts";
+export { DEEPSEEK_LAUNCH, DEEPSEEK_MODES, deepseekControl } from "./control.ts";
 export type { DeepSeekControlOptions, DeepSeekSessionControl } from "./control.ts";
 
 export {
@@ -45,16 +46,6 @@ export {
 
 /** The program that runs the DeepSeek Harness. */
 export const DSH_BINARY = "dsh";
-
-/**
- * The working modes a DeepSeek session can be started in.
- *
- * `ask` is the only one: the harness of DeepSeek pins its own sandbox mode and its own approval
- * policy (`DSH_PERMISSION_MODE`), and the mode of a session is not a parameter its ACP bridge
- * takes. The modes of niwa that mean "work freely" and "full access" are therefore refused by
- * name, before a session is started.
- */
-export const DEEPSEEK_MODES = ["ask"] as const;
 
 /**
  * DeepSeek provides direct session control over ACP.
@@ -72,15 +63,16 @@ export const deepseekSides: SideCapabilities = {
     ask: true,
     structuredOutput: false,
     launch: DEEPSEEK_LAUNCH,
-    tools: { niwaOnly: false, allow: false },
+    tools: DEEPSEEK_TOOLS,
   },
 };
 
 /**
  * What the kind declares it can serve.
  *
- * Every ability is admitted: the bridge of the harness serves it, as its own sources say, and no
- * broader installation and approval matrix has been verified.
+ * What the bridge of the harness serves is admitted, as its own sources say: start, resume, send,
+ * interrupt, ask (through `submit-answer`) and the choice of a model. Nothing is verified live, and
+ * no broader installation and approval matrix has been verified. The rest is declared unsupported.
  */
 export const DEEPSEEK_CAPABILITIES: KindCapabilities = {
   reading: { list: UNSUPPORTED, read: UNSUPPORTED, watch: UNSUPPORTED },
@@ -91,7 +83,7 @@ export const DEEPSEEK_CAPABILITIES: KindCapabilities = {
     interrupt: ADMITTED,
     ask: ADMITTED,
     structuredOutput: UNSUPPORTED,
-    launch: { model: ADMITTED, effort: [], modes: [...DEEPSEEK_MODES] },
+    launch: { model: ADMITTED, effort: DEEPSEEK_LAUNCH.effort, modes: DEEPSEEK_LAUNCH.modes },
     tools: { niwaOnly: UNSUPPORTED, allow: UNSUPPORTED },
   },
   insert: NO_INSERT,
@@ -170,7 +162,7 @@ export function deepseek(options: DeepSeekOptions = {}): HarnessBinding {
   const { binary, ...rest } = options;
   const id = options.id ?? "deepseek";
   if (typeof binary === "string") {
-    return deepseekKind.bind({ ...rest, id, control: { ...rest.control, program: [binary, "--profile", "acp"] } });
+    return deepseekKind.bind({ ...rest, id, control: { ...rest.control, program: [binary, ...DEEPSEEK_ACP_ARGS] } });
   }
   return deepseekKind.bind({ ...rest, id, binary });
 }
