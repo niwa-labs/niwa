@@ -177,6 +177,8 @@ export const LifeEventSchema = z.discriminatedUnion("kind", [
     /** Safe diagnostic supplied by the harness when a turn reports an error. */
     diagnostic: z.string().optional(),
     failure: TurnFailureSchema.optional(),
+    /** What the harness's process wrote to its stderr, when the turn failed: the journal keeps it as an artifact. */
+    stderr: z.string().optional(),
     /** The final assistant answer from this turn, when the harness provides it. */
     answer: z.string().optional(),
     /** Read a fallback answer by a reference captured from this turn. Called only for tracked turns. */

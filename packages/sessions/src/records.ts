@@ -10,7 +10,7 @@
 
 import { z } from "zod";
 
-import { actionName, record, stableJson, Address, JsonSchemaValue } from "@niwa-labs/core";
+import { actionName, record, stableJson, Address, ArtifactRefSchema, JsonSchemaValue } from "@niwa-labs/core";
 import type { ActionName } from "@niwa-labs/core";
 import {
   DeliveryReceiptSchema,
@@ -147,6 +147,8 @@ export const SessionTurnEnded = record(
      */
     how: TurnEnding.optional(),
     diagnostic: z.string().optional(),
+    /** What the harness's process wrote to its stderr before a failed turn, kept whole as an artifact. */
+    stderr: ArtifactRefSchema.optional(),
   }),
 );
 
@@ -394,6 +396,22 @@ export const SessionStartUnsent = record(
   z.object({
     operation: z.string().min(1),
     reason: z.string(),
+    /** What the harness's process wrote to its stderr before the failure, kept whole as an artifact. */
+    stderr: ArtifactRefSchema.optional(),
+  }),
+);
+
+/**
+ * A start under an operation failed after its harness may have taken the input: the reservation
+ * stays, so a retry never starts a second session, and the reason is kept here.
+ */
+export const SessionStartFailed = record(
+  "session.start.failed",
+  z.object({
+    operation: z.string().min(1),
+    reason: z.string(),
+    /** What the harness's process wrote to its stderr before the failure, kept whole as an artifact. */
+    stderr: ArtifactRefSchema.optional(),
   }),
 );
 
@@ -420,4 +438,5 @@ export const SESSION_TYPES = [
   SessionStartReserved,
   SessionStartNamed,
   SessionStartUnsent,
+  SessionStartFailed,
 ] as const;

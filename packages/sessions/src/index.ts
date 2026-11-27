@@ -66,7 +66,7 @@ import {
 } from "@niwa-labs/core";
 import { COCKPIT_MODULE, plugin, bindingOf } from "@niwa-labs/plugin";
 import { fileURLToPath } from "node:url";
-import type { ActionContext, Caller, Grant, JournalReader, JsonValue, Timestamp, Token } from "@niwa-labs/core";
+import type { ActionContext, ArtifactRef, Caller, Grant, JournalReader, JsonValue, Timestamp, Token } from "@niwa-labs/core";
 import type { Plugin, CallerBinding } from "@niwa-labs/plugin";
 import {
   AskAnswerValidationError,
@@ -74,6 +74,7 @@ import {
   HarnessInstanceRegistry,
   InputNotSent,
   InputPossiblySent,
+  failureStderr,
   blocksOf,
   outcomeOf,
   requireAbility,
@@ -137,6 +138,7 @@ import {
   SessionStartNamed,
   SessionStartReserved,
   SessionStartUnsent,
+  SessionStartFailed,
   SessionEnded,
   SessionMarked,
   SessionModel,
@@ -461,6 +463,16 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     api.offer(COCKPIT_MODULE, { id: "sessions", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
     api.declare(...SESSION_TYPES, ...REVERSE_TYPES, SessionRecoveryClaimed, SessionEnvironmentPrepared, SessionEnvironmentReady, SessionEnvironmentInput);
     const launchEnvironment = launchContext(api, options.environmentContext);
+    // A harness's stderr can be long: the journal keeps it as an artifact, and the record points at it.
+    const keptStderr = (failure: unknown): { stderr?: ArtifactRef } => {
+      const stderr = failureStderr(failure);
+      if (stderr === undefined) return {};
+      try {
+        return { stderr: api.artifacts.put(stderr, "text/plain; charset=utf-8") };
+      } catch {
+        return {};
+      }
+    };
     const reverse = installReverse(api);
     const sessionIds = new IdIndex("session", () => sessionIdsOf(api.journal?.()));
     const caps = new HarnessCaps(options.caps ?? {}, {
@@ -683,7 +695,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 const how = discarded ? "failed" : interrupted || cancelled ? "interrupted" : (event.outcome ?? "completed");
                 const diagnostic = event.kind === "turn-ended" && (how === "failed" || how === "unknown")
                   ? event.diagnostic : undefined;
-                const data = { session: ref, turn, how, ...(diagnostic === undefined ? {} : { diagnostic }) } as const;
+                const stderr = event.kind === "turn-ended" && (how === "failed" || how === "unknown") ? keptStderr(event) : {};
+                const data = { session: ref, turn, how, ...(diagnostic === undefined ? {} : { diagnostic }), ...stderr } as const;
                 if (tracked !== undefined) {
                   let answer: string | undefined;
                   if (event.kind === "turn-ended" && how === "completed") {
@@ -1706,9 +1719,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const { session: id, first, mode } = await asking.catch(async (error: unknown) => {
         slot.release();
         // Nothing reached the harness: the reservation is let go, and a retry asks again.
-        if (!effectPossibleAfter(error)) {
-          await ctx.emit(SessionStartUnsent, { operation, reason: error instanceof Error ? error.message : String(error) });
-        }
+        // Either way the reason is journaled, with the harness's stderr as an artifact, so it is never lost.
+        const failed = { operation, reason: error instanceof Error ? error.message : String(error), ...keptStderr(error) };
+        await ctx.emit(effectPossibleAfter(error) ? SessionStartFailed : SessionStartUnsent, failed);
         throw error;
       });
       slot.reached(sessionRef(id), first);

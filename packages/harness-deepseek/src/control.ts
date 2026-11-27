@@ -218,7 +218,10 @@ export function deepseekControl(
         return session;
       } catch (error) {
         if (session) await closeSession(session);
-        if (error instanceof DeepSeekRequestFailed) throw inputFailure(harness, ability, error.dispatch, error.message);
+        // The prompt goes only after the handshake: a handshake that failed never took the input.
+        if (error instanceof DeepSeekRequestFailed) {
+          throw inputFailure(harness, ability, "unsent", error.message, error.stderr === undefined ? {} : { stderr: error.stderr });
+        }
         if (error instanceof Unavailable) throw error;
         throw unavailable(ability, error instanceof Error ? error.message : "could not start DeepSeek ACP");
       }
@@ -243,13 +246,13 @@ export function deepseekControl(
         ? stopReason === "cancelled" ? "DeepSeek cancelled the turn" : `DeepSeek stopped the turn: ${stopReason ?? "unknown"}`
         : failureText(outcome.code !== undefined ? `DeepSeek rejected the prompt (RPC code ${outcome.code})`
           : outcome.timedOut ? "DeepSeek did not finish the turn in time" : "The ACP connection closed during prompt delivery",
-        { error: outcome.error, ...(outcome.code !== undefined ? { data: outcome.data } : {}), stderr: session.wire.stderrTail });
+        { error: outcome.error, ...(outcome.code !== undefined ? { data: outcome.data } : {}), stderr: session.wire.stderr });
       session.cancelPermissions();
       session.emit({
         kind: "turn-ended", turn: turn.number, at: Date.now(),
         outcome: completed ? "completed" : lost && !outcome.ok && outcome.dispatch === "uncertain" ? "unknown" : "failed",
         ...(text || completed ? { answer: text } : {}),
-        ...(completed ? {} : { diagnostic }),
+        ...(completed ? {} : { diagnostic, ...(session.wire.stderr ? { stderr: session.wire.stderr } : {}) }),
       });
       session.active = undefined;
       const next = session.closing ? undefined : session.queue.shift();
