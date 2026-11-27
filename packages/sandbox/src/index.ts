@@ -44,6 +44,8 @@ export type {
   SandboxOptions,
   Skipped,
 } from "./access.ts";
+export { UNBOXED, confinementOf } from "./confinement.ts";
+export type { Confinement } from "./confinement.ts";
 export { programPaths, realPlace, resolveProfile } from "./profile.ts";
 export type { BoxProfile, ProfileContext, ProfilePaths, ResolvedProfile } from "./profile.ts";
 export { srt } from "./srt.ts";

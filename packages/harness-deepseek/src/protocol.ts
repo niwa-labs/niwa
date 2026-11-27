@@ -28,15 +28,17 @@
  * level, and a hold on the tool set. The transport says so rather than emulating it.
  */
 
-import { mkdirSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { isAbsolute, resolve } from "node:path";
 import { Writable } from "node:stream";
 
 import { AcpClient } from "@niwa-labs/acp";
 import type { AgentNotification, AgentRequest, RpcOutcome, Written } from "@niwa-labs/acp";
-import type { Dispatch, McpServerSpec } from "@niwa-labs/harness";
+import { writeLaunchFiles } from "@niwa-labs/harness";
+import type { Dispatch, McpServerSpec, Posture } from "@niwa-labs/harness";
 import { spawnAgent } from "@niwa-labs/sandbox";
 import type { AgentProcess, BoxRequest } from "@niwa-labs/sandbox";
+
+import { boxedPosture } from "./confinement.ts";
 
 /** The ACP protocol version this side speaks. */
 export const DEEPSEEK_ACP_VERSION = 1;
@@ -215,6 +217,12 @@ export interface DeepSeekAcpOptions {
 
   /** The box the session's process runs in, when the caller asks for one. */
   readonly box?: Parameters<typeof spawnAgent>[0]["box"];
+
+  /**
+   * How the harness sits in that box, as sessions resolved it. A box without a posture (a caller
+   * that uses the transport on its own) gets the boxed one: the harness's own sandbox cannot nest.
+   */
+  readonly posture?: Posture;
 
   /** How long one call waits for its answer, in milliseconds. */
   readonly callTimeoutMs?: number;
@@ -542,43 +550,6 @@ export class DeepSeekAcpSession {
 }
 
 /**
- * The overlay a boxed session boots with. The harness confines each command with its own
- * `sandbox-exec`, and macOS refuses a sandbox nested in niwa's box, so every command failed with
- * `spawn EPERM`. The box is the confinement: the harness's own is turned off, and it still asks
- * before it acts.
- */
-const BOXED_PATCH = `# Written by niwa for boxed sessions: niwa's box confines the harness.
-- id: sandbox-policy
-  config:
-    mode: danger-full-access
-- id: permission
-  config:
-    defaultPreset: boxed
-    presets:
-      read-only:
-        sandbox: read-only
-        approval: ask
-      workspace-write:
-        sandbox: workspace-write
-        approval: ask
-      danger-full-access:
-        sandbox: danger-full-access
-        approval: never
-      boxed:
-        sandbox: danger-full-access
-        approval: ask
-`;
-
-/** Write the boxed overlay into the home, the one place a boxed session reads and writes, and name it. */
-function boxedPatch(home: string): string {
-  const dir = join(home, "niwa");
-  const path = join(dir, "boxed.patch.yml");
-  mkdirSync(dir, { recursive: true });
-  writeFileSync(path, BOXED_PATCH);
-  return path;
-}
-
-/**
  * The transport of the DeepSeek Harness: it starts the child, holds the conversation, and
  * gives the answers back.
  */
@@ -637,13 +608,15 @@ export class DeepSeekAcpTransport {
   ): Promise<DeepSeekAcpSession> {
     const launch = this.launchOf(cwd, env);
     const boxed = box ?? this.#options.box;
-    const args = boxed === undefined ? launch.args : [...launch.args, "--patch", boxedPatch(this.#options.home)];
+    const posture = this.#options.posture ?? (boxed === undefined ? undefined : boxedPosture(this.#options.home));
+    if (posture !== undefined) writeLaunchFiles(posture);
+    const args = [...launch.args, ...(posture?.launch.args ?? [])];
     const child = await spawnAgent({
       harness: this.#options.harness,
       program: launch.program,
       args: [...args],
       cwd: launch.cwd,
-      env: { ...launch.env },
+      env: { ...launch.env, ...posture?.launch.env },
       unset: this.#options.unsetEnv,
       detached: true,
       box: boxed,

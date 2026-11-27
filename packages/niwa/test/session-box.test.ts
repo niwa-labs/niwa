@@ -25,6 +25,7 @@ import type { Harness, SessionControl, StartOptions } from "@niwa-labs/harness";
 import { harnessId, harnessKind, machineId } from "@niwa-labs/harness";
 import { claudeCodeKind } from "@niwa-labs/harness-claude";
 import { codexKind } from "@niwa-labs/harness-codex";
+import { deepseekKind } from "@niwa-labs/harness-deepseek";
 import { piKind } from "@niwa-labs/harness-pi";
 import { BoxRefused, boxSpec, sandbox, spawnAgent, useSandbox } from "@niwa-labs/sandbox";
 import type { LaunchedBox, Sandbox } from "@niwa-labs/sandbox";
@@ -347,4 +348,37 @@ test("the host's sandbox chooses the adapter, and a box it cannot hold is refuse
   expect(refused).toContain("yarn is no profile");
   expect(refused).toContain("nono cannot keep /x closed inside /");
   expect(strict.starts).toHaveLength(0);
+});
+
+test("a kind whose own sandbox would run inside the box is refused before anything starts; a kind that turns it off is launched with that posture, recorded in the manifest", async () => {
+  const dir = await workdir();
+  const nesting = new Recording();
+  const overlay = new Recording(true);
+  const home = join(dir, "dsh-home");
+  await mkdir(home);
+  const host = await served([
+    { instance: instance("nesting"), control: nesting, confinement: {
+      inner: "os-always",
+      resolve: () => ({ inner: "on", approval: "ask", launch: {}, enforcedBy: { reach: "harness", approval: "harness" } }),
+    } },
+    { instance: instance("refusing"), control: new Recording(), confinement: { inner: "os-always", resolve: () => ({ refuse: "no box for it" }) } },
+    { instance: { ...instance("rec"), home }, control: overlay, confinement: deepseekKind.bind({ id: "rec", home }).confinement },
+  ]);
+  undo.push(useSandbox("srt", passthrough("srt")));
+
+  const nested = await host.call(START, { harness: "nesting", prompt: "go", cwd: dir }).then(() => undefined, (error: unknown) => String(error));
+  expect(nested).toContain("would run its own sandbox inside the box");
+  expect(nesting.starts).toHaveLength(0);
+  const refused = await host.call(START, { harness: "refusing", prompt: "go", cwd: dir }).then(() => undefined, (error: unknown) => String(error));
+  expect(refused).toContain("no box for it");
+
+  await host.call(START, { harness: "rec", prompt: "go", cwd: dir });
+  const posture = overlay.starts[0]?.posture;
+  expect(posture?.inner).toBe("off");
+  expect(posture?.approval).toBe("ask");
+  expect(posture?.launch.args).toEqual(["--patch", join(await realpath(home), "niwa", "boxed.patch.yml")]);
+  const rows = await host.records.read({ types: [SessionBoxManifest.name] });
+  expect(SessionBoxManifest.schema.parse(rows.at(-1)?.data).posture).toEqual({
+    inner: "off", approval: "ask", enforcedBy: { reach: "box", approval: "harness" },
+  });
 });

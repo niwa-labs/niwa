@@ -8,8 +8,8 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { NO_INSERT, NoOptions, UNSUPPORTED, VERIFIED, defineHarnessKind, kindOptions } from "@niwa-labs/harness";
-import type { HarnessBinding, InstanceOptions, KindCapabilities, SideCapabilities } from "@niwa-labs/harness";
+import { NO_INSERT, NoOptions, UNSUPPORTED, VERIFIED, approvalOf, defineHarnessKind, kindOptions } from "@niwa-labs/harness";
+import type { HarnessBinding, HarnessConfinement, InstanceOptions, KindCapabilities, SideCapabilities } from "@niwa-labs/harness";
 
 import { CODEX_LAUNCH, codexControl } from "./control.ts";
 import type { CodexControlOptions } from "./control.ts";
@@ -89,6 +89,22 @@ function defaultHome(): string {
 }
 
 /**
+ * Codex always confines its commands with a sandbox of its own. Boxed, the box is the confinement
+ * and the posture says the inner one is off.
+ *
+ * TODO(confinement step 3): the posture is declared here but the control side does not apply it
+ * yet (the thread keeps its own sandbox, as before); step 3 reproduces the nested EPERM live and
+ * makes the thread run `danger-full-access` when the posture says `off`.
+ */
+const codexConfinement: HarnessConfinement = {
+  inner: "os-always",
+  resolve: ({ mode, confinement }) =>
+    confinement.boxed
+      ? { inner: "off", approval: approvalOf(mode), launch: {}, enforcedBy: { reach: "box", approval: "harness" } }
+      : { inner: "on", approval: approvalOf(mode), launch: {}, enforcedBy: { reach: "harness", approval: "harness" } },
+};
+
+/**
  * The kind "codex". Each installation is bound to its own home (default `$CODEX_HOME`, else
  * `~/.codex`: where Codex itself looks): its rollouts are read from there, and its processes are
  * started with it, so the sessions they write are the ones the reading side lists.
@@ -112,6 +128,7 @@ export const codexKind = defineHarnessKind<CodexInstanceOptions>({
       net: ["api.openai.com", "chatgpt.com"],
     }),
   },
+  confinement: codexConfinement,
   bind: ({ id, home, model, sessionsDir, control }) => ({
     reading: new CodexReading({ harness: id, home, ...(sessionsDir === undefined ? {} : { sessionsDir }) }),
     control: codexControl({ ...(control ?? {}), ...(model === undefined ? {} : { model }), harness: id, home }),

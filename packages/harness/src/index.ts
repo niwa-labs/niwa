@@ -17,6 +17,7 @@ import { CapabilityExceeded, KindCapabilitiesSchema, excessOf, narrowSides, side
 import { LoopbackListenSchema, UnixSocketBindSchema } from "@niwa-labs/sandbox";
 import type { BoxProfile, LoopbackListen, ProfilePaths, UnixSocketBind } from "@niwa-labs/sandbox";
 import type { KindCapabilities } from "./declaration.ts";
+import type { HarnessConfinement } from "./confinement.ts";
 
 /**
  * What every installation of a kind is given, whatever its kind. A kind's own options extend it with
@@ -79,6 +80,11 @@ export interface HarnessBinding extends InstanceSides {
    * made by hand without one needs nothing of its own.
    */
   readonly profile?: BoxProfile;
+  /**
+   * What its kind says of its own sandbox and how it behaves inside niwa's box. Absent: the kind
+   * declares nothing, and a session of it keeps its own behaviour.
+   */
+  readonly confinement?: HarnessConfinement;
 }
 
 /**
@@ -110,6 +116,8 @@ export interface HarnessKindDefinition<Options extends InstanceOptions = Instanc
   readonly options?: KindOptions;
   /** What its installations need inside a box, and whether that is proven: a kind without one does not register. */
   readonly profile: KindProfile<Options>;
+  /** How its sessions behave inside niwa's box, when the kind says. */
+  readonly confinement?: HarnessConfinement;
   /**
    * One installation of the kind, with its sides. Refused when it claims what the kind cannot serve:
    * an ability the kind does not support, or a model on a kind that cannot choose one.
@@ -133,6 +141,8 @@ export interface HarnessKindSpec<Options extends InstanceOptions> {
   readonly bind: (options: Options & { readonly id: HarnessId; readonly home: string }) => InstanceSides;
   /** The paths an installation needs inside a box. */
   readonly profile: KindProfile<Options>;
+  /** What the kind's own sandbox does inside niwa's box. Default: nothing declared. */
+  readonly confinement?: HarnessConfinement;
 }
 
 const HostnameSchema = z.hostname();
@@ -202,6 +212,7 @@ export function defineHarnessKind<Options extends InstanceOptions>(spec: Harness
     ...(spec.detect === undefined ? {} : { detect: spec.detect }),
     ...(spec.options === undefined ? {} : { options: spec.options }),
     profile: spec.profile,
+    ...(spec.confinement === undefined ? {} : { confinement: spec.confinement }),
     bind(options: Options): HarnessBinding {
       const id = harnessId(options.id);
       const claimed = narrowSides(id, kind, capabilities, options.sides ?? sides, implemented);
@@ -230,6 +241,7 @@ export function defineHarnessKind<Options extends InstanceOptions>(spec: Harness
         ...(bound.insert === undefined ? {} : { insert: bound.insert }),
         ...(spec.options === undefined ? {} : { options: spec.options }),
         profile,
+        ...(spec.confinement === undefined ? {} : { confinement: spec.confinement }),
       };
     },
   };
@@ -369,6 +381,9 @@ export type {
   HarnessSides,
   MachineId,
 } from "./instance.ts";
+
+export { approvalOf, nativePosture, resolvePosture, writeLaunchFiles } from "./confinement.ts";
+export type { Approval, HarnessConfinement, Posture } from "./confinement.ts";
 
 export {
   AskAnswerValidationError,

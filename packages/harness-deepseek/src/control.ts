@@ -194,12 +194,12 @@ export function deepseekControl(
     if (sessions.get(session.wire.nativeId) === session) sessions.delete(session.wire.nativeId);
   }
 
-  async function open(ability: string, cwd: string, plan: Pick<ResumeOptions, "env" | "box" | "servers" | "reverse">, model?: string, native?: string): Promise<Session> {
+  async function open(ability: string, cwd: string, plan: Pick<ResumeOptions, "env" | "box" | "posture" | "servers" | "reverse">, model?: string, native?: string): Promise<Session> {
     const opening = (async () => {
       let session: Session | undefined;
       try {
         const wire = await openDeepSeek({
-          ...transportOptions, cwd, sessionEnv: plan.env, box: plan.box,
+          ...transportOptions, cwd, sessionEnv: plan.env, box: plan.box, posture: plan.posture,
           onRequest: (request) => { if (session) void answerPermission(session, request); },
           onUpdate: (notification) => { if (session) onUpdate(session, notification); },
           onEnd: () => { if (session) void closeSession(session, true); },

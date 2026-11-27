@@ -316,6 +316,15 @@ export const SessionBoxManifest = record(
     mark: z.string().min(1),
     /** The harness instance that starts the process. */
     harness: z.string().min(1),
+    /** How the harness's own sandbox and approvals sit in this box, and who holds each guarantee. */
+    posture: z.object({
+      inner: z.enum(["off", "on", "none"]),
+      approval: z.enum(["ask", "edits-auto", "never"]),
+      enforcedBy: z.object({
+        reach: z.enum(["box", "harness", "nobody"]),
+        approval: z.enum(["niwa", "harness", "nobody"]),
+      }),
+    }).optional(),
   }),
 );
 

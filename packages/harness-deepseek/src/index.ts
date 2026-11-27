@@ -23,10 +23,12 @@
 import { ADMITTED, NO_INSERT, NoOptions, UNSUPPORTED, defineHarnessKind, harnessId, kindOptions } from "@niwa-labs/harness";
 import type { HarnessBinding, InstanceOptions, KindCapabilities, LaunchCapabilities, SideCapabilities } from "@niwa-labs/harness";
 
+import { deepseekConfinement } from "./confinement.ts";
 import { DEEPSEEK_LAUNCH, deepseekControl, deepseekProgram } from "./control.ts";
 import type { DeepSeekControlOptions, DeepSeekSessionControl } from "./control.ts";
 import { DSH_BIN_ENV, DSH_HOME_ENV, deepseekProfile, dshHome } from "./profile.ts";
 
+export { boxedPosture, deepseekConfinement } from "./confinement.ts";
 export { DEEPSEEK_LAUNCH, deepseekControl } from "./control.ts";
 export type { DeepSeekControlOptions, DeepSeekSessionControl } from "./control.ts";
 
@@ -144,6 +146,8 @@ export const deepseekKind = defineHarnessKind<DeepSeekInstanceOptions>({
     status: "admitted",
     of: (options) => deepseekProfile(dshHome(options.home), deepseekProgram(options, options.control)[0]),
   },
+  // Always sandboxed by itself; boxed, an overlay turns that off and the box confines it.
+  confinement: deepseekConfinement,
   bind: (options) => ({
     control: deepseekControl({
       id: harnessId(options.id),

@@ -76,11 +76,13 @@ import {
   InputPossiblySent,
   failureStderr,
   blocksOf,
+  modeOf,
   outcomeOf,
   requireAbility,
   requireLaunch,
   requireOwnBlocks,
   requireTools,
+  resolvePosture,
   supports,
 } from "@niwa-labs/harness";
 import { WorktreeCreated, gitWorktreeCreate } from "@niwa-labs/git/records";
@@ -96,17 +98,19 @@ import type {
   ModelName,
   OptionBlocks,
   PermissionMark,
+  Posture,
   Prompt,
   SessionControl,
   SessionId,
   SessionInfo,
+  SessionMode,
   SessionReading,
   ToolAllowance,
   TurnFailure,
   VisibleActions,
 } from "@niwa-labs/harness";
-import { BoxRefused, PLAIN_CHILD_RULE, admit, boxManifest, onBoxManifest, requireSandbox, sandbox as sandboxHost, sandboxOf } from "@niwa-labs/sandbox";
-import type { BoxAccess, BoxAccessInput, BoxPlan, BoxRequest, SandboxHost, SessionBoxInput } from "@niwa-labs/sandbox";
+import { BoxRefused, PLAIN_CHILD_RULE, UNBOXED, admit, boxManifest, confinementOf, onBoxManifest, requireSandbox, sandbox as sandboxHost, sandboxOf } from "@niwa-labs/sandbox";
+import type { BoxAccess, BoxAccessInput, BoxPlan, BoxRequest, Confinement, SandboxHost, SessionBoxInput } from "@niwa-labs/sandbox";
 import { RequestCreated, requestOpen } from "@niwa-labs/requests/records";
 
 import { heldRule, inheritedLaunch, isLaunchRule, toolsOfGrant, toolsOfSession } from "./box.ts";
@@ -1007,15 +1011,33 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     };
 
     /**
+     * The posture of a session's process: what its kind makes of its own sandbox and approvals in
+     * this confinement. A kind that declares nothing keeps its own behaviour. Refused here, before
+     * anything is made: a kind that cannot be launched so, and a box with a sandbox nested in it,
+     * which the platform refuses with an `EPERM` on every command.
+     */
+    const postureOf = (harness: string, mode: SessionMode | undefined, confinement: Confinement): Posture => {
+      const binding = bindings.find((one) => one.instance.id === harness);
+      if (binding === undefined) throw new Error(`harness "${harness}" is not known`);
+      const effective = modeOf(mode, undefined, binding.instance.sides.control?.launch ?? { model: false, effort: [], modes: [] });
+      const resolved = resolvePosture(binding.confinement, { mode: effective, confinement, home: binding.instance.home });
+      if ("refuse" in resolved) throw new SessionRefusal("confinement-refused", `${harness} cannot be launched in this box: ${resolved.refuse}`);
+      if (confinement.boxed && resolved.inner === "on") {
+        throw new SessionRefusal("nested-sandbox", `${harness} would run its own sandbox inside the box: the posture must turn it off`);
+      }
+      return resolved;
+    };
+
+    /**
      * The launch of a session: the tools its grant allows, and its box. The box is the host's
      * default, what the start asks for, and the installation's profile, with a temp directory of
      * its own and the host's socket; what goes beyond the default is held to the caller's grant. A
      * box that cannot be had stops the start with every reason: this runs before a mark, a token
      * or a process exists.
      */
-    const launchFor = async (rules: Grant, cwd: string | undefined, harness: string, request: SessionBoxInput | undefined, caller: Caller, defaults: BoxAccessInput | BoxAccess = boxDefault): Promise<Launch> => {
+    const launchFor = async (rules: Grant, cwd: string | undefined, harness: string, request: SessionBoxInput | undefined, caller: Caller, defaults: BoxAccessInput | BoxAccess = boxDefault, mode?: SessionMode): Promise<Launch> => {
       const tools = toolsOfGrant(rules);
-      if (request === false) return { tools };
+      if (request === false) return { tools, posture: postureOf(harness, mode, UNBOXED) };
       const adapter = sandboxOf(boxes.adapter ?? "srt");
       const temp = realpathSync(mkdtempSync(join(tmpdir(), "niwa-box-")));
       const rights = api.rights(caller);
@@ -1035,7 +1057,10 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         });
         const admitted = admit(plan, adapter, (needed) => heldRule(rights, needed), { sockets: [api.socket()] });
         await requireSandbox(adapter);
-        return { tools, boxed: { box: { sandbox: adapter, spec: admitted.spec }, plan, rules: admitted.rules, temp } };
+        // The kind says what its own sandbox becomes in this box; a launch that would nest one never starts.
+        const confinement = confinementOf(adapter, admitted.manifest, temp);
+        const posture = postureOf(harness, mode, confinement);
+        return { tools, posture, boxed: { box: { sandbox: adapter, spec: admitted.spec }, plan, rules: admitted.rules, temp, posture } };
       } catch (error) {
         rmSync(temp, { recursive: true, force: true });
         if (error instanceof BoxRefused) throw new SessionRefusal("box-refused", error.message);
@@ -1049,6 +1074,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         ? {}
         : {
           ...(launch.tools === undefined ? {} : { tools: launch.tools }),
+          posture: launch.posture,
           ...(launch.boxed === undefined ? {} : { box: { ...launch.boxed.box, mark } }),
         };
 
@@ -1067,7 +1093,10 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     const recording = async <T>(mark: string, harness: string, launch: Launch | undefined, ctx: ActionContext, work: () => Promise<T>): Promise<T> => {
       const boxed = launch?.boxed;
       if (boxed === undefined) return await work();
-      boxManifests.set(mark, (made) => ctx.emit(SessionBoxManifest, { mark, harness, ...boxManifest(boxed.plan, boxed.rules, made) }));
+      boxManifests.set(mark, (made) => ctx.emit(SessionBoxManifest, {
+        mark, harness, ...boxManifest(boxed.plan, boxed.rules, made),
+        posture: { inner: boxed.posture.inner, approval: boxed.posture.approval, enforcedBy: boxed.posture.enforcedBy },
+      }));
       try {
         return await work();
       } finally {
@@ -1643,7 +1672,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const cwd = worktree?.path ?? input.cwd ?? parent?.cwd;
       const parentBox = parent?.box;
       const defaults = parent?.run !== undefined ? parent.boxAccess : parentBox && parentBox.only !== undefined ? parentBox : undefined;
-      let launch = await launchFor(rules, cwd, input.harness, input.box, ctx.caller, defaults);
+      let launch = await launchFor(rules, cwd, input.harness, input.box, ctx.caller, defaults, input.mode);
       // The mode asked for, within the allow-list of the grant: what the grant adds is held too.
       const toolRequest = parent?.tools === "niwa-only" ? "niwa-only" :
         toolsOfSession(input.tools, typeof parent?.tools === "object" ? parent.tools : undefined);
@@ -1835,7 +1864,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             const inheritedBox = reuseGrant ? owned?.boxAccess : undefined;
             const request = owned?.box === false || !reuseGrant ? owned?.box : inheritedBox;
             if (launches) requirePlainChild(request, issuer);
-            let launch = launches ? await launchFor(rules, startedIn, id.harness, request, issuer, inheritedBox) : undefined;
+            let launch = launches ? await launchFor(rules, startedIn, id.harness, request, issuer, inheritedBox, owned?.mode) : undefined;
             // A process launched again keeps the tools the session was started with, within its grant.
             const tools = launch === undefined ? undefined : toolsOfSession(startedOf(ref)?.tools, launch.tools);
             // Relaunch the same run-owned principal, including its current grant
@@ -2336,7 +2365,7 @@ ${message}`,
             };
             const visible = visibleFor(id.harness, callsOf(requested));
             const rules = grantOfSession(ctx.caller, requested, visible);
-            let launch = await launchFor(rules, cwd, id.harness, input.box, ctx.caller);
+            let launch = await launchFor(rules, cwd, id.harness, input.box, ctx.caller, undefined, source.mode);
             const mark = randomUUID();
             const tools = toolsOfSession(source.tools, launch.tools);
             let contextPlan: PreparedContext | undefined;
@@ -2627,6 +2656,8 @@ type SandboxManifestOf = Parameters<Parameters<typeof onBoxManifest>[0]>[0]["man
 /** What a start or a resume launches with: its tools, and its box with the plan it was resolved from. */
 interface Launch {
   readonly tools: ToolAllowance | undefined;
+  /** How the harness's own sandbox and approvals sit in the launch, as its kind resolved them. */
+  readonly posture: Posture;
   readonly boxed?: BoxedLaunch;
 }
 
@@ -2637,6 +2668,8 @@ interface BoxedLaunch {
   readonly rules: readonly string[];
   /** The box's own temp directory: `TMPDIR` of the process. */
   readonly temp: string;
+  /** The posture the manifest records. */
+  readonly posture: Posture;
 }
 
 /** What a request asks for besides the niwa actions: its `tool:` rules are for the launch. */

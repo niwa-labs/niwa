@@ -385,3 +385,28 @@ test("the box reads the package.json files above the DSH home, so Node can resol
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("the kind declares its sandbox, and a boxed session turns it off through an overlay under its home while it still asks", async () => {
+  const root = await tempDir("deepseek-posture");
+  try {
+    const home = join(root, ".dsh");
+    const { confinement } = deepseekKind.bind({ id: "ds", home });
+    expect(confinement?.inner).toBe("os-always");
+    const box = { boxed: true, adapter: "srt", mechanism: "seatbelt", nesting: "forbidden", readMode: "deny-list", write: [], net: "hosts", scratch: root } as const;
+    // Whatever the mode, the harness pins its own approval.
+    const boxed = confinement?.resolve({ mode: "auto", confinement: box, home });
+    expect(boxed).toMatchObject({ inner: "off", approval: "ask", enforcedBy: { reach: "box", approval: "harness" } });
+    if (boxed === undefined || "refuse" in boxed) throw new Error("refused");
+    const patch = join(home, "niwa", "boxed.patch.yml");
+    expect(boxed.launch.args).toEqual(["--patch", patch]);
+    expect(boxed.launch.files?.[0]?.path).toBe(patch);
+    expect(boxed.launch.files?.[0]?.content).toContain("sandbox: danger-full-access");
+    expect(boxed.launch.files?.[0]?.content).toContain("approval: ask");
+    // Unboxed it is the harness's own, untouched.
+    expect(confinement?.resolve({ mode: "ask", confinement: { boxed: false }, home })).toEqual({
+      inner: "on", approval: "ask", launch: {}, enforcedBy: { reach: "harness", approval: "harness" },
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

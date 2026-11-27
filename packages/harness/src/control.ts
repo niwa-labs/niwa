@@ -8,6 +8,7 @@ import { z } from "zod";
 import type { Timestamp } from "@niwa-labs/core";
 
 import type { SessionMode } from "./capabilities.ts";
+import type { Posture } from "./confinement.ts";
 import type { BoxRequest } from "@niwa-labs/sandbox";
 import type { OptionBlocks } from "./options.ts";
 import type { SessionId } from "./reading.ts";
@@ -348,6 +349,11 @@ export interface StartOptions {
   /** Run the session's process in a sandbox (L2): the process is started through the `spawnAgent` funnel. */
   readonly box?: BoxRequest;
   /**
+   * How the harness's own sandbox and approvals sit inside that box, as its kind resolved them
+   * (sessions refuse a launch that would nest a sandbox). A side applies `launch` to its process.
+   */
+  readonly posture?: Posture;
+  /**
    * Where the session's reverse requests go: the permissions and the questions its agent asks of its
    * client. Without it a side answers them by its own policy, as a side used on its own does.
    */
@@ -388,6 +394,8 @@ export interface ResumeOptions {
   readonly tools?: ToolsMode;
   /** The box of the session's process, as in `StartOptions`. */
   readonly box?: BoxRequest;
+  /** The posture of the session's process, as in `StartOptions`. */
+  readonly posture?: Posture;
   /** Where the session's reverse requests go, as in `StartOptions`: a resume names the handler the session has from now on. */
   readonly reverse?: ReverseHandler;
 }
