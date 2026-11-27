@@ -66,7 +66,7 @@ export interface ProcOptions {
   readonly sandbox?: SandboxHost;
   /** Trusted host lookup for Git metadata required by a managed checkout. */
   readonly worktreeFor?: (api: Pick<PluginApi, "home" | "journal">, cwd: string) => PlanInput["worktree"];
-  /** What a run's box has when the call asks for nothing. Default `{ allow: ["toolchains"] }`. */
+  /** What a run's box has when the call asks for nothing. Default `{ allow: ["toolchains", "git"] }`. */
   readonly box?: BoxAccess;
   /** The most bytes of output kept in an artifact. Default: 16 MiB. */
   readonly outputLimit?: number;
@@ -195,7 +195,7 @@ export function proc(options: ProcOptions = {}): Plugin {
   const tailBytes = wholeNumber("tailBytes", options.tailBytes, DEFAULT_TAIL_BYTES, 0, MAX_TAIL_BYTES);
   const killGraceMs = wholeNumber("killGraceMs", options.killGraceMs, DEFAULT_KILL_GRACE_MS, 0, Number.MAX_SAFE_INTEGER);
   const boxes = options.sandbox ?? sandboxHost();
-  const boxDefault: BoxAccess = options.box ?? { allow: ["toolchains"] };
+  const boxDefault: BoxAccess = options.box ?? { allow: ["toolchains", "git"] };
   // The host reads the target of a call to match its grant, then runs the action with the same
   // input object. The real path the target named is kept here, keyed by that object, so the
   // action starts the command in the directory the grant covered and in no other.

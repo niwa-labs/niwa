@@ -54,16 +54,16 @@ test("a run's box writes its cwd and a temp directory in it, reaches nothing, an
     expect(temp.startsWith(`${cwd}/`)).toBe(true);
     expect(spec?.write.map(String).sort()).toEqual([cwd, temp].sort());
     expect(spec?.net).toEqual([]);
-    expect(Object.keys(spec?.env ?? {}).sort()).toEqual(["HOME", "MODE", "PATH", "TEMP", "TMP", "TMPDIR"]);
+    expect(Object.keys(spec?.env ?? {}).sort()).toEqual(["HOME", "MODE", "NPM_CONFIG_USERCONFIG", "PATH", "TEMP", "TMP", "TMPDIR"]);
     expect(spec?.env["HOME"]).toBe(homedir());
     const home = realpathSync(host.home);
     expect(spec?.closed.map(String)).toEqual(
       expect.arrayContaining([join(home, "owner.token"), join(home, "host.key"), join(home, "journal.db"), join(home, "secrets"), join(realpathSync(homedir()), ".ssh")]),
     );
-    expect(result.box.request).toEqual({ mode: "allow", items: [{ item: "toolchains", from: "host" }] });
+    expect(result.box.request).toEqual({ mode: "allow", items: [{ item: "toolchains", from: "host" }, { item: "git", from: "host" }] });
     expect(result.box.paths).toContainEqual({ path: cwd, mode: "write", from: "cwd" });
     expect(result.box.paths).toContainEqual({ path: temp, mode: "write", from: "temp" });
-    expect(result.box.env.sort()).toEqual(["HOME", "MODE", "PATH", "TEMP", "TMP", "TMPDIR"]);
+    expect(result.box.env.sort()).toEqual(["HOME", "MODE", "NPM_CONFIG_USERCONFIG", "PATH", "TEMP", "TMP", "TMPDIR"]);
     const seen = outputOf(host, result.output);
     expect(seen).toContain("MODE=ci");
     expect(seen).not.toContain("leaked");

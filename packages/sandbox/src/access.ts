@@ -32,7 +32,7 @@ import { z } from "zod";
 
 import type { AncestorProbe } from "./confinement.ts";
 import { covers, homeExpanded, linkPlace, programPaths, realPlace, resolveProfile } from "./profile.ts";
-import type { BoxProfile, ResolvedProfile } from "./profile.ts";
+import type { BoxProfile, HostProfile, ProfilePaths, ResolvedProfile } from "./profile.ts";
 import { catalog } from "./profiles.ts";
 import { BoxRefused, keychainReadRefusal, listenRefusal, socketBindRefusals } from "./sandbox.ts";
 import type { BoxPolicy, BoxRefusal, Sandbox, SandboxManifest } from "./sandbox.ts";
@@ -49,12 +49,37 @@ import type { BoxSandboxName } from "./launch.ts";
  * ```
  */
 export interface BoxProfiles {
-  git: true;
-  node: true;
-  bun: true;
-  npm: true;
-  cargo: true;
-  uv: true;
+  "git": true;
+  "node": true;
+  "npm": true;
+  "pnpm": true;
+  "yarn": true;
+  "bun": true;
+  "deno": true;
+  "cargo": true;
+  "python": true;
+  "uv": true;
+  "go": true;
+  "git-auth": true;
+  "npm-auth": true;
+  "cargo-auth": true;
+  "pypi-auth": true;
+  "gh": true;
+  "docker": true;
+  "net-npm": true;
+  "net-jsr": true;
+  "net-pypi": true;
+  "net-crates": true;
+  "net-go": true;
+  "net-node": true;
+  "net-github": true;
+  "js": true;
+  "rust": true;
+  "py": true;
+  "golang": true;
+  "build": true;
+  "net-registries": true;
+  "install": true;
 }
 
 /** The name of a profile a box may take. */
@@ -126,6 +151,12 @@ export interface BoxPlan {
   readonly unixSocketBind?: readonly { readonly dir: string; readonly from: Origin }[];
   /** Guaranteed closed. */
   readonly closed: readonly { readonly path: string; readonly from: Origin }[];
+  /** What each profile asked for resolved to: the profiles of its closure (itself first), and the built-in items it used. */
+  readonly closure?: readonly { readonly name: string; readonly profiles: readonly string[] }[];
+  /** The rules of sensitive profiles: only the exact rule covers them, never a wildcard. */
+  readonly exact?: readonly string[];
+  /** Environment for what the box does not take: steers a tool off a closed file (see `closedEnv`). */
+  readonly closedEnv?: readonly { readonly name: string; readonly value: string; readonly from: Origin }[];
   readonly skipped: readonly Skipped[];
   /** The rules of a grant the call's widening needs, one per item beyond the host's default. */
   readonly rules: readonly string[];
@@ -137,8 +168,13 @@ export interface BoxPlan {
 export interface SandboxOptions {
   /** The sandbox boxes run in. Default: each module's own (sessions srt, proc nono). */
   readonly adapter?: BoxSandboxName | Sandbox;
-  /** Profiles besides the catalog's, by name. A name of the catalog given again replaces it. */
-  readonly profiles?: { readonly [Name in ProfileName]?: BoxProfile } & Readonly<Record<string, BoxProfile>>;
+  /**
+   * Profiles besides the catalog's, by name. A name of the catalog given again overrides it: a
+   * function gets the built-in's result as `base`, and the override cannot clear `sensitive`. A
+   * name a host may not use (`project`, `toolchains`, `harness-*`, `mcp-*`), or a profile that names
+   * a place a sensitive profile names, is left out and said so in every plan's `skipped`.
+   */
+  readonly profiles?: { readonly [Name in ProfileName]?: HostProfile } & Readonly<Record<string, HostProfile>>;
   /** Places closed to every box besides the built-in list, unless a box asks for one by name. */
   readonly closed?: readonly string[];
 }
@@ -184,6 +220,10 @@ export interface SandboxHost {
   readonly adapter: BoxSandboxName | Sandbox | undefined;
   /** The names of the profiles a box may ask for. */
   names(): readonly string[];
+  /** Where each profile comes from: the catalog, the host, or a host's override of a built-in. */
+  sources(): ReadonlyMap<string, ProfileSource>;
+  /** What the host gave that the sandbox left out, and why. */
+  warnings(): readonly string[];
   /**
    * Gives the profile of a harness installation. It is no name a box may ask for: the sessions of
    * the installation take it, and every other box finds its paths closed.
@@ -193,10 +233,20 @@ export interface SandboxHost {
   plan(input: PlanInput): BoxPlan;
 }
 
-/** Places that hold the user's keys: closed to every box unless it asks for one by name. */
-export const ALWAYS_CLOSED: readonly string[] = ["~/.ssh", "~/.aws", "~/.gnupg", "~/Library/Keychains"];
+/** Places that hold the user's keys and secrets: closed to every box unless it asks for one by name. */
+export const ALWAYS_CLOSED: readonly string[] = [
+  "~/.ssh", "~/.aws", "~/.gnupg", "~/Library/Keychains",
+  "~/.netrc", "~/.kube", "~/.config/gcloud", "~/.azure",
+  // Shell histories hold what was typed, tokens included.
+  "~/.zsh_history", "~/.bash_history",
+  // Browser profiles: cookies and saved passwords.
+  "~/Library/Application Support/Google/Chrome", "~/Library/Application Support/Firefox", "~/Library/Application Support/BraveSoftware",
+  // Password managers.
+  "~/Library/Application Support/1Password", "~/Library/Group Containers/2BUA8C4S2C.com.1password", "~/.config/op",
+  "~/Library/Application Support/Bitwarden",
+];
 
-const PROFILE_NAME = /^[a-z0-9][a-z0-9._-]*$/;
+const PROFILE_NAME = /^[a-z0-9][a-z0-9-]*$/;
 
 /** A place as a rule's target names it: `%` and the hex code for what a target cannot hold. */
 export function placeTarget(path: string): string {
@@ -237,10 +287,27 @@ function placeOf(path: string, cwd: string, home: string): string {
 /** Makes a host's sandbox: the catalog, the host's profiles, and the closed list. */
 export function sandbox(options: SandboxOptions = {}): SandboxHost {
   const profiles = new Map<string, BoxProfile>(Object.entries(catalog));
+  const sources = new Map<string, ProfileSource>([...profiles.keys()].map((name) => [name, "built-in"]));
+  const warnings: string[] = [];
+  const own: [string, HostProfile][] = [];
   for (const [name, profile] of Object.entries(options.profiles ?? {})) {
-    if (!PROFILE_NAME.test(name)) throw new TypeError(`a profile name is lower-case letters, digits, ".", "_" and "-": ${JSON.stringify(name)}`);
-    if (name === "project" || name === "toolchains") throw new TypeError(`${JSON.stringify(name)} is built in and cannot name a profile`);
-    if (profile !== undefined) profiles.set(name, profile);
+    if (!PROFILE_NAME.test(name)) throw new TypeError(`a profile name is lower-case letters, digits and "-": ${JSON.stringify(name)}`);
+    if (profile === undefined) continue;
+    const reserved = reservedName(name);
+    if (reserved !== undefined) warnings.push(`the host profile ${name} is left out: ${reserved}`);
+    else own.push([name, profile]);
+  }
+  const machine = { home: homedir(), env: process.env };
+  for (const [name, host] of own) {
+    const builtin = catalog[name as keyof typeof catalog] as BoxProfile | undefined;
+    const entry = overridden(host, builtin);
+    const problem = overlapOf(name, entry, new Map([...profiles, [name, entry]]), machine);
+    if (problem !== undefined) {
+      warnings.push(`the host profile ${name} is left out: ${problem}`);
+      continue;
+    }
+    profiles.set(name, entry);
+    sources.set(name, builtin === undefined ? "host" : "host-override");
   }
   const installations = new Map<string, BoxProfile>();
   const extraClosed = options.closed ?? [];
@@ -248,13 +315,84 @@ export function sandbox(options: SandboxOptions = {}): SandboxHost {
   return {
     adapter: options.adapter,
     names: () => [...profiles.keys()],
+    sources: () => new Map(sources),
+    warnings: () => [...warnings],
     install(owner, profile) {
       installations.set(owner, profile);
     },
     plan(input) {
-      return planBox(input, { profiles, catalog: new Set(Object.keys(catalog)), installations, closed: extraClosed });
+      const plan = planBox(input, { profiles, catalog: new Set(Object.keys(catalog)), installations, closed: extraClosed });
+      return warnings.length === 0 ? plan : { ...plan, skipped: [...warnings.map((why) => ({ place: "profiles", from: "host", why })), ...plan.skipped] };
     },
   };
+}
+
+/** Where a profile of a host's sandbox comes from. */
+export type ProfileSource = "built-in" | "host" | "host-override";
+
+/** Why a host may not name a profile so, or undefined. */
+function reservedName(name: string): string | undefined {
+  if (name === "project" || name === "toolchains") return `${JSON.stringify(name)} is built in and cannot name a profile`;
+  for (const prefix of ["harness-", "mcp-"]) {
+    if (name.startsWith(prefix)) return `the prefix ${prefix} is reserved for the origins of harnesses and MCP servers`;
+  }
+  return undefined;
+}
+
+/**
+ * A host's profile as the sandbox holds it: what a built-in of its name resolves to is its `base`
+ * (nothing for a new name), and the built-in's `sensitive` stays.
+ */
+function overridden(host: HostProfile, builtin: BoxProfile | undefined): BoxProfile {
+  if (typeof host !== "function" && builtin === undefined) return host;
+  return (context) => {
+    const base: ProfilePaths = builtin === undefined ? {} : typeof builtin === "function" ? builtin(context) : builtin;
+    const made = typeof host === "function" ? host(context, base) : host;
+    return base.sensitive === true && made.sensitive !== true ? { ...made, sensitive: true } : made;
+  };
+}
+
+/**
+ * Whether a non-sensitive profile names a place a sensitive one names: it would open what the
+ * sensitive profile keeps closed. The first such place, as text, or undefined.
+ */
+export function overlapOf(
+  name: string,
+  profile: BoxProfile,
+  all: ReadonlyMap<string, BoxProfile>,
+  machine: { home: string; env: Readonly<Record<string, string | undefined>> },
+): string | undefined {
+  const placesOf = (given: BoxProfile, of: string) => {
+    const resolved = resolveProfile(given, of, machine);
+    return { sensitive: resolved.sensitive, places: [...resolved.read, ...resolved.write].filter((path) => !resolved.programs.includes(path)).map((path) => realPlace(path, machine.home)) };
+  };
+  try {
+    const mine = placesOf(profile, name);
+    if (mine.sensitive) return undefined;
+    for (const [other, given] of all) {
+      if (other === name) continue;
+      const theirs = placesOf(given, other);
+      if (!theirs.sensitive) continue;
+      for (const place of mine.places) {
+        const hit = theirs.places.find((one) => covers(one, place) || covers(place, one));
+        if (hit !== undefined) return `it names ${place}, which the sensitive profile ${other} names (${hit}); put it in a sensitive profile`;
+      }
+    }
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+  return undefined;
+}
+
+/** The overlaps among the profiles of a host: every non-sensitive profile that names what a sensitive one does. */
+export function lintProfiles(
+  all: ReadonlyMap<string, BoxProfile>,
+  machine: { home: string; env: Readonly<Record<string, string | undefined>> } = { home: homedir(), env: process.env },
+): string[] {
+  return [...all].flatMap(([name, profile]) => {
+    const problem = overlapOf(name, profile, all, machine);
+    return problem === undefined ? [] : [`${name}: ${problem}`];
+  });
 }
 
 interface Registry {
@@ -288,10 +426,10 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
   const probes: { probe: AncestorProbe; from: Origin }[] = [];
 
   const resolved = new Map<string, ResolvedProfile>();
-  const profileOf = (name: string, profile: BoxProfile): ResolvedProfile => {
+  const profileOf = (name: string, profile: BoxProfile, strict = false): ResolvedProfile => {
     let found = resolved.get(name);
     if (found === undefined) {
-      const given = resolveProfile(profile, name, { home, env });
+      const given = resolveProfile(profile, name, { home, env }, { strict });
       // A program keeps the name it is found by: a link stays a link beside its target.
       const place = (path: string) => (given.programs.includes(path) ? linkPlace(path, home) : realPlace(path, home));
       found = {
@@ -319,44 +457,74 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
     readonly builtins: { readonly name: "project" | "toolchains"; readonly origin: Origin }[];
   }
   const reported = new Set<string>();
-  const refuseOnce = (code: BoxRefusal["code"], message: string) => {
-    if (reported.has(message)) return;
+  /** Records a refusal once; `quiet` closures (a host default nobody asked for) record none. */
+  const refuseOnce = (quiet: boolean, code: BoxRefusal["code"], message: string) => {
+    if (quiet || reported.has(message)) return;
     reported.add(message);
     refusals.push({ code, message });
   };
-  const expand = (origin: Origin, name: string | undefined, profile: BoxProfile): Closure => {
+  const isSensitive = (name: string): boolean => {
+    const profile = known.get(name);
+    return profile !== undefined && profileOf(`profile:${name}`, profile).sensitive;
+  };
+  /**
+   * Expands a profile into its closure. `restricted` is a harness's or an MCP server's profile: it
+   * may use neither a built-in item nor a sensitive profile, and an MCP profile (`strict`) holds
+   * only the keys of a profile. Nobody asks for a sensitive profile through another: the whole ask
+   * is refused naming the chain, and the profile has to be asked for by its own name.
+   */
+  const expand = (origin: Origin, name: string | undefined, profile: BoxProfile, how: { restricted?: boolean; strict?: boolean; quiet?: boolean } = {}): Closure => {
+    const quiet = how.quiet === true;
     const leaves: Closure["leaves"][number][] = [];
     const builtins: Closure["builtins"][number][] = [];
     const visited = new Set<string>(name === undefined ? [] : [name]);
+    const check = (at: Origin, leafName: string, leaf: ResolvedProfile) => {
+      if (leafName.endsWith("-auth") && !leaf.sensitive) {
+        refuseOnce(quiet, "sensitive", `${at}: a profile named ${leafName} must be sensitive (the suffix -auth is reserved for credentials)`);
+      }
+      if (leafName.startsWith("net-") && (leaf.read.length > 0 || leaf.write.length > 0)) {
+        refuseOnce(quiet, "unknown-profile", `${at}: a profile named ${leafName} names hosts only, and no path (the prefix net- is reserved for them)`);
+      }
+    };
     const walk = (at: Origin, stack: readonly string[], resolvedProfile: ResolvedProfile) => {
       for (const used of resolvedProfile.use) {
         const chain = [...stack, used];
         if (used === "project" || used === "toolchains") {
-          builtins.push({ name: used, origin: `${at} › ${used}` });
+          if (how.restricted === true) refuseOnce(quiet, "not-granted", `${at} uses ${used}, which only a request or a host's default may name: a harness or MCP profile cannot`);
+          else builtins.push({ name: used, origin: `${at} › ${used}` });
         } else if (stack.includes(used)) {
-          refuseOnce("profile-cycle", `profile cycle: ${chain.join(" › ")}`);
+          refuseOnce(quiet, "profile-cycle", `profile cycle: ${chain.join(" › ")}`);
         } else if (!known.has(used)) {
-          refuseOnce("unknown-profile", `${at} uses ${used}, which is no profile; the known ones are ${[...known.keys()].sort().join(", ")}, "project" and "toolchains"`);
+          refuseOnce(quiet, "unknown-profile", `${at} uses ${used}, which is no profile; the known ones are ${[...known.keys()].sort().join(", ")}, "project" and "toolchains"`);
+        } else if (isSensitive(used)) {
+          const why = how.restricted === true
+            ? "a harness or MCP profile cannot use it"
+            : `it is never taken through another profile: ask for it by its own name (box.use@${used})`;
+          refuseOnce(quiet, "sensitive", `${at} › ${used} is sensitive: ${why}`);
         } else if (!visited.has(used)) {
           visited.add(used);
           const child = `${at} › ${used}`;
           const resolvedChild = profileOf(`profile:${used}`, known.get(used) as BoxProfile);
+          check(child, used, resolvedChild);
           leaves.push({ name: used, origin: child, resolved: resolvedChild });
           walk(child, chain, resolvedChild);
         }
       }
     };
-    const top = profileOf(name === undefined ? origin : `profile:${name}`, profile);
+    const top = profileOf(name === undefined ? origin : `profile:${name}`, profile, how.strict === true);
+    if (name !== undefined) check(origin, name, top);
     leaves.push({ name, origin, resolved: top });
     walk(origin, name === undefined ? [] : [name], top);
     return { leaves, builtins };
   };
   const named = new Map<string, Closure>();
-  const closureOfName = (name: string): Closure => {
-    let found = named.get(name);
+  const quietNamed = new Map<string, Closure>();
+  const closureOfName = (name: string, quiet = false): Closure => {
+    const cache = quiet ? quietNamed : named;
+    let found = cache.get(name);
     if (found === undefined) {
-      found = expand(`profile:${name}`, name, known.get(name) as BoxProfile);
-      named.set(name, found);
+      found = expand(`profile:${name}`, name, known.get(name) as BoxProfile, { quiet });
+      cache.set(name, found);
     }
     return found;
   };
@@ -407,14 +575,16 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
   if (input.owner !== undefined && ownerOrigin !== undefined) {
     const own = registry.installations.get(input.owner);
     if (own !== undefined) {
-      const closure = expand(ownerOrigin, undefined, own);
-      keychainRead = closure.leaves[0]?.resolved.keychainRead;
+      const closure = expand(ownerOrigin, undefined, own, { restricted: true });
+      // The services of the whole closure: a profile an installation uses may name one too.
+      const services = [...new Set(closure.leaves.flatMap((leaf) => leaf.resolved.keychainRead ?? []))];
+      keychainRead = closure.leaves[0]?.resolved.keychainRead === undefined && services.length === 0 ? undefined : services;
       takeClosure(closure);
     }
   }
   // What the launch brings along: taken like a profile, whose paths no other profile may close.
   for (const { origin, profile } of input.profiles ?? []) {
-    takeClosure(expand(origin, undefined, typeof profile === "string" ? { use: [profile] } : profile));
+    takeClosure(expand(origin, undefined, typeof profile === "string" ? { use: [profile] } : profile, { restricted: true, strict: true }));
   }
   for (const { closure } of closures) takeClosure(closure);
 
@@ -427,15 +597,21 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
   // The toolchains take what each profile of the catalog reads (its program, its configuration), never
   // what it writes: a tool runs, its caches and its credentials stay its own. A host's own profiles
   // are not theirs to open: what one reads may be a token.
+  // A sensitive profile's places are not opened by a taken path above them: the longest path wins, so
+  // the file it names stays closed to a box that took a profile naming its directory. A program of any
+  // profile is never closed: it is read to run, and nothing grants it for writing.
   const withToolchains = request.items.some(({ item }) => item === "toolchains") || pendingBuiltins.some(({ name }) => name === "toolchains");
-  for (const [from, profile] of others) {
-    const of = profileOf(from, profile);
-    const read = withToolchains && from.startsWith("profile:") && registry.catalog.has(from.slice("profile:".length)) ? [] : of.read;
+  const resolvedOthers = others.map(([from, profile]) => [from, profileOf(from, profile)] as const);
+  const programsOfAll = new Set(resolvedOthers.flatMap(([, of]) => of.programs));
+  const closedEnv: { name: string; value: string; from: Origin }[] = [];
+  for (const [from, of] of resolvedOthers) {
+    const read = withToolchains && !of.sensitive && from.startsWith("profile:") && registry.catalog.has(from.slice("profile:".length)) ? [] : of.read;
     for (const path of [...read, ...of.write]) {
-      if (of.programs.includes(path)) continue;
-      if (takenPaths.some((mine) => covers(mine, path))) continue;
+      if (programsOfAll.has(path)) continue;
+      if (takenPaths.some((mine) => covers(mine, path) && (mine === path || !of.sensitive))) continue;
       closed.push({ path, from });
     }
+    for (const [name, value] of Object.entries(of.closedEnv)) if (!closedEnv.some((one) => one.name === name)) closedEnv.push({ name, value, from });
   }
   // The closed list: open only where the box names a place in it, from the host's default or a call.
   const explicitWrites = request.items.flatMap(({ item }) => typeof item === "object" && "write" in item ? [placeOf(item.write, cwd, home)] : []);
@@ -455,7 +631,7 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
   // The items: what each gives, and whether the host's default already gave it.
   const defaults = request.mode === "allow" ? request.items.filter((one) => one.from === "host") : merged(input.defaults, undefined).items;
   const closureOfDefault = (item: AccessItemInput): Closure | undefined =>
-    typeof item === "string" && item !== "project" && item !== "toolchains" && known.has(item) ? closureOfName(item) : undefined;
+    typeof item === "string" && item !== "project" && item !== "toolchains" && known.has(item) ? closureOfName(item, true) : undefined;
   const defaultPlaces = (mode: "read" | "write"): string[] =>
     defaults.flatMap(({ item }) => {
       if (item === "project") return [cwd];
@@ -478,6 +654,7 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
   }));
   const defaultHosts = new Set(defaults.flatMap(({ item }) => (typeof item === "object" && "net" in item ? [item.net] : [])));
   const rules: string[] = [];
+  const exact: string[] = [];
   const needs = (free: boolean, rule: string) => {
     if (!free && !rules.includes(rule)) rules.push(rule);
   };
@@ -490,7 +667,9 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
     for (const [name, profile] of known) {
       if (!registry.catalog.has(name)) continue;
       const of = profileOf(`profile:${name}`, profile);
-      for (const path of of.read) if (!of.write.some((written) => covers(written, path))) paths.push({ path, mode: "read", from });
+      // A sensitive profile's places are never the toolchains'. Its program is read like any other.
+      if (!of.sensitive) for (const path of of.read) if (!of.write.some((written) => covers(written, path))) paths.push({ path, mode: "read", from });
+      for (const path of of.programs) paths.push({ path, mode: "read", from });
     }
     for (const place of toolchains(env, home, [...known.keys()])) {
       const inside = closedAt(place.path);
@@ -512,7 +691,11 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
       grantToolchains("toolchains");
       if (fromCall) needs(defaultNames.has("toolchains"), "box.use@toolchains");
     } else if (typeof item === "string") {
-      if (fromCall && known.has(item)) needs(defaultNames.has(item), `box.use@${item}`);
+      if (known.has(item)) {
+        // A sensitive profile is covered by its own rule only: no wildcard of a grant reaches it.
+        if (isSensitive(item) && !exact.includes(`box.use@${item}`)) exact.push(`box.use@${item}`);
+        if (fromCall) needs(defaultNames.has(item), `box.use@${item}`);
+      }
     } else if ("net" in item) {
       if (!input.network) {
         refusals.push({ code: "no-network", message: `${item.net} cannot be reached: this box reaches no network` });
@@ -600,6 +783,14 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
     ...(keychainRead === undefined ? {} : { keychainRead }),
     ...(unixSocketBind.size === 0 ? {} : { unixSocketBind: [...unixSocketBind.values()] }),
     closed,
+    ...(closures.length === 0 ? {} : {
+      closure: closures.map(({ closure }) => ({
+        name: closure.leaves[0]?.name ?? "",
+        profiles: [...closure.leaves.flatMap((leaf) => (leaf.name === undefined ? [] : [leaf.name])), ...closure.builtins.map((one) => one.name)],
+      })),
+    }),
+    ...(exact.length === 0 ? {} : { exact }),
+    ...(closedEnv.length === 0 ? {} : { closedEnv }),
     skipped,
     rules,
     refusals,
@@ -777,7 +968,8 @@ export function planSpec(plan: BoxPlan, extra: { readonly env?: Readonly<Record<
     net: plan.net.map((one) => one.host),
     ...(plan.listen === undefined ? {} : { listen: plan.listen }),
     ...(plan.keychainRead === undefined ? {} : { keychainRead: [...plan.keychainRead] }),
-    env: { ...extra.env },
+    // What steers a tool off a closed place yields to the launch's own value.
+    env: { ...Object.fromEntries((plan.closedEnv ?? []).map((one) => [one.name, one.value])), ...extra.env },
     sockets: [...(extra.sockets ?? [])],
     unixSocketBind: (plan.unixSocketBind ?? []).map((grant) => grant.dir),
   });
@@ -813,6 +1005,8 @@ export const BoxManifestSchema = z.object({
   keychainRead: KeychainReadSchema,
   unixSocketBind: z.array(z.object({ dir: UnixSocketBindDirSchema, from: z.string() })).optional(),
   closed: z.array(z.object({ path: z.string(), from: z.string() })),
+  /** What each profile asked for resolved to when the box was planned: the audit of what a grant by name gave. */
+  closure: z.array(z.object({ name: z.string(), profiles: z.array(z.string()) })).optional(),
   skipped: z.array(z.object({ place: z.string(), from: z.string(), why: z.string() })),
   rules: z.array(z.string()),
   policy: BoxPolicySchema,
@@ -833,6 +1027,7 @@ export function boxManifest(plan: BoxPlan, rules: readonly string[], made: Sandb
     ...(plan.listen === undefined ? {} : { listen: { ...plan.listen } }),
     ...(plan.unixSocketBind === undefined ? {} : { unixSocketBind: [...plan.unixSocketBind] }),
     closed: [...plan.closed],
+    ...(plan.closure === undefined ? {} : { closure: plan.closure.map((one) => ({ name: one.name, profiles: [...one.profiles] })) }),
     skipped: [...plan.skipped],
     rules: [...rules],
     policy: {
@@ -864,7 +1059,9 @@ export function admit(
   for (const rule of plan.rules) {
     const by = held(rule);
     if (by === undefined) reasons.push({ code: "not-granted", message: `it is wider than the host's default and the grant has no ${rule}`, rule });
-    else if (!used.includes(by)) used.push(by);
+    else if (plan.exact?.includes(rule) === true && by !== rule) {
+      reasons.push({ code: "not-granted", message: `${rule} is a sensitive profile: only that exact rule grants it, not ${by}`, rule });
+    } else if (!used.includes(by)) used.push(by);
   }
   const spec = planSpec(plan, extra);
   for (const socket of spec.sockets) {

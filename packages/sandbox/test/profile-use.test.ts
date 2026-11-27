@@ -114,7 +114,7 @@ test("project and toolchains may be used, with the chain as origin", () => {
   const none = made.plan({ ...base(), noProject: "nobody chose it", request: { allow: ["role"] } });
   expect(none.skipped).toContainEqual({ place: at("work"), from: "profile:role › project", why: "nobody chose it" });
   // The toolchains used by a role open the reads of the catalog like the item does.
-  expect(made.plan({ ...base(), request: { allow: ["role"] } }).closed.some((one) => one.from === "profile:node")).toBe(false);
+  expect(made.plan({ ...base(), request: { allow: ["role"] } }).closed.some((one) => one.from === "profile:git" && one.path.endsWith(".gitconfig"))).toBe(false);
   const direct = made.plan({ ...base(), request: { allow: ["toolchains"] } });
   expect(direct.paths).toContainEqual({ path: at("bin"), mode: "read", from: "toolchains" });
 });
@@ -138,7 +138,7 @@ test("a role composed of the project, the toolchains and catalog tools takes eac
   expect(plan.refusals).toEqual([]);
   expect(plan.paths).toContainEqual({ path: at("work"), mode: "write", from: "profile:role › project" });
   const writers = plan.paths.filter((need) => need.mode === "write" && need.from.startsWith("profile:role › ")).map((need) => need.from.split(" › ")[1]);
-  expect(new Set(writers)).toEqual(new Set(["project", "git", "npm", "bun"]));
+  expect(new Set(writers)).toEqual(new Set(["project", "npm", "bun"]));
   // npm runs on node: it uses the profile instead of naming the runtime's paths.
   expect(resolveProfile(catalog.npm, "npm", { home: "/home/u", env: {} }).use).toEqual(["node"]);
   expect(plan.closed.some((one) => one.from === "profile:cargo")).toBe(true);
@@ -148,6 +148,11 @@ test("a role composed of the project, the toolchains and catalog tools takes eac
 });
 
 test("a host cannot name a profile after a built-in item", () => {
-  expect(() => sandbox({ profiles: { project: {} } })).toThrow(/built in/);
-  expect(() => sandbox({ profiles: { toolchains: {} } })).toThrow(/built in/);
+  for (const name of ["project", "toolchains", "harness-x", "mcp-x"]) {
+    const made = sandbox({ profiles: { [name]: { write: [at("x")] } } });
+    expect(made.names()).not.toContain(name);
+    expect(made.warnings()[0]).toContain(`the host profile ${name} is left out`);
+    // The host still starts, and every plan says what was left out.
+    expect(made.plan({ ...base() }).skipped[0]).toMatchObject({ from: "host", place: "profiles" });
+  }
 });

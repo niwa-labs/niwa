@@ -22,6 +22,7 @@ export {
   boxManifest,
   itemOf,
   itemText,
+  lintProfiles,
   placeTarget,
   repositoryOf,
   sandbox,
@@ -40,6 +41,7 @@ export type {
   PathNeed,
   PlanInput,
   ProfileName,
+  ProfileSource,
   SandboxHost,
   SandboxOptions,
   Skipped,
@@ -49,7 +51,7 @@ export type { BoxView, DenialHint } from "./diagnose.ts";
 export { UNBOXED, confinementOf, nodeResolution } from "./confinement.ts";
 export type { AncestorProbe, Confinement } from "./confinement.ts";
 export { programPaths, realPlace, resolveProfile } from "./profile.ts";
-export type { BoxProfile, ProfileContext, ProfilePaths, ResolvedProfile } from "./profile.ts";
+export type { BoxProfile, HostProfile, ProfileContext, ProfilePaths, ResolvedProfile } from "./profile.ts";
 export { srt } from "./srt.ts";
 export type { SrtManifest, SrtOptions, SrtSettings } from "./srt.ts";
 export { nono } from "./nono.ts";

@@ -45,8 +45,8 @@ export interface DefaultCompositionOptions {
    */
   readonly sandbox?: SandboxHost;
   /**
-   * What a box has when its call asks for nothing: a session's (default `{ allow: ["project", "toolchains"] }`)
-   * and a `proc.run`'s (default `{ allow: ["toolchains"] }`).
+   * What a box has when its call asks for nothing: a session's (default `{ allow: ["project", "toolchains", "git", "build"] }`)
+   * and a `proc.run`'s (default `{ allow: ["toolchains", "git"] }`).
    */
   readonly box?: { readonly sessions?: BoxAccess; readonly proc?: BoxAccess };
   /** The agents of the host, the harness of each role and the default agent of `niwa agent attach`. */

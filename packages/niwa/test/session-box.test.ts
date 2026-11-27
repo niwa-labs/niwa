@@ -163,11 +163,11 @@ test("what a start asks beyond the default is held to the caller's box rules, an
   await parent.call(START, { harness: "rec", prompt: "go", cwd: dir, box: { allow: ["bun", { read: "/opt/niwa-data" }] } });
   expect(control.starts).toHaveLength(2);
 
-  const refused = await parent.call(START, { harness: "rec", prompt: "go", cwd: dir, box: { allow: ["npm", { write: "/opt/niwa-out" }, { net: "crates.io" }] } }).then(
+  const refused = await parent.call(START, { harness: "rec", prompt: "go", cwd: dir, box: { allow: ["npm-auth", { write: "/opt/niwa-out" }, { net: "crates.io" }] } }).then(
     () => undefined,
     (error: unknown) => String(error),
   );
-  expect(refused).toContain("box.use@npm");
+  expect(refused).toContain("box.use@npm-auth");
   expect(refused).toContain("box.write@/opt/niwa-out");
   expect(refused).toContain("box.net@crates.io");
   expect(control.starts).toHaveLength(2);
@@ -299,6 +299,8 @@ test("the manifest is recorded before the process, with the request, the paths a
     items: [
       { item: "project", from: "host" },
       { item: "toolchains", from: "host" },
+      { item: "git", from: "host" },
+      { item: "build", from: "host" },
       { item: { read: "/opt/niwa-data" }, from: "call" },
       { item: { write: join(dir, "out") }, from: "call" },
     ],
@@ -341,11 +343,11 @@ test("the host's sandbox chooses the adapter, and a box it cannot hold is refuse
     },
   };
   const other = await served([{ instance: instance("rec"), control: strict }], { sandbox: sandbox({ adapter: refusing }) });
-  const refused = await other.call(START, { harness: "rec", prompt: "go", cwd: dir, box: { allow: ["yarn" as "npm"] } }).then(
+  const refused = await other.call(START, { harness: "rec", prompt: "go", cwd: dir, box: { allow: ["pipenv" as "npm"] } }).then(
     () => undefined,
     (error: unknown) => String(error),
   );
-  expect(refused).toContain("yarn is no profile");
+  expect(refused).toContain("pipenv is no profile");
   expect(refused).toContain("nono cannot keep /x closed inside /");
   expect(strict.starts).toHaveLength(0);
 });
