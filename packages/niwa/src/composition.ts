@@ -7,6 +7,7 @@
  * binding it wraps so that an agent's sessions speak as the agent.
  */
 
+import { dirname, join, resolve } from "node:path";
 import { agents as agentsModule } from "@niwa-labs/agent";
 import type { AgentOptions } from "@niwa-labs/agent";
 import { git, registeredWorktree } from "@niwa-labs/git";
@@ -16,7 +17,7 @@ import { history } from "@niwa-labs/history";
 import { messages } from "@niwa-labs/messages";
 import type { CallerBinding, Plugin } from "@niwa-labs/plugin";
 import { sandbox } from "@niwa-labs/sandbox";
-import type { BoxAccess, SandboxHost } from "@niwa-labs/sandbox";
+import type { BoxAccess, BoxProfile, SandboxHost } from "@niwa-labs/sandbox";
 import { boxRules, proc } from "@niwa-labs/proc";
 import { requests } from "@niwa-labs/requests";
 import { insertPlugin, sessions } from "@niwa-labs/sessions";
@@ -69,7 +70,7 @@ export interface DefaultCompositionOptions {
  */
 export function defaultComposition(options: DefaultCompositionOptions): Plugin[] {
   const boxes = options.sandbox ?? sandbox();
-  const client = process.env.NIWA_CLIENT_BIN;
+  const client = installedClient();
   const made = sessions({
     harnesses: options.harnesses,
     environmentContext: options.environmentContext,
@@ -77,7 +78,7 @@ export function defaultComposition(options: DefaultCompositionOptions): Plugin[]
     worktreeFor: registeredWorktree,
     ...(options.box?.sessions === undefined ? {} : { box: options.box.sessions }),
     niwaMcp: client
-      ? { command: client, args: ["--home", options.home, "mcp"] }
+      ? { command: client.bin, args: ["--home", options.home, "mcp"] }
       : { command: process.execPath, args: [NIWA_CLI, "--home", options.home, "mcp"] },
   });
   const agents = agentsModule({
@@ -100,4 +101,26 @@ export function defaultComposition(options: DefaultCompositionOptions): Plugin[]
     agents,
     workflow(options.workflow),
   ];
+}
+
+/**
+ * The installed client the host was started from, when its launcher names both its command and
+ * its release. A launcher that names no release is not used: its files could not be opened to a box.
+ */
+function installedClient(env: NodeJS.ProcessEnv = process.env): { readonly bin: string; readonly root: string } | undefined {
+  const bin = env.NIWA_CLIENT_BIN?.trim();
+  const root = env.NIWA_CLIENT_ROOT?.trim();
+  return bin && root ? { bin, root } : undefined;
+}
+
+/**
+ * What niwa's own MCP server reads inside a session's box: the installed client the host runs it
+ * from, else this checkout. Give it to the host's sandbox as the `niwa-mcp` profile, so a boxed
+ * agent can start the server it is given.
+ */
+export function niwaMcpProfile(env: NodeJS.ProcessEnv = process.env): BoxProfile {
+  const client = installedClient(env);
+  if (client !== undefined) return { read: [client.bin, client.root] };
+  const checkout = resolve(dirname(NIWA_CLI), "../../..");
+  return { read: [join(checkout, "packages"), join(checkout, "node_modules")] };
 }
