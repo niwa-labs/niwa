@@ -595,7 +595,7 @@ test.each(["fail-native", "detach"])("Ncode %s failure reaches the journal throu
     await eventually(async () => (await host.records.read()).filter((row) => row.type === "session.turn-ended").length === 2);
     const records = await host.records.read();
     expect(records.filter((row) => row.type === "session.turn-ended").map((row) => row.data))
-      .toEqual([1, 2].map((turn) => ({ session: ref, turn, how: "failed", diagnostic: reason })));
+      .toEqual([1, 2].map((turn) => ({ session: ref, turn, how: "failed", diagnostic: reason, manifest: expect.any(String) })));
     expect(records.filter((row) => row.type === "session.turn-result").map((row) => row.data))
       .toEqual([{ session: ref, turn: 1, how: "failed", diagnostic: reason }]);
 
