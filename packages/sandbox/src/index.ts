@@ -45,7 +45,7 @@ export type {
   Skipped,
 } from "./access.ts";
 export { UNBOXED, confinementOf, nodeResolution } from "./confinement.ts";
-export type { AncestorProbe, Confinement } from "./confinement.ts";
+export type { AncestorProbe, BoxNeeds, Confinement } from "./confinement.ts";
 export { programPaths, realPlace, resolveProfile } from "./profile.ts";
 export type { BoxProfile, ProfileContext, ProfilePaths, ResolvedProfile } from "./profile.ts";
 export { srt } from "./srt.ts";

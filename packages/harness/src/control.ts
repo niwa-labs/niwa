@@ -9,7 +9,7 @@ import type { Timestamp } from "@niwa-labs/core";
 
 import type { SessionMode } from "./capabilities.ts";
 import type { Posture } from "./confinement.ts";
-import type { BoxRequest } from "@niwa-labs/sandbox";
+import type { BoxNeeds, BoxRequest } from "@niwa-labs/sandbox";
 import type { OptionBlocks } from "./options.ts";
 import type { SessionId } from "./reading.ts";
 import type { ReverseHandler } from "./reverse.ts";
@@ -99,6 +99,11 @@ export interface McpServerSpec {
    * Omit the list when the tools are unknown. An empty list names no tools.
    */
   readonly tools?: readonly string[];
+  /**
+   * What the server needs inside the session's box: the places it reads, the programs it runs.
+   * It is for niwa's planner, not for the harness: no dialect carries it.
+   */
+  readonly box?: BoxNeeds;
 }
 
 /**

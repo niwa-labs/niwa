@@ -382,3 +382,24 @@ test("a kind whose own sandbox would run inside the box is refused before anythi
     inner: "off", approval: "ask", enforcedBy: { reach: "box", approval: "harness" },
   });
 });
+
+test("the needs an MCP server declares join the box of a session that is given it, by origin and with no rule; a session given none gets none", async () => {
+  const dir = await workdir();
+  const needed = join(dir, "mcp-client");
+  await mkdir(needed);
+  const control = new Recording(true);
+  const host = await served([{ instance: instance("rec"), control }], {
+    niwaMcp: { command: "bun", args: ["mcp"], box: { read: [needed] } },
+  });
+  undo.push(useSandbox("srt", passthrough("srt")));
+  await host.call(START, { harness: "rec", prompt: "go", cwd: dir, visible: { actions: ["session.start"] } });
+  await host.call(START, { harness: "rec", prompt: "go", cwd: dir });
+
+  const rows = await host.records.read({ types: [SessionBoxManifest.name] });
+  expect(rows).toHaveLength(2);
+  const [given, plain] = rows.map((row) => SessionBoxManifest.schema.parse(row.data));
+  expect(given?.paths).toContainEqual({ path: needed, mode: "read", from: "mcp:niwa" });
+  expect(given?.rules).toEqual([]);
+  expect(control.starts[0]?.servers?.[0]?.box).toEqual({ read: [needed] });
+  expect(plain?.paths.some((need) => need.from === "mcp:niwa")).toBe(false);
+});

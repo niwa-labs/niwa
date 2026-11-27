@@ -76,6 +76,7 @@ import {
   InputPossiblySent,
   failureStderr,
   blocksOf,
+  mcpBoxNeeds,
   modeOf,
   outcomeOf,
   requireAbility,
@@ -110,7 +111,7 @@ import type {
   VisibleActions,
 } from "@niwa-labs/harness";
 import { BoxRefused, PLAIN_CHILD_RULE, UNBOXED, admit, boxManifest, confinementOf, onBoxManifest, requireSandbox, sandbox as sandboxHost, sandboxOf } from "@niwa-labs/sandbox";
-import type { BoxAccess, BoxAccessInput, BoxPlan, BoxRequest, Confinement, SandboxHost, SessionBoxInput } from "@niwa-labs/sandbox";
+import type { BoxAccess, BoxAccessInput, BoxNeeds, BoxPlan, BoxRequest, Confinement, SandboxHost, SessionBoxInput } from "@niwa-labs/sandbox";
 import { RequestCreated, requestOpen } from "@niwa-labs/requests/records";
 
 import { heldRule, inheritedLaunch, isLaunchRule, toolsOfGrant, toolsOfSession } from "./box.ts";
@@ -292,6 +293,11 @@ export interface NiwaMcp {
   readonly command: string;
   /** The arguments of the program. */
   readonly args: readonly string[];
+  /**
+   * What the server reads and runs inside a session's box (the client it is started from). Niwa's
+   * own server is trusted: its needs join the box as they are, with no rule of a grant.
+   */
+  readonly box?: BoxNeeds;
 }
 
 /** The name the niwa MCP server is known by in a session. */
@@ -384,28 +390,32 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
    * The server is given a mark (`NIWA_SESSION_MARK`): the pairing of the mark with the session is
    * written once the session is named, so the server can ask what the session it serves is asked.
    */
-  const serversOf = (
-    actions: readonly string[],
-    mark: string,
-    token: Token,
-  ): readonly McpServerSpec[] | undefined => {
-    if (actions.length === 0) return undefined;
+  const niwaServer = (actions: readonly string[], env: Readonly<Record<string, string>>): McpServerSpec => {
     if (options.niwaMcp === undefined) {
       throw new SessionRefusal(
         "no-niwa-mcp",
         "the session may see niwa actions, but no niwa MCP server was given to start it",
       );
     }
-    return [
-      {
-        name: NIWA_MCP_NAME,
-        command: options.niwaMcp.command,
-        args: options.niwaMcp.args,
-        env: { NIWA_VISIBLE: actions.join(","), NIWA_SESSION_MARK: mark, [TOKEN_ENV]: token },
-        tools: actions.map(toolNameOf),
-      },
-    ];
+    return {
+      name: NIWA_MCP_NAME,
+      command: options.niwaMcp.command,
+      args: options.niwaMcp.args,
+      env,
+      tools: actions.map(toolNameOf),
+      ...(options.niwaMcp.box === undefined ? {} : { box: options.niwaMcp.box }),
+    };
   };
+  const serversOf = (
+    actions: readonly string[],
+    mark: string,
+    token: Token,
+  ): readonly McpServerSpec[] | undefined => {
+    if (actions.length === 0) return undefined;
+    return [niwaServer(actions, { NIWA_VISIBLE: actions.join(","), NIWA_SESSION_MARK: mark, [TOKEN_ENV]: token })];
+  };
+  /** What the servers a session is given need in its box, by server (`mcp:niwa`): none when it is given none. */
+  const serverNeedsOf = (actions: readonly string[]) => actions.length === 0 ? [] : mcpBoxNeeds([niwaServer(actions, {})]);
 
   /**
    * What a harness names the tools of niwa's own server (`mcp__<server>__<tool>`), for a session that is given the
@@ -1035,9 +1045,10 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
      * box that cannot be had stops the start with every reason: this runs before a mark, a token
      * or a process exists.
      */
-    const launchFor = async (rules: Grant, cwd: string | undefined, harness: string, request: SessionBoxInput | undefined, caller: Caller, defaults: BoxAccessInput | BoxAccess = boxDefault, mode?: SessionMode): Promise<Launch> => {
+    const launchFor = async (rules: Grant, cwd: string | undefined, harness: string, request: SessionBoxInput | undefined, caller: Caller, defaults: BoxAccessInput | BoxAccess = boxDefault, mode?: SessionMode, actions: readonly string[] = []): Promise<Launch> => {
       const tools = toolsOfGrant(rules);
       if (request === false) return { tools, posture: postureOf(harness, mode, UNBOXED) };
+      const needs = serverNeedsOf(actions);
       const adapter = sandboxOf(boxes.adapter ?? "srt");
       const temp = realpathSync(mkdtempSync(join(tmpdir(), "niwa-box-")));
       const rights = api.rights(caller);
@@ -1050,6 +1061,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           request,
           holdsRule: (needed) => heldRule(rights, needed) !== undefined,
           owner: harness,
+          needs,
           sessionTemp: temp,
           writes: [{ path: temp, from: "temp" }],
           closed: [...closedPlacesOf(api.home()), api.secrets.dir].map((path) => ({ path, from: "niwa" })),
@@ -1672,7 +1684,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const cwd = worktree?.path ?? input.cwd ?? parent?.cwd;
       const parentBox = parent?.box;
       const defaults = parent?.run !== undefined ? parent.boxAccess : parentBox && parentBox.only !== undefined ? parentBox : undefined;
-      let launch = await launchFor(rules, cwd, input.harness, input.box, ctx.caller, defaults, input.mode);
+      let launch = await launchFor(rules, cwd, input.harness, input.box, ctx.caller, defaults, input.mode, visible.actions);
       // The mode asked for, within the allow-list of the grant: what the grant adds is held too.
       const toolRequest = parent?.tools === "niwa-only" ? "niwa-only" :
         toolsOfSession(input.tools, typeof parent?.tools === "object" ? parent.tools : undefined);
@@ -1864,7 +1876,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             const inheritedBox = reuseGrant ? owned?.boxAccess : undefined;
             const request = owned?.box === false || !reuseGrant ? owned?.box : inheritedBox;
             if (launches) requirePlainChild(request, issuer);
-            let launch = launches ? await launchFor(rules, startedIn, id.harness, request, issuer, inheritedBox, owned?.mode) : undefined;
+            let launch = launches ? await launchFor(rules, startedIn, id.harness, request, issuer, inheritedBox, owned?.mode, visible.actions) : undefined;
             // A process launched again keeps the tools the session was started with, within its grant.
             const tools = launch === undefined ? undefined : toolsOfSession(startedOf(ref)?.tools, launch.tools);
             // Relaunch the same run-owned principal, including its current grant
@@ -2365,7 +2377,7 @@ ${message}`,
             };
             const visible = visibleFor(id.harness, callsOf(requested));
             const rules = grantOfSession(ctx.caller, requested, visible);
-            let launch = await launchFor(rules, cwd, id.harness, input.box, ctx.caller, undefined, source.mode);
+            let launch = await launchFor(rules, cwd, id.harness, input.box, ctx.caller, undefined, source.mode, visible.actions);
             const mark = randomUUID();
             const tools = toolsOfSession(source.tools, launch.tools);
             let contextPlan: PreparedContext | undefined;

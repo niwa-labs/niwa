@@ -45,6 +45,20 @@ export interface AncestorProbe {
 }
 
 /**
+ * What a launched program needs inside a box beyond its harness's profile: the places it reads and
+ * writes, the programs it runs, the hosts it reaches and the files it looks for up the tree. The
+ * planner takes them as the needs of whoever declared them, named by origin (`mcp:niwa`).
+ */
+export interface BoxNeeds {
+  readonly read?: readonly string[];
+  readonly write?: readonly string[];
+  /** Programs by name or absolute path: each is found, with its real path and its package. */
+  readonly programs?: readonly string[];
+  readonly net?: readonly string[];
+  readonly probes?: readonly AncestorProbe[];
+}
+
+/**
  * What Node reads walking up from `from` to find the scope of a module: the `package.json` that
  * exists, found but unreadable fails every import of the profile under it.
  */

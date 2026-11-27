@@ -24,7 +24,7 @@ import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
 import { z } from "zod";
 
-import type { AncestorProbe } from "./confinement.ts";
+import type { AncestorProbe, BoxNeeds } from "./confinement.ts";
 import { covers, homeExpanded, linkPlace, programPaths, realPlace, resolveProfile } from "./profile.ts";
 import type { BoxProfile, ResolvedProfile } from "./profile.ts";
 import { catalog } from "./profiles.ts";
@@ -153,6 +153,12 @@ export interface PlanInput {
   readonly owner?: string;
   /** Places the box writes whatever the request says, with where each came from. */
   readonly writes?: readonly { readonly path: string; readonly from: Origin }[];
+  /**
+   * What the launch itself brings along, by who declared it (`mcp:niwa`): a server it starts, an
+   * overlay it writes. The declarer is trusted by the host that gives it, so no rule of the
+   * grant is needed; each need is a place of the box, recorded with its origin.
+   */
+  readonly needs?: readonly { readonly origin: Origin; readonly needs: BoxNeeds }[];
   /** The private directory allocated for this launch and passed as its TMPDIR. */
   readonly sessionTemp?: string;
   /** Places closed to the box besides the profiles' and the built-in list (niwa's own). */
@@ -339,6 +345,15 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
       keychainRead = profile.keychainRead;
       addProfile(ownerOrigin, profile);
     }
+  }
+  // What the launch brings along: taken like a profile, whose paths no other profile may close.
+  for (const { origin, needs } of input.needs ?? []) {
+    addProfile(origin, profileOf(origin, ({ bin }) => ({
+      read: [...(needs.read ?? []), ...(needs.programs ?? []).flatMap((program) => bin(program))],
+      write: [...(needs.write ?? [])],
+      net: [...(needs.net ?? [])],
+      ...(needs.probes === undefined ? {} : { probes: needs.probes }),
+    })));
   }
   for (const name of taken) {
     const profile = known.get(name);
