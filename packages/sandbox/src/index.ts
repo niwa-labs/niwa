@@ -9,7 +9,7 @@
 export { BoxPathSchema, BoxSpecSchema, EnvNameSchema, LoopbackListenSchema, NetHostSchema, UnixSocketBindSchema, boxSpec } from "./spec.ts";
 export type { BoxPath, BoxSpec, BoxSpecInput, EnvName, ListenNeed, LoopbackListen, NetHost, UnixSocketBind } from "./spec.ts";
 export { BoxRefused, SandboxUnavailable, requireSandbox } from "./sandbox.ts";
-export type { BoxPolicy, BoxRefusal, LaunchedBox, Sandbox, SandboxClass, SandboxManifest, SandboxName } from "./sandbox.ts";
+export type { BoxPolicy, BoxRefusal, LaunchedBox, Reproduction, Sandbox, SandboxClass, SandboxManifest, SandboxName } from "./sandbox.ts";
 export {
   ALWAYS_CLOSED,
   AccessItemSchema,
@@ -44,6 +44,8 @@ export type {
   SandboxOptions,
   Skipped,
 } from "./access.ts";
+export { MAX_HINTS, DenialHintSchema, explain, denialHints, reproduce, shellLine, shellWord } from "./diagnose.ts";
+export type { BoxView, DenialHint } from "./diagnose.ts";
 export { UNBOXED, confinementOf, nodeResolution } from "./confinement.ts";
 export type { AncestorProbe, BoxNeeds, Confinement } from "./confinement.ts";
 export { programPaths, realPlace, resolveProfile } from "./profile.ts";
@@ -58,6 +60,7 @@ export {
   onBoxManifest,
   onSpawn,
   prepareBox,
+  recordedArgv,
   requireBox,
   sandboxOf,
   spawnAgent,

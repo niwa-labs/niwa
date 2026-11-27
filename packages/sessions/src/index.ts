@@ -110,8 +110,8 @@ import type {
   TurnFailure,
   VisibleActions,
 } from "@niwa-labs/harness";
-import { BoxRefused, PLAIN_CHILD_RULE, UNBOXED, admit, boxManifest, confinementOf, onBoxManifest, requireSandbox, sandbox as sandboxHost, sandboxOf } from "@niwa-labs/sandbox";
-import type { BoxAccess, BoxAccessInput, BoxNeeds, BoxPlan, BoxRequest, Confinement, SandboxHost, SessionBoxInput } from "@niwa-labs/sandbox";
+import { BoxRefused, PLAIN_CHILD_RULE, UNBOXED, admit, boxManifest, confinementOf, denialHints, onBoxManifest, requireSandbox, sandbox as sandboxHost, sandboxOf } from "@niwa-labs/sandbox";
+import type { BoxAccess, BoxAccessInput, BoxNeeds, BoxPlan, BoxRequest, BoxView, Confinement, DenialHint, SandboxHost, SessionBoxInput } from "@niwa-labs/sandbox";
 import { RequestCreated, requestOpen } from "@niwa-labs/requests/records";
 
 import { heldRule, inheritedLaunch, isLaunchRule, toolsOfGrant, toolsOfSession } from "./box.ts";
@@ -329,6 +329,9 @@ const FOLLOWER_WAIT_MS = 1_000;
 /** The least time between two `session.activity` records of one session. */
 const ACTIVITY_EVERY_MS = 5_000;
 
+/** How many launches' boxes are kept in memory for the explanation of a failed start. */
+const MAX_BOX_VIEWS = 64;
+
 /** How much of a message a harness sent that niwa does not know is kept in its record. */
 const UNKNOWN_RAW_CHARS = 16_384;
 
@@ -373,7 +376,10 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
   const followers = new Map<SessionControl, Set<Promise<void>>>();
   // The launches that are waiting for their box to be recorded, by mark: the funnel's manifest
   // listener is global, and a manifest is the business of the plugin that asked for that box.
-  const boxManifests = new Map<string, (made: SandboxManifestOf) => Promise<unknown>>();
+  const boxManifests = new Map<string, (made: SandboxManifestOf, argv: readonly string[] | undefined) => Promise<unknown>>();
+  // The box of each launch whose manifest is written, by mark: what a failed start is explained against.
+  // A start that fails takes its own; the few that are never taken (a resume that failed) are dropped oldest first.
+  const boxViews = new Map<string, BoxView>();
   // The host's sandbox: every installation's profile is given to it, so each is closed to every other box.
   const boxes = options.sandbox ?? sandboxHost();
   for (const binding of bindings) if (binding.profile !== undefined) boxes.install(binding.instance.id, binding.profile);
@@ -487,6 +493,20 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         return {};
       }
     };
+    /**
+     * The denials the words of a failure point at, explained against the box of the launch, and the
+     * mark of that box's manifest. Heuristic, so nothing here may fail the record it is for.
+     */
+    const diagnosis = (mark: string | undefined, view: BoxView | undefined, failure: unknown, said?: string): { hints?: DenialHint[]; manifest?: string } => {
+      if (mark === undefined || view === undefined) return {};
+      try {
+        const own = failure instanceof Error ? failure.message : typeof failure === "string" ? failure : "";
+        const hints = denialHints(view, [failureStderr(failure), own, said].filter((text) => text !== undefined && text !== "").join("\n"));
+        return { manifest: mark, ...(hints.length === 0 ? {} : { hints }) };
+      } catch {
+        return {};
+      }
+    };
     const reverse = installReverse(api);
     const sessionIds = new IdIndex("session", () => sessionIdsOf(api.journal?.()));
     const caps = new HarnessCaps(options.caps ?? {}, {
@@ -575,7 +595,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const stop = onBoxManifest(async (made) => {
         const write = made.mark === undefined ? undefined : boxManifests.get(made.mark);
         if (made.mark === undefined || write === undefined) return;
-        await write(made.manifest);
+        await write(made.manifest, made.argv);
       });
       return async () => stop();
     });
@@ -710,7 +730,10 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 const diagnostic = event.kind === "turn-ended" && (how === "failed" || how === "unknown")
                   ? event.diagnostic : undefined;
                 const stderr = event.kind === "turn-ended" && (how === "failed" || how === "unknown") ? keptStderr(event) : {};
-                const data = { session: ref, turn, how, ...(diagnostic === undefined ? {} : { diagnostic }), ...stderr } as const;
+                const explained = event.kind === "turn-ended" && (how === "failed" || how === "unknown")
+                  ? (() => { const boxed = boxOfSession(ref); return diagnosis(boxed?.mark, boxed?.view, event, diagnostic); })()
+                  : {};
+                const data = { session: ref, turn, how, ...(diagnostic === undefined ? {} : { diagnostic }), ...stderr, ...explained } as const;
                 if (tracked !== undefined) {
                   let answer: string | undefined;
                   if (event.kind === "turn-ended" && how === "completed") {
@@ -1109,12 +1132,23 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     const recording = async <T>(mark: string, harness: string, launch: Launch | undefined, ctx: ActionContext, work: () => Promise<T>): Promise<T> => {
       const boxed = launch?.boxed;
       if (boxed === undefined) return await work();
-      boxManifests.set(mark, (made) => ctx.emit(SessionBoxManifest, {
-        mark, harness, ...boxManifest(boxed.plan, boxed.rules, made),
-        posture: { inner: boxed.posture.inner, approval: boxed.posture.approval, enforcedBy: boxed.posture.enforcedBy },
-      }));
+      boxManifests.set(mark, async (made, argv) => {
+        const recorded = {
+          mark, harness, ...boxManifest(boxed.plan, boxed.rules, made),
+          ...(argv === undefined ? {} : { argv: [...argv] }),
+          posture: { inner: boxed.posture.inner, approval: boxed.posture.approval, enforcedBy: boxed.posture.enforcedBy },
+        };
+        await ctx.emit(SessionBoxManifest, recorded);
+        boxViews.set(mark, recorded);
+        for (const old of boxViews.keys()) {
+          if (boxViews.size <= MAX_BOX_VIEWS) break;
+          boxViews.delete(old);
+        }
+      });
       try {
-        return await work();
+        const done = await work();
+        boxViews.delete(mark);
+        return done;
       } finally {
         boxManifests.delete(mark);
       }
@@ -1491,6 +1525,26 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         })
         .at(-1);
 
+    /** The box a session was last launched in: its mark and what its manifest says of the box. */
+    const boxOfSession = (ref: SessionRef): { mark: string; view: BoxView } | undefined => {
+      try {
+        const journal = api.journal?.();
+        if (journal === undefined) return undefined;
+        const mark = journal.find({ type: SessionMarked.name, field: "session", equals: ref }).flatMap((stored) => {
+          const parsed = SessionMarked.schema.safeParse(stored.data);
+          return parsed.success ? [parsed.data.mark] : [];
+        }).at(-1);
+        if (mark === undefined) return undefined;
+        const view = journal.find({ type: SessionBoxManifest.name, field: "mark", equals: mark }).flatMap((stored) => {
+          const parsed = SessionBoxManifest.schema.safeParse(stored.data);
+          return parsed.success ? [parsed.data] : [];
+        }).at(-1);
+        return view === undefined ? undefined : { mark, view };
+      } catch {
+        return undefined;
+      }
+    };
+
     /**
      * What a session was last launched with, from the journal: the request its grant answered
      * and the cwd its box was made for (the box's own, else the one it started in). Nothing is recorded for a session niwa did not launch.
@@ -1765,7 +1819,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         slot.release();
         // Nothing reached the harness: the reservation is let go, and a retry asks again.
         // Either way the reason is journaled, with the harness's stderr as an artifact, so it is never lost.
-        const failed = { operation, reason: error instanceof Error ? error.message : String(error), ...keptStderr(error) };
+        const view = boxViews.get(mark);
+        boxViews.delete(mark);
+        const failed = { operation, reason: error instanceof Error ? error.message : String(error), ...keptStderr(error), ...diagnosis(mark, view, error) };
         await ctx.emit(effectPossibleAfter(error) ? SessionStartFailed : SessionStartUnsent, failed);
         throw error;
       });
@@ -2807,6 +2863,8 @@ export {
   SessionEnded,
   SessionMarked,
   SessionModel,
+  SessionStartFailed,
+  SessionStartUnsent,
   SessionStarted,
   SessionTurnEnded,
   SessionTurnResult,

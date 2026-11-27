@@ -104,6 +104,28 @@ export interface BoxRecord {
   /** The spec, with the environment the process is started with. */
   readonly spec: BoxSpec;
   readonly manifest: SandboxManifest;
+  /** The command the box runs, as the launch gave it: bounded, and with the credentials of its environment left out. */
+  readonly argv: readonly string[];
+}
+
+const ARGV_WORDS = 64;
+const ARGV_WORD_LENGTH = 400;
+const SECRET_LENGTH = 8;
+/** The variables whose values are credentials: the session's own token (`NIWA_ID`) and what looks like a key. */
+const SECRET_NAME = /^NIWA_ID$|TOKEN|KEY|SECRET|PASSWORD|PASSWD|AUTH|CREDENTIAL/i;
+
+/**
+ * The argv of a launch as the journal may keep it: a word that holds the value of a credential in
+ * the launch's own environment (a token, a key) has it replaced by the variable's name, and a long
+ * word is cut. Enough to rerun the command by hand; a secret the launch passes some other way is not found.
+ */
+export function recordedArgv(argv: readonly string[], env: Readonly<Record<string, string>> = {}): string[] {
+  const secrets = Object.entries(env).filter(([name, value]) => SECRET_NAME.test(name) && value.length >= SECRET_LENGTH);
+  return argv.slice(0, ARGV_WORDS).map((word) => {
+    let kept = word;
+    for (const [name, value] of secrets) kept = kept.replaceAll(value, `<${name}>`);
+    return kept.length <= ARGV_WORD_LENGTH ? kept : `${kept.slice(0, ARGV_WORD_LENGTH)}...`;
+  });
 }
 
 const spawnListeners = new Set<(event: SpawnEvent) => void>();
@@ -418,6 +440,7 @@ async function admitBox(launch: AgentLaunch, request: BoxRequest, probeAfterMani
     sandbox: sandbox.name,
     spec,
     manifest,
+    argv: recordedArgv(argvOf(launch), launch.env),
   };
   for (const listener of boxListeners) await listener(record);
   return { sandbox, spec };
