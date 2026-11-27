@@ -32,7 +32,8 @@ export const AskInput = z.object({
   from: Address.optional(),
   /**
    * For a caller in this process: the zod schema of the value of a form. While the ask waits it
-   * checks the value whole, refinements included; it is never written.
+   * checks the value whole, refinements included; it is never written. Outside an invocation the
+   * ask does not wait: the caller that waits itself holds the check until it calls `releaseAnswerCheck`.
    */
   check: z.custom<z.ZodType<unknown>>((value) => value instanceof z.core.$ZodType).optional(),
 });

@@ -2653,6 +2653,8 @@ ${message}`,
             to: { kind: "session", harness: id.harness, id: id.native },
             prompt: input.prompt,
             schema,
+            // Called directly (from MCP) there is no invocation to suspend: wait here.
+            wait: { journal: () => api.journal?.(), untilCommit: (ms, signal) => api.untilCommit(ms, signal) },
           });
           return { value };
         },
