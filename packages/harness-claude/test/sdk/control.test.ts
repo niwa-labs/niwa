@@ -528,3 +528,38 @@ test("a question over a session this side never held is refused before any query
     await restarted.dispose();
   }
 });
+
+test("a boxed posture pins the program's sandbox off in the options of every query of the session, and an unboxed launch sets none", async () => {
+  const boxed = (approval: "ask" | "edits-auto" | "never") => ({
+    inner: "off" as const,
+    approval,
+    launch: {},
+    enforcedBy: { reach: "box" as const, approval: "harness" as const },
+  });
+  const fake = fakeSdkQuery();
+  const control = new ClaudeSdkControl({ harness: harnessId("claude-sdk-fake"), query: fake.query });
+  try {
+    // The approval stays the mode's permission mode: boxed or not, ask is default.
+    const { session: id } = await control.start({ prompt: promptFromText("one"), mode: "ask", posture: boxed("ask") });
+    expect(fake.asked().at(-1)).toMatchObject({ sandbox: { enabled: false }, permissionMode: "default" });
+    // A question over the session is a query of the session.
+    await control.ask(id, { schema: z.string(), prompt: promptFromText("word?") });
+    expect(fake.asked().at(-1)?.sandbox).toEqual({ enabled: false });
+    // A process launched again is given the posture its resume names.
+    await control.dispose();
+    const again = new ClaudeSdkControl({ harness: harnessId("claude-sdk-fake"), query: fake.query });
+    await again.resume(id, { mode: "auto", prompt: promptFromText("two"), posture: boxed("edits-auto") });
+    expect(fake.asked().at(-1)).toMatchObject({ resume: id.native, sandbox: { enabled: false }, permissionMode: "auto" });
+    await again.dispose();
+
+    const plain = new ClaudeSdkControl({ harness: harnessId("claude-sdk-fake"), query: fake.query });
+    await plain.start({ prompt: promptFromText("three"), mode: "ask" });
+    expect(fake.asked().at(-1)?.sandbox).toBeUndefined();
+    expect(fake.asked().at(-1)?.settings).toBeUndefined();
+    await plain.start({ prompt: promptFromText("four"), mode: "ask", posture: { ...boxed("ask"), inner: "none" } });
+    expect(fake.asked().at(-1)?.sandbox).toBeUndefined();
+    await plain.dispose();
+  } finally {
+    await control.dispose();
+  }
+});
