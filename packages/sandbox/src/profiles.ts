@@ -136,7 +136,8 @@ export const python: BoxProfile = ({ home, env, bin }) => ({
 
 /** uv: the programs, its configuration, the Pythons it installs and its cache. */
 export const uv: BoxProfile = ({ home, env, bin }) => ({
-  read: [...bin("uv"), ...bin("uvx"), `${xdgConfig(home, env)}/uv`],
+  read: [...bin("uv"), ...bin("uvx")],
+  config: [`${xdgConfig(home, env)}/uv`],
   write: [env["UV_CACHE_DIR"] ?? `${xdgCache(home, env)}/uv`, env["UV_PYTHON_INSTALL_DIR"] ?? `${xdgData(home, env)}/uv`],
 });
 

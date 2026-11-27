@@ -447,7 +447,6 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
         read: [...new Set(given.read.map(place))],
         config: [...new Set(given.config.map(place))],
         write: [...new Set(given.write.map(place))],
-        runtimeWrites: [...new Set(given.runtimeWrites.map((path) => realPlace(path, home)))],
         programs: [...new Set(given.programs.flatMap((path) => [place(path), path]))],
       };
       resolved.set(name, found);
@@ -565,7 +564,6 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
     for (const path of profile.read) paths.push({ path, mode: "read", from });
     for (const path of profile.config) paths.push({ path, mode: "read", from });
     for (const path of profile.write) paths.push({ path, mode: "write", from });
-    for (const path of profile.runtimeWrites) paths.push({ path, mode: "write", from });
     for (const path of profile.programs) if (!profile.read.includes(path)) paths.push({ path, mode: "read", from });
     for (const host of profile.net) {
       if (input.network) net.push({ host, from });
@@ -716,8 +714,6 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
       const builtin = profileOf(`builtin:${name}`, registry.builtins[name] ?? profile);
       if (!builtin.sensitive) for (const path of builtin.read) if (!builtin.write.some((written) => covers(written, path))) paths.push({ path, mode: "read", from });
       for (const path of of.programs) paths.push({ path, mode: "read", from });
-      // The one write of the toolchains: what a version manager's shim needs to start (proto's scratch directory and cache).
-      for (const path of of.runtimeWrites) paths.push({ path, mode: "write", from });
     }
     for (const place of toolchains(env, home, [...known.keys()])) {
       const inside = closedAt(place.path);

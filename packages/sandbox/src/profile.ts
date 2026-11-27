@@ -90,8 +90,6 @@ export type HostProfile = ProfilePaths | ((context: ProfileContext, base: Profil
 
 /** A profile resolved on a machine: every path absolute, and the paths that are programs told apart. */
 export interface ResolvedProfile {
-  /** What a version manager's shim writes to run the programs the profile found (proto's temp and cache). */
-  readonly runtimeWrites: readonly string[];
   /** The token-bearing configuration: read by whoever takes the profile, never by the toolchains alone. */
   readonly config: readonly string[];
   /** The names of the profiles this one uses, not yet expanded. */
@@ -219,27 +217,6 @@ function managerPaths(name: string, found: string, real: string, env: Env, home:
 }
 
 /**
- * What a manager's shim writes when it runs: proto creates its `temp` and fills its `cache` on every
- * run, and fails without them; its plugins are WebAssembly that wasmtime compiles into a cache of its own.
- * Scratch and caches: the compiled cache is code a later run loads, so this is a poisoning risk the
- * toolchains accept for proto only.
- */
-export function managerWrites(name: string, env: Env, home: string): string[] {
-  const found = isAbsolute(name) ? name : Bun.which(name, { PATH: env["PATH"] ?? "" });
-  if (found === null) return [];
-  const root = env["PROTO_HOME"] || join(home, ".proto");
-  let real = found;
-  try {
-    real = realpathSync(found);
-  } catch {
-    return [];
-  }
-  return [found, real].some((path) => [join(root, "shims"), join(root, "bin")].some((dir) => path.startsWith(dir + sep)))
-    ? [join(root, "temp"), join(root, "cache"), join(home, "Library", "Caches", "BytecodeAlliance.wasmtime"), join(env["XDG_CACHE_HOME"] || join(home, ".cache"), "wasmtime")]
-    : [];
-}
-
-/**
  * A program on the PATH of `env`, or a program, runtime or installed package given by its absolute
  * path: where it is, its real path, its package, and the store of the version manager that shims
  * it (proto, asdf, mise, volta, pyenv; rustup for cargo and rustc). Nothing when it is not there.
@@ -274,14 +251,12 @@ export function resolveProfile(
   options: { readonly strict?: boolean } = {},
 ): ResolvedProfile {
   const programs: string[] = [];
-  const runtimeWrites: string[] = [];
   const context: ProfileContext = {
     home: machine.home,
     env: machine.env,
     bin(name) {
       const paths = programPaths(name, machine.env, machine.home);
       programs.push(...paths);
-      runtimeWrites.push(...managerWrites(name, machine.env, machine.home));
       return paths;
     },
   };
@@ -311,7 +286,6 @@ export function resolveProfile(
     read: checked(paths.read, machine.home, of),
     config: checked(paths.config, machine.home, of),
     write: checked(paths.write, machine.home, of),
-    runtimeWrites: [...new Set(runtimeWrites)],
     net: [...(paths.net ?? [])],
     ...(listen.data === undefined ? {} : { listen: listen.data }),
     ...(bind.data === undefined ? {} : {

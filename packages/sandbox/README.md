@@ -45,11 +45,9 @@ socket bind requests.
   `host.sources()` says whether a profile is `built-in`, `host` or `host-override`.
 - `ctx.bin(name)` also reaches what the shim of a version manager reads: proto's tools (by their own names, npm and
   pnpm apart from node), plugins, `bin`, `shims` and `~/.prototools`; asdf's plugin; mise's configuration; pyenv's
-  libexec and plugins; and the home of rustup for `cargo`/`rustc`. A proto shim also needs proto's `temp` and
-  `cache` and wasmtime's cache written, which the toolchains grant (the one write they give, a poisoning risk of
-  its own). Nothing grants a store for writing. Checked under `nono` on macOS: a proto shim still fails there
-  (its WebAssembly plugin load is refused with EPERM), while the real binary it points to runs; put the real
-  directory first on PATH, or override the tool's profile as an owner's host does.
+  libexec and plugins; and the home of rustup for `cargo`/`rustc`. Nothing grants a store for writing. Checked under `nono` on macOS: a proto shim fails there (it needs its own
+  scratch directory and caches written, and its WebAssembly plugin load is refused with EPERM even then), while the real
+  binary it points to runs; put the real directory first on PATH, or override the tool's profile as an owner's host does.
 - The plan records `closure` (the profiles each requested name resolved to), kept in the manifest, so an audit shows
   what a grant by name gave when a host redefines a profile.
 - Profiles **compose** through `use`: it names other profiles (the catalog's, the host's, `"project"`,

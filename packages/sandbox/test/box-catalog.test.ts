@@ -151,6 +151,7 @@ test("the tools follow their environment variables, with defaults under the home
   expect(resolve("python").read).toContain(at("bin", "python3"));
   expect(resolve("python").config).toEqual(["/home/u/.config/pip", "/home/u/Library/Application Support/pip", "/home/u/.pip"]);
   expect(resolve("pnpm").config).toEqual(["/home/u/Library/Preferences/pnpm", "/home/u/.config/pnpm"]);
+  expect(resolve("uv").config).toEqual(["/home/u/.config/uv"]);
   expect(resolve("yarn").config).toEqual(["/home/u/.yarnrc"]);
   expect(resolve("bun").config).toEqual(["/home/u/.bunfig.toml"]);
   expect(resolve("cargo", { CARGO_HOME: "/cg" }).config).toEqual(["/cg/config.toml", "/cg/config"]);
