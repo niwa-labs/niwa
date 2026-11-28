@@ -29,7 +29,7 @@ import { BoxRefused, SandboxUnavailable, socketBindRefusals } from "./sandbox.ts
 import type { BoxSpec } from "./spec.ts";
 import { boxSpec } from "./spec.ts";
 import { anchoredSpec } from "./paths.ts";
-import { SYSTEM_PATH, probe, proxyCommand, spawnBox } from "./spawn.ts";
+import { SYSTEM_PATH, insideBox, probe, proxyCommand, spawnBox } from "./spawn.ts";
 
 /** A path with a leading `~` made the home directory, and otherwise as it is spelled. */
 function homeExpanded(path: string): string {
@@ -375,6 +375,19 @@ export function nono(options: NonoOptions = {}): Sandbox<NonoManifest> {
     name: "nono",
     class: "process",
     manifest,
+    reproduce(spec, argv, dir) {
+      if (!binary) throw new SandboxUnavailable("nono", "the nono binary is not on PATH");
+      const config = manifest(spec);
+      const path = join(dir, "profile.json");
+      const guest = { cwd: config.cwd, env: config.env, keychain: config.policy.keychainRead !== undefined };
+      const stage = insideBox("nono", launcherEnv(), guest, proxyCommand(spec.net, argv));
+      return {
+        argv: [binary, "run", "--profile", path, ...config.flags, "--", ...stage.command],
+        env: { ...launcherEnv(), ...stage.carried },
+        cwd: TRUSTED_DIRECTORY,
+        files: [{ path, content: JSON.stringify(config.profile) }],
+      };
+    },
     available() {
       probed ??= (async () => {
         if (!binary) return false;

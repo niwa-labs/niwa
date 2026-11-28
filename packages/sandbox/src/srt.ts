@@ -22,7 +22,7 @@ import type { BoxRefusal } from "./sandbox.ts";
 import type { BoxSpec } from "./spec.ts";
 import { boxSpec } from "./spec.ts";
 import { anchoredSpec } from "./paths.ts";
-import { SYSTEM_PATH, probe, proxyCommand, spawnBox } from "./spawn.ts";
+import { SYSTEM_PATH, insideBox, probe, proxyCommand, spawnBox } from "./spawn.ts";
 
 /**
  * A path as srt is to read it: the name and nothing else. A plain string is also a pattern wherever
@@ -163,6 +163,17 @@ export function srt(options: SrtOptions = {}): Sandbox<SrtManifest> {
     name: "srt",
     class: "process",
     manifest,
+    reproduce(spec, argv, dir) {
+      const config = manifest(spec);
+      const path = join(dir, "settings.json");
+      const stage = insideBox("srt", LAUNCHER_ENV, { cwd: config.cwd, env: config.env }, proxyCommand(spec.net, argv));
+      return {
+        argv: [...wrapped(path), ...stage.command],
+        env: { ...LAUNCHER_ENV, ...stage.carried },
+        cwd: dir,
+        files: [{ path, content: JSON.stringify(config.settings) }],
+      };
+    },
     available() {
       probed ??= (async () => {
         if (!command) return false;

@@ -125,7 +125,12 @@ export function minimaxKind(spec: MinimaxKindSpec) {
         const distribution = spec.lineage === "fork" && launcher[0] !== undefined && versioned === undefined
           ? distributionPrograms(launcher[0], context)
           : [];
-        return { read: [...launcher, ...(versioned ?? [...distribution, ...context.bin("node")])], write: [options.home] };
+        // A versioned distribution carries its own runtime; any other runs on the `node` profile.
+        return {
+          ...(versioned === undefined ? { use: ["node"] } : {}),
+          read: [...launcher, ...(versioned ?? distribution)],
+          write: [options.home],
+        };
       },
     },
     bind: (options) => ({

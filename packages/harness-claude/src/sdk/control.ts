@@ -58,6 +58,7 @@ import type {
 } from "@niwa-labs/harness";
 import { LIVE_PROCESS_REFUSAL, requireBox, spawnAgentNow } from "@niwa-labs/sandbox";
 
+import { sandboxOptionOf } from "../confinement.ts";
 import { localClaude } from "../code/control.ts";
 import { claudeHomeEnv, claudePrivateEnv, claudeTempEnv } from "../code/needs.ts";
 import type { ClaudeBoxedApiKey } from "../code/needs.ts";
@@ -74,7 +75,7 @@ import { MessageStream } from "./stream.ts";
  * its box, its servers, its directory, its tool switches and its effort. A question over the
  * session and a process launched again are given the same.
  */
-type ProcessPlan = Pick<StartOptions, "systemAppend" | "env" | "tools" | "box" | "reverse" | "servers" | "cwd" | "visible"> & {
+type ProcessPlan = Pick<StartOptions, "systemAppend" | "env" | "tools" | "box" | "reverse" | "servers" | "cwd" | "visible" | "posture"> & {
   readonly mode: SessionMode;
   readonly claude: ClaudeOptions;
   readonly effort: string | undefined;
@@ -540,6 +541,7 @@ export class ClaudeSdkControl implements SessionControl {
       servers: options.servers,
       cwd: options.cwd,
       visible: options.visible,
+      posture: options.posture,
       effort,
       mode,
       claude: { ...this.#claude, ...claudeBlockOf(options.blocks) },
@@ -832,6 +834,8 @@ export class ClaudeSdkControl implements SessionControl {
         ? {}
         : { disallowedTools: [...plan.visible.disabledTools] }),
     };
+    // In a box the box is the confinement: the program's own sandbox is pinned off, nothing else of its settings.
+    Object.assign(options, sandboxOptionOf(plan.posture));
     options.permissionMode = PERMISSION_MODES[plan.mode];
     if (plan.mode === "full") options.allowDangerouslySkipPermissions = true;
     return options;
@@ -1044,6 +1048,7 @@ export class ClaudeSdkControl implements SessionControl {
       servers: options?.servers,
       cwd: options?.cwd ?? before?.cwd,
       visible: visible ?? before?.visible,
+      posture: options?.posture,
       effort: before?.effort ?? this.#effort,
       mode: modeOf(options?.mode, this.#mode, CLAUDE_SDK_LAUNCH),
       claude: { ...(before?.claude ?? this.#claude), ...claudeBlockOf(options?.blocks) },

@@ -12,8 +12,9 @@
  * receipts of the turns and the outcome of a turn, and never reads the journal itself.
  *
  * What the bridge does not serve is named rather than emulated: reading the history, inserting a
- * prompt, a native `session.ask`, a native structured answer, the choice of an effort level and a
- * hold on the tool set are all unsupported.
+ * prompt, a native structured answer, the choice of an effort level and a hold on the tool set are
+ * all unsupported. A question is still asked: with no structured output of its own, a session is
+ * asked by a request and answers through niwa's `submit-answer` action, as pi's does.
  *
  * The compatibility of an installation is settled by the handshake, not by a version: the version
  * of the CLI and the version of the protocol are two different things, and only the handshake says
@@ -23,11 +24,14 @@
 import { ADMITTED, NO_INSERT, NoOptions, UNSUPPORTED, defineHarnessKind, harnessId, kindOptions } from "@niwa-labs/harness";
 import type { HarnessBinding, InstanceOptions, KindCapabilities, LaunchCapabilities, SideCapabilities } from "@niwa-labs/harness";
 
-import { DEEPSEEK_LAUNCH, deepseekControl, deepseekProgram } from "./control.ts";
+import { deepseekConfinement } from "./confinement.ts";
+import { DEEPSEEK_LAUNCH, DEEPSEEK_MODES, DEEPSEEK_TOOLS, deepseekControl, deepseekProgram } from "./control.ts";
 import type { DeepSeekControlOptions, DeepSeekSessionControl } from "./control.ts";
 import { DSH_BIN_ENV, DSH_HOME_ENV, deepseekProfile, dshHome } from "./profile.ts";
+import { DEEPSEEK_ACP_ARGS } from "./protocol.ts";
 
-export { DEEPSEEK_LAUNCH, deepseekControl } from "./control.ts";
+export { boxedPosture, deepseekConfinement } from "./confinement.ts";
+export { DEEPSEEK_LAUNCH, DEEPSEEK_MODES, deepseekControl } from "./control.ts";
 export type { DeepSeekControlOptions, DeepSeekSessionControl } from "./control.ts";
 
 export {
@@ -44,34 +48,31 @@ export {
 export const DSH_BINARY = "dsh";
 
 /**
- * The working modes a DeepSeek session can be started in.
+ * DeepSeek provides direct session control over ACP.
  *
- * `ask` is the only one: the harness of DeepSeek pins its own sandbox mode and its own approval
- * policy (`DSH_PERMISSION_MODE`), and the mode of a session is not a parameter its ACP bridge
- * takes. The modes of niwa that mean "work freely" and "full access" are therefore refused by
- * name, before a session is started.
+ * `ask` is declared and `structuredOutput` is not: a turn ends with a stop reason, never with a value
+ * that passed a schema, so niwa asks a session by a request, and the session answers it through the
+ * `submit-answer` action of the niwa MCP server it is given.
  */
-export const DEEPSEEK_MODES = ["ask"] as const;
-
-/** DeepSeek provides direct session control over ACP. */
 export const deepseekSides: SideCapabilities = {
   control: {
     start: true,
     resume: true,
     send: true,
     interrupt: true,
-    ask: false,
+    ask: true,
     structuredOutput: false,
     launch: DEEPSEEK_LAUNCH,
-    tools: { niwaOnly: false, allow: false },
+    tools: DEEPSEEK_TOOLS,
   },
 };
 
 /**
  * What the kind declares it can serve.
  *
- * Every ability is admitted: the bridge of the harness serves it, as its own sources say, and no
- * broader installation and approval matrix has been verified.
+ * What the bridge of the harness serves is admitted, as its own sources say: start, resume, send,
+ * interrupt, ask (through `submit-answer`) and the choice of a model. Nothing is verified live, and
+ * no broader installation and approval matrix has been verified. The rest is declared unsupported.
  */
 export const DEEPSEEK_CAPABILITIES: KindCapabilities = {
   reading: { list: UNSUPPORTED, read: UNSUPPORTED, watch: UNSUPPORTED },
@@ -80,9 +81,9 @@ export const DEEPSEEK_CAPABILITIES: KindCapabilities = {
     resume: ADMITTED,
     send: ADMITTED,
     interrupt: ADMITTED,
-    ask: UNSUPPORTED,
+    ask: ADMITTED,
     structuredOutput: UNSUPPORTED,
-    launch: { model: ADMITTED, effort: [], modes: [...DEEPSEEK_MODES] },
+    launch: { model: ADMITTED, effort: DEEPSEEK_LAUNCH.effort, modes: DEEPSEEK_LAUNCH.modes },
     tools: { niwaOnly: UNSUPPORTED, allow: UNSUPPORTED },
   },
   insert: NO_INSERT,
@@ -144,6 +145,8 @@ export const deepseekKind = defineHarnessKind<DeepSeekInstanceOptions>({
     status: "admitted",
     of: (options) => deepseekProfile(dshHome(options.home), deepseekProgram(options, options.control)[0]),
   },
+  // Always sandboxed by itself; boxed, an overlay turns that off and the box confines it.
+  confinement: deepseekConfinement,
   bind: (options) => ({
     control: deepseekControl({
       id: harnessId(options.id),
@@ -159,7 +162,7 @@ export function deepseek(options: DeepSeekOptions = {}): HarnessBinding {
   const { binary, ...rest } = options;
   const id = options.id ?? "deepseek";
   if (typeof binary === "string") {
-    return deepseekKind.bind({ ...rest, id, control: { ...rest.control, program: [binary, "--profile", "acp"] } });
+    return deepseekKind.bind({ ...rest, id, control: { ...rest.control, program: [binary, ...DEEPSEEK_ACP_ARGS] } });
   }
   return deepseekKind.bind({ ...rest, id, binary });
 }

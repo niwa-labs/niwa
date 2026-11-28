@@ -4,18 +4,36 @@
  * A profile is the places a program reads, writes and reaches. It is a plain object, or a
  * function of the machine it is resolved on (`home`, the environment, and `bin` to find a
  * program). It says nothing of what its paths hold: a profile is taken whole or not at all.
+ *
+ * Profiles compose: `use` names other profiles (and the built-in `"project"` and `"toolchains"`),
+ * and taking a profile takes everything it uses. A role is a profile that only uses others.
  */
 
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
-import { KeychainReadSchema, LoopbackListenSchema, UnixSocketBindSchema } from "./spec.ts";
+import { z } from "zod";
+
+import type { AncestorProbe } from "./confinement.ts";
+import { EnvNameSchema, KeychainReadSchema, LoopbackListenSchema, UnixSocketBindSchema } from "./spec.ts";
 import type { LoopbackListen, UnixSocketBind } from "./spec.ts";
+
+const EnvRecordSchema = z.record(EnvNameSchema, z.string());
 
 /** What a profile names: the places read and written and the network access needed. */
 export interface ProfilePaths {
+  /**
+   * Profiles this one takes along, by name: the catalog's, the host's, `"project"` and
+   * `"toolchains"`. The planner expands them recursively; a cycle or an unknown name is refused.
+   */
+  readonly use?: readonly string[];
   readonly read?: readonly string[];
+  /**
+   * Configuration the profile reads that may hold a token (a package manager's rc, `config.toml`,
+   * `pip.conf`): read by the boxes that take the profile, and not opened by the toolchains.
+   */
+  readonly config?: readonly string[];
   readonly write?: readonly string[];
   /** Outbound hosts. */
   readonly net?: readonly string[];
@@ -25,7 +43,26 @@ export interface ProfilePaths {
   readonly keychainRead?: readonly string[];
   /** Directories for Unix socket bind. The session temp directory is resolved at launch planning. */
   readonly unixSocketBind?: readonly UnixSocketBind[];
+  /** Files looked for up the tree, granted when they exist (`nodeResolution(home)`). */
+  readonly probes?: readonly AncestorProbe[];
+  /**
+   * Holds secrets or reaches out of the box (credentials, a container socket). A sensitive profile
+   * is never taken through another's `use`, no harness or MCP profile may use it, a grant of its
+   * name must be exact (no wildcard covers it), and a host's override cannot clear the flag.
+   */
+  readonly sensitive?: boolean;
+  /**
+   * Environment set in the boxes that do NOT take this profile, to steer the tool off the paths
+   * the profile keeps closed (a closed file fails with EPERM, which many tools take as fatal).
+   * A name the launch already sets is left as it is.
+   */
+  readonly closedEnv?: Readonly<Record<string, string>>;
 }
+
+/** The keys a profile may carry. */
+export const PROFILE_KEYS: ReadonlySet<string> = new Set([
+  "use", "read", "config", "write", "net", "listen", "keychainRead", "unixSocketBind", "probes", "sensitive", "closedEnv",
+]);
 
 /** What a profile is resolved against: the machine it runs on. */
 export interface ProfileContext {
@@ -44,8 +81,19 @@ export interface ProfileContext {
 /** A profile: its paths, or how to find them on a machine. Paths are absolute or start with `~`. */
 export type BoxProfile = ProfilePaths | ((context: ProfileContext) => ProfilePaths);
 
+/**
+ * A profile as a host gives it. One named like a built-in overrides it, and a function gets what
+ * the built-in resolves to as `base`: spreading it extends the built-in, ignoring it replaces it.
+ * There is no implicit merge. For a name that is no built-in, `base` is empty.
+ */
+export type HostProfile = ProfilePaths | ((context: ProfileContext, base: ProfilePaths) => ProfilePaths);
+
 /** A profile resolved on a machine: every path absolute, and the paths that are programs told apart. */
 export interface ResolvedProfile {
+  /** The token-bearing configuration: read by whoever takes the profile, never by the toolchains alone. */
+  readonly config: readonly string[];
+  /** The names of the profiles this one uses, not yet expanded. */
+  readonly use: readonly string[];
   readonly read: readonly string[];
   readonly write: readonly string[];
   readonly net: readonly string[];
@@ -54,6 +102,9 @@ export interface ResolvedProfile {
   readonly unixSocketBind?: readonly UnixSocketBind[];
   /** The paths `bin` gave: programs and their packages, which are never closed to other boxes. */
   readonly programs: readonly string[];
+  readonly probes?: readonly AncestorProbe[];
+  readonly sensitive: boolean;
+  readonly closedEnv: Readonly<Record<string, string>>;
 }
 
 /** A path with `~` made the home directory. */
@@ -105,11 +156,72 @@ function packageRoot(real: string): string | undefined {
   return end > parts.length ? undefined : parts.slice(0, end).join(sep);
 }
 
+/** Names a shim has besides its own, where one tool is installed under another's name (npm comes with node). */
+const TOOL_OF: Readonly<Record<string, string>> = {
+  npm: "node", npx: "node", corepack: "node", bunx: "bun", uvx: "uv",
+  pip: "python", pip3: "python", python3: "python", gofmt: "go", pnpx: "pnpm",
+};
+
+type Env = Readonly<Record<string, string | undefined>>;
+
+/**
+ * The version managers `bin` knows: where each keeps its shims, the installed versions the shims
+ * run, and what else a shim reads at run time (plugins, configuration). A shim is a launcher that
+ * reads the manager's data, so the installed tool has to be readable beside it. Nothing here
+ * grants a write: installing a version replaces programs every box runs, and happens on the host.
+ */
+const MANAGERS: readonly {
+  readonly root: readonly [string, string];
+  readonly shims: readonly string[];
+  /** The directory of the installed versions, and whether each tool has a directory of its own in it. */
+  readonly store: string;
+  readonly perTool: boolean;
+  /** What the shim reads besides the versions, for the tool it runs. */
+  readonly extra: (root: string, tools: readonly string[], env: Env, home: string) => string[];
+}[] = [
+  {
+    root: ["PROTO_HOME", ".proto"], shims: ["shims", "bin"], store: "tools", perTool: true,
+    // Its shims, its plugins that say how to run a tool, its own program, and the pins of the user.
+    extra: (root, _tools, _env, home) => [join(root, "shims"), join(root, "bin"), join(root, "plugins"), join(home, ".prototools")],
+  },
+  {
+    root: ["ASDF_DATA_DIR", ".asdf"], shims: ["shims"], store: "installs", perTool: true,
+    extra: (root, tools, _env, home) => [...tools.map((tool) => join(root, "plugins", tool)), join(home, ".tool-versions")],
+  },
+  {
+    root: ["MISE_DATA_DIR", ".local/share/mise"], shims: ["shims"], store: "installs", perTool: true,
+    extra: (_root, _tools, env, home) => [join(env["XDG_CONFIG_HOME"] || join(home, ".config"), "mise")],
+  },
+  { root: ["VOLTA_HOME", ".volta"], shims: ["bin"], store: "tools", perTool: false, extra: () => [] },
+  {
+    root: ["PYENV_ROOT", ".pyenv"], shims: ["shims"], store: "versions", perTool: false,
+    extra: (root) => [join(root, "libexec"), join(root, "plugins"), join(root, "version")],
+  },
+];
+
+function managerPaths(name: string, found: string, real: string, env: Env, home: string): string[] {
+  const out: string[] = [];
+  const own = basename(name);
+  // A tool is looked for under its own name and the one it comes with: proto stores npm and pnpm apart from node.
+  const tools = [...new Set([own, TOOL_OF[own] ?? own])];
+  for (const manager of MANAGERS) {
+    const root = env[manager.root[0]] || join(home, manager.root[1]);
+    if (manager.shims.some((dir) => [found, real].some((path) => path.startsWith(join(root, dir) + sep)))) {
+      out.push(...(manager.perTool ? tools.map((tool) => join(root, manager.store, tool)) : [join(root, manager.store)]));
+      out.push(...manager.extra(root, tools, env, home));
+    }
+  }
+  // cargo and rustc are proxies of rustup: the toolchains they pick live in its home.
+  if (basename(real) === "rustup") out.push(env["RUSTUP_HOME"] || join(home, ".rustup"));
+  return out;
+}
+
 /**
  * A program on the PATH of `env`, or a program, runtime or installed package given by its absolute
- * path: where it is, its real path, and its package. Nothing when it is not there.
+ * path: where it is, its real path, its package, and the store of the version manager that shims
+ * it (proto, asdf, mise, volta, pyenv; rustup for cargo and rustc). Nothing when it is not there.
  */
-export function programPaths(name: string, env: Readonly<Record<string, string | undefined>>): string[] {
+export function programPaths(name: string, env: Env, home: string = env["HOME"] || homedir()): string[] {
   const found = isAbsolute(name) ? name : Bun.which(name, { PATH: env["PATH"] ?? "" });
   if (found === null) return [];
   let real: string;
@@ -119,7 +231,7 @@ export function programPaths(name: string, env: Readonly<Record<string, string |
     return [];
   }
   const root = packageRoot(real);
-  return [...new Set([found, real, ...(root === undefined ? [] : [root])])];
+  return [...new Set([found, real, ...(root === undefined ? [] : [root]), ...managerPaths(name, found, real, env, home)])];
 }
 
 /** The paths of a profile, checked: absolute or under `~`, never relative to wherever the host happens to be. */
@@ -132,18 +244,35 @@ function checked(paths: readonly string[] | undefined, home: string, of: string)
 }
 
 /** Resolves a profile on this machine. `of` names it in errors. */
-export function resolveProfile(profile: BoxProfile, of: string, machine: { home: string; env: Readonly<Record<string, string | undefined>> }): ResolvedProfile {
+export function resolveProfile(
+  profile: BoxProfile,
+  of: string,
+  machine: { home: string; env: Readonly<Record<string, string | undefined>> },
+  options: { readonly strict?: boolean } = {},
+): ResolvedProfile {
   const programs: string[] = [];
   const context: ProfileContext = {
     home: machine.home,
     env: machine.env,
     bin(name) {
-      const paths = programPaths(name, machine.env);
+      const paths = programPaths(name, machine.env, machine.home);
       programs.push(...paths);
       return paths;
     },
   };
   const paths = typeof profile === "function" ? profile(context) : profile;
+  if (options.strict) {
+    const unknown = Object.keys(paths).filter((key) => !PROFILE_KEYS.has(key));
+    if (unknown.length > 0) {
+      throw new TypeError(`profile ${of}: unknown ${unknown.length === 1 ? "key" : "keys"} ${unknown.map((key) => JSON.stringify(key)).join(", ")}; a profile has ${[...PROFILE_KEYS].join(", ")} (programs are found with bin(name))`);
+    }
+  }
+  const closedEnv = EnvRecordSchema.safeParse(paths.closedEnv ?? {});
+  if (!closedEnv.success) throw new TypeError(`profile ${of}: invalid closedEnv`, { cause: closedEnv.error });
+  const use = paths.use ?? [];
+  if (!Array.isArray(use) || use.some((name) => typeof name !== "string" || name === "")) {
+    throw new TypeError(`profile ${of}: use names profiles as non-empty strings`);
+  }
   const listen = LoopbackListenSchema.optional().safeParse(paths.listen);
   if (!listen.success) throw new TypeError(`profile ${of}: invalid TCP loopback listener`, { cause: listen.error });
   const bind = UnixSocketBindSchema.array().optional().safeParse(paths.unixSocketBind);
@@ -151,7 +280,11 @@ export function resolveProfile(profile: BoxProfile, of: string, machine: { home:
   const keychain = KeychainReadSchema.safeParse(paths.keychainRead);
   if (!keychain.success) throw new TypeError(`profile ${of}: invalid keychainRead`, { cause: keychain.error });
   return {
+    use: [...use],
+    sensitive: paths.sensitive === true,
+    closedEnv: closedEnv.data,
     read: checked(paths.read, machine.home, of),
+    config: checked(paths.config, machine.home, of),
     write: checked(paths.write, machine.home, of),
     net: [...(paths.net ?? [])],
     ...(listen.data === undefined ? {} : { listen: listen.data }),
@@ -159,6 +292,11 @@ export function resolveProfile(profile: BoxProfile, of: string, machine: { home:
       unixSocketBind: bind.data.map((entry) => entry === "sessionTemp" ? entry : { dir: realPlace(entry.dir, machine.home) }),
     }),
     ...(keychain.data?.length ? { keychainRead: keychain.data } : {}),
+    ...(paths.probes?.length ? { probes: paths.probes.map((probe) => ({
+      ...probe,
+      from: checked([probe.from], machine.home, of)[0] as string,
+      ...(probe.until === undefined ? {} : { until: checked([probe.until], machine.home, of)[0] as string }),
+    })) } : {}),
     programs: [...new Set(programs)],
   };
 }

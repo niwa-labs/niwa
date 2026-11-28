@@ -67,7 +67,7 @@ import {
 import { CORE_TYPES } from "@niwa-labs/core";
 import { COCKPIT_MODULE, plugin, bindingOf } from "@niwa-labs/plugin";
 import { fileURLToPath } from "node:url";
-import type { ActionContext, Caller, Grant, JournalReader, JsonValue, Timestamp, Token } from "@niwa-labs/core";
+import type { ActionContext, ArtifactRef, Caller, Grant, JournalReader, JsonValue, Timestamp, Token } from "@niwa-labs/core";
 import type { Plugin, CallerBinding } from "@niwa-labs/plugin";
 import {
   AskAnswerValidationError,
@@ -75,12 +75,16 @@ import {
   HarnessInstanceRegistry,
   InputNotSent,
   InputPossiblySent,
+  failureStderr,
   blocksOf,
+  mcpBoxProfiles,
+  modeOf,
   outcomeOf,
   requireAbility,
   requireLaunch,
   requireOwnBlocks,
   requireTools,
+  resolvePosture,
   supports,
 } from "@niwa-labs/harness";
 import { WorktreeCreated, gitWorktreeCreate } from "@niwa-labs/git/records";
@@ -96,18 +100,20 @@ import type {
   ModelName,
   OptionBlocks,
   PermissionMark,
+  Posture,
   Prompt,
   SessionControl,
   SessionId,
   AskReceipt,
   SessionInfo,
+  SessionMode,
   SessionReading,
   ToolAllowance,
   TurnFailure,
   VisibleActions,
 } from "@niwa-labs/harness";
-import { BoxRefused, PLAIN_CHILD_RULE, admit, boxManifest, onBoxManifest, requireSandbox, sandbox as sandboxHost, sandboxOf } from "@niwa-labs/sandbox";
-import type { BoxAccess, BoxAccessInput, BoxPlan, BoxRequest, SandboxHost, SessionBoxInput } from "@niwa-labs/sandbox";
+import { BoxRefused, PLAIN_CHILD_RULE, UNBOXED, admit, boxManifest, confinementOf, denialHints, onBoxManifest, requireSandbox, sandbox as sandboxHost, sandboxOf } from "@niwa-labs/sandbox";
+import type { BoxAccess, BoxProfile, BoxAccessInput, BoxPlan, BoxRequest, BoxView, Confinement, DenialHint, SandboxHost, SessionBoxInput } from "@niwa-labs/sandbox";
 import { RequestCreated, requestOpen } from "@niwa-labs/requests/records";
 
 import { heldRule, inheritedLaunch, isLaunchRule, toolsOfGrant, toolsOfSession } from "./box.ts";
@@ -139,6 +145,7 @@ import {
   SessionStartNamed,
   SessionStartReserved,
   SessionStartUnsent,
+  SessionStartFailed,
   SessionEnded,
   SessionMarked,
   SessionModel,
@@ -288,6 +295,11 @@ export interface NiwaMcp {
   readonly command: string;
   /** The arguments of the program. */
   readonly args: readonly string[];
+  /**
+   * What the server reads and runs inside a session's box (the client it is started from). Niwa's
+   * own server is trusted: its profile joins the box as it is, with no rule of a grant.
+   */
+  readonly box?: BoxProfile | string;
 }
 
 /** The name the niwa MCP server is known by in a session. */
@@ -318,6 +330,9 @@ const FOLLOWER_WAIT_MS = 1_000;
 
 /** The least time between two `session.activity` records of one session. */
 const ACTIVITY_EVERY_MS = 5_000;
+
+/** How many launches' boxes are kept in memory for the explanation of a failed start. */
+const MAX_BOX_VIEWS = 64;
 
 /** How much of a message a harness sent that niwa does not know is kept in its record. */
 const UNKNOWN_RAW_CHARS = 16_384;
@@ -363,11 +378,14 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
   const followers = new Map<SessionControl, Set<Promise<void>>>();
   // The launches that are waiting for their box to be recorded, by mark: the funnel's manifest
   // listener is global, and a manifest is the business of the plugin that asked for that box.
-  const boxManifests = new Map<string, (made: SandboxManifestOf) => Promise<unknown>>();
+  const boxManifests = new Map<string, (made: SandboxManifestOf, argv: readonly string[] | undefined) => Promise<unknown>>();
+  // The box of each launch whose manifest is written, by mark: what a failed start is explained against.
+  // A start that fails takes its own; the few that are never taken (a resume that failed) are dropped oldest first.
+  const boxViews = new Map<string, BoxView>();
   // The host's sandbox: every installation's profile is given to it, so each is closed to every other box.
   const boxes = options.sandbox ?? sandboxHost();
   for (const binding of bindings) if (binding.profile !== undefined) boxes.install(binding.instance.id, binding.profile);
-  const boxDefault: BoxAccess = options.box ?? { allow: ["project", "toolchains"] };
+  const boxDefault: BoxAccess = options.box ?? { allow: ["project", "toolchains", "git"] };
 
   /**
    * The MCP servers a session is given, from the actions it may see.
@@ -380,28 +398,32 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
    * The server is given a mark (`NIWA_SESSION_MARK`): the pairing of the mark with the session is
    * written once the session is named, so the server can ask what the session it serves is asked.
    */
-  const serversOf = (
-    actions: readonly string[],
-    mark: string,
-    token: Token,
-  ): readonly McpServerSpec[] | undefined => {
-    if (actions.length === 0) return undefined;
+  const niwaServer = (actions: readonly string[], env: Readonly<Record<string, string>>): McpServerSpec => {
     if (options.niwaMcp === undefined) {
       throw new SessionRefusal(
         "no-niwa-mcp",
         "the session may see niwa actions, but no niwa MCP server was given to start it",
       );
     }
-    return [
-      {
-        name: NIWA_MCP_NAME,
-        command: options.niwaMcp.command,
-        args: options.niwaMcp.args,
-        env: { NIWA_VISIBLE: actions.join(","), NIWA_SESSION_MARK: mark, [TOKEN_ENV]: token },
-        tools: actions.map(toolNameOf),
-      },
-    ];
+    return {
+      name: NIWA_MCP_NAME,
+      command: options.niwaMcp.command,
+      args: options.niwaMcp.args,
+      env,
+      tools: actions.map(toolNameOf),
+      ...(options.niwaMcp.box === undefined ? {} : { box: options.niwaMcp.box }),
+    };
   };
+  const serversOf = (
+    actions: readonly string[],
+    mark: string,
+    token: Token,
+  ): readonly McpServerSpec[] | undefined => {
+    if (actions.length === 0) return undefined;
+    return [niwaServer(actions, { NIWA_VISIBLE: actions.join(","), NIWA_SESSION_MARK: mark, [TOKEN_ENV]: token })];
+  };
+  /** The profiles of the servers a session is given, by server (`mcp:niwa`): none when it is given none. */
+  const serverProfilesOf = (actions: readonly string[]) => actions.length === 0 ? [] : mcpBoxProfiles([niwaServer(actions, {})]);
 
   /**
    * What a harness names the tools of niwa's own server (`mcp__<server>__<tool>`), for a session that is given the
@@ -463,6 +485,30 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     api.offer(COCKPIT_MODULE, { id: "sessions", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
     api.declare(...SESSION_TYPES, ...REVERSE_TYPES, SessionRecoveryClaimed, SessionEnvironmentPrepared, SessionEnvironmentReady, SessionEnvironmentInput);
     const launchEnvironment = launchContext(api, options.environmentContext);
+    // A harness's stderr can be long: the journal keeps it as an artifact, and the record points at it.
+    const keptStderr = (failure: unknown): { stderr?: ArtifactRef } => {
+      const stderr = failureStderr(failure);
+      if (stderr === undefined) return {};
+      try {
+        return { stderr: api.artifacts.put(stderr, "text/plain; charset=utf-8") };
+      } catch {
+        return {};
+      }
+    };
+    /**
+     * The denials the words of a failure point at, explained against the box of the launch, and the
+     * mark of that box's manifest. Heuristic, so nothing here may fail the record it is for.
+     */
+    const diagnosis = (mark: string | undefined, view: BoxView | undefined, failure: unknown, said?: string): { hints?: DenialHint[]; manifest?: string } => {
+      if (mark === undefined || view === undefined) return {};
+      try {
+        const own = failure instanceof Error ? failure.message : typeof failure === "string" ? failure : "";
+        const hints = denialHints(view, [failureStderr(failure), own, said].filter((text) => text !== undefined && text !== "").join("\n"));
+        return { manifest: mark, ...(hints.length === 0 ? {} : { hints }) };
+      } catch {
+        return {};
+      }
+    };
     const reverse = installReverse(api);
     const sessionIds = new IdIndex("session", () => sessionIdsOf(api.journal?.()));
     const caps = new HarnessCaps(options.caps ?? {}, {
@@ -551,7 +597,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const stop = onBoxManifest(async (made) => {
         const write = made.mark === undefined ? undefined : boxManifests.get(made.mark);
         if (made.mark === undefined || write === undefined) return;
-        await write(made.manifest);
+        await write(made.manifest, made.argv);
       });
       return async () => stop();
     });
@@ -685,7 +731,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 const how = discarded ? "failed" : interrupted || cancelled ? "interrupted" : (event.outcome ?? "completed");
                 const diagnostic = event.kind === "turn-ended" && (how === "failed" || how === "unknown")
                   ? event.diagnostic : undefined;
-                const data = { session: ref, turn, how, ...(diagnostic === undefined ? {} : { diagnostic }) } as const;
+                const stderr = event.kind === "turn-ended" && (how === "failed" || how === "unknown") ? keptStderr(event) : {};
+                const explained = event.kind === "turn-ended" && (how === "failed" || how === "unknown")
+                  ? (() => { const boxed = boxOfSession(ref); return diagnosis(boxed?.mark, boxed?.view, event, diagnostic); })()
+                  : {};
+                const data = { session: ref, turn, how, ...(diagnostic === undefined ? {} : { diagnostic }), ...stderr, ...explained } as const;
                 if (tracked !== undefined) {
                   let answer: string | undefined;
                   if (event.kind === "turn-ended" && how === "completed") {
@@ -996,15 +1046,38 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     };
 
     /**
+     * The posture of a session's process: what its kind makes of its own sandbox and approvals in
+     * this confinement. A kind that declares nothing keeps its own behaviour. Refused here, before
+     * anything is made: a kind that cannot be launched so, and a box with a sandbox nested in it,
+     * which the platform refuses with an `EPERM` on every command.
+     */
+    const postureOf = (harness: string, mode: SessionMode | undefined, confinement: Confinement): Posture => {
+      const binding = bindings.find((one) => one.instance.id === harness);
+      if (binding === undefined) {
+        // Unboxed, an unknown kind keeps its old path: the start reports it where it always did.
+        if (!confinement.boxed) return resolvePosture(undefined, { mode: mode ?? "auto", confinement, home: "" }) as Posture;
+        throw new Error(`harness "${harness}" is not known`);
+      }
+      const effective = modeOf(mode, undefined, binding.instance.sides.control?.launch ?? { model: false, effort: [], modes: [] });
+      const resolved = resolvePosture(binding.confinement, { mode: effective, confinement, home: binding.instance.home });
+      if ("refuse" in resolved) throw new SessionRefusal("confinement-refused", `${harness} cannot be launched in this box: ${resolved.refuse}`);
+      if (confinement.boxed && resolved.inner === "on") {
+        throw new SessionRefusal("nested-sandbox", `${harness} would run its own sandbox inside the box: the posture must turn it off`);
+      }
+      return resolved;
+    };
+
+    /**
      * The launch of a session: the tools its grant allows, and its box. The box is the host's
      * default, what the start asks for, and the installation's profile, with a temp directory of
      * its own and the host's socket; what goes beyond the default is held to the caller's grant. A
      * box that cannot be had stops the start with every reason: this runs before a mark, a token
      * or a process exists.
      */
-    const launchFor = async (rules: Grant, cwd: string | undefined, harness: string, request: SessionBoxInput | undefined, caller: Caller, defaults: BoxAccessInput | BoxAccess = boxDefault): Promise<Launch> => {
+    const launchFor = async (rules: Grant, cwd: string | undefined, harness: string, request: SessionBoxInput | undefined, caller: Caller, defaults: BoxAccessInput | BoxAccess = boxDefault, mode?: SessionMode, actions: readonly string[] = []): Promise<Launch> => {
       const tools = toolsOfGrant(rules);
-      if (request === false) return { tools };
+      if (request === false) return { tools, posture: postureOf(harness, mode, UNBOXED) };
+      const serverProfiles = serverProfilesOf(actions);
       const adapter = sandboxOf(boxes.adapter ?? "srt");
       const temp = realpathSync(mkdtempSync(join(tmpdir(), "niwa-box-")));
       const rights = api.rights(caller);
@@ -1017,6 +1090,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           request,
           holdsRule: (needed) => heldRule(rights, needed) !== undefined,
           owner: harness,
+          profiles: serverProfiles,
           sessionTemp: temp,
           writes: [{ path: temp, from: "temp" }],
           closed: [...closedPlacesOf(api.home()), api.secrets.dir].map((path) => ({ path, from: "niwa" })),
@@ -1024,7 +1098,10 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         });
         const admitted = admit(plan, adapter, (needed) => heldRule(rights, needed), { sockets: [api.socket()] });
         await requireSandbox(adapter);
-        return { tools, boxed: { box: { sandbox: adapter, spec: admitted.spec }, plan, rules: admitted.rules, temp } };
+        // The kind says what its own sandbox becomes in this box; a launch that would nest one never starts.
+        const confinement = confinementOf(adapter, admitted.manifest, temp);
+        const posture = postureOf(harness, mode, confinement);
+        return { tools, posture, boxed: { box: { sandbox: adapter, spec: admitted.spec }, plan, rules: admitted.rules, temp, posture } };
       } catch (error) {
         rmSync(temp, { recursive: true, force: true });
         if (error instanceof BoxRefused) throw new SessionRefusal("box-refused", error.message);
@@ -1038,6 +1115,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         ? {}
         : {
           ...(launch.tools === undefined ? {} : { tools: launch.tools }),
+          posture: launch.posture,
           ...(launch.boxed === undefined ? {} : { box: { ...launch.boxed.box, mark } }),
         };
 
@@ -1056,9 +1134,23 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     const recording = async <T>(mark: string, harness: string, launch: Launch | undefined, ctx: ActionContext, work: () => Promise<T>): Promise<T> => {
       const boxed = launch?.boxed;
       if (boxed === undefined) return await work();
-      boxManifests.set(mark, (made) => ctx.emit(SessionBoxManifest, { mark, harness, ...boxManifest(boxed.plan, boxed.rules, made) }));
+      boxManifests.set(mark, async (made, argv) => {
+        const recorded = {
+          mark, harness, ...boxManifest(boxed.plan, boxed.rules, made),
+          ...(argv === undefined ? {} : { argv: [...argv] }),
+          posture: { inner: boxed.posture.inner, approval: boxed.posture.approval, enforcedBy: boxed.posture.enforcedBy },
+        };
+        await ctx.emit(SessionBoxManifest, recorded);
+        boxViews.set(mark, recorded);
+        for (const old of boxViews.keys()) {
+          if (boxViews.size <= MAX_BOX_VIEWS) break;
+          boxViews.delete(old);
+        }
+      });
       try {
-        return await work();
+        const done = await work();
+        boxViews.delete(mark);
+        return done;
       } finally {
         boxManifests.delete(mark);
       }
@@ -1435,6 +1527,26 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         })
         .at(-1);
 
+    /** The box a session was last launched in: its mark and what its manifest says of the box. */
+    const boxOfSession = (ref: SessionRef): { mark: string; view: BoxView } | undefined => {
+      try {
+        const journal = api.journal?.();
+        if (journal === undefined) return undefined;
+        const mark = journal.find({ type: SessionMarked.name, field: "session", equals: ref }).flatMap((stored) => {
+          const parsed = SessionMarked.schema.safeParse(stored.data);
+          return parsed.success ? [parsed.data.mark] : [];
+        }).at(-1);
+        if (mark === undefined) return undefined;
+        const view = journal.find({ type: SessionBoxManifest.name, field: "mark", equals: mark }).flatMap((stored) => {
+          const parsed = SessionBoxManifest.schema.safeParse(stored.data);
+          return parsed.success ? [parsed.data] : [];
+        }).at(-1);
+        return view === undefined ? undefined : { mark, view };
+      } catch {
+        return undefined;
+      }
+    };
+
     /**
      * What a session was last launched with, from the journal: the request its grant answered
      * and the cwd its box was made for (the box's own, else the one it started in). Nothing is recorded for a session niwa did not launch.
@@ -1632,7 +1744,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const cwd = worktree?.path ?? input.cwd ?? parent?.cwd;
       const parentBox = parent?.box;
       const defaults = parent?.run !== undefined ? parent.boxAccess : parentBox && parentBox.only !== undefined ? parentBox : undefined;
-      let launch = await launchFor(rules, cwd, input.harness, input.box, ctx.caller, defaults);
+      let launch = await launchFor(rules, cwd, input.harness, input.box, ctx.caller, defaults, input.mode, visible.actions);
       // The mode asked for, within the allow-list of the grant: what the grant adds is held too.
       const toolRequest = parent?.tools === "niwa-only" ? "niwa-only" :
         toolsOfSession(input.tools, typeof parent?.tools === "object" ? parent.tools : undefined);
@@ -1708,9 +1820,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const { session: id, first, mode } = await asking.catch(async (error: unknown) => {
         slot.release();
         // Nothing reached the harness: the reservation is let go, and a retry asks again.
-        if (!effectPossibleAfter(error)) {
-          await ctx.emit(SessionStartUnsent, { operation, reason: error instanceof Error ? error.message : String(error) });
-        }
+        // Either way the reason is journaled, with the harness's stderr as an artifact, so it is never lost.
+        const view = boxViews.get(mark);
+        boxViews.delete(mark);
+        const failed = { operation, reason: error instanceof Error ? error.message : String(error), ...keptStderr(error), ...diagnosis(mark, view, error) };
+        await ctx.emit(effectPossibleAfter(error) ? SessionStartFailed : SessionStartUnsent, failed);
         throw error;
       });
       slot.reached(sessionRef(id), first);
@@ -1824,7 +1938,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             const inheritedBox = reuseGrant ? owned?.boxAccess : undefined;
             const request = owned?.box === false || !reuseGrant ? owned?.box : inheritedBox;
             if (launches) requirePlainChild(request, issuer);
-            let launch = launches ? await launchFor(rules, startedIn, id.harness, request, issuer, inheritedBox) : undefined;
+            let launch = launches ? await launchFor(rules, startedIn, id.harness, request, issuer, inheritedBox, owned?.mode, visible.actions) : undefined;
             // A process launched again keeps the tools the session was started with, within its grant.
             const tools = launch === undefined ? undefined : toolsOfSession(startedOf(ref)?.tools, launch.tools);
             // Relaunch the same run-owned principal, including its current grant
@@ -2325,7 +2439,7 @@ ${message}`,
             };
             const visible = visibleFor(id.harness, callsOf(requested));
             const rules = grantOfSession(ctx.caller, requested, visible);
-            let launch = await launchFor(rules, cwd, id.harness, input.box, ctx.caller);
+            let launch = await launchFor(rules, cwd, id.harness, input.box, ctx.caller, undefined, source.mode, visible.actions);
             const mark = randomUUID();
             const tools = toolsOfSession(source.tools, launch.tools);
             let contextPlan: PreparedContext | undefined;
@@ -2602,6 +2716,8 @@ ${message}`,
             to: { kind: "session", harness: id.harness, id: id.native },
             prompt: input.prompt,
             schema,
+            // Called directly (from MCP) there is no invocation to suspend: wait here.
+            wait: { journal: () => api.journal?.(), untilCommit: (ms, signal) => api.untilCommit(ms, signal) },
           });
           return { value };
         },
@@ -2661,6 +2777,8 @@ type SandboxManifestOf = Parameters<Parameters<typeof onBoxManifest>[0]>[0]["man
 /** What a start or a resume launches with: its tools, and its box with the plan it was resolved from. */
 interface Launch {
   readonly tools: ToolAllowance | undefined;
+  /** How the harness's own sandbox and approvals sit in the launch, as its kind resolved them. */
+  readonly posture: Posture;
   readonly boxed?: BoxedLaunch;
 }
 
@@ -2671,6 +2789,8 @@ interface BoxedLaunch {
   readonly rules: readonly string[];
   /** The box's own temp directory: `TMPDIR` of the process. */
   readonly temp: string;
+  /** The posture the manifest records. */
+  readonly posture: Posture;
 }
 
 /** What a request asks for besides the niwa actions: its `tool:` rules are for the launch. */
@@ -2790,6 +2910,8 @@ export {
   SessionEnded,
   SessionMarked,
   SessionModel,
+  SessionStartFailed,
+  SessionStartUnsent,
   SessionStarted,
   SessionTurnEnded,
   SessionTurnResult,

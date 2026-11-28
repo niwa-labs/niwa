@@ -8,7 +8,8 @@ import { z } from "zod";
 import type { Timestamp } from "@niwa-labs/core";
 
 import type { SessionMode } from "./capabilities.ts";
-import type { BoxRequest } from "@niwa-labs/sandbox";
+import type { Posture } from "./confinement.ts";
+import type { BoxProfile, BoxRequest } from "@niwa-labs/sandbox";
 import type { OptionBlocks } from "./options.ts";
 import type { SessionId } from "./reading.ts";
 import type { ReverseHandler } from "./reverse.ts";
@@ -98,6 +99,13 @@ export interface McpServerSpec {
    * Omit the list when the tools are unknown. An empty list names no tools.
    */
   readonly tools?: readonly string[];
+  /**
+   * What the server needs inside the session's box, as a box profile: the name of one (`"node"`),
+   * or one given inline (`{ use: ["node"], read: [...] }`). The planner takes it like a profile,
+   * with no rule of a grant, and no other profile may close its paths. It is for niwa's planner,
+   * not for the harness: no dialect carries it.
+   */
+  readonly box?: BoxProfile | string;
 }
 
 /**
@@ -177,6 +185,8 @@ export const LifeEventSchema = z.discriminatedUnion("kind", [
     /** Safe diagnostic supplied by the harness when a turn reports an error. */
     diagnostic: z.string().optional(),
     failure: TurnFailureSchema.optional(),
+    /** What the harness's process wrote to its stderr, when the turn failed: the journal keeps it as an artifact. */
+    stderr: z.string().optional(),
     /** The final assistant answer from this turn, when the harness provides it. */
     answer: z.string().optional(),
     /** Read a fallback answer by a reference captured from this turn. Called only for tracked turns. */
@@ -365,6 +375,11 @@ export interface StartOptions {
   /** Run the session's process in a sandbox (L2): the process is started through the `spawnAgent` funnel. */
   readonly box?: BoxRequest;
   /**
+   * How the harness's own sandbox and approvals sit inside that box, as its kind resolved them
+   * (sessions refuse a launch that would nest a sandbox). A side applies `launch` to its process.
+   */
+  readonly posture?: Posture;
+  /**
    * Where the session's reverse requests go: the permissions and the questions its agent asks of its
    * client. Without it a side answers them by its own policy, as a side used on its own does.
    */
@@ -405,6 +420,8 @@ export interface ResumeOptions {
   readonly tools?: ToolsMode;
   /** The box of the session's process, as in `StartOptions`. */
   readonly box?: BoxRequest;
+  /** The posture of the session's process, as in `StartOptions`. */
+  readonly posture?: Posture;
   /** Where the session's reverse requests go, as in `StartOptions`: a resume names the handler the session has from now on. */
   readonly reverse?: ReverseHandler;
 }

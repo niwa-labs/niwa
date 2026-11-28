@@ -5,7 +5,7 @@
  * nothing at launch: the owner's answer comes at the moment of a call, and a launch has no such
  * moment, so it is left out.
  *
- * The box is the host's default for sessions (`allow: ["project", "toolchains"]` unless the host
+ * The box is the host's default for sessions (`allow: ["project", "toolchains", "git"]` unless the host
  * says otherwise), what the start asks for besides or instead, and always the profile of the
  * installation the session runs on, with a temp directory of its own and the host's socket.
  * Widening beyond the default takes the `box.*` rules of the caller's grant.

@@ -1187,3 +1187,34 @@ test("closing a session stops its process and the side holds it no more", async 
   expect(await control.state(id)).toBe("unknown");
   expect(await agentsAlive()).toEqual([]);
 });
+
+test("a boxed posture pins Claude Code's own sandbox off in the _meta of a new session and of a reattached one; an unboxed launch adds nothing", async () => {
+  const boxed = {
+    inner: "off" as const,
+    approval: "ask" as const,
+    launch: {},
+    enforcedBy: { reach: "box" as const, approval: "harness" as const },
+  };
+  const agent = await fakeAgent({ turnMs: 0 });
+  control = claudeCodeControl({ harness: "fake", command: [agent] });
+  const id = await startIdle(control, {
+    prompt: promptFromText("one"),
+    visible: { actions: [], disabledTools: ["Bash"] },
+    posture: boxed,
+  });
+  // The sandbox is one more option next to the ones the session already carries, not instead of them.
+  expect((await sessionRequestsOf())[0]?.["_meta"]).toEqual({ claudeCode: { options: { disallowedTools: ["Bash"], sandbox: { enabled: false } } } });
+  await control.dispose();
+
+  control = claudeCodeControl({ harness: "fake", command: [agent] });
+  await control.resume(id, { posture: boxed });
+  const requests = await sessionRequestsOf();
+  expect(requests.at(-1)?.["sessionId"]).toBe(id.native);
+  expect(requests.at(-1)?.["_meta"]).toEqual({ claudeCode: { options: { sandbox: { enabled: false } } } });
+  await control.dispose();
+
+  // No posture, or one that turns nothing off: no _meta at all, as before.
+  control = claudeCodeControl({ harness: "fake", command: [agent] });
+  await startIdle(control, { prompt: promptFromText("two"), posture: { ...boxed, inner: "none" } });
+  expect((await sessionRequestsOf()).at(-1)?.["_meta"]).toBeUndefined();
+});

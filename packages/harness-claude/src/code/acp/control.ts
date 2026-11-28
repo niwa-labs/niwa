@@ -53,6 +53,7 @@ import type {
   SessionMode,
   SessionId,
   ReverseHandler,
+  Posture,
   Dispatch,
   TurnOutcome,
 } from "@niwa-labs/harness";
@@ -74,6 +75,7 @@ import { AcpClient, answerText, acpVariant, readVariant } from "@niwa-labs/acp";
 import type { AgentNotification, AgentRequest, RpcOutcome, UnknownVariant, Written } from "@niwa-labs/acp";
 import { claudeBlockOf, claudeEnv } from "../options.ts";
 import type { ClaudeOptions } from "../options.ts";
+import { sandboxOptionOf } from "../../confinement.ts";
 import { StartupDiagnostics } from "../../startup-diagnostics.ts";
 import { CLAUDE_CODE_LAUNCH } from "../launch.ts";
 import {
@@ -1231,6 +1233,7 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
     effort: string | undefined,
     reverse: ReverseHandler | undefined,
     servers: readonly McpServerSpec[] | undefined,
+    posture?: Posture,
   ): Record<string, unknown> {
     const allowed = tools === undefined || tools === "all" ? undefined : tools === "niwa-only" ? [] : [...tools.allow];
     const off = [...new Set([...disabled, ...(allowed === undefined ? [] : claudeToolsOff(allowed))])];
@@ -1241,6 +1244,8 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
       ...(allowed === undefined ? {} : { strictMcpConfig: true }),
       // The program's own `--effort <level>`, for the whole life of the session.
       ...(effort === undefined || effort === "" ? {} : { extraArgs: { effort } }),
+      // In a box the box is the confinement: the program's own sandbox is pinned off.
+      ...sandboxOptionOf(posture),
     };
     const niwa = {
       // A session whose questions have somewhere to go keeps AskUserQuestion (niwa's adapter entry reads this).
@@ -1312,7 +1317,7 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
         const created = await call(session, "session/new", {
           cwd: startOptions.cwd ?? process.cwd(),
           mcpServers: mcpServersOf(startOptions.servers),
-          ...sessionMetaOf(disabled, startOptions.tools, startOptions.effort ?? defaultEffort, startOptions.reverse, startOptions.servers),
+          ...sessionMetaOf(disabled, startOptions.tools, startOptions.effort ?? defaultEffort, startOptions.reverse, startOptions.servers, startOptions.posture),
         });
         if (!created.ok) {
           throw unavailable("start", session.startup.rpc("session/new", created));
@@ -1553,7 +1558,7 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
         sessionId: id.native,
         cwd: resumeOptions?.cwd ?? process.cwd(),
         mcpServers: mcpServersOf(resumeOptions?.servers),
-        ...sessionMetaOf(disabled, resumeOptions?.tools, defaultEffort, resumeOptions?.reverse, resumeOptions?.servers),
+        ...sessionMetaOf(disabled, resumeOptions?.tools, defaultEffort, resumeOptions?.reverse, resumeOptions?.servers, resumeOptions?.posture),
       });
       if (!loaded.ok) {
         throw unavailable("resume", session.startup.rpc("session/load", loaded));

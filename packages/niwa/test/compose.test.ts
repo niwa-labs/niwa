@@ -121,3 +121,11 @@ test("the host composition installs separate outbound profiles and keeps the net
     await home.cleanup();
   }
 });
+
+test("niwa's MCP server declares what it reads in a box as an inline profile, which the `niwa-mcp` profile of a host stays", () => {
+  const installed = { NIWA_CLIENT_BIN: "/opt/niwa/bin/niwa", NIWA_CLIENT_ROOT: "/opt/niwa/releases/1" };
+  expect(niwa.niwaMcpProfile(installed)).toEqual({ read: ["/opt/niwa/bin/niwa", "/opt/niwa/releases/1"] });
+  // A launcher that names no release is not used: the checkout is read instead.
+  const checkout = (niwa.niwaMcpProfile({ NIWA_CLIENT_BIN: "/opt/niwa/bin/niwa" }) as { read: string[] }).read;
+  expect(checkout.map((path) => path.split("/").at(-1))).toEqual(["packages", "node_modules"]);
+});

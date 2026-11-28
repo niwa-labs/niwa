@@ -5,7 +5,7 @@ Running commands.
 - `proc.run { cmd, cwd, timeout, env?, box? }` always runs in a box from `@niwa-labs/sandbox`: it writes `cwd`, a
   temp directory inside it (`TMPDIR`, also `TMP`, `TEMP`, removed after the run) and the places of the profiles it
   takes; it has no network and no credentials. Because the box holds that, the action is a write in the local world.
-  `HOME` is the user's own. The box is the host's default (`proc({ box })`, by default `{ allow: ["toolchains"] }`:
+  `HOME` is the user's own. The box is the host's default (`proc({ box })`, by default `{ allow: ["toolchains", "git"] }`:
   the PATH, Homebrew and the catalog's programs, readable), what `box.allow` adds or what `box.only` puts instead: a
   profile by its name (`git`, `bun`, `npm`, `node`, `cargo`, `uv`, the host's own), `"toolchains"`, `{ read }`,
   `{ write }`. The places of every profile the run does not take (every harness installation's among them), the

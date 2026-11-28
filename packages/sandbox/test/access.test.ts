@@ -2,7 +2,7 @@
 //
 // What it proves:
 //   1. a profile is paths, or a function of the machine; `bin` finds a program, its real path and its package
-//   2. the catalog has git, node, bun, npm, cargo and uv; a host adds or replaces profiles by name
+//   2. the catalog has git, node, bun, npm, cargo, uv and uv; a host adds or replaces profiles by name
 //   3. a box gets the paths of the profiles it takes; every other profile's paths are closed to it,
 //      programs excepted, and a profile two installations share stays open to both
 //   4. a path asked for never opens a place another profile keeps: it is refused, naming the profile
@@ -231,7 +231,7 @@ test("admission requires an exact applied listener and records its provenance", 
 
 test("a profile is paths or a function of the machine, and bin finds a program, its real path and its package", () => {
   const plain = resolveProfile({ read: ["~/.gitconfig"], write: ["/x/cache"] }, "plain", { home: "/home/u", env: {} });
-  expect(plain).toEqual({ read: ["/home/u/.gitconfig"], write: ["/x/cache"], net: [], programs: [] });
+  expect(plain).toEqual({ use: [], sensitive: false, closedEnv: {}, config: [], read: ["/home/u/.gitconfig"], write: ["/x/cache"], net: [], programs: [] });
   const found = resolveProfile(({ bin }) => ({ read: bin("tool") }), "found", { home: "/home/u", env: { PATH: at("bin") } });
   const pkg = at("lib", "node_modules", "@acme", "tool");
   expect(found.read).toEqual([at("bin", "tool"), join(pkg, "bin", "tool.js"), pkg]);
@@ -253,13 +253,13 @@ test("a program reached through a directory link keeps both paths without granti
   expect(allows(plan, at("bin"))).toBe(false);
 });
 
-test("the catalog holds git, node, bun, npm, cargo and uv; a host adds and replaces profiles, with names it can check", () => {
-  expect(Object.keys(catalog).sort()).toEqual(["bun", "cargo", "git", "node", "npm", "uv"]);
-  expect(sandbox().names()).toEqual(["git", "node", "bun", "npm", "cargo", "uv"]);
-  const own = sandbox({ profiles: { pnpm: { write: ["~/Library/pnpm/store"] }, git: { read: ["/etc/gitconfig"] } } });
-  expect(own.names()).toContain("pnpm");
-  const plan = own.plan({ cwd: at("work"), defaults: { allow: ["git", "pnpm"] }, network: false });
-  expect(allows(plan, join(homedir(), "Library", "pnpm", "store"), "write")).toBe(true);
+test("the catalog holds the tools, their credentials, the registries and the composites; a host adds and replaces profiles, with names it can check", () => {
+  expect(Object.keys(catalog).sort()).toEqual(["build", "bun", "cargo", "cargo-auth", "deno", "docker", "gh", "git", "git-auth", "go", "golang", "install", "js", "net-crates", "net-github", "net-go", "net-jsr", "net-node", "net-npm", "net-pypi", "net-registries", "node", "npm", "npm-auth", "pnpm", "py", "pypi-auth", "python", "rust", "uv", "yarn"]);
+  expect(sandbox().names()).toEqual(Object.keys(catalog));
+  const own = sandbox({ profiles: { yarn: { write: ["~/Library/yarn/store"] }, git: { read: ["/etc/gitconfig"] } } });
+  expect(own.names()).toContain("yarn");
+  const plan = own.plan({ cwd: at("work"), defaults: { allow: ["git", "yarn"] }, network: false });
+  expect(allows(plan, join(homedir(), "Library", "yarn", "store"), "write")).toBe(true);
   expect(allows(plan, "/private/etc/gitconfig") || allows(plan, "/etc/gitconfig")).toBe(true);
   expect(() => sandbox({ profiles: { "Bad Name": {} } })).toThrow(/profile name/);
 });
@@ -367,9 +367,9 @@ test("a box with no network refuses a host asked of it, and leaves out the hosts
 });
 
 test("an unknown name is refused with the names a box may ask for", () => {
-  const plan = host().plan({ cwd: at("work"), defaults: { allow: [] }, request: { allow: ["yarn" as "npm"] }, network: false });
+  const plan = host().plan({ cwd: at("work"), defaults: { allow: [] }, request: { allow: ["pipenv" as "npm"] }, network: false });
   expect(codes(plan.refusals)).toEqual(["unknown-profile"]);
-  expect(plan.refusals[0]?.message).toContain("bun, cargo, git, node, npm, tool, uv");
+  expect(plan.refusals[0]?.message).toContain("bun, cargo, cargo-auth, deno");
 });
 
 test("admit refuses with every reason at once: the plan's own, each missing rule, and what the sandbox cannot hold", () => {
@@ -377,7 +377,7 @@ test("admit refuses with every reason at once: the plan's own, each missing rule
   const plan = made.plan({
     cwd: at("work"),
     defaults: { allow: [] },
-    request: { allow: ["yarn" as "npm", "npm", { read: root }] },
+    request: { allow: ["pipenv" as "npm", "npm", { read: root }] },
     owner: "pi",
     network: false,
   });
@@ -422,7 +422,7 @@ test("the manifest records the request, the paths with their origins, the rules 
   expect(manifest.request.items).toEqual([{ item: "project", from: "host" }, { item: "tool", from: "call" }]);
   expect(manifest.paths).toContainEqual({ path: at("pi"), mode: "write", from: "harness:pi" });
   expect(manifest.rules).toEqual(["box.use@tool"]);
-  expect(manifest.env.sort()).toEqual(["HOME", "PATH", "SECRET_TOKEN"]);
+  expect(manifest.env.sort()).toEqual(["GIT_CONFIG_GLOBAL", "HOME", "NPM_CONFIG_USERCONFIG", "PATH", "SECRET_TOKEN"]);
   expect(JSON.stringify(manifest)).not.toContain("value");
   expect("except" in manifest.policy.read).toBe(true);
 });

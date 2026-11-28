@@ -79,6 +79,21 @@ export interface LaunchOptions {
   readonly privateEnv?: Readonly<Record<string, string>>;
 }
 
+/**
+ * How a sandbox starts a command: the argv that runs it, the files that argv names, and where and
+ * with what environment it runs. Doing it by hand, as `argv` says, starts the same command in the same box.
+ */
+export interface Reproduction {
+  /** The wrapper's command and the command inside it. */
+  readonly argv: readonly string[];
+  /** The whole environment of the wrapper: the spec's variables travel in it too, under a prefix of their own. */
+  readonly env: Readonly<Record<string, string>>;
+  /** Where the wrapper is started from. */
+  readonly cwd: string;
+  /** Files `argv` names (the sandbox's settings or profile): written to `path` before the run. */
+  readonly files: readonly { readonly path: string; readonly content: string }[];
+}
+
 export interface Sandbox<M extends SandboxManifest = SandboxManifest> {
   readonly name: SandboxName;
   readonly class: SandboxClass;
@@ -86,6 +101,11 @@ export interface Sandbox<M extends SandboxManifest = SandboxManifest> {
   available(): Promise<boolean>;
   /** Pure and deterministic. A requested listener must match `policy.listen` exactly or be refused. */
   manifest(spec: BoxSpec): M;
+  /**
+   * What `launch` would run for `argv`, with the files it needs under `dir`. Pure: it writes and
+   * starts nothing. A sandbox that does not say how it wraps a command leaves it out.
+   */
+  reproduce?(spec: BoxSpec, argv: readonly string[], dir: string): Reproduction;
   /** Starts `argv` inside the box. Refuses any spec the sandbox cannot enforce before spawning. */
   launch(spec: BoxSpec, argv: readonly string[], options?: LaunchOptions): Promise<LaunchedBox>;
 }
@@ -103,11 +123,12 @@ export class SandboxUnavailable extends Error {
 /** Why a box was refused: one reason, with what it is about. */
 export interface BoxRefusal {
   /**
-   * `unknown-profile`: a name no profile has. `closed`: a place another box's profile or the closed
+   * `unknown-profile`: a name no profile has, asked for or used by another profile. `profile-cycle`:
+   * profiles that use each other. `sensitive`: a sensitive profile reached through another, or used by a harness or MCP profile. `closed`: a place another box's profile or the closed
    * list keeps. `not-granted`: wider than the host's default, and no rule of the grant covers it.
    * `no-network`: network access was asked for and disabled. `adapter`: the sandbox cannot hold it.
    */
-  readonly code: "unknown-profile" | "closed" | "not-granted" | "no-network" | "adapter";
+  readonly code: "unknown-profile" | "profile-cycle" | "sensitive" | "closed" | "not-granted" | "no-network" | "adapter";
   readonly message: string;
   /** The rule of a grant that would cover what was refused. */
   readonly rule?: string;

@@ -18,7 +18,10 @@ import { AnswerSchema, FormSchemaSchema, action, answerOfValue, toJsonSchema } f
 import type { Action, ActionContext, Answer, JournalReader, Question, Address } from "@niwa-labs/core";
 
 import { PromptSchema } from "@niwa-labs/harness";
-import { QuestionName, RequestCreated, RequestId, answeredBy, requestAsk, requestResolve } from "@niwa-labs/requests/records";
+import {
+  QuestionName, RequestAnswered, RequestCancelled, RequestCancelledRecord, RequestCreated, RequestExpired,
+  RequestExpiredRecord, RequestId, answeredBy, releaseAnswerCheck, requestAsk, requestResolve,
+} from "@niwa-labs/requests/records";
 
 
 /** The name of the action a session calls when the harness cannot answer natively. */
@@ -103,6 +106,30 @@ function promptText(prompt: unknown): string {
   return typeof prompt === "string" ? prompt : (JSON.stringify(prompt, null, 2) ?? "");
 }
 
+/** What a wait in this process needs of the host: the journal to read, and a way to sleep until it grows. */
+export interface InProcessWait {
+  readonly journal: () => JournalReader | undefined;
+  readonly untilCommit: (ms: number, signal?: AbortSignal) => Promise<void>;
+}
+
+/** The answer as the journal holds it, or the way the request ended: cancelled or expired are the errors a durable wait throws. */
+async function waitInProcess(ctx: ActionContext, id: RequestId, wait: InProcessWait): Promise<Answer> {
+  for (;;) {
+    ctx.signal?.throwIfAborted();
+    const journal = wait.journal();
+    if (journal === undefined) throw new Error(`the request "${id}" cannot be waited for: the journal is not open`);
+    const query = (type: typeof RequestAnswered.name) => journal.find({ type, field: "id", equals: id });
+    for (const stored of query(RequestAnswered.name)) {
+      const parsed = RequestAnswered.schema.safeParse(stored.data);
+      if (parsed.success) return parsed.data.answer;
+    }
+    if (query(RequestCancelledRecord.name).length > 0) throw new RequestCancelled(id);
+    if (query(RequestExpiredRecord.name).length > 0) throw new RequestExpired(id);
+    // A caller that cancelled is released at once, not at the next look.
+    await wait.untilCommit(1000, ctx.signal);
+  }
+}
+
 /**
  * Ask a session that cannot answer natively.
  *
@@ -112,6 +139,10 @@ function promptText(prompt: unknown): string {
  *
  * The question is a form: its value must pass `schema`. The zod schema is held while the ask
  * waits, so an answer that fails a refinement is refused and the question stays open.
+ *
+ * A call outside an invocation (made directly, from MCP) has nothing to suspend, so the request
+ * does not wait: this waits for it in this process, with `wait`. That wait does not survive a
+ * restart; a caller that gives up (its signal aborts) leaves the request open.
  */
 export async function askNonNative(
   ctx: ActionContext,
@@ -122,9 +153,11 @@ export async function askNonNative(
     readonly prompt: unknown;
     /** What the value of the answer must pass. */
     readonly schema: z.ZodType<unknown>;
+    /** How to wait in this process, for a call outside an invocation. */
+    readonly wait?: InProcessWait;
   },
 ): Promise<unknown> {
-  const { answer } = answeredBy(await ctx.step(requestAsk, {
+  const asked = await ctx.step(requestAsk, {
     to: args.to,
     question: SESSION_QUESTION,
     input: {
@@ -134,7 +167,20 @@ export async function askNonNative(
       schema: FormSchemaSchema.parse(toJsonSchema(args.schema, "input")),
     },
     check: args.schema,
-  }));
+  });
+  let answer: Answer;
+  if ("answer" in asked) {
+    answer = asked.answer;
+  } else if (ctx.invocation === undefined && args.wait !== undefined) {
+    try {
+      answer = await waitInProcess(ctx, asked.id, args.wait);
+    } finally {
+      // The ask held the check for this wait; the wait is over.
+      releaseAnswerCheck(asked.id);
+    }
+  } else {
+    answer = answeredBy(asked).answer;
+  }
   if (!("form" in answer)) throw new Error("the session answered a form with something else");
   return answer.form;
 }

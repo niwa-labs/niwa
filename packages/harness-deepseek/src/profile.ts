@@ -18,7 +18,7 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, sep } from "node:path";
 
-import { realPlace } from "@niwa-labs/sandbox";
+import { nodeResolution, realPlace } from "@niwa-labs/sandbox";
 import type { BoxProfile } from "@niwa-labs/sandbox";
 
 /** The directory the harness keeps its state in when nothing says otherwise: `~/.dsh`. */
@@ -53,8 +53,8 @@ export function dshHome(named?: string, env: Readonly<Record<string, string | un
 /**
  * What an installation of the harness needs inside a box.
  *
- * Its program (`dsh`), the runtime that program runs on, and the installation the program belongs
- * to: the harness is a published package, and its launcher is a link into it, so the package is
+ * Its program (`dsh`), the runtime that program runs on (the `node` profile, which it uses), and
+ * the installation the program belongs to: the harness is a published package, and its launcher is a link into it, so the package is
  * named through `bin` as well — the program and its package are never closed to another box.
  *
  * It writes its home and nothing else: the profiles it boots, the sessions it persists, its cache
@@ -65,9 +65,13 @@ export function deepseekProfile(home: string, program: string): BoxProfile {
     const programPaths = bin(program);
     const dependencyRoot = dedicatedDependencyRoot(programPaths);
     return {
-      read: [...programPaths, ...bin("node"), ...(dependencyRoot ? [dependencyRoot] : [])],
+      use: ["node"],
+      read: [...programPaths, ...(dependencyRoot ? [dependencyRoot] : [])],
       write: [home],
       net: [DEEPSEEK_API_HOST],
+      // Node walks up from the home for the package scope of every plugin of a profile: a
+      // `package.json` it finds but may not read fails their imports, where a missing one is passed by.
+      probes: [nodeResolution(home)],
     };
   };
 }

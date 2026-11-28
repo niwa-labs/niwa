@@ -107,6 +107,7 @@ function activate(release: string, bin: string): string {
     writeFileSync(launcher, [
       "#!/bin/sh",
       "export NIWA_CLIENT_BIN=" + quote(name),
+      "export NIWA_CLIENT_ROOT=" + quote(release),
       "exec " + quote(bun) + " " + quote(join(release, entry)) + ' "$@"',
       "",
     ].join("\n"), { mode: 0o755 });

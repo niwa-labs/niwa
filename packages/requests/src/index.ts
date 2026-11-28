@@ -134,9 +134,11 @@ export function askWith(bind: CallerBinding, ledger: RequestLedger): Action<z.in
           : (bind(ctx.caller) ?? (ctx.caller.kind === "client" ? undefined : input.from));
       // While this process waits, the zod schema of the value of a form checks it whole: JSON
       // Schema cannot say a refinement, and an answer that fails one must be refused, not written.
-      // Outside an invocation nothing waits, so there is nothing to hold it for.
+      // `check` is given only by a caller in this process. Outside an invocation this ask does not
+      // wait, but that caller may: it waits for the answer itself, and releases the hold
+      // (`releaseAnswerCheck`) when it stops.
       const waits = ctx.invocation !== undefined;
-      if (waits && input.check !== undefined) holdAnswerCheck(id, input.check);
+      if (input.check !== undefined) holdAnswerCheck(id, input.check);
       try {
         const created = await ctx.emit(RequestCreated, {
           id,
@@ -148,7 +150,7 @@ export function askWith(bind: CallerBinding, ledger: RequestLedger): Action<z.in
           ...(input.deadline === undefined ? {} : { deadline: input.deadline }),
         });
         // A call outside an invocation cannot wait: it leaves the request open and says so, and
-        // the caller reads the answer later by the id.
+        // the caller reads the answer later by the id. A `check` it gave stays held for it.
         if (!waits) return { id, status: "open" as const };
         let after = created.seq;
         for (;;) {

@@ -16,13 +16,13 @@
 //      `full` are refused by name
 
 import { expect, test } from "bun:test";
-import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { discover, Unsupported, harnessId, requireLaunch, requireOwnBlocks, requireTools } from "@niwa-labs/harness";
 import type { DiscoverEnv, KindOptions, OptionBlocks } from "@niwa-labs/harness";
-import { realPlace, resolveProfile } from "@niwa-labs/sandbox";
+import { nodeResolution, realPlace, resolveProfile, sandbox } from "@niwa-labs/sandbox";
 import { tempDir } from "@niwa-labs/testing";
 
 import {
@@ -180,10 +180,10 @@ test("the profile of an installation holds its program, the runtime and its own 
     const binding = deepseek({ id: "deepseek-a", home, control: { program: ["/opt/homebrew/bin/dsh"] } });
     const profile = resolveProfile(binding.profile ?? {}, "deepseek-a", { home: root, env: { PATH: "/opt/homebrew/bin" } });
 
-    // The program of the installation and the runtime it runs on.
+    // The program of the installation, and the runtime it runs on: the `node` profile, which it uses.
     expect(profile.read).toContain("/opt/homebrew/bin/dsh");
     expect(profile.programs).toContain("/opt/homebrew/bin/dsh");
-    expect(profile.read).toContain("/opt/homebrew/bin/node");
+    expect(profile.use).toEqual(["node"]);
 
     // Its own home is written, and the home of the user is not.
     expect(profile.write).toEqual([realPlace(home)]);
@@ -215,7 +215,8 @@ test("only the abilities that are implemented are declared", () => {
   expect(deepseekSides.control?.resume).toBe(true);
   expect(deepseekSides.control?.send).toBe(true);
   expect(deepseekSides.control?.interrupt).toBe(true);
-  expect(deepseekSides.control?.ask).toBe(false);
+  // `ask` is declared without `structuredOutput`: the session answers through `submit-answer`.
+  expect(deepseekSides.control?.ask).toBe(true);
 
   // A native structured answer, an effort level and a hold on the tool set are not served.
   expect(deepseekSides.control?.structuredOutput).toBe(false);
@@ -231,7 +232,7 @@ test("only the abilities that are implemented are declared", () => {
   expect(DEEPSEEK_CAPABILITIES.control.resume).toEqual({ supported: true, status: "admitted" });
   expect(DEEPSEEK_CAPABILITIES.control.send).toEqual({ supported: true, status: "admitted" });
   expect(DEEPSEEK_CAPABILITIES.control.interrupt).toEqual({ supported: true, status: "admitted" });
-  expect(DEEPSEEK_CAPABILITIES.control.ask).toEqual({ supported: false });
+  expect(DEEPSEEK_CAPABILITIES.control.ask).toEqual({ supported: true, status: "admitted" });
   expect(DEEPSEEK_CAPABILITIES.control.launch.model).toEqual({ supported: true, status: "admitted" });
 
   // The insert side does not exist either.
@@ -365,6 +366,56 @@ test("the finding is run with the environment of the machine it looks in", async
     const env: DiscoverEnv = { PATH: bin, HOME: root };
     const { proposals } = await discover([deepseekKind], env);
     expect(proposals[0]?.binary?.path).toBe(join(bin, "dsh"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the profile declares a node-resolution probe from its home, and the planner grants the package.json files above it as files", async () => {
+  const root = await tempDir("deepseek-manifests");
+  try {
+    const real = await realpath(root);
+    const home = join(real, "user", ".dsh");
+    await mkdir(join(home, "profiles", "acp"), { recursive: true });
+    await writeFile(join(real, "user", "package.json"), "{}");
+    await writeFile(join(home, "package.json"), "{}");
+    const profile = deepseekKind.bind({ id: "ds", home }).profile ?? {};
+    expect(resolveProfile(profile, "ds", { home: real, env: process.env }).probes).toEqual([nodeResolution(home)]);
+
+    const host = sandbox();
+    host.install("ds", profile);
+    await mkdir(join(real, "work"));
+    const plan = host.plan({ cwd: join(real, "work"), defaults: { allow: [] }, owner: "ds", network: true });
+    const probed = plan.paths.filter((need) => need.from === "probe:harness:ds");
+    expect(probed).toContainEqual({ path: join(real, "user", "package.json"), mode: "read", from: "probe:harness:ds" });
+    // Inside the home, which the box writes whole, there is nothing more to grant.
+    expect(plan.paths.some((need) => need.path === join(home, "package.json") && need.from.startsWith("probe:"))).toBe(false);
+    expect(probed.every((need) => need.path.endsWith("/package.json"))).toBe(true);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the kind declares its sandbox, and a boxed session turns it off through an overlay under its home while it still asks", async () => {
+  const root = await tempDir("deepseek-posture");
+  try {
+    const home = join(root, ".dsh");
+    const { confinement } = deepseekKind.bind({ id: "ds", home });
+    expect(confinement?.inner).toBe("os-always");
+    const box = { boxed: true, adapter: "srt", mechanism: "seatbelt", nesting: "forbidden", readMode: "deny-list", write: [], net: "hosts", scratch: root } as const;
+    // Whatever the mode, the harness pins its own approval.
+    const boxed = confinement?.resolve({ mode: "auto", confinement: box, home });
+    expect(boxed).toMatchObject({ inner: "off", approval: "ask", enforcedBy: { reach: "box", approval: "harness" } });
+    if (boxed === undefined || "refuse" in boxed) throw new Error("refused");
+    const patch = join(home, "niwa", "boxed.patch.yml");
+    expect(boxed.launch.args).toEqual(["--patch", patch]);
+    expect(boxed.launch.files?.[0]?.path).toBe(patch);
+    expect(boxed.launch.files?.[0]?.content).toContain("sandbox: danger-full-access");
+    expect(boxed.launch.files?.[0]?.content).toContain("approval: ask");
+    // Unboxed it is the harness's own, untouched.
+    expect(confinement?.resolve({ mode: "ask", confinement: { boxed: false }, home })).toEqual({
+      inner: "on", approval: "ask", launch: {}, enforcedBy: { reach: "harness", approval: "harness" },
+    });
   } finally {
     await rm(root, { recursive: true, force: true });
   }

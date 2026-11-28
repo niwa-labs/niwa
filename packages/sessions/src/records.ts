@@ -10,7 +10,7 @@
 
 import { z } from "zod";
 
-import { actionName, record, stableJson, Address, JsonSchemaValue } from "@niwa-labs/core";
+import { actionName, record, stableJson, Address, ArtifactRefSchema, JsonSchemaValue } from "@niwa-labs/core";
 import type { ActionName } from "@niwa-labs/core";
 import {
   DeliveryReceiptSchema,
@@ -23,7 +23,7 @@ import {
   ToolsModeSchema,
   VariantNameSchema,
 } from "@niwa-labs/harness";
-import { BoxAccessSchema, BoxManifestSchema, SessionBoxSchema } from "@niwa-labs/sandbox";
+import { BoxAccessSchema, BoxManifestSchema, DenialHintSchema, MAX_HINTS, SessionBoxSchema } from "@niwa-labs/sandbox";
 
 import { RetryEffectSchema, SessionRetryCancelled, SessionRetryScheduled, SessionRetryStopped } from "./retry.ts";
 import { TurnFailureSchema } from "@niwa-labs/harness";
@@ -51,6 +51,15 @@ export interface SessionSendOutput {
   /** What became of the message. */
   receipt: DeliveryReceipt;
 }
+
+/**
+ * What a failure of a boxed session adds to its record: the denials its own words point at (heuristic,
+ * bounded) and the mark of the box manifest of that launch, which holds the box and the command.
+ */
+const BoxDiagnosis = {
+  hints: z.array(DenialHintSchema).max(MAX_HINTS).optional(),
+  manifest: z.string().min(1).optional(),
+};
 
 const LaunchContext = {
   retry: RetryEffectSchema.optional(),
@@ -147,6 +156,9 @@ export const SessionTurnEnded = record(
      */
     how: TurnEnding.optional(),
     diagnostic: z.string().optional(),
+    /** What the harness's process wrote to its stderr before a failed turn, kept whole as an artifact. */
+    stderr: ArtifactRefSchema.optional(),
+    ...BoxDiagnosis,
   }),
 );
 
@@ -314,6 +326,17 @@ export const SessionBoxManifest = record(
     mark: z.string().min(1),
     /** The harness instance that starts the process. */
     harness: z.string().min(1),
+    /** The command the box runs, bounded and without the credentials of its environment: enough to run it again by hand. */
+    argv: z.array(z.string()).optional(),
+    /** How the harness's own sandbox and approvals sit in this box, and who holds each guarantee. */
+    posture: z.object({
+      inner: z.enum(["off", "on", "none"]),
+      approval: z.enum(["ask", "edits-auto", "never"]),
+      enforcedBy: z.object({
+        reach: z.enum(["box", "harness", "nobody"]),
+        approval: z.enum(["niwa", "harness", "nobody"]),
+      }),
+    }).optional(),
   }),
 );
 
@@ -394,6 +417,24 @@ export const SessionStartUnsent = record(
   z.object({
     operation: z.string().min(1),
     reason: z.string(),
+    /** What the harness's process wrote to its stderr before the failure, kept whole as an artifact. */
+    stderr: ArtifactRefSchema.optional(),
+    ...BoxDiagnosis,
+  }),
+);
+
+/**
+ * A start under an operation failed after its harness may have taken the input: the reservation
+ * stays, so a retry never starts a second session, and the reason is kept here.
+ */
+export const SessionStartFailed = record(
+  "session.start.failed",
+  z.object({
+    operation: z.string().min(1),
+    reason: z.string(),
+    /** What the harness's process wrote to its stderr before the failure, kept whole as an artifact. */
+    stderr: ArtifactRefSchema.optional(),
+    ...BoxDiagnosis,
   }),
 );
 
@@ -420,4 +461,5 @@ export const SESSION_TYPES = [
   SessionStartReserved,
   SessionStartNamed,
   SessionStartUnsent,
+  SessionStartFailed,
 ] as const;

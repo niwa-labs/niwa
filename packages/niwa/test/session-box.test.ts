@@ -25,12 +25,13 @@ import type { Harness, SessionControl, StartOptions } from "@niwa-labs/harness";
 import { harnessId, harnessKind, machineId } from "@niwa-labs/harness";
 import { claudeCodeKind } from "@niwa-labs/harness-claude";
 import { codexKind } from "@niwa-labs/harness-codex";
+import { deepseekKind } from "@niwa-labs/harness-deepseek";
 import { piKind } from "@niwa-labs/harness-pi";
 import { BoxRefused, boxSpec, sandbox, spawnAgent, useSandbox } from "@niwa-labs/sandbox";
 import type { LaunchedBox, Sandbox } from "@niwa-labs/sandbox";
-import { SessionBoxManifest, sessions } from "@niwa-labs/sessions";
+import { SessionBoxManifest, SessionStartFailed, SessionStartUnsent, SessionTurnEnded, sessions } from "@niwa-labs/sessions";
 import type { SessionsOptions } from "@niwa-labs/sessions";
-import { tempDir, tempHome, unconfined } from "@niwa-labs/testing";
+import { eventually, tempDir, tempHome, unconfined } from "@niwa-labs/testing";
 
 const START = actionName("session.start");
 
@@ -162,11 +163,11 @@ test("what a start asks beyond the default is held to the caller's box rules, an
   await parent.call(START, { harness: "rec", prompt: "go", cwd: dir, box: { allow: ["bun", { read: "/opt/niwa-data" }] } });
   expect(control.starts).toHaveLength(2);
 
-  const refused = await parent.call(START, { harness: "rec", prompt: "go", cwd: dir, box: { allow: ["npm", { write: "/opt/niwa-out" }, { net: "crates.io" }] } }).then(
+  const refused = await parent.call(START, { harness: "rec", prompt: "go", cwd: dir, box: { allow: ["npm-auth", { write: "/opt/niwa-out" }, { net: "crates.io" }] } }).then(
     () => undefined,
     (error: unknown) => String(error),
   );
-  expect(refused).toContain("box.use@npm");
+  expect(refused).toContain("box.use@npm-auth");
   expect(refused).toContain("box.write@/opt/niwa-out");
   expect(refused).toContain("box.net@crates.io");
   expect(control.starts).toHaveLength(2);
@@ -298,6 +299,7 @@ test("the manifest is recorded before the process, with the request, the paths a
     items: [
       { item: "project", from: "host" },
       { item: "toolchains", from: "host" },
+      { item: "git", from: "host" },
       { item: { read: "/opt/niwa-data" }, from: "call" },
       { item: { write: join(dir, "out") }, from: "call" },
     ],
@@ -340,11 +342,151 @@ test("the host's sandbox chooses the adapter, and a box it cannot hold is refuse
     },
   };
   const other = await served([{ instance: instance("rec"), control: strict }], { sandbox: sandbox({ adapter: refusing }) });
-  const refused = await other.call(START, { harness: "rec", prompt: "go", cwd: dir, box: { allow: ["yarn" as "npm"] } }).then(
+  const refused = await other.call(START, { harness: "rec", prompt: "go", cwd: dir, box: { allow: ["pipenv" as "npm"] } }).then(
     () => undefined,
     (error: unknown) => String(error),
   );
-  expect(refused).toContain("yarn is no profile");
+  expect(refused).toContain("pipenv is no profile");
   expect(refused).toContain("nono cannot keep /x closed inside /");
   expect(strict.starts).toHaveLength(0);
+});
+
+test("a kind whose own sandbox would run inside the box is refused before anything starts; a kind that turns it off is launched with that posture, recorded in the manifest", async () => {
+  const dir = await workdir();
+  const nesting = new Recording();
+  const overlay = new Recording(true);
+  const home = join(dir, "dsh-home");
+  await mkdir(home);
+  const host = await served([
+    { instance: instance("nesting"), control: nesting, confinement: {
+      inner: "os-always",
+      resolve: () => ({ inner: "on", approval: "ask", launch: {}, enforcedBy: { reach: "harness", approval: "harness" } }),
+    } },
+    { instance: instance("refusing"), control: new Recording(), confinement: { inner: "os-always", resolve: () => ({ refuse: "no box for it" }) } },
+    { instance: { ...instance("rec"), home }, control: overlay, confinement: deepseekKind.bind({ id: "rec", home }).confinement },
+  ]);
+  undo.push(useSandbox("srt", passthrough("srt")));
+
+  const nested = await host.call(START, { harness: "nesting", prompt: "go", cwd: dir }).then(() => undefined, (error: unknown) => String(error));
+  expect(nested).toContain("would run its own sandbox inside the box");
+  expect(nesting.starts).toHaveLength(0);
+  const refused = await host.call(START, { harness: "refusing", prompt: "go", cwd: dir }).then(() => undefined, (error: unknown) => String(error));
+  expect(refused).toContain("no box for it");
+
+  await host.call(START, { harness: "rec", prompt: "go", cwd: dir });
+  const posture = overlay.starts[0]?.posture;
+  expect(posture?.inner).toBe("off");
+  expect(posture?.approval).toBe("ask");
+  expect(posture?.launch.args).toEqual(["--patch", join(await realpath(home), "niwa", "boxed.patch.yml")]);
+  const rows = await host.records.read({ types: [SessionBoxManifest.name] });
+  expect(SessionBoxManifest.schema.parse(rows.at(-1)?.data).posture).toEqual({
+    inner: "off", approval: "ask", enforcedBy: { reach: "box", approval: "harness" },
+  });
+});
+
+test("the needs an MCP server declares join the box of a session that is given it, by origin and with no rule; a session given none gets none", async () => {
+  const dir = await workdir();
+  const needed = join(dir, "mcp-client");
+  await mkdir(needed);
+  const control = new Recording(true);
+  const host = await served([{ instance: instance("rec"), control }], {
+    niwaMcp: { command: "bun", args: ["mcp"], box: { read: [needed] } },
+  });
+  undo.push(useSandbox("srt", passthrough("srt")));
+  await host.call(START, { harness: "rec", prompt: "go", cwd: dir, visible: { actions: ["session.start"] } });
+  await host.call(START, { harness: "rec", prompt: "go", cwd: dir });
+
+  const rows = await host.records.read({ types: [SessionBoxManifest.name] });
+  expect(rows).toHaveLength(2);
+  const [given, plain] = rows.map((row) => SessionBoxManifest.schema.parse(row.data));
+  expect(given?.paths).toContainEqual({ path: needed, mode: "read", from: "mcp:niwa" });
+  expect(given?.rules).toEqual([]);
+  expect(control.starts[0]?.servers?.[0]?.box).toEqual({ read: [needed] });
+  expect(plain?.paths.some((need) => need.from === "mcp:niwa")).toBe(false);
+});
+
+/** A control side whose process is born in the box and whose start then fails with what the process said. */
+class FailingStart extends Recording {
+  constructor(private readonly said: string, private readonly effectPossible: boolean) {
+    super();
+  }
+  override async start(options: StartOptions): Promise<never> {
+    this.starts.push(options);
+    const child = await spawnAgent({
+      harness: "rec",
+      program: "/bin/echo",
+      args: ["--config", `{"key":"${KEY}"}`],
+      ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+      env: { ...options.env, PROVIDER_API_KEY: KEY },
+      ...(options.box === undefined ? {} : { box: options.box }),
+    });
+    await new Promise((done) => child.once("exit", done));
+    throw Object.assign(new Error("session/new failed"), { stderr: this.said, effectPossible: this.effectPossible });
+  }
+}
+
+test("a boxed start that fails carries the denials its stderr names and the mark of its box manifest, and the manifest has the command", async () => {
+  const dir = await workdir();
+  const outside = join(await realpath(homedir()), "niwa-diagnose-out.txt");
+  const said = `bash: line 1: ${outside}: Operation not permitted\nError: EPERM: operation not permitted, open '${join(dir, "package.json")}'\n`;
+  const host = await served([{ instance: instance("rec"), control: new FailingStart(said, false) }]);
+  undo.push(useSandbox("srt", passthrough("srt")));
+  await expect(host.call(START, { harness: "rec", prompt: "go", cwd: dir })).rejects.toThrow("session/new failed");
+
+  const manifests = (await host.records.read({ types: [SessionBoxManifest.name] })).map((row) => SessionBoxManifest.schema.parse(row.data));
+  expect(manifests).toHaveLength(1);
+  expect(manifests[0]?.argv).toEqual(["/bin/echo", "--config", '{"key":"<PROVIDER_API_KEY>"}']);
+  const unsent = (await host.records.read({ types: [SessionStartUnsent.name] })).map((row) => SessionStartUnsent.schema.parse(row.data));
+  expect(unsent).toHaveLength(1);
+  expect(unsent[0]?.manifest).toBe(manifests[0]?.mark);
+  expect(unsent[0]?.stderr).toBeDefined();
+  expect(unsent[0]?.hints).toHaveLength(2);
+  expect(unsent[0]?.hints?.[0]).toMatchObject({ op: "write", path: outside, verdict: "not-granted" });
+  expect(unsent[0]?.hints?.[0]?.fix).toContain(`write:${outside}`);
+  // The project is the box's, so a denial there did not come from the box.
+  expect(unsent[0]?.hints?.[1]).toMatchObject({ op: "read", path: join(dir, "package.json"), verdict: "granted", owner: "project" });
+  expect(JSON.stringify(await host.records.read({ types: [SessionBoxManifest.name, SessionStartUnsent.name] }))).not.toContain(KEY);
+});
+
+test("a start that may have reached the harness is journaled failed, with the same diagnosis", async () => {
+  const dir = await workdir();
+  const outside = join(await realpath(homedir()), "niwa-diagnose-out.txt");
+  const host = await served([{ instance: instance("rec"), control: new FailingStart(`sandbox-exec: sandbox_apply: Operation not permitted\nzsh:1: operation not permitted: ${outside}`, true) }]);
+  undo.push(useSandbox("srt", passthrough("srt")));
+  await expect(host.call(START, { harness: "rec", prompt: "go", cwd: dir })).rejects.toThrow("session/new failed");
+
+  const failed = (await host.records.read({ types: [SessionStartFailed.name] })).map((row) => SessionStartFailed.schema.parse(row.data));
+  expect(failed).toHaveLength(1);
+  expect(failed[0]?.hints?.map((hint) => hint.op)).toEqual(["nested-sandbox", "write"]);
+  expect(failed[0]?.manifest).toBeDefined();
+});
+
+test("an unboxed start that fails carries neither hints nor a manifest ref", async () => {
+  const dir = await workdir();
+  const host = await served([{ instance: instance("rec"), control: new FailingStart("bash: /x: Operation not permitted", false) }]);
+  await expect(host.call(START, { harness: "rec", prompt: "go", cwd: dir, box: false })).rejects.toThrow();
+  const unsent = (await host.records.read({ types: [SessionStartUnsent.name] })).map((row) => SessionStartUnsent.schema.parse(row.data));
+  expect(unsent[0]?.hints).toBeUndefined();
+  expect(unsent[0]?.manifest).toBeUndefined();
+});
+
+test("a failed turn of a boxed session carries hints and the manifest ref", async () => {
+  const dir = await workdir();
+  const outside = join(await realpath(homedir()), "niwa-diagnose-out.txt");
+  class FailingTurn extends Recording {
+    override async *life() {
+      yield { kind: "turn-started" as const, turn: 1 };
+      yield { kind: "turn-ended" as const, turn: 1, outcome: "failed" as const, diagnostic: "the command failed", stderr: `bash: line 1: ${outside}: Operation not permitted` };
+    }
+  }
+  const host = await served([{ instance: instance("rec"), control: new FailingTurn(true) }]);
+  undo.push(useSandbox("srt", passthrough("srt")));
+  await host.call(START, { harness: "rec", prompt: "go", cwd: dir });
+  const ended = async () => (await host.records.read({ types: [SessionTurnEnded.name] })).map((row) => SessionTurnEnded.schema.parse(row.data));
+  await eventually(async () => (await ended()).length > 0);
+  const turn = (await ended())[0];
+  const manifest = SessionBoxManifest.schema.parse((await host.records.read({ types: [SessionBoxManifest.name] }))[0]?.data);
+  expect(turn?.how).toBe("failed");
+  expect(turn?.manifest).toBe(manifest.mark);
+  expect(turn?.hints?.[0]).toMatchObject({ op: "write", path: outside, verdict: "not-granted" });
 });

@@ -9,8 +9,6 @@ import { tempDir } from "@niwa-labs/testing";
 
 import {
   DEEPSEEK_ACP_ARGS,
-  DEEPSEEK_HOME_ENV,
-  DEEPSEEK_UNSUPPORTED,
   DeepSeekIncompatible,
   DeepSeekRefused,
   configOptionsOf,
@@ -18,6 +16,7 @@ import {
   mcpServersOf,
   modelOptionOf,
 } from "../src/protocol.ts";
+import { DSH_HOME_ENV } from "../src/profile.ts";
 import type { DeepSeekAcpOptions, DeepSeekAcpSession, DeepSeekAcpTransport } from "../src/protocol.ts";
 import {
   callsOf,
@@ -43,6 +42,22 @@ afterEach(async () => {
     await Bun.$`rm -rf ${dir}`.quiet().nothrow();
   }
 });
+
+/**
+ * The opening of a session in the order the control side makes it: `initialize`, then `session/new`
+ * or `session/resume`, then the model. The control side holds the three steps apart (it checks the
+ * connection between them), so the transport has no single call for them.
+ */
+async function handshake(
+  transport: DeepSeekAcpTransport,
+  session: DeepSeekAcpSession,
+  options: { readonly cwd: string; readonly servers: Parameters<DeepSeekAcpTransport["openSession"]>[1]["servers"]; readonly model: string | undefined; readonly resume?: string },
+): Promise<{ nativeId: string; resumed: boolean; model?: string }> {
+  await transport.initialize(session);
+  const answer = await transport.openSession(session, options);
+  const model = (await transport.applyModel(session, modelOptionOf(answer.configOptions), options.model))?.currentValue;
+  return { nativeId: answer.sessionId, resumed: options.resume !== undefined, ...(model === undefined ? {} : { model }) };
+}
 
 /** A directory with the peer program in it. */
 async function peerDir(label: string): Promise<string> {
@@ -75,7 +90,7 @@ test("the launch pins the profile, the absolute cwd and the home of the installa
   expect(launch.program).toBe(join(dir, "peer.ts"));
   expect(launch.args).toEqual(["--profile", "acp"]);
   expect(launch.cwd).toBe(join(dir, "work"));
-  expect(launch.env[DEEPSEEK_HOME_ENV]).toBe(join(dir, "installation"));
+  expect(launch.env[DSH_HOME_ENV]).toBe(join(dir, "installation"));
   // The environment of the session stands over the one the harness sets.
   expect(launch.env["DEEPSEEK_SENTINEL"]).toBe("kept");
   expect(launch.env["DSH_PERMISSION_MODE"]).toBe("workspace-write");
@@ -94,7 +109,7 @@ test("the handshake opens a session and the methods come in the order the protoc
   const dir = await peerDir("deepseek-handshake");
   const transport = transportOf(dir);
   const session = await spawnPeer(transport, dir, undefined);
-  const facts = await transport.handshake(session, { cwd: dir, servers: undefined, model: undefined });
+  const facts = await handshake(transport, session, { cwd: dir, servers: undefined, model: undefined });
 
   expect(facts.nativeId).toBe("native-1");
   expect(facts.resumed).toBe(false);
@@ -105,7 +120,7 @@ test("a resume takes the native id back and asks the agent to bring it back", as
   const dir = await peerDir("deepseek-resume");
   const transport = transportOf(dir);
   const session = await spawnPeer(transport, dir, undefined);
-  const facts = await transport.handshake(session, { cwd: dir, servers: undefined, model: undefined, resume: "native-1" });
+  const facts = await handshake(transport, session, { cwd: dir, servers: undefined, model: undefined, resume: "native-1" });
 
   expect(facts.nativeId).toBe("native-1");
   expect(facts.resumed).toBe(true);
@@ -117,7 +132,7 @@ test("the MCP servers travel as the standard ACP stdio shape, with the environme
   const dir = await peerDir("deepseek-mcp");
   const transport = transportOf(dir);
   const session = await spawnPeer(transport, dir, undefined);
-  await transport.handshake(session, {
+  await handshake(transport, session, {
     cwd: dir,
     model: undefined,
     servers: [{ name: "niwa", command: "/usr/bin/niwa-mcp", args: ["--stdio"], env: { NIWA_ID: "s-1", Z: "26" } }],
@@ -143,7 +158,7 @@ test("a model is set only when it is not the one the session already runs", asyn
   const dir = await peerDir("deepseek-model");
   const transport = transportOf(dir);
   const session = await spawnPeer(transport, dir, undefined);
-  const facts = await transport.handshake(session, { cwd: dir, servers: undefined, model: "deepseek-v4-pro" });
+  const facts = await handshake(transport, session, { cwd: dir, servers: undefined, model: "deepseek-v4-pro" });
 
   expect(facts.model).toBe("deepseek-v4-pro");
   expect(methodsOf(dir)).toEqual(["initialize", "session/new", "session/set_config_option"]);
@@ -158,7 +173,7 @@ test("the model the session already runs is not set again", async () => {
   const dir = await peerDir("deepseek-model-same");
   const transport = transportOf(dir);
   const session = await spawnPeer(transport, dir, undefined);
-  await transport.handshake(session, { cwd: dir, servers: undefined, model: "deepseek-v4-flash" });
+  await handshake(transport, session, { cwd: dir, servers: undefined, model: "deepseek-v4-flash" });
 
   expect(methodsOf(dir)).toEqual(["initialize", "session/new"]);
 });
@@ -169,7 +184,7 @@ test("a model the agent did not advertise is refused by name, and nothing is set
   const session = await spawnPeer(transport, dir, undefined);
 
   await expect(
-    transport.handshake(session, { cwd: dir, servers: undefined, model: "deepseek-v9-imaginary" }),
+    handshake(transport, session, { cwd: dir, servers: undefined, model: "deepseek-v9-imaginary" }),
   ).rejects.toThrow("does not advertise the requested model");
   expect(methodsOf(dir)).toEqual(["initialize", "session/new"]);
 });
@@ -180,7 +195,7 @@ test("a peer that speaks another protocol version is refused before a session is
   const transport = transportOf(dir);
   const session = await spawnPeer(transport, dir, undefined);
 
-  await expect(transport.handshake(session, { cwd: dir, servers: undefined, model: undefined })).rejects.toThrow(
+  await expect(handshake(transport, session, { cwd: dir, servers: undefined, model: undefined })).rejects.toThrow(
     DeepSeekIncompatible,
   );
   expect(methodsOf(dir)).toEqual(["initialize"]);
@@ -193,7 +208,7 @@ test("a peer that advertises no resume cannot carry a cold resume, and says so b
   const session = await spawnPeer(transport, dir, undefined);
 
   await expect(
-    transport.handshake(session, { cwd: dir, servers: undefined, model: undefined, resume: "native-1" }),
+    handshake(transport, session, { cwd: dir, servers: undefined, model: undefined, resume: "native-1" }),
   ).rejects.toThrow(/advertises no session resume capability/);
   expect(methodsOf(dir)).toEqual(["initialize"]);
 });
@@ -204,7 +219,7 @@ test("a peer that advertises no close cannot carry this side's contract", async 
   const transport = transportOf(dir);
   const session = await spawnPeer(transport, dir, undefined);
 
-  await expect(transport.handshake(session, { cwd: dir, servers: undefined, model: undefined })).rejects.toThrow(
+  await expect(handshake(transport, session, { cwd: dir, servers: undefined, model: undefined })).rejects.toThrow(
     /advertises no session close capability/,
   );
   expect(methodsOf(dir)).toEqual(["initialize"]);
@@ -217,8 +232,7 @@ test("a refusal of the agent is a refusal, with its code", async () => {
   const transport = transportOf(dir);
   const session = await spawnPeer(transport, dir, undefined);
 
-  const failure = await transport
-    .handshake(session, { cwd: dir, servers: undefined, model: undefined })
+  const failure = await handshake(transport, session, { cwd: dir, servers: undefined, model: undefined })
     .then(() => undefined)
     .catch((error: unknown) => error);
   expect(failure).toBeInstanceOf(DeepSeekRefused);
@@ -229,13 +243,11 @@ test("the prompt is a full request, and its answer ends the turn", async () => {
   const dir = await peerDir("deepseek-prompt");
   const transport = transportOf(dir);
   const session = await spawnPeer(transport, dir, undefined);
-  await transport.handshake(session, { cwd: dir, servers: undefined, model: undefined });
+  await handshake(transport, session, { cwd: dir, servers: undefined, model: undefined });
 
   let written = false;
   const turn = await transport.prompt(session, "hello", { onWritten: () => (written = true) });
   expect(written).toBe(true);
-  expect(turn.written).toBe(true);
-  expect(turn.delivered).toBe(true);
   expect(turn.stopReason).toBe("end_turn");
   expect(turn.text).toBe("answer: hello");
   expect(paramsOf(dir, "session/prompt")?.["prompt"]).toEqual([{ type: "text", text: "hello" }]);
@@ -248,7 +260,7 @@ test("a peer that dies leaves the calls in flight failed, not waiting", async ()
   const transport = transportOf(dir);
   const session = await spawnPeer(transport, dir, undefined);
 
-  await expect(transport.handshake(session, { cwd: dir, servers: undefined, model: undefined })).rejects.toThrow();
+  await expect(handshake(transport, session, { cwd: dir, servers: undefined, model: undefined })).rejects.toThrow();
   // The child is gone: its client is closed, and nothing waits any more.
   expect(session.ended).toBe(true);
 });
@@ -259,8 +271,7 @@ test("a peer that hangs is given up on in time, and the work is uncertain", asyn
   const transport = transportOf(dir, { handshakeTimeoutMs: 300 });
   const session = await spawnPeer(transport, dir, undefined);
 
-  const failure = await transport
-    .handshake(session, { cwd: dir, servers: undefined, model: undefined })
+  const failure = await handshake(transport, session, { cwd: dir, servers: undefined, model: undefined })
     .then(() => undefined)
     .catch((error: unknown) => error);
   expect((failure as Error).message).toContain("did not finish in time");
@@ -277,7 +288,7 @@ test("a line that is not JSON is never a crash", async () => {
   session.client.feed("not json\n");
   expect(unreadable).toEqual(["not json"]);
   // The session is still good.
-  const facts = await transport.handshake(session, { cwd: dir, servers: undefined, model: undefined });
+  const facts = await handshake(transport, session, { cwd: dir, servers: undefined, model: undefined });
   expect(facts.nativeId).toBe("native-1");
 });
 
@@ -296,7 +307,7 @@ test("a release tells the agent, closes the stdin, and lets the child go", async
   const dir = await peerDir("deepseek-close");
   const transport = transportOf(dir);
   const session = await spawnPeer(transport, dir, undefined);
-  await transport.handshake(session, { cwd: dir, servers: undefined, model: undefined });
+  await handshake(transport, session, { cwd: dir, servers: undefined, model: undefined });
 
   await transport.close(session);
   expect(methodsOf(dir)).toEqual(["initialize", "session/new", "session/close"]);
@@ -309,7 +320,7 @@ test("a child that hangs on the close is released anyway, within its own time", 
   writeFileSync(join(dir, "ignore-close"), "");
   const transport = transportOf(dir, { closeTimeoutMs: 200, stopGraceMs: 200 });
   const session = await spawnPeer(transport, dir, undefined);
-  await transport.handshake(session, { cwd: dir, servers: undefined, model: undefined });
+  await handshake(transport, session, { cwd: dir, servers: undefined, model: undefined });
 
   const started = Date.now();
   await transport.close(session);
@@ -323,7 +334,7 @@ test("a child that hangs is stopped: the group is signalled and a child that doe
   writeFileSync(join(dir, "ignore-stdin"), "");
   const transport = transportOf(dir, { stopGraceMs: 200 });
   const session = await spawnPeer(transport, dir, undefined);
-  await transport.handshake(session, { cwd: dir, servers: undefined, model: undefined });
+  await handshake(transport, session, { cwd: dir, servers: undefined, model: undefined });
 
   const pid = session.child.pid;
   expect(pid).toBeDefined();
@@ -371,13 +382,13 @@ test("the peer was really started with the argv, the cwd and the environment it 
   mkdirSync(work, { recursive: true });
   const transport = transportOf(dir);
   const session = await spawnPeer(transport, work, { DEEPSEEK_SENTINEL: "sentinel" });
-  await transport.handshake(session, { cwd: dir, servers: undefined, model: undefined });
+  await handshake(transport, session, { cwd: dir, servers: undefined, model: undefined });
   await transport.close(session);
 
   const launch = launchOf(dir);
   expect(launch.argv).toEqual(["--profile", "acp"]);
   expect(launch.cwd).toBe(realpathSync(work));
-  expect(launch.env[DEEPSEEK_HOME_ENV]).toBe(join(dir, "installation"));
+  expect(launch.env[DSH_HOME_ENV]).toBe(join(dir, "installation"));
   expect(launch.env["DEEPSEEK_SENTINEL"]).toBe("sentinel");
 });
 
@@ -385,7 +396,7 @@ test("the calls of the peer are written in the order they were asked", async () 
   const dir = await peerDir("deepseek-order");
   const transport = transportOf(dir);
   const session = await spawnPeer(transport, dir, undefined);
-  await transport.handshake(session, { cwd: dir, servers: undefined, model: "deepseek-v4-pro" });
+  await handshake(transport, session, { cwd: dir, servers: undefined, model: "deepseek-v4-pro" });
   await transport.prompt(session, "hello");
 
   expect(methodsOf(dir)).toEqual(["initialize", "session/new", "session/set_config_option", "session/prompt"]);
@@ -397,7 +408,7 @@ test("only the updates of this session go on", async () => {
   const dir = await peerDir("deepseek-updates");
   const transport = transportOf(dir);
   const session = await spawnPeer(transport, dir, undefined);
-  await transport.handshake(session, { cwd: dir, servers: undefined, model: undefined });
+  await handshake(transport, session, { cwd: dir, servers: undefined, model: undefined });
 
   const seen: string[] = [];
   session.onUpdate = (notification) => {
@@ -425,7 +436,7 @@ test("an update of another session never reaches the text of the turn", async ()
   const dir = await peerDir("deepseek-update-text");
   const transport = transportOf(dir);
   const session = await spawnPeer(transport, dir, undefined);
-  await transport.handshake(session, { cwd: dir, servers: undefined, model: undefined });
+  await handshake(transport, session, { cwd: dir, servers: undefined, model: undefined });
 
   const chunk = (sessionId: string, text: string): string =>
     `${JSON.stringify({
@@ -445,18 +456,9 @@ test("stderr is drained without entering the ACP conversation or failure diagnos
   writeFileSync(join(dir, "stderr-secret"), "");
   const transport = transportOf(dir);
   const session = await spawnPeer(transport, dir, undefined);
-  await expect(transport.handshake(session, { cwd: dir, servers: undefined, model: undefined })).rejects.toThrow("initialize");
-  expect(session.failure).not.toContain("sk-should-not-appear");
+  const ended: string[] = [];
+  session.onEnd = (reason) => ended.push(reason);
+  await expect(handshake(transport, session, { cwd: dir, servers: undefined, model: undefined })).rejects.toThrow("initialize");
+  expect(ended.join("\n")).not.toContain("sk-should-not-appear");
   expect(session.client.waiting).toBe(0);
-});
-
-test("what the bridge does not serve is named, and never emulated", () => {
-  expect(DEEPSEEK_UNSUPPORTED).toEqual({
-    history: true,
-    insert: true,
-    ask: true,
-    structured: true,
-    effort: true,
-    tools: true,
-  });
 });

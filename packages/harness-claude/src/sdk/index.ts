@@ -10,6 +10,7 @@ import { join } from "node:path";
 import { ADMITTED, NO_INSERT, UNSUPPORTED, VERIFIED, defineHarnessKind } from "@niwa-labs/harness";
 import type { HarnessBinding, InstanceOptions, KindCapabilities, SideCapabilities } from "@niwa-labs/harness";
 
+import { claudeConfinement } from "../confinement.ts";
 import { CLAUDE_OPTIONS } from "../code/options.ts";
 import { claudeProfile } from "../code/needs.ts";
 import { ClaudeCodeReading } from "../code/reading.ts";
@@ -105,6 +106,7 @@ export const claudeSdkKind = defineHarnessKind<ClaudeSdkInstanceOptions>({
   options: CLAUDE_OPTIONS,
   home: () => join(homedir(), ".claude"),
   profile: { status: "admitted", of: ({ home, executable }) => claudeProfile(home, executable) },
+  confinement: claudeConfinement,
   bind: ({ id, home, model, effort, executable, mode, permissions, claude }) => ({
     reading: new ClaudeCodeReading({ harness: id, home }),
     control: new ClaudeSdkControl({

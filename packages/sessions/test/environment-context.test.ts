@@ -161,7 +161,7 @@ test("launch snapshot and trusted roles are prepared before input and checked ag
     expect(prepared.snapshot).toMatchObject({
       cwd: manifest.cwd,
       temp: actual.env?.TMPDIR,
-      isolation: { source: "sandbox-manifest", network: manifest.policy.net, write: { omitted: 1 } },
+      isolation: { source: "sandbox-manifest", network: manifest.policy.net, write: { omitted: expect.any(Number) } },
       environmentNames: ["HOME", "PATH", "TMPDIR"],
     });
     expect(prepared.sections).toContainEqual({ id: "context-fixture:optional-failure", state: "skipped", reason: "provider-failed" });
