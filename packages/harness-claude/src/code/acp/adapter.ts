@@ -19,23 +19,17 @@
  *
  * - denies, before it runs, a call of a tool a restricted session is not held to: a built-in tool
  *   its allow-list leaves out, and a tool of an MCP server the session was not given (`tool-guard.ts`);
- * - writes a receipt when the agent answers a prompt that carries `_meta.niwa.receipt`: the stop
- *   reason and the answer the turn ended with (`receipt-writer.ts`). The process may outlive the host
- *   that asked, and a host that starts again reads how the question ended from the receipt.
  *
  * The tools are changed by lines of the adapter's source, replaced as the adapter loads
  * (`adapter-patch.ts`). The adapter is pinned to one version, and a version that does not have a
  * line fails to start: a session must never run with a tool on by accident, or off silently.
  */
 
-import { homedir } from "node:os";
-import { join } from "node:path";
 
 import { BUILTIN_TOOL_NAMES } from "@anthropic-ai/claude-agent-sdk";
 
 import { StartupDiagnostics } from "../../startup-diagnostics.ts";
 import { patchAdapter } from "./adapter-patch.ts";
-import { RECEIPTS_DIR_ENV, installPromptReceipts, receiptsDirOf } from "./receipt-writer.ts";
 import { toolGuardHooks } from "./tool-guard.ts";
 
 // The patched adapter reads its guard from here: a build that lacks it fails the session's start.
@@ -125,10 +119,6 @@ ClaudeAcpAgent.prototype.loadSession = async function (this: InstanceType<typeof
   forwardModel(this, params.sessionId);
   return loaded;
 };
-
-// The host names the directory; a process it did not start falls back to the home it runs with.
-installPromptReceipts(ClaudeAcpAgent, () =>
-  process.env[RECEIPTS_DIR_ENV] ?? receiptsDirOf(process.env.CLAUDE_CONFIG_DIR ?? join(homedir(), ".claude")));
 
 // What the adapter's own entry does before it serves: the managed settings, and stdout kept for ACP.
 const managedSettings = loadManagedSettings();

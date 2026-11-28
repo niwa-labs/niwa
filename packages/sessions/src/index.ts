@@ -2722,8 +2722,8 @@ ${message}`,
           return { value };
         },
         // A question cut off by a restart may still be answered by the session's process, which
-        // outlives the host. Only the receipt that process kept when the agent answered the prompt
-        // says how the turn ended; text in the session's log does not.
+        // outlives the host. The harness checks durable evidence for the exact prompt and reports
+        // an unknown outcome when it cannot establish how that prompt ended.
         check: async (operation) => {
           const journal = api.journal?.();
           const intent = journal?.find({ type: CORE_TYPES.stepIntent, field: "operationId", equals: operation }).at(-1);

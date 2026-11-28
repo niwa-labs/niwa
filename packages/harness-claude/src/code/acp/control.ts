@@ -87,7 +87,9 @@ import {
   claudeToolName,
 } from "./protocol.ts";
 import { claudeHomeEnv, claudePrivateEnv, claudeTempEnv, claudeToolsOff } from "../needs.ts";
-import { RECEIPTS_DIR_ENV, finalSegmentOf, parseAnswerJson, readReceipt, receiptMeta, receiptsDirOf } from "./receipts.ts";
+import { finalSegmentOf } from "./answer-segment.ts";
+import { parseAnswerJson, promptUuid, receiptMeta } from "./receipts.ts";
+import { ClaudeCodeReading } from "../reading.ts";
 import type { ClaudeBoxedApiKey } from "../needs.ts";
 
 /**
@@ -531,8 +533,8 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
 
   /** The harness id, as the identity type wants it. */
   const harnessId = HarnessIdSchema.parse(options.harness);
-  /** Where the processes of this side keep the receipts of questions: under the home they may write in. */
-  const receiptsDir = receiptsDirOf(options.home ?? join(homedir(), ".claude"));
+  /** The native transcript is also available after the controlling host has restarted. */
+  const reading = new ClaudeCodeReading({ harness: harnessId, home: options.home ?? join(homedir(), ".claude") });
 
   /** The sessions this control side owns, by native id. */
   const sessions = new Map<string, LiveSession>();
@@ -949,8 +951,6 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
       ...claudeTempEnv(plan.box !== undefined, plan.env),
       // The adapter passes its environment to Claude Code. A session's own options stand over the instance's.
       ...claudeEnv({ ...options.claude, ...claudeBlockOf(plan.blocks) }),
-      // Last, so nothing above moves it: the process keeps its receipts where `askReceipt` reads them.
-      [RECEIPTS_DIR_ENV]: receiptsDir,
     };
 
     /**
@@ -1443,11 +1443,10 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
     },
 
     async askReceipt(id: SessionId, receipt: string) {
-      // The receipt is the process's own: it is read from the home the process is bound to, and it
-      // is read whether or not this side holds the session, because the process may outlive a host.
-      const found = readReceipt(receiptsDir, receipt, id.native);
+      // Read the exact prompt's result even when this control side did not start the session.
+      const found = await reading.askResult(id, promptUuid(receipt));
       if (found === undefined) return undefined;
-      return { stopReason: found.stopReason, value: parseAnswerJson(found.answer), at: timestamp(found.at) };
+      return { stopReason: found.stopReason, value: parseAnswerJson(found.answer), at: timestamp(Date.now()) };
     },
 
     life(id: SessionId): AsyncIterable<LifeEvent> {

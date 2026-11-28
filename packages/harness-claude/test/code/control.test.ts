@@ -21,7 +21,7 @@ import {
   type ClaudeCodeSessionControl,
 } from "../../src/code/control.ts";
 
-import { receiptsDirOf, writeReceipt } from "../../src/code/acp/receipts.ts";
+import { promptUuid } from "../../src/code/acp/receipts.ts";
 import { tempDir, live } from "@niwa-labs/testing";
 
 let dir = "";
@@ -215,14 +215,10 @@ test("a question with a receipt key asks the process to keep how its turn ended,
   expect(answer.value.word).toBe("ok");
   const prompts = (await readFile(join(dir, "prompts.log"), "utf8")).trim().split("\n").map((line) => JSON.parse(line) as { _meta?: unknown });
   expect(prompts[0]?._meta).toBeUndefined();
-  expect(prompts[1]?._meta).toEqual({ niwa: { receipt: "inv/call-1.step-2#0" } });
+  expect(prompts[1]?._meta).toEqual({ niwa: { promptUuid: promptUuid("inv/call-1.step-2#0") } });
 
-  // The fake agent keeps no receipt: none is read, and text in the log is never taken for one.
+  // Without a matching native log the result remains unknown.
   expect(await control.askReceipt?.(id, "inv/call-1.step-2#0")).toBeUndefined();
-  writeReceipt(receiptsDirOf(home), {
-    version: 1, key: "inv/call-1.step-2#0", sessionId: String(id.native), stopReason: "end_turn", answer: '{"word":"kept"}', at: 7,
-  });
-  expect(await control.askReceipt?.(id, "inv/call-1.step-2#0")).toEqual({ stopReason: "end_turn", value: { word: "kept" }, at: 7 });
 });
 
 const repliesOf = async (): Promise<unknown[]> =>

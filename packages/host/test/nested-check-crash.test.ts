@@ -62,6 +62,7 @@ async function crashed(whileDown: (home: string, seen: Seen) => void) {
     const client = await connectAsOwner(home.path);
     await client.emit(Start, { n: 7 });
     await eventually(() => counter(home.path, "inner").count() >= 1, 10_000, "the inner call should have started");
+    await eventually(() => watcher!.seen.some((record) => record.type === "niwa.step.intent" && (record.data as { action?: unknown }).action === "inner"), 10_000, "the watcher should have seen the inner intent");
     await first.kill();
     await client.close().catch(() => {});
     whileDown(home.path, watcher.seen);

@@ -12,6 +12,11 @@ export interface AdapterPatch {
 
 export const ADAPTER_PATCHES: readonly AdapterPatch[] = [
   {
+    what: "carry the prompt identity into Claude Code",
+    from: "session_id: prompt.sessionId,\n        parent_tool_use_id: null,",
+    to: "session_id: prompt.sessionId,\n        ...(prompt._meta?.niwa?.promptUuid ? { uuid: prompt._meta.niwa.promptUuid } : {}),\n        parent_tool_use_id: null,",
+  },
+  {
     what: "begin creating a session",
     from: "async createSession(params, creationOpts = {}) {",
     to: `async createSession(params, creationOpts = {}) {
