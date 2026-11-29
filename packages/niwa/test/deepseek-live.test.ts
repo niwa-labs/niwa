@@ -110,7 +110,7 @@ liveTest("niwa serve runs dsh over ACP, cancels a turn and cold-resumes its nati
     await journalEnded(api, started.ref, 2, "interrupted");
 
     await call(api, "session.end", { session: started.session, reason: "Test cold resume" });
-    expect(await call(api, "session.resume", { session: started.session })).toEqual({ resumed: true });
+    expect(await call(api, "session.resume", { session: started.session })).toMatchObject({ resumed: true, session: started.session, ref: started.ref });
     await call(api, "session.send", {
       session: started.session, message: "What number did I ask you to remember? Reply with the number only.",
       operation: "after-resume", track: true,

@@ -65,7 +65,8 @@ import {
   valueSchemaOf,
 } from "@niwa-labs/core";
 import { CORE_TYPES } from "@niwa-labs/core";
-import { COCKPIT_MODULE, plugin, bindingOf } from "@niwa-labs/plugin";
+import { COCKPIT_MODULE, SIGNAL_HANDLER, plugin, bindingOf } from "@niwa-labs/plugin";
+import { bindSignalOffers, createSignalBus } from "@niwa-labs/signal";
 import { fileURLToPath } from "node:url";
 import type { ActionContext, ArtifactRef, Caller, Grant, JournalReader, JsonValue, Timestamp, Token } from "@niwa-labs/core";
 import type { Plugin, CallerBinding } from "@niwa-labs/plugin";
@@ -159,9 +160,12 @@ import {
 } from "./records.ts";
 import type { SessionSendInput, SessionSendOutput } from "./records.ts";
 import {
+  BoxProfileSummarySchema,
   SessionRefInput,
+  SessionTurnHandle,
   sessionAsk,
   sessionAskAndWait,
+  sessionBoxProfiles,
   sessionTurnSend,
   sessionTurnWait,
   sessionTurnWaitMany,
@@ -185,6 +189,8 @@ import {
 import { VisibleActionsInputSchema, visibleActionsOf } from "./visible.ts";
 import type { VisibleActionsInput } from "./visible.ts";
 import { TurnSettledResult } from "./actions.ts";
+import { SessionBeforeResume, SessionBeforeStart, SessionLaunchObserved, signalCallerOf } from "./signals.ts";
+import type { SessionLaunchObservedPayload } from "./signals.ts";
 
 const SESSION_TYPE_NAMES = SESSION_TYPES.map((type) => type.name);
 
@@ -510,6 +516,36 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       }
     };
     const reverse = installReverse(api);
+    const signalBus = createSignalBus();
+    api.service(() => {
+      const unbind = bindSignalOffers(signalBus, api.offers(SIGNAL_HANDLER));
+      return async () => {
+        await unbind();
+        await signalBus.dispose();
+      };
+    });
+    const observeLaunch = (payload: SessionLaunchObservedPayload): void => {
+      if (signalBus.state !== "active") return;
+      signalBus.observe(SessionLaunchObserved, payload);
+    };
+    const defaultAdapterName = (): string =>
+      typeof boxes.adapter === "string" ? boxes.adapter : boxes.adapter?.name ?? "srt";
+    const sandboxNameOf = (box: BoxRequest["sandbox"]): string =>
+      typeof box === "string" ? box : box.name;
+    const wireHintsOf = (hints: readonly DenialHint[] | undefined) => {
+      if (hints === undefined || hints.length === 0) return undefined;
+      return hints.map((hint) => ({
+        op: hint.op,
+        ...(hint.path === undefined ? {} : { target: hint.path }),
+        why: hint.owner === undefined ? hint.verdict : `${hint.verdict} (${hint.owner})`,
+        ...(hint.fix === undefined ? {} : { fix: hint.fix }),
+      }));
+    };
+    const attachWireHints = (error: unknown, hints: readonly DenialHint[] | undefined): void => {
+      const wire = wireHintsOf(hints);
+      if (wire === undefined || !(error instanceof Error) || !Object.isExtensible(error)) return;
+      (error as Error & { hints?: typeof wire }).hints = wire;
+    };
     const sessionIds = new IdIndex("session", () => sessionIdsOf(api.journal?.()));
     const caps = new HarnessCaps(options.caps ?? {}, {
       journal: () => api.journal?.(),
@@ -1423,7 +1459,18 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const outcome = settled?.outcome;
       // An input under the operation that is not the prompt of a start niwa made answers nothing but its conflict.
       if (issued === undefined) return { digest: sent.digest };
-      const cwd = startedOf(sent.session)?.cwd;
+      const started = startedOf(sent.session);
+      const cwd = started?.cwd;
+      const mode = started?.mode;
+      const mark = lastLaunchOf(sent.session)?.mark;
+      const manifestRow = mark === undefined ? undefined : journal.find({ type: SessionBoxManifest.name, field: "mark", equals: mark }).at(-1);
+      const manifestParsed = manifestRow === undefined ? undefined : SessionBoxManifest.schema.safeParse(manifestRow.data);
+      const sandboxName = started?.box === false
+        ? "unboxed"
+        : manifestParsed?.success
+          ? manifestParsed.data.sandbox
+          : defaultAdapterName();
+      const environmentRevision = launchEnvironment.current(sent.session)?.revision;
       const made = cwd === undefined
         ? undefined
         : journal.find({ type: WorktreeCreated.name, field: "path", equals: cwd }).flatMap((stored) => {
@@ -1445,6 +1492,10 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           } : {}),
           ...(made === undefined ? {} : { worktree: { id: made.id, path: made.path, branch: made.branch } }),
           operation,
+          ...(cwd === undefined ? {} : { cwd }),
+          ...(mode === undefined ? {} : { mode }),
+          sandbox: sandboxName,
+          ...(environmentRevision === undefined ? {} : { environmentRevision }),
         },
       };
     };
@@ -1687,6 +1738,32 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       }),
     );
 
+    api.action(
+      action(sessionBoxProfiles, {
+        recovery: "repeat",
+        effect: "read",
+        world: "local",
+        idempotent: true,
+        run: () => {
+          const defaultBox =
+            "only" in boxDefault && boxDefault.only !== undefined
+              ? { only: [...boxDefault.only] }
+              : { allow: [...(boxDefault.allow ?? [])] };
+          return {
+            adapter: defaultAdapterName(),
+            defaultBox,
+            builtins: ["project", "toolchains"] as Array<"project" | "toolchains">,
+            profiles: boxes.describe().map((entry) => ({
+              name: entry.name,
+              source: entry.source,
+              sensitive: entry.sensitive,
+              use: [...entry.use],
+            })),
+          };
+        },
+      }),
+    );
+
     /** A start that nothing answered yet: the harness is asked for a session, once. */
     const starting = async (
       input: z.output<typeof sessionStart.input>,
@@ -1694,198 +1771,300 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       operation: string,
       digest: string,
     ): Promise<z.output<typeof sessionStart.output>> => {
-      const control = controlFor(bindings, input.harness, "start");
-      const retry = input.effects?.[0];
-      if (retry !== undefined && api.offers(SESSION_RETRY).length !== 1) {
-        throw new SessionRefusal("retry-unavailable", "retry requires one installed retry provider");
-      }
-      // The first turn is a tracked turn when the harness takes the prompt: check the schema before anything is made.
-      if (input.schema !== undefined) z.fromJSONSchema(input.schema);
-      // A schema shapes the answer to the first prompt: a prompt with no text starts no turn, so
-      // there is no answer it could shape. The two together are refused here rather than the schema
-      // becoming the only content of the prompt and manufacturing a turn out of an empty start.
-      if (input.schema !== undefined && promptIsEmpty(input.prompt)) {
-        throw new SessionRefusal(
-          "empty-prompt",
-          "a start with a schema needs a prompt with text: an empty prompt starts no turn, so there is no first answer to validate against it",
-        );
-      }
-      // A model or an effort the kind cannot apply is refused here, before anything is made.
-      const instance = instanceOf(bindings, input.harness);
-      requireLaunch(instance.id, instance.sides.control?.launch ?? { model: false, effort: [], modes: [] }, input);
-      // The options block of another kind is refused here too: nothing is ignored.
-      const blocks = requireOwnBlocks(instance.id, optionsOf(bindings, input.harness), blocksOf(input, SESSION_START_FIELDS));
-      // A tool mode the installation cannot hold is refused here too, before any prompt.
-      requireTools(instance.id, instance.sides.control?.tools, input.tools);
-      const principal = ctx.caller.kind === "client" ? ctx.caller.principal : undefined;
-      const parentSession = principal?.kind === "session" ? sessionOfMark(principal.id) : undefined;
-      const parent = parentSession === undefined ? undefined : startedOf(parentSession);
-      if (principal?.kind === "session" && parentSession === undefined && api.journal?.()?.find({
-        type: AccessGranted.name, field: "principal.id", equals: principal.id,
-      }).some((row) => AccessGranted.schema.parse(row.data).parent !== undefined)) {
-        throw new SessionRefusal("unnamed-parent", "the parent session has not been named yet");
-      }
-      if (parent?.run !== undefined && parentSession !== undefined && ended(parentSession)) {
-        throw new SessionRefusal("ended-parent", "the session that asked for a helper has ended");
-      }
-      const run = principal?.kind === "run" ? runIdOfPrincipal(principal.id) : parent?.run;
-      const execution = principal?.kind === "run" ? principal.id : parent?.execution;
-      if (parent?.run !== undefined && (input.worktree !== undefined ||
-        (input.cwd !== undefined && (parent.cwd === undefined || realpathSync(input.cwd) !== realpathSync(parent.cwd))))) {
-        throw new SessionRefusal("different-project", "a helper starts in its parent's working directory");
-      }
-      const rights = api.rights(ctx.caller);
-      const inherited = run !== undefined && input.visible?.actions === undefined && rights !== "unlimited"
-        ? specsOf(rights).filter((spec) => ![sessionOpenQuestions.name, accessMine].some((own) => String(rule(spec).name) === own))
-        : undefined;
-      const requested = {
-        actions: input.visible?.actions ?? (run === undefined ? undefined : [...(inherited ?? []), SUBMIT_ANSWER_ACTION]),
-        disabledTools: [...new Set([...(parent?.disabledTools ?? []), ...(input.visible?.disabledTools ?? [])])],
-      };
-      const visible = visibleFor(input.harness, callsOf(requested));
-      // Refused before a mark or a token is made: a start that asks for too much, or for a
-      // box this machine cannot give, creates nothing.
-      const rules = grantOfSession(ctx.caller, requested, visible);
-      requirePlainChild(input.box, ctx.caller);
-      // A session asked to run in a worktree gets one made by the git module, and runs in it.
-      const worktree = input.worktree === undefined ? undefined : await worktreeFor(ctx, input.harness, input.worktree, input.cwd);
-      const cwd = worktree?.path ?? input.cwd ?? parent?.cwd;
-      const parentBox = parent?.box;
-      const defaults = parent?.run !== undefined ? parent.boxAccess : parentBox && parentBox.only !== undefined ? parentBox : undefined;
-      let launch = await launchFor(rules, cwd, input.harness, input.box, ctx.caller, defaults, input.mode, visible.actions);
-      // The mode asked for, within the allow-list of the grant: what the grant adds is held too.
-      const toolRequest = parent?.tools === "niwa-only" ? "niwa-only" :
-        toolsOfSession(input.tools, typeof parent?.tools === "object" ? parent.tools : undefined);
-      const tools = toolsOfSession(toolRequest, launch.tools);
-      requireTools(instance.id, instance.sides.control?.tools, tools);
-      // The mark is made in the run: a replay returns what the run returned, and the mark
-      // is in the journal with the session it names.
-      const mark = randomUUID();
-      const realInput = hasTurn(input.prompt);
-      let contextPlan: PreparedContext | undefined;
+      let observedStart = false;
+      let resolvedCwd: string | undefined = input.cwd;
+      let resolvedSandbox: string | undefined;
       try {
-        contextPlan = await launchEnvironment.prepare(ctx, {
-          mark, harness: instance.id, stage: "start", control, cwd, temp: launch.boxed?.temp, request: launch.boxed?.box,
-          model: input.model, mode: input.mode, tools, disabled: visible.disabledTools, empty: !realInput,
-        });
-        launch = withPreparedBox(launch, contextPlan) ?? launch;
-      } catch (error) {
-        if (launch.boxed !== undefined) rmSync(launch.boxed.temp, { recursive: true, force: true });
-        throw error;
-      }
-      const boxed = launch.boxed;
-      const boxAccess = boxed === undefined ? undefined : { only: boxed.plan.request.items.map(({ item }) => item) };
-      const context = {
-        run, execution, parentSession, ...(retry === undefined ? {} : { retry }),
-        disabledTools: [...visible.disabledTools], boxAccess,
-        tools: run === undefined && parent === undefined ? input.tools : tools,
-      };
-      // A harness at its ceiling takes the start once one of its turns ends.
-      const slot = await caps.admit(instance.id);
-      // Written before the harness is asked: from here on a retry never asks it again.
-      let token: Token;
-      let servers: readonly McpServerSpec[] | undefined;
-      try {
-        const current = grantOfSession(ctx.caller, requested, visible);
-        requirePlainChild(input.box, ctx.caller);
-        if (stableJson(specsOf(current)) !== stableJson(specsOf(rules)) ||
-            boxed?.plan.rules.some((needed) => heldRule(api.rights(ctx.caller), needed) === undefined) ||
-            (parent?.run !== undefined && parentSession !== undefined && ended(parentSession))) {
-          throw new SessionRefusal("grant-changed", "the parent grant changed while the session was starting");
+        const control = controlFor(bindings, input.harness, "start");
+        const retry = input.effects?.[0];
+        if (retry !== undefined && api.offers(SESSION_RETRY).length !== 1) {
+          throw new SessionRefusal("retry-unavailable", "retry requires one installed retry provider");
         }
-        token = tokenFor(mark, current, ctx.caller);
-        servers = serversOf(visible.actions, mark, token);
-      } catch (error) {
-        slot.release();
-        if (boxed !== undefined) rmSync(boxed.temp, { recursive: true, force: true });
-        throw error;
-      }
-      await ctx.emit(SessionStartReserved, { operation, digest, mark, ...context, ...(cwd === undefined ? {} : { cwd }) }).catch((error: unknown) => {
-        slot.release();
-        throw error;
-      });
-      const asking = launchEnvironment.first(ctx, contextPlan, operation, realInput, text =>
-        recording(mark, instance.id, launch, ctx, () => control.start({
-          // A schema the first answer must pass rides on the prompt as one more section, as a send carries it.
-          prompt: withTurnContext(input.schema === undefined ? input.prompt : promptWithSchema(input.prompt, input.schema), text),
-          ...(contextPlan?.systemAppend === undefined ? {} : { systemAppend: contextPlan.systemAppend }),
-          model: input.model,
-          effort: input.effort,
-          mode: input.mode,
+        // The first turn is a tracked turn when the harness takes the prompt: check the schema before anything is made.
+        if (input.schema !== undefined) z.fromJSONSchema(input.schema);
+        // A schema shapes the answer to the first prompt: a prompt with no text starts no turn, so
+        // there is no answer it could shape. The two together are refused here rather than the schema
+        // becoming the only content of the prompt and manufacturing a turn out of an empty start.
+        if (input.schema !== undefined && promptIsEmpty(input.prompt)) {
+          throw new SessionRefusal(
+            "empty-prompt",
+            "a start with a schema needs a prompt with text: an empty prompt starts no turn, so there is no first answer to validate against it",
+          );
+        }
+        // A model or an effort the kind cannot apply is refused here, before anything is made.
+        const instance = instanceOf(bindings, input.harness);
+        requireLaunch(instance.id, instance.sides.control?.launch ?? { model: false, effort: [], modes: [] }, input);
+        // The options block of another kind is refused here too: nothing is ignored.
+        const blocks = requireOwnBlocks(instance.id, optionsOf(bindings, input.harness), blocksOf(input, SESSION_START_FIELDS));
+        // A tool mode the installation cannot hold is refused here too, before any prompt.
+        requireTools(instance.id, instance.sides.control?.tools, input.tools);
+        const principal = ctx.caller.kind === "client" ? ctx.caller.principal : undefined;
+        const parentSession = principal?.kind === "session" ? sessionOfMark(principal.id) : undefined;
+        const parent = parentSession === undefined ? undefined : startedOf(parentSession);
+        if (principal?.kind === "session" && parentSession === undefined && api.journal?.()?.find({
+          type: AccessGranted.name, field: "principal.id", equals: principal.id,
+        }).some((row) => AccessGranted.schema.parse(row.data).parent !== undefined)) {
+          throw new SessionRefusal("unnamed-parent", "the parent session has not been named yet");
+        }
+        if (parent?.run !== undefined && parentSession !== undefined && ended(parentSession)) {
+          throw new SessionRefusal("ended-parent", "the session that asked for a helper has ended");
+        }
+        const run = principal?.kind === "run" ? runIdOfPrincipal(principal.id) : parent?.run;
+        const execution = principal?.kind === "run" ? principal.id : parent?.execution;
+        if (parent?.run !== undefined && (input.worktree !== undefined ||
+          (input.cwd !== undefined && (parent.cwd === undefined || realpathSync(input.cwd) !== realpathSync(parent.cwd))))) {
+          throw new SessionRefusal("different-project", "a helper starts in its parent's working directory");
+        }
+        const rights = api.rights(ctx.caller);
+        const inherited = run !== undefined && input.visible?.actions === undefined && rights !== "unlimited"
+          ? specsOf(rights).filter((spec) => ![sessionOpenQuestions.name, accessMine].some((own) => String(rule(spec).name) === own))
+          : undefined;
+        const requested = {
+          actions: input.visible?.actions ?? (run === undefined ? undefined : [...(inherited ?? []), SUBMIT_ANSWER_ACTION]),
+          disabledTools: [...new Set([...(parent?.disabledTools ?? []), ...(input.visible?.disabledTools ?? [])])],
+        };
+        const visible = visibleFor(input.harness, callsOf(requested));
+        // Refused before a mark or a token is made: a start that asks for too much, or for a
+        // box this machine cannot give, creates nothing.
+        const rules = grantOfSession(ctx.caller, requested, visible);
+        requirePlainChild(input.box, ctx.caller);
+        // A session asked to run in a worktree gets one made by the git module, and runs in it.
+        const worktree = input.worktree === undefined ? undefined : await worktreeFor(ctx, input.harness, input.worktree, input.cwd);
+        const cwd = worktree?.path ?? input.cwd ?? parent?.cwd;
+        resolvedCwd = cwd;
+        const parentBox = parent?.box;
+        const defaults = parent?.run !== undefined ? parent.boxAccess : parentBox && parentBox.only !== undefined ? parentBox : undefined;
+        let launch = await launchFor(rules, cwd, input.harness, input.box, ctx.caller, defaults, input.mode, visible.actions);
+        const sandboxName = launch.boxed === undefined ? "unboxed" : sandboxNameOf(launch.boxed.box.sandbox);
+        resolvedSandbox = sandboxName;
+        // The mode asked for, within the allow-list of the grant: what the grant adds is held too.
+        const toolRequest = parent?.tools === "niwa-only" ? "niwa-only" :
+          toolsOfSession(input.tools, typeof parent?.tools === "object" ? parent.tools : undefined);
+        const tools = toolsOfSession(toolRequest, launch.tools);
+        requireTools(instance.id, instance.sides.control?.tools, tools);
+        const realInput = hasTurn(input.prompt);
+        // Let host signal handlers veto the start before preparing environment artifacts, capacity admission, or reservation.
+        try {
+          const verdict = signalBus.state === "active"
+            ? await signalBus.bail(SessionBeforeStart, {
+                harness: instance.id,
+                ...(cwd === undefined ? {} : { cwd }),
+                ...(input.model === undefined ? {} : { model: input.model }),
+                ...(input.effort === undefined ? {} : { effort: input.effort }),
+                ...(input.mode === undefined ? {} : { mode: input.mode }),
+                ...(input.box === undefined ? {} : { box: input.box }),
+                worktree: input.worktree !== undefined,
+                hasPrompt: realInput,
+                caller: signalCallerOf(ctx.caller),
+              })
+            : { bailed: false as const };
+          if (verdict.bailed) {
+            observedStart = true;
+            observeLaunch({
+              stage: "start",
+              outcome: "refused",
+              harness: instance.id,
+              ...(cwd === undefined ? {} : { cwd }),
+              ...(input.mode === undefined ? {} : { mode: input.mode }),
+              sandbox: sandboxName,
+              refusalCode: verdict.value.code,
+              reason: verdict.value.reason,
+            });
+            throw new SessionRefusal(verdict.value.code, verdict.value.reason);
+          }
+        } catch (error) {
+          if (launch.boxed !== undefined) rmSync(launch.boxed.temp, { recursive: true, force: true });
+          throw error;
+        }
+        // The mark is made in the run: a replay returns what the run returned, and the mark
+        // is in the journal with the session it names.
+        const mark = randomUUID();
+        let contextPlan: PreparedContext | undefined;
+        try {
+          contextPlan = await launchEnvironment.prepare(ctx, {
+            mark, harness: instance.id, stage: "start", control, cwd, temp: launch.boxed?.temp, request: launch.boxed?.box,
+            model: input.model, mode: input.mode, tools, disabled: visible.disabledTools, empty: !realInput,
+          });
+          launch = withPreparedBox(launch, contextPlan) ?? launch;
+        } catch (error) {
+          if (launch.boxed !== undefined) rmSync(launch.boxed.temp, { recursive: true, force: true });
+          throw error;
+        }
+        const boxed = launch.boxed;
+        const boxAccess = boxed === undefined ? undefined : { only: boxed.plan.request.items.map(({ item }) => item) };
+        const context = {
+          run, execution, parentSession, ...(retry === undefined ? {} : { retry }),
+          disabledTools: [...visible.disabledTools], boxAccess,
+          tools: run === undefined && parent === undefined ? input.tools : tools,
+        };
+        // A harness at its ceiling takes the start once one of its turns ends.
+        const slot = await caps.admit(instance.id);
+        // Written before the harness is asked: from here on a retry never asks it again.
+        let token: Token;
+        let servers: readonly McpServerSpec[] | undefined;
+        try {
+          const current = grantOfSession(ctx.caller, requested, visible);
+          requirePlainChild(input.box, ctx.caller);
+          if (stableJson(specsOf(current)) !== stableJson(specsOf(rules)) ||
+              boxed?.plan.rules.some((needed) => heldRule(api.rights(ctx.caller), needed) === undefined) ||
+              (parent?.run !== undefined && parentSession !== undefined && ended(parentSession))) {
+            throw new SessionRefusal("grant-changed", "the parent grant changed while the session was starting");
+          }
+          token = tokenFor(mark, current, ctx.caller);
+          servers = serversOf(visible.actions, mark, token);
+        } catch (error) {
+          slot.release();
+          if (boxed !== undefined) rmSync(boxed.temp, { recursive: true, force: true });
+          throw error;
+        }
+        await ctx.emit(SessionStartReserved, { operation, digest, mark, ...context, ...(cwd === undefined ? {} : { cwd }) }).catch((error: unknown) => {
+          slot.release();
+          throw error;
+        });
+        const asking = launchEnvironment.first(ctx, contextPlan, operation, realInput, text =>
+          recording(mark, instance.id, launch, ctx, () => control.start({
+            // A schema the first answer must pass rides on the prompt as one more section, as a send carries it.
+            prompt: withTurnContext(input.schema === undefined ? input.prompt : promptWithSchema(input.prompt, input.schema), text),
+            ...(contextPlan?.systemAppend === undefined ? {} : { systemAppend: contextPlan.systemAppend }),
+            model: input.model,
+            effort: input.effort,
+            mode: input.mode,
+            cwd,
+            ...(Object.keys(blocks).length === 0 ? {} : { blocks }),
+            visible,
+            servers,
+            env: { [TOKEN_ENV]: token, ...launchEnv(launch) },
+            reverse: reverse.handlerFor(rules, run === undefined ? starterOf(ctx.caller) : owner, ownToolPrefix(visible.actions)),
+            ...launchOptions(launch, mark),
+            ...(tools === undefined ? {} : { tools }),
+            named: async (named) => {
+              await ctx.emit(SessionStartNamed, { operation, session: sessionRef(named) });
+            },
+          })), (started) => started.first !== undefined,
+        );
+        const { session: id, first, mode } = await asking.catch(async (error: unknown) => {
+          slot.release();
+          // Nothing reached the harness: the reservation is let go, and a retry asks again.
+          // Either way the reason is journaled, with the harness's stderr as an artifact, so it is never lost.
+          const view = boxViews.get(mark);
+          boxViews.delete(mark);
+          const explained = diagnosis(mark, view, error);
+          attachWireHints(error, explained.hints);
+          const reason = error instanceof Error ? error.message : String(error);
+          const failed = { operation, reason, ...keptStderr(error), ...explained };
+          await ctx.emit(effectPossibleAfter(error) ? SessionStartFailed : SessionStartUnsent, failed);
+          observedStart = true;
+          observeLaunch({
+            stage: "start",
+            outcome: error instanceof SessionRefusal ? "refused" : "failed",
+            harness: instance.id,
+            ...(cwd === undefined ? {} : { cwd }),
+            ...(input.mode === undefined ? {} : { mode: input.mode }),
+            sandbox: sandboxName,
+            ...(error instanceof SessionRefusal ? { refusalCode: error.code } : {}),
+            reason,
+            ...(explained.hints === undefined ? {} : { hints: explained.hints }),
+          });
+          throw error;
+        });
+        slot.reached(sessionRef(id), first);
+        // The harness named the session: only now is there a session at all. Its first turn
+        // may be running already; the side keeps the signs of that turn for the first stream
+        // of life, and that stream is the one followed here, so none of them is lost.
+        const ref = sessionRef(id);
+        const issued = sessionIds.issue(ctx.operationId);
+        const effectiveMode = mode ?? input.mode;
+        const environmentRevision = contextPlan?.revision;
+        await ctx.emit(SessionStarted, {
+          session: ref,
+          id: issued,
+          ...context,
           cwd,
-          ...(Object.keys(blocks).length === 0 ? {} : { blocks }),
-          visible,
-          servers,
-          env: { [TOKEN_ENV]: token, ...launchEnv(launch) },
-          reverse: reverse.handlerFor(rules, run === undefined ? starterOf(ctx.caller) : owner, ownToolPrefix(visible.actions)),
-          ...launchOptions(launch, mark),
-          ...(tools === undefined ? {} : { tools }),
-          named: async (named) => {
-            await ctx.emit(SessionStartNamed, { operation, session: sessionRef(named) });
-          },
-        })), (started) => started.first !== undefined,
-      );
-      const { session: id, first, mode } = await asking.catch(async (error: unknown) => {
-        slot.release();
-        // Nothing reached the harness: the reservation is let go, and a retry asks again.
-        // Either way the reason is journaled, with the harness's stderr as an artifact, so it is never lost.
-        const view = boxViews.get(mark);
-        boxViews.delete(mark);
-        const failed = { operation, reason: error instanceof Error ? error.message : String(error), ...keptStderr(error), ...diagnosis(mark, view, error) };
-        await ctx.emit(effectPossibleAfter(error) ? SessionStartFailed : SessionStartUnsent, failed);
-        throw error;
-      });
-      slot.reached(sessionRef(id), first);
-      // The harness named the session: only now is there a session at all. Its first turn
-      // may be running already; the side keeps the signs of that turn for the first stream
-      // of life, and that stream is the one followed here, so none of them is lost.
-      const ref = sessionRef(id);
-      const issued = sessionIds.issue(ctx.operationId);
-      await ctx.emit(SessionStarted, {
-        session: ref,
-        id: issued,
-        ...context,
-        cwd,
-        effort: input.effort,
-        mode: mode ?? input.mode,
-        options: Object.keys(blocks).length === 0 ? undefined : blocks,
-        ...(input.box === undefined ? {} : { box: input.box }),
-        ...(input.stuckAfter === undefined ? {} : { stuckAfter: input.stuckAfter }),
-      });
-      await ctx.emit(SessionMarked, { session: ref, mark });
-      await launchEnvironment.ready(ctx, ref, contextPlan);
-      // The session has a name only now, so the input of its prompt is written once the harness took it; a start
-      // without a prompt is written too, so a retry of it finds the session it made. A prompt the harness took
-      // as a turn is a tracked turn, so the handle of the first turn is answered and can be waited for.
-      await ctx.emit(SessionInputSending, { session: ref, operation, digest });
-      if (first === undefined) {
+          effort: input.effort,
+          mode: effectiveMode,
+          options: Object.keys(blocks).length === 0 ? undefined : blocks,
+          ...(input.box === undefined ? {} : { box: input.box }),
+          ...(input.stuckAfter === undefined ? {} : { stuckAfter: input.stuckAfter }),
+        });
+        await ctx.emit(SessionMarked, { session: ref, mark });
+        await launchEnvironment.ready(ctx, ref, contextPlan);
+        // The session has a name only now, so the input of its prompt is written once the harness took it; a start
+        // without a prompt is written too, so a retry of it finds the session it made. A prompt the harness took
+        // as a turn is a tracked turn, so the handle of the first turn is answered and can be waited for.
+        await ctx.emit(SessionInputSending, { session: ref, operation, digest });
+        const enriched = {
+          ...(cwd === undefined ? {} : { cwd }),
+          ...(effectiveMode === undefined ? {} : { mode: effectiveMode }),
+          sandbox: sandboxName,
+          ...(environmentRevision === undefined ? {} : { environmentRevision }),
+        };
+        if (first === undefined) {
+          follow(control, ref, id);
+          observedStart = true;
+          observeLaunch({
+            stage: "start",
+            outcome: "started",
+            harness: instance.id,
+            session: issued,
+            ref,
+            ...(cwd === undefined ? {} : { cwd }),
+            ...(effectiveMode === undefined ? {} : { mode: effectiveMode }),
+            sandbox: sandboxName,
+          });
+          return {
+            session: issued,
+            ref,
+            ...(worktree === undefined ? {} : { worktree: { id: worktree.id, path: worktree.path, branch: worktree.branch } }),
+            operation,
+            ...enriched,
+          };
+        }
+        const track: TrackedSend = {
+          ...(input.schema === undefined ? {} : { schema: input.schema }),
+          ...(retry === undefined ? {} : { retry }),
+        };
+        await ctx.emit(SessionInputSettled, { session: ref, operation, outcome: { status: "accepted", receipt: first }, track });
+        // The receipt names the turn of a first prompt that an interrupt of the session was confirmed over
+        // while the start ran: the turn ends as interrupted, and nothing of it is retried.
+        if (interrupting.get(ref)?.inputs.has(operation)) {
+          await cancelRetry(ref, track, first.turn, (data) => ctx.emit(SessionRetryCancelled, data));
+        }
         follow(control, ref, id);
+        observedStart = true;
+        observeLaunch({
+          stage: "start",
+          outcome: "started",
+          harness: instance.id,
+          session: issued,
+          ref,
+          ...(cwd === undefined ? {} : { cwd }),
+          ...(effectiveMode === undefined ? {} : { mode: effectiveMode }),
+          sandbox: sandboxName,
+        });
         return {
           session: issued,
           ref,
+          receipt: first,
+          handle: { session: ref, operation, ...(first.turn === undefined ? {} : { turn: first.turn }) },
           ...(worktree === undefined ? {} : { worktree: { id: worktree.id, path: worktree.path, branch: worktree.branch } }),
           operation,
+          ...enriched,
         };
+      } catch (error) {
+        if (!observedStart) {
+          observeLaunch({
+            stage: "start",
+            outcome: error instanceof SessionRefusal ? "refused" : "failed",
+            harness: input.harness,
+            ...(resolvedCwd === undefined ? {} : { cwd: resolvedCwd }),
+            ...(input.mode === undefined ? {} : { mode: input.mode }),
+            ...(resolvedSandbox === undefined ? {} : { sandbox: resolvedSandbox }),
+            ...(error instanceof SessionRefusal ? { refusalCode: error.code } : {}),
+            reason: error instanceof Error ? error.message : String(error),
+          });
+        }
+        throw error;
       }
-      const track: TrackedSend = {
-        ...(input.schema === undefined ? {} : { schema: input.schema }),
-        ...(retry === undefined ? {} : { retry }),
-      };
-      await ctx.emit(SessionInputSettled, { session: ref, operation, outcome: { status: "accepted", receipt: first }, track });
-      // The receipt names the turn of a first prompt that an interrupt of the session was confirmed over
-      // while the start ran: the turn ends as interrupted, and nothing of it is retried.
-      if (interrupting.get(ref)?.inputs.has(operation)) {
-        await cancelRetry(ref, track, first.turn, (data) => ctx.emit(SessionRetryCancelled, data));
-      }
-      follow(control, ref, id);
-      return {
-        session: issued,
-        ref,
-        receipt: first,
-        handle: { session: ref, operation, ...(first.turn === undefined ? {} : { turn: first.turn }) },
-        ...(worktree === undefined ? {} : { worktree: { id: worktree.id, path: worktree.path, branch: worktree.branch } }),
-        operation,
-      };
     };
 
     const resumeAction = (check?: () => void, recoveryDelivery = false) => action(sessionResume, {
@@ -1902,6 +2081,12 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           resuming.set(ref, (resuming.get(ref) ?? 0) + 1);
           let slot: Slot | undefined;
           let publishing = false;
+          let observedResume = false;
+          let resumeCwd: string | undefined;
+          let resumeMode: SessionMode | undefined;
+          let resumeSandbox: string | undefined;
+          let resumeSessionId: NiwaSessionId | undefined;
+          let resumeMark: string | undefined;
           try {
             slot = prompt === undefined ? undefined : await caps.admit(id.harness, ref);
             checkActiveControl(ref, ctx.caller, recoveryDelivery);
@@ -1909,6 +2094,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             // with: the session is the same, and so are its tools, its box and its rights.
             const restored = lastLaunchOf(ref);
             const owned = startedOf(ref);
+            resumeSessionId = owned?.id;
+            resumeMode = owned?.mode;
             const reuseGrant = check !== undefined || managedLifetime(ref);
             check?.();
             if (reuseGrant && (ended(ref) || restored === undefined || sessionGrantClosed(restored.mark))) {
@@ -1929,7 +2116,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             }
             // A process that is still running keeps what it was born with: only a process that is
             // gone is launched again, and only then are its tools, box and servers asked for.
-            const gone = (await control.state(id)) === "unknown";
+            const priorState = await control.state(id);
+            const gone = priorState === "unknown";
             if (owned?.recovered !== undefined && gone && prompt !== undefined) {
               throw new SessionRefusal("recovery-needs-attach", "attach the recovered session without a prompt before sending");
             }
@@ -1939,14 +2127,14 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               publishing = true;
             }
             const launches = input.visible !== undefined || gone;
-            // A process that is launched again counts its turns from 1: the records go on from the last.
-            if (gone) restart(ref);
             // The directory the session was started in: a harness that loads a session by it needs the same one.
             const startedIn = restored?.cwd ?? startedOf(ref)?.cwd;
+            resumeCwd = startedIn;
             const inheritedBox = reuseGrant ? owned?.boxAccess : undefined;
             const request = owned?.box === false || !reuseGrant ? owned?.box : inheritedBox;
             if (launches) requirePlainChild(request, issuer);
             let launch = launches ? await launchFor(rules, startedIn, id.harness, request, issuer, inheritedBox, owned?.mode, visible.actions) : undefined;
+            resumeSandbox = launch === undefined ? undefined : launch.boxed === undefined ? "unboxed" : sandboxNameOf(launch.boxed.box.sandbox);
             // A process launched again keeps the tools the session was started with, within its grant.
             const tools = launch === undefined ? undefined : toolsOfSession(startedOf(ref)?.tools, launch.tools);
             // Relaunch the same run-owned principal, including its current grant
@@ -1955,9 +2143,46 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             if (reuseGrant && restored !== undefined) {
               const current = api.rights(callerOf(principalOf("session", mark)));
               if (sessionGrantClosed(mark) || current === "unlimited" || stableJson(specsOf(current)) !== stableJson(specsOf(restored.rules))) {
+                if (launch?.boxed !== undefined) rmSync(launch.boxed.temp, { recursive: true, force: true });
                 throw new SessionRefusal("grant-changed", "the session grant changed while it was resuming");
               }
             }
+            const realPrompt = prompt !== undefined && hasTurn(prompt);
+            // Let host signal handlers veto resume before mutating turn counters, preparing environment artifacts, or launching the harness.
+            try {
+              const verdict = signalBus.state === "active"
+                ? await signalBus.bail(SessionBeforeResume, {
+                    session: ref,
+                    harness: id.harness,
+                    ...(startedIn === undefined ? {} : { cwd: startedIn }),
+                    coldLaunch: gone,
+                    hasPrompt: realPrompt,
+                    caller: signalCallerOf(ctx.caller),
+                  })
+                : { bailed: false as const };
+              if (verdict.bailed) {
+                observedResume = true;
+                observeLaunch({
+                  stage: "resume",
+                  outcome: "refused",
+                  harness: id.harness,
+                  ...(resumeSessionId === undefined ? {} : { session: resumeSessionId }),
+                  ref,
+                  ...(startedIn === undefined ? {} : { cwd: startedIn }),
+                  ...(resumeMode === undefined ? {} : { mode: resumeMode }),
+                  ...(resumeSandbox === undefined ? {} : { sandbox: resumeSandbox }),
+                  refusalCode: verdict.value.code,
+                  reason: verdict.value.reason,
+                });
+                throw new SessionRefusal(verdict.value.code, verdict.value.reason);
+              }
+            } catch (error) {
+              if (launch?.boxed !== undefined) rmSync(launch.boxed.temp, { recursive: true, force: true });
+              throw error;
+            }
+            // A process that is launched again counts its turns from 1: the records go on from the last.
+            if (gone) restart(ref);
+            if (launches) resumeMark = mark;
             const contextPlan = gone ? await launchEnvironment.prepare(ctx, {
               mark, harness: id.harness, stage: "coldResume", control, cwd: startedIn,
               temp: launch?.boxed?.temp, request: launch?.boxed?.box, model: modelOf(ref), mode: owned?.mode,
@@ -1976,6 +2201,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             await ctx.emit(SessionMarked, { session: ref, mark });
             const started = startedOf(ref);
             const mode = started?.mode;
+            resumeMode = mode;
             // The session starts again with the model the harness named for it, not the alias it was asked for.
             const model = modelOf(ref);
             const resumeWith = (text?: string) => recording(mark, id.harness, launch, ctx, () => {
@@ -2002,18 +2228,99 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               }
               return control.resume(id, options);
             });
-            if (gone) {
-              // Bind the revision before dispatch so a restart can find an unsettled first input.
-              await launchEnvironment.ready(ctx, ref, contextPlan);
-              await launchEnvironment.first(ctx, contextPlan, ctx.operationId, prompt !== undefined && hasTurn(prompt), resumeWith);
-            } else {
-              await launchEnvironment.input(ctx, ref, ctx.operationId, prompt !== undefined && hasTurn(prompt), resumeWith);
+            const trackedTurnNumber = realPrompt && (gone || priorState === "idle")
+              ? (gone
+                  ? countOf(ref).offset + 1
+                  : Math.max(countOf(ref).last, ...acceptedTurns(ref).map((t) => t.turn)) + 1)
+              : undefined;
+            const operation = realPrompt ? ctx.operationId : undefined;
+            let finishPending: (() => void) | undefined;
+            let pendingEntry: { done: Promise<void>; operation: string } | undefined;
+            if (trackedTurnNumber !== undefined && operation !== undefined) {
+              const done = new Promise<void>((resolve) => {
+                finishPending = resolve;
+              });
+              pendingEntry = { done, operation };
+              const set = pendingTracked.get(ref) ?? new Set();
+              set.add(pendingEntry);
+              pendingTracked.set(ref, set);
             }
-            slot?.reached(ref, { status: "started" });
+            let receipt: DeliveryReceipt | undefined;
+            let handle: z.output<typeof SessionTurnHandle> | undefined;
+            try {
+              if (gone) {
+                // Bind the revision before dispatch so a restart can find an unsettled first input.
+                await launchEnvironment.ready(ctx, ref, contextPlan);
+                await launchEnvironment.first(ctx, contextPlan, ctx.operationId, realPrompt, resumeWith);
+              } else {
+                await launchEnvironment.input(ctx, ref, ctx.operationId, realPrompt, resumeWith);
+              }
+              if (trackedTurnNumber !== undefined && operation !== undefined) {
+                const digest = createHash("sha256").update(stableJson([ref, prompt])).digest("hex");
+                receipt = { status: "started", turn: trackedTurnNumber };
+                handle = { session: ref, operation, turn: trackedTurnNumber };
+                await ctx.emit(SessionInputSending, { session: ref, operation, digest });
+                await ctx.emit(SessionInputSettled, { session: ref, operation, outcome: { status: "accepted", receipt }, track: {} });
+              } else if (realPrompt) {
+                receipt = { status: "queued" };
+              }
+            } finally {
+              if (pendingEntry !== undefined) {
+                const set = pendingTracked.get(ref);
+                set?.delete(pendingEntry);
+                if (set !== undefined && set.size === 0) pendingTracked.delete(ref);
+                finishPending?.();
+              }
+            }
+            slot?.reached(ref, receipt ?? { status: "started" });
             follow(control, ref, id);
-            return { resumed: true };
+            observedResume = true;
+            observeLaunch({
+              stage: "resume",
+              outcome: "resumed",
+              harness: id.harness,
+              ...(resumeSessionId === undefined ? {} : { session: resumeSessionId }),
+              ref,
+              ...(startedIn === undefined ? {} : { cwd: startedIn }),
+              ...(mode === undefined ? {} : { mode }),
+              ...(resumeSandbox === undefined ? {} : { sandbox: resumeSandbox }),
+            });
+            return {
+              resumed: true,
+              ...(resumeSessionId === undefined ? {} : { session: resumeSessionId }),
+              ref,
+              ...(startedIn === undefined ? {} : { cwd: startedIn }),
+              ...(mode === undefined ? {} : { mode }),
+              coldLaunch: gone,
+              ...(operation === undefined ? {} : { operation }),
+              ...(receipt === undefined ? {} : { receipt }),
+              ...(handle === undefined ? {} : { handle }),
+            };
           } catch (error) {
             slot?.release();
+            let hints: DenialHint[] | undefined;
+            if (resumeMark !== undefined) {
+              const view = boxViews.get(resumeMark);
+              boxViews.delete(resumeMark);
+              const explained = diagnosis(resumeMark, view, error);
+              attachWireHints(error, explained.hints);
+              hints = explained.hints;
+            }
+            if (!observedResume) {
+              observeLaunch({
+                stage: "resume",
+                outcome: error instanceof SessionRefusal ? "refused" : "failed",
+                harness: id.harness,
+                ...(resumeSessionId === undefined ? {} : { session: resumeSessionId }),
+                ref,
+                ...(resumeCwd === undefined ? {} : { cwd: resumeCwd }),
+                ...(resumeMode === undefined ? {} : { mode: resumeMode }),
+                ...(resumeSandbox === undefined ? {} : { sandbox: resumeSandbox }),
+                ...(error instanceof SessionRefusal ? { refusalCode: error.code } : {}),
+                reason: error instanceof Error ? error.message : String(error),
+                ...(hints === undefined ? {} : { hints }),
+              });
+            }
             throw error;
           } finally {
             if (publishing) launchingContext.delete(ref);
@@ -2940,8 +3247,10 @@ export {
 export { PromptInputSchema, promptFrom } from "./prompt.ts";
 export { VisibleActionsInputSchema, visibleActionsOf } from "./visible.ts";
 export {
+  BoxProfileSummarySchema,
   sessionAsk,
   sessionAskAndWait,
+  sessionBoxProfiles,
   sessionTurnSend,
   sessionTurnWait,
   sessionTurnWaitMany,
@@ -2996,3 +3305,6 @@ export type { PermissionId } from "./insert-routing.ts";
 
 export { EnvironmentSnapshot, SESSION_ENVIRONMENT_CONTEXT, SessionEnvironmentInput, SessionEnvironmentPrepared, SessionEnvironmentReady } from "./environment.ts";
 export type { EnvironmentContextOptions, EnvironmentContextProvider, EnvironmentSection } from "./environment.ts";
+
+export { SessionBeforeResume, SessionBeforeStart, SessionLaunchObserved, SignalCallerSchema } from "./signals.ts";
+export type { SignalCaller, SessionLaunchObservedPayload } from "./signals.ts";

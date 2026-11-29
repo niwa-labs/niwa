@@ -477,6 +477,7 @@
         "@niwa-labs/plugin": "workspace:*",
         "@niwa-labs/requests": "workspace:*",
         "@niwa-labs/sandbox": "workspace:*",
+        "@niwa-labs/signal": "workspace:*",
         "@niwa-labs/ui-kit": "workspace:*",
         "zod": "^4.6.7",
       },

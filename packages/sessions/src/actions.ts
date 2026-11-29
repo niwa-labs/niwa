@@ -31,7 +31,7 @@ import {
   UserRecordSchema,
 } from "@niwa-labs/harness";
 import { SessionWorktree, WorktreeOption } from "@niwa-labs/git/records";
-import { SessionBoxSchema } from "@niwa-labs/sandbox";
+import { BoxAccessSchema, SessionBoxSchema } from "@niwa-labs/sandbox";
 import { CoverageSchema, ReadAnswerSchema, SearchMatchSchema, SearchQuerySchema, readInput } from "@niwa-labs/history/records";
 
 import { NiwaSessionIdSchema } from "./identity.ts";
@@ -232,26 +232,26 @@ export const SessionTurnHandle = z.object({
 /** The fields of `session.start`: every other key of its input is an options block. */
 const SessionStartFields = z.object({
   /** The harness to start the session on. */
-  harness: z.string().min(1),
+  harness: z.string().min(1).describe("Harness installation id to launch on (discover via harness.list / harness.get)."),
   /** The prompt: plain text becomes one volatile section. */
-  prompt: PromptInputSchema,
+  prompt: PromptInputSchema.describe("Initial prompt text or structured prompt sections; empty string starts a session without a first turn."),
   /** Effects for tracked turns in this session, including the first prompt. */
-  effects: TurnEffectsSchema.optional(),
+  effects: TurnEffectsSchema.optional().describe("Optional retry/turn effects applied to tracked turns in this session."),
   /** The model the session runs, for its whole life; the instance's own when absent. */
-  model: z.string().min(1).optional(),
+  model: z.string().min(1).optional().describe("Model override for the session's lifetime; defaults to the harness installation's configured model."),
   /** The effort the session thinks with, for its whole life; the kind says which levels it takes. */
-  effort: z.string().min(1).optional(),
+  effort: z.string().min(1).optional().describe("Reasoning effort level supported by the harness kind (check harness.get capabilities)."),
   /** The working mode of the session, for its whole life; the instance's own, else `auto`, when absent. */
-  mode: SessionModeSchema.optional(),
-  cwd: z.string().min(1).optional(),
+  mode: SessionModeSchema.optional().describe("Working mode for the session's lifetime: 'ask', 'auto', or 'full'."),
+  cwd: z.string().min(1).optional().describe("Working directory for the session; CLI and MCP auto-fill the caller's cwd when omitted."),
   /**
    * Run the session in a new git worktree (the git module's `git.worktree.create`): `true`, or the repository,
    * the base and the description. The repository is `cwd` by default, else the host's directory; the session's
    * cwd is the worktree. It stays until it is removed.
    */
-  worktree: WorktreeOption.optional(),
+  worktree: WorktreeOption.optional().describe("Create and run inside a new git worktree: true, or { repo?, base?, description? }."),
   /** Which niwa actions the session sees, and which harness tools are off. */
-  visible: VisibleActionsInputSchema.optional(),
+  visible: VisibleActionsInputSchema.optional().describe("Niwa actions exposed via MCP (`actions`) and harness tools to switch off (`disabledTools`)."),
   /**
    * What the session's box has besides the host's default (`allow`) or instead of it (`only`):
    * `"project"` (the working directory, writable), `"toolchains"`, a profile by its name, or a path
@@ -259,26 +259,26 @@ const SessionStartFields = z.object({
    * Wider than the host's default takes the caller's `box.*` rules. `false` takes `box.plain`
    * and a plain workflow as the caller.
    */
-  box: SessionBoxSchema.optional(),
+  box: SessionBoxSchema.optional().describe("Sandbox access (`{ allow }` adds to host defaults, `{ only }` replaces them, or `false` for plain workflow children); list named profiles via session.box-profiles."),
   /**
    * The tools the session may use, for its whole life: `all` (the harness's own, the default),
    * `niwa-only` (only the tools of niwa's MCP servers), or `{ allow }` (exactly these of the
    * harness's own). A harness that cannot hold a session to it refuses the start.
    */
-  tools: ToolsModeSchema.optional(),
+  tools: ToolsModeSchema.optional().describe("Harness tool policy for the session's lifetime: 'all', 'niwa-only', or { allow: [...] }."),
   /**
    * The caller's own id of this start: the prompt is recorded as an input under it with what became of it, and a
    * retry with it answers the session it made instead of making another. Default: the operation of the call.
    */
-  operation: z.string().min(1).max(200).optional(),
+  operation: z.string().min(1).max(200).optional().describe("Caller-supplied idempotency key; retrying with the same operation and input returns the existing session."),
   /**
    * Ask for JSON matching this schema, and validate the first turn's answer when it is read. A
    * prompt with no text starts no turn and so has no answer to validate: a start given both is
    * refused.
    */
-  schema: JsonSchemaValue.optional(),
+  schema: JsonSchemaValue.optional().describe("JSON Schema for validating the first turn's answer (requires a non-empty prompt)."),
   /** How long, in milliseconds, a turn of the session may go with no progress before it counts as stuck; kept in its record. */
-  stuckAfter: z.number().int().positive().optional(),
+  stuckAfter: z.number().int().positive().optional().describe("Inactivity threshold in milliseconds before a running turn is considered stuck."),
 });
 
 /** The names of the fields of `session.start`, so the rest of an input is known as its blocks. */
@@ -286,7 +286,7 @@ export const SESSION_START_FIELDS: readonly string[] = Object.keys(SessionStartF
 
 export const sessionStart = actionRef("session.start", {
   description:
-    "Starts a session. With `worktree` it runs in a new git worktree of the repository (`cwd` by default), which stays until it is removed. It returns as soon as the harness has named the session; until then there is a start in progress, not a session. The prompt becomes the first turn, delivered like a send: the receipt says whether it started or was queued, and the end of that turn is not waited for — the handle it answers is the one session.turn-wait takes, so two calls cover a whole question and its answer. Give `operation` to make a retry safe: the same id with the same prompt answers the session it made. The block named after the harness's kind (`claude` for Claude Code) holds the options of that kind for the whole life of the session; the block of another kind is refused.",
+    "Starts a session. Discover harnesses and kind option blocks via `harness.list`/`harness.get`, and sandbox profiles via `session.box-profiles`. With `worktree` it runs in a new git worktree of the repository (`cwd` by default), which stays until it is removed. It returns as soon as the harness has named the session; until then there is a start in progress, not a session. The prompt becomes the first turn, delivered like a send: the receipt says whether it started or was queued, and the end of that turn is not waited for — the handle it answers is the one session.turn-wait takes, so two calls cover a whole question and its answer. Give `operation` to make a retry safe: the same id with the same prompt answers the session it made. Additional top-level keys named after the harness's kind (`claude` for Claude Code) hold kind-specific options for the whole life of the session; the block of another kind is refused.",
   // Every key that is not a field is the options block of the harness's kind, an object named after it: what
   // is in it is the kind's schema to check, so it is checked once the harness is known.
   input: withBlocks(SessionStartFields),
@@ -304,18 +304,63 @@ export const sessionStart = actionRef("session.start", {
     handle: SessionTurnHandle.optional(),
     /** The operation the prompt is recorded under: the one given, or the call's own. */
     operation: z.string().min(1),
+    /** The effective working directory of the session, when known. */
+    cwd: z.string().min(1).optional(),
+    /** The effective working mode of the session, when known. */
+    mode: SessionModeSchema.optional(),
+    /** The sandbox adapter name (`nono`, `srt`, ...) or `"unboxed"`. */
+    sandbox: z.string().min(1).optional(),
+    /** The launch environment context revision prepared for this start, when enabled. */
+    environmentRevision: z.string().min(1).optional(),
   }),
 });
 
 export const sessionResume = actionRef("session.resume", {
-  description: "Resumes a session.",
+  description: "Resumes a session, cold-launching its process when gone and optionally delivering a follow-up prompt.",
   input: z.object({
-    session: SessionRefInput,
-    prompt: PromptInputSchema.optional(),
+    session: SessionRefInput.describe("Session id (`s-...`), unique prefix/suffix, or `<harness> <native>` / `{ harness, native }`."),
+    prompt: PromptInputSchema.optional().describe("Optional follow-up prompt to deliver on resume; when non-empty on an idle/cold session, returns a tracked `handle` for `session.turn-wait`."),
     /** Which niwa actions the session sees, and which harness tools are off. */
-    visible: VisibleActionsInputSchema.optional(),
+    visible: VisibleActionsInputSchema.optional().describe("Optional Niwa MCP actions and disabled harness tools (cannot widen a managed session's original grant)."),
   }),
-  output: z.object({ resumed: z.boolean() }),
+  output: z.object({
+    resumed: z.boolean(),
+    /** The id niwa gave the session, when niwa started it. */
+    session: NiwaSessionIdSchema.optional(),
+    /** The harness and native id of the resumed session, `<harness> <native>`. */
+    ref: z.string().min(1).optional(),
+    /** The working directory of the resumed session, when known. */
+    cwd: z.string().min(1).optional(),
+    /** The working mode of the resumed session, when known. */
+    mode: SessionModeSchema.optional(),
+    /** True when the session process was gone and cold-launched on resume. */
+    coldLaunch: z.boolean().optional(),
+    /** The operation under which a resumed prompt was recorded, when a prompt was sent. */
+    operation: z.string().min(1).optional(),
+    /** What became of the resumed prompt, when one was sent. */
+    receipt: DeliveryReceiptSchema.optional(),
+    /** Tracked handle for `session.turn-wait`, when the resumed prompt started a tracked turn. */
+    handle: SessionTurnHandle.optional(),
+  }),
+});
+
+/** Summary of one named sandbox profile available for `session.start` `box` requests. */
+export const BoxProfileSummarySchema = z.object({
+  name: z.string().min(1),
+  source: z.enum(["built-in", "host", "host-override"]),
+  sensitive: z.boolean(),
+  use: z.array(z.string()),
+});
+
+export const sessionBoxProfiles = actionRef("session.box-profiles", {
+  description: "Lists the host's sandbox adapter, default session box access, built-in items (`project`, `toolchains`), and named profiles available for `session.start` `box` requests.",
+  input: z.object({}),
+  output: z.object({
+    adapter: z.string().min(1),
+    defaultBox: BoxAccessSchema,
+    builtins: z.array(z.enum(["project", "toolchains"])),
+    profiles: z.array(BoxProfileSummarySchema),
+  }),
 });
 
 const TurnSendInput = z.object({

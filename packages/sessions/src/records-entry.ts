@@ -31,6 +31,7 @@ export {
 export type { DeliveryReceipt, SessionSendInput, SessionSendOutput } from "./records.ts";
 export {
   BelongingSchema,
+  BoxProfileSummarySchema,
   OpenQuestionSchema,
   SessionEntrySchema,
   SessionRefInput,
@@ -39,6 +40,7 @@ export {
   harnessList,
   sessionAsk,
   sessionAskAndWait,
+  sessionBoxProfiles,
   sessionTurnWait,
   sessionTurnWaitMany,
   sessionTurnSend,
@@ -102,3 +104,6 @@ export { SessionRecoveryClaimed, SessionRecoveryDiagnosis, sessionRecover, sessi
 
 export { EnvironmentSnapshot, SESSION_ENVIRONMENT_CONTEXT, SessionEnvironmentInput, SessionEnvironmentPrepared, SessionEnvironmentReady } from "./environment.ts";
 export type { EnvironmentContextOptions, EnvironmentContextProvider, EnvironmentSection } from "./environment.ts";
+
+export { SessionBeforeResume, SessionBeforeStart, SessionLaunchObserved, SignalCallerSchema } from "./signals.ts";
+export type { SignalCaller } from "./signals.ts";

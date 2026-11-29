@@ -59,7 +59,10 @@ export function withBlocks<Shape extends z.ZodRawShape>(
   refuse: (key: string) => string = (key) => `there is no field "${key}", and an options block is an object`,
 ) {
   const known = new Set(Object.keys(fields.shape));
-  return fields.catchall(z.unknown()).superRefine((input, ctx) => {
+  const blockSchema = z
+    .unknown()
+    .describe("Optional harness-kind options block named after the harness kind (see harness.list / harness.get for the block name and schema).");
+  return fields.catchall(blockSchema).superRefine((input, ctx) => {
     for (const [key, value] of Object.entries(input)) {
       if (known.has(key) || value === undefined || isBlock(value)) continue;
       ctx.addIssue({ code: "custom", message: refuse(key), path: [key] });
