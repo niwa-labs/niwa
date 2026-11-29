@@ -503,6 +503,7 @@ export {
   DeliveryReceiptSchema,
   LifeEventSchema,
   TurnOutcomeSchema,
+  TurnFailureKindSchema,
   TurnFailureSchema,
   ModelNameSchema,
   NO_VISIBLE_ACTIONS,
@@ -520,6 +521,7 @@ export {
   rawJson,
   unknownVariantSigns,
 } from "./control.ts";
+export { classifyHttpStatus, classifyStructuredError, turnFailure } from "./failure.ts";
 export { BundledProgramSchema, findBundled, manifestVersion } from "./bundled.ts";
 export type { BundledProgram } from "./bundled.ts";
 export type {
@@ -530,6 +532,7 @@ export type {
   LifeEvent,
   TurnOutcome,
   TurnFailure,
+  TurnFailureKind,
   McpServerSpec,
   ModelName,
   PermissionMark,

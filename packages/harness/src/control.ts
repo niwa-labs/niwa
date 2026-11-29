@@ -163,12 +163,11 @@ export type VariantName = z.output<typeof VariantNameSchema>;
 export const TurnOutcomeSchema = z.enum(["completed", "failed", "unknown"]);
 export type TurnOutcome = z.output<typeof TurnOutcomeSchema>;
 
-/** A machine-readable failure reported by a harness for a turn. */
-export const TurnFailureSchema = z.object({
-  kind: z.enum(["rate-limit", "provider", "harness"]),
-  retryAfterMs: z.number().int().nonnegative().optional(),
-});
-export type TurnFailure = z.output<typeof TurnFailureSchema>;
+import { TurnFailureSchema } from "./failure.ts";
+import type { TurnFailure } from "./failure.ts";
+
+export { TurnFailureKindSchema, TurnFailureSchema } from "./failure.ts";
+export type { TurnFailure, TurnFailureKind } from "./failure.ts";
 
 /** A sign of life. */
 export const LifeEventSchema = z.discriminatedUnion("kind", [
