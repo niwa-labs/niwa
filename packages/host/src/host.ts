@@ -29,6 +29,7 @@ import {
   MissingNeed,
   MissingProvider,
   MissingReader,
+  NotSent,
   UnknownAction,
   UnknownType,
   ValidationError,
@@ -146,6 +147,7 @@ import {
   channelName,
   frameFor,
   decodeClientMessage,
+  diagnosticHintSchema,
   encode,
   lineDecoder,
   requestIdOf,
@@ -3269,17 +3271,29 @@ async function reply(
   }
 }
 
+const WireHintsSchema = z.array(diagnosticHintSchema).min(1).max(8);
+
+function hintsOfError(error: unknown) {
+  if (typeof error !== "object" || error === null || !("hints" in error)) return undefined;
+  const raw = (error as { readonly hints?: unknown }).hints;
+  const bounded = Array.isArray(raw) ? raw.slice(0, 8) : raw;
+  const parsed = WireHintsSchema.safeParse(bounded);
+  return parsed.success ? parsed.data : undefined;
+}
+
 /** Tell the client that the request failed, and why. */
 function refuse(connection: Connection, id: number, error: unknown): void {
+  const hints = hintsOfError(error);
   connection.send({
     id,
     ok: false,
     error: error instanceof Error ? error.message : String(error),
-    code: error instanceof Error ? error.name : undefined,
+    code: error instanceof NotSent ? error.code : error instanceof Error ? error.name : undefined,
     ...(error instanceof RecordRefused ? {refusal: {
       code: error.code, reason: error.reason, entity: error.entity, recordType: error.recordType, audit: error.audit,
     }} : {}),
     ...(error instanceof DeniedError && error.denied !== undefined ? { denied: error.denied } : {}),
+    ...(hints === undefined ? {} : { hints }),
   });
 }
 

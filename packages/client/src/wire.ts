@@ -197,6 +197,15 @@ export const deniedSchema = z.strictObject({
   record: z.string().min(1).optional(),
 });
 
+/** One structured diagnostic hint carried on a failed call (for example, a sandbox denial lead). */
+export const diagnosticHintSchema = z.strictObject({
+  op: z.string().min(1),
+  target: z.string().min(1).optional(),
+  why: z.string().min(1),
+  fix: z.string().min(1).optional(),
+});
+export type DiagnosticHint = z.output<typeof diagnosticHintSchema>;
+
 /** What the host may send: an answer, a record of a subscription, or a live frame. */
 export const hostMessageSchema = z.union([
   z.discriminatedUnion("ok", [
@@ -208,6 +217,8 @@ export const hostMessageSchema = z.union([
       code: z.string().optional(),
       /** Set when a grant refused the call: whose grant, and the rule it lacks. */
       denied: deniedSchema.optional(),
+      /** Structured diagnostic leads attached to a failure (for example, sandbox denials). */
+      hints: z.array(diagnosticHintSchema).max(8).optional(),
       refusal: z.strictObject({
         code: z.string(), reason: z.string(), entity: z.string(), recordType: recordTypeNameSchema, audit: storedRecordSchema,
       }).optional(),

@@ -46,6 +46,7 @@ import {
   socketPath,
   storedRecordSchema,
   tracedRecordSchema,
+  type DiagnosticHint,
   type HostMessage,
 } from "./wire.ts";
 
@@ -56,17 +57,20 @@ import {
  */
 const MAX_QUEUED_RECORDS = 1024;
 
-/** An error reported by the host: `code` is the host's error class name (`UnknownType`, …). */
+/** An error reported by the host: `code` is the host's error code or class name (`box-refused`, `UnknownType`, …). */
 export class HostError extends Error {
   readonly code: string | undefined;
   /** Set when a grant refused the call: whose grant, and the rule it lacks. */
   readonly denied: { readonly grant: string; readonly missing: string; readonly record?: string } | undefined;
+  /** Structured diagnostic hints attached to the failure, when available. */
+  readonly hints: readonly DiagnosticHint[] | undefined;
 
-  constructor(message: string, code?: string, denied?: HostError["denied"]) {
+  constructor(message: string, code?: string, denied?: HostError["denied"], hints?: HostError["hints"]) {
     super(message);
     this.name = "HostError";
     this.code = code;
     this.denied = denied;
+    this.hints = hints;
   }
 }
 
@@ -373,7 +377,7 @@ class WireConnection {
     }
     const error = decoded.refusal
       ? new RecordRefused(decoded.refusal.code, decoded.refusal.reason, decoded.refusal.entity, decoded.refusal.recordType, decoded.refusal.audit, false)
-      : new HostError(decoded.error, decoded.code, decoded.denied);
+      : new HostError(decoded.error, decoded.code, decoded.denied, decoded.hints);
     if (decoded.id === this.helloId || this.subscriptionIds.has(decoded.id)) {
       // The host will not talk to this client, or refused the subscription: retrying would spin.
       this.die(error, true);
