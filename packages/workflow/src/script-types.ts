@@ -53,7 +53,7 @@ interface NiwaSession {
   end(options?: NiwaCallOptions): Promise<void>;
 }
 /** How one turn of a group wait ended: its answer, or the reason there is none. */
-type NiwaTurnOutcome<T> = { status: "completed"; value: T } | { status: "ended"; how: "interrupted" | "failed" | "unknown"; diagnostic?: string; failure?: { kind: "rate-limit" | "provider" | "harness"; retryAfterMs?: number } } | { status: "handled" } | { status: "no-answer" } | { status: "invalid-answer" };
+type NiwaTurnOutcome<T> = { status: "completed"; value: T } | { status: "ended"; how: "interrupted" | "failed" | "unknown"; diagnostic?: string; failure?: { kind: "rate-limit" | "overloaded" | "auth" | "quota" | "context-limit" | "provider" | "harness"; retryAfterMs?: number; code?: string } } | { status: "handled" } | { status: "no-answer" } | { status: "invalid-answer" };
 /** One turn of a group wait that settled: its index among the handles given, the handle, and how it ended. */
 interface NiwaTurnDone<T> { readonly index: number; readonly turn: NiwaTurn<T>; readonly result: NiwaTurnOutcome<T> }
 /** One turn of a group wait still running: its index among the handles given, and the handle, to wait on again. */

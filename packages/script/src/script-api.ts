@@ -35,7 +35,7 @@ export interface ScriptTurn<T> {
 /** How one turn of a group wait ended: its answer, or the reason there is none. */
 export type ScriptTurnOutcome<T> =
   | { status: "completed"; value: T }
-  | { status: "ended"; how: "interrupted" | "failed" | "unknown"; diagnostic?: string; failure?: { kind: "rate-limit" | "provider" | "harness"; retryAfterMs?: number } }
+  | { status: "ended"; how: "interrupted" | "failed" | "unknown"; diagnostic?: string; failure?: { kind: "rate-limit" | "overloaded" | "auth" | "quota" | "context-limit" | "provider" | "harness"; retryAfterMs?: number; code?: string } }
   | { status: "handled" }
   | { status: "no-answer" }
   | { status: "invalid-answer" };

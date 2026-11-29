@@ -2,9 +2,10 @@ import { expect, test } from "bun:test";
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { connectAsOwner, eventually, spawnHost, tempHome } from "@niwa-labs/testing";
+import { harnessId, harnessKind, machineId, sessionId, type Harness, type LifeEvent, type SessionControl } from "@niwa-labs/harness";
+import { connectAsOwner, createNiwa, eventually, openBoxes, spawnHost, tempHome } from "@niwa-labs/testing";
 
-import { SessionTurnResult, SessionTurnStarted, sessionAsk, sessionInterrupt, sessionResume, sessionSend, sessionStart, sessionTurnSend, sessionTurnWait } from "../src/index.ts";
+import { SessionTurnEnded, SessionTurnResult, SessionTurnStarted, sessionAsk, sessionInterrupt, sessionResume, sessionSend, sessionStart, sessionTurnSend, sessionTurnWait, sessions } from "../src/index.ts";
 import { fakeHost, HARNESS, INSTRUCTIONS } from "./fixtures/restart-host.ts";
 
 const HOST = new URL("./fixtures/restart-host.ts", import.meta.url).pathname;
@@ -128,3 +129,155 @@ test("tracked receipts and results survive SIGKILL and queued turn numbers canno
     await home.cleanup();
   }
 }, 20_000);
+
+test("SessionTurnEnded records failure on tracked and untracked failed turns, and omits it on completed and unknown turns", async () => {
+  const home = await tempHome();
+  const harness = harnessId("failure-record-harness");
+  const id = sessionId(harness, "session-1");
+  let turnCounter = 0;
+  let emitEvent: ((event: LifeEvent) => void) | undefined;
+  const control: SessionControl = {
+    async start() {
+      return { session: id };
+    },
+    async resume() {},
+    async send(_id, message) {
+      const turn = ++turnCounter;
+      const emit = emitEvent;
+      queueMicrotask(() => {
+        emit?.({ kind: "turn-started", turn });
+        if (message === "fail-tracked") {
+          emit?.({
+            kind: "turn-ended",
+            turn,
+            outcome: "failed",
+            diagnostic: "rate limited",
+            failure: { kind: "rate-limit", retryAfterMs: 1200, code: "rate_limit" },
+          });
+        } else if (message === "fail-untracked") {
+          emit?.({
+            kind: "turn-ended",
+            turn,
+            outcome: "failed",
+            diagnostic: "auth expired",
+            failure: { kind: "auth", code: "acp:-32000" },
+          });
+        } else if (message === "completed-with-stale-failure") {
+          emit?.({
+            kind: "turn-ended",
+            turn,
+            outcome: "completed",
+            answer: "done",
+            failure: { kind: "provider", code: "stale" },
+          });
+        } else if (message === "unknown-with-stale-failure") {
+          emit?.({
+            kind: "turn-ended",
+            turn,
+            outcome: "unknown",
+            failure: { kind: "harness", code: "ignored" },
+          });
+        }
+      });
+      return { status: "started", turn };
+    },
+    async interrupt() {},
+    async ask() {
+      throw new Error("unused");
+    },
+    async *life() {
+      const queue: LifeEvent[] = [];
+      let wake: (() => void) | undefined;
+      let done = false;
+      emitEvent = (event) => {
+        queue.push(event);
+        wake?.();
+      };
+      try {
+        while (!done) {
+          const next = queue.shift();
+          if (next !== undefined) yield next;
+          else await new Promise<void>((resolve) => { wake = resolve; });
+        }
+      } finally {
+        done = true;
+      }
+    },
+    async state() {
+      return "idle";
+    },
+  };
+  const instance: Harness = {
+    id: harness,
+    kind: harnessKind("fake-kind"),
+    machine: machineId("machine-1"),
+    home: "/tmp/fake-home",
+    sides: {
+      control: {
+        start: true,
+        resume: true,
+        send: true,
+        interrupt: true,
+        ask: true,
+        structuredOutput: true,
+        launch: { model: false, effort: [], modes: [] },
+      },
+    },
+  };
+
+  const client = createNiwa({ home: home.path });
+  client.use(sessions({ sandbox: openBoxes(), harnesses: [{ instance, control }] }));
+  try {
+    await client.serve();
+    const { session, ref } = await client.call(sessionStart, { harness, prompt: "" });
+
+    // Turn 1: tracked failed turn via session.send({ track: true }) + session.turn-wait
+    const trackedFailed = await client.call(sessionSend, { session, message: "fail-tracked", track: true });
+    expect(trackedFailed.handle).toBeDefined();
+    expect(await client.call(sessionTurnWait, { ...trackedFailed.handle!, timeoutMs: 3000 })).toEqual({
+      status: "ended",
+      how: "failed",
+      diagnostic: "rate limited",
+      failure: { kind: "rate-limit", retryAfterMs: 1200, code: "rate_limit" },
+    });
+
+    // Turn 2: untracked failed turn via session.send
+    const untrackedFailed = await client.call(sessionSend, { session, message: "fail-untracked" });
+    expect(untrackedFailed.handle).toBeUndefined();
+
+    // Turn 3: completed turn (tracked) omits failure even if event carried one
+    const trackedCompleted = await client.call(sessionSend, { session, message: "completed-with-stale-failure", track: true });
+    expect(await client.call(sessionTurnWait, { ...trackedCompleted.handle!, timeoutMs: 3000 })).toEqual({
+      status: "completed",
+      value: "done",
+    });
+
+    // Turn 4: unknown turn (tracked) omits failure even if event carried one
+    const trackedUnknown = await client.call(sessionSend, { session, message: "unknown-with-stale-failure", track: true });
+    expect(await client.call(sessionTurnWait, { ...trackedUnknown.handle!, timeoutMs: 3000 })).toEqual({
+      status: "ended",
+      how: "unknown",
+    });
+
+    // Turn 5 & 6: untracked completed and unknown turns also omit failure
+    await client.call(sessionSend, { session, message: "completed-with-stale-failure" });
+    await client.call(sessionSend, { session, message: "unknown-with-stale-failure" });
+
+    await eventually(async () => (await client.records.read({ types: [SessionTurnEnded] })).length === 6);
+    const endedRows = (await client.records.read({ types: [SessionTurnEnded] })).map((row) => row.data);
+    expect(endedRows).toEqual([
+      { session: ref, turn: 1, how: "failed", diagnostic: "rate limited", failure: { kind: "rate-limit", retryAfterMs: 1200, code: "rate_limit" } },
+      { session: ref, turn: 2, how: "failed", diagnostic: "auth expired", failure: { kind: "auth", code: "acp:-32000" } },
+      { session: ref, turn: 3, how: "completed" },
+      { session: ref, turn: 4, how: "unknown" },
+      { session: ref, turn: 5, how: "completed" },
+      { session: ref, turn: 6, how: "unknown" },
+    ]);
+    for (const row of endedRows.slice(2)) {
+      expect("failure" in row).toBe(false);
+    }
+  } finally {
+    await client.close();
+    await home.cleanup();
+  }
+});

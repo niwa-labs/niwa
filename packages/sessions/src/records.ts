@@ -156,6 +156,7 @@ export const SessionTurnEnded = record(
      */
     how: TurnEnding.optional(),
     diagnostic: z.string().optional(),
+    failure: TurnFailureSchema.optional(),
     /** What the harness's process wrote to its stderr before a failed turn, kept whole as an artifact. */
     stderr: ArtifactRefSchema.optional(),
     ...BoxDiagnosis,
