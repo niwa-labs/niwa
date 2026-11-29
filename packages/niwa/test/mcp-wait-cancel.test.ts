@@ -134,7 +134,7 @@ test("a cancelled MCP wait with no operation is let go by the host, and the hand
     };
 
     // The turn both callers wait on: started, settled by nobody yet.
-    const started = await mcp("session_start", { harness: HELD, prompt: "hold the line", operation: "held-start" });
+    const started = await mcp("session_start", { harness: HELD, prompt: "hold the line", cwd: home.path, operation: "held-start" });
     const handle = started.handle as { session: string; operation: string; turn?: number };
     await waitersBecome(host, 0, "the start settled before anybody waits", 5_000);
 

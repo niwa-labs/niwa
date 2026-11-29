@@ -14,7 +14,7 @@ const CLI = new URL("../bin/niwa.ts", import.meta.url).pathname;
 
 async function cli(home: string, ...args: string[]): Promise<unknown> {
   const child = Bun.spawn([process.execPath, CLI, "--home", home, "--json", ...args], {
-    env: { ...process.env, NIWA_ID: "" }, stdout: "pipe", stderr: "pipe",
+    cwd: home, env: { ...process.env, NIWA_ID: "" }, stdout: "pipe", stderr: "pipe",
   });
   const [code, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
   if (code !== 0) throw new Error(stderr);
@@ -92,6 +92,7 @@ async function stdioMcp(home: string): Promise<{
   const transport = new StdioClientTransport({
     command: process.execPath,
     args: [CLI, "--home", home, "mcp"],
+    cwd: home,
     env: { ...process.env, NIWA_ID: "" },
     stderr: "pipe",
   });

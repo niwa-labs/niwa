@@ -331,6 +331,13 @@ function errorText(error: unknown): string {
   if (error instanceof HostError && error.denied !== undefined) {
     return `${error.message}\n${JSON.stringify({ denied: { grant: error.denied.grant, missing: error.denied.missing } })}`;
   }
+  if (error instanceof HostError) {
+    const code = error.code !== undefined && error.code !== "Error" && error.code !== "HostError" ? error.code : undefined;
+    const hints = error.hints !== undefined && error.hints.length > 0 ? error.hints : undefined;
+    if (code !== undefined || hints !== undefined) {
+      return `${error.message}\n${JSON.stringify({ ...(code === undefined ? {} : { code }), ...(hints === undefined ? {} : { hints }) })}`;
+    }
+  }
   return error instanceof Error ? error.message : String(error);
 }
 
@@ -347,7 +354,8 @@ async function callTool(
   signal?: AbortSignal,
 ): Promise<unknown> {
   const { api } = binding;
-  const catalog = catalogOf(await api.describe(), visible);
+  const description = await api.describe();
+  const catalog = catalogOf(description, visible);
   // A tool the session may not see is not a tool at all: the call is refused by name.
   if (!catalog.tools.some((tool) => tool.name === name)) {
     throw new Error(`there is no tool "${name}"`);
@@ -358,9 +366,10 @@ async function callTool(
   const opts = signal === undefined ? undefined : { signal };
   // An action that takes no object has its input in `input`.
   if (catalog.wrapped.has(name)) return api.call(action, args[WRAPPED_INPUT], opts);
-  // The session works where its server was started: an action that takes a directory is told so when the model names none.
+  // The session works where its server was started: fill `directory` always, and `cwd` only for non-read actions.
+  const described = description.actions.find((entry) => entry.name === action);
   const input = catalog.tools.find((tool) => tool.name === name)?.inputSchema;
-  return api.call(action, withWorkingDirectory(input as JsonSchema | undefined, args), opts);
+  return api.call(action, withWorkingDirectory(input as JsonSchema | undefined, args, undefined, { fillCwd: described?.effect !== "read" }), opts);
 }
 
 /** The streams of a stdio server: the process's own unless a caller gives others. */

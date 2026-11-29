@@ -379,7 +379,12 @@ async function runAction(
   args: CliArgs,
   format: Format,
 ): Promise<CliResult> {
-  const input = withWorkingDirectory(action.input, inputOf(action, await withStdinJson(args.args, () => Bun.stdin.text())));
+  const input = withWorkingDirectory(
+    action.input,
+    inputOf(action, await withStdinJson(args.args, () => Bun.stdin.text())),
+    undefined,
+    { fillCwd: action.effect !== "read" },
+  );
   const result = await api.call(action.name, input);
   return { output: renderAnswer(result, format), code: 0 };
 }
