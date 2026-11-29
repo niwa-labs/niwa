@@ -1950,7 +1950,7 @@ test("an effort the agent does not advertise fails the start, and an effort the 
 
   const failure = await control.start({ prompt: promptFromText(""), cwd: dir, effort: "extreme" }).catch((error: unknown) => error);
   expect(failure).toBeInstanceOf(Unsupported);
-  expect(String(failure)).toContain('effort "extreme" is not one of default, low, medium, high, xhigh, max');
+  expect(String(failure)).toContain('effort "extreme" is not one of default, off, minimal, low, medium, high, xhigh, max, ultra');
   expect((await readFile(join(dir, "argv.log"), "utf8")).trim().split("\n")).toHaveLength(1);
 });
 
@@ -2283,4 +2283,78 @@ test("a start whose session could not be written down gives it no work and stops
   ).rejects.toThrow("the journal is full");
   expect(await readFile(join(dir, "prompts.log"), "utf8").catch(() => "")).toBe("");
   await eventually(() => directChildren().every((child) => before.includes(child.pid)), 10_000);
+});
+
+test("systemAppend is passed via --append-system-prompt on start and cold resume, refused live, and cleared when undefined", async () => {
+  control = await fakeControl();
+  expect(control.contextChannels).toEqual({
+    turnContext: true,
+    emptyStart: true,
+    systemAppend: { start: true, coldResume: true },
+  });
+
+  const { session } = await control.start({
+    prompt: promptFromText(""),
+    cwd: dir,
+    systemAppend: "Trusted host context",
+  });
+
+  // Live resume refuses changing systemAppend on a running process.
+  await expect(control.resume(session, { systemAppend: "Changed live" })).rejects.toBeInstanceOf(Unsupported);
+
+  // Cold resume with omitted systemAppend keeps the remembered value.
+  await control.stop(session);
+  await control.resume(session, { cwd: dir });
+
+  // Cold resume with explicit { systemAppend: undefined } clears it.
+  await control.stop(session);
+  await control.resume(session, { cwd: dir, systemAppend: undefined });
+
+  const launches = (await readFile(join(dir, "argv.log"), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as string[]);
+  expect(launches).toEqual([
+    ["acp", "--append-system-prompt", "Trusted host context"],
+    ["acp", "--append-system-prompt", "Trusted host context"],
+    ["acp"],
+  ]);
+});
+
+test("upstream lineage filters informational chunks from turn answers and accepts 0.8.0 effort levels", async () => {
+  control = await fakeControl({ lineage: "upstream" });
+  await writeFile(
+    join(dir, "structured-scenario"),
+    JSON.stringify({
+      updates: [
+        ["Compaction started.", "svc-1", "agent_message_chunk", "fake-1", { informational: true, compactionStage: "preparing" }],
+        ["Real upstream answer", "ans-1", "agent_message_chunk", "fake-1"],
+      ],
+    }),
+  );
+
+  const { session } = await control.start({
+    prompt: promptFromText(""),
+    cwd: dir,
+    effort: "minimal",
+  });
+
+  const events: LifeEvent[] = [];
+  const done = new Promise<void>((resolve) => {
+    void (async () => {
+      for await (const event of control!.life(session)) {
+        events.push(event);
+        if (event.kind === "turn-ended") {
+          resolve();
+          return;
+        }
+      }
+    })();
+  });
+
+  await control.send(session, "hi");
+  await done;
+
+  expect(events.some((event) => event.kind === "activity" && event.detail === "informational")).toBe(true);
+  expect(events.at(-1)).toMatchObject({ kind: "turn-ended", outcome: "completed", answer: "Real upstream answer" });
 });

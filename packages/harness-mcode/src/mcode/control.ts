@@ -133,7 +133,7 @@ import type { McodeMethod, McodePermissionMode } from "./protocol.ts";
  */
 export const MCODE_LAUNCH: LaunchCapabilities = {
   model: true,
-  effort: ["default", "low", "medium", "high", "xhigh", "max"],
+  effort: ["default", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
   modes: ["ask", "auto", "full"],
 };
 
@@ -399,9 +399,6 @@ function currentModelOf(configOptions: unknown): ModelName | undefined {
 function permissionMarkOf(mark: NcodePermissionMark): PermissionMark {
   return { decision: mark.decision, decidedBy: mark.decidedBy, ruleKind: mark.ruleKind, mode: mark.mode };
 }
-
-/** An upstream update carries no marks: its reading never looks at the fork's `_meta`. */
-const UPSTREAM_MARKS: NcodeUpdateMarks = { informational: false, permission: undefined };
 
 /** The people waiting for a turn to settle. */
 interface TurnWaiters {
@@ -1083,7 +1080,9 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       case "session/update": {
         if (session.nativeId !== "" && notification.params.sessionId !== session.nativeId) return;
         const update = notification.params.update;
-        handleUpdate(session, update, lineage === "fork" ? ncodeMarks(update) : UPSTREAM_MARKS, at);
+        const parsedMarks = ncodeMarks(update);
+        const marks = lineage === "fork" ? parsedMarks : { ...parsedMarks, permission: undefined };
+        handleUpdate(session, update, marks, at);
         return;
       }
       case "$/cancel_request": {
@@ -1309,7 +1308,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
    * `mcoded`, which no wrapper reaches and which could not tell one session's environment from
    * another's.
    */
-  async function startProcess(ability: "start" | "resume", cwd: string, plan: Pick<StartOptions, "env" | "box" | "tools">): Promise<AcpSession> {
+  async function startProcess(ability: "start" | "resume", cwd: string, plan: Pick<StartOptions, "env" | "box" | "tools" | "systemAppend">): Promise<AcpSession> {
     if (options.profile !== undefined && !PROFILE_SUPPORT[lineage]) {
       throw new Unsupported(
         harnessId,
@@ -1327,7 +1326,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     }
   }
 
-  async function launchProcess(ability: "start" | "resume", cwd: string, plan: Pick<StartOptions, "env" | "box" | "tools">): Promise<AcpSession> {
+  async function launchProcess(ability: "start" | "resume", cwd: string, plan: Pick<StartOptions, "env" | "box" | "tools" | "systemAppend">): Promise<AcpSession> {
     const args = ["acp"];
     const niwaOnly = plan.tools === "niwa-only";
     let program = binary;
@@ -1343,6 +1342,9 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       env.PATH = launcher.searchPath;
       env.MCODE_SERVER_MODE = "off";
       args.push(...NCODE_EXTERNAL_TOOL_FLAGS);
+    }
+    if (plan.systemAppend !== undefined && plan.systemAppend.length > 0) {
+      args.push("--append-system-prompt", plan.systemAppend);
     }
     if (options.profile !== undefined) args.push("--profile", options.profile);
     const child = await spawnAgent({
@@ -1909,6 +1911,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
    * names none re-sends what the session had; a resume that names one must name the same.
    */
   const rememberedTools = new Map<string, ToolsMode>();
+  const rememberedSystemAppend = new Map<string, string | undefined>();
 
   /**
    * The agent's own word that it held the session to the exact tool set: after binding, the
@@ -1954,6 +1957,9 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
         }
         if (resumeOptions?.box !== undefined) {
           throw new Unsupported(harnessId, "control", "resume", LIVE_PROCESS_REFUSAL);
+        }
+        if (resumeOptions?.systemAppend !== undefined && resumeOptions.systemAppend.length > 0) {
+          throw new Unsupported(harnessId, "control", "resume", "cannot change systemAppend on a running MiniMax Code process");
         }
         // The one who resumes names where its reverse requests go from now on.
         if (resumeOptions?.reverse !== undefined) session.reverse = resumeOptions.reverse;
@@ -2009,12 +2015,22 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
         "cannot change the tool mode of a session on resume: it was started with an exact tool set",
       );
     }
-    const plan = { ...(resumeOptions ?? {}), ...(tools === undefined ? {} : { tools }) };
+    const systemAppend =
+      resumeOptions !== undefined && Object.hasOwn(resumeOptions, "systemAppend")
+        ? resumeOptions.systemAppend
+        : rememberedSystemAppend.get(id.native);
+    const plan = {
+      ...(resumeOptions ?? {}),
+      ...(tools === undefined ? {} : { tools }),
+      ...(systemAppend === undefined ? {} : { systemAppend }),
+    };
     const fresh = await startProcess("resume", resumeOptions?.cwd ?? lastCwd ?? process.cwd(), plan);
     fresh.reverse = resumeOptions?.reverse;
     try {
       const nativeId = await handshake(fresh, resumeOptions?.model ?? defaultModel, defaultEffort, mode, id.native, resumeOptions?.servers, tools, requireIdle);
       if (typeof tools === "object") await verifyToolPolicyHeld(fresh, tools.allow, "resume", resumeOptions?.servers);
+      if (systemAppend !== undefined && systemAppend.length > 0) rememberedSystemAppend.set(nativeId, systemAppend);
+      else rememberedSystemAppend.delete(nativeId);
       // The session may still have a turn running: the one that was cut off with the process
       // that sent it. What comes next waits behind it.
       if (requireIdle) await confirmIdle(fresh);
@@ -2030,7 +2046,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
   // -- the control side -----------------------------------------------------
 
   return {
-    contextChannels: { turnContext: true, emptyStart: true },
+    contextChannels: { turnContext: true, emptyStart: true, systemAppend: { start: true, coldResume: true } },
     ...(lineage !== "fork" ? {} : {
       async attachIdle(id: SessionId, plan: Omit<ResumeOptions, "prompt">): Promise<void> {
         if (disposed || sessions.has(id.native) || resuming.has(id.native)) {
@@ -2076,6 +2092,11 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
         throw refusal("start", error);
       }
       sessions.set(nativeId, session);
+      if (startOptions.systemAppend !== undefined && startOptions.systemAppend.length > 0) {
+        rememberedSystemAppend.set(nativeId, startOptions.systemAppend);
+      } else {
+        rememberedSystemAppend.delete(nativeId);
+      }
       const id = makeSessionId(harnessId, nativeId);
       // The caller knows the session before its prompt goes: a start cut off while its first turn
       // is on the way still finds it. A session whose name could not be kept is given no work.
