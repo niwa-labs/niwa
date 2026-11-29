@@ -15,7 +15,7 @@ import { z } from "zod";
 
 import type { JsonValue } from "@niwa-labs/core";
 import { ProtocolNameSchema, VariantNameSchema } from "@niwa-labs/harness";
-import { incomingOf, incomingOfDrifted } from "../src/incoming.ts";
+import { codexTurnFailure, incomingOf, incomingOfDrifted } from "../src/incoming.ts";
 import type { Incoming } from "../src/incoming.ts";
 import { CODEX_PROTOCOL, readFrame } from "../src/protocol/index.ts";
 import type { Frame } from "../src/protocol/index.ts";
@@ -242,4 +242,116 @@ test("the paths of a file change are kept when the change carries a kind the sna
   // An item of a type that is not known at all is still the agent at work.
   expect(incomingOfDrifted("item/completed", { item: { type: "hologram" } })).toEqual({ kind: "sign", detail: "item/completed hologram" });
   expect(incomingOfDrifted("item/completed", { item: "not an item" })).toBeUndefined();
+});
+
+test("codexTurnFailure maps turn statuses, string codexErrorInfo, HTTP variants, and activeTurnNotSteerable", () => {
+  expect(codexTurnFailure("completed", null)).toBeUndefined();
+  expect(codexTurnFailure("completed", { codexErrorInfo: "rateLimitExceeded" })).toBeUndefined();
+  expect(codexTurnFailure("paused", { codexErrorInfo: "rateLimitExceeded" })).toBeUndefined();
+  expect(codexTurnFailure("interrupted", null)).toEqual({ kind: "harness", code: "interrupted" });
+  expect(codexTurnFailure("failed", undefined)).toEqual({ kind: "harness" });
+
+  const stringVariants: Array<[string, string]> = [
+    ["rateLimitExceeded", "rate-limit"],
+    ["serverOverloaded", "overloaded"],
+    ["policyCapacityUnavailable", "overloaded"],
+    ["internalServerError", "overloaded"],
+    ["usageLimitExceeded", "quota"],
+    ["sessionBudgetExceeded", "quota"],
+    ["unauthorized", "auth"],
+    ["contextWindowExceeded", "context-limit"],
+    ["modelNotFound", "provider"],
+    ["badRequest", "provider"],
+    ["flexUnavailable", "provider"],
+    ["cyberPolicy", "provider"],
+    ["misalignmentPolicyViolation", "provider"],
+    ["sandboxError", "harness"],
+    ["tooManyDenials", "harness"],
+    ["threadRollbackFailed", "harness"],
+    ["inferenceHookDenied", "harness"],
+    ["other", "harness"],
+  ];
+  for (const [info, kind] of stringVariants) {
+    expect(codexTurnFailure("failed", { codexErrorInfo: info })).toEqual({ kind, code: info } as never);
+  }
+
+  expect(
+    codexTurnFailure("failed", { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: 429 } } }),
+  ).toEqual({ kind: "rate-limit", code: "httpConnectionFailed:429" });
+  expect(
+    codexTurnFailure("failed", { codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 503 } } }),
+  ).toEqual({ kind: "overloaded", code: "responseStreamDisconnected:503" });
+  expect(
+    codexTurnFailure("failed", { codexErrorInfo: { responseTooManyFailedAttempts: { httpStatusCode: 401 } } }),
+  ).toEqual({ kind: "auth", code: "responseTooManyFailedAttempts:401" });
+  expect(
+    codexTurnFailure("failed", { codexErrorInfo: { responseStreamConnectionFailed: {} } }),
+  ).toEqual({ kind: "provider", code: "responseStreamConnectionFailed" });
+  expect(
+    codexTurnFailure("failed", { codexErrorInfo: { httpConnectionFailed: { httpStatusCode: null } } }),
+  ).toEqual({ kind: "provider", code: "httpConnectionFailed" });
+  expect(
+    codexTurnFailure("failed", { codexErrorInfo: { activeTurnNotSteerable: { turnKind: "review" } } }),
+  ).toEqual({ kind: "harness", code: "activeTurnNotSteerable" });
+});
+
+test("incomingOf and incomingOfDrifted preserve codexErrorInfo failure metadata on turn/completed", () => {
+  const frame = readFrame(line({
+    method: "turn/completed",
+    params: {
+      threadId: "t1",
+      turn: {
+        id: "turn-1",
+        items: [],
+        status: "failed",
+        error: { message: "rate limit hit", codexErrorInfo: "rateLimitExceeded" },
+      },
+    },
+  }));
+  expect(incomingOf(notificationOf(frame))).toEqual({
+    kind: "turn-ended",
+    turn: {
+      id: "turn-1",
+      status: "failed",
+      message: "rate limit hit",
+      failure: { kind: "rate-limit", code: "rateLimitExceeded" },
+    },
+  });
+
+  expect(
+    incomingOfDrifted("turn/completed", {
+      turn: {
+        id: "t9",
+        status: "failed",
+        futureField: "kept-tolerant",
+        error: { message: "limit hit", codexErrorInfo: "rateLimitExceeded" },
+      },
+    }),
+  ).toEqual({
+    kind: "turn-ended",
+    turn: {
+      id: "t9",
+      status: "failed",
+      message: "limit hit",
+      failure: { kind: "rate-limit", code: "rateLimitExceeded" },
+    },
+  });
+
+  expect(
+    incomingOfDrifted("turn/completed", {
+      turn: {
+        id: "t10",
+        status: "failed",
+        error: { message: "upstream 503", codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 503 } } },
+      },
+    }),
+  ).toEqual({
+    kind: "turn-ended",
+    turn: {
+      id: "t10",
+      status: "failed",
+      message: "upstream 503",
+      failure: { kind: "overloaded", code: "responseStreamDisconnected:503" },
+    },
+  });
 });

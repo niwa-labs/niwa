@@ -14,9 +14,10 @@
  */
 
 import { expect, test } from "bun:test";
-import { rm } from "node:fs/promises";
+import { chmod, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { z } from "zod";
 
 import { promptFromText } from "@niwa-labs/harness";
@@ -215,3 +216,56 @@ test.skipIf(!(live && Bun.which("codex")))(
   },
   PROOF_TIMEOUT_MS,
 );
+
+test("a failed turn/completed with codexErrorInfo emits turn-ended with diagnostic and structured failure", async () => {
+  const dir = await tempDir("codex-control-failure");
+  const binary = join(dir, "codex");
+  const framesPath = fileURLToPath(new URL("./fixtures/codex-frames.ts", import.meta.url));
+  const threadId = "11111111-2222-3333-4444-555555555555";
+  const fakeScript = `#!/usr/bin/env bun
+import { turnOf, turnStarted } from ${JSON.stringify(framesPath)};
+const THREAD = ${JSON.stringify(threadId)};
+const send = (frame) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\\n");
+let buffer = "";
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  for (let nl = buffer.indexOf("\\n"); nl !== -1; nl = buffer.indexOf("\\n")) {
+    const frame = JSON.parse(buffer.slice(0, nl));
+    buffer = buffer.slice(nl + 1);
+    if (frame.method === "initialize") send({ id: frame.id, result: {} });
+    else if (frame.method === "thread/start") send({ id: frame.id, result: { thread: { id: THREAD } } });
+    else if (frame.method === "turn/start") {
+      send({ id: frame.id, result: { turn: { id: "t1" } } });
+      send(turnStarted(THREAD, "t1"));
+      const failedTurn = {
+        ...turnOf("t1", "failed"),
+        error: { message: "too many requests", codexErrorInfo: "rateLimitExceeded" },
+      };
+      send({ method: "turn/completed", params: { threadId: THREAD, turn: failedTurn } });
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`;
+  await writeFile(binary, fakeScript);
+  await chmod(binary, 0o755);
+  const control = codexControl({ harness: "codex-failure-test", binary, turnTimeoutMs: 10_000 });
+  try {
+    const { session: id } = await control.start({ prompt: promptFromText("go"), cwd: dir });
+    const events: LifeEvent[] = [];
+    for await (const event of control.life(id)) {
+      events.push(event);
+      if (event.kind === "turn-ended") break;
+    }
+    expect(events.find((event) => event.kind === "turn-ended")).toMatchObject({
+      kind: "turn-ended",
+      turn: 1,
+      outcome: "failed",
+      diagnostic: "too many requests",
+      failure: { kind: "rate-limit", code: "rateLimitExceeded" },
+    });
+  } finally {
+    await control.dispose();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

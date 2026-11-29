@@ -645,16 +645,26 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
         session.turnStartEmitted = true;
         session.emit({ kind: "turn-started", turn: session.turn, at });
         return;
-      case "turn-ended":
+      case "turn-ended": {
         if (incoming.turn.id !== undefined) session.endedTurnIds.add(incoming.turn.id);
         session.activeTurnId = undefined;
         session.busy = false;
         session.cancelAsking();
-        session.emit({ kind: "turn-ended", turn: session.turn, at, outcome: outcomeOfTurn(incoming.turn), answer: session.text });
+        const outcome = outcomeOfTurn(incoming.turn);
+        session.emit({
+          kind: "turn-ended",
+          turn: session.turn,
+          at,
+          outcome,
+          answer: session.text,
+          ...(outcome === "failed" && incoming.turn.message ? { diagnostic: incoming.turn.message } : {}),
+          ...(outcome === "failed" && incoming.turn.failure !== undefined ? { failure: incoming.turn.failure } : {}),
+        });
         session.settleTurn(incoming.turn);
         // A message that waited for this turn becomes a turn of its own.
         if (!replaying) drainQueue(session);
         return;
+      }
       case "file-change":
         session.rememberFileChange(incoming.itemId, incoming.paths);
         break;

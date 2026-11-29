@@ -12,14 +12,86 @@ import { z } from "zod";
 
 import { assertNever } from "@niwa-labs/core";
 import type { JsonValue } from "@niwa-labs/core";
+import { classifyHttpStatus, classifyStructuredError, turnFailure } from "@niwa-labs/harness";
+import type { TurnFailure } from "@niwa-labs/harness";
 
 import type { RequestId, ServerNotification, ThreadItem } from "./protocol/generated/app-server.ts";
 
-/** A turn as it ended: Codex's id of it when it gave one, the status Codex gave it, and the reason when it gave one. */
+/** A turn as it ended: Codex's id of it when it gave one, the status Codex gave it, the reason when it gave one, and its structured failure when it failed or stopped. */
 export interface EndedTurn {
   readonly id: string | undefined;
   readonly status: string;
   readonly message: string | undefined;
+  readonly failure?: TurnFailure;
+}
+
+const HTTP_ERROR_VARIANTS = [
+  "httpConnectionFailed",
+  "responseStreamConnectionFailed",
+  "responseStreamDisconnected",
+  "responseTooManyFailedAttempts",
+] as const;
+
+/** Map Codex's `turn/completed` status and `codexErrorInfo` into a structured TurnFailure. */
+export function codexTurnFailure(
+  status: string | undefined,
+  error: { readonly codexErrorInfo?: unknown } | null | undefined,
+): TurnFailure | undefined {
+  if (status === "completed") return undefined;
+  if (status === "interrupted") return turnFailure("harness", { code: "interrupted" });
+  if (status !== "failed") return undefined;
+
+  const info = error?.codexErrorInfo;
+  if (typeof info === "string") {
+    switch (info) {
+      case "rateLimitExceeded":
+        return turnFailure("rate-limit", { code: info });
+      case "serverOverloaded":
+      case "policyCapacityUnavailable":
+      case "internalServerError":
+        return turnFailure("overloaded", { code: info });
+      case "usageLimitExceeded":
+      case "sessionBudgetExceeded":
+        return turnFailure("quota", { code: info });
+      case "unauthorized":
+        return turnFailure("auth", { code: info });
+      case "contextWindowExceeded":
+        return turnFailure("context-limit", { code: info });
+      case "modelNotFound":
+      case "badRequest":
+      case "flexUnavailable":
+      case "cyberPolicy":
+      case "misalignmentPolicyViolation":
+        return turnFailure("provider", { code: info });
+      case "sandboxError":
+      case "tooManyDenials":
+      case "threadRollbackFailed":
+      case "inferenceHookDenied":
+      case "other":
+      default:
+        return turnFailure("harness", { code: info });
+    }
+  }
+  if (typeof info === "object" && info !== null && !Array.isArray(info)) {
+    const record = info as Record<string, unknown>;
+    for (const key of HTTP_ERROR_VARIANTS) {
+      if (!Object.hasOwn(record, key)) continue;
+      const details = record[key];
+      const httpStatusCode =
+        typeof details === "object" && details !== null && !Array.isArray(details)
+          ? (details as Record<string, unknown>)["httpStatusCode"]
+          : undefined;
+      if (typeof httpStatusCode === "number" && Number.isInteger(httpStatusCode)) {
+        return classifyHttpStatus(httpStatusCode, { code: `${key}:${httpStatusCode}` }) ?? turnFailure("provider", { code: key });
+      }
+      return turnFailure("provider", { code: key });
+    }
+    if (Object.hasOwn(record, "activeTurnNotSteerable")) {
+      return turnFailure("harness", { code: "activeTurnNotSteerable" });
+    }
+    return classifyStructuredError(info) ?? turnFailure("harness");
+  }
+  return turnFailure("harness");
 }
 
 /** What the control side does with a notification. */
@@ -93,7 +165,16 @@ export function incomingOf(notification: ServerNotification): Incoming {
       return { kind: "turn-started", turnId: notification.params.turn.id };
     case "turn/completed": {
       const { id, status, error } = notification.params.turn;
-      return { kind: "turn-ended", turn: { id, status, message: error?.message } };
+      const failure = codexTurnFailure(status, error);
+      return {
+        kind: "turn-ended",
+        turn: {
+          id,
+          status,
+          message: error?.message,
+          ...(failure === undefined ? {} : { failure }),
+        },
+      };
     }
     case "item/started":
     case "item/completed":
@@ -207,7 +288,7 @@ const DriftedTurnSchema = z.looseObject({
   turn: z.looseObject({
     id: z.string().optional(),
     status: z.string().optional(),
-    error: z.looseObject({ message: z.string().optional() }).nullish(),
+    error: z.looseObject({ message: z.string().optional(), codexErrorInfo: z.unknown().nullish() }).nullish(),
   }),
 });
 
@@ -244,7 +325,16 @@ export function incomingOfDrifted(method: string, params: JsonValue | undefined)
     case "turn/completed": {
       const turn = DriftedTurnSchema.safeParse(params);
       const read = turn.success ? turn.data.turn : undefined;
-      return { kind: "turn-ended", turn: { id: read?.id, status: read?.status ?? "was not readable", message: read?.error?.message } };
+      const failure = codexTurnFailure(read?.status, read?.error);
+      return {
+        kind: "turn-ended",
+        turn: {
+          id: read?.id,
+          status: read?.status ?? "was not readable",
+          message: read?.error?.message,
+          ...(failure === undefined ? {} : { failure }),
+        },
+      };
     }
     case "item/started":
     case "item/completed": {
