@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.3.0 — 2026-11-30
+
+- Choose between Niwa's outer sandbox and a harness's own OS sandbox per
+  session or per harness default, with clear capability discovery and automatic
+  protection against nested sandboxes or unprotected modes.
+- Organize sandbox access around a composable profile catalog with stricter
+  defaults, token isolation, profile discovery, and clearer diagnostics when a
+  sandboxed launch is denied.
+- Add DeepSeek Harness support over ACP, including sandbox integration and
+  structured answers.
+- Standardize turn failure classification across all supported harnesses so
+  rate limits, quota exhaustion, authentication errors, overloaded providers,
+  and context limits surface consistently for diagnostics and retries.
+- Strengthen turn and answer recovery for interrupted, detached, or cut-off
+  sessions, including automatic retries when structured answers fail validation.
+- Introduce a lightweight host signal system and fast preflight checks before
+  session launches and cold resumes to catch broken working directories or
+  missing binaries immediately.
+- Improve session launch ergonomics across CLI and MCP with richer responses,
+  safer working-directory resolution, clearer refusal reasons, and reliable
+  handling of interactive permission requests across installed releases.
+- Improve ZCode compatibility by preserving the confirmed session model across
+  cold resumes, tracking subagent activity so parent sessions stay alive, and
+  allowing sessions to enable ZCode's built-in dynamic workflows.
+- Refine the web Cockpit with side-by-side session and workflow views, cleaner
+  structured answer rendering, and consistent phase and isolation indicators.
+
 ## 0.2.0 — 2026-11-27
 
 - Limit an Ncode session to an exact list of built-in tools. An empty list
