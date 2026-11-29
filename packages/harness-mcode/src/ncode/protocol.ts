@@ -1,31 +1,109 @@
 /**
- * What the owner's fork of MiniMax Code (0.7.2) adds to the ACP
+ * What the owner's fork of MiniMax Code (Ncode 0.1.4 / MCode 0.7.10 port) adds to the ACP
  * dialect of upstream (`../mcode/protocol.ts`): read only for an `ncode` session, never for an
  * upstream one.
  *
  * Hand-written, since the fork publishes no schema, from its sources (the ACP layer:
  * agent, updates, extensions and interactions; the runtime port):
  *
+ * - region-aware `authMethods` (`cn` / `global` x `terminal` / `env_var` via `MCODE_PROVIDER_API_KEY`);
  * - the working mode of a session, `_meta["minimax-code/permissionMode"]` on `session/new`,
  *   `session/load` and `session/resume`, and the -32603 refusal of a daemon that cannot take it;
  * - the built-in tools a session may use, `_meta["minimax-code/toolPolicy"]` on the same three
  *   requests (the exact names it keeps), with the -32603 refusal of a daemon that cannot take it
  *   and the method `mcode/session/tools` that lists the catalog and the session's effective set;
+ * - `session/prompt` response `usage` and `_meta["minimax-code/turn"]`, plus structured `-32603`
+ *   busy / queue-paused `error.data`;
  * - the decision on a tool call, `_meta["minimax-code/permission"]`, and the parent tool call of a
  *   delegated one, `_meta["minimax-code/parentToolCallId"]`, on `tool_call` and `tool_call_update`;
- * - service speech, `_meta.informational`, on `agent_message_chunk`;
+ * - service speech, `_meta.informational`, on `agent_message_chunk` (compaction stages, subscription wait);
  * - the `deny-always` option (`reject_always`) of a permission request, an ACP kind niwa never picks;
- * - the methods `mcode/session/turn_status` and `session/history`.
+ * - the methods `mcode/session/turn_status`, `mcode/session/turn_result`, `session/history`,
+ *   and strict-param delegation methods (`mcode/session/delegation/{get,stop,message,transcript}`).
  */
 
 import { z } from "zod";
 
 import { assertNever } from "@niwa-labs/core";
-import { ProtocolNameSchema } from "@niwa-labs/harness";
+import { ProtocolNameSchema, turnFailure } from "@niwa-labs/harness";
+import type { TurnFailure } from "@niwa-labs/harness";
 import { Acp, McodePermissionMode } from "../mcode/protocol.ts";
 
 /** The name niwa gives the fork's protocol in the unknowns it records. */
 export const NCODE_ACP_PROTOCOL = ProtocolNameSchema.parse(`acp-${Acp.ACP_SDK_VERSION}/ncode`);
+
+/** Environment variable read once at ACP startup for `env_var` API-key authentication. */
+export const MCODE_PROVIDER_API_KEY_ENV = "MCODE_PROVIDER_API_KEY";
+
+/** All four region-aware authentication method ids advertised by Ncode 0.1.4+. */
+export const NCODE_AUTH_METHOD_IDS = [
+  "minimax-code-login",
+  "minimax-code-login-global",
+  "minimax-code-api-key",
+  "minimax-code-api-key-global",
+] as const;
+export const NcodeAuthMethodId = z.enum(NCODE_AUTH_METHOD_IDS);
+export type NcodeAuthMethodId = z.output<typeof NcodeAuthMethodId>;
+
+/** Region code corresponding to an Ncode authentication method id (`MAVIS_REGION`). */
+export const NcodeAuthRegion = z.enum(["cn", "en"]);
+export type NcodeAuthRegion = z.output<typeof NcodeAuthRegion>;
+
+/** Terminal login auth method (`cn` or `global`). */
+export const NcodeTerminalAuthMethod = z.object({
+  type: z.literal("terminal"),
+  id: z.enum(["minimax-code-login", "minimax-code-login-global"]),
+  name: z.string(),
+  description: z.string().nullish(),
+  args: z.array(z.string()).optional(),
+  env: z.record(z.string(), z.string()).optional(),
+});
+
+/** Environment-variable API-key auth method (`cn` or `global`, via `MCODE_PROVIDER_API_KEY`). */
+export const NcodeApiKeyAuthMethod = z.object({
+  type: z.literal("env_var"),
+  id: z.enum(["minimax-code-api-key", "minimax-code-api-key-global"]),
+  name: z.string(),
+  description: z.string().nullish(),
+  vars: z.array(Acp.AuthEnvVar).optional(),
+  link: z.string().nullish(),
+});
+
+/** One region-aware auth method advertised in Ncode's `initialize` response. */
+export const NcodeAuthMethod = z.discriminatedUnion("type", [
+  NcodeTerminalAuthMethod,
+  NcodeApiKeyAuthMethod,
+]);
+export type NcodeAuthMethod = z.output<typeof NcodeAuthMethod>;
+
+/** Map a known Ncode auth method id to its `MAVIS_REGION` (`cn` or `en`). */
+export function ncodeAuthMethodRegion(methodId: NcodeAuthMethodId): NcodeAuthRegion {
+  switch (methodId) {
+    case "minimax-code-login":
+    case "minimax-code-api-key":
+      return "cn";
+    case "minimax-code-login-global":
+    case "minimax-code-api-key-global":
+      return "en";
+    default:
+      return assertNever(methodId, "ncode auth method id");
+  }
+}
+
+/**
+ * Extract all recognized region-aware auth methods from an `initialize` reply.
+ * Never assumes `authMethods.length === 1`; unrecognized future entries are ignored safely.
+ */
+export function ncodeAuthMethods(reply: Record<string, unknown>): NcodeAuthMethod[] {
+  const raw = reply["authMethods"];
+  if (!Array.isArray(raw)) return [];
+  const methods: NcodeAuthMethod[] = [];
+  for (const entry of raw) {
+    const parsed = NcodeAuthMethod.safeParse(entry);
+    if (parsed.success) methods.push(parsed.data);
+  }
+  return methods;
+}
 
 /** The `_meta` key of the working mode of a session. */
 export const PERMISSION_MODE_META = "minimax-code/permissionMode";
@@ -124,10 +202,10 @@ export const NcodeToolMeta = z.object({
 /** The `_meta` of service speech: a subscription wait, or a compaction. */
 export const NcodeInformationalMeta = z.object({
   informational: z.literal(true),
-  severity: z.enum(["warning", "info"]).optional(),
-  subscriptionStatus: z.enum(["waiting", "recovered", "exhausted", "cancelled"]).optional(),
-  nextRetryAtMs: z.number().optional(),
-  compactionStage: z.enum(["preparing", "installed", "failed"]).optional(),
+  severity: z.enum(["warning", "info"]).optional().catch(undefined),
+  subscriptionStatus: z.enum(["waiting", "recovered", "exhausted", "cancelled"]).optional().catch(undefined),
+  nextRetryAtMs: z.number().optional().catch(undefined),
+  compactionStage: z.enum(["preparing", "installed", "failed"]).optional().catch(undefined),
 });
 
 type UpdateOption = (typeof Acp.SessionUpdate.options)[number];
@@ -162,10 +240,12 @@ export const NcodeSessionUpdate = z
   .brand<"NcodeSessionUpdate">();
 export type NcodeSessionUpdate = z.output<typeof NcodeSessionUpdate>;
 
-/** What the fork adds to an update: whether it is service speech, the decision on a tool call, and subscription retry state. */
+/** What the fork adds to an update: service speech, compaction stage, tool permission mark, and subscription retry state. */
 export interface NcodeUpdateMarks {
   readonly informational: boolean;
   readonly permission: NcodePermissionMark | undefined;
+  readonly severity?: "warning" | "info";
+  readonly compactionStage?: "preparing" | "installed" | "failed";
   readonly subscription?: {
     readonly status: "waiting" | "recovered" | "exhausted" | "cancelled";
     readonly nextRetryAtMs?: number;
@@ -180,6 +260,8 @@ export function ncodeMarks(update: Acp.SessionUpdate): NcodeUpdateMarks {
       return {
         informational: fork._meta?.informational === true,
         permission: undefined,
+        ...(fork._meta?.severity === undefined ? {} : { severity: fork._meta.severity }),
+        ...(fork._meta?.compactionStage === undefined ? {} : { compactionStage: fork._meta.compactionStage }),
         ...(fork._meta?.subscriptionStatus === undefined
           ? {}
           : {
@@ -209,6 +291,17 @@ export function ncodeMarks(update: Acp.SessionUpdate): NcodeUpdateMarks {
   }
 }
 
+/** `session/history`: read-only history page; returns an empty page on pending (lazy) sessions. */
+export const SESSION_HISTORY = "session/history";
+export const SessionHistoryResult = z.object({
+  messages: z.array(z.unknown()).default([]),
+  source: z.string().optional(),
+  running: z.boolean().optional(),
+  hasMore: z.boolean().optional(),
+  nextCursor: z.string().optional(),
+});
+export type SessionHistoryResult = z.output<typeof SessionHistoryResult>;
+
 /** `mcode/session/turn_status`: whether a session has an active turn, whoever started it. */
 export const TURN_STATUS = "mcode/session/turn_status";
 export const TurnStatusResult = z.object({
@@ -224,6 +317,7 @@ export type TurnStatusResult = z.output<typeof TurnStatusResult>;
 
 export const TURN_RESULT = "mcode/session/turn_result";
 export const TURN_ID_META = "minimax-code/turnId";
+export const TURN_META = "minimax-code/turn";
 const NativeFailureReason = z.string().trim().min(1).max(1024).nullable();
 export const NativeTurnFailure = z.object({
   code: z.literal("turn_failed"),
@@ -237,3 +331,277 @@ export const NativeTurnResult = z.discriminatedUnion("status", [
   z.object({ status: z.literal("failed"), reason: NativeFailureReason }),
   z.object({ status: z.literal("aborted") }),
 ]);
+
+/** Token usage reported on `session/prompt` results (`totalTokens` includes cache buckets). */
+export const NcodePromptUsage = z.object({
+  totalTokens: z.number().int().nonnegative(),
+  inputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  thoughtTokens: z.number().int().nonnegative().nullish().catch(undefined),
+  cachedReadTokens: z.number().int().nonnegative().nullish().catch(undefined),
+  cachedWriteTokens: z.number().int().nonnegative().nullish().catch(undefined),
+});
+export type NcodePromptUsage = z.output<typeof NcodePromptUsage>;
+
+/** Model attribution reported under `_meta["minimax-code/turn"].model`. */
+export const NcodeTurnModel = z.object({
+  providerId: z.string().optional(),
+  modelId: z.string().optional(),
+  variant: z.string().nullish(),
+  providerSource: z.string().optional(),
+  providerKind: z.string().optional(),
+});
+export type NcodeTurnModel = z.output<typeof NcodeTurnModel>;
+
+/** Turn metadata reported under `session/prompt` `_meta["minimax-code/turn"]`. */
+export const NcodeTurnMeta = z.object({
+  runId: z.string().optional(),
+  turnId: z.string().optional(),
+  continuationTurnIds: z.array(z.string()).optional(),
+  model: NcodeTurnModel.optional().catch(undefined),
+  durationMs: z.number().nonnegative().optional(),
+  usageIncomplete: z.boolean().optional(),
+});
+export type NcodeTurnMeta = z.output<typeof NcodeTurnMeta>;
+
+/** The `_meta` block on a `session/prompt` result. */
+export const NcodePromptMeta = z.object({
+  [TURN_META]: NcodeTurnMeta.optional().catch(undefined),
+});
+
+/** Forward-compatible `session/prompt` result schema: accepts optional `usage` and `_meta["minimax-code/turn"]`. */
+export const NcodePromptResponse = z.object({
+  stopReason: Acp.StopReason,
+  usage: NcodePromptUsage.nullish().catch(undefined),
+  _meta: NcodePromptMeta.nullish().catch(undefined),
+});
+export type NcodePromptResponse = z.output<typeof NcodePromptResponse>;
+
+/** Parsed fields of a `session/prompt` reply, tolerating unknown/new fields and malformed optional metadata. */
+export interface ParsedPromptResponse {
+  readonly stopReason: Acp.StopReason | "unknown";
+  readonly usage?: NcodePromptUsage;
+  readonly turn?: NcodeTurnMeta;
+}
+
+/** Parse a `session/prompt` result without throwing on unknown or extra fields. */
+export function parseNcodePromptResponse(raw: unknown): ParsedPromptResponse {
+  const result = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const stop = Acp.StopReason.safeParse(result["stopReason"]);
+  const usage = NcodePromptUsage.safeParse(result["usage"]);
+  const meta = NcodePromptMeta.safeParse(result["_meta"]);
+  const turn = meta.success ? meta.data[TURN_META] : undefined;
+  return {
+    stopReason: stop.success ? stop.data : "unknown",
+    ...(usage.success ? { usage: usage.data } : {}),
+    ...(turn === undefined ? {} : { turn }),
+  };
+}
+
+/** Known structured busy reasons on `-32603` `error.data` (`session/prompt` and `mcode/session/steer`). */
+export const NCODE_BUSY_REASONS = [
+  "turn-wait-timeout",
+  "turn-running-elsewhere",
+  "runtime-busy",
+  "turn-awaiting-decision",
+  "prompt-turn-stopping",
+  "prompt-turn-settling",
+] as const;
+export const NcodeBusyReason = z.enum(NCODE_BUSY_REASONS);
+export type NcodeBusyReason = z.output<typeof NcodeBusyReason>;
+
+/** Structured JSON-RPC `-32603` `error.data` for busy and queue-paused session refusals. */
+export const NcodeSessionErrorData = z.discriminatedUnion("code", [
+  z.object({
+    code: z.literal("local_session_busy"),
+    retryable: z.boolean(),
+    reason: z.union([NcodeBusyReason, z.string().min(1)]).optional(),
+  }),
+  z.object({
+    code: z.literal("local_session_queue_paused"),
+    retryable: z.boolean().default(false),
+  }),
+]);
+export type NcodeSessionErrorData = z.output<typeof NcodeSessionErrorData>;
+
+/** Parse structured busy / queue-paused `error.data` from a JSON-RPC `-32603` error. */
+export function parseNcodeSessionError(code: number | undefined, data: unknown): NcodeSessionErrorData | undefined {
+  if (code !== -32603) return undefined;
+  const parsed = NcodeSessionErrorData.safeParse(data);
+  return parsed.success ? parsed.data : undefined;
+}
+
+/**
+ * Whether a `mcode/session/steer` refusal guarantees that nothing was queued and the caller may
+ * safely fall back to sending a new `session/prompt`.
+ */
+export function isSteerNotTakenError(error: NcodeSessionErrorData | undefined): boolean {
+  return (
+    error?.code === "local_session_busy" &&
+    (error.reason === "prompt-turn-stopping" || error.reason === "prompt-turn-settling")
+  );
+}
+
+/** Map a structured Ncode session error into a `TurnFailure` (transient `overloaded` vs non-retryable `harness`). */
+export function ncodeSessionErrorFailure(error: NcodeSessionErrorData): TurnFailure {
+  if (error.code === "local_session_queue_paused") {
+    return turnFailure("harness", { code: "local_session_queue_paused" });
+  }
+  const code = error.reason === undefined ? "local_session_busy" : `local_session_busy:${error.reason}`;
+  if (error.retryable && error.reason !== "turn-awaiting-decision") {
+    return turnFailure("overloaded", { code });
+  }
+  return turnFailure("harness", { code });
+}
+
+/** Safe, machine-derived diagnostic text for a structured Ncode session error. */
+export function ncodeSessionErrorDiagnostic(error: NcodeSessionErrorData): string {
+  if (error.code === "local_session_queue_paused") return "Ncode session queue is paused";
+  switch (error.reason) {
+    case "turn-wait-timeout":
+      return "Ncode session remained busy past the wait timeout";
+    case "turn-running-elsewhere":
+      return "Ncode session has an active turn owned by another process";
+    case "runtime-busy":
+      return "Ncode session remained busy after automatic retry";
+    case "turn-awaiting-decision":
+      return "Ncode session is waiting on a pending decision";
+    case "prompt-turn-stopping":
+      return "Ncode cancelled prompt turn is still stopping";
+    case "prompt-turn-settling":
+      return "Ncode previous prompt turn is still settling";
+    default:
+      return "Ncode session is busy";
+  }
+}
+
+/** Delegation extension method names (all enforce strict top-level parameter allowlists). */
+export const DELEGATION_GET = "mcode/session/delegation/get";
+export const DELEGATION_STOP = "mcode/session/delegation/stop";
+export const DELEGATION_MESSAGE = "mcode/session/delegation/message";
+export const DELEGATION_TRANSCRIPT = "mcode/session/delegation/transcript";
+
+const OptionalMeta = z.record(z.string(), z.unknown()).optional();
+
+/** Strict params for `mcode/session/delegation/get`. */
+export const DelegationGetParams = z
+  .object({
+    sessionId: z.string().min(1),
+    _meta: OptionalMeta,
+  })
+  .strict();
+export type DelegationGetParams = z.output<typeof DelegationGetParams>;
+
+/** Strict params for `mcode/session/delegation/stop` (omit `targetSessionId` to stop the whole tree). */
+export const DelegationStopParams = z
+  .object({
+    sessionId: z.string().min(1),
+    targetSessionId: z.string().min(1).optional(),
+    _meta: OptionalMeta,
+  })
+  .strict();
+export type DelegationStopParams = z.output<typeof DelegationStopParams>;
+
+/** Strict params for `mcode/session/delegation/message`. */
+export const DelegationMessageParams = z
+  .object({
+    sessionId: z.string().min(1),
+    targetSessionId: z.string().min(1),
+    text: z.string(),
+    clientRequestId: z.string().min(1).optional(),
+    _meta: OptionalMeta,
+  })
+  .strict();
+export type DelegationMessageParams = z.output<typeof DelegationMessageParams>;
+
+/** Strict params for `mcode/session/delegation/transcript` (`limit` integer 1..100). */
+export const DelegationTranscriptParams = z
+  .object({
+    sessionId: z.string().min(1),
+    targetSessionId: z.string().min(1),
+    limit: z.number().int().min(1).max(100).optional(),
+    before: z.string().min(1).optional(),
+    _meta: OptionalMeta,
+  })
+  .strict();
+export type DelegationTranscriptParams = z.output<typeof DelegationTranscriptParams>;
+
+/** Build a strictly allowlisted payload for `mcode/session/delegation/get`. */
+export function delegationGetParams(input: DelegationGetParams): DelegationGetParams {
+  return DelegationGetParams.parse({
+    sessionId: input.sessionId,
+    ...(input._meta === undefined ? {} : { _meta: input._meta }),
+  });
+}
+
+/** Build a strictly allowlisted payload for `mcode/session/delegation/stop`. */
+export function delegationStopParams(input: DelegationStopParams): DelegationStopParams {
+  return DelegationStopParams.parse({
+    sessionId: input.sessionId,
+    ...(input.targetSessionId === undefined ? {} : { targetSessionId: input.targetSessionId }),
+    ...(input._meta === undefined ? {} : { _meta: input._meta }),
+  });
+}
+
+/** Build a strictly allowlisted payload for `mcode/session/delegation/message`. */
+export function delegationMessageParams(input: DelegationMessageParams): DelegationMessageParams {
+  return DelegationMessageParams.parse({
+    sessionId: input.sessionId,
+    targetSessionId: input.targetSessionId,
+    text: input.text,
+    ...(input.clientRequestId === undefined ? {} : { clientRequestId: input.clientRequestId }),
+    ...(input._meta === undefined ? {} : { _meta: input._meta }),
+  });
+}
+
+/** Build a strictly allowlisted payload for `mcode/session/delegation/transcript`. */
+export function delegationTranscriptParams(input: DelegationTranscriptParams): DelegationTranscriptParams {
+  return DelegationTranscriptParams.parse({
+    sessionId: input.sessionId,
+    targetSessionId: input.targetSessionId,
+    ...(input.limit === undefined ? {} : { limit: input.limit }),
+    ...(input.before === undefined ? {} : { before: input.before }),
+    ...(input._meta === undefined ? {} : { _meta: input._meta }),
+  });
+}
+
+/** Response of `mcode/session/delegation/get`. */
+export const DelegationSnapshot = z.object({
+  schemaVersion: z.number().int(),
+  rootSessionId: z.string().min(1),
+  members: z.array(z.unknown()),
+});
+export const DelegationGetResult = z.object({
+  snapshot: DelegationSnapshot,
+});
+export type DelegationGetResult = z.output<typeof DelegationGetResult>;
+
+/** Response of `mcode/session/delegation/stop`. */
+export const DelegationStopReceipt = z.object({
+  schemaVersion: z.number().int(),
+  rootSessionId: z.string().min(1),
+  targetSessionId: z.string().min(1).optional(),
+  stoppedSessionIds: z.array(z.string().min(1)),
+  failedSessionIds: z.array(z.string().min(1)),
+});
+export const DelegationStopResult = z.object({
+  receipt: DelegationStopReceipt,
+});
+export type DelegationStopResult = z.output<typeof DelegationStopResult>;
+
+/** Response of `mcode/session/delegation/message`. */
+export const DelegationMessageResult = z.object({
+  targetSessionId: z.string().min(1),
+  turnId: z.string().min(1),
+  mode: z.enum(["steered", "duplicate"]),
+});
+export type DelegationMessageResult = z.output<typeof DelegationMessageResult>;
+
+/** Response of `mcode/session/delegation/transcript`. */
+export const DelegationTranscriptResult = z.object({
+  targetSessionId: z.string().min(1),
+  updates: z.array(Acp.SessionUpdate),
+  hasMore: z.boolean(),
+  nextCursor: z.string().min(1).optional(),
+});
+export type DelegationTranscriptResult = z.output<typeof DelegationTranscriptResult>;

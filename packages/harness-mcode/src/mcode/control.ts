@@ -73,8 +73,17 @@ import { ACP_AUTH_REQUIRED, AcpClient, acpRpcFailure, acpStopFailure, acpVariant
 import type { AgentNotification, AgentRequest, RequestId, RpcOutcome, UnknownVariant } from "@niwa-labs/acp";
 
 import {
+  DELEGATION_GET,
+  DELEGATION_MESSAGE,
+  DELEGATION_STOP,
+  DELEGATION_TRANSCRIPT,
+  DelegationGetResult as DelegationGetResultSchema,
+  DelegationMessageResult as DelegationMessageResultSchema,
+  DelegationStopResult as DelegationStopResultSchema,
+  DelegationTranscriptResult as DelegationTranscriptResultSchema,
   NCODE_ACP_PROTOCOL,
   PERMISSION_MODE_META,
+  SESSION_HISTORY,
   SESSION_TOOLS,
   SessionToolsResult as SessionToolsResultSchema,
   TOOL_POLICY_META,
@@ -84,13 +93,28 @@ import {
   NativeTurnFailure,
   NativeTurnResult,
   TurnStatusResult,
+  delegationGetParams,
+  delegationMessageParams,
+  delegationStopParams,
+  delegationTranscriptParams,
+  isSteerNotTakenError,
   ncodeMarks,
+  ncodeSessionErrorDiagnostic,
+  ncodeSessionErrorFailure,
+  parseNcodePromptResponse,
+  parseNcodeSessionError,
   refusesSessionMode,
   refusesToolPolicy,
 } from "../ncode/protocol.ts";
 import type {
+  DelegationGetResult,
+  DelegationMessageResult,
+  DelegationStopResult,
+  DelegationTranscriptResult,
   NcodePermissionMark,
+  NcodePromptUsage,
   NcodeSessionMeta,
+  NcodeTurnMeta,
   NcodeUpdateMarks,
   SessionToolsResult,
   TurnStatusResult as TurnStatus,
@@ -203,6 +227,24 @@ export interface McodeSessionControl extends SessionControl {
    */
   toolsOf(id: SessionId): Promise<SessionToolsResult>;
 
+  /** Read the delegation tree snapshot of a running session (`mcode/session/delegation/get`). */
+  delegationGet(id: SessionId): Promise<DelegationGetResult>;
+
+  /** Stop the delegation tree or one targeted delegated subtree (`mcode/session/delegation/stop`). */
+  delegationStop(id: SessionId, options?: { readonly targetSessionId?: string }): Promise<DelegationStopResult>;
+
+  /** Send a live steer message to a running delegated subagent (`mcode/session/delegation/message`). */
+  delegationMessage(
+    id: SessionId,
+    options: { readonly targetSessionId: string; readonly text: string; readonly clientRequestId?: string },
+  ): Promise<DelegationMessageResult>;
+
+  /** Read paginated ACP-projected history updates of a delegated subagent (`mcode/session/delegation/transcript`). */
+  delegationTranscript(
+    id: SessionId,
+    options: { readonly targetSessionId: string; readonly limit?: number; readonly before?: string },
+  ): Promise<DelegationTranscriptResult>;
+
   /** Stops a session and the process it owns. */
   stop(id: SessionId): Promise<void>;
   /** Stops every process this control side started, including a start still in progress. */
@@ -219,12 +261,13 @@ class RequestFailed extends Error {
   }
 }
 
-/** An error the agent answered with, as JSON-RPC, and the code it came with. */
+/** An error the agent answered with, as JSON-RPC, and the code and structured data it came with. */
 class AgentRefusal extends RequestFailed {
   constructor(
     message: string,
     readonly code: number | undefined,
     dispatch: Dispatch,
+    readonly data?: unknown,
   ) {
     super(message, dispatch);
   }
@@ -264,7 +307,7 @@ export function lineageOfReply(reply: Record<string, unknown>): MinimaxLineage |
 }
 
 /** The requests only the fork serves. */
-const FORK_ONLY_METHODS: readonly string[] = [TURN_STATUS, "session/history"];
+const FORK_ONLY_METHODS: readonly string[] = [TURN_STATUS, SESSION_HISTORY];
 
 /** Whether an initialize reply advertises the steer request. */
 export function servesSteer(reply: Record<string, unknown>): boolean {
@@ -372,6 +415,8 @@ interface TurnResult {
   readonly text: string;
   readonly chunks: number;
   readonly messages: number;
+  readonly usage?: NcodePromptUsage;
+  readonly turn?: NcodeTurnMeta;
 }
 
 /** A message that waits behind the running turn. */
@@ -421,6 +466,8 @@ class AcpSession {
    * active, whichever client started it.
    */
   statusable = false;
+  /** The extension methods advertised by the agent in its `initialize` reply. */
+  advertisedMethods: ReadonlySet<string> = new Set();
   nativeTurnId: string | undefined;
   recoveringNativeTurn = false;
   subscriptionExhausted = false;
@@ -825,10 +872,21 @@ class AcpSession {
           return;
         }
       }
+      const sessionError = parseNcodeSessionError(outcome.code, outcome.data);
+      if (sessionError !== undefined) {
+        this.failTurn(
+          new AgentRefusal(outcome.error, outcome.code, outcome.dispatch, outcome.data),
+          ncodeSessionErrorDiagnostic(sessionError),
+          "failed",
+          undefined,
+          ncodeSessionErrorFailure(sessionError),
+        );
+        return;
+      }
       // Generic RPC error text can include provider payloads. Keep only the protocol code in the journal.
       const reason = outcome.code === undefined
         ? new Error(outcome.error)
-        : new AgentRefusal(outcome.error, outcome.code, outcome.dispatch);
+        : new AgentRefusal(outcome.error, outcome.code, outcome.dispatch, outcome.data);
       const diagnostic = outcome.code !== undefined
         ? `ACP rejected the prompt (RPC code ${outcome.code})`
         : outcome.timedOut ? "ACP did not answer the prompt in time" : "ACP could not deliver the prompt";
@@ -842,13 +900,14 @@ class AcpSession {
       this.failTurn(this.overdue, "The turn timed out", "failed", undefined, turnFailure("harness", { code: "timeout" }));
       return;
     }
-    const result = isRecord(outcome.result) ? outcome.result : {};
-    const stop = Acp.StopReason.safeParse(result["stopReason"]);
+    const parsed = parseNcodePromptResponse(outcome.result);
     this.endTurn({
-      stopReason: stop.success ? stop.data : "unknown",
+      stopReason: parsed.stopReason,
       text: this.text,
       chunks: this.chunks,
       messages: this.messages.size,
+      ...(parsed.usage === undefined ? {} : { usage: parsed.usage }),
+      ...(parsed.turn === undefined ? {} : { turn: parsed.turn }),
     });
   }
 }
@@ -1377,7 +1436,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     if (session.ended || session.stopping) throw new RequestFailed("the agent process is gone", "unsent");
     const outcome = await session.client.request(method, params);
     if (outcome.ok) return isRecord(outcome.result) ? outcome.result : {};
-    if (outcome.code !== undefined) throw new AgentRefusal(outcome.error, outcome.code, outcome.dispatch);
+    if (outcome.code !== undefined) throw new AgentRefusal(outcome.error, outcome.code, outcome.dispatch, outcome.data);
     if (outcome.timedOut === true) throw new RequestFailed(`${label} did not finish in time`, "uncertain");
     throw new RequestFailed(outcome.error, outcome.dispatch);
   }
@@ -1431,6 +1490,8 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
         `${binary} answered as ${answered === "fork" ? "the fork" : answered === undefined ? "a build that names no lineage" : "the published build"}, and this side speaks to ${lineage === "fork" ? "the fork" : "the published build"}`,
       );
     }
+    const initMeta = McodeInitializeMeta.safeParse(initialized["_meta"]);
+    session.advertisedMethods = new Set(initMeta.success ? initMeta.data[EXTENSIONS_META].methods : []);
     session.steerable = servesSteer(initialized);
     session.statusable = servesMethod(initialized, TURN_STATUS);
     if (requireIdle && !session.statusable) {
@@ -2059,8 +2120,13 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
         } catch (error) {
           // The process went with the steer on its way, no reply came at all, or the steer failed
           // in a way that does not say it was not taken: mcode may have taken the message.
+          // Structured `prompt-turn-stopping` / `prompt-turn-settling` errors explicitly guarantee
+          // nothing was queued and may fall through to a new `session/prompt`.
           if (session.ended || session.stopping) throw new InputPossiblySent(harnessId, "send", refusal("send", error).message);
-          if (!(error instanceof RequestFailed) || error.dispatch === "uncertain") {
+          const steerNotTaken =
+            error instanceof AgentRefusal &&
+            isSteerNotTakenError(parseNcodeSessionError(error.code, error.data));
+          if (!steerNotTaken && (!(error instanceof RequestFailed) || error.dispatch === "uncertain")) {
             const reason = error instanceof Error ? error.message : String(error);
             throw new InputPossiblySent(harnessId, "send", `${reason}; whether the message reached the turn is unknown`);
           }
@@ -2166,6 +2232,89 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     const parsed = SessionToolsResultSchema.safeParse(result);
     if (!parsed.success) {
       throw unavailable("toolsOf", `${SESSION_TOOLS} answered a shape this side cannot read`);
+    }
+    return parsed.data;
+  },
+
+  async delegationGet(id: SessionId): Promise<DelegationGetResult> {
+    const session = sessionOf(id, "delegationGet");
+    if (!session.advertisedMethods.has(DELEGATION_GET)) {
+      throw new Unsupported(harnessId, "control", "delegationGet", `this agent advertises no ${DELEGATION_GET}`);
+    }
+    const params = delegationGetParams({ sessionId: session.nativeId });
+    const result = await request(session, DELEGATION_GET, params, DELEGATION_GET).catch((error: unknown) => {
+      throw refusal("delegationGet", error);
+    });
+    const parsed = DelegationGetResultSchema.safeParse(result);
+    if (!parsed.success) {
+      throw unavailable("delegationGet", `${DELEGATION_GET} answered a shape this side cannot read`);
+    }
+    return parsed.data;
+  },
+
+  async delegationStop(id: SessionId, stopOptions?: { readonly targetSessionId?: string }): Promise<DelegationStopResult> {
+    const session = sessionOf(id, "delegationStop");
+    if (!session.advertisedMethods.has(DELEGATION_STOP)) {
+      throw new Unsupported(harnessId, "control", "delegationStop", `this agent advertises no ${DELEGATION_STOP}`);
+    }
+    const params = delegationStopParams({
+      sessionId: session.nativeId,
+      ...(stopOptions?.targetSessionId === undefined ? {} : { targetSessionId: stopOptions.targetSessionId }),
+    });
+    const result = await request(session, DELEGATION_STOP, params, DELEGATION_STOP).catch((error: unknown) => {
+      throw refusal("delegationStop", error);
+    });
+    const parsed = DelegationStopResultSchema.safeParse(result);
+    if (!parsed.success) {
+      throw unavailable("delegationStop", `${DELEGATION_STOP} answered a shape this side cannot read`);
+    }
+    return parsed.data;
+  },
+
+  async delegationMessage(
+    id: SessionId,
+    messageOptions: { readonly targetSessionId: string; readonly text: string; readonly clientRequestId?: string },
+  ): Promise<DelegationMessageResult> {
+    const session = sessionOf(id, "delegationMessage");
+    if (!session.advertisedMethods.has(DELEGATION_MESSAGE)) {
+      throw new Unsupported(harnessId, "control", "delegationMessage", `this agent advertises no ${DELEGATION_MESSAGE}`);
+    }
+    const params = delegationMessageParams({
+      sessionId: session.nativeId,
+      targetSessionId: messageOptions.targetSessionId,
+      text: messageOptions.text,
+      ...(messageOptions.clientRequestId === undefined ? {} : { clientRequestId: messageOptions.clientRequestId }),
+    });
+    const result = await request(session, DELEGATION_MESSAGE, params, DELEGATION_MESSAGE).catch((error: unknown) => {
+      throw refusal("delegationMessage", error);
+    });
+    const parsed = DelegationMessageResultSchema.safeParse(result);
+    if (!parsed.success) {
+      throw unavailable("delegationMessage", `${DELEGATION_MESSAGE} answered a shape this side cannot read`);
+    }
+    return parsed.data;
+  },
+
+  async delegationTranscript(
+    id: SessionId,
+    transcriptOptions: { readonly targetSessionId: string; readonly limit?: number; readonly before?: string },
+  ): Promise<DelegationTranscriptResult> {
+    const session = sessionOf(id, "delegationTranscript");
+    if (!session.advertisedMethods.has(DELEGATION_TRANSCRIPT)) {
+      throw new Unsupported(harnessId, "control", "delegationTranscript", `this agent advertises no ${DELEGATION_TRANSCRIPT}`);
+    }
+    const params = delegationTranscriptParams({
+      sessionId: session.nativeId,
+      targetSessionId: transcriptOptions.targetSessionId,
+      ...(transcriptOptions.limit === undefined ? {} : { limit: transcriptOptions.limit }),
+      ...(transcriptOptions.before === undefined ? {} : { before: transcriptOptions.before }),
+    });
+    const result = await request(session, DELEGATION_TRANSCRIPT, params, DELEGATION_TRANSCRIPT).catch((error: unknown) => {
+      throw refusal("delegationTranscript", error);
+    });
+    const parsed = DelegationTranscriptResultSchema.safeParse(result);
+    if (!parsed.success) {
+      throw unavailable("delegationTranscript", `${DELEGATION_TRANSCRIPT} answered a shape this side cannot read`);
     }
     return parsed.data;
   },

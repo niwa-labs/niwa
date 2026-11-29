@@ -47,6 +47,8 @@ export const MCODE_METHODS = [
   "mcode/session/goal/clear",
   "mcode/session/delegation/get",
   "mcode/session/delegation/stop",
+  "mcode/session/delegation/message",
+  "mcode/session/delegation/transcript",
 ] as const;
 export type McodeMethod = (typeof MCODE_METHODS)[number];
 
