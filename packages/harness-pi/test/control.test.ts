@@ -6,7 +6,7 @@ import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 
 import { InputNotSent, InputPossiblySent, Unavailable, Unsupported, modelName, promptFromText, type LifeEvent } from "@niwa-labs/harness";
-import { PiControl } from "../src/control.ts";
+import { PiControl, piTurnFailure } from "../src/control.ts";
 import { tempDir } from "@niwa-labs/testing";
 
 /**
@@ -31,6 +31,23 @@ process.stdin.on("data", (chunk) => {
       if (frame.streamingBehavior === undefined) send({ type: "agent_start" });
     } else if (frame.type === "prompt" && process.env.FAKE_SILENT) {
       // Taken and never answered.
+    } else if (frame.type === "prompt" && process.env.FAKE_AUTO_RETRY_FAIL) {
+      send({ type: "response", id: frame.id, command: "prompt", success: true });
+      send({ type: "agent_start" });
+      send({ type: "auto_retry_end", success: false, attempt: 3, finalError: "provider rate limit exhausted" });
+      send({
+        type: "agent_end",
+        messages: [
+          {
+            role: "assistant",
+            content: [],
+            stopReason: "error",
+            diagnostics: [{ type: "error", timestamp: 1, error: { status: 429, retryAfterMs: 2500 } }],
+          },
+        ],
+        willRetry: false,
+      });
+      send({ type: "agent_settled", aborted: false });
     } else if (frame.type === "prompt" && process.env.FAKE_OK) {
       send({ type: "response", id: frame.id, command: "prompt", success: true });
       send({ type: "agent_start" });
@@ -54,6 +71,7 @@ afterEach(async () => {
   delete process.env.FAKE_OK;
   delete process.env.FAKE_HOLD;
   delete process.env.FAKE_SILENT;
+  delete process.env.FAKE_AUTO_RETRY_FAIL;
   delete process.env.FAKE_SESSION;
   delete process.env.FAKE_MODEL_ID;
   delete process.env.FAKE_MODEL_PROVIDER;
@@ -261,6 +279,82 @@ test("a message pi refuses was not sent; one it never answers may have been, and
     } finally {
       await silent.dispose();
     }
+  } finally {
+    await pi.dispose();
+  }
+});
+
+test("piTurnFailure classifies stopReason, structured diagnostics, quota precedence, free-text fallback, and undefined answer", () => {
+  expect(piTurnFailure({ role: "assistant", content: [], stopReason: "length" })).toEqual({
+    kind: "context-limit",
+    code: "length",
+  });
+  expect(piTurnFailure({ role: "assistant", content: [], stopReason: "aborted" })).toEqual({
+    kind: "harness",
+    code: "aborted",
+  });
+  expect(
+    piTurnFailure({
+      role: "assistant",
+      content: [],
+      stopReason: "error",
+      diagnostics: [{ type: "error", timestamp: 1, error: { status: 429, retryAfterMs: 2500 } }],
+    }),
+  ).toEqual({
+    kind: "rate-limit",
+    retryAfterMs: 2500,
+    code: "http:429",
+  });
+  expect(
+    piTurnFailure({
+      role: "assistant",
+      content: [],
+      stopReason: "error",
+      diagnostics: [{ type: "error", timestamp: 1, error: { status: 429, code: "insufficient_quota" } }],
+    }),
+  ).toEqual({
+    kind: "quota",
+    code: "insufficient_quota",
+  });
+  expect(
+    piTurnFailure({
+      role: "assistant",
+      content: [],
+      stopReason: "error",
+      errorMessage: "429 rate limit",
+    }),
+  ).toEqual({
+    kind: "provider",
+    code: "assistant_error",
+  });
+  expect(piTurnFailure(undefined, "timeout")).toEqual({
+    kind: "harness",
+    code: "timeout",
+  });
+  expect(piTurnFailure(undefined)).toEqual({
+    kind: "harness",
+  });
+});
+
+test("turn-ended emits structured failure and auto_retry_end finalError diagnostic", async () => {
+  process.env.FAKE_AUTO_RETRY_FAIL = "1";
+  const pi = new PiControl({ mode: "full", harness: "pi-fake", binary: join(dir, "pi") });
+  try {
+    const { session: id } = await pi.start({ prompt: promptFromText("go") });
+    let ended: LifeEvent | undefined;
+    for await (const event of pi.life(id)) {
+      if (event.kind === "turn-ended") {
+        ended = event;
+        break;
+      }
+    }
+    expect(ended).toMatchObject({
+      kind: "turn-ended",
+      turn: 1,
+      outcome: "failed",
+      diagnostic: "provider rate limit exhausted",
+      failure: { kind: "rate-limit", retryAfterMs: 2500, code: "http:429" },
+    });
   } finally {
     await pi.dispose();
   }
