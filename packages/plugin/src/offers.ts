@@ -205,3 +205,71 @@ export interface ScriptPackage {
 
 /** Where a plugin offers a package to scripts: `api.offer(SCRIPT_PACKAGE, { name, root })`. */
 export const SCRIPT_PACKAGE: OfferKey<ScriptPackage> = offerKey("script.package", "host");
+
+/** Ephemeral signal dispatch modes accepted by a signal handler offer. */
+export type SignalHandlerMode = "observe" | "bail";
+
+/** Failure policy declared on a signal token. */
+export type SignalHandlerErrorPolicy = "drop-with-telemetry" | "fail-closed";
+
+/** Structural token shape satisfied by `ephemeralSignal()` from `@niwa-labs/signal` without importing it. */
+export interface SignalHandlerToken<P = unknown, R = unknown> {
+  readonly kind: "signal";
+  readonly durability: "ephemeral";
+  readonly name: string;
+  readonly mode: SignalHandlerMode;
+  readonly onError: SignalHandlerErrorPolicy;
+  readonly _payload?: P;
+  readonly _result?: R;
+}
+
+/** Structural matcher shape accepted by a signal handler offer. */
+export type SignalHandlerMatch =
+  | string
+  | RegExp
+  | { readonly all: true }
+  | { readonly exact: string | readonly string[] }
+  | { readonly prefix: string }
+  | { readonly path: Readonly<Record<string, unknown>> }
+  | { readonly regex: string | RegExp; readonly flags?: string };
+
+/** Dispatch metadata delivered to an offered signal handler. */
+export interface SignalHandlerDispatchMeta {
+  readonly signal: string;
+  readonly mode: SignalHandlerMode;
+  readonly origin?: string;
+  readonly depth: number;
+}
+
+/** Structured outcome returned by an offered `bail` handler. */
+export type SignalHandlerBailOutcome<R> =
+  | { readonly kind: "bail"; readonly value: R }
+  | { readonly kind: "continue" };
+
+/**
+ * A signal handler a plugin offers (`api.offer(SIGNAL_HANDLER, { signal, run, ... })`).
+ *
+ * Read at runtime by a host or consumer plugin via `api.offers(SIGNAL_HANDLER)`, so offering
+ * plugins may be installed in any order and need not depend on the reader.
+ */
+export interface SignalHandlerOffer<P = any, R = any> {
+  readonly signal: SignalHandlerToken<P, R>;
+  readonly id?: string;
+  readonly match?: SignalHandlerMatch;
+  readonly key?: string | ((payload: P) => string | readonly string[] | undefined);
+  readonly priority?: number;
+  readonly queueCapacity?: number;
+  readonly queuePolicy?: "drop-oldest" | "drop-newest";
+  readonly run: (
+    payload: P,
+    meta: SignalHandlerDispatchMeta,
+  ) => void | SignalHandlerBailOutcome<R> | Promise<void | SignalHandlerBailOutcome<R>>;
+}
+
+/**
+ * Where a plugin offers an ephemeral signal handler (`api.offer(SIGNAL_HANDLER, ...)`).
+ *
+ * The reader is `"host"`, so plugins may offer handlers in any install order without requiring
+ * a separate signals plugin to be installed.
+ */
+export const SIGNAL_HANDLER: OfferKey<SignalHandlerOffer> = offerKey("signal.handler", "host");

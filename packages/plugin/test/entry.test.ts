@@ -2,7 +2,7 @@
 
 import { expect, test } from "bun:test";
 
-import { BUILTIN_WORKFLOW, TIMER_OFFER, bindingOf, offerKey, plugin, pluginName, pluginVersion, withoutHandler } from "../src/index.ts";
+import { BUILTIN_WORKFLOW, SIGNAL_HANDLER, TIMER_OFFER, bindingOf, offerKey, plugin, pluginName, pluginVersion, withoutHandler } from "../src/index.ts";
 
 test("plugin names are lowercase words joined by dashes and grouped by a slash", () => {
   expect(pluginName("night-digest")).toBe("night-digest");
@@ -21,6 +21,7 @@ test("an offer key names its point and the plugin that reads it", () => {
   expect(() => offerKey("", "reader")).toThrow();
   expect(BUILTIN_WORKFLOW.reader).toBe("workflow");
   expect(TIMER_OFFER.reader).toBe("timers");
+  expect(SIGNAL_HANDLER).toEqual({ kind: "offer", name: "signal.handler", reader: "host" });
 });
 
 test("the default binding makes a client speak as itself and the owner as the owner", () => {
