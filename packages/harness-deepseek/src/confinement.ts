@@ -49,6 +49,8 @@ export function boxedPosture(home: string): Posture {
 /** The harness pins its own approval: `ask` is the one mode it serves, boxed or not. */
 export const deepseekConfinement: HarnessConfinement = {
   inner: "os-always",
+  scope: "shell-only",
+  note: "Confines shell commands with sandbox-exec and asks approval before acting.",
   resolve: ({ confinement, home }) =>
     confinement.boxed
       ? boxedPosture(home)

@@ -13,6 +13,7 @@ import { join } from "node:path";
 
 import { approvalOf, nativePosture, resolvePosture, writeLaunchFiles } from "@niwa-labs/harness";
 import type { HarnessConfinement } from "@niwa-labs/harness";
+import { HARNESS_BOX } from "@niwa-labs/sandbox";
 
 const BOX = { boxed: true, adapter: "srt", mechanism: "seatbelt", nesting: "forbidden", readMode: "deny-list", write: [], net: "none", scratch: "/t" } as const;
 
@@ -21,6 +22,13 @@ test("a kind that declares nothing keeps its behaviour, boxed or not", () => {
     inner: "none", approval: "edits-auto", launch: {}, enforcedBy: { reach: "box", approval: "harness" },
   });
   expect(nativePosture("ask", { boxed: false })).toMatchObject({ inner: "none", approval: "ask", enforcedBy: { reach: "nobody" } });
+  expect(resolvePosture(undefined, { mode: "auto", confinement: HARNESS_BOX, home: "/h" })).toEqual({
+    refuse: "this harness has no OS sandbox of its own; use an outer box instead",
+  });
+  const noSandbox: HarnessConfinement = { inner: "none", resolve: ({ mode, confinement }) => nativePosture(mode, confinement) };
+  expect(resolvePosture(noSandbox, { mode: "auto", confinement: HARNESS_BOX, home: "/h" })).toEqual({
+    refuse: "this harness has no OS sandbox of its own; use an outer box instead",
+  });
 });
 
 test("a mode is an approval", () => {

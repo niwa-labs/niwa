@@ -213,7 +213,7 @@ export function inspectRun(journal: JournalReader, run: RunId, artifacts?: Artif
       const lastMark = journal.find({ type: SessionMarked.name, field: "session", equals: session.session }).at(-1);
       const mark = lastMark && SessionMarked.schema.parse(lastMark.data).mark;
       const manifested = mark && journal.find({ type: SessionBoxManifest.name, field: "mark", equals: mark }).length > 0;
-      const boxed = manifested ? true : session.box === false ? false : undefined;
+      const boxed = manifested ? true : session.box === false || session.box === "harness" ? false : undefined;
       const end = identities.get(session.session) === session.id
         ? journal.find({ type: SessionEnded.name, field: "session", equals: session.session, after: row.seq })[0]
         : undefined;

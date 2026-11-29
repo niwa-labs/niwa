@@ -74,3 +74,21 @@ test("--allow and --only give the items of an action's box, a mode and a place o
   // An action without a box has no such flags.
   expect(() => inputOf(ASKING, ["--allow", "bun"])).toThrow('no field "allow"');
 });
+
+test("--box harness selects the harness sandbox and rejects mixing with --allow/--only", () => {
+  const sessionLike = {
+    ...BOXED,
+    input: {
+      type: "object",
+      properties: {
+        cwd: { type: "string" },
+        box: { anyOf: [{ type: "object" }, { const: "harness" }, { const: false }] },
+      },
+    },
+  } as unknown as ActionDescription;
+  expect(inputOf(sessionLike, ["--cwd", "/w", "--box", "harness"])).toEqual({ cwd: "/w", box: "harness" });
+  expect(inputOf(sessionLike, ["--box", "false"])).toEqual({ box: false });
+  expect(inputOf(sessionLike, ["--box", '{"allow":["bun"]}'])).toEqual({ box: { allow: ["bun"] } });
+  expect(() => inputOf(sessionLike, ["--box", "harness", "--allow", "bun"])).toThrow("cannot combine --box");
+  expect(() => inputOf(sessionLike, ["--allow", "bun", "--box", "harness"])).toThrow("cannot combine --box");
+});

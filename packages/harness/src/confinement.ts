@@ -45,10 +45,17 @@ export interface Posture {
   };
 }
 
-/** What a kind says of its own sandbox, and how it behaves inside a box. */
+/** What a harness's own OS sandbox confines: only child shell commands, or the whole harness process. */
+export type HarnessSandboxScope = "shell-only" | "process";
+
+/** What a kind says of its own sandbox, and how it behaves inside niwa's box or in `box: "harness"` mode. */
 export interface HarnessConfinement {
   /** `none`: no sandbox of its own. `os-optional`: one it may be run with. `os-always`: one it always runs. */
   readonly inner: "none" | "os-optional" | "os-always";
+  /** What the harness's own OS sandbox actually restricts, when it has one. */
+  readonly scope?: HarnessSandboxScope;
+  /** Short human-readable summary of what the harness's own OS sandbox confines. */
+  readonly note?: string;
   /**
    * The posture of a session of this kind. A refusal is final: the kind cannot be launched so.
    * `home` is the installation's home, where the kind may keep what it writes for the launch.
@@ -74,6 +81,12 @@ export function resolvePosture(
   kind: HarnessConfinement | undefined,
   input: { readonly mode: SessionMode; readonly confinement: Confinement; readonly home: string },
 ): Posture | { readonly refuse: string } {
+  if (!input.confinement.boxed && input.confinement.inner === "required") {
+    if (kind === undefined || kind.inner === "none") {
+      return { refuse: "this harness has no OS sandbox of its own; use an outer box instead" };
+    }
+    return kind.resolve(input);
+  }
   return kind === undefined ? nativePosture(input.mode, input.confinement) : kind.resolve(input);
 }
 

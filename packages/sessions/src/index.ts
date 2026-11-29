@@ -113,8 +113,8 @@ import type {
   TurnFailure,
   VisibleActions,
 } from "@niwa-labs/harness";
-import { BoxRefused, PLAIN_CHILD_RULE, UNBOXED, admit, boxManifest, confinementOf, denialHints, onBoxManifest, requireSandbox, sandbox as sandboxHost, sandboxOf } from "@niwa-labs/sandbox";
-import type { BoxAccess, BoxProfile, BoxAccessInput, BoxPlan, BoxRequest, BoxView, Confinement, DenialHint, SandboxHost, SessionBoxInput } from "@niwa-labs/sandbox";
+import { BoxRefused, HARNESS_BOX, HARNESS_BOX_RULE, PLAIN_CHILD_RULE, UNBOXED, admit, boxManifest, confinementOf, denialHints, onBoxManifest, requireSandbox, sandbox as sandboxHost, sandboxOf } from "@niwa-labs/sandbox";
+import type { BoxAccess, BoxProfile, BoxAccessInput, BoxPlan, BoxRequest, BoxView, Confinement, DenialHint, SandboxHost, SessionBoxDefault, SessionBoxDefaultInput, SessionBoxInput } from "@niwa-labs/sandbox";
 import { RequestCreated, requestOpen } from "@niwa-labs/requests/records";
 
 import { heldRule, inheritedLaunch, isLaunchRule, toolsOfGrant, toolsOfSession } from "./box.ts";
@@ -276,10 +276,15 @@ export interface SessionsOptions {
   readonly worktreeFor?: (api: Pick<PluginApi, "home" | "journal">, cwd: string) => PlanInput["worktree"];
   /**
    * What a session's box has when its start asks for nothing: `allow` (the default
-   * `["project", "toolchains"]`) or `only`. Every session runs in a box, with the profile of its
-   * installation; a sandbox that cannot run here stops every start.
+   * `["project", "toolchains", "git"]`), `only`, or `"harness"` to run with the harness's own OS
+   * sandbox instead of niwa's outer box.
    */
-  readonly box?: BoxAccess;
+  readonly box?: SessionBoxDefault;
+  /**
+   * Per-harness default box policy, keyed by harness installation id. Takes precedence over `box`
+   * when `session.start` omits `box`.
+   */
+  readonly boxByHarness?: Readonly<Record<string, SessionBoxDefault>>;
   /**
    * The ceiling of a harness, by its id: how many of its sessions may run a turn at once on this host.
    * A start or a send over it waits until a turn ends; a sleeping session holds no slot. Absent, a
@@ -391,7 +396,17 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
   // The host's sandbox: every installation's profile is given to it, so each is closed to every other box.
   const boxes = options.sandbox ?? sandboxHost();
   for (const binding of bindings) if (binding.profile !== undefined) boxes.install(binding.instance.id, binding.profile);
-  const boxDefault: BoxAccess = options.box ?? { allow: ["project", "toolchains", "git"] };
+  const defaultOuterBox: BoxAccess = { allow: ["project", "toolchains", "git"] };
+  const boxDefault: SessionBoxDefault = options.box ?? defaultOuterBox;
+  const boxByHarness: Readonly<Record<string, SessionBoxDefault>> = options.boxByHarness ?? {};
+  const outerBoxFallback: BoxAccess = typeof boxDefault === "object" ? boxDefault : defaultOuterBox;
+  const defaultBoxFor = (harness: string): SessionBoxDefault => boxByHarness[harness] ?? boxDefault;
+  const cloneBoxDefault = (value: SessionBoxDefault): SessionBoxDefaultInput =>
+    value === "harness"
+      ? "harness"
+      : "only" in value && value.only !== undefined
+        ? { only: [...value.only] }
+        : { allow: [...(value.allow ?? [])] };
 
   /**
    * The MCP servers a session is given, from the actions it may see.
@@ -1016,6 +1031,12 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       ...(binding.options === undefined
         ? {}
         : { block: binding.options.block, options: JsonSchemaValue.parse(z.toJSONSchema(binding.options.schema, { io: "input" })) }),
+      sandbox: {
+        inner: binding.confinement?.inner ?? ("none" as const),
+        supportsHarnessBox: binding.confinement !== undefined && binding.confinement.inner !== "none",
+        ...(binding.confinement?.scope === undefined ? {} : { scope: binding.confinement.scope }),
+        ...(binding.confinement?.note === undefined ? {} : { note: binding.confinement.note }),
+      },
     });
     api.action(
       action(harnessList, {
@@ -1077,6 +1098,26 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     const tokenFor = (mark: string, rules: Grant, parent: Caller): Token =>
       api.issueToken("session", mark, { grant: rules, parent });
 
+    const resolveBoxChoice = (
+      harness: string,
+      request: SessionBoxInput | undefined,
+      parentDefaults?: BoxAccessInput | BoxAccess,
+    ): { readonly mode: "plain" } | { readonly mode: "harness" } | { readonly mode: "outer"; readonly request: BoxAccessInput | undefined; readonly defaults: BoxAccessInput | BoxAccess } => {
+      if (request === false) return { mode: "plain" };
+      if (request === "harness") return { mode: "harness" };
+      const harnessDefault = defaultBoxFor(harness);
+      if (request !== undefined) {
+        return {
+          mode: "outer",
+          request,
+          defaults: parentDefaults ?? (typeof harnessDefault === "object" ? harnessDefault : outerBoxFallback),
+        };
+      }
+      if (parentDefaults !== undefined) return { mode: "outer", request: undefined, defaults: parentDefaults };
+      if (harnessDefault === "harness") return { mode: "harness" };
+      return { mode: "outer", request: undefined, defaults: harnessDefault };
+    };
+
     const requirePlainChild = (request: SessionBoxInput | undefined, caller: Caller): void => {
       if (request !== false) return;
       const journal = api.journal?.();
@@ -1089,6 +1130,13 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       }
     };
 
+    const requireHarnessBox = (choice: ReturnType<typeof resolveBoxChoice>, caller: Caller): void => {
+      if (choice.mode !== "harness") return;
+      if (heldRule(api.rights(caller), HARNESS_BOX_RULE) === undefined) {
+        throw new SessionRefusal("box-refused", `box: "harness" requires ${HARNESS_BOX_RULE}`);
+      }
+    };
+
     /**
      * The posture of a session's process: what its kind makes of its own sandbox and approvals in
      * this confinement. A kind that declares nothing keeps its own behaviour. Refused here, before
@@ -1098,8 +1146,10 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     const postureOf = (harness: string, mode: SessionMode | undefined, confinement: Confinement): Posture => {
       const binding = bindings.find((one) => one.instance.id === harness);
       if (binding === undefined) {
-        // Unboxed, an unknown kind keeps its old path: the start reports it where it always did.
-        if (!confinement.boxed) return resolvePosture(undefined, { mode: mode ?? "auto", confinement, home: "" }) as Posture;
+        // Unboxed (plain), an unknown kind keeps its old path: the start reports it where it always did.
+        if (!confinement.boxed && confinement.inner !== "required") {
+          return resolvePosture(undefined, { mode: mode ?? "auto", confinement, home: "" }) as Posture;
+        }
         throw new Error(`harness "${harness}" is not known`);
       }
       const effective = modeOf(mode, undefined, binding.instance.sides.control?.launch ?? { model: false, effort: [], modes: [] });
@@ -1108,8 +1158,18 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       if (confinement.boxed && resolved.inner === "on") {
         throw new SessionRefusal("nested-sandbox", `${harness} would run its own sandbox inside the box: the posture must turn it off`);
       }
+      if (!confinement.boxed && confinement.inner === "required" && resolved.inner !== "on") {
+        throw new SessionRefusal("confinement-refused", `${harness} did not enable its own OS sandbox for box: "harness"`);
+      }
       return resolved;
     };
+
+    const launchSandboxName = (launch: Launch): string =>
+      launch.boxed !== undefined
+        ? sandboxNameOf(launch.boxed.box.sandbox)
+        : launch.posture.enforcedBy.reach === "harness"
+          ? "harness"
+          : "unboxed";
 
     /**
      * The launch of a session: the tools its grant allows, and its box. The box is the host's
@@ -1118,9 +1178,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
      * box that cannot be had stops the start with every reason: this runs before a mark, a token
      * or a process exists.
      */
-    const launchFor = async (rules: Grant, cwd: string | undefined, harness: string, request: SessionBoxInput | undefined, caller: Caller, defaults: BoxAccessInput | BoxAccess = boxDefault, mode?: SessionMode, actions: readonly string[] = []): Promise<Launch> => {
+    const launchFor = async (rules: Grant, cwd: string | undefined, harness: string, request: SessionBoxInput | undefined, caller: Caller, defaults?: BoxAccessInput | BoxAccess, mode?: SessionMode, actions: readonly string[] = []): Promise<Launch> => {
       const tools = toolsOfGrant(rules);
-      if (request === false) return { tools, posture: postureOf(harness, mode, UNBOXED) };
+      const choice = resolveBoxChoice(harness, request, defaults);
+      if (choice.mode === "plain") return { tools, posture: postureOf(harness, mode, UNBOXED) };
+      if (choice.mode === "harness") return { tools, posture: postureOf(harness, mode, HARNESS_BOX) };
       const serverProfiles = serverProfilesOf(actions);
       const adapter = sandboxOf(boxes.adapter ?? "srt");
       const temp = realpathSync(mkdtempSync(join(tmpdir(), "niwa-box-")));
@@ -1130,8 +1192,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           cwd: cwd ?? process.cwd(),
           worktree: cwd === undefined ? undefined : options.worktreeFor?.(api, cwd),
           ...(cwd === undefined ? { noProject: "the session names no working directory" } : {}),
-          defaults,
-          request,
+          defaults: choice.defaults,
+          request: choice.request,
           holdsRule: (needed) => heldRule(rights, needed) !== undefined,
           owner: harness,
           profiles: serverProfiles,
@@ -1467,9 +1529,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const manifestParsed = manifestRow === undefined ? undefined : SessionBoxManifest.schema.safeParse(manifestRow.data);
       const sandboxName = started?.box === false
         ? "unboxed"
-        : manifestParsed?.success
-          ? manifestParsed.data.sandbox
-          : defaultAdapterName();
+        : started?.box === "harness"
+          ? "harness"
+          : manifestParsed?.success
+            ? manifestParsed.data.sandbox
+            : defaultAdapterName();
       const environmentRevision = launchEnvironment.current(sent.session)?.revision;
       const made = cwd === undefined
         ? undefined
@@ -1745,13 +1809,14 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         world: "local",
         idempotent: true,
         run: () => {
-          const defaultBox =
-            "only" in boxDefault && boxDefault.only !== undefined
-              ? { only: [...boxDefault.only] }
-              : { allow: [...(boxDefault.allow ?? [])] };
+          const defaultBox = cloneBoxDefault(boxDefault);
+          const defaultByHarness = Object.keys(boxByHarness).length === 0
+            ? undefined
+            : Object.fromEntries(Object.entries(boxByHarness).map(([name, value]) => [name, cloneBoxDefault(value)]));
           return {
             adapter: defaultAdapterName(),
             defaultBox,
+            ...(defaultByHarness === undefined ? {} : { defaultByHarness }),
             builtins: ["project", "toolchains"] as Array<"project" | "toolchains">,
             profiles: boxes.describe().map((entry) => ({
               name: entry.name,
@@ -1827,15 +1892,18 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         // Refused before a mark or a token is made: a start that asks for too much, or for a
         // box this machine cannot give, creates nothing.
         const rules = grantOfSession(ctx.caller, requested, visible);
+        const parentBox = parent?.box;
+        const parentDefaults = parent?.run !== undefined ? parent.boxAccess : parentBox && typeof parentBox === "object" && parentBox.only !== undefined ? parentBox : undefined;
+        const boxChoice = resolveBoxChoice(input.harness, input.box, parentDefaults);
+        const recordedBox: SessionBoxInput | undefined = input.box ?? (boxChoice.mode === "harness" ? "harness" : undefined);
         requirePlainChild(input.box, ctx.caller);
+        requireHarnessBox(boxChoice, ctx.caller);
         // A session asked to run in a worktree gets one made by the git module, and runs in it.
         const worktree = input.worktree === undefined ? undefined : await worktreeFor(ctx, input.harness, input.worktree, input.cwd);
         const cwd = worktree?.path ?? input.cwd ?? parent?.cwd;
         resolvedCwd = cwd;
-        const parentBox = parent?.box;
-        const defaults = parent?.run !== undefined ? parent.boxAccess : parentBox && parentBox.only !== undefined ? parentBox : undefined;
-        let launch = await launchFor(rules, cwd, input.harness, input.box, ctx.caller, defaults, input.mode, visible.actions);
-        const sandboxName = launch.boxed === undefined ? "unboxed" : sandboxNameOf(launch.boxed.box.sandbox);
+        let launch = await launchFor(rules, cwd, input.harness, input.box, ctx.caller, parentDefaults, input.mode, visible.actions);
+        const sandboxName = launchSandboxName(launch);
         resolvedSandbox = sandboxName;
         // The mode asked for, within the allow-list of the grant: what the grant adds is held too.
         const toolRequest = parent?.tools === "niwa-only" ? "niwa-only" :
@@ -1852,7 +1920,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 ...(input.model === undefined ? {} : { model: input.model }),
                 ...(input.effort === undefined ? {} : { effort: input.effort }),
                 ...(input.mode === undefined ? {} : { mode: input.mode }),
-                ...(input.box === undefined ? {} : { box: input.box }),
+                ...(recordedBox === undefined ? {} : { box: recordedBox }),
                 worktree: input.worktree !== undefined,
                 hasPrompt: realInput,
                 caller: signalCallerOf(ctx.caller),
@@ -1905,6 +1973,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         try {
           const current = grantOfSession(ctx.caller, requested, visible);
           requirePlainChild(input.box, ctx.caller);
+          requireHarnessBox(boxChoice, ctx.caller);
           if (stableJson(specsOf(current)) !== stableJson(specsOf(rules)) ||
               boxed?.plan.rules.some((needed) => heldRule(api.rights(ctx.caller), needed) === undefined) ||
               (parent?.run !== undefined && parentSession !== undefined && ended(parentSession))) {
@@ -1983,7 +2052,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           effort: input.effort,
           mode: effectiveMode,
           options: Object.keys(blocks).length === 0 ? undefined : blocks,
-          ...(input.box === undefined ? {} : { box: input.box }),
+          ...(recordedBox === undefined ? {} : { box: recordedBox }),
           ...(input.stuckAfter === undefined ? {} : { stuckAfter: input.stuckAfter }),
         });
         await ctx.emit(SessionMarked, { session: ref, mark });
@@ -2131,10 +2200,14 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             const startedIn = restored?.cwd ?? startedOf(ref)?.cwd;
             resumeCwd = startedIn;
             const inheritedBox = reuseGrant ? owned?.boxAccess : undefined;
-            const request = owned?.box === false || !reuseGrant ? owned?.box : inheritedBox;
-            if (launches) requirePlainChild(request, issuer);
+            const request = owned?.box === false || owned?.box === "harness" || !reuseGrant ? owned?.box : inheritedBox;
+            const resumeBoxChoice = resolveBoxChoice(id.harness, request, inheritedBox);
+            if (launches) {
+              requirePlainChild(request, issuer);
+              requireHarnessBox(resumeBoxChoice, issuer);
+            }
             let launch = launches ? await launchFor(rules, startedIn, id.harness, request, issuer, inheritedBox, owned?.mode, visible.actions) : undefined;
-            resumeSandbox = launch === undefined ? undefined : launch.boxed === undefined ? "unboxed" : sandboxNameOf(launch.boxed.box.sandbox);
+            resumeSandbox = launch === undefined ? undefined : launchSandboxName(launch);
             // A process launched again keeps the tools the session was started with, within its grant.
             const tools = launch === undefined ? undefined : toolsOfSession(startedOf(ref)?.tools, launch.tools);
             // Relaunch the same run-owned principal, including its current grant

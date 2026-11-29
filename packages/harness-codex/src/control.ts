@@ -133,6 +133,9 @@ export function outerBoxOf(plan: { readonly posture?: Posture; readonly box?: Bo
   };
 }
 
+/** When `box: "harness"` keeps Codex's own sandbox on in `full` mode, keep workspace-write confinement and skip approvals. */
+const HARNESS_FULL_THREAD = { approvalPolicy: "never", sandbox: "workspace-write" } as const;
+
 /** The network is open inside the workspace-write sandbox of `auto`; Codex closes it by default. */
 const AUTO_NETWORK = { "sandbox_workspace_write.network_access": true } as const;
 
@@ -1032,11 +1035,13 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
     config: Record<string, unknown> | undefined,
     mode: SessionMode,
     outer?: OuterBox,
+    posture?: Posture,
   ): Record<string, unknown> {
-    const params: Record<string, unknown> = { ...(outer?.thread ?? THREAD_MODES[mode]) };
+    const keepInnerSandbox = outer === undefined && posture?.inner === "on" && mode === "full";
+    const params: Record<string, unknown> = { ...(outer?.thread ?? (keepInnerSandbox ? HARNESS_FULL_THREAD : THREAD_MODES[mode])) };
     if (model !== undefined && model !== "") params.model = model;
     // Nothing to set means no config at all.
-    const given = mode === "auto" && outer === undefined ? { ...config, ...AUTO_NETWORK } : config;
+    const given = outer === undefined && (mode === "auto" || keepInnerSandbox) ? { ...config, ...AUTO_NETWORK } : config;
     if (given !== undefined) params.config = given;
     return params;
   }
@@ -1088,7 +1093,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
       spawned.outerBox = outer;
       try {
         const resumed = await call(spawned, "thread/resume", {
-          ...threadParams(resumeOptions?.model ?? defaultModel, config, modeOf(resumeOptions?.mode, options.mode, CODEX_LAUNCH), outer),
+          ...threadParams(resumeOptions?.model ?? defaultModel, config, modeOf(resumeOptions?.mode, options.mode, CODEX_LAUNCH), outer, resumeOptions?.posture),
           threadId: id.native,
         });
         if (!resumed.ok) throw unavailable("resume", resumed.error ?? "the CLI did not resume the thread");
@@ -1136,7 +1141,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
       session.outerBox = outer;
       try {
         const started = await call(session, "thread/start", {
-          ...threadParams(model, config, mode, outer),
+          ...threadParams(model, config, mode, outer, startOptions.posture),
           cwd: startOptions.cwd ?? process.cwd(),
         });
         if (!started.ok) throw unavailable("start", started.error ?? "the CLI did not start a thread");

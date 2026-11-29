@@ -383,7 +383,7 @@ export type {
 } from "./instance.ts";
 
 export { approvalOf, mcpBoxProfiles, nativePosture, resolvePosture, writeLaunchFiles } from "./confinement.ts";
-export type { Approval, HarnessConfinement, Posture } from "./confinement.ts";
+export type { Approval, HarnessConfinement, HarnessSandboxScope, Posture } from "./confinement.ts";
 
 export {
   AskAnswerValidationError,

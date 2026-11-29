@@ -19,16 +19,27 @@ import type { HarnessConfinement, Posture } from "@niwa-labs/harness";
 /** The sandbox settings of a session in a box: Claude Code's own sandbox pinned off. */
 export const BOXED_SANDBOX = { enabled: false } as const;
 
-/** The SDK option (also `_meta.claudeCode.options` of the ACP adapter) a posture asks for: the sandbox off, or nothing. */
-export function sandboxOptionOf(posture: Posture | undefined): { readonly sandbox: typeof BOXED_SANDBOX } | Record<string, never> {
-  return posture?.inner === "off" ? { sandbox: BOXED_SANDBOX } : {};
+/** The sandbox settings of a `box: "harness"` session: Claude Code's own sandbox pinned on. */
+export const HARNESS_SANDBOX = { enabled: true } as const;
+
+/** The SDK option (also `_meta.claudeCode.options` of the ACP adapter) a posture asks for: the sandbox pinned off, pinned on, or untouched. */
+export function sandboxOptionOf(
+  posture: Posture | undefined,
+): { readonly sandbox: typeof BOXED_SANDBOX | typeof HARNESS_SANDBOX } | Record<string, never> {
+  if (posture?.inner === "off") return { sandbox: BOXED_SANDBOX };
+  if (posture?.inner === "on") return { sandbox: HARNESS_SANDBOX };
+  return {};
 }
 
-/** Claude Code's sandbox is one it may be run with: boxed, it is pinned off; unboxed, it is the owner's. */
+/** Claude Code's sandbox is optional: boxed, it is pinned off; `box: "harness"`, it is pinned on; unboxed, it stays the owner's. */
 export const claudeConfinement: HarnessConfinement = {
   inner: "os-optional",
+  scope: "shell-only",
+  note: "Confines Bash commands with Claude's built-in sandbox; built-in file tools stay governed by permissions.",
   resolve: ({ mode, confinement }) =>
     confinement.boxed
       ? { inner: "off", approval: approvalOf(mode), launch: {}, enforcedBy: { reach: "box", approval: "harness" } }
-      : { inner: "none", approval: approvalOf(mode), launch: {}, enforcedBy: { reach: "nobody", approval: "harness" } },
+      : confinement.inner === "required"
+        ? { inner: "on", approval: approvalOf(mode), launch: {}, enforcedBy: { reach: "harness", approval: "harness" } }
+        : { inner: "none", approval: approvalOf(mode), launch: {}, enforcedBy: { reach: "nobody", approval: "harness" } },
 };

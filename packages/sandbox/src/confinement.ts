@@ -10,9 +10,9 @@
 
 import type { Sandbox, SandboxManifest } from "./sandbox.ts";
 
-/** The outer box of a session's process, or the fact that there is none. */
+/** The outer box of a session's process, or the fact that there is none (optionally requiring the harness's own sandbox). */
 export type Confinement =
-  | { readonly boxed: false }
+  | { readonly boxed: false; readonly inner?: "required" }
   | {
     readonly boxed: true;
     /** The sandbox that holds the box. */
@@ -52,6 +52,9 @@ export const nodeResolution = (from: string): AncestorProbe => ({ from, names: [
 
 /** The confinement of a process that runs in no box. */
 export const UNBOXED: Confinement = { boxed: false };
+
+/** The confinement of a process that runs outside niwa's box and requires the harness's own OS sandbox. */
+export const HARNESS_BOX: Confinement = { boxed: false, inner: "required" };
 
 /**
  * The confinement an admitted box gives its process. An adapter this module does not know (a

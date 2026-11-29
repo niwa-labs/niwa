@@ -14,9 +14,11 @@ export {
   ALWAYS_CLOSED,
   AccessItemSchema,
   BoxAccessSchema,
+  SessionBoxDefaultSchema,
   SessionBoxSchema,
   BoxManifestSchema,
   BoxPolicySchema,
+  HARNESS_BOX_RULE,
   PLAIN_CHILD_RULE,
   admit,
   boxManifest,
@@ -33,6 +35,8 @@ export type {
   AccessItemInput,
   BoxAccess,
   BoxAccessInput,
+  SessionBoxDefault,
+  SessionBoxDefaultInput,
   SessionBoxInput,
   BoxManifest,
   BoxPlan,
@@ -49,7 +53,7 @@ export type {
 } from "./access.ts";
 export { MAX_HINTS, DenialHintSchema, explain, denialHints, reproduce, shellLine, shellWord } from "./diagnose.ts";
 export type { BoxView, DenialHint } from "./diagnose.ts";
-export { UNBOXED, confinementOf, nodeResolution } from "./confinement.ts";
+export { HARNESS_BOX, UNBOXED, confinementOf, nodeResolution } from "./confinement.ts";
 export type { AncestorProbe, Confinement } from "./confinement.ts";
 export { programPaths, realPlace, resolveProfile } from "./profile.ts";
 export type { BoxProfile, HostProfile, ProfileContext, ProfilePaths, ResolvedProfile } from "./profile.ts";

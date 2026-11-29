@@ -31,7 +31,7 @@ import {
   UserRecordSchema,
 } from "@niwa-labs/harness";
 import { SessionWorktree, WorktreeOption } from "@niwa-labs/git/records";
-import { BoxAccessSchema, SessionBoxSchema } from "@niwa-labs/sandbox";
+import { BoxAccessSchema, SessionBoxDefaultSchema, SessionBoxSchema } from "@niwa-labs/sandbox";
 import { CoverageSchema, ReadAnswerSchema, SearchMatchSchema, SearchQuerySchema, readInput } from "@niwa-labs/history/records";
 
 import { NiwaSessionIdSchema } from "./identity.ts";
@@ -201,6 +201,13 @@ const HarnessItem = z.object({
   block: OptionsBlockNameSchema.optional(),
   /** The schema of the options block used by workflow sessions and `session.start`. */
   options: JsonSchemaValue.optional(),
+  /** What the harness's own OS sandbox confines, for choosing between niwa's outer box and `box: "harness"`. */
+  sandbox: z.object({
+    inner: z.enum(["none", "os-optional", "os-always"]),
+    supportsHarnessBox: z.boolean(),
+    scope: z.enum(["shell-only", "process"]).optional(),
+    note: z.string().optional(),
+  }).optional(),
 });
 
 export const harnessList = actionRef("harness.list", {
@@ -259,7 +266,7 @@ const SessionStartFields = z.object({
    * Wider than the host's default takes the caller's `box.*` rules. `false` takes `box.plain`
    * and a plain workflow as the caller.
    */
-  box: SessionBoxSchema.optional().describe("Sandbox access (`{ allow }` adds to host defaults, `{ only }` replaces them, or `false` for plain workflow children); list named profiles via session.box-profiles."),
+  box: SessionBoxSchema.optional().describe("Sandbox access: omit for host/harness default, { allow } or { only } for niwa's outer box, 'harness' for the harness's own OS sandbox (requires box.harness), or false for plain workflow children; list named profiles via session.box-profiles."),
   /**
    * The tools the session may use, for its whole life: `all` (the harness's own, the default),
    * `niwa-only` (only the tools of niwa's MCP servers), or `{ allow }` (exactly these of the
@@ -353,11 +360,12 @@ export const BoxProfileSummarySchema = z.object({
 });
 
 export const sessionBoxProfiles = actionRef("session.box-profiles", {
-  description: "Lists the host's sandbox adapter, default session box access, built-in items (`project`, `toolchains`), and named profiles available for `session.start` `box` requests.",
+  description: "Lists the host's sandbox adapter, default session box access (including per-harness overrides), built-in items (`project`, `toolchains`), and named profiles available for `session.start` `box` requests.",
   input: z.object({}),
   output: z.object({
     adapter: z.string().min(1),
-    defaultBox: BoxAccessSchema,
+    defaultBox: SessionBoxDefaultSchema,
+    defaultByHarness: z.record(z.string(), SessionBoxDefaultSchema).optional(),
     builtins: z.array(z.enum(["project", "toolchains"])),
     profiles: z.array(BoxProfileSummarySchema),
   }),

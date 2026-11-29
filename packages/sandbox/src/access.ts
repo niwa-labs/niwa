@@ -114,12 +114,20 @@ export const BoxAccessSchema = z
   .refine((access) => access.allow === undefined || access.only === undefined, "a box takes allow or only, not both");
 export type BoxAccessInput = z.output<typeof BoxAccessSchema>;
 
-/** The isolation requested for a session launch. Leaving it out takes the host box defaults. */
-export const SessionBoxSchema = z.union([BoxAccessSchema, z.literal(false)]);
+/** The default box policy for sessions: outer box access rules, or `"harness"` to use the harness's own OS sandbox. */
+export const SessionBoxDefaultSchema = z.union([BoxAccessSchema, z.literal("harness")]);
+export type SessionBoxDefault = BoxAccess | "harness";
+export type SessionBoxDefaultInput = z.output<typeof SessionBoxDefaultSchema>;
+
+/** The isolation requested for a session launch. Leaving it out takes the host/harness box default. */
+export const SessionBoxSchema = z.union([BoxAccessSchema, z.literal("harness"), z.literal(false)]);
 export type SessionBoxInput = z.output<typeof SessionBoxSchema>;
 
 /** The grant rule a plain workflow needs to request a plain session. */
 export const PLAIN_CHILD_RULE = "box.plain";
+
+/** The grant rule needed to run a session in its harness's own OS sandbox instead of niwa's outer box. */
+export const HARNESS_BOX_RULE = "box.harness";
 
 /** Where a path, a host or an item of a box came from. */
 export type Origin = string;

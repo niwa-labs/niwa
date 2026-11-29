@@ -1374,6 +1374,19 @@ describe("a posture that turns the inner sandbox off", () => {
       expect((await lastOf("thread/start"))?.params).toMatchObject({ approvalPolicy: "on-request", sandbox: "read-only" });
       expect((await lastOf("turn/start"))?.params.sandboxPolicy).toBeUndefined();
     }
+    // box: "harness" + mode: "full" keeps workspace-write confinement and skips approvals, with network open.
+    const harnessFull = { inner: "on" as const, approval: "never" as const, launch: {}, enforcedBy: { reach: "harness" as const, approval: "harness" as const } };
+    await codex.start({ prompt: promptFromText("go"), env: { FAKE_DIR: dir }, mode: "full", posture: harnessFull });
+    expect((await lastOf("thread/start"))?.params).toMatchObject({
+      approvalPolicy: "never",
+      sandbox: "workspace-write",
+      config: { "sandbox_workspace_write.network_access": true },
+    });
+    expect((await lastOf("turn/start"))?.params.sandboxPolicy).toBeUndefined();
+    // Plain unboxed full (inner: "none") still uses danger-full-access.
+    const plainFull = { inner: "none" as const, approval: "never" as const, launch: {}, enforcedBy: { reach: "nobody" as const, approval: "harness" as const } };
+    await codex.start({ prompt: promptFromText("go"), env: { FAKE_DIR: dir }, mode: "full", posture: plainFull });
+    expect((await lastOf("thread/start"))?.params).toMatchObject({ approvalPolicy: "never", sandbox: "danger-full-access" });
     await codex.dispose();
   });
 });
@@ -1382,12 +1395,15 @@ describe("the posture of Codex", () => {
   const confinement = codexKind.confinement!;
   const boxed = { boxed: true, adapter: "nono", mechanism: "seatbelt", nesting: "forbidden", readMode: "allow-list", write: [], net: "hosts", scratch: "/tmp" } as const;
 
-  test("declares an OS sandbox it always runs, which a box turns off and the mode only chooses the approval of", () => {
+  test("declares an OS sandbox it always runs, which a box turns off and box:'harness' keeps on even in full mode", () => {
     expect(confinement.inner).toBe("os-always");
+    expect(confinement.scope).toBe("shell-only");
     for (const [mode, approval] of [["ask", "ask"], ["auto", "edits-auto"], ["full", "never"]] as const) {
       expect(confinement.resolve({ mode, confinement: boxed, home: "/h" })).toMatchObject({ inner: "off", approval, enforcedBy: { reach: "box" } });
-      expect(confinement.resolve({ mode, confinement: { boxed: false }, home: "/h" })).toMatchObject({ inner: "on", approval, enforcedBy: { reach: "harness" } });
+      expect(confinement.resolve({ mode, confinement: { boxed: false, inner: "required" }, home: "/h" })).toMatchObject({ inner: "on", approval, enforcedBy: { reach: "harness" } });
     }
+    expect(confinement.resolve({ mode: "ask", confinement: { boxed: false }, home: "/h" })).toMatchObject({ inner: "on", approval: "ask", enforcedBy: { reach: "harness" } });
+    expect(confinement.resolve({ mode: "full", confinement: { boxed: false }, home: "/h" })).toMatchObject({ inner: "none", approval: "never", enforcedBy: { reach: "nobody" } });
   });
 
   test("the outer box is nothing without a posture or with its sandbox on", () => {

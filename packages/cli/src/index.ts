@@ -190,6 +190,9 @@ export function inputOf(action: ActionDescription, args: string[]): Record<strin
     }
     if (value === undefined) throw new CliError(`--${name} needs a value`);
     index += 1;
+    if (name === "box" && input["box"] !== undefined) {
+      throw new CliError("cannot combine --box with --allow or --only");
+    }
     Object.defineProperty(input, name, {
       value: typedValue(field, value),
       enumerable: true,
@@ -202,6 +205,9 @@ export function inputOf(action: ActionDescription, args: string[]): Record<strin
 
 /** One item of `--allow` or `--only`, added to the `box` of an input. */
 function boxItem(input: Record<string, unknown>, mode: "allow" | "only", text: string): void {
+  if (input["box"] !== undefined && (typeof input["box"] !== "object" || input["box"] === null)) {
+    throw new CliError("cannot combine --box with --allow or --only");
+  }
   const box = (input["box"] ?? {}) as { allow?: unknown[]; only?: unknown[] };
   const other = mode === "allow" ? "only" : "allow";
   if (box[other] !== undefined) throw new CliError("a box takes --allow or --only, not both");
@@ -236,9 +242,10 @@ function parseJson(text: string): unknown {
 /** The types a field may have, from its schema: `type`, or the branches of `anyOf`/`oneOf`. */
 function typesOf(schema: unknown): string[] {
   if (schema === null || typeof schema !== "object") return [];
-  const holder = schema as { type?: unknown; anyOf?: unknown; oneOf?: unknown };
+  const holder = schema as { type?: unknown; const?: unknown; anyOf?: unknown; oneOf?: unknown };
   if (typeof holder.type === "string") return [holder.type];
   if (Array.isArray(holder.type)) return holder.type.filter((t): t is string => typeof t === "string");
+  if (holder.const !== undefined) return [holder.const === null ? "null" : typeof holder.const];
   const branches = [holder.anyOf, holder.oneOf].flatMap((b) => (Array.isArray(b) ? b : []));
   return branches.flatMap(typesOf);
 }
@@ -246,7 +253,16 @@ function typesOf(schema: unknown): string[] {
 /** A value read from the command line, in the type the schema says. */
 function typedValue(schema: unknown, text: string): unknown {
   const types = typesOf(schema);
-  if (types.includes("string")) return text;
+  if (types.includes("string")) {
+    const trimmed = text.trim();
+    if ((types.includes("object") && trimmed.startsWith("{")) || (types.includes("array") && trimmed.startsWith("["))) {
+      return parseJson(text);
+    }
+    if (types.includes("boolean") && (trimmed === "true" || trimmed === "false")) {
+      return trimmed === "true";
+    }
+    return text;
+  }
   // A field of any type takes JSON when the text is JSON (an object, a list, a number), else the text.
   if (types.length === 0) {
     try {

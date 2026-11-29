@@ -97,10 +97,16 @@ function defaultHome(): string {
  */
 const codexConfinement: HarnessConfinement = {
   inner: "os-always",
+  scope: "shell-only",
+  note: "Confines shell commands with Seatbelt/Landlock (read-only in ask, workspace-write in auto and full).",
   resolve: ({ mode, confinement }) =>
     confinement.boxed
       ? { inner: "off", approval: approvalOf(mode), launch: {}, enforcedBy: { reach: "box", approval: "harness" } }
-      : { inner: "on", approval: approvalOf(mode), launch: {}, enforcedBy: { reach: "harness", approval: "harness" } },
+      : confinement.inner === "required"
+        ? { inner: "on", approval: approvalOf(mode), launch: {}, enforcedBy: { reach: "harness", approval: "harness" } }
+        : mode === "full"
+          ? { inner: "none", approval: "never", launch: {}, enforcedBy: { reach: "nobody", approval: "harness" } }
+          : { inner: "on", approval: approvalOf(mode), launch: {}, enforcedBy: { reach: "harness", approval: "harness" } },
 };
 
 /**
