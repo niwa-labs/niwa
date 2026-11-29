@@ -19,8 +19,8 @@ import type {
   StartedSession,
 } from "@niwa-labs/harness";
 import { plugin } from "@niwa-labs/plugin";
-import { SUBMIT_ANSWER_ACTION, sessions } from "@niwa-labs/sessions";
-import { createNiwa, eventually, requests, tempHome } from "@niwa-labs/testing";
+import { SUBMIT_ANSWER_ACTION } from "@niwa-labs/sessions/records";
+import { createNiwa, eventually, requests, sessions, tempHome } from "@niwa-labs/testing";
 import type { Host } from "@niwa-labs/testing";
 
 import { sessionAgent } from "../src/index.ts";
