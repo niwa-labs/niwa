@@ -36,6 +36,7 @@ export type {
   SessionBoxInput,
   BoxManifest,
   BoxPlan,
+  BoxProfileInfo,
   BoxProfiles,
   Origin,
   PathNeed,

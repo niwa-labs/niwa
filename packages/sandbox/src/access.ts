@@ -215,6 +215,14 @@ export interface PlanInput {
   readonly noProject?: string;
 }
 
+/** Read-only summary of one named profile available on a host's sandbox. */
+export interface BoxProfileInfo {
+  readonly name: string;
+  readonly source: ProfileSource;
+  readonly sensitive: boolean;
+  readonly use: readonly string[];
+}
+
 /** A host's sandbox: its profiles, the closed list, and the plans of its boxes. */
 export interface SandboxHost {
   readonly adapter: BoxSandboxName | Sandbox | undefined;
@@ -222,6 +230,8 @@ export interface SandboxHost {
   names(): readonly string[];
   /** Where each profile comes from: the catalog, the host, or a host's override of a built-in. */
   sources(): ReadonlyMap<string, ProfileSource>;
+  /** Read-only summaries of every profile available on this host, sorted by name. */
+  describe(): readonly BoxProfileInfo[];
   /** What the host gave that the sandbox left out, and why. */
   warnings(): readonly string[];
   /**
@@ -316,10 +326,23 @@ export function sandbox(options: SandboxOptions = {}): SandboxHost {
   const installations = new Map<string, BoxProfile>();
   const extraClosed = options.closed ?? [];
 
+  const described: readonly BoxProfileInfo[] = [...profiles.entries()]
+    .map(([name, profile]): BoxProfileInfo => {
+      const resolved = resolveProfile(profile, name, machine);
+      return {
+        name,
+        source: sources.get(name) ?? "built-in",
+        sensitive: resolved.sensitive,
+        use: [...resolved.use],
+      };
+    })
+    .sort((a, b) => a.name.localeCompare(b.name));
+
   return {
     adapter: options.adapter,
     names: () => [...profiles.keys()],
     sources: () => new Map(sources),
+    describe: () => described.map((entry) => ({ ...entry, use: [...entry.use] })),
     warnings: () => [...warnings],
     install(owner, profile) {
       installations.set(owner, profile);
