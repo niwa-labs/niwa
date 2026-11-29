@@ -13,7 +13,7 @@ import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 
-import { InputNotSent, modelName, promptFromText, type LifeEvent, type SessionControl, type StartOptions } from "@niwa-labs/harness";
+import { InputNotSent, modelName, promptFromText, type LifeEvent, type SessionControl, type StartOptions, type TurnFailure } from "@niwa-labs/harness";
 import { onSpawn } from "@niwa-labs/sandbox";
 import type { SessionId } from "@niwa-labs/harness";
 import {
@@ -57,6 +57,8 @@ async function fakeAgent(options: {
   refuseModel?: boolean;
   refuseMode?: boolean;
   promptError?: { code: number; message: string; data?: { details: string } };
+  turnFailure?: TurnFailure;
+  stopReason?: string;
   /** The model the program names in its `system/init` message, which the adapter forwards with the first turn. */
   runs?: string;
 }) {
@@ -91,7 +93,13 @@ async function drain() {
       ], toolCall: { toolCallId: "tu-1", title: "Bash", rawInput: { command: "ls" } } } });
       await Bun.sleep(50);
     }
-    if (turn === 1 && ${options.firstMs === "never"}) await new Promise(() => {});
+    if (turn === 1 && ${options.firstMs === "never"}) {
+      const earlyFailure = ${JSON.stringify(options.turnFailure ?? null)};
+      if (earlyFailure !== null) {
+        out({ jsonrpc: "2.0", method: "_niwa/turn_failure", params: { sessionId: "fake-session", failure: earlyFailure } });
+      }
+      await new Promise(() => {});
+    }
     for (let waited = 0; waited < (turn === 1 ? ${typeof options.firstMs === "number" ? options.firstMs : 0} : ${options.turnMs}) && !cancelled; waited += 10) await Bun.sleep(10);
     if (cancelled) {
       cancelled = false;
@@ -100,13 +108,18 @@ async function drain() {
       continue;
     }
     if (turn === ${options.crashAt ?? 0}) process.exit(1);
+    const turnFailure = ${JSON.stringify(options.turnFailure ?? null)};
+    if (turnFailure !== null) {
+      out({ jsonrpc: "2.0", method: "_niwa/turn_failure", params: { sessionId: "fake-session", failure: turnFailure } });
+    }
     const promptError = ${JSON.stringify(options.promptError ?? null)};
     if (promptError !== null) {
       out({ jsonrpc: "2.0", id: job.id, error: promptError });
       continue;
     }
+    const stopReason = ${JSON.stringify(options.stopReason ?? "end_turn")};
     out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "fake-session", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ${options.word === true} ? JSON.stringify({ word: "ok" }) : "ok" } } } });
-    out({ jsonrpc: "2.0", id: job.id, result: { stopReason: "end_turn" } });
+    out({ jsonrpc: "2.0", id: job.id, result: { stopReason } });
   }
   busy = false;
 }
@@ -1213,4 +1226,178 @@ test("a boxed posture pins Claude Code's own sandbox off in the _meta of a new s
   control = claudeCodeControl({ harness: "fake", command: [agent] });
   await startIdle(control, { prompt: promptFromText("two"), posture: { ...boxed, inner: "none" } });
   expect((await sessionRequestsOf()).at(-1)?.["_meta"]).toBeUndefined();
+});
+
+test("_niwa/turn_failure notification before error RPC response delivers that exact failure on turn-ended", async () => {
+  const expected: TurnFailure = { kind: "rate-limit", retryAfterMs: 4200, code: "rate_limit" };
+  control = claudeCodeControl({
+    harness: "fake",
+    command: [await fakeAgent({
+      turnMs: 0,
+      turnFailure: expected,
+      promptError: { code: -32603, message: "Internal error" },
+    })],
+  });
+  const { session } = await control.start({ prompt: promptFromText("") });
+  const eventsPromise = collect(control.life(session), (seen) => kinds(seen).includes("turn-ended:1"));
+  await control.send(session, "one").catch(() => undefined);
+  const events = await eventsPromise;
+  const ended = events.find((event) => event.kind === "turn-ended");
+  expect(ended).toMatchObject({ kind: "turn-ended", turn: 1, outcome: "failed", failure: expected });
+});
+
+test("ACP -32000 (ACP_AUTH_REQUIRED) RPC error delivers auth failure on turn-ended", async () => {
+  control = claudeCodeControl({
+    harness: "fake",
+    command: [await fakeAgent({
+      turnMs: 0,
+      promptError: { code: -32000, message: "Authentication required" },
+    })],
+  });
+  const { session } = await control.start({ prompt: promptFromText("") });
+  const eventsPromise = collect(control.life(session), (seen) => kinds(seen).includes("turn-ended:1"));
+  await control.send(session, "one").catch(() => undefined);
+  const events = await eventsPromise;
+  const ended = events.find((event) => event.kind === "turn-ended");
+  expect(ended).toMatchObject({
+    kind: "turn-ended",
+    turn: 1,
+    outcome: "failed",
+    failure: { kind: "auth", code: "acp:-32000" },
+  });
+});
+
+test.each([
+  ["max_tokens", { kind: "context-limit", code: "max_tokens" }],
+  ["refusal", { kind: "provider", code: "refusal" }],
+] as const)("ACP stopReason %s delivers structured failure on turn-ended", async (stopReason, expectedFailure) => {
+  control = claudeCodeControl({
+    harness: "fake",
+    command: [await fakeAgent({ turnMs: 0, stopReason })],
+  });
+  const { session } = await control.start({ prompt: promptFromText("") });
+  const eventsPromise = collect(control.life(session), (seen) => kinds(seen).includes("turn-ended:1"));
+  await control.send(session, "one");
+  const events = await eventsPromise;
+  const ended = events.find((event) => event.kind === "turn-ended");
+  expect(ended).toMatchObject({
+    kind: "turn-ended",
+    turn: 1,
+    outcome: "failed",
+    failure: expectedFailure,
+  });
+});
+
+test("ACP -32000 takes precedence over an earlier _niwa/turn_failure notification", async () => {
+  control = claudeCodeControl({
+    harness: "fake",
+    command: [await fakeAgent({
+      turnMs: 0,
+      turnFailure: { kind: "harness", code: "success" },
+      promptError: { code: -32000, message: "Authentication required" },
+    })],
+  });
+  const { session } = await control.start({ prompt: promptFromText("") });
+  const eventsPromise = collect(control.life(session), (seen) => kinds(seen).includes("turn-ended:1"));
+  await control.send(session, "one");
+  const events = await eventsPromise;
+  const ended = events.find((event) => event.kind === "turn-ended");
+  expect(ended).toMatchObject({
+    kind: "turn-ended",
+    turn: 1,
+    outcome: "failed",
+    failure: { kind: "auth", code: "acp:-32000" },
+  });
+});
+
+test("access diagnostic failure takes precedence over generic harness _niwa/turn_failure", async () => {
+  control = claudeCodeControl({
+    harness: "fake",
+    command: [await fakeAgent({
+      turnMs: 0,
+      turnFailure: { kind: "harness", code: "error_during_execution" },
+      promptError: { code: -32603, message: "Internal error", data: { details: "CONNECT tunnel failed, response 403" } },
+    })],
+  });
+  const { session } = await control.start({ prompt: promptFromText("") });
+  const eventsPromise = collect(control.life(session), (seen) => kinds(seen).includes("turn-ended:1"));
+  await control.send(session, "one");
+  const events = await eventsPromise;
+  const ended = events.find((event) => event.kind === "turn-ended");
+  expect(ended).toMatchObject({
+    kind: "turn-ended",
+    turn: 1,
+    outcome: "failed",
+    diagnostic: "network denied",
+    failure: { kind: "provider", code: "network denied" },
+  });
+});
+
+test("multi-label access diagnostic resolves to auth over generic harness _niwa/turn_failure", async () => {
+  control = claudeCodeControl({
+    harness: "fake",
+    command: [await fakeAgent({
+      turnMs: 0,
+      turnFailure: { kind: "harness", code: "error_during_execution" },
+      promptError: {
+        code: -32603,
+        message: "Internal error",
+        data: { details: "CONNECT tunnel failed, response 403; Please run /login" },
+      },
+    })],
+  });
+  const { session } = await control.start({ prompt: promptFromText("") });
+  const eventsPromise = collect(control.life(session), (seen) => kinds(seen).includes("turn-ended:1"));
+  await control.send(session, "one");
+  const events = await eventsPromise;
+  const ended = events.find((event) => event.kind === "turn-ended");
+  expect(ended).toMatchObject({
+    kind: "turn-ended",
+    turn: 1,
+    outcome: "failed",
+    diagnostic: "not signed in, network denied",
+    failure: { kind: "auth", code: "not signed in" },
+  });
+});
+
+test("specific non-harness _niwa/turn_failure is preserved when diagnostic access label also matches", async () => {
+  const expected: TurnFailure = { kind: "rate-limit", retryAfterMs: 4200, code: "rate_limit" };
+  control = claudeCodeControl({
+    harness: "fake",
+    command: [await fakeAgent({
+      turnMs: 0,
+      turnFailure: expected,
+      promptError: { code: -32603, message: "Internal error", data: { details: "CONNECT tunnel failed, response 403" } },
+    })],
+  });
+  const { session } = await control.start({ prompt: promptFromText("") });
+  const eventsPromise = collect(control.life(session), (seen) => kinds(seen).includes("turn-ended:1"));
+  await control.send(session, "one");
+  const events = await eventsPromise;
+  const ended = events.find((event) => event.kind === "turn-ended");
+  expect(ended).toMatchObject({
+    kind: "turn-ended",
+    turn: 1,
+    outcome: "failed",
+    diagnostic: "network denied",
+    failure: expected,
+  });
+});
+
+test("unconfirmed timeout stays outcome: unknown without failure even after an earlier _niwa/turn_failure", async () => {
+  control = claudeCodeControl({
+    harness: "fake",
+    command: [await fakeAgent({
+      turnMs: 0,
+      firstMs: "never",
+      turnFailure: { kind: "rate-limit", retryAfterMs: 4200, code: "rate_limit" },
+    })],
+    turnTimeoutMs: 100,
+    callTimeoutMs: 250,
+  });
+  const { session } = await control.start({ prompt: promptFromText("one") });
+  const events = await collect(control.life(session), (seen) => kinds(seen).includes("turn-ended:1"));
+  const ended = events.find((event) => event.kind === "turn-ended");
+  expect(ended).toMatchObject({ kind: "turn-ended", turn: 1, outcome: "unknown" });
+  expect(ended && "failure" in ended ? ended.failure : undefined).toBeUndefined();
 });

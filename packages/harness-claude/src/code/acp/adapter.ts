@@ -30,6 +30,7 @@ import { BUILTIN_TOOL_NAMES } from "@anthropic-ai/claude-agent-sdk";
 
 import { StartupDiagnostics } from "../../startup-diagnostics.ts";
 import { patchAdapter } from "./adapter-patch.ts";
+import { installTurnForwarding } from "./forward.ts";
 import { toolGuardHooks } from "./tool-guard.ts";
 
 // The patched adapter reads its guard from here: a build that lacks it fails the session's start.
@@ -85,40 +86,7 @@ ClaudeAcpAgent.prototype.canUseTool = function (this: InstanceType<typeof Claude
   };
 };
 
-/**
- * Forwards the model of the session's `system/init` message to the client.
- *
- * The messages of the program are read by the adapter through the `next` of the session's query,
- * so that is where the init message is seen. A session the adapter did not make is not one to guess
- * about: it fails, as the switch above does, rather than leaving the model unreported.
- */
-function forwardModel(agent: InstanceType<typeof ClaudeAcpAgent>, sessionId: string): void {
-  const query = agent.sessions[sessionId]?.query;
-  if (query === undefined) throw new Error(`the Claude Code ACP adapter made no session ${sessionId} to report the model of`);
-  const next = query.next.bind(query);
-  query.next = async (...args) => {
-    const step = await next(...args);
-    if (step.done !== true && step.value.type === "system" && step.value.subtype === "init") {
-      void agent.client.extNotification("_niwa/session_model", { sessionId, model: step.value.model }).catch(() => {});
-    }
-    return step;
-  };
-}
-
-const newSession = ClaudeAcpAgent.prototype.newSession;
-const loadSession = ClaudeAcpAgent.prototype.loadSession;
-
-ClaudeAcpAgent.prototype.newSession = async function (this: InstanceType<typeof ClaudeAcpAgent>, params) {
-  const created = await newSession.call(this, params);
-  forwardModel(this, created.sessionId);
-  return created;
-};
-
-ClaudeAcpAgent.prototype.loadSession = async function (this: InstanceType<typeof ClaudeAcpAgent>, params) {
-  const loaded = await loadSession.call(this, params);
-  forwardModel(this, params.sessionId);
-  return loaded;
-};
+installTurnForwarding(ClaudeAcpAgent.prototype);
 
 // What the adapter's own entry does before it serves: the managed settings, and stdout kept for ACP.
 const managedSettings = loadManagedSettings();

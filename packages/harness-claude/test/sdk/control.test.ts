@@ -15,9 +15,11 @@
  */
 
 import { expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
 import { chmod, mkdir, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
+import type { SDKMessage, SDKResultMessage, SDKSystemMessage } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 
 import {
@@ -559,6 +561,158 @@ test("a boxed posture pins the program's sandbox off in the options of every que
     await plain.start({ prompt: promptFromText("four"), mode: "ask", posture: { ...boxed("ask"), inner: "none" } });
     expect(fake.asked().at(-1)?.sandbox).toBeUndefined();
     await plain.dispose();
+  } finally {
+    await control.dispose();
+  }
+});
+
+type SdkQueryFn = NonNullable<ConstructorParameters<typeof ClaudeSdkControl>[0]["query"]>;
+
+const ZERO_USAGE: SDKResultMessage["usage"] = {
+  cache_creation: { ephemeral_1h_input_tokens: 0, ephemeral_5m_input_tokens: 0 },
+  fallback_credit: null,
+  output_tokens_details: { thinking_tokens: 0 },
+  cache_creation_input_tokens: 0,
+  cache_read_input_tokens: 0,
+  inference_geo: "",
+  input_tokens: 0,
+  iterations: [],
+  output_tokens: 0,
+  server_tool_use: { web_fetch_requests: 0, web_search_requests: 0 },
+  service_tier: "standard",
+  speed: "standard",
+};
+
+function scriptedSdkQuery(
+  buildTurnMessages: (session: string, turn: number) => ReadonlyArray<SDKMessage>,
+): SdkQueryFn {
+  return ({ prompt, options }) => {
+    const session = options.resume ?? randomUUID();
+    let closed = false;
+    async function* messages(): AsyncGenerator<SDKMessage> {
+      let named = options.resume !== undefined;
+      let turn = 0;
+      for await (const _message of prompt) {
+        if (closed) return;
+        turn += 1;
+        if (!named) {
+          named = true;
+          const initMessage: SDKSystemMessage = {
+            type: "system",
+            subtype: "init",
+            apiKeySource: "none",
+            claude_code_version: "fake",
+            cwd: "/",
+            tools: [],
+            mcp_servers: [],
+            model: options.model ?? "fake",
+            permissionMode: "default",
+            slash_commands: [],
+            output_style: "default",
+            skills: [],
+            plugins: [],
+            uuid: randomUUID(),
+            session_id: session,
+          };
+          yield initMessage;
+        }
+        for (const msg of buildTurnMessages(session, turn)) {
+          if (closed) return;
+          yield msg;
+        }
+      }
+    }
+    const stream = messages();
+    return {
+      [Symbol.asyncIterator]: () => stream,
+      interrupt: async () => {},
+      close: () => {
+        closed = true;
+      },
+    };
+  };
+}
+
+test("SDK rate_limit_event + assistant rate_limit + error result produces turn-ended with rate-limit failure", async () => {
+  const resetsAt = Math.floor((Date.now() + 30_000) / 1000);
+  const query = scriptedSdkQuery((session) => [
+    {
+      type: "rate_limit_event",
+      rate_limit_info: { status: "rejected", resetsAt },
+      uuid: randomUUID(),
+      session_id: session,
+    },
+    {
+      type: "assistant",
+      message: { content: [] } as never,
+      parent_tool_use_id: null,
+      error: "rate_limit",
+      uuid: randomUUID(),
+      session_id: session,
+    },
+    {
+      type: "result",
+      subtype: "error_during_execution",
+      duration_ms: 0,
+      duration_api_ms: 0,
+      num_turns: 1,
+      stop_reason: null,
+      total_cost_usd: 0,
+      usage: ZERO_USAGE,
+      modelUsage: {},
+      permission_denials: [],
+      is_error: true,
+      errors: ["rate limited"],
+      uuid: randomUUID(),
+      session_id: session,
+    },
+  ]);
+  const control = new ClaudeSdkControl({ harness: harnessId("claude-sdk-fake"), query });
+  try {
+    const { session: id } = await control.start({ prompt: promptFromText("one") });
+    const events = await collect(control.life(id), (seen) => kinds(seen).includes("turn-ended:1"));
+    const ended = events.find((event) => event.kind === "turn-ended");
+    expect(ended).toMatchObject({
+      kind: "turn-ended",
+      turn: 1,
+      outcome: "failed",
+      failure: { kind: "rate-limit", retryAfterMs: expect.any(Number), code: "rate_limit" },
+    });
+  } finally {
+    await control.dispose();
+  }
+});
+
+test("SDK error_max_budget_usd result produces turn-ended with quota failure", async () => {
+  const query = scriptedSdkQuery((session) => [
+    {
+      type: "result",
+      subtype: "error_max_budget_usd",
+      duration_ms: 0,
+      duration_api_ms: 0,
+      num_turns: 1,
+      stop_reason: null,
+      total_cost_usd: 5,
+      usage: ZERO_USAGE,
+      modelUsage: {},
+      permission_denials: [],
+      is_error: true,
+      errors: ["max budget exceeded"],
+      uuid: randomUUID(),
+      session_id: session,
+    },
+  ]);
+  const control = new ClaudeSdkControl({ harness: harnessId("claude-sdk-fake"), query });
+  try {
+    const { session: id } = await control.start({ prompt: promptFromText("one") });
+    const events = await collect(control.life(id), (seen) => kinds(seen).includes("turn-ended:1"));
+    const ended = events.find((event) => event.kind === "turn-ended");
+    expect(ended).toMatchObject({
+      kind: "turn-ended",
+      turn: 1,
+      outcome: "failed",
+      failure: { kind: "quota", code: "error_max_budget_usd" },
+    });
   } finally {
     await control.dispose();
   }

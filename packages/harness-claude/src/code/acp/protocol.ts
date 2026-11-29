@@ -16,7 +16,7 @@
 
 import { z } from "zod";
 
-import { ModelNameSchema, ProtocolNameSchema } from "@niwa-labs/harness";
+import { ModelNameSchema, ProtocolNameSchema, TurnFailureSchema } from "@niwa-labs/harness";
 import { Acp014 as Acp } from "@niwa-labs/acp";
 
 export { Acp };
@@ -64,6 +64,9 @@ export const CancelAskParams = z.object({ sessionId: Acp.SessionId.optional(), t
 /** What a `_niwa/session_model` notification says: the model the program runs. */
 export const SessionModelParams = z.object({ sessionId: Acp.SessionId.optional(), model: ModelNameSchema });
 
+/** What a `_niwa/turn_failure` notification says: structured SDK failure before the ACP RPC error. */
+export const TurnFailureParams = z.object({ sessionId: Acp.SessionId.optional(), failure: TurnFailureSchema });
+
 /** A request the adapter sends the client: the snapshot's own, and niwa's entry's. */
 export const ClaudeAgentRequest = z.discriminatedUnion("method", [
   ...Acp.AgentToClientRequest.options,
@@ -81,5 +84,6 @@ export const ClaudeAgentNotification = z.discriminatedUnion("method", [
   ...Acp.AgentToClientNotification.options,
   z.object({ jsonrpc: z.literal("2.0").optional(), method: z.literal("_niwa/cancel_request"), params: CancelAskParams }),
   z.object({ jsonrpc: z.literal("2.0").optional(), method: z.literal("_niwa/session_model"), params: SessionModelParams }),
+  z.object({ jsonrpc: z.literal("2.0").optional(), method: z.literal("_niwa/turn_failure"), params: TurnFailureParams }),
 ]);
 export type ClaudeAgentNotification = z.output<typeof ClaudeAgentNotification>;

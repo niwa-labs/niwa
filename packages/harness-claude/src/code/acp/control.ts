@@ -55,6 +55,7 @@ import type {
   ReverseHandler,
   Posture,
   Dispatch,
+  TurnFailure,
   TurnOutcome,
 } from "@niwa-labs/harness";
 import {
@@ -71,8 +72,9 @@ import {
 } from "@niwa-labs/harness";
 import { LIVE_PROCESS_REFUSAL, SandboxUnavailable, spawnAgent } from "@niwa-labs/sandbox";
 import type { AgentProcess } from "@niwa-labs/sandbox";
-import { AcpClient, answerText, acpVariant, readVariant } from "@niwa-labs/acp";
+import { ACP_AUTH_REQUIRED, AcpClient, acpRpcFailure, acpStopFailure, answerText, acpVariant, readVariant } from "@niwa-labs/acp";
 import type { AgentNotification, AgentRequest, RpcOutcome, UnknownVariant, Written } from "@niwa-labs/acp";
+import { claudeAccessFailure } from "../../failure.ts";
 import { claudeBlockOf, claudeEnv } from "../options.ts";
 import type { ClaudeOptions } from "../options.ts";
 import { sandboxOptionOf } from "../../confinement.ts";
@@ -407,6 +409,9 @@ class LiveSession {
 
   /** Whether a cancel was asked for and the agent has not yet confirmed it. */
   cancelled = false;
+
+  /** Structured SDK failure forwarded by the adapter before the prompt completes/rejects. */
+  pendingFailure?: TurnFailure;
 
   /** Those waiting for the running turn to be over. */
   private readonly idleWaiters: Array<() => void> = [];
@@ -848,6 +853,10 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
         session.emit({ kind: "model", model: notification.params.model });
         session.emit({ kind: "activity", at, detail: notification.method });
         return;
+      case "_niwa/turn_failure":
+        session.pendingFailure = notification.params.failure;
+        session.emit({ kind: "activity", at, detail: notification.method });
+        return;
       case "session/update":
         handleUpdate(session, notification.params.update, at);
         return;
@@ -1137,6 +1146,7 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
   /** Open a turn: the session is busy, the answer text starts empty, the turn is announced. */
   function beginTurn(session: LiveSession, turn: number): void {
     session.busy = true;
+    session.pendingFailure = undefined;
     session.text = "";
     session.segmentStarts.length = 0;
     session.segmentStarts.push(0);
@@ -1686,14 +1696,50 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
    * refused or ended it otherwise (an error, a refusal, a cancel), or it said nothing that proves
    * either (the connection went, or the cancel it was asked for went unanswered).
    */
-  function turnOutcomeOf(answered: RpcOutcome): TurnOutcome {
+  function turnOutcomeOf(answered: RpcOutcome, forwarded: TurnFailure | undefined): TurnOutcome {
     if (answered.ok) {
       const result = typeof answered.result === "object" && answered.result !== null ? (answered.result as Record<string, unknown>) : {};
       return result.stopReason === STOP_TURN ? "completed" : "failed";
     }
-    // A turn over its time whose cancel the agent confirmed ended, and not well.
-    if (answered.dispatch === "refused" || (answered.timedOut === true && answered.unconfirmed !== true)) return "failed";
+    // An unconfirmed timeout leaves the process state unknown, even when an earlier notification
+    // forwarded a turn failure before the turn hung.
+    if (answered.timedOut === true && answered.unconfirmed === true) {
+      return "unknown";
+    }
+    // A turn over its time whose cancel the agent confirmed ended, and not well;
+    // likewise when the adapter reported a concrete turn failure or auth rejection.
+    if (
+      answered.dispatch === "refused" ||
+      answered.timedOut === true ||
+      answered.code === ACP_AUTH_REQUIRED ||
+      forwarded !== undefined
+    ) {
+      return "failed";
+    }
     return "unknown";
+  }
+
+  /** Choose the most specific structured failure for a turn that ended as `"failed"`. */
+  function turnFailureOf(
+    answered: RpcOutcome,
+    forwarded: TurnFailure | undefined,
+    diagnostic: string | undefined,
+  ): TurnFailure {
+    if (answered.ok) {
+      const result = typeof answered.result === "object" && answered.result !== null
+        ? (answered.result as Record<string, unknown>)
+        : {};
+      const stopReason = typeof result.stopReason === "string" ? result.stopReason : undefined;
+      return forwarded ?? acpStopFailure(stopReason);
+    }
+    if (answered.code === ACP_AUTH_REQUIRED) {
+      return acpRpcFailure(answered);
+    }
+    const accessFailure = claudeAccessFailure(diagnostic);
+    if (accessFailure !== undefined && (forwarded === undefined || forwarded.kind === "harness")) {
+      return accessFailure;
+    }
+    return forwarded ?? acpRpcFailure(answered);
   }
 
   /** What follows the agent's answer to a prompt: the turn is over, the queue goes on. */
@@ -1707,14 +1753,19 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
     session.cancelAsking();
     const wasCancelled = session.cancelled;
     session.cancelled = false;
+    const forwarded = session.pendingFailure;
+    session.pendingFailure = undefined;
     // The answer is read before the next turn can reset the text.
     const text = finalSegment(session);
 
     session.settleIdle();
+    const outcome = turnOutcomeOf(answered, forwarded);
     const diagnostic = answered.ok ? undefined : promptAccessFailure(answered);
+    const failure = outcome === "failed" ? turnFailureOf(answered, forwarded, diagnostic) : undefined;
     session.emit({
-      kind: "turn-ended", turn, at: Date.now(), outcome: turnOutcomeOf(answered),
+      kind: "turn-ended", turn, at: Date.now(), outcome,
       ...(diagnostic === undefined ? { answer: text } : { diagnostic }),
+      ...(failure === undefined ? {} : { failure }),
     });
 
     if (!answered.ok && answered.unconfirmed === true) {

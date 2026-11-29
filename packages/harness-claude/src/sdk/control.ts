@@ -55,8 +55,12 @@ import type {
   HarnessId,
   SessionId,
   ReverseHandler,
+  TurnFailure,
 } from "@niwa-labs/harness";
 import { LIVE_PROCESS_REFUSAL, requireBox, spawnAgentNow } from "@niwa-labs/sandbox";
+
+import { claudeAssistantFailure, claudeRateLimitFailure, claudeResultFailure } from "../failure.ts";
+import type { ClaudeRateLimitSnapshot } from "../failure.ts";
 
 import { sandboxOptionOf } from "../confinement.ts";
 import { localClaude } from "../code/control.ts";
@@ -228,6 +232,9 @@ class LiveSession {
   nativeId: string;
   /** The model the program named for the session in its `system/init` message; unset until then. */
   model: ModelName | undefined;
+  /** Structured rate limit / failure captured during the current turn before `result`. */
+  rejectedRateLimit: ClaudeRateLimitSnapshot | undefined;
+  turnFailure: TurnFailure | undefined;
   /** Where the session's reverse requests go; the one who resumes it names it afresh. */
   reverse: ReverseHandler | undefined;
   /** The reverse requests waiting for an answer: aborted when the SDK stops waiting for them. */
@@ -331,6 +338,8 @@ class LiveSession {
   /** A turn begins: the session is told which. */
   #begin(turn: number): void {
     this.turn = turn;
+    this.rejectedRateLimit = undefined;
+    this.turnFailure = undefined;
     this.emit({ kind: "turn-started", turn, at: Date.now() });
   }
 
@@ -411,13 +420,18 @@ class LiveSession {
     const ran = this.running;
     this.running = false;
     this.#stopAsking();
+    const capturedFailure = this.turnFailure;
+    this.rejectedRateLimit = undefined;
+    this.turnFailure = undefined;
     if (ran) {
       const outcome = result.subtype === "success" && !result.is_error ? "completed" : "failed";
       const diagnostic = resultAccessFailure(result);
+      const failure = outcome === "failed" ? (capturedFailure ?? claudeResultFailure(result, diagnostic)) : undefined;
       this.emit({
         kind: "turn-ended", turn: this.turn, at: Date.now(), outcome,
         ...(result.subtype === "success" && diagnostic === undefined ? { answer: result.result } : {}),
         ...(diagnostic === undefined ? {} : { diagnostic }),
+        ...(failure === undefined ? {} : { failure }),
       });
     }
     for (const waiter of this.resultWaiters.splice(0)) waiter(result);
@@ -948,6 +962,12 @@ export class ClaudeSdkControl implements SessionControl {
     if (message.type === "result") {
       session.endTurn(message);
       return;
+    }
+    if (message.type === "rate_limit_event" && message.rate_limit_info.status === "rejected") {
+      session.rejectedRateLimit = message.rate_limit_info;
+      session.turnFailure = claudeRateLimitFailure(message.rate_limit_info);
+    } else if (message.type === "assistant" && message.error !== undefined) {
+      session.turnFailure = claudeAssistantFailure(message.error, session.rejectedRateLimit);
     }
     if (message.type === "system" && message.subtype === "init") {
       session.named(message.session_id);
