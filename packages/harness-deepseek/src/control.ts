@@ -1,3 +1,4 @@
+import { acpRpcFailure, acpStopFailure } from "@niwa-labs/acp";
 import type { AgentNotification, AgentRequest } from "@niwa-labs/acp";
 import {
   DEFAULT_TURN_TIMEOUT_MS,
@@ -266,11 +267,14 @@ export function deepseekControl(
           : failureText(outcome.timedOut ? "DeepSeek did not finish the turn in time" : "The ACP connection closed during prompt delivery",
             { error: outcome.error, stderr: session.wire.stderr });
       session.cancelPermissions();
+      const turnOutcome = completed ? "completed" : lost && !outcome.ok && outcome.dispatch === "uncertain" ? "unknown" : "failed";
+      const failure = turnOutcome === "failed" ? (outcome.ok ? acpStopFailure(stopReason) : acpRpcFailure(outcome)) : undefined;
       session.emit({
         kind: "turn-ended", turn: turn.number, at: Date.now(),
-        outcome: completed ? "completed" : lost && !outcome.ok && outcome.dispatch === "uncertain" ? "unknown" : "failed",
+        outcome: turnOutcome,
         ...(text || completed ? { answer: text } : {}),
         ...(completed ? {} : { diagnostic, ...(session.wire.stderr ? { stderr: session.wire.stderr } : {}) }),
+        ...(failure === undefined ? {} : { failure }),
       });
       session.active = undefined;
       const next = session.closing ? undefined : session.queue.shift();

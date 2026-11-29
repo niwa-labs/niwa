@@ -163,6 +163,18 @@ for await (const chunk of Bun.stdin.stream()) {
         active = undefined;
         continue;
       }
+      if (text.startsWith("rpc-error:")) {
+        const error = JSON.parse(text.slice("rpc-error:".length));
+        send({ jsonrpc: "2.0", id: message.id, error });
+        active = undefined;
+        continue;
+      }
+      if (text.startsWith("stop:")) {
+        const stopReason = text.slice("stop:".length);
+        send({ jsonrpc: "2.0", id: message.id, result: { stopReason } });
+        active = undefined;
+        continue;
+      }
       if (has("lose")) {
         // The connection goes without an answer: the prompt may or may not have run.
         active = undefined;
@@ -642,5 +654,46 @@ test("the effort the agent chooses for itself is refused by name", async () => {
   control = await fakeControl();
   await expect(control.start({ prompt: promptFromText(""), cwd: dir, effort: "high" })).rejects.toMatchObject({
     name: "Unsupported",
+  });
+});
+
+test.each([
+  [
+    "auth required (-32000)",
+    `rpc-error:${JSON.stringify({ code: -32000, message: "Authentication required" })}`,
+    { kind: "auth", code: "acp:-32000" },
+  ],
+  [
+    "structured 429 with retryAfterMs",
+    `rpc-error:${JSON.stringify({ code: -32603, message: "Rate limited", data: { status: 429, retryAfterMs: 1500 } })}`,
+    { kind: "rate-limit", retryAfterMs: 1500, code: "acp:-32603" },
+  ],
+  [
+    "internal error (-32603)",
+    `rpc-error:${JSON.stringify({ code: -32603, message: "Internal error" })}`,
+    { kind: "harness", code: "acp:-32603" },
+  ],
+  [
+    "stopReason max_tokens",
+    "stop:max_tokens",
+    { kind: "context-limit", code: "max_tokens" },
+  ],
+  [
+    "stopReason refusal",
+    "stop:refusal",
+    { kind: "provider", code: "refusal" },
+  ],
+] as const)("turn-ended carries structured failure for %s", async (_label, prompt, expectedFailure) => {
+  control = await fakeControl();
+  const { session } = await control.start({ prompt: promptFromText(""), cwd: dir });
+  const events = firstTurnEnded(control.life(session));
+  await control.send(session, prompt).catch(() => undefined);
+  const seen = await events;
+  const ended = seen.find((event) => event.kind === "turn-ended");
+  expect(ended).toMatchObject({
+    kind: "turn-ended",
+    turn: 1,
+    outcome: "failed",
+    failure: expectedFailure,
   });
 });
