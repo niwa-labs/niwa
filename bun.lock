@@ -380,6 +380,7 @@
         "@niwa-labs/sandbox": "workspace:*",
         "@niwa-labs/script": "workspace:*",
         "@niwa-labs/sessions": "workspace:*",
+        "@niwa-labs/signal": "workspace:*",
         "@niwa-labs/tasks": "workspace:*",
         "@niwa-labs/telegram": "workspace:*",
         "@niwa-labs/timer": "workspace:*",
@@ -498,6 +499,14 @@
         "react",
         "react-dom",
       ],
+    },
+    "packages/signal": {
+      "name": "@niwa-labs/signal",
+      "version": "0.1.0",
+      "dependencies": {
+        "@niwa-labs/core": "workspace:*",
+        "zod": "^4.6.7",
+      },
     },
     "packages/tasks": {
       "name": "@niwa-labs/tasks",
@@ -982,6 +991,8 @@
     "@niwa-labs/script": ["@niwa-labs/script@workspace:packages/script"],
 
     "@niwa-labs/sessions": ["@niwa-labs/sessions@workspace:packages/sessions"],
+
+    "@niwa-labs/signal": ["@niwa-labs/signal@workspace:packages/signal"],
 
     "@niwa-labs/tasks": ["@niwa-labs/tasks@workspace:packages/tasks"],
 

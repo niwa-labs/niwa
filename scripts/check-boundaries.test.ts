@@ -58,6 +58,12 @@ describe("check-boundaries", () => {
   test("lets zone I reach only the contracts entry of core", () => {
     const ok = pkg("@niwa-labs/harness", `import type { Json } from "@niwa-labs/core";`, { deps: { "@niwa-labs/core": "*" } });
     expect(rules([ok])).toEqual([]);
+    const signalOk = pkg("@niwa-labs/signal", `import { holds } from "@niwa-labs/core";`, { deps: { "@niwa-labs/core": "*" } });
+    expect(rules([signalOk])).toEqual([]);
+    const signalJournal = pkg("@niwa-labs/signal", `import type { Db } from "@niwa-labs/core/journal";`, {
+      deps: { "@niwa-labs/core": "*" },
+    });
+    expect(rules([signalJournal])).toEqual(["zone", "graph"]);
     const journal = pkg("@niwa-labs/harness", `import type { Db } from "@niwa-labs/core/journal";`, {
       deps: { "@niwa-labs/core": "*" },
     });

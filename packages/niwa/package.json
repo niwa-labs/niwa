@@ -42,6 +42,7 @@
     "@niwa-labs/sandbox": "workspace:*",
     "@niwa-labs/script": "workspace:*",
     "@niwa-labs/sessions": "workspace:*",
+    "@niwa-labs/signal": "workspace:*",
     "@niwa-labs/tasks": "workspace:*",
     "@niwa-labs/telegram": "workspace:*",
     "@niwa-labs/timer": "workspace:*",

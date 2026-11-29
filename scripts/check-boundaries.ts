@@ -84,6 +84,7 @@ const NIWA_CORE_GRAPH: Record<string, PackageSpec> = {
   "@niwa-labs/harness-opencode": lib(KIND_DEPS),
   "@niwa-labs/digest": lib({ "@niwa-labs/harness": "*" }),
   "@niwa-labs/sandbox": { ...lib(), entries: [".", "./profiles"] },
+  "@niwa-labs/signal": lib(CONTRACTS),
   "@niwa-labs/ui-kit": { ...lib(), entries: [".", "./theme.css"] },
   "@niwa-labs/upstream-map": { ...lib(), entries: [".", "./cli"] },
 
