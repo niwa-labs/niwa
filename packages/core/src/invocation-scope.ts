@@ -33,8 +33,15 @@ export interface InvocationScope {
   readonly writing: () => void;
 }
 
-/** The scope of the running invocation, or nothing when nothing is running. */
-export const RUNNING = new AsyncLocalStorage<InvocationScope>();
+const RUNNING_SYMBOL = Symbol.for("niwa.core.running-invocation");
+const SUSPEND_SYMBOL = Symbol.for("niwa.core.suspend-signal");
+
+const globals = globalThis as Record<PropertyKey, unknown>;
+
+/** The scope of the running invocation, shared across duplicate module instances via `Symbol.for`. */
+export const RUNNING: AsyncLocalStorage<InvocationScope> =
+  (globals[RUNNING_SYMBOL] as AsyncLocalStorage<InvocationScope> | undefined) ??
+  ((globals[RUNNING_SYMBOL] = new AsyncLocalStorage<InvocationScope>()) as AsyncLocalStorage<InvocationScope>);
 
 /** The invocation that is running right now, or nothing when the code runs outside one. */
 export function currentInvocation(): InvocationScope | undefined {
@@ -101,6 +108,7 @@ export const RANDOM_ACTION: ActionName = actionName("niwa.random");
 
 /** The invocation suspends: it waits for a record that has not arrived yet. */
 export class SuspendSignal extends Error {
+  readonly [SUSPEND_SYMBOL] = true;
   constructor() {
     super("waiting");
     this.name = "SuspendSignal";
@@ -112,8 +120,12 @@ export class SuspendSignal extends Error {
  *
  * A call that waits for a record that has not arrived yet suspends the invocation it runs in.
  * The signal is passed through the calls above it, so a module that has a call of its own can
- * tell that the wait is not a failure of its own.
+ * tell that the wait is not a failure of its own, even when loaded from a separate copy of
+ * `@niwa-labs/core` (such as an installed CLI release hosting local plugins).
  */
 export function isSuspend(error: unknown): boolean {
-  return error instanceof SuspendSignal;
+  return (
+    error instanceof SuspendSignal ||
+    (typeof error === "object" && error !== null && (error as Record<PropertyKey, unknown>)[SUSPEND_SYMBOL] === true)
+  );
 }
