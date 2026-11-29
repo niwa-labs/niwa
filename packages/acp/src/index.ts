@@ -1,3 +1,4 @@
+export { ACP_AUTH_REQUIRED, acpRpcFailure, acpStopFailure } from "./failure.ts";
 export { AcpClient } from "./client.ts";
 export type { AcpClientOptions, AgentNotification, AgentRequest, CallOptions, RequestId, RpcFrame, RpcOutcome, Written } from "./client.ts";
 export { answerText } from "./content.ts";
