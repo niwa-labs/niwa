@@ -373,6 +373,31 @@ export function persistedModeOf(home: string, native: string): string | undefine
   }
 }
 
+/**
+ * The last model ZCode actually ran an assistant message with for this session, from its database.
+ * Undefined when no assistant message has run yet or the database cannot be read.
+ */
+export function persistedModelOf(home: string, native: string): string | undefined {
+  const path = dbPathOf(home);
+  if (!existsSync(path)) return undefined;
+  let db: Database | undefined;
+  try {
+    db = open(path);
+    const rows = db.query("select data from message where session_id = ? order by sequence desc").all(native) as Array<{ data: string }>;
+    for (const row of rows) {
+      const message = readMessage(row.data);
+      if (message?.role !== "assistant") continue;
+      const model = modelOf(message);
+      if (model !== undefined) return String(model);
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  } finally {
+    db?.close();
+  }
+}
+
 export class ZcodeReading implements SessionReading {
   readonly #harness: HarnessId;
   readonly #path: string;

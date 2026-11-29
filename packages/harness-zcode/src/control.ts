@@ -70,7 +70,7 @@ import { SessionMessageSchema } from "./protocol/generated/zcode-protocol.ts";
 import type { RequestPermissionParams, RequestUserInputParams } from "./protocol/generated/zcode-protocol.ts";
 import { readNotification, readRequest, unknownDetail, unknownVariantName, ZCODE_PROTOCOL } from "./protocol/index.ts";
 import type { SessionEvent, UnknownVariant } from "./protocol/index.ts";
-import { directoryOf, persistedModeOf } from "./reading.ts";
+import { directoryOf, persistedModeOf, persistedModelOf } from "./reading.ts";
 import { INPUT_CANCELLED, readPermission, readUserInput } from "./reverse.ts";
 import { boxedStorage, installationStorage } from "./storage.ts";
 
@@ -343,6 +343,8 @@ class LiveSession {
   readonly queue: QueuedTurn[] = [];
   /** The model every send names; none when the session runs the installation's default. */
   selection: ModelSelection | undefined;
+  /** The last confirmed model emitted to watchers, so confirmed updates are emitted once. */
+  reportedModel: string | undefined;
   /** The subscription kind the server took. */
   delivery: string | undefined;
   nextId = 1;
@@ -737,9 +739,12 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
       session.emit({ kind: "activity", at: Date.now(), detail: action.detail });
       return;
     }
-    // A subagent's turn is not this session's.
+    // A subagent's turn is not this session's, but its progress is still a sign of life so the parent does not appear stuck.
     const event = notification.method === "session/event" ? notification.params : undefined;
-    if (event !== undefined && event.sessionId !== session.nativeId) return;
+    if (event !== undefined && event.sessionId !== session.nativeId) {
+      session.emit({ kind: "activity", at: Date.now(), detail: `subagent:${event.type}` });
+      return;
+    }
     const fresh = event !== undefined && event.seq > session.eventSeq;
     if (fresh) session.eventSeq = event.seq;
     if (event?.type === "turn.started") handleTurnEvent(session, { event, fresh });
@@ -921,6 +926,13 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
     session.busy = false;
     if (end.error !== undefined) session.emit({ kind: "activity", at, detail: end.error });
     // A turn that was cut or broke did not complete.
+    if (end.outcome === "completed" && home !== undefined && session.nativeId !== "") {
+      const confirmed = persistedModelOf(home, session.nativeId);
+      if (confirmed !== undefined && confirmed !== session.reportedModel) {
+        session.reportedModel = confirmed;
+        session.emit({ kind: "model", model: modelName(confirmed) });
+      }
+    }
     const messageId = session.nativeTurnStart?.messageId;
     session.emit({
       kind: "turn-ended", turn: session.turn, at, outcome: end.outcome === "completed" ? "completed" : "failed", answer: end.response,
@@ -1337,8 +1349,20 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
    */
   function reportModel(session: LiveSession, asked: string | undefined, reported: ModelRef | undefined): void {
     if ((asked === undefined || asked === "") && reported !== undefined) {
-      session.emit({ kind: "model", model: modelName(`${reported.providerId}/${reported.modelId}`) });
+      const full = `${reported.providerId}/${reported.modelId}`;
+      session.reportedModel = full;
+      session.emit({ kind: "model", model: modelName(full) });
     }
+  }
+
+  function dynamicWorkflowOf(blocks: StartOptions["blocks"]): Record<string, unknown> {
+    const raw = blocks?.["zcode"];
+    if (typeof raw !== "object" || raw === null) return {};
+    const value = (raw as { dynamicWorkflow?: unknown }).dynamicWorkflow;
+    if (value === true) return { dynamicWorkflowEnabled: true, dynamicWorkflowMode: "alwaysOn" };
+    if (value === false) return { dynamicWorkflowEnabled: false };
+    if (value === "alwaysOn" || value === "onDemand") return { dynamicWorkflowEnabled: true, dynamicWorkflowMode: value };
+    return {};
   }
 
   /**
@@ -1412,7 +1436,12 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
     session.surface = JSON.stringify(surface);
     session.launch = launch;
     try {
-      const resumed = await call(session, "session/resume", { sessionId: id.native, ...wire(cwd), ...surface });
+      const resumed = await call(session, "session/resume", {
+        sessionId: id.native,
+        ...wire(cwd),
+        ...surface,
+        ...dynamicWorkflowOf(resumeOptions?.blocks),
+      });
       if (!resumed.ok) throw unavailable("resume", resumed.error ?? "the CLI did not resume the session");
       // ZCode restores the mode of a resumed session itself, from its last assistant message (the
       // project's default when it has none), and a resume names none: a session that comes back in
@@ -1431,7 +1460,9 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
         }
       }
       session.nativeId = id.native;
-      const asked = resumeOptions?.model ?? options.model;
+      const persisted = resumeOptions?.model === undefined && home !== undefined ? persistedModelOf(home, id.native) : undefined;
+      if (persisted !== undefined) session.reportedModel = persisted;
+      const asked = resumeOptions?.model ?? persisted ?? options.model;
       const reported = modelRefOf(asRecord(asRecord(resumed.result)["session"])["model"]);
       // A process that replaces a held one keeps the model and the effort of the session it replaces.
       session.selection = held !== undefined && resumeOptions?.model === undefined ? held.selection : selectionOf(asked, options.effort, reported);
@@ -1474,6 +1505,7 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
           // The mode is always named: left out, the session would take the one the user's or the project's config sets.
           mode: SESSION_MODES[mode],
           ...surface,
+          ...dynamicWorkflowOf(startOptions.blocks),
         });
         if (!created.ok) throw unavailable("start", created.error ?? "the CLI did not create a session");
         const snapshot = asRecord(asRecord(created.result)["session"]);

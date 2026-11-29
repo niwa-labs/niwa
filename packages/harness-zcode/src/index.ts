@@ -9,8 +9,9 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { ADMITTED, NO_INSERT, NoOptions, UNSUPPORTED, VERIFIED, defineHarnessKind, kindOptions } from "@niwa-labs/harness";
+import { ADMITTED, NO_INSERT, UNSUPPORTED, VERIFIED, defineHarnessKind, kindOptions } from "@niwa-labs/harness";
 import type { HarnessBinding, InstanceOptions, KindCapabilities, SideCapabilities } from "@niwa-labs/harness";
+import { z } from "zod";
 
 import { ZCODE_LAUNCH, zcodeControl } from "./control.ts";
 import type { ZcodeControlOptions } from "./control.ts";
@@ -60,8 +61,14 @@ export const ZCODE_CAPABILITIES: KindCapabilities = {
   insert: NO_INSERT,
 };
 
-/** The block a ZCode session takes at its start: `zcode`, with no option of its own yet. */
-export const ZCODE_OPTIONS = kindOptions("zcode", NoOptions);
+/** The options accepted in a `zcode` block at session start and resume. */
+export const ZcodeOptionsSchema = z.strictObject({
+  /** Enable ZCode's built-in dynamic workflow tools (`create_workflow`, etc.) on this session. */
+  dynamicWorkflow: z.union([z.boolean(), z.enum(["alwaysOn", "onDemand"])]).optional(),
+});
+
+/** The block a ZCode session takes at its start: `zcode`. */
+export const ZCODE_OPTIONS = kindOptions("zcode", ZcodeOptionsSchema);
 
 /** How a ZCode installation is found: the program that runs it, and the directory it keeps its sessions in. */
 const ZCODE_DETECTION = {

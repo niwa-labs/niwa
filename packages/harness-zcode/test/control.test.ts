@@ -1097,3 +1097,51 @@ test("zcode passes the control conformance suite", async () => {
   expect(report.results.filter((result) => !result.passed).map((result) => `${result.name}: ${result.detail ?? ""}`)).toEqual([]);
   expect(report.results.length).toBeGreaterThan(15);
 });
+
+test("zcode options block forwards dynamicWorkflow on session/create and session/resume", async () => {
+  const c = control();
+  const { session } = await c.start({
+    prompt: promptFromText(""),
+    cwd: dir,
+    blocks: { zcode: { dynamicWorkflow: true } },
+  });
+  expect((await requestsOf("session/create"))[0]).toMatchObject({
+    dynamicWorkflowEnabled: true,
+    dynamicWorkflowMode: "alwaysOn",
+  });
+  await c.dispose();
+
+  const c2 = control();
+  await c2.resume(session, { cwd: dir, blocks: { zcode: { dynamicWorkflow: "onDemand" } } });
+  expect((await requestsOf("session/resume"))[0]).toMatchObject({
+    dynamicWorkflowEnabled: true,
+    dynamicWorkflowMode: "onDemand",
+  });
+  await c2.dispose();
+});
+
+test("cold resume restores the last confirmed assistant model from ZCode's database instead of falling back to installation default", async () => {
+  const home = join(dir, "home-model");
+  await mkdir(join(home, "cli", "db"), { recursive: true });
+  const db = createDatabase(dbPathOf(home));
+  const msg = assistant("m2", "hello");
+  writeSession(
+    db,
+    "sess_minimax",
+    [user("m1", "hi"), { ...msg, data: { ...msg.data, providerId: "minimax", modelId: "MiniMax-M3.1-Flash" } }],
+    { directory: dir },
+  );
+  db.close();
+
+  const c = control({ home, model: "niwa-zai-coding-plan/GLM-5.4" });
+  const id = sessionId(harnessId("zcode-fake"), "sess_minimax");
+  await c.resume(id, { cwd: dir });
+  const ended = turnsEnded(c, id);
+  await c.send(id, "follow up");
+  await ended;
+  expect((await requestsOf("session/send"))[0]?.["modelSelection"]).toEqual({
+    providerId: "minimax",
+    modelId: "MiniMax-M3.1-Flash",
+  });
+  await c.dispose();
+});
