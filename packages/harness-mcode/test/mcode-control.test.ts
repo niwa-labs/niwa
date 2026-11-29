@@ -588,16 +588,23 @@ test.each(["fail-native", "detach"])("Ncode %s failure reaches the journal throu
       await writeFile(join(dir, "release"), "");
     }
     expect(await host.call(actionName("session.turn-wait"), { ...handle, timeoutMs: 5000 }))
-      .toEqual({ status: "ended", how: "failed", diagnostic: reason });
+      .toEqual({ status: "ended", how: "failed", diagnostic: reason, failure: { kind: "harness", code: "turn_failed" } });
     await expect(host.call(actionName("session.ask"), {
       session, prompt, schema: { type: "string" },
     })).rejects.toThrow(reason);
     await eventually(async () => (await host.records.read()).filter((row) => row.type === "session.turn-ended").length === 2);
     const records = await host.records.read();
     expect(records.filter((row) => row.type === "session.turn-ended").map((row) => row.data))
-      .toEqual([1, 2].map((turn) => ({ session: ref, turn, how: "failed", diagnostic: reason, manifest: expect.any(String) })));
+      .toEqual([1, 2].map((turn) => ({
+        session: ref,
+        turn,
+        how: "failed",
+        diagnostic: reason,
+        failure: { kind: "harness", code: "turn_failed" },
+        manifest: expect.any(String),
+      })));
     expect(records.filter((row) => row.type === "session.turn-result").map((row) => row.data))
-      .toEqual([{ session: ref, turn: 1, how: "failed", diagnostic: reason }]);
+      .toEqual([{ session: ref, turn: 1, how: "failed", diagnostic: reason, failure: { kind: "harness", code: "turn_failed" } }]);
 
     if (prompt === "detach") {
       const prompts = (await readFile(join(dir, "prompts.log"), "utf8")).trim().split("\n");
@@ -687,10 +694,10 @@ test("structured Ncode ask rejects a token limit even with schema-valid text", a
 });
 
 test.each([
-  [{ stopReason: "max_tokens" }, "ACP stopped the turn: max_tokens"],
-  [{ stopReason: "invalid fixture" }, "ACP returned no recognized stop reason"],
-  [{ error: { code: -32603, message: "private fixture payload" } }, "ACP rejected the prompt (RPC code -32603)"],
-])("a failed Ncode turn exposes only a safe diagnostic (%p)", async (response, diagnostic) => {
+  [{ stopReason: "max_tokens" }, "ACP stopped the turn: max_tokens", { kind: "context-limit", code: "max_tokens" }],
+  [{ stopReason: "invalid fixture" }, "ACP returned no recognized stop reason", { kind: "harness", code: "unknown" }],
+  [{ error: { code: -32603, message: "private fixture payload" } }, "ACP rejected the prompt (RPC code -32603)", { kind: "harness", code: "acp:-32603" }],
+])("a failed Ncode turn exposes only a safe diagnostic (%p)", async (response, diagnostic, failure) => {
   control = await fakeControl({ lineage: "fork" });
   await writeFile(join(dir, "structured-scenario"), JSON.stringify({
     ...response, updates: [["partial answer", "partial"]],
@@ -699,7 +706,103 @@ test.each([
   const ended = firstTurnEnded(control.life(session));
   await control.send(session, "run a turn");
   expect((await ended).at(-1)).toEqual({
-    kind: "turn-ended", turn: 1, at: expect.any(Number), outcome: "failed", diagnostic,
+    kind: "turn-ended", turn: 1, at: expect.any(Number), outcome: "failed", diagnostic, failure,
+  });
+});
+
+test.each([
+  [{ error: { code: -32603, message: "Internal error" } }, "ACP rejected the prompt (RPC code -32603)"],
+  [{ stopReason: "cancelled" }, "ACP stopped the turn: cancelled"],
+])("Ncode subscription exhausted informational chunk marks failed turn (%p) as rate-limit", async (response, diagnostic) => {
+  control = await fakeControl({ lineage: "fork" });
+  await writeFile(join(dir, "structured-scenario"), JSON.stringify({
+    ...response,
+    updates: [
+      ["Subscription exhausted", "svc-1", "agent_message_chunk", "fake-1", { informational: true, subscriptionStatus: "exhausted" }],
+    ],
+  }));
+  const { session } = await control.start({ prompt: promptFromText(""), cwd: dir });
+  const ended = firstTurnEnded(control.life(session));
+  await control.send(session, "run a turn");
+  expect((await ended).at(-1)).toEqual({
+    kind: "turn-ended",
+    turn: 1,
+    at: expect.any(Number),
+    outcome: "failed",
+    diagnostic,
+    failure: { kind: "rate-limit", code: "subscription_exhausted" },
+  });
+});
+
+test("Ncode subscription recovered clears the exhausted flag for subsequent failed turns", async () => {
+  control = await fakeControl({ lineage: "fork" });
+  await writeFile(join(dir, "structured-scenario"), JSON.stringify({
+    updates: [
+      ["Subscription exhausted", "svc-1", "agent_message_chunk", "fake-1", { informational: true, subscriptionStatus: "exhausted" }],
+      ["Subscription recovered", "svc-2", "agent_message_chunk", "fake-1", { informational: true, subscriptionStatus: "recovered" }],
+    ],
+    error: { code: -32603, message: "Internal error" },
+  }));
+  const { session } = await control.start({ prompt: promptFromText(""), cwd: dir });
+  const firstEnded = firstTurnEnded(control.life(session));
+  await control.send(session, "first");
+  expect((await firstEnded).at(-1)).toEqual({
+    kind: "turn-ended",
+    turn: 1,
+    at: expect.any(Number),
+    outcome: "failed",
+    diagnostic: "ACP rejected the prompt (RPC code -32603)",
+    failure: { kind: "harness", code: "acp:-32603" },
+  });
+
+  // Also ensure an exhausted turn does not leak across to a later failed turn.
+  await writeFile(join(dir, "structured-scenario"), JSON.stringify({
+    updates: [
+      ["Subscription exhausted", "svc-3", "agent_message_chunk", "fake-1", { informational: true, subscriptionStatus: "exhausted" }],
+    ],
+    stopReason: "cancelled",
+  }));
+  const secondEnded = firstTurnEnded(control.life(session));
+  await control.send(session, "second");
+  expect((await secondEnded).at(-1)).toMatchObject({
+    kind: "turn-ended",
+    turn: 2,
+    outcome: "failed",
+    failure: { kind: "rate-limit", code: "subscription_exhausted" },
+  });
+
+  await writeFile(join(dir, "structured-scenario"), JSON.stringify({
+    updates: [],
+    error: { code: -32603, message: "Internal error" },
+  }));
+  const thirdEnded = firstTurnEnded(control.life(session));
+  await control.send(session, "third");
+  expect((await thirdEnded).at(-1)).toMatchObject({
+    kind: "turn-ended",
+    turn: 3,
+    outcome: "failed",
+    failure: { kind: "harness", code: "acp:-32603" },
+  });
+});
+
+test("Ncode ACP -32000 (ACP_AUTH_REQUIRED) emits auth failure even if subscription was exhausted", async () => {
+  control = await fakeControl({ lineage: "fork" });
+  await writeFile(join(dir, "structured-scenario"), JSON.stringify({
+    updates: [
+      ["Subscription exhausted", "svc-1", "agent_message_chunk", "fake-1", { informational: true, subscriptionStatus: "exhausted" }],
+    ],
+    error: { code: -32000, message: "Authentication required" },
+  }));
+  const { session } = await control.start({ prompt: promptFromText(""), cwd: dir });
+  const ended = firstTurnEnded(control.life(session));
+  await control.send(session, "run a turn");
+  expect((await ended).at(-1)).toEqual({
+    kind: "turn-ended",
+    turn: 1,
+    at: expect.any(Number),
+    outcome: "failed",
+    diagnostic: "ACP rejected the prompt (RPC code -32000)",
+    failure: { kind: "auth", code: "acp:-32000" },
   });
 });
 

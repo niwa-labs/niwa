@@ -39,6 +39,7 @@ import {
   unknownVariantSigns,
   HarnessIdSchema,
   sessionId as makeSessionId,
+  turnFailure,
 } from "@niwa-labs/harness";
 import type {
   Dispatch,
@@ -59,6 +60,7 @@ import type {
   StartOptions,
   StartedSession,
   ToolsMode,
+  TurnFailure,
   TurnOutcome,
   VisibleActions,
   SessionId,
@@ -67,7 +69,7 @@ import type {
 import { LIVE_PROCESS_REFUSAL, spawnAgent } from "@niwa-labs/sandbox";
 import type { AgentProcess } from "@niwa-labs/sandbox";
 
-import { AcpClient, acpVariant, readVariant } from "@niwa-labs/acp";
+import { ACP_AUTH_REQUIRED, AcpClient, acpRpcFailure, acpStopFailure, acpVariant, readVariant } from "@niwa-labs/acp";
 import type { AgentNotification, AgentRequest, RequestId, RpcOutcome, UnknownVariant } from "@niwa-labs/acp";
 
 import {
@@ -421,6 +423,7 @@ class AcpSession {
   statusable = false;
   nativeTurnId: string | undefined;
   recoveringNativeTurn = false;
+  subscriptionExhausted = false;
   recoverDetached: ((turn: number, nativeTurnId: string) => void) | undefined;
   /** Whether the child is gone. */
   ended = false;
@@ -583,6 +586,7 @@ class AcpSession {
     this.current = turn;
     this.nativeTurnId = this.recoverDetached ? randomUUID() : undefined;
     this.recoveringNativeTurn = false;
+    this.subscriptionExhausted = false;
     this.running = true;
     this.overdue = undefined;
     this.text = "";
@@ -601,13 +605,34 @@ class AcpSession {
     });
   }
 
+  /** Prefer the Ncode subscription-exhausted rate-limit mark when the turn later fails. */
+  resolveFailure(fallback: TurnFailure): TurnFailure {
+    return this.subscriptionExhausted
+      ? turnFailure("rate-limit", { code: "subscription_exhausted" })
+      : fallback;
+  }
+
   /** The turn is over, however it ended: say how, and release those who wait for the idle. */
-  private settle(outcome: TurnOutcome, details: { answer?: string; diagnostic?: string }, held?: string): void {
+  private settle(
+    outcome: TurnOutcome,
+    details: { answer?: string; diagnostic?: string; failure?: TurnFailure },
+    held?: string,
+  ): void {
     this.running = false;
     this.held = held;
+    const failure = outcome === "failed" ? (details.failure ?? this.resolveFailure(turnFailure("harness"))) : undefined;
+    this.subscriptionExhausted = false;
     // The turn is over: nothing it asked is waited for any more.
     this.cancelAsking();
-    this.emit({ kind: "turn-ended", turn: this.current, at: Date.now(), outcome, ...details });
+    const { failure: _ignored, ...rest } = details;
+    this.emit({
+      kind: "turn-ended",
+      turn: this.current,
+      at: Date.now(),
+      outcome,
+      ...rest,
+      ...(failure === undefined ? {} : { failure }),
+    });
     for (const waiter of this.idleWaiters.splice(0)) waiter();
   }
 
@@ -621,6 +646,7 @@ class AcpSession {
         diagnostic: result.stopReason === "unknown"
           ? "ACP returned no recognized stop reason"
           : `ACP stopped the turn: ${result.stopReason}`,
+        failure: this.resolveFailure(acpStopFailure(result.stopReason)),
       });
     }
     const waiters = this.turnWaiters;
@@ -633,10 +659,16 @@ class AcpSession {
    * The turn did not end with an answer: the agent refused the prompt, or it ran out of time. It
    * failed, unless nobody can tell what became of it.
    */
-  failTurn(reason: Error, diagnostic: string, outcome: TurnOutcome = "failed", held?: string): void {
+  failTurn(
+    reason: Error,
+    diagnostic: string,
+    outcome: TurnOutcome = "failed",
+    held?: string,
+    failure?: TurnFailure,
+  ): void {
     this.emit({ kind: "activity", at: Date.now(), detail: `the turn failed: ${reason.message}` });
     if (held !== undefined) this.dropQueue(held);
-    this.settle(outcome, { diagnostic }, held);
+    this.settle(outcome, { diagnostic, ...(failure === undefined ? {} : { failure }) }, held);
     const waiters = this.turnWaiters;
     this.turnWaiters = undefined;
     waiters?.reject(reason);
@@ -709,7 +741,7 @@ class AcpSession {
             this.follow(this.current, cancelledAt);
             return;
           }
-          this.failTurn(overdue, "The turn timed out");
+          this.failTurn(overdue, "The turn timed out", "failed", undefined, turnFailure("harness", { code: "timeout" }));
         }, this.cancelGraceMs);
       }, this.turnTimeoutMs);
       const waiters: TurnWaiters = {
@@ -783,7 +815,13 @@ class AcpSession {
         const failure = NativeTurnFailure.safeParse(data);
         if (failure.success && failure.data.turnId === this.nativeTurnId) {
           const diagnostic = failure.data.reason ?? "Ncode recorded the turn as failed";
-          this.failTurn(new Error(diagnostic), diagnostic);
+          this.failTurn(
+            new Error(diagnostic),
+            diagnostic,
+            "failed",
+            undefined,
+            this.resolveFailure(turnFailure("harness", { code: "turn_failed" })),
+          );
           return;
         }
       }
@@ -794,12 +832,14 @@ class AcpSession {
       const diagnostic = outcome.code !== undefined
         ? `ACP rejected the prompt (RPC code ${outcome.code})`
         : outcome.timedOut ? "ACP did not answer the prompt in time" : "ACP could not deliver the prompt";
-      this.failTurn(reason, diagnostic);
+      const rpcFailure = acpRpcFailure(outcome);
+      const failure = outcome.code === ACP_AUTH_REQUIRED ? rpcFailure : this.resolveFailure(rpcFailure);
+      this.failTurn(reason, diagnostic, "failed", undefined, failure);
       return;
     }
     if (this.overdue !== undefined) {
       // The answer to a prompt that was cancelled for its time: the turn is over now, and it failed.
-      this.failTurn(this.overdue, "The turn timed out");
+      this.failTurn(this.overdue, "The turn timed out", "failed", undefined, turnFailure("harness", { code: "timeout" }));
       return;
     }
     const result = isRecord(outcome.result) ? outcome.result : {};
@@ -1011,6 +1051,10 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
 
   /** One `session/update`, with what the fork marked it with (nothing, for upstream). */
   function handleUpdate(session: AcpSession, update: Acp.SessionUpdate, marks: NcodeUpdateMarks, at: number): void {
+    if (marks.subscription !== undefined) {
+      if (marks.subscription.status === "exhausted") session.subscriptionExhausted = true;
+      else if (marks.subscription.status === "recovered") session.subscriptionExhausted = false;
+    }
     switch (update.sessionUpdate) {
       case "agent_message_chunk":
         // Service speech rides the same channel as the answer: it must never end up in the
@@ -1647,9 +1691,16 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       }
       if (!current()) return;
       if (result?.status === "completed") {
-        if (session.overdue !== undefined) session.failTurn(session.overdue, "The turn timed out");
-        else if (result.answer === null) {
-          session.failTurn(new Error("Ncode recorded no final answer"), "Ncode recorded no final answer");
+        if (session.overdue !== undefined) {
+          session.failTurn(session.overdue, "The turn timed out", "failed", undefined, turnFailure("harness", { code: "timeout" }));
+        } else if (result.answer === null) {
+          session.failTurn(
+            new Error("Ncode recorded no final answer"),
+            "Ncode recorded no final answer",
+            "failed",
+            undefined,
+            session.resolveFailure(turnFailure("harness", { code: "missing_answer" })),
+          );
         } else {
           session.endTurn({ stopReason: STOP_TURN, text: result.answer, chunks: 1, messages: 1 });
         }
@@ -1658,7 +1709,13 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       if (result?.status === "failed" || result?.status === "aborted") {
         const reason = (result.status === "failed" ? result.reason : undefined)
           ?? `Ncode recorded the turn as ${result.status}`;
-        session.failTurn(new Error(reason), reason);
+        session.failTurn(
+          new Error(reason),
+          reason,
+          "failed",
+          undefined,
+          session.resolveFailure(turnFailure("harness", { code: result.status === "aborted" ? "aborted" : "turn_failed" })),
+        );
         return;
       }
       if (Date.now() >= deadline) {
@@ -1705,7 +1762,15 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       // either ("local_session_busy").
       if (status.activeTurn === null) {
         // A turn that was cancelled for its time was not answered: it is over, and it failed.
-        if (cancelled !== undefined) session.failTurn(new Error("the turn did not end in time"), "The turn timed out");
+        if (cancelled !== undefined) {
+          session.failTurn(
+            new Error("the turn did not end in time"),
+            "The turn timed out",
+            "failed",
+            undefined,
+            turnFailure("harness", { code: "timeout" }),
+          );
+        }
         else session.endTurn({ stopReason: STOP_TURN, text: "", chunks: 0, messages: 0 });
         return;
       }
@@ -1758,7 +1823,13 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       // The input took the line and failed it: the message did not go out, and the turn it began never ran.
       const reason = error instanceof Error ? error.message : String(error);
       if (session.running && session.current === turn) {
-        session.failTurn(new Error(`the prompt could not be written: ${reason}`), "ACP could not write the prompt");
+        session.failTurn(
+          new Error(`the prompt could not be written: ${reason}`),
+          "ACP could not write the prompt",
+          "failed",
+          undefined,
+          turnFailure("harness", { code: "transport" }),
+        );
       }
       throw new InputNotSent(harnessId, "send", reason);
     }

@@ -162,10 +162,14 @@ export const NcodeSessionUpdate = z
   .brand<"NcodeSessionUpdate">();
 export type NcodeSessionUpdate = z.output<typeof NcodeSessionUpdate>;
 
-/** What the fork adds to an update: whether it is service speech, and the decision on a tool call. */
+/** What the fork adds to an update: whether it is service speech, the decision on a tool call, and subscription retry state. */
 export interface NcodeUpdateMarks {
   readonly informational: boolean;
   readonly permission: NcodePermissionMark | undefined;
+  readonly subscription?: {
+    readonly status: "waiting" | "recovered" | "exhausted" | "cancelled";
+    readonly nextRetryAtMs?: number;
+  };
 }
 
 /** The fork's marks on an update upstream's reading already accepted. */
@@ -173,7 +177,18 @@ export function ncodeMarks(update: Acp.SessionUpdate): NcodeUpdateMarks {
   const fork = NcodeSessionUpdate.parse(update);
   switch (fork.sessionUpdate) {
     case "agent_message_chunk":
-      return { informational: fork._meta?.informational === true, permission: undefined };
+      return {
+        informational: fork._meta?.informational === true,
+        permission: undefined,
+        ...(fork._meta?.subscriptionStatus === undefined
+          ? {}
+          : {
+              subscription: {
+                status: fork._meta.subscriptionStatus,
+                ...(fork._meta.nextRetryAtMs === undefined ? {} : { nextRetryAtMs: fork._meta.nextRetryAtMs }),
+              },
+            }),
+      };
     case "tool_call":
     case "tool_call_update":
       return { informational: false, permission: fork._meta?.["minimax-code/permission"] };
