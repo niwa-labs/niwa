@@ -728,6 +728,8 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
     const result = { ...end, response: session.answer, messages: session.turnMessages };
     session.emit({
       kind: "turn-ended", turn: session.turn, at, outcome: end.outcome, answer: result.response,
+      ...(end.outcome === "failed" && end.error !== undefined ? { diagnostic: end.error } : {}),
+      ...(end.outcome === "failed" && end.failure !== undefined ? { failure: end.failure } : {}),
       ...(result.messages.length === 0 ? {} : { readAnswer: () => readTurnAnswer(session, result) }),
     });
     session.settleTurn(result);

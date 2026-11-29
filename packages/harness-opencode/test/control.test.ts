@@ -354,6 +354,31 @@ test("a turn ends as completed when the execution succeeded, and as failed when 
   expect(signs.some((event) => event.kind === "activity" && event.detail?.includes("model exploded"))).toBe(true);
 });
 
+test("a failed execution event emits turn-ended with structured failure metadata", async () => {
+  const c = control();
+  const { session } = await c.start({ prompt: promptFromText("slow"), cwd: cwd() });
+  const ended = turnsEnded(c, session);
+  await push({
+    type: "session.execution.failed",
+    data: {
+      sessionID: session.native,
+      error: {
+        type: "provider.rate-limit",
+        message: "rate limited",
+        status: 429,
+        retryAfterMs: 1200,
+      },
+    },
+  });
+  const signs = await ended;
+  expect(signs.find((event) => event.kind === "turn-ended")).toMatchObject({
+    kind: "turn-ended",
+    outcome: "failed",
+    diagnostic: "provider.rate-limit: rate limited",
+    failure: { kind: "rate-limit", retryAfterMs: 1200, code: "provider.rate-limit" },
+  });
+});
+
 test("a permission goes to the reverse handler, whose answer is replied; niwa never says always", async () => {
   const questions: string[] = [];
   const answering = (flavor: "allow_once" | "reject_once"): ReverseHandler => async (_session, request) => {

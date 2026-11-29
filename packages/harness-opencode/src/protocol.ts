@@ -10,8 +10,8 @@
  * turn in flight, not signs a driver needs; the ended events say what they came to.
  */
 
-import { ProtocolNameSchema } from "@niwa-labs/harness";
-import type { ProtocolName } from "@niwa-labs/harness";
+import { ProtocolNameSchema, classifyHttpStatus, turnFailure } from "@niwa-labs/harness";
+import type { ProtocolName, TurnFailure } from "@niwa-labs/harness";
 import type { EventSubscribeOutput, FormCreated, PermissionAsked, SessionStructuredError, V2EventRpc } from "@opencode/client";
 
 /** The wire protocol of an opencode session, in niwa's own words. */
@@ -29,6 +29,7 @@ export interface TurnEnd {
   readonly outcome: "completed" | "failed";
   /** Why a failed turn failed, in the server's own words. */
   readonly error?: string;
+  readonly failure?: TurnFailure;
 }
 
 /** The names of a session's tool calls, learned from the events that name them. */
@@ -66,6 +67,43 @@ function errorOf(error: SessionStructuredError | undefined, fallback: string): s
   return error.message === "" ? `${error.type} (no message)` : `${error.type}: ${error.message}`;
 }
 
+const OPENCODE_QUOTA_TYPES = new Set([
+  "provider.quota",
+  "provider.budget-limit",
+  "provider.model-budget-limit",
+  "provider.free-limit",
+  "provider.go-limit",
+  "provider.chatgpt-limit",
+]);
+
+/** Translate OpenCode's SessionStructuredError into a structured TurnFailure. */
+export function opencodeTurnFailure(error: SessionStructuredError | undefined): TurnFailure {
+  if (error === undefined) return turnFailure("harness");
+  if (error.type === "provider.rate-limit") {
+    return turnFailure("rate-limit", { retryAfterMs: error.retryAfterMs, code: error.type });
+  }
+  // OpenCode Zen emits typed quota errors with HTTP 429; match explicit quota types before status 429.
+  if (OPENCODE_QUOTA_TYPES.has(error.type)) {
+    return turnFailure("quota", { code: error.type });
+  }
+  if (error.type === "provider.auth") {
+    return turnFailure("auth", { code: error.type });
+  }
+  if (error.type === "provider.overloaded") {
+    return turnFailure("overloaded", { retryAfterMs: error.retryAfterMs, code: error.type });
+  }
+  if (error.type === "provider.internal" && (error.status === 503 || error.status === 529)) {
+    return turnFailure("overloaded", { retryAfterMs: error.retryAfterMs, code: error.type });
+  }
+  if (error.type.startsWith("provider.")) {
+    if (error.status !== undefined) {
+      return classifyHttpStatus(error.status, { retryAfterMs: error.retryAfterMs, code: error.type }) ?? turnFailure("provider", { code: error.type });
+    }
+    return turnFailure("provider", { code: error.type });
+  }
+  return turnFailure("harness", { code: error.type });
+}
+
 /** What one event of the server comes to. `names` is the session's tool-call names, read and written. */
 export function eventAction(ev: ServerEvent, names: ToolNames): EventAction {
   switch (ev.type) {
@@ -73,10 +111,16 @@ export function eventAction(ev: ServerEvent, names: ToolNames): EventAction {
     case "session.execution.succeeded":
       return { do: "end-turn", end: { outcome: "completed" } };
     case "session.execution.failed":
-      return { do: "end-turn", end: { outcome: "failed", error: errorOf(ev.data.error, "the turn failed") } };
+      return {
+        do: "end-turn",
+        end: { outcome: "failed", error: errorOf(ev.data.error, "the turn failed"), failure: opencodeTurnFailure(ev.data.error) },
+      };
     case "session.execution.interrupted":
       // A stopped turn did not complete: whoever waited for its answer must hear that it was cut.
-      return { do: "end-turn", end: { outcome: "failed", error: `the turn was interrupted (${ev.data.reason})` } };
+      return {
+        do: "end-turn",
+        end: { outcome: "failed", error: `the turn was interrupted (${ev.data.reason})`, failure: turnFailure("harness", { code: `interrupted:${ev.data.reason}` }) },
+      };
     case "session.execution.started":
       return { do: "start-busy" };
 
