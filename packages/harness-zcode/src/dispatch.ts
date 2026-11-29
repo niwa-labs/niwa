@@ -6,6 +6,7 @@
  */
 
 import { assertNever } from "@niwa-labs/core";
+import { turnFailure } from "@niwa-labs/harness";
 import type { TurnFailure } from "@niwa-labs/harness";
 import { z } from "zod";
 
@@ -31,21 +32,66 @@ const ErrorDetails = z.object({
     providerErrorCode: z.string().optional(),
     retryable: z.boolean().optional(),
   }).optional(),
-  data: z.object({ retryAfterMs: z.number().int().nonnegative().optional() }).optional().catch(undefined),
+  data: z.object({ retryAfterMs: z.number().nonnegative().optional() }).optional().catch(undefined),
 });
 
 /** Translate ZCode's provider attribution and Z.AI model error codes. */
 export function zcodeTurnFailure(error: unknown): TurnFailure {
   const parsed = ErrorDetails.safeParse(error);
-  if (!parsed.success) return { kind: "harness" };
-  const { attribution, code, type, retryable, data } = parsed.data;
-  const rateLimit = attribution?.statusCode === 429 || attribution?.reason === "rate_limited"
-    || code === "model_rate_limited" || type === "model_rate_limited"
-    || ["1302", "1303", "1305"].includes(attribution?.providerErrorCode ?? code ?? "");
-  if (rateLimit && (attribution?.retryable ?? retryable) !== false) {
-    return { kind: "rate-limit", ...(data?.retryAfterMs === undefined ? {} : { retryAfterMs: data.retryAfterMs }) };
+  if (!parsed.success) return turnFailure("harness");
+  const { attribution, code, type, retryable: retryableField, data } = parsed.data;
+  const retryable = attribution?.retryable ?? retryableField;
+  const machineCode =
+    attribution?.providerErrorCode ??
+    attribution?.reason ??
+    (code !== undefined && code !== "execution" ? code : undefined) ??
+    (attribution?.statusCode !== undefined ? `http:${attribution.statusCode}` : undefined);
+
+  if (
+    attribution?.providerErrorCode === "1261" ||
+    attribution?.reason === "context_length_exceeded" ||
+    code === "context_length_exceeded"
+  ) {
+    return turnFailure("context-limit", { code: machineCode });
   }
-  return { kind: rateLimit || attribution?.source === "provider" ? "provider" : "harness" };
+  if (
+    attribution?.statusCode === 402 ||
+    attribution?.reason === "quota_exceeded" ||
+    attribution?.reason === "billing_error" ||
+    code === "insufficient_quota"
+  ) {
+    return turnFailure("quota", { code: machineCode });
+  }
+  if (
+    attribution?.statusCode === 401 ||
+    attribution?.statusCode === 403 ||
+    attribution?.reason === "authentication" ||
+    attribution?.reason === "unauthorized" ||
+    code === "authentication_error"
+  ) {
+    return turnFailure("auth", { code: machineCode });
+  }
+  const rateLimit =
+    attribution?.statusCode === 429 ||
+    attribution?.reason === "rate_limited" ||
+    code === "model_rate_limited" ||
+    type === "model_rate_limited" ||
+    ["1302", "1303", "1305"].includes(attribution?.providerErrorCode ?? code ?? "");
+  if (rateLimit) {
+    return retryable !== false
+      ? turnFailure("rate-limit", { retryAfterMs: data?.retryAfterMs, code: machineCode })
+      : turnFailure("provider", { code: machineCode });
+  }
+  if (
+    (attribution?.statusCode === 503 || attribution?.statusCode === 529 || attribution?.reason === "overloaded") &&
+    retryable !== false
+  ) {
+    return turnFailure("overloaded", { retryAfterMs: data?.retryAfterMs, code: machineCode });
+  }
+  if (attribution?.source === "provider" || attribution?.statusCode !== undefined) {
+    return turnFailure("provider", { code: machineCode });
+  }
+  return turnFailure("harness", { code: machineCode });
 }
 
 /** What the control side does with a notification. */
@@ -70,11 +116,22 @@ function turnEndOf(resultType: NonNullable<NotificationSessionEventTurnCompleted
     case "cancelled":
       return { outcome: "cancelled", response };
     // The turn ran out of turns, budget or tool calls, or broke while it ran: its words are not an answer.
-    case "error_max_turns":
     case "error_max_budget":
+      return {
+        outcome: "failed",
+        response: "",
+        error: `the turn ended with ${resultType}`,
+        failure: turnFailure("quota", { code: resultType }),
+      };
+    case "error_max_turns":
     case "error_during_execution":
     case "error_max_tool_calls":
-      return { outcome: "failed", response: "", error: `the turn ended with ${resultType}` };
+      return {
+        outcome: "failed",
+        response: "",
+        error: `the turn ended with ${resultType}`,
+        failure: turnFailure("harness", { code: resultType }),
+      };
     default:
       return assertNever(resultType, "turn result type");
   }

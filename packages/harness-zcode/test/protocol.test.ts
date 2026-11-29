@@ -239,9 +239,16 @@ test("the result of a turn decides how it ended: only success completes, a stop 
   };
   expect(ended("success")).toEqual({ do: "end-turn", end: { outcome: "completed", response: "ok" } });
   expect(ended("cancelled")).toEqual({ do: "end-turn", end: { outcome: "cancelled", response: "ok" } });
-  for (const failure of ["error_max_turns", "error_max_budget", "error_during_execution", "error_max_tool_calls"]) {
-    expect(ended(failure)).toEqual({ do: "end-turn", end: { outcome: "failed", response: "", error: `the turn ended with ${failure}` } });
+  for (const failure of ["error_max_turns", "error_during_execution", "error_max_tool_calls"]) {
+    expect(ended(failure)).toEqual({
+      do: "end-turn",
+      end: { outcome: "failed", response: "", error: `the turn ended with ${failure}`, failure: { kind: "harness", code: failure } },
+    });
   }
+  expect(ended("error_max_budget")).toEqual({
+    do: "end-turn",
+    end: { outcome: "failed", response: "", error: "the turn ended with error_max_budget", failure: { kind: "quota", code: "error_max_budget" } },
+  });
 });
 
 test("a failed turn says what the server said; a request that was resolved is named by the ids the server gave", () => {
@@ -267,12 +274,66 @@ test("ZCode provider rate limits carry structured retry metadata", () => {
     return action.end.failure;
   };
   expect(classify({ attribution: { source: "provider", statusCode: 429, retryable: true }, data: { retryAfterMs: 725 } }))
-    .toEqual({ kind: "rate-limit", retryAfterMs: 725 });
+    .toEqual({ kind: "rate-limit", retryAfterMs: 725, code: "http:429" });
+  expect(classify({ attribution: { source: "provider", statusCode: 429, retryable: true }, data: { retryAfterMs: 725.6 } }))
+    .toEqual({ kind: "rate-limit", retryAfterMs: 726, code: "http:429" });
+  expect(classify({ attribution: { source: "provider", statusCode: 429, retryable: true }, data: { retryAfterMs: -5 } }))
+    .toEqual({ kind: "rate-limit", code: "http:429" });
+  expect(classify({ attribution: { source: "provider", statusCode: 429, reason: "quota_exceeded" } }))
+    .toEqual({ kind: "quota", code: "quota_exceeded" });
+  expect(classify({ attribution: { source: "provider", statusCode: 429 }, code: "insufficient_quota" }))
+    .toEqual({ kind: "quota", code: "insufficient_quota" });
+  expect(classify({ attribution: { source: "provider", statusCode: 429, reason: "authentication" } }))
+    .toEqual({ kind: "auth", code: "authentication" });
+  expect(classify({ attribution: { source: "provider", statusCode: 429 }, code: "authentication_error" }))
+    .toEqual({ kind: "auth", code: "authentication_error" });
+  expect(classify({ attribution: { source: "provider", statusCode: 429, reason: "context_length_exceeded" } }))
+    .toEqual({ kind: "context-limit", code: "context_length_exceeded" });
   expect(classify({ code: "model_rate_limited", attribution: { source: "provider", providerErrorCode: "1302" } }))
-    .toEqual({ kind: "rate-limit" });
+    .toEqual({ kind: "rate-limit", code: "1302" });
+  expect(classify({ code: "model_rate_limited", attribution: { source: "provider", providerErrorCode: "1303" } }))
+    .toEqual({ kind: "rate-limit", code: "1303" });
+  expect(classify({ code: "model_rate_limited", attribution: { source: "provider", providerErrorCode: "1305" } }))
+    .toEqual({ kind: "rate-limit", code: "1305" });
   expect(classify({ code: "model_rate_limited", attribution: { source: "provider", providerErrorCode: "1304", retryable: false } }))
-    .toEqual({ kind: "provider" });
-  expect(classify({ attribution: { source: "provider", statusCode: 401 } })).toEqual({ kind: "provider" });
+    .toEqual({ kind: "provider", code: "1304" });
+  expect(classify({ attribution: { source: "provider", statusCode: 401 } })).toEqual({ kind: "auth", code: "http:401" });
+
+  // context-limit
+  expect(classify({ attribution: { source: "provider", providerErrorCode: "1261" } }))
+    .toEqual({ kind: "context-limit", code: "1261" });
+  expect(classify({ attribution: { source: "provider", reason: "context_length_exceeded" } }))
+    .toEqual({ kind: "context-limit", code: "context_length_exceeded" });
+  expect(classify({ code: "context_length_exceeded" }))
+    .toEqual({ kind: "context-limit", code: "context_length_exceeded" });
+
+  // quota
+  expect(classify({ attribution: { source: "provider", statusCode: 402 } }))
+    .toEqual({ kind: "quota", code: "http:402" });
+  expect(classify({ attribution: { source: "provider", reason: "quota_exceeded" } }))
+    .toEqual({ kind: "quota", code: "quota_exceeded" });
+  expect(classify({ attribution: { source: "provider", reason: "billing_error" } }))
+    .toEqual({ kind: "quota", code: "billing_error" });
+  expect(classify({ code: "insufficient_quota" }))
+    .toEqual({ kind: "quota", code: "insufficient_quota" });
+
+  // auth
+  expect(classify({ attribution: { source: "provider", statusCode: 403 } }))
+    .toEqual({ kind: "auth", code: "http:403" });
+  expect(classify({ attribution: { source: "provider", reason: "authentication" } }))
+    .toEqual({ kind: "auth", code: "authentication" });
+  expect(classify({ code: "authentication_error" }))
+    .toEqual({ kind: "auth", code: "authentication_error" });
+
+  // overloaded
+  expect(classify({ attribution: { source: "provider", statusCode: 503 } }))
+    .toEqual({ kind: "overloaded", code: "http:503" });
+  expect(classify({ attribution: { source: "provider", statusCode: 529 } }))
+    .toEqual({ kind: "overloaded", code: "http:529" });
+  expect(classify({ attribution: { source: "provider", reason: "overloaded" }, data: { retryAfterMs: 900 } }))
+    .toEqual({ kind: "overloaded", retryAfterMs: 900, code: "overloaded" });
+  expect(classify({ attribution: { source: "provider", statusCode: 503, retryable: false } }))
+    .toEqual({ kind: "provider", code: "http:503" });
 });
 
 test("a session event framed as { event } by some bundles is read as the event it holds", () => {
