@@ -17,7 +17,7 @@ import { history } from "@niwa-labs/history";
 import { messages } from "@niwa-labs/messages";
 import type { CallerBinding, Plugin } from "@niwa-labs/plugin";
 import { sandbox } from "@niwa-labs/sandbox";
-import type { BoxAccess, BoxProfile, SandboxHost } from "@niwa-labs/sandbox";
+import type { BoxAccess, BoxProfile, SandboxHost, SessionBoxDefault } from "@niwa-labs/sandbox";
 import { boxRules, proc } from "@niwa-labs/proc";
 import { requests } from "@niwa-labs/requests";
 import { insertPlugin, sessions } from "@niwa-labs/sessions";
@@ -45,10 +45,15 @@ export interface DefaultCompositionOptions {
    */
   readonly sandbox?: SandboxHost;
   /**
-   * What a box has when its call asks for nothing: a session's (default `{ allow: ["project", "toolchains", "git"] }`)
-   * and a `proc.run`'s (default `{ allow: ["toolchains", "git"] }`).
+   * What a box has when its call asks for nothing: a session's (default `{ allow: ["project", "toolchains", "git"] }`
+   * or `"harness"`), optional per-harness session defaults (`sessionsByHarness`), and a `proc.run`'s
+   * (default `{ allow: ["toolchains", "git"] }`).
    */
-  readonly box?: { readonly sessions?: BoxAccess; readonly proc?: BoxAccess };
+  readonly box?: {
+    readonly sessions?: SessionBoxDefault;
+    readonly sessionsByHarness?: Readonly<Record<string, SessionBoxDefault>>;
+    readonly proc?: BoxAccess;
+  };
   /** The agents of the host, the harness of each role and the default agent of `niwa agent attach`. */
   readonly agents?: AgentOptions;
   /** Enable the sessions launch environment context for this host. */
@@ -77,6 +82,7 @@ export function defaultComposition(options: DefaultCompositionOptions): Plugin[]
     sandbox: boxes,
     worktreeFor: registeredWorktree,
     ...(options.box?.sessions === undefined ? {} : { box: options.box.sessions }),
+    ...(options.box?.sessionsByHarness === undefined ? {} : { boxByHarness: options.box.sessionsByHarness }),
     // The server declares what it reads in a box itself: a host needs no `niwa-mcp` profile for it.
     niwaMcp: client
       ? { command: client.bin, args: ["--home", options.home, "mcp"], box: niwaMcpProfile() }

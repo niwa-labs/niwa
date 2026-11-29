@@ -3317,6 +3317,8 @@ export {
   questionText,
   submitAnswerAction,
 } from "./ask.ts";
+export { sessionPreflight } from "./preflight.ts";
+export type { PreflightContext, PreflightFailure, SessionPreflightCheck, SessionPreflightOptions } from "./preflight.ts";
 export { PromptInputSchema, promptFrom } from "./prompt.ts";
 export { VisibleActionsInputSchema, visibleActionsOf } from "./visible.ts";
 export {
