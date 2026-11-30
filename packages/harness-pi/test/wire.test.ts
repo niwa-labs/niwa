@@ -5,7 +5,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { chmod, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { Unavailable, harnessId, promptFromText, sessionId } from "@niwa-labs/harness";
+import { Unavailable, harnessId, modelName, promptFromText, sessionId } from "@niwa-labs/harness";
 import type { LifeEvent } from "@niwa-labs/harness";
 import { PiControl } from "../src/control.ts";
 import { PiCommandSchema, PiUiResponseSchema } from "../src/protocol/index.ts";
@@ -460,5 +460,83 @@ test("a start whose session could not be written down gives it no work and holds
     expect(await side.state(sessionId(harnessId("pi-wire"), "s1"))).toBe("unknown");
   } finally {
     await side.dispose();
+  }
+});
+
+test("tool execution events carry tool names and entry_appended model_change emits a model sign of life", async () => {
+  env("FAKE_LINES", [
+    { type: "tool_execution_start", toolCallId: "t1", toolName: "bash", args: { command: "ls" } },
+    { type: "tool_execution_update", toolCallId: "t1", toolName: "bash", args: { command: "ls" }, partialResult: "" },
+    { type: "tool_execution_end", toolCallId: "t1", toolName: "bash", result: "ok", isError: false },
+    { type: "entry_appended", entry: { type: "model_change", id: "m1", parentId: null, provider: "anthropic", modelId: "claude-sonnet-4" } },
+  ]);
+  const side = pi();
+  try {
+    const run = await watched(side);
+    await run.send();
+    await run.ended();
+    const toolEvents = run.events.filter((event) => event.kind === "activity" && event.tool !== undefined);
+    expect(toolEvents.map((event) => event.kind === "activity" ? [event.detail, event.tool] : [])).toEqual([
+      ["tool_execution_start", "bash"],
+      ["tool_execution_update", "bash"],
+      ["tool_execution_end", "bash"],
+    ]);
+    expect(run.events.filter((event) => event.kind === "model")).toEqual([
+      { kind: "model", model: modelName("anthropic/claude-sonnet-4") },
+    ]);
+  } finally {
+    await side.dispose();
+  }
+});
+
+test("compaction_end errorMessage is preserved on failed turn and retry agent_start clears stale attempt failure on subsequent abort", async () => {
+  env("FAKE_LINES", [
+    reply("error"),
+    { type: "compaction_start", reason: "overflow" },
+    { type: "compaction_end", reason: "overflow", aborted: false, willRetry: false, errorMessage: "compaction model failed" },
+  ]);
+  env("FAKE_END", "null");
+  const side = pi(60_000);
+  try {
+    const run = await watched(side);
+    await run.send();
+    await run.ended();
+    const ended = run.events.find((event) => event.kind === "turn-ended");
+    expect(ended).toMatchObject({
+      kind: "turn-ended",
+      outcome: "failed",
+      diagnostic: "compaction model failed",
+    });
+  } finally {
+    await side.dispose();
+  }
+
+  // When attempt 1 fails with a rate-limit and attempt 2 starts then ends empty + aborted, report aborted (not stale rate-limit).
+  env("FAKE_LINES", [
+    {
+      type: "agent_end",
+      messages: [
+        { role: "assistant", content: [], stopReason: "error", diagnostics: [{ type: "error", timestamp: 1, error: { status: 429 } }] },
+      ],
+      willRetry: true,
+    },
+    { type: "agent_start" },
+    { type: "agent_end", messages: [], willRetry: false },
+    { type: "agent_settled", aborted: true },
+  ]);
+  env("FAKE_END", "null");
+  const side2 = pi(60_000);
+  try {
+    const run = await watched(side2);
+    await run.send();
+    await run.ended();
+    const ended = run.events.find((event) => event.kind === "turn-ended");
+    expect(ended).toMatchObject({
+      kind: "turn-ended",
+      outcome: "failed",
+      failure: { kind: "harness", code: "aborted" },
+    });
+  } finally {
+    await side2.dispose();
   }
 });

@@ -170,7 +170,7 @@ export function pi(options: PiOptions = {}): HarnessBinding {
 
 export { PI_RAW_SCHEMA, piReading } from "./reading.ts";
 export type { PiReadingOptions } from "./reading.ts";
-export { PiControl, PI_CONTROL_CAPABILITIES, PI_LAUNCH, piToolFlags, piToolsModeFlags } from "./control.ts";
+export { PiControl, PI_CONTROL_CAPABILITIES, PI_LAUNCH, piExcludeToolFlags, piToolFlags, piToolsModeFlags } from "./control.ts";
 export type { PiControlOptions, PiSessionControl } from "./control.ts";
 
 export { default as niwaPiTools, PI_MCP_SERVERS_ENV, decodeServers, encodeServers, piToolPattern } from "./mcp/index.ts";

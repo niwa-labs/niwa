@@ -7,7 +7,7 @@ import { join } from "node:path";
 
 import { InputNotSent, InputPossiblySent, Unavailable, Unsupported, promptFromText, sessionId } from "@niwa-labs/harness";
 import type { HarnessId, LifeEvent, SessionId } from "@niwa-labs/harness";
-import { PiControl, piToolFlags, piToolsModeFlags } from "../src/control.ts";
+import { PiControl, piExcludeToolFlags, piToolFlags, piToolsModeFlags } from "../src/control.ts";
 import { PI_MCP_SERVERS_ENV, decodeServers } from "../src/mcp/index.ts";
 import { eventually, tempDir } from "@niwa-labs/testing";
 import { EVENT_FIXTURES } from "./wire-fixtures.ts";
@@ -240,8 +240,10 @@ test("what pi would not give a session as niwa asked is refused before a process
   const start = (options: object) => pi.start({ prompt: promptFromText("go"), ...options }).catch((error: unknown) => error);
   // Niwa actions that no server brings.
   expect(await start({ visible: { actions: ["task.create"], disabledTools: [] } })).toBeInstanceOf(Unsupported);
-  // A tool switched off singly.
-  expect(await start({ servers: [NIWA], visible: { actions: ["task.create"], disabledTools: ["bash"] } })).toBeInstanceOf(Unsupported);
+  // A disabled tool name pi would read as a pattern or blank.
+  for (const bad of ["*", "ba*", "bash,write", "bash write", "", " bash"]) {
+    expect(await start({ visible: { actions: [], disabledTools: [bad] } }), bad).toBeInstanceOf(Unsupported);
+  }
   // A server pi would read in another way than niwa wrote it.
   for (const server of [
     { ...NIWA, name: "ni wa" },
@@ -442,4 +444,137 @@ test("closing one idle session stops its process and leaves the other session's 
   expect(alive(two!.pid)).toBe(true);
   expect(await pi.state(first.session)).toBe("unknown");
   expect(await pi.state(second.session)).toBe("idle");
+});
+
+// -- contextChannels, systemAppend, disabledTools, cold resume, process group --
+
+test("contextChannels declares turnContext, emptyStart, and native systemAppend on start and coldResume", () => {
+  const pi = side();
+  expect(pi.contextChannels).toEqual({
+    turnContext: true,
+    emptyStart: true,
+    systemAppend: { start: true, coldResume: true },
+  });
+});
+
+test("systemAppend is passed via --append-system-prompt on start and cold resume, refused live, and cleared when undefined", async () => {
+  await sessionFile("s1", dir);
+  const pi = side({ cwd: dir, home: dir });
+  const { session } = await pi.start({ prompt: promptFromText(""), systemAppend: "Trusted host context" });
+  expect((await spawns())[0]!.args).toEqual(["--mode", "rpc", "--append-system-prompt", "Trusted host context"]);
+
+  // Live resume refuses setting or clearing systemAppend on a running process.
+  await expect(pi.resume(session, { systemAppend: "Changed live" })).rejects.toBeInstanceOf(Unsupported);
+  await expect(pi.resume(session, { systemAppend: undefined })).rejects.toBeInstanceOf(Unsupported);
+  expect(await spawns()).toHaveLength(1);
+
+  // Cold resume with omitted systemAppend keeps the remembered value.
+  await pi.stop(session);
+  await pi.resume(session, { cwd: dir });
+  expect((await spawns())[1]!.args).toEqual(["--mode", "rpc", "--session", join(dir, "sessions", `--${dir.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`, "2026-01-01_s1.jsonl"), "--append-system-prompt", "Trusted host context"]);
+
+  // Cold resume with explicit { systemAppend: undefined } clears it.
+  await pi.stop(session);
+  await pi.resume(session, { cwd: dir, systemAppend: undefined });
+  expect((await spawns())[2]!.args).not.toContain("--append-system-prompt");
+
+  // Subsequent cold resume with omitted systemAppend stays cleared.
+  await pi.stop(session);
+  await pi.resume(session, { cwd: dir });
+  expect((await spawns())[3]!.args).not.toContain("--append-system-prompt");
+
+  // Cold resume with a fresh systemAppend applies the new instructions.
+  await pi.stop(session);
+  await pi.resume(session, { cwd: dir, systemAppend: "Updated instructions" });
+  expect((await spawns())[4]!.args).toEqual(expect.arrayContaining(["--append-system-prompt", "Updated instructions"]));
+});
+
+test("systemAppend that matches an existing file path in cwd is guarded so pi treats it as literal text", async () => {
+  await writeFile(join(dir, "README.md"), "secret file contents");
+  const pi = side({ cwd: dir, home: dir });
+  await pi.start({ prompt: promptFromText(""), cwd: dir, systemAppend: "README.md" });
+  const [spawn] = await spawns();
+  const at = spawn!.args.indexOf("--append-system-prompt");
+  expect(at).toBeGreaterThan(-1);
+  // Trailing newline makes pi's existsSync check return false while preserving the literal text.
+  expect(spawn!.args[at + 1]).toBe("README.md\n");
+});
+
+test("disabledTools passes --exclude-tools on start and cold resume, refuses live changes, and clears when empty", async () => {
+  expect(piExcludeToolFlags(HARNESS as HarnessId, "start", [])).toEqual([]);
+  expect(piExcludeToolFlags(HARNESS as HarnessId, "start", ["bash", "bash", "mcp__probe__ping"])).toEqual([
+    "--exclude-tools",
+    "bash,mcp__probe__ping",
+  ]);
+
+  await sessionFile("s1", dir);
+  const pi = side({ cwd: dir, home: dir });
+  const { session } = await pi.start({
+    prompt: promptFromText(""),
+    visible: { actions: [], disabledTools: ["bash", "write"] },
+  });
+  expect((await spawns())[0]!.args).toEqual(["--mode", "rpc", "--exclude-tools", "bash,write"]);
+
+  // Live resume cannot alter disabledTools on a running process.
+  await expect(pi.resume(session, { visible: { actions: [], disabledTools: ["edit"] } })).rejects.toBeInstanceOf(Unsupported);
+
+  // Cold resume preserves disabledTools when visible is omitted.
+  await pi.stop(session);
+  await pi.resume(session, { cwd: dir });
+  expect((await spawns())[1]!.args).toEqual(expect.arrayContaining(["--exclude-tools", "bash,write"]));
+
+  // Cold resume with empty disabledTools clears --exclude-tools.
+  await pi.stop(session);
+  await pi.resume(session, { cwd: dir, visible: { actions: [], disabledTools: [] } });
+  expect((await spawns())[2]!.args).not.toContain("--exclude-tools");
+});
+
+test("cold resume preserves session effort, tools mode, and cwd when omitted", async () => {
+  const elsewhere = join(dir, "project");
+  await mkdir(elsewhere, { recursive: true });
+  await sessionFile("s1", elsewhere);
+  const pi = side({ cwd: dir, home: dir });
+  const { session } = await pi.start({
+    prompt: promptFromText(""),
+    cwd: elsewhere,
+    effort: "xhigh",
+    tools: { allow: ["read", "grep"] },
+  });
+  const [started] = await spawns();
+  expect(started!.args).toEqual(["--mode", "rpc", "--thinking", "xhigh", "--tools", "read,grep", "--no-mcp"]);
+
+  await pi.stop(session);
+  await pi.resume(session);
+  const resumed = (await spawns())[1]!;
+  expect(resumed.cwd).toBe(started!.cwd);
+  expect(resumed.args).toEqual(expect.arrayContaining(["--thinking", "xhigh", "--tools", "read,grep", "--no-mcp"]));
+});
+
+test("stopping a session terminates descendant processes in its process group", async () => {
+  const childPidFile = join(dir, "descendant.pid");
+  const script = `#!/usr/bin/env bun
+import { writeFileSync } from "node:fs";
+const child = Bun.spawn(["sleep", "300"], { stdout: "ignore", stderr: "ignore", stdin: "ignore" });
+writeFileSync(${JSON.stringify(childPidFile)}, String(child.pid));
+let buffer = "";
+process.stdin.on("data", (chunk) => {
+  buffer += chunk;
+  for (let nl = buffer.indexOf("\\n"); nl !== -1; nl = buffer.indexOf("\\n")) {
+    const frame = JSON.parse(buffer.slice(0, nl));
+    buffer = buffer.slice(nl + 1);
+    if (frame.type === "get_state") {
+      process.stdout.write(JSON.stringify({ type: "response", id: frame.id, command: "get_state", success: true, data: { sessionId: "s-pg" } }) + "\\n");
+    }
+  }
+});
+`;
+  const wrapper = join(dir, "pi-pg");
+  await writeFile(wrapper, script);
+  await chmod(wrapper, 0o755);
+  const pi = side({ binary: wrapper, stopGraceMs: 500 });
+  const { session } = await pi.start({ prompt: promptFromText("") });
+  const descendantPid = Number(await readFile(childPidFile, "utf8"));
+  expect(alive(descendantPid)).toBe(true);
+  await pi.close(session);
+  expect(await dies(descendantPid)).toBe(true);
 });

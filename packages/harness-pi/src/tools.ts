@@ -6,6 +6,7 @@ import type { ToolShape, ToolTable } from "@niwa-labs/harness";
 /** The built-in tools of pi; a tool an extension adds is `other`. */
 export const PI_TOOLS: ToolTable = {
   bash: { category: "shell", target: ["command"] },
+  powershell: { category: "shell", target: ["command"] },
   read: { category: "read", target: ["path"] },
   edit: { category: "edit", target: ["path"] },
   write: { category: "edit", target: ["path"] },

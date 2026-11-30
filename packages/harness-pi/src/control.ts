@@ -43,6 +43,7 @@
  *   that is held cannot change them.
  */
 
+import { existsSync } from "node:fs";
 import { readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
@@ -54,6 +55,7 @@ import {
   DEFAULT_TURN_TIMEOUT_MS,
   InputNotSent,
   InputPossiblySent,
+  classifyHttpStatus,
   classifyStructuredError,
   describeToolsMode,
   modeOf,
@@ -87,6 +89,7 @@ import type {
   StartedSession,
   ToolsMode,
   TurnFailure,
+  TurnFailureKind,
   TurnOutcome,
   VisibleActions,
 } from "@niwa-labs/harness";
@@ -178,6 +181,58 @@ export function piToolsModeFlags(
   const served = servers.map((server) => piToolPattern(server.name));
   if (tools === "niwa-only") return served.length === 0 ? ["--no-tools"] : ["--no-builtin-tools", "--tools", served.join(",")];
   return piToolFlags(harness, ability, tools.allow, served);
+}
+
+/**
+ * Why a name cannot be handed to pi's `--exclude-tools`, or `undefined` when it can.
+ *
+ * pi splits `--exclude-tools` on commas, trims blanks, and treats `*` as a wildcard, applying the
+ * denylist to built-in, extension, and MCP tools alike. Only a plain literal name disables exactly
+ * that tool.
+ */
+function unliteralExcludeToolName(name: string): string | undefined {
+  if (name.trim() !== name || name === "") return "it is empty or has blank edges";
+  if (/[\s,*]/.test(name)) return "pi reads `,`, `*` and blanks as the syntax of its own selection";
+  return undefined;
+}
+
+/** pi's `--exclude-tools` flags for individually disabled tools, refusing wildcard patterns. */
+export function piExcludeToolFlags(
+  harness: HarnessId,
+  ability: "start" | "resume",
+  disabledTools: readonly string[] = [],
+): string[] {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const name of disabledTools) {
+    const why = unliteralExcludeToolName(name);
+    if (why !== undefined) {
+      throw new Unsupported(harness, "control", ability, `disabledTools [${disabledTools.join(", ")}]: "${name}" cannot be named to pi exactly: ${why}`);
+    }
+    if (seen.has(name)) continue;
+    seen.add(name);
+    unique.push(name);
+  }
+  return unique.length === 0 ? [] : ["--exclude-tools", unique.join(",")];
+}
+
+/**
+ * Resolve `systemAppend` into a literal argument for pi's `--append-system-prompt`.
+ *
+ * pi's `resolvePromptInput` reads `--append-system-prompt` from disk when the argument matches an
+ * existing filesystem path relative to `cwd`. Guard against accidental file reads by adding a
+ * trailing newline when `text` collides with a path on disk; normal text passes through verbatim.
+ */
+function piSystemAppendArg(harness: HarnessId, ability: "start" | "resume", cwd: string, text: string): string {
+  if (!existsSync(resolve(cwd, text))) return text;
+  const literal = `${text}\n`;
+  if (!existsSync(resolve(cwd, literal))) return literal;
+  throw new Unsupported(
+    harness,
+    "control",
+    ability,
+    "systemAppend matches an existing filesystem path that pi would read as a file instead of literal text",
+  );
 }
 
 /**
@@ -319,6 +374,140 @@ interface PendingDialog {
  * abort or a cut for length is one that did not, and a run with no answer, or one that stopped in
  * a way this snapshot does not know, proves nothing.
  */
+const PI_STRUCTURED_FAILURE_TAGS: Readonly<Record<string, TurnFailureKind>> = {
+  // AWS Bedrock modeled error codes (`pi-ai` bedrock-converse-stream)
+  throttlingexception: "rate-limit",
+  toomanyrequestsexception: "rate-limit",
+  serviceunavailableexception: "overloaded",
+  modelnotreadyexception: "overloaded",
+  internalserverexception: "overloaded",
+  modeltimeoutexception: "overloaded",
+  accessdeniedexception: "auth",
+  unrecognizedclientexception: "auth",
+  expiredtokenexception: "auth",
+  // Provider structured error/stop codes beyond @niwa-labs/harness's base tag tables
+  request_too_large: "context-limit",
+  model_context_window_exceeded: "context-limit",
+  context_length_exceeded: "context-limit",
+  max_tokens: "context-limit",
+  max_output_tokens: "context-limit",
+  length: "context-limit",
+  insufficient_credits: "quota",
+  out_of_credits: "quota",
+};
+
+const PI_CONTEXT_LIMIT_STOP_REASONS = new Set([
+  "model_context_window_exceeded",
+  "context_length_exceeded",
+  "context_window_exceeded",
+  "max_tokens",
+  "max_output_tokens",
+  "length",
+]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function normalizeFailureTag(tag: string): string {
+  return tag.trim().toLowerCase().replace(/[\s-]+/g, "_");
+}
+
+function extractRetryAfterMs(raw: unknown): number | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const direct = raw["retryAfterMs"];
+  if (typeof direct === "number" && Number.isFinite(direct)) return Math.max(0, Math.round(direct));
+  for (const nested of ["error", "data"] as const) {
+    const child = raw[nested];
+    if (isPlainRecord(child)) {
+      const found = extractRetryAfterMs(child);
+      if (found !== undefined) return found;
+    }
+  }
+  return undefined;
+}
+
+function extractRetryable(raw: unknown): boolean | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  if (typeof raw["retryable"] === "boolean") return raw["retryable"];
+  for (const nested of ["error", "data"] as const) {
+    const child = raw[nested];
+    if (isPlainRecord(child)) {
+      const found = extractRetryable(child);
+      if (found !== undefined) return found;
+    }
+  }
+  return undefined;
+}
+
+function classifyPiHttpStatus(
+  status: number,
+  options?: { readonly retryable?: boolean; readonly retryAfterMs?: number; readonly code?: string },
+): TurnFailure | undefined {
+  if (status === 413) return turnFailure("context-limit", { code: options?.code ?? "http:413" });
+  return classifyHttpStatus(status, options);
+}
+
+function classifyPiDiagnosticFields(
+  raw: unknown,
+  siblingRetryAfterMs?: number,
+  siblingRetryable?: boolean,
+): TurnFailure | undefined {
+  if (!isPlainRecord(raw)) return undefined;
+  const retryAfterMs = extractRetryAfterMs(raw) ?? siblingRetryAfterMs;
+  const retryable = extractRetryable(raw) ?? siblingRetryable;
+
+  // Inspect @niwa-labs/harness's base structured fields first (quota/auth/rate-limit/overloaded/context-limit/HTTP status).
+  const base = classifyStructuredError(raw);
+  if (base !== undefined) {
+    // Upgrade HTTP 413 (request payload / prompt too large) from generic provider to context-limit.
+    if (base.kind === "provider" && base.code === "http:413") {
+      return turnFailure("context-limit", { code: "http:413" });
+    }
+    if (base.retryAfterMs === undefined && retryAfterMs !== undefined && (base.kind === "rate-limit" || base.kind === "overloaded")) {
+      return turnFailure(base.kind, { retryAfterMs, code: base.code });
+    }
+    return base;
+  }
+
+  // Inspect structured Pi provider fields: Bedrock errorCode/name, Anthropic stringified HTTP status in details.reason, etc.
+  const structuredTags: string[] = [];
+  const collectTags = (obj: Record<string, unknown>, depth: number): void => {
+    if (depth > 2) return;
+    for (const key of ["providerErrorCode", "errorCode", "reason", "code", "type", "name"] as const) {
+      const val = obj[key];
+      if (typeof val === "string" && val.trim() !== "") structuredTags.push(val.trim());
+    }
+    for (const nested of ["attribution", "error", "data"] as const) {
+      const child = obj[nested];
+      if (isPlainRecord(child)) collectTags(child, depth + 1);
+    }
+  };
+  collectTags(raw, 0);
+
+  for (const tag of structuredTags) {
+    const kind = PI_STRUCTURED_FAILURE_TAGS[normalizeFailureTag(tag)];
+    if (kind === undefined) continue;
+    if ((kind === "rate-limit" || kind === "overloaded") && retryable === false) {
+      return turnFailure("provider", { code: tag });
+    }
+    return turnFailure(kind, {
+      ...(kind === "rate-limit" || kind === "overloaded" ? { retryAfterMs } : {}),
+      code: tag,
+    });
+  }
+
+  // Anthropic thread fallback emits `details: { reason: String(error.status) }` (e.g. "429", "529", "413").
+  const reason = raw["reason"];
+  if (typeof reason === "string" && /^[1-5]\d\d$/.test(reason.trim())) {
+    const status = Number(reason.trim());
+    const fromStatus = classifyPiHttpStatus(status, { retryable, retryAfterMs, code: `http:${status}` });
+    if (fromStatus !== undefined) return fromStatus;
+  }
+
+  return undefined;
+}
+
 /** Classify a failed Pi assistant message into a structured TurnFailure without regexing error text. */
 export function piTurnFailure(
   answer: z.output<typeof AssistantMessageSchema> | undefined,
@@ -330,10 +519,19 @@ export function piTurnFailure(
     const diagnostics = answer.diagnostics ?? [];
     for (let i = diagnostics.length - 1; i >= 0; i -= 1) {
       const diag = diagnostics[i];
-      const fromError = classifyStructuredError(diag?.error);
+      if (diag === undefined) continue;
+      const detailsRetryAfter = extractRetryAfterMs(diag.details);
+      const detailsRetryable = extractRetryable(diag.details);
+      const errorRetryAfter = extractRetryAfterMs(diag.error);
+      const errorRetryable = extractRetryable(diag.error);
+      const fromError = classifyPiDiagnosticFields(diag.error, detailsRetryAfter, detailsRetryable);
       if (fromError !== undefined) return fromError;
-      const fromDetails = classifyStructuredError(diag?.details);
+      const fromDetails = classifyPiDiagnosticFields(diag.details, errorRetryAfter, errorRetryable);
       if (fromDetails !== undefined) return fromDetails;
+    }
+    const rawStop = answer.rawStopReason?.trim();
+    if (rawStop !== undefined && rawStop !== "" && PI_CONTEXT_LIMIT_STOP_REASONS.has(normalizeFailureTag(rawStop))) {
+      return turnFailure("context-limit", { code: rawStop });
     }
     return turnFailure("provider", { code: "assistant_error" });
   }
@@ -414,6 +612,10 @@ class LiveSession {
   lastAutoRetryError: string | undefined;
   /** What stderr said, kept for the error that explains a death. */
   stderrTail = "";
+  /** What stderr said during the current turn, attached to failed turn-ended events. */
+  turnStderr = "";
+  /** The host-authorized systemAppend this process was launched with, if any. */
+  readonly systemAppend: string | undefined;
   /** The answers of pi that are waited for. */
   readonly pending = new Map<RequestId, (settled: Settled) => void>();
   /** The part of the wire that has not ended in a line yet. */
@@ -427,9 +629,10 @@ class LiveSession {
   /** The dialogs pi asked before it named the session: they wait for the name. */
   early: PendingDialog[] = [];
 
-  constructor(child: AgentProcess, reverse: ReverseHandler | undefined) {
+  constructor(child: AgentProcess, reverse: ReverseHandler | undefined, systemAppend: string | undefined = undefined) {
     this.child = child;
     this.reverse = reverse;
+    this.systemAppend = systemAppend;
   }
 
   /** The process is gone: nobody waits for the dialogs, and their questions are closed. */
@@ -478,6 +681,13 @@ class PiRefusal extends Unavailable {}
  * and this side owns them all: they are stopped when the side is disposed.
  */
 export class PiControl implements PiSessionControl {
+  /** Instruction channels this adapter installs: turn context, empty start, and native --append-system-prompt on start and cold resume. */
+  readonly contextChannels = {
+    turnContext: true,
+    emptyStart: true,
+    systemAppend: { start: true, coldResume: true },
+  } as const;
+
   readonly #harness: HarnessId;
   readonly #options: PiControlOptions;
   readonly #sessions = new Map<string, LiveSession>();
@@ -485,6 +695,12 @@ export class PiControl implements PiSessionControl {
   readonly #owned = new Set<LiveSession>();
   /** The file of every session this side has seen, so a session can be opened again. */
   readonly #files = new Map<string, string>();
+  /** Launch-level settings remembered per session id for cold resume when omitted. */
+  readonly #systemAppends = new Map<string, string>();
+  readonly #efforts = new Map<string, string>();
+  readonly #tools = new Map<string, ToolsMode>();
+  readonly #disabledTools = new Map<string, readonly string[]>();
+  readonly #cwds = new Map<string, string>();
   /** The starts of processes that have not returned one yet: a dispose waits for them. */
   readonly #spawning = new Set<Promise<unknown>>();
   /** The last open of each session id: opens of one id run one after another. */
@@ -511,7 +727,11 @@ export class PiControl implements PiSessionControl {
   async start(options: StartOptions): Promise<StartedSession> {
     this.#requireOpen("start");
     this.#refuseSeen("start", options.visible, options.servers);
-    const toolFlags = piToolsModeFlags(this.#harness, "start", options.tools, options.servers);
+    const disabledTools = options.visible?.disabledTools ?? [];
+    const toolFlags = [
+      ...piToolsModeFlags(this.#harness, "start", options.tools, options.servers),
+      ...piExcludeToolFlags(this.#harness, "start", disabledTools),
+    ];
     const mode = modeOf(options.mode, this.#options.mode, PI_LAUNCH);
     requireLaunch(this.#harness, PI_LAUNCH, {
       model: options.model ?? this.#options.model,
@@ -519,9 +739,18 @@ export class PiControl implements PiSessionControl {
       mode,
     });
     const cwd = resolve(options.cwd ?? this.#options.cwd ?? process.cwd());
+    const systemAppend = options.systemAppend !== undefined && options.systemAppend.length > 0 ? options.systemAppend : undefined;
+    const systemAppendArg = systemAppend === undefined ? undefined : piSystemAppendArg(this.#harness, "start", cwd, systemAppend);
     // pi names the session in its answer to `get_state`, before any prompt.
-    const session = await this.#spawn(cwd, undefined, "start", options.model, options.effort, toolFlags, options);
+    const session = await this.#spawn(cwd, undefined, "start", options.model, options.effort, toolFlags, systemAppend, systemAppendArg, options);
     await this.#publish(session, "start");
+    this.#rememberLaunch(session.nativeId, {
+      cwd,
+      effort: options.effort,
+      tools: options.tools,
+      disabledTools,
+      systemAppend,
+    });
     const id = makeSessionId(this.#harness, session.nativeId);
     // The caller knows the session before its prompt goes: a start cut off while its first turn is
     // on the way still finds it. A session whose name could not be kept is given no work.
@@ -566,18 +795,36 @@ export class PiControl implements PiSessionControl {
     const known = this.#sessions.get(id.native);
     const held = known !== undefined && !known.ended && !known.stopping ? known : undefined;
     if (held !== undefined) {
-      if (options?.tools !== undefined || options?.box !== undefined || (options?.servers ?? []).length > 0) {
+      if (
+        options?.tools !== undefined ||
+        options?.box !== undefined ||
+        (options?.servers ?? []).length > 0 ||
+        (options?.visible?.disabledTools.length ?? 0) > 0 ||
+        (options?.systemAppend !== undefined && options.systemAppend.length > 0) ||
+        (options !== undefined && Object.hasOwn(options, "systemAppend") && held.systemAppend !== undefined)
+      ) {
         throw new Unsupported(this.#harness, "control", "resume", LIVE_PROCESS_REFUSAL);
       }
       // The one who resumes names where the dialogs go from now on.
       if (options?.reverse !== undefined) held.reverse = options.reverse;
       return { session: held, fresh: false };
     }
-    const toolFlags = piToolsModeFlags(this.#harness, "resume", options?.tools, options?.servers);
+    const tools = options?.tools ?? this.#tools.get(id.native);
+    const disabledTools = options?.visible !== undefined ? options.visible.disabledTools : (this.#disabledTools.get(id.native) ?? []);
+    const toolFlags = [
+      ...piToolsModeFlags(this.#harness, "resume", tools, options?.servers),
+      ...piExcludeToolFlags(this.#harness, "resume", disabledTools),
+    ];
     requireLaunch(this.#harness, PI_LAUNCH, { mode: modeOf(options?.mode, this.#options.mode, PI_LAUNCH) });
     // The directory the session was started in, when the caller says it, is where its file is
     // looked for and where pi is run again.
-    const cwd = resolve(options?.cwd ?? this.#options.cwd ?? process.cwd());
+    const cwd = resolve(options?.cwd ?? this.#cwds.get(id.native) ?? this.#options.cwd ?? process.cwd());
+    const rawSystemAppend =
+      options !== undefined && Object.hasOwn(options, "systemAppend")
+        ? options.systemAppend
+        : this.#systemAppends.get(id.native);
+    const systemAppend = rawSystemAppend !== undefined && rawSystemAppend.length > 0 ? rawSystemAppend : undefined;
+    const systemAppendArg = systemAppend === undefined ? undefined : piSystemAppendArg(this.#harness, "resume", cwd, systemAppend);
     // A session is opened again by its file: pi's `--session`. The file is the one pi named,
     // and it is remembered; when it is not, it is looked for in the way pi names its files.
     // pi writes no file until a turn has run, so a remembered name proves nothing: the file must
@@ -595,7 +842,8 @@ export class PiControl implements PiSessionControl {
         `the session "${id.native}" has no file to be opened again by: pi writes one only after a turn has run`,
       );
     }
-    const session = await this.#spawn(cwd, file, "resume", options?.model, undefined, toolFlags, options ?? {});
+    const effort = this.#efforts.get(id.native);
+    const session = await this.#spawn(cwd, file, "resume", options?.model, effort, toolFlags, systemAppend, systemAppendArg, options ?? {});
     // pi opened the file it was given; a session it names otherwise is not the one that was
     // asked for, and holding it under the old id would continue a conversation that is not it.
     if (session.nativeId !== id.native) {
@@ -608,7 +856,33 @@ export class PiControl implements PiSessionControl {
       );
     }
     await this.#publish(session, "resume");
+    this.#rememberLaunch(session.nativeId, {
+      cwd,
+      effort,
+      tools,
+      disabledTools,
+      systemAppend,
+    });
     return { session, fresh: true };
+  }
+
+  #rememberLaunch(
+    nativeId: string,
+    launch: {
+      readonly cwd: string;
+      readonly effort: string | undefined;
+      readonly tools: ToolsMode | undefined;
+      readonly disabledTools: readonly string[];
+      readonly systemAppend: string | undefined;
+    },
+  ): void {
+    this.#cwds.set(nativeId, launch.cwd);
+    if (launch.effort !== undefined) this.#efforts.set(nativeId, launch.effort);
+    if (launch.tools !== undefined) this.#tools.set(nativeId, launch.tools);
+    if (launch.disabledTools.length > 0) this.#disabledTools.set(nativeId, [...launch.disabledTools]);
+    else this.#disabledTools.delete(nativeId);
+    if (launch.systemAppend !== undefined && launch.systemAppend.length > 0) this.#systemAppends.set(nativeId, launch.systemAppend);
+    else this.#systemAppends.delete(nativeId);
   }
 
   /**
@@ -921,9 +1195,11 @@ export class PiControl implements PiSessionControl {
     model: string | undefined,
     effort: string | undefined,
     toolFlags: readonly string[],
+    systemAppend: string | undefined,
+    systemAppendArg: string | undefined,
     plan: Pick<StartOptions, "env" | "box" | "reverse" | "servers">,
   ): Promise<LiveSession> {
-    const starting = this.#launch(cwd, file, ability, model, effort, toolFlags, plan);
+    const starting = this.#launch(cwd, file, ability, model, effort, toolFlags, systemAppend, systemAppendArg, plan);
     this.#spawning.add(starting);
     const done = (): void => void this.#spawning.delete(starting);
     starting.then(done, done);
@@ -937,6 +1213,8 @@ export class PiControl implements PiSessionControl {
     model: string | undefined,
     effort: string | undefined,
     toolFlags: readonly string[],
+    systemAppend: string | undefined,
+    systemAppendArg: string | undefined,
     plan: Pick<StartOptions, "env" | "box" | "reverse" | "servers">,
   ): Promise<LiveSession> {
     const binary = this.#options.binary ?? "pi";
@@ -946,6 +1224,7 @@ export class PiControl implements PiSessionControl {
     if (chosen !== undefined) args.push("--model", chosen);
     const chosenEffort = effort ?? this.#options.effort;
     if (chosenEffort !== undefined) args.push("--thinking", chosenEffort);
+    if (systemAppendArg !== undefined) args.push("--append-system-prompt", systemAppendArg);
     args.push(...toolFlags);
     // The tools of niwa are brought into pi by an extension of this one session, which registers the servers
     // it is given through the environment.
@@ -958,9 +1237,10 @@ export class PiControl implements PiSessionControl {
       args,
       cwd,
       env: { ...this.#env(), ...(servers.length > 0 ? { [PI_MCP_SERVERS_ENV]: encodeServers(servers) } : {}), ...plan.env },
+      detached: process.platform !== "win32",
       box: plan.box,
     });
-    const session = new LiveSession(child, plan.reverse);
+    const session = new LiveSession(child, plan.reverse, systemAppend);
     this.#owned.add(session);
 
     child.stdout.setEncoding("utf8");
@@ -968,6 +1248,7 @@ export class PiControl implements PiSessionControl {
     child.stderr.setEncoding("utf8");
     child.stderr.on("data", (chunk: string) => {
       session.stderrTail = (session.stderrTail + chunk).slice(-STDERR_TAIL_CHARS);
+      session.turnStderr = (session.turnStderr + chunk).slice(-STDERR_TAIL_CHARS);
     });
     child.on("error", (error: Error) => this.#gone(session, error));
     child.on("close", (code: number | null) => {
@@ -1120,14 +1401,19 @@ export class PiControl implements PiSessionControl {
         session.busy = true;
         if (session.holding) {
           // The run pi retries, or begins again after a compaction, is the turn that is still open.
+          // Reset per-attempt outcome so a subsequent abort cannot report a stale prior attempt's failure.
           session.holding = false;
           session.compacting = false;
+          session.runOutcome = undefined;
+          session.runDiagnostic = undefined;
+          session.runFailure = undefined;
           session.emit({ kind: "activity", at: Date.now(), detail: event.type });
           return;
         }
         session.turn = session.starting ?? ++session.assigned;
         session.starting = undefined;
         session.answer = "";
+        session.runOutcome = undefined;
         session.runDiagnostic = undefined;
         session.runFailure = undefined;
         session.lastAutoRetryError = undefined;
@@ -1160,7 +1446,8 @@ export class PiControl implements PiSessionControl {
       case "agent_settled": {
         // pi says nothing more is coming, or gave up the retry it announced (an abort): the turn held open ends here.
         if (session.holding || session.settling !== undefined) {
-          if (session.runOutcome === undefined && event.aborted) {
+          if ((session.runOutcome === undefined || session.runOutcome === "unknown") && event.aborted) {
+            session.runOutcome = "failed";
             session.runFailure = turnFailure("harness", { code: "aborted" });
           }
           this.#endTurn(session, event.aborted ? "failed" : "unknown");
@@ -1182,9 +1469,12 @@ export class PiControl implements PiSessionControl {
         // still open until that run ends. A compaction that does not, ends the turn it was held for.
         if (event.willRetry && !event.aborted) session.holding = true;
         else {
-          if (session.runOutcome === undefined && event.aborted) {
+          if ((session.runOutcome === undefined || session.runOutcome === "unknown") && event.aborted) {
+            session.runOutcome = "failed";
             session.runFailure = turnFailure("harness", { code: "aborted" });
-            if (event.errorMessage !== undefined) session.runDiagnostic = event.errorMessage;
+          }
+          if (event.errorMessage !== undefined) {
+            session.runDiagnostic ??= event.errorMessage;
           }
           this.#endTurn(session, event.aborted ? "failed" : "unknown");
         }
@@ -1197,6 +1487,25 @@ export class PiControl implements PiSessionControl {
         session.emit({ kind: "activity", at: Date.now(), detail: event.type });
         return;
       }
+      case "tool_execution_start":
+      case "tool_execution_update":
+      case "tool_execution_end": {
+        session.emit({
+          kind: "activity",
+          at: Date.now(),
+          detail: event.type,
+          ...(event.toolName === "" ? {} : { tool: event.toolName }),
+        });
+        return;
+      }
+      case "entry_appended": {
+        if (event.entry.type === "model_change" && event.entry.modelId !== "") {
+          const changed = event.entry.provider === "" ? event.entry.modelId : `${event.entry.provider}/${event.entry.modelId}`;
+          session.emit({ kind: "model", model: modelName(changed) });
+        }
+        session.emit({ kind: "activity", at: Date.now(), detail: event.type });
+        return;
+      }
       // Everything else is a step of the run, or something pi says about its session. Each is a sign
       // of life, named by its type, so that a session that is only thinking is not a session that is
       // hung. None of them is a turn of niwa: `turn_start` and `turn_end` are the steps of a run.
@@ -1205,11 +1514,7 @@ export class PiControl implements PiSessionControl {
       case "message_start":
       case "message_update":
       case "message_end":
-      case "tool_execution_start":
-      case "tool_execution_update":
-      case "tool_execution_end":
       case "queue_update":
-      case "entry_appended":
       case "session_info_changed":
       case "thinking_level_changed":
       case "auto_retry_start":
@@ -1249,12 +1554,14 @@ export class PiControl implements PiSessionControl {
    */
   #endTurn(session: LiveSession, unaccounted: TurnOutcome = "unknown"): void {
     const outcome = session.runOutcome ?? unaccounted;
-    const diagnostic = outcome === "failed" ? session.runDiagnostic : undefined;
+    const diagnostic = outcome === "failed" ? (session.runDiagnostic ?? session.lastAutoRetryError) : undefined;
     const failure = outcome === "failed" ? session.runFailure : undefined;
+    const turnStderr = outcome === "failed" ? session.turnStderr.trim() : "";
     session.runOutcome = undefined;
     session.runDiagnostic = undefined;
     session.runFailure = undefined;
     session.lastAutoRetryError = undefined;
+    session.turnStderr = "";
     clearTimeout(session.settling);
     session.settling = undefined;
     session.compacting = false;
@@ -1268,6 +1575,7 @@ export class PiControl implements PiSessionControl {
       answer: session.answer,
       ...(diagnostic === undefined ? {} : { diagnostic }),
       ...(failure === undefined ? {} : { failure }),
+      ...(turnStderr === "" ? {} : { stderr: turnStderr }),
     });
     this.#drainQueue(session);
   }
@@ -1513,7 +1821,7 @@ export class PiControl implements PiSessionControl {
   /**
    * What a request asks of the session's tools that pi cannot do is refused before a process is
    * started: a session promised niwa actions that no server brings would wait for a call that never
-   * comes, a tool switched off singly is not a switch this side has, and a server pi would read
+   * comes, a disabled tool name pi would read as a pattern is refused, and a server pi would read
    * otherwise than niwa wrote it would give the session other tools than it was promised.
    */
   #refuseSeen(
@@ -1522,7 +1830,7 @@ export class PiControl implements PiSessionControl {
     servers: readonly McpServerSpec[] | undefined,
   ): void {
     if (visible !== undefined && visible.disabledTools.length > 0) {
-      throw new Unsupported(this.#harness, "control", ability, "pi's tools are not switched off one by one: this side holds a session to a mode of tools");
+      piExcludeToolFlags(this.#harness, ability, visible.disabledTools);
     }
     if (visible !== undefined && visible.actions.length > 0 && (servers ?? []).length === 0) {
       throw new Unsupported(this.#harness, "control", ability, "the session is to see niwa actions, but no MCP server was given to bring them into pi");
@@ -1563,9 +1871,12 @@ export class PiControl implements PiSessionControl {
       const closing = new Promise<boolean>((resolve) => {
         child.once("close", () => resolve(true));
       });
-      child.kill("SIGTERM");
+      signalGroup(child, "SIGTERM");
       const gone = await Promise.race([closing, delay(grace).then(() => false)]);
-      if (!gone) child.kill("SIGKILL");
+      if (!gone) signalGroup(child, "SIGKILL");
+    } else {
+      // Reap any descendant processes still alive in the child's process group after the leader exited.
+      signalGroup(child, "SIGKILL");
     }
     this.#gone(session, new Error("pi: the process was stopped"));
   }
@@ -1717,4 +2028,22 @@ function delay(ms: number): Promise<void> {
     const timer = setTimeout(resolve, ms);
     if (typeof timer.unref === "function") timer.unref();
   });
+}
+
+/** Sends a signal to the child's process group so MCP servers and tool subprocesses do not outlive pi. */
+function signalGroup(child: AgentProcess, signal: NodeJS.Signals): void {
+  const pid = child.pid;
+  if (pid !== undefined && process.platform !== "win32") {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch {
+      // Fall back to signaling the direct child when no process group exists or it already exited.
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    // Already exited.
+  }
 }

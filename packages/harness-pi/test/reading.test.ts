@@ -365,7 +365,7 @@ test("a call is named by its category and its target; a tool of an MCP server is
         timestamp: "2026-10-27T09:15:02.000Z",
         message: {
           role: "assistant",
-          content: [call("c1", "bash", { command: "ls -la" }), call("c2", "write", { path: "a.md", content: "x" }), call("c3", "mcp__x__y", {}), call("c4", "cbmem_search", {})],
+          content: [call("c1", "bash", { command: "ls -la" }), call("c2", "write", { path: "a.md", content: "x" }), call("c3", "mcp__x__y", {}), call("c4", "cbmem_search", {}), call("c5", "powershell", { command: "Get-ChildItem" })],
         },
       })}\n`,
   );
@@ -375,6 +375,7 @@ test("a call is named by its category and its target; a tool of an MCP server is
     ["edit", "a.md"],
     ["mcp", undefined],
     ["other", undefined],
+    ["shell", "Get-ChildItem"],
   ]);
 });
 

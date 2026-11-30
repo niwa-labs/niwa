@@ -48,6 +48,27 @@ process.stdin.on("data", (chunk) => {
         willRetry: false,
       });
       send({ type: "agent_settled", aborted: false });
+    } else if (frame.type === "prompt" && process.env.FAKE_POST_END_RETRY_FAIL) {
+      send({ type: "response", id: frame.id, command: "prompt", success: true });
+      send({ type: "agent_start" });
+      process.stderr.write("pi provider warning on stderr\\n");
+      setTimeout(() => {
+        send({
+          type: "agent_end",
+          messages: [
+            {
+              role: "assistant",
+              content: [],
+              stopReason: "error",
+              diagnostics: [{ type: "bedrock_response_failure", timestamp: 1, details: { errorCode: "ThrottlingException" } }],
+            },
+          ],
+          willRetry: false,
+        });
+        // Real pi emits auto_retry_end AFTER agent_end and BEFORE agent_settled.
+        send({ type: "auto_retry_end", success: false, attempt: 3, finalError: "bedrock throttled after retries" });
+        send({ type: "agent_settled", aborted: false });
+      }, 20);
     } else if (frame.type === "prompt" && process.env.FAKE_OK) {
       send({ type: "response", id: frame.id, command: "prompt", success: true });
       send({ type: "agent_start" });
@@ -72,6 +93,7 @@ afterEach(async () => {
   delete process.env.FAKE_HOLD;
   delete process.env.FAKE_SILENT;
   delete process.env.FAKE_AUTO_RETRY_FAIL;
+  delete process.env.FAKE_POST_END_RETRY_FAIL;
   delete process.env.FAKE_SESSION;
   delete process.env.FAKE_MODEL_ID;
   delete process.env.FAKE_MODEL_PROVIDER;
@@ -354,6 +376,106 @@ test("turn-ended emits structured failure and auto_retry_end finalError diagnost
       outcome: "failed",
       diagnostic: "provider rate limit exhausted",
       failure: { kind: "rate-limit", retryAfterMs: 2500, code: "http:429" },
+    });
+  } finally {
+    await pi.dispose();
+  }
+});
+
+test("piTurnFailure classifies Bedrock error codes, Anthropic numeric reason statuses, HTTP 413, sibling retryAfterMs, and rawStopReason", () => {
+  expect(
+    piTurnFailure({
+      role: "assistant",
+      content: [],
+      stopReason: "error",
+      diagnostics: [{ type: "anthropic_thread_fallback", timestamp: 1, details: { reason: "429" } }],
+    }),
+  ).toEqual({ kind: "rate-limit", code: "http:429" });
+  expect(
+    piTurnFailure({
+      role: "assistant",
+      content: [],
+      stopReason: "error",
+      diagnostics: [{ type: "anthropic_thread_fallback", timestamp: 1, details: { reason: "529" } }],
+    }),
+  ).toEqual({ kind: "overloaded", code: "http:529" });
+  expect(
+    piTurnFailure({
+      role: "assistant",
+      content: [],
+      stopReason: "error",
+      diagnostics: [{ type: "anthropic_thread_fallback", timestamp: 1, details: { reason: "401" } }],
+    }),
+  ).toEqual({ kind: "auth", code: "http:401" });
+  expect(
+    piTurnFailure({
+      role: "assistant",
+      content: [],
+      stopReason: "error",
+      diagnostics: [{ type: "pi_messages_response_failure", timestamp: 1, details: { status: 413 } }],
+    }),
+  ).toEqual({ kind: "context-limit", code: "http:413" });
+  expect(
+    piTurnFailure({
+      role: "assistant",
+      content: [],
+      stopReason: "error",
+      diagnostics: [{ type: "bedrock_response_failure", timestamp: 1, details: { errorCode: "ThrottlingException" } }],
+    }),
+  ).toEqual({ kind: "rate-limit", code: "ThrottlingException" });
+  expect(
+    piTurnFailure({
+      role: "assistant",
+      content: [],
+      stopReason: "error",
+      diagnostics: [{ type: "bedrock_response_failure", timestamp: 1, details: { errorCode: "AccessDeniedException" } }],
+    }),
+  ).toEqual({ kind: "auth", code: "AccessDeniedException" });
+  expect(
+    piTurnFailure({
+      role: "assistant",
+      content: [],
+      stopReason: "error",
+      diagnostics: [{ type: "bedrock_response_failure", timestamp: 1, details: { errorCode: "ServiceUnavailableException" } }],
+    }),
+  ).toEqual({ kind: "overloaded", code: "ServiceUnavailableException" });
+  expect(
+    piTurnFailure({
+      role: "assistant",
+      content: [],
+      stopReason: "error",
+      diagnostics: [{ type: "error", timestamp: 1, error: { code: "rate_limit_exceeded" }, details: { retryAfterMs: 3200 } }],
+    }),
+  ).toEqual({ kind: "rate-limit", retryAfterMs: 3200, code: "rate_limit_exceeded" });
+  expect(
+    piTurnFailure({
+      role: "assistant",
+      content: [],
+      stopReason: "error",
+      rawStopReason: "model_context_window_exceeded",
+    }),
+  ).toEqual({ kind: "context-limit", code: "model_context_window_exceeded" });
+});
+
+test("turn-ended preserves auto_retry_end finalError arriving after agent_end and attaches turn stderr", async () => {
+  process.env.FAKE_POST_END_RETRY_FAIL = "1";
+  const pi = new PiControl({ mode: "full", harness: "pi-fake", binary: join(dir, "pi") });
+  try {
+    const { session: id } = await pi.start({ prompt: promptFromText("go") });
+    let ended: LifeEvent | undefined;
+    for await (const event of pi.life(id)) {
+      if (event.kind === "turn-ended") {
+        ended = event;
+        break;
+      }
+    }
+    expect(ended).toMatchObject({
+      kind: "turn-ended",
+      turn: 1,
+      outcome: "failed",
+      diagnostic: "bedrock throttled after retries",
+      failure: { kind: "rate-limit", code: "ThrottlingException" },
+      stderr: "pi provider warning on stderr",
     });
   } finally {
     await pi.dispose();
