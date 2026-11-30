@@ -366,6 +366,7 @@ function taskReads(ledger: TaskLedger, ids: IdIndex<"task">, bind: CallerBinding
           status: state.status,
           kind: state.contract.kind,
           responsible: state.contract.responsible,
+          askedBy: state.contract.askedBy,
         })),
     }),
   });

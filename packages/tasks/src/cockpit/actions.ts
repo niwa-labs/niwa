@@ -17,6 +17,7 @@ export const TaskItem = z.object({
   status: TaskStatus,
   kind: z.string(),
   responsible: Address,
+  askedBy: Address.optional(),
 });
 export type TaskItem = z.infer<typeof TaskItem>;
 

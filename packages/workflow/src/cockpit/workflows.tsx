@@ -1,4 +1,4 @@
-import { runSummary } from "./run-summary.ts";
+import { RunInlinePreview } from "./run-chip.tsx";
 import { SchemaView, DataValue, CopyValue, FileRef } from "@niwa-labs/ui-kit";
 import { PageHeading, PageSection } from "@niwa-labs/ui-kit";
 import { PageLink, useAction, useCall, useViewer, type PageProps } from "@niwa-labs/cockpit-sdk";
@@ -364,14 +364,16 @@ export function WorkflowDetails({ params }: PageProps<"/workflows/$workflowId">)
           ) : !runs ? (
             <p>Загружаю…</p>
           ) : runs.length ? (
-            runs.map((r) => (
-              <p key={r.run}>
-                <PageLink to={"/runs/" + r.run}>
-                  {r.name} · {r.run}
-                </PageLink>{" "}
-                · {runSummary(r)}
-              </p>
-            ))
+            <ul className="flex flex-col gap-2">
+              {runs.map((r) => (
+                <li key={r.run} className="flex min-w-0 flex-wrap items-center gap-2">
+                  <RunInlinePreview entry={r} />
+                  <small className="tabular-nums text-muted-foreground">
+                    {new Date(r.requestedAt).toLocaleString("ru", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}
+                  </small>
+                </li>
+              ))}
+            </ul>
           ) : (
             <p>Запусков по этому сценарию ещё не было.</p>
           )}

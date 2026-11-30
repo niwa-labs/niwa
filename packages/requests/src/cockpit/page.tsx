@@ -22,6 +22,20 @@ const CHOICES: Record<string, string> = {
   retry: "Повторить", cancel: "Отменить", skip: "Пропустить",
 };
 
+function runIdOfRequestAddress(address: { kind: string; id?: string | undefined }): string | undefined {
+  if (address.id === undefined) return undefined;
+  if (address.kind === "run") return address.id;
+  if (address.kind === "client" && address.id.startsWith("run:")) return address.id.slice(4);
+  if (/^run-[0-9a-z-]+$/i.test(address.id)) return address.id;
+  return undefined;
+}
+
+function RequestAddress({ address }: { address: { kind: string; id?: string | undefined; harness?: string | undefined } }) {
+  const runId = runIdOfRequestAddress(address);
+  if (runId !== undefined) return <EntityLink entity={{ kind: "run", id: runId }} short />;
+  return <>{addressText(address)}</>;
+}
+
 function RequestCard({ request, onSent }: { request: OpenRequest; onSent: () => void }) {
   return (
     <article data-slot="request" data-kind={request.input.kind} className="min-w-0 flex flex-col gap-3 py-2">
@@ -31,9 +45,17 @@ function RequestCard({ request, onSent }: { request: OpenRequest; onSent: () => 
           <EntityLink entity={{ kind: "request", id: request.id }} label="Карточка запроса" />
         </div>
         <h3 className="mt-2 text-base font-semibold wrap-anywhere">{request.input.title}</h3>
-        <ul className="mt-1 flex min-w-0 flex-wrap gap-2 text-sm text-muted-foreground">
-          {request.from && <li className="min-w-0 wrap-anywhere">Отправитель · {addressText(request.from)}</li>}
-          <li className="min-w-0 wrap-anywhere">Адресат · {addressText(request.to)}</li>
+        <ul className="mt-1 flex min-w-0 flex-wrap items-center gap-2 text-sm text-muted-foreground">
+          {request.from && (
+            <li className="flex min-w-0 flex-wrap items-center gap-1.5 wrap-anywhere">
+              <span>Отправитель ·</span>
+              <RequestAddress address={request.from} />
+            </li>
+          )}
+          <li className="flex min-w-0 flex-wrap items-center gap-1.5 wrap-anywhere">
+            <span>Адресат ·</span>
+            <RequestAddress address={request.to} />
+          </li>
           {request.deadline !== undefined && <li>Ответ до <DataValue field="at" value={request.deadline} /></li>}
         </ul>
       </header>

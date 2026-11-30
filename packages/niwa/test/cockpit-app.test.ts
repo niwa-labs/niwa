@@ -336,6 +336,7 @@ run("the cockpit app in a browser", () => {
     const page = await open("/requests");
     await page.waitForSelector('[data-slot="request"]');
     expect(await page.textContent('[data-slot="request"]')).toContain("Ship it?");
+    await page.locator('[data-slot="request"] [data-slot="workflow-run-chip"] [data-slot="workflow-run-rail"]').waitFor();
     await page.click('[data-slot="request"] button[aria-pressed]:first-of-type');
     await page.click('[data-slot="request"] button[type="submit"]');
     await page.waitForSelector('text=Запросов без ответа нет.');
@@ -599,6 +600,11 @@ run("the cockpit app in a browser", () => {
       await page.getByText("Фаза ещё не началась").waitFor();
       await plan.getByRole("button", { name: /Prepare/ }).click();
       expect(await page.locator(".nw-step").count()).toBe(1);
+      await page.getByRole("button", { name: "Вертикально" }).click();
+      await page.locator('[data-slot="vertical-phase-spine"]').waitFor();
+      expect(await page.locator('[data-slot="vertical-phase-spine"] [data-phase-id="Check"]').getAttribute("data-phase-open")).toBe("true");
+      await page.getByRole("button", { name: "Горизонтально" }).click();
+      await page.getByRole("list", { name: "План фаз" }).waitFor();
       await page.locator(".nw-step a").first().click();
       await page.locator('#record-title').filter({ hasText:"Начат шаг" }).waitFor();
       expect(await violations(page)).toEqual([]);

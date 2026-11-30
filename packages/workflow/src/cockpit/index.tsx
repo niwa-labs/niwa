@@ -6,6 +6,7 @@ import { RunPage } from "./run-page.tsx";
 import { LaunchPage } from "./launch.tsx";
 import { WorkflowCatalogue, WorkflowDetails } from "./workflows.tsx";
 import { DashboardRuns, RunSummary } from "./dashboard.tsx";
+import { RunEntityChip } from "./run-chip.tsx";
 import { Runs } from "./runs.tsx";
 
 function RunsPage() {
@@ -45,6 +46,11 @@ export default definePlugin({
       prefix: "wf",
       href: (id) => "/workflows/" + encodeURIComponent(id),
     });
-    ctx.entities.register("run", { label: "Запуск", prefix: "run", href: (id) => `/runs/${encodeURIComponent(id)}` });
+    ctx.entities.register("run", {
+      label: "Запуск",
+      prefix: "run",
+      href: (id) => `/runs/${encodeURIComponent(id)}`,
+      chip: RunEntityChip,
+    });
   },
 });

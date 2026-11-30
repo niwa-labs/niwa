@@ -1,4 +1,4 @@
-import { definePlugin, PageLink, recordList, useCall, useProjection } from "@niwa-labs/cockpit-sdk";
+import { definePlugin, EntityLink, PageLink, recordList, useCall, useProjection } from "@niwa-labs/cockpit-sdk";
 import { Badge, PageSection } from "@niwa-labs/ui-kit";
 import { z } from "zod";
 
@@ -92,7 +92,7 @@ function WaitingSteps({ sleeps }: { sleeps: string[] }) {
             <li key={line + index} className="flex min-w-0 flex-wrap items-center gap-2 py-2">
               <span className="font-medium wrap-anywhere">{label || "Ожидание шага"}</span>
               {clock && <span className="text-sm text-muted-foreground">Пробуждение · {clock}</span>}
-              {run && <PageLink to={"/runs/" + encodeURIComponent(run)} className="text-sm text-primary hover:underline">Открыть запуск</PageLink>}
+              {run && <EntityLink entity={{ kind: "run", id: run }} short />}
             </li>
           );
         })}

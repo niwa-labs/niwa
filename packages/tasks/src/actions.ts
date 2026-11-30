@@ -88,7 +88,7 @@ export const taskList = listRef("task.list", {
   noun: "task",
   detail: "The filter `status` keeps the open tasks or the done ones.",
   filter: { status: TaskStatus.optional() },
-  item: { status: TaskStatus, kind: TaskKind, responsible: Address },
+  item: { status: TaskStatus, kind: TaskKind, responsible: Address, askedBy: Address.optional() },
 });
 
 export const taskGet = getRef("task.get", {

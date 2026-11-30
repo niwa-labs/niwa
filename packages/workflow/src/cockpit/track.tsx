@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { runSummary } from "./run-summary.ts";
 import { EntityLink, PageLink, useCall, useViewer } from "@niwa-labs/cockpit-sdk";
 import {
@@ -9,6 +10,7 @@ import {
   type ExecutionMoment,
   type ExecutionPhase,
   type ExecutionStep,
+  type ExecutionTrackOrientation,
 } from "@niwa-labs/ui-kit";
 import { z } from "zod";
 import { inspectAction, type Inspection, type RunEntry, type Step } from "./actions.ts";
@@ -114,9 +116,61 @@ function describeRun(status: Inspection["status"], activity: Activity | undefine
   return status.waiting ?? "Запуск выполняется";
 }
 
-export function InspectedTrack({ inspection, detail = false, chronological = false }: {
-  inspection: Inspection; detail?: boolean; chronological?: boolean;
+function OrientationToggle({
+  value,
+  onChange,
+}: {
+  value: ExecutionTrackOrientation;
+  onChange: (next: ExecutionTrackOrientation) => void;
 }) {
+  return (
+    <div className="nw-track-toolbar">
+      <div className="nw-orientation-switch" role="group" aria-label="Вид графа фаз">
+        <button
+          type="button"
+          aria-pressed={value === "horizontal"}
+          onClick={() => onChange("horizontal")}
+        >
+          <svg aria-hidden="true" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+            <circle cx="3" cy="8" r="1.75" />
+            <circle cx="8" cy="8" r="1.75" />
+            <circle cx="13" cy="8" r="1.75" />
+            <path d="M4.75 8h1.5M9.75 8h1.5" />
+          </svg>
+          Горизонтально
+        </button>
+        <button
+          type="button"
+          aria-pressed={value === "vertical"}
+          onClick={() => onChange("vertical")}
+        >
+          <svg aria-hidden="true" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
+            <circle cx="5" cy="3" r="1.75" />
+            <circle cx="5" cy="8" r="1.75" />
+            <circle cx="5" cy="13" r="1.75" />
+            <path d="M5 4.75v1.5M5 9.75v1.5M9 3h4M9 8h4M9 13h3" />
+          </svg>
+          Вертикально
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function InspectedTrack({
+  inspection,
+  detail = false,
+  chronological = false,
+  defaultOrientation,
+}: {
+  inspection: Inspection;
+  detail?: boolean;
+  chronological?: boolean;
+  defaultOrientation?: ExecutionTrackOrientation | undefined;
+}) {
+  const [orientation, setOrientation] = useState<ExecutionTrackOrientation>(
+    () => defaultOrientation ?? (chronological ? "vertical" : "horizontal"),
+  );
   const { status } = inspection;
   const all = [...inspection.steps, ...inspection.phases.flatMap((p) => p.steps)];
   const open = all.filter((s) => !s.historical && !s.endedAt && s.status === "running");
@@ -158,12 +212,14 @@ export function InspectedTrack({ inspection, detail = false, chronological = fal
   const why = describeRun(status, activity, open);
   return (
     <>
+      {phases.length > 0 && <OrientationToggle value={orientation} onChange={setOrientation} />}
       {phases.length || looseSteps.length ? (
         <ExecutionTrack
           phases={phases}
           looseSteps={looseSteps}
           looseTimeline={timelines?.at(-1)}
           detail={detail}
+          orientation={orientation}
           observedAt={inspection.observedAt ? Date.parse(inspection.observedAt) : undefined}
         />
       ) : (

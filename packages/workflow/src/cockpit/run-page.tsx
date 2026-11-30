@@ -1,4 +1,4 @@
-import { CopyValue, DataValue, FileRef } from "@niwa-labs/ui-kit";
+import { CopyValue, DataValue, FileRef, IdChip } from "@niwa-labs/ui-kit";
 /** One run: where it stands, and its plan of phases and steps with the controls to run it again or stop it. */
 
 import { EntityLink, PageLink, useAction, useCall, useViewer, type PageProps } from "@niwa-labs/cockpit-sdk";
@@ -150,7 +150,7 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
         <div className="flex min-w-0 items-center gap-2">
           <StateRing state={ringOf(status.state)} label={status.state} />
           <h2 className="min-w-0 text-lg font-semibold">{origin.label ?? origin.file.split("/").at(-1) ?? run}</h2>
-          <EntityLink entity={{ kind: "run", id: run }} />
+          <IdChip id={run} />
           {inspection.data.usage !== undefined && (
             <span
               data-slot="run-usage"
@@ -166,7 +166,13 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
         </p>
       </header>
       <RunCommands run={run} state={status.state} workflow={origin.workflow} />
-      <InspectedTrack key={run} inspection={inspection.data} detail={!inHomePanel} chronological={inHomePanel} />
+      <InspectedTrack
+        key={run}
+        inspection={inspection.data}
+        detail={!inHomePanel}
+        chronological={inHomePanel}
+        defaultOrientation={inHomePanel ? "vertical" : "horizontal"}
+      />
       {status.outcome?.status === "done" && status.outcome.result !== undefined && <details open><summary>Результат</summary><DataValue value={status.outcome.result}/></details>}
       {viewer.owner && origin.sourceSeq && <a className="text-sm underline" target="_blank" rel="noreferrer" href={"/api/source?seq=" + origin.sourceSeq}>Открыть исходник этого запуска ↗</a>}
       <RunDiagnosis diagnosis={inspection.data.diagnosis} />

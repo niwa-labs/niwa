@@ -52,6 +52,7 @@ export const sessionStateAction = {
   input: z.object({ id: z.string() }),
   output: z.object({
     state: SessionState,
+    run: z.string().optional(),
     effort: z.string().optional(),
     usage: SessionUsageTotals.optional(),
     mcpServers: z.array(SessionMcpServerStatus).optional(),

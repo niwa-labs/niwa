@@ -266,7 +266,10 @@ export function SessionPage({ params }: PageProps<"/sessions/$sessionId">) {
 
 function SessionTranscript({ id }: { id: string }) {
   const read = useCall(readAction, { session: id, window: { limit: 200 } }, { refreshOn: { types: ["session.*"] } });
-  const session = useCall(sessionStateAction, { id }, { refreshOn: { types: ["session.turn-started", "session.turn-ended", "session.ended", "session.mcp-status"] } });
+  const session = useCall(sessionStateAction, { id }, {
+    enabled: /^s-[0-9a-z-]+$/i.test(id),
+    refreshOn: { types: ["session.turn-started", "session.turn-ended", "session.ended", "session.mcp-status"] },
+  });
   const earlier = useAction(readAction);
   const loading = useRef(false);
   const [history, setHistory] = useState<{ records: TranscriptRecord[]; hasEarlier: boolean }>();
@@ -312,6 +315,7 @@ function SessionTranscript({ id }: { id: string }) {
         </PageLink>
         <span className="text-muted-foreground">/</span>
         <EntityLink entity={{ kind: "session", id }} />
+        {session.data?.run && <EntityLink entity={{ kind: "run", id: session.data.run }} short />}
         {session.data?.effort && (
           <span data-slot="session-effort" className="shrink-0 text-xs text-muted-foreground">
             effort: {session.data.effort}

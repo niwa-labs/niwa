@@ -1,7 +1,7 @@
 /** The runs of the host, in blocks by the directory they were started for. */
 
-import { useCall, EntityLink, PageLink } from "@niwa-labs/cockpit-sdk";
-import { Badge, MiniPhaseTrack, StateRing, cn, formatAgo, type WorkState } from "@niwa-labs/ui-kit";
+import { useCall, PageLink } from "@niwa-labs/cockpit-sdk";
+import { Badge, IdChip, MiniPhaseTrack, StateRing, cn, formatAgo, type WorkState } from "@niwa-labs/ui-kit";
 
 import { runsAction, type RunEntry } from "./actions.ts";
 import { groupByDirectory, type RunGroup } from "./groups.ts";
@@ -22,7 +22,7 @@ function RunRow({ entry }: { entry: RunEntry }) {
       </div>
       {!!entry.phases?.length && <MiniPhaseTrack phases={entry.phases}/>}
       <div className="flex min-w-0 flex-wrap items-center gap-2 pl-4 text-xs text-muted-foreground">
-        <EntityLink entity={{ kind: "run", id: entry.run }} short />
+        <IdChip id={entry.run} short />
         {entry.requests > 0 && <Badge variant="secondary">Ожидают ответа: {entry.requests}</Badge>}
         <time className="tabular-nums" dateTime={entry.requestedAt}>
           {formatAgo(entry.requestedAt)}

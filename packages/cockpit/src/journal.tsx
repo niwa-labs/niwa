@@ -1,4 +1,4 @@
-import { recordList, SlotItem, useProjection, type StoredRecord } from "@niwa-labs/cockpit-sdk";
+import { EntityLink, recordList, SlotItem, useProjection, type StoredRecord } from "@niwa-labs/cockpit-sdk";
 import { CopyValue, DataValue } from "@niwa-labs/ui-kit";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -300,6 +300,9 @@ function RecordPanel({ records, record, id, close }: {
   const consequences = chain.data?.trace.filter((row) => row.depth > 0) ?? [];
   const related = causes.length + consequences.length;
 
+  const itemData = objectOf(item?.data);
+  const runId = typeof itemData?.run === "string" && /^run-[0-9a-z-]+$/i.test(itemData.run) ? itemData.run : undefined;
+
   return (
     <dialog ref={panel} className="desk-panel journal-panel" onCancel={(event) => { event.preventDefault(); back(); }} aria-labelledby="record-title">
       <button type="button" className="journal-action" onClick={back}>← Назад</button>
@@ -310,6 +313,7 @@ function RecordPanel({ records, record, id, close }: {
       </header>
       <dl className="journal-record-meta">
         <div><dt>Запись</dt><dd><CopyValue value={currentId} label={shortReference(currentId)} name="Скопировать ID записи" /></dd></div>
+        {runId && <div><dt>Запуск</dt><dd><EntityLink entity={{ kind: "run", id: runId }} short /></dd></div>}
         {item && <div><dt>Время</dt><dd><DateStamp at={item.at} format={dateTime} /></dd></div>}
         {author && <div><dt>Автор</dt><dd>{authorLabel(author)}</dd></div>}
         {local && <div><dt>Позиция и поток</dt><dd>#{local.seq} · <CopyValue value={local.stream} label={shortReference(local.stream)} name="Скопировать поток" /></dd></div>}

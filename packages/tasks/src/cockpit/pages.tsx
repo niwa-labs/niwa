@@ -8,8 +8,18 @@ import { getAction, listAction, type Address, type TaskItem } from "./actions.ts
 
 const refreshOn = { types: ["task.*"] };
 
+function runIdOfAddress(address: z.infer<typeof Address>): string | undefined {
+  if (address.id === undefined) return undefined;
+  if (address.kind === "run") return address.id;
+  if (address.kind === "client" && address.id.startsWith("run:")) return address.id.slice(4);
+  if (/^run-[0-9a-z-]+$/i.test(address.id)) return address.id;
+  return undefined;
+}
+
 function TaskAddress({ address }: { address: z.infer<typeof Address> }) {
   if (address.kind === "owner") return <>Владелец</>;
+  const runId = runIdOfAddress(address);
+  if (runId !== undefined) return <EntityLink entity={{ kind: "run", id: runId }} short />;
   if (address.kind === "task" && address.id) return <EntityLink entity={{ kind: "task", id: address.id }} short />;
   if (address.kind === "session" && address.id) {
     const label = [address.harness, address.id].filter(Boolean).join(" · ");
@@ -20,6 +30,9 @@ function TaskAddress({ address }: { address: z.infer<typeof Address> }) {
 
 function TaskRow({ task }: { task: TaskItem }) {
   const done = task.status === "done";
+  const responsibleRun = runIdOfAddress(task.responsible);
+  const askedByRun = task.askedBy ? runIdOfAddress(task.askedBy) : undefined;
+  const linkedRun = responsibleRun ?? askedByRun;
   return (
     <li data-slot="task-row" data-status={task.status} className="flex min-w-0 items-start gap-3 py-2">
       <span className="mt-1 shrink-0">
@@ -29,9 +42,19 @@ function TaskRow({ task }: { task: TaskItem }) {
         <PageLink to={"/tasks/" + encodeURIComponent(task.id)} className="text-base font-semibold wrap-anywhere hover:underline">
           {task.description}
         </PageLink>
+        {linkedRun !== undefined && (
+          <div className="flex min-w-0 items-center" data-slot="task-workflow-run">
+            <EntityLink entity={{ kind: "run", id: linkedRun }} short />
+          </div>
+        )}
         <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground wrap-anywhere">
           <span>{task.kind}</span>
-          <span>Ответственный · <TaskAddress address={task.responsible} /></span>
+          {responsibleRun === undefined && (
+            <span className="inline-flex flex-wrap items-center gap-1">
+              <span>Ответственный ·</span>
+              <TaskAddress address={task.responsible} />
+            </span>
+          )}
         </div>
       </div>
     </li>
