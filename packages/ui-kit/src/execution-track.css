@@ -1,6 +1,7 @@
 .nw-sequence,
 .nw-track,
-.nw-branches {
+.nw-branches,
+.nw-spine {
   list-style: none;
   padding: 0;
   margin: 0;
@@ -25,147 +26,853 @@
   padding-top: 3px;
 }
 .nw-sequence small,
-.nw-track small {
+.nw-track small,
+.nw-spine small {
   display: block;
   color: var(--muted-foreground);
   font: 12px/1.45 system-ui;
 }
+
+/* ---------------------------------------------------------------------------
+ * Unified station nodes & status lamps
+ * ------------------------------------------------------------------------- */
 .nw-node {
   display: grid;
   flex: none;
   place-items: center;
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   font-family: inherit;
-  font-size: 13px;
-  font-weight: 580;
-  border: 1px solid currentColor;
+  font-style: normal;
+  font-size: 11px;
+  font-weight: 650;
+  border: 1.5px solid currentColor;
   border-radius: 50%;
+  background: var(--card);
   color: var(--state-done);
+  transition:
+    background-color 220ms cubic-bezier(0.22, 0.61, 0.36, 1),
+    border-color 220ms cubic-bezier(0.22, 0.61, 0.36, 1),
+    box-shadow 160ms cubic-bezier(0.22, 0.61, 0.36, 1),
+    color 220ms cubic-bezier(0.22, 0.61, 0.36, 1);
 }
-.nw-node[data-state="pending"] {
+.nw-node[data-state="done"],
+.nw-node[data-state="reused"] {
+  color: var(--state-done);
+  background: color-mix(in srgb, var(--state-done) 14%, var(--card));
+}
+.nw-node[data-state="pending"],
+.nw-node[data-state="skipped"] {
   color: var(--muted-foreground);
-  opacity: 0.65;
+  border-color: var(--workflow-trace-strong, var(--border));
+  opacity: 0.72;
 }
 .nw-node[data-state="running"] {
   color: var(--state-running);
   background: color-mix(in srgb, var(--state-running) 18%, var(--card));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--state-running) 20%, transparent);
 }
 .nw-node[data-state="waiting"] {
   color: var(--state-waiting);
+  border-style: dashed;
+  background: color-mix(in srgb, var(--state-waiting) 14%, var(--card));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--state-waiting) 18%, transparent);
 }
 .nw-node:is([data-state="failed"], [data-state="stopped"]) {
   color: var(--destructive);
+  background: color-mix(in srgb, var(--destructive) 16%, var(--card));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--destructive) 22%, transparent);
+}
+
+/* ---------------------------------------------------------------------------
+ * Horizontal workflow track & scroll ledges
+ * ------------------------------------------------------------------------- */
+.nw-track-shell {
+  position: relative;
+  min-width: 0;
+}
+.nw-track-shell[data-fade="left"] > .nw-track-horizontal,
+.nw-track-shell[data-fade="left"] > .nw-phase-index {
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 32px);
+  mask-image: linear-gradient(90deg, transparent, #000 32px);
+}
+.nw-track-shell[data-fade="right"] > .nw-track-horizontal,
+.nw-track-shell[data-fade="right"] > .nw-phase-index {
+  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 32px), transparent);
+  mask-image: linear-gradient(90deg, #000 calc(100% - 32px), transparent);
+}
+.nw-track-shell[data-fade="both"] > .nw-track-horizontal,
+.nw-track-shell[data-fade="both"] > .nw-phase-index {
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 32px, #000 calc(100% - 32px), transparent);
+  mask-image: linear-gradient(90deg, transparent, #000 32px, #000 calc(100% - 32px), transparent);
 }
 .nw-track {
   display: flex;
   flex-wrap: wrap;
-  padding: 10px 0;
+  padding: 8px 0 6px;
+}
+.nw-track.nw-track-horizontal {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--workflow-trace-strong, var(--border)) transparent;
+  padding: 10px 2px 8px;
 }
 .nw-phase {
   position: relative;
-  flex: 1 0 125px;
+  flex: 1 0 138px;
   min-width: 0;
 }
 .nw-phase:not(:last-child)::before {
   content: "";
   position: absolute;
-  top: 13px;
-  left: 15px;
-  right: 0;
-  height: 2px;
-  background: var(--border);
+  top: 11px;
+  left: 16px;
+  right: -2px;
+  height: 1.5px;
+  border-radius: 9999px;
+  background: var(--workflow-trace, var(--border));
+  transition: background-color 280ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+.nw-phase[data-rail-ink="strong"]:not(:last-child)::before {
+  background: var(--workflow-trace-strong, var(--border));
+}
+.nw-phase[data-rail-ink="march"]:not(:last-child)::before {
+  height: 1.5px;
+  background: linear-gradient(90deg, var(--workflow-trace-strong, var(--border)) 0%, var(--state-running) 85%);
 }
 .nw-phase-title {
   position: relative;
+  z-index: 1;
   width: fit-content;
   max-width: 100%;
-  padding-right: 7px;
+  padding-right: 10px;
   background: var(--card);
   font-family: inherit;
   font-size: 13px;
   font-weight: 580;
+  color: var(--foreground);
   overflow-wrap: anywhere;
 }
-.nw-phase-title .nw-node[data-state="running"] {
-  width: 29px;
-  height: 29px;
+.nw-phase[data-phase-state="pending"] > .nw-phase-title {
+  color: var(--muted-foreground);
+  font-weight: 500;
 }
+.compact-run .nw-phase-title {
+  background: var(--background);
+}
+.nw-phase-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.nw-phase-fraction {
+  flex: none;
+  font: 500 11px/1 ui-monospace, "SF Mono", Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground);
+  opacity: 0.85;
+}
+.nw-phase-title .nw-node[data-state="running"] {
+  width: 24px;
+  height: 24px;
+}
+
+/* Floating clickable edge ledges when horizontal track overflows */
+.nw-ledge {
+  position: absolute;
+  top: 10px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 9999px;
+  background: color-mix(in srgb, var(--card) 92%, transparent);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(6px);
+  box-shadow: 0 2px 8px color-mix(in srgb, #000 22%, transparent);
+}
+.nw-ledge-left {
+  left: 0;
+}
+.nw-ledge-right {
+  right: 0;
+}
+.nw-ledge-item {
+  display: inline-flex;
+  align-items: center;
+}
+.nw-ledge-seg {
+  width: 5px;
+  height: 1px;
+  background: var(--workflow-trace, var(--border));
+}
+.nw-ledge-seg[data-rail-ink="strong"],
+.nw-ledge-seg[data-rail-ink="march"] {
+  background: var(--workflow-trace-strong, var(--border));
+}
+.nw-ledge-lamp-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  border-radius: 9999px;
+  cursor: pointer;
+}
+.nw-ledge-lamp-btn:hover .nw-ledge-lamp {
+  transform: scale(1.22);
+}
+.nw-ledge-lamp {
+  position: static !important;
+  width: 8px !important;
+  height: 8px !important;
+  transition: transform 140ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+.nw-ledge-more {
+  padding: 0 3px;
+  font: 500 10px/1 ui-monospace, "SF Mono", Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground);
+}
+
+/* ---------------------------------------------------------------------------
+ * Step pills / branches under phases
+ * ------------------------------------------------------------------------- */
 .nw-branches {
   position: relative;
-  margin: 7px 5px 0 12px;
-  padding-left: 9px;
-  border-left: 1px solid var(--border);
+  margin: 8px 8px 0 10px;
+  padding-left: 10px;
+  border-left: 1px solid var(--workflow-trace, var(--border));
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 .nw-branch {
   position: relative;
-  padding: 3px 4px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--border) 62%, transparent);
+  background: color-mix(in srgb, var(--card) 72%, transparent);
   overflow-wrap: anywhere;
+  transition:
+    background-color 150ms cubic-bezier(0.22, 0.61, 0.36, 1),
+    border-color 150ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+.nw-branch:hover {
+  border-color: color-mix(in srgb, var(--border) 100%, var(--foreground) 15%);
+  background: color-mix(in srgb, var(--accent) 45%, var(--card));
+}
+.nw-branch[data-state="failed"] {
+  border-color: color-mix(in srgb, var(--destructive) 42%, var(--border));
 }
 .nw-branch::before {
   content: "";
   position: absolute;
-  width: 8px;
+  width: 9px;
   height: 1px;
-  left: -9px;
-  top: 12px;
-  background: var(--muted-foreground);
+  left: -10px;
+  top: 14px;
+  background: var(--workflow-trace-strong, var(--muted-foreground));
 }
 .nw-branches:has(> [data-activity="working"], > [data-activity="timer"]) {
   border-color: var(--state-running);
 }
 .nw-step {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 7px;
   max-width: 100%;
-  font: 500 13px/1.35 system-ui;
+  font: 500 12.5px/1.35 system-ui;
+}
+.nw-step-title {
+  min-width: 0;
+  flex: 1;
 }
 .nw-step > i {
   flex: none;
-  font: 16px/1 system-ui;
+  font: 14px/1 system-ui;
+  font-style: normal;
   color: var(--muted-foreground);
 }
 .nw-branch:is([data-kind="question"], [data-kind="agent"]) .nw-step > i {
   align-self: center;
   display: grid;
   place-items: center;
-  width: 21px;
-  height: 21px;
+  width: 20px;
+  height: 20px;
   border-radius: 6px;
   background: var(--state-running);
   color: var(--background);
-  font: 700 13px/1 system-ui;
+  font: 700 12px/1 system-ui;
 }
 .nw-branch[data-kind="question"] .nw-step > i {
   background: var(--state-waiting);
 }
 .nw-step > em {
+  margin-left: auto;
+  flex: none;
   font-style: normal;
+  font-size: 11px;
   color: var(--muted-foreground);
+}
+.nw-branch[data-state="done"] .nw-step > em {
+  color: var(--state-done);
+}
+.nw-branch[data-state="failed"] .nw-step > em {
+  color: var(--destructive);
 }
 .nw-branch[data-activity="working"] .nw-step > em {
   align-self: center;
-  width: 16px;
-  height: 16px;
+  width: 14px;
+  height: 14px;
   flex: none;
   border: 2px solid var(--border);
   border-top-color: var(--state-running);
   border-radius: 50%;
 }
-.nw-track-inspect { display: block; overflow: visible; }
-.nw-phase-index { display:flex; flex-wrap:wrap; gap:5px; list-style:none; margin:0 0 12px; padding:0; }
-.nw-phase-index .nw-phase { flex: 1 1 9rem; }
-.nw-phase-index .nw-phase::before { display:none; }
-.nw-phase-index .nw-phase-title { width:100%; height:100%; align-items:flex-start; text-align:left; padding:7px; border:1px solid var(--border); border-radius:5px; }
-.nw-phase-index .nw-phase-title[aria-pressed="true"] { background:var(--accent); border-color:var(--ring); }
-.nw-track .nw-fork {
-  color: var(--state-running);
-  margin: 5px 0 0 12px;
+.nw-step-meta {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
 }
-.nw-track:has(.nw-timeline) { display: block; overflow: visible; }
-.nw-track:has(.nw-timeline) > .nw-phase + .nw-phase { margin-top: 14px; }
-.nw-track:has(.nw-timeline) > .nw-phase::before { display: none; }
+
+/* ---------------------------------------------------------------------------
+ * Horizontal Detailed Inspector Track (RunPage default horizontal view)
+ * ------------------------------------------------------------------------- */
+.nw-track-inspect {
+  display: block;
+  overflow: visible;
+  padding: 0;
+}
+.nw-phase-index {
+  display: flex;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  gap: 10px;
+  list-style: none;
+  margin: 0 0 12px;
+  padding: 4px 2px 6px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--workflow-trace-strong, var(--border)) transparent;
+}
+.nw-phase-index .nw-phase {
+  flex: 1 0 11rem;
+  max-width: 18rem;
+}
+.nw-phase-index .nw-phase:not(:last-child)::before {
+  top: 50%;
+  left: calc(100% - 1px);
+  right: -11px;
+  width: 12px;
+  height: 1.5px;
+  transform: translateY(-50%);
+}
+.nw-phase-index .nw-phase-title {
+  width: 100%;
+  height: 100%;
+  align-items: flex-start;
+  text-align: left;
+  padding: 8px 10px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  cursor: pointer;
+  transition:
+    background-color 150ms cubic-bezier(0.22, 0.61, 0.36, 1),
+    border-color 150ms cubic-bezier(0.22, 0.61, 0.36, 1),
+    box-shadow 150ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+.nw-phase-index .nw-phase-title:hover {
+  border-color: color-mix(in srgb, var(--ring) 60%, var(--border));
+  background: color-mix(in srgb, var(--accent) 55%, var(--card));
+}
+.nw-phase-index .nw-phase-title[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 85%, var(--card));
+  border-color: var(--ring);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--ring) 35%, transparent);
+}
+.nw-inspect-panel {
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  background: color-mix(in srgb, var(--card) 55%, transparent);
+  padding: 10px 12px;
+}
+.nw-inspect-panel > .nw-branches {
+  margin-top: 2px;
+}
+.nw-track .nw-fork,
+.nw-spine .nw-fork {
+  color: var(--state-running);
+  margin: 2px 0 4px 10px;
+  font-weight: 500;
+}
+
+/* ---------------------------------------------------------------------------
+ * Vertical Workflow Spine (ZCode-inspired collapsible rail view)
+ * ------------------------------------------------------------------------- */
+.nw-spine-root {
+  display: flex;
+  flex-direction: column;
+  flex-wrap: nowrap;
+  padding: 0;
+  gap: 8px;
+  min-width: 0;
+}
+.nw-spine {
+  display: flex;
+  flex-direction: column;
+  padding: 4px 0;
+}
+.nw-spine-section {
+  position: relative;
+  min-width: 0;
+}
+.nw-spine-rail {
+  position: absolute;
+  left: 14.5px;
+  width: 1px;
+  border-radius: 9999px;
+  background: var(--workflow-trace, var(--border));
+  pointer-events: none;
+  transition: background-color 280ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+.nw-spine-rail-above {
+  top: 0;
+  height: 13px;
+}
+.nw-spine-rail-below {
+  top: 23px;
+  bottom: 0;
+}
+.nw-spine-rail[data-rail-ink="strong"] {
+  background: var(--workflow-trace-strong, var(--border));
+}
+.nw-spine-rail[data-rail-ink="march"] {
+  left: 14.25px;
+  width: 1.5px;
+}
+.nw-spine-rail-below[data-rail-ink="march"] {
+  background: linear-gradient(
+    180deg,
+    transparent,
+    color-mix(in srgb, var(--state-running) 72%, transparent)
+  );
+}
+.nw-spine-rail-above[data-rail-ink="march"] {
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--state-running) 72%, transparent),
+    var(--state-running)
+  );
+}
+.nw-spine-head {
+  position: relative;
+  display: flex;
+  width: 100%;
+  min-height: 36px;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px 6px 34px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  text-align: left;
+  color: var(--foreground);
+  cursor: pointer;
+  transition: background-color 140ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+.nw-spine-head:hover {
+  background: color-mix(in srgb, var(--accent) 55%, transparent);
+}
+.nw-spine-lamp {
+  position: absolute;
+  left: 10px;
+  top: 13px;
+  width: 10px;
+  height: 10px;
+  border-radius: 9999px;
+  background: var(--state-done);
+  transition:
+    background-color 260ms cubic-bezier(0.22, 0.61, 0.36, 1),
+    border-color 260ms cubic-bezier(0.22, 0.61, 0.36, 1),
+    box-shadow 160ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+.nw-spine-lamp[data-lamp="pending"],
+.nw-spine-lamp[data-lamp="skipped"] {
+  border: 1.5px solid var(--workflow-trace-strong, var(--muted-foreground));
+  background: var(--background);
+}
+.nw-spine-lamp[data-lamp="done"],
+.nw-spine-lamp[data-lamp="reused"] {
+  background: var(--state-done);
+}
+.nw-spine-lamp[data-lamp="running"] {
+  background: var(--state-running);
+  box-shadow:
+    0 0 0 3px color-mix(in srgb, var(--state-running) 22%, transparent),
+    0 0 0 3px transparent;
+}
+.nw-spine-lamp[data-lamp="waiting"] {
+  border: 1.5px dashed var(--state-waiting);
+  background: var(--background);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--state-waiting) 22%, transparent);
+}
+.nw-spine-lamp:is([data-lamp="failed"], [data-lamp="stopped"]) {
+  background: var(--destructive);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--destructive) 28%, transparent);
+}
+.nw-spine-lamp[data-lamp="unknown"] {
+  border: 1.5px dashed var(--state-waiting);
+  background: transparent;
+}
+.nw-spine-title-group {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+}
+.nw-spine-title {
+  font-size: 13.5px;
+  font-weight: 560;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+}
+.nw-spine-section[data-phase-state="pending"] .nw-spine-title {
+  color: var(--muted-foreground);
+  font-weight: 480;
+}
+.nw-spine-detail {
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--muted-foreground);
+}
+.nw-spine-trailer {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  font: 500 11px/1 ui-monospace, "SF Mono", Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground);
+}
+.nw-spine-cluster {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.nw-spine-cluster-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--workflow-trace-strong, var(--muted-foreground));
+}
+.nw-spine-cluster-dot[data-state="done"],
+.nw-spine-cluster-dot[data-state="reused"] {
+  background: var(--state-done);
+}
+.nw-spine-cluster-dot[data-state="running"] {
+  background: var(--state-running);
+}
+.nw-spine-cluster-dot[data-state="waiting"] {
+  background: var(--state-waiting);
+}
+.nw-spine-cluster-dot:is([data-state="failed"], [data-state="stopped"]) {
+  background: var(--destructive);
+}
+.nw-spine-cluster-more {
+  margin-left: 1px;
+  font-size: 10px;
+}
+.nw-spine-parallel {
+  color: var(--state-running);
+  font-size: 12px;
+}
+.nw-spine-chevron {
+  display: inline-block;
+  font-size: 15px;
+  line-height: 1;
+  transition: transform 150ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+.nw-spine-section[data-phase-open="true"] .nw-spine-chevron {
+  transform: rotate(90deg);
+}
+.nw-spine-body {
+  padding: 2px 6px 12px 34px;
+}
+.nw-spine-body > .nw-branches {
+  margin: 2px 0 0;
+  padding-left: 0;
+  border-left: 0;
+}
+.nw-spine-body > .nw-branches > .nw-branch::before {
+  display: none;
+}
+.nw-spine-empty {
+  display: block;
+  padding: 2px 0;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+
+/* ---------------------------------------------------------------------------
+ * View orientation switcher (Horizontal <-> Vertical)
+ * ------------------------------------------------------------------------- */
+.nw-track-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.nw-orientation-switch {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--card) 80%, transparent);
+}
+.nw-orientation-switch button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted-foreground);
+  font-size: 12px;
+  font-weight: 520;
+  cursor: pointer;
+  transition:
+    background-color 140ms cubic-bezier(0.22, 0.61, 0.36, 1),
+    color 140ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+.nw-orientation-switch button:hover {
+  color: var(--foreground);
+}
+.nw-orientation-switch button[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--accent-foreground);
+}
+
+/* ---------------------------------------------------------------------------
+ * Super-compact Inline Workflow Rail & Run Link Chip (for links everywhere)
+ * ------------------------------------------------------------------------- */
+.nw-rail {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+}
+.nw-rail-node {
+  display: inline-flex;
+  align-items: center;
+}
+.nw-rail-seg {
+  display: inline-block;
+  width: 6px;
+  height: 1px;
+  background: var(--workflow-trace, var(--border));
+}
+.nw-rail-seg[data-rail-segment="strong"] {
+  background: var(--workflow-trace-strong, var(--muted-foreground));
+}
+.nw-rail-twin {
+  display: inline-flex;
+  flex-direction: column;
+  justify-content: space-between;
+  width: 6px;
+  height: 4px;
+}
+.nw-rail-twin-line {
+  display: block;
+  width: 100%;
+  height: 1px;
+  background: var(--workflow-trace, var(--border));
+}
+.nw-rail-twin[data-rail-segment="strong"] .nw-rail-twin-line {
+  background: var(--workflow-trace-strong, var(--muted-foreground));
+}
+.nw-rail-lamp {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 9999px;
+  background: var(--state-done);
+}
+.nw-rail-lamp[data-rail-station="pending"],
+.nw-rail-lamp[data-rail-station="skipped"] {
+  border: 1.5px solid var(--workflow-trace-strong, var(--muted-foreground));
+  background: transparent;
+}
+.nw-rail-lamp[data-rail-station="done"],
+.nw-rail-lamp[data-rail-station="reused"] {
+  background: var(--state-done);
+}
+.nw-rail-lamp[data-rail-station="running"] {
+  background: var(--state-running);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--state-running) 26%, transparent);
+}
+.nw-rail-lamp[data-rail-station="waiting"] {
+  border: 1.5px dashed var(--state-waiting);
+  background: transparent;
+}
+.nw-rail-lamp:is([data-rail-station="failed"], [data-rail-station="stopped"]) {
+  background: var(--destructive);
+  box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--destructive) 32%, transparent);
+}
+.nw-rail-lamp[data-rail-station="unknown"] {
+  border: 1.5px dashed var(--state-waiting);
+  background: transparent;
+}
+.nw-rail-more {
+  margin-left: 3px;
+  font: 500 10px/1 ui-monospace, "SF Mono", Menlo, monospace;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted-foreground);
+}
+
+.nw-run-chip {
+  display: inline-flex;
+  max-width: 100%;
+  min-width: 0;
+  vertical-align: middle;
+}
+.nw-run-chip-body {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 0 7px 0 6px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  background: color-mix(in srgb, var(--muted) 75%, transparent);
+  color: var(--foreground);
+  font: 500 12px/1 system-ui;
+  text-decoration: none !important;
+  transition:
+    background-color 140ms cubic-bezier(0.22, 0.61, 0.36, 1),
+    border-color 140ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+.nw-run-chip-link:hover,
+.nw-run-chip-link:focus-visible {
+  background: var(--accent);
+  border-color: color-mix(in srgb, var(--ring) 55%, var(--border));
+  color: var(--foreground);
+}
+.nw-run-chip-icon {
+  flex: none;
+  color: var(--muted-foreground);
+}
+.nw-run-chip-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 16rem;
+}
+.nw-run-chip-short .nw-run-chip-name {
+  max-width: 10rem;
+}
+.nw-run-chip-caption {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 12rem;
+  color: var(--muted-foreground);
+  font-weight: 430;
+}
+.nw-run-chip-short .nw-run-chip-caption {
+  max-width: 8rem;
+}
+
+/* ---------------------------------------------------------------------------
+ * Connected Mini Phase Track (for Runs list rows)
+ * ------------------------------------------------------------------------- */
+.nw-mini {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 0;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.nw-mini-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  overflow-wrap: anywhere;
+}
+.nw-mini-item[data-state="current"] .nw-mini-label {
+  color: var(--foreground);
+  font-weight: 540;
+}
+.nw-mini-rail {
+  display: inline-block;
+  width: 14px;
+  height: 1px;
+  margin: 0 5px;
+  border-radius: 9999px;
+  background: var(--workflow-trace, var(--border));
+}
+.nw-mini-rail[data-rail-ink="strong"] {
+  background: var(--workflow-trace-strong, var(--muted-foreground));
+}
+.nw-mini-rail[data-rail-ink="march"] {
+  height: 1.5px;
+  background: linear-gradient(90deg, var(--workflow-trace-strong, var(--border)), var(--state-running));
+}
+.nw-mini i {
+  flex: none;
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  border: 1.5px solid var(--workflow-trace-strong, var(--border));
+  background: transparent;
+}
+.nw-mini [data-state="done"] {
+  border-color: var(--state-done);
+  background: var(--state-done);
+}
+.nw-mini [data-state="current"] {
+  border-color: var(--state-running);
+  background: var(--state-running);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--state-running) 24%, transparent);
+}
+.nw-loose-steps h3 {
+  font-size: 13px;
+  font-weight: 600;
+  margin: 4px 0 6px;
+}
+.nw-phase-index .nw-phase[data-activity="working"] .nw-node {
+  color: var(--state-running);
+}
+
+/* ---------------------------------------------------------------------------
+ * Chronological Session Timeline (multi-lane session graph inside phases)
+ * ------------------------------------------------------------------------- */
+.nw-track:has(.nw-timeline) {
+  display: block;
+  overflow: visible;
+}
+.nw-track:has(.nw-timeline) > .nw-phase + .nw-phase {
+  margin-top: 14px;
+}
+.nw-track:has(.nw-timeline) > .nw-phase::before {
+  display: none;
+}
 .nw-timeline {
   --moment-center: 17px;
   --moment-lane-width: clamp(9px, 2vw, 16px);
@@ -186,31 +893,57 @@
 .nw-moment > time {
   margin-top: 9px;
   color: var(--muted-foreground);
-  font: 11px/16px system-ui;
+  font: 11px/16px ui-monospace, "SF Mono", Menlo, monospace;
   font-variant-numeric: tabular-nums;
 }
-.nw-moment-rails { display: flex; color: var(--moment-line); }
-.nw-moment-axis, .nw-moment-lane {
+.nw-moment-rails {
+  display: flex;
+  color: var(--moment-line);
+}
+.nw-moment-axis,
+.nw-moment-lane {
   width: var(--moment-lane-width);
   position: relative;
 }
-.nw-moment-lane:nth-child(3n + 3) { color: var(--state-running); }
-.nw-moment-lane:nth-child(3n + 4) { color: var(--state-waiting); }
-.nw-moment-axis::before, .nw-moment-lane::before {
+.nw-moment-lane:nth-child(3n + 3) {
+  color: var(--state-running);
+}
+.nw-moment-lane:nth-child(3n + 4) {
+  color: var(--state-waiting);
+}
+.nw-moment-axis::before,
+.nw-moment-lane::before {
   content: "";
   position: absolute;
-  left: calc(50% - .5px);
+  left: calc(50% - 0.5px);
   top: 0;
   bottom: 0;
   width: 1px;
 }
-.nw-moment-axis::before { background: var(--muted-foreground); }
-.nw-moment:first-child .nw-moment-axis::before { top: var(--moment-center); }
-.nw-moment:last-child .nw-moment-axis::before { bottom: auto; height: var(--moment-center); }
-.nw-moment:only-child .nw-moment-axis::before { display: none; }
-.nw-moment-lane[data-before]::before, .nw-moment-lane[data-after]::before { background: currentColor; }
-.nw-moment-lane[data-after]:not([data-before])::before { top: var(--moment-center); }
-.nw-moment-lane[data-before]:not([data-after])::before { bottom: auto; height: var(--moment-center); }
+.nw-moment-axis::before {
+  background: var(--workflow-trace-strong, var(--muted-foreground));
+}
+.nw-moment:first-child .nw-moment-axis::before {
+  top: var(--moment-center);
+}
+.nw-moment:last-child .nw-moment-axis::before {
+  bottom: auto;
+  height: var(--moment-center);
+}
+.nw-moment:only-child .nw-moment-axis::before {
+  display: none;
+}
+.nw-moment-lane[data-before]::before,
+.nw-moment-lane[data-after]::before {
+  background: currentColor;
+}
+.nw-moment-lane[data-after]:not([data-before])::before {
+  top: var(--moment-center);
+}
+.nw-moment-lane[data-before]:not([data-after])::before {
+  bottom: auto;
+  height: var(--moment-center);
+}
 .nw-moment-lane[data-join]::after {
   content: "";
   position: absolute;
@@ -219,7 +952,8 @@
   right: 50%;
   border-top: 1px solid var(--moment-line);
 }
-.nw-moment-axis[data-mark]::after, .nw-moment-lane > i {
+.nw-moment-axis[data-mark]::after,
+.nw-moment-lane > i {
   content: "";
   position: absolute;
   z-index: 1;
@@ -228,28 +962,62 @@
   transform: translate(-50%, -50%);
   width: 7px;
   height: 7px;
-  border: 1px solid currentColor;
+  border: 1.5px solid currentColor;
   border-radius: 50%;
   background: var(--card);
 }
-.nw-moment-axis[data-mark]::after { color: var(--muted-foreground); }
-.nw-moment[data-boundary="start"] .nw-moment-lane > i { background: currentColor; }
-.nw-moment[data-boundary="end"] .nw-moment-lane > i { border-radius: 1px; background: currentColor; }
+.nw-moment-axis[data-mark]::after {
+  color: var(--muted-foreground);
+}
+.nw-moment[data-boundary="start"] .nw-moment-lane > i {
+  background: currentColor;
+}
+.nw-moment[data-boundary="end"] .nw-moment-lane > i {
+  border-radius: 1.5px;
+  background: currentColor;
+}
 .nw-moment-content {
   min-width: 0;
   padding: 4px 0;
   overflow-wrap: anywhere;
 }
-.nw-moment[data-session]:not([data-boundary]) .nw-moment-content { padding-inline-start: 8px; }
-.nw-moment .nw-branch { padding: 3px 0; }
-.nw-moment .nw-branch::before { display: none; }
-.nw-session-heading { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 7px; font-size: 12px; }
-.nw-session-heading h4 { margin: 0; font: 600 13px/1.4 system-ui; }
-@media (max-width: 600px) {
-  .nw-timeline { column-gap: 3px; }
-  .nw-moment > time { font-size: 10px; }
-  .nw-moment[data-session]:not([data-boundary]) .nw-moment-content { padding-inline-start: 4px; }
+.nw-moment[data-session]:not([data-boundary]) .nw-moment-content {
+  padding-inline-start: 8px;
 }
+.nw-moment .nw-branch {
+  padding: 3px 0;
+  border: 0;
+  background: transparent;
+}
+.nw-moment .nw-branch:hover {
+  background: transparent;
+}
+.nw-moment .nw-branch::before {
+  display: none;
+}
+.nw-session-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 7px;
+  font-size: 12px;
+}
+.nw-session-heading h4 {
+  margin: 0;
+  font: 600 13px/1.4 system-ui;
+}
+@media (max-width: 600px) {
+  .nw-timeline {
+    column-gap: 3px;
+  }
+  .nw-moment > time {
+    font-size: 10px;
+  }
+  .nw-moment[data-session]:not([data-boundary]) .nw-moment-content {
+    padding-inline-start: 4px;
+  }
+}
+
 .nw-prompt {
   white-space: pre-wrap;
 }
@@ -257,6 +1025,8 @@
   position: relative;
   height: 4px;
   margin: 6px 0;
+  border-radius: 9999px;
+  overflow: hidden;
   background: var(--border);
 }
 .nw-duration i {
@@ -264,6 +1034,7 @@
   height: 100%;
   min-width: 2px;
   max-width: 100%;
+  border-radius: 9999px;
   background: var(--state-done);
 }
 .nw-branch[data-activity="working"] .nw-duration i {
@@ -297,12 +1068,16 @@
   border: 2px solid var(--muted-foreground);
   border-top-color: transparent;
 }
+
+/* ---------------------------------------------------------------------------
+ * Motion vocabulary (honours prefers-reduced-motion)
+ * ------------------------------------------------------------------------- */
 @media (prefers-reduced-motion: no-preference) {
   .nw-branch:is([data-activity="working"], [data-activity="timer"])::before,
   .nw-phase:has(+ .nw-phase .nw-branch:is([data-activity="working"], [data-activity="timer"]))::before {
     height: 3px;
     background:
-      linear-gradient(90deg, transparent, #76cfff, #e3faff, transparent) -50% 0/38% 100% no-repeat,
+      linear-gradient(90deg, transparent, #76cfff, #e3faff, transparent) -50% 0 / 38% 100% no-repeat,
       #43627b;
     animation: nw-across 1.8s linear infinite;
   }
@@ -312,11 +1087,17 @@
     inset: 0 auto 0 -2px;
     width: 3px;
     pointer-events: none;
-    background: linear-gradient(180deg, transparent, #9ce1ff, transparent) 0 -60%/100% 36% no-repeat;
+    background: linear-gradient(180deg, transparent, #9ce1ff, transparent) 0 -60% / 100% 36% no-repeat;
     animation: nw-down 1.8s linear infinite;
   }
   .nw-phase:has(.nw-branch[data-activity="working"]) .nw-node {
     animation: nw-pulse 2.5s ease-out infinite;
+  }
+  .nw-spine-lamp[data-lamp="running"] {
+    animation: nw-lamp-beat 1.6s cubic-bezier(0.22, 0.61, 0.36, 1) infinite;
+  }
+  .nw-rail-lamp[data-rail-station="running"] {
+    animation: nw-lamp-pulse 1.8s ease-in-out infinite;
   }
   .nw-branch[data-activity="working"] .nw-step > em {
     animation: nw-spin 1.6s linear infinite;
@@ -336,7 +1117,16 @@
   .nw-activity[data-activity="starting"]::before {
     animation: nw-spin 0.9s linear infinite;
   }
+  .nw-mini [data-activity="timer"] {
+    width: 16px;
+    border: 0;
+    background:
+      linear-gradient(90deg, transparent, #e3faff, transparent) -50% 0 / 50% 100% no-repeat,
+      #497b96;
+    animation: nw-across 1.8s linear infinite;
+  }
 }
+
 @keyframes nw-across {
   to {
     background-position: 150% 0;
@@ -350,6 +1140,30 @@
 @keyframes nw-pulse {
   50% {
     box-shadow: 0 0 0 3px #41637b;
+  }
+}
+@keyframes nw-lamp-beat {
+  0%,
+  100% {
+    transform: scale(1);
+    box-shadow:
+      0 0 0 3px color-mix(in srgb, var(--state-running) 22%, transparent),
+      0 0 0 3px color-mix(in srgb, var(--state-running) 24%, transparent);
+  }
+  40% {
+    transform: scale(1.1);
+    box-shadow:
+      0 0 0 3px color-mix(in srgb, var(--state-running) 26%, transparent),
+      0 0 0 8px transparent;
+  }
+}
+@keyframes nw-lamp-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.55;
   }
 }
 @keyframes nw-spin {
@@ -377,38 +1191,29 @@
   }
 }
 
-.nw-mini {display:inline-flex; flex-wrap:wrap; gap:4px 12px; font-size:12px; color:var(--muted-foreground)}
-.nw-mini > span {display:inline-flex; align-items:center; gap:4px; overflow-wrap:anywhere}
-.nw-mini i {flex:none}
-.nw-loose-steps h3 {font-size:13px;font-weight:600}
-.nw-phase-index .nw-phase[data-activity="working"] .nw-node {color:var(--state-running)}
-.nw-mini i {
-  width: 9px;
-  height: 5px;
-  background: var(--border);
-}
-.nw-mini [data-state="done"] {
-  background: var(--state-done);
-}
-.nw-mini [data-state="current"] {
-  background: var(--state-running);
-}
-@media (prefers-reduced-motion: no-preference) {
-  .nw-mini [data-activity="timer"] {
-    width: 18px;
-    background:
-      linear-gradient(90deg, transparent, #e3faff, transparent) -50% 0/50% 100% no-repeat,
-      #497b96;
-    animation: nw-across 1.8s linear infinite;
-  }
-}
-
 @media (max-width: 600px) {
-  .nw-track[data-detail="false"] { display: block; overflow: visible; }
-  .nw-track[data-detail="false"] .nw-phase { margin-left: 12px; padding: 0 0 10px 20px; }
-  .nw-track[data-detail="false"] .nw-phase:not(:last-child) { border-left: 1px solid var(--border); }
-  .nw-track[data-detail="false"] .nw-phase::before { display: none; }
-  .nw-track[data-detail="false"] .nw-phase-title { margin-left: -33px; width: auto; }
-  .nw-track[data-detail="false"] .nw-phase:last-child { padding-bottom: 0; }
-  .nw-track[data-detail="false"] .nw-branches { margin: 4px 0 0 0; }
+  .nw-track[data-detail="false"] {
+    display: block;
+    overflow: visible;
+  }
+  .nw-track[data-detail="false"] .nw-phase {
+    margin-left: 12px;
+    padding: 0 0 10px 20px;
+  }
+  .nw-track[data-detail="false"] .nw-phase:not(:last-child) {
+    border-left: 1px solid var(--workflow-trace, var(--border));
+  }
+  .nw-track[data-detail="false"] .nw-phase::before {
+    display: none;
+  }
+  .nw-track[data-detail="false"] .nw-phase-title {
+    margin-left: -31px;
+    width: auto;
+  }
+  .nw-track[data-detail="false"] .nw-phase:last-child {
+    padding-bottom: 0;
+  }
+  .nw-track[data-detail="false"] .nw-branches {
+    margin: 4px 0 0 0;
+  }
 }

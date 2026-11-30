@@ -43,6 +43,8 @@
   --state-waiting: #c3b4ed;
   --state-done: #79dcb5;
   --destructive: #fa9b9f;
+  --workflow-trace: rgba(233, 239, 248, 0.22);
+  --workflow-trace-strong: rgba(233, 239, 248, 0.54);
 }
 .desk-shell {
   min-height: 100%;
