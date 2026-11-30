@@ -111,9 +111,15 @@ export const claudeCodeKind = defineHarnessKind<ClaudeCodeInstanceOptions>({
   home: () => join(homedir(), ".claude"),
   profile: { status: "admitted", of: ({ home, control }) => claudeProfile(home, control?.executable) },
   confinement: claudeConfinement,
-  bind: ({ id, home, model, control }) => ({
+  bind: ({ id, home, model, effort, control }) => ({
     reading: new ClaudeCodeReading({ harness: id, home }),
-    control: claudeCodeControl({ harness: id, ...(control ?? {}), ...(model === undefined ? {} : { model }), home }),
+    control: claudeCodeControl({
+      harness: id,
+      ...(control ?? {}),
+      ...(model === undefined ? {} : { model }),
+      ...(effort === undefined ? {} : { effort }),
+      home,
+    }),
     insert: {
       // The insert is put into the installation it belongs to: the plugin is written into the
       // plugins directory of that installation, and the hooks report to the host at the home

@@ -165,6 +165,7 @@ export const deepseekKind = defineHarnessKind<DeepSeekInstanceOptions>({
       home: options.home,
       binary: options.binary,
       model: options.model,
+      ...(options.effort === undefined ? {} : { effort: options.effort }),
     }, options.control),
   }),
 });

@@ -56,6 +56,8 @@ export type EventAction =
    * the model it chose itself).
    */
   | { readonly do: "activity"; readonly detail: string; readonly tool?: string; readonly model?: string }
+  /** An MCP server changed connection state; the control side queries `mcp.list` for its status. */
+  | { readonly do: "mcp-status"; readonly server: string }
   /** A type this client does not know: a newer server, degraded to signs. */
   | { readonly do: "unknown"; readonly variant: string }
   /** Nothing: it means nothing to a session's driver. */
@@ -300,7 +302,6 @@ export function eventAction(ev: ServerEvent, names: ToolNames): EventAction {
     case "installation.update-available":
     case "integration.updated":
     case "location.shutdown":
-    case "mcp.status.changed":
     case "mcp.resources.changed":
     case "experimental.mcp.event":
     case "model.updated":
@@ -329,6 +330,8 @@ export function eventAction(ev: ServerEvent, names: ToolNames): EventAction {
     case "worktree.updated":
     case "worktree.resolved":
       return { do: "ignore" };
+    case "mcp.status.changed":
+      return ev.data.server === "" ? { do: "ignore" } : { do: "mcp-status", server: ev.data.server };
     default: {
       // The typed remainder of the union is the `rpc.*` family, which the assignment below
       // proves: a case missing above does not compile. At runtime a newer server may still emit a

@@ -698,6 +698,16 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
       case "subagent":
         for (const event of incoming.events) publishNotification(session, { kind: "subagent", at, ...event });
         break;
+      case "mcp-status":
+        publishNotification(session, {
+          kind: "mcp-status",
+          at,
+          server: incoming.server,
+          status: incoming.status,
+          ...(incoming.error === undefined ? {} : { error: incoming.error }),
+          ...(incoming.reason === undefined ? {} : { reason: incoming.reason }),
+        });
+        break;
       case "rerouted":
         // Codex moved the turn to another model: that is the model the session runs from now on.
         if (incoming.toModel !== "") {

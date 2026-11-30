@@ -147,11 +147,17 @@ export const piKind = defineHarnessKind<PiInstanceOptions>({
       };
     },
   },
-  bind: ({ id, home, model, sessionsRoot, control }) => {
+  bind: ({ id, home, model, effort, sessionsRoot, control }) => {
     const root = sessionsRoot ?? join(home, "sessions");
     return {
       reading: piReading({ harness: id, sessionsRoot: root }),
-      control: new PiControl({ ...(control ?? {}), ...(model === undefined ? {} : { model }), harness: id, home }),
+      control: new PiControl({
+        ...(control ?? {}),
+        ...(model === undefined ? {} : { model }),
+        ...(effort === undefined ? {} : { effort }),
+        harness: id,
+        home,
+      }),
       insert: {
         install: async (opts) => {
           await installPiInsert(dirname(resolve(root)), {

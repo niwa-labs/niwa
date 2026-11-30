@@ -136,9 +136,15 @@ export const codexKind = defineHarnessKind<CodexInstanceOptions>({
     }),
   },
   confinement: codexConfinement,
-  bind: ({ id, home, model, sessionsDir, control }) => ({
+  bind: ({ id, home, model, effort, sessionsDir, control }) => ({
     reading: new CodexReading({ harness: id, home, ...(sessionsDir === undefined ? {} : { sessionsDir }) }),
-    control: codexControl({ ...(control ?? {}), ...(model === undefined ? {} : { model }), harness: id, home }),
+    control: codexControl({
+      ...(control ?? {}),
+      ...(model === undefined ? {} : { model }),
+      ...(effort === undefined ? {} : { effort }),
+      harness: id,
+      home,
+    }),
   }),
 });
 

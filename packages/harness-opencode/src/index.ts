@@ -141,7 +141,7 @@ export const opencodeKind = defineHarnessKind<OpenCodeInstanceOptions>({
     },
   },
   bind: (options) => {
-    const { id, home, model, control } = options;
+    const { id, home, model, effort, control } = options;
     const shared = {
       harness: id,
       home,
@@ -149,7 +149,13 @@ export const opencodeKind = defineHarnessKind<OpenCodeInstanceOptions>({
     };
     return {
       reading: new OpenCodeReading(shared),
-      control: opencodeControl({ ...control, ...shared, binary: binaryOf(options), ...(model === undefined ? {} : { model }) }),
+      control: opencodeControl({
+        ...control,
+        ...shared,
+        binary: binaryOf(options),
+        ...(model === undefined ? {} : { model }),
+        ...(effort === undefined ? {} : { effort }),
+      }),
     };
   },
 });

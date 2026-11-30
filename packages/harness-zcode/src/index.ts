@@ -114,9 +114,15 @@ export const zcodeKind = defineHarnessKind<ZcodeInstanceOptions>({
       write: installationWrites(home),
     }),
   },
-  bind: ({ id, home, model, control }) => ({
+  bind: ({ id, home, model, effort, control }) => ({
     reading: new ZcodeReading({ harness: id, home }),
-    control: zcodeControl({ harness: id, home, ...(control ?? {}), ...(model === undefined ? {} : { model }) }),
+    control: zcodeControl({
+      harness: id,
+      home,
+      ...(control ?? {}),
+      ...(model === undefined ? {} : { model }),
+      ...(effort === undefined ? {} : { effort }),
+    }),
   }),
 });
 

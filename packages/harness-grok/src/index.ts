@@ -177,6 +177,7 @@ export const grokKind = defineHarnessKind<GrokInstanceOptions>({
           home: options.home,
           binary: options.binary,
           model: options.model,
+          ...(options.effort === undefined ? {} : { effort: options.effort }),
         },
         options.control,
       ),

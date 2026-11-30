@@ -195,6 +195,7 @@ const SCHEMA_MAPS = new Set(["properties", "patternProperties", "$defs", "defini
 export interface GrokControlOptions {
   readonly program?: readonly string[];
   readonly binary?: string;
+  readonly effort?: string;
   readonly mode?: SessionMode;
   readonly permissions?: GrokPermissionPolicy;
   readonly env?: Readonly<Record<string, string>>;
@@ -445,7 +446,7 @@ function findPersistedCwd(home: string, native: string): string | undefined {
 }
 
 export function grokControl(
-  instance: Pick<Harness, "id" | "home" | "binary" | "model">,
+  instance: Pick<Harness, "id" | "home" | "binary" | "model" | "effort">,
   options: GrokControlOptions = {},
 ): GrokSessionControl {
   const harness = instance.id;
@@ -885,7 +886,8 @@ export function grokControl(
     },
 
     async start(plan: StartOptions) {
-      validate("start", plan, plan.effort);
+      const effort = plan.effort ?? instance.effort ?? options.effort;
+      validate("start", plan, effort);
       const attachments = await resolveImageAttachments("start", plan.prompt.attachments);
       const mode = modeOf(plan.mode, options.mode, GROK_LAUNCH);
       const session = await open(
@@ -894,7 +896,7 @@ export function grokControl(
         mode,
         plan,
         plan.model ?? instance.model,
-        plan.effort,
+        effort,
       );
       const id = sessionId(harness, session.wire.nativeId);
       try {

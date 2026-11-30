@@ -11,7 +11,7 @@ import type { CompactionTrigger, SubagentPhase, TurnFailure, TurnUsage } from "@
 import { z } from "zod";
 
 import type { Notification, RequestAnswer, RequestMethod, ServerRequest, SessionEvent } from "./protocol/index.ts";
-import type { NotificationSessionEventTurnCompleted, RequestPermissionParams, RequestUserInputParams } from "./protocol/generated/zcode-protocol.ts";
+import type { NotificationMcpTelemetry, NotificationSessionEventTurnCompleted, RequestPermissionParams, RequestUserInputParams } from "./protocol/generated/zcode-protocol.ts";
 
 /** How a turn ended, with the answer the server gave. */
 export interface TurnEnd {
@@ -179,6 +179,8 @@ export type EventAction =
   | { readonly do: "stop-asking"; readonly requestId: string | undefined; readonly toolCallId: string | undefined; readonly detail: string }
   /** A sign of life, told in the session's log by `detail`. */
   | { readonly do: "activity"; readonly detail: string; readonly tool?: string }
+  /** Host-level MCP process/startup telemetry (`process/mcpTelemetry`). */
+  | { readonly do: "mcp-telemetry"; readonly telemetry: NotificationMcpTelemetry }
   /** Nothing: it means nothing to a session's driver. */
   | { readonly do: "ignore" };
 
@@ -431,13 +433,14 @@ export function notificationAction(notification: Notification): EventAction {
   switch (notification.method) {
     case "session/event":
       return sessionEventAction(notification.params);
+    case "process/mcpTelemetry":
+      return { do: "mcp-telemetry", telemetry: notification.params };
     // The rest are not about a turn: the state of the process and the host's own views of it. A turn is seen by its events.
     case "state.updated": // a patch of the state the host mirrors
     case "session/lifecycle/changed": // the runtime of the session starting, stopping: the calls that wait for it say it
     case "startup/pluginsDegraded": // plugins that did not start in time: the session does not need them
     case "startup/storageState": // progress of the database migration before the session exists
     case "interaction/providerRuntimeHeadersCancelled": // the end of a refresh of provider headers niwa never took up
-    case "process/mcpTelemetry": // the host's telemetry
     case "process/mcpResourceSamples": // the host's resource view
     case "process/toolExecResource": // the host's resource view
     case "plugins/operationProgress": // the plugin manager's progress, of an operation niwa did not start

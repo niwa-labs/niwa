@@ -149,6 +149,7 @@ const baseKind = defineHarnessKind<NcodeInstanceOptions>({
         : { ncode: { ...options.ncode, ...options.control?.ncode } }),
       binary: binaryOf(options),
       ...(options.model === undefined ? {} : { model: options.model }),
+      ...(options.effort === undefined ? {} : { effort: options.effort }),
       home: options.home,
       ...profileOf(options),
     }),

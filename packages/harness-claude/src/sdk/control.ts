@@ -43,6 +43,7 @@ import type {
   AskAnswer,
   AskOptions,
   DeliveryReceipt,
+  McpServerState,
   HarnessModel,
   LifeEvent,
   McpServerSpec,
@@ -994,6 +995,56 @@ export class ClaudeSdkControl implements SessionControl {
         if (storedPlan !== undefined) this.#plans.set(session.nativeId, { ...storedPlan, model: session.model });
         session.emit({ kind: "model", model: session.model });
       }
+      const servers = message.mcp_servers ?? [];
+      if (servers.length > 0) {
+        const at = Date.now();
+        for (const server of servers) {
+          if (typeof server.name !== "string" || server.name.length === 0) continue;
+          const status = claudeMcpState(server.status);
+          const source = "source" in server && typeof server.source === "string" && server.source.length > 0 ? server.source : undefined;
+          session.emit({
+            kind: "mcp-status",
+            at,
+            server: server.name,
+            status,
+            ...(source === undefined ? {} : { source }),
+          });
+        }
+        const readStatus = (session.query as { mcpServerStatus?: () => Promise<readonly {
+          readonly name: string;
+          readonly status: string;
+          readonly error?: string;
+          readonly scope?: string;
+          readonly source?: string;
+          readonly tools?: readonly unknown[];
+        }[]> }).mcpServerStatus;
+        if (typeof readStatus === "function") {
+          void readStatus.call(session.query).then((details) => {
+            if (session.ended || !Array.isArray(details)) return;
+            const detailAt = Date.now();
+            for (const entry of details) {
+              if (typeof entry.name !== "string" || entry.name.length === 0) continue;
+              const status = claudeMcpState(entry.status);
+              const error = typeof entry.error === "string" && entry.error.trim() !== "" ? entry.error.trim() : undefined;
+              const source = typeof entry.source === "string" && entry.source.length > 0
+                ? entry.source
+                : typeof entry.scope === "string" && entry.scope.length > 0
+                  ? entry.scope
+                  : undefined;
+              const toolCount = Array.isArray(entry.tools) ? entry.tools.length : undefined;
+              session.emit({
+                kind: "mcp-status",
+                at: detailAt,
+                server: entry.name,
+                status,
+                ...(error === undefined ? {} : { error }),
+                ...(toolCount === undefined ? {} : { toolCount }),
+                ...(source === undefined ? {} : { source }),
+              });
+            }
+          }).catch(() => {});
+        }
+      }
     }
     for (const sign of signsOf(message, Date.now())) session.emit(sign);
   }
@@ -1224,5 +1275,18 @@ function parseJson(text: string | undefined): unknown {
     return JSON.parse(text) as unknown;
   } catch {
     return undefined;
+  }
+}
+
+function claudeMcpState(status: string): McpServerState {
+  switch (status) {
+    case "connected":
+    case "failed":
+    case "needs-auth":
+    case "pending":
+    case "disabled":
+      return status;
+    default:
+      return "failed";
   }
 }

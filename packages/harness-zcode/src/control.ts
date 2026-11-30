@@ -851,6 +851,65 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
     }
     const notification = read.notification;
     const action = notificationAction(notification);
+    if (action.do === "mcp-telemetry") {
+      const telemetry = action.telemetry;
+      const at = telemetry.occurredAt || Date.now();
+      switch (telemetry.kind) {
+        case "process_start":
+          session.emit({
+            kind: "mcp-status",
+            at,
+            server: telemetry.mcpId,
+            status: "pending",
+            source: telemetry.mcpSource,
+            reason: "process_start",
+          });
+          return;
+        case "process_crash": {
+          const detail = [
+            telemetry.exitCode === null ? undefined : `exitCode=${telemetry.exitCode}`,
+            telemetry.signal === null ? undefined : `signal=${telemetry.signal}`,
+            `uptimeMs=${Math.round(telemetry.uptimeMs)}`,
+          ]
+            .filter(Boolean)
+            .join(", ");
+          session.emit({
+            kind: "mcp-status",
+            at,
+            server: telemetry.mcpId,
+            status: "failed",
+            source: telemetry.mcpSource,
+            reason: "process_crash",
+            error: detail === "" ? "MCP process crashed" : `MCP process crashed (${detail})`,
+          });
+          return;
+        }
+        case "session_startup": {
+          if (session.nativeId !== "" && telemetry.sessionId !== session.nativeId) return;
+          if (telemetry.failedCount > 0) {
+            session.emit({
+              kind: "mcp-status",
+              at,
+              server: "session-mcp",
+              status: "failed",
+              reason: "session_startup",
+              error: `${telemetry.failedCount} of ${telemetry.configuredCount} MCP servers failed to start (${telemetry.connectedCount} connected)`,
+            });
+          } else if (telemetry.configuredCount > 0 && telemetry.connectedCount > 0) {
+            session.emit({
+              kind: "mcp-status",
+              at,
+              server: "session-mcp",
+              status: "connected",
+              reason: "session_startup",
+            });
+          }
+          return;
+        }
+        case "memory":
+          return;
+      }
+    }
     // The server says it no longer waits for a request when it resolves it, by whom or why: that is
     // all niwa sees of a cancel. A subagent's request is asked under this session, so it is closed by its id.
     if (action.do === "stop-asking") {

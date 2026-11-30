@@ -155,6 +155,7 @@ async function readBoundedImageFile(
 
 export interface DeepSeekControlOptions {
   readonly program?: readonly string[];
+  readonly effort?: string;
   readonly env?: Readonly<Record<string, string>>;
   readonly callTimeoutMs?: number;
   readonly turnTimeoutMs?: number;
@@ -268,7 +269,7 @@ export function deepseekProgram(
 }
 
 export function deepseekControl(
-  instance: Pick<Harness, "id" | "home" | "binary" | "model">,
+  instance: Pick<Harness, "id" | "home" | "binary" | "model" | "effort">,
   options: DeepSeekControlOptions = {},
 ): DeepSeekSessionControl {
   const harness = instance.id;
@@ -540,9 +541,10 @@ export function deepseekControl(
     contextChannels: { turnContext: true, emptyStart: true },
 
     async start(plan: StartOptions) {
-      validate("start", plan, plan.effort);
+      const effort = plan.effort ?? instance.effort ?? options.effort;
+      validate("start", plan, effort);
       const attachments = await resolveImageAttachments("start", plan.prompt.attachments);
-      const session = await open("start", realPlace(plan.cwd ?? process.cwd()), plan, plan.model ?? instance.model, plan.effort);
+      const session = await open("start", realPlace(plan.cwd ?? process.cwd()), plan, plan.model ?? instance.model, effort);
       const id = sessionId(harness, session.wire.nativeId);
       try { await plan.named?.(id); } catch (error) {
         await closeSession(session);

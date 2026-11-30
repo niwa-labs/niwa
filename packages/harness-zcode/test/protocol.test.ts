@@ -405,7 +405,9 @@ for (const method of NOTIFICATION_METHODS) {
     expect(read.kind).toBe("known");
     if (read.kind !== "known") return;
     expect(read.notification.method).toBe(method);
-    expect(describe(notificationAction(read.notification))).toBe(method === "session/event" ? "activity" : "ignore");
+    expect(describe(notificationAction(read.notification))).toBe(
+      method === "session/event" ? "activity" : method === "process/mcpTelemetry" ? "mcp-telemetry" : "ignore",
+    );
   });
 }
 

@@ -99,6 +99,7 @@ export const mcodeKind = defineHarnessKind<McodeInstanceOptions>({
       ...(options.control ?? {}),
       binary: binaryOf(options),
       ...(options.model === undefined ? {} : { model: options.model }),
+      ...(options.effort === undefined ? {} : { effort: options.effort }),
       home: options.home,
     }),
   }),

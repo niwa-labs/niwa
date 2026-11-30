@@ -22,7 +22,7 @@ import { pathToFileURL } from "node:url";
 
 import { z } from "zod";
 import { ClientError, OpenCode } from "@opencode/client";
-import type { ModelInfo, SessionGetOutput, SessionPromptInput, TokenUsageInfo } from "@opencode/client";
+import type { McpServer, ModelInfo, SessionGetOutput, SessionPromptInput, TokenUsageInfo } from "@opencode/client";
 
 import { assertNever, timestamp } from "@niwa-labs/core";
 import type { Answer, Question } from "@niwa-labs/core";
@@ -736,6 +736,9 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
         if (action.model !== undefined) reportModel(session, action.model);
         return;
       }
+      case "mcp-status":
+        void pollMcpStatus(session, action.server);
+        return;
       case "unknown":
         for (const sign of unknownVariantSigns(Date.now(), OPENCODE_PROTOCOL, VariantNameSchema.parse(action.variant), ev)) {
           session.emit(sign);
@@ -756,6 +759,43 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
     if (session.pinnedModel !== undefined || session.reportedModel === model) return;
     session.reportedModel = model;
     session.emit({ kind: "model", model: modelName(model) });
+  }
+
+  /** Fetch current MCP server statuses from the server and emit `mcp-status` life events. */
+  async function pollMcpStatus(session: LiveSession, serverFilter?: string): Promise<void> {
+    const list = session.client?.mcp?.list;
+    if (session.ended || session.stopping || typeof list !== "function") return;
+    try {
+      const response = await list(
+        session.cwd === undefined ? undefined : { location: { directory: session.cwd } },
+      );
+      if (session.ended || session.stopping || !Array.isArray(response?.data)) return;
+      const at = Date.now();
+      for (const entry of response.data as readonly McpServer[]) {
+        if (typeof entry.name !== "string" || entry.name.length === 0) continue;
+        if (serverFilter !== undefined && entry.name !== serverFilter) continue;
+        const raw = entry.status;
+        const status =
+          raw.status === "connected" || raw.status === "pending" || raw.status === "disabled"
+            ? raw.status
+            : raw.status === "needs_auth"
+              ? "needs-auth"
+              : "failed";
+        const error =
+          "error" in raw && typeof raw.error === "string" && raw.error.trim() !== ""
+            ? raw.error.trim()
+            : undefined;
+        session.emit({
+          kind: "mcp-status",
+          at,
+          server: entry.name,
+          status,
+          ...(error === undefined ? {} : { error }),
+        });
+      }
+    } catch {
+      // Best-effort diagnostics: never fail a session when mcp.list is unavailable.
+    }
   }
 
   /** Answer a permission request: by the place the session's reverse requests go, else by the policy. */
@@ -1552,6 +1592,9 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
         await subscribe(session);
         if (session.ended || session.stopping) throw unavailable("start", session.failure ?? "the session's server stopped during start");
         sessions.set(created.id, session);
+        if (startOptions.servers !== undefined && startOptions.servers.length > 0) {
+          void pollMcpStatus(session);
+        }
       } catch (error) {
         if (sessions.get(session.nativeId) === session) sessions.delete(session.nativeId);
         await stopSession(session);

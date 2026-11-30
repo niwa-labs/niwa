@@ -13,7 +13,7 @@ import { z } from "zod";
 import { assertNever } from "@niwa-labs/core";
 import type { JsonValue } from "@niwa-labs/core";
 import { classifyHttpStatus, classifyStructuredError, turnFailure } from "@niwa-labs/harness";
-import type { SubagentPhase, TurnFailure, TurnUsage } from "@niwa-labs/harness";
+import type { McpServerState, SubagentPhase, TurnFailure, TurnUsage } from "@niwa-labs/harness";
 
 import type { RequestId, ServerNotification, ThreadItem, ThreadTokenUsage, TokenUsageBreakdown } from "./protocol/generated/app-server.ts";
 
@@ -121,6 +121,15 @@ export type Incoming =
   | { readonly kind: "compacted"; readonly detail: string }
   /** Subagent lifecycle events extracted from `collabAgentToolCall`. */
   | { readonly kind: "subagent"; readonly detail: string; readonly events: readonly SubagentSign[] }
+  /** MCP server startup status update (`mcpServer/startupStatus/updated`). */
+  | {
+      readonly kind: "mcp-status";
+      readonly detail: string;
+      readonly server: string;
+      readonly status: McpServerState;
+      readonly error?: string;
+      readonly reason?: string;
+    }
   /** Codex answered a request of its own, or stopped waiting for it: nobody waits for an answer any more. */
   | { readonly kind: "request-resolved"; readonly detail: string; readonly requestId: RequestId }
   /** Codex moved the turn to another model: the model the session runs from now on. */
@@ -355,9 +364,38 @@ export function incomingOf(notification: ServerNotification): Incoming {
     case "modelProvider/authRecoveryCompleted":
     case "turn/moderationMetadata":
     case "model/safetyBuffering/updated":
-    case "mcpServer/startupStatus/updated":
     case "mcpServer/event/stream/notification":
       return sign(notification.method);
+
+    case "mcpServer/startupStatus/updated": {
+      const { name, status: rawStatus, error, failureReason } = notification.params;
+      if (name === "") return sign(notification.method);
+      const status: McpServerState =
+        rawStatus === "starting"
+          ? "pending"
+          : rawStatus === "ready"
+            ? "connected"
+            : rawStatus === "cancelled"
+              ? "disabled"
+              : failureReason === "reauthenticationRequired"
+                ? "needs-auth"
+                : "failed";
+      const cleanError = typeof error === "string" && error.trim() !== "" ? error.trim() : undefined;
+      const reason =
+        failureReason !== null && failureReason !== undefined
+          ? failureReason
+          : rawStatus === "cancelled"
+            ? "cancelled"
+            : undefined;
+      return {
+        kind: "mcp-status",
+        detail: `${notification.method}:${name}:${status}`,
+        server: name,
+        status,
+        ...(cleanError === undefined ? {} : { error: cleanError }),
+        ...(reason === undefined ? {} : { reason }),
+      };
+    }
 
     // The bookkeeping of a thread, for the screens that list threads: it says nothing about the work.
     case "thread/readState/changed":
