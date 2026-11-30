@@ -843,3 +843,45 @@ test("Ncode refuses a foreign envelope or symlink in the per-session store", asy
   await expect(Array.fromAsync(reader.read(target))).rejects.toThrow("identity mismatch");
   expect(await reader.coverage(target)).toMatchObject({ status: "failed" });
 });
+
+test("cleanly closed WAL-mode per-session and shared databases read without -wal/-shm sidecars", async () => {
+  const { existsSync, readdirSync, unlinkSync } = await import("node:fs");
+  const specialHome = join(home, "profile #1 ?wal");
+  const native = "mvs_wal_clean";
+  const storage = join(specialHome, "durable-history");
+  const sessionDirPath = join(storage, "sessions", native);
+  mkdirSync(sessionDirPath, { recursive: true });
+  putBatch([full(native, "seed", [envelope("m1", user("hello wal")), envelope("m2", assistant("wal reply"))])]);
+
+  const makeCleanWal = (targetPath: string) => {
+    db.run("vacuum into ?", [targetPath]);
+    const walDb = new Database(targetPath);
+    walDb.run("pragma journal_mode = wal");
+    walDb.run("pragma wal_checkpoint(truncate)");
+    walDb.close();
+    if (existsSync(`${targetPath}-wal`)) unlinkSync(`${targetPath}-wal`);
+    if (existsSync(`${targetPath}-shm`)) unlinkSync(`${targetPath}-shm`);
+  };
+
+  const perSessionDb = join(sessionDirPath, "sessions.g1.db");
+  makeCleanWal(perSessionDb);
+  const sharedDb = join(storage, "sessions.g1.db");
+  makeCleanWal(sharedDb);
+
+  const forkReader = new McodeReading({ harness: harnessId("ncode-test"), home: specialHome, perSessionHistory: true });
+  const forkId = sessionId(harnessId("ncode-test"), native);
+  const listed = await Array.fromAsync(forkReader.list());
+  expect(listed.map((item) => item.id.native)).toEqual([native]);
+  expect(await forkReader.coverage(forkId)).toEqual({ status: "not-scanned" });
+  const records = await Array.fromAsync(forkReader.read(forkId));
+  expect(texts(records)).toEqual(["hello wal", "wal reply"]);
+  expect(await forkReader.raw(forkId, records[0]!.locator)).toMatchObject({ message_id: "m1" });
+  // Immutable read must not create -wal or -shm sidecars.
+  expect(readdirSync(sessionDirPath)).toEqual(["sessions.g1.db"]);
+
+  // Shared v1 durable-history database also reads cleanly when WAL sidecars are absent.
+  const sharedReader = new McodeReading({ harness: harnessId("mcode-test"), home: specialHome });
+  const sharedId = sessionId(harnessId("mcode-test"), native);
+  expect((await Array.fromAsync(sharedReader.list())).map((item) => item.id.native)).toEqual([native]);
+  expect(texts(await Array.fromAsync(sharedReader.read(sharedId)))).toEqual(["hello wal", "wal reply"]);
+});

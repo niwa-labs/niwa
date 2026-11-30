@@ -8,6 +8,7 @@ import type { Checklist, ChecklistState, ToolShape, ToolTable } from "@niwa-labs
 /** The built-in tools of MiniMax Code (`agent-core` `builtin-defs`). */
 export const MCODE_TOOLS: ToolTable = {
   bash: { category: "shell", target: ["command"] },
+  run_code: { category: "shell", target: ["description", "code"] },
   read: { category: "read", target: ["path"] },
   write: { category: "edit", target: ["path"] },
   edit: { category: "edit", target: ["path"] },

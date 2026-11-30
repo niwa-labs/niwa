@@ -11,7 +11,9 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
+
+import { openReadonlySqlite } from "./durable.ts";
 
 /** The runtime state of an installation, beside its sessions. */
 export function runtimeStatePathOf(home: string): string {
@@ -27,8 +29,7 @@ export function sessionTitles(path: string, natives?: readonly string[]): Map<st
   if (!existsSync(path)) return titles;
   let db: Database | undefined;
   try {
-    db = new Database(path, { readonly: true });
-    db.run("pragma busy_timeout = 250");
+    db = openReadonlySqlite(path);
     const named = natives !== undefined && natives.length > 0 && natives.length <= MAX_NAMED;
     const rows = db
       .query(

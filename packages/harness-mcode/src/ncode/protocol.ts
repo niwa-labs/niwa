@@ -454,6 +454,31 @@ export function ncodeSessionErrorFailure(error: NcodeSessionErrorData): TurnFail
   return turnFailure("harness", { code });
 }
 
+const NCODE_AUTH_ERROR_CODES = new Set([
+  "interactive_auth_required",
+  "content_review_auth_expired",
+  "mcp_auth_required",
+]);
+
+/**
+ * Classify MiniMax Code / Ncode-specific structured RPC `error.data` codes that generic
+ * `classifyStructuredError` does not name (`INTERACTIVE_AUTH_REQUIRED`, `SESSION_BUSY`, etc.).
+ */
+export function classifyNcodeRpcError(data: unknown): TurnFailure | undefined {
+  if (typeof data !== "object" || data === null || Array.isArray(data)) return undefined;
+  const raw = data as Record<string, unknown>;
+  const code = typeof raw["code"] === "string" ? raw["code"].trim() : "";
+  if (code === "") return undefined;
+  const norm = code.toLowerCase().replace(/[\s-]+/g, "_");
+  if (NCODE_AUTH_ERROR_CODES.has(norm)) return turnFailure("auth", { code });
+  if (norm === "session_busy") {
+    return raw["retryable"] === false
+      ? turnFailure("harness", { code })
+      : turnFailure("overloaded", { code });
+  }
+  return undefined;
+}
+
 /** Safe, machine-derived diagnostic text for a structured Ncode session error. */
 export function ncodeSessionErrorDiagnostic(error: NcodeSessionErrorData): string {
   if (error.code === "local_session_queue_paused") return "Ncode session queue is paused";

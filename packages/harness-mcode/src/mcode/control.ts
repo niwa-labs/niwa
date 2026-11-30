@@ -93,6 +93,7 @@ import {
   NativeTurnFailure,
   NativeTurnResult,
   TurnStatusResult,
+  classifyNcodeRpcError,
   delegationGetParams,
   delegationMessageParams,
   delegationStopParams,
@@ -468,6 +469,9 @@ class AcpSession {
   nativeTurnId: string | undefined;
   recoveringNativeTurn = false;
   subscriptionExhausted = false;
+  subscriptionRetryAfterMs: number | undefined;
+  private lastModel: ModelName | undefined;
+  private readonly toolNames = new Map<string, string>();
   recoverDetached: ((turn: number, nativeTurnId: string) => void) | undefined;
   /** Whether the child is gone. */
   ended = false;
@@ -626,11 +630,32 @@ class AcpSession {
     this.text = "";
   }
 
+  /** Emit `{ kind: "model" }` once per distinct model value reported by the agent. */
+  reportModel(model: ModelName | undefined): void {
+    if (model === undefined || model === this.lastModel) return;
+    this.lastModel = model;
+    this.emit({ kind: "model", model });
+  }
+
+  /** Remember a tool call's name for subsequent `tool_call_update` activity events. */
+  noteToolCall(toolCallId: string, title: string | null | undefined, terminal: boolean): string | undefined {
+    const clean = typeof title === "string" && title.trim() !== "" ? title.trim() : undefined;
+    const name = clean ?? this.toolNames.get(toolCallId);
+    if (terminal) {
+      this.toolNames.delete(toolCallId);
+    } else if (clean !== undefined) {
+      this.toolNames.set(toolCallId, clean);
+    }
+    return name;
+  }
+
   beginTurn(turn: number, structured = false): void {
     this.current = turn;
     this.nativeTurnId = this.recoverDetached ? randomUUID() : undefined;
     this.recoveringNativeTurn = false;
     this.subscriptionExhausted = false;
+    this.subscriptionRetryAfterMs = undefined;
+    this.toolNames.clear();
     this.running = true;
     this.overdue = undefined;
     this.text = "";
@@ -652,7 +677,10 @@ class AcpSession {
   /** Prefer the Ncode subscription-exhausted rate-limit mark when the turn later fails. */
   resolveFailure(fallback: TurnFailure): TurnFailure {
     return this.subscriptionExhausted
-      ? turnFailure("rate-limit", { code: "subscription_exhausted" })
+      ? turnFailure("rate-limit", {
+          code: "subscription_exhausted",
+          ...(this.subscriptionRetryAfterMs === undefined ? {} : { retryAfterMs: this.subscriptionRetryAfterMs }),
+        })
       : fallback;
   }
 
@@ -666,6 +694,8 @@ class AcpSession {
     this.held = held;
     const failure = outcome === "failed" ? (details.failure ?? this.resolveFailure(turnFailure("harness"))) : undefined;
     this.subscriptionExhausted = false;
+    this.subscriptionRetryAfterMs = undefined;
+    this.toolNames.clear();
     // The turn is over: nothing it asked is waited for any more.
     this.cancelAsking();
     const { failure: _ignored, ...rest } = details;
@@ -740,6 +770,7 @@ class AcpSession {
     if (this.ended) return;
     this.ended = true;
     this.running = false;
+    this.toolNames.clear();
     this.cancelAsking();
     const reason = new Error(failure ?? "the mcode process is gone");
     this.dropQueue(reason.message);
@@ -887,8 +918,10 @@ class AcpSession {
       const diagnostic = outcome.code !== undefined
         ? `ACP rejected the prompt (RPC code ${outcome.code})`
         : outcome.timedOut ? "ACP did not answer the prompt in time" : "ACP could not deliver the prompt";
-      const rpcFailure = acpRpcFailure(outcome);
-      const failure = outcome.code === ACP_AUTH_REQUIRED ? rpcFailure : this.resolveFailure(rpcFailure);
+      const rpcFailure = classifyNcodeRpcError(outcome.data) ?? acpRpcFailure(outcome);
+      const failure = outcome.code === ACP_AUTH_REQUIRED || rpcFailure.kind === "auth"
+        ? rpcFailure
+        : this.resolveFailure(rpcFailure);
       this.failTurn(reason, diagnostic, "failed", undefined, failure);
       return;
     }
@@ -1110,8 +1143,16 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
   /** One `session/update`, with what the fork marked it with (nothing, for upstream). */
   function handleUpdate(session: AcpSession, update: Acp.SessionUpdate, marks: NcodeUpdateMarks, at: number): void {
     if (marks.subscription !== undefined) {
-      if (marks.subscription.status === "exhausted") session.subscriptionExhausted = true;
-      else if (marks.subscription.status === "recovered") session.subscriptionExhausted = false;
+      if (marks.subscription.status === "exhausted") {
+        session.subscriptionExhausted = true;
+        session.subscriptionRetryAfterMs =
+          marks.subscription.nextRetryAtMs !== undefined && Number.isFinite(marks.subscription.nextRetryAtMs)
+            ? Math.max(0, Math.round(marks.subscription.nextRetryAtMs - at))
+            : undefined;
+      } else if (marks.subscription.status === "recovered") {
+        session.subscriptionExhausted = false;
+        session.subscriptionRetryAfterMs = undefined;
+      }
     }
     switch (update.sessionUpdate) {
       case "agent_message_chunk":
@@ -1131,8 +1172,16 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
         if (update.sessionUpdate === "tool_call" && session.running && session.structured) {
           session.awaitAnswerAfterTool();
         }
+        const terminal = update.status === "completed" || update.status === "failed";
+        const tool = session.noteToolCall(update.toolCallId, update.title, terminal);
         const permission = marks.permission === undefined ? undefined : permissionMarkOf(marks.permission);
-        session.emit({ kind: "activity", at, detail: update.sessionUpdate, ...(permission === undefined ? {} : { permission }) });
+        session.emit({
+          kind: "activity",
+          at,
+          detail: update.sessionUpdate,
+          ...(tool === undefined ? {} : { tool }),
+          ...(permission === undefined ? {} : { permission }),
+        });
         return;
       }
       case "agent_thought_chunk":
@@ -1142,7 +1191,11 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
         }
         session.emit({ kind: "activity", at, detail: update.sessionUpdate });
         return;
-      // The replayed history, the plan, the commands, the mode, the config, the
+      case "config_option_update":
+        session.reportModel(currentModelOf(update.configOptions));
+        session.emit({ kind: "activity", at, detail: update.sessionUpdate });
+        return;
+      // The replayed history, the plan, the commands, the mode, the
       // session's title and the usage: none is part of the answer, each a sign of life.
       case "user_message_chunk":
       case "plan":
@@ -1150,7 +1203,6 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       case "plan_removed":
       case "available_commands_update":
       case "current_mode_update":
-      case "config_option_update":
       case "session_info_update":
       case "usage_update":
         session.emit({ kind: "activity", at, detail: update.sessionUpdate });
@@ -1603,7 +1655,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       listed = applied["configOptions"] ?? listed;
     }
     const running = currentModelOf(listed);
-    if (running !== undefined) session.emit({ kind: "model", model: running });
+    session.reportModel(running);
     return reported;
   }
 
@@ -1912,6 +1964,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
    */
   const rememberedTools = new Map<string, ToolsMode>();
   const rememberedSystemAppend = new Map<string, string | undefined>();
+  const rememberedEffort = new Map<string, string>();
 
   /**
    * The agent's own word that it held the session to the exact tool set: after binding, the
@@ -2026,8 +2079,9 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     };
     const fresh = await startProcess("resume", resumeOptions?.cwd ?? lastCwd ?? process.cwd(), plan);
     fresh.reverse = resumeOptions?.reverse;
+    const effort = rememberedEffort.get(id.native) ?? defaultEffort;
     try {
-      const nativeId = await handshake(fresh, resumeOptions?.model ?? defaultModel, defaultEffort, mode, id.native, resumeOptions?.servers, tools, requireIdle);
+      const nativeId = await handshake(fresh, resumeOptions?.model ?? defaultModel, effort, mode, id.native, resumeOptions?.servers, tools, requireIdle);
       if (typeof tools === "object") await verifyToolPolicyHeld(fresh, tools.allow, "resume", resumeOptions?.servers);
       if (systemAppend !== undefined && systemAppend.length > 0) rememberedSystemAppend.set(nativeId, systemAppend);
       else rememberedSystemAppend.delete(nativeId);
@@ -2096,6 +2150,11 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
         rememberedSystemAppend.set(nativeId, startOptions.systemAppend);
       } else {
         rememberedSystemAppend.delete(nativeId);
+      }
+      if (effort !== undefined && effort !== "") {
+        rememberedEffort.set(nativeId, effort);
+      } else {
+        rememberedEffort.delete(nativeId);
       }
       const id = makeSessionId(harnessId, nativeId);
       // The caller knows the session before its prompt goes: a start cut off while its first turn
@@ -2360,6 +2419,9 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       await Promise.all([...owned].map((session) => stopSession(session)));
       owned.clear();
       sessions.clear();
+      rememberedTools.clear();
+      rememberedSystemAppend.clear();
+      rememberedEffort.clear();
     },
   };
 

@@ -20,6 +20,7 @@
 import { existsSync, lstatSync, readFileSync, readdirSync } from "node:fs";
 import * as zlib from "node:zlib";
 import { basename, dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { Database } from "bun:sqlite";
 import { z } from "zod";
@@ -150,18 +151,42 @@ function rangeOf(native: string): [string, string] {
 }
 
 /**
- * The database, read-only: no write lock is ever taken. A short busy timeout lets a read ride out
- * the moment the harness's writer checkpoints, instead of failing at once.
+ * Open a SQLite database read-only: no write lock is ever taken. A short busy timeout lets a read
+ * ride out the moment the harness's writer checkpoints, instead of failing at once.
+ *
+ * A cleanly closed WAL database has no `-wal` or `-shm` sidecars; SQLite refuses to create `-shm`
+ * on a read-only handle (`SQLITE_CANTOPEN`), so re-open immutable only when both sidecars are
+ * absent (all committed pages are already checkpointed in the main file).
  */
-function open(path: string): Database {
-  const db = new Database(path, { readonly: true });
+export function openReadonlySqlite(path: string): Database {
+  const openOne = (target: string): Database => {
+    const db = new Database(target, { readonly: true });
+    try {
+      db.run("pragma busy_timeout = 250");
+      db.query("select 1 from sqlite_master limit 1").get();
+      return db;
+    } catch (error) {
+      db.close();
+      throw error;
+    }
+  };
   try {
-    db.run("pragma busy_timeout = 250");
+    return openOne(path);
   } catch (error) {
-    db.close();
+    if (
+      (error as { code?: unknown })?.code === "SQLITE_CANTOPEN" &&
+      existsSync(path) &&
+      !existsSync(`${path}-wal`) &&
+      !existsSync(`${path}-shm`)
+    ) {
+      return openOne(`${pathToFileURL(path).href}?mode=ro&immutable=1`);
+    }
     throw error;
   }
-  return db;
+}
+
+function open(path: string): Database {
+  return openReadonlySqlite(path);
 }
 
 /**

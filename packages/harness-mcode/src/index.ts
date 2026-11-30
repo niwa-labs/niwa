@@ -50,6 +50,7 @@ export {
   SessionToolsResult,
   TOOL_POLICY_META,
   TURN_META,
+  classifyNcodeRpcError,
   delegationGetParams,
   delegationMessageParams,
   delegationStopParams,

@@ -160,6 +160,7 @@ test("a call is named by its category and its target, in MiniMax Code's tool nam
       role: "assistant",
       content: [
         { type: "toolCall", id: "c1", name: "bash", arguments: { command: "make" } },
+        { type: "toolCall", id: "c1b", name: "run_code", arguments: { description: "List files", code: "return 1;" } },
         { type: "toolCall", id: "c2", name: "read", arguments: { path: "src/a.ts" } },
         { type: "toolCall", id: "c3", name: "todowrite", arguments: { todos: [] } },
         { type: "toolCall", id: "c4", name: "task", arguments: { description: "Check docs", prompt: "…" } },
@@ -169,6 +170,7 @@ test("a call is named by its category and its target, in MiniMax Code's tool nam
   const calls = (await all(reading().read(ID))).flatMap((r) => (r.kind === "tool-call" ? [r] : []));
   expect(calls.map((c) => [c.category, c.target])).toEqual([
     ["shell", "make"],
+    ["shell", "List files"],
     ["read", "src/a.ts"],
     ["plan", undefined],
     ["subagent", "Check docs"],
@@ -283,4 +285,24 @@ test("raw gives the harness's own record whole; coverage states what it does not
   writeFileSync(path, "");
   expect(await reading().coverage(ID)).toEqual({ status: "empty" });
   await expect(reading().raw(ID, "bogus" as Locator)).rejects.toThrow("not of this side");
+});
+
+test("session titles still load from a cleanly closed WAL-mode runtime-state.sqlite", async () => {
+  const { existsSync, unlinkSync } = await import("node:fs");
+  const path = journalOf("mvs_wal_title");
+  writeFileSync(path, user("Fallback first line"));
+  const statePath = join(home, "v2", "sqlite", "runtime-state.sqlite");
+  mkdirSync(join(home, "v2", "sqlite"), { recursive: true });
+  const stateDb = new Database(statePath);
+  stateDb.run("pragma journal_mode = wal");
+  stateDb.run("create table local_runtime_sessions (session_id text primary key, title text)");
+  stateDb.run("insert into local_runtime_sessions values (?, ?)", ["mvs_wal_title", "WAL runtime title"]);
+  stateDb.run("pragma wal_checkpoint(truncate)");
+  stateDb.close();
+  if (existsSync(`${statePath}-wal`)) unlinkSync(`${statePath}-wal`);
+  if (existsSync(`${statePath}-shm`)) unlinkSync(`${statePath}-shm`);
+
+  const listed = await all(reading().list());
+  expect(listed).toHaveLength(1);
+  expect(listed[0]?.title).toBe("WAL runtime title");
 });

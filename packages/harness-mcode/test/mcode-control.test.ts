@@ -413,7 +413,9 @@ for await (const chunk of Bun.stdin.stream()) {
             sessionUpdate, messageId, _meta,
             ...(sessionUpdate === "tool_call"
               ? { toolCallId: "synthetic-tool", title: "Synthetic tool" }
-              : { content: { type: "text", text } }),
+              : sessionUpdate === "config_option_update"
+                ? { configOptions: text }
+                : { content: { type: "text", text } }),
           } } });
         structuredPrompt = message.params.prompt[0].text;
         const result = scenario.error
@@ -2357,4 +2359,150 @@ test("upstream lineage filters informational chunks from turn answers and accept
 
   expect(events.some((event) => event.kind === "activity" && event.detail === "informational")).toBe(true);
   expect(events.at(-1)).toMatchObject({ kind: "turn-ended", outcome: "completed", answer: "Real upstream answer" });
+});
+
+test("tool_call and tool_call_update activity events carry the tool name across updates", async () => {
+  control = await fakeControl({ lineage: "fork" });
+  await writeFile(join(dir, "tool-calls"), "");
+  const { session } = await control.start({ prompt: promptFromText("go"), cwd: dir });
+  const events: LifeEvent[] = [];
+  for await (const event of control.life(session)) {
+    events.push(event);
+    if (event.kind === "turn-ended") break;
+  }
+  const toolEvents = events.filter(
+    (event): event is Extract<LifeEvent, { kind: "activity" }> =>
+      event.kind === "activity" && (event.detail === "tool_call" || event.detail === "tool_call_update"),
+  );
+  expect(toolEvents.map((e) => [e.detail, e.tool])).toEqual([
+    ["tool_call", "Read"],
+    ["tool_call_update", "Read"],
+    ["tool_call", "Read"],
+    ["tool_call", "Read"],
+    ["tool_call", "Read"],
+  ]);
+});
+
+test("config_option_update emits a deduped model event when the session model changes mid-session", async () => {
+  control = await fakeControl({ lineage: "upstream" });
+  await writeFile(join(dir, "reports-model"), "");
+  const modelOption = (currentValue: string) => [
+    {
+      id: "model",
+      name: "Model",
+      type: "select",
+      currentValue,
+      options: [
+        { value: "m:minimax:MiniMax-M3.1-Flash:u", name: "MiniMax-M3.1-Flash" },
+        { value: "m:minimax:MiniMax-M2.5:u", name: "MiniMax-M2.5" },
+      ],
+    },
+  ];
+  await writeFile(
+    join(dir, "structured-scenario"),
+    JSON.stringify({
+      updates: [
+        [modelOption("m:minimax:MiniMax-M3.1-Flash:u"), null, "config_option_update", "fake-1"],
+        [modelOption("m:minimax:MiniMax-M2.5:u"), null, "config_option_update", "fake-1"],
+        [modelOption("m:minimax:MiniMax-M2.5:u"), null, "config_option_update", "fake-1"],
+        ["Switched", "m1", "agent_message_chunk", "fake-1"],
+      ],
+    }),
+  );
+  const { session } = await control.start({
+    prompt: promptFromText("switch"),
+    cwd: dir,
+    model: "minimax/MiniMax-M3.1-Flash",
+  });
+  const models: string[] = [];
+  for await (const event of control.life(session)) {
+    if (event.kind === "model") models.push(event.model);
+    if (event.kind === "turn-ended") break;
+  }
+  expect(models).toEqual(["m:minimax:MiniMax-M3.1-Flash:u", "m:minimax:MiniMax-M2.5:u"]);
+});
+
+test("cold resume remembers the per-session effort from start", async () => {
+  control = await fakeControl({ lineage: "upstream" });
+  const { session } = await control.start({
+    prompt: promptFromText(""),
+    cwd: dir,
+    effort: "ultra",
+  });
+  await control.stop(session);
+  await control.resume(session, { cwd: dir });
+  const configs = (await readFile(join(dir, "config.log"), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { configId: string; value: unknown })
+    .filter((entry) => entry.configId === "thinkingEffort");
+  expect(configs.map((entry) => entry.value)).toEqual(["ultra", "ultra"]);
+});
+
+test("subscription exhausted nextRetryAtMs propagates retryAfterMs and structured auth errors are never masked", async () => {
+  control = await fakeControl({ lineage: "fork" });
+  const futureAt = Date.now() + 30_000;
+  await writeFile(
+    join(dir, "structured-scenario"),
+    JSON.stringify({
+      updates: [
+        [
+          "Subscription exhausted",
+          "svc-1",
+          "agent_message_chunk",
+          "fake-1",
+          { informational: true, subscriptionStatus: "exhausted", nextRetryAtMs: futureAt },
+        ],
+      ],
+      error: { code: -32603, message: "Internal error" },
+    }),
+  );
+  const { session } = await control.start({ prompt: promptFromText(""), cwd: dir });
+  const ended = async () => {
+    for await (const event of control!.life(session)) {
+      if (event.kind === "turn-ended") return event;
+    }
+    throw new Error("no turn-ended");
+  };
+  const firstWait = ended();
+  await control.send(session, "one");
+  const first = await firstWait;
+  expect(first.failure?.kind).toBe("rate-limit");
+  expect(first.failure?.code).toBe("subscription_exhausted");
+  expect(first.failure?.retryAfterMs).toBeGreaterThan(0);
+  expect(first.failure?.retryAfterMs).toBeLessThanOrEqual(30_000);
+
+  // Structured Ncode auth error (INTERACTIVE_AUTH_REQUIRED) must remain `auth`, even after subscription_exhausted.
+  await writeFile(
+    join(dir, "structured-scenario"),
+    JSON.stringify({
+      updates: [
+        [
+          "Subscription exhausted",
+          "svc-2",
+          "agent_message_chunk",
+          "fake-1",
+          { informational: true, subscriptionStatus: "exhausted" },
+        ],
+      ],
+      error: { code: -32603, message: "Auth expired", data: { code: "INTERACTIVE_AUTH_REQUIRED", retryable: false } },
+    }),
+  );
+  const secondWait = ended();
+  await control.send(session, "two");
+  const second = await secondWait;
+  expect(second.failure).toEqual({ kind: "auth", code: "INTERACTIVE_AUTH_REQUIRED" });
+
+  // Structured retryable SESSION_BUSY maps to overloaded.
+  await writeFile(
+    join(dir, "structured-scenario"),
+    JSON.stringify({
+      updates: [],
+      error: { code: -32603, message: "Busy", data: { code: "SESSION_BUSY", retryable: true } },
+    }),
+  );
+  const thirdWait = ended();
+  await control.send(session, "three");
+  const third = await thirdWait;
+  expect(third.failure).toEqual({ kind: "overloaded", code: "SESSION_BUSY" });
 });
