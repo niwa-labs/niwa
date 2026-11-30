@@ -11,7 +11,7 @@ import { existsSync } from "node:fs";
 import { ADMITTED, NO_INSERT, UNSUPPORTED, VERIFIED, defineHarnessKind } from "@niwa-labs/harness";
 import type { HarnessBinding, InstanceOptions, KindCapabilities, SideCapabilities } from "@niwa-labs/harness";
 
-import { DEFAULT_BINARY, NCODE_LAUNCH, ncodeControl } from "./control.ts";
+import { DEFAULT_BINARY, NCODE_ATTACHMENTS, NCODE_LAUNCH, ncodeControl } from "./control.ts";
 import type { NcodeControlOptions } from "./control.ts";
 import { durablePathOf } from "./durable.ts";
 import { distributionPrograms, externalToolsProgram, ncodeLauncher, versionedPrograms } from "./launcher.ts";
@@ -35,6 +35,8 @@ function buildNcodeSides(niwaOnly = false, allow = true): SideCapabilities {
       structuredOutput: true,
       launch: NCODE_LAUNCH,
       tools: { niwaOnly, allow },
+      attachments: NCODE_ATTACHMENTS,
+      delegation: true,
     },
   };
 }
@@ -66,6 +68,8 @@ export function ncodeCapabilities(): KindCapabilities {
         niwaOnly: ADMITTED,
         allow: ADMITTED,
       },
+      attachments: { image: ADMITTED, file: UNSUPPORTED },
+      delegation: ADMITTED,
     },
     insert: NO_INSERT,
   };

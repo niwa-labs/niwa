@@ -11,6 +11,8 @@
 
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { extname } from "node:path";
 import { z } from "zod";
 
 import { assertNever, timestamp } from "@niwa-labs/core";
@@ -19,8 +21,11 @@ import {
   AskAnswerValidationError,
   InputNotSent,
   InputPossiblySent,
+  LifeEventHub,
+  SystemAppendStore,
   describeToolsMode,
   modeOf,
+  requireAttachments,
   requireLaunch,
   Unavailable,
   Unsupported,
@@ -32,8 +37,11 @@ import {
   turnFailure,
 } from "@niwa-labs/harness";
 import type {
+  AttachmentCapabilities,
+  DelegationControl,
   Dispatch,
   LaunchCapabilities,
+  PromptAttachment,
   SessionMode,
   AskAnswer,
   AskOptions,
@@ -51,17 +59,25 @@ import type {
   ToolsMode,
   TurnFailure,
   TurnOutcome,
+  TurnUsage,
   VisibleActions,
   SessionId,
   ReverseHandler,
 } from "@niwa-labs/harness";
-import { LIVE_PROCESS_REFUSAL, spawnAgent } from "@niwa-labs/sandbox";
+import { LIVE_PROCESS_REFUSAL, signalProcessGroup, spawnAgent, stopProcessGroup } from "@niwa-labs/sandbox";
 import type { AgentProcess } from "@niwa-labs/sandbox";
 
-import { AcpClient, acpRpcFailure, acpStopFailure, acpVariant, readVariant } from "@niwa-labs/acp";
-import type { AgentNotification, AgentRequest, RequestId, RpcOutcome, UnknownVariant } from "@niwa-labs/acp";
+import { acpRpcFailure, acpStopFailure, acpVariant, attachStdioAcp, readVariant } from "@niwa-labs/acp";
+import type {
+  AcpClient,
+  AgentNotification,
+  AgentRequest,
+  RequestId,
+  RpcOutcome,
+  StdioAcpWire,
+  UnknownVariant,
+} from "@niwa-labs/acp";
 
-import { inputOpen, writeLine } from "./transport.ts";
 import { formFields, formSteps, isQuestionnaire, permissionAsk } from "./reverse.ts";
 import {
   Acp,
@@ -82,7 +98,9 @@ import {
   delegationMessageParams,
   delegationStopParams,
   delegationTranscriptParams,
-  isInformationalChunk,
+  informationalMetaOf,
+  mcodeTurnUsage,
+  parseMcodePromptResponse,
 } from "./protocol.ts";
 import type {
   DelegationGetResult,
@@ -91,6 +109,8 @@ import type {
   DelegationTranscriptResult,
   McodeMethod,
   McodePermissionMode,
+  McodePromptUsage,
+  McodeTurnMeta,
 } from "./protocol.ts";
 
 /**
@@ -102,6 +122,39 @@ export const MCODE_LAUNCH: LaunchCapabilities = {
   effort: ["default", "off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
   modes: ["ask", "auto", "full"],
 };
+
+/** Multimodal prompt/send attachments MiniMax Code ACP supports (`image` via ACP `ImageContent` blocks). */
+export const MCODE_ATTACHMENTS: AttachmentCapabilities = { image: true, file: false };
+
+const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".bmp": "image/bmp",
+  ".svg": "image/svg+xml",
+  ".avif": "image/avif",
+  ".heic": "image/heic",
+  ".heif": "image/heif",
+};
+
+function sniffImageMime(bytes: Uint8Array): string | undefined {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return "image/gif";
+  if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return "image/webp";
+  return undefined;
+}
+
+function buildPromptBlocks(
+  text: string,
+  attachments?: readonly Record<string, unknown>[],
+): Array<Record<string, unknown>> {
+  const extra = attachments ?? [];
+  if (extra.length === 0) return [{ type: "text", text }];
+  return text.length > 0 ? [{ type: "text", text }, ...extra] : [...extra];
+}
 
 /** The `permissionMode` of an mcode session for each working mode. */
 const PERMISSION_MODES = {
@@ -321,16 +374,17 @@ interface TurnResult {
   readonly stopReason: string;
   readonly text: string;
   readonly chunks: number;
+  readonly usage?: McodePromptUsage;
+  readonly turn?: McodeTurnMeta;
 }
 
 interface QueuedMessage {
   readonly text: string;
+  readonly attachments?: readonly Record<string, unknown>[];
   readonly turn: number;
   readonly ask?: TurnWaiters;
 }
 
-const UNWATCHED_LIMIT = 64;
-type Watcher = (event: LifeEvent | undefined) => void;
 const STOP_TURN = "end_turn";
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -354,16 +408,20 @@ class AcpSession {
   nativeId = "";
   /** What marks the MCP servers this agent was given so a stop can reap them. */
   readonly mark = randomUUID();
-  accepted: Promise<void> = Promise.resolve();
+  get accepted(): Promise<void> {
+    return this.wire.lastWrite;
+  }
   private text = "";
   private chunks = 0;
   readonly queued: QueuedMessage[] = [];
   reverse: ReverseHandler | undefined;
   private readonly asking = new Map<AbortController, string>();
 
-  readonly watchers = new Set<Watcher>();
-  private unwatched: LifeEvent[] | undefined = [];
-  client!: AcpClient;
+  readonly hub = new LifeEventHub();
+  wire!: StdioAcpWire;
+  get client(): AcpClient {
+    return this.wire.client;
+  }
   turnWaiters: TurnWaiters | undefined;
   private readonly idleWaiters: Array<() => void> = [];
   overdue: Error | undefined;
@@ -380,13 +438,6 @@ class AcpSession {
     this.nativeId = nativeId;
   }
 
-  watch(watcher: Watcher): void {
-    const missed = this.unwatched ?? [];
-    this.unwatched = undefined;
-    for (const event of missed) watcher(event);
-    this.watchers.add(watcher);
-  }
-
   dropQueue(reason: string): void {
     for (const message of this.queued.splice(0)) {
       message.ask?.reject(new Error(reason));
@@ -395,17 +446,7 @@ class AcpSession {
   }
 
   emit(event: LifeEvent): void {
-    if (this.unwatched !== undefined && event.kind !== "activity") {
-      this.unwatched.push(event);
-      if (this.unwatched.length > UNWATCHED_LIMIT) this.unwatched.shift();
-    }
-    for (const watcher of [...this.watchers]) {
-      try {
-        watcher(event);
-      } catch {
-        // A broken watcher must not break the session.
-      }
-    }
+    this.hub.emit(event);
   }
 
   startAsking(requestId: string): { readonly signal: AbortSignal; readonly done: () => void } {
@@ -469,7 +510,7 @@ class AcpSession {
 
   private settle(
     outcome: TurnOutcome,
-    details: { answer?: string; diagnostic?: string; failure?: TurnFailure },
+    details: { answer?: string; diagnostic?: string; failure?: TurnFailure; usage?: TurnUsage },
   ): void {
     this.running = false;
     const failure = outcome === "failed" ? (details.failure ?? turnFailure("harness")) : undefined;
@@ -488,14 +529,19 @@ class AcpSession {
   }
 
   endTurn(result: TurnResult): void {
+    const usage = mcodeTurnUsage(result.usage, result.turn, this.lastModel);
     if (result.stopReason === STOP_TURN) {
-      this.settle("completed", { answer: result.text });
+      this.settle("completed", {
+        answer: result.text,
+        ...(usage === undefined ? {} : { usage }),
+      });
     } else {
       this.settle("failed", {
         diagnostic: result.stopReason === "unknown"
           ? "ACP returned no recognized stop reason"
           : `ACP stopped the turn: ${result.stopReason}`,
         failure: acpStopFailure(result.stopReason),
+        ...(usage === undefined ? {} : { usage }),
       });
     }
     const waiters = this.turnWaiters;
@@ -526,7 +572,7 @@ class AcpSession {
     const settled = this.awaitTurn();
     if (next.ask === undefined) settled.catch(() => undefined);
     else settled.then(next.ask.resolve, next.ask.reject);
-    this.sendPrompt(next.text);
+    this.sendPrompt(next.text, next.attachments);
   }
 
   end(failure: string | undefined): void {
@@ -537,12 +583,12 @@ class AcpSession {
     this.cancelAsking();
     const reason = new Error(failure ?? "the mcode process is gone");
     this.dropQueue(reason.message);
-    this.client.close(reason.message);
+    this.wire.close(reason.message);
     const waiters = this.turnWaiters;
     this.turnWaiters = undefined;
     waiters?.reject(reason);
     for (const waiter of this.idleWaiters.splice(0)) waiter();
-    for (const watcher of [...this.watchers]) watcher(undefined);
+    this.hub.close();
   }
 
   awaitTurn(): Promise<TurnResult> {
@@ -581,14 +627,17 @@ class AcpSession {
     this.client.notify(method, params);
   }
 
-  sendPrompt(text: string): { readonly dispatch: Dispatch; readonly error: string } | undefined {
+  sendPrompt(
+    text: string,
+    attachments?: readonly Record<string, unknown>[],
+  ): { readonly dispatch: Dispatch; readonly error: string } | undefined {
     const turn = this.current;
     let failed: { readonly dispatch: Dispatch; readonly error: string } | undefined;
     this.client.send(
       "session/prompt",
       {
         sessionId: this.nativeId,
-        prompt: [{ type: "text", text }],
+        prompt: buildPromptBlocks(text, attachments),
       },
       (outcome) => {
         if (!outcome.ok && (outcome.dispatch === "unsent" || (outcome.dispatch === "uncertain" && outcome.code === undefined && outcome.timedOut === undefined))) {
@@ -617,12 +666,13 @@ class AcpSession {
       this.failTurn(this.overdue, "The turn timed out", "failed", turnFailure("harness", { code: "timeout" }));
       return;
     }
-    const raw = isRecord(outcome.result) ? outcome.result : {};
-    const stop = Acp.StopReason.safeParse(raw["stopReason"]);
+    const parsed = parseMcodePromptResponse(outcome.result);
     this.endTurn({
-      stopReason: stop.success ? stop.data : "unknown",
+      stopReason: parsed.stopReason,
       text: this.text,
       chunks: this.chunks,
+      ...(parsed.usage === undefined ? {} : { usage: parsed.usage }),
+      ...(parsed.turn === undefined ? {} : { turn: parsed.turn }),
     });
   }
 }
@@ -670,6 +720,41 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
 
   function unavailable(ability: string, detail: string): Unavailable {
     return new Unavailable(harnessId, "control", ability, detail);
+  }
+
+  async function resolveImageAttachments(
+    ability: "start" | "resume" | "send",
+    attachments: readonly PromptAttachment[] | undefined,
+  ): Promise<Array<Record<string, unknown>>> {
+    requireAttachments(harnessId, ability, MCODE_ATTACHMENTS, attachments);
+    if (attachments === undefined || attachments.length === 0) return [];
+    const blocks: Array<Record<string, unknown>> = [];
+    for (const attachment of attachments) {
+      const { source } = attachment;
+      if ("base64" in source) {
+        blocks.push({ type: "image", data: source.base64, mimeType: source.mime });
+        continue;
+      }
+      if ("path" in source) {
+        let bytes: Buffer;
+        try {
+          bytes = await readFile(source.path);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          throw ability === "send"
+            ? new InputNotSent(harnessId, "send", `could not read image attachment "${source.path}": ${reason}`)
+            : unavailable(ability, `could not read image attachment "${source.path}": ${reason}`);
+        }
+        const mimeType = IMAGE_MIME_BY_EXT[extname(source.path).toLowerCase()] ?? sniffImageMime(bytes);
+        if (mimeType === undefined) {
+          throw new Unsupported(harnessId, "control", ability, `unsupported image media type for "${source.path}"`);
+        }
+        blocks.push({ type: "image", data: bytes.toString("base64"), mimeType });
+        continue;
+      }
+      throw new Unsupported(harnessId, "control", ability, "artifact attachment sources are not supported directly by MiniMax Code");
+    }
+    return blocks;
   }
 
   function refusal(ability: string, error: unknown): Error {
@@ -770,8 +855,12 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
 
   function handleUpdate(session: AcpSession, update: Acp.SessionUpdate, at: number): void {
     switch (update.sessionUpdate) {
-      case "agent_message_chunk":
-        if (isInformationalChunk(update)) {
+      case "agent_message_chunk": {
+        const info = informationalMetaOf(update);
+        if (info !== undefined) {
+          if (info.compactionStage === "installed") {
+            session.emit({ kind: "compacted", at });
+          }
           session.emit({ kind: "activity", at, detail: "informational" });
           return;
         }
@@ -780,6 +869,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
         }
         session.emit({ kind: "activity", at, detail: "text" });
         return;
+      }
       case "tool_call":
       case "tool_call_update": {
         const terminal = update.status === "completed" || update.status === "failed";
@@ -913,24 +1003,6 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     if (sessions.get(session.nativeId) === session) sessions.delete(session.nativeId);
   }
 
-  function signalGroup(session: AcpSession, signal: NodeJS.Signals): void {
-    signalChild(session.child, signal);
-  }
-
-  function signalChild(child: AgentProcess, signal: NodeJS.Signals): void {
-    const pid = child.pid;
-    if (pid === undefined) return;
-    try {
-      process.kill(-pid, signal);
-    } catch {
-      try {
-        child.kill(signal);
-      } catch {
-        // The group is already gone.
-      }
-    }
-  }
-
   async function startProcess(cwd: string, plan: Pick<StartOptions, "env" | "box" | "systemAppend">): Promise<AcpSession> {
     const launch = launchProcess(cwd, plan);
     launching.add(launch);
@@ -957,25 +1029,17 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       box: plan.box,
     });
     if (disposed) {
-      const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
-      signalChild(child, "SIGKILL");
-      await Promise.race([closed, sleep(stopGraceMs)]);
+      await stopProcessGroup(child, { graceMs: 0, killGraceMs: stopGraceMs });
       throw unavailable("start", "the control side is closed");
     }
     const session = new AcpSession(child, cwd, turnTimeoutMs, cancelGraceMs);
     owned.add(session);
 
+    // Keep swallowing late async EPIPE on stdin even after `wire.close()` detaches its listeners.
     child.stdin?.on("error", () => undefined);
 
-    session.client = new AcpClient({
-      write: (line) => {
-        const stdin = child.stdin;
-        if (session.ended || session.stopping || !inputOpen(stdin)) return "unsent";
-        const taken = writeLine(stdin, line);
-        taken.catch(() => undefined);
-        session.accepted = taken;
-        return "accepted";
-      },
+    session.wire = attachStdioAcp(child, {
+      canWrite: () => !session.ended && !session.stopping,
       onRequest: (request) => answerRequest(session, request.id, request),
       onNotification: (notification) => handleNotification(session, notification),
       onUnreadable: (line) => handleGarbage(session, line),
@@ -985,23 +1049,17 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       },
       callTimeoutMs,
       maxLineBytes: MAX_LINE_BYTES,
-    });
-    child.stdout?.setEncoding("utf8");
-    child.stdout?.on("data", (chunk: string) => session.client.feed(chunk));
-
-    let stderr = "";
-    child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (chunk: string) => {
-      stderr = (stderr + chunk).slice(-STDERR_TAIL_CHARS);
+      maxStderrBytes: STDERR_TAIL_CHARS,
     });
 
     child.once("close", (code: number | null) => {
       owned.delete(session);
       forget(session);
-      signalGroup(session, "SIGKILL");
+      signalProcessGroup(child, "SIGKILL");
       if (!session.stopping) void stopMarked(session.mark);
+      const stderr = session.wire.stderr.text().trim();
       session.end(
-        `${binary} exited with code ${String(code)}${stderr.trim() === "" ? "" : `: ${stderr.trim()}`}`,
+        `${binary} exited with code ${String(code)}${stderr === "" ? "" : `: ${stderr}`}`,
       );
     });
     child.once("error", (error: Error) => {
@@ -1125,11 +1183,16 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     }));
   }
 
-  async function runTurn(session: AcpSession, text: string, ability: string): Promise<TurnResult> {
+  async function runTurn(
+    session: AcpSession,
+    text: string,
+    ability: string,
+    attachments?: readonly Record<string, unknown>[],
+  ): Promise<TurnResult> {
     if (session.running) throw unavailable(ability, "a turn is already running");
     session.beginTurn(session.reserveTurn());
     const settled = session.awaitTurn();
-    session.sendPrompt(text);
+    session.sendPrompt(text, attachments);
     try {
       return await settled;
     } catch (error) {
@@ -1137,11 +1200,17 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     }
   }
 
-  async function queueTurn(session: AcpSession, text: string, ability: string): Promise<TurnResult> {
+  async function queueTurn(
+    session: AcpSession,
+    text: string,
+    ability: string,
+    attachments?: readonly Record<string, unknown>[],
+  ): Promise<TurnResult> {
     try {
       return await new Promise<TurnResult>((resolve, reject) => {
         session.queued.push({
           text,
+          ...(attachments === undefined || attachments.length === 0 ? {} : { attachments }),
           turn: session.reserveTurn(),
           ask: { resolve, reject },
         });
@@ -1151,20 +1220,35 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     }
   }
 
-  function turnOn(session: AcpSession, text: string, ability: string): Promise<TurnResult> {
-    return session.running ? queueTurn(session, text, ability) : runTurn(session, text, ability);
+  function turnOn(
+    session: AcpSession,
+    text: string,
+    ability: string,
+    attachments?: readonly Record<string, unknown>[],
+  ): Promise<TurnResult> {
+    return session.running
+      ? queueTurn(session, text, ability, attachments)
+      : runTurn(session, text, ability, attachments);
   }
 
-  async function deliver(session: AcpSession, text: string): Promise<DeliveryReceipt> {
+  async function deliver(
+    session: AcpSession,
+    text: string,
+    attachments?: readonly Record<string, unknown>[],
+  ): Promise<DeliveryReceipt> {
     const at = Date.now();
     const turn = session.reserveTurn();
     if (session.running) {
-      session.queued.push({ text, turn });
+      session.queued.push({
+        text,
+        ...(attachments === undefined || attachments.length === 0 ? {} : { attachments }),
+        turn,
+      });
       return { status: "queued", turn, at };
     }
     session.beginTurn(turn);
     session.awaitTurn().catch(() => undefined);
-    const failed = session.sendPrompt(text);
+    const failed = session.sendPrompt(text, attachments);
     if (failed !== undefined) {
       if (failed.dispatch === "unsent") throw new InputNotSent(harnessId, "send", failed.error);
       throw new InputPossiblySent(harnessId, "send", failed.error);
@@ -1191,10 +1275,14 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
   }
 
   const resuming = new Map<string, Promise<void>>();
-  const rememberedSystemAppend = new Map<string, string | undefined>();
+  const systemAppends = new SystemAppendStore();
   const rememberedEffort = new Map<string, string>();
 
   async function resume(id: SessionId, resumeOptions?: ResumeOptions): Promise<void> {
+    if (resumeOptions?.effort !== undefined) {
+      requireLaunch(harnessId, MCODE_LAUNCH, { effort: resumeOptions.effort });
+    }
+    const attachments = await resolveImageAttachments("resume", resumeOptions?.prompt?.attachments);
     for (;;) {
       if (disposed) throw unavailable("resume", "the control side is closed");
       checkTools("resume", resumeOptions?.visible, resumeOptions?.tools);
@@ -1204,16 +1292,23 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
         if (resumeOptions?.box !== undefined) {
           throw new Unsupported(harnessId, "control", "resume", LIVE_PROCESS_REFUSAL);
         }
-        if (resumeOptions?.systemAppend !== undefined && resumeOptions.systemAppend.length > 0) {
-          throw new Unsupported(harnessId, "control", "resume", "cannot change systemAppend on a running MiniMax Code process");
+        if (resumeOptions !== undefined && Object.hasOwn(resumeOptions, "systemAppend")) {
+          systemAppends.assertLiveUnchanged(harnessId, {
+            systemAppend: resumeOptions.systemAppend,
+            nativeId: id.native,
+          });
         }
         if (resumeOptions?.reverse !== undefined) session.reverse = resumeOptions.reverse;
-        if (text.length === 0) return;
+        if (text.length === 0 && attachments.length === 0) return;
         if (session.running) {
-          session.queued.push({ text, turn: session.reserveTurn() });
+          session.queued.push({
+            text,
+            ...(attachments.length > 0 ? { attachments } : {}),
+            turn: session.reserveTurn(),
+          });
           return;
         }
-        await runTurn(session, text, "resume");
+        await runTurn(session, text, "resume", attachments);
         return;
       }
       const inflight = resuming.get(id.native);
@@ -1221,7 +1316,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
         await inflight.catch(() => undefined);
         continue;
       }
-      const work = resumeCold(id, resumeOptions, session?.cwd, text);
+      const work = resumeCold(id, resumeOptions, session?.cwd, text, attachments);
       resuming.set(id.native, work);
       try {
         await work;
@@ -1237,37 +1332,131 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     resumeOptions: ResumeOptions | undefined,
     lastCwd: string | undefined,
     text: string,
+    attachments: readonly Record<string, unknown>[] = [],
   ): Promise<void> {
     const mode = modeOf(resumeOptions?.mode, options.mode, MCODE_LAUNCH);
-    requireLaunch(harnessId, MCODE_LAUNCH, { mode });
-    const systemAppend =
-      resumeOptions !== undefined && Object.hasOwn(resumeOptions, "systemAppend")
-        ? resumeOptions.systemAppend
-        : rememberedSystemAppend.get(id.native);
+    const effort = resumeOptions?.effort ?? rememberedEffort.get(id.native) ?? defaultEffort;
+    requireLaunch(harnessId, MCODE_LAUNCH, { mode, effort });
+    const systemAppend = systemAppends.resolveColdResume(id.native, resumeOptions);
     const plan = {
       ...(resumeOptions ?? {}),
       ...(systemAppend === undefined ? {} : { systemAppend }),
     };
     const fresh = await startProcess(resumeOptions?.cwd ?? lastCwd ?? process.cwd(), plan);
     fresh.reverse = resumeOptions?.reverse;
-    const effort = rememberedEffort.get(id.native) ?? defaultEffort;
     try {
       const nativeId = await handshake(fresh, resumeOptions?.model ?? defaultModel, effort, mode, id.native, resumeOptions?.servers);
-      if (systemAppend !== undefined && systemAppend.length > 0) rememberedSystemAppend.set(nativeId, systemAppend);
-      else rememberedSystemAppend.delete(nativeId);
+      systemAppends.remember(nativeId, systemAppend);
+      if (effort !== undefined && effort !== "") rememberedEffort.set(nativeId, effort);
+      else rememberedEffort.delete(nativeId);
       sessions.set(nativeId, fresh);
-      if (text.length > 0) await turnOn(fresh, text, "resume");
+      if (text.length > 0 || attachments.length > 0) await turnOn(fresh, text, "resume", attachments);
     } catch (error) {
       await stopSession(fresh);
       throw refusal("resume", error);
     }
   }
 
+  async function delegationGet(id: SessionId): Promise<DelegationGetResult> {
+    const session = sessionOf(id, "delegationGet");
+    if (!session.advertisedMethods.has(DELEGATION_GET)) {
+      throw new Unsupported(harnessId, "control", "delegationGet", `this agent advertises no ${DELEGATION_GET}`);
+    }
+    const params = delegationGetParams({ sessionId: session.nativeId });
+    const result = await request(session, DELEGATION_GET, params, DELEGATION_GET).catch((error: unknown) => {
+      throw refusal("delegationGet", error);
+    });
+    const parsed = DelegationGetResultSchema.safeParse(result);
+    if (!parsed.success) {
+      throw unavailable("delegationGet", `${DELEGATION_GET} answered a shape this side cannot read`);
+    }
+    return parsed.data;
+  }
+
+  async function delegationStop(
+    id: SessionId,
+    stopOptions?: { readonly targetSessionId?: string },
+  ): Promise<DelegationStopResult> {
+    const session = sessionOf(id, "delegationStop");
+    if (!session.advertisedMethods.has(DELEGATION_STOP)) {
+      throw new Unsupported(harnessId, "control", "delegationStop", `this agent advertises no ${DELEGATION_STOP}`);
+    }
+    const params = delegationStopParams({
+      sessionId: session.nativeId,
+      ...(stopOptions?.targetSessionId === undefined ? {} : { targetSessionId: stopOptions.targetSessionId }),
+    });
+    const result = await request(session, DELEGATION_STOP, params, DELEGATION_STOP).catch((error: unknown) => {
+      throw refusal("delegationStop", error);
+    });
+    const parsed = DelegationStopResultSchema.safeParse(result);
+    if (!parsed.success) {
+      throw unavailable("delegationStop", `${DELEGATION_STOP} answered a shape this side cannot read`);
+    }
+    return parsed.data;
+  }
+
+  async function delegationMessage(
+    id: SessionId,
+    messageOptions: { readonly targetSessionId: string; readonly text: string; readonly clientRequestId?: string },
+  ): Promise<DelegationMessageResult> {
+    const session = sessionOf(id, "delegationMessage");
+    if (!session.advertisedMethods.has(DELEGATION_MESSAGE)) {
+      throw new Unsupported(harnessId, "control", "delegationMessage", `this agent advertises no ${DELEGATION_MESSAGE}`);
+    }
+    const params = delegationMessageParams({
+      sessionId: session.nativeId,
+      targetSessionId: messageOptions.targetSessionId,
+      text: messageOptions.text,
+      ...(messageOptions.clientRequestId === undefined ? {} : { clientRequestId: messageOptions.clientRequestId }),
+    });
+    const result = await request(session, DELEGATION_MESSAGE, params, DELEGATION_MESSAGE).catch((error: unknown) => {
+      throw refusal("delegationMessage", error);
+    });
+    const parsed = DelegationMessageResultSchema.safeParse(result);
+    if (!parsed.success) {
+      throw unavailable("delegationMessage", `${DELEGATION_MESSAGE} answered a shape this side cannot read`);
+    }
+    return parsed.data;
+  }
+
+  async function delegationTranscript(
+    id: SessionId,
+    transcriptOptions: { readonly targetSessionId: string; readonly limit?: number; readonly before?: string },
+  ): Promise<DelegationTranscriptResult> {
+    const session = sessionOf(id, "delegationTranscript");
+    if (!session.advertisedMethods.has(DELEGATION_TRANSCRIPT)) {
+      throw new Unsupported(harnessId, "control", "delegationTranscript", `this agent advertises no ${DELEGATION_TRANSCRIPT}`);
+    }
+    const params = delegationTranscriptParams({
+      sessionId: session.nativeId,
+      targetSessionId: transcriptOptions.targetSessionId,
+      ...(transcriptOptions.limit === undefined ? {} : { limit: transcriptOptions.limit }),
+      ...(transcriptOptions.before === undefined ? {} : { before: transcriptOptions.before }),
+    });
+    const result = await request(session, DELEGATION_TRANSCRIPT, params, DELEGATION_TRANSCRIPT).catch((error: unknown) => {
+      throw refusal("delegationTranscript", error);
+    });
+    const parsed = DelegationTranscriptResultSchema.safeParse(result);
+    if (!parsed.success) {
+      throw unavailable("delegationTranscript", `${DELEGATION_TRANSCRIPT} answered a shape this side cannot read`);
+    }
+    return parsed.data;
+  }
+
+  const delegation: DelegationControl = {
+    get: delegationGet,
+    stop: delegationStop,
+    message: delegationMessage,
+    transcript: delegationTranscript,
+  };
+
   return {
     contextChannels: { turnContext: true, emptyStart: true, systemAppend: { start: true, coldResume: true } },
+    delegation,
     async start(startOptions: StartOptions): Promise<StartedSession> {
       if (disposed) throw unavailable("start", "the control side is closed");
       checkTools("start", startOptions.visible, startOptions.tools);
+      const attachments = await resolveImageAttachments("start", startOptions.prompt.attachments);
       const model = startOptions.model ?? defaultModel;
       const effort = startOptions.effort ?? defaultEffort;
       const mode = modeOf(startOptions.mode, options.mode, MCODE_LAUNCH);
@@ -1290,11 +1479,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
         throw refusal("start", error);
       }
       sessions.set(nativeId, session);
-      if (startOptions.systemAppend !== undefined && startOptions.systemAppend.length > 0) {
-        rememberedSystemAppend.set(nativeId, startOptions.systemAppend);
-      } else {
-        rememberedSystemAppend.delete(nativeId);
-      }
+      systemAppends.remember(nativeId, startOptions.systemAppend);
       if (effort !== undefined && effort !== "") {
         rememberedEffort.set(nativeId, effort);
       } else {
@@ -1308,9 +1493,9 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
         throw error;
       }
       const text = promptText(startOptions.prompt);
-      if (text.length === 0) return { session: id, mode };
+      if (text.length === 0 && attachments.length === 0) return { session: id, mode };
       try {
-        return { session: id, first: await deliver(session, text), mode };
+        return { session: id, first: await deliver(session, text, attachments), mode };
       } catch (error) {
         await stopSession(session);
         throw error instanceof InputNotSent ? unavailable("start", `the first message could not be written: ${error.message}`) : error;
@@ -1320,12 +1505,13 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     resume,
 
     async send(id: SessionId, message: string, sendOptions?: SendOptions): Promise<DeliveryReceipt> {
+      const attachments = await resolveImageAttachments("send", sendOptions?.attachments);
       const session = sessions.get(id.native);
       if (session === undefined || session.ended || session.stopping) {
         throw new InputNotSent(harnessId, "send", `there is no running session "${id.native}"`);
       }
       const at = Date.now();
-      if (sendOptions?.into === "turn" && session.running && session.steerable) {
+      if (sendOptions?.into === "turn" && attachments.length === 0 && session.running && session.steerable) {
         const turn = session.current;
         try {
           await request(session, "mcode/session/steer", { sessionId: session.nativeId, text: message }, "the steer");
@@ -1338,7 +1524,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
           }
         }
       }
-      return await deliver(session, message);
+      return await deliver(session, message, attachments);
     },
 
     async interrupt(id: SessionId): Promise<void> {
@@ -1355,6 +1541,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     },
 
     async ask<T>(id: SessionId, askOptions: AskOptions<T>): Promise<AskAnswer<T>> {
+      const attachments = await resolveImageAttachments("send", askOptions.prompt.attachments);
       const session = sessionOf(id, "ask");
       const schema = askOptions.schema;
       const jsonSchema = z.toJSONSchema(schema, { io: "output", unrepresentable: "any" }) as Record<
@@ -1368,7 +1555,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
         JSON.stringify(jsonSchema),
       ].join("\n");
 
-      const result = await turnOn(session, instruction, "ask");
+      const result = await turnOn(session, instruction, "ask", attachments);
       if (result.stopReason !== STOP_TURN) {
         throw unavailable("ask", `the agent ended the question with "${result.stopReason}"`);
       }
@@ -1382,36 +1569,9 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       );
     },
 
-    async *life(id: SessionId): AsyncIterable<LifeEvent> {
+    life(id: SessionId): AsyncIterable<LifeEvent> {
       const session = sessionOf(id, "life");
-      const queue: LifeEvent[] = [];
-      let done = false;
-      let wake: (() => void) | undefined;
-      const watcher: Watcher = (event) => {
-        if (event === undefined) {
-          done = true;
-        } else {
-          queue.push(event);
-        }
-        wake?.();
-      };
-      session.watch(watcher);
-      try {
-        for (;;) {
-          const event = queue.shift();
-          if (event !== undefined) {
-            yield event;
-            continue;
-          }
-          if (done) return;
-          await new Promise<void>((resolve) => {
-            wake = resolve;
-          });
-          wake = undefined;
-        }
-      } finally {
-        session.watchers.delete(watcher);
-      }
+      return session.hub.stream();
     },
 
     async state(id: SessionId): Promise<SessionState> {
@@ -1420,88 +1580,10 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       return session.running ? "running" : "idle";
     },
 
-    async delegationGet(id: SessionId): Promise<DelegationGetResult> {
-      const session = sessionOf(id, "delegationGet");
-      if (!session.advertisedMethods.has(DELEGATION_GET)) {
-        throw new Unsupported(harnessId, "control", "delegationGet", `this agent advertises no ${DELEGATION_GET}`);
-      }
-      const params = delegationGetParams({ sessionId: session.nativeId });
-      const result = await request(session, DELEGATION_GET, params, DELEGATION_GET).catch((error: unknown) => {
-        throw refusal("delegationGet", error);
-      });
-      const parsed = DelegationGetResultSchema.safeParse(result);
-      if (!parsed.success) {
-        throw unavailable("delegationGet", `${DELEGATION_GET} answered a shape this side cannot read`);
-      }
-      return parsed.data;
-    },
-
-    async delegationStop(id: SessionId, stopOptions?: { readonly targetSessionId?: string }): Promise<DelegationStopResult> {
-      const session = sessionOf(id, "delegationStop");
-      if (!session.advertisedMethods.has(DELEGATION_STOP)) {
-        throw new Unsupported(harnessId, "control", "delegationStop", `this agent advertises no ${DELEGATION_STOP}`);
-      }
-      const params = delegationStopParams({
-        sessionId: session.nativeId,
-        ...(stopOptions?.targetSessionId === undefined ? {} : { targetSessionId: stopOptions.targetSessionId }),
-      });
-      const result = await request(session, DELEGATION_STOP, params, DELEGATION_STOP).catch((error: unknown) => {
-        throw refusal("delegationStop", error);
-      });
-      const parsed = DelegationStopResultSchema.safeParse(result);
-      if (!parsed.success) {
-        throw unavailable("delegationStop", `${DELEGATION_STOP} answered a shape this side cannot read`);
-      }
-      return parsed.data;
-    },
-
-    async delegationMessage(
-      id: SessionId,
-      messageOptions: { readonly targetSessionId: string; readonly text: string; readonly clientRequestId?: string },
-    ): Promise<DelegationMessageResult> {
-      const session = sessionOf(id, "delegationMessage");
-      if (!session.advertisedMethods.has(DELEGATION_MESSAGE)) {
-        throw new Unsupported(harnessId, "control", "delegationMessage", `this agent advertises no ${DELEGATION_MESSAGE}`);
-      }
-      const params = delegationMessageParams({
-        sessionId: session.nativeId,
-        targetSessionId: messageOptions.targetSessionId,
-        text: messageOptions.text,
-        ...(messageOptions.clientRequestId === undefined ? {} : { clientRequestId: messageOptions.clientRequestId }),
-      });
-      const result = await request(session, DELEGATION_MESSAGE, params, DELEGATION_MESSAGE).catch((error: unknown) => {
-        throw refusal("delegationMessage", error);
-      });
-      const parsed = DelegationMessageResultSchema.safeParse(result);
-      if (!parsed.success) {
-        throw unavailable("delegationMessage", `${DELEGATION_MESSAGE} answered a shape this side cannot read`);
-      }
-      return parsed.data;
-    },
-
-    async delegationTranscript(
-      id: SessionId,
-      transcriptOptions: { readonly targetSessionId: string; readonly limit?: number; readonly before?: string },
-    ): Promise<DelegationTranscriptResult> {
-      const session = sessionOf(id, "delegationTranscript");
-      if (!session.advertisedMethods.has(DELEGATION_TRANSCRIPT)) {
-        throw new Unsupported(harnessId, "control", "delegationTranscript", `this agent advertises no ${DELEGATION_TRANSCRIPT}`);
-      }
-      const params = delegationTranscriptParams({
-        sessionId: session.nativeId,
-        targetSessionId: transcriptOptions.targetSessionId,
-        ...(transcriptOptions.limit === undefined ? {} : { limit: transcriptOptions.limit }),
-        ...(transcriptOptions.before === undefined ? {} : { before: transcriptOptions.before }),
-      });
-      const result = await request(session, DELEGATION_TRANSCRIPT, params, DELEGATION_TRANSCRIPT).catch((error: unknown) => {
-        throw refusal("delegationTranscript", error);
-      });
-      const parsed = DelegationTranscriptResultSchema.safeParse(result);
-      if (!parsed.success) {
-        throw unavailable("delegationTranscript", `${DELEGATION_TRANSCRIPT} answered a shape this side cannot read`);
-      }
-      return parsed.data;
-    },
+    delegationGet,
+    delegationStop,
+    delegationMessage,
+    delegationTranscript,
 
     async close(id: SessionId): Promise<void> {
       const session = sessions.get(id.native);
@@ -1521,7 +1603,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       await Promise.all([...owned].map((session) => stopSession(session)));
       owned.clear();
       sessions.clear();
-      rememberedSystemAppend.clear();
+      systemAppends.clear();
       rememberedEffort.clear();
     },
   };
@@ -1537,14 +1619,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     }
     session.end(undefined);
     if (child.pid === undefined) return;
-    if (!gone()) {
-      const closed = new Promise<void>((resolve) => {
-        child.once("close", () => resolve());
-      });
-      signalGroup(session, "SIGTERM");
-      await Promise.race([closed, sleep(stopGraceMs)]);
-    }
-    signalGroup(session, "SIGKILL");
+    await stopProcessGroup(child, { graceMs: stopGraceMs });
     await stopMarked(session.mark);
   }
 }

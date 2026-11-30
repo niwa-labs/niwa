@@ -27,8 +27,8 @@ import { z } from "zod";
 
 import { Acp13 as Acp } from "@niwa-labs/acp";
 import { assertNever } from "@niwa-labs/core";
-import { ProtocolNameSchema, turnFailure } from "@niwa-labs/harness";
-import type { TurnFailure } from "@niwa-labs/harness";
+import { ProtocolNameSchema, modelName, turnFailure } from "@niwa-labs/harness";
+import type { ModelName, TurnFailure, TurnUsage } from "@niwa-labs/harness";
 
 export { Acp };
 
@@ -469,6 +469,36 @@ export function parseNcodePromptResponse(raw: unknown): ParsedPromptResponse {
     stopReason: stop.success ? stop.data : "unknown",
     ...(usage.success ? { usage: usage.data } : {}),
     ...(turn === undefined ? {} : { turn }),
+  };
+}
+
+/** Convert parsed `NcodePromptUsage` and `_meta["minimax-code/turn"]` into normalized `TurnUsage`. */
+export function ncodeTurnUsage(
+  usage: NcodePromptUsage | undefined,
+  turn: NcodeTurnMeta | undefined,
+  fallbackModel?: ModelName,
+): TurnUsage | undefined {
+  if (usage === undefined) return undefined;
+  const providerId = turn?.model?.providerId?.trim();
+  const modelId = turn?.model?.modelId?.trim();
+  const resolvedModel =
+    modelId !== undefined && modelId !== ""
+      ? modelName(
+          providerId !== undefined && providerId !== "" && !modelId.includes("/")
+            ? `${providerId}/${modelId}`
+            : modelId,
+        )
+      : fallbackModel;
+  return {
+    input: usage.inputTokens,
+    output: usage.outputTokens,
+    ...(typeof usage.cachedReadTokens === "number" ? { cachedRead: usage.cachedReadTokens } : {}),
+    ...(typeof usage.cachedWriteTokens === "number" ? { cachedWrite: usage.cachedWriteTokens } : {}),
+    ...(typeof usage.thoughtTokens === "number" ? { thought: usage.thoughtTokens } : {}),
+    total: usage.totalTokens,
+    ...(resolvedModel === undefined ? {} : { model: resolvedModel }),
+    ...(turn?.usageIncomplete === undefined ? {} : { incomplete: turn.usageIncomplete }),
+    scope: "turn",
   };
 }
 

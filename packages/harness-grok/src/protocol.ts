@@ -24,13 +24,12 @@
  */
 
 import { isAbsolute, resolve } from "node:path";
-import { Writable } from "node:stream";
 
-import { AcpClient } from "@niwa-labs/acp";
+import { AcpClient, StderrTail } from "@niwa-labs/acp";
 import type { AgentNotification, AgentRequest, RpcOutcome, Written } from "@niwa-labs/acp";
 import { modelName, writeLaunchFiles } from "@niwa-labs/harness";
 import type { Dispatch, McpServerSpec, Posture, SessionMode, TurnUsage } from "@niwa-labs/harness";
-import { spawnAgent } from "@niwa-labs/sandbox";
+import { spawnAgent, stopProcessGroup } from "@niwa-labs/sandbox";
 import type { AgentProcess, BoxRequest } from "@niwa-labs/sandbox";
 
 import { boxedPosture } from "./confinement.ts";
@@ -309,8 +308,13 @@ export function mcpServersOf(
 
 export function promptBlocksOf(
   sections: readonly { readonly text: string }[],
+  attachments: readonly Record<string, unknown>[] = [],
 ): Array<Record<string, unknown>> {
-  return sections.map((section) => ({ type: "text", text: section.text }));
+  const textBlocks =
+    attachments.length > 0
+      ? sections.filter((section) => section.text.length > 0).map((section) => ({ type: "text", text: section.text }))
+      : sections.map((section) => ({ type: "text", text: section.text }));
+  return [...textBlocks, ...attachments];
 }
 
 export class GrokAcpSession {
@@ -321,14 +325,14 @@ export class GrokAcpSession {
   configOptions: unknown = undefined;
   currentModel: string | undefined = undefined;
   ended = false;
-  #stderr = "";
+  readonly #stderr = new StderrTail(STDERR_KEEP_CHARS);
 
   noteStderr(chunk: string): void {
-    this.#stderr = (this.#stderr + chunk).slice(-STDERR_KEEP_CHARS);
+    this.#stderr.push(chunk);
   }
 
   get stderr(): string {
-    return this.#stderr.trim();
+    return this.#stderr.text().trim();
   }
 
   text = "";
@@ -703,6 +707,7 @@ export class GrokAcpTransport {
     session: GrokAcpSession,
     text: string,
     options: {
+      readonly attachments?: readonly Record<string, unknown>[];
       readonly timeoutMs?: number | undefined;
       readonly outputSchema?: Record<string, unknown>;
       readonly onWritten?: () => void;
@@ -715,7 +720,7 @@ export class GrokAcpTransport {
     try {
       const params: Record<string, unknown> = {
         sessionId: session.nativeId,
-        prompt: promptBlocksOf([{ text }]),
+        prompt: promptBlocksOf([{ text }], options.attachments),
         ...(options.outputSchema === undefined ? {} : { _meta: { outputSchema: options.outputSchema } }),
       };
       const outcome = await session.client.request(
@@ -778,35 +783,10 @@ export class GrokAcpTransport {
   }
 
   async stop(session: GrokAcpSession): Promise<void> {
-    const child = session.child;
-    if (child.exitCode !== null || child.signalCode !== null) {
-      session.end("Grok stopped");
-      return;
-    }
-
-    const exited = new Promise<void>((done) => {
-      child.once("close", () => done());
-      child.once("error", () => done());
+    await stopProcessGroup(session.child, {
+      closeStdin: true,
+      graceMs: this.#options.stopGraceMs ?? STOP_GRACE_MS,
     });
-
-    if (child.stdin instanceof Writable && !child.stdin.destroyed) {
-      try {
-        child.stdin.end();
-      } catch {
-        // Closed stdin is ignored.
-      }
-    }
-
-    const grace = this.#options.stopGraceMs ?? STOP_GRACE_MS;
-    const clean = await waitWithin(exited, grace);
-    if (!clean) {
-      terminateTree(child, "SIGTERM");
-      const termed = await waitWithin(exited, grace);
-      if (!termed) {
-        terminateTree(child, "SIGKILL");
-        await waitWithin(exited, 1_000);
-      }
-    }
     session.end("Grok stopped");
   }
 }
@@ -837,6 +817,7 @@ export interface GrokConnection {
   prompt(
     text: string,
     options?: {
+      readonly attachments?: readonly Record<string, unknown>[];
       readonly timeoutMs?: number;
       readonly outputSchema?: Record<string, unknown>;
       readonly onWritten?: () => void;
@@ -903,32 +884,4 @@ export async function openGrok(
     close: () => transport.close(session),
     stop: () => transport.stop(session),
   };
-}
-
-function terminateTree(child: AgentProcess, signal: NodeJS.Signals): void {
-  const pid = child.pid;
-  if (pid !== undefined && pid > 0) {
-    try {
-      process.kill(-pid, signal);
-      return;
-    } catch {
-      // Fall back to the child itself when it is no longer a process group leader.
-    }
-  }
-  try {
-    child.kill(signal);
-  } catch {
-    // Already exited.
-  }
-}
-
-function waitWithin(work: Promise<void>, ms: number): Promise<boolean> {
-  let timer: ReturnType<typeof setTimeout>;
-  return Promise.race([
-    work.then(() => true),
-    new Promise<boolean>((done) => {
-      timer = setTimeout(() => done(false), ms);
-      if (typeof timer.unref === "function") timer.unref();
-    }),
-  ]).finally(() => clearTimeout(timer));
 }

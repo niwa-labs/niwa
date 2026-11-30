@@ -1,17 +1,34 @@
-import type { AgentNotification, AgentRequest } from "@niwa-labs/acp";
+import { readFile } from "node:fs/promises";
+import { extname } from "node:path";
+
+import { AcpPermissionBridge } from "@niwa-labs/acp";
+import type { AcpToolCallInfo, AgentNotification, AgentRequest } from "@niwa-labs/acp";
 import {
   DEFAULT_TURN_TIMEOUT_MS,
   InputNotSent,
+  LifeEventHub,
   Unavailable,
   Unsupported,
   inputFailure,
   modelName,
+  normalizeSystemAppend,
+  requireAttachments,
   requireLaunch,
   requireTools,
   sessionId,
 } from "@niwa-labs/harness";
 import type {
-  DeliveryReceipt, Harness, LaunchCapabilities, LifeEvent, ResumeOptions, ReverseHandler, SessionControl, SessionId, StartOptions,
+  AttachmentCapabilities,
+  DeliveryReceipt,
+  Harness,
+  LaunchCapabilities,
+  LifeEvent,
+  PromptAttachment,
+  ResumeOptions,
+  ReverseHandler,
+  SessionControl,
+  SessionId,
+  StartOptions,
 } from "@niwa-labs/harness";
 import { LIVE_PROCESS_REFUSAL, realPlace } from "@niwa-labs/sandbox";
 
@@ -49,8 +66,32 @@ export const DEEPSEEK_LAUNCH: LaunchCapabilities = {
 /** The tool modes DeepSeek can hold a session to, beyond `all`: none. */
 export const DEEPSEEK_TOOLS = { niwaOnly: false, allow: false };
 
+/** Multimodal prompt/send attachments DeepSeek ACP supports (`image` via ACP `ImageContent` blocks). */
+export const DEEPSEEK_ATTACHMENTS: AttachmentCapabilities = { image: true, file: false };
+
 /** The reply to a permission request of the agent that ends without an answer. */
 const CANCELLED_REPLY = { outcome: CANCELLED };
+
+const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".bmp": "image/bmp",
+  ".svg": "image/svg+xml",
+  ".avif": "image/avif",
+  ".heic": "image/heic",
+  ".heif": "image/heif",
+};
+
+function sniffImageMime(bytes: Uint8Array): string | undefined {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return "image/gif";
+  if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return "image/webp";
+  return undefined;
+}
 
 export interface DeepSeekControlOptions {
   readonly program?: readonly string[];
@@ -69,16 +110,8 @@ export type DeepSeekSessionControl = SessionControl & {
 interface Turn {
   readonly number: number;
   readonly text: string;
+  readonly attachments?: readonly Record<string, unknown>[];
   done?: Promise<boolean>;
-}
-
-type Listener = (event?: LifeEvent) => void;
-
-interface ToolCallMeta {
-  readonly title?: string;
-  readonly kind?: string;
-  readonly rawInput?: unknown;
-  readonly locations?: unknown;
 }
 
 const MAX_TRACKED_TOOL_CALLS = 256;
@@ -87,28 +120,47 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function locationsOf(raw: unknown): ReadonlyArray<{ readonly path: string }> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const parsed = raw.flatMap((entry) =>
+    isRecord(entry) && typeof entry["path"] === "string" ? [{ path: entry["path"] }] : [],
+  );
+  return parsed.length > 0 ? parsed : undefined;
+}
+
 class Session {
   readonly queue: Turn[] = [];
-  readonly pending = new Map<AgentRequest["id"], AbortController>();
-  readonly toolCalls = new Map<string, ToolCallMeta>();
-  readonly listeners = new Set<Listener>();
-  early: LifeEvent[] | undefined = [];
+  readonly toolCalls = new Map<string, AcpToolCallInfo>();
+  readonly hub = new LifeEventHub();
+  readonly permissions: AcpPermissionBridge;
   lastModel?: string;
   lastTurn = 0;
   active?: Turn;
   closing?: Promise<void>;
   ended = false;
 
-  constructor(readonly wire: DeepSeekConnection, public reverse?: ReverseHandler) {}
+  constructor(readonly wire: DeepSeekConnection, harness: Harness["id"], reverse?: ReverseHandler) {
+    this.permissions = new AcpPermissionBridge({
+      reverse,
+      policy: () => ({ behavior: "deny", optionId: "__none__" }),
+      sessionId: () => (wire.nativeId === "" ? undefined : sessionId(harness, wire.nativeId)),
+      expectedSessionId: () => (wire.nativeId === "" ? undefined : wire.nativeId),
+      reply: (id, result) => wire.reply(id, result as unknown as Record<string, unknown>),
+      enrich: (callId) => this.toolCalls.get(callId),
+      buildAsk: permissionAsk,
+    });
+  }
 
-  rememberToolCall(id: string, meta: ToolCallMeta): void {
+  rememberToolCall(id: string, meta: AcpToolCallInfo): void {
     const previous = this.toolCalls.get(id);
     this.toolCalls.set(id, {
       ...(previous?.title !== undefined ? { title: previous.title } : {}),
+      ...(previous?.name !== undefined ? { name: previous.name } : {}),
       ...(previous?.kind !== undefined ? { kind: previous.kind } : {}),
       ...(previous?.rawInput !== undefined ? { rawInput: previous.rawInput } : {}),
       ...(previous?.locations !== undefined ? { locations: previous.locations } : {}),
       ...(meta.title !== undefined ? { title: meta.title } : {}),
+      ...(meta.name !== undefined ? { name: meta.name } : {}),
       ...(meta.kind !== undefined ? { kind: meta.kind } : {}),
       ...(meta.rawInput !== undefined ? { rawInput: meta.rawInput } : {}),
       ...(meta.locations !== undefined ? { locations: meta.locations } : {}),
@@ -120,21 +172,17 @@ class Session {
   }
 
   emit(event: LifeEvent): void {
-    if (this.early && event.kind !== "activity") {
-      this.early.push(event);
-      if (this.early.length > 64) this.early.shift();
-    }
-    for (const listener of this.listeners) listener(event);
+    this.hub.emit(event);
   }
 
   cancelPermissions(): void {
-    for (const controller of this.pending.values()) controller.abort();
-    this.pending.clear();
+    this.permissions.cancelAll();
   }
 
   finish(): void {
     this.ended = true;
-    for (const listener of this.listeners) listener();
+    this.permissions.dispose();
+    this.hub.close();
   }
 }
 
@@ -179,15 +227,50 @@ export function deepseekControl(
   const unavailable = (ability: string, detail: string) => new Unavailable(harness, "control", ability, detail);
   const unsupported = (ability: string, detail: string) => new Unsupported(harness, "control", ability, detail);
 
+  async function resolveImageAttachments(
+    ability: "start" | "resume" | "send",
+    attachments: readonly PromptAttachment[] | undefined,
+  ): Promise<Array<Record<string, unknown>>> {
+    requireAttachments(harness, ability, DEEPSEEK_ATTACHMENTS, attachments);
+    if (attachments === undefined || attachments.length === 0) return [];
+    const blocks: Array<Record<string, unknown>> = [];
+    for (const attachment of attachments) {
+      const { source } = attachment;
+      if ("base64" in source) {
+        blocks.push({ type: "image", data: source.base64, mimeType: source.mime });
+        continue;
+      }
+      if ("path" in source) {
+        let bytes: Buffer;
+        try {
+          bytes = await readFile(source.path);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          throw ability === "send"
+            ? new InputNotSent(harness, "send", `could not read image attachment "${source.path}": ${reason}`)
+            : unavailable(ability, `could not read image attachment "${source.path}": ${reason}`);
+        }
+        const mimeType = IMAGE_MIME_BY_EXT[extname(source.path).toLowerCase()] ?? sniffImageMime(bytes);
+        if (mimeType === undefined) {
+          throw unsupported(ability, `unsupported image media type for "${source.path}"`);
+        }
+        blocks.push({ type: "image", data: bytes.toString("base64"), mimeType });
+        continue;
+      }
+      throw unsupported(ability, "artifact attachment sources are not supported directly by DeepSeek");
+    }
+    return blocks;
+  }
+
   function validate(
     ability: string,
-    plan: Pick<ResumeOptions, "tools" | "mode" | "visible" | "blocks" | "systemAppend">,
+    plan: Pick<ResumeOptions, "tools" | "mode" | "visible" | "blocks" | "systemAppend" | "effort">,
     effort?: string,
   ): void {
     if (disposed) throw unavailable(ability, "the control side is closed");
     requireTools(harness, DEEPSEEK_TOOLS, plan.tools);
-    requireLaunch(harness, DEEPSEEK_LAUNCH, { mode: plan.mode, effort });
-    if (plan.systemAppend !== undefined && plan.systemAppend.length > 0) {
+    requireLaunch(harness, DEEPSEEK_LAUNCH, { mode: plan.mode, effort: effort ?? plan.effort });
+    if (normalizeSystemAppend(plan.systemAppend) !== undefined) {
       // `dsh --profile acp` has no system-prompt append flag or ACP param, and `dsh-system-prompt`'s
       // `personaSuffix` overwrites user config and runs strict `{{variable}}` interpolation.
       throw unsupported(ability, "DeepSeek does not support native systemAppend");
@@ -198,56 +281,18 @@ export function deepseekControl(
     }
   }
 
-  function enrichPermissionParams(session: Session, params: Record<string, unknown>): Record<string, unknown> {
-    const toolCall = params["toolCall"];
-    if (!isRecord(toolCall)) return params;
-    const callId = toolCall["toolCallId"];
-    if (typeof callId !== "string" || callId === "") return params;
-    const known = session.toolCalls.get(callId);
-    if (known === undefined) return params;
-    const merged: Record<string, unknown> = { ...toolCall };
-    if (merged["title"] === undefined && known.title !== undefined) merged["title"] = known.title;
-    if (merged["name"] === undefined && known.title !== undefined) merged["name"] = known.title;
-    if (merged["kind"] === undefined && known.kind !== undefined) merged["kind"] = known.kind;
-    if (merged["rawInput"] === undefined && known.rawInput !== undefined) merged["rawInput"] = known.rawInput;
-    if (merged["locations"] === undefined && known.locations !== undefined) merged["locations"] = known.locations;
-    return { ...params, toolCall: merged };
-  }
-
   async function answerPermission(session: Session, request: AgentRequest): Promise<void> {
-    const { id, method, params } = request;
+    const { id, method } = request;
     const { wire } = session;
     if (method !== "session/request_permission") {
       wire.refuse(id, -32601, "method not supported");
       return;
     }
-    if (
-      wire.nativeId === "" || !isRecord(params) ||
-      !("sessionId" in params) || params["sessionId"] !== wire.nativeId ||
-      !session.active || session.closing || !session.reverse || session.pending.has(id)
-    ) {
+    if (wire.nativeId === "" || !session.active || session.closing) {
       wire.reply(id, CANCELLED_REPLY);
       return;
     }
-    const controller = new AbortController();
-    session.pending.set(id, controller);
-    const cancel = () => wire.reply(id, CANCELLED_REPLY);
-    controller.signal.addEventListener("abort", cancel, { once: true });
-    try {
-      const enriched = enrichPermissionParams(session, params);
-      const ask = permissionAsk(enriched);
-      const answer = await session.reverse(sessionId(harness, wire.nativeId), {
-        question: ask.question, raw: { method, params }, signal: controller.signal,
-      });
-      if (!controller.signal.aborted) {
-        wire.reply(id, "cancelled" in answer ? CANCELLED_REPLY : { outcome: ask.outcomeOf(answer) });
-      }
-    } catch {
-      if (!controller.signal.aborted) cancel();
-    } finally {
-      controller.signal.removeEventListener("abort", cancel);
-      if (session.pending.get(id) === controller) session.pending.delete(id);
-    }
+    await session.permissions.handle(request);
   }
 
   function onUpdate(session: Session, notification: AgentNotification): void {
@@ -255,7 +300,7 @@ export function deepseekControl(
     if (!isRecord(params)) return;
     if (notification.method === "$/cancel_request" && "requestId" in params) {
       const id = params["requestId"];
-      if (typeof id === "string" || typeof id === "number") session.pending.get(id)?.abort();
+      if (typeof id === "string" || typeof id === "number") session.permissions.cancel(id);
     }
     if (notification.method !== "session/update") return;
     const update = params["update"];
@@ -276,11 +321,12 @@ export function deepseekControl(
       const title = typeof update["title"] === "string" && update["title"].trim() !== "" ? update["title"].trim() : undefined;
       const toolKind = typeof update["kind"] === "string" && update["kind"].trim() !== "" ? update["kind"].trim() : undefined;
       if (callId !== undefined) {
+        const locations = locationsOf(update["locations"]);
         session.rememberToolCall(callId, {
-          ...(title !== undefined ? { title } : {}),
+          ...(title !== undefined ? { title, name: title } : {}),
           ...(toolKind !== undefined ? { kind: toolKind } : {}),
           ...(Object.hasOwn(update, "rawInput") ? { rawInput: update["rawInput"] } : {}),
-          ...(Array.isArray(update["locations"]) ? { locations: update["locations"] } : {}),
+          ...(locations !== undefined ? { locations } : {}),
         });
       }
       if (session.active) {
@@ -314,7 +360,7 @@ export function deepseekControl(
       else await session.wire.close();
       await session.active?.done;
       session.finish();
-      if (!session.early?.length) forgetClosed(session);
+      if (session.hub.bufferedCount === 0) forgetClosed(session);
     });
     return session.closing;
   }
@@ -340,7 +386,7 @@ export function deepseekControl(
           onUpdate: (notification) => { if (session) onUpdate(session, notification); },
           onEnd: () => { if (session) void closeSession(session, true); },
         });
-        session = new Session(wire, plan.reverse);
+        session = new Session(wire, harness, plan.reverse);
         await wire.initialize();
         if (native === undefined) await wire.create(plan.servers);
         else await wire.resume(native, plan.servers);
@@ -379,9 +425,10 @@ export function deepseekControl(
     let take!: () => void;
     const written = new Promise<void>((confirm) => { take = confirm; });
     const result = session.wire.prompt(turn.text, {
+      ...(turn.attachments === undefined || turn.attachments.length === 0 ? {} : { attachments: turn.attachments }),
       onWritten: take, timeoutMs: options.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS,
     });
-    turn.done = result.then(({ outcome, stopReason, text }) => {
+    turn.done = result.then(({ outcome, stopReason, text, usage }) => {
       const lost = !outcome.ok && outcome.code === undefined;
       if (lost) void closeSession(session, true);
       const completed = outcome.ok && stopReason === "end_turn";
@@ -398,6 +445,7 @@ export function deepseekControl(
       session.emit({
         kind: "turn-ended", turn: turn.number, at: Date.now(),
         outcome: turnOutcome,
+        ...(usage === undefined ? {} : { usage }),
         ...(text || completed ? { answer: text } : {}),
         ...(completed ? {} : { diagnostic, ...(session.wire.stderr ? { stderr: session.wire.stderr } : {}) }),
         ...(failure === undefined ? {} : { failure }),
@@ -420,9 +468,17 @@ export function deepseekControl(
       ? "the prompt write was not confirmed" : rejectionText("the prompt", code, { error, data }));
   }
 
-  async function deliver(session: Session, text: string): Promise<DeliveryReceipt> {
+  async function deliver(
+    session: Session,
+    text: string,
+    attachments?: readonly Record<string, unknown>[],
+  ): Promise<DeliveryReceipt> {
     if (session.closing || session.wire.ended) throw new InputNotSent(harness, "send", "the ACP connection is closed");
-    const turn = { number: ++session.lastTurn, text };
+    const turn: Turn = {
+      number: ++session.lastTurn,
+      text,
+      ...(attachments === undefined || attachments.length === 0 ? {} : { attachments }),
+    };
     const at = Date.now();
     if (session.active) {
       session.queue.push(turn);
@@ -437,6 +493,7 @@ export function deepseekControl(
 
     async start(plan: StartOptions) {
       validate("start", plan, plan.effort);
+      const attachments = await resolveImageAttachments("start", plan.prompt.attachments);
       const session = await open("start", realPlace(plan.cwd ?? process.cwd()), plan, plan.model ?? instance.model, plan.effort);
       const id = sessionId(harness, session.wire.nativeId);
       try { await plan.named?.(id); } catch (error) {
@@ -445,7 +502,7 @@ export function deepseekControl(
       }
       const text = plan.prompt.sections.map(({ text }) => text).join("\n\n");
       try {
-        const first = text.trim() ? await deliver(session, text) : undefined;
+        const first = text.trim() || attachments.length > 0 ? await deliver(session, text, attachments) : undefined;
         return { session: id, mode: "ask", ...(first ? { first } : {}) };
       } catch (error) {
         await closeSession(session);
@@ -455,7 +512,8 @@ export function deepseekControl(
     },
 
     async resume(id, plan = {}) {
-      validate("resume", plan);
+      validate("resume", plan, plan.effort);
+      const attachments = await resolveImageAttachments("resume", plan.prompt?.attachments);
       // Each caller's explicit prompt belongs to its own resume invocation.
       while (resuming.has(id.native)) await resuming.get(id.native);
       if (disposed) throw unavailable("resume", "the control side is closed");
@@ -464,22 +522,22 @@ export function deepseekControl(
         if (session?.closing) await session.closing;
         if (session && !session.ended) {
           if (plan.box) throw unsupported("resume", LIVE_PROCESS_REFUSAL);
-          if (plan.reverse) session.reverse = plan.reverse;
+          if (plan.reverse) session.permissions.setReverse(plan.reverse);
         } else {
           const former = remembered.get(id.native);
           const cwd = plan.cwd === undefined ? former?.cwd : realPlace(plan.cwd);
           if (!cwd || (former && cwd !== former.cwd)) throw unavailable("resume", "DeepSeek requires the original working directory");
-          session = await open("resume", cwd, plan, plan.model ?? former?.model ?? instance.model, former?.effort, id.native);
+          session = await open("resume", cwd, plan, plan.model ?? former?.model ?? instance.model, plan.effort ?? former?.effort, id.native);
         }
-        const text = plan.prompt?.sections.map(({ text }) => text).join("\n\n");
-        if (text?.trim()) await deliver(session, text);
+        const text = plan.prompt?.sections.map(({ text }) => text).join("\n\n") ?? "";
+        if (text.trim() || attachments.length > 0) await deliver(session, text, attachments);
       })();
       resuming.set(id.native, work);
       try { await work; } finally { resuming.delete(id.native); }
     },
 
     async attachIdle(id, plan) {
-      validate("resume", plan);
+      validate("resume", plan, plan.effort);
       const existing = sessions.get(id.native);
       if ((existing && !existing.ended) || existing?.closing || resuming.has(id.native)) {
         throw unavailable("resume", "the session already has a live process or launch in progress");
@@ -492,7 +550,7 @@ export function deepseekControl(
         }
         // `dsh` holds a kernel flock write lease on the session directory, so `session/resume`
         // refuses any live external writer and returns an idle session with no prompt sent.
-        await open("resume", cwd, plan, plan.model ?? former?.model ?? instance.model, former?.effort, id.native);
+        await open("resume", cwd, plan, plan.model ?? former?.model ?? instance.model, plan.effort ?? former?.effort, id.native);
       })();
       resuming.set(id.native, work);
       try { await work; } finally {
@@ -502,9 +560,10 @@ export function deepseekControl(
 
     async send(id, message, plan) {
       if (plan?.into === "turn") throw unsupported("send", "DeepSeek cannot insert a prompt into a running turn");
+      const attachments = await resolveImageAttachments("send", plan?.attachments);
       const session = sessions.get(id.native);
       if (!session) throw new InputNotSent(harness, "send", "there is no live DeepSeek session");
-      return deliver(session, message);
+      return deliver(session, message, attachments);
     },
 
     async interrupt(id) {
@@ -530,25 +589,9 @@ export function deepseekControl(
     async *life(id) {
       const session = sessions.get(id.native);
       if (!session) throw unavailable("life", "there is no DeepSeek session");
-      const queue = session.early ?? [];
-      session.early = undefined;
-      let done = session.ended;
-      let wake: (() => void) | undefined;
-      const listener: Listener = (event) => {
-        if (event) queue.push(event);
-        else done = true;
-        wake?.();
-      };
-      session.listeners.add(listener);
       try {
-        for (;;) {
-          const event = queue.shift();
-          if (event) yield event;
-          else if (done) return;
-          else await new Promise<void>((complete) => { wake = complete; });
-        }
+        yield* session.hub.stream();
       } finally {
-        session.listeners.delete(listener);
         if (session.ended) forgetClosed(session);
       }
     },

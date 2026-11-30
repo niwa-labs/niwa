@@ -32,6 +32,7 @@ import type {
 
 import { boxedPosture, grokConfinement, harnessBoxPosture } from "./confinement.ts";
 import {
+  GROK_ATTACHMENTS,
   GROK_EFFORTS,
   GROK_LAUNCH,
   GROK_MODES,
@@ -47,6 +48,7 @@ import type { GrokReadingOptions } from "./reading.ts";
 
 export { boxedPosture, grokConfinement, GROK_SANDBOX_ENV, harnessBoxPosture } from "./confinement.ts";
 export {
+  GROK_ATTACHMENTS,
   GROK_EFFORTS,
   GROK_LAUNCH,
   GROK_MODES,
@@ -111,6 +113,7 @@ export const grokSides: SideCapabilities = {
     structuredOutput: true,
     launch: GROK_LAUNCH,
     tools: GROK_TOOLS,
+    attachments: GROK_ATTACHMENTS,
   },
 };
 
@@ -126,6 +129,7 @@ export const GROK_CAPABILITIES: KindCapabilities = {
     structuredOutput: ADMITTED,
     launch: { model: ADMITTED, effort: GROK_LAUNCH.effort, modes: GROK_LAUNCH.modes },
     tools: { niwaOnly: UNSUPPORTED, allow: UNSUPPORTED },
+    attachments: { image: ADMITTED, file: UNSUPPORTED },
   },
   insert: NO_INSERT,
 };

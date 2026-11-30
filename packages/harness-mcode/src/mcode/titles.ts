@@ -13,7 +13,7 @@ import { join } from "node:path";
 
 import type { Database } from "bun:sqlite";
 
-import { openReadonlySqlite } from "./durable.ts";
+import { openReadonlySqlite } from "@niwa-labs/harness";
 
 /** The runtime state of an installation, beside its sessions. */
 export function runtimeStatePathOf(home: string): string {

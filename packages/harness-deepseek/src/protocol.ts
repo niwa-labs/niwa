@@ -29,13 +29,12 @@
  */
 
 import { isAbsolute, resolve } from "node:path";
-import { Writable } from "node:stream";
 
-import { AcpClient } from "@niwa-labs/acp";
+import { AcpClient, StderrTail } from "@niwa-labs/acp";
 import type { AgentNotification, AgentRequest, RpcOutcome, Written } from "@niwa-labs/acp";
-import { writeLaunchFiles } from "@niwa-labs/harness";
-import type { Dispatch, McpServerSpec, Posture } from "@niwa-labs/harness";
-import { spawnAgent } from "@niwa-labs/sandbox";
+import { modelName, writeLaunchFiles } from "@niwa-labs/harness";
+import type { Dispatch, McpServerSpec, Posture, TurnUsage } from "@niwa-labs/harness";
+import { spawnAgent, stopProcessGroup } from "@niwa-labs/sandbox";
 import type { AgentProcess, BoxRequest } from "@niwa-labs/sandbox";
 
 import { boxedPosture } from "./confinement.ts";
@@ -140,6 +139,15 @@ export interface DeepSeekTurnOutcome {
   readonly stopReason?: string;
   /** The text the agent produced during the turn. */
   readonly text: string;
+  /** Token, cache, context-window and cost accounting for the turn, when reported. */
+  readonly usage?: TurnUsage;
+}
+
+/** Snapshot captured from ACP `session/update` `usage_update` notifications during a turn. */
+export interface UsageUpdateSnapshot {
+  readonly used?: number;
+  readonly size?: number;
+  readonly costUsd?: number;
 }
 
 /**
@@ -213,6 +221,66 @@ interface ConfigOption {
  */
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nonNegativeInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined;
+}
+
+function positiveInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.trunc(value) : undefined;
+}
+
+/**
+ * Convert ACP `PromptResponse.usage` and/or the latest `usage_update` (`used`, `size`, `cost`)
+ * into Niwa's normalized `TurnUsage`.
+ */
+export function extractTurnUsage(
+  promptResult: Record<string, unknown> | undefined,
+  usageUpdate?: UsageUpdateSnapshot,
+  fallbackModel?: string,
+): TurnUsage | undefined {
+  const model = fallbackModel !== undefined && fallbackModel.trim() !== "" ? modelName(fallbackModel.trim()) : undefined;
+  const rawUsage = promptResult !== undefined && isRecord(promptResult["usage"]) ? promptResult["usage"] : undefined;
+  const input = nonNegativeInt(rawUsage?.["inputTokens"]);
+  const output = nonNegativeInt(rawUsage?.["outputTokens"]);
+  const contextWindow = positiveInt(usageUpdate?.size);
+  const costUsd = usageUpdate?.costUsd;
+
+  if (input !== undefined && output !== undefined) {
+    const cachedRead = nonNegativeInt(rawUsage?.["cachedReadTokens"]);
+    const cachedWrite = nonNegativeInt(rawUsage?.["cachedWriteTokens"]);
+    const thought = nonNegativeInt(rawUsage?.["thoughtTokens"]);
+    const total =
+      nonNegativeInt(rawUsage?.["totalTokens"]) ??
+      input + output + (cachedRead ?? 0) + (cachedWrite ?? 0) + (thought ?? 0);
+    return {
+      input,
+      output,
+      ...(cachedRead === undefined ? {} : { cachedRead }),
+      ...(cachedWrite === undefined ? {} : { cachedWrite }),
+      ...(thought === undefined ? {} : { thought }),
+      total,
+      ...(contextWindow === undefined ? {} : { contextWindow }),
+      ...(costUsd === undefined ? {} : { costUsd }),
+      ...(model === undefined ? {} : { model }),
+      scope: "turn",
+    };
+  }
+
+  const used = nonNegativeInt(usageUpdate?.used);
+  if (used !== undefined) {
+    return {
+      input: used,
+      output: 0,
+      total: used,
+      ...(contextWindow === undefined ? {} : { contextWindow }),
+      ...(costUsd === undefined ? {} : { costUsd }),
+      ...(model === undefined ? {} : { model }),
+      scope: "cumulative",
+    };
+  }
+  return undefined;
 }
 
 /**
@@ -311,8 +379,15 @@ export function mcpServersOf(servers: readonly McpServerSpec[] | undefined): Arr
  * The prompt of a turn, in the shape ACP carries it: the sections in their order, each a
  * text block.
  */
-export function promptBlocksOf(sections: readonly { readonly text: string }[]): Array<Record<string, unknown>> {
-  return sections.map((section) => ({ type: "text", text: section.text }));
+export function promptBlocksOf(
+  sections: readonly { readonly text: string }[],
+  attachments: readonly Record<string, unknown>[] = [],
+): Array<Record<string, unknown>> {
+  const textBlocks =
+    attachments.length > 0
+      ? sections.filter((section) => section.text.length > 0).map((section) => ({ type: "text", text: section.text }))
+      : sections.map((section) => ({ type: "text", text: section.text }));
+  return [...textBlocks, ...attachments];
 }
 
 /**
@@ -332,20 +407,26 @@ export class DeepSeekAcpSession {
   /** The latest configOptions advertised by the agent for this session. */
   configOptions: unknown = undefined;
 
+  /** The latest model advertised for this session, if known. */
+  currentModel: string | undefined = undefined;
+
+  /** Latest `usage_update` received during the active turn, if any. */
+  usageUpdate: UsageUpdateSnapshot | undefined = undefined;
+
   /** Whether the child is gone. */
   ended = false;
 
   /** The last bytes the child wrote to its stderr: the diagnostic a failure is told with. */
-  #stderr = "";
+  readonly #stderr = new StderrTail(STDERR_KEEP_CHARS);
 
   /** Keep the child's stderr, bounded to its end, for the failures that need it. */
   noteStderr(chunk: string): void {
-    this.#stderr = (this.#stderr + chunk).slice(-STDERR_KEEP_CHARS);
+    this.#stderr.push(chunk);
   }
 
   /** What the child wrote to its stderr, trimmed, or nothing when it wrote none. */
   get stderr(): string {
-    return this.#stderr.trim();
+    return this.#stderr.text().trim();
   }
 
   /** The text the agent produced in the turn that is running, or in the last one. */
@@ -428,6 +509,7 @@ export class DeepSeekAcpSession {
   #onNotification(notification: AgentNotification): void {
     if (!belongsToSession(notification, this.nativeId)) return;
     this.#takeConfigOptions(notification);
+    this.#takeUsageUpdate(notification);
     this.#takeText(notification);
     this.onUpdate?.(notification);
   }
@@ -440,7 +522,39 @@ export class DeepSeekAcpSession {
     if (!isRecord(update) || update["sessionUpdate"] !== "config_option_update") return;
     if (Array.isArray(update["configOptions"])) {
       this.configOptions = update["configOptions"];
+      const model = modelOptionOf(this.configOptions)?.currentValue;
+      if (model) this.currentModel = model;
     }
+  }
+
+  #takeUsageUpdate(notification: AgentNotification): void {
+    if (!this.running || notification.method !== "session/update") return;
+    const params = notification.params;
+    if (!isRecord(params)) return;
+    const update = params["update"];
+    if (!isRecord(update) || update["sessionUpdate"] !== "usage_update") return;
+    const used = nonNegativeInt(update["used"]);
+    const size = positiveInt(update["size"]);
+    const cost = isRecord(update["cost"]) ? update["cost"] : undefined;
+    const amount = cost?.["amount"];
+    const currency = cost?.["currency"];
+    const costUsd =
+      typeof amount === "number" &&
+      Number.isFinite(amount) &&
+      amount >= 0 &&
+      (currency === undefined || String(currency).toUpperCase() === "USD")
+        ? amount
+        : undefined;
+    if (used === undefined && size === undefined && costUsd === undefined) return;
+    this.usageUpdate = {
+      ...(used === undefined ? (this.usageUpdate?.used === undefined ? {} : { used: this.usageUpdate.used }) : { used }),
+      ...(size === undefined ? (this.usageUpdate?.size === undefined ? {} : { size: this.usageUpdate.size }) : { size }),
+      ...(costUsd === undefined
+        ? this.usageUpdate?.costUsd === undefined
+          ? {}
+          : { costUsd: this.usageUpdate.costUsd }
+        : { costUsd }),
+    };
   }
 
   /**
@@ -679,6 +793,8 @@ export class DeepSeekAcpTransport {
     }
     session.nativeId = answer.sessionId;
     session.configOptions = answer.configOptions;
+    const model = modelOptionOf(answer.configOptions)?.currentValue;
+    if (model) session.currentModel = model;
 
     return answer;
   }
@@ -718,6 +834,7 @@ export class DeepSeekAcpTransport {
     if (configured?.currentValue !== model) {
       throw new DeepSeekRequestFailed("DeepSeek did not confirm the selected model", "uncertain");
     }
+    session.currentModel = configured.currentValue;
     return configured;
   }
 
@@ -774,6 +891,7 @@ export class DeepSeekAcpTransport {
     session: DeepSeekAcpSession,
     text: string,
     options: {
+      readonly attachments?: readonly Record<string, unknown>[];
       readonly timeoutMs?: number | undefined;
       /** Told as soon as the prompt has been written, whatever becomes of the call. */
       readonly onWritten?: () => void;
@@ -781,27 +899,31 @@ export class DeepSeekAcpTransport {
   ): Promise<DeepSeekTurnOutcome> {
     session.running = true;
     session.text = "";
+    session.usageUpdate = undefined;
     // The next line out is the prompt: its write is reported through `onWritten`.
     session.pendingPrompt = true;
     session.onPromptWritten = options.onWritten;
     try {
       const outcome = await session.client.request(
         "session/prompt",
-        { sessionId: session.nativeId, prompt: promptBlocksOf([{ text }]) },
+        { sessionId: session.nativeId, prompt: promptBlocksOf([{ text }], options.attachments) },
         options.timeoutMs === undefined ? { timeoutMs: null } : { timeoutMs: options.timeoutMs },
       );
       const result = outcome.ok && isRecord(outcome.result) ? outcome.result : undefined;
       const reason = result?.["stopReason"];
       const stopReason = reason === "end_turn" || reason === "cancelled" || reason === "refusal" ||
         reason === "max_tokens" || reason === "max_turn_requests" ? reason : undefined;
+      const usage = extractTurnUsage(result, session.usageUpdate, session.currentModel);
       return {
         outcome,
         ...(stopReason === undefined ? {} : { stopReason }),
         text: session.text,
+        ...(usage === undefined ? {} : { usage }),
       };
     } finally {
       session.pendingPrompt = false;
       session.running = false;
+      session.usageUpdate = undefined;
       session.onPromptWritten = undefined;
     }
   }
@@ -829,24 +951,11 @@ export class DeepSeekAcpTransport {
         // Still close stdin and reap a peer that did not answer.
       }
     }
-    this.#closeInput(session.child);
-    if (!await this.#waitForClose(session.child, this.#options.stopGraceMs ?? STOP_GRACE_MS)) {
-      await this.stop(session);
-    }
+    await stopProcessGroup(session.child, {
+      closeStdin: true,
+      graceMs: this.#options.stopGraceMs ?? STOP_GRACE_MS,
+    });
     session.end("the session was closed");
-  }
-
-  /**
-   * Close the input of a child: the profile ends when its stdin ends.
-   */
-  #closeInput(child: AgentProcess): void {
-    const input: Writable = child.stdin;
-    if (!input.writable || input.destroyed) return;
-    try {
-      input.end();
-    } catch {
-      // A closed input is nothing to report: the child is going away anyway.
-    }
   }
 
   /**
@@ -854,58 +963,11 @@ export class DeepSeekAcpTransport {
    * go is killed.
    */
   async stop(session: DeepSeekAcpSession): Promise<void> {
-    const graceMs = this.#options.stopGraceMs ?? STOP_GRACE_MS;
     this.cancel(session);
-    const child = session.child;
-    if (child.pid !== undefined) {
-      try {
-        process.kill(-child.pid, "SIGTERM");
-      } catch {
-        // The group is already gone, or this host cannot signal it: the child is signalled
-        // itself below.
-      }
-    }
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // The child is already gone.
-    }
-    const gone = await this.#waitForClose(child, graceMs);
-    if (!gone) {
-      if (child.pid !== undefined) {
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch {
-          // The group is already gone.
-        }
-      }
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // The child is already gone.
-      }
-      await this.#waitForClose(child, graceMs);
-    }
-    session.end("the session was stopped");
-  }
-
-  /**
-   * Whether the child is gone within the time given.
-   */
-  #waitForClose(child: AgentProcess, timeoutMs: number): Promise<boolean> {
-    if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
-    return new Promise<boolean>((resolve) => {
-      const timer = setTimeout(() => {
-        child.off("close", done);
-        resolve(false);
-      }, timeoutMs);
-      timer.unref?.();
-      const done = (): void => {
-        clearTimeout(timer);
-        resolve(true);
-      };
-      child.once("close", done);
+    await stopProcessGroup(session.child, {
+      graceMs: this.#options.stopGraceMs ?? STOP_GRACE_MS,
     });
+    session.end("the session was stopped");
   }
 }
 
@@ -928,7 +990,10 @@ export interface DeepSeekConnection {
   resume(native: string, servers?: readonly McpServerSpec[]): Promise<void>;
   setModel(model?: string): Promise<string | undefined>;
   setEffort(effort?: string): Promise<string | undefined>;
-  prompt(text: string, options: { timeoutMs: number; onWritten: () => void }): Promise<DeepSeekTurnOutcome>;
+  prompt(
+    text: string,
+    options: { attachments?: readonly Record<string, unknown>[]; timeoutMs: number; onWritten: () => void },
+  ): Promise<DeepSeekTurnOutcome>;
   cancel(): void;
   close(): Promise<void>;
   stop(): Promise<void>;

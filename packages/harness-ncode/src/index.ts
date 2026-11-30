@@ -13,7 +13,7 @@ export { ncodeSkills } from "./skills.ts";
 export { NcodeReading } from "./reading.ts";
 export type { NcodeReadingOptions } from "./reading.ts";
 
-export { NCODE_LAUNCH, ncodeControl, ncodeModelOptionValue, servesSteer } from "./control.ts";
+export { NCODE_ATTACHMENTS, NCODE_LAUNCH, ncodeControl, ncodeModelOptionValue, servesSteer } from "./control.ts";
 export type {
   NcodeControlOptions,
   NcodeSessionControl,
@@ -89,6 +89,7 @@ export {
   ncodeMarks,
   ncodeSessionErrorDiagnostic,
   ncodeSessionErrorFailure,
+  ncodeTurnUsage,
   parseNcodePromptResponse,
   parseNcodeSessionError,
   refusesSessionMode,

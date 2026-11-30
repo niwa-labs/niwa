@@ -27,13 +27,20 @@ import { ADMITTED, NO_INSERT, NoOptions, UNSUPPORTED, defineHarnessKind, harness
 import type { HarnessBinding, InstanceOptions, KindCapabilities, LaunchCapabilities, SideCapabilities } from "@niwa-labs/harness";
 
 import { deepseekConfinement } from "./confinement.ts";
-import { DEEPSEEK_LAUNCH, DEEPSEEK_MODES, DEEPSEEK_TOOLS, deepseekControl, deepseekProgram } from "./control.ts";
+import {
+  DEEPSEEK_ATTACHMENTS,
+  DEEPSEEK_LAUNCH,
+  DEEPSEEK_MODES,
+  DEEPSEEK_TOOLS,
+  deepseekControl,
+  deepseekProgram,
+} from "./control.ts";
 import type { DeepSeekControlOptions, DeepSeekSessionControl } from "./control.ts";
 import { DSH_BIN_ENV, DSH_HOME_ENV, deepseekProfile, dshHome } from "./profile.ts";
 import { DEEPSEEK_ACP_ARGS } from "./protocol.ts";
 
 export { boxedPosture, deepseekConfinement } from "./confinement.ts";
-export { DEEPSEEK_EFFORTS, DEEPSEEK_LAUNCH, DEEPSEEK_MODES, deepseekControl } from "./control.ts";
+export { DEEPSEEK_ATTACHMENTS, DEEPSEEK_EFFORTS, DEEPSEEK_LAUNCH, DEEPSEEK_MODES, deepseekControl } from "./control.ts";
 export type { DeepSeekControlOptions, DeepSeekSessionControl } from "./control.ts";
 export { deepseekRpcFailure, deepseekTurnFailure } from "./failure.ts";
 
@@ -67,6 +74,7 @@ export const deepseekSides: SideCapabilities = {
     structuredOutput: false,
     launch: DEEPSEEK_LAUNCH,
     tools: DEEPSEEK_TOOLS,
+    attachments: DEEPSEEK_ATTACHMENTS,
   },
 };
 
@@ -88,6 +96,7 @@ export const DEEPSEEK_CAPABILITIES: KindCapabilities = {
     structuredOutput: UNSUPPORTED,
     launch: { model: ADMITTED, effort: DEEPSEEK_LAUNCH.effort, modes: DEEPSEEK_LAUNCH.modes },
     tools: { niwaOnly: UNSUPPORTED, allow: UNSUPPORTED },
+    attachments: { image: ADMITTED, file: UNSUPPORTED },
   },
   insert: NO_INSERT,
 };

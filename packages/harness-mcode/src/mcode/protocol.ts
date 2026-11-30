@@ -10,7 +10,8 @@
 import { z } from "zod";
 
 import { Acp13 as Acp } from "@niwa-labs/acp";
-import { ProtocolNameSchema } from "@niwa-labs/harness";
+import { ProtocolNameSchema, modelName } from "@niwa-labs/harness";
+import type { ModelName, TurnUsage } from "@niwa-labs/harness";
 
 export { Acp };
 
@@ -64,10 +65,108 @@ export const McodeInformationalMeta = z.object({
   compactionStage: z.enum(["preparing", "installed", "failed"]).optional().catch(undefined),
 });
 
+export type McodeInformationalMeta = z.output<typeof McodeInformationalMeta>;
+
+/** Parse service-speech metadata on an `agent_message_chunk`, or return `undefined` for ordinary text. */
+export function informationalMetaOf(update: Acp.SessionUpdate): McodeInformationalMeta | undefined {
+  if (update.sessionUpdate !== "agent_message_chunk") return undefined;
+  const parsed = McodeInformationalMeta.safeParse(update._meta);
+  return parsed.success ? parsed.data : undefined;
+}
+
 /** Whether an `agent_message_chunk` is service speech rather than model answer text. */
 export function isInformationalChunk(update: Acp.SessionUpdate): boolean {
-  if (update.sessionUpdate !== "agent_message_chunk") return false;
-  return McodeInformationalMeta.safeParse(update._meta).success;
+  return informationalMetaOf(update) !== undefined;
+}
+
+export const TURN_META = "minimax-code/turn";
+
+/** Token usage reported on `session/prompt` results (`totalTokens` includes cache buckets). */
+export const McodePromptUsage = z.object({
+  totalTokens: z.number().int().nonnegative(),
+  inputTokens: z.number().int().nonnegative(),
+  outputTokens: z.number().int().nonnegative(),
+  thoughtTokens: z.number().int().nonnegative().nullish().catch(undefined),
+  cachedReadTokens: z.number().int().nonnegative().nullish().catch(undefined),
+  cachedWriteTokens: z.number().int().nonnegative().nullish().catch(undefined),
+});
+export type McodePromptUsage = z.output<typeof McodePromptUsage>;
+
+/** Model attribution reported under `_meta["minimax-code/turn"].model`. */
+export const McodeTurnModel = z.object({
+  providerId: z.string().optional(),
+  modelId: z.string().optional(),
+  variant: z.string().nullish(),
+  providerSource: z.string().optional(),
+  providerKind: z.string().optional(),
+});
+export type McodeTurnModel = z.output<typeof McodeTurnModel>;
+
+/** Turn metadata reported under `session/prompt` `_meta["minimax-code/turn"]`. */
+export const McodeTurnMeta = z.object({
+  runId: z.string().optional(),
+  turnId: z.string().optional(),
+  continuationTurnIds: z.array(z.string()).optional(),
+  model: McodeTurnModel.optional().catch(undefined),
+  durationMs: z.number().nonnegative().optional(),
+  usageIncomplete: z.boolean().optional(),
+});
+export type McodeTurnMeta = z.output<typeof McodeTurnMeta>;
+
+/** The `_meta` block on a `session/prompt` result. */
+export const McodePromptMeta = z.object({
+  [TURN_META]: McodeTurnMeta.optional().catch(undefined),
+});
+
+/** Parsed fields of a `session/prompt` reply, tolerating unknown/new fields and malformed optional metadata. */
+export interface ParsedMcodePromptResponse {
+  readonly stopReason: Acp.StopReason | "unknown";
+  readonly usage?: McodePromptUsage;
+  readonly turn?: McodeTurnMeta;
+}
+
+/** Parse a `session/prompt` result without throwing on unknown or extra fields. */
+export function parseMcodePromptResponse(raw: unknown): ParsedMcodePromptResponse {
+  const result = typeof raw === "object" && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const stop = Acp.StopReason.safeParse(result["stopReason"]);
+  const usage = McodePromptUsage.safeParse(result["usage"]);
+  const meta = McodePromptMeta.safeParse(result["_meta"]);
+  const turn = meta.success ? meta.data[TURN_META] : undefined;
+  return {
+    stopReason: stop.success ? stop.data : "unknown",
+    ...(usage.success ? { usage: usage.data } : {}),
+    ...(turn === undefined ? {} : { turn }),
+  };
+}
+
+/** Convert parsed `McodePromptUsage` and `_meta["minimax-code/turn"]` into normalized `TurnUsage`. */
+export function mcodeTurnUsage(
+  usage: McodePromptUsage | undefined,
+  turn: McodeTurnMeta | undefined,
+  fallbackModel?: ModelName,
+): TurnUsage | undefined {
+  if (usage === undefined) return undefined;
+  const providerId = turn?.model?.providerId?.trim();
+  const modelId = turn?.model?.modelId?.trim();
+  const resolvedModel =
+    modelId !== undefined && modelId !== ""
+      ? modelName(
+          providerId !== undefined && providerId !== "" && !modelId.includes("/")
+            ? `${providerId}/${modelId}`
+            : modelId,
+        )
+      : fallbackModel;
+  return {
+    input: usage.inputTokens,
+    output: usage.outputTokens,
+    ...(typeof usage.cachedReadTokens === "number" ? { cachedRead: usage.cachedReadTokens } : {}),
+    ...(typeof usage.cachedWriteTokens === "number" ? { cachedWrite: usage.cachedWriteTokens } : {}),
+    ...(typeof usage.thoughtTokens === "number" ? { thought: usage.thoughtTokens } : {}),
+    total: usage.totalTokens,
+    ...(resolvedModel === undefined ? {} : { model: resolvedModel }),
+    ...(turn?.usageIncomplete === undefined ? {} : { incomplete: turn.usageIncomplete }),
+    scope: "turn",
+  };
 }
 
 /** The extension notifications, sent to a client that opted in to them. */

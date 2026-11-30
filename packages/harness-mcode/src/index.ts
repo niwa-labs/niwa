@@ -5,7 +5,7 @@
  */
 
 export * from "./mcode/index.ts";
-export { MCODE_LAUNCH, mcodeModelOptionValue, servesSteer } from "./mcode/control.ts";
+export { MCODE_ATTACHMENTS, MCODE_LAUNCH, mcodeModelOptionValue, servesSteer } from "./mcode/control.ts";
 export { mcodeCapabilities } from "./mcode/kind.ts";
 export { openReadonlySqlite } from "./mcode/durable.ts";
 export { FIXTURE_HARNESS, writeMcodeFixtures } from "./mcode/fixtures.ts";
@@ -31,10 +31,18 @@ export {
   McodeAgentRequest,
   McodeInformationalMeta,
   McodePermissionMode,
+  McodePromptMeta,
+  McodePromptUsage,
+  McodeTurnMeta,
+  McodeTurnModel,
+  TURN_META,
   delegationGetParams,
   delegationMessageParams,
   delegationStopParams,
   delegationTranscriptParams,
+  informationalMetaOf,
   isInformationalChunk,
+  mcodeTurnUsage,
+  parseMcodePromptResponse,
 } from "./mcode/protocol.ts";
-export type { McodeMethod } from "./mcode/protocol.ts";
+export type { McodeMethod, ParsedMcodePromptResponse } from "./mcode/protocol.ts";

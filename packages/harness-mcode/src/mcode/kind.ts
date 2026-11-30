@@ -7,10 +7,10 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { NO_INSERT, NoOptions, UNSUPPORTED, VERIFIED, defineHarnessKind, kindOptions } from "@niwa-labs/harness";
+import { ADMITTED, NO_INSERT, NoOptions, UNSUPPORTED, VERIFIED, defineHarnessKind, kindOptions } from "@niwa-labs/harness";
 import type { HarnessBinding, InstanceOptions, KindCapabilities, SideCapabilities } from "@niwa-labs/harness";
 
-import { DEFAULT_BINARY, MCODE_LAUNCH, mcodeControl } from "./control.ts";
+import { DEFAULT_BINARY, MCODE_ATTACHMENTS, MCODE_LAUNCH, mcodeControl } from "./control.ts";
 import type { McodeControlOptions } from "./control.ts";
 import { McodeReading } from "./reading.ts";
 
@@ -33,6 +33,8 @@ export const mcodeSides: SideCapabilities = {
     structuredOutput: true,
     launch: MCODE_LAUNCH,
     tools: { niwaOnly: false, allow: false },
+    attachments: MCODE_ATTACHMENTS,
+    delegation: true,
   },
 };
 
@@ -49,6 +51,8 @@ export function mcodeCapabilities(): KindCapabilities {
       structuredOutput: VERIFIED,
       launch: { model: VERIFIED, effort: MCODE_LAUNCH.effort, modes: MCODE_LAUNCH.modes },
       tools: { niwaOnly: UNSUPPORTED, allow: UNSUPPORTED },
+      attachments: { image: ADMITTED, file: UNSUPPORTED },
+      delegation: ADMITTED,
     },
     insert: NO_INSERT,
   };

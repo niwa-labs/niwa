@@ -12,20 +12,26 @@
  */
 
 import { existsSync, readdirSync } from "node:fs";
-import { join } from "node:path";
+import { readFile } from "node:fs/promises";
+import { extname, join } from "node:path";
 import { z } from "zod";
 
-import type { AgentNotification, AgentRequest } from "@niwa-labs/acp";
+import { AcpPermissionBridge } from "@niwa-labs/acp";
+import type { AcpToolCallInfo, AgentNotification, AgentRequest } from "@niwa-labs/acp";
 import { timestamp } from "@niwa-labs/core";
 import {
   AskAnswerValidationError,
   DEFAULT_TURN_TIMEOUT_MS,
   InputNotSent,
+  LifeEventHub,
+  SystemAppendStore,
   Unavailable,
   Unsupported,
   inputFailure,
   modeOf,
   modelName,
+  normalizeSystemAppend,
+  requireAttachments,
   requireLaunch,
   requireTools,
   sessionId,
@@ -33,10 +39,12 @@ import {
 import type {
   AskAnswer,
   AskOptions,
+  AttachmentCapabilities,
   DeliveryReceipt,
   Harness,
   LaunchCapabilities,
   LifeEvent,
+  PromptAttachment,
   ResumeOptions,
   ReverseHandler,
   SessionControl,
@@ -47,7 +55,7 @@ import type {
 import { LIVE_PROCESS_REFUSAL, realPlace } from "@niwa-labs/sandbox";
 
 import { grokTurnFailure } from "./failure.ts";
-import { CANCELLED, permissionAsk, policyOutcome } from "./permission.ts";
+import { CANCELLED, permissionAsk } from "./permission.ts";
 import type { GrokPermissionPolicy } from "./permission.ts";
 import { GROK_BIN_ENV, grokHome } from "./profile.ts";
 import {
@@ -92,8 +100,32 @@ export const GROK_LAUNCH: LaunchCapabilities = {
  */
 export const GROK_TOOLS = { niwaOnly: false, allow: false };
 
+/** Multimodal prompt/send attachments Grok ACP supports (`image` via ACP `ImageContent` blocks). */
+export const GROK_ATTACHMENTS: AttachmentCapabilities = { image: true, file: false };
+
 const CANCELLED_REPLY = { outcome: CANCELLED };
 const MAX_TRACKED_TOOL_CALLS = 256;
+
+const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".bmp": "image/bmp",
+  ".svg": "image/svg+xml",
+  ".avif": "image/avif",
+  ".heic": "image/heic",
+  ".heif": "image/heif",
+};
+
+function sniffImageMime(bytes: Uint8Array): string | undefined {
+  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
+  if (bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return "image/gif";
+  if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return "image/webp";
+  return undefined;
+}
 
 const DATA_KEYWORDS = new Set(["enum", "const", "default", "examples"]);
 const SCHEMA_MAPS = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas"]);
@@ -119,18 +151,10 @@ export type GrokSessionControl = SessionControl & {
 interface Turn {
   readonly number: number;
   readonly text: string;
+  readonly attachments?: readonly Record<string, unknown>[];
   readonly outputSchema?: Record<string, unknown>;
   readonly onResult?: (result: GrokTurnOutcome) => void;
   done?: Promise<boolean>;
-}
-
-type Listener = (event?: LifeEvent) => void;
-
-interface ToolCallMeta {
-  readonly title?: string;
-  readonly kind?: string;
-  readonly rawInput?: unknown;
-  readonly locations?: unknown;
 }
 
 interface RememberedSession {
@@ -150,12 +174,19 @@ function nonNegativeInt(value: unknown): number | undefined {
     : undefined;
 }
 
+function locationsOf(raw: unknown): ReadonlyArray<{ readonly path: string }> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const parsed = raw.flatMap((entry) =>
+    isRecord(entry) && typeof entry["path"] === "string" ? [{ path: entry["path"] }] : [],
+  );
+  return parsed.length > 0 ? parsed : undefined;
+}
+
 class Session {
   readonly queue: Turn[] = [];
-  readonly pending = new Map<AgentRequest["id"], AbortController>();
-  readonly toolCalls = new Map<string, ToolCallMeta>();
-  readonly listeners = new Set<Listener>();
-  early: LifeEvent[] | undefined = [];
+  readonly toolCalls = new Map<string, AcpToolCallInfo>();
+  readonly hub = new LifeEventHub();
+  readonly permissions: AcpPermissionBridge;
   lastModel?: string;
   lastTurn = 0;
   active?: Turn;
@@ -165,17 +196,37 @@ class Session {
   constructor(
     readonly wire: GrokConnection,
     readonly mode: SessionMode,
-    public reverse?: ReverseHandler,
-  ) {}
+    harness: Harness["id"],
+    fallbackPolicy: GrokPermissionPolicy,
+    reverse?: ReverseHandler,
+  ) {
+    this.permissions = new AcpPermissionBridge({
+      reverse,
+      policy: (request) => {
+        const wanted = fallbackPolicy === "allow" ? "allow_once" : "reject_once";
+        const match = request.options.find((option) => option.kind === wanted);
+        return match === undefined
+          ? { behavior: "deny", optionId: "__none__" }
+          : { behavior: fallbackPolicy, optionId: match.optionId };
+      },
+      sessionId: () => (wire.nativeId === "" ? undefined : sessionId(harness, wire.nativeId)),
+      expectedSessionId: () => (wire.nativeId === "" ? undefined : wire.nativeId),
+      reply: (id, result) => wire.reply(id, result),
+      enrich: (callId) => this.toolCalls.get(callId),
+      buildAsk: permissionAsk,
+    });
+  }
 
-  rememberToolCall(id: string, meta: ToolCallMeta): void {
+  rememberToolCall(id: string, meta: AcpToolCallInfo): void {
     const previous = this.toolCalls.get(id);
     this.toolCalls.set(id, {
       ...(previous?.title !== undefined ? { title: previous.title } : {}),
+      ...(previous?.name !== undefined ? { name: previous.name } : {}),
       ...(previous?.kind !== undefined ? { kind: previous.kind } : {}),
       ...(previous?.rawInput !== undefined ? { rawInput: previous.rawInput } : {}),
       ...(previous?.locations !== undefined ? { locations: previous.locations } : {}),
       ...(meta.title !== undefined ? { title: meta.title } : {}),
+      ...(meta.name !== undefined ? { name: meta.name } : {}),
       ...(meta.kind !== undefined ? { kind: meta.kind } : {}),
       ...(meta.rawInput !== undefined ? { rawInput: meta.rawInput } : {}),
       ...(meta.locations !== undefined ? { locations: meta.locations } : {}),
@@ -187,21 +238,17 @@ class Session {
   }
 
   emit(event: LifeEvent): void {
-    if (this.early && event.kind !== "activity") {
-      this.early.push(event);
-      if (this.early.length > 64) this.early.shift();
-    }
-    for (const listener of this.listeners) listener(event);
+    this.hub.emit(event);
   }
 
   cancelPermissions(): void {
-    for (const controller of this.pending.values()) controller.abort();
-    this.pending.clear();
+    this.permissions.cancelAll();
   }
 
   finish(): void {
     this.ended = true;
-    for (const listener of this.listeners) listener();
+    this.permissions.dispose();
+    this.hub.close();
   }
 }
 
@@ -331,6 +378,7 @@ export function grokControl(
 
   const sessions = new Map<string, Session>();
   const remembered = new Map<string, RememberedSession>();
+  const systemAppends = new SystemAppendStore();
   const launching = new Set<Promise<Session>>();
   const resuming = new Map<string, Promise<void>>();
   let disposed = false;
@@ -340,6 +388,41 @@ export function grokControl(
   const unsupported = (ability: string, detail: string) =>
     new Unsupported(harness, "control", ability, detail);
 
+  async function resolveImageAttachments(
+    ability: "start" | "resume" | "send",
+    attachments: readonly PromptAttachment[] | undefined,
+  ): Promise<Array<Record<string, unknown>>> {
+    requireAttachments(harness, ability, GROK_ATTACHMENTS, attachments);
+    if (attachments === undefined || attachments.length === 0) return [];
+    const blocks: Array<Record<string, unknown>> = [];
+    for (const attachment of attachments) {
+      const { source } = attachment;
+      if ("base64" in source) {
+        blocks.push({ type: "image", data: source.base64, mimeType: source.mime });
+        continue;
+      }
+      if ("path" in source) {
+        let bytes: Buffer;
+        try {
+          bytes = await readFile(source.path);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          throw ability === "send"
+            ? new InputNotSent(harness, "send", `could not read image attachment "${source.path}": ${reason}`)
+            : unavailable(ability, `could not read image attachment "${source.path}": ${reason}`);
+        }
+        const mimeType = IMAGE_MIME_BY_EXT[extname(source.path).toLowerCase()] ?? sniffImageMime(bytes);
+        if (mimeType === undefined) {
+          throw unsupported(ability, `unsupported image media type for "${source.path}"`);
+        }
+        blocks.push({ type: "image", data: bytes.toString("base64"), mimeType });
+        continue;
+      }
+      throw unsupported(ability, "artifact attachment sources are not supported directly by Grok");
+    }
+    return blocks;
+  }
+
   function validate(
     ability: "start" | "resume",
     plan: Pick<ResumeOptions, "tools" | "mode" | "visible" | "blocks" | "systemAppend" | "effort">,
@@ -348,7 +431,7 @@ export function grokControl(
     if (disposed) throw unavailable(ability, "the control side is closed");
     requireTools(harness, GROK_TOOLS, plan.tools);
     requireLaunch(harness, GROK_LAUNCH, { mode: plan.mode, effort: effort ?? plan.effort });
-    if (ability === "resume" && plan.systemAppend !== undefined && plan.systemAppend.length > 0) {
+    if (ability === "resume" && normalizeSystemAppend(plan.systemAppend) !== undefined) {
       throw unsupported(
         "resume",
         "Grok only supports native systemAppend at session start, not on resume",
@@ -362,71 +445,18 @@ export function grokControl(
     }
   }
 
-  function enrichPermissionParams(
-    session: Session,
-    params: Record<string, unknown>,
-  ): Record<string, unknown> {
-    const toolCall = params["toolCall"];
-    if (!isRecord(toolCall)) return params;
-    const callId = toolCall["toolCallId"];
-    if (typeof callId !== "string" || callId === "") return params;
-    const known = session.toolCalls.get(callId);
-    if (known === undefined) return params;
-    const merged: Record<string, unknown> = { ...toolCall };
-    if (merged["title"] === undefined && known.title !== undefined) merged["title"] = known.title;
-    if (merged["name"] === undefined && known.title !== undefined) merged["name"] = known.title;
-    if (merged["kind"] === undefined && known.kind !== undefined) merged["kind"] = known.kind;
-    if (merged["rawInput"] === undefined && known.rawInput !== undefined) merged["rawInput"] = known.rawInput;
-    if (merged["locations"] === undefined && known.locations !== undefined) merged["locations"] = known.locations;
-    return { ...params, toolCall: merged };
-  }
-
   async function answerPermission(session: Session, request: AgentRequest): Promise<void> {
-    const { id, method, params } = request;
+    const { id, method } = request;
     const { wire } = session;
     if (method !== "session/request_permission") {
       wire.refuse(id, -32601, "method not supported");
       return;
     }
-    if (
-      wire.nativeId === "" ||
-      !isRecord(params) ||
-      !("sessionId" in params) ||
-      params["sessionId"] !== wire.nativeId ||
-      !session.active ||
-      session.closing ||
-      session.pending.has(id)
-    ) {
+    if (wire.nativeId === "" || !session.active || session.closing) {
       wire.reply(id, CANCELLED_REPLY);
       return;
     }
-
-    const enriched = enrichPermissionParams(session, params);
-    if (!session.reverse) {
-      wire.reply(id, { outcome: policyOutcome(enriched, fallbackPolicy) });
-      return;
-    }
-
-    const controller = new AbortController();
-    session.pending.set(id, controller);
-    const cancel = () => wire.reply(id, CANCELLED_REPLY);
-    controller.signal.addEventListener("abort", cancel, { once: true });
-    try {
-      const ask = permissionAsk(enriched);
-      const answer = await session.reverse(sessionId(harness, wire.nativeId), {
-        question: ask.question,
-        raw: { method, params },
-        signal: controller.signal,
-      });
-      if (!controller.signal.aborted) {
-        wire.reply(id, "cancelled" in answer ? CANCELLED_REPLY : { outcome: ask.outcomeOf(answer) });
-      }
-    } catch {
-      if (!controller.signal.aborted) cancel();
-    } finally {
-      controller.signal.removeEventListener("abort", cancel);
-      if (session.pending.get(id) === controller) session.pending.delete(id);
-    }
+    await session.permissions.handle(request);
   }
 
   function noteModel(session: Session, currentModel: string | undefined): void {
@@ -441,7 +471,7 @@ export function grokControl(
     const rawParams = notification.params;
     if (notification.method === "$/cancel_request" && isRecord(rawParams) && "requestId" in rawParams) {
       const id = rawParams["requestId"];
-      if (typeof id === "string" || typeof id === "number") session.pending.get(id)?.abort();
+      if (typeof id === "string" || typeof id === "number") session.permissions.cancel(id);
       return;
     }
 
@@ -500,11 +530,12 @@ export function grokControl(
           ? update["kind"].trim()
           : undefined;
       if (callId !== undefined) {
+        const locations = locationsOf(update["locations"]);
         session.rememberToolCall(callId, {
-          ...(title !== undefined ? { title } : {}),
+          ...(title !== undefined ? { title, name: title } : {}),
           ...(toolKind !== undefined ? { kind: toolKind } : {}),
           ...(Object.hasOwn(update, "rawInput") ? { rawInput: update["rawInput"] } : {}),
-          ...(Array.isArray(update["locations"]) ? { locations: update["locations"] } : {}),
+          ...(locations !== undefined ? { locations } : {}),
         });
       }
       if (session.active) {
@@ -551,7 +582,7 @@ export function grokControl(
       else await session.wire.close();
       await session.active?.done;
       session.finish();
-      if (!session.early?.length) forgetClosed(session);
+      if (session.hub.bufferedCount === 0) forgetClosed(session);
     });
     return session.closing;
   }
@@ -588,16 +619,18 @@ export function grokControl(
             if (session) void closeSession(session, true);
           },
         });
-        session = new Session(wire, mode, plan.reverse);
+        session = new Session(wire, mode, harness, fallbackPolicy, plan.reverse);
         await wire.initialize();
         if (native === undefined) {
+          const systemAppend = normalizeSystemAppend(plan.systemAppend);
           await wire.create({
             mode,
             model,
             effort,
-            systemAppend: plan.systemAppend,
+            ...(systemAppend === undefined ? {} : { systemAppend }),
             servers: plan.servers,
           });
+          systemAppends.remember(wire.nativeId, systemAppend);
         } else {
           await wire.resume(native, {
             mode,
@@ -659,6 +692,7 @@ export function grokControl(
       take = confirm;
     });
     const result = session.wire.prompt(turn.text, {
+      ...(turn.attachments === undefined || turn.attachments.length === 0 ? {} : { attachments: turn.attachments }),
       onWritten: take,
       timeoutMs: options.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS,
       ...(turn.outputSchema === undefined ? {} : { outputSchema: turn.outputSchema }),
@@ -738,7 +772,7 @@ export function grokControl(
   async function deliver(
     session: Session,
     text: string,
-    extra: Pick<Turn, "outputSchema" | "onResult"> = {},
+    extra: Pick<Turn, "attachments" | "outputSchema" | "onResult"> = {},
   ): Promise<DeliveryReceipt> {
     if (session.closing || session.wire.ended) {
       throw new InputNotSent(harness, "send", "the ACP connection is closed");
@@ -771,6 +805,7 @@ export function grokControl(
 
     async start(plan: StartOptions) {
       validate("start", plan, plan.effort);
+      const attachments = await resolveImageAttachments("start", plan.prompt.attachments);
       const mode = modeOf(plan.mode, options.mode, GROK_LAUNCH);
       const session = await open(
         "start",
@@ -789,7 +824,10 @@ export function grokControl(
       }
       const text = plan.prompt.sections.map(({ text }) => text).join("\n\n");
       try {
-        const first = text.trim() ? await deliver(session, text) : undefined;
+        const first =
+          text.trim() || attachments.length > 0
+            ? await deliver(session, text, attachments.length > 0 ? { attachments } : {})
+            : undefined;
         return { session: id, mode, ...(first ? { first } : {}) };
       } catch (error) {
         await closeSession(session);
@@ -800,6 +838,7 @@ export function grokControl(
 
     async resume(id, plan = {}) {
       validate("resume", plan, plan.effort);
+      const attachments = await resolveImageAttachments("resume", plan.prompt?.attachments);
       while (resuming.has(id.native)) await resuming.get(id.native);
       if (disposed) throw unavailable("resume", "the control side is closed");
       const work = (async () => {
@@ -807,7 +846,7 @@ export function grokControl(
         if (session?.closing) await session.closing;
         if (session && !session.ended) {
           if (plan.box) throw unsupported("resume", LIVE_PROCESS_REFUSAL);
-          if (plan.reverse) session.reverse = plan.reverse;
+          if (plan.reverse) session.permissions.setReverse(plan.reverse);
         } else {
           const former = remembered.get(id.native);
           const cwd =
@@ -828,8 +867,10 @@ export function grokControl(
             id.native,
           );
         }
-        const text = plan.prompt?.sections.map(({ text }) => text).join("\n\n");
-        if (text?.trim()) await deliver(session, text);
+        const text = plan.prompt?.sections.map(({ text }) => text).join("\n\n") ?? "";
+        if (text.trim() || attachments.length > 0) {
+          await deliver(session, text, attachments.length > 0 ? { attachments } : {});
+        }
       })();
       resuming.set(id.native, work);
       try {
@@ -843,9 +884,10 @@ export function grokControl(
       if (plan?.into === "turn") {
         throw unsupported("send", "Grok cannot insert a prompt into a running turn");
       }
+      const attachments = await resolveImageAttachments("send", plan?.attachments);
       const session = sessions.get(id.native);
       if (!session) throw new InputNotSent(harness, "send", "there is no live Grok session");
-      return deliver(session, message);
+      return deliver(session, message, attachments.length > 0 ? { attachments } : {});
     },
 
     async interrupt(id) {
@@ -868,6 +910,7 @@ export function grokControl(
     },
 
     async ask<T>(id: SessionId, askOptions: AskOptions<T>): Promise<AskAnswer<T>> {
+      const attachments = await resolveImageAttachments("send", askOptions.prompt.attachments);
       const session = sessions.get(id.native);
       if (!session || session.closing || session.wire.ended) {
         throw unavailable("ask", "there is no live Grok session");
@@ -879,7 +922,11 @@ export function grokControl(
         : baseText;
 
       const settled = new Promise<GrokTurnOutcome>((resolveOutcome) => {
-        void deliver(session, promptText, { outputSchema, onResult: resolveOutcome }).catch(
+        void deliver(session, promptText, {
+          ...(attachments.length > 0 ? { attachments } : {}),
+          outputSchema,
+          onResult: resolveOutcome,
+        }).catch(
           (error) => {
             resolveOutcome({
               outcome: {
@@ -924,29 +971,9 @@ export function grokControl(
     async *life(id) {
       const session = sessions.get(id.native);
       if (!session) throw unavailable("life", "there is no Grok session");
-      const queue = session.early ?? [];
-      session.early = undefined;
-      let done = session.ended;
-      let wake: (() => void) | undefined;
-      const listener: Listener = (event) => {
-        if (event) queue.push(event);
-        else done = true;
-        wake?.();
-      };
-      session.listeners.add(listener);
       try {
-        for (;;) {
-          const event = queue.shift();
-          if (event) yield event;
-          else if (done) return;
-          else {
-            await new Promise<void>((complete) => {
-              wake = complete;
-            });
-          }
-        }
+        yield* session.hub.stream();
       } finally {
-        session.listeners.delete(listener);
         if (session.ended) forgetClosed(session);
       }
     },
@@ -966,6 +993,7 @@ export function grokControl(
       await Promise.all([...sessions.values()].map((session) => closeSession(session)));
       sessions.clear();
       remembered.clear();
+      systemAppends.clear();
     },
   };
 }
