@@ -9,7 +9,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { NO_INSERT, UNSUPPORTED, VERIFIED, defineHarnessKind, kindOptions } from "@niwa-labs/harness";
+import { ADMITTED, NO_INSERT, UNSUPPORTED, VERIFIED, defineHarnessKind, kindOptions } from "@niwa-labs/harness";
 import type { HarnessBinding, InstanceOptions, KindCapabilities, SideCapabilities } from "@niwa-labs/harness";
 import { z } from "zod";
 
@@ -42,6 +42,7 @@ export const zcodeSides: SideCapabilities = {
     structuredOutput: true,
     launch: ZCODE_LAUNCH,
     tools: { niwaOnly: true, allow: true },
+    attachments: { image: true, file: true },
   },
 };
 
@@ -57,6 +58,7 @@ export const ZCODE_CAPABILITIES: KindCapabilities = {
     structuredOutput: VERIFIED,
     launch: { model: VERIFIED, effort: ZCODE_LAUNCH.effort, modes: ZCODE_LAUNCH.modes },
     tools: { niwaOnly: VERIFIED, allow: VERIFIED },
+    attachments: { image: ADMITTED, file: ADMITTED },
   },
   insert: NO_INSERT,
 };

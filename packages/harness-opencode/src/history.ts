@@ -5,9 +5,8 @@
 import { lstatSync, realpathSync, statSync } from "node:fs";
 import type { BigIntStats } from "node:fs";
 import { resolve } from "node:path";
-import { pathToFileURL } from "node:url";
 
-import { Database, constants } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { Schema } from "effect";
 import { Session } from "@opencode/schema/session";
 import { SessionLegacy } from "@opencode/schema/session-legacy";
@@ -15,6 +14,7 @@ import { SessionMessage } from "@opencode/schema/session-message";
 import { PersistedRevert, Revert } from "@opencode/schema/session-revert";
 import type { SessionMessageInfo as WireMessage } from "@opencode/client";
 
+import { openReadonlySqlite } from "@niwa-labs/harness";
 import { realPlace } from "@niwa-labs/sandbox";
 
 import { sessionStorageIssueOf } from "./server.ts";
@@ -58,7 +58,6 @@ function parseObject(text: string): JsonObject {
 
 export class HistoryUnavailable extends Error {}
 
-const READ_FLAGS = constants.SQLITE_OPEN_READONLY | constants.SQLITE_OPEN_URI | constants.SQLITE_OPEN_NOFOLLOW;
 const SIDECARS = ["-wal", "-shm", "-journal"] as const;
 
 function diskState(path: string) {
@@ -73,12 +72,9 @@ function sameFile(before: BigIntStats | undefined, after: BigIntStats | undefine
     before.mtimeNs === after.mtimeNs && before.ctimeNs === after.ctimeNs;
 }
 
-function queryFile<T>(path: string, immutable: boolean, select: (database: Database) => T): T {
-  const url = pathToFileURL(path);
-  if (immutable) url.searchParams.set("immutable", "1");
-  const database = new Database(url.href, READ_FLAGS);
+function queryFile<T>(path: string, select: (database: Database) => T): T {
+  const database = openReadonlySqlite(path);
   try {
-    database.run("PRAGMA busy_timeout = 250");
     database.run("PRAGMA trusted_schema = OFF");
     return database.transaction(() => select(database))();
   } finally {
@@ -114,14 +110,13 @@ export class OpenCodeHistory {
       const path = realpathSync(this.#path);
       const before = diskState(path);
       const [, wal, shm, journal] = before;
-      if (wal?.isFile() && shm?.isFile()) return queryFile(path, false, select);
+      if (wal?.isFile() && shm?.isFile()) return queryFile(path, select);
       if (journal !== undefined || (wal !== undefined && wal.size !== 0n)) {
         throw new Error("the OpenCode database needs SQLite journal recovery before it can be read without writes");
       }
-      // A checkpointed WAL-mode database can have no auxiliary files. Opening it normally
-      // either requires creating them or fails on SQLite builds that forbid it. An immutable
-      // connection can read the checkpointed database, but ignores WAL. Discard the result if
-      // a writer touched the file or created a journal while it was open.
+      // A checkpointed WAL-mode database can have no auxiliary files. `openReadonlySqlite` falls
+      // back to an immutable handle when SQLite refuses to create `-shm` on a read-only handle.
+      // Discard the result if a writer touched the file or created a journal while it was open.
       const unchanged = () => {
         this.#validate();
         const after = diskState(path);
@@ -129,7 +124,7 @@ export class OpenCodeHistory {
       };
       let result: T;
       try {
-        result = queryFile(path, true, select);
+        result = queryFile(path, select);
       } catch (error) {
         if (unchanged()) throw error;
         continue;

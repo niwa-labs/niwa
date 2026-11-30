@@ -19,7 +19,7 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { resolve } from "node:path";
+import { basename, resolve } from "node:path";
 
 import { z } from "zod";
 
@@ -29,12 +29,15 @@ import {
   DEFAULT_TURN_TIMEOUT_MS,
   HarnessIdSchema,
   InputNotSent,
+  LifeEventHub,
   inputFailure,
   AskAnswerValidationError,
   Unavailable,
   Unsupported,
   modeOf,
   modelName,
+  normalizeSystemAppend,
+  requireAttachments,
   requireLaunch,
   sessionId as makeSessionId,
   unknownVariantSigns,
@@ -49,6 +52,7 @@ import type {
   LifeEvent,
   McpServerSpec,
   Prompt,
+  PromptAttachment,
   ResumeOptions,
   ReverseHandler,
   SendOptions,
@@ -59,13 +63,21 @@ import type {
   StartOptions,
   StartedSession,
   ToolsMode,
+  TurnUsage,
   VisibleActions,
 } from "@niwa-labs/harness";
-import { LIVE_PROCESS_REFUSAL, spawnAgent } from "@niwa-labs/sandbox";
+import { LIVE_PROCESS_REFUSAL, signalProcessGroup, spawnAgent, stopProcessGroup } from "@niwa-labs/sandbox";
 import type { AgentProcess, BoxRequest } from "@niwa-labs/sandbox";
 
-import { notificationAction, requestAction, zcodeTurnFailure } from "./dispatch.ts";
-import type { Answered, TurnEnd } from "./dispatch.ts";
+import {
+  extractZcodeCompaction,
+  extractZcodeStepUsage,
+  extractZcodeSubagent,
+  notificationAction,
+  requestAction,
+  zcodeTurnFailure,
+} from "./dispatch.ts";
+import type { Answered, TurnEnd, ZcodeStepUsage } from "./dispatch.ts";
 import { SessionMessageSchema } from "./protocol/generated/zcode-protocol.ts";
 import type { RequestPermissionParams, RequestUserInputParams } from "./protocol/generated/zcode-protocol.ts";
 import { readNotification, readRequest, unknownDetail, unknownVariantName, ZCODE_PROTOCOL } from "./protocol/index.ts";
@@ -298,14 +310,119 @@ interface Launch {
   readonly blocks: StartOptions["blocks"] | undefined;
 }
 
-/** A watcher gets events, then `undefined` once when the child is gone. */
-type Watcher = (event: LifeEvent | undefined) => void;
-
 /** A turn that waits for the running one; an ask also waits for its answer. */
 interface QueuedTurn {
   readonly turn: number;
   readonly text: string;
+  readonly attachments?: readonly ZcodeAttachment[];
   readonly ask?: { resolve: (end: string) => void; reject: (error: unknown) => void };
+}
+
+/** One attachment entry accepted by ZCode's `session/send` (`jqc` in zcode.cjs). */
+interface ZcodeAttachment {
+  readonly kind: "image" | "file";
+  readonly filename: string;
+  readonly localPath?: string;
+  readonly dataBase64?: string;
+  readonly mimeType?: string;
+}
+
+const ZCODE_ATTACHMENTS = { image: true, file: true } as const;
+
+function validateZcodeAttachments(
+  harness: HarnessId,
+  ability: "start" | "resume" | "send",
+  attachments: readonly PromptAttachment[] | undefined,
+): void {
+  requireAttachments(harness, ability, ZCODE_ATTACHMENTS, attachments);
+  for (const attachment of attachments ?? []) {
+    if ("artifact" in attachment.source) {
+      throw new Unsupported(harness, "control", ability, "artifact attachments must be resolved to path or base64 before delivery");
+    }
+  }
+}
+
+function zcodeAttachmentsOf(
+  harness: HarnessId,
+  ability: "start" | "resume" | "send",
+  cwd: string,
+  attachments: readonly PromptAttachment[] | undefined,
+): readonly ZcodeAttachment[] | undefined {
+  validateZcodeAttachments(harness, ability, attachments);
+  if (attachments === undefined || attachments.length === 0) return undefined;
+  return attachments.map((attachment): ZcodeAttachment => {
+    if ("path" in attachment.source) {
+      const localPath = resolve(cwd, attachment.source.path);
+      return {
+        kind: attachment.kind,
+        filename: attachment.name ?? basename(localPath),
+        localPath,
+      };
+    }
+    if ("base64" in attachment.source) {
+      return {
+        kind: attachment.kind,
+        filename: attachment.name ?? (attachment.kind === "image" ? "image" : "attachment"),
+        dataBase64: attachment.source.base64,
+        mimeType: attachment.source.mime,
+      };
+    }
+    throw new Unsupported(harness, "control", ability, "artifact attachments must be resolved to path or base64 before delivery");
+  });
+}
+
+function roundUsd(value: number): number {
+  return Math.round(value * 1_000_000_000) / 1_000_000_000;
+}
+
+/** Combine `step-finish` parts and `turn.completed.payload.usage` into one per-turn `TurnUsage`. */
+function mergeZcodeTurnUsage(
+  steps: ReadonlyMap<string, ZcodeStepUsage>,
+  turnUsage: TurnUsage | undefined,
+  model: string | undefined,
+  contextWindow: number | undefined,
+): TurnUsage | undefined {
+  const withMeta = (base: TurnUsage): TurnUsage => ({
+    ...base,
+    ...(base.contextWindow === undefined && contextWindow !== undefined && contextWindow > 0
+      ? { contextWindow: Math.round(contextWindow) }
+      : {}),
+    ...(base.model === undefined && model !== undefined && model !== "" ? { model: modelName(model) } : {}),
+    scope: "turn",
+  });
+  if (steps.size > 0) {
+    let input = 0;
+    let output = 0;
+    let thought = 0;
+    let cachedRead = 0;
+    let cachedWrite = 0;
+    let total = 0;
+    let hasTotal = false;
+    let costUsd = 0;
+    for (const step of steps.values()) {
+      input += step.input;
+      output += step.output;
+      thought += step.thought;
+      cachedRead += step.cachedRead;
+      cachedWrite += step.cachedWrite;
+      if (step.total !== undefined) {
+        total += step.total;
+        hasTotal = true;
+      }
+      costUsd = roundUsd(costUsd + step.costUsd);
+    }
+    const finalTotal = hasTotal ? total : input + output + thought + cachedRead + cachedWrite;
+    return withMeta({
+      input,
+      output,
+      cachedRead,
+      cachedWrite,
+      ...(thought > 0 ? { thought } : {}),
+      total: finalTotal,
+      costUsd: costUsd > 0 ? costUsd : (turnUsage?.costUsd ?? 0),
+    });
+  }
+  return turnUsage === undefined ? undefined : withMeta(turnUsage);
 }
 
 function asRecord(value: unknown): Record<string, unknown> {
@@ -315,9 +432,6 @@ function asRecord(value: unknown): Record<string, unknown> {
 function stringOf(value: unknown): string | undefined {
   return typeof value === "string" && value !== "" ? value : undefined;
 }
-
-/** How many turn signs are kept for the first watcher of a session. */
-const UNWATCHED_LIMIT = 64;
 
 class LiveSession {
   nativeId = "";
@@ -351,6 +465,14 @@ class LiveSession {
   selection: ModelSelection | undefined;
   /** The last confirmed model emitted to watchers, so confirmed updates are emitted once. */
   reportedModel: string | undefined;
+  /** Context window reported by `session.created`, when present. */
+  contextWindow: number | undefined;
+  /** Per-step token/cost usage for the active turn, keyed by `partId`. */
+  readonly stepUsage = new Map<string, ZcodeStepUsage>();
+  /** Compaction keys already emitted as `LifeEvent("compacted")`. */
+  readonly emittedCompactions = new Set<string>();
+  /** Subagent child ids already announced as started. */
+  readonly seenSubagents = new Set<string>();
   /** The subscription kind the server took. */
   delivery: string | undefined;
   nextId = 1;
@@ -361,19 +483,18 @@ class LiveSession {
   /** The answers given to the last requests, by the server's own id of them. */
   readonly settled = new Map<string, Answered>();
 
-  readonly watchers = new Set<Watcher>();
-  /** The turn signs before anyone watched: the first watcher is given them, after it nothing is kept. */
-  private unwatched: LifeEvent[] | undefined = [];
+  hub = new LifeEventHub();
   readonly pending = new Map<number, (outcome: Outcome) => void>();
   private readonly turnWaiters: Array<(end: EndedTurn | undefined) => void> = [];
 
   constructor(readonly child: AgentProcess) {}
 
-  watch(watcher: Watcher): void {
-    const missed = this.unwatched ?? [];
-    this.unwatched = undefined;
-    for (const event of missed) watcher(event);
-    this.watchers.add(watcher);
+  /** Transfer the life hub to a replacement process so watchers stay attached without closing. */
+  detachHub(): LifeEventHub {
+    const carried = this.hub;
+    this.hub = new LifeEventHub();
+    this.hub.close();
+    return carried;
   }
 
   /** The server stops waiting for a request, or for all of them: what they asked is no longer wanted. */
@@ -398,17 +519,7 @@ class LiveSession {
   }
 
   emit(event: LifeEvent): void {
-    if (this.unwatched !== undefined && event.kind !== "activity") {
-      this.unwatched.push(event);
-      if (this.unwatched.length > UNWATCHED_LIMIT) this.unwatched.shift();
-    }
-    for (const watcher of [...this.watchers]) {
-      try {
-        watcher(event);
-      } catch {
-        // A broken watcher must not break the session.
-      }
-    }
+    this.hub.emit(event);
   }
 
   expectTurn(timeoutMs: number): TurnWait {
@@ -459,7 +570,7 @@ class LiveSession {
     this.pending.clear();
     for (const settle of pending) settle({ ok: false, error: reason, dispatch: "uncertain" });
     this.settleTurn(undefined);
-    for (const watcher of [...this.watchers]) watcher(undefined);
+    this.hub.close();
   }
 }
 
@@ -481,6 +592,8 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
   /** The sessions by id; `owned` also holds those still starting. */
   const sessions = new Map<string, LiveSession>();
   const owned = new Set<LiveSession>();
+  /** Per-session remembered effort for cold resume when omitted. */
+  const rememberedEfforts = new Map<string, string>();
   /** The launches under way: a process that is being born is not yet in `owned`. */
   const launching = new Set<Promise<unknown>>();
   /** The resumes under way, by session: the last of those waiting for the session's turn at it. */
@@ -748,9 +861,27 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
     // A subagent's turn is not this session's, but its progress is still a sign of life so the parent does not appear stuck.
     const event = notification.method === "session/event" ? notification.params : undefined;
     if (event !== undefined && event.sessionId !== session.nativeId) {
+      const at = Date.now();
+      const childId = event.sessionId;
+      if (event.type === "session.created" || (event.type === "turn.started" && !session.seenSubagents.has(childId))) {
+        session.seenSubagents.add(childId);
+        session.emit({ kind: "subagent", at, phase: "started", childId, status: "running" });
+      } else if (event.type === "turn.completed" || event.type === "turn.failed" || event.type === "session.closed") {
+        session.seenSubagents.add(childId);
+        session.emit({
+          kind: "subagent",
+          at,
+          phase: "finished",
+          childId,
+          status: event.type === "turn.failed" ? "failed" : "completed",
+        });
+      }
       const tool = action.do === "activity" ? action.tool : undefined;
-      session.emit({ kind: "activity", at: Date.now(), detail: `subagent:${event.type}`, ...(tool === undefined ? {} : { tool }) });
+      session.emit({ kind: "activity", at, detail: `subagent:${event.type}`, ...(tool === undefined ? {} : { tool }) });
       return;
+    }
+    if (event?.type === "session.created" && event.payload?.contextWindow !== undefined && event.payload.contextWindow > 0) {
+      session.contextWindow = Math.round(event.payload.contextWindow);
     }
     const fresh = event !== undefined && event.seq > session.eventSeq;
     if (fresh) session.eventSeq = event.seq;
@@ -761,9 +892,47 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
           handleTurnEvent(session, { event, end: action.end });
         }
         return;
-      case "activity":
-        session.emit({ kind: "activity", at: Date.now(), detail: action.detail, ...(action.tool === undefined ? {} : { tool: action.tool }) });
+      case "activity": {
+        const at = Date.now();
+        if (event !== undefined) {
+          const stepUsage = extractZcodeStepUsage(event);
+          if (stepUsage !== undefined) {
+            session.stepUsage.set(stepUsage.partId, stepUsage);
+          }
+          const compacted = extractZcodeCompaction(event);
+          if (compacted !== undefined && !session.emittedCompactions.has(compacted.key)) {
+            session.emittedCompactions.add(compacted.key);
+            session.emit({
+              kind: "compacted",
+              at,
+              trigger: compacted.trigger,
+              ...(compacted.summary === undefined ? {} : { summary: compacted.summary }),
+              ...(compacted.tokensBefore === undefined ? {} : { tokensBefore: compacted.tokensBefore }),
+              ...(compacted.tokensAfter === undefined ? {} : { tokensAfter: compacted.tokensAfter }),
+            });
+          }
+          const subagent = extractZcodeSubagent(event);
+          if (subagent !== undefined) {
+            const { childId, parentCallId, role, status } = subagent;
+            const phase =
+              subagent.phase === "updated" && !session.seenSubagents.has(childId)
+                ? "started"
+                : subagent.phase;
+            session.seenSubagents.add(childId);
+            session.emit({
+              kind: "subagent",
+              at,
+              phase,
+              childId,
+              ...(parentCallId === undefined ? {} : { parentCallId }),
+              ...(role === undefined ? {} : { role }),
+              ...(status === undefined ? {} : { status }),
+            });
+          }
+        }
+        session.emit({ kind: "activity", at, detail: action.detail, ...(action.tool === undefined ? {} : { tool: action.tool }) });
         return;
+      }
       case "ignore":
         return;
       default:
@@ -943,11 +1112,17 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
     const messageId = session.nativeTurnStart?.messageId;
     const failed = end.outcome !== "completed";
     const stderr = failed ? session.stderrTail.trim() : "";
+    const activeModel =
+      session.reportedModel ??
+      (session.selection === undefined ? undefined : `${session.selection.providerId}/${session.selection.modelId}`);
+    const usage = mergeZcodeTurnUsage(session.stepUsage, end.usage, activeModel, session.contextWindow);
+    session.stepUsage.clear();
     session.emit({
       kind: "turn-ended", turn: session.turn, at, outcome: failed ? "failed" : "completed", answer: end.response,
       ...(failed && end.error !== undefined ? { diagnostic: end.error } : {}),
       ...(stderr !== "" ? { stderr } : {}),
       ...(end.failure === undefined ? {} : { failure: end.failure }),
+      ...(usage === undefined ? {} : { usage }),
       ...(messageId === undefined ? {} : { readAnswer: () => turnAnswer(session, messageId) }),
     });
     session.settleTurn({ ...end, messageId });
@@ -957,61 +1132,14 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
 
   // -- the child ------------------------------------------------------------
 
-  function hasExited(session: LiveSession): boolean {
-    return session.child.exitCode !== null || session.child.signalCode !== null;
-  }
-
-  function signalGroup(session: LiveSession, pid: number, signal: NodeJS.Signals): void {
-    try {
-      process.kill(-pid, signal);
-    } catch {
-      try {
-        session.child.kill(signal);
-      } catch {
-        // Already gone.
-      }
-    }
-  }
-
-  function waitForExit(session: LiveSession, timeoutMs: number): Promise<boolean> {
-    if (hasExited(session)) return Promise.resolve(true);
-    return new Promise<boolean>((resolve) => {
-      const onClose = (): void => {
-        clearTimeout(timer);
-        resolve(true);
-      };
-      const timer = setTimeout(() => {
-        session.child.off("close", onClose);
-        resolve(false);
-      }, timeoutMs);
-      session.child.once("close", onClose);
-    });
-  }
-
   /** Ends the input and lets the child drain, then SIGTERM to the process group, then SIGKILL. */
   function stopSession(session: LiveSession): Promise<void> {
     return session.closing ??= finishStopping(session);
   }
 
   async function finishStopping(session: LiveSession): Promise<void> {
-    const pid = session.child.pid;
     session.stopping = true;
-    if (pid === undefined) {
-      session.end();
-      return;
-    }
-    if (!hasExited(session)) {
-      session.child.stdin?.end();
-      if (!(await waitForExit(session, stopGraceMs))) {
-        signalGroup(session, pid, "SIGTERM");
-        if (!(await waitForExit(session, stopGraceMs))) {
-          signalGroup(session, pid, "SIGKILL");
-          await waitForExit(session, stopGraceMs);
-        }
-      }
-    }
-    // What the child started may outlive the leader.
-    signalGroup(session, pid, "SIGKILL");
+    await stopProcessGroup(session.child, { graceMs: stopGraceMs, closeStdin: true });
     session.end();
   }
 
@@ -1074,7 +1202,7 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
     });
     child.on("close", (code, signal) => {
       owned.delete(session);
-      if (child.pid !== undefined) signalGroup(session, child.pid, "SIGKILL");
+      signalProcessGroup(child, "SIGKILL");
       session.end(
         session.stopping ? "the session was stopped" : `the session process exited (${code ?? signal}): ${session.stderrTail.trim()}`,
       );
@@ -1128,18 +1256,25 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
     session.turnInputId = inputId;
     session.nativeTurnStart = undefined;
     session.bareTurnStart = undefined;
+    session.stepUsage.clear();
   }
 
   /**
    * Ask ZCode to take a message as a turn. The wait for the turn's end is registered before the
    * request is written, so a turn that ends in the same read as its answer is not missed.
    */
-  async function startTurn(session: LiveSession, text: string, turn = ++session.assigned): Promise<{ turn: number; wait: TurnWait }> {
+  async function startTurn(
+    session: LiveSession,
+    text: string,
+    turn = ++session.assigned,
+    attachments?: readonly ZcodeAttachment[],
+  ): Promise<{ turn: number; wait: TurnWait }> {
     if (session.busy) throw new InputNotSent(harnessId, "send", "a turn is already running");
     beginTurn(session, turn, text, randomUUID());
     const wait = session.expectTurn(turnTimeoutMs);
     const params: Record<string, unknown> = { sessionId: session.nativeId, content: text, inputId: session.turnInputId };
     if (session.selection !== undefined) params["modelSelection"] = session.selection;
+    if (attachments !== undefined && attachments.length > 0) params["attachments"] = attachments;
     const sent = await call(session, "session/send", params);
     // An answer that is no acceptance of this session's message, after the message was written, may
     // be an acceptance that was garbled: the message may be running.
@@ -1212,8 +1347,12 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
     return answer;
   }
 
-  async function runTurn(session: LiveSession, text: string): Promise<string> {
-    const { wait } = await startTurn(session, text);
+  async function runTurn(
+    session: LiveSession,
+    text: string,
+    attachments?: readonly ZcodeAttachment[],
+  ): Promise<string> {
+    const { wait } = await startTurn(session, text, ++session.assigned, attachments);
     return finishTurn(session, wait, text);
   }
 
@@ -1235,7 +1374,7 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
     }
     const next = session.queue.shift();
     if (next === undefined) return;
-    void startTurn(session, next.text, next.turn)
+    void startTurn(session, next.text, next.turn, next.attachments)
       .then(({ wait }) => {
         if (next.ask === undefined) {
           wait.cancel();
@@ -1252,14 +1391,18 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
   }
 
   /** Deliver a message the way a send does and say what became of it; nothing waits for the turn to end. */
-  async function deliver(session: LiveSession, message: string): Promise<DeliveryReceipt> {
+  async function deliver(
+    session: LiveSession,
+    message: string,
+    attachments?: readonly ZcodeAttachment[],
+  ): Promise<DeliveryReceipt> {
     const at = Date.now();
     if (session.busy || session.steer !== undefined) {
       const turn = ++session.assigned;
-      session.queue.push({ turn, text: message });
+      session.queue.push({ turn, text: message, ...(attachments === undefined ? {} : { attachments }) });
       return { status: "queued", turn, at };
     }
-    const { turn, wait } = await startTurn(session, message);
+    const { turn, wait } = await startTurn(session, message, ++session.assigned, attachments);
     wait.cancel();
     return { status: "started", turn, at };
   }
@@ -1269,9 +1412,16 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
    * is a `sendText` command that asks for the delivery `guide`; its acknowledgement says what became of
    * it. A ZCode that has no such command refuses by name, and nothing is sent.
    */
-  async function steer(session: LiveSession, message: string): Promise<DeliveryReceipt> {
+  async function steer(
+    session: LiveSession,
+    message: string,
+    attachments?: readonly ZcodeAttachment[],
+  ): Promise<DeliveryReceipt> {
     while (session.steer !== undefined) await session.steer.ready.promise;
-    if (!session.busy) return deliver(session, message);
+    if (!session.busy) return deliver(session, message, attachments);
+    if (attachments !== undefined && attachments.length > 0) {
+      throw new Unsupported(harnessId, "control", "send", "ZCode cannot deliver attachments when steering a running turn");
+    }
     const at = Date.now();
     const turn = session.turn;
     const commandId = `niwa-${randomUUID()}`;
@@ -1377,7 +1527,7 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
   }
 
   function rejectSystemAppend(ability: "start" | "resume", value: string | undefined): void {
-    if (value !== undefined && value.length > 0) {
+    if (normalizeSystemAppend(value) !== undefined) {
       throw new Unsupported(harnessId, "control", ability, "ZCode does not support native systemAppend");
     }
   }
@@ -1399,8 +1549,15 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
    */
   async function resumeSession(id: SessionId, resumeOptions?: ResumeOptions, requireIdle = false): Promise<(() => Promise<void>) | undefined> {
     rejectSystemAppend("resume", resumeOptions?.systemAppend);
+    if (resumeOptions?.effort !== undefined) {
+      requireLaunch(harnessId, ZCODE_LAUNCH, { effort: resumeOptions.effort });
+    }
+    if (!requireIdle) {
+      validateZcodeAttachments(harnessId, "resume", resumeOptions?.prompt?.attachments);
+    }
     if (resumeOptions?.model !== undefined && resumeOptions.model !== "") parseModel(harnessId, resumeOptions.model);
     const text = requireIdle || resumeOptions?.prompt === undefined ? "" : promptText(resumeOptions.prompt);
+    const rawAttachments = requireIdle ? undefined : resumeOptions?.prompt?.attachments;
     const named = {
       ...surfaceOf(resumeOptions?.servers, resumeOptions?.tools, resumeOptions?.visible, options.mcp),
       ...dynamicWorkflowOf(resumeOptions?.blocks),
@@ -1420,7 +1577,7 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
       throw unavailable("resume", "the session already has a process");
     }
     if (held?.closing !== undefined) await held.closing;
-    let carried: Watcher[] = [];
+    let carriedHub: LifeEventHub | undefined;
     if (held !== undefined && !held.ended && !held.stopping) {
       if (resumeOptions?.box !== undefined) throw new Unsupported(harnessId, "control", "resume", LIVE_PROCESS_REFUSAL);
       // What the process was born with is what it keeps: a surface that is the same changes
@@ -1443,20 +1600,32 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
       if (!changed) {
         // The resume is accepted: its caller names where the reverse requests go from now on.
         if (resumeOptions?.reverse !== undefined) held.reverse = resumeOptions.reverse;
-        if (text === "") return undefined;
+        if (resumeOptions?.effort !== undefined) {
+          rememberedEfforts.set(id.native, resumeOptions.effort);
+          if (held.selection !== undefined) {
+            held.selection = {
+              providerId: held.selection.providerId,
+              modelId: held.selection.modelId,
+              options: { reasoningLevel: resumeOptions.effort },
+            };
+          } else if (held.reportedModel !== undefined) {
+            held.selection = selectionOf(held.reportedModel, resumeOptions.effort, undefined);
+          }
+        }
+        const attachments = zcodeAttachmentsOf(harnessId, "resume", held.cwd ?? process.cwd(), rawAttachments);
+        if (text === "" && (attachments === undefined || attachments.length === 0)) return undefined;
         // The prompt of a resume waits behind a running turn, as a send does; it is not an error.
         if (held.busy || held.steer !== undefined) {
-          held.queue.push({ turn: ++held.assigned, text });
+          held.queue.push({ turn: ++held.assigned, text, ...(attachments === undefined ? {} : { attachments }) });
           return undefined;
         }
-        return async () => void (await runTurn(held, text));
+        return async () => void (await runTurn(held, text, attachments));
       }
       if (held.busy || held.steer !== undefined) {
         throw unavailable("resume", "a turn is running: the servers and tools of the session change only when it is idle");
       }
       // The watchers follow the session, not the process: they are handed to the new one.
-      carried = [...held.watchers];
-      held.watchers.clear();
+      carriedHub = held.detachHub();
       sessions.delete(id.native);
       await stopSession(held);
     }
@@ -1466,11 +1635,12 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
     // The session is resumed in the directory it ran in: the database's, else the one the caller says
     // it started in. One neither knows is resumed where this process is, and the CLI says whether it has it.
     const cwd = (home === undefined ? undefined : directoryOf(home, id.native)) ?? resumeOptions?.cwd ?? held?.cwd ?? process.cwd();
+    const attachments = zcodeAttachmentsOf(harnessId, "resume", cwd, rawAttachments);
     let session: LiveSession;
     try {
       session = await spawnSession(cwd, launch);
     } catch (error) {
-      for (const watcher of carried) watcher(undefined);
+      carriedHub?.close();
       throw error;
     }
     session.cwd = cwd;
@@ -1509,21 +1679,30 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
       if (persisted !== undefined) session.reportedModel = persisted;
       const asked = resumeOptions?.model ?? persisted ?? options.model;
       const reported = modelRefOf(asRecord(asRecord(resumed.result)["session"])["model"]);
-      // A process that replaces a held one keeps the model and the effort of the session it replaces.
-      session.selection = held !== undefined && resumeOptions?.model === undefined ? held.selection : selectionOf(asked, options.effort, reported);
+      const effectiveEffort = resumeOptions?.effort ?? rememberedEfforts.get(id.native) ?? options.effort;
+      if (resumeOptions?.effort !== undefined) rememberedEfforts.set(id.native, resumeOptions.effort);
+      // A process that replaces a held one keeps the model and the effort of the session it replaces unless overridden.
+      session.selection =
+        held !== undefined && resumeOptions?.model === undefined && resumeOptions?.effort === undefined
+          ? held.selection
+          : selectionOf(asked, effectiveEffort, reported);
+      if (carriedHub !== undefined) {
+        session.hub = carriedHub;
+        carriedHub = undefined;
+      }
       reportModel(session, asked, reported);
       sessions.set(id.native, session);
       await subscribe(session);
-      for (const watcher of carried) session.watch(watcher);
-      carried = [];
     } catch (error) {
       // Only its own entry: another process that took the session on in the meantime is not this one's to drop.
       if (sessions.get(id.native) === session) sessions.delete(id.native);
       await stopSession(session);
-      for (const watcher of carried) watcher(undefined);
+      carriedHub?.close();
       throw error;
     }
-    return text === "" ? undefined : async () => void (await runTurn(session, text));
+    return text === "" && (attachments === undefined || attachments.length === 0)
+      ? undefined
+      : async () => void (await runTurn(session, text, attachments));
   }
 
   // -- the contract ---------------------------------------------------------
@@ -1560,10 +1739,11 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
       const effort = startOptions.effort ?? options.effort;
       const mode = modeOf(startOptions.mode, options.mode, ZCODE_LAUNCH);
       requireLaunch(harnessId, ZCODE_LAUNCH, { model, effort, mode });
+      const cwd = startOptions.cwd ?? process.cwd();
+      const attachments = zcodeAttachmentsOf(harnessId, "start", cwd, startOptions.prompt.attachments);
       const surface = surfaceOf(startOptions.servers, startOptions.tools, startOptions.visible, options.mcp);
       const workflow = dynamicWorkflowOf(startOptions.blocks);
       if (model !== undefined && model !== "") parseModel(harnessId, model);
-      const cwd = startOptions.cwd ?? process.cwd();
 
       const session = await spawnSession(cwd, startOptions);
       session.cwd = cwd;
@@ -1592,6 +1772,7 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
         session.nativeId = native;
         const reported = modelRefOf(snapshot["model"]);
         session.selection = selectionOf(model, effort, reported);
+        if (startOptions.effort !== undefined) rememberedEfforts.set(native, startOptions.effort);
         reportModel(session, model, reported);
         sessions.set(native, session);
         await subscribe(session);
@@ -1613,9 +1794,9 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
       // The session exists once ZCode has named it. The prompt is its first turn, delivered like a
       // send: the start waits for ZCode to accept the turn, never for the turn to end.
       const text = promptText(startOptions.prompt);
-      if (text === "") return { session: id, mode };
+      if (text === "" && (attachments === undefined || attachments.length === 0)) return { session: id, mode };
       try {
-        return { session: id, first: await deliver(session, text), mode };
+        return { session: id, first: await deliver(session, text, attachments), mode };
       } catch (error) {
         if (sessions.get(session.nativeId) === session) sessions.delete(session.nativeId);
         await stopSession(session);
@@ -1636,13 +1817,17 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
     },
 
     async send(id: SessionId, message: string, sendOptions?: SendOptions): Promise<DeliveryReceipt> {
+      validateZcodeAttachments(harnessId, "send", sendOptions?.attachments);
       const session = sessions.get(id.native);
       if (session === undefined) {
         throw new InputNotSent(harnessId, "send", `the session ${id.native} is not held by this control side`);
       }
+      const attachments = zcodeAttachmentsOf(harnessId, "send", session.cwd ?? process.cwd(), sendOptions?.attachments);
       // Only a caller that asks for it is steered into the running turn.
-      if ((session.busy || session.steer !== undefined) && sendOptions?.into === "turn") return steer(session, message);
-      return deliver(session, message);
+      if ((session.busy || session.steer !== undefined) && sendOptions?.into === "turn") {
+        return steer(session, message, attachments);
+      }
+      return deliver(session, message, attachments);
     },
 
     async interrupt(id: SessionId): Promise<void> {
@@ -1685,37 +1870,7 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
     },
 
     life(id: SessionId): AsyncIterable<LifeEvent> {
-      const session = requireSession(id, "life");
-      return {
-        async *[Symbol.asyncIterator](): AsyncGenerator<LifeEvent> {
-          const queue: LifeEvent[] = [];
-          let finished = session.ended;
-          let wake: (() => void) | undefined;
-          const watcher: Watcher = (event) => {
-            if (event === undefined) finished = true;
-            else queue.push(event);
-            wake?.();
-          };
-          session.watch(watcher);
-          try {
-            for (;;) {
-              const event = queue.shift();
-              if (event !== undefined) {
-                yield event;
-              } else if (finished) {
-                return;
-              } else {
-                await new Promise<void>((resolve) => {
-                  wake = resolve;
-                });
-                wake = undefined;
-              }
-            }
-          } finally {
-            session.watchers.delete(watcher);
-          }
-        },
-      };
+      return requireSession(id, "life").hub.stream();
     },
 
     async state(id: SessionId): Promise<SessionState> {

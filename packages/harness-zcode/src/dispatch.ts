@@ -7,7 +7,7 @@
 
 import { assertNever } from "@niwa-labs/core";
 import { turnFailure } from "@niwa-labs/harness";
-import type { TurnFailure } from "@niwa-labs/harness";
+import type { CompactionTrigger, SubagentPhase, TurnFailure, TurnUsage } from "@niwa-labs/harness";
 import { z } from "zod";
 
 import type { Notification, RequestAnswer, RequestMethod, ServerRequest, SessionEvent } from "./protocol/index.ts";
@@ -19,6 +19,37 @@ export interface TurnEnd {
   readonly response: string;
   readonly error?: string;
   readonly failure?: TurnFailure;
+  readonly usage?: TurnUsage;
+}
+
+/** Token and cost accounting reported on one `step-finish` part, keyed by `partId`. */
+export interface ZcodeStepUsage {
+  readonly partId: string;
+  readonly input: number;
+  readonly output: number;
+  readonly thought: number;
+  readonly cachedRead: number;
+  readonly cachedWrite: number;
+  readonly total: number | undefined;
+  readonly costUsd: number;
+}
+
+/** Structured compaction notice extracted from `compaction` or `timeline(context_compaction)` parts. */
+export interface ZcodeCompactionNotice {
+  readonly key: string;
+  readonly trigger: CompactionTrigger;
+  readonly summary?: string;
+  readonly tokensBefore?: number;
+  readonly tokensAfter?: number;
+}
+
+/** Structured subagent lifecycle notice extracted from `part.subagent` events. */
+export interface ZcodeSubagentNotice {
+  readonly childId: string;
+  readonly phase: SubagentPhase;
+  readonly parentCallId?: string;
+  readonly role?: string;
+  readonly status?: string;
 }
 
 const ErrorDetails = z.object({
@@ -151,16 +182,70 @@ export type EventAction =
   /** Nothing: it means nothing to a session's driver. */
   | { readonly do: "ignore" };
 
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nonnegIntOf(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : undefined;
+}
+
+function nonnegNumOf(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function nonEmptyStringOf(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
+}
+
+/** Extract `TurnUsage` from a ZCode `turn.completed` payload when token usage was reported. */
+export function extractZcodeTurnUsage(payload: NotificationSessionEventTurnCompleted["payload"]): TurnUsage | undefined {
+  if (payload === undefined) return undefined;
+  const raw = payload.usage;
+  if (!isPlainRecord(raw)) return undefined;
+  const cache = isPlainRecord(raw["cache"]) ? raw["cache"] : undefined;
+  const input = nonnegIntOf(raw["inputTokens"]) ?? nonnegIntOf(raw["input"]);
+  const output = nonnegIntOf(raw["outputTokens"]) ?? nonnegIntOf(raw["output"]);
+  const cachedRead =
+    nonnegIntOf(raw["cacheReadTokens"]) ??
+    nonnegIntOf(raw["cacheRead"]) ??
+    nonnegIntOf(cache?.["read"]) ??
+    nonnegIntOf(payload.cacheStats?.cacheReadTokens);
+  const cachedWrite =
+    nonnegIntOf(raw["cacheWriteTokens"]) ??
+    nonnegIntOf(raw["cacheWrite"]) ??
+    nonnegIntOf(cache?.["write"]);
+  const thought = nonnegIntOf(raw["reasoningTokens"]) ?? nonnegIntOf(raw["reasoning"]);
+  const total = nonnegIntOf(raw["totalTokens"]) ?? nonnegIntOf(raw["total"]);
+  const costUsd = nonnegNumOf(raw["costUsd"]) ?? nonnegNumOf(raw["cost"]);
+  if (input === undefined && output === undefined && total === undefined) return undefined;
+  return {
+    input: input ?? 0,
+    output: output ?? 0,
+    ...(cachedRead === undefined ? {} : { cachedRead }),
+    ...(cachedWrite === undefined ? {} : { cachedWrite }),
+    ...(thought === undefined ? {} : { thought }),
+    ...(total === undefined ? {} : { total }),
+    ...(costUsd === undefined ? {} : { costUsd: Math.round(costUsd * 1_000_000_000) / 1_000_000_000 }),
+    scope: "turn",
+  };
+}
+
 /** The words a turn that ended in error says: what the server gave as the kind of result. */
-function turnEndOf(resultType: NonNullable<NotificationSessionEventTurnCompleted["payload"]>["resultType"] | undefined, response: string): TurnEnd {
+function turnEndOf(
+  resultType: NonNullable<NotificationSessionEventTurnCompleted["payload"]>["resultType"] | undefined,
+  response: string,
+  usage: TurnUsage | undefined,
+): TurnEnd {
+  const withUsage = usage === undefined ? {} : { usage };
   switch (resultType) {
     // A turn that says nothing of its result ended as turns do.
     case undefined:
     case "success":
-      return { outcome: "completed", response };
+      return { outcome: "completed", response, ...withUsage };
     // A stopped turn is a normal end of ZCode's, reported as a completion.
     case "cancelled":
-      return { outcome: "cancelled", response };
+      return { outcome: "cancelled", response, ...withUsage };
     // The turn ran out of turns, budget or tool calls, or broke while it ran: its words are not an answer.
     case "error_max_budget":
       return {
@@ -168,6 +253,7 @@ function turnEndOf(resultType: NonNullable<NotificationSessionEventTurnCompleted
         response: "",
         error: `the turn ended with ${resultType}`,
         failure: turnFailure("quota", { code: resultType }),
+        ...withUsage,
       };
     case "error_max_turns":
     case "error_during_execution":
@@ -177,10 +263,109 @@ function turnEndOf(resultType: NonNullable<NotificationSessionEventTurnCompleted
         response: "",
         error: `the turn ended with ${resultType}`,
         failure: turnFailure("harness", { code: resultType }),
+        ...withUsage,
       };
     default:
       return assertNever(resultType, "turn result type");
   }
+}
+
+const COMPACTION_DONE_STATUSES = new Set(["completed", "succeeded", "success", "done", "finished"]);
+const SUBAGENT_FINISHED_STATUSES = new Set(["completed", "failed", "cancelled", "canceled", "error", "finished", "stopped"]);
+
+/** Extract step-level token and cost usage from a `part.started` / `part.upserted` `step-finish` event. */
+export function extractZcodeStepUsage(event: SessionEvent): ZcodeStepUsage | undefined {
+  if (event.type !== "part.started" && event.type !== "part.upserted") return undefined;
+  const part = event.payload?.part;
+  if (part?.type !== "step-finish") return undefined;
+  return {
+    partId: part.partId,
+    input: nonnegIntOf(part.tokens.input) ?? 0,
+    output: nonnegIntOf(part.tokens.output) ?? 0,
+    thought: nonnegIntOf(part.tokens.reasoning) ?? 0,
+    cachedRead: nonnegIntOf(part.tokens.cache.read) ?? 0,
+    cachedWrite: nonnegIntOf(part.tokens.cache.write) ?? 0,
+    total: nonnegIntOf(part.tokens.total),
+    costUsd: nonnegNumOf(part.cost) ?? 0,
+  };
+}
+
+/** Extract a completed compaction notice from `compaction` or `timeline(context_compaction)` part events. */
+export function extractZcodeCompaction(event: SessionEvent): ZcodeCompactionNotice | undefined {
+  if (event.type !== "part.started" && event.type !== "part.upserted") return undefined;
+  const part = event.payload?.part;
+  if (part?.type === "compaction") {
+    const meta = isPlainRecord(part.metadata) ? part.metadata : undefined;
+    const summary = nonEmptyStringOf(meta?.["summary"]);
+    const tokensBefore = nonnegIntOf(meta?.["tokensBefore"]) ?? nonnegIntOf(meta?.["preCompactTokenCount"]);
+    const tokensAfter =
+      nonnegIntOf(meta?.["tokensAfter"]) ??
+      nonnegIntOf(meta?.["truePostCompactTokenCount"]) ??
+      nonnegIntOf(meta?.["postCompactTokenCount"]);
+    const trigger: CompactionTrigger = part.reason?.toLowerCase().includes("overflow")
+      ? "overflow"
+      : part.auto
+        ? "auto"
+        : "manual";
+    return {
+      key: part.partId,
+      trigger,
+      ...(summary === undefined ? {} : { summary }),
+      ...(tokensBefore === undefined ? {} : { tokensBefore }),
+      ...(tokensAfter === undefined ? {} : { tokensAfter }),
+    };
+  }
+  if (part?.type === "timeline" && part.timelineType === "context_compaction") {
+    const status = part.status?.trim().toLowerCase();
+    const finished = status === undefined || status === "" || COMPACTION_DONE_STATUSES.has(status);
+    if (!finished) return undefined;
+    const trigger: CompactionTrigger =
+      part.trigger === "manual"
+        ? "manual"
+        : part.trigger === "reactive" ||
+            part.compactReason?.toLowerCase().includes("overflow") ||
+            part.reason?.toLowerCase().includes("overflow")
+          ? "overflow"
+          : "auto";
+    const tokensBefore = nonnegIntOf(part.preCompactTokenCount);
+    const tokensAfter = nonnegIntOf(part.truePostCompactTokenCount) ?? nonnegIntOf(part.postCompactTokenCount);
+    const key = part.operationId !== undefined && part.operationId !== "" ? part.operationId : part.partId;
+    return {
+      key,
+      trigger,
+      ...(tokensBefore === undefined ? {} : { tokensBefore }),
+      ...(tokensAfter === undefined ? {} : { tokensAfter }),
+    };
+  }
+  return undefined;
+}
+
+/** Extract a subagent lifecycle notice from a `part.started` / `part.upserted` `subagent` part event. */
+export function extractZcodeSubagent(event: SessionEvent): ZcodeSubagentNotice | undefined {
+  if (event.type !== "part.started" && event.type !== "part.upserted") return undefined;
+  const part = event.payload?.part;
+  if (part?.type !== "subagent") return undefined;
+  const raw = part as Record<string, unknown>;
+  const rawStatus = nonEmptyStringOf(raw["status"]);
+  const normalizedStatus = rawStatus?.toLowerCase();
+  const phase: SubagentPhase =
+    normalizedStatus !== undefined && SUBAGENT_FINISHED_STATUSES.has(normalizedStatus)
+      ? "finished"
+      : event.type === "part.started"
+        ? "started"
+        : "updated";
+  const childId =
+    nonEmptyStringOf(raw["childSessionId"]) ??
+    nonEmptyStringOf(raw["subagentSessionId"]) ??
+    part.partId;
+  const parentCallId = nonEmptyStringOf(raw["parentCallId"]) ?? nonEmptyStringOf(raw["toolCallId"]);
+  return {
+    childId,
+    phase,
+    ...(parentCallId === undefined ? {} : { parentCallId }),
+    role: part.agent,
+    ...(rawStatus === undefined ? (phase === "started" ? { status: "running" } : {}) : { status: rawStatus }),
+  };
 }
 
 /** What a session event comes to. The event of a subagent is told apart by the caller, which knows the session. */
@@ -188,7 +373,10 @@ export function sessionEventAction(event: SessionEvent): EventAction {
   const sign: EventAction = { do: "activity", detail: event.type };
   switch (event.type) {
     case "turn.completed":
-      return { do: "end-turn", end: turnEndOf(event.payload?.resultType, event.payload?.response ?? "") };
+      return {
+        do: "end-turn",
+        end: turnEndOf(event.payload?.resultType, event.payload?.response ?? "", extractZcodeTurnUsage(event.payload)),
+      };
     case "turn.failed":
       return { do: "end-turn", end: { outcome: "failed", response: "", error: event.payload?.error.message ?? "the turn failed", failure: zcodeTurnFailure(event.payload?.error) } };
     // The server says it no longer waits for a request when it resolves it, by whom or why: that is all niwa sees of a cancel.

@@ -139,35 +139,3 @@ export function announcementIn(line: string): string | undefined {
   }
   return undefined;
 }
-
-/**
- * What stopping a server child works on. One child of each spawn path — the sandbox funnel's, and
- * `Bun.spawn`'s — is adapted to this; the ladder below walks it the same way for both.
- */
-export interface ServerChild {
-  readonly pid: number | undefined;
-  hasExited(): boolean;
-  /** Ends the input: the server exits when its stdin closes. */
-  endInput(): void;
-  /** Signals the child's process group, falling back to the child itself when it leads no group. */
-  signalGroup(signal: NodeJS.Signals): void;
-  waitForExit(timeoutMs: number): Promise<boolean>;
-}
-
-/** Ends the input and lets the child drain, then SIGTERM to the process group, then SIGKILL. */
-export async function stopServer(child: ServerChild, graceMs: number): Promise<void> {
-  const pid = child.pid;
-  if (pid === undefined) return;
-  if (!child.hasExited()) {
-    child.endInput();
-    if (!(await child.waitForExit(graceMs))) {
-      child.signalGroup("SIGTERM");
-      if (!(await child.waitForExit(graceMs))) {
-        child.signalGroup("SIGKILL");
-        await child.waitForExit(graceMs);
-      }
-    }
-  }
-  // What the child started may outlive the leader.
-  child.signalGroup("SIGKILL");
-}

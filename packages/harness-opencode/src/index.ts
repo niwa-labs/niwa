@@ -42,6 +42,7 @@ export const opencodeSides: SideCapabilities = {
     structuredOutput: true,
     launch: OPENCODE_LAUNCH,
     tools: { niwaOnly: true, allow: false },
+    attachments: { image: true, file: true },
   },
 };
 
@@ -62,6 +63,7 @@ export const OPENCODE_CAPABILITIES: KindCapabilities = {
     structuredOutput: VERIFIED,
     launch: { model: VERIFIED, effort: OPENCODE_LAUNCH.effort, modes: OPENCODE_LAUNCH.modes },
     tools: { niwaOnly: ADMITTED, allow: UNSUPPORTED },
+    attachments: { image: ADMITTED, file: ADMITTED },
   },
   insert: NO_INSERT,
 };

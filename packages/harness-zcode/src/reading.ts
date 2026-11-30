@@ -17,7 +17,7 @@
 
 import { existsSync } from "node:fs";
 
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import { z } from "zod";
 
 import { assertNever, optionalJsonOf, timestamp } from "@niwa-labs/core";
@@ -27,6 +27,7 @@ import {
   NOT_SCANNED,
   NativeSessionIdSchema,
   failedCoverage,
+  openReadonlySqlite,
   unavailableCoverage,
 } from "@niwa-labs/harness";
 import type {
@@ -91,14 +92,7 @@ function compare(a: Position, b: Position): number {
 
 /** The database, read-only: no write lock is ever taken, and a short wait rides out a checkpoint. */
 function open(path: string): Database {
-  const db = new Database(path, { readonly: true });
-  try {
-    db.run("pragma busy_timeout = 250");
-  } catch (error) {
-    db.close();
-    throw error;
-  }
-  return db;
+  return openReadonlySqlite(path);
 }
 
 interface Row {

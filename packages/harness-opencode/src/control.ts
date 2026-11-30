@@ -17,10 +17,12 @@
 
 import { randomBytes } from "node:crypto";
 import { mkdir } from "node:fs/promises";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 import { z } from "zod";
 import { ClientError, OpenCode } from "@opencode/client";
-import type { SessionGetOutput } from "@opencode/client";
+import type { ModelInfo, SessionGetOutput, SessionPromptInput, TokenUsageInfo } from "@opencode/client";
 
 import { assertNever, timestamp } from "@niwa-labs/core";
 import type { Answer, Question } from "@niwa-labs/core";
@@ -28,13 +30,15 @@ import {
   DEFAULT_TURN_TIMEOUT_MS,
   HarnessIdSchema,
   InputNotSent,
+  LifeEventHub,
+  SystemAppendStore,
   inputFailure,
-  ProtocolNameSchema,
   AskAnswerValidationError,
   Unavailable,
   Unsupported,
   modeOf,
   modelName,
+  requireAttachments,
   requireLaunch,
   requireTools,
   sessionId as makeSessionId,
@@ -47,10 +51,12 @@ import type {
   DeliveryReceipt,
   Dispatch,
   HarnessId,
+  HarnessModel,
   LaunchCapabilities,
   LifeEvent,
   McpServerSpec,
   Prompt,
+  PromptAttachment,
   ResumeOptions,
   ReverseHandler,
   SendOptions,
@@ -61,9 +67,10 @@ import type {
   StartOptions,
   StartedSession,
   ToolsMode,
+  TurnUsage,
   VisibleActions,
 } from "@niwa-labs/harness";
-import { BoxSpecSchema, LIVE_PROCESS_REFUSAL, sandboxOf, spawnAgent } from "@niwa-labs/sandbox";
+import { BoxSpecSchema, LIVE_PROCESS_REFUSAL, sandboxOf, signalProcessGroup, spawnAgent, stopProcessGroup } from "@niwa-labs/sandbox";
 import type { AgentProcess, BoxRequest } from "@niwa-labs/sandbox";
 
 import { boxedEnvironment, matchesListener, writesRuntime } from "./box.ts";
@@ -91,10 +98,8 @@ import {
   authOf,
   installationEnvOf,
   sessionStorageIssueOf,
-  stopServer,
   storageEnvOf,
 } from "./server.ts";
-import type { ServerChild } from "./server.ts";
 
 /** Reasoning effort variants supported by OpenCode v2 (`@opencode/ai` `ReasoningEfforts`). */
 export const OPENCODE_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
@@ -163,18 +168,129 @@ const STDERR_TAIL_CHARS = 2000;
 const REQUIRED_MAJOR = 2;
 /** API-managed instruction entry key (`api/niwa-system`) used for native `systemAppend`. */
 const SYSTEM_APPEND_KEY = "niwa-system";
+const OPENCODE_ATTACHMENTS = { image: true, file: true } as const;
 
-/** How many turn signs are kept for the first watcher of a session. */
-const UNWATCHED_LIMIT = 64;
-
-/** A watcher gets events, then `undefined` once when the child is gone. */
-type Watcher = (event: LifeEvent | undefined) => void;
+type OpenCodePromptFiles = NonNullable<SessionPromptInput["files"]>;
 
 /** A turn that waits for the running one; an ask also waits for its answer. */
 interface QueuedTurn {
   readonly turn: number;
   readonly text: string;
+  readonly files?: OpenCodePromptFiles;
   readonly ask?: { resolve: (end: string) => void; reject: (error: unknown) => void };
+}
+
+interface OpenCodeUsageAccumulator {
+  input: number;
+  output: number;
+  cachedRead: number;
+  cachedWrite: number;
+  thought: number;
+  costUsd: number;
+}
+
+function nonnegInt(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0;
+}
+
+function roundUsd(value: number): number {
+  return Math.round(value * 1_000_000_000) / 1_000_000_000;
+}
+
+function accumulateOpenCodeUsage(
+  current: OpenCodeUsageAccumulator | undefined,
+  tokens: TokenUsageInfo,
+  cost: number,
+): OpenCodeUsageAccumulator {
+  const acc = current ?? { input: 0, output: 0, cachedRead: 0, cachedWrite: 0, thought: 0, costUsd: 0 };
+  acc.input += nonnegInt(tokens.input);
+  acc.output += nonnegInt(tokens.output);
+  acc.cachedRead += nonnegInt(tokens.cache.read);
+  acc.cachedWrite += nonnegInt(tokens.cache.write);
+  acc.thought += nonnegInt(tokens.reasoning);
+  if (Number.isFinite(cost) && cost >= 0) acc.costUsd = roundUsd(acc.costUsd + cost);
+  return acc;
+}
+
+function toOpenCodeTurnUsage(
+  acc: OpenCodeUsageAccumulator,
+  scope: "turn" | "cumulative",
+  model: string | undefined,
+): TurnUsage {
+  const total = acc.input + acc.output + acc.cachedRead + acc.cachedWrite + acc.thought;
+  return {
+    input: acc.input,
+    output: acc.output,
+    cachedRead: acc.cachedRead,
+    cachedWrite: acc.cachedWrite,
+    ...(acc.thought > 0 ? { thought: acc.thought } : {}),
+    total,
+    costUsd: acc.costUsd,
+    ...(model !== undefined && model !== "" ? { model: modelName(model) } : {}),
+    scope,
+  };
+}
+
+function validateOpenCodeAttachments(
+  harness: HarnessId,
+  ability: "start" | "resume" | "send",
+  attachments: readonly PromptAttachment[] | undefined,
+): void {
+  requireAttachments(harness, ability, OPENCODE_ATTACHMENTS, attachments);
+  for (const attachment of attachments ?? []) {
+    if ("artifact" in attachment.source) {
+      throw new Unsupported(harness, "control", ability, "artifact attachments must be resolved to path or base64 before delivery");
+    }
+  }
+}
+
+function opencodeFilesOf(
+  harness: HarnessId,
+  ability: "start" | "resume" | "send",
+  cwd: string,
+  attachments: readonly PromptAttachment[] | undefined,
+): OpenCodePromptFiles | undefined {
+  validateOpenCodeAttachments(harness, ability, attachments);
+  if (attachments === undefined || attachments.length === 0) return undefined;
+  return attachments.map((attachment) => {
+    if ("path" in attachment.source) {
+      const uri = pathToFileURL(resolve(cwd, attachment.source.path)).href;
+      return {
+        uri,
+        source: { type: "uri" as const, uri },
+        ...(attachment.name === undefined ? {} : { name: attachment.name }),
+      };
+    }
+    if ("base64" in attachment.source) {
+      return {
+        uri: `data:${attachment.source.mime};base64,${attachment.source.base64}`,
+        source: { type: "inline" as const },
+        ...(attachment.name === undefined ? {} : { name: attachment.name }),
+      };
+    }
+    throw new Unsupported(harness, "control", ability, "artifact attachments must be resolved to path or base64 before delivery");
+  });
+}
+
+function mapOpenCodeModels(
+  models: readonly ModelInfo[],
+  defaultModel: { readonly providerID: string; readonly id: string } | null | undefined,
+): HarnessModel[] {
+  const out: HarnessModel[] = [];
+  for (const model of models) {
+    if (!model.enabled) continue;
+    const id = `${model.providerID}/${model.id}`;
+    const isDefault = defaultModel != null && defaultModel.providerID === model.providerID && defaultModel.id === model.id;
+    out.push({
+      id,
+      ...(model.name !== "" ? { name: model.name } : {}),
+      provider: model.providerID,
+      ...(Number.isFinite(model.limit.context) && model.limit.context > 0 ? { contextWindow: Math.round(model.limit.context) } : {}),
+      reasoning: model.variants.length > 0,
+      ...(isDefault ? { default: true } : {}),
+    });
+  }
+  return out;
 }
 
 interface TurnWait {
@@ -290,6 +406,10 @@ class LiveSession {
   answer = "";
   /** The assistant messages the running turn's steps named, to read the answer back by. */
   turnMessages: string[] = [];
+  /** Per-step token/cost usage accumulated during the active turn (`session.step.ended`). */
+  turnStepUsage: OpenCodeUsageAccumulator | undefined;
+  /** Latest cumulative session usage observed during the active turn (`session.usage.updated`). */
+  turnCumulativeUsage: OpenCodeUsageAccumulator | undefined;
   /** Ends the event stream of the session. */
   readonly events = new AbortController();
   /** The names of the session's tool calls, learned from the events that name them. */
@@ -301,35 +421,16 @@ class LiveSession {
     };
   })();
 
-  private watchers = new Set<Watcher>();
-  /** The turn signs before anyone watched: the first watcher is given them, after it nothing is kept. */
-  private unwatched: LifeEvent[] | undefined = [];
+  hub = new LifeEventHub();
   private readonly turnWaiters: Array<(end: TurnOutcome | undefined) => void> = [];
 
   constructor(readonly child: AgentProcess, readonly boxedPipe: boolean) {}
 
-  watch(watcher: Watcher): () => void {
-    const watchers = this.watchers;
-    this.replay(watcher);
-    watchers.add(watcher);
-    return () => void watchers.delete(watcher);
-  }
-
-  takeWatchers(): Set<Watcher> {
-    const watchers = this.watchers;
-    this.watchers = new Set();
-    return watchers;
-  }
-
-  attachWatchers(watchers: Set<Watcher>): void {
-    this.watchers = watchers;
-    for (const watcher of watchers) this.replay(watcher);
-  }
-
-  private replay(watcher: Watcher): void {
-    const missed = this.unwatched ?? [];
-    this.unwatched = undefined;
-    for (const event of missed) watcher(event);
+  detachHub(): LifeEventHub {
+    const carried = this.hub;
+    this.hub = new LifeEventHub();
+    this.hub.close();
+    return carried;
   }
 
   /** The server settled this request independently of the reverse handler. */
@@ -359,17 +460,7 @@ class LiveSession {
   }
 
   emit(event: LifeEvent): void {
-    if (this.unwatched !== undefined && event.kind !== "activity") {
-      this.unwatched.push(event);
-      if (this.unwatched.length > UNWATCHED_LIMIT) this.unwatched.shift();
-    }
-    for (const watcher of [...this.watchers]) {
-      try {
-        watcher(event);
-      } catch {
-        // A broken watcher must not break the session.
-      }
-    }
+    this.hub.emit(event);
   }
 
   expectTurn(timeoutMs: number): TurnWait {
@@ -416,7 +507,7 @@ class LiveSession {
       this.emit({ kind: "activity", at: Date.now(), detail: `${lost} queued message(s) were never delivered: the session ended` });
     }
     this.settleTurn(undefined);
-    for (const watcher of [...this.watchers]) watcher(undefined);
+    this.hub.close();
   }
 }
 
@@ -436,6 +527,7 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
   /** The sessions by id; `owned` also holds those still starting. */
   const sessions = new Map<string, LiveSession>();
   const owned = new Set<LiveSession>();
+  const systemAppends = new SystemAppendStore();
   /** The launches under way: a process that is being born is not yet in `owned`. */
   const launching = new Set<Promise<unknown>>();
   /** The resumes under way, by session: the last of those waiting for the session's turn at it. */
@@ -581,13 +673,27 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
     // events are its own, and an event that names another session is not ours even so.
     const native = sessionOf(ev);
     if (native !== undefined && session.nativeId !== "" && native !== session.nativeId) return;
-    // The answer texts are collected before the mapping: the map is about what an event means,
-    // and the text of an ended text is the turn's answer, not a sign of life.
-    if (ev.type === "session.text.ended" && (native === undefined || native === session.nativeId)) {
+    // The answer texts, step messages, usage, and compaction lifecycle are collected before the mapping.
+    const ours = native === undefined || native === session.nativeId;
+    if (ours && ev.type === "session.text.ended") {
       if (ev.data.text.trim() !== "") session.answer = ev.data.text;
     }
-    if (ev.type === "session.step.started" && (native === undefined || native === session.nativeId)) {
+    if (ours && ev.type === "session.step.started") {
       session.turnMessages.push(ev.data.assistantMessageID);
+    }
+    if (ours && ev.type === "session.step.ended") {
+      session.turnStepUsage = accumulateOpenCodeUsage(session.turnStepUsage, ev.data.tokens, ev.data.cost);
+    }
+    if (ours && ev.type === "session.usage.updated") {
+      session.turnCumulativeUsage = accumulateOpenCodeUsage(undefined, ev.data.tokens, ev.data.cost);
+    }
+    if (ours && ev.type === "session.compaction.ended") {
+      session.emit({
+        kind: "compacted",
+        at: Date.now(),
+        trigger: ev.data.reason,
+        ...(ev.data.text !== "" ? { summary: ev.data.text } : {}),
+      });
     }
     const action = eventAction(ev, session.tools);
     switch (action.do) {
@@ -603,6 +709,8 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
           session.began = true;
           session.answer = "";
           session.turnMessages = [];
+          session.turnStepUsage = undefined;
+          session.turnCumulativeUsage = undefined;
           session.emit({ kind: "turn-started", turn: session.turn, at: Date.now() });
         }
         return;
@@ -749,16 +857,26 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
     if (end.error !== undefined) session.emit({ kind: "activity", at, detail: end.error });
     const result = { ...end, response: session.answer, messages: session.turnMessages };
     const stderr = end.outcome === "failed" ? session.stderrTail.trim() : "";
+    const activeModel = session.reportedModel ?? session.pinnedModel;
+    const usage =
+      session.turnStepUsage !== undefined
+        ? toOpenCodeTurnUsage(session.turnStepUsage, "turn", activeModel)
+        : session.turnCumulativeUsage !== undefined
+          ? toOpenCodeTurnUsage(session.turnCumulativeUsage, "cumulative", activeModel)
+          : undefined;
     session.emit({
       kind: "turn-ended", turn: session.turn, at, outcome: end.outcome, answer: result.response,
       ...(end.outcome === "failed" && end.error !== undefined ? { diagnostic: end.error } : {}),
       ...(end.outcome === "failed" && end.failure !== undefined ? { failure: end.failure } : {}),
+      ...(usage === undefined ? {} : { usage }),
       ...(stderr === "" ? {} : { stderr }),
       ...(result.messages.length === 0 ? {} : { readAnswer: () => readTurnAnswer(session, result) }),
     });
     session.settleTurn(result);
     session.answer = "";
     session.turnMessages = [];
+    session.turnStepUsage = undefined;
+    session.turnCumulativeUsage = undefined;
     // A message that waited for this turn becomes a turn of its own.
     drainQueue(session);
   }
@@ -767,46 +885,6 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
 
   function hasExited(session: LiveSession): boolean {
     return session.child.exitCode !== null || session.child.signalCode !== null;
-  }
-
-  function signalGroup(session: LiveSession, signal: NodeJS.Signals): void {
-    const pid = session.child.pid;
-    if (pid === undefined) return;
-    try {
-      process.kill(-pid, signal);
-    } catch {
-      try {
-        session.child.kill(signal);
-      } catch {
-        // Already gone.
-      }
-    }
-  }
-
-  function waitForExit(session: LiveSession, timeoutMs: number): Promise<boolean> {
-    if (hasExited(session)) return Promise.resolve(true);
-    return new Promise<boolean>((resolve) => {
-      const onClose = (): void => {
-        clearTimeout(timer);
-        resolve(true);
-      };
-      const timer = setTimeout(() => {
-        session.child.off("close", onClose);
-        resolve(false);
-      }, timeoutMs);
-      session.child.once("close", onClose);
-    });
-  }
-
-  /** The session's child as the shared stop ladder sees it (`server.ts`). */
-  function serverChildOf(session: LiveSession): ServerChild {
-    return {
-      pid: session.child.pid,
-      hasExited: () => hasExited(session),
-      endInput: () => session.child.stdin?.end(),
-      signalGroup: (signal) => signalGroup(session, signal),
-      waitForExit: (timeoutMs) => waitForExit(session, timeoutMs),
-    };
   }
 
   /** Ends the input and lets the child drain, then SIGTERM to the process group, then SIGKILL. */
@@ -832,7 +910,7 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
         turn.cancel();
       }
     }
-    await stopServer(serverChildOf(session), stopGraceMs);
+    await stopProcessGroup(session.child, { graceMs: stopGraceMs, closeStdin: true });
   }
 
   function failSession(session: LiveSession, reason: string): void {
@@ -959,7 +1037,7 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
     });
     child.on("close", (code, signal) => {
       owned.delete(session);
-      signalGroup(session, "SIGKILL");
+      signalProcessGroup(child, "SIGKILL");
       const why = session.stopping ? "the session was stopped" : `the server process exited (${code ?? signal}): ${session.stderrTail.trim()}`;
       refuseReady?.(why);
       session.end(session.stopping ? undefined : why);
@@ -1011,7 +1089,12 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
    * Ask the server to take a message as a turn. The wait for the turn's end is registered before
    * the call is made, so a turn that ends in the same breath as its admission is not missed.
    */
-  async function startTurn(session: LiveSession, text: string, turn = ++session.assigned): Promise<{ turn: number; wait: TurnWait }> {
+  async function startTurn(
+    session: LiveSession,
+    text: string,
+    turn = ++session.assigned,
+    files?: OpenCodePromptFiles,
+  ): Promise<{ turn: number; wait: TurnWait }> {
     if (session.busy || session.interrupting) throw new InputNotSent(harnessId, "send", "a turn is running or being interrupted");
     if (session.client === undefined || session.ended || session.stopping) {
       throw new InputNotSent(harnessId, "send", session.failure ?? "the session's server is not running");
@@ -1021,6 +1104,8 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
     session.began = false;
     session.answer = "";
     session.turnMessages = [];
+    session.turnStepUsage = undefined;
+    session.turnCumulativeUsage = undefined;
     const wait = session.expectTurn(turnTimeoutMs);
     void wait.done.then((end) => {
       if (end !== undefined || session.ended || session.stopping || session.turn !== turn || !session.busy) return;
@@ -1028,7 +1113,15 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
       failSession(session, `turn ${turn} did not report its end within ${turnTimeoutMs} ms`);
     });
     try {
-      await session.client.session.prompt({ sessionID: session.nativeId, text, delivery: "queue" }, callOptions(session));
+      await session.client.session.prompt(
+        {
+          sessionID: session.nativeId,
+          text,
+          ...(files !== undefined && files.length > 0 ? { files } : {}),
+          delivery: "queue",
+        },
+        callOptions(session),
+      );
     } catch (error) {
       const failure = dispatchOf(error);
       if (failure.dispatch !== "uncertain") {
@@ -1087,7 +1180,7 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
     if (session.busy || session.interrupting || session.ended || session.stopping) return;
     const next = session.queue.shift();
     if (next === undefined) return;
-    void startTurn(session, next.text, next.turn)
+    void startTurn(session, next.text, next.turn, next.files)
       .then(({ wait }) => {
         if (next.ask !== undefined) return turnAnswer(session, wait).then(next.ask.resolve, next.ask.reject);
       })
@@ -1100,24 +1193,24 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
   }
 
   /** Deliver a message the way a send does and say what became of it; nothing waits for the turn to end. */
-  async function deliver(session: LiveSession, message: string): Promise<DeliveryReceipt> {
+  async function deliver(session: LiveSession, message: string, files?: OpenCodePromptFiles): Promise<DeliveryReceipt> {
     const at = Date.now();
     if (session.stopping) throw new InputNotSent(harnessId, "send", session.failure ?? "the session's server is stopping");
     if (session.busy || session.interrupting) {
       const turn = ++session.assigned;
-      session.queue.push({ turn, text: message });
+      session.queue.push({ turn, text: message, ...(files === undefined ? {} : { files }) });
       return { status: "queued", turn, at };
     }
-    const { turn } = await startTurn(session, message);
+    const { turn } = await startTurn(session, message, ++session.assigned, files);
     return { status: "started", turn, at };
   }
 
   /** Put a message into the turn that runs, as a steer; a session that runs nothing starts a turn of it. */
-  async function steer(session: LiveSession, message: string): Promise<DeliveryReceipt> {
+  async function steer(session: LiveSession, message: string, files?: OpenCodePromptFiles): Promise<DeliveryReceipt> {
     const at = Date.now();
     if (session.interrupting) throw new InputNotSent(harnessId, "send", "the running turn is being interrupted");
     if (!session.busy) {
-      const { turn } = await startTurn(session, message);
+      const { turn } = await startTurn(session, message, ++session.assigned, files);
       return { status: "started", turn, at };
     }
     if (session.client === undefined || session.stopping) {
@@ -1125,7 +1218,15 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
     }
     const turn = session.turn;
     try {
-      await session.client.session.prompt({ sessionID: session.nativeId, text: message, delivery: "steer" }, callOptions(session));
+      await session.client.session.prompt(
+        {
+          sessionID: session.nativeId,
+          text: message,
+          ...(files !== undefined && files.length > 0 ? { files } : {}),
+          delivery: "steer",
+        },
+        callOptions(session),
+      );
     } catch (error) {
       const failure = dispatchOf(error);
       throw inputFailure(harnessId, "send", failure.dispatch, failure.detail);
@@ -1219,9 +1320,42 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
     }
   }
 
-  async function resumeTurn(session: LiveSession, text: string): Promise<void> {
-    const { wait } = await startTurn(session, text);
+  async function resumeTurn(session: LiveSession, text: string, files?: OpenCodePromptFiles): Promise<void> {
+    const { wait } = await startTurn(session, text, ++session.assigned, files);
     await finishTurn(session, wait, "resume");
+  }
+
+  /** Apply `ResumeOptions.effort` on cold resume via `session.switchModel` when it differs from persisted variant. */
+  async function syncColdResumeEffort(
+    session: LiveSession,
+    found: SessionGetOutput,
+    cwd: string,
+    requestedModel: string | undefined,
+    effort: string | undefined,
+  ): Promise<void> {
+    if (effort === undefined || effort === "") return;
+    if (found.model?.variant === effort) return;
+    let target: { providerID: string; id: string } | undefined =
+      requestedModel !== undefined && requestedModel !== ""
+        ? parseModel(harnessId, requestedModel)
+        : found.model !== undefined
+          ? { providerID: found.model.providerID, id: found.model.id }
+          : undefined;
+    if (target === undefined) {
+      const defaultModel = await call(session, "resume", (opts) =>
+        session.client!.model.default({ location: { directory: cwd } }, opts),
+      );
+      if (defaultModel.data == null) {
+        throw unavailable("resume", `effort "${effort}" requires a model, and the server has no default model configured`);
+      }
+      target = { providerID: defaultModel.data.providerID, id: defaultModel.data.id };
+    }
+    await call(session, "resume", (opts) =>
+      session.client!.session.switchModel(
+        { sessionID: found.id, model: { providerID: target.providerID, id: target.id, variant: effort } },
+        opts,
+      ),
+    );
   }
 
   /**
@@ -1234,10 +1368,15 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
     mode: OpenCodeMode | undefined,
   ): Promise<(() => Promise<void>) | undefined> {
     const text = resumeOptions?.prompt === undefined ? "" : promptText(resumeOptions.prompt);
+    const rawAttachments = resumeOptions?.prompt?.attachments;
     const storageIssue = sessionStorageIssueOf(storageEnv, resumeOptions?.env, options.home);
     if (storageIssue !== undefined) throw unavailable("resume", storageIssue);
+    if (resumeOptions?.effort !== undefined) {
+      requireLaunch(harnessId, OPENCODE_LAUNCH, { effort: resumeOptions.effort });
+    }
     requireNoDisabledTools(resumeOptions?.visible, "resume");
     requireTools(harnessId, TOOLS, resumeOptions?.tools);
+    validateOpenCodeAttachments(harnessId, "resume", rawAttachments);
     // A held session continues in its own child: a second child would be a second writer.
     const held = sessions.get(id.native);
     const launch: Launch = {
@@ -1245,12 +1384,10 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
       box: resumeOptions?.box ?? held?.launch.box,
       servers: resumeOptions?.servers ?? held?.launch.servers,
     };
-    let carried: Set<Watcher> | undefined;
+    let carriedHub: LifeEventHub | undefined;
     if (held !== undefined && !held.ended && !held.stopping) {
       if (resumeOptions?.box !== undefined) throw new Unsupported(harnessId, "control", "resume", LIVE_PROCESS_REFUSAL);
-      if (resumeOptions?.systemAppend !== undefined && resumeOptions.systemAppend.length > 0) {
-        throw new Unsupported(harnessId, "control", "resume", "cannot change systemAppend on a running OpenCode session");
-      }
+      systemAppends.assertLiveUnchanged(harnessId, resumeOptions === undefined ? undefined : { ...resumeOptions, nativeId: id.native });
       if (resumeOptions?.tools !== undefined && (resumeOptions.tools === "niwa-only") !== (held.toolsMode === "niwa-only")) {
         throw new Unsupported(harnessId, "control", "resume", "cannot change tools mode on a running OpenCode session");
       }
@@ -1267,26 +1404,27 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
       if (!changed) {
         // The resume is accepted: its caller names where the reverse requests go from now on.
         if (resumeOptions?.reverse !== undefined) held.reverse = resumeOptions.reverse;
-        if (text === "") return undefined;
+        const files = opencodeFilesOf(harnessId, "resume", held.cwd ?? process.cwd(), rawAttachments);
+        if (text === "" && (files === undefined || files.length === 0)) return undefined;
         // The prompt of a resume waits behind a running turn, as a send does; it is not an error.
         if (held.busy || held.interrupting) {
-          held.queue.push({ turn: ++held.assigned, text });
+          held.queue.push({ turn: ++held.assigned, text, ...(files === undefined ? {} : { files }) });
           return undefined;
         }
-        return async () => resumeTurn(held, text);
+        return async () => resumeTurn(held, text, files);
       }
       if (held.busy || held.interrupting) {
         throw unavailable("resume", "a turn is running: the servers of the session change only when it is idle");
       }
       // The watchers follow the session, not the process: they are handed to the new one.
-      carried = held.takeWatchers();
+      carriedHub = held.detachHub();
       await stopSession(held);
     } else if (held !== undefined) {
       // An ended event stream can leave its process alive until the stop ladder finishes.
       await stopSession(held);
     }
     if (held !== undefined && !hasExited(held)) {
-      carried?.forEach((watcher) => watcher(undefined));
+      carriedHub?.close();
       throw unavailable("resume", "the previous OpenCode server did not stop");
     }
 
@@ -1294,11 +1432,12 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
     // remembers; the session's own directory stays what its record says, and opencode keeps the
     // session working there — the child's directory is only where the server itself sits.
     const cwd = resumeOptions?.cwd ?? launch.box?.spec.cwd ?? held?.cwd ?? process.cwd();
+    const files = opencodeFilesOf(harnessId, "resume", cwd, rawAttachments);
     let session: LiveSession;
     try {
       session = await spawnSession(cwd, launch, "resume");
     } catch (error) {
-      carried?.forEach((watcher) => watcher(undefined));
+      carriedHub?.close();
       throw error;
     }
     session.cwd = cwd;
@@ -1312,26 +1451,34 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
       // state directory of the installation, which the child was pointed at by its environment.
       const found = await readSession(session, id.native);
       checkResumeOptions(found, mode, resumeOptions?.model, resumeOptions?.tools, launch.servers);
+      await syncColdResumeEffort(session, found, cwd, resumeOptions?.model, resumeOptions?.effort);
       session.toolsMode = resumeOptions?.tools ?? (isNiwaOnlyPermissions(found.permissions) ? "niwa-only" : undefined);
-      const explicitClear =
-        resumeOptions !== undefined &&
-        Object.hasOwn(resumeOptions, "systemAppend") &&
-        (resumeOptions.systemAppend === undefined || resumeOptions.systemAppend === "");
-      await syncSystemAppend(session, "resume", id.native, resumeOptions?.systemAppend, explicitClear);
+      const hasExplicitSystemAppend = resumeOptions !== undefined && Object.hasOwn(resumeOptions, "systemAppend");
+      const resolvedSystemAppend = systemAppends.resolveColdResume(id.native, resumeOptions);
+      if (hasExplicitSystemAppend) systemAppends.remember(id.native, resolvedSystemAppend);
+      await syncSystemAppend(
+        session,
+        "resume",
+        id.native,
+        resolvedSystemAppend,
+        hasExplicitSystemAppend && resolvedSystemAppend === undefined,
+      );
       session.nativeId = id.native;
       await subscribe(session);
       if (session.ended || session.stopping) throw unavailable("resume", session.failure ?? "the session's server stopped during resume");
+      if (carriedHub !== undefined) {
+        session.hub = carriedHub;
+        carriedHub = undefined;
+      }
       sessions.set(id.native, session);
-      if (carried !== undefined) session.attachWatchers(carried);
-      carried = undefined;
     } catch (error) {
       // Only its own entry: another process that took the session on in the meantime is not this one's to drop.
       if (sessions.get(id.native) === session) sessions.delete(id.native);
       await stopSession(session);
-      carried?.forEach((watcher) => watcher(undefined));
+      carriedHub?.close();
       throw error;
     }
-    return text === "" ? undefined : async () => resumeTurn(session, text);
+    return text === "" && (files === undefined || files.length === 0) ? undefined : async () => resumeTurn(session, text, files);
   }
 
   // -- the contract ---------------------------------------------------------
@@ -1352,9 +1499,10 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
       requireLaunch(harnessId, OPENCODE_LAUNCH, { model, mode, effort });
       requireTools(harnessId, TOOLS, startOptions.tools);
       requireNoDisabledTools(startOptions.visible, "start");
+      const cwd = startOptions.cwd ?? startOptions.box?.spec.cwd ?? process.cwd();
+      const files = opencodeFilesOf(harnessId, "start", cwd, startOptions.prompt.attachments);
       const expectedPermissions = sessionPermissions(harnessId, "start", mode, startOptions.tools, startOptions.servers);
       const selection = model === undefined || model === "" ? undefined : parseModel(harnessId, model);
-      const cwd = startOptions.cwd ?? startOptions.box?.spec.cwd ?? process.cwd();
 
       const session = await spawnSession(cwd, startOptions, "start");
       session.cwd = cwd;
@@ -1394,7 +1542,8 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
         if (effort !== undefined && created.model?.variant !== effort) {
           throw unavailable("start", `the server did not confirm effort variant "${effort}" for this session`);
         }
-        await syncSystemAppend(session, "start", created.id, startOptions.systemAppend, false);
+        const systemAppend = systemAppends.remember(created.id, startOptions.systemAppend);
+        await syncSystemAppend(session, "start", created.id, systemAppend, false);
         session.nativeId = created.id;
         // The subscription is up before the first prompt is admitted: without it no turn of the
         // session can be seen to end.
@@ -1419,9 +1568,9 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
       // The session exists once the server has named it. The prompt is its first turn, delivered
       // like a send: the start waits for the server to take the turn, never for the turn to end.
       const text = promptText(startOptions.prompt);
-      if (text === "") return { session: id, mode };
+      if (text === "" && (files === undefined || files.length === 0)) return { session: id, mode };
       try {
-        return { session: id, first: await deliver(session, text), mode };
+        return { session: id, first: await deliver(session, text, files), mode };
       } catch (error) {
         if (sessions.get(session.nativeId) === session) sessions.delete(session.nativeId);
         await stopSession(session);
@@ -1454,13 +1603,15 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
     },
 
     async send(id: SessionId, message: string, sendOptions?: SendOptions): Promise<DeliveryReceipt> {
+      validateOpenCodeAttachments(harnessId, "send", sendOptions?.attachments);
       const session = sessions.get(id.native);
       if (session === undefined) {
         throw new InputNotSent(harnessId, "send", `the session ${id.native} is not held by this control side`);
       }
+      const files = opencodeFilesOf(harnessId, "send", session.cwd ?? process.cwd(), sendOptions?.attachments);
       // Only a caller that asks for it is steered into the running turn.
-      if (sendOptions?.into === "turn") return steer(session, message);
-      return deliver(session, message);
+      if (sendOptions?.into === "turn") return steer(session, message, files);
+      return deliver(session, message, files);
     },
 
     async interrupt(id: SessionId): Promise<void> {
@@ -1515,37 +1666,7 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
     },
 
     life(id: SessionId): AsyncIterable<LifeEvent> {
-      const session = requireSession(id, "life");
-      return {
-        async *[Symbol.asyncIterator](): AsyncGenerator<LifeEvent> {
-          const queue: LifeEvent[] = [];
-          let finished = session.ended;
-          let wake: (() => void) | undefined;
-          const watcher: Watcher = (event) => {
-            if (event === undefined) finished = true;
-            else queue.push(event);
-            wake?.();
-          };
-          const unwatch = session.watch(watcher);
-          try {
-            for (;;) {
-              const event = queue.shift();
-              if (event !== undefined) {
-                yield event;
-              } else if (finished) {
-                return;
-              } else {
-                await new Promise<void>((resolve) => {
-                  wake = resolve;
-                });
-                wake = undefined;
-              }
-            }
-          } finally {
-            unwatch();
-          }
-        },
-      };
+      return requireSession(id, "life").hub.stream();
     },
 
     async state(id: SessionId): Promise<SessionState> {
@@ -1553,6 +1674,30 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
       // A session not held, or whose child is gone, proves nothing about now.
       if (session === undefined || session.ended || session.stopping) return "unknown";
       return session.busy ? "running" : "idle";
+    },
+
+    async listModels(): Promise<readonly HarnessModel[]> {
+      if (disposed) throw unavailable("listModels", "the control side is disposed");
+      const live = [...sessions.values()].find((s) => !s.ended && !s.stopping && s.client !== undefined);
+      const query = async (session: LiveSession, cwd: string): Promise<readonly HarnessModel[]> => {
+        const listed = await call(session, "listModels", (opts) =>
+          session.client!.model.list({ location: { directory: cwd } }, opts),
+        );
+        const def = await call(session, "listModels", (opts) =>
+          session.client!.model.default({ location: { directory: cwd } }, opts),
+        ).catch(() => undefined);
+        return mapOpenCodeModels(listed.data, def?.data);
+      };
+      if (live !== undefined) {
+        return query(live, live.cwd ?? process.cwd());
+      }
+      const cwd = process.cwd();
+      const ephemeral = await spawnSession(cwd, { env: undefined, box: undefined, servers: undefined }, "start");
+      try {
+        return await query(ephemeral, cwd);
+      } finally {
+        await stopSession(ephemeral);
+      }
     },
 
     /** The release the shared contract names: stops this session's process and no other. */
@@ -1573,6 +1718,7 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
     async dispose(): Promise<void> {
       disposed = true;
       sessions.clear();
+      systemAppends.clear();
       await Promise.all([...owned].map((session) => stopSession(session)));
       // A launch that is still under way stops its own child when it finds the control side disposed.
       await Promise.allSettled([...launching]);

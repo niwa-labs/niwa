@@ -49,6 +49,7 @@ export const piSides: SideCapabilities = {
     structuredOutput: false,
     launch: PI_LAUNCH,
     tools: { niwaOnly: true, allow: true },
+    attachments: { image: true, file: false },
   },
 };
 
@@ -68,6 +69,7 @@ export const PI_CAPABILITIES: KindCapabilities = {
     structuredOutput: UNSUPPORTED,
     launch: { model: VERIFIED, effort: PI_LAUNCH.effort, modes: PI_LAUNCH.modes },
     tools: { niwaOnly: VERIFIED, allow: VERIFIED },
+    attachments: { image: ADMITTED, file: UNSUPPORTED },
   },
   // The insert is a file in pi's extensions directory. A pi opened by hand that loads it and reports to the
   // host is proved live (`manualOpen`), and so is the report of a session's end (`end`); a compaction needs a model
