@@ -57,6 +57,7 @@ import {
 import { mcode, mcodeKind, mcodeSides } from "@niwa-labs/harness-mcode";
 import { ncode, ncodeKind, ncodeSides } from "@niwa-labs/harness-ncode";
 import { CODEX_HARNESS, codex, codexKind, codexSides, writeCodexFixtures } from "@niwa-labs/harness-codex";
+import { GROK_HARNESS, grok, grokKind, grokSides, writeGrokFixtures } from "@niwa-labs/harness-grok";
 import { zcode, zcodeKind, zcodeSides } from "@niwa-labs/harness-zcode";
 import { PI_EXTENSION_FILE, PiControl, pi, piKind, piSides } from "@niwa-labs/harness-pi";
 
@@ -114,7 +115,7 @@ function checkSides(
 
 /** The kind that bound an installation. */
 function definitionOf(binding: HarnessBinding): HarnessKindDefinition {
-  const found = [claudeCodeKind, claudeSdkKind, codexKind, mcodeKind, ncodeKind, piKind, zcodeKind].find((kind) => kind.kind === binding.instance.kind);
+  const found = [claudeCodeKind, claudeSdkKind, codexKind, grokKind, mcodeKind, ncodeKind, piKind, zcodeKind].find((kind) => kind.kind === binding.instance.kind);
   if (found === undefined) throw new Error(`no kind "${binding.instance.kind}"`);
   return found;
 }
@@ -265,8 +266,14 @@ test("the zcode kind serves the reading side and the control side", () => {
   checkSides(kind, controlOf(zcodeSides));
 });
 
+test("the grok kind serves the reading side and the control side", () => {
+  const kind = grok();
+  expect(String(kind.instance.kind)).toBe("grok");
+  checkSides(kind, controlOf(grokSides));
+});
+
 test("every kind whose control side validates the answer declares structured output", () => {
-  for (const sides of [codexSides, claudeSdkSides, claudeCodeSides, mcodeSides, ncodeSides, zcodeSides]) {
+  for (const sides of [codexSides, claudeSdkSides, claudeCodeSides, grokSides, mcodeSides, ncodeSides, zcodeSides]) {
     expect(controlOf(sides).ask).toBe(true);
     expect(controlOf(sides).structuredOutput).toBe(true);
   }
@@ -326,6 +333,25 @@ test("the reading side of the codex kind passes the conformance suite", async ()
       };
     },
     writeCodexFixtures,
+  )();
+  const failed = report.results.filter((result) => !result.passed);
+  expect(failed.map((result) => `${result.name}: ${result.detail ?? ""}`)).toEqual([]);
+  expect(report.passed).toBe(true);
+});
+
+test("the reading side of the grok kind passes the conformance suite", async () => {
+  const report = await readingConformance(
+    "grok",
+    (home) => {
+      const kind = grok({ id: GROK_HARNESS, home });
+      const reading = kind.reading;
+      if (reading === undefined) throw new Error("the kind has no reading side");
+      return {
+        instance: installation(kind.instance.kind, controlOf(grokSides), GROK_HARNESS, home),
+        reading,
+      };
+    },
+    writeGrokFixtures,
   )();
   const failed = report.results.filter((result) => !result.passed);
   expect(failed.map((result) => `${result.name}: ${result.detail ?? ""}`)).toEqual([]);
@@ -424,6 +450,58 @@ test("the control side of the codex kind passes the conformance suite", async ()
   try {
     const report = await controlConformance("codex", {
       instance: installation(kind.instance.kind, controlOf(codexSides), HARNESS, fake.dir),
+      control,
+      declared: definitionOf(kind).capabilities,
+      dispatched: async () => (await framesOf(fake.log)).length,
+    })();
+    const failed = report.results.filter((result) => !result.passed);
+    expect(failed.map((result) => `${result.name}: ${result.detail ?? ""}`)).toEqual([]);
+    expect(report.passed).toBe(true);
+  } finally {
+    await stopFake(fake, control);
+  }
+});
+
+test("the control side of the grok kind implements what is declared", async () => {
+  const fake = await fakeAgent(FAKE_GROK);
+  const kind = grok({
+    id: HARNESS,
+    home: fake.dir,
+    model: "grok-4.6",
+    control: { binary: fake.path, permissions: "deny" },
+  });
+  const control = kind.control;
+  if (control === undefined) throw new Error("the kind has no control side");
+
+  try {
+    await checkControl(control);
+
+    const frames = await framesOf(fake.log);
+    expect(frames.find((frame) => frame.method === "session/new")?.params).toMatchObject({
+      _meta: { modelId: "grok-4.6" },
+    });
+    expect(
+      frames.find((frame) => frame.id === "perm-1" && frame.method === undefined)?.result,
+    ).toMatchObject({ outcome: { outcome: "selected", optionId: "reject" } });
+  } finally {
+    await stopFake(fake, control);
+  }
+});
+
+test("the control side of the grok kind passes the conformance suite", async () => {
+  const fake = await fakeAgent(FAKE_GROK);
+  const kind = grok({
+    id: HARNESS,
+    home: fake.dir,
+    model: "grok-4.6",
+    control: { binary: fake.path, permissions: "deny" },
+  });
+  const control = kind.control;
+  if (control === undefined) throw new Error("the kind has no control side");
+
+  try {
+    const report = await controlConformance("grok", {
+      instance: installation(kind.instance.kind, controlOf(grokSides), HARNESS, fake.dir),
       control,
       declared: definitionOf(kind).capabilities,
       dispatched: async () => (await framesOf(fake.log)).length,
@@ -1049,6 +1127,94 @@ for await (const chunk of process.stdin) {
         reply("end_turn");
       }
       // A prompt that says "hold" stays open until the client cancels it.
+    } else if (frame.method === "session/cancel") {
+      reply("cancelled");
+    } else if (frame.method === undefined && frame.id === "perm-1") {
+      reply("end_turn");
+    }
+  }
+}
+`;
+
+const FAKE_GROK = `#!/usr/bin/env bun
+import { appendFileSync, existsSync } from "node:fs";
+const log = "@LOG@";
+const stop = "@STOP@";
+const out = (frame) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\\n");
+setInterval(() => { if (existsSync(stop)) { appendFileSync(log, "stopped\\n"); process.exit(0); } }, 25);
+let pending = null;
+let asked = false;
+let currentModel = "grok-4.6";
+let currentEffort = "high";
+function configOptions() {
+  return [
+    { id: "model", category: "model", currentValue: currentModel, options: [
+      { value: "grok-4.6", name: "Grok 4.6" },
+      { value: "grok-4.5", name: "Grok 4.5" },
+    ] },
+    { id: "reasoning_effort", category: "thought_level", currentValue: currentEffort, options: [
+      { value: "low", name: "Low" },
+      { value: "medium", name: "Medium" },
+      { value: "high", name: "High" },
+      { value: "xhigh", name: "Extra High" },
+    ] },
+  ];
+}
+function reply(stopReason) {
+  if (pending === null) return;
+  const prompt = pending;
+  pending = null;
+  const hasSchema = Boolean(prompt.params?._meta?.outputSchema);
+  if (stopReason !== "cancelled") {
+    out({ method: "session/update", params: { sessionId: "fake-grok-session", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: hasSchema ? "{\\"value\\":\\"ok\\"}" : "\\"ok\\"" } } } });
+  }
+  out({ id: prompt.id, result: {
+    stopReason,
+    _meta: {
+      modelId: currentModel,
+      usage: { inputTokens: 100, outputTokens: 12, totalTokens: 112, cachedReadTokens: 0, cacheCreationTokens: 0, reasoningTokens: 4, costUsdTicks: 10000000 },
+      ...(hasSchema ? { structuredOutput: { value: "ok" } } : {}),
+    },
+  } });
+}
+let buffer = "";
+for await (const chunk of process.stdin) {
+  buffer += chunk;
+  for (let at = buffer.indexOf("\\n"); at !== -1; at = buffer.indexOf("\\n")) {
+    const frame = JSON.parse(buffer.slice(0, at));
+    buffer = buffer.slice(at + 1);
+    appendFileSync(log, JSON.stringify(frame) + "\\n");
+    if (frame.method === "initialize") {
+      out({ id: frame.id, result: {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { list: {}, resume: {}, close: {} } },
+        authMethods: [],
+        _meta: { modelState: { currentModelId: currentModel, availableModels: [{ modelId: "grok-4.6", _meta: { totalContextTokens: 500000 } }, { modelId: "grok-4.5", _meta: { totalContextTokens: 500000 } }] } },
+      } });
+    } else if (frame.method === "session/new") {
+      if (frame.params?._meta?.modelId) currentModel = frame.params._meta.modelId;
+      if (frame.params?._meta?.reasoningEffort) currentEffort = frame.params._meta.reasoningEffort;
+      out({ id: frame.id, result: { sessionId: "fake-grok-session", configOptions: configOptions() } });
+    } else if (frame.method === "session/resume") {
+      out({ id: frame.id, result: { sessionId: frame.params.sessionId, configOptions: configOptions() } });
+    } else if (frame.method === "session/set_config_option") {
+      if (frame.params.configId === "model") currentModel = frame.params.value;
+      if (frame.params.configId === "reasoning_effort") currentEffort = frame.params.value;
+      out({ id: frame.id, result: { configOptions: configOptions() } });
+    } else if (frame.method === "session/close") {
+      out({ id: frame.id, result: {} });
+    } else if (frame.method === "session/prompt") {
+      pending = frame;
+      const text = frame.params.prompt[0].text;
+      if (!asked) {
+        asked = true;
+        out({ id: "perm-1", method: "session/request_permission", params: { sessionId: "fake-grok-session", options: [
+          { kind: "allow_once", name: "Allow", optionId: "allow" },
+          { kind: "reject_once", name: "Reject", optionId: "reject" },
+        ], toolCall: { toolCallId: "tu-1", title: "run_terminal_command", rawInput: { command: "ls" } } } });
+      } else if (!text.includes("hold")) {
+        reply("end_turn");
+      }
     } else if (frame.method === "session/cancel") {
       reply("cancelled");
     } else if (frame.method === undefined && frame.id === "perm-1") {

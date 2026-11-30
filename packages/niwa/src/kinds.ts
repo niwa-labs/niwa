@@ -11,6 +11,7 @@
  * - `claude-sdk` — the Claude Agent SDK, over the SDK itself;
  * - `codex` — Codex, over `codex app-server`;
  * - `deepseek` — the DeepSeek Harness, over the Agent Client Protocol;
+ * - `grok` — Grok Build, over `grok agent --no-leader stdio` (Agent Client Protocol);
  * - `mcode` — MiniMax Code (the published build), over the Agent Client Protocol;
  * - `ncode` — the owner's fork of MiniMax Code, over the same protocol and the same files;
  * - `opencode` — OpenCode v2, over its per-session HTTP server through the typed client;
@@ -29,6 +30,9 @@ export type { CodexInstanceOptions, CodexOptions, CodexReadingOptions } from "@n
 
 export { DEEPSEEK_OPTIONS, deepseek, deepseekKind, deepseekSides } from "@niwa-labs/harness-deepseek";
 export type { DeepSeekInstanceOptions, DeepSeekOptions } from "@niwa-labs/harness-deepseek";
+
+export { GROK_OPTIONS, grok, grokKind, grokSides } from "@niwa-labs/harness-grok";
+export type { GrokControlOptions, GrokInstanceOptions, GrokOptions, GrokReadingOptions } from "@niwa-labs/harness-grok";
 
 export { mcode, mcodeKind, mcodeSides } from "@niwa-labs/harness-mcode";
 export type { McodeInstanceOptions, McodeOptions, McodeReadingOptions } from "@niwa-labs/harness-mcode";
