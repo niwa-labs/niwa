@@ -4,6 +4,7 @@ import { formatDuration, PageSection } from "@niwa-labs/ui-kit";
 import { useState } from "react";
 import type { Measures } from "../stats.ts";
 import { catalogue, catalogueEvents } from "./catalogue-actions.ts";
+import { formatCostUsd, formatTokens, formatUsageCompact, formatUsageDetail } from "./usage.ts";
 
 const percent = (rate: number | null) => (rate === null ? "—" : Math.round(rate * 100) + "%");
 const duration = (ms?: number) => (ms === undefined ? "—" : formatDuration(ms));
@@ -47,6 +48,18 @@ export function Statistics({ id, versions = [] }: { id?: string; versions?: stri
             <dd>{read(m)}</dd>
           </div>
         ))}
+        {m.usage && (
+          <div data-slot="stats-tokens" title={formatUsageDetail(m.usage)}>
+            <dt>Токены</dt>
+            <dd className="tabular-nums">{formatTokens(m.usage.total)}</dd>
+          </div>
+        )}
+        {m.usage && m.usage.costUsd > 0 && (
+          <div data-slot="stats-cost" title={formatUsageDetail(m.usage)}>
+            <dt>Стоимость</dt>
+            <dd className="tabular-nums">{formatCostUsd(m.usage.costUsd)}</dd>
+          </div>
+        )}
       </dl>
       {m.runs > 0 && (
         <div>
@@ -84,6 +97,12 @@ export function Statistics({ id, versions = [] }: { id?: string; versions?: stri
                   </div>
                   <small>
                     Вызовы · {c.calls}　Ошибки · {c.failed}
+                    {c.usage && (
+                      <span data-slot="agent-call-usage" title={formatUsageDetail(c.usage)}>
+                        {"　"}
+                        {formatUsageCompact(c.usage)}
+                      </span>
+                    )}
                   </small>
                   <b>{duration(c.ms)}</b>
                 </div>

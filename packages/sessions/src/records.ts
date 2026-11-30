@@ -21,6 +21,7 @@ import {
   PermissionMarkSchema,
   ProtocolNameSchema,
   SessionModeSchema,
+  SubagentPhaseSchema,
   ToolsModeSchema,
   TurnFailureSchema,
   TurnUsageSchema,
@@ -201,6 +202,21 @@ export const SessionAdvisor = record(
     model: z.string().optional(),
     result: z.enum(["text", "redacted", "error"]).optional(),
     errorCode: z.string().optional(),
+  }),
+);
+
+/**
+ * A subagent spawned, updated, or finished inside a session.
+ */
+export const SessionSubagent = record(
+  "session.subagent",
+  z.object({
+    session: SessionRefSchema,
+    phase: SubagentPhaseSchema,
+    childId: z.string().min(1),
+    parentCallId: z.string().min(1).optional(),
+    role: z.string().min(1).optional(),
+    status: z.string().min(1).optional(),
   }),
 );
 
@@ -457,6 +473,7 @@ export const SESSION_TYPES = [
   SessionTurnEnded,
   SessionActivity,
   SessionAdvisor,
+  SessionSubagent,
   SessionUnknownVariant,
   SessionCompacted,
   SessionEnded,

@@ -14,9 +14,16 @@ import {
   AssistantRecordSchema,
   CompactionRecordSchema,
   ContextChannelsSchema,
+  DelegationGetResultSchema,
+  DelegationMessageResultSchema,
+  DelegationStopResultSchema,
+  DelegationTranscriptResultSchema,
   DeliveryReceiptSchema,
+  HarnessModelSchema,
+  PromptAttachmentSchema,
   TurnFailureSchema,
   TurnUsageSchema,
+  UsageTotalsSchema,
   NestedRecordSchema,
   HarnessIdSchema,
   HarnessKindSchema,
@@ -67,6 +74,8 @@ export const SessionEntrySchema = z.object({
   model: z.string().optional(),
   startedAt: z.number().int().nonnegative().optional(),
   lastActivityAt: z.number().int().nonnegative().optional(),
+  /** Aggregated token, cache and USD spend totals across turns of this session that reported usage. */
+  usage: UsageTotalsSchema.optional(),
   /** What niwa knows about its state right now. */
   state: z.enum(["running", "idle", "ended", "unknown"]),
 });
@@ -230,6 +239,17 @@ export const harnessGet = actionRef("harness.get", {
   }),
 });
 
+export const harnessModels = actionRef("harness.models", {
+  description:
+    "Lists the models available on a harness installation: live from the harness when its control side supports discovery, otherwise the instance's configured default model if any.",
+  input: z.object({ harness: HarnessIdSchema }),
+  output: z.object({
+    harness: HarnessIdSchema,
+    models: z.array(HarnessModelSchema),
+    source: z.enum(["live", "configured"]),
+  }),
+});
+
 const TurnOperation = z.string().min(1);
 const TurnNumber = z.number().int().positive();
 const TurnTimeout = z.number().int().nonnegative().max(2_147_483_647).optional();
@@ -246,6 +266,8 @@ const SessionStartFields = z.object({
   harness: z.string().min(1).describe("Harness installation id to launch on (discover via harness.list / harness.get)."),
   /** The prompt: plain text becomes one volatile section. */
   prompt: PromptInputSchema.describe("Initial prompt text or structured prompt sections; empty string starts a session without a first turn."),
+  /** Multimodal attachments (images or files) sent with the initial prompt. */
+  attachments: z.array(PromptAttachmentSchema).readonly().optional().describe("Multimodal attachments (images or files) delivered with the initial prompt; refused if unsupported by the harness."),
   /** Effects for tracked turns in this session, including the first prompt. */
   effects: TurnEffectsSchema.optional().describe("Optional retry/turn effects applied to tracked turns in this session."),
   /** The model the session runs, for its whole life; the instance's own when absent. */
@@ -379,6 +401,8 @@ const TurnSendInput = z.object({
   effects: TurnEffectsSchema.optional(),
   session: SessionRefInput,
   message: z.string(),
+  /** Multimodal attachments (images or files) delivered with this message. */
+  attachments: z.array(PromptAttachmentSchema).readonly().optional(),
   into: z.literal("turn").optional(),
   /** The caller's own id of this send: a retry with it never sends the message twice. */
   operation: TurnOperation.max(200).optional(),
@@ -507,4 +531,41 @@ export const sessionOpenQuestions = actionRef("session.open-questions", {
     mark: z.string().min(1),
   }),
   output: z.object({ questions: z.array(OpenQuestionSchema) }),
+});
+
+export const sessionDelegationGet = actionRef("session.delegation.get", {
+  description: "Reads the live delegation tree snapshot of a running session when the harness exposes delegation control.",
+  input: z.object({ session: SessionRefInput }),
+  output: DelegationGetResultSchema,
+});
+
+export const sessionDelegationStop = actionRef("session.delegation.stop", {
+  description: "Stops the delegation tree or one targeted delegated subagent of a running session when the harness exposes delegation control.",
+  input: z.object({
+    session: SessionRefInput,
+    targetSessionId: z.string().min(1).optional(),
+  }),
+  output: DelegationStopResultSchema,
+});
+
+export const sessionDelegationMessage = actionRef("session.delegation.message", {
+  description: "Sends a live steer message to a running delegated subagent when the harness exposes delegation control.",
+  input: z.object({
+    session: SessionRefInput,
+    targetSessionId: z.string().min(1),
+    text: z.string(),
+    clientRequestId: z.string().min(1).optional(),
+  }),
+  output: DelegationMessageResultSchema,
+});
+
+export const sessionDelegationTranscript = actionRef("session.delegation.transcript", {
+  description: "Reads paginated transcript updates of a delegated subagent when the harness exposes delegation control.",
+  input: z.object({
+    session: SessionRefInput,
+    targetSessionId: z.string().min(1),
+    limit: z.number().int().min(1).max(100).optional(),
+    before: z.string().min(1).optional(),
+  }),
+  output: DelegationTranscriptResultSchema,
 });

@@ -200,11 +200,17 @@ export function withTurnContext(prompt: Prompt, text: string | undefined): Promp
   let id = "niwa.environment";
   const ids = new Set(prompt.sections.map(section => section.id));
   while (ids.has(id)) id += ".context";
-  return { sections: [{ id, tier: "volatile", text }, ...prompt.sections] };
+  return {
+    sections: [{ id, tier: "volatile", text }, ...prompt.sections],
+    ...(prompt.attachments === undefined ? {} : { attachments: prompt.attachments }),
+  };
 }
 
 export function hasTurn(prompt: Prompt): boolean {
-  return prompt.sections.some(section => section.tier === "volatile" && section.text.trim() !== "");
+  return (
+    prompt.sections.some(section => section.tier === "volatile" && section.text.trim() !== "") ||
+    (prompt.attachments !== undefined && prompt.attachments.length > 0)
+  );
 }
 
 export function launchContext(api: Pick<PluginApi, "artifacts" | "journal" | "offers">, options: EnvironmentContextOptions | undefined) {

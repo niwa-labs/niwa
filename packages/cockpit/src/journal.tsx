@@ -48,8 +48,12 @@ const eventNames: Readonly<Record<string, string>> = {
   "request.answered": "Получен ответ",
   "session.started": "Начата сессия",
   "session.ended": "Завершена сессия",
+  "session.turn-started": "Начался ход сессии",
+  "session.turn-ended": "Завершился ход сессии",
   "session.turn.started": "Начался ход сессии",
   "session.turn.ended": "Завершился ход сессии",
+  "session.compacted": "Сжат контекст сессии",
+  "session.subagent": "Субагент сессии",
   "task.created": "Создана задача",
   "task.done": "Завершена задача",
   "timer.fired": "Сработал таймер",
@@ -101,11 +105,39 @@ function isSummaryText(value: unknown): value is string {
   return !((text.startsWith("{") && text.endsWith("}")) || (text.startsWith("[") && text.endsWith("]")));
 }
 
+function formatJournalUsage(usage: Record<string, unknown> | undefined): string | undefined {
+  if (usage === undefined) return undefined;
+  const input = typeof usage.input === "number" ? usage.input : undefined;
+  const output = typeof usage.output === "number" ? usage.output : undefined;
+  const total = typeof usage.total === "number"
+    ? usage.total
+    : input !== undefined && output !== undefined
+      ? input + output + (typeof usage.cachedRead === "number" ? usage.cachedRead : 0) + (typeof usage.cachedWrite === "number" ? usage.cachedWrite : 0) + (typeof usage.thought === "number" ? usage.thought : 0)
+      : undefined;
+  const costUsd = typeof usage.costUsd === "number" && usage.costUsd > 0 ? usage.costUsd : undefined;
+  if (total === undefined && costUsd === undefined) return undefined;
+  const parts: string[] = [];
+  if (total !== undefined) {
+    const formatted =
+      total >= 1_000_000
+        ? `${(total / 1_000_000).toFixed(2).replace(/\.?0+$/, "")}M`
+        : total >= 1_000
+          ? `${(total / 1_000).toFixed(1).replace(/\.0$/, "")}k`
+          : String(total);
+    parts.push(`${formatted} tok`);
+  }
+  if (costUsd !== undefined) {
+    parts.push(costUsd < 0.01 ? `$${costUsd.toFixed(4)}` : `$${costUsd.toFixed(2)}`);
+  }
+  return parts.join(" · ");
+}
+
 function summaryOf({ data }: { data: unknown }): string | undefined {
   const item = objectOf(data);
   const input = objectOf(item?.input);
   const subject = objectOf(item?.principal);
   const outcome = objectOf(item?.outcome);
+  const usageText = formatJournalUsage(objectOf(item?.usage));
   const file = typeof item?.file === "string" ? item.file.split(/[\\/]/).at(-1) : undefined;
   const candidate = [
     item?.title, item?.action, item?.label, item?.description, input?.title, input?.text, item?.text,
@@ -113,8 +145,9 @@ function summaryOf({ data }: { data: unknown }): string | undefined {
     item?.session, item?.run, item?.task, item?.request, item?.timer, item?.key, item?.note, item?.id,
     data,
   ].find(isSummaryText);
-  if (candidate === undefined) return undefined;
-  const line = candidate.trim().replace(/\s+/g, " ");
+  if (candidate === undefined) return usageText;
+  const base = candidate.trim().replace(/\s+/g, " ");
+  const line = usageText === undefined ? base : `${base} · ${usageText}`;
   return line.length <= 145 ? line : line.slice(0, 144) + "…";
 }
 

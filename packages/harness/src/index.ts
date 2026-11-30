@@ -387,6 +387,7 @@ export type { Approval, HarnessConfinement, HarnessSandboxScope, Posture } from 
 
 export {
   AskAnswerValidationError,
+  AttachmentCapabilitiesSchema,
   ControlCapabilitiesSchema,
   InsertCapabilitiesSchema,
   ReadingCapabilitiesSchema,
@@ -394,6 +395,7 @@ export {
   Unavailable,
   Unsupported,
   requireAbility,
+  requireAttachments,
   requireTools,
   DEFAULT_SESSION_MODE,
   SessionModeSchema,
@@ -403,6 +405,7 @@ export {
   supports,
 } from "./capabilities.ts";
 export type {
+  AttachmentCapabilities,
   ControlCapabilities,
   LaunchCapabilities,
   HarnessSide,
@@ -415,6 +418,7 @@ export type {
 
 export {
   ADMITTED,
+  AttachmentsDeclarationSchema,
   CapabilityExceeded,
   KindCapabilitiesSchema,
   NO_CONTROL,
@@ -502,7 +506,17 @@ export type {
 export {
   CompactionTriggerSchema,
   ContextChannelsSchema,
+  DelegationGetResultSchema,
+  DelegationMessageOptionsSchema,
+  DelegationMessageResultSchema,
+  DelegationSnapshotSchema,
+  DelegationStopOptionsSchema,
+  DelegationStopReceiptSchema,
+  DelegationStopResultSchema,
+  DelegationTranscriptOptionsSchema,
+  DelegationTranscriptResultSchema,
   DeliveryReceiptSchema,
+  HarnessModelSchema,
   LifeEventSchema,
   TurnOutcomeSchema,
   TurnFailureKindSchema,
@@ -511,9 +525,13 @@ export {
   ModelNameSchema,
   NO_VISIBLE_ACTIONS,
   PermissionMarkSchema,
+  PromptAttachmentKindSchema,
+  PromptAttachmentSchema,
+  PromptAttachmentSourceSchema,
   PromptSchema,
   PromptSectionSchema,
   PromptTierSchema,
+  SubagentPhaseSchema,
   DEFAULT_TURN_TIMEOUT_MS,
   modelName,
   ProtocolNameSchema,
@@ -524,6 +542,14 @@ export {
   rawJson,
   unknownVariantSigns,
 } from "./control.ts";
+export { DEFAULT_LIFE_BUFFER_LIMIT, LifeEventHub } from "./life-hub.ts";
+export type { LifeEventHubOptions, LifeEventWatcher } from "./life-hub.ts";
+export { SystemAppendStore, normalizeSystemAppend } from "./system-append.ts";
+export type { LiveSystemAppendOptions } from "./system-append.ts";
+export { flattenPrompt, splitPromptByTier } from "./prompt-tiers.ts";
+export type { FlattenPromptOptions, SplitPrompt } from "./prompt-tiers.ts";
+export { UsageAccumulator, UsageTotalsSchema } from "./usage.ts";
+export type { UsageTotals } from "./usage.ts";
 export { classifyHttpStatus, classifyStructuredError, turnFailure } from "./failure.ts";
 export { openReadonlySqlite } from "./sqlite.ts";
 export { BundledProgramSchema, findBundled, manifestVersion } from "./bundled.ts";
@@ -534,7 +560,18 @@ export type {
   AskOptions,
   CompactionTrigger,
   ContextChannels,
+  DelegationControl,
+  DelegationGetResult,
+  DelegationMessageOptions,
+  DelegationMessageResult,
+  DelegationSnapshot,
+  DelegationStopOptions,
+  DelegationStopReceipt,
+  DelegationStopResult,
+  DelegationTranscriptOptions,
+  DelegationTranscriptResult,
   DeliveryReceipt,
+  HarnessModel,
   LifeEvent,
   TurnOutcome,
   TurnFailure,
@@ -544,6 +581,9 @@ export type {
   ModelName,
   PermissionMark,
   Prompt,
+  PromptAttachment,
+  PromptAttachmentKind,
+  PromptAttachmentSource,
   PromptSection,
   PromptTier,
   ProtocolName,
@@ -553,6 +593,7 @@ export type {
   SessionState,
   StartOptions,
   StartedSession,
+  SubagentPhase,
   ToolAllowance,
   ToolsMode,
   VariantName,

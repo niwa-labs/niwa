@@ -9,6 +9,18 @@ import { z } from "zod";
 
 export const SessionState = z.enum(["running", "idle", "ended", "unknown"]);
 
+export const SessionUsageTotals = z.object({
+  turns: z.number().int().nonnegative(),
+  input: z.number().int().nonnegative(),
+  output: z.number().int().nonnegative(),
+  cachedRead: z.number().int().nonnegative(),
+  cachedWrite: z.number().int().nonnegative(),
+  thought: z.number().int().nonnegative(),
+  total: z.number().int().nonnegative(),
+  costUsd: z.number().nonnegative(),
+});
+export type SessionUsageTotals = z.infer<typeof SessionUsageTotals>;
+
 export const SessionEntry = z.object({
   id: z.string().optional(),
   ref: z.string(),
@@ -18,6 +30,7 @@ export const SessionEntry = z.object({
   model: z.string().optional(),
   startedAt: z.number().optional(),
   lastActivityAt: z.number().optional(),
+  usage: SessionUsageTotals.optional(),
   state: SessionState,
 });
 export type SessionEntry = z.infer<typeof SessionEntry>;
@@ -25,7 +38,7 @@ export type SessionEntry = z.infer<typeof SessionEntry>;
 export const sessionStateAction = {
   name: "session.get",
   input: z.object({ id: z.string() }),
-  output: z.object({ state: SessionState }),
+  output: z.object({ state: SessionState, usage: SessionUsageTotals.optional() }),
 } as const;
 
 export const listAction = {

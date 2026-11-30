@@ -11,6 +11,7 @@ import { InspectedTrack } from "./track.tsx";
 import { catalogueEvents } from "./catalogue-actions.ts";
 import { RunCommands } from "./run-commands.tsx";
 import { ringOf } from "./runs.tsx";
+import { formatUsageCompact, formatUsageDetail } from "./usage.ts";
 
 function toStep(step: Step): PhasePlanStep {
   const took = stepDuration(step);
@@ -42,7 +43,7 @@ function RunSessions({ sessions }: { sessions: Inspection["sessions"] }) {
     <section aria-label="Сессии запуска" className="min-w-0 rounded-lg border bg-card text-card-foreground">
       <h3 className="border-b px-3 py-2 text-sm font-semibold">Сессии запуска</h3>
       <ul className="divide-y px-3" data-slot="run-sessions">
-        {sessions.map(({ id, ref, parentSession, startedAt }) => {
+        {sessions.map(({ id, ref, parentSession, startedAt, usage }) => {
           const parent = parentSession === undefined ? undefined : ids.get(parentSession);
           return (
             <li key={id} className="flex min-w-0 flex-wrap items-center gap-2 py-2">
@@ -56,6 +57,11 @@ function RunSessions({ sessions }: { sessions: Inspection["sessions"] }) {
                   ) : (
                     <EntityLink entity={{ kind: "session", id: parent }} />
                   )}
+                </span>
+              )}
+              {usage !== undefined && (
+                <span data-slot="session-usage" className="text-xs text-muted-foreground tabular-nums" title={formatUsageDetail(usage)}>
+                  {formatUsageCompact(usage)}
                 </span>
               )}
               <time className="ml-auto shrink-0 text-xs text-muted-foreground tabular-nums" dateTime={startedAt}>
@@ -145,6 +151,15 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
           <StateRing state={ringOf(status.state)} label={status.state} />
           <h2 className="min-w-0 text-lg font-semibold">{origin.label ?? origin.file.split("/").at(-1) ?? run}</h2>
           <EntityLink entity={{ kind: "run", id: run }} />
+          {inspection.data.usage !== undefined && (
+            <span
+              data-slot="run-usage"
+              className="ml-auto shrink-0 text-xs text-muted-foreground tabular-nums"
+              title={formatUsageDetail(inspection.data.usage)}
+            >
+              {formatUsageCompact(inspection.data.usage)}
+            </span>
+          )}
         </div>
         <p className="min-w-0 truncate text-xs text-muted-foreground" data-slot="run-directory">
           {origin.directory ? <FileRef path={origin.directory}/> : "Без рабочего каталога"}

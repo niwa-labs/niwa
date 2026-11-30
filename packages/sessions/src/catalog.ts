@@ -10,12 +10,14 @@ import type { z } from "zod";
 
 import { Address } from "@niwa-labs/core";
 import type { StoredRecord, Timestamp } from "@niwa-labs/core";
+import { UsageAccumulator } from "@niwa-labs/harness";
+import type { UsageTotals } from "@niwa-labs/harness";
 
 import { SessionRefSchema } from "./identity.ts";
 import type { NiwaSessionId, SessionRef } from "./identity.ts";
 import { LIFE_TYPES, lifeOf } from "./life.ts";
 import type { LifeState } from "./life.ts";
-import { SessionActivity, SessionBelongs, SessionModel, SessionStarted } from "./records.ts";
+import { SessionActivity, SessionBelongs, SessionModel, SessionStarted, SessionTurnEnded } from "./records.ts";
 import type { BelongingSource } from "./records.ts";
 
 /** What niwa knows about one session. Every field but the pointer may be absent. */
@@ -32,6 +34,8 @@ export interface SessionEntry {
   readonly startedAt?: number;
   /** The last sign of life, when one is known. */
   readonly lastActivityAt?: number;
+  /** Aggregated token, cache and USD spend totals across turns that reported usage. */
+  readonly usage?: UsageTotals;
   readonly state: LifeState;
 }
 
@@ -78,6 +82,7 @@ export class SessionCatalog {
       model: known.model ?? entry.model,
       startedAt: known.startedAt ?? entry.startedAt,
       lastActivityAt: known.lastActivityAt ?? entry.lastActivityAt,
+      ...(known.usage ?? entry.usage ? { usage: known.usage ?? entry.usage } : {}),
       state: known.state === "unknown" ? entry.state : known.state,
     });
   }
@@ -93,6 +98,7 @@ export class SessionCatalog {
     const starts = new Map<SessionRef, z.output<typeof SessionStarted.schema> & { at: Timestamp }>();
     const activity = new Map<SessionRef, Timestamp>();
     const models = new Map<SessionRef, string>();
+    const usage = new Map<SessionRef, UsageAccumulator>();
 
     for (const record of records) {
       const ref = refOf(record);
@@ -107,6 +113,14 @@ export class SessionCatalog {
         const named = SessionModel.schema.safeParse(record.data);
         if (named.success) models.set(ref, named.data.model);
       }
+      if (record.type === SessionTurnEnded.name) {
+        const ended = SessionTurnEnded.schema.safeParse(record.data);
+        if (ended.success && ended.data.usage !== undefined) {
+          const acc = usage.get(ref) ?? new UsageAccumulator();
+          acc.add(ref, ended.data.usage);
+          usage.set(ref, acc);
+        }
+      }
       if (record.type === SessionBelongs.name) {
         const attachment = belongingOf(ref, record);
         if (attachment !== undefined) catalog.attachments.push(attachment);
@@ -114,6 +128,7 @@ export class SessionCatalog {
     }
 
     for (const [ref, start] of starts) {
+      const totals = usage.get(ref)?.snapshot();
       catalog.remember({
         ref,
         id: start.id,
@@ -122,6 +137,7 @@ export class SessionCatalog {
         model: models.get(ref),
         startedAt: start.at,
         lastActivityAt: activity.get(ref),
+        ...(totals === undefined ? {} : { usage: totals }),
         state: lifeOf(life.get(ref) ?? [], bootedAt),
       });
     }

@@ -15,7 +15,7 @@ import { z } from "zod";
 import type { Harness } from "./instance.ts";
 import type { KindOptions, OptionBlocks } from "./options.ts";
 import { describeToolsMode } from "./control.ts";
-import type { ToolsMode } from "./control.ts";
+import type { PromptAttachment, PromptAttachmentKind, ToolsMode } from "./control.ts";
 
 /** The three sides of a harness. */
 export type HarnessSide = "reading" | "control" | "insert";
@@ -47,6 +47,12 @@ export const LaunchCapabilitiesSchema = z.object({
 });
 export type LaunchCapabilities = z.output<typeof LaunchCapabilitiesSchema>;
 
+export const AttachmentCapabilitiesSchema = z.object({
+  image: z.boolean(),
+  file: z.boolean(),
+});
+export type AttachmentCapabilities = z.output<typeof AttachmentCapabilitiesSchema>;
+
 export const ControlCapabilitiesSchema = z.object({
   start: z.boolean(),
   resume: z.boolean(),
@@ -77,6 +83,10 @@ export const ControlCapabilitiesSchema = z.object({
    * before the session is started; an installation that says nothing of them holds neither.
    */
   tools: z.object({ niwaOnly: z.boolean(), allow: z.boolean() }).optional(),
+  /** Multimodal prompt/send attachments the control side accepts; absent means neither. */
+  attachments: AttachmentCapabilitiesSchema.optional(),
+  /** Live subagent/delegation control (`control.delegation`); absent means unsupported. */
+  delegation: z.boolean().optional(),
 });
 export type ControlCapabilities = z.output<typeof ControlCapabilitiesSchema>;
 
@@ -108,7 +118,7 @@ export type SideCapabilities = z.output<typeof SideCapabilitiesSchema>;
 /** The ability names of each side. */
 export interface SideAbilities {
   reading: keyof ReadingCapabilities;
-  control: Exclude<keyof ControlCapabilities, "launch" | "tools">;
+  control: Exclude<keyof ControlCapabilities, "launch" | "tools" | "attachments">;
   insert: keyof InsertCapabilities;
 }
 
@@ -271,4 +281,25 @@ export function requireTools(
   if (mode === undefined || mode === "all") return;
   const held = mode === "niwa-only" ? tools?.niwaOnly === true : tools?.allow === true;
   if (!held) throw new Unsupported(harness, "control", "start", describeToolsMode(mode));
+}
+
+/**
+ * Refuse with `Unsupported`, before a session is started, resumed, or sent a message, any
+ * multimodal attachment whose kind (`image` or `file`) the control side does not declare support for.
+ */
+export function requireAttachments(
+  harness: Harness["id"],
+  ability: "start" | "send" | "resume",
+  attachments: ControlCapabilities["attachments"] | undefined,
+  requested: readonly PromptAttachment[] | undefined,
+): void {
+  if (requested === undefined || requested.length === 0) return;
+  const missing = new Set<PromptAttachmentKind>();
+  for (const attachment of requested) {
+    const supported = attachment.kind === "image" ? attachments?.image === true : attachments?.file === true;
+    if (!supported) missing.add(attachment.kind);
+  }
+  if (missing.size > 0) {
+    throw new Unsupported(harness, "control", ability, `attachments [${[...missing].join(", ")}]`);
+  }
 }

@@ -50,6 +50,14 @@ export const LaunchDeclarationSchema = z
  */
 export const ToolsDeclarationSchema = z.object({ niwaOnly: SupportSchema, allow: SupportSchema }).strict();
 
+/** Multimodal prompt/send attachment kinds a control side can deliver. */
+export const AttachmentsDeclarationSchema = z
+  .object({
+    image: SupportSchema.optional(),
+    file: SupportSchema.optional(),
+  })
+  .strict();
+
 export const ControlDeclarationSchema = z
   .object({
     start: SupportSchema,
@@ -60,6 +68,8 @@ export const ControlDeclarationSchema = z
     structuredOutput: SupportSchema,
     launch: LaunchDeclarationSchema,
     tools: ToolsDeclarationSchema,
+    attachments: AttachmentsDeclarationSchema.optional(),
+    delegation: SupportSchema.optional(),
   })
   .strict();
 
@@ -137,6 +147,15 @@ export function sidesOf(declared: KindCapabilities): SideCapabilities {
             structuredOutput: on(control.structuredOutput),
             launch: { model: on(control.launch.model), effort: [...control.launch.effort], modes: [...control.launch.modes] },
             tools: { niwaOnly: on(control.tools.niwaOnly), allow: on(control.tools.allow) },
+            ...(control.attachments === undefined
+              ? {}
+              : {
+                  attachments: {
+                    image: control.attachments.image !== undefined && on(control.attachments.image),
+                    file: control.attachments.file !== undefined && on(control.attachments.file),
+                  },
+                }),
+            ...(control.delegation === undefined ? {} : { delegation: on(control.delegation) }),
           },
         }
       : {}),
@@ -179,9 +198,20 @@ export function excessOf(
   check("reading", sides.reading, declared.reading);
   check("insert", sides.insert, declared.insert);
   if (sides.control !== undefined) {
-    const { launch, tools, ...abilities } = sides.control;
+    const { launch, tools, attachments, delegation, ...abilities } = sides.control;
     check("control", abilities, declared.control);
     if (tools !== undefined) check("control.tools", tools, declared.control.tools);
+    if (attachments !== undefined) {
+      if (attachments.image && declared.control.attachments?.image?.supported !== true) {
+        excess.push("control.attachments.image");
+      }
+      if (attachments.file && declared.control.attachments?.file?.supported !== true) {
+        excess.push("control.attachments.file");
+      }
+    }
+    if (delegation === true && declared.control.delegation?.supported !== true) {
+      excess.push("control.delegation");
+    }
     if (launch.model && !declared.control.launch.model.supported) excess.push("control.launch.model");
     for (const level of launch.effort) {
       if (!declared.control.launch.effort.includes(level)) excess.push(`control.launch.effort "${level}"`);

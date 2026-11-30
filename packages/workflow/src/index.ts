@@ -2816,5 +2816,6 @@ export {
   workflowWait,
 } from "./actions.ts";
 export { WorkflowInspection, WorkflowStep } from "./inspect.ts";
-export { Measures, StatsFold, StatsInput, StatsOutput, VersionStats, workflowStats } from "./stats.ts";
+export { Measures, StatsFold, StatsInput, StatsOutput, UsageTotalsSchema, VersionStats, workflowStats } from "./stats.ts";
+export type { UsageTotals } from "./stats.ts";
 export type { CheckError, CheckReport } from "./check.ts";

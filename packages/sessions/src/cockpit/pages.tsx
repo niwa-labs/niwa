@@ -19,9 +19,31 @@ import {
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { HomeTileProps } from "@niwa-labs/cockpit-sdk";
-import { listAction, readAction, sessionStateAction, type SessionEntry, type TranscriptRecord } from "./actions.ts";
+import { listAction, readAction, sessionStateAction, type SessionEntry, type SessionUsageTotals, type TranscriptRecord } from "./actions.ts";
 import { SessionSandboxBadge } from "@niwa-labs/cockpit-sdk";
 import { itemsOf, type TranscriptItem } from "./transcript.ts";
+
+function formatTokens(count: number): string {
+  if (count >= 1_000_000) return `${(count / 1_000_000).toFixed(2).replace(/\.?0+$/, "")}M`;
+  if (count >= 1_000) return `${(count / 1_000).toFixed(1).replace(/\.0$/, "")}k`;
+  return String(count);
+}
+
+function formatCostUsd(costUsd: number): string {
+  if (costUsd <= 0) return "$0";
+  if (costUsd < 0.01) return `$${costUsd.toFixed(4)}`;
+  return `$${costUsd.toFixed(2)}`;
+}
+
+function formatSessionUsage(usage: SessionUsageTotals): { label: string; title: string } {
+  const parts = [`${formatTokens(usage.total)} tok`];
+  if (usage.costUsd > 0) parts.push(formatCostUsd(usage.costUsd));
+  const detail = [`вход ${formatTokens(usage.input)}`, `выход ${formatTokens(usage.output)}`];
+  if (usage.cachedRead > 0) detail.push(`кэш ${formatTokens(usage.cachedRead)}`);
+  if (usage.thought > 0) detail.push(`мысли ${formatTokens(usage.thought)}`);
+  if (usage.costUsd > 0) detail.push(formatCostUsd(usage.costUsd));
+  return { label: parts.join(" · "), title: detail.join(" · ") };
+}
 
 const RING: Readonly<Record<SessionEntry["state"], WorkState>> = { running: "running", idle: "waiting", ended: "done", unknown: "pending" };
 const SESSION_STATE_LABEL: Readonly<Record<SessionEntry["state"], string>> = {
@@ -48,6 +70,14 @@ function SessionRow({ entry }: { entry: SessionEntry }) {
         {entry.id && <EntityLink entity={{ kind: "session", id: entry.id }} short />}
         {entry.run && <EntityLink entity={{ kind: "run", id: entry.run }} short />}
         {entry.model && entry.model !== title && <span className="min-w-0 wrap-anywhere">{entry.model}</span>}
+        {entry.usage && (() => {
+          const formatted = formatSessionUsage(entry.usage);
+          return (
+            <span data-slot="session-usage" className="tabular-nums" title={formatted.title}>
+              {formatted.label}
+            </span>
+          );
+        })()}
         {entry.lastActivityAt !== undefined && (
           <time className="tabular-nums" dateTime={new Date(entry.lastActivityAt).toISOString()}>
             {formatAgo(entry.lastActivityAt)}
@@ -268,6 +298,18 @@ function SessionTranscript({ id }: { id: string }) {
         </PageLink>
         <span className="text-muted-foreground">/</span>
         <EntityLink entity={{ kind: "session", id }} />
+        {session.data?.usage && (() => {
+          const formatted = formatSessionUsage(session.data.usage);
+          return (
+            <span
+              data-slot="session-usage"
+              className="ml-auto shrink-0 text-xs text-muted-foreground tabular-nums"
+              title={formatted.title}
+            >
+              {formatted.label}
+            </span>
+          );
+        })()}
       </header>
       {read.data?.coverage?.reason && <p role="alert">{read.data.coverage.reason}</p>}
       {read.isPending ? (

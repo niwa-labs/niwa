@@ -8,6 +8,7 @@
 
 import { z } from "zod";
 import { WorkflowDiagnosis } from "../diagnosis-schema.ts";
+import { CockpitUsageTotals } from "./usage.ts";
 
 export const RunState = z.enum(["running", "paused", "finished"]);
 
@@ -107,7 +108,9 @@ export const Inspection = z.object({
     startedAt: z.string(),
     startSequence: z.number().optional(),
     end: z.object({ at: z.string(), sequence: z.number(), record: z.string() }).optional(),
+    usage: CockpitUsageTotals.optional(),
   })),
+  usage: CockpitUsageTotals.optional(),
 });
 export type Inspection = z.infer<typeof Inspection>;
 

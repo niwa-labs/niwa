@@ -5,6 +5,7 @@
 
 import { z } from "zod";
 
+import { ArtifactRefSchema } from "@niwa-labs/core";
 import type { Timestamp } from "@niwa-labs/core";
 
 import type { SessionMode } from "./capabilities.ts";
@@ -25,9 +26,28 @@ export const PromptSectionSchema = z.object({
 });
 export type PromptSection = z.output<typeof PromptSectionSchema>;
 
-/** A prompt is sections, in the order they are sent. */
+export const PromptAttachmentKindSchema = z.enum(["image", "file"]);
+export type PromptAttachmentKind = z.output<typeof PromptAttachmentKindSchema>;
+
+export const PromptAttachmentSourceSchema = z.union([
+  z.object({ path: z.string().min(1) }).strict(),
+  z.object({ artifact: ArtifactRefSchema }).strict(),
+  z.object({ base64: z.string().min(1), mime: z.string().min(1) }).strict(),
+]);
+export type PromptAttachmentSource = z.output<typeof PromptAttachmentSourceSchema>;
+
+/** One multimodal attachment (image or file) sent alongside a prompt or turn message. */
+export const PromptAttachmentSchema = z.object({
+  kind: PromptAttachmentKindSchema,
+  source: PromptAttachmentSourceSchema,
+  name: z.string().min(1).optional(),
+});
+export type PromptAttachment = z.output<typeof PromptAttachmentSchema>;
+
+/** A prompt is sections, in the order they are sent, with optional multimodal attachments. */
 export const PromptSchema = z.object({
   sections: z.array(PromptSectionSchema),
+  attachments: z.array(PromptAttachmentSchema).readonly().optional(),
 });
 export type Prompt = z.output<typeof PromptSchema>;
 
@@ -192,6 +212,94 @@ export type TurnUsage = z.output<typeof TurnUsageSchema>;
 export const CompactionTriggerSchema = z.enum(["auto", "manual", "overflow"]);
 export type CompactionTrigger = z.output<typeof CompactionTriggerSchema>;
 
+/** Lifecycle phase of a subagent reported through `LifeEvent("subagent")`. */
+export const SubagentPhaseSchema = z.enum(["started", "updated", "finished"]);
+export type SubagentPhase = z.output<typeof SubagentPhaseSchema>;
+
+/** One model offered by a harness installation, as discovered live or configured on the instance. */
+export const HarnessModelSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1).optional(),
+  provider: z.string().min(1).optional(),
+  contextWindow: z.number().int().positive().optional(),
+  reasoning: z.boolean().optional(),
+  default: z.boolean().optional(),
+});
+export type HarnessModel = z.output<typeof HarnessModelSchema>;
+
+/** Snapshot of a session's live delegation tree. */
+export const DelegationSnapshotSchema = z.object({
+  schemaVersion: z.number().int().optional(),
+  rootSessionId: z.string().min(1),
+  members: z.array(z.unknown()),
+});
+export type DelegationSnapshot = z.output<typeof DelegationSnapshotSchema>;
+
+export const DelegationGetResultSchema = z.object({
+  snapshot: DelegationSnapshotSchema,
+});
+export type DelegationGetResult = z.output<typeof DelegationGetResultSchema>;
+
+export const DelegationStopOptionsSchema = z.object({
+  targetSessionId: z.string().min(1).optional(),
+});
+export type DelegationStopOptions = z.output<typeof DelegationStopOptionsSchema>;
+
+export const DelegationStopReceiptSchema = z.object({
+  schemaVersion: z.number().int().optional(),
+  rootSessionId: z.string().min(1),
+  targetSessionId: z.string().min(1).optional(),
+  stoppedSessionIds: z.array(z.string().min(1)),
+  failedSessionIds: z.array(z.string().min(1)),
+});
+export type DelegationStopReceipt = z.output<typeof DelegationStopReceiptSchema>;
+
+export const DelegationStopResultSchema = z.object({
+  receipt: DelegationStopReceiptSchema,
+});
+export type DelegationStopResult = z.output<typeof DelegationStopResultSchema>;
+
+export const DelegationMessageOptionsSchema = z.object({
+  targetSessionId: z.string().min(1),
+  text: z.string(),
+  clientRequestId: z.string().min(1).optional(),
+});
+export type DelegationMessageOptions = z.output<typeof DelegationMessageOptionsSchema>;
+
+export const DelegationMessageResultSchema = z.object({
+  targetSessionId: z.string().min(1),
+  turnId: z.string().min(1),
+  mode: z.enum(["steered", "duplicate", "queued", "delivered"]).optional(),
+});
+export type DelegationMessageResult = z.output<typeof DelegationMessageResultSchema>;
+
+export const DelegationTranscriptOptionsSchema = z.object({
+  targetSessionId: z.string().min(1),
+  limit: z.number().int().min(1).max(100).optional(),
+  before: z.string().min(1).optional(),
+});
+export type DelegationTranscriptOptions = z.output<typeof DelegationTranscriptOptionsSchema>;
+
+export const DelegationTranscriptResultSchema = z.object({
+  targetSessionId: z.string().min(1),
+  updates: z.array(z.unknown()),
+  hasMore: z.boolean(),
+  nextCursor: z.string().min(1).optional(),
+});
+export type DelegationTranscriptResult = z.output<typeof DelegationTranscriptResultSchema>;
+
+/** Optional live subagent/delegation control surface for harnesses that expose it. */
+export interface DelegationControl {
+  /** Read the live delegation tree snapshot of a running session. */
+  get(id: SessionId): Promise<DelegationGetResult>;
+  /** Stop the delegation tree or one targeted delegated subtree. */
+  stop(id: SessionId, options?: DelegationStopOptions): Promise<DelegationStopResult>;
+  /** Send a live steer message to a running delegated subagent. */
+  message(id: SessionId, options: DelegationMessageOptions): Promise<DelegationMessageResult>;
+  /** Read paginated transcript updates of a delegated subagent. */
+  transcript(id: SessionId, options: DelegationTranscriptOptions): Promise<DelegationTranscriptResult>;
+}
+
 /** Instruction channels a harness control side declares and whether it supports empty start. */
 export const ContextChannelsSchema = z.object({
   turnContext: z.boolean(),
@@ -287,6 +395,18 @@ export const LifeEventSchema = z.discriminatedUnion("kind", [
     tokensBefore: z.number().int().nonnegative().optional(),
     tokensAfter: z.number().int().nonnegative().optional(),
   }),
+  /**
+   * A subagent spawned, updated, or finished inside the session.
+   */
+  z.object({
+    kind: z.literal("subagent"),
+    at: z.number().int().nonnegative(),
+    phase: SubagentPhaseSchema,
+    childId: z.string().min(1),
+    parentCallId: z.string().min(1).optional(),
+    role: z.string().min(1).optional(),
+    status: z.string().min(1).optional(),
+  }),
 ]);
 export type LifeEvent = z.output<typeof LifeEventSchema>;
 
@@ -380,6 +500,8 @@ export interface AskAnswer<T> {
  */
 export interface SendOptions {
   readonly into?: "turn";
+  /** Optional multimodal attachments (images or files) delivered with this message. */
+  readonly attachments?: readonly PromptAttachment[];
 }
 
 /**
@@ -556,6 +678,15 @@ export interface SessionControl {
   life(id: SessionId): AsyncIterable<LifeEvent>;
 
   state(id: SessionId): Promise<SessionState>;
+
+  /** Optional live subagent/delegation control, when the harness supports it. */
+  readonly delegation?: DelegationControl;
+
+  /**
+   * Models currently offered by this harness installation, when the control side supports live
+   * discovery.
+   */
+  listModels?(): Promise<readonly HarnessModel[]>;
 
   /**
    * Stops the process of one session and lets it go: what is running in it stops, and the session

@@ -8,11 +8,16 @@
 
 import { CORE_TYPES, IdText, WAIT_ACTION, actionRef, seq } from "@niwa-labs/core";
 import type { JournalReader, RecordTypeName, Seq, StoredRecord } from "@niwa-labs/core";
+import { UsageAccumulator, UsageTotalsSchema } from "@niwa-labs/harness";
+import type { UsageTotals } from "@niwa-labs/harness";
 import { requestAsk } from "@niwa-labs/requests/records";
-import { SessionModel, SessionReverseAnswered, SessionReverseAsked, SessionReverseCancelled, sessionStart } from "@niwa-labs/sessions/records";
+import { SessionModel, SessionReverseAnswered, SessionReverseAsked, SessionReverseCancelled, SessionStarted, SessionTurnEnded, sessionStart } from "@niwa-labs/sessions/records";
 import { z } from "zod";
 
 import { PhaseEntered, RunFinished, RunId, RunOutcome, RunPaused, RunRequested, RunStarted, WorkflowId, WorkflowVersion } from "./records.ts";
+
+export { UsageTotalsSchema };
+export type { UsageTotals };
 
 /** The share of runs that ended `done` with no human input, or null when no run ended. */
 const Rate = z.number().min(0).max(1).nullable();
@@ -52,8 +57,19 @@ export const Measures = z.object({
   failures: z.array(z.object({ phase: z.string().nullable(), count: z.number().int() })),
   /** The `ask()` calls, by harness and the model the session ran (null until the harness named it). */
   agentCalls: z.array(
-    z.object({ harness: z.string(), model: z.string().nullable(), calls: z.number().int(), failed: z.number().int(), ms: z.number() }),
+    z.object({
+      harness: z.string(),
+      model: z.string().nullable(),
+      calls: z.number().int(),
+      failed: z.number().int(),
+      ms: z.number(),
+      usage: UsageTotalsSchema.optional(),
+    }),
   ),
+  /** Token, cache, and USD spend totals across turns of these runs that reported usage. Absent when none did. */
+  usage: UsageTotalsSchema.optional(),
+  /** Token, cache, and USD spend totals per run, for runs whose turns reported usage. Absent when none did. */
+  runUsage: z.array(z.object({ run: RunId, usage: UsageTotalsSchema })).optional(),
 });
 export type Measures = z.infer<typeof Measures>;
 
@@ -115,7 +131,7 @@ const CAVEATS: readonly string[] = [
   "Time is the difference of the moments records were written; a pause waiting for a decision counts as other time.",
   "Human time of a session counts inside the agent call that asked it and is taken out of agent time.",
   "Scripts run by file, not registered, have no version: they show in the general view by file only.",
-  "No token or cost counts: the harnesses do not record them yet.",
+  "Token and cost totals count only turns whose harness reported usage.",
 ];
 
 /** The steps and records the fold reads. */
@@ -128,7 +144,9 @@ const FOLDED: readonly RecordTypeName[] = [
   CORE_TYPES.invocationState,
   CORE_TYPES.stepIntent,
   CORE_TYPES.stepOutcome,
+  SessionStarted.name,
   SessionModel.name,
+  SessionTurnEnded.name,
   SessionReverseAsked.name,
   SessionReverseAnswered.name,
   SessionReverseCancelled.name,
@@ -146,6 +164,7 @@ const StepOutcome = z.object({
 const InvocationState = z.object({ invocation: z.string(), state: z.string() });
 /** What `session.start` answers: the pair the harness and its id make, `ref`, which the records of the session carry (`session` is the niwa id). */
 const StartedSession = z.object({ ref: z.string() });
+const SessionStartedFold = z.object({ session: z.string(), run: z.string().optional() });
 
 /** The step key of a call made inside another call: `<outer>.step-<n>`, or `<outer>.<attempt>.step-<n>`. */
 const NESTED = /^(.*?)(?:\.\d+)?\.step-\d+$/;
@@ -184,6 +203,8 @@ interface RunFact {
   human: boolean;
   failures: Array<string | undefined>;
   calls: Map<string, AgentCall>;
+  usage: UsageAccumulator;
+  turnsBySession: Map<string, { harness: string; turns: Array<{ model?: string; delta: UsageTotals }> }>;
 }
 
 /** The fold over the journal: run facts by run, and what links steps and sessions to them. */
@@ -193,6 +214,8 @@ export class StatsFold {
   private readonly runOfInvocation = new Map<string, RunFact>();
   private readonly intents = new Map<string, { at: number; action: string; input: unknown }>();
   private readonly runOfSession = new Map<string, RunFact>();
+  private readonly harnessOfSession = new Map<string, string>();
+  private readonly sessionUsage = new Map<string, UsageAccumulator>();
   private readonly modelOf = new Map<string, string>();
   private readonly reverseAsked = new Map<string, { at: number; session: string }>();
 
@@ -224,6 +247,8 @@ export class StatsFold {
             human: false,
             failures: [],
             calls: new Map(),
+            usage: new UsageAccumulator(),
+            turnsBySession: new Map(),
           });
           return;
         }
@@ -286,9 +311,36 @@ export class StatsFold {
       case CORE_TYPES.stepOutcome:
         this.stepEnded(StepOutcome.parse(row.data), at);
         return;
+      case SessionStarted.name: {
+        const parsed = SessionStartedFold.safeParse(row.data);
+        if (!parsed.success) return;
+        const data = parsed.data;
+        const harness = data.session.split(" ", 1)[0];
+        if (harness) this.harnessOfSession.set(data.session, harness);
+        if (data.run !== undefined) {
+          const fact = this.runs.get(data.run);
+          if (fact !== undefined) this.runOfSession.set(data.session, fact);
+        }
+        return;
+      }
       case SessionModel.name: {
         const data = SessionModel.schema.parse(row.data);
         this.modelOf.set(data.session, data.model);
+        return;
+      }
+      case SessionTurnEnded.name: {
+        const data = SessionTurnEnded.schema.parse(row.data);
+        if (data.usage === undefined) return;
+        const acc = this.sessionUsage.get(data.session) ?? new UsageAccumulator();
+        this.sessionUsage.set(data.session, acc);
+        const delta = acc.add(data.session, data.usage);
+        const fact = this.runOfSession.get(data.session);
+        if (fact === undefined) return;
+        fact.usage.addTotals(delta);
+        const harness = this.harnessOfSession.get(data.session) ?? data.session.split(" ", 1)[0] ?? "unknown";
+        const bucket = fact.turnsBySession.get(data.session) ?? { harness, turns: [] };
+        bucket.turns.push({ ...(data.usage.model === undefined ? {} : { model: data.usage.model }), delta });
+        fact.turnsBySession.set(data.session, bucket);
         return;
       }
       case SessionReverseAsked.name: {
@@ -330,6 +382,7 @@ export class StatsFold {
       if (started.success) {
         call.session = started.data.ref;
         this.runOfSession.set(started.data.ref, fact);
+        if (call.harness !== undefined) this.harnessOfSession.set(started.data.ref, call.harness);
       }
       return;
     }
@@ -411,11 +464,28 @@ export class StatsFold {
     const time = { agentMs: 0, humanMs: 0, askMs: 0, reverseMs: 0, timerMs: 0, otherMs: 0 };
     const durations: number[] = [];
     const failures = new Map<string | null, number>();
-    const calls = new Map<string, { harness: string; model: string | null; calls: number; failed: number; ms: number }>();
+    const calls = new Map<string, { harness: string; model: string | null; calls: number; failed: number; ms: number; usage?: UsageTotals }>();
+    const usageByKey = new Map<string, { harness: string; model: string | null; usage: UsageAccumulator }>();
+    const totalUsage = new UsageAccumulator();
+    const runUsage: Array<{ run: RunId; usage: UsageTotals }> = [];
     let clean = 0;
     for (const fact of facts) {
       outcomes[fact.outcome ?? "running"] += 1;
       for (const phase of fact.failures) failures.set(phase ?? null, (failures.get(phase ?? null) ?? 0) + 1);
+      const factUsage = fact.usage.snapshot();
+      if (factUsage !== undefined) {
+        totalUsage.addTotals(factUsage);
+        runUsage.push({ run: fact.run, usage: factUsage });
+      }
+      for (const [session, bucket] of fact.turnsBySession) {
+        for (const turn of bucket.turns) {
+          const model = turn.model ?? this.modelOf.get(session) ?? null;
+          const key = `${bucket.harness} ${model ?? ""}`;
+          const entry = usageByKey.get(key) ?? { harness: bucket.harness, model, usage: new UsageAccumulator() };
+          entry.usage.addTotals(turn.delta);
+          usageByKey.set(key, entry);
+        }
+      }
       for (const call of fact.calls.values()) {
         const harness = call.harness ?? "unknown";
         const model = call.session === undefined ? null : (this.modelOf.get(call.session) ?? null);
@@ -439,7 +509,24 @@ export class StatsFold {
       time.timerMs += fact.time.timer;
       time.otherMs += Math.max(0, wall - agent - human - fact.time.timer);
     }
+    const consumedUsage = new Set<string>();
+    const agentCalls = [...calls.entries()].map(([key, row]) => {
+      const grouped = usageByKey.get(key)?.usage.snapshot();
+      if (grouped !== undefined) {
+        consumedUsage.add(key);
+        return { ...row, usage: grouped };
+      }
+      return row;
+    });
+    for (const [key, entry] of usageByKey) {
+      if (consumedUsage.has(key)) continue;
+      const grouped = entry.usage.snapshot();
+      if (grouped !== undefined) {
+        agentCalls.push({ harness: entry.harness, model: entry.model, calls: 0, failed: 0, ms: 0, usage: grouped });
+      }
+    }
     const ended = outcomes.done + outcomes.failed + outcomes.cancelled;
+    const aggregatedUsage = totalUsage.snapshot();
     return {
       runs: facts.length,
       outcomes,
@@ -448,7 +535,9 @@ export class StatsFold {
       ...(durations.length === 0 ? {} : { duration: spreadOf(durations) }),
       time,
       failures: [...failures].map(([phase, count]) => ({ phase, count })),
-      agentCalls: [...calls.values()],
+      agentCalls,
+      ...(aggregatedUsage === undefined ? {} : { usage: aggregatedUsage }),
+      ...(runUsage.length === 0 ? {} : { runUsage }),
     };
   }
 }

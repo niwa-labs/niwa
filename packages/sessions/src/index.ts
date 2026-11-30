@@ -76,12 +76,14 @@ import {
   HarnessInstanceRegistry,
   InputNotSent,
   InputPossiblySent,
+  Unsupported,
   failureStderr,
   blocksOf,
   mcpBoxProfiles,
   modeOf,
   outcomeOf,
   requireAbility,
+  requireAttachments,
   requireLaunch,
   requireOwnBlocks,
   requireTools,
@@ -103,6 +105,8 @@ import type {
   PermissionMark,
   Posture,
   Prompt,
+  PromptAttachment,
+  SendOptions,
   SessionControl,
   SessionId,
   AskReceipt,
@@ -152,6 +156,7 @@ import {
   SessionMarked,
   SessionModel,
   SessionStarted,
+  SessionSubagent,
   SessionTurnEnded,
   SessionTurnResult,
   SessionTurnStarted,
@@ -167,6 +172,10 @@ import {
   sessionAsk,
   sessionAskAndWait,
   sessionBoxProfiles,
+  sessionDelegationGet,
+  sessionDelegationMessage,
+  sessionDelegationStop,
+  sessionDelegationTranscript,
   sessionTurnSend,
   sessionTurnWait,
   sessionTurnWaitMany,
@@ -182,6 +191,7 @@ import {
   sessionResume,
   harnessGet,
   harnessList,
+  harnessModels,
   sessionRunning,
   sessionSearch,
   sessionSend,
@@ -238,6 +248,17 @@ function runningLine(entry: SessionEntry): string {
   return [entry.id ?? entry.ref, active, entry.model ?? "", title.length > 60 ? `${title.slice(0, 59)}…` : title].filter((part) => part !== "").join("  ");
 }
 
+/** Merge attachments from a structured `Prompt` and top-level action `attachments`, preserving order. */
+function mergeAttachments(
+  fromPrompt: readonly PromptAttachment[] | undefined,
+  fromField: readonly PromptAttachment[] | undefined,
+): readonly PromptAttachment[] | undefined {
+  if ((fromPrompt === undefined || fromPrompt.length === 0) && (fromField === undefined || fromField.length === 0)) {
+    return undefined;
+  }
+  return [...(fromPrompt ?? []), ...(fromField ?? [])];
+}
+
 /** A prompt with the schema of the answer the caller asked for, as one more volatile section after the rest. */
 function promptWithSchema(prompt: Prompt, schema: z.output<typeof JsonSchemaValue>): Prompt {
   return {
@@ -245,12 +266,16 @@ function promptWithSchema(prompt: Prompt, schema: z.output<typeof JsonSchemaValu
       ...prompt.sections,
       { id: "answer-schema", tier: "volatile", text: `Return only JSON that matches this JSON Schema:\n${stableJson(schema)}` },
     ],
+    ...(prompt.attachments === undefined ? {} : { attachments: prompt.attachments }),
   };
 }
 
-/** A prompt no section of which has text: the harness starts no turn for it, so it has no first answer. */
+/** A prompt with neither text nor attachments: the harness starts no turn for it, so it has no first answer. */
 function promptIsEmpty(prompt: Prompt): boolean {
-  return prompt.sections.every((section) => section.text.trim() === "");
+  return (
+    prompt.sections.every((section) => section.text.trim() === "") &&
+    (prompt.attachments === undefined || prompt.attachments.length === 0)
+  );
 }
 
 /** What the plugin is given: the harness installations it may read from. */
@@ -713,6 +738,27 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       return { ref, id, control: controlFor(bindings, id.harness, ability) };
     };
 
+    /** Live delegation control for a session, failing closed with `Unsupported` when absent or disabled. */
+    const delegationOf = (input: z.output<typeof SessionRefInput>, caller: Caller) => {
+      const ref = refOf(input);
+      authorizeControl(ref, caller);
+      const id = sessionOf(ref);
+      const binding = bindings.find((one) => one.instance.id === id.harness);
+      if (binding === undefined) throw new Error(`harness "${id.harness}" is not known`);
+      const delegation = binding.control?.delegation;
+      if (binding.instance.sides.control?.delegation === false || delegation === undefined) {
+        throw new Unsupported(
+          binding.instance.id,
+          "control",
+          "delegation",
+          binding.instance.sides.control === undefined
+            ? "the control side does not exist"
+            : "this harness does not expose live delegation control",
+        );
+      }
+      return { ref, id, delegation };
+    };
+
     /**
      * Write the signs of life a control side reports as records.
      *
@@ -881,6 +927,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                   ...(event.tokensBefore === undefined ? {} : { tokensBefore: event.tokensBefore }),
                   ...(event.tokensAfter === undefined ? {} : { tokensAfter: event.tokensAfter }),
                 });
+                break;
+              }
+              case "subagent": {
+                const { kind: _kind, at: _at, ...subagent } = event;
+                await api.emit(SessionSubagent, { session: ref, ...subagent });
                 break;
               }
               default:
@@ -1098,6 +1149,81 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             ...harnessItem(binding),
             machine: binding.instance.machine,
           };
+        },
+      }),
+    );
+    api.action(
+      action(harnessModels, {
+        recovery: "repeat",
+        effect: "read",
+        world: "local",
+        run: async (input) => {
+          const binding = bindings.find((one) => one.instance.id === input.harness);
+          if (binding === undefined) throw new Error(`harness "${input.harness}" is not known: harness.list names the harnesses`);
+          if (binding.control?.listModels !== undefined) {
+            const models = await binding.control.listModels();
+            return { harness: binding.instance.id, models: [...models], source: "live" as const };
+          }
+          return {
+            harness: binding.instance.id,
+            models: binding.instance.model !== undefined ? [{ id: binding.instance.model, default: true }] : [],
+            source: "configured" as const,
+          };
+        },
+      }),
+    );
+    api.action(
+      action(sessionDelegationGet, {
+        recovery: "repeat",
+        effect: "read",
+        world: "local",
+        run: async (input, ctx) => {
+          const { id, delegation } = delegationOf(input.session, ctx.caller);
+          return await delegation.get(id);
+        },
+      }),
+    );
+    api.action(
+      action(sessionDelegationStop, {
+        recovery: "repeat",
+        effect: "write",
+        world: "local",
+        run: async (input, ctx) => {
+          const { id, delegation } = delegationOf(input.session, ctx.caller);
+          return await delegation.stop(
+            id,
+            input.targetSessionId === undefined ? undefined : { targetSessionId: input.targetSessionId },
+          );
+        },
+      }),
+    );
+    api.action(
+      action(sessionDelegationMessage, {
+        recovery: "do-not-repeat",
+        effect: "write",
+        world: "local",
+        run: async (input, ctx) => {
+          const { id, delegation } = delegationOf(input.session, ctx.caller);
+          return await delegation.message(id, {
+            targetSessionId: input.targetSessionId,
+            text: input.text,
+            ...(input.clientRequestId === undefined ? {} : { clientRequestId: input.clientRequestId }),
+          });
+        },
+      }),
+    );
+    api.action(
+      action(sessionDelegationTranscript, {
+        recovery: "repeat",
+        effect: "read",
+        world: "local",
+        run: async (input, ctx) => {
+          const { id, delegation } = delegationOf(input.session, ctx.caller);
+          return await delegation.transcript(id, {
+            targetSessionId: input.targetSessionId,
+            ...(input.limit === undefined ? {} : { limit: input.limit }),
+            ...(input.before === undefined ? {} : { before: input.before }),
+          });
         },
       }),
     );
@@ -1893,10 +2019,13 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         }
         // The first turn is a tracked turn when the harness takes the prompt: check the schema before anything is made.
         if (input.schema !== undefined) z.fromJSONSchema(input.schema);
+        const startAttachments = mergeAttachments(input.prompt.attachments, input.attachments);
+        const startPrompt: Prompt =
+          startAttachments === undefined ? input.prompt : { ...input.prompt, attachments: startAttachments };
         // A schema shapes the answer to the first prompt: a prompt with no text starts no turn, so
         // there is no answer it could shape. The two together are refused here rather than the schema
         // becoming the only content of the prompt and manufacturing a turn out of an empty start.
-        if (input.schema !== undefined && promptIsEmpty(input.prompt)) {
+        if (input.schema !== undefined && promptIsEmpty(startPrompt)) {
           throw new SessionRefusal(
             "empty-prompt",
             "a start with a schema needs a prompt with text: an empty prompt starts no turn, so there is no first answer to validate against it",
@@ -1909,6 +2038,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         const blocks = requireOwnBlocks(instance.id, optionsOf(bindings, input.harness), blocksOf(input, SESSION_START_FIELDS));
         // A tool mode the installation cannot hold is refused here too, before any prompt.
         requireTools(instance.id, instance.sides.control?.tools, input.tools);
+        // Multimodal attachments the installation cannot deliver are refused here too, before launch.
+        requireAttachments(instance.id, "start", instance.sides.control?.attachments, startAttachments);
         const principal = ctx.caller.kind === "client" ? ctx.caller.principal : undefined;
         const parentSession = principal?.kind === "session" ? sessionOfMark(principal.id) : undefined;
         const parent = parentSession === undefined ? undefined : startedOf(parentSession);
@@ -1956,7 +2087,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           toolsOfSession(input.tools, typeof parent?.tools === "object" ? parent.tools : undefined);
         const tools = toolsOfSession(toolRequest, launch.tools);
         requireTools(instance.id, instance.sides.control?.tools, tools);
-        const realInput = hasTurn(input.prompt);
+        const realInput = hasTurn(startPrompt);
         // Let host signal handlers veto the start before preparing environment artifacts, capacity admission, or reservation.
         try {
           const verdict = signalBus.state === "active"
@@ -2039,7 +2170,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         const asking = launchEnvironment.first(ctx, contextPlan, operation, realInput, text =>
           recording(mark, instance.id, launch, ctx, () => control.start({
             // A schema the first answer must pass rides on the prompt as one more section, as a send carries it.
-            prompt: withTurnContext(input.schema === undefined ? input.prompt : promptWithSchema(input.prompt, input.schema), text),
+            prompt: withTurnContext(input.schema === undefined ? startPrompt : promptWithSchema(startPrompt, input.schema), text),
             ...(contextPlan?.systemAppend === undefined ? {} : { systemAppend: contextPlan.systemAppend }),
             model: input.model,
             effort: input.effort,
@@ -2190,6 +2321,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         run: async (input, ctx) => {
           const { ref, id, control } = controlOf(input.session, "resume", ctx.caller);
           const prompt = input.prompt;
+          requireAttachments(id.harness, "resume", instanceOf(bindings, id.harness).sides.control?.attachments, prompt?.attachments);
           // A resume with a prompt begins a turn: a harness at its ceiling takes it once one of its turns ends.
           // A resume without a prompt takes no turn slot.
           checkActiveControl(ref, ctx.caller, recoveryDelivery);
@@ -2459,6 +2591,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       recoveryDelivery = false,
     ): Promise<SendOutput> => {
       const { ref, id, control } = controlOf(input.session, "send", ctx.caller);
+      requireAttachments(id.harness, "send", instanceOf(bindings, id.harness).sides.control?.attachments, input.attachments);
       const retry = input.effects === undefined && input.into === undefined && (input.track || input.schema !== undefined)
         ? startedOf(ref)?.retry : input.effects?.[0];
       if (retrying === undefined && retry !== undefined && (api.offers(SESSION_RETRY).length !== 1 || input.into !== undefined)) {
@@ -2489,15 +2622,23 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           retrying?.check();
           checkActiveControl(ref, ctx.caller, recoveryDelivery);
           if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
+          const hasAttachments = input.attachments !== undefined && input.attachments.length > 0;
+          const sendOptions: SendOptions | undefined =
+            input.into === undefined && !hasAttachments
+              ? undefined
+              : {
+                  ...(input.into === undefined ? {} : { into: input.into }),
+                  ...(hasAttachments ? { attachments: input.attachments } : {}),
+                };
           const receipt = await launchEnvironment.input(ctx, ref, operation ?? ctx.operationId,
-            input.message.trim() !== "", text => {
+            input.message.trim() !== "" || hasAttachments, text => {
               retrying?.check();
               checkActiveControl(ref, ctx.caller, recoveryDelivery);
               if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
               return control.send(id, text === undefined ? message : `${text}
 
 ${message}`,
-                input.into === undefined ? undefined : { into: input.into });
+                sendOptions);
             }, input.into === undefined);
           slot.reached(ref, receipt);
           return receipt.turn === undefined ? receipt : { ...receipt, turn: numbered(ref, receipt.turn) };
@@ -2511,7 +2652,10 @@ ${message}`,
         return answerOf(await deliver(await caps.admit(id.harness, ref)));
       }
 
-      const body = [input.message, input.into ?? null];
+      const body =
+        input.attachments === undefined || input.attachments.length === 0
+          ? [input.message, input.into ?? null]
+          : [input.message, input.into ?? null, input.attachments];
       const digest = createHash("sha256").update(track === undefined ? JSON.stringify(body) : stableJson([...body, track])).digest("hex");
       const conflict = () => new SessionRefusal("operation-conflict", `operation "${operation}" was a send of another message into this session`);
       const key = JSON.stringify([ref, operation]);
@@ -3353,6 +3497,7 @@ export {
   SessionStartFailed,
   SessionStartUnsent,
   SessionStarted,
+  SessionSubagent,
   SessionTurnEnded,
   SessionTurnResult,
   SessionTurnStarted,
@@ -3378,6 +3523,10 @@ export {
   sessionAsk,
   sessionAskAndWait,
   sessionBoxProfiles,
+  sessionDelegationGet,
+  sessionDelegationMessage,
+  sessionDelegationStop,
+  sessionDelegationTranscript,
   sessionTurnSend,
   sessionTurnWait,
   sessionTurnWaitMany,
@@ -3393,6 +3542,7 @@ export {
   sessionResume,
   harnessGet,
   harnessList,
+  harnessModels,
   sessionRunning,
   sessionSearch,
   sessionSend,

@@ -2,8 +2,9 @@
 
 import { CORE_TYPES, WAIT_ACTION, recordId, storedOutcome } from "@niwa-labs/core";
 import type { ArtifactStore, JournalReader, RecordTypeName, Seq, StoredRecord } from "@niwa-labs/core";
+import { UsageAccumulator, UsageTotalsSchema } from "@niwa-labs/harness";
 import { requestAsk } from "@niwa-labs/requests/records";
-import { NiwaSessionIdSchema, SessionBoxManifest, SessionEnded, SessionMarked, SessionRefInput, SessionStarted, sessionAskAndWait, sessionEnd, sessionSend, sessionTurnWait } from "@niwa-labs/sessions/records";
+import { NiwaSessionIdSchema, SessionBoxManifest, SessionEnded, SessionMarked, SessionRefInput, SessionStarted, SessionTurnEnded, sessionAskAndWait, sessionEnd, sessionSend, sessionTurnWait } from "@niwa-labs/sessions/records";
 import { SleepRequested } from "@niwa-labs/timer/records";
 import { WorkflowDiagnosis } from "./diagnosis-schema.ts";
 import { diagnoseWorkflow } from "./diagnosis.ts";
@@ -70,7 +71,10 @@ export const WorkflowInspection = z.object({
     parentSession: z.string().optional(), startedAt: ReceivedAt,
     startSequence: z.number().optional(),
     end: z.object({ at: ReceivedAt, sequence: z.number(), record: z.string() }).optional(),
+    usage: UsageTotalsSchema.optional(),
   })),
+  /** Aggregated token, cache and USD spend totals across sessions of this run that reported usage. */
+  usage: UsageTotalsSchema.optional(),
   /** The phases the script declares, in order, each done, current or ahead, with the steps that named it. Empty when it declares none. */
   phases: z.array(PhaseProgress.extend({ steps: z.array(WorkflowStep) })),
   /** The steps that named no phase. */
@@ -200,15 +204,9 @@ export function inspectRun(journal: JournalReader, run: RunId, artifacts?: Artif
   observed = Math.max(observed, diagnosed.observed);
   const finishedAt = ended ? at(ended)
     : status.outcome?.status === "cancelled" ? new Date(diagnosed.observed).toISOString() : undefined;
-  return {
-    run,
-    status,
-    diagnosis: diagnosed.diagnosis,
-    observedAt: new Date(observed).toISOString(),
-    origin: { file, args, ...(started && { sourceSeq: started.seq }), label, workflow, version, installation, directory, requestedAt: at(requested), startedAt: started && at(started), finishedAt },
-    phases,
-    steps,
-    sessions: sessionRows.map((row) => {
+  const runUsage = new UsageAccumulator();
+  const seenSessions = new Set<string>();
+  const sessions = sessionRows.map((row) => {
       const session = OwnedSession.parse(row.data);
       const lastMark = journal.find({ type: SessionMarked.name, field: "session", equals: session.session }).at(-1);
       const mark = lastMark && SessionMarked.schema.parse(lastMark.data).mark;
@@ -217,12 +215,37 @@ export function inspectRun(journal: JournalReader, run: RunId, artifacts?: Artif
       const end = identities.get(session.session) === session.id
         ? journal.find({ type: SessionEnded.name, field: "session", equals: session.session, after: row.seq })[0]
         : undefined;
+      const sessionUsage = new UsageAccumulator();
+      for (const turnRow of journal.find({ type: SessionTurnEnded.name, field: "session", equals: session.session, after: row.seq })) {
+        if (end !== undefined && turnRow.seq > end.seq) break;
+        const parsed = SessionTurnEnded.schema.safeParse(turnRow.data);
+        if (parsed.success && parsed.data.usage !== undefined) {
+          sessionUsage.add(session.session, parsed.data.usage);
+        }
+      }
+      const totals = sessionUsage.snapshot();
+      if (totals !== undefined && !seenSessions.has(session.session)) {
+        seenSessions.add(session.session);
+        runUsage.addTotals(totals);
+      }
       return {
         ...(boxed === undefined ? {} : { boxed }), id: session.id, ref: session.session, parentSession: session.parentSession,
         startedAt: at(row), startSequence: row.seq,
         ...(end && { end: { at: at(end), sequence: end.seq, record: end.id } }),
+        ...(totals === undefined ? {} : { usage: totals }),
       };
-    }),
+    });
+  const runTotals = runUsage.snapshot();
+  return {
+    run,
+    status,
+    diagnosis: diagnosed.diagnosis,
+    observedAt: new Date(observed).toISOString(),
+    origin: { file, args, ...(started && { sourceSeq: started.seq }), label, workflow, version, installation, directory, requestedAt: at(requested), startedAt: started && at(started), finishedAt },
+    phases,
+    steps,
+    sessions,
+    ...(runTotals === undefined ? {} : { usage: runTotals }),
   };
 }
 
