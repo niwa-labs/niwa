@@ -1228,6 +1228,69 @@ test("a boxed posture pins Claude Code's own sandbox off in the _meta of a new s
   expect((await sessionRequestsOf()).at(-1)?.["_meta"]).toBeUndefined();
 });
 
+test("a harness-sandbox posture pins Claude Code's own sandbox on in _meta on start and cold resume", async () => {
+  const harnessBox = {
+    inner: "on" as const,
+    approval: "edits-auto" as const,
+    launch: {},
+    enforcedBy: { reach: "harness" as const, approval: "harness" as const },
+  };
+  const agent = await fakeAgent({ turnMs: 0 });
+  control = claudeCodeControl({ harness: "fake", command: [agent] });
+  const id = await startIdle(control, { prompt: promptFromText("one"), posture: harnessBox });
+  expect((await sessionRequestsOf()).at(-1)?.["_meta"]).toEqual({ claudeCode: { options: { sandbox: { enabled: true } } } });
+  await control.close(id);
+
+  await control.resume(id, { posture: harnessBox });
+  expect((await sessionRequestsOf()).at(-1)?.["_meta"]).toEqual({ claudeCode: { options: { sandbox: { enabled: true } } } });
+});
+
+test("contextChannels declares turnContext, emptyStart and systemAppend and delivers systemAppend on start and cold resume", async () => {
+  const agent = await fakeAgent({ turnMs: 0 });
+  control = claudeCodeControl({ harness: "fake", command: [agent] });
+  expect(control.contextChannels).toEqual({
+    turnContext: true,
+    emptyStart: true,
+    systemAppend: { start: true, coldResume: true },
+  });
+
+  const systemAppend = "Trusted launch instructions";
+  const id = await startIdle(control, { prompt: promptFromText("one"), systemAppend, effort: "xhigh" });
+  expect((await sessionRequestsOf()).at(-1)?.["_meta"]).toEqual({
+    claudeCode: { options: { extraArgs: { effort: "xhigh" } } },
+    systemPrompt: { append: systemAppend },
+  });
+
+  // A live process refuses changing systemAppend.
+  await expect(control.resume(id, { systemAppend: "Other instructions" })).rejects.toMatchObject({ code: "Unsupported" });
+  await expect(control.resume(id, { systemAppend })).rejects.toMatchObject({ code: "Unsupported" });
+  // Resuming live without systemAppend succeeds.
+  await control.resume(id, { prompt: promptFromText("two") });
+
+  // Cold resume without naming systemAppend keeps the remembered instructions and effort.
+  await control.close(id);
+  await control.resume(id, { prompt: promptFromText("three") });
+  expect((await sessionRequestsOf()).at(-1)?.["_meta"]).toEqual({
+    claudeCode: { options: { extraArgs: { effort: "xhigh" } } },
+    systemPrompt: { append: systemAppend },
+  });
+
+  // Cold resume with explicit systemAppend: undefined clears the remembered instructions.
+  await control.close(id);
+  await control.resume(id, { systemAppend: undefined, prompt: promptFromText("four") });
+  expect((await sessionRequestsOf()).at(-1)?.["_meta"]).toEqual({
+    claudeCode: { options: { extraArgs: { effort: "xhigh" } } },
+  });
+  await control.dispose();
+
+  // Cold resume from a fresh control side applies the provided systemAppend.
+  control = claudeCodeControl({ harness: "fake", command: [agent] });
+  await control.resume(id, { systemAppend, prompt: promptFromText("five") });
+  expect((await sessionRequestsOf()).at(-1)?.["_meta"]).toEqual({
+    systemPrompt: { append: systemAppend },
+  });
+});
+
 test("_niwa/turn_failure notification before error RPC response delivers that exact failure on turn-ended", async () => {
   const expected: TurnFailure = { kind: "rate-limit", retryAfterMs: 4200, code: "rate_limit" };
   control = claudeCodeControl({

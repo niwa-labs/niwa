@@ -417,3 +417,18 @@ test("a locator from before the file was rewritten starts the read over and its 
   const again = await all(reading().read(ID, after[0]?.locator));
   expect(again.some((r) => r.reanchored === true)).toBe(false);
 });
+
+test("PowerShell and EnterPlanMode tool calls are categorized as shell and plan", async () => {
+  writeFileSync(
+    logPath(),
+    assistant([
+      { type: "tool_use", id: "ps-1", name: "PowerShell", input: { command: "Get-Date" } },
+      { type: "tool_use", id: "ep-1", name: "EnterPlanMode", input: {} },
+    ]),
+  );
+  const records = await all(reading().read(ID));
+  expect(records).toMatchObject([
+    { kind: "tool-call", callId: "ps-1", name: "PowerShell", category: "shell", target: "Get-Date" },
+    { kind: "tool-call", callId: "ep-1", name: "EnterPlanMode", category: "plan" },
+  ]);
+});

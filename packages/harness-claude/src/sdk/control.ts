@@ -82,6 +82,7 @@ import { MessageStream } from "./stream.ts";
 type ProcessPlan = Pick<StartOptions, "systemAppend" | "env" | "tools" | "box" | "reverse" | "servers" | "cwd" | "visible" | "posture"> & {
   readonly mode: SessionMode;
   readonly claude: ClaudeOptions;
+  readonly model: string | undefined;
   readonly effort: string | undefined;
 };
 
@@ -235,6 +236,9 @@ class LiveSession {
   /** Structured rate limit / failure captured during the current turn before `result`. */
   rejectedRateLimit: ClaudeRateLimitSnapshot | undefined;
   turnFailure: TurnFailure | undefined;
+  /** Outcome details from the last finished turn of this query (used when a question runs in its own query). */
+  lastDiagnostic: string | undefined;
+  lastFailure: TurnFailure | undefined;
   /** Where the session's reverse requests go; the one who resumes it names it afresh. */
   reverse: ReverseHandler | undefined;
   /** The reverse requests waiting for an answer: aborted when the SDK stops waiting for them. */
@@ -340,6 +344,8 @@ class LiveSession {
     this.turn = turn;
     this.rejectedRateLimit = undefined;
     this.turnFailure = undefined;
+    this.lastDiagnostic = undefined;
+    this.lastFailure = undefined;
     this.emit({ kind: "turn-started", turn, at: Date.now() });
   }
 
@@ -396,7 +402,13 @@ class LiveSession {
           )
           .then((outcome) => {
             this.questioned = undefined;
-            this.emit({ kind: "turn-ended", turn, at: Date.now(), outcome });
+            const diagnostic = outcome === "failed" ? asked.session.lastDiagnostic : undefined;
+            const failure = outcome === "failed" ? asked.session.lastFailure : undefined;
+            this.emit({
+              kind: "turn-ended", turn, at: Date.now(), outcome,
+              ...(diagnostic === undefined ? {} : { diagnostic }),
+              ...(failure === undefined ? {} : { failure }),
+            });
             this.#drain();
           });
       };
@@ -427,9 +439,11 @@ class LiveSession {
       const outcome = result.subtype === "success" && !result.is_error ? "completed" : "failed";
       const diagnostic = resultAccessFailure(result);
       const failure = outcome === "failed" ? (capturedFailure ?? claudeResultFailure(result, diagnostic)) : undefined;
+      this.lastDiagnostic = diagnostic;
+      this.lastFailure = failure;
       this.emit({
         kind: "turn-ended", turn: this.turn, at: Date.now(), outcome,
-        ...(result.subtype === "success" && diagnostic === undefined ? { answer: result.result } : {}),
+        ...(result.subtype === "success" && !result.is_error && diagnostic === undefined ? { answer: result.result } : {}),
         ...(diagnostic === undefined ? {} : { diagnostic }),
         ...(failure === undefined ? {} : { failure }),
       });
@@ -556,6 +570,7 @@ export class ClaudeSdkControl implements SessionControl {
       cwd: options.cwd,
       visible: options.visible,
       posture: options.posture,
+      model,
       effort,
       mode,
       claude: { ...this.#claude, ...claudeBlockOf(options.blocks) },
@@ -571,7 +586,7 @@ export class ClaudeSdkControl implements SessionControl {
       return await this.#awaitName(session, startup);
     });
     this.#sessions.set(nativeId, session);
-    this.#plans.set(nativeId, plan);
+    this.#plans.set(nativeId, { ...plan, model: session.model ?? plan.model });
     const id = makeSessionId(this.#harness, nativeId);
     return first === undefined ? { session: id, mode } : { session: id, first, mode };
   }
@@ -654,7 +669,7 @@ export class ClaudeSdkControl implements SessionControl {
     const open = (): Questioning<AskAnswer<T>> => {
       const session = this.#open(
         {
-          ...this.#sdkOptions(held?.model ?? this.#model, system, plan),
+          ...this.#sdkOptions(held?.model ?? stored.model ?? this.#model, system, plan),
           resume: id.native,
           outputFormat: { type: "json_schema", schema: jsonSchemaOf(options.schema) },
         },
@@ -974,6 +989,8 @@ export class ClaudeSdkControl implements SessionControl {
       // The model the program says it runs: the alias a start asked for is resolved by now.
       if (message.model !== "") {
         session.model = modelName(message.model);
+        const storedPlan = this.#plans.get(session.nativeId);
+        if (storedPlan !== undefined) this.#plans.set(session.nativeId, { ...storedPlan, model: session.model });
         session.emit({ kind: "model", model: session.model });
       }
     }
@@ -1037,7 +1054,9 @@ export class ClaudeSdkControl implements SessionControl {
       if (options?.tools !== undefined || options?.box !== undefined) {
         throw new Unsupported(this.#harness, "control", "resume", LIVE_PROCESS_REFUSAL);
       }
-      if (system !== "" || options?.systemAppend || (visible?.disabledTools.length ?? 0) > 0) {
+      const heldDisabled = this.#plans.get(id.native)?.visible?.disabledTools ?? [];
+      const disabledChanged = visible !== undefined && !sameTools(visible.disabledTools, heldDisabled);
+      if (system !== "" || options?.systemAppend || disabledChanged) {
         throw new Unsupported(
           this.#harness,
           "control",
@@ -1059,6 +1078,7 @@ export class ClaudeSdkControl implements SessionControl {
     // its directory, the tools it switched off, its effort and its Claude options (the ones the resume
     // names, niwa records them, else the ones this side held).
     const before = this.#plans.get(id.native);
+    const model = options?.model ?? before?.model ?? this.#model;
     const plan: ProcessPlan = {
       systemAppend: options !== undefined && Object.hasOwn(options, "systemAppend") ? options.systemAppend : before?.systemAppend,
       env: options?.env,
@@ -1069,13 +1089,15 @@ export class ClaudeSdkControl implements SessionControl {
       cwd: options?.cwd ?? before?.cwd,
       visible: visible ?? before?.visible,
       posture: options?.posture,
+      model,
       effort: before?.effort ?? this.#effort,
       mode: modeOf(options?.mode, this.#mode, CLAUDE_SDK_LAUNCH),
       claude: { ...(before?.claude ?? this.#claude), ...claudeBlockOf(options?.blocks) },
     };
+    requireLaunch(this.#harness, CLAUDE_SDK_LAUNCH, { model, effort: plan.effort, mode: plan.mode });
     await requireBox(plan.box);
     const session = this.#open(
-      { ...this.#sdkOptions(options?.model ?? this.#model, system, plan), resume: id.native },
+      { ...this.#sdkOptions(model, system, plan), resume: id.native },
       id.native,
       plan.reverse,
     );
@@ -1150,6 +1172,13 @@ function splitPrompt(prompt: Prompt): { system: string; turn: string } {
 function jsonSchemaOf(schema: z.ZodType): Record<string, unknown> {
   const { $schema: _dialect, ...rest } = z.toJSONSchema(schema, { io: "output" });
   return rest;
+}
+
+/** Whether two lists name the same tools, in any order. */
+function sameTools(a: readonly string[], b: readonly string[]): boolean {
+  const one = new Set(a);
+  const two = new Set(b);
+  return one.size === two.size && [...one].every((tool) => two.has(tool));
 }
 
 /** Parse JSON, when the text is JSON. */

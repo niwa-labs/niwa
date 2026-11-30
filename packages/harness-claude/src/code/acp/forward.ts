@@ -73,7 +73,9 @@ export function forwardModel(agent: ForwardedAgent, sessionId: string): () => vo
     }
     const msg = step.value as SDKMessage;
     if (msg.type === "system" && msg.subtype === "init") {
-      void agent.client.extNotification("_niwa/session_model", { sessionId, model: msg.model }).catch(() => {});
+      if (typeof msg.model === "string" && msg.model !== "") {
+        void agent.client.extNotification("_niwa/session_model", { sessionId, model: msg.model }).catch(() => {});
+      }
     } else if (msg.type === "rate_limit_event" && msg.rate_limit_info.status === "rejected") {
       rejectedRateLimit = msg.rate_limit_info;
       const failure = claudeRateLimitFailure(msg.rate_limit_info);

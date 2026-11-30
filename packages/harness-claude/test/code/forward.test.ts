@@ -153,6 +153,34 @@ describe("forwardModel", () => {
       params: { sessionId: "sess-1", failure: { kind: "harness", code: "error_during_execution" } },
     });
   });
+
+  test("ignores empty init model and forwards structured terminal_reason from result errors", async () => {
+    const query = makeQuery([
+      async () => ({ done: false, value: { type: "system", subtype: "init", model: "" } as unknown as SDKMessage }),
+      async () => ({
+        done: false,
+        value: {
+          type: "result",
+          subtype: "error_during_execution",
+          is_error: true,
+          terminal_reason: "prompt_too_long",
+          errors: [],
+        } as unknown as SDKMessage,
+      }),
+    ]);
+    const { agent, notifications } = makeAgent(query);
+    forwardModel(agent, "sess-1");
+
+    await query.next();
+    await query.next();
+
+    expect(notifications).toEqual([
+      {
+        method: "_niwa/turn_failure",
+        params: { sessionId: "sess-1", failure: { kind: "context-limit", code: "prompt_too_long" } },
+      },
+    ]);
+  });
 });
 
 describe("installTurnForwarding", () => {

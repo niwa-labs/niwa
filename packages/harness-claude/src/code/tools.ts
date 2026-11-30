@@ -10,6 +10,7 @@ const PATH = ["file_path", "notebook_path", "path"] as const;
 /** The built-in tools of Claude Code, and the server tools of the API it runs on. */
 export const CLAUDE_TOOLS: ToolTable = {
   Bash: { category: "shell", target: ["command"] },
+  PowerShell: { category: "shell", target: ["command"] },
   BashOutput: { category: "shell", target: ["bash_id"] },
   KillShell: { category: "shell", target: ["shell_id"] },
   KillBash: { category: "shell", target: ["shell_id"] },
@@ -28,6 +29,7 @@ export const CLAUDE_TOOLS: ToolTable = {
   web_search: { category: "web", target: ["query"] },
   web_fetch: { category: "web", target: ["url"] },
   TodoWrite: { category: "plan" },
+  EnterPlanMode: { category: "plan" },
   ExitPlanMode: { category: "plan" },
   Task: { category: "subagent", target: ["description"] },
   Agent: { category: "subagent", target: ["description"] },

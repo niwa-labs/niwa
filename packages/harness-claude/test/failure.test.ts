@@ -211,4 +211,91 @@ describe("claudeResultFailure", () => {
       code: "error_during_execution",
     });
   });
+
+  test("classifies structured api_error_status, terminal_reason, startup_failure_reason, and stop_reason", () => {
+    expect(claudeResultFailure({ subtype: "success", is_error: true, api_error_status: 429 })).toEqual({
+      kind: "rate-limit",
+      code: "http:429",
+    });
+    expect(claudeResultFailure({ subtype: "success", is_error: true, api_error_status: 529 })).toEqual({
+      kind: "overloaded",
+      code: "http:529",
+    });
+    expect(claudeResultFailure({ subtype: "success", is_error: true, api_error_status: 401 })).toEqual({
+      kind: "auth",
+      code: "http:401",
+    });
+    expect(claudeResultFailure({ subtype: "success", is_error: true, api_error_status: 402 })).toEqual({
+      kind: "quota",
+      code: "http:402",
+    });
+    expect(claudeResultFailure({ subtype: "success", is_error: true, api_error_status: 500 })).toEqual({
+      kind: "provider",
+      code: "http:500",
+    });
+    expect(claudeResultFailure({ subtype: "error_during_execution", is_error: true, terminal_reason: "prompt_too_long" })).toEqual({
+      kind: "context-limit",
+      code: "prompt_too_long",
+    });
+    expect(claudeResultFailure({ subtype: "error_during_execution", is_error: true, terminal_reason: "blocking_limit" })).toEqual({
+      kind: "context-limit",
+      code: "blocking_limit",
+    });
+    expect(claudeResultFailure({ subtype: "error_during_execution", is_error: true, terminal_reason: "budget_exhausted" })).toEqual({
+      kind: "quota",
+      code: "budget_exhausted",
+    });
+    expect(claudeResultFailure({ subtype: "error_during_execution", is_error: true, terminal_reason: "rapid_refill_breaker" })).toEqual({
+      kind: "rate-limit",
+      code: "rapid_refill_breaker",
+    });
+    expect(claudeResultFailure({ subtype: "error_during_execution", is_error: true, terminal_reason: "model_error" })).toEqual({
+      kind: "provider",
+      code: "model_error",
+    });
+    expect(claudeResultFailure({ subtype: "error_during_execution", is_error: true, terminal_reason: "turn_setup_failed" })).toEqual({
+      kind: "harness",
+      code: "turn_setup_failed",
+    });
+    expect(
+      claudeResultFailure({ subtype: "success", is_error: true, api_error_status: 529, terminal_reason: "api_error" }),
+    ).toEqual({
+      kind: "overloaded",
+      code: "http:529",
+    });
+    expect(
+      claudeResultFailure({ subtype: "error_during_execution", is_error: true, startup_failure_reason: "org_config_refused" }),
+    ).toEqual({
+      kind: "auth",
+      code: "org_config_refused",
+    });
+    expect(
+      claudeResultFailure({
+        subtype: "error_during_execution",
+        is_error: true,
+        startup_failure_reason: "org_config_required_unavailable",
+      }),
+    ).toEqual({
+      kind: "provider",
+      code: "org_config_required_unavailable",
+    });
+    expect(
+      claudeResultFailure({
+        subtype: "error_during_execution",
+        is_error: true,
+        startup_failure_reason: "sandbox_required_unavailable",
+      }),
+    ).toEqual({
+      kind: "harness",
+      code: "sandbox_required_unavailable",
+    });
+    expect(claudeResultFailure({ subtype: "success", is_error: true, stop_reason: "max_tokens" })).toEqual({
+      kind: "context-limit",
+      code: "max_tokens",
+    });
+    expect(claudeResultFailure({ subtype: "success", is_error: true, stop_reason: "refusal" })).toEqual({
+      kind: "provider",
+      code: "refusal",
+    });
+  });
 });

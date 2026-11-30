@@ -78,6 +78,8 @@ const CLAUDE_SDK_DETECTION = {
 
 /** What an installation of the SDK is given: its id, home and model, and how its control side is set up. */
 export interface ClaudeSdkInstanceOptions extends InstanceOptions {
+  /** Existing host secret for direct Anthropic API access in a box. */
+  readonly boxedApiKey?: ClaudeSdkControlOptions["boxedApiKey"];
   /** The effort, when the caller does not choose one per start. */
   readonly effort?: string;
   /** The Claude Code program the SDK runs, as a path. Default: the `claude` on the PATH. */
@@ -88,6 +90,10 @@ export interface ClaudeSdkInstanceOptions extends InstanceOptions {
   readonly permissions?: ClaudeSdkControlOptions["permissions"];
   /** The options of the Claude kind, when the caller does not give them per start. */
   readonly claude?: ClaudeSdkControlOptions["claude"];
+  /** How long a turn waits for its result, in milliseconds. */
+  readonly turnTimeoutMs?: number;
+  /** How long a start waits for the SDK to name the session, in milliseconds. */
+  readonly startTimeoutMs?: number;
 }
 
 /** What the caller names of one installation: every part has a default. */
@@ -107,17 +113,20 @@ export const claudeSdkKind = defineHarnessKind<ClaudeSdkInstanceOptions>({
   home: () => join(homedir(), ".claude"),
   profile: { status: "admitted", of: ({ home, executable }) => claudeProfile(home, executable) },
   confinement: claudeConfinement,
-  bind: ({ id, home, model, effort, executable, mode, permissions, claude }) => ({
+  bind: ({ id, home, model, effort, executable, mode, permissions, claude, boxedApiKey, turnTimeoutMs, startTimeoutMs }) => ({
     reading: new ClaudeCodeReading({ harness: id, home }),
     control: new ClaudeSdkControl({
       harness: id,
       home,
+      ...(boxedApiKey === undefined ? {} : { boxedApiKey }),
       ...(model === undefined ? {} : { model }),
       ...(effort === undefined ? {} : { effort }),
       ...(executable === undefined ? {} : { executable }),
       ...(mode === undefined ? {} : { mode }),
       ...(permissions === undefined ? {} : { permissions }),
       ...(claude === undefined ? {} : { claude }),
+      ...(turnTimeoutMs === undefined ? {} : { turnTimeoutMs }),
+      ...(startTimeoutMs === undefined ? {} : { startTimeoutMs }),
     }),
   }),
 });

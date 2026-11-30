@@ -35,8 +35,10 @@ export function nativeAskResult(
     if (record.sessionId !== sessionId || typeof record.uuid !== "string" || seen.has(record.uuid)) return undefined;
     // A subsequent user question starts another turn and is outside this one.
     const message = record.message as { content?: unknown; stop_reason?: unknown } | undefined;
-    if (record.type === "user" && Array.isArray(message?.content) &&
-      message.content.some((block: { type?: string }) => block.type === "text")) continue;
+    if (record.type === "user" && (
+      typeof message?.content === "string" ||
+      (Array.isArray(message?.content) && message.content.some((block: { type?: string }) => block.type === "text"))
+    )) continue;
     const count = (children.get(record.parentUuid) ?? 0) + 1;
     children.set(record.parentUuid, count);
     if (count > 1) return undefined;

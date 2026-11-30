@@ -67,6 +67,7 @@ import {
   Unavailable,
   Unsupported,
   modeOf,
+  requireLaunch,
   HarnessIdSchema,
   sessionId as makeSessionId,
 } from "@niwa-labs/harness";
@@ -375,6 +376,9 @@ class LiveSession {
   /** Whether the child is gone. */
   ended = false;
 
+  /** Whether the child's `close` event has fired and its stdio pipes have drained. */
+  closed = false;
+
   /** Whether a stop was asked for. */
   stopping = false;
 
@@ -543,6 +547,12 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
 
   /** The sessions this control side owns, by native id. */
   const sessions = new Map<string, LiveSession>();
+
+  /** Host-authorized system instructions remembered per session for cold resume on this side. */
+  const rememberedSystemAppend = new Map<string, string>();
+
+  /** Launch effort remembered per session for cold resume on this side. */
+  const rememberedEffort = new Map<string, string>();
 
   /** The children being born, so `dispose` can wait for them: one that is not owned yet cannot be stopped. */
   const starting = new Set<Promise<LiveSession>>();
@@ -1000,6 +1010,7 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
       });
 
       child.on("close", (code) => {
+        session.closed = true;
         session.startup.exit(code);
         session.startup.finishStderr();
         owned.delete(session);
@@ -1090,6 +1101,9 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
         signalGroup(session, pid, "SIGKILL");
         await waitForExit(session, stopGraceMs);
       }
+    } else if (!session.closed) {
+      // The process already exited; let its stdio pipes finish draining so startup stderr/exit are recorded.
+      await waitForExit(session, Math.min(stopGraceMs, 100));
     }
     // The agent's own children may outlive the leader.
     signalGroup(session, pid, "SIGKILL");
@@ -1115,9 +1129,9 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
     }
   }
 
-  /** Wait for the child to be gone, up to a ceiling. */
+  /** Wait for the child's stdio pipes to close, up to a ceiling. */
   function waitForExit(session: LiveSession, timeoutMs: number): Promise<boolean> {
-    if (hasExited(session)) return Promise.resolve(true);
+    if (session.closed) return Promise.resolve(true);
     return new Promise<boolean>((resolve) => {
       const onClose = (): void => {
         clearTimeout(timer);
@@ -1244,6 +1258,7 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
     reverse: ReverseHandler | undefined,
     servers: readonly McpServerSpec[] | undefined,
     posture?: Posture,
+    systemAppend?: string,
   ): Record<string, unknown> {
     const allowed = tools === undefined || tools === "all" ? undefined : tools === "niwa-only" ? [] : [...tools.allow];
     const off = [...new Set([...disabled, ...(allowed === undefined ? [] : claudeToolsOff(allowed))])];
@@ -1266,6 +1281,8 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
     const meta = {
       ...(Object.keys(given).length === 0 ? {} : { claudeCode: { options: given } }),
       ...(Object.keys(niwa).length === 0 ? {} : { niwa }),
+      // Host-authorized system instructions append to the adapter's claude_code preset on start and cold resume.
+      ...(systemAppend !== undefined && systemAppend !== "" ? { systemPrompt: { append: systemAppend } } : {}),
       // Only niwa's tools: the adapter drops its own MCP server of file and terminal tools too.
       ...(tools === "niwa-only" ? { disableBuiltInTools: true } : {}),
     };
@@ -1320,14 +1337,27 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
   // -- the contract ---------------------------------------------------------
 
   return {
+    contextChannels: { turnContext: true, emptyStart: true, systemAppend: { start: true, coldResume: true } },
+
     async start(startOptions: StartOptions): Promise<StartedSession> {
+      const effort = startOptions.effort ?? defaultEffort;
+      const mode = modeOf(startOptions.mode, options.mode, CLAUDE_CODE_LAUNCH);
+      requireLaunch(harnessId, CLAUDE_CODE_LAUNCH, { model: startOptions.model ?? defaultModel, effort, mode });
       const session = await spawnSession(startOptions.cwd, "start", startOptions);
       try {
         const disabled = startOptions.visible?.disabledTools ?? [];
         const created = await call(session, "session/new", {
           cwd: startOptions.cwd ?? process.cwd(),
           mcpServers: mcpServersOf(startOptions.servers),
-          ...sessionMetaOf(disabled, startOptions.tools, startOptions.effort ?? defaultEffort, startOptions.reverse, startOptions.servers, startOptions.posture),
+          ...sessionMetaOf(
+            disabled,
+            startOptions.tools,
+            effort,
+            startOptions.reverse,
+            startOptions.servers,
+            startOptions.posture,
+            startOptions.systemAppend,
+          ),
         });
         if (!created.ok) {
           throw unavailable("start", session.startup.rpc("session/new", created));
@@ -1348,7 +1378,6 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
         // overridden by it.
         const model = startOptions.model ?? defaultModel;
         if (model !== undefined && model !== "") await setModel(session, nativeId, model, "start");
-        const mode = modeOf(startOptions.mode, options.mode, CLAUDE_CODE_LAUNCH);
         await setMode(session, nativeId, mode, "start");
 
         const id = makeSessionId(harnessId, nativeId);
@@ -1356,6 +1385,13 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
         // turn is on the way still finds it. A name that could not be kept leaves a session nobody
         // could find again, so it is given no work.
         await startOptions.named?.(id);
+        if (startOptions.systemAppend !== undefined && startOptions.systemAppend !== "") {
+          rememberedSystemAppend.set(nativeId, startOptions.systemAppend);
+        } else {
+          rememberedSystemAppend.delete(nativeId);
+        }
+        if (effort !== undefined && effort !== "") rememberedEffort.set(nativeId, effort);
+        else rememberedEffort.delete(nativeId);
         // The session exists once the agent has named it. The prompt is its first turn,
         // delivered like a send: the start does not wait for the agent to finish it.
         const text = promptText(startOptions.prompt);
@@ -1544,6 +1580,9 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
       if (resumeOptions?.tools !== undefined || resumeOptions?.box !== undefined) {
         throw new Unsupported(harnessId, "control", "resume", LIVE_PROCESS_REFUSAL);
       }
+      if (resumeOptions?.systemAppend !== undefined && resumeOptions.systemAppend !== "") {
+        throw new Unsupported(harnessId, "control", "resume", "a running session cannot take a new system prompt");
+      }
       // The session was given its tools when it was started or loaded, and a running one
       // cannot take another set: the same set is no change, a different one is refused.
       const wanted = resumeOptions?.visible?.disabledTools;
@@ -1560,6 +1599,13 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
     }
 
     // A session this control side does not hold is reattached by the id the agent gave it.
+    const effort = rememberedEffort.get(id.native) ?? defaultEffort;
+    const mode = modeOf(resumeOptions?.mode, options.mode, CLAUDE_CODE_LAUNCH);
+    requireLaunch(harnessId, CLAUDE_CODE_LAUNCH, { model: resumeOptions?.model, effort, mode });
+    const systemAppend =
+      resumeOptions !== undefined && Object.hasOwn(resumeOptions, "systemAppend")
+        ? resumeOptions.systemAppend
+        : rememberedSystemAppend.get(id.native);
     const session = await spawnSession(resumeOptions?.cwd, "resume", resumeOptions ?? {});
     try {
       const disabled = resumeOptions?.visible?.disabledTools ?? [];
@@ -1567,7 +1613,15 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
         sessionId: id.native,
         cwd: resumeOptions?.cwd ?? process.cwd(),
         mcpServers: mcpServersOf(resumeOptions?.servers),
-        ...sessionMetaOf(disabled, resumeOptions?.tools, defaultEffort, resumeOptions?.reverse, resumeOptions?.servers, resumeOptions?.posture),
+        ...sessionMetaOf(
+          disabled,
+          resumeOptions?.tools,
+          effort,
+          resumeOptions?.reverse,
+          resumeOptions?.servers,
+          resumeOptions?.posture,
+          systemAppend,
+        ),
       });
       if (!loaded.ok) {
         throw unavailable("resume", session.startup.rpc("session/load", loaded));
@@ -1585,7 +1639,9 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
       sessions.set(id.native, session);
       // The adapter chooses its own model when it loads the session: the one the session ran stays.
       if (resumeOptions?.model !== undefined) await setModel(session, id.native, resumeOptions.model, "resume");
-      await setMode(session, id.native, modeOf(resumeOptions?.mode, options.mode, CLAUDE_CODE_LAUNCH), "resume");
+      await setMode(session, id.native, mode, "resume");
+      if (systemAppend !== undefined && systemAppend !== "") rememberedSystemAppend.set(id.native, systemAppend);
+      else rememberedSystemAppend.delete(id.native);
       if (text === "") return undefined;
       const turn = runTurn(session, text, "resume");
       turn.catch(() => {});

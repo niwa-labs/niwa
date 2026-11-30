@@ -62,6 +62,30 @@ test("a session with all of its tools keeps the MCP servers of the owner's setti
   expect(await commandLineOf({ tools: "all", servers: [NIWA] })).not.toContain("--strict-mcp-config");
 }, 20_000);
 
+test("systemAppend through the real ACP adapter reaches the spawned Claude process initialize request", async () => {
+  const stdinLog = join(dir, "stdin.log");
+  const argvLog = join(dir, "argv.log");
+  const program = join(dir, "claude-init.js");
+  await writeFile(
+    program,
+    `#!/usr/bin/env bun
+import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(process.argv.slice(2)) + "\\n");
+for await (const chunk of process.stdin) {
+  appendFileSync(${JSON.stringify(stdinLog)}, chunk);
+}
+`,
+  );
+  await chmod(program, 0o755);
+  const marker = "NIWA_TRUSTED_SYSTEM_APPEND_E2E";
+  control = claudeCodeControl({ harness: "system-append-e2e", executable: program, callTimeoutMs: 2_500 });
+  await expect(control.start({ prompt: promptFromText(""), systemAppend: marker })).rejects.toThrow();
+  const argv = (await readFile(argvLog, "utf8").catch(() => "")).trim();
+  const stdin = (await readFile(stdinLog, "utf8").catch(() => "")).trim();
+  // Depending on SDK transport, systemAppend is delivered via the initialize control request or --append-system-prompt.
+  expect(`${argv}\n${stdin}`).toContain(marker);
+}, 20_000);
+
 test("the guard denies a built-in tool the set leaves out and a tool of a server the session was not given", () => {
   const builtins = ["Bash", "Read", "Write"];
   const config = { allow: ["Read"], servers: ["niwa", "my server"] };

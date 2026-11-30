@@ -219,6 +219,7 @@ export function claudeCodeControl(options: ClaudeCodeControlOptions): ClaudeCode
   });
 
   return {
+    contextChannels: control.contextChannels,
     start: async (startOptions: StartOptions): Promise<StartedSession> => {
       requireLaunch(harness, CLAUDE_CODE_LAUNCH, {
         model: startOptions.model ?? options.model,

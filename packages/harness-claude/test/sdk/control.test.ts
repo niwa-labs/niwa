@@ -717,3 +717,160 @@ test("SDK error_max_budget_usd result produces turn-ended with quota failure", a
     await control.dispose();
   }
 });
+
+test("SDK success result with is_error omits answer and classifies api_error_status", async () => {
+  const query = scriptedSdkQuery((session) => [
+    {
+      type: "result",
+      subtype: "success",
+      duration_ms: 0,
+      duration_api_ms: 0,
+      num_turns: 1,
+      stop_reason: null,
+      total_cost_usd: 0,
+      usage: ZERO_USAGE,
+      modelUsage: {},
+      permission_denials: [],
+      is_error: true,
+      api_error_status: 529,
+      result: "API Error: 529 overloaded",
+      uuid: randomUUID(),
+      session_id: session,
+    },
+  ]);
+  const control = new ClaudeSdkControl({ harness: harnessId("claude-sdk-fake"), query });
+  try {
+    const { session: id } = await control.start({ prompt: promptFromText("one") });
+    const events = await collect(control.life(id), (seen) => kinds(seen).includes("turn-ended:1"));
+    const ended = events.find((event) => event.kind === "turn-ended");
+    expect(ended).toMatchObject({
+      kind: "turn-ended",
+      turn: 1,
+      outcome: "failed",
+      failure: { kind: "overloaded", code: "http:529" },
+    });
+    expect(ended && "answer" in ended ? ended.answer : undefined).toBeUndefined();
+  } finally {
+    await control.dispose();
+  }
+});
+
+test("SDK failed ask on a held session forwards structured failure to the session's turn-ended event", async () => {
+  let calls = 0;
+  const query: SdkQueryFn = (params) => {
+    calls += 1;
+    const isAsk = calls > 1;
+    return scriptedSdkQuery((session) =>
+      isAsk
+        ? [
+            {
+              type: "result",
+              subtype: "error_during_execution",
+              duration_ms: 0,
+              duration_api_ms: 0,
+              num_turns: 1,
+              stop_reason: null,
+              total_cost_usd: 0,
+              usage: ZERO_USAGE,
+              modelUsage: {},
+              permission_denials: [],
+              is_error: true,
+              terminal_reason: "prompt_too_long",
+              errors: ["prompt too long"],
+              uuid: randomUUID(),
+              session_id: session,
+            },
+          ]
+        : [
+            {
+              type: "result",
+              subtype: "success",
+              duration_ms: 0,
+              duration_api_ms: 0,
+              num_turns: 1,
+              stop_reason: "end_turn",
+              total_cost_usd: 0,
+              usage: ZERO_USAGE,
+              modelUsage: {},
+              permission_denials: [],
+              is_error: false,
+              result: "ok",
+              uuid: randomUUID(),
+              session_id: session,
+            },
+          ],
+    )(params);
+  };
+  const control = new ClaudeSdkControl({ harness: harnessId("claude-sdk-fake"), query });
+  try {
+    const { session: id } = await control.start({ prompt: promptFromText("one") });
+    const life = collect(control.life(id), (seen) => kinds(seen).includes("turn-ended:2"));
+    await expect(control.ask(id, { schema: z.string(), prompt: promptFromText("word?") })).rejects.toThrow();
+    const events = await life;
+    const ended = events.find((event) => event.kind === "turn-ended" && event.turn === 2);
+    expect(ended).toMatchObject({
+      kind: "turn-ended",
+      turn: 2,
+      outcome: "failed",
+      failure: { kind: "context-limit", code: "prompt_too_long" },
+    });
+  } finally {
+    await control.dispose();
+  }
+});
+
+test("SDK promptless cold resume preserves the resumed model for subsequent ask calls", async () => {
+  const fake = fakeSdkQuery();
+  const harness = harnessId("claude-sdk-fake");
+  const control = new ClaudeSdkControl({ harness, model: "haiku", query: fake.query });
+  try {
+    const id = sessionId(harness, "cold-session");
+    await control.resume(id, { model: modelName("claude-opus-real") });
+    await control.ask(id, { schema: z.string(), prompt: promptFromText("word?") });
+    expect(fake.asked().at(-1)).toMatchObject({ model: "claude-opus-real", resume: "cold-session" });
+  } finally {
+    await control.dispose();
+  }
+});
+
+test("SDK live resume accepts an identical disabledTools set and refuses adding or removing tools", async () => {
+  const fake = fakeSdkQuery();
+  const control = new ClaudeSdkControl({ harness: harnessId("claude-sdk-fake"), query: fake.query });
+  try {
+    const { session: id } = await control.start({
+      prompt: promptFromText("one"),
+      visible: { actions: [], disabledTools: ["Bash", "WebFetch"] },
+    });
+    await control.resume(id, { visible: { actions: [], disabledTools: ["WebFetch", "Bash"] } });
+    await expect(control.resume(id, { visible: { actions: [], disabledTools: [] } })).rejects.toMatchObject({
+      code: "Unsupported",
+    });
+    await expect(control.resume(id, { visible: { actions: [], disabledTools: ["Bash"] } })).rejects.toMatchObject({
+      code: "Unsupported",
+    });
+  } finally {
+    await control.dispose();
+  }
+});
+
+test("SDK harness-sandbox posture pins sandbox enabled across start, ask and cold resume", async () => {
+  const harnessBox = {
+    inner: "on" as const,
+    approval: "edits-auto" as const,
+    launch: {},
+    enforcedBy: { reach: "harness" as const, approval: "harness" as const },
+  };
+  const fake = fakeSdkQuery();
+  const control = new ClaudeSdkControl({ harness: harnessId("claude-sdk-fake"), query: fake.query });
+  try {
+    const { session: id } = await control.start({ prompt: promptFromText("one"), posture: harnessBox });
+    expect(fake.asked().at(-1)?.sandbox).toEqual({ enabled: true });
+    await control.ask(id, { schema: z.string(), prompt: promptFromText("word?") });
+    expect(fake.asked().at(-1)?.sandbox).toEqual({ enabled: true });
+    await control.close(id);
+    await control.resume(id, { posture: harnessBox, prompt: promptFromText("two") });
+    expect(fake.asked().at(-1)?.sandbox).toEqual({ enabled: true });
+  } finally {
+    await control.dispose();
+  }
+});

@@ -118,9 +118,90 @@ export function claudeAccessFailure(label: string | undefined): TurnFailure | un
   return providerMatch;
 }
 
+function httpStatusFailure(status: number | null | undefined): TurnFailure | undefined {
+  if (typeof status !== "number" || !Number.isInteger(status) || status < 400 || status > 599) return undefined;
+  const code = `http:${status}`;
+  if (status === 429) return makeFailure("rate-limit", { code });
+  if (status === 401 || status === 403) return makeFailure("auth", { code });
+  if (status === 402) return makeFailure("quota", { code });
+  if (status === 503 || status === 529) return makeFailure("overloaded", { code });
+  return makeFailure("provider", { code });
+}
+
+function startupFailureReason(reason: string | undefined): TurnFailure | undefined {
+  if (reason === undefined || reason === "") return undefined;
+  switch (reason) {
+    case "gateway_signin_required":
+    case "gateway_access_denied":
+    case "org_verify_failed":
+    case "org_pin_mismatch":
+    case "org_pin_api_key_conflict":
+    case "org_config_refused":
+      return makeFailure("auth", { code: reason });
+    case "org_config_required_unavailable":
+    case "remote_settings_required_unavailable":
+    case "provider_not_allowed":
+      return makeFailure("provider", { code: reason });
+    default:
+      return makeFailure("harness", { code: reason });
+  }
+}
+
+function specificTerminalFailure(reason: string | undefined): TurnFailure | undefined {
+  switch (reason) {
+    case "prompt_too_long":
+    case "blocking_limit":
+      return makeFailure("context-limit", { code: reason });
+    case "budget_exhausted":
+      return makeFailure("quota", { code: reason });
+    case "rapid_refill_breaker":
+      return makeFailure("rate-limit", { code: reason });
+    default:
+      return undefined;
+  }
+}
+
+function fallbackTerminalFailure(reason: string | undefined): TurnFailure | undefined {
+  switch (reason) {
+    case "model_error":
+    case "api_error":
+    case "image_error":
+      return makeFailure("provider", { code: reason });
+    case "max_turns":
+    case "structured_output_retry_exhausted":
+    case "malformed_tool_use_exhausted":
+    case "aborted_streaming":
+    case "aborted_tools":
+    case "stop_hook_prevented":
+    case "hook_stopped":
+    case "turn_setup_failed":
+      return makeFailure("harness", { code: reason });
+    default:
+      return undefined;
+  }
+}
+
+function stopReasonFailure(stopReason: string | null | undefined): TurnFailure | undefined {
+  switch (stopReason) {
+    case "max_tokens":
+      return makeFailure("context-limit", { code: "max_tokens" });
+    case "refusal":
+      return makeFailure("provider", { code: "refusal" });
+    default:
+      return undefined;
+  }
+}
+
 /** Classify a failed Claude SDK `result` message when no finer assistant/rate-limit error was recorded. */
 export function claudeResultFailure(
-  result: { readonly subtype: string; readonly is_error?: boolean },
+  result: {
+    readonly subtype: string;
+    readonly is_error?: boolean;
+    readonly api_error_status?: number | null;
+    readonly terminal_reason?: string;
+    readonly startup_failure_reason?: string;
+    readonly stop_reason?: string | null;
+  },
   accessLabel?: string,
 ): TurnFailure {
   if (result.subtype === "error_max_budget_usd") {
@@ -129,5 +210,13 @@ export function claudeResultFailure(
   if (result.subtype === "error_max_turns" || result.subtype === "error_max_structured_output_retries") {
     return makeFailure("harness", { code: result.subtype });
   }
-  return claudeAccessFailure(accessLabel) ?? makeFailure("harness", { code: result.subtype });
+  return (
+    startupFailureReason(result.startup_failure_reason) ??
+    specificTerminalFailure(result.terminal_reason) ??
+    httpStatusFailure(result.api_error_status) ??
+    claudeAccessFailure(accessLabel) ??
+    fallbackTerminalFailure(result.terminal_reason) ??
+    stopReasonFailure(result.stop_reason) ??
+    makeFailure("harness", { code: result.subtype })
+  );
 }

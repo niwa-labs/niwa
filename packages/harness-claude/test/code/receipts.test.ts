@@ -21,6 +21,15 @@ describe("native question recovery", () => {
     expect(nativeAskResult(log(question, attachment, answer), id, "prompt")).toEqual({ stopReason: "end_turn", answer: '{"ok":true}' });
   });
 
+  test("ignores a subsequent string or text-block user turn descended from the answer", () => {
+    const followUpString = { type: "user", uuid: "next-user", sessionId: id, parentUuid: "answer", message: { role: "user", content: "follow up" } };
+    const followUpAnswer = { type: "assistant", uuid: "next-answer", sessionId: id, parentUuid: "next-user", message: { stop_reason: "end_turn", content: [{ type: "text", text: '{"ok":false}' }] } };
+    expect(nativeAskResult(log(question, attachment, answer, followUpString, followUpAnswer), id, "prompt")).toEqual({
+      stopReason: "end_turn",
+      answer: '{"ok":true}',
+    });
+  });
+
   test("keeps missing, incomplete, branched and wrong-session logs unknown", () => {
     expect(nativeAskResult(log(question, attachment), id, "prompt")).toBeUndefined();
     expect(nativeAskResult(log(question, attachment, answer) + "{", id, "prompt")).toBeUndefined();
