@@ -35,6 +35,11 @@ export interface InstanceOptions {
    * harness's own default stands. A kind that cannot choose a model refuses one.
    */
   readonly model?: string;
+  /**
+   * The reasoning effort each session of the installation runs, unless its start names another.
+   * Absent, the harness's own default stands. A kind that does not declare this level refuses it.
+   */
+  readonly effort?: string;
   /** The program of the installation, as it was found on the machine. */
   readonly binary?: HarnessBinary;
   /**
@@ -219,6 +224,12 @@ export function defineHarnessKind<Options extends InstanceOptions>(spec: Harness
       if (options.model !== undefined && !capabilities.control.launch.model.supported) {
         throw new CapabilityExceeded(id, kind, [`control.launch.model (asked for "${options.model}")`]);
       }
+      if (options.effort !== undefined) {
+        const claimedEffort = claimed.control?.launch.effort ?? [];
+        if (!capabilities.control.launch.effort.includes(options.effort) || !claimedEffort.includes(options.effort)) {
+          throw new CapabilityExceeded(id, kind, [`control.launch.effort (asked for "${options.effort}")`]);
+        }
+      }
       const home = options.home ?? spec.home(options);
       const profileOverride = BoxProfileOverrideSchema.optional().parse(options.boxProfile);
       const bound = spec.bind({ ...options, id, home });
@@ -232,6 +243,7 @@ export function defineHarnessKind<Options extends InstanceOptions>(spec: Harness
         ...(options.binary === undefined ? {} : { binary: options.binary }),
         home,
         ...(options.model === undefined ? {} : { model: options.model }),
+        ...(options.effort === undefined ? {} : { effort: options.effort }),
         sides: claimed,
       };
       return {
@@ -262,6 +274,12 @@ export function admitInstance(instance: Harness, kind: Pick<HarnessKindDefinitio
   narrowSides(instance.id, kind.kind, kind.capabilities, instance.sides, implementedOf(kind.implements));
   if (instance.model !== undefined && !kind.capabilities.control.launch.model.supported) {
     throw new CapabilityExceeded(instance.id, kind.kind, [`control.launch.model (asked for "${instance.model}")`]);
+  }
+  if (instance.effort !== undefined) {
+    const claimedEffort = instance.sides.control?.launch.effort ?? [];
+    if (!kind.capabilities.control.launch.effort.includes(instance.effort) || !claimedEffort.includes(instance.effort)) {
+      throw new CapabilityExceeded(instance.id, kind.kind, [`control.launch.effort (asked for "${instance.effort}")`]);
+    }
   }
 }
 
@@ -518,6 +536,8 @@ export {
   DeliveryReceiptSchema,
   HarnessModelSchema,
   LifeEventSchema,
+  McpServerStateSchema,
+  McpServerStatusSchema,
   TurnOutcomeSchema,
   TurnFailureKindSchema,
   TurnFailureSchema,
@@ -580,6 +600,8 @@ export type {
   TurnFailureKind,
   TurnUsage,
   McpServerSpec,
+  McpServerState,
+  McpServerStatus,
   ModelName,
   PermissionMark,
   Prompt,

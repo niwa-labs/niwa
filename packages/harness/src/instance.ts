@@ -49,6 +49,8 @@ export const HarnessSchema = z.object({
   home: z.string().min(1),
   /** The model each of its sessions runs unless the start names another; absent, the harness's own. */
   model: z.string().min(1).optional(),
+  /** The default reasoning effort each of its sessions runs unless the start names another; absent, the harness's own. */
+  effort: z.string().min(1).optional(),
   sides: HarnessSidesSchema,
 });
 export type Harness = z.output<typeof HarnessSchema>;

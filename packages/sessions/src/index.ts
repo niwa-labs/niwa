@@ -155,6 +155,7 @@ import {
   SessionStartFailed,
   SessionEnded,
   SessionMarked,
+  SessionMcpStatus,
   SessionModel,
   SessionStarted,
   SessionSubagent,
@@ -844,6 +845,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       let named = modelOf(ref);
       // The unknown variants already written: one record for each.
       const unknown = new Set<string>();
+      // Latest MCP status snapshot per server: skip identical consecutive updates to avoid journal spam.
+      const lastMcp = new Map<string, string>();
       const loop = (async () => {
         try {
           for await (const event of control.life(id)) {
@@ -992,6 +995,20 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               case "subagent": {
                 const { kind: _kind, at: _at, ...subagent } = event;
                 await api.emit(SessionSubagent, { session: ref, ...subagent });
+                break;
+              }
+              case "mcp-status": {
+                const { kind: _kind, at: _at, ...mcp } = event;
+                const key = stableJson(mcp);
+                if (lastMcp.get(mcp.server) === key) break;
+                lastMcp.set(mcp.server, key);
+                const explained = mcp.status === "failed" || mcp.status === "needs-auth"
+                  ? (() => {
+                      const boxed = boxOfSession(ref);
+                      return diagnosis(boxed?.mark, boxed?.view, undefined, mcp.error ?? mcp.reason);
+                    })()
+                  : {};
+                await api.emit(SessionMcpStatus, { session: ref, ...mcp, ...explained });
                 break;
               }
               default:
@@ -1165,6 +1182,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         name: binding.instance.id,
         kind: binding.instance.kind,
         ...(binding.instance.model === undefined ? {} : { model: binding.instance.model }),
+        ...(binding.instance.effort === undefined ? {} : { effort: binding.instance.effort }),
         capabilities: binding.instance.sides,
         ...(binding.options === undefined
           ? {}
@@ -2095,7 +2113,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         }
         // A model or an effort the kind cannot apply is refused here, before anything is made.
         const instance = instanceOf(bindings, input.harness);
-        requireLaunch(instance.id, instance.sides.control?.launch ?? { model: false, effort: [], modes: [] }, input);
+        const effectiveEffort = input.effort ?? instance.effort;
+        requireLaunch(instance.id, instance.sides.control?.launch ?? { model: false, effort: [], modes: [] }, {
+          ...input,
+          ...(effectiveEffort === undefined ? {} : { effort: effectiveEffort }),
+        });
         // The options block of another kind is refused here too: nothing is ignored.
         const blocks = requireOwnBlocks(instance.id, optionsOf(bindings, input.harness), blocksOf(input, SESSION_START_FIELDS));
         // A tool mode the installation cannot hold is refused here too, before any prompt.
@@ -2160,7 +2182,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 harness: instance.id,
                 ...(cwd === undefined ? {} : { cwd }),
                 ...(input.model === undefined ? {} : { model: input.model }),
-                ...(input.effort === undefined ? {} : { effort: input.effort }),
+                ...(effectiveEffort === undefined ? {} : { effort: effectiveEffort }),
                 ...(input.mode === undefined ? {} : { mode: input.mode }),
                 ...(recordedBox === undefined ? {} : { box: recordedBox }),
                 worktree: input.worktree !== undefined,
@@ -2238,7 +2260,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             prompt: withTurnContext(input.schema === undefined ? startPrompt : promptWithSchema(startPrompt, input.schema), text),
             ...(contextPlan?.systemAppend === undefined ? {} : { systemAppend: contextPlan.systemAppend }),
             model: input.model,
-            effort: input.effort,
+            effort: effectiveEffort,
             mode: input.mode,
             cwd,
             ...(Object.keys(blocks).length === 0 ? {} : { blocks }),
@@ -2291,7 +2313,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           id: issued,
           ...context,
           cwd,
-          effort: input.effort,
+          effort: effectiveEffort,
           mode: effectiveMode,
           options: Object.keys(blocks).length === 0 ? undefined : blocks,
           ...(recordedBox === undefined ? {} : { box: recordedBox }),
@@ -2305,6 +2327,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         await ctx.emit(SessionInputSending, { session: ref, operation, digest });
         const enriched = {
           ...(cwd === undefined ? {} : { cwd }),
+          ...(effectiveEffort === undefined ? {} : { effort: effectiveEffort }),
           ...(effectiveMode === undefined ? {} : { mode: effectiveMode }),
           sandbox: sandboxName,
           ...(environmentRevision === undefined ? {} : { environmentRevision }),
@@ -2385,8 +2408,12 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         world: "local",
         run: async (input, ctx) => {
           const { ref, id, control } = controlOf(input.session, "resume", ctx.caller);
+          const instance = instanceOf(bindings, id.harness);
+          if (input.effort !== undefined) {
+            requireLaunch(instance.id, instance.sides.control?.launch ?? { model: false, effort: [], modes: [] }, { effort: input.effort });
+          }
           const rawPrompt = input.prompt;
-          requireAttachments(id.harness, "resume", instanceOf(bindings, id.harness).sides.control?.attachments, rawPrompt?.attachments);
+          requireAttachments(id.harness, "resume", instance.sides.control?.attachments, rawPrompt?.attachments);
           const resolvedResumeAttachments = resolveAttachments(rawPrompt?.attachments, ctx.caller);
           const prompt =
             rawPrompt === undefined || resolvedResumeAttachments === undefined
@@ -2476,6 +2503,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                     session: ref,
                     harness: id.harness,
                     ...(startedIn === undefined ? {} : { cwd: startedIn }),
+                    ...((input.effort ?? owned?.effort) === undefined ? {} : { effort: input.effort ?? owned?.effort }),
                     coldLaunch: gone,
                     hasPrompt: realPrompt,
                     caller: signalCallerOf(ctx.caller),
@@ -2522,7 +2550,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             await ctx.emit(SessionMarked, { session: ref, mark });
             const started = startedOf(ref);
             const mode = started?.mode;
-            const effort = started?.effort;
+            const effort = input.effort ?? started?.effort;
             resumeMode = mode;
             // The session starts again with the model the harness named for it, not the alias it was asked for.
             const model = modelOf(ref);
@@ -2605,6 +2633,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               ...(resumeSessionId === undefined ? {} : { session: resumeSessionId }),
               ref,
               ...(startedIn === undefined ? {} : { cwd: startedIn }),
+              ...(effort === undefined ? {} : { effort }),
               ...(mode === undefined ? {} : { mode }),
               ...(resumeSandbox === undefined ? {} : { sandbox: resumeSandbox }),
             });
@@ -2613,6 +2642,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               ...(resumeSessionId === undefined ? {} : { session: resumeSessionId }),
               ref,
               ...(startedIn === undefined ? {} : { cwd: startedIn }),
+              ...(effort === undefined ? {} : { effort }),
               ...(mode === undefined ? {} : { mode }),
               coldLaunch: gone,
               ...(operation === undefined ? {} : { operation }),
@@ -3582,6 +3612,7 @@ export {
   SessionBoxManifest,
   SessionEnded,
   SessionMarked,
+  SessionMcpStatus,
   SessionModel,
   SessionStartFailed,
   SessionStartUnsent,

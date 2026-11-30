@@ -70,6 +70,20 @@ function SessionRow({ entry }: { entry: SessionEntry }) {
         {entry.id && <EntityLink entity={{ kind: "session", id: entry.id }} short />}
         {entry.run && <EntityLink entity={{ kind: "run", id: entry.run }} short />}
         {entry.model && entry.model !== title && <span className="min-w-0 wrap-anywhere">{entry.model}</span>}
+        {entry.effort && <span data-slot="session-effort">effort: {entry.effort}</span>}
+        {(() => {
+          const broken = entry.mcpServers?.filter((m) => m.status === "failed" || m.status === "needs-auth") ?? [];
+          if (broken.length === 0) return null;
+          return (
+            <span
+              data-slot="session-mcp-alert"
+              className="text-destructive"
+              title={broken.map((m) => `${m.server}: ${m.error ?? m.reason ?? m.status}`).join("\n")}
+            >
+              MCP: {broken.length} с ошибкой
+            </span>
+          );
+        })()}
         {entry.usage && (() => {
           const formatted = formatSessionUsage(entry.usage);
           return (
@@ -252,7 +266,7 @@ export function SessionPage({ params }: PageProps<"/sessions/$sessionId">) {
 
 function SessionTranscript({ id }: { id: string }) {
   const read = useCall(readAction, { session: id, window: { limit: 200 } }, { refreshOn: { types: ["session.*"] } });
-  const session = useCall(sessionStateAction, { id }, { refreshOn: { types: ["session.turn-started", "session.turn-ended", "session.ended"] } });
+  const session = useCall(sessionStateAction, { id }, { refreshOn: { types: ["session.turn-started", "session.turn-ended", "session.ended", "session.mcp-status"] } });
   const earlier = useAction(readAction);
   const loading = useRef(false);
   const [history, setHistory] = useState<{ records: TranscriptRecord[]; hasEarlier: boolean }>();
@@ -298,6 +312,11 @@ function SessionTranscript({ id }: { id: string }) {
         </PageLink>
         <span className="text-muted-foreground">/</span>
         <EntityLink entity={{ kind: "session", id }} />
+        {session.data?.effort && (
+          <span data-slot="session-effort" className="shrink-0 text-xs text-muted-foreground">
+            effort: {session.data.effort}
+          </span>
+        )}
         {session.data?.usage && (() => {
           const formatted = formatSessionUsage(session.data.usage);
           return (
@@ -311,6 +330,16 @@ function SessionTranscript({ id }: { id: string }) {
           );
         })()}
       </header>
+      {(() => {
+        const broken = session.data?.mcpServers?.filter((m) => m.status === "failed" || m.status === "needs-auth") ?? [];
+        if (broken.length === 0) return null;
+        return (
+          <div role="alert" data-slot="session-mcp-alert" className="border-b bg-destructive/10 px-4 py-2 text-xs text-destructive">
+            <strong>Проблемы MCP в сессии:</strong>{" "}
+            {broken.map((m) => `${m.server} (${m.status}${m.error ? `: ${m.error}` : m.reason ? `: ${m.reason}` : ""})`).join(" · ")}
+          </div>
+        );
+      })()}
       {read.data?.coverage?.reason && <p role="alert">{read.data.coverage.reason}</p>}
       {read.isPending ? (
         <p className="p-4 text-sm text-muted-foreground">Loading the transcript…</p>

@@ -43,6 +43,10 @@ export const AgentDefinition = z
     name: AgentName,
     harness: z.string().min(1).optional(),
     role: z.string().min(1).optional(),
+    /** Optional model override for sessions started for this agent. */
+    model: z.string().min(1).optional(),
+    /** Optional reasoning effort level for sessions started for this agent. */
+    effort: z.string().min(1).optional(),
     prompt: z.string().min(1),
     character: z.string().min(1).optional(),
     hands: z.array(z.string().min(1)).default([]),
@@ -55,7 +59,7 @@ export type AgentDefinition = z.output<typeof AgentDefinition>;
 export type AgentDefinitionInput = z.input<typeof AgentDefinition>;
 
 /** The parts of a definition that are versioned apart: a session started from it says the version of each. */
-export const DEFINITION_PARTS = ["prompt", "character", "hands", "tools", "project"] as const;
+export const DEFINITION_PARTS = ["model", "effort", "prompt", "character", "hands", "tools", "project"] as const;
 export type DefinitionPart = (typeof DEFINITION_PARTS)[number];
 
 /** The version of a part: the first twelve hex digits of the SHA-256 of its value. */

@@ -18,6 +18,7 @@ export {
   SessionCompacted,
   SessionEnded,
   SessionMarked,
+  SessionMcpStatus,
   SessionModel,
   SessionStarted,
   SessionStartReserved,

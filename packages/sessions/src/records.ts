@@ -16,6 +16,7 @@ import {
   CompactionTriggerSchema,
   DeliveryReceiptSchema,
   InputOutcomeSchema,
+  McpServerStateSchema,
   ModelNameSchema,
   OptionBlocksSchema,
   PermissionMarkSchema,
@@ -217,6 +218,24 @@ export const SessionSubagent = record(
     parentCallId: z.string().min(1).optional(),
     role: z.string().min(1).optional(),
     status: z.string().min(1).optional(),
+  }),
+);
+
+/**
+ * An MCP server inside a session changed connection state (pending, connected, failed, needs-auth, disabled).
+ * When a server fails inside a sandboxed session, box denial hints are attached when matched.
+ */
+export const SessionMcpStatus = record(
+  "session.mcp-status",
+  z.object({
+    session: SessionRefSchema,
+    server: z.string().min(1),
+    status: McpServerStateSchema,
+    error: z.string().optional(),
+    reason: z.string().optional(),
+    toolCount: z.number().int().nonnegative().optional(),
+    source: z.string().optional(),
+    ...BoxDiagnosis,
   }),
 );
 
@@ -474,6 +493,7 @@ export const SESSION_TYPES = [
   SessionActivity,
   SessionAdvisor,
   SessionSubagent,
+  SessionMcpStatus,
   SessionUnknownVariant,
   SessionCompacted,
   SessionEnded,

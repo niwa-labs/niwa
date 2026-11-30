@@ -20,6 +20,7 @@ import {
   DelegationTranscriptResultSchema,
   DeliveryReceiptSchema,
   HarnessModelSchema,
+  McpServerStatusSchema,
   PromptAttachmentSchema,
   TurnFailureSchema,
   TurnUsageSchema,
@@ -72,10 +73,14 @@ export const SessionEntrySchema = z.object({
   run: z.string().optional(),
   cwd: z.string().optional(),
   model: z.string().optional(),
+  /** The reasoning effort chosen for this session, when set. */
+  effort: z.string().optional(),
   startedAt: z.number().int().nonnegative().optional(),
   lastActivityAt: z.number().int().nonnegative().optional(),
   /** Aggregated token, cache and USD spend totals across turns of this session that reported usage. */
   usage: UsageTotalsSchema.optional(),
+  /** Latest known connection status of MCP servers reported inside this session. */
+  mcpServers: z.array(McpServerStatusSchema).optional(),
   /** What niwa knows about its state right now. */
   state: z.enum(["running", "idle", "ended", "unknown"]),
 });
@@ -206,6 +211,8 @@ const HarnessItem = z.object({
   kind: HarnessKindSchema,
   /** The model each session of it runs unless the start names another; absent, the harness's own. */
   model: z.string().min(1).optional(),
+  /** The reasoning effort each session of it runs unless the start names another; absent, the harness's own. */
+  effort: z.string().min(1).optional(),
   /** What each of its sides can do: within what its kind declares, narrowed by what was found on the machine. */
   capabilities: HarnessSidesSchema,
   /** The block a start of this harness may carry; absent, it takes none. */
@@ -340,6 +347,8 @@ export const sessionStart = actionRef("session.start", {
     operation: z.string().min(1),
     /** The effective working directory of the session, when known. */
     cwd: z.string().min(1).optional(),
+    /** The effective reasoning effort of the session, when set. */
+    effort: z.string().min(1).optional(),
     /** The effective working mode of the session, when known. */
     mode: SessionModeSchema.optional(),
     /** The sandbox adapter name (`nono`, `srt`, ...) or `"unboxed"`. */
@@ -354,6 +363,8 @@ export const sessionResume = actionRef("session.resume", {
   input: z.object({
     session: SessionRefInput.describe("Session id (`s-...`), unique prefix/suffix, or `<harness> <native>` / `{ harness, native }`."),
     prompt: PromptInputSchema.optional().describe("Optional follow-up prompt to deliver on resume; when non-empty on an idle/cold session, returns a tracked `handle` for `session.turn-wait`."),
+    /** Reasoning effort level to apply when resuming; validated against the harness kind's declared levels. */
+    effort: z.string().min(1).optional().describe("Reasoning effort level supported by the harness kind (check harness.get capabilities)."),
     /** Which niwa actions the session sees, and which harness tools are off. */
     visible: VisibleActionsInputSchema.optional().describe("Optional Niwa MCP actions and disabled harness tools (cannot widen a managed session's original grant)."),
   }),
@@ -365,6 +376,8 @@ export const sessionResume = actionRef("session.resume", {
     ref: z.string().min(1).optional(),
     /** The working directory of the resumed session, when known. */
     cwd: z.string().min(1).optional(),
+    /** The effective reasoning effort of the resumed session, when known. */
+    effort: z.string().min(1).optional(),
     /** The working mode of the resumed session, when known. */
     mode: SessionModeSchema.optional(),
     /** True when the session process was gone and cold-launched on resume. */

@@ -300,6 +300,21 @@ export interface DelegationControl {
   transcript(id: SessionId, options: DelegationTranscriptOptions): Promise<DelegationTranscriptResult>;
 }
 
+/** Connection state of one MCP server inside a session. */
+export const McpServerStateSchema = z.enum(["pending", "connected", "failed", "needs-auth", "disabled"]);
+export type McpServerState = z.output<typeof McpServerStateSchema>;
+
+/** Latest status snapshot of one MCP server reported by a harness. */
+export const McpServerStatusSchema = z.object({
+  server: z.string().min(1),
+  status: McpServerStateSchema,
+  error: z.string().optional(),
+  reason: z.string().optional(),
+  toolCount: z.number().int().nonnegative().optional(),
+  source: z.string().optional(),
+});
+export type McpServerStatus = z.output<typeof McpServerStatusSchema>;
+
 /** Instruction channels a harness control side declares and whether it supports empty start. */
 export const ContextChannelsSchema = z.object({
   turnContext: z.boolean(),
@@ -406,6 +421,19 @@ export const LifeEventSchema = z.discriminatedUnion("kind", [
     parentCallId: z.string().min(1).optional(),
     role: z.string().min(1).optional(),
     status: z.string().min(1).optional(),
+  }),
+  /**
+   * An MCP server inside the session changed connection state (started, connected, failed, needs auth, disabled).
+   */
+  z.object({
+    kind: z.literal("mcp-status"),
+    at: z.number().int().nonnegative(),
+    server: z.string().min(1),
+    status: McpServerStateSchema,
+    error: z.string().optional(),
+    reason: z.string().optional(),
+    toolCount: z.number().int().nonnegative().optional(),
+    source: z.string().optional(),
   }),
 ]);
 export type LifeEvent = z.output<typeof LifeEventSchema>;

@@ -11,13 +11,13 @@ import type { z } from "zod";
 import { Address } from "@niwa-labs/core";
 import type { StoredRecord, Timestamp } from "@niwa-labs/core";
 import { UsageAccumulator } from "@niwa-labs/harness";
-import type { UsageTotals } from "@niwa-labs/harness";
+import type { McpServerStatus, UsageTotals } from "@niwa-labs/harness";
 
 import { SessionRefSchema } from "./identity.ts";
 import type { NiwaSessionId, SessionRef } from "./identity.ts";
 import { LIFE_TYPES, lifeOf } from "./life.ts";
 import type { LifeState } from "./life.ts";
-import { SessionActivity, SessionBelongs, SessionModel, SessionStarted, SessionTurnEnded } from "./records.ts";
+import { SessionActivity, SessionBelongs, SessionMcpStatus, SessionModel, SessionStarted, SessionTurnEnded } from "./records.ts";
 import type { BelongingSource } from "./records.ts";
 
 /** What niwa knows about one session. Every field but the pointer may be absent. */
@@ -31,11 +31,15 @@ export interface SessionEntry {
   readonly cwd?: string;
   /** The model the harness named for the session; absent until it names one. */
   readonly model?: string;
+  /** The reasoning effort chosen for the session, when set. */
+  readonly effort?: string;
   readonly startedAt?: number;
   /** The last sign of life, when one is known. */
   readonly lastActivityAt?: number;
   /** Aggregated token, cache and USD spend totals across turns that reported usage. */
   readonly usage?: UsageTotals;
+  /** Latest known status of each MCP server reported inside this session. */
+  readonly mcpServers?: McpServerStatus[];
   readonly state: LifeState;
 }
 
@@ -80,9 +84,11 @@ export class SessionCatalog {
       title: known.title ?? entry.title,
       cwd: known.cwd ?? entry.cwd,
       model: known.model ?? entry.model,
+      ...(known.effort ?? entry.effort ? { effort: known.effort ?? entry.effort } : {}),
       startedAt: known.startedAt ?? entry.startedAt,
       lastActivityAt: known.lastActivityAt ?? entry.lastActivityAt,
       ...(known.usage ?? entry.usage ? { usage: known.usage ?? entry.usage } : {}),
+      ...(known.mcpServers ?? entry.mcpServers ? { mcpServers: known.mcpServers ?? entry.mcpServers } : {}),
       state: known.state === "unknown" ? entry.state : known.state,
     });
   }
@@ -99,6 +105,7 @@ export class SessionCatalog {
     const activity = new Map<SessionRef, Timestamp>();
     const models = new Map<SessionRef, string>();
     const usage = new Map<SessionRef, UsageAccumulator>();
+    const mcpBySession = new Map<SessionRef, Map<string, McpServerStatus>>();
 
     for (const record of records) {
       const ref = refOf(record);
@@ -121,6 +128,21 @@ export class SessionCatalog {
           usage.set(ref, acc);
         }
       }
+      if (record.type === SessionMcpStatus.name) {
+        const mcp = SessionMcpStatus.schema.safeParse(record.data);
+        if (mcp.success) {
+          const servers = mcpBySession.get(ref) ?? new Map<string, McpServerStatus>();
+          servers.set(mcp.data.server, {
+            server: mcp.data.server,
+            status: mcp.data.status,
+            ...(mcp.data.error === undefined ? {} : { error: mcp.data.error }),
+            ...(mcp.data.reason === undefined ? {} : { reason: mcp.data.reason }),
+            ...(mcp.data.toolCount === undefined ? {} : { toolCount: mcp.data.toolCount }),
+            ...(mcp.data.source === undefined ? {} : { source: mcp.data.source }),
+          });
+          mcpBySession.set(ref, servers);
+        }
+      }
       if (record.type === SessionBelongs.name) {
         const attachment = belongingOf(ref, record);
         if (attachment !== undefined) catalog.attachments.push(attachment);
@@ -129,15 +151,21 @@ export class SessionCatalog {
 
     for (const [ref, start] of starts) {
       const totals = usage.get(ref)?.snapshot();
+      const mcpMap = mcpBySession.get(ref);
+      const mcpServers = mcpMap === undefined || mcpMap.size === 0
+        ? undefined
+        : [...mcpMap.values()].sort((a, b) => a.server.localeCompare(b.server));
       catalog.remember({
         ref,
         id: start.id,
         ...(start.run ? { run: start.run } : {}),
         cwd: start.cwd,
         model: models.get(ref),
+        ...(start.effort === undefined ? {} : { effort: start.effort }),
         startedAt: start.at,
         lastActivityAt: activity.get(ref),
         ...(totals === undefined ? {} : { usage: totals }),
+        ...(mcpServers === undefined ? {} : { mcpServers }),
         state: lifeOf(life.get(ref) ?? [], bootedAt),
       });
     }

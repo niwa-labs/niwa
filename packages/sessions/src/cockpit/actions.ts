@@ -21,6 +21,16 @@ export const SessionUsageTotals = z.object({
 });
 export type SessionUsageTotals = z.infer<typeof SessionUsageTotals>;
 
+export const SessionMcpServerStatus = z.object({
+  server: z.string(),
+  status: z.enum(["pending", "connected", "failed", "needs-auth", "disabled"]),
+  error: z.string().optional(),
+  reason: z.string().optional(),
+  toolCount: z.number().int().nonnegative().optional(),
+  source: z.string().optional(),
+});
+export type SessionMcpServerStatus = z.infer<typeof SessionMcpServerStatus>;
+
 export const SessionEntry = z.object({
   id: z.string().optional(),
   ref: z.string(),
@@ -28,9 +38,11 @@ export const SessionEntry = z.object({
   title: z.string().optional(),
   cwd: z.string().optional(),
   model: z.string().optional(),
+  effort: z.string().optional(),
   startedAt: z.number().optional(),
   lastActivityAt: z.number().optional(),
   usage: SessionUsageTotals.optional(),
+  mcpServers: z.array(SessionMcpServerStatus).optional(),
   state: SessionState,
 });
 export type SessionEntry = z.infer<typeof SessionEntry>;
@@ -38,7 +50,12 @@ export type SessionEntry = z.infer<typeof SessionEntry>;
 export const sessionStateAction = {
   name: "session.get",
   input: z.object({ id: z.string() }),
-  output: z.object({ state: SessionState, usage: SessionUsageTotals.optional() }),
+  output: z.object({
+    state: SessionState,
+    effort: z.string().optional(),
+    usage: SessionUsageTotals.optional(),
+    mcpServers: z.array(SessionMcpServerStatus).optional(),
+  }),
 } as const;
 
 export const listAction = {

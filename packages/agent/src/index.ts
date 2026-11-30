@@ -83,12 +83,21 @@ import { readDigest } from "./digest.ts";
 
 export * from "./records.ts";
 
+/** A role binding in `AgentOptions.roles`: a harness id or a harness id with optional model and effort defaults. */
+export type AgentRoleTarget =
+  | string
+  | {
+      readonly harness: string;
+      readonly model?: string;
+      readonly effort?: string;
+    };
+
 /** What the module is given. */
 export interface AgentOptions {
   /** The agents of the composition. */
   readonly agents?: readonly AgentDefinitionInput[];
-  /** The harness installation each role runs on: an agent defined on a role is started on the role's harness. */
-  readonly roles?: Readonly<Record<string, string>>;
+  /** The harness installation each role runs on: an agent defined on a role is started on the role's harness (and optional model/effort). */
+  readonly roles?: Readonly<Record<string, AgentRoleTarget>>;
   /** The agent `agent.attach` attaches to when it is given none. */
   readonly default?: string;
   /** The binding of callers to addresses, the one the messages module uses: who a fact is from. */
@@ -389,8 +398,12 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
       }
 
       // A first session, or one seeded from the session it follows.
-      const harness = definition.harness ?? (definition.role === undefined ? undefined : options.roles?.[definition.role]);
+      const roleEntry = definition.role === undefined ? undefined : options.roles?.[definition.role];
+      const roleTarget = typeof roleEntry === "string" ? { harness: roleEntry } : roleEntry;
+      const harness = definition.harness ?? roleTarget?.harness;
       if (harness === undefined) return void (await failed("unsent", `the role "${definition.role ?? ""}" of agent "${turn.agent}" names no harness`));
+      const model = definition.model ?? roleTarget?.model;
+      const effort = definition.effort ?? roleTarget?.effort;
       const seed = main === undefined ? undefined : await seedOf(step, main.session);
       const offeredSections = await sectionsOf(step, turn.agent);
       const prompt = {
@@ -407,6 +420,8 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         {
           harness,
           prompt,
+          ...(model === undefined ? {} : { model }),
+          ...(effort === undefined ? {} : { effort }),
           ...(definition.hands.length === 0 ? {} : { visible: { actions: definition.hands } }),
           ...(definition.tools === "all" ? {} : { tools: definition.tools }),
           ...(definition.project === undefined ? {} : { cwd: definition.project.cwd }),
