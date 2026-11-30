@@ -824,7 +824,7 @@ export class CodexReading implements SessionReading {
       if (role === "developer" || role === "system") return [metadataRecord(raw, base)];
       return [unknownRecord(raw, base)];
     }
-    if (kind === "additional_tools") return [metadataRecord(raw, base)];
+    if (kind === "additional_tools" || kind === "agent_message") return [metadataRecord(raw, base)];
     if (kind === "function_call" || kind === "custom_tool_call") {
       const callId = payload["call_id"];
       const name = payload["name"];

@@ -11,6 +11,7 @@ export const CODEX_TOOLS: ToolTable = {
   local_shell: { category: "shell", target: ["command", "cmd"] },
   "container.exec": { category: "shell", target: ["command", "cmd"] },
   shell_command: { category: "shell", target: ["command", "cmd"] },
+  exec: { category: "shell", target: ["command", "cmd"] },
   exec_command: { category: "shell", target: ["cmd", "command"] },
   write_stdin: { category: "shell", target: ["session_id"] },
   apply_patch: { category: "edit" },
@@ -20,6 +21,8 @@ export const CODEX_TOOLS: ToolTable = {
   spawn_agent: { category: "subagent", target: ["message", "prompt"] },
   send_input: { category: "subagent", target: ["message"] },
   wait: { category: "subagent" },
+  wait_agent: { category: "subagent" },
+  resume_agent: { category: "subagent" },
   close_agent: { category: "subagent" },
 };
 
@@ -44,6 +47,10 @@ export function patchedFiles(patch: string): string[] {
 /** A call of a Codex tool, in the common model's words. A patch is about the first file it names, and lists all of them when it names several. */
 export function codexToolShape(name: string, input: unknown): ToolShape {
   const shape = shapeOf(CODEX_TOOLS, name, input, isMcp);
+  if (name === "exec" && shape.target === undefined && typeof input === "string") {
+    const command = input.replace(/\s+/g, " ").trim();
+    return command.length > 0 ? { ...shape, target: command } : shape;
+  }
   if (name !== "apply_patch") return shape;
   const patch = typeof input === "string" ? input : typeof input === "object" && input !== null ? Object.getOwnPropertyDescriptor(input, "input")?.value : undefined;
   const files = typeof patch === "string" ? patchedFiles(patch) : [];

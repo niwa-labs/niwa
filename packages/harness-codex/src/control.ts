@@ -274,6 +274,8 @@ class LiveSession {
   effort: string | undefined;
   /** The config the thread was started with; a held thread cannot take another one. */
   config: Record<string, unknown> | undefined;
+  /** The host-authorized developer instructions installed on this thread; a held thread cannot change them. */
+  systemAppend: string | undefined;
   /** What the box says to every turn of the thread, when the posture turned Codex's own sandbox off. */
   outerBox: OuterBox | undefined;
   nextId = 1;
@@ -430,6 +432,10 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
   const spawning = new Set<Promise<AgentProcess>>();
   /** The launch of each thread that is being brought up: a thread has one writer, so a second launch waits for the first. */
   const launching = new Map<string, Promise<void>>();
+  /** Session launch choices remembered across cold resumes in this control side. */
+  const rememberedSystemAppend = new Map<string, string>();
+  const rememberedEffort = new Map<string, string>();
+  const rememberedCwd = new Map<string, string>();
   let disposed = false;
 
   function unavailable(ability: string, detail: string): Unavailable {
@@ -654,6 +660,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
         session.busy = false;
         session.cancelAsking();
         const outcome = outcomeOfTurn(incoming.turn);
+        const stderr = outcome === "failed" ? session.stderrTail.trim() : "";
         session.emit({
           kind: "turn-ended",
           turn: session.turn,
@@ -662,6 +669,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
           answer: session.text,
           ...(outcome === "failed" && incoming.turn.message ? { diagnostic: incoming.turn.message } : {}),
           ...(outcome === "failed" && incoming.turn.failure !== undefined ? { failure: incoming.turn.failure } : {}),
+          ...(stderr !== "" ? { stderr } : {}),
         });
         session.settleTurn(incoming.turn);
         // A message that waited for this turn becomes a turn of its own.
@@ -1030,16 +1038,22 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
     return session;
   }
 
+  function normalizeSystemAppend(value: string | undefined): string | undefined {
+    return value !== undefined && value.length > 0 ? value : undefined;
+  }
+
   function threadParams(
     model: string | undefined,
     config: Record<string, unknown> | undefined,
     mode: SessionMode,
     outer?: OuterBox,
     posture?: Posture,
+    developerInstructions?: string,
   ): Record<string, unknown> {
     const keepInnerSandbox = outer === undefined && posture?.inner === "on" && mode === "full";
     const params: Record<string, unknown> = { ...(outer?.thread ?? (keepInnerSandbox ? HARNESS_FULL_THREAD : THREAD_MODES[mode])) };
     if (model !== undefined && model !== "") params.model = model;
+    if (developerInstructions !== undefined) params.developerInstructions = developerInstructions;
     // Nothing to set means no config at all.
     const given = outer === undefined && (mode === "auto" || keepInnerSandbox) ? { ...config, ...AUTO_NETWORK } : config;
     if (given !== undefined) params.config = given;
@@ -1062,12 +1076,13 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
       resumeOptions?.servers,
       resumeOptions?.visible,
     );
+    const hasSystemAppend = resumeOptions !== undefined && Object.hasOwn(resumeOptions, "systemAppend");
 
     // A held session continues in its own child: a second child would be a second writer. The
     // launches of one thread follow one another, so the second sees what the first made.
     const session = await launchAlone(id.native, async (): Promise<LiveSession> => {
       const held = sessions.get(id.native);
-      if (requireIdle && held !== undefined) throw unavailable("resume", "the session already has a process");
+      if (requireIdle && held !== undefined && !held.ended) throw unavailable("resume", "the session already has a process");
       if (held !== undefined && !held.ended && !held.stopping) {
         if (resumeOptions?.tools !== undefined || resumeOptions?.box !== undefined) {
           throw new Unsupported(harnessId, "control", "resume", LIVE_PROCESS_REFUSAL);
@@ -1082,18 +1097,38 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
             "a running session cannot take another server or tool set",
           );
         }
+        if (hasSystemAppend && normalizeSystemAppend(resumeOptions.systemAppend) !== held.systemAppend) {
+          throw new Unsupported(
+            harnessId,
+            "control",
+            "resume",
+            "a running session cannot take new system instructions",
+          );
+        }
         // The one who resumes names where its reverse requests go from now on.
         if (resumeOptions?.reverse !== undefined) held.reverse = resumeOptions.reverse;
         return held;
       }
 
-      const spawned = await spawnSession(undefined, resumeOptions ?? {}, "resume");
+      const systemAppend = hasSystemAppend
+        ? normalizeSystemAppend(resumeOptions.systemAppend)
+        : rememberedSystemAppend.get(id.native);
+      const spawnCwd = resumeOptions?.cwd ?? rememberedCwd.get(id.native);
+      const spawned = await spawnSession(spawnCwd, resumeOptions ?? {}, "resume");
       spawned.reverse = resumeOptions?.reverse;
       const outer = outerBoxOf(resumeOptions ?? {});
       spawned.outerBox = outer;
       try {
         const resumed = await call(spawned, "thread/resume", {
-          ...threadParams(resumeOptions?.model ?? defaultModel, config, modeOf(resumeOptions?.mode, options.mode, CODEX_LAUNCH), outer, resumeOptions?.posture),
+          ...threadParams(
+            resumeOptions?.model ?? defaultModel,
+            config,
+            modeOf(resumeOptions?.mode, options.mode, CODEX_LAUNCH),
+            outer,
+            resumeOptions?.posture,
+            systemAppend,
+          ),
+          ...(resumeOptions?.cwd === undefined ? {} : { cwd: resumeOptions.cwd }),
           threadId: id.native,
         });
         if (!resumed.ok) throw unavailable("resume", resumed.error ?? "the CLI did not resume the thread");
@@ -1112,7 +1147,11 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
 
       spawned.nativeId = id.native;
       spawned.config = config;
-      spawned.effort = defaultEffort === "" ? undefined : defaultEffort;
+      spawned.systemAppend = systemAppend;
+      if (systemAppend !== undefined) rememberedSystemAppend.set(id.native, systemAppend);
+      else rememberedSystemAppend.delete(id.native);
+      if (resumeOptions?.cwd !== undefined) rememberedCwd.set(id.native, resumeOptions.cwd);
+      spawned.effort = rememberedEffort.get(id.native) ?? (defaultEffort === "" ? undefined : defaultEffort);
       sessions.set(id.native, spawned);
       return spawned;
     });
@@ -1121,13 +1160,14 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
   }
 
   return {
-    contextChannels: { turnContext: true, emptyStart: true },
+    contextChannels: { turnContext: true, emptyStart: true, systemAppend: { start: true, coldResume: true } },
     async start(startOptions: StartOptions): Promise<StartedSession> {
       // The config is built before the child is spawned: a tool Codex cannot switch off is
       // refused before anything is attempted.
       const model = startOptions.model ?? defaultModel;
       const effort = startOptions.effort ?? defaultEffort;
       const mode = modeOf(startOptions.mode, options.mode, CODEX_LAUNCH);
+      const systemAppend = normalizeSystemAppend(startOptions.systemAppend);
       requireLaunch(harnessId, CODEX_LAUNCH, { model, effort, mode });
       const config = codexConfig(
         harnessId,
@@ -1141,7 +1181,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
       session.outerBox = outer;
       try {
         const started = await call(session, "thread/start", {
-          ...threadParams(model, config, mode, outer, startOptions.posture),
+          ...threadParams(model, config, mode, outer, startOptions.posture, systemAppend),
           cwd: startOptions.cwd ?? process.cwd(),
         });
         if (!started.ok) throw unavailable("start", started.error ?? "the CLI did not start a thread");
@@ -1152,6 +1192,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
         reportModel(session, started.result);
         session.nativeId = threadId;
         session.config = config;
+        session.systemAppend = systemAppend;
         session.effort = effort === "" ? undefined : effort;
         sessions.set(threadId, session);
       } catch (error) {
@@ -1170,6 +1211,11 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
         await stopSession(session);
         throw error;
       }
+      if (systemAppend !== undefined) rememberedSystemAppend.set(session.nativeId, systemAppend);
+      else rememberedSystemAppend.delete(session.nativeId);
+      if (session.effort !== undefined) rememberedEffort.set(session.nativeId, session.effort);
+      else rememberedEffort.delete(session.nativeId);
+      if (startOptions.cwd !== undefined) rememberedCwd.set(session.nativeId, startOptions.cwd);
       // The prompt is its first turn, delivered like a send: the start waits for Codex to accept
       // the turn, never for the turn to end.
       const text = promptText(startOptions.prompt);
@@ -1184,6 +1230,9 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
         // The first message was refused: the thread was never given its work, and a session
         // nobody holds the id of could not be stopped later.
         sessions.delete(session.nativeId);
+        rememberedSystemAppend.delete(session.nativeId);
+        rememberedEffort.delete(session.nativeId);
+        rememberedCwd.delete(session.nativeId);
         await stopSession(session);
         throw error;
       }
@@ -1321,6 +1370,9 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
     async dispose(): Promise<void> {
       disposed = true;
       sessions.clear();
+      rememberedSystemAppend.clear();
+      rememberedEffort.clear();
+      rememberedCwd.clear();
       // A process still being created becomes a session of this side before the stop reaches it.
       await Promise.allSettled([...spawning]);
       await Promise.all([...owned].map((session) => stopSession(session)));

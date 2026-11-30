@@ -5,7 +5,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmod, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -44,7 +44,8 @@ import { agentMessageCompleted, commandApprovalParams, serverRequest, turnComple
 const THREAD = "${THREAD}";
 const dir = process.env.FAKE_DIR;
 const mode = process.env.FAKE_MODE;
-appendFileSync(dir + "/spawns.log", JSON.stringify({ argv: process.argv.slice(2), home: process.env.CODEX_HOME ?? null }) + "\\n");
+appendFileSync(dir + "/spawns.log", JSON.stringify({ argv: process.argv.slice(2), home: process.env.CODEX_HOME ?? null, cwd: process.cwd() }) + "\\n");
+if (process.env.FAKE_STDERR) process.stderr.write(process.env.FAKE_STDERR);
 const grandchild = spawn("sleep", ["300"], { stdio: "ignore" });
 writeFileSync(dir + "/grandchild.pid", String(grandchild.pid));
 const send = (frame) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\\n");
@@ -191,6 +192,8 @@ afterEach(async () => {
   delete process.env.FAKE_MODEL;
   delete process.env.FAKE_REROUTE;
   delete process.env.FAKE_QUESTIONS;
+  delete process.env.FAKE_STDERR;
+  delete process.env.FAKE_THREAD_STATUS;
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -223,9 +226,9 @@ async function requests(): Promise<{ method: string; params: Record<string, unkn
   );
 }
 
-/** The processes the fake server was started as, in the order they came: their arguments and the home they were given. */
-async function spawns(): Promise<{ argv: string[]; home: string | null }[]> {
-  return (await lines("spawns.log")).map((line) => JSON.parse(line) as { argv: string[]; home: string | null });
+/** The processes the fake server was started as, in the order they came: their arguments, home and cwd. */
+async function spawns(): Promise<{ argv: string[]; home: string | null; cwd: string }[]> {
+  return (await lines("spawns.log")).map((line) => JSON.parse(line) as { argv: string[]; home: string | null; cwd: string });
 }
 
 /** The notifications the fake server sent, in the order they went out. */
@@ -1414,4 +1417,110 @@ describe("the posture of Codex", () => {
       turn: { type: "externalSandbox", networkAccess: "restricted" },
     });
   });
+});
+
+test("systemAppend is passed as developerInstructions on start and cold resume, refused on live change, and cleared when undefined", async () => {
+  process.env.FAKE_MODE = "ok";
+  process.env.FAKE_THREAD_STATUS = "idle";
+  const codex = control();
+  expect(codex.contextChannels).toEqual({
+    turnContext: true,
+    emptyStart: true,
+    systemAppend: { start: true, coldResume: true },
+  });
+
+  const { session: id } = await codex.start({
+    prompt: promptFromText(""),
+    cwd: dir,
+    systemAppend: "Trusted host rules",
+  });
+  expect((await lastOf("thread/start"))?.params.developerInstructions).toBe("Trusted host rules");
+
+  // Same systemAppend on live resume is a no-op; changing or clearing it live is refused.
+  await codex.resume(id, { systemAppend: "Trusted host rules" });
+  await expect(codex.resume(id, { systemAppend: "Changed live" })).rejects.toBeInstanceOf(Unsupported);
+  await expect(codex.resume(id, { systemAppend: undefined })).rejects.toBeInstanceOf(Unsupported);
+
+  // Cold resume with omitted systemAppend keeps the remembered instructions.
+  await codex.stop(id);
+  await codex.resume(id, {});
+  expect((await lastOf("thread/resume"))?.params.developerInstructions).toBe("Trusted host rules");
+
+  // Cold resume with explicit { systemAppend: undefined } clears the remembered instructions.
+  await codex.stop(id);
+  await codex.resume(id, { systemAppend: undefined });
+  expect((await lastOf("thread/resume"))?.params).not.toHaveProperty("developerInstructions");
+
+  // Subsequent cold resume without systemAppend stays cleared, while attachIdle forwards new instructions.
+  await codex.stop(id);
+  await codex.resume(id, {});
+  expect((await lastOf("thread/resume"))?.params).not.toHaveProperty("developerInstructions");
+  await codex.stop(id);
+  await codex.attachIdle!(id, { systemAppend: "Recovered host rules" });
+  expect((await lastOf("thread/resume"))?.params.developerInstructions).toBe("Recovered host rules");
+  await codex.dispose();
+});
+
+test("cold resume preserves cwd and effort, forwards explicit cwd, and attachIdle recovers after child death", async () => {
+  process.env.FAKE_MODE = "ok";
+  process.env.FAKE_THREAD_STATUS = "idle";
+  const workA = join(dir, "work-a");
+  const workB = join(dir, "work-b");
+  await mkdir(workA, { recursive: true });
+  await mkdir(workB, { recursive: true });
+  const realA = await realpath(workA);
+  const realB = await realpath(workB);
+
+  const codex = control();
+  const { session: id } = await codex.start({
+    prompt: promptFromText("one"),
+    cwd: workA,
+    effort: "high",
+  });
+  await until(async () => (await codex.state(id)) === "idle", "first turn ends");
+
+  // Cold resume without cwd spawns in the remembered cwd and keeps the started effort.
+  await codex.stop(id);
+  await codex.resume(id, { prompt: promptFromText("two") });
+  expect((await spawns()).at(-1)?.cwd).toBe(realA);
+  expect((await lastOf("thread/resume"))?.params).not.toHaveProperty("cwd");
+  expect((await lastOf("turn/start"))?.params.effort).toBe("high");
+
+  // Cold resume with explicit cwd spawns in that cwd and forwards it to thread/resume.
+  await codex.stop(id);
+  await codex.resume(id, { cwd: workB });
+  expect((await spawns()).at(-1)?.cwd).toBe(realB);
+  expect((await lastOf("thread/resume"))?.params.cwd).toBe(workB);
+
+  // If the running process dies unexpectedly (leaving a dead entry in sessions), attachIdle can still attach cleanly.
+  process.env.FAKE_MODE = "die";
+  await codex.stop(id);
+  await codex.resume(id, { cwd: workB });
+  await expect(codex.send(id, "crash")).rejects.toBeInstanceOf(InputPossiblySent);
+  await until(async () => (await codex.state(id)) === "unknown", "dead process ends");
+  process.env.FAKE_MODE = "ok";
+  await codex.attachIdle!(id, { cwd: workB });
+  expect(await codex.state(id)).toBe("idle");
+  await codex.dispose();
+});
+
+test("a failed turn includes trimmed process stderr on turn-ended", async () => {
+  process.env.FAKE_MODE = "fail";
+  process.env.FAKE_STDERR = "  codex stderr warning\n";
+  const codex = control();
+  const { session: id } = await codex.start({ prompt: promptFromText("go") });
+  let ended: LifeEvent | undefined;
+  for await (const event of codex.life(id)) {
+    if (event.kind === "turn-ended") {
+      ended = event;
+      break;
+    }
+  }
+  expect(ended).toMatchObject({
+    kind: "turn-ended",
+    outcome: "failed",
+    diagnostic: "boom",
+    stderr: "codex stderr warning",
+  });
+  await codex.dispose();
 });

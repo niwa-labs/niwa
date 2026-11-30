@@ -521,23 +521,40 @@ test("Codex startup instructions and recognised metadata retain their raw histor
   };
   rollout(NATIVE, meta(NATIVE) +
     record(1, "response_item", { type: "additional_tools", role: "developer" }) +
-    message(2, "developer", "Developer instructions") +
-    record(3, "response_item", startup) +
-    record(4, "world_state", { full: true }) +
-    record(5, "token_usage_record", {}) +
-    record(6, "inter_agent_communication_metadata", {}) +
-    record(7, "a_future_type", { value: 1 }) +
-    message(8, "user", preamble));
+    record(2, "response_item", { type: "agent_message", author: "/root", recipient: "/root/history", content: [] }) +
+    message(3, "developer", "Developer instructions") +
+    record(4, "response_item", startup) +
+    record(5, "world_state", { full: true }) +
+    record(6, "token_usage_record", {}) +
+    record(7, "inter_agent_communication_metadata", {}) +
+    record(8, "a_future_type", { value: 1 }) +
+    message(9, "user", preamble));
 
   const side = reading();
   const records = await all(side.read(ID));
   expect(records.map((r) => r.kind === "unknown" && r.metadata ? "metadata" : r.kind))
-    .toEqual(["metadata", "metadata", "user", "metadata", "metadata", "metadata", "unknown", "user"]);
+    .toEqual(["metadata", "metadata", "metadata", "user", "metadata", "metadata", "metadata", "unknown", "user"]);
   const injected = `${preamble}\n${environment}\n`;
-  expect(records[2]).toMatchObject({
+  expect(records[3]).toMatchObject({
     kind: "user", text: injected + "Fix the build", inserted: [{ from: 0, to: injected.length, origin: "harness" }],
   });
-  expect(records[7]).toMatchObject({ kind: "user", text: preamble, inserted: [] });
-  expect(await side.raw(ID, records[2]!.locator)).toMatchObject({ payload: startup });
-  expect(await side.raw(ID, records[3]!.locator)).toMatchObject({ type: "world_state", payload: { full: true } });
+  expect(records[8]).toMatchObject({ kind: "user", text: preamble, inserted: [] });
+  expect(await side.raw(ID, records[3]!.locator)).toMatchObject({ payload: startup });
+  expect(await side.raw(ID, records[4]!.locator)).toMatchObject({ type: "world_state", payload: { full: true } });
+});
+
+test("Codex exec custom tool calls and newer subagent tools map to shell and subagent categories", async () => {
+  rollout(
+    NATIVE,
+    meta(NATIVE) +
+      record(1, "response_item", { type: "custom_tool_call", call_id: "c1", name: "exec", input: "git status\n  --short" }) +
+      record(2, "response_item", { type: "function_call", call_id: "c2", name: "wait_agent", arguments: '{"id":"a1"}' }) +
+      record(3, "response_item", { type: "function_call", call_id: "c3", name: "resume_agent", arguments: '{"id":"a1"}' }),
+  );
+  const records = await all(reading().read(ID));
+  expect(records).toMatchObject([
+    { kind: "tool-call", callId: "c1", name: "exec", category: "shell", target: "git status --short" },
+    { kind: "tool-call", callId: "c2", name: "wait_agent", category: "subagent" },
+    { kind: "tool-call", callId: "c3", name: "resume_agent", category: "subagent" },
+  ]);
 });

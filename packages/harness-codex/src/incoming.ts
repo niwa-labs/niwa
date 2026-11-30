@@ -52,6 +52,9 @@ export function codexTurnFailure(
         return turnFailure("overloaded", { code: info });
       case "usageLimitExceeded":
       case "sessionBudgetExceeded":
+      case "apiKeySpendLimitExceeded":
+      case "projectSpendLimitExceeded":
+      case "organizationSpendLimitExceeded":
         return turnFailure("quota", { code: info });
       case "unauthorized":
         return turnFailure("auth", { code: info });
@@ -61,6 +64,7 @@ export function codexTurnFailure(
       case "badRequest":
       case "flexUnavailable":
       case "cyberPolicy":
+      case "bioPolicy":
       case "misalignmentPolicyViolation":
         return turnFailure("provider", { code: info });
       case "sandboxError":
@@ -232,6 +236,7 @@ export function incomingOf(notification: ServerNotification): Incoming {
     case "thread/deleted":
     case "thread/unarchived":
     case "thread/reverted":
+    case "thread/search/partial":
     case "thread/name/updated":
     case "thread/section/changed":
     case "thread/attachment/updated":

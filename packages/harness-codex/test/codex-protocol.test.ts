@@ -61,7 +61,7 @@ test("every frame captured from codex reads as the message it is, never as an un
 const NOTIFICATIONS = ServerNotificationSchema.options.map((option) => option.shape.method.value);
 
 test("every notification the schemas know is read, and given a meaning", () => {
-  expect(NOTIFICATIONS.length).toBe(86);
+  expect(NOTIFICATIONS.length).toBe(87);
   for (const option of ServerNotificationSchema.options) {
     const method = option.shape.method.value;
     const real = CAPTURED.find((captured) => captured.id === undefined && captured.method === method && captured.params.item === undefined);
@@ -258,12 +258,16 @@ test("codexTurnFailure maps turn statuses, string codexErrorInfo, HTTP variants,
     ["internalServerError", "overloaded"],
     ["usageLimitExceeded", "quota"],
     ["sessionBudgetExceeded", "quota"],
+    ["apiKeySpendLimitExceeded", "quota"],
+    ["projectSpendLimitExceeded", "quota"],
+    ["organizationSpendLimitExceeded", "quota"],
     ["unauthorized", "auth"],
     ["contextWindowExceeded", "context-limit"],
     ["modelNotFound", "provider"],
     ["badRequest", "provider"],
     ["flexUnavailable", "provider"],
     ["cyberPolicy", "provider"],
+    ["bioPolicy", "provider"],
     ["misalignmentPolicyViolation", "provider"],
     ["sandboxError", "harness"],
     ["tooManyDenials", "harness"],
