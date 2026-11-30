@@ -157,6 +157,10 @@ export async function askNonNative(
     readonly wait?: InProcessWait;
   },
 ): Promise<unknown> {
+  const parsedPrompt = PromptSchema.safeParse(args.prompt);
+  if (parsedPrompt.success && parsedPrompt.data.attachments !== undefined && parsedPrompt.data.attachments.length > 0) {
+    throw new Error("non-native session.ask cannot deliver prompt attachments through requestAsk");
+  }
   const asked = await ctx.step(requestAsk, {
     to: args.to,
     question: SESSION_QUESTION,

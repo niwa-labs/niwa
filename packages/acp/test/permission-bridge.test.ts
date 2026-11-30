@@ -60,11 +60,25 @@ test("pickPermissionOption prefers once-only options, falls back safely, and nev
   expect(pickPermissionOption(options, "allow", "always-yes")).toBe("always-yes");
   expect(pickPermissionOption(options, "allow", "nonexistent")).toBeUndefined();
 
-  expect(pickPermissionOption([{ optionId: "a", kind: "allow_always" }], "allow")).toBe("a");
+  // Never auto-selects allow_always unless explicitly requested via preferredId.
+  expect(pickPermissionOption([{ optionId: "a", kind: "allow_always" }], "allow")).toBeUndefined();
+  expect(pickPermissionOption([{ optionId: "allow_always" }], "allow")).toBeUndefined();
   expect(pickPermissionOption([{ optionId: "allow-custom" }], "allow")).toBe("allow-custom");
   expect(pickPermissionOption([{ optionId: "r", kind: "reject_always" }], "deny")).toBe("r");
   expect(pickPermissionOption([{ optionId: "deny-custom" }], "deny")).toBe("deny-custom");
   expect(pickPermissionOption([], "allow")).toBeUndefined();
+});
+
+test("AcpPermissionBridge defaults policy to fail-closed deny when omitted", async () => {
+  const defaultBridge = new AcpPermissionBridge();
+  expect(await defaultBridge.handle(permissionRequest(1))).toEqual({
+    outcome: { outcome: "selected", optionId: "reject_once" },
+  });
+  expect(
+    await defaultBridge.handle(
+      permissionRequest(2, { options: [{ optionId: "allow_once", kind: "allow_once" }] }),
+    ),
+  ).toEqual({ outcome: { outcome: "cancelled" } });
 });
 
 test("AcpPermissionBridge supports allow, deny, and custom policy functions", async () => {

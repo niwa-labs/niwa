@@ -6,6 +6,7 @@ import { expect, test } from "bun:test";
 
 import { signalProcessGroup, spawnAgent, stopProcessGroup } from "@niwa-labs/sandbox";
 import type { AgentProcess, StoppableProcess } from "@niwa-labs/sandbox";
+import { markProcessClosed } from "../src/process.ts";
 
 function alive(pid: number): boolean {
   try {
@@ -235,4 +236,25 @@ test("stopProcessGroup never hangs if close never fires even after SIGKILL", asy
   expect(child.signals).toEqual(["SIGTERM", "SIGKILL"]);
   expect(elapsed).toBeGreaterThanOrEqual(40);
   expect(elapsed).toBeLessThan(500);
+});
+
+test("stopProcessGroup skips process.kill(-pid, SIGKILL) when process is already closed", async () => {
+  const killed: Array<{ pid: number; signal: string | number | undefined }> = [];
+  const originalKill = process.kill;
+  (process as unknown as { kill: (pid: number, signal?: string | number) => boolean }).kill = (pid, signal) => {
+    killed.push({ pid, signal });
+    return true;
+  };
+  try {
+    const trackedClosed = new FakeProcess(424242);
+    markProcessClosed(trackedClosed);
+    await stopProcessGroup(trackedClosed, { graceMs: 50 });
+
+    const hintedClosed = new FakeProcess(434343);
+    await stopProcessGroup(hintedClosed, { graceMs: 50, closed: true });
+
+    expect(killed).toEqual([]);
+  } finally {
+    process.kill = originalKill;
+  }
 });

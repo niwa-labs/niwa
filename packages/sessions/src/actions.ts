@@ -243,6 +243,7 @@ export const harnessModels = actionRef("harness.models", {
   description:
     "Lists the models available on a harness installation: live from the harness when its control side supports discovery, otherwise the instance's configured default model if any.",
   input: z.object({ harness: HarnessIdSchema }),
+  target: (input) => input.harness,
   output: z.object({
     harness: HarnessIdSchema,
     models: z.array(HarnessModelSchema),

@@ -91,6 +91,7 @@ export function attachStdioAcp(child: StdioProcess, handlers: StdioAcpHandlers):
   const stderrStream = child.stderr ?? undefined;
 
   let detached = false;
+  let stdinClosed = stdin === undefined || stdin.closed === true;
   let backpressured = false;
   let lastWrite: Promise<void> = Promise.resolve();
   const drainWaiters: Array<() => void> = [];
@@ -104,13 +105,17 @@ export function attachStdioAcp(child: StdioProcess, handlers: StdioAcpHandlers):
     releaseDrainWaiters();
   };
 
-  const onStdinClose = (): void => {
-    releaseDrainWaiters();
-  };
-
   const onStdinError = (): void => {
     // Broken pipe errors are surfaced via write callbacks / `onWriteError` and process exit.
     releaseDrainWaiters();
+  };
+
+  const onStdinClose = (): void => {
+    stdinClosed = true;
+    releaseDrainWaiters();
+    if (detached && stdin !== undefined) {
+      stdin.off("error", onStdinError);
+    }
   };
 
   const write = (line: string): Written => {
@@ -198,9 +203,15 @@ export function attachStdioAcp(child: StdioProcess, handlers: StdioAcpHandlers):
     detached = true;
     releaseDrainWaiters();
     if (stdin !== undefined) {
-      stdin.off("error", onStdinError);
       stdin.off("drain", onStdinDrain);
       stdin.off("close", onStdinClose);
+      if (stdinClosed || stdin.closed) {
+        stdin.off("error", onStdinError);
+      } else {
+        // Keep the passive error listener attached until `stdin` closes so late async `EPIPE`
+        // errors from in-flight writes never become uncaught exceptions.
+        stdin.once("close", onStdinClose);
+      }
     }
     if (stdout !== undefined) {
       stdout.off("data", onStdoutData);

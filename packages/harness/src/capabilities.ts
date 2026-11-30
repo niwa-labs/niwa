@@ -289,7 +289,7 @@ export function requireTools(
  */
 export function requireAttachments(
   harness: Harness["id"],
-  ability: "start" | "send" | "resume",
+  ability: "start" | "send" | "resume" | "ask",
   attachments: ControlCapabilities["attachments"] | undefined,
   requested: readonly PromptAttachment[] | undefined,
 ): void {

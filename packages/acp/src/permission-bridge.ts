@@ -86,7 +86,7 @@ export interface AcpPermissionAsk {
 
 /** Configuration for {@link AcpPermissionBridge}. */
 export interface AcpPermissionBridgeOptions {
-  /** Fallback policy when no interactive `reverse` handler is configured. Default: `"allow"`. */
+  /** Fallback policy when no interactive `reverse` handler is configured. Default: `"deny"`. */
   readonly policy?: AcpPermissionPolicy;
   /** Optional interactive reverse handler (can also be updated at runtime via `setReverse`). */
   readonly reverse?: ReverseHandler;
@@ -196,8 +196,13 @@ export function pickPermissionOption(
   if (behavior === "allow") {
     return (
       options.find((option) => option.kind === "allow_once")?.optionId ??
-      options.find((option) => option.kind?.startsWith("allow"))?.optionId ??
-      options.find((option) => option.optionId.startsWith("allow"))?.optionId
+      options.find((option) => option.kind !== "allow_always" && option.kind?.startsWith("allow"))?.optionId ??
+      options.find(
+        (option) =>
+          option.kind !== "allow_always" &&
+          option.optionId.startsWith("allow") &&
+          !option.optionId.includes("always"),
+      )?.optionId
     );
   }
   return (
@@ -271,7 +276,7 @@ export class AcpPermissionBridge {
   #disposed = false;
 
   constructor(options: AcpPermissionBridgeOptions = {}) {
-    this.#policy = options.policy ?? "allow";
+    this.#policy = options.policy ?? "deny";
     this.#reverse = options.reverse;
     this.#sessionId = options.sessionId;
     this.#expectedSessionId = options.expectedSessionId;

@@ -277,8 +277,14 @@ test("detach removes all stream listeners and close fails pending calls cleanly"
   expect(stdout.listenerCount("data")).toBe(0);
   expect(stdout.listenerCount("end")).toBe(0);
   expect(stderr.listenerCount("data")).toBe(0);
-  expect(stdin.listenerCount("error")).toBe(0);
   expect(stdin.listenerCount("drain")).toBe(0);
+  // Passive error absorber stays attached until stdin closes so late async EPIPE never crashes the host.
+  expect(stdin.listenerCount("error")).toBe(1);
+  expect(stdin.listenerCount("close")).toBe(1);
+
+  stdin.destroy();
+  await Bun.sleep(10);
+  expect(stdin.listenerCount("error")).toBe(0);
   expect(stdin.listenerCount("close")).toBe(0);
 
   // Subsequent chunks are ignored after detach.
@@ -286,4 +292,46 @@ test("detach removes all stream listeners and close fails pending calls cleanly"
   stderr.write("late stderr");
   expect(notes).toEqual([]);
   expect(wire.stderr.text()).toBe("");
+});
+
+test("detach absorbs late async EPIPE on stdin without crashing and cleans up on close", async () => {
+  let failWrite!: (err: Error) => void;
+  const stdin = new Writable({
+    write(_chunk, _encoding, callback) {
+      failWrite = (err) => callback(err);
+    },
+  });
+  const errors: Error[] = [];
+  const wire = attachStdioAcp(
+    { stdin },
+    {
+      onRequest: () => {},
+      onNotification: () => {},
+      onWriteError: (err) => errors.push(err),
+    },
+  );
+
+  expect(wire.client.notify("session/cancel", {})).toBe("accepted");
+  // Detach/close while the write is still in-flight.
+  wire.close("shutting down");
+  expect(stdin.listenerCount("error")).toBe(1);
+
+  // Trigger async EPIPE after detach — must be absorbed, not thrown as an uncaught error event.
+  failWrite(Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+  await Bun.sleep(10);
+  expect(errors.map((e) => e.message)).toEqual(["write EPIPE"]);
+
+  stdin.destroy();
+  await Bun.sleep(10);
+  expect(stdin.listenerCount("error")).toBe(0);
+  expect(stdin.listenerCount("close")).toBe(0);
+
+  // Detaching when stdin is already closed removes all listeners immediately.
+  const closedStdin = new PassThrough();
+  closedStdin.destroy();
+  await Bun.sleep(10);
+  const closedWire = attachStdioAcp({ stdin: closedStdin }, { onRequest: () => {}, onNotification: () => {} });
+  closedWire.detach();
+  expect(closedStdin.listenerCount("error")).toBe(0);
+  expect(closedStdin.listenerCount("close")).toBe(0);
 });

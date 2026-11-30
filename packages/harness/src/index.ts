@@ -550,6 +550,8 @@ export { flattenPrompt, splitPromptByTier } from "./prompt-tiers.ts";
 export type { FlattenPromptOptions, SplitPrompt } from "./prompt-tiers.ts";
 export { UsageAccumulator, UsageTotalsSchema } from "./usage.ts";
 export type { UsageTotals } from "./usage.ts";
+export { DEFAULT_MAX_ATTACHMENT_BYTES, readSafeAttachmentFile, sniffImageMime } from "./attachments.ts";
+export type { ReadSafeAttachmentOptions, SafeAttachmentFile, SafeImageMime } from "./attachments.ts";
 export { classifyHttpStatus, classifyStructuredError, turnFailure } from "./failure.ts";
 export { openReadonlySqlite } from "./sqlite.ts";
 export { BundledProgramSchema, findBundled, manifestVersion } from "./bundled.ts";

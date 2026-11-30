@@ -52,6 +52,14 @@ function normalizedUsage(usage: TurnUsage): NumericUsage {
   };
 }
 
+function cumulativeDelta(current: number, prev: number): number {
+  return current < prev ? current : current - prev;
+}
+
+function cumulativeCostDelta(current: number, prev: number): number {
+  return current < prev ? current : roundUsd(current - prev);
+}
+
 /**
  * Stateful accumulator that folds `TurnUsage` records (per-turn or cumulative per session) into
  * clean `UsageTotals`.
@@ -78,24 +86,57 @@ export class UsageAccumulator {
    */
   add(sessionKey: string, usage: TurnUsage): UsageTotals {
     const current = normalizedUsage(usage);
+    const prev = this.#cumulative.get(sessionKey);
     let delta: NumericUsage;
     if (usage.scope === "cumulative") {
-      const prev = this.#cumulative.get(sessionKey);
-      delta =
+      if (prev === undefined) {
+        delta = current;
+        this.#cumulative.set(sessionKey, current);
+      } else {
+        const input = cumulativeDelta(current.input, prev.input);
+        const output = cumulativeDelta(current.output, prev.output);
+        const cachedRead = cumulativeDelta(current.cachedRead, prev.cachedRead);
+        const cachedWrite = cumulativeDelta(current.cachedWrite, prev.cachedWrite);
+        const thought = cumulativeDelta(current.thought, prev.thought);
+        const total =
+          usage.total === undefined
+            ? input + output + cachedRead + cachedWrite + thought
+            : cumulativeDelta(current.total, prev.total);
+        const tokenReset =
+          current.input < prev.input ||
+          current.output < prev.output ||
+          current.cachedRead < prev.cachedRead ||
+          current.cachedWrite < prev.cachedWrite ||
+          current.thought < prev.thought ||
+          current.total < prev.total;
+        const costUsd =
+          usage.costUsd === undefined
+            ? 0
+            : cumulativeCostDelta(current.costUsd, prev.costUsd);
+        delta = { input, output, cachedRead, cachedWrite, thought, total, costUsd };
+        this.#cumulative.set(sessionKey, {
+          ...current,
+          costUsd: usage.costUsd === undefined ? (tokenReset ? 0 : prev.costUsd) : current.costUsd,
+        });
+      }
+    } else {
+      delta = current;
+      // Advance the session's cumulative baseline so a subsequent cumulative snapshot does not
+      // double-count earlier per-turn usage on mixed-scope sessions.
+      this.#cumulative.set(
+        sessionKey,
         prev === undefined
           ? current
           : {
-              input: Math.max(0, current.input - prev.input),
-              output: Math.max(0, current.output - prev.output),
-              cachedRead: Math.max(0, current.cachedRead - prev.cachedRead),
-              cachedWrite: Math.max(0, current.cachedWrite - prev.cachedWrite),
-              thought: Math.max(0, current.thought - prev.thought),
-              total: Math.max(0, current.total - prev.total),
-              costUsd: Math.max(0, roundUsd(current.costUsd - prev.costUsd)),
-            };
-      this.#cumulative.set(sessionKey, current);
-    } else {
-      delta = current;
+              input: prev.input + current.input,
+              output: prev.output + current.output,
+              cachedRead: prev.cachedRead + current.cachedRead,
+              cachedWrite: prev.cachedWrite + current.cachedWrite,
+              thought: prev.thought + current.thought,
+              total: prev.total + current.total,
+              costUsd: roundUsd(prev.costUsd + current.costUsd),
+            },
+      );
     }
     this.#turns += 1;
     this.#input += delta.input;

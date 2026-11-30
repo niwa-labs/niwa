@@ -152,7 +152,6 @@ export async function stopProcessGroup(child: StoppableProcess, options: StopPro
   const killGraceMs = Math.max(0, options.killGraceMs ?? Math.min(graceMs, DEFAULT_KILL_GRACE_MS));
 
   if (options.closed === true || closedProcesses.has(child)) {
-    signalGroupOnly(child, "SIGKILL");
     return;
   }
 
@@ -162,13 +161,14 @@ export async function stopProcessGroup(child: StoppableProcess, options: StopPro
       signalProcessGroup(child, "SIGTERM");
     });
     if (closed) {
-      signalGroupOnly(child, "SIGKILL");
       return;
     }
     await waitForClose(child, killGraceMs, () => {
       signalProcessGroup(child, "SIGKILL");
     });
-    signalGroupOnly(child, "SIGKILL");
+    if (!closedProcesses.has(child)) {
+      signalGroupOnly(child, "SIGKILL");
+    }
     return;
   }
 
@@ -186,5 +186,7 @@ export async function stopProcessGroup(child: StoppableProcess, options: StopPro
   } else {
     await waitForClose(child, Math.min(graceMs, UNTRACKED_EXITED_DRAIN_MS));
   }
-  signalGroupOnly(child, "SIGKILL");
+  if (!closedProcesses.has(child)) {
+    signalGroupOnly(child, "SIGKILL");
+  }
 }
