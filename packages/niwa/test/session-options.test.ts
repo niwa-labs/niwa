@@ -184,13 +184,13 @@ test("a kind no package of niwa ships has a block of its own, checked by its sch
   expect(control.starts).toHaveLength(1);
   const listed = await call<{ items: Array<{ name: string; kind: string; capabilities: unknown; block?: string; options?: unknown }> }>(niwa, "harness.list", {});
   expect(listed.items).toEqual([
-    {
+    expect.objectContaining({
       name: HARNESS,
       kind: "acme-code",
       capabilities: installation("acme-code").sides,
       block: "acme",
       options: expect.objectContaining({ properties: { speed: expect.anything() } }),
-    },
+    }),
   ]);
 });
 

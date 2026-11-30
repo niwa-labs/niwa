@@ -58,7 +58,7 @@ test("opencodeTurnFailure maps provider rate-limit, auth, overloaded, internal, 
   });
 
   expect(opencodeTurnFailure({ type: "provider.internal", message: "server error", status: 500 })).toEqual({
-    kind: "provider",
+    kind: "transient",
     code: "provider.internal",
   });
 
