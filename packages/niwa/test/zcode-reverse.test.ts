@@ -456,10 +456,10 @@ test("late ZCode completions and failures cannot settle a queued receipt or over
 
 test.each([
   { scenario: "lagging history", flags: ["lag-history-once", "hold-reply"], firstMessage: "give the word", release: "release-reply", firstOutcome: "completed", secondOutcome: "completed" },
-  { scenario: "identified failure in the projection", flags: ["hold-failure"], firstMessage: "fail", release: "release-failure", firstOutcome: "failed", firstFailure: { kind: "harness" }, secondOutcome: "completed" },
+  { scenario: "identified failure in the projection", flags: ["hold-failure"], firstMessage: "fail", release: "release-failure", firstOutcome: "failed", firstFailure: { kind: "harness" }, firstDiagnostic: "model exploded", secondOutcome: "completed" },
   { scenario: "failure without start or terminal IDs", flags: ["hold-failure", "partial-failure-start"], firstMessage: "fail", release: "release-failure", firstOutcome: "unknown", secondOutcome: "failed" },
   { scenario: "failure after a start without a payload or turn ID", flags: ["hold-failure", "partial-failure-start", "bare-failure-start"], firstMessage: "fail", release: "release-failure", firstOutcome: "unknown", secondOutcome: "failed" },
-])("ZCode reconciles ID-less terminals with $scenario and stores both receipt outcomes", async ({ flags, firstMessage, release, firstOutcome, firstFailure, secondOutcome }) => {
+])("ZCode reconciles ID-less terminals with $scenario and stores both receipt outcomes", async ({ flags, firstMessage, release, firstOutcome, firstFailure, firstDiagnostic, secondOutcome }) => {
   await Promise.all(["no-turn-id", ...flags].map((name) => writeFile(join(dir, name), "")));
   const home = await tempHome();
   let niwa = createNiwa({ home: home.path });
@@ -483,7 +483,12 @@ test.each([
     const expected = [
       firstOutcome === "completed"
         ? { status: "completed", value: '{"word":"ok"}' }
-        : { status: "ended", how: firstOutcome, ...(firstFailure === undefined ? {} : { failure: firstFailure }) },
+        : {
+            status: "ended",
+            how: firstOutcome,
+            ...(firstFailure === undefined ? {} : { failure: firstFailure }),
+            ...(firstDiagnostic === undefined ? {} : { diagnostic: firstDiagnostic }),
+          },
       secondOutcome === "completed" ? { status: "completed", value: "fake reply" } : { status: "ended", how: secondOutcome },
     ];
     expect(await waits).toEqual(expected);

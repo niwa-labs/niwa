@@ -6,9 +6,21 @@
  */
 
 import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
+
+const loadBuiltin = createRequire(import.meta.url);
+let databaseCtor: typeof Database | undefined;
+
+/** Load `bun:sqlite` lazily so Node-hosted extensions (e.g. pi inserts) can import `@niwa-labs/harness`. */
+function sqliteDatabase(): typeof Database {
+  if (databaseCtor === undefined) {
+    databaseCtor = (loadBuiltin("bun:sqlite") as { readonly Database: typeof Database }).Database;
+  }
+  return databaseCtor;
+}
 
 /**
  * Open a SQLite database read-only: no write lock is ever taken.
@@ -21,11 +33,12 @@ export function openReadonlySqlite(
   path: string,
   options?: { readonly busyTimeoutMs?: number },
 ): Database {
+  const SqliteDatabase = sqliteDatabase();
   const rawTimeout = options?.busyTimeoutMs;
   const busyTimeoutMs =
     rawTimeout !== undefined && Number.isFinite(rawTimeout) ? Math.max(0, Math.round(rawTimeout)) : 250;
   const openOne = (target: string): Database => {
-    const db = new Database(target, { readonly: true });
+    const db = new SqliteDatabase(target, { readonly: true });
     try {
       db.run(`pragma busy_timeout = ${busyTimeoutMs}`);
       db.query("select 1 from sqlite_master limit 1").get();
