@@ -198,9 +198,81 @@ test("what Codex answers itself is a request nobody waits for any more", () => {
 
 test("the work of the turn is a sign of life; the account and the installation are not", () => {
   expect(incomingOfCaptured("item/agentMessage/delta")).toEqual({ kind: "sign", detail: "item/agentMessage/delta" });
-  expect(incomingOfCaptured("thread/tokenUsage/updated")).toMatchObject({ kind: "sign" });
+  expect(incomingOfCaptured("thread/tokenUsage/updated")).toEqual({
+    kind: "usage",
+    detail: "thread/tokenUsage/updated",
+    turnId: "00000000-0000-4000-8000-000000000002",
+    usage: {
+      input: 26616,
+      output: 5,
+      cachedRead: 7296,
+      total: 26621,
+      contextWindow: 258400,
+      scope: "cumulative",
+    },
+  });
   expect(incomingOfCaptured("account/rateLimits/updated")).toEqual({ kind: "ignored" });
   expect(incomingOfCaptured("remoteControl/status/changed")).toEqual({ kind: "ignored" });
+});
+
+test("thread/compacted and collabAgentToolCall map to compacted and subagent incoming events", () => {
+  expect(
+    incomingOf(
+      notificationOf(
+        readFrame(line({ method: "thread/compacted", params: { threadId: "th-1", turnId: "t-1" } })),
+      ),
+    ),
+  ).toEqual({ kind: "compacted", detail: "thread/compacted" });
+
+  const collabStarted = readFrame(
+    line({
+      method: "item/started",
+      params: {
+        threadId: "th-1",
+        turnId: "t-1",
+        startedAtMs: 1000,
+        item: {
+          type: "collabAgentToolCall",
+          id: "call-1",
+          tool: "spawnAgent",
+          status: "inProgress",
+          senderThreadId: "th-1",
+          receiverThreadIds: ["child-1"],
+          agentsStates: { "child-1": { status: "running" } },
+        },
+      },
+    }),
+  );
+  expect(incomingOf(notificationOf(collabStarted))).toEqual({
+    kind: "subagent",
+    detail: "item/started collabAgentToolCall",
+    events: [{ phase: "started", childId: "child-1", parentCallId: "call-1", role: "spawnAgent", status: "running" }],
+  });
+
+  const collabDone = readFrame(
+    line({
+      method: "item/completed",
+      params: {
+        threadId: "th-1",
+        turnId: "t-1",
+        completedAtMs: 2000,
+        item: {
+          type: "collabAgentToolCall",
+          id: "call-2",
+          tool: "wait",
+          status: "completed",
+          senderThreadId: "th-1",
+          receiverThreadIds: ["child-1"],
+          agentsStates: { "child-1": { status: "completed", message: "done" } },
+        },
+      },
+    }),
+  );
+  expect(incomingOf(notificationOf(collabDone))).toEqual({
+    kind: "subagent",
+    detail: "item/completed collabAgentToolCall",
+    events: [{ phase: "finished", childId: "child-1", parentCallId: "call-2", role: "wait", status: "completed" }],
+  });
 });
 
 test("a turn that began or ended is still known to have, when the rest of its notification is not what it was", () => {

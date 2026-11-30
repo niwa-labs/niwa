@@ -40,8 +40,10 @@ import type {
   AskAnswer,
   AskOptions,
   DeliveryReceipt,
+  HarnessModel,
   LifeEvent,
   McpServerSpec,
+  ModelName,
   Prompt,
   ResumeOptions,
   SendOptions,
@@ -57,9 +59,12 @@ import type {
   Dispatch,
   TurnFailure,
   TurnOutcome,
+  TurnUsage,
 } from "@niwa-labs/harness";
 import {
   InputNotSent,
+  LifeEventHub,
+  SystemAppendStore,
   inputFailure,
   DEFAULT_TURN_TIMEOUT_MS,
   unknownVariantSigns,
@@ -71,10 +76,12 @@ import {
   HarnessIdSchema,
   sessionId as makeSessionId,
 } from "@niwa-labs/harness";
-import { LIVE_PROCESS_REFUSAL, SandboxUnavailable, spawnAgent } from "@niwa-labs/sandbox";
+import { LIVE_PROCESS_REFUSAL, SandboxUnavailable, signalProcessGroup, spawnAgent, stopProcessGroup } from "@niwa-labs/sandbox";
 import type { AgentProcess } from "@niwa-labs/sandbox";
 import { ACP_AUTH_REQUIRED, AcpClient, acpRpcFailure, acpStopFailure, answerText, acpVariant, readVariant } from "@niwa-labs/acp";
 import type { AgentNotification, AgentRequest, RpcOutcome, UnknownVariant, Written } from "@niwa-labs/acp";
+import { resolveClaudeImages } from "../../attachments.ts";
+import type { ResolvedClaudeImage } from "../../attachments.ts";
 import { claudeAccessFailure } from "../../failure.ts";
 import { claudeBlockOf, claudeEnv } from "../options.ts";
 import type { ClaudeOptions } from "../options.ts";
@@ -288,6 +295,8 @@ interface ClaudeAcpTurn {
 /** A record of a message that waits behind the running turn. */
 interface QueuedMessage {
   readonly text: string;
+  /** Optional resolved image attachments sent with this message. */
+  readonly images?: readonly ResolvedClaudeImage[];
   /** The turn this message will run as. */
   readonly turn: number;
   /** The receipt key of a question's prompt, which the session's process records the end under. */
@@ -339,9 +348,6 @@ function advisorPhase(sessionUpdate: "tool_call" | "tool_call_update", status: A
   return status === "completed" || status === "failed" ? status : undefined;
 }
 
-/** How many turn signs are kept for the first watcher of a session. */
-const UNWATCHED_LIMIT = 64;
-
 // ---------------------------------------------------------------------------
 // The session
 // ---------------------------------------------------------------------------
@@ -354,6 +360,9 @@ class LiveSession {
   readonly startup = new StartupDiagnostics();
   /** The id the agent gave the session. */
   nativeId = "";
+
+  /** The model the program named for the session in `_niwa/session_model`, when reported. */
+  model?: ModelName;
 
   /** The Claude Code tools switched off for this session, as given when it was started or loaded. */
   disabledTools: readonly string[] = [];
@@ -369,6 +378,9 @@ class LiveSession {
 
   /** The turns this session has run. */
   turn = 0;
+
+  /** Number of in-flight prompts whose `finishPrompt` has not yet emitted `turn-ended`. */
+  activePrompts = 0;
 
   /** Whether a turn is running right now. */
   busy = false;
@@ -396,14 +408,7 @@ class LiveSession {
    */
   readonly segmentStarts: number[] = [0];
 
-  /** The watchers of the signs of life. */
-  readonly watchers = new Set<(event: LifeEvent) => void>();
-
-  /**
-   * The turn signs before anyone watched: the first turn begins inside `start`, before the
-   * caller has the session to watch. The first watcher is given them; after it nothing is kept.
-   */
-  private unwatched: LifeEvent[] | undefined = [];
+  readonly #life = new LifeEventHub();
 
   /** The connection to the agent: set as soon as the child is spawned, before anything is written. */
   client!: AcpClient;
@@ -417,11 +422,14 @@ class LiveSession {
   /** Structured SDK failure forwarded by the adapter before the prompt completes/rejects. */
   pendingFailure?: TurnFailure;
 
+  /** Latest ACP `usage_update` notification received during the active turn. */
+  turnUsageUpdate?: Acp.UsageUpdate;
+
+  /** Per-turn SDK usage forwarded by the adapter before the prompt completes/rejects. */
+  pendingUsage?: TurnUsage;
+
   /** Those waiting for the running turn to be over. */
   private readonly idleWaiters: Array<() => void> = [];
-
-  /** The watchers of the end of the session: they are told once, with `undefined`. */
-  private readonly endWatchers = new Set<() => void>();
 
   constructor(readonly child: AgentProcess) {}
 
@@ -464,14 +472,6 @@ class LiveSession {
     for (const waiter of this.idleWaiters.splice(0)) waiter();
   }
 
-  /** Tell `watcher` when the session ends. */
-  onEnd(watcher: () => void): () => void {
-    this.endWatchers.add(watcher);
-    return () => {
-      this.endWatchers.delete(watcher);
-    };
-  }
-
   /** The child is gone: every call in flight and every waiter is released, every watcher told. */
   end(failure?: string): void {
     if (this.ended) return;
@@ -485,15 +485,17 @@ class LiveSession {
     this.dropQueue(reason);
     this.client.close(reason);
     this.settleIdle();
-    for (const watcher of [...this.endWatchers]) watcher();
+    if (this.activePrompts === 0) this.#life.close();
   }
 
-  /** Watch the signs of life; the first watcher also gets the turn signs that came before it. */
-  watch(watcher: (event: LifeEvent) => void): void {
-    const missed = this.unwatched ?? [];
-    this.unwatched = undefined;
-    for (const event of missed) watcher(event);
-    this.watchers.add(watcher);
+  /** Close the life stream once the session has ended and no prompt completion is still settling. */
+  closeLifeIfEnded(): void {
+    if (this.ended && this.activePrompts === 0) this.#life.close();
+  }
+
+  /** Stream of signs of life; the first watcher also gets buffered pre-watch events. */
+  life(): AsyncIterable<LifeEvent> {
+    return this.#life.stream();
   }
 
   /** Drop what waits behind the running turn; a question that waited is told why. */
@@ -506,17 +508,7 @@ class LiveSession {
 
   /** Announce a sign of life to everyone watching. */
   emit(event: LifeEvent): void {
-    if (this.unwatched !== undefined && event.kind !== "activity") {
-      this.unwatched.push(event);
-      if (this.unwatched.length > UNWATCHED_LIMIT) this.unwatched.shift();
-    }
-    for (const watcher of [...this.watchers]) {
-      try {
-        watcher(event);
-      } catch {
-        // A broken watcher must not break the session.
-      }
-    }
+    this.#life.emit(event);
   }
 }
 
@@ -549,10 +541,13 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
   const sessions = new Map<string, LiveSession>();
 
   /** Host-authorized system instructions remembered per session for cold resume on this side. */
-  const rememberedSystemAppend = new Map<string, string>();
+  const systemAppends = new SystemAppendStore();
 
   /** Launch effort remembered per session for cold resume on this side. */
   const rememberedEffort = new Map<string, string>();
+
+  /** Models advertised by the ACP adapter on `session/new` or `session/load`, when reported. */
+  let cachedModels: readonly HarnessModel[] | undefined;
 
   /** The children being born, so `dispose` can wait for them: one that is not owned yet cannot be stopped. */
   const starting = new Set<Promise<LiveSession>>();
@@ -860,11 +855,16 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
         return;
       case "_niwa/session_model":
         // The program named the model the session runs: the one it was asked for is an alias until now.
+        session.model = notification.params.model;
         session.emit({ kind: "model", model: notification.params.model });
         session.emit({ kind: "activity", at, detail: notification.method });
         return;
       case "_niwa/turn_failure":
         session.pendingFailure = notification.params.failure;
+        session.emit({ kind: "activity", at, detail: notification.method });
+        return;
+      case "_niwa/turn_usage":
+        session.pendingUsage = notification.params.usage;
         session.emit({ kind: "activity", at, detail: notification.method });
         return;
       case "session/update":
@@ -930,7 +930,10 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
       case "current_mode_update":
       case "config_option_update":
       case "session_info_update":
+        session.emit({ kind: "activity", at, detail: update.sessionUpdate });
+        return;
       case "usage_update":
+        session.turnUsageUpdate = update;
         session.emit({ kind: "activity", at, detail: update.sessionUpdate });
         return;
       default:
@@ -1015,7 +1018,7 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
         session.startup.finishStderr();
         owned.delete(session);
         // Whatever the agent started may outlive it; the group is the unit of cleanup.
-        if (child.pid !== undefined) signalGroup(session, child.pid, "SIGKILL");
+        if (child.pid !== undefined) signalProcessGroup(child, "SIGKILL");
         session.end(
           session.stopping
             ? "the session was stopped"
@@ -1086,64 +1089,18 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
    * child that outlives its parent is a leak.
    */
   async function stopSession(session: LiveSession): Promise<void> {
-    const pid = session.child.pid;
     session.stopping = true;
-    if (pid === undefined) {
+    if (session.child.pid === undefined) {
       session.end();
       return;
     }
-
-    if (!hasExited(session)) {
-      // Closing stdin tells the agent the conversation is over.
-      session.child.stdin?.end();
-      signalGroup(session, pid, "SIGTERM");
-      if (!(await waitForExit(session, stopGraceMs))) {
-        signalGroup(session, pid, "SIGKILL");
-        await waitForExit(session, stopGraceMs);
-      }
-    } else if (!session.closed) {
-      // The process already exited; let its stdio pipes finish draining so startup stderr/exit are recorded.
-      await waitForExit(session, Math.min(stopGraceMs, 100));
-    }
-    // The agent's own children may outlive the leader.
-    signalGroup(session, pid, "SIGKILL");
-    session.end();
-  }
-
-  function hasExited(session: LiveSession): boolean {
-    return session.child.exitCode !== null || session.child.signalCode !== null;
-  }
-
-  /** Signal the child's process group. */
-  function signalGroup(session: LiveSession, pid: number, signal: NodeJS.Signals): void {
-    try {
-      // A negative pid is the group. The child's own pid is the group's leader, because the
-      // child was spawned detached.
-      process.kill(-pid, signal);
-    } catch {
-      try {
-        session.child.kill(signal);
-      } catch {
-        // The group is already gone.
-      }
-    }
-  }
-
-  /** Wait for the child's stdio pipes to close, up to a ceiling. */
-  function waitForExit(session: LiveSession, timeoutMs: number): Promise<boolean> {
-    if (session.closed) return Promise.resolve(true);
-    return new Promise<boolean>((resolve) => {
-      const onClose = (): void => {
-        clearTimeout(timer);
-        resolve(true);
-      };
-      const timer = setTimeout(() => {
-        session.child.off("close", onClose);
-        resolve(false);
-      }, timeoutMs);
-      if (typeof timer.unref === "function") timer.unref();
-      session.child.once("close", onClose);
+    await stopProcessGroup(session.child, {
+      graceMs: stopGraceMs,
+      killGraceMs: stopGraceMs,
+      closeStdin: true,
+      closed: session.closed,
     });
+    session.end();
   }
 
   // -- the turns ------------------------------------------------------------
@@ -1161,6 +1118,8 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
   function beginTurn(session: LiveSession, turn: number): void {
     session.busy = true;
     session.pendingFailure = undefined;
+    session.turnUsageUpdate = undefined;
+    session.pendingUsage = undefined;
     session.text = "";
     session.segmentStarts.length = 0;
     session.segmentStarts.push(0);
@@ -1173,12 +1132,18 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
    * The turn ends at the agent's answer and nowhere else. A turn cut off before it did not
    * end, it stopped.
    */
-  async function runTurn(session: LiveSession, text: string, ability: string, receipt?: string): Promise<ClaudeAcpTurn> {
+  async function runTurn(
+    session: LiveSession,
+    text: string,
+    ability: string,
+    receipt?: string,
+    images?: readonly ResolvedClaudeImage[],
+  ): Promise<ClaudeAcpTurn> {
     if (session.busy) throw unavailable(ability, "a turn is already running");
     session.turn += 1;
     const turn = session.turn;
     beginTurn(session, turn);
-    return await prompt(session, text, turn, receipt);
+    return await prompt(session, text, turn, receipt, images);
   }
 
   /**
@@ -1186,12 +1151,24 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
    * two prompts at once, so a prompt never goes into a busy session. The result of the turn is
    * waited for.
    */
-  function turnOn(session: LiveSession, text: string, ability: string, receipt?: string): Promise<ClaudeAcpTurn> {
-    if (!session.busy) return runTurn(session, text, ability, receipt);
+  function turnOn(
+    session: LiveSession,
+    text: string,
+    ability: string,
+    receipt?: string,
+    images?: readonly ResolvedClaudeImage[],
+  ): Promise<ClaudeAcpTurn> {
+    if (!session.busy) return runTurn(session, text, ability, receipt, images);
     session.turn += 1;
     const turn = session.turn;
     return new Promise<ClaudeAcpTurn>((resolve, reject) => {
-      session.queue.push({ text, turn, ...(receipt === undefined ? {} : { receipt }), ask: { resolve, reject } });
+      session.queue.push({
+        text,
+        ...(images === undefined || images.length === 0 ? {} : { images }),
+        turn,
+        ...(receipt === undefined ? {} : { receipt }),
+        ask: { resolve, reject },
+      });
     });
   }
 
@@ -1203,7 +1180,7 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
    * says `started` only for a prompt that was written: a frame that could not be written leaves
    * the session as it was and the message is `InputNotSent`, so it is safe to send again.
    */
-  function deliver(session: LiveSession, message: string): DeliveryReceipt {
+  function deliver(session: LiveSession, message: string, images?: readonly ResolvedClaudeImage[]): DeliveryReceipt {
     const at = Date.now();
 
     if (session.busy) {
@@ -1211,7 +1188,11 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
       // behind it. The queue is a FIFO: the second message must never overwrite the first.
       session.turn += 1;
       const turn = session.turn;
-      session.queue.push({ text: message, turn });
+      session.queue.push({
+        text: message,
+        ...(images === undefined || images.length === 0 ? {} : { images }),
+        turn,
+      });
       return { status: "queued", turn, at };
     }
 
@@ -1219,7 +1200,7 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
     // ends when the agent answers it; the receipt does not wait for the answer. A turn that
     // fails is reported through the signs of life, so it is not an unhandled rejection.
     const turn = session.turn + 1;
-    const sent = startPrompt(session, message, turn);
+    const sent = startPrompt(session, message, turn, undefined, images);
     if (sent.failed !== undefined) throw inputFailure(harnessId, "send", sent.failed.dispatch, sent.failed.reason);
     session.turn = turn;
     beginTurn(session, turn);
@@ -1328,6 +1309,12 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
     }
   }
 
+  /** Capture models advertised in an ACP `session/new` or `session/load` response, when present. */
+  function captureAcpModels(result: unknown): void {
+    const parsed = acpModelsOf(result);
+    if (parsed !== undefined && parsed.length > 0) cachedModels = parsed;
+  }
+
   /** Stop a session that did not come to life, and forget it. */
   async function abandon(session: LiveSession): Promise<void> {
     if (session.nativeId !== "") sessions.delete(session.nativeId);
@@ -1343,6 +1330,7 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
       const effort = startOptions.effort ?? defaultEffort;
       const mode = modeOf(startOptions.mode, options.mode, CLAUDE_CODE_LAUNCH);
       requireLaunch(harnessId, CLAUDE_CODE_LAUNCH, { model: startOptions.model ?? defaultModel, effort, mode });
+      const images = await resolveClaudeImages(harnessId, "start", startOptions.prompt.attachments);
       const session = await spawnSession(startOptions.cwd, "start", startOptions);
       try {
         const disabled = startOptions.visible?.disabledTools ?? [];
@@ -1363,6 +1351,7 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
           throw unavailable("start", session.startup.rpc("session/new", created));
         }
         session.startup.finishStderr();
+        captureAcpModels(created.result);
 
         const nativeId = sessionIdOf(created.result);
         if (nativeId === undefined) {
@@ -1385,18 +1374,14 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
         // turn is on the way still finds it. A name that could not be kept leaves a session nobody
         // could find again, so it is given no work.
         await startOptions.named?.(id);
-        if (startOptions.systemAppend !== undefined && startOptions.systemAppend !== "") {
-          rememberedSystemAppend.set(nativeId, startOptions.systemAppend);
-        } else {
-          rememberedSystemAppend.delete(nativeId);
-        }
+        systemAppends.remember(nativeId, startOptions.systemAppend);
         if (effort !== undefined && effort !== "") rememberedEffort.set(nativeId, effort);
         else rememberedEffort.delete(nativeId);
         // The session exists once the agent has named it. The prompt is its first turn,
         // delivered like a send: the start does not wait for the agent to finish it.
         const text = promptText(startOptions.prompt);
-        if (text === "") return { session: id, mode };
-        return { session: id, first: deliver(session, text), mode };
+        if (text === "" && images.length === 0) return { session: id, mode };
+        return { session: id, first: deliver(session, text, images), mode };
       } catch (error) {
         // A session whose start failed is not handed to anyone, so nobody could stop it later.
         await abandon(session);
@@ -1436,7 +1421,8 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
       if (sendOptions?.into === "turn" && session.busy) {
         throw new Unsupported(harnessId, "control", "send", "ACP cannot deliver into a running turn");
       }
-      return deliver(session, message);
+      const images = await resolveClaudeImages(harnessId, "send", sendOptions?.attachments);
+      return deliver(session, message, images);
     },
 
     async interrupt(id: SessionId): Promise<void> {
@@ -1468,6 +1454,7 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
 
     async ask<T>(id: SessionId, askOptions: AskOptions<T>): Promise<AskAnswer<T>> {
       const session = requireSession(id, "ask");
+      const images = await resolveClaudeImages(harnessId, "send", askOptions.prompt.attachments);
       // ACP carries no schema in the protocol, so the schema is put into the question and the
       // answer is validated here. The value that comes back is the one that passed.
       const schema = claudeAcpJsonSchema(askOptions.schema);
@@ -1478,7 +1465,7 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
       }
       // A busy session takes the question after what runs and what already waits, as its own
       // turn: the question is a queued turn whose answer is waited for.
-      const answered = await turnOn(session, text, "ask", askOptions.receipt);
+      const answered = await turnOn(session, text, "ask", askOptions.receipt, images);
       if (answered.stopReason !== STOP_TURN) {
         throw unavailable("ask", `the agent ended the question with ${answered.stopReason}`);
       }
@@ -1496,43 +1483,24 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
     },
 
     life(id: SessionId): AsyncIterable<LifeEvent> {
-      const session = requireSession(id, "life");
-      return {
-        async *[Symbol.asyncIterator](): AsyncGenerator<LifeEvent> {
-          const queue: LifeEvent[] = [];
-          let finished = session.ended;
-          let wake: (() => void) | undefined;
+      return requireSession(id, "life").life();
+    },
 
-          const watcher = (event: LifeEvent): void => {
-            queue.push(event);
-            wake?.();
-          };
-          session.watch(watcher);
-          const unwatchEnd = session.onEnd(() => {
-            finished = true;
-            wake?.();
-          });
-
-          try {
-            for (;;) {
-              const event = queue.shift();
-              if (event !== undefined) {
-                yield event;
-              } else if (finished) {
-                return;
-              } else {
-                await new Promise<void>((resolve) => {
-                  wake = resolve;
-                });
-                wake = undefined;
-              }
-            }
-          } finally {
-            session.watchers.delete(watcher);
-            unwatchEnd();
-          }
-        },
-      };
+    async listModels(): Promise<readonly HarnessModel[]> {
+      if (cachedModels !== undefined) return cachedModels;
+      const seen = new Set<string>();
+      const models: HarnessModel[] = [];
+      for (const session of sessions.values()) {
+        if (session.model !== undefined && !seen.has(session.model)) {
+          seen.add(session.model);
+          models.push({ id: session.model, provider: "anthropic" });
+        }
+      }
+      if (defaultModel !== undefined && defaultModel !== "" && !seen.has(defaultModel)) {
+        seen.add(defaultModel);
+        models.push({ id: defaultModel, provider: "anthropic", default: true });
+      }
+      return models;
     },
 
     async state(id: SessionId): Promise<SessionState> {
@@ -1560,6 +1528,8 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
     async dispose(): Promise<void> {
       disposed = true;
       sessions.clear();
+      systemAppends.clear();
+      rememberedEffort.clear();
       // A child that is being born becomes owned first, and is then stopped with the others.
       await Promise.allSettled([...starting]);
       await Promise.all([...owned].map((session) => stopSession(session)));
@@ -1572,6 +1542,7 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
    */
   async function resumeOnce(id: SessionId, resumeOptions?: ResumeOptions): Promise<(() => Promise<void>) | undefined> {
     const text = resumeOptions?.prompt === undefined ? "" : promptText(resumeOptions.prompt);
+    const images = await resolveClaudeImages(harnessId, "resume", resumeOptions?.prompt?.attachments);
 
     // A session this control side already holds continues in the child it already owns: a
     // second child would be a second writer.
@@ -1592,20 +1563,17 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
       // The one who resumes names where its reverse requests go from now on.
       if (resumeOptions?.reverse !== undefined) held.reverse = resumeOptions.reverse;
       // Its first turn, or another, may still run: the prompt waits behind it.
-      if (text === "") return undefined;
-      const turn = turnOn(held, text, "resume");
+      if (text === "" && images.length === 0) return undefined;
+      const turn = turnOn(held, text, "resume", undefined, images);
       turn.catch(() => {});
       return async () => void (await turn);
     }
 
     // A session this control side does not hold is reattached by the id the agent gave it.
-    const effort = rememberedEffort.get(id.native) ?? defaultEffort;
+    const effort = resumeOptions?.effort ?? rememberedEffort.get(id.native) ?? defaultEffort;
     const mode = modeOf(resumeOptions?.mode, options.mode, CLAUDE_CODE_LAUNCH);
     requireLaunch(harnessId, CLAUDE_CODE_LAUNCH, { model: resumeOptions?.model, effort, mode });
-    const systemAppend =
-      resumeOptions !== undefined && Object.hasOwn(resumeOptions, "systemAppend")
-        ? resumeOptions.systemAppend
-        : rememberedSystemAppend.get(id.native);
+    const systemAppend = systemAppends.resolveColdResume(id.native, resumeOptions);
     const session = await spawnSession(resumeOptions?.cwd, "resume", resumeOptions ?? {});
     try {
       const disabled = resumeOptions?.visible?.disabledTools ?? [];
@@ -1627,6 +1595,7 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
         throw unavailable("resume", session.startup.rpc("session/load", loaded));
       }
       session.startup.finishStderr();
+      captureAcpModels(loaded.result);
       session.disabledTools = disabled;
       session.reverse = resumeOptions?.reverse;
       const nativeId = sessionIdOf(loaded.result);
@@ -1640,10 +1609,11 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
       // The adapter chooses its own model when it loads the session: the one the session ran stays.
       if (resumeOptions?.model !== undefined) await setModel(session, id.native, resumeOptions.model, "resume");
       await setMode(session, id.native, mode, "resume");
-      if (systemAppend !== undefined && systemAppend !== "") rememberedSystemAppend.set(id.native, systemAppend);
-      else rememberedSystemAppend.delete(id.native);
-      if (text === "") return undefined;
-      const turn = runTurn(session, text, "resume");
+      systemAppends.remember(id.native, systemAppend);
+      if (effort !== undefined && effort !== "") rememberedEffort.set(id.native, effort);
+      else rememberedEffort.delete(id.native);
+      if (text === "" && images.length === 0) return undefined;
+      const turn = runTurn(session, text, "resume", undefined, images);
       turn.catch(() => {});
       return async () => {
         try {
@@ -1677,7 +1647,7 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
     // The queued message begins its own turn, and the turn is announced like any other. A turn
     // that fails drains the next one itself, so the queue never stalls.
     beginTurn(session, next.turn);
-    const answered = prompt(session, next.text, next.turn, next.receipt);
+    const answered = prompt(session, next.text, next.turn, next.receipt, next.images);
     if (next.ask === undefined) void answered.catch(() => {});
     else void answered.then(next.ask.resolve, next.ask.reject);
   }
@@ -1688,8 +1658,14 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
    * The turn ends at the agent's answer and nowhere else: a turn cut off before it did not end,
    * it stopped.
    */
-  async function prompt(session: LiveSession, message: string, turn: number, receipt?: string): Promise<ClaudeAcpTurn> {
-    return await startPrompt(session, message, turn, receipt).finish();
+  async function prompt(
+    session: LiveSession,
+    message: string,
+    turn: number,
+    receipt?: string,
+    images?: readonly ResolvedClaudeImage[],
+  ): Promise<ClaudeAcpTurn> {
+    return await startPrompt(session, message, turn, receipt, images).finish();
   }
 
   /**
@@ -1702,16 +1678,24 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
     message: string,
     turn: number,
     receipt?: string,
+    images?: readonly ResolvedClaudeImage[],
   ): { readonly failed: { readonly dispatch: Dispatch; readonly reason: string } | undefined; readonly finish: () => Promise<ClaudeAcpTurn> } {
     // The client settles a call it could not write inside `send`, before it returns.
     let writing = true;
     let refused: RpcOutcome | undefined;
+    const blocks: Array<Record<string, unknown>> = [];
+    if (message !== "" || images === undefined || images.length === 0) {
+      blocks.push({ type: "text", text: message });
+    }
+    for (const image of images ?? []) {
+      blocks.push({ type: "image", data: image.base64, mimeType: image.mime });
+    }
     const answer = new Promise<RpcOutcome>((resolve) => {
       session.client.send(
         "session/prompt",
         {
           sessionId: session.nativeId,
-          prompt: [{ type: "text", text: message }],
+          prompt: blocks,
           ...(receipt === undefined ? {} : { _meta: receiptMeta(receipt) }),
         },
         (outcome) => {
@@ -1732,7 +1716,8 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
     });
     writing = false;
     const failed = refused !== undefined && !refused.ok ? { dispatch: refused.dispatch, reason: failureOf(session, refused) } : undefined;
-    return { failed, finish: () => finishPrompt(session, answer, turn) };
+    if (failed === undefined) session.activePrompts += 1;
+    return { failed, finish: () => finishPrompt(session, answer, turn, failed === undefined) };
   }
 
   /** The reason a call failed: why the session went, when it is known, else what the client said. */
@@ -1799,7 +1784,7 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
   }
 
   /** What follows the agent's answer to a prompt: the turn is over, the queue goes on. */
-  async function finishPrompt(session: LiveSession, answer: Promise<RpcOutcome>, turn: number): Promise<ClaudeAcpTurn> {
+  async function finishPrompt(session: LiveSession, answer: Promise<RpcOutcome>, turn: number, tracked = true): Promise<ClaudeAcpTurn> {
     // A turn over its time is cancelled, and it ends only when the agent answers the cancelled
     // prompt: until then the agent still holds the prompt and refuses the next one ("a prompt is
     // already active"), so the queue must not drain.
@@ -1811,6 +1796,10 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
     session.cancelled = false;
     const forwarded = session.pendingFailure;
     session.pendingFailure = undefined;
+    const turnUsageUpdate = session.turnUsageUpdate;
+    session.turnUsageUpdate = undefined;
+    const pendingUsage = session.pendingUsage;
+    session.pendingUsage = undefined;
     // The answer is read before the next turn can reset the text.
     const text = finalSegment(session);
 
@@ -1818,11 +1807,15 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
     const outcome = turnOutcomeOf(answered, forwarded);
     const diagnostic = answered.ok ? undefined : promptAccessFailure(answered);
     const failure = outcome === "failed" ? turnFailureOf(answered, forwarded, diagnostic) : undefined;
+    const usage = acpTurnUsage(answered, turnUsageUpdate, pendingUsage, session.model, outcome !== "completed");
     session.emit({
       kind: "turn-ended", turn, at: Date.now(), outcome,
       ...(diagnostic === undefined ? { answer: text } : { diagnostic }),
       ...(failure === undefined ? {} : { failure }),
+      ...(usage === undefined ? {} : { usage }),
     });
+    if (tracked && session.activePrompts > 0) session.activePrompts -= 1;
+    session.closeLifeIfEnded();
 
     if (!answered.ok && answered.unconfirmed === true) {
       // The agent did not answer the cancel: it still holds a prompt this side has given up on, so
@@ -1849,6 +1842,89 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
     const stopReason = typeof result.stopReason === "string" ? result.stopReason : STOP_MISSING;
     return { stopReason, text };
   }
+}
+
+/** Extract `TurnUsage` from ACP `PromptResponse.usage`, `usage_update`, or forwarded SDK usage. */
+function acpTurnUsage(
+  answered: RpcOutcome,
+  usageUpdate: Acp.UsageUpdate | undefined,
+  forwardedUsage: TurnUsage | undefined,
+  model: ModelName | undefined,
+  incomplete: boolean,
+): TurnUsage | undefined {
+  const contextWindow = usageUpdate !== undefined && usageUpdate.size > 0 ? usageUpdate.size : undefined;
+  const costUsd =
+    usageUpdate?.cost != null &&
+    usageUpdate.cost.currency.toUpperCase() === "USD" &&
+    Number.isFinite(usageUpdate.cost.amount) &&
+    usageUpdate.cost.amount >= 0
+      ? usageUpdate.cost.amount
+      : undefined;
+
+  if (answered.ok && typeof answered.result === "object" && answered.result !== null) {
+    const rawUsage = (answered.result as Record<string, unknown>)["usage"];
+    const parsed = Acp.Usage.safeParse(rawUsage);
+    if (parsed.success) {
+      const u = parsed.data;
+      return {
+        input: u.inputTokens,
+        output: u.outputTokens,
+        ...(u.cachedReadTokens != null ? { cachedRead: u.cachedReadTokens } : {}),
+        ...(u.cachedWriteTokens != null ? { cachedWrite: u.cachedWriteTokens } : {}),
+        ...(u.thoughtTokens != null ? { thought: u.thoughtTokens } : {}),
+        total: u.totalTokens,
+        ...(contextWindow === undefined ? {} : { contextWindow }),
+        ...(costUsd === undefined ? {} : { costUsd }),
+        ...(model === undefined ? {} : { model }),
+        ...(incomplete ? { incomplete: true } : {}),
+        scope: "turn",
+      };
+    }
+  }
+
+  if (forwardedUsage !== undefined) {
+    return {
+      ...forwardedUsage,
+      ...(forwardedUsage.contextWindow === undefined && contextWindow !== undefined ? { contextWindow } : {}),
+      ...(forwardedUsage.model === undefined && model !== undefined ? { model } : {}),
+    };
+  }
+
+  if (usageUpdate !== undefined) {
+    return {
+      input: usageUpdate.used,
+      output: 0,
+      total: usageUpdate.used,
+      ...(contextWindow === undefined ? {} : { contextWindow }),
+      ...(costUsd === undefined ? {} : { costUsd }),
+      ...(model === undefined ? {} : { model }),
+      incomplete: true,
+      scope: "cumulative",
+    };
+  }
+
+  return undefined;
+}
+
+/** Extract advertised models from an ACP `session/new` or `session/load` response, when present. */
+function acpModelsOf(result: unknown): HarnessModel[] | undefined {
+  if (typeof result !== "object" || result === null) return undefined;
+  const models = (result as Record<string, unknown>)["models"];
+  const parsed = Acp.SessionModelState.safeParse(models);
+  if (!parsed.success) return undefined;
+  const seen = new Set<string>();
+  const out: HarnessModel[] = [];
+  for (const entry of parsed.data.availableModels) {
+    if (entry.modelId === "" || seen.has(entry.modelId)) continue;
+    seen.add(entry.modelId);
+    out.push({
+      id: entry.modelId,
+      ...(entry.name !== "" ? { name: entry.name } : {}),
+      provider: "anthropic",
+      ...(entry.modelId === parsed.data.currentModelId ? { default: true } : {}),
+    });
+  }
+  return out;
 }
 
 /**

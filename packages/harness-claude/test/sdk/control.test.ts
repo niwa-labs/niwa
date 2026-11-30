@@ -23,11 +23,13 @@ import type { SDKMessage, SDKResultMessage, SDKSystemMessage } from "@anthropic-
 import { z } from "zod";
 
 import {
+  UsageAccumulator,
   modelName,
   promptFromText,
   type LifeEvent,
   InputNotSent,
   Unavailable,
+  Unsupported,
   harnessId,
   NativeSessionIdSchema,
   sessionId,
@@ -872,5 +874,261 @@ test("SDK harness-sandbox posture pins sandbox enabled across start, ask and col
     expect(fake.asked().at(-1)?.sandbox).toEqual({ enabled: true });
   } finally {
     await control.dispose();
+  }
+});
+
+test("SDK emits TurnUsage (with per-turn cost delta), compacted, and subagent life events", async () => {
+  let turn = 0;
+  const query: Parameters<typeof ClaudeSdkControl.prototype.start>[0] extends never ? never : NonNullable<ConstructorParameters<typeof ClaudeSdkControl>[0]["query"]> = ({ prompt }) => ({
+    interrupt: async () => {},
+    close: () => {},
+    async *[Symbol.asyncIterator]() {
+      for await (const _msg of prompt) {
+        turn += 1;
+        if (turn === 1) {
+          yield {
+            type: "system",
+            subtype: "init",
+            session_id: "sdk-u1",
+            model: "claude-sonnet-4-6",
+            tools: [],
+            uuid: randomUUID(),
+          } as unknown as SDKMessage;
+          yield {
+            type: "system",
+            subtype: "compact_boundary",
+            session_id: "sdk-u1",
+            compact_metadata: { trigger: "auto", pre_tokens: 80_000, post_tokens: 15_000 },
+            uuid: randomUUID(),
+          } as unknown as SDKMessage;
+          yield {
+            type: "system",
+            subtype: "task_started",
+            session_id: "sdk-u1",
+            task_id: "sub-1",
+            tool_use_id: "toolu-1",
+            description: "Inspect",
+            subagent_type: "Explore",
+            uuid: randomUUID(),
+          } as unknown as SDKMessage;
+          yield {
+            type: "system",
+            subtype: "task_updated",
+            session_id: "sdk-u1",
+            task_id: "sub-1",
+            patch: { status: "running" },
+            uuid: randomUUID(),
+          } as unknown as SDKMessage;
+          yield {
+            type: "system",
+            subtype: "task_notification",
+            session_id: "sdk-u1",
+            task_id: "sub-1",
+            tool_use_id: "toolu-1",
+            status: "completed",
+            output_file: "/tmp/sub-1",
+            summary: "ok",
+            uuid: randomUUID(),
+          } as unknown as SDKMessage;
+          yield {
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            result: "first",
+            total_cost_usd: 0.05,
+            usage: {
+              input_tokens: 1000,
+              output_tokens: 200,
+              cache_read_input_tokens: 400,
+              cache_creation_input_tokens: 100,
+            },
+            modelUsage: {
+              "claude-sonnet-4-6": { contextWindow: 200_000 },
+            },
+            session_id: "sdk-u1",
+            uuid: randomUUID(),
+          } as unknown as SDKResultMessage;
+        } else {
+          yield {
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            result: "second",
+            total_cost_usd: 0.12,
+            usage: {
+              input_tokens: 500,
+              output_tokens: 100,
+              cache_read_input_tokens: 0,
+              cache_creation_input_tokens: 0,
+            },
+            modelUsage: {
+              "claude-sonnet-4-6": { contextWindow: 200_000 },
+            },
+            session_id: "sdk-u1",
+            uuid: randomUUID(),
+          } as unknown as SDKResultMessage;
+        }
+      }
+    },
+  });
+
+  const control = new ClaudeSdkControl({ harness: harnessId("claude-sdk-fake"), query });
+  try {
+    const { session: id } = await control.start({ prompt: promptFromText("one") });
+    const lifePromise = collect(control.life(id), (seen) => kinds(seen).includes("turn-ended:2"));
+    await control.send(id, "two");
+    const events = await lifePromise;
+
+    expect(events.find((e) => e.kind === "compacted")).toMatchObject({
+      kind: "compacted",
+      trigger: "auto",
+      tokensBefore: 80_000,
+      tokensAfter: 15_000,
+    });
+    const subagents = events.filter((e) => e.kind === "subagent");
+    expect(subagents.map((e) => ({ phase: e.phase, childId: e.childId, status: e.status, role: e.role }))).toEqual([
+      { phase: "started", childId: "sub-1", status: undefined, role: "Explore" },
+      { phase: "updated", childId: "sub-1", status: "running", role: undefined },
+      { phase: "finished", childId: "sub-1", status: "completed", role: undefined },
+    ]);
+
+    const ended1 = events.find((e) => e.kind === "turn-ended" && e.turn === 1);
+    const ended2 = events.find((e) => e.kind === "turn-ended" && e.turn === 2);
+    expect(ended1 && ended1.kind === "turn-ended" ? ended1.usage : undefined).toEqual({
+      input: 1000,
+      output: 200,
+      cachedRead: 400,
+      cachedWrite: 100,
+      total: 1700,
+      contextWindow: 200_000,
+      costUsd: 0.05,
+      model: modelName("claude-sonnet-4-6"),
+      scope: "turn",
+    });
+    expect(ended2 && ended2.kind === "turn-ended" ? ended2.usage : undefined).toEqual({
+      input: 500,
+      output: 100,
+      cachedRead: 0,
+      cachedWrite: 0,
+      total: 600,
+      contextWindow: 200_000,
+      costUsd: 0.07,
+      model: modelName("claude-sonnet-4-6"),
+      scope: "turn",
+    });
+
+    const acc = new UsageAccumulator();
+    if (ended1?.kind === "turn-ended" && ended1.usage) acc.add(id.native, ended1.usage);
+    if (ended2?.kind === "turn-ended" && ended2.usage) acc.add(id.native, ended2.usage);
+    expect(acc.snapshot()).toMatchObject({ turns: 2, input: 1500, output: 300, costUsd: 0.12 });
+  } finally {
+    await control.dispose();
+  }
+});
+
+test("SDK cold resume honors ResumeOptions.effort, listModels reads supportedModels, and image attachments become content blocks", async () => {
+  const dir = await tempDir("claude-sdk-attach");
+  const pngPath = join(dir, "dot.png");
+  const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  await writeFile(pngPath, Buffer.from(pngBase64, "base64"));
+
+  const seenOptions: Array<Record<string, unknown>> = [];
+  const seenMessages: unknown[] = [];
+  let supportedCalls = 0;
+
+  const query: NonNullable<ConstructorParameters<typeof ClaudeSdkControl>[0]["query"]> = ({ prompt, options }) => {
+    seenOptions.push(options as unknown as Record<string, unknown>);
+    return {
+      interrupt: async () => {},
+      close: () => {},
+      supportedModels: async () => {
+        supportedCalls += 1;
+        return [
+          {
+            value: "default",
+            resolvedModel: "claude-opus-4-7",
+            displayName: "Claude Opus 4.7",
+            description: "Default",
+            supportsEffort: true,
+          },
+          {
+            value: "claude-haiku-4-5",
+            displayName: "Claude Haiku 4.5",
+            description: "Fast",
+            supportsEffort: false,
+          },
+        ];
+      },
+      async *[Symbol.asyncIterator]() {
+        for await (const msg of prompt) {
+          seenMessages.push(msg.message.content);
+          yield {
+            type: "system",
+            subtype: "init",
+            session_id: "sdk-a1",
+            model: "claude-opus-4-7",
+            tools: [],
+            uuid: randomUUID(),
+          } as unknown as SDKMessage;
+          yield {
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            result: "ok",
+            session_id: "sdk-a1",
+            uuid: randomUUID(),
+          } as unknown as SDKResultMessage;
+        }
+      },
+    };
+  };
+
+  const control = new ClaudeSdkControl({ harness: harnessId("claude-sdk-fake"), query });
+  try {
+    // File attachments are refused with Unsupported before starting.
+    await expect(
+      control.start({
+        prompt: { sections: [{ id: "p", tier: "volatile", text: "see file" }], attachments: [{ kind: "file", source: { path: pngPath } }] },
+      }),
+    ).rejects.toBeInstanceOf(Unsupported);
+
+    const { session: id } = await control.start({
+      effort: "low",
+      prompt: {
+        sections: [{ id: "p", tier: "volatile", text: "look" }],
+        attachments: [{ kind: "image", source: { path: pngPath } }],
+      },
+    });
+    expect(seenOptions.at(-1)?.effort).toBe("low");
+    expect(seenMessages[0]).toEqual([
+      { type: "text", text: "look" },
+      { type: "image", source: { type: "base64", media_type: "image/png", data: pngBase64 } },
+    ]);
+
+    const models = await control.listModels();
+    expect(models).toEqual([
+      { id: "claude-opus-4-7", name: "Claude Opus 4.7", provider: "anthropic", reasoning: true, default: true },
+      { id: "claude-haiku-4-5", name: "Claude Haiku 4.5", provider: "anthropic", reasoning: false },
+    ]);
+    expect(supportedCalls).toBe(1);
+
+    await control.send(id, "another", {
+      attachments: [{ kind: "image", source: { base64: pngBase64, mime: "image/jpeg" } }],
+    });
+    while ((await control.state(id)) === "running") await Bun.sleep(5);
+    expect(seenMessages[1]).toEqual([
+      { type: "text", text: "another" },
+      { type: "image", source: { type: "base64", media_type: "image/jpeg", data: pngBase64 } },
+    ]);
+
+    // Cold resume honors ResumeOptions.effort and caches listModels after close.
+    await control.close(id);
+    expect(await control.listModels()).toEqual(models);
+    await expect(control.resume(id, { effort: "bogus" })).rejects.toBeInstanceOf(Unsupported);
+    await control.resume(id, { effort: "xhigh", prompt: promptFromText("resumed") });
+    expect(seenOptions.at(-1)?.effort).toBe("xhigh");
+  } finally {
+    await control.dispose();
+    await rm(dir, { recursive: true, force: true });
   }
 });

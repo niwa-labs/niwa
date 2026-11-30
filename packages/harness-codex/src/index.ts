@@ -8,7 +8,7 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { NO_INSERT, NoOptions, UNSUPPORTED, VERIFIED, approvalOf, defineHarnessKind, kindOptions } from "@niwa-labs/harness";
+import { ADMITTED, NO_INSERT, NoOptions, UNSUPPORTED, VERIFIED, approvalOf, defineHarnessKind, kindOptions } from "@niwa-labs/harness";
 import type { HarnessBinding, HarnessConfinement, InstanceOptions, KindCapabilities, SideCapabilities } from "@niwa-labs/harness";
 
 import { CODEX_LAUNCH, codexControl } from "./control.ts";
@@ -38,6 +38,7 @@ export const codexSides: SideCapabilities = {
     structuredOutput: true,
     launch: CODEX_LAUNCH,
     tools: { niwaOnly: false, allow: false },
+    attachments: { image: true, file: false },
   },
 };
 
@@ -53,6 +54,7 @@ export const CODEX_CAPABILITIES: KindCapabilities = {
     structuredOutput: VERIFIED,
     launch: { model: VERIFIED, effort: CODEX_LAUNCH.effort, modes: CODEX_LAUNCH.modes },
     tools: { niwaOnly: UNSUPPORTED, allow: UNSUPPORTED },
+    attachments: { image: ADMITTED, file: UNSUPPORTED },
   },
   insert: NO_INSERT,
 };

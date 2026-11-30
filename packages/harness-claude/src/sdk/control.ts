@@ -12,6 +12,7 @@ import { query as sdkQuery } from "@anthropic-ai/claude-agent-sdk";
 import type {
   CanUseTool,
   McpServerConfig,
+  ModelInfo,
   Options as SdkOptions,
   PermissionResult,
   SDKMessage,
@@ -25,6 +26,7 @@ import type { Answer, Question } from "@niwa-labs/core";
 import { timestamp } from "@niwa-labs/core";
 import {
   InputNotSent,
+  LifeEventHub,
   modeOf,
   requireLaunch,
   AskAnswerValidationError,
@@ -41,6 +43,7 @@ import type {
   AskAnswer,
   AskOptions,
   DeliveryReceipt,
+  HarnessModel,
   LifeEvent,
   McpServerSpec,
   ModelName,
@@ -56,11 +59,15 @@ import type {
   SessionId,
   ReverseHandler,
   TurnFailure,
+  TurnUsage,
 } from "@niwa-labs/harness";
 import { LIVE_PROCESS_REFUSAL, requireBox, spawnAgentNow } from "@niwa-labs/sandbox";
 
+import { resolveClaudeImages } from "../attachments.ts";
+import type { ResolvedClaudeImage } from "../attachments.ts";
 import { claudeAssistantFailure, claudeRateLimitFailure, claudeResultFailure } from "../failure.ts";
 import type { ClaudeRateLimitSnapshot } from "../failure.ts";
+import { claudeResultUsage } from "../usage.ts";
 
 import { sandboxOptionOf } from "../confinement.ts";
 import { localClaude } from "../code/control.ts";
@@ -134,7 +141,11 @@ export type PermissionPolicy =
 export type SdkQuery = (params: {
   prompt: AsyncIterable<SDKUserMessage>;
   options: SdkOptions;
-}) => AsyncIterable<SDKMessage> & { interrupt(): Promise<unknown>; close(): void };
+}) => AsyncIterable<SDKMessage> & {
+  interrupt(): Promise<unknown>;
+  close(): void;
+  supportedModels?(): Promise<ModelInfo[]>;
+};
 
 /** The effort levels of the SDK's `effort` option. */
 const EffortLevel = z.enum(["low", "medium", "high", "xhigh", "max"]);
@@ -190,12 +201,6 @@ export interface ClaudeSdkControlOptions {
 
 const DEFAULT_START_TIMEOUT_MS = 120_000;
 
-/** A watcher gets events, then `undefined` once the query is gone. */
-type Watcher = (event: LifeEvent | undefined) => void;
-
-/** How many turn signs are kept for the first watcher of a session. */
-const UNWATCHED_LIMIT = 64;
-
 /** What waits behind the turn that runs: a message, or a question that is a turn of the session. */
 interface Pending {
   /** The turn the entry will be, as it was announced when it was queued. */
@@ -239,17 +244,14 @@ class LiveSession {
   /** Outcome details from the last finished turn of this query (used when a question runs in its own query). */
   lastDiagnostic: string | undefined;
   lastFailure: TurnFailure | undefined;
+  lastUsage: TurnUsage | undefined;
+  /** Running `total_cost_usd` seen from the SDK on this query so per-turn deltas do not double-count. */
+  lastTotalCostUsd: number | undefined;
   /** Where the session's reverse requests go; the one who resumes it names it afresh. */
   reverse: ReverseHandler | undefined;
   /** The reverse requests waiting for an answer: aborted when the SDK stops waiting for them. */
   readonly #asking = new Set<AbortController>();
-
-  readonly watchers = new Set<Watcher>();
-  /**
-   * The turn signs before anyone watched: the first turn begins inside `start`, before the
-   * caller has the session to watch. The first watcher is given them; after it nothing is kept.
-   */
-  #unwatched: LifeEvent[] | undefined = [];
+  readonly #life = new LifeEventHub();
   readonly resultWaiters: Array<(result: SDKResultMessage | undefined) => void> = [];
   readonly nameWaiters: Array<{ resolve: (id: string) => void; reject: (error: Error) => void }> =
     [];
@@ -295,26 +297,13 @@ class LiveSession {
     for (const waiter of this.nameWaiters.splice(0)) waiter.resolve(nativeId);
   }
 
-  /** Watch the signs of life; the first watcher also gets the turn signs that came before it. */
-  watch(watcher: Watcher): void {
-    const missed = this.#unwatched ?? [];
-    this.#unwatched = undefined;
-    for (const event of missed) watcher(event);
-    this.watchers.add(watcher);
+  /** Stream of signs of life; the first watcher also gets buffered pre-watch events. */
+  life(): AsyncIterable<LifeEvent> {
+    return this.#life.stream();
   }
 
   emit(event: LifeEvent): void {
-    if (this.#unwatched !== undefined && event.kind !== "activity") {
-      this.#unwatched.push(event);
-      if (this.#unwatched.length > UNWATCHED_LIMIT) this.#unwatched.shift();
-    }
-    for (const watcher of [...this.watchers]) {
-      try {
-        watcher(event);
-      } catch {
-        // A broken watcher must not break the session.
-      }
-    }
+    this.#life.emit(event);
   }
 
   /** Whether a turn runs: a message of this query, or a question over the session. */
@@ -346,17 +335,18 @@ class LiveSession {
     this.turnFailure = undefined;
     this.lastDiagnostic = undefined;
     this.lastFailure = undefined;
+    this.lastUsage = undefined;
     this.emit({ kind: "turn-started", turn, at: Date.now() });
   }
 
   /** A message: written now when nothing runs, else queued behind what runs and what already waits. */
-  submit(text: string): DeliveryReceipt {
+  submit(text: string, images: readonly ResolvedClaudeImage[] = []): DeliveryReceipt {
     this.assigned += 1;
     const turn = this.assigned;
     const at = Date.now();
     const write = (): void => {
       this.running = true;
-      this.input.push(userMessage(text));
+      this.input.push(userMessage(text, images));
       this.#begin(turn);
     };
     if (this.busy) {
@@ -404,10 +394,12 @@ class LiveSession {
             this.questioned = undefined;
             const diagnostic = outcome === "failed" ? asked.session.lastDiagnostic : undefined;
             const failure = outcome === "failed" ? asked.session.lastFailure : undefined;
+            const usage = asked.session.lastUsage;
             this.emit({
               kind: "turn-ended", turn, at: Date.now(), outcome,
               ...(diagnostic === undefined ? {} : { diagnostic }),
               ...(failure === undefined ? {} : { failure }),
+              ...(usage === undefined ? {} : { usage }),
             });
             this.#drain();
           });
@@ -439,13 +431,18 @@ class LiveSession {
       const outcome = result.subtype === "success" && !result.is_error ? "completed" : "failed";
       const diagnostic = resultAccessFailure(result);
       const failure = outcome === "failed" ? (capturedFailure ?? claudeResultFailure(result, diagnostic)) : undefined;
+      const extracted = claudeResultUsage(result, this.model, this.lastTotalCostUsd, outcome !== "completed");
+      if (extracted !== undefined) this.lastTotalCostUsd = extracted.totalCostUsd;
+      const usage = extracted?.usage;
       this.lastDiagnostic = diagnostic;
       this.lastFailure = failure;
+      this.lastUsage = usage;
       this.emit({
         kind: "turn-ended", turn: this.turn, at: Date.now(), outcome,
         ...(result.subtype === "success" && !result.is_error && diagnostic === undefined ? { answer: result.result } : {}),
         ...(diagnostic === undefined ? {} : { diagnostic }),
         ...(failure === undefined ? {} : { failure }),
+        ...(usage === undefined ? {} : { usage }),
       });
     }
     for (const waiter of this.resultWaiters.splice(0)) waiter(result);
@@ -473,7 +470,7 @@ class LiveSession {
     this.#stopAsking();
     for (const waiter of this.resultWaiters.splice(0)) waiter(undefined);
     for (const waiter of this.nameWaiters.splice(0)) waiter.reject(new Error(reason));
-    for (const watcher of [...this.watchers]) watcher(undefined);
+    this.#life.close();
   }
 
   /** Aborts the query, closes its input and releases everyone waiting. */
@@ -512,6 +509,8 @@ export class ClaudeSdkControl implements SessionControl {
   readonly #operations = new Map<string, Promise<unknown>>();
   /** What each session's process was given, so a question over the session runs under the same limits. */
   readonly #plans = new Map<string, ProcessPlan>();
+  /** Cached models returned by a live query's `supportedModels()`, when available. */
+  #cachedModels: readonly HarnessModel[] | undefined;
   #disposed = false;
 
   constructor(options: ClaudeSdkControlOptions) {
@@ -547,7 +546,8 @@ export class ClaudeSdkControl implements SessionControl {
    */
   async start(options: StartOptions): Promise<StartedSession> {
     const { system, turn } = splitPrompt(options.prompt);
-    if (turn === "") {
+    const images = await resolveClaudeImages(this.#harness, "start", options.prompt.attachments);
+    if (turn === "" && images.length === 0) {
       throw new Unsupported(
         this.#harness,
         "control",
@@ -582,7 +582,7 @@ export class ClaudeSdkControl implements SessionControl {
     const session = this.#open(this.#sdkOptions(model, system, plan), "", plan.reverse, startup);
     let first: DeliveryReceipt | undefined;
     const nativeId = await this.#ownedBy(session, async () => {
-      first = this.#submit(session, turn);
+      first = this.#submit(session, turn, images);
       return await this.#awaitName(session, startup);
     });
     this.#sessions.set(nativeId, session);
@@ -618,7 +618,8 @@ export class ClaudeSdkControl implements SessionControl {
     if (options?.into === "turn" && session.busy) {
       throw new Unsupported(this.#harness, "control", "send", "the SDK cannot deliver into a running turn");
     }
-    return this.#submit(session, message);
+    const images = await resolveClaudeImages(this.#harness, "send", options?.attachments);
+    return this.#submit(session, message, images);
   }
 
   /** Interrupt the running turn; the session takes the next message afterwards. */
@@ -649,13 +650,14 @@ export class ClaudeSdkControl implements SessionControl {
    */
   async ask<T>(id: SessionId, options: AskOptions<T>): Promise<AskAnswer<T>> {
     const { turn } = splitPrompt(options.prompt);
-    if (turn === "") {
+    const images = await resolveClaudeImages(this.#harness, "send", options.prompt.attachments);
+    if (turn === "" && images.length === 0) {
       throw new Unsupported(this.#harness, "control", "ask", "a question needs a volatile section");
     }
-    return await this.#inTurn(id, () => this.#askOnce(id, options));
+    return await this.#inTurn(id, () => this.#askOnce(id, options, images));
   }
 
-  async #askOnce<T>(id: SessionId, options: AskOptions<T>): Promise<AskAnswer<T>> {
+  async #askOnce<T>(id: SessionId, options: AskOptions<T>, images: readonly ResolvedClaudeImage[]): Promise<AskAnswer<T>> {
     const { system, turn } = splitPrompt(options.prompt);
     const stored = this.#plans.get(id.native);
     if (stored === undefined) {
@@ -676,7 +678,7 @@ export class ClaudeSdkControl implements SessionControl {
         id.native,
         plan.reverse,
       );
-      session.submit(turn);
+      session.submit(turn, images);
       const done = (async (): Promise<AskAnswer<T>> => {
         try {
           const result = await this.#runTurn(session);
@@ -696,37 +698,36 @@ export class ClaudeSdkControl implements SessionControl {
 
   /** The signs of life, as they happen. */
   life(id: SessionId): AsyncIterable<LifeEvent> {
-    const session = this.#require(id, "life");
-    return {
-      async *[Symbol.asyncIterator](): AsyncGenerator<LifeEvent> {
-        const queue: LifeEvent[] = [];
-        let finished = session.ended;
-        let wake: (() => void) | undefined;
-        const watcher: Watcher = (event) => {
-          if (event === undefined) finished = true;
-          else queue.push(event);
-          wake?.();
-        };
-        session.watch(watcher);
-        try {
-          for (;;) {
-            const event = queue.shift();
-            if (event !== undefined) {
-              yield event;
-            } else if (finished) {
-              return;
-            } else {
-              await new Promise<void>((resolve) => {
-                wake = resolve;
-              });
-              wake = undefined;
-            }
-          }
-        } finally {
-          session.watchers.delete(watcher);
-        }
-      },
-    };
+    return this.#require(id, "life").life();
+  }
+
+  /** Models offered by a live SDK query, else cached or known configured/active models. */
+  async listModels(): Promise<readonly HarnessModel[]> {
+    for (const session of this.#sessions.values()) {
+      if (session.ended || typeof session.query.supportedModels !== "function") continue;
+      try {
+        const raw = await session.query.supportedModels();
+        const mapped = mapSdkModels(raw, this.#model);
+        this.#cachedModels = mapped;
+        return mapped;
+      } catch {
+        // Fall back to cached or known models if the live query cannot answer right now.
+      }
+    }
+    if (this.#cachedModels !== undefined) return this.#cachedModels;
+    const seen = new Set<string>();
+    const models: HarnessModel[] = [];
+    for (const session of this.#sessions.values()) {
+      if (session.model !== undefined && !seen.has(session.model)) {
+        seen.add(session.model);
+        models.push({ id: session.model, provider: "anthropic" });
+      }
+    }
+    if (this.#model !== undefined && this.#model !== "" && !seen.has(this.#model)) {
+      seen.add(this.#model);
+      models.push({ id: this.#model, provider: "anthropic", default: true });
+    }
+    return models;
   }
 
   /** What the session is doing; `unknown` when this side cannot know. */
@@ -998,11 +999,11 @@ export class ClaudeSdkControl implements SessionControl {
   }
 
   /** Writes a user message and says what became of it; "delivered" is never claimed. */
-  #submit(session: LiveSession, text: string): DeliveryReceipt {
+  #submit(session: LiveSession, text: string, images: readonly ResolvedClaudeImage[] = []): DeliveryReceipt {
     if (session.ended || session.input.closed) {
       throw new InputNotSent(this.#harness, "send", "the session is not running");
     }
-    return session.submit(text);
+    return session.submit(text, images);
   }
 
   /** Waits for the running turn and returns its result; a failed turn throws. */
@@ -1047,6 +1048,7 @@ export class ClaudeSdkControl implements SessionControl {
   async #resumeOnce(id: SessionId, options?: ResumeOptions): Promise<void> {
     const { system, turn } =
       options?.prompt === undefined ? { system: "", turn: "" } : splitPrompt(options.prompt);
+    const images = await resolveClaudeImages(this.#harness, "resume", options?.prompt?.attachments);
     const visible = options?.visible;
 
     const held = this.#sessions.get(id.native);
@@ -1070,7 +1072,7 @@ export class ClaudeSdkControl implements SessionControl {
         const plan = this.#plans.get(id.native);
         if (plan !== undefined) this.#plans.set(id.native, { ...plan, reverse: options.reverse });
       }
-      if (turn !== "") this.#submit(held, turn);
+      if (turn !== "" || images.length > 0) this.#submit(held, turn, images);
       return;
     }
 
@@ -1090,7 +1092,7 @@ export class ClaudeSdkControl implements SessionControl {
       visible: visible ?? before?.visible,
       posture: options?.posture,
       model,
-      effort: before?.effort ?? this.#effort,
+      effort: options?.effort ?? before?.effort ?? this.#effort,
       mode: modeOf(options?.mode, this.#mode, CLAUDE_SDK_LAUNCH),
       claude: { ...(before?.claude ?? this.#claude), ...claudeBlockOf(options?.blocks) },
     };
@@ -1102,9 +1104,9 @@ export class ClaudeSdkControl implements SessionControl {
       plan.reverse,
     );
     this.#plans.set(id.native, plan);
-    if (turn !== "") {
+    if (turn !== "" || images.length > 0) {
       await this.#ownedBy(session, async () => {
-        this.#submit(session, turn);
+        this.#submit(session, turn, images);
         await this.#runTurn(session);
       });
     }
@@ -1146,12 +1148,46 @@ function mcpServersOf(servers: readonly McpServerSpec[] | undefined): Record<str
 }
 
 /** A user message, in the SDK's shape. */
-function userMessage(text: string): SDKUserMessage {
+function userMessage(text: string, images: readonly ResolvedClaudeImage[] = []): SDKUserMessage {
+  const content: SDKUserMessage["message"]["content"] =
+    images.length === 0
+      ? text
+      : [
+          ...(text === "" ? [] : [{ type: "text" as const, text }]),
+          ...images.map((image) => ({
+            type: "image" as const,
+            source: { type: "base64" as const, media_type: image.mime, data: image.base64 },
+          })),
+        ];
   return {
     type: "user",
-    message: { role: "user", content: text },
+    message: { role: "user", content },
     parent_tool_use_id: null,
   };
+}
+
+/** Map Claude Agent SDK `ModelInfo[]` into deduplicated `HarnessModel[]`. */
+function mapSdkModels(models: readonly ModelInfo[], defaultModel: string | undefined): HarnessModel[] {
+  const seen = new Set<string>();
+  const out: HarnessModel[] = [];
+  for (const info of models) {
+    const id = info.resolvedModel !== undefined && info.resolvedModel !== "" ? info.resolvedModel : info.value;
+    if (id === "" || seen.has(id)) continue;
+    seen.add(id);
+    const reasoning =
+      info.supportsEffort !== undefined || info.supportsAdaptiveThinking !== undefined
+        ? Boolean(info.supportsEffort || info.supportsAdaptiveThinking)
+        : undefined;
+    const isDefault = info.value === "default" || (defaultModel !== undefined && (info.value === defaultModel || id === defaultModel));
+    out.push({
+      id,
+      ...(info.displayName !== "" ? { name: info.displayName } : {}),
+      provider: "anthropic",
+      ...(reasoning === undefined ? {} : { reasoning }),
+      ...(isDefault ? { default: true } : {}),
+    });
+  }
+  return out;
 }
 
 /**

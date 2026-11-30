@@ -181,6 +181,80 @@ describe("forwardModel", () => {
       },
     ]);
   });
+
+  test("forwards per-turn _niwa/turn_usage from SDK result usage and cost delta", async () => {
+    const query = makeQuery([
+      async () => ({ done: false, value: { type: "system", subtype: "init", model: "claude-sonnet-4-6" } as unknown as SDKMessage }),
+      async () => ({
+        done: false,
+        value: {
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          result: "ok",
+          total_cost_usd: 0.04,
+          usage: { input_tokens: 300, output_tokens: 50, cache_read_input_tokens: 100, cache_creation_input_tokens: 20 },
+          modelUsage: { "claude-sonnet-4-6": { contextWindow: 200_000 } },
+        } as unknown as SDKMessage,
+      }),
+      async () => ({
+        done: false,
+        value: {
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          result: "ok2",
+          total_cost_usd: 0.09,
+          usage: { input_tokens: 200, output_tokens: 40, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+          modelUsage: { "claude-sonnet-4-6": { contextWindow: 200_000 } },
+        } as unknown as SDKMessage,
+      }),
+    ]);
+    const { agent, notifications } = makeAgent(query);
+    forwardModel(agent, "sess-1");
+
+    await query.next();
+    await query.next();
+    await query.next();
+
+    expect(notifications).toEqual([
+      { method: "_niwa/session_model", params: { sessionId: "sess-1", model: "claude-sonnet-4-6" } },
+      {
+        method: "_niwa/turn_usage",
+        params: {
+          sessionId: "sess-1",
+          usage: {
+            input: 300,
+            output: 50,
+            cachedRead: 100,
+            cachedWrite: 20,
+            total: 470,
+            contextWindow: 200_000,
+            costUsd: 0.04,
+            model: "claude-sonnet-4-6",
+            scope: "turn",
+          },
+        },
+      },
+      {
+        method: "_niwa/turn_usage",
+        params: {
+          sessionId: "sess-1",
+          usage: {
+            input: 200,
+            output: 40,
+            cachedRead: 0,
+            cachedWrite: 0,
+            total: 240,
+            contextWindow: 200_000,
+            costUsd: 0.05,
+            model: "claude-sonnet-4-6",
+            scope: "turn",
+          },
+        },
+      },
+    ]);
+  });
 });
 
 describe("installTurnForwarding", () => {

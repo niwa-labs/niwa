@@ -13,9 +13,9 @@ import { z } from "zod";
 import { assertNever } from "@niwa-labs/core";
 import type { JsonValue } from "@niwa-labs/core";
 import { classifyHttpStatus, classifyStructuredError, turnFailure } from "@niwa-labs/harness";
-import type { TurnFailure } from "@niwa-labs/harness";
+import type { SubagentPhase, TurnFailure, TurnUsage } from "@niwa-labs/harness";
 
-import type { RequestId, ServerNotification, ThreadItem } from "./protocol/generated/app-server.ts";
+import type { RequestId, ServerNotification, ThreadItem, ThreadTokenUsage, TokenUsageBreakdown } from "./protocol/generated/app-server.ts";
 
 /** A turn as it ended: Codex's id of it when it gave one, the status Codex gave it, the reason when it gave one, and its structured failure when it failed or stopped. */
 export interface EndedTurn {
@@ -98,6 +98,15 @@ export function codexTurnFailure(
   return turnFailure("harness");
 }
 
+/** One subagent lifecycle event extracted from a Codex `collabAgentToolCall` item. */
+export interface SubagentSign {
+  readonly phase: SubagentPhase;
+  readonly childId: string;
+  readonly parentCallId?: string;
+  readonly role?: string;
+  readonly status?: string;
+}
+
 /** What the control side does with a notification. */
 export type Incoming =
   | { readonly kind: "turn-started"; readonly turnId: string }
@@ -106,6 +115,12 @@ export type Incoming =
   | { readonly kind: "file-change"; readonly detail: string; readonly itemId: string; readonly paths: readonly string[] }
   /** The final answer of the turn, as it stands. */
   | { readonly kind: "answer"; readonly detail: string; readonly text: string; readonly turnId?: string }
+  /** Token usage reported for a turn (`thread/tokenUsage/updated`). */
+  | { readonly kind: "usage"; readonly detail: string; readonly turnId: string; readonly usage: TurnUsage }
+  /** Context compaction occurred (`thread/compacted`). */
+  | { readonly kind: "compacted"; readonly detail: string }
+  /** Subagent lifecycle events extracted from `collabAgentToolCall`. */
+  | { readonly kind: "subagent"; readonly detail: string; readonly events: readonly SubagentSign[] }
   /** Codex answered a request of its own, or stopped waiting for it: nobody waits for an answer any more. */
   | { readonly kind: "request-resolved"; readonly detail: string; readonly requestId: RequestId }
   /** Codex moved the turn to another model: the model the session runs from now on. */
@@ -119,6 +134,109 @@ const IGNORED: Incoming = { kind: "ignored" };
 
 function sign(detail: string): Incoming {
   return { kind: "sign", detail };
+}
+
+function nonNegInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined;
+}
+
+function posInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.trunc(value) : undefined;
+}
+
+function hasTokens(breakdown: TokenUsageBreakdown | undefined): boolean {
+  if (breakdown === undefined) return false;
+  return breakdown.totalTokens > 0 || breakdown.inputTokens > 0 || breakdown.outputTokens > 0;
+}
+
+function codexTurnUsage(tokenUsage: ThreadTokenUsage): TurnUsage {
+  const useTotal = hasTokens(tokenUsage.total) || !hasTokens(tokenUsage.last);
+  const breakdown = useTotal ? tokenUsage.total : tokenUsage.last;
+  const input = nonNegInt(breakdown.inputTokens) ?? 0;
+  const output = nonNegInt(breakdown.outputTokens) ?? 0;
+  const cachedRead = nonNegInt(breakdown.cachedInputTokens);
+  const cachedWrite = nonNegInt(breakdown.cacheWriteInputTokens);
+  const thought = nonNegInt(breakdown.reasoningOutputTokens);
+  const total = nonNegInt(breakdown.totalTokens);
+  const contextWindow = posInt(tokenUsage.modelContextWindow);
+  return {
+    input,
+    output,
+    ...(cachedRead !== undefined && cachedRead > 0 ? { cachedRead } : {}),
+    ...(cachedWrite !== undefined && cachedWrite > 0 ? { cachedWrite } : {}),
+    ...(thought !== undefined && thought > 0 ? { thought } : {}),
+    ...(total === undefined ? {} : { total }),
+    ...(contextWindow === undefined ? {} : { contextWindow }),
+    scope: useTotal ? "cumulative" : "turn",
+  };
+}
+
+const TERMINAL_AGENT_STATUSES = new Set(["completed", "errored", "shutdown", "interrupted", "notFound", "failed"]);
+
+function collabPhaseOf(
+  method: "item/started" | "item/completed",
+  tool: string | undefined,
+  itemStatus: string | undefined,
+  agentStatus: string | undefined,
+): SubagentPhase {
+  if (agentStatus !== undefined && TERMINAL_AGENT_STATUSES.has(agentStatus)) return "finished";
+  if (tool === "spawnAgent") {
+    if (itemStatus === "failed" || itemStatus === "interrupted") return "finished";
+    return "started";
+  }
+  if (tool === "closeAgent" && method === "item/completed") return "finished";
+  if (agentStatus === "pendingInit") return "started";
+  if (agentStatus === undefined && method === "item/completed" && itemStatus !== undefined && TERMINAL_AGENT_STATUSES.has(itemStatus)) {
+    return "finished";
+  }
+  return method === "item/started" && agentStatus === undefined ? "started" : "updated";
+}
+
+function collabSubagentSigns(
+  method: "item/started" | "item/completed",
+  item: {
+    readonly id?: string;
+    readonly tool?: string;
+    readonly status?: string;
+    readonly receiverThreadIds?: readonly string[];
+    readonly agentsStates?: Readonly<Record<string, { readonly status?: string } | undefined>>;
+  },
+): SubagentSign[] {
+  const parentCallId = item.id !== undefined && item.id !== "" ? item.id : undefined;
+  const role = item.tool !== undefined && item.tool !== "" ? item.tool : undefined;
+  const childIds = new Set<string>();
+  for (const id of item.receiverThreadIds ?? []) {
+    if (id !== "") childIds.add(id);
+  }
+  for (const id of Object.keys(item.agentsStates ?? {})) {
+    if (id !== "") childIds.add(id);
+  }
+  if (childIds.size === 0) {
+    if (parentCallId === undefined) return [];
+    const status = item.status !== undefined && item.status !== "" ? item.status : undefined;
+    return [
+      {
+        phase: collabPhaseOf(method, role, status, undefined),
+        childId: parentCallId,
+        parentCallId,
+        ...(role === undefined ? {} : { role }),
+        ...(status === undefined ? {} : { status }),
+      },
+    ];
+  }
+  const events: SubagentSign[] = [];
+  for (const childId of childIds) {
+    const agentStatus = item.agentsStates?.[childId]?.status;
+    const status = agentStatus ?? item.status;
+    events.push({
+      phase: collabPhaseOf(method, role, item.status, agentStatus),
+      childId,
+      ...(parentCallId === undefined ? {} : { parentCallId }),
+      ...(role === undefined ? {} : { role }),
+      ...(status !== undefined && status !== "" ? { status } : {}),
+    });
+  }
+  return events;
 }
 
 /** The meaning of an item that was announced (`started`) or is done (`completed`). */
@@ -137,6 +255,10 @@ function incomingOfItem(method: "item/started" | "item/completed", item: ThreadI
         return { kind: "file-change", detail, itemId: item.id, paths: item.changes.map((change) => change.path) };
       }
       return sign(detail);
+    case "collabAgentToolCall": {
+      const events = collabSubagentSigns(method, item);
+      return events.length > 0 ? { kind: "subagent", detail, events } : sign(detail);
+    }
     // The rest of the items are the work of the turn. None is kept: the turn's answer is the
     // agent's final message, and what the other items did is in Codex's own rollout.
     case "userMessage":
@@ -147,7 +269,6 @@ function incomingOfItem(method: "item/started" | "item/completed", item: ThreadI
     case "commandExecution":
     case "mcpToolCall":
     case "dynamicToolCall":
-    case "collabAgentToolCall":
     case "subAgentActivity":
     case "webSearch":
     case "imageView":
@@ -193,11 +314,19 @@ export function incomingOf(notification: ServerNotification): Incoming {
     case "guardianWarning":
       return sign(`${notification.method}: ${notification.params.message}`);
 
+    case "thread/tokenUsage/updated":
+      return {
+        kind: "usage",
+        detail: notification.method,
+        turnId: notification.params.turnId,
+        usage: codexTurnUsage(notification.params.tokenUsage),
+      };
+    case "thread/compacted":
+      return { kind: "compacted", detail: notification.method };
+
     // The thread is working, or what it did is told: each is a sign of life.
     case "thread/started":
     case "thread/status/changed":
-    case "thread/tokenUsage/updated":
-    case "thread/compacted":
     case "thread/closed":
     case "thread/goal/updated":
     case "thread/goal/cleared":
@@ -301,6 +430,24 @@ const DriftedReroutedSchema = z.looseObject({ toModel: z.string() });
 
 const DriftedResolvedSchema = z.looseObject({ requestId: z.union([z.string(), z.number()]) });
 
+const DriftedBreakdownSchema = z.looseObject({
+  inputTokens: z.number(),
+  outputTokens: z.number(),
+  cachedInputTokens: z.number().default(0),
+  cacheWriteInputTokens: z.number().default(0),
+  reasoningOutputTokens: z.number().default(0),
+  totalTokens: z.number().default(0),
+});
+
+const DriftedTokenUsageSchema = z.looseObject({
+  turnId: z.string(),
+  tokenUsage: z.looseObject({
+    last: DriftedBreakdownSchema.optional(),
+    total: DriftedBreakdownSchema.optional(),
+    modelContextWindow: z.number().nullish(),
+  }),
+});
+
 /** What the control side keeps of an item: the agent's words, and the paths of a change of files. */
 const DriftedItemSchema = z.looseObject({
   turnId: z.string().optional(),
@@ -310,6 +457,10 @@ const DriftedItemSchema = z.looseObject({
     text: z.string().optional(),
     phase: z.string().nullish(),
     changes: z.array(z.looseObject({ path: z.string() })).optional(),
+    tool: z.string().optional(),
+    status: z.string().optional(),
+    receiverThreadIds: z.array(z.string()).optional(),
+    agentsStates: z.record(z.string(), z.looseObject({ status: z.string().optional() })).optional(),
   }),
 });
 
@@ -353,8 +504,27 @@ export function incomingOfDrifted(method: string, params: JsonValue | undefined)
       if (method === "item/started" && item.type === "fileChange" && item.id !== undefined && item.changes !== undefined) {
         return { kind: "file-change", detail, itemId: item.id, paths: item.changes.map((change) => change.path) };
       }
+      if (item.type === "collabAgentToolCall") {
+        const events = collabSubagentSigns(method, item);
+        if (events.length > 0) return { kind: "subagent", detail, events };
+      }
       return sign(detail);
     }
+    case "thread/tokenUsage/updated": {
+      const parsed = DriftedTokenUsageSchema.safeParse(params);
+      if (!parsed.success) return undefined;
+      const { total, last, modelContextWindow } = parsed.data.tokenUsage;
+      if (total === undefined && last === undefined) return undefined;
+      const fallback = { inputTokens: 0, outputTokens: 0, cachedInputTokens: 0, cacheWriteInputTokens: 0, reasoningOutputTokens: 0, totalTokens: 0 };
+      return {
+        kind: "usage",
+        detail: method,
+        turnId: parsed.data.turnId,
+        usage: codexTurnUsage({ total: total ?? fallback, last: last ?? fallback, modelContextWindow }),
+      };
+    }
+    case "thread/compacted":
+      return { kind: "compacted", detail: method };
     case "model/rerouted": {
       const rerouted = DriftedReroutedSchema.safeParse(params);
       return rerouted.success ? { kind: "rerouted", detail: method, toModel: rerouted.data.toModel } : undefined;

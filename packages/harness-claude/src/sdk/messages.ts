@@ -128,7 +128,7 @@ export function signsOf(message: SDKMessage, at: number): LifeEvent[] {
     case "result":
       return [activity(at, `result:${message.subtype}`)];
     case "system":
-      return [systemSign(message, at)];
+      return systemSigns(message, at);
     case "stream_event":
       return [streamSign(message.event, at)];
     // Progress of a running tool, a summary of tool calls, the login state, the rate limit, a
@@ -145,18 +145,93 @@ export function signsOf(message: SDKMessage, at: number): LifeEvent[] {
   }
 }
 
-/** A `system` message: a decision on a tool the harness made by itself is marked; the rest are signs of life. */
-function systemSign(message: SystemMessage, at: number): LifeEvent {
+function nonEmpty(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function nonNegInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined;
+}
+
+/** A `system` message: compaction, subagent lifecycle, and tool denials carry typed signs; the rest are signs of life. */
+function systemSigns(message: SystemMessage, at: number): LifeEvent[] {
+  const act = activity(at, `system:${message.subtype}`);
   switch (message.subtype) {
     case "permission_denied":
-      return {
-        kind: "activity",
-        at,
-        detail: "system:permission_denied",
-        permission: { decision: "deny", decidedBy: "claude", ruleKind: message.decision_reason_type ?? null },
-      };
+      return [
+        {
+          kind: "activity",
+          at,
+          detail: "system:permission_denied",
+          permission: { decision: "deny", decidedBy: "claude", ruleKind: message.decision_reason_type ?? null },
+        },
+      ];
+    case "compact_boundary": {
+      const meta = message.compact_metadata;
+      const trigger = meta?.trigger === "auto" || meta?.trigger === "manual" ? meta.trigger : undefined;
+      const tokensBefore = nonNegInt(meta?.pre_tokens);
+      const tokensAfter = nonNegInt(meta?.post_tokens);
+      return [
+        {
+          kind: "compacted",
+          at,
+          ...(trigger === undefined ? {} : { trigger }),
+          ...(tokensBefore === undefined ? {} : { tokensBefore }),
+          ...(tokensAfter === undefined ? {} : { tokensAfter }),
+        },
+        act,
+      ];
+    }
+    case "task_started": {
+      const childId = nonEmpty(message.task_id);
+      if (childId === undefined) return [act];
+      const parentCallId = nonEmpty(message.tool_use_id);
+      const role = nonEmpty(message.subagent_type) ?? nonEmpty(message.task_type);
+      return [
+        {
+          kind: "subagent",
+          at,
+          phase: "started",
+          childId,
+          ...(parentCallId === undefined ? {} : { parentCallId }),
+          ...(role === undefined ? {} : { role }),
+        },
+        act,
+      ];
+    }
+    case "task_updated": {
+      const childId = nonEmpty(message.task_id);
+      if (childId === undefined) return [act];
+      const status = nonEmpty(message.patch?.status);
+      return [
+        {
+          kind: "subagent",
+          at,
+          phase: "updated",
+          childId,
+          ...(status === undefined ? {} : { status }),
+        },
+        act,
+      ];
+    }
+    case "task_notification": {
+      const childId = nonEmpty(message.task_id);
+      if (childId === undefined) return [act];
+      const parentCallId = nonEmpty(message.tool_use_id);
+      const status = nonEmpty(message.status);
+      return [
+        {
+          kind: "subagent",
+          at,
+          phase: "finished",
+          childId,
+          ...(parentCallId === undefined ? {} : { parentCallId }),
+          ...(status === undefined ? {} : { status }),
+        },
+        act,
+      ];
+    }
     case "init":
-    case "compact_boundary":
     case "status":
     case "api_retry":
     case "control_request_progress":
@@ -167,9 +242,6 @@ function systemSign(message: SystemMessage, at: number): LifeEvent {
     case "hook_progress":
     case "hook_response":
     case "plugin_install":
-    case "task_notification":
-    case "task_started":
-    case "task_updated":
     case "task_progress":
     case "background_tasks_changed":
     case "thinking_tokens":
@@ -183,7 +255,7 @@ function systemSign(message: SystemMessage, at: number): LifeEvent {
     case "mirror_error":
     case "informational":
     case "session_writes_lost":
-      return activity(at, `system:${message.subtype}`);
+      return [act];
     default:
       return assertNever(message, "Claude Agent SDK system message");
   }

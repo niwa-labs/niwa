@@ -1,7 +1,11 @@
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 
+import { modelName } from "@niwa-labs/harness";
+import type { ModelName } from "@niwa-labs/harness";
+
 import { claudeAssistantFailure, claudeRateLimitFailure, claudeResultFailure } from "../../failure.ts";
 import type { ClaudeRateLimitSnapshot } from "../../failure.ts";
+import { claudeResultUsage } from "../../usage.ts";
 
 /** Minimal query surface wrapped by `forwardModel`. */
 export interface ForwardedQuery {
@@ -51,6 +55,8 @@ export function forwardModel(agent: ForwardedAgent, sessionId: string): () => vo
     throw new Error(`the Claude Code ACP adapter made no session ${sessionId} to report the model of`);
   }
   const next = query.next.bind(query);
+  let sessionModel: ModelName | undefined;
+  let lastTotalCostUsd: number | undefined;
   let rejectedRateLimit: ClaudeRateLimitSnapshot | undefined;
   let reportedFailure = false;
   const resetTurnState = (): void => {
@@ -74,6 +80,7 @@ export function forwardModel(agent: ForwardedAgent, sessionId: string): () => vo
     const msg = step.value as SDKMessage;
     if (msg.type === "system" && msg.subtype === "init") {
       if (typeof msg.model === "string" && msg.model !== "") {
+        sessionModel = modelName(msg.model);
         void agent.client.extNotification("_niwa/session_model", { sessionId, model: msg.model }).catch(() => {});
       }
     } else if (msg.type === "rate_limit_event" && msg.rate_limit_info.status === "rejected") {
@@ -88,7 +95,13 @@ export function forwardModel(agent: ForwardedAgent, sessionId: string): () => vo
       reportedFailure = true;
       await agent.client.extNotification("_niwa/turn_failure", { sessionId, failure }).catch(() => {});
     } else if (msg.type === "result") {
-      if ((msg.subtype !== "success" || msg.is_error) && !reportedFailure) {
+      const failed = msg.subtype !== "success" || msg.is_error;
+      const extracted = claudeResultUsage(msg, sessionModel, lastTotalCostUsd, failed);
+      if (extracted !== undefined) {
+        lastTotalCostUsd = extracted.totalCostUsd;
+        await agent.client.extNotification("_niwa/turn_usage", { sessionId, usage: extracted.usage }).catch(() => {});
+      }
+      if (failed && !reportedFailure) {
         await agent.client.extNotification("_niwa/turn_failure", { sessionId, failure: claudeResultFailure(msg) }).catch(() => {});
       }
       resetTurnState();

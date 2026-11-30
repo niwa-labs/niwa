@@ -238,6 +238,7 @@ export function claudeCodeControl(options: ClaudeCodeControlOptions): ClaudeCode
     askReceipt: async (id: SessionId, receipt: string): Promise<AskReceipt | undefined> => await control.askReceipt?.(id, receipt),
     life: (id: SessionId): AsyncIterable<LifeEvent> => control.life(id),
     state: (id: SessionId): Promise<SessionState> => control.state(id),
+    listModels: () => control.listModels?.() ?? Promise.resolve([]),
     close: (id: SessionId): Promise<void> => control.close(id),
     stop: (id: SessionId): Promise<void> => control.stop(id),
     dispose: (): Promise<void> => control.dispose(),

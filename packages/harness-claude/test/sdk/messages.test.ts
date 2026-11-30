@@ -88,10 +88,16 @@ const SYSTEM: { readonly [K in SystemSubtype]: object } = {
   session_writes_lost: {},
 };
 
-test("every system subtype is a sign of life; a denial the harness made by itself carries its mark", () => {
+test("every system subtype is a sign of life; compaction, subagents and denials carry typed signs", () => {
+  const typedSubtypes = new Set(["compact_boundary", "task_started", "task_updated", "task_notification"]);
   for (const [subtype, fields] of Object.entries(SYSTEM)) {
-    const [sign] = signs(wire({ type: "system", subtype, ...fields }));
-    expect(detailOf(sign)).toBe(`system:${subtype}`);
+    const out = signs(wire({ type: "system", subtype, ...fields }));
+    const last = out.at(-1);
+    expect(detailOf(last)).toBe(`system:${subtype}`);
+    if (typedSubtypes.has(subtype)) {
+      expect(out).toHaveLength(2);
+      expect(out[0]?.kind).toBe(subtype === "compact_boundary" ? "compacted" : "subagent");
+    }
   }
   const [denied] = signs(wire({ type: "system", subtype: "permission_denied", ...SYSTEM.permission_denied }));
   expect(denied).toEqual({
@@ -100,6 +106,69 @@ test("every system subtype is a sign of life; a denial the harness made by itsel
     detail: "system:permission_denied",
     permission: { decision: "deny", decidedBy: "claude", ruleKind: "classifier" },
   });
+});
+
+test("compact_boundary emits LifeEvent('compacted') with trigger and token counts", () => {
+  const out = signs(
+    wire({
+      type: "system",
+      subtype: "compact_boundary",
+      compact_metadata: { trigger: "manual", pre_tokens: 95_000, post_tokens: 12_500 },
+    }),
+  );
+  expect(out).toEqual([
+    { kind: "compacted", at: AT, trigger: "manual", tokensBefore: 95_000, tokensAfter: 12_500 },
+    { kind: "activity", at: AT, detail: "system:compact_boundary" },
+  ]);
+});
+
+test("task_started, task_updated, and task_notification emit LifeEvent('subagent')", () => {
+  expect(
+    signs(
+      wire({
+        type: "system",
+        subtype: "task_started",
+        task_id: "task-1",
+        tool_use_id: "toolu-9",
+        description: "Explore repo",
+        subagent_type: "Explore",
+      }),
+    ),
+  ).toEqual([
+    { kind: "subagent", at: AT, phase: "started", childId: "task-1", parentCallId: "toolu-9", role: "Explore" },
+    { kind: "activity", at: AT, detail: "system:task_started" },
+  ]);
+
+  expect(
+    signs(
+      wire({
+        type: "system",
+        subtype: "task_updated",
+        task_id: "task-1",
+        patch: { status: "running" },
+      }),
+    ),
+  ).toEqual([
+    { kind: "subagent", at: AT, phase: "updated", childId: "task-1", status: "running" },
+    { kind: "activity", at: AT, detail: "system:task_updated" },
+  ]);
+
+  expect(
+    signs(
+      wire({
+        type: "system",
+        subtype: "task_notification",
+        task_id: "task-1",
+        tool_use_id: "toolu-9",
+        status: "completed",
+        output_file: "/tmp/out",
+        summary: "Done",
+      }),
+    ),
+  ).toEqual([
+    { kind: "subagent", at: AT, phase: "finished", childId: "task-1", parentCallId: "toolu-9", status: "completed" },
+    { kind: "activity", at: AT, detail: "system:task_notification" },
+  ]);
 });
 
 const OTHER: { readonly [K in OtherType]: { readonly fields: object; readonly detail: string } } = {

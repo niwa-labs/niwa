@@ -19,12 +19,16 @@ import type { Answer, Question } from "@niwa-labs/core";
 import type {
   AskAnswer,
   AskOptions,
+  AttachmentCapabilities,
   DeliveryReceipt,
+  HarnessModel,
   LifeEvent,
   McpServerSpec,
+  ModelName,
   Posture,
   Approval,
   Prompt,
+  PromptAttachment,
   ResumeOptions,
   SendOptions,
   SessionControl,
@@ -39,17 +43,22 @@ import type {
   ReverseHandler,
   ToolsMode,
   TurnOutcome,
+  TurnUsage,
   Dispatch,
 } from "@niwa-labs/harness";
 import {
   InputNotSent,
   InputPossiblySent,
+  LifeEventHub,
+  SystemAppendStore,
   inputFailure,
+  normalizeSystemAppend,
   DEFAULT_TURN_TIMEOUT_MS,
   describeToolsMode,
   modelName,
   unknownVariantSigns,
   modeOf,
+  requireAttachments,
   requireLaunch,
   AskAnswerValidationError,
   Unavailable,
@@ -57,7 +66,7 @@ import {
   HarnessIdSchema,
   sessionId as makeSessionId,
 } from "@niwa-labs/harness";
-import { LIVE_PROCESS_REFUSAL, sandboxOf, spawnAgent } from "@niwa-labs/sandbox";
+import { LIVE_PROCESS_REFUSAL, sandboxOf, signalProcessGroup, spawnAgent, stopProcessGroup } from "@niwa-labs/sandbox";
 import type { AgentProcess, BoxRequest } from "@niwa-labs/sandbox";
 
 import { incomingOf, incomingOfDrifted } from "./incoming.ts";
@@ -84,6 +93,11 @@ export const CODEX_LAUNCH: LaunchCapabilities = {
   model: true,
   effort: ["low", "medium", "high", "xhigh"],
   modes: ["ask", "auto", "full"],
+};
+
+const CODEX_ATTACHMENTS: AttachmentCapabilities = {
+  image: true,
+  file: false,
 };
 
 /**
@@ -188,9 +202,6 @@ interface RpcOutcome {
   readonly dispatch?: Dispatch;
 }
 
-/** A watcher gets events, then `undefined` once when the child is gone. */
-type Watcher = (event: LifeEvent | undefined) => void;
-
 /** A turn's end: the turn Codex reported and the answer it gave. */
 interface TurnEnd {
   readonly turn: EndedTurn | undefined;
@@ -207,7 +218,7 @@ interface TurnWaiter {
   readonly settle: (end: TurnEnd | undefined) => void;
 }
 
-type TurnNotification = Extract<Incoming, { kind: "turn-started" | "turn-ended" | "answer" }>;
+type TurnNotification = Extract<Incoming, { kind: "turn-started" | "turn-ended" | "answer" | "usage" }>;
 type EarlyTurnEvent = { event: TurnNotification; at: number } | { sign: LifeEvent };
 
 function turnIdOf(event: TurnNotification): string | undefined {
@@ -241,12 +252,10 @@ function idOf(value: unknown): string | undefined {
 interface QueuedTurn {
   readonly turn: number;
   readonly text: string;
+  readonly attachments?: readonly PromptAttachment[];
   readonly outputSchema?: Record<string, unknown>;
   readonly ask?: { resolve: (answer: string) => void; reject: (error: unknown) => void };
 }
-
-/** How many turn signs are kept for the first watcher of a session. */
-const UNWATCHED_LIMIT = 64;
 
 /** How many file-change items are remembered, to tell what an approval of one is about. */
 const FILE_CHANGES_KEPT = 64;
@@ -264,10 +273,15 @@ class LiveSession {
   busy = false;
   stopping = false;
   ended = false;
+  closed = false;
   failure: string | undefined;
   stderrTail = "";
   /** The last final answer of the running turn, or of the last turn that ended. */
   text = "";
+  /** The model Codex reported for this thread, when known. */
+  model: ModelName | undefined;
+  /** Latest token usage reported for the running turn. */
+  turnUsage: TurnUsage | undefined;
   /** The turns that wait for the turn after the running one, in the order they came. */
   readonly queue: QueuedTurn[] = [];
   /** The effort the session was started with: it goes with every turn, and never changes. */
@@ -285,24 +299,15 @@ class LiveSession {
   readonly fileChanges = new Map<string, readonly string[]>();
   /** The reverse requests waiting for an answer, each with the request id of Codex: aborted when Codex stops waiting. */
   private readonly asking = new Map<AbortController, number | string>();
-
-  readonly watchers = new Set<Watcher>();
-  /**
-   * The turn signs before anyone watched: a turn can run inside `start`, before the caller has
-   * the session to watch. The first watcher is given them; after it nothing is kept.
-   */
-  private unwatched: LifeEvent[] | undefined = [];
+  readonly #life = new LifeEventHub();
   readonly pending = new Map<number, (outcome: RpcOutcome) => void>();
   private readonly turnWaiters: TurnWaiter[] = [];
 
   constructor(readonly child: AgentProcess) {}
 
-  /** Watch the signs of life; the first watcher also gets the turn signs that came before it. */
-  watch(watcher: Watcher): void {
-    const missed = this.unwatched ?? [];
-    this.unwatched = undefined;
-    for (const event of missed) watcher(event);
-    this.watchers.add(watcher);
+  /** Stream of signs of life; the first watcher also gets buffered pre-watch events. */
+  life(): AsyncIterable<LifeEvent> {
+    return this.#life.stream();
   }
 
   rememberFileChange(itemId: string, paths: readonly string[]): void {
@@ -340,17 +345,7 @@ class LiveSession {
   }
 
   emit(event: LifeEvent): void {
-    if (this.unwatched !== undefined && event.kind !== "activity") {
-      this.unwatched.push(event);
-      if (this.unwatched.length > UNWATCHED_LIMIT) this.unwatched.shift();
-    }
-    for (const watcher of [...this.watchers]) {
-      try {
-        watcher(event);
-      } catch {
-        // A broken watcher must not break the session.
-      }
-    }
+    this.#life.emit(event);
   }
 
   expectTurn(timeoutMs: number): TurnWait {
@@ -411,7 +406,7 @@ class LiveSession {
     this.pending.clear();
     for (const settle of pending) settle({ ok: false, error: reason, dispatch: "uncertain" });
     this.settleTurn(undefined);
-    for (const watcher of [...this.watchers]) watcher(undefined);
+    this.#life.close();
   }
 }
 
@@ -433,9 +428,10 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
   /** The launch of each thread that is being brought up: a thread has one writer, so a second launch waits for the first. */
   const launching = new Map<string, Promise<void>>();
   /** Session launch choices remembered across cold resumes in this control side. */
-  const rememberedSystemAppend = new Map<string, string>();
+  const systemAppends = new SystemAppendStore();
   const rememberedEffort = new Map<string, string>();
   const rememberedCwd = new Map<string, string>();
+  let cachedModels: readonly HarnessModel[] | undefined;
   let disposed = false;
 
   function unavailable(ability: string, detail: string): Unavailable {
@@ -638,7 +634,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
 
   /** Reverse-request bookkeeping stays live while publication waits for the turn ID. */
   function apply(session: LiveSession, incoming: Incoming, at: number, replaying = false): void {
-    if (incoming.kind === "turn-started" || incoming.kind === "turn-ended" || incoming.kind === "answer") {
+    if (incoming.kind === "turn-started" || incoming.kind === "turn-ended" || incoming.kind === "answer" || incoming.kind === "usage") {
       if (!session.busy) return;
       const id = turnIdOf(incoming);
       if (id === undefined || session.endedTurnIds.has(id)) return;
@@ -661,6 +657,16 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
         session.cancelAsking();
         const outcome = outcomeOfTurn(incoming.turn);
         const stderr = outcome === "failed" ? session.stderrTail.trim() : "";
+        const rawUsage = session.turnUsage;
+        session.turnUsage = undefined;
+        const usage: TurnUsage | undefined =
+          rawUsage === undefined
+            ? undefined
+            : {
+                ...rawUsage,
+                ...(session.model === undefined ? {} : { model: session.model }),
+                ...(outcome === "completed" ? {} : { incomplete: true }),
+              };
         session.emit({
           kind: "turn-ended",
           turn: session.turn,
@@ -669,6 +675,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
           answer: session.text,
           ...(outcome === "failed" && incoming.turn.message ? { diagnostic: incoming.turn.message } : {}),
           ...(outcome === "failed" && incoming.turn.failure !== undefined ? { failure: incoming.turn.failure } : {}),
+          ...(usage === undefined ? {} : { usage }),
           ...(stderr !== "" ? { stderr } : {}),
         });
         session.settleTurn(incoming.turn);
@@ -682,9 +689,21 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
       case "answer":
         session.text = incoming.text;
         break;
+      case "usage":
+        session.turnUsage = incoming.usage;
+        break;
+      case "compacted":
+        publishNotification(session, { kind: "compacted", at });
+        break;
+      case "subagent":
+        for (const event of incoming.events) publishNotification(session, { kind: "subagent", at, ...event });
+        break;
       case "rerouted":
         // Codex moved the turn to another model: that is the model the session runs from now on.
-        if (incoming.toModel !== "") publishNotification(session, { kind: "model", model: modelName(incoming.toModel) });
+        if (incoming.toModel !== "") {
+          session.model = modelName(incoming.toModel);
+          publishNotification(session, { kind: "model", model: session.model });
+        }
         break;
       case "request-resolved":
         // Codex answered the request itself (the turn was interrupted, a policy decided): nobody waits.
@@ -772,9 +791,10 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
       session.end(`the session process failed: ${error.message}`);
     });
     child.on("close", (code, signal) => {
+      session.closed = true;
       owned.delete(session);
       // Whatever Codex started may outlive it; the group is the unit of cleanup.
-      if (child.pid !== undefined) signalGroup(session, child.pid, "SIGKILL");
+      if (child.pid !== undefined) signalProcessGroup(child, "SIGKILL");
       session.end(
         session.stopping
           ? "the session was stopped"
@@ -800,56 +820,20 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
 
   // -- stopping -------------------------------------------------------------
 
-  function hasExited(session: LiveSession): boolean {
-    return session.child.exitCode !== null || session.child.signalCode !== null;
-  }
-
   /** SIGTERM to the process group, then SIGKILL. Returns once the child is gone. */
   async function stopSession(session: LiveSession): Promise<void> {
-    const pid = session.child.pid;
     session.stopping = true;
-    if (pid === undefined) {
+    if (session.child.pid === undefined) {
       session.end();
       return;
     }
-    if (!hasExited(session)) {
-      session.child.stdin?.end();
-      signalGroup(session, pid, "SIGTERM");
-      if (!(await waitForExit(session, stopGraceMs))) {
-        signalGroup(session, pid, "SIGKILL");
-        await waitForExit(session, stopGraceMs);
-      }
-    }
-    // Codex's own children may outlive the leader.
-    signalGroup(session, pid, "SIGKILL");
-    session.end();
-  }
-
-  function signalGroup(session: LiveSession, pid: number, signal: NodeJS.Signals): void {
-    try {
-      process.kill(-pid, signal);
-    } catch {
-      try {
-        session.child.kill(signal);
-      } catch {
-        // Already gone.
-      }
-    }
-  }
-
-  function waitForExit(session: LiveSession, timeoutMs: number): Promise<boolean> {
-    if (hasExited(session)) return Promise.resolve(true);
-    return new Promise<boolean>((resolve) => {
-      const onClose = (): void => {
-        clearTimeout(timer);
-        resolve(true);
-      };
-      const timer = setTimeout(() => {
-        session.child.off("close", onClose);
-        resolve(false);
-      }, timeoutMs);
-      session.child.once("close", onClose);
+    await stopProcessGroup(session.child, {
+      graceMs: stopGraceMs,
+      killGraceMs: stopGraceMs,
+      closeStdin: true,
+      closed: session.closed,
     });
+    session.end();
   }
 
   // -- the turns ------------------------------------------------------------
@@ -868,15 +852,19 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
     text: string,
     outputSchema?: Record<string, unknown>,
     turn = ++session.assigned,
+    attachments?: readonly PromptAttachment[],
+    ability: "start" | "send" | "resume" = "send",
   ): Promise<{ turn: number; wait: TurnWait }> {
+    const input = codexTurnInput(harnessId, ability, text, attachments);
     if (session.busy) throw new InputNotSent(harnessId, "send", "a turn is already running");
     session.turn = turn;
     session.busy = true;
     session.turnStartEmitted = false;
     session.text = "";
+    session.turnUsage = undefined;
     const wait = session.expectTurn(turnTimeoutMs);
 
-    const params: Record<string, unknown> = { threadId, input: [{ type: "text", text }] };
+    const params: Record<string, unknown> = { threadId, input };
     if (outputSchema !== undefined) params.outputSchema = outputSchema;
     if (session.effort !== undefined) params.effort = session.effort;
     if (session.outerBox !== undefined) params.sandboxPolicy = session.outerBox.turn;
@@ -958,8 +946,10 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
     threadId: string,
     text: string,
     outputSchema?: Record<string, unknown>,
+    attachments?: readonly PromptAttachment[],
+    ability: "start" | "send" | "resume" = "send",
   ): Promise<string> {
-    const { wait } = await startTurn(session, threadId, text, outputSchema);
+    const { wait } = await startTurn(session, threadId, text, outputSchema, undefined, attachments, ability);
     return finishTurn(session, wait);
   }
 
@@ -975,7 +965,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
     if (next === undefined) return;
     // The caller of a message does not wait for its turn; its end is a sign of life. The
     // caller of an ask waits for the answer.
-    void startTurn(session, session.nativeId, next.text, next.outputSchema, next.turn)
+    void startTurn(session, session.nativeId, next.text, next.outputSchema, next.turn, next.attachments)
       .then(({ wait }) => {
         if (next.ask === undefined) {
           wait.cancel();
@@ -998,15 +988,25 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
    * Deliver a message the way a send does, and say what became of it: queued behind a running
    * turn, or the start of a turn. Nothing waits for the turn to end; the signs of life report it.
    */
-  async function deliver(session: LiveSession, message: string): Promise<DeliveryReceipt> {
+  async function deliver(
+    session: LiveSession,
+    message: string,
+    attachments?: readonly PromptAttachment[],
+    ability: "start" | "send" | "resume" = "send",
+  ): Promise<DeliveryReceipt> {
+    codexTurnInput(harnessId, ability, message, attachments);
     const at = Date.now();
     if (session.busy) {
       // The default: the message waits for the turn after the running one.
       const turn = ++session.assigned;
-      session.queue.push({ turn, text: message });
+      session.queue.push({
+        turn,
+        text: message,
+        ...(attachments === undefined || attachments.length === 0 ? {} : { attachments }),
+      });
       return { status: "queued", turn, at };
     }
-    const { turn, wait } = await startTurn(session, session.nativeId, message);
+    const { turn, wait } = await startTurn(session, session.nativeId, message, undefined, undefined, attachments, ability);
     wait.cancel();
     return { status: "started", turn, at };
   }
@@ -1038,10 +1038,6 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
     return session;
   }
 
-  function normalizeSystemAppend(value: string | undefined): string | undefined {
-    return value !== undefined && value.length > 0 ? value : undefined;
-  }
-
   function threadParams(
     model: string | undefined,
     config: Record<string, unknown> | undefined,
@@ -1063,20 +1059,24 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
   /** The model Codex names in its answer to `thread/start` or `thread/resume`, as a sign of life. */
   function reportModel(session: LiveSession, answer: unknown): void {
     const reported = asRecord(answer).model;
-    if (typeof reported === "string" && reported !== "") session.emit({ kind: "model", model: modelName(reported) });
+    if (typeof reported === "string" && reported !== "") {
+      session.model = modelName(reported);
+      session.emit({ kind: "model", model: session.model });
+    }
   }
 
   // -- the contract ---------------------------------------------------------
 
   async function resume(id: SessionId, resumeOptions?: ResumeOptions, requireIdle = false): Promise<void> {
     const text = resumeOptions?.prompt === undefined ? "" : promptText(resumeOptions.prompt);
+    const attachments = resumeOptions?.prompt?.attachments;
+    codexTurnInput(harnessId, "resume", text, attachments);
     const config = codexConfig(
       harnessId,
       "resume",
       resumeOptions?.servers,
       resumeOptions?.visible,
     );
-    const hasSystemAppend = resumeOptions !== undefined && Object.hasOwn(resumeOptions, "systemAppend");
 
     // A held session continues in its own child: a second child would be a second writer. The
     // launches of one thread follow one another, so the second sees what the first made.
@@ -1097,22 +1097,17 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
             "a running session cannot take another server or tool set",
           );
         }
-        if (hasSystemAppend && normalizeSystemAppend(resumeOptions.systemAppend) !== held.systemAppend) {
-          throw new Unsupported(
-            harnessId,
-            "control",
-            "resume",
-            "a running session cannot take new system instructions",
-          );
-        }
+        systemAppends.assertLiveUnchanged(harnessId, resumeOptions, held.systemAppend);
         // The one who resumes names where its reverse requests go from now on.
         if (resumeOptions?.reverse !== undefined) held.reverse = resumeOptions.reverse;
         return held;
       }
 
-      const systemAppend = hasSystemAppend
-        ? normalizeSystemAppend(resumeOptions.systemAppend)
-        : rememberedSystemAppend.get(id.native);
+      const model = resumeOptions?.model ?? defaultModel;
+      const effort = resumeOptions?.effort ?? rememberedEffort.get(id.native) ?? defaultEffort;
+      const mode = modeOf(resumeOptions?.mode, options.mode, CODEX_LAUNCH);
+      requireLaunch(harnessId, CODEX_LAUNCH, { model, effort, mode });
+      const systemAppend = systemAppends.resolveColdResume(id.native, resumeOptions);
       const spawnCwd = resumeOptions?.cwd ?? rememberedCwd.get(id.native);
       const spawned = await spawnSession(spawnCwd, resumeOptions ?? {}, "resume");
       spawned.reverse = resumeOptions?.reverse;
@@ -1121,9 +1116,9 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
       try {
         const resumed = await call(spawned, "thread/resume", {
           ...threadParams(
-            resumeOptions?.model ?? defaultModel,
+            model,
             config,
-            modeOf(resumeOptions?.mode, options.mode, CODEX_LAUNCH),
+            mode,
             outer,
             resumeOptions?.posture,
             systemAppend,
@@ -1148,15 +1143,19 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
       spawned.nativeId = id.native;
       spawned.config = config;
       spawned.systemAppend = systemAppend;
-      if (systemAppend !== undefined) rememberedSystemAppend.set(id.native, systemAppend);
-      else rememberedSystemAppend.delete(id.native);
+      systemAppends.remember(id.native, systemAppend);
       if (resumeOptions?.cwd !== undefined) rememberedCwd.set(id.native, resumeOptions.cwd);
-      spawned.effort = rememberedEffort.get(id.native) ?? (defaultEffort === "" ? undefined : defaultEffort);
+      const effectiveEffort = effort === "" ? undefined : effort;
+      spawned.effort = effectiveEffort;
+      if (effectiveEffort !== undefined) rememberedEffort.set(id.native, effectiveEffort);
+      else rememberedEffort.delete(id.native);
       sessions.set(id.native, spawned);
       return spawned;
     });
     // The turn of the prompt is not part of the launch: it runs after the next resume may start.
-    if (text !== "") await runTurn(session, id.native, text);
+    if (text !== "" || (attachments !== undefined && attachments.length > 0)) {
+      await runTurn(session, id.native, text, undefined, attachments, "resume");
+    }
   }
 
   return {
@@ -1168,7 +1167,10 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
       const effort = startOptions.effort ?? defaultEffort;
       const mode = modeOf(startOptions.mode, options.mode, CODEX_LAUNCH);
       const systemAppend = normalizeSystemAppend(startOptions.systemAppend);
+      const text = promptText(startOptions.prompt);
+      const attachments = startOptions.prompt.attachments;
       requireLaunch(harnessId, CODEX_LAUNCH, { model, effort, mode });
+      codexTurnInput(harnessId, "start", text, attachments);
       const config = codexConfig(
         harnessId,
         "start",
@@ -1211,17 +1213,15 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
         await stopSession(session);
         throw error;
       }
-      if (systemAppend !== undefined) rememberedSystemAppend.set(session.nativeId, systemAppend);
-      else rememberedSystemAppend.delete(session.nativeId);
+      systemAppends.remember(session.nativeId, systemAppend);
       if (session.effort !== undefined) rememberedEffort.set(session.nativeId, session.effort);
       else rememberedEffort.delete(session.nativeId);
       if (startOptions.cwd !== undefined) rememberedCwd.set(session.nativeId, startOptions.cwd);
       // The prompt is its first turn, delivered like a send: the start waits for Codex to accept
       // the turn, never for the turn to end.
-      const text = promptText(startOptions.prompt);
-      if (text === "") return { session: id, mode };
+      if (text === "" && (attachments === undefined || attachments.length === 0)) return { session: id, mode };
       try {
-        return { session: id, first: await deliver(session, text), mode };
+        return { session: id, first: await deliver(session, text, attachments, "start"), mode };
       } catch (error) {
         // The first message may have been taken: the thread is named and its turn may run, so the
         // start answers with the session and no receipt. The caller keeps the id; a start that
@@ -1230,7 +1230,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
         // The first message was refused: the thread was never given its work, and a session
         // nobody holds the id of could not be stopped later.
         sessions.delete(session.nativeId);
-        rememberedSystemAppend.delete(session.nativeId);
+        systemAppends.delete(session.nativeId);
         rememberedEffort.delete(session.nativeId);
         rememberedCwd.delete(session.nativeId);
         await stopSession(session);
@@ -1247,7 +1247,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
         throw new InputNotSent(harnessId, "send", `the session ${id.native} is not held by this control side`);
       }
       const at = Date.now();
-      const input = [{ type: "text", text: message }];
+      const input = codexTurnInput(harnessId, "send", message, sendOptions?.attachments);
 
       if (session.busy) {
         // Only a caller that asks for it gets its message into the running turn.
@@ -1265,7 +1265,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
           return { status: "delivered", turn, at };
         }
       }
-      return deliver(session, message);
+      return deliver(session, message, sendOptions?.attachments, "send");
     },
 
     async interrupt(id: SessionId): Promise<void> {
@@ -1296,14 +1296,22 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
     async ask<T>(id: SessionId, askOptions: AskOptions<T>): Promise<AskAnswer<T>> {
       const session = requireSession(id, "ask");
       const text = promptText(askOptions.prompt);
+      const attachments = askOptions.prompt.attachments;
+      codexTurnInput(harnessId, "send", text, attachments);
       const plan = codexAsk(askOptions.schema, text);
       const outputSchema = plan.outputSchema;
       // An ask into a busy session waits for its turn, behind what is already queued.
       const answer = session.busy
         ? await new Promise<string>((resolve, reject) => {
-            session.queue.push({ turn: ++session.assigned, text: plan.text, outputSchema, ask: { resolve, reject } });
+            session.queue.push({
+              turn: ++session.assigned,
+              text: plan.text,
+              ...(attachments === undefined || attachments.length === 0 ? {} : { attachments }),
+              outputSchema,
+              ask: { resolve, reject },
+            });
           })
-        : await runTurn(session, id.native, plan.text, outputSchema);
+        : await runTurn(session, id.native, plan.text, outputSchema, attachments);
       // An answer written in the text may hold more than one piece of JSON (braces in the words
       // around it): the first that the caller's schema takes is the answer.
       let failure: unknown;
@@ -1320,37 +1328,31 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
     },
 
     life(id: SessionId): AsyncIterable<LifeEvent> {
-      const session = requireSession(id, "life");
-      return {
-        async *[Symbol.asyncIterator](): AsyncGenerator<LifeEvent> {
-          const queue: LifeEvent[] = [];
-          let finished = session.ended;
-          let wake: (() => void) | undefined;
-          const watcher: Watcher = (event) => {
-            if (event === undefined) finished = true;
-            else queue.push(event);
-            wake?.();
-          };
-          session.watch(watcher);
-          try {
-            for (;;) {
-              const event = queue.shift();
-              if (event !== undefined) {
-                yield event;
-              } else if (finished) {
-                return;
-              } else {
-                await new Promise<void>((resolve) => {
-                  wake = resolve;
-                });
-                wake = undefined;
-              }
-            }
-          } finally {
-            session.watchers.delete(watcher);
-          }
-        },
-      };
+      return requireSession(id, "life").life();
+    },
+
+    async listModels(): Promise<readonly HarnessModel[]> {
+      for (const session of sessions.values()) {
+        if (session.ended || session.stopping) continue;
+        const listed = await call(session, "model/list", {});
+        if (listed.ok) {
+          cachedModels = mapCodexModels(listed.result);
+          return cachedModels;
+        }
+      }
+      if (cachedModels !== undefined) return cachedModels;
+      if (disposed) throw unavailable("listModels", "the control side is disposed");
+      const probe = await spawnSession(undefined, {}, "start");
+      try {
+        const listed = await call(probe, "model/list", {});
+        if (!listed.ok) {
+          throw unavailable("listModels", listed.error ?? "the CLI refused model/list");
+        }
+        cachedModels = mapCodexModels(listed.result);
+        return cachedModels;
+      } finally {
+        await stopSession(probe);
+      }
     },
 
     async state(id: SessionId): Promise<SessionState> {
@@ -1370,7 +1372,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
     async dispose(): Promise<void> {
       disposed = true;
       sessions.clear();
-      rememberedSystemAppend.clear();
+      systemAppends.clear();
       rememberedEffort.clear();
       rememberedCwd.clear();
       // A process still being created becomes a session of this side before the stop reaches it.
@@ -1379,6 +1381,71 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
       sessions.clear();
     },
   };
+}
+
+/** Build `TurnStartParams.input` / `turn/steer` input items from text and validated image attachments. */
+function codexTurnInput(
+  harness: HarnessId,
+  ability: "start" | "send" | "resume",
+  text: string,
+  attachments: readonly PromptAttachment[] | undefined,
+): Array<Record<string, unknown>> {
+  requireAttachments(harness, ability, CODEX_ATTACHMENTS, attachments);
+  const input: Array<Record<string, unknown>> = [];
+  if (text !== "" || attachments === undefined || attachments.length === 0) {
+    input.push({ type: "text", text });
+  }
+  for (const attachment of attachments ?? []) {
+    if ("path" in attachment.source) {
+      input.push({ type: "localImage", path: attachment.source.path });
+    } else if ("base64" in attachment.source) {
+      input.push({ type: "image", url: `data:${attachment.source.mime};base64,${attachment.source.base64}` });
+    } else {
+      throw new Unsupported(
+        harness,
+        "control",
+        ability,
+        "artifact attachment sources must be resolved to a path or base64 before delivery",
+      );
+    }
+  }
+  return input;
+}
+
+/** Map `codex app-server` `model/list` response data into `HarnessModel[]`. */
+function mapCodexModels(result: unknown): HarnessModel[] {
+  const data = asRecord(result)["data"];
+  if (!Array.isArray(data)) return [];
+  const seen = new Set<string>();
+  const out: HarnessModel[] = [];
+  for (const raw of data) {
+    const entry = asRecord(raw);
+    if (entry["hidden"] === true) continue;
+    const id =
+      typeof entry["model"] === "string" && entry["model"] !== ""
+        ? entry["model"]
+        : typeof entry["id"] === "string" && entry["id"] !== ""
+          ? entry["id"]
+          : undefined;
+    if (id === undefined || seen.has(id)) continue;
+    seen.add(id);
+    const name = typeof entry["displayName"] === "string" && entry["displayName"] !== "" ? entry["displayName"] : undefined;
+    const efforts = entry["supportedReasoningEfforts"];
+    const reasoning = Array.isArray(efforts) ? efforts.length > 0 : undefined;
+    const isDefault = entry["isDefault"] === true;
+    const rawContext = entry["contextWindow"];
+    const contextWindow =
+      typeof rawContext === "number" && Number.isInteger(rawContext) && rawContext > 0 ? rawContext : undefined;
+    out.push({
+      id,
+      ...(name === undefined ? {} : { name }),
+      provider: "openai",
+      ...(contextWindow === undefined ? {} : { contextWindow }),
+      ...(reasoning === undefined ? {} : { reasoning }),
+      ...(isDefault ? { default: true } : {}),
+    });
+  }
+  return out;
 }
 
 /**

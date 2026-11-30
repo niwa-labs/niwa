@@ -47,6 +47,7 @@ export const claudeSdkSides: SideCapabilities = {
     structuredOutput: true,
     launch: CLAUDE_SDK_LAUNCH,
     tools: { niwaOnly: true, allow: true },
+    attachments: { image: true, file: false },
   },
 };
 
@@ -62,6 +63,7 @@ export const CLAUDE_SDK_CAPABILITIES: KindCapabilities = {
     structuredOutput: VERIFIED,
     launch: { model: VERIFIED, effort: CLAUDE_SDK_LAUNCH.effort, modes: CLAUDE_SDK_LAUNCH.modes },
     tools: { niwaOnly: ADMITTED, allow: ADMITTED },
+    attachments: { image: ADMITTED, file: UNSUPPORTED },
   },
   insert: NO_INSERT,
 };

@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 
 import { z } from "zod";
 
-import { HarnessIdSchema, InputNotSent, InputPossiblySent, modelName, promptFromText, sessionId, type LifeEvent, Unavailable, Unsupported } from "@niwa-labs/harness";
+import { HarnessIdSchema, InputNotSent, InputPossiblySent, UsageAccumulator, modelName, promptFromText, sessionId, type LifeEvent, Unavailable, Unsupported } from "@niwa-labs/harness";
 import type { SessionId } from "@niwa-labs/harness";
 import { codexControl, outerBoxOf } from "../src/control.ts";
 import type { CodexControlOptions, CodexSessionControl } from "../src/control.ts";
@@ -55,6 +55,42 @@ const notify = (method, params) => {
 };
 const emit = (frame) => notify(frame.method, frame.params);
 const finish = (status, id) => {
+  if (process.env.FAKE_COMPACT === "1") {
+    notify("thread/compacted", { threadId: THREAD, turnId: id });
+  }
+  if (process.env.FAKE_SUBAGENT === "1") {
+    notify("item/started", {
+      threadId: THREAD,
+      turnId: id,
+      startedAtMs: 1000,
+      item: {
+        type: "collabAgentToolCall",
+        id: "collab-1",
+        tool: "spawnAgent",
+        status: "inProgress",
+        senderThreadId: THREAD,
+        receiverThreadIds: ["child-thread-1"],
+        agentsStates: { "child-thread-1": { status: "running" } },
+      },
+    });
+    notify("item/completed", {
+      threadId: THREAD,
+      turnId: id,
+      completedAtMs: 2000,
+      item: {
+        type: "collabAgentToolCall",
+        id: "collab-1",
+        tool: "wait",
+        status: "completed",
+        senderThreadId: THREAD,
+        receiverThreadIds: ["child-thread-1"],
+        agentsStates: { "child-thread-1": { status: "completed", message: "done" } },
+      },
+    });
+  }
+  if (process.env.FAKE_USAGE) {
+    notify("thread/tokenUsage/updated", { threadId: THREAD, turnId: id, tokenUsage: JSON.parse(process.env.FAKE_USAGE) });
+  }
   emit(agentMessageCompleted(THREAD, id, process.env.FAKE_TEXT ?? "ok"));
   emit(turnCompleted(THREAD, id, status, status === "failed" ? "boom" : undefined));
 };
@@ -96,6 +132,40 @@ process.stdin.on("data", (chunk) => {
       appendFileSync(dir + "/requests.log", JSON.stringify({ method: frame.method, params: frame.params }) + "\\n");
     }
     if (frame.method === "initialize") send({ id: frame.id, result: {} });
+    else if (frame.method === "model/list") {
+      send({
+        id: frame.id,
+        result: {
+          data: [
+            {
+              id: "gpt-6.2-sol",
+              model: "gpt-6.2-sol",
+              displayName: "GPT-6.2-Sol",
+              hidden: false,
+              isDefault: true,
+              supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }],
+            },
+            {
+              id: "hidden-internal",
+              model: "hidden-internal",
+              displayName: "Hidden",
+              hidden: true,
+              isDefault: false,
+              supportedReasoningEfforts: [],
+            },
+            {
+              id: "gpt-5-mini",
+              model: "gpt-5-mini",
+              displayName: "GPT-5 Mini",
+              hidden: false,
+              isDefault: false,
+              supportedReasoningEfforts: [],
+            },
+          ],
+          nextCursor: null,
+        },
+      });
+    }
     else if (frame.method === "thread/start") send({ id: frame.id, result: { thread: { id: "${THREAD}" }, model: process.env.FAKE_MODEL } });
     else if (frame.method === "thread/resume") send({ id: frame.id, result: { thread: { id: frame.params.threadId, status: process.env.FAKE_THREAD_STATUS ? { type: process.env.FAKE_THREAD_STATUS } : undefined }, model: process.env.FAKE_MODEL } });
     else if (frame.method === "turn/start") {
@@ -194,6 +264,9 @@ afterEach(async () => {
   delete process.env.FAKE_QUESTIONS;
   delete process.env.FAKE_STDERR;
   delete process.env.FAKE_THREAD_STATUS;
+  delete process.env.FAKE_USAGE;
+  delete process.env.FAKE_COMPACT;
+  delete process.env.FAKE_SUBAGENT;
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -1522,5 +1595,125 @@ test("a failed turn includes trimmed process stderr on turn-ended", async () => 
     diagnostic: "boom",
     stderr: "codex stderr warning",
   });
+  await codex.dispose();
+});
+
+test("Codex emits TurnUsage on turn-ended, compacted, and subagent life events", async () => {
+  process.env.FAKE_MODE = "ok";
+  process.env.FAKE_MODEL = "gpt-6.2-sol";
+  process.env.FAKE_COMPACT = "1";
+  process.env.FAKE_SUBAGENT = "1";
+  process.env.FAKE_USAGE = JSON.stringify({
+    total: {
+      inputTokens: 1200,
+      outputTokens: 300,
+      cachedInputTokens: 400,
+      cacheWriteInputTokens: 50,
+      reasoningOutputTokens: 80,
+      totalTokens: 1500,
+    },
+    last: {
+      inputTokens: 1200,
+      outputTokens: 300,
+      cachedInputTokens: 400,
+      cacheWriteInputTokens: 50,
+      reasoningOutputTokens: 80,
+      totalTokens: 1500,
+    },
+    modelContextWindow: 258_400,
+  });
+
+  const codex = control();
+  const { session: id } = await codex.start({ prompt: promptFromText("work") });
+  const seen: LifeEvent[] = [];
+  for await (const event of codex.life(id)) {
+    seen.push(event);
+    if (event.kind === "turn-ended") break;
+  }
+
+  expect(seen.some((e) => e.kind === "compacted")).toBe(true);
+  const subagents = seen.filter((e) => e.kind === "subagent");
+  expect(subagents.map((e) => ({ phase: e.phase, childId: e.childId, parentCallId: e.parentCallId, role: e.role, status: e.status }))).toEqual([
+    { phase: "started", childId: "child-thread-1", parentCallId: "collab-1", role: "spawnAgent", status: "running" },
+    { phase: "finished", childId: "child-thread-1", parentCallId: "collab-1", role: "wait", status: "completed" },
+  ]);
+
+  const ended = seen.find((e) => e.kind === "turn-ended");
+  expect(ended && ended.kind === "turn-ended" ? ended.usage : undefined).toEqual({
+    input: 1200,
+    output: 300,
+    cachedRead: 400,
+    cachedWrite: 50,
+    thought: 80,
+    total: 1500,
+    contextWindow: 258_400,
+    model: modelName("gpt-6.2-sol"),
+    scope: "cumulative",
+  });
+
+  const acc = new UsageAccumulator();
+  if (ended?.kind === "turn-ended" && ended.usage) acc.add(id.native, ended.usage);
+  expect(acc.snapshot()).toMatchObject({ turns: 1, input: 1200, output: 300, cachedRead: 400, cachedWrite: 50, thought: 80 });
+  await codex.dispose();
+});
+
+test("Codex cold resume honors ResumeOptions.effort, listModels queries model/list, and image attachments map to localImage/image", async () => {
+  process.env.FAKE_MODE = "ok";
+  const codex = control();
+
+  // Cold listModels probes app-server and skips hidden models.
+  const models = await codex.listModels!();
+  expect(models).toEqual([
+    { id: "gpt-6.2-sol", name: "GPT-6.2-Sol", provider: "openai", reasoning: true, default: true },
+    { id: "gpt-5-mini", name: "GPT-5 Mini", provider: "openai", reasoning: false },
+  ]);
+
+  // File attachments are refused before spawning.
+  await expect(
+    codex.start({
+      prompt: {
+        sections: [{ id: "p", tier: "volatile", text: "hi" }],
+        attachments: [{ kind: "file", source: { path: "/tmp/doc.pdf" } }],
+      },
+    }),
+  ).rejects.toBeInstanceOf(Unsupported);
+
+  const { session: id } = await codex.start({
+    effort: "low",
+    prompt: {
+      sections: [{ id: "p", tier: "volatile", text: "inspect" }],
+      attachments: [
+        { kind: "image", source: { path: "/tmp/shot.png" } },
+        { kind: "image", source: { base64: "AAAA", mime: "image/png" } },
+      ],
+    },
+  });
+  await until(async () => (await codex.state(id)) === "idle", "first turn ends");
+  expect((await lastOf("turn/start"))?.params.input).toEqual([
+    { type: "text", text: "inspect" },
+    { type: "localImage", path: "/tmp/shot.png" },
+    { type: "image", url: "data:image/png;base64,AAAA" },
+  ]);
+
+  // send() forwards attachments too.
+  await codex.send(id, "again", {
+    attachments: [{ kind: "image", source: { path: "/tmp/second.png" } }],
+  });
+  await until(async () => (await codex.state(id)) === "idle", "second turn ends");
+  expect((await lastOf("turn/start"))?.params.input).toEqual([
+    { type: "text", text: "again" },
+    { type: "localImage", path: "/tmp/second.png" },
+  ]);
+
+  // Live listModels reuses the live session without spawning a new process.
+  const spawnsBefore = (await spawns()).length;
+  expect(await codex.listModels!()).toEqual(models);
+  expect((await spawns()).length).toBe(spawnsBefore);
+
+  // Cold resume honors explicit ResumeOptions.effort and refuses unsupported effort.
+  await codex.stop(id);
+  await expect(codex.resume(id, { effort: "bogus" })).rejects.toBeInstanceOf(Unsupported);
+  await codex.resume(id, { effort: "xhigh", prompt: promptFromText("resumed") });
+  expect((await lastOf("turn/start"))?.params.effort).toBe("xhigh");
   await codex.dispose();
 });

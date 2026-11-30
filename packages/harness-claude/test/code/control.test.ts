@@ -13,7 +13,7 @@ import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
 
-import { InputNotSent, modelName, promptFromText, type LifeEvent, type SessionControl, type StartOptions, type TurnFailure } from "@niwa-labs/harness";
+import { InputNotSent, Unsupported, modelName, promptFromText, type LifeEvent, type SessionControl, type StartOptions, type TurnFailure } from "@niwa-labs/harness";
 import { onSpawn } from "@niwa-labs/sandbox";
 import type { SessionId } from "@niwa-labs/harness";
 import {
@@ -61,6 +61,19 @@ async function fakeAgent(options: {
   stopReason?: string;
   /** The model the program names in its `system/init` message, which the adapter forwards with the first turn. */
   runs?: string;
+  /** Optional ACP `usage_update` notification emitted before the prompt result. */
+  usageUpdate?: { size: number; used: number; cost?: { amount: number; currency: string } | null };
+  /** Optional ACP `PromptResponse.usage` attached to the `session/prompt` response. */
+  promptUsage?: {
+    inputTokens: number;
+    outputTokens: number;
+    cachedReadTokens?: number | null;
+    cachedWriteTokens?: number | null;
+    thoughtTokens?: number | null;
+    totalTokens: number;
+  };
+  /** Optional ACP `models` advertised in `session/new`. */
+  availableModels?: { currentModelId: string; availableModels: Array<{ modelId: string; name: string }> };
 }) {
   const path = join(dir, "fake-acp");
   await writeFile(
@@ -119,7 +132,12 @@ async function drain() {
     }
     const stopReason = ${JSON.stringify(options.stopReason ?? "end_turn")};
     out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "fake-session", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ${options.word === true} ? JSON.stringify({ word: "ok" }) : "ok" } } } });
-    out({ jsonrpc: "2.0", id: job.id, result: { stopReason } });
+    const usageUpdate = ${JSON.stringify(options.usageUpdate ?? null)};
+    if (usageUpdate !== null) {
+      out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "fake-session", update: { sessionUpdate: "usage_update", ...usageUpdate } } });
+    }
+    const promptUsage = ${JSON.stringify(options.promptUsage ?? null)};
+    out({ jsonrpc: "2.0", id: job.id, result: { stopReason, ...(promptUsage === null ? {} : { usage: promptUsage }) } });
   }
   busy = false;
 }
@@ -133,7 +151,8 @@ for await (const chunk of process.stdin) {
       out({ jsonrpc: "2.0", id: frame.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } });
     } else if (frame.method === "session/new") {
       appendFileSync(${JSON.stringify(join(dir, "sessions.log"))}, JSON.stringify(frame.params) + "\\n");
-      out({ jsonrpc: "2.0", id: frame.id, result: { sessionId: "fake-session", modes: { currentModeId: "default", availableModes: [] }, models: { currentModelId: "default", availableModels: [] }, configOptions: [] } });
+      const advertisedModels = ${JSON.stringify(options.availableModels ?? { currentModelId: "default", availableModels: [] })};
+      out({ jsonrpc: "2.0", id: frame.id, result: { sessionId: "fake-session", modes: { currentModeId: "default", availableModes: [] }, models: advertisedModels, configOptions: [] } });
     } else if (frame.method === "session/load") {
       appendFileSync(${JSON.stringify(join(dir, "sessions.log"))}, JSON.stringify(frame.params) + "\\n");
       out({ jsonrpc: "2.0", id: frame.id, result: { sessionId: frame.params.sessionId } });
@@ -1463,4 +1482,113 @@ test("unconfirmed timeout stays outcome: unknown without failure even after an e
   const ended = events.find((event) => event.kind === "turn-ended");
   expect(ended).toMatchObject({ kind: "turn-ended", turn: 1, outcome: "unknown" });
   expect(ended && "failure" in ended ? ended.failure : undefined).toBeUndefined();
+});
+
+test("ACP extracts TurnUsage from PromptResponse.usage + usage_update and falls back to usage_update alone", async () => {
+  control = claudeCodeControl({
+    harness: "fake",
+    command: [await fakeAgent({
+      turnMs: 0,
+      runs: "claude-sonnet-4-6",
+      usageUpdate: { size: 200_000, used: 12_000, cost: { amount: 0.03, currency: "USD" } },
+      promptUsage: {
+        inputTokens: 1000,
+        outputTokens: 250,
+        cachedReadTokens: 300,
+        cachedWriteTokens: 50,
+        thoughtTokens: 40,
+        totalTokens: 1640,
+      },
+      availableModels: {
+        currentModelId: "claude-sonnet-4-6",
+        availableModels: [
+          { modelId: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
+          { modelId: "claude-haiku-4-5", name: "Claude Haiku 4.5" },
+        ],
+      },
+    })],
+  });
+  const { session } = await control.start({ prompt: promptFromText("one") });
+  const events = await collect(control.life(session), (seen) => kinds(seen).includes("turn-ended:1"));
+  const ended = events.find((event) => event.kind === "turn-ended");
+  expect(ended && ended.kind === "turn-ended" ? ended.usage : undefined).toEqual({
+    input: 1000,
+    output: 250,
+    cachedRead: 300,
+    cachedWrite: 50,
+    thought: 40,
+    total: 1640,
+    contextWindow: 200_000,
+    costUsd: 0.03,
+    model: modelName("claude-sonnet-4-6"),
+    scope: "turn",
+  });
+  expect(await control.listModels?.()).toEqual([
+    { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", provider: "anthropic", default: true },
+    { id: "claude-haiku-4-5", name: "Claude Haiku 4.5", provider: "anthropic" },
+  ]);
+  await control.dispose();
+
+  // usage_update alone (without PromptResponse.usage) still populates TurnUsage.
+  control = claudeCodeControl({
+    harness: "fake",
+    command: [await fakeAgent({
+      turnMs: 0,
+      usageUpdate: { size: 128_000, used: 4096, cost: { amount: 0.01, currency: "USD" } },
+    })],
+  });
+  const { session: s2 } = await control.start({ prompt: promptFromText("two") });
+  const e2 = await collect(control.life(s2), (seen) => kinds(seen).includes("turn-ended:1"));
+  const ended2 = e2.find((event) => event.kind === "turn-ended");
+  expect(ended2 && ended2.kind === "turn-ended" ? ended2.usage : undefined).toEqual({
+    input: 4096,
+    output: 0,
+    total: 4096,
+    contextWindow: 128_000,
+    costUsd: 0.01,
+    incomplete: true,
+    scope: "cumulative",
+  });
+});
+
+test("ACP cold resume honors ResumeOptions.effort and delivers image attachments", async () => {
+  const pngPath = join(dir, "pixel.png");
+  const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  await writeFile(pngPath, Buffer.from(pngBase64, "base64"));
+
+  const agent = await fakeAgent({ turnMs: 0 });
+  control = claudeCodeControl({ harness: "fake", command: [agent] });
+
+  // File attachments are refused with Unsupported before spawning.
+  await expect(
+    control.start({
+      prompt: { sections: [{ id: "p", tier: "volatile", text: "file" }], attachments: [{ kind: "file", source: { path: pngPath } }] },
+    }),
+  ).rejects.toBeInstanceOf(Unsupported);
+
+  const id = await startIdle(control, {
+    effort: "low",
+    prompt: {
+      sections: [{ id: "p", tier: "volatile", text: "describe" }],
+      attachments: [{ kind: "image", source: { path: pngPath } }],
+    },
+  });
+  const prompts = (await readFile(join(dir, "prompts.log"), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { prompt: unknown[] });
+  expect(prompts.at(-1)?.prompt).toEqual([
+    { type: "text", text: "describe" },
+    { type: "image", data: pngBase64, mimeType: "image/png" },
+  ]);
+
+  // Cold resume with explicit effort overrides remembered effort; unsupported effort is refused.
+  await control.close(id);
+  await expect(control.resume(id, { effort: "invalid-level" })).rejects.toBeInstanceOf(Unsupported);
+  await control.resume(id, { effort: "max", prompt: promptFromText("after") });
+  const sessions = (await readFile(join(dir, "sessions.log"), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  expect(sessions.at(-1)?.["_meta"]).toEqual({ claudeCode: { options: { extraArgs: { effort: "max" } } } });
 });
