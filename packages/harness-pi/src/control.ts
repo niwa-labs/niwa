@@ -44,7 +44,7 @@
  */
 
 import { existsSync } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
+import { readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -1888,14 +1888,19 @@ export class PiControl implements PiSessionControl {
    * directory is named after the working directory.
    */
   async #findFile(native: string, cwd: string): Promise<string | undefined> {
-    const directory = this.#sessionDirectory(cwd);
-    const names = await readdir(directory).catch(() => [] as string[]);
-    for (const name of names.sort().reverse()) {
-      if (!name.endsWith(".jsonl")) continue;
-      const at = name.indexOf("_");
-      if (at < 0) continue;
-      if (name.slice(at + 1, name.length - ".jsonl".length) === native) {
-        return join(directory, name);
+    const candidates = [cwd];
+    const canonical = await realpath(cwd).catch(() => undefined);
+    if (canonical !== undefined && canonical !== cwd) candidates.push(canonical);
+    for (const candidate of candidates) {
+      const directory = this.#sessionDirectory(candidate);
+      const names = await readdir(directory).catch(() => [] as string[]);
+      for (const name of names.sort().reverse()) {
+        if (!name.endsWith(".jsonl")) continue;
+        const at = name.indexOf("_");
+        if (at < 0) continue;
+        if (name.slice(at + 1, name.length - ".jsonl".length) === native) {
+          return join(directory, name);
+        }
       }
     }
     return undefined;

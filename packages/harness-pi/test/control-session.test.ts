@@ -2,7 +2,7 @@
 // it writes into them, and how it reads what a prompt became.
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { InputNotSent, InputPossiblySent, Unavailable, Unsupported, promptFromText, sessionId } from "@niwa-labs/harness";
@@ -577,4 +577,16 @@ process.stdin.on("data", (chunk) => {
   expect(alive(descendantPid)).toBe(true);
   await pi.close(session);
   expect(await dies(descendantPid)).toBe(true);
+});
+
+test("cold resume finds session files written under the canonical realpath of a symlinked cwd", async () => {
+  const realDir = join(dir, "real-project");
+  const linkDir = join(dir, "link-project");
+  await mkdir(realDir, { recursive: true });
+  await symlink(realDir, linkDir);
+  const canonical = await realpath(realDir);
+  await sessionFile("s1", canonical);
+  const pi = side({ cwd: dir, home: dir });
+  await pi.resume(idOf("s1"), { cwd: linkDir });
+  expect(await pi.state(idOf("s1"))).toBe("idle");
 });
