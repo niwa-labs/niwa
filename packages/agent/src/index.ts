@@ -487,8 +487,8 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
      */
     const seedOf = async (step: Step, old: string): Promise<{ kind: "compaction" | "transcript"; text: string }> => {
       const pointer = `Your previous session was ${old}. What this summary leaves out, read there with session.read or session.search.`;
-      const compaction = dataOf(journal(), SessionCompacted).filter((one) => one.session === old).at(-1)?.summary;
-      if (compaction !== undefined && compaction.length > 0) return { kind: "compaction", text: `${compaction}\n\n${pointer}` };
+      const compaction = compactionSeedOf(dataOf(journal(), SessionCompacted), old);
+      if (compaction !== undefined) return { kind: "compaction", text: `${compaction}\n\n${pointer}` };
       const read = await step.outcome(sessionRead, { session: old, mode: "brief" }, { key: "seed" });
       const brief = read.status === "completed" && read.value.digest?.view.mode === "brief" ? read.value.digest.view.brief : undefined;
       if (brief === undefined) return { kind: "transcript", text: pointer };
@@ -886,6 +886,19 @@ function grantOf(journal: JournalReader | undefined, session: string): string[] 
     .filter((data) => data.principal?.kind === "session" && data.principal.id === mark)
     .at(-1);
   return Array.isArray(granted?.rules) ? granted.rules.map((rule) => (typeof rule === "string" ? rule : JSON.stringify(rule))) : undefined;
+}
+
+/**
+ * Pick the latest non-empty compaction summary for `session`, ignoring boundary-only compactions
+ * whose `summary` is absent or whitespace-only.
+ */
+export function compactionSeedOf(
+  compactions: readonly { readonly session: string; readonly summary?: string }[],
+  session: string,
+): string | undefined {
+  return compactions
+    .filter((one) => one.session === session && typeof one.summary === "string" && one.summary.trim().length > 0)
+    .at(-1)?.summary;
 }
 
 /** A refusal of the agents module: a name that is taken, an agent wider than its maker, an agent nobody named, a harness that cannot be found. */

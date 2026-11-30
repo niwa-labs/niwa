@@ -500,11 +500,14 @@ export type {
 } from "./reading.ts";
 
 export {
+  CompactionTriggerSchema,
+  ContextChannelsSchema,
   DeliveryReceiptSchema,
   LifeEventSchema,
   TurnOutcomeSchema,
   TurnFailureKindSchema,
   TurnFailureSchema,
+  TurnUsageSchema,
   ModelNameSchema,
   NO_VISIBLE_ACTIONS,
   PermissionMarkSchema,
@@ -522,17 +525,21 @@ export {
   unknownVariantSigns,
 } from "./control.ts";
 export { classifyHttpStatus, classifyStructuredError, turnFailure } from "./failure.ts";
+export { openReadonlySqlite } from "./sqlite.ts";
 export { BundledProgramSchema, findBundled, manifestVersion } from "./bundled.ts";
 export type { BundledProgram } from "./bundled.ts";
 export type {
   AskAnswer,
   AskReceipt,
   AskOptions,
+  CompactionTrigger,
+  ContextChannels,
   DeliveryReceipt,
   LifeEvent,
   TurnOutcome,
   TurnFailure,
   TurnFailureKind,
+  TurnUsage,
   McpServerSpec,
   ModelName,
   PermissionMark,

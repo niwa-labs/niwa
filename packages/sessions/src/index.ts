@@ -141,6 +141,7 @@ import {
   SessionAdvisor,
   SessionBelongs,
   SessionBoxManifest,
+  SessionCompacted,
   SessionInputSending,
   SessionInputSettled,
   SessionStartNamed,
@@ -189,6 +190,7 @@ import {
 import { VisibleActionsInputSchema, visibleActionsOf } from "./visible.ts";
 import type { VisibleActionsInput } from "./visible.ts";
 import { TurnSettledResult } from "./actions.ts";
+import { Compacted } from "./insert-plugin.ts";
 import { SessionBeforeResume, SessionBeforeStart, SessionLaunchObserved, signalCallerOf } from "./signals.ts";
 import type { SessionLaunchObservedPayload } from "./signals.ts";
 
@@ -783,6 +785,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 const diagnostic = event.kind === "turn-ended" && (how === "failed" || how === "unknown")
                   ? event.diagnostic : undefined;
                 const failure = event.kind === "turn-ended" && how === "failed" ? event.failure : undefined;
+                const usage = event.kind === "turn-ended" ? event.usage : undefined;
                 const stderr = event.kind === "turn-ended" && (how === "failed" || how === "unknown") ? keptStderr(event) : {};
                 const explained = event.kind === "turn-ended" && (how === "failed" || how === "unknown")
                   ? (() => { const boxed = boxOfSession(ref); return diagnosis(boxed?.mark, boxed?.view, event, diagnostic); })()
@@ -793,6 +796,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                   how,
                   ...(diagnostic === undefined ? {} : { diagnostic }),
                   ...(failure === undefined ? {} : { failure }),
+                  ...(usage === undefined ? {} : { usage }),
                   ...stderr,
                   ...explained,
                 } as const;
@@ -856,6 +860,27 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                     raw: keptRaw(event.raw),
                   });
                 }
+                break;
+              }
+              case "compacted": {
+                const summary = event.summary !== undefined && event.summary.length > 0 ? event.summary : undefined;
+                const hasMeta =
+                  event.trigger !== undefined ||
+                  event.tokensBefore !== undefined ||
+                  event.tokensAfter !== undefined;
+                if (summary !== undefined && !hasMeta) {
+                  const latest = api.journal?.()?.find({ type: SessionCompacted.name, field: "session", equals: ref }).at(-1);
+                  if (latest !== undefined && SessionCompacted.schema.safeParse(latest.data).data?.summary === summary) {
+                    break;
+                  }
+                }
+                await api.emit(SessionCompacted, {
+                  session: ref,
+                  ...(summary === undefined ? {} : { summary }),
+                  ...(event.trigger === undefined ? {} : { trigger: event.trigger }),
+                  ...(event.tokensBefore === undefined ? {} : { tokensBefore: event.tokensBefore }),
+                  ...(event.tokensAfter === undefined ? {} : { tokensAfter: event.tokensAfter }),
+                });
                 break;
               }
               default:
@@ -1023,21 +1048,35 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
 
     // The harnesses as they are bound: the same bindings session.start refuses a foreign block by, so what these say
     // and what a start takes agree.
-    const harnessItem = (binding: HarnessBinding) => ({
-      name: binding.instance.id,
-      kind: binding.instance.kind,
-      ...(binding.instance.model === undefined ? {} : { model: binding.instance.model }),
-      capabilities: binding.instance.sides,
-      ...(binding.options === undefined
-        ? {}
-        : { block: binding.options.block, options: JsonSchemaValue.parse(z.toJSONSchema(binding.options.schema, { io: "input" })) }),
-      sandbox: {
-        inner: binding.confinement?.inner ?? ("none" as const),
-        supportsHarnessBox: binding.confinement !== undefined && binding.confinement.inner !== "none",
-        ...(binding.confinement?.scope === undefined ? {} : { scope: binding.confinement.scope }),
-        ...(binding.confinement?.note === undefined ? {} : { note: binding.confinement.note }),
-      },
-    });
+    const harnessItem = (binding: HarnessBinding) => {
+      const channels = binding.control?.contextChannels;
+      return {
+        name: binding.instance.id,
+        kind: binding.instance.kind,
+        ...(binding.instance.model === undefined ? {} : { model: binding.instance.model }),
+        capabilities: binding.instance.sides,
+        ...(binding.options === undefined
+          ? {}
+          : { block: binding.options.block, options: JsonSchemaValue.parse(z.toJSONSchema(binding.options.schema, { io: "input" })) }),
+        sandbox: {
+          inner: binding.confinement?.inner ?? ("none" as const),
+          supportsHarnessBox: binding.confinement !== undefined && binding.confinement.inner !== "none",
+          ...(binding.confinement?.scope === undefined ? {} : { scope: binding.confinement.scope }),
+          ...(binding.confinement?.note === undefined ? {} : { note: binding.confinement.note }),
+        },
+        ...(channels === undefined
+          ? {}
+          : {
+              contextChannels: {
+                turnContext: channels.turnContext,
+                emptyStart: channels.emptyStart,
+                ...(channels.systemAppend === undefined
+                  ? {}
+                  : { systemAppend: { start: channels.systemAppend.start, coldResume: channels.systemAppend.coldResume } }),
+              },
+            }),
+      };
+    };
     api.action(
       action(harnessList, {
         // A read of how the harnesses are bound: it may be made again.
@@ -1332,6 +1371,13 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           principal: principalOf("session", mark), reason: "the session ended",
         }, { key: mark });
       }
+    });
+    api.on(Compacted, { id: "bridge-insert-compacted", concurrency: Infinity }, async ({ session, summary }) => {
+      if (summary === undefined || summary.trim().length === 0) return;
+      const ref = sessionRef(session);
+      const existing = api.journal?.()?.find({ type: SessionCompacted.name, field: "session", equals: ref }) ?? [];
+      if (existing.some((row) => SessionCompacted.schema.safeParse(row.data).data?.summary === summary)) return;
+      await api.emit(SessionCompacted, { session: ref, summary });
     });
 
     /** The latest `session.started` of a session, from the journal. */
@@ -2274,6 +2320,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             await ctx.emit(SessionMarked, { session: ref, mark });
             const started = startedOf(ref);
             const mode = started?.mode;
+            const effort = started?.effort;
             resumeMode = mode;
             // The session starts again with the model the harness named for it, not the alias it was asked for.
             const model = modelOf(ref);
@@ -2283,6 +2330,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               const options = {
                 ...(contextPlan === undefined ? {} : { systemAppend: contextPlan.systemAppend }),
                 ...(mode === undefined ? {} : { mode }),
+                ...(effort === undefined ? {} : { effort }),
                 ...(model === undefined ? {} : { model }),
                 ...blocksOfSession(started),
                 ...(prompt === undefined ? {} : { prompt: withTurnContext(prompt, text) }),
@@ -2628,13 +2676,15 @@ ${message}`,
           if (next?.outcome?.status === "accepted") return settledOf(ref, next, journal);
           if (stopped === undefined) return ended(ref) ? { status: "ended", how: "interrupted" } : undefined;
         }
+        const usage = result.usage === undefined ? {} : { usage: result.usage };
         if (result.how !== "completed") return {
           status: "ended", how: result.how,
           ...(result.diagnostic === undefined ? {} : { diagnostic: result.diagnostic }),
           ...(result.failure === undefined ? {} : { failure: result.failure }),
+          ...usage,
         };
         if (result.answer === undefined || result.answer.trim() === "") return { status: "no-answer" };
-        if (sent.track?.schema === undefined) return { status: "completed", value: result.answer };
+        if (sent.track?.schema === undefined) return { status: "completed", value: result.answer, ...usage };
         const text = result.answer.trim();
         const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(text);
         let value: unknown;
@@ -2644,7 +2694,7 @@ ${message}`,
           return { status: "invalid-answer" };
         }
         const parsed = z.fromJSONSchema(sent.track.schema).safeParse(value);
-        return parsed.success ? { status: "completed", value: z.json().parse(parsed.data) } : { status: "invalid-answer" };
+        return parsed.success ? { status: "completed", value: z.json().parse(parsed.data), ...usage } : { status: "invalid-answer" };
       }
 
       if (sent.track?.retry !== undefined && ended(ref)) return { status: "ended", how: "interrupted" };
@@ -2855,6 +2905,7 @@ ${message}`,
               const servers = serversOf(visible.actions, mark, token);
               await recording(mark, id.harness, launch, ctx, () => attach(id, {
                 cwd, visible, servers, model: modelOf(ref), mode: source.mode, tools,
+                ...(source.effort === undefined ? {} : { effort: source.effort }),
                 ...(contextPlan?.systemAppend === undefined ? {} : { systemAppend: contextPlan.systemAppend }),
                 ...blocksOfSession(source),
                 env: { [TOKEN_ENV]: token, ...launchEnv(launch) },
@@ -2865,6 +2916,7 @@ ${message}`,
               await ctx.emitAll([
                 { type: SessionStarted, data: {
                   session: ref, id: source.id, cwd, mode: source.mode, options: source.options, tools,
+                  ...(source.effort === undefined ? {} : { effort: source.effort }),
                   box: input.box, disabledTools: [...visible.disabledTools],
                   boxAccess: launch.boxed === undefined ? undefined : { only: launch.boxed.plan.request.items.map(({ item }) => item) },
                   recovered: { operation, evidence: input.evidence, run: source.run, execution: diagnosis.execution },

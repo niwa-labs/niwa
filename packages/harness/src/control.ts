@@ -169,6 +169,40 @@ import type { TurnFailure } from "./failure.ts";
 export { TurnFailureKindSchema, TurnFailureSchema } from "./failure.ts";
 export type { TurnFailure, TurnFailureKind } from "./failure.ts";
 
+/**
+ * Token, cache, context-window and cost accounting for a turn, as reported by the harness.
+ * `scope` distinguishes per-turn deltas (`"turn"`) from running session totals (`"cumulative"`).
+ */
+export const TurnUsageSchema = z.object({
+  input: z.number().int().nonnegative(),
+  output: z.number().int().nonnegative(),
+  cachedRead: z.number().int().nonnegative().optional(),
+  cachedWrite: z.number().int().nonnegative().optional(),
+  thought: z.number().int().nonnegative().optional(),
+  total: z.number().int().nonnegative().optional(),
+  contextWindow: z.number().int().positive().optional(),
+  costUsd: z.number().nonnegative().optional(),
+  model: ModelNameSchema.optional(),
+  incomplete: z.boolean().optional(),
+  scope: z.enum(["turn", "cumulative"]).optional(),
+});
+export type TurnUsage = z.output<typeof TurnUsageSchema>;
+
+/** What triggered a context compaction, when the harness reports it. */
+export const CompactionTriggerSchema = z.enum(["auto", "manual", "overflow"]);
+export type CompactionTrigger = z.output<typeof CompactionTriggerSchema>;
+
+/** Instruction channels a harness control side declares and whether it supports empty start. */
+export const ContextChannelsSchema = z.object({
+  turnContext: z.boolean(),
+  emptyStart: z.boolean(),
+  systemAppend: z.object({
+    start: z.boolean(),
+    coldResume: z.boolean(),
+  }).optional(),
+});
+export type ContextChannels = z.output<typeof ContextChannelsSchema>;
+
 /** A sign of life. */
 export const LifeEventSchema = z.discriminatedUnion("kind", [
   z.object({
@@ -184,6 +218,8 @@ export const LifeEventSchema = z.discriminatedUnion("kind", [
     /** Safe diagnostic supplied by the harness when a turn reports an error. */
     diagnostic: z.string().optional(),
     failure: TurnFailureSchema.optional(),
+    /** Token, cache, context-window and cost accounting for this turn, when the harness reports it. */
+    usage: TurnUsageSchema.optional(),
     /** What the harness's process wrote to its stderr, when the turn failed: the journal keeps it as an artifact. */
     stderr: z.string().optional(),
     /** The final assistant answer from this turn, when the harness provides it. */
@@ -238,6 +274,18 @@ export const LifeEventSchema = z.discriminatedUnion("kind", [
      */
     kind: z.literal("model"),
     model: ModelNameSchema,
+  }),
+  /**
+   * The harness compacted the session's context. A harness that only reports the boundary leaves
+   * `summary` out; one that exposes its summary or token counts supplies them here.
+   */
+  z.object({
+    kind: z.literal("compacted"),
+    at: z.number().int().nonnegative(),
+    summary: z.string().optional(),
+    trigger: CompactionTriggerSchema.optional(),
+    tokensBefore: z.number().int().nonnegative().optional(),
+    tokensAfter: z.number().int().nonnegative().optional(),
   }),
 ]);
 export type LifeEvent = z.output<typeof LifeEventSchema>;
@@ -402,6 +450,8 @@ export interface ResumeOptions {
   readonly blocks?: OptionBlocks;
   /** The mode the session was started in, for a process that is launched again: a session keeps its mode. */
   readonly mode?: SessionMode;
+  /** The effort the session was started with, for a process that is launched again: a session keeps its effort. */
+  readonly effort?: string;
   /**
    * The model the harness named for the session, for a process that is launched again: a session
    * keeps its model, not the alias it was asked for. Without it the instance's own stands.

@@ -9,6 +9,8 @@ export const TurnFailureKindSchema = z.enum([
   "context-limit",
   "provider",
   "harness",
+  "transient",
+  "box-refused",
 ]);
 export type TurnFailureKind = z.output<typeof TurnFailureKindSchema>;
 
@@ -53,10 +55,16 @@ export function classifyHttpStatus(
   }
   if (status === 401 || status === 403) return turnFailure("auth", { code });
   if (status === 402) return turnFailure("quota", { code });
+  if (status === 413) return turnFailure("context-limit", { code });
   if (status === 503 || status === 529) {
     return options?.retryable === false
       ? turnFailure("provider", { code })
       : turnFailure("overloaded", { retryAfterMs: options?.retryAfterMs, code });
+  }
+  if (status === 500 || status === 502 || status === 504) {
+    return options?.retryable === false
+      ? turnFailure("provider", { code })
+      : turnFailure("transient", { retryAfterMs: options?.retryAfterMs, code });
   }
   if (status >= 400) return turnFailure("provider", { code });
   return undefined;
@@ -98,6 +106,8 @@ const OVERLOADED_TAGS = new Set([
 const CONTEXT_LIMIT_TAGS = new Set([
   "context_window_exceeded",
   "context_length_exceeded",
+  "model_context_window_exceeded",
+  "request_too_large",
   "max_output_tokens",
 ]);
 
@@ -125,8 +135,11 @@ function collectFields(raw: unknown, depth: number, out: CollectedErrorFields): 
   if (out.retryable === undefined && typeof raw["retryable"] === "boolean") {
     out.retryable = raw["retryable"];
   }
-  if (out.retryAfterMs === undefined && typeof raw["retryAfterMs"] === "number" && Number.isFinite(raw["retryAfterMs"])) {
-    out.retryAfterMs = raw["retryAfterMs"];
+  for (const key of ["retryAfterMs", "providerRetryAfterMs"] as const) {
+    const val = raw[key];
+    if (out.retryAfterMs === undefined && typeof val === "number" && Number.isFinite(val)) {
+      out.retryAfterMs = val;
+    }
   }
   for (const nested of ["attribution", "error", "data"] as const) {
     if (isPlainRecord(raw[nested])) collectFields(raw[nested], depth + 1, out);
@@ -165,6 +178,17 @@ export function classifyStructuredError(raw: unknown, fallbackCode?: string): Tu
         : turnFailure("overloaded", { retryAfterMs: fields.retryAfterMs, code: tag });
     }
     if (CONTEXT_LIMIT_TAGS.has(norm)) return turnFailure("context-limit", { code: tag });
+  }
+  for (const tag of fields.tags) {
+    const httpMatch = /^HTTP_(\d{3})$/i.exec(tag);
+    if (httpMatch?.[1] !== undefined) {
+      const classified = classifyHttpStatus(Number(httpMatch[1]), {
+        retryable: fields.retryable,
+        retryAfterMs: fields.retryAfterMs,
+        code: tag,
+      });
+      if (classified !== undefined) return classified;
+    }
   }
   for (const status of fields.statuses) {
     const classified = classifyHttpStatus(status, {

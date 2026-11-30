@@ -13,8 +13,10 @@ import { JsonSchemaValue, actionRef, getRef, Address } from "@niwa-labs/core";
 import {
   AssistantRecordSchema,
   CompactionRecordSchema,
+  ContextChannelsSchema,
   DeliveryReceiptSchema,
   TurnFailureSchema,
+  TurnUsageSchema,
   NestedRecordSchema,
   HarnessIdSchema,
   HarnessKindSchema,
@@ -208,6 +210,8 @@ const HarnessItem = z.object({
     scope: z.enum(["shell-only", "process"]).optional(),
     note: z.string().optional(),
   }).optional(),
+  /** Instruction channels this harness's control side declares, when it has one. */
+  contextChannels: ContextChannelsSchema.optional(),
 });
 
 export const harnessList = actionRef("harness.list", {
@@ -404,9 +408,15 @@ export const sessionTurnSend = actionRef("session.turn-send", {
  * handle it names as pending has not settled.
  */
 export const TurnSettledResult = z.discriminatedUnion("status", [
-  z.object({ status: z.literal("completed"), value: z.json() }),
+  z.object({ status: z.literal("completed"), value: z.json(), usage: TurnUsageSchema.optional() }),
   z.object({ status: z.literal("handled") }),
-  z.object({ status: z.literal("ended"), how: TurnEnding.exclude(["completed"]), diagnostic: z.string().optional(), failure: TurnFailureSchema.optional() }),
+  z.object({
+    status: z.literal("ended"),
+    how: TurnEnding.exclude(["completed"]),
+    diagnostic: z.string().optional(),
+    failure: TurnFailureSchema.optional(),
+    usage: TurnUsageSchema.optional(),
+  }),
   z.object({ status: z.literal("no-answer") }),
   z.object({ status: z.literal("invalid-answer") }),
 ]);

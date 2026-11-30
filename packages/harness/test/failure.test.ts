@@ -17,9 +17,11 @@ const ALL_KINDS: readonly TurnFailureKind[] = [
   "context-limit",
   "provider",
   "harness",
+  "transient",
+  "box-refused",
 ];
 
-test("TurnFailureKindSchema accepts all seven failure kinds and rejects unknown ones", () => {
+test("TurnFailureKindSchema accepts all nine failure kinds and rejects unknown ones", () => {
   expect(TurnFailureKindSchema.options).toEqual([...ALL_KINDS]);
   for (const kind of ALL_KINDS) {
     expect(TurnFailureKindSchema.safeParse(kind).success).toBe(true);
@@ -82,6 +84,7 @@ test("classifyHttpStatus maps HTTP statuses and retryability flags", () => {
   expect(classifyHttpStatus(401)).toEqual({ kind: "auth", code: "http:401" });
   expect(classifyHttpStatus(403)).toEqual({ kind: "auth", code: "http:403" });
   expect(classifyHttpStatus(402)).toEqual({ kind: "quota", code: "http:402" });
+  expect(classifyHttpStatus(413)).toEqual({ kind: "context-limit", code: "http:413" });
 
   expect(classifyHttpStatus(503, { retryAfterMs: 500 })).toEqual({
     kind: "overloaded",
@@ -92,8 +95,20 @@ test("classifyHttpStatus maps HTTP statuses and retryability flags", () => {
   expect(classifyHttpStatus(503, { retryable: false })).toEqual({ kind: "provider", code: "http:503" });
   expect(classifyHttpStatus(529, { retryable: false })).toEqual({ kind: "provider", code: "http:529" });
 
+  for (const status of [500, 502, 504]) {
+    expect(classifyHttpStatus(status, { retryAfterMs: 750 })).toEqual({
+      kind: "transient",
+      retryAfterMs: 750,
+      code: `http:${status}`,
+    });
+    expect(classifyHttpStatus(status, { retryable: false })).toEqual({
+      kind: "provider",
+      code: `http:${status}`,
+    });
+  }
+
   expect(classifyHttpStatus(400)).toEqual({ kind: "provider", code: "http:400" });
-  expect(classifyHttpStatus(500)).toEqual({ kind: "provider", code: "http:500" });
+  expect(classifyHttpStatus(501)).toEqual({ kind: "provider", code: "http:501" });
 
   for (const invalid of [200, 99, 600, Number.NaN, 429.5]) {
     expect(classifyHttpStatus(invalid)).toBeUndefined();
@@ -139,12 +154,48 @@ test("classifyStructuredError classifies rate-limit, overloaded, and context-lim
     code: "overloaded_error",
   });
 
-  for (const tag of ["context_window_exceeded", "max_output_tokens"]) {
+  for (const tag of [
+    "context_window_exceeded",
+    "context_length_exceeded",
+    "model_context_window_exceeded",
+    "request_too_large",
+    "max_output_tokens",
+  ]) {
     expect(classifyStructuredError({ errorCode: tag })).toEqual({
       kind: "context-limit",
       code: tag,
     });
   }
+});
+
+test("classifyStructuredError supports providerRetryAfterMs and HTTP_<N> codes", () => {
+  expect(classifyStructuredError({ code: "RATE_LIMIT", providerRetryAfterMs: 2500 })).toEqual({
+    kind: "rate-limit",
+    retryAfterMs: 2500,
+    code: "RATE_LIMIT",
+  });
+  expect(classifyStructuredError({ code: "HTTP_429", providerRetryAfterMs: 1200 })).toEqual({
+    kind: "rate-limit",
+    retryAfterMs: 1200,
+    code: "HTTP_429",
+  });
+  expect(classifyStructuredError({ code: "HTTP_413" })).toEqual({
+    kind: "context-limit",
+    code: "HTTP_413",
+  });
+  expect(classifyStructuredError({ code: "HTTP_502", providerRetryAfterMs: 900 })).toEqual({
+    kind: "transient",
+    retryAfterMs: 900,
+    code: "HTTP_502",
+  });
+  expect(classifyStructuredError({ code: "HTTP_500", retryable: false })).toEqual({
+    kind: "provider",
+    code: "HTTP_500",
+  });
+  expect(classifyStructuredError({ type: "quota_exceeded", code: "HTTP_429" })).toEqual({
+    kind: "quota",
+    code: "quota_exceeded",
+  });
 });
 
 test("classifyStructuredError traverses attribution, error, and data up to depth 2", () => {

@@ -13,6 +13,7 @@ import { z } from "zod";
 import { actionName, record, stableJson, Address, ArtifactRefSchema, JsonSchemaValue } from "@niwa-labs/core";
 import type { ActionName } from "@niwa-labs/core";
 import {
+  CompactionTriggerSchema,
   DeliveryReceiptSchema,
   InputOutcomeSchema,
   ModelNameSchema,
@@ -21,12 +22,13 @@ import {
   ProtocolNameSchema,
   SessionModeSchema,
   ToolsModeSchema,
+  TurnFailureSchema,
+  TurnUsageSchema,
   VariantNameSchema,
 } from "@niwa-labs/harness";
 import { BoxAccessSchema, BoxManifestSchema, DenialHintSchema, MAX_HINTS, SessionBoxSchema } from "@niwa-labs/sandbox";
 
 import { RetryEffectSchema, SessionRetryCancelled, SessionRetryScheduled, SessionRetryStopped } from "./retry.ts";
-import { TurnFailureSchema } from "@niwa-labs/harness";
 import { NiwaSessionIdSchema, SessionRefSchema } from "./identity.ts";
 import type { DeliveryReceipt } from "@niwa-labs/harness";
 
@@ -157,6 +159,7 @@ export const SessionTurnEnded = record(
     how: TurnEnding.optional(),
     diagnostic: z.string().optional(),
     failure: TurnFailureSchema.optional(),
+    usage: TurnUsageSchema.optional(),
     /** What the harness's process wrote to its stderr before a failed turn, kept whole as an artifact. */
     stderr: ArtifactRefSchema.optional(),
     ...BoxDiagnosis,
@@ -232,8 +235,14 @@ export const SessionCompacted = record(
   z.object({
     /** The session that was compacted. */
     session: SessionRefSchema,
-    /** The harness's own summary. */
-    summary: z.string(),
+    /** The harness's own summary, when available at compaction time. */
+    summary: z.string().optional(),
+    /** What triggered the compaction, when the harness reports it. */
+    trigger: CompactionTriggerSchema.optional(),
+    /** Approximate token count before compaction, when the harness reports it. */
+    tokensBefore: z.number().int().nonnegative().optional(),
+    /** Approximate token count after compaction, when the harness reports it. */
+    tokensAfter: z.number().int().nonnegative().optional(),
   }),
 );
 
@@ -381,6 +390,7 @@ export const SessionTurnResult = record(
     answer: z.string().optional(),
     diagnostic: z.string().optional(),
     failure: TurnFailureSchema.optional(),
+    usage: TurnUsageSchema.optional(),
   }),
 );
 
