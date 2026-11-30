@@ -231,21 +231,38 @@ function positiveInt(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.trunc(value) : undefined;
 }
 
+function roundUsd(value: number): number {
+  return Math.round(value * 1_000_000_000) / 1_000_000_000;
+}
+
 /**
  * Convert ACP `PromptResponse.usage` and/or the latest `usage_update` (`used`, `size`, `cost`)
  * into Niwa's normalized `TurnUsage`.
+ *
+ * ACP `usage_update.cost` is cumulative session cost, while `PromptResponse.usage` reports per-turn
+ * token counts. Passing `prevCumulativeCostUsd` converts cumulative cost into a per-turn delta on
+ * `scope: "turn"` records so downstream accumulators do not double-count across turns.
  */
 export function extractTurnUsage(
   promptResult: Record<string, unknown> | undefined,
   usageUpdate?: UsageUpdateSnapshot,
   fallbackModel?: string,
+  prevCumulativeCostUsd?: number,
 ): TurnUsage | undefined {
   const model = fallbackModel !== undefined && fallbackModel.trim() !== "" ? modelName(fallbackModel.trim()) : undefined;
   const rawUsage = promptResult !== undefined && isRecord(promptResult["usage"]) ? promptResult["usage"] : undefined;
   const input = nonNegativeInt(rawUsage?.["inputTokens"]);
   const output = nonNegativeInt(rawUsage?.["outputTokens"]);
   const contextWindow = positiveInt(usageUpdate?.size);
-  const costUsd = usageUpdate?.costUsd;
+  const cumulativeCostUsd = usageUpdate?.costUsd;
+  const turnCostUsd =
+    cumulativeCostUsd === undefined
+      ? undefined
+      : prevCumulativeCostUsd === undefined
+        ? cumulativeCostUsd
+        : cumulativeCostUsd >= prevCumulativeCostUsd
+          ? roundUsd(cumulativeCostUsd - prevCumulativeCostUsd)
+          : cumulativeCostUsd;
 
   if (input !== undefined && output !== undefined) {
     const cachedRead = nonNegativeInt(rawUsage?.["cachedReadTokens"]);
@@ -262,7 +279,7 @@ export function extractTurnUsage(
       ...(thought === undefined ? {} : { thought }),
       total,
       ...(contextWindow === undefined ? {} : { contextWindow }),
-      ...(costUsd === undefined ? {} : { costUsd }),
+      ...(turnCostUsd === undefined ? {} : { costUsd: turnCostUsd }),
       ...(model === undefined ? {} : { model }),
       scope: "turn",
     };
@@ -275,7 +292,7 @@ export function extractTurnUsage(
       output: 0,
       total: used,
       ...(contextWindow === undefined ? {} : { contextWindow }),
-      ...(costUsd === undefined ? {} : { costUsd }),
+      ...(cumulativeCostUsd === undefined ? {} : { costUsd: cumulativeCostUsd }),
       ...(model === undefined ? {} : { model }),
       scope: "cumulative",
     };
@@ -412,6 +429,9 @@ export class DeepSeekAcpSession {
 
   /** Latest `usage_update` received during the active turn, if any. */
   usageUpdate: UsageUpdateSnapshot | undefined = undefined;
+
+  /** Last cumulative USD cost reported by ACP `usage_update` on this session, for per-turn deltas. */
+  prevCumulativeCostUsd: number | undefined = undefined;
 
   /** Whether the child is gone. */
   ended = false;
@@ -913,7 +933,11 @@ export class DeepSeekAcpTransport {
       const reason = result?.["stopReason"];
       const stopReason = reason === "end_turn" || reason === "cancelled" || reason === "refusal" ||
         reason === "max_tokens" || reason === "max_turn_requests" ? reason : undefined;
-      const usage = extractTurnUsage(result, session.usageUpdate, session.currentModel);
+      const usageUpdate = session.usageUpdate as UsageUpdateSnapshot | undefined;
+      const usage = extractTurnUsage(result, usageUpdate, session.currentModel, session.prevCumulativeCostUsd);
+      if (usageUpdate?.costUsd !== undefined) {
+        session.prevCumulativeCostUsd = usageUpdate.costUsd;
+      }
       return {
         outcome,
         ...(stopReason === undefined ? {} : { stopReason }),

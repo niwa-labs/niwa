@@ -532,6 +532,9 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
   const launching = new Set<Promise<unknown>>();
   /** The resumes under way, by session: the last of those waiting for the session's turn at it. */
   const resuming = new Map<string, Promise<void>>();
+  const MODELS_CACHE_TTL_MS = 60_000;
+  let cachedModels: { readonly models: readonly HarnessModel[]; readonly expiresAt: number } | undefined;
+  let inflightModels: Promise<readonly HarnessModel[]> | undefined;
   let disposed = false;
 
   /** The tool modes this side can hold a session to: `all` and `niwa-only`, not per-tool allowlists. */
@@ -1416,16 +1419,11 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
       if (held.busy || held.interrupting) {
         throw unavailable("resume", "a turn is running: the servers of the session change only when it is idle");
       }
+      // Validate all throwing inputs before detaching the held hub or stopping the held server.
+      const preCwd = resumeOptions?.cwd ?? launch.box?.spec.cwd ?? held.cwd ?? process.cwd();
+      opencodeFilesOf(harnessId, "resume", preCwd, rawAttachments);
       // The watchers follow the session, not the process: they are handed to the new one.
       carriedHub = held.detachHub();
-      await stopSession(held);
-    } else if (held !== undefined) {
-      // An ended event stream can leave its process alive until the stop ladder finishes.
-      await stopSession(held);
-    }
-    if (held !== undefined && !hasExited(held)) {
-      carriedHub?.close();
-      throw unavailable("resume", "the previous OpenCode server did not stop");
     }
 
     // The session is resumed in the directory its caller says it ran in, else the one this side
@@ -1433,20 +1431,21 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
     // session working there — the child's directory is only where the server itself sits.
     const cwd = resumeOptions?.cwd ?? launch.box?.spec.cwd ?? held?.cwd ?? process.cwd();
     const files = opencodeFilesOf(harnessId, "resume", cwd, rawAttachments);
-    let session: LiveSession;
+    let session: LiveSession | undefined;
     try {
+      if (held !== undefined) {
+        await stopSession(held);
+        if (!hasExited(held)) {
+          throw unavailable("resume", "the previous OpenCode server did not stop");
+        }
+      }
       session = await spawnSession(cwd, launch, "resume");
-    } catch (error) {
-      carriedHub?.close();
-      throw error;
-    }
-    session.cwd = cwd;
-    session.reverse = resumeOptions?.reverse ?? held?.reverse;
-    session.launch = launch;
-    // A model the resume is given is the model the harness named for the session: the session
-    // keeps it server-side, and this side does not report back what was named.
-    session.pinnedModel = resumeOptions?.model;
-    try {
+      session.cwd = cwd;
+      session.reverse = resumeOptions?.reverse ?? held?.reverse;
+      session.launch = launch;
+      // A model the resume is given is the model the harness named for the session: the session
+      // keeps it server-side, and this side does not report back what was named.
+      session.pinnedModel = resumeOptions?.model;
       // A session this server does not know cannot be resumed: opencode keeps its sessions in the
       // state directory of the installation, which the child was pointed at by its environment.
       const found = await readSession(session, id.native);
@@ -1464,21 +1463,24 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
         hasExplicitSystemAppend && resolvedSystemAppend === undefined,
       );
       session.nativeId = id.native;
-      await subscribe(session);
-      if (session.ended || session.stopping) throw unavailable("resume", session.failure ?? "the session's server stopped during resume");
       if (carriedHub !== undefined) {
         session.hub = carriedHub;
         carriedHub = undefined;
       }
+      await subscribe(session);
+      if (session.ended || session.stopping) throw unavailable("resume", session.failure ?? "the session's server stopped during resume");
       sessions.set(id.native, session);
     } catch (error) {
-      // Only its own entry: another process that took the session on in the meantime is not this one's to drop.
-      if (sessions.get(id.native) === session) sessions.delete(id.native);
-      await stopSession(session);
+      if (session !== undefined) {
+        // Only its own entry: another process that took the session on in the meantime is not this one's to drop.
+        if (sessions.get(id.native) === session) sessions.delete(id.native);
+        await stopSession(session);
+      }
       carriedHub?.close();
       throw error;
     }
-    return text === "" && (files === undefined || files.length === 0) ? undefined : async () => resumeTurn(session, text, files);
+    const live = session;
+    return text === "" && (files === undefined || files.length === 0) ? undefined : async () => resumeTurn(live, text, files);
   }
 
   // -- the contract ---------------------------------------------------------
@@ -1641,6 +1643,7 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
     async ask<T>(id: SessionId, askOptions: AskOptions<T>): Promise<AskAnswer<T>> {
       const session = requireSession(id, "ask");
       if (session.ended || session.stopping) throw unavailable("ask", session.failure ?? "the session's server is not running");
+      const files = opencodeFilesOf(harnessId, "send", session.cwd ?? process.cwd(), askOptions.prompt.attachments);
       // The schema travels as text, and the answer is checked against the zod schema here: an
       // answer that does not pass is not an answer.
       const jsonSchema = z.toJSONSchema(askOptions.schema, { io: "output", unrepresentable: "any" });
@@ -1653,9 +1656,14 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
       // An ask into a busy session waits for its turn, behind what is already queued.
       const text = session.busy || session.interrupting
         ? await new Promise<string>((resolve, reject) => {
-            session.queue.push({ turn: ++session.assigned, text: instruction, ask: { resolve, reject } });
+            session.queue.push({
+              turn: ++session.assigned,
+              text: instruction,
+              ...(files === undefined ? {} : { files }),
+              ask: { resolve, reject },
+            });
           })
-        : await turnAnswer(session, (await startTurn(session, instruction)).wait);
+        : await turnAnswer(session, (await startTurn(session, instruction, ++session.assigned, files)).wait);
       if (text.trim() === "") throw unavailable("ask", "the turn left no answer");
       const checked = askOptions.schema.safeParse(parseJson(text));
       if (!checked.success) {
@@ -1678,7 +1686,12 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
 
     async listModels(): Promise<readonly HarnessModel[]> {
       if (disposed) throw unavailable("listModels", "the control side is disposed");
-      const live = [...sessions.values()].find((s) => !s.ended && !s.stopping && s.client !== undefined);
+      if (cachedModels !== undefined && Date.now() < cachedModels.expiresAt) {
+        return cachedModels.models;
+      }
+      if (inflightModels !== undefined) {
+        return inflightModels;
+      }
       const query = async (session: LiveSession, cwd: string): Promise<readonly HarnessModel[]> => {
         const listed = await call(session, "listModels", (opts) =>
           session.client!.model.list({ location: { directory: cwd } }, opts),
@@ -1688,15 +1701,30 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
         ).catch(() => undefined);
         return mapOpenCodeModels(listed.data, def?.data);
       };
-      if (live !== undefined) {
-        return query(live, live.cwd ?? process.cwd());
-      }
-      const cwd = process.cwd();
-      const ephemeral = await spawnSession(cwd, { env: undefined, box: undefined, servers: undefined }, "start");
+      const request = (async (): Promise<readonly HarnessModel[]> => {
+        const live = [...sessions.values()].find((s) => !s.ended && !s.stopping && s.client !== undefined);
+        let models: readonly HarnessModel[];
+        if (live !== undefined) {
+          models = await query(live, live.cwd ?? process.cwd());
+        } else {
+          const cwd = process.cwd();
+          const ephemeral = await spawnSession(cwd, { env: undefined, box: undefined, servers: undefined }, "start");
+          try {
+            models = await query(ephemeral, cwd);
+          } finally {
+            await stopSession(ephemeral);
+          }
+        }
+        if (!disposed) {
+          cachedModels = { models, expiresAt: Date.now() + MODELS_CACHE_TTL_MS };
+        }
+        return models;
+      })();
+      inflightModels = request;
       try {
-        return await query(ephemeral, cwd);
+        return await request;
       } finally {
-        await stopSession(ephemeral);
+        if (inflightModels === request) inflightModels = undefined;
       }
     },
 
@@ -1717,6 +1745,8 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
 
     async dispose(): Promise<void> {
       disposed = true;
+      cachedModels = undefined;
+      inflightModels = undefined;
       sessions.clear();
       systemAppends.clear();
       await Promise.all([...owned].map((session) => stopSession(session)));

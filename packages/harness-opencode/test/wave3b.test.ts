@@ -2,9 +2,11 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { chmod, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
+import { z } from "zod";
 
 import {
   LifeEventSchema,
+  Unavailable,
   Unsupported,
   promptFromText,
 } from "@niwa-labs/harness";
@@ -19,6 +21,7 @@ import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const dir = process.env.FAKE_DIR;
+appendFileSync(dir + "/spawns.log", JSON.stringify({ pid: process.pid }) + "\\n");
 const password = process.env.OPENCODE_PASSWORD ?? "";
 const stateFile = join(dir, "state.json");
 const loadState = () => {
@@ -57,6 +60,16 @@ const server = Bun.serve({
         start(controller) {
           sseClients.add(controller);
           controller.enqueue(encoder.encode("data: " + JSON.stringify({ id: "evt_0", created: Date.now(), type: "server.connected", data: {} }) + "\\n\\n"));
+          if (process.env.FAKE_EARLY_EVENT === "1") {
+            const early = JSON.stringify({
+              id: "evt_early",
+              created: Date.now(),
+              type: "session.compaction.ended",
+              durable: { aggregateID: "agg", seq: seq++, version: 1 },
+              data: { sessionID: "ses_w3b", reason: "manual", text: "early-on-subscribe" },
+            });
+            controller.enqueue(encoder.encode("data: " + early + "\\n\\n"));
+          }
         },
         cancel() {},
       });
@@ -135,6 +148,9 @@ const server = Bun.serve({
     }
     const getMatch = /^\\/api\\/session\\/([^/]+)$/.exec(path);
     if (getMatch && req.method === "GET") {
+      if (process.env.FAKE_FAIL_RESUME === "1") {
+        return new Response("simulated resume failure", { status: 404 });
+      }
       const state = loadState();
       const found = state.sessions[getMatch[1]];
       if (!found) return new Response("not found", { status: 404 });
@@ -190,6 +206,9 @@ const server = Bun.serve({
             tokens: { input: 500, output: 120, reasoning: 30, cache: { read: 80, write: 10 } },
           });
           publish("session.text.ended", { sessionID: sid, assistantMessageID: "msg_3", text: "cumulative ok" });
+          publish("session.execution.succeeded", { sessionID: sid });
+        } else if (text.includes("Answer with JSON only")) {
+          publish("session.text.ended", { sessionID: sid, assistantMessageID: "msg_ask", text: JSON.stringify({ ok: true }) });
           publish("session.execution.succeeded", { sessionID: sid });
         } else {
           publish("session.text.ended", { sessionID: sid, assistantMessageID: "msg_4", text: "ok" });
@@ -378,4 +397,92 @@ test("opencode forwards image and file PromptAttachments as files on start, send
   expect(prompts[1]?.body?.["files"]).toEqual([
     { uri: "data:image/png;base64,iVBORw==", source: { type: "inline" }, name: "shot.png" },
   ]);
+});
+
+test("opencode ask() forwards prompt.attachments and refuses unsupported artifact sources (P1-3)", async () => {
+  const c = makeControl();
+  const { session } = await c.start({ prompt: promptFromText(""), cwd: dir });
+  const image: PromptAttachment = { kind: "image", source: { base64: "iVBORw==", mime: "image/png" }, name: "ask.png" };
+  const artifact: PromptAttachment = {
+    kind: "file",
+    source: { artifact: { digest: `sha256:${"d".repeat(64)}`, size: 4, type: "text/plain" } },
+  };
+  await expect(
+    c.ask(session, { prompt: { sections: [{ id: "p", tier: "volatile", text: "bad" }], attachments: [artifact] }, schema: z.object({ ok: z.boolean() }) }),
+  ).rejects.toBeInstanceOf(Unsupported);
+
+  const answer = await c.ask(session, {
+    prompt: { sections: [{ id: "p", tier: "volatile", text: "classify image" }], attachments: [image] },
+    schema: z.object({ ok: z.boolean() }),
+  });
+  expect(answer.value).toEqual({ ok: true });
+
+  const prompts = (await readRequests()).filter((r) => r.method === "POST" && r.path === `/api/session/${session.native}/prompt`);
+  expect(prompts.at(-1)?.body?.["files"]).toEqual([
+    { uri: "data:image/png;base64,iVBORw==", source: { type: "inline" }, name: "ask.png" },
+  ]);
+});
+
+test("opencode carriedHub never leaks on mid-resume throw and receives early subscribe events (P0-4)", async () => {
+  const c = makeControl();
+  const { session } = await c.start({ prompt: promptFromText(""), cwd: dir });
+
+  // 1. Invalid attachment during server-changing resume throws before detaching hub or killing held server.
+  const badArtifact: PromptAttachment = {
+    kind: "file",
+    source: { artifact: { digest: `sha256:${"e".repeat(64)}`, size: 4, type: "text/plain" } },
+  };
+  await expect(
+    c.resume(session, {
+      cwd: dir,
+      servers: [{ name: "srv", command: "true", args: [], env: {} }],
+      prompt: { sections: [{ id: "p", tier: "volatile", text: "x" }], attachments: [badArtifact] },
+    }),
+  ).rejects.toBeInstanceOf(Unsupported);
+  expect(await c.state(session)).toBe("idle");
+
+  // 2. Server-changing resume installs carriedHub before subscribe() so early SSE events are not dropped.
+  const watched: LifeEvent[] = [];
+  const watching = (async () => {
+    for await (const event of c.life(session)) {
+      watched.push(event);
+    }
+  })();
+  await c.resume(session, {
+    cwd: dir,
+    servers: [{ name: "srv-early", command: "true", args: [], env: {} }],
+    env: { FAKE_DIR: dir, FAKE_EARLY_EVENT: "1" },
+  });
+  // Wait briefly for the early SSE event delivered during subscribe() to be observed.
+  await new Promise((r) => setTimeout(r, 30));
+  expect(watched.some((e) => e.kind === "compacted" && e.summary === "early-on-subscribe")).toBe(true);
+
+  // 3. Mid-resume failure after detachHub closes carriedHub so the active life() loop ends cleanly.
+  await expect(
+    c.resume(session, {
+      cwd: dir,
+      servers: [{ name: "srv-fail", command: "true", args: [], env: {} }],
+      env: { FAKE_DIR: dir, FAKE_FAIL_RESUME: "1" },
+    }),
+  ).rejects.toBeInstanceOf(Unavailable);
+  // If carriedHub leaked open, awaiting watching would hang forever.
+  await Promise.race([
+    watching,
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error("carriedHub leaked open")), 2000)),
+  ]);
+});
+
+test("opencode listModels caches and coalesces concurrent ephemeral spawns (P1-7)", async () => {
+  const c = makeControl();
+  const [m1, m2, m3] = await Promise.all([c.listModels!(), c.listModels!(), c.listModels!()]);
+  const m4 = await c.listModels!();
+
+  expect(m1).toHaveLength(1);
+  expect(m2).toEqual(m1);
+  expect(m3).toEqual(m1);
+  expect(m4).toEqual(m1);
+
+  const spawnsRaw = await readFile(join(dir, "spawns.log"), "utf8");
+  const spawns = spawnsRaw.trim().split("\n").filter(Boolean);
+  expect(spawns).toHaveLength(1);
 });

@@ -7,15 +7,17 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
   LifeEventSchema,
   TurnUsageSchema,
+  Unavailable,
   Unsupported,
   harnessId,
   promptFromText,
+  sessionId,
   type LifeEvent,
   type PromptAttachment,
 } from "@niwa-labs/harness";
@@ -294,5 +296,61 @@ describe("Wave 3B grok wiring", () => {
 
     const sessions = (await readLog("session.log")) as Array<{ method: string; meta?: { reasoningEffort?: string } }>;
     expect(sessions.find((s) => s.method === "session/resume")?.meta?.reasoningEffort).toBe("low");
+  });
+
+  test("hardens local image reads against symlinks to non-images, non-regular files, and >20 MiB files (P0-1)", async () => {
+    const { control: ctrl } = await startFakeGrok();
+    const secretPath = join(dir, "secret.txt");
+    const leakPng = join(dir, "leak.png");
+    await writeFile(secretPath, "secret-data");
+    await symlink(secretPath, leakPng);
+    const subDir = join(dir, "dir.png");
+    await mkdir(subDir);
+    const hugePng = join(dir, "huge.png");
+    await writeFile(hugePng, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    await truncate(hugePng, 20 * 1024 * 1024 + 1);
+
+    for (const badPath of [leakPng, subDir, "/dev/zero", hugePng]) {
+      await expect(
+        ctrl.start({ prompt: { sections: [], attachments: [{ kind: "image", source: { path: badPath } }] }, cwd: dir }),
+      ).rejects.toBeInstanceOf(Unsupported);
+    }
+  });
+
+  test("rejects ../../ path traversal in findPersistedCwd, validates warm systemAppend, and forgets drained closed sessions (P1-6, P2-3)", async () => {
+    const { control: ctrl } = await startFakeGrok();
+
+    // Create a decoy summary.json outside $GROK_HOME/sessions/<cwdDir>/ that ../../escape would hit.
+    const home = join(dir, "home");
+    const cwdBucket = join(home, "sessions", encodeURIComponent(dir));
+    const decoyDir = join(home, "escape");
+    await mkdir(cwdBucket, { recursive: true });
+    await mkdir(decoyDir, { recursive: true });
+    await writeFile(join(decoyDir, "summary.json"), JSON.stringify({ info: { id: "escape", cwd: dir } }));
+
+    for (const badNative of ["../../escape", "../escape", "a/b", "a\\b", "bad\0id", ".."]) {
+      await expect(ctrl.resume(sessionId(harnessId("grok-wave3"), badNative))).rejects.toBeInstanceOf(Unavailable);
+    }
+
+    // Warm resume allows omitted or unchanged systemAppend, refuses mutated systemAppend.
+    const { session } = await ctrl.start({
+      prompt: promptFromText(""),
+      cwd: dir,
+      systemAppend: "KEEP_BRIEF",
+    });
+    await ctrl.resume(session, {});
+    await ctrl.resume(session, { systemAppend: "KEEP_BRIEF" });
+    await expect(ctrl.resume(session, { systemAppend: "CHANGED" })).rejects.toBeInstanceOf(Unsupported);
+    await expect(ctrl.resume(session, { systemAppend: "" })).rejects.toBeInstanceOf(Unsupported);
+
+    // Cold resume refuses non-empty systemAppend, and closed session is removed cleanly after close/drain.
+    await ctrl.close(session);
+    await expect(ctrl.resume(session, { cwd: dir, systemAppend: "KEEP_BRIEF" })).rejects.toBeInstanceOf(Unsupported);
+    const drain = async () => {
+      for await (const _ of ctrl.life(session)) {
+        // should reject immediately because closed session was forgotten
+      }
+    };
+    await expect(drain()).rejects.toBeInstanceOf(Unavailable);
   });
 });

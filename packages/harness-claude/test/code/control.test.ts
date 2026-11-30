@@ -63,6 +63,8 @@ async function fakeAgent(options: {
   runs?: string;
   /** Optional ACP `usage_update` notification emitted before the prompt result. */
   usageUpdate?: { size: number; used: number; cost?: { amount: number; currency: string } | null };
+  /** Optional per-turn ACP `usage_update` sequence (indexed by 0-based turn number). */
+  usageUpdates?: Array<{ size: number; used: number; cost?: { amount: number; currency: string } | null }>;
   /** Optional ACP `PromptResponse.usage` attached to the `session/prompt` response. */
   promptUsage?: {
     inputTokens: number;
@@ -132,7 +134,8 @@ async function drain() {
     }
     const stopReason = ${JSON.stringify(options.stopReason ?? "end_turn")};
     out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "fake-session", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: ${options.word === true} ? JSON.stringify({ word: "ok" }) : "ok" } } } });
-    const usageUpdate = ${JSON.stringify(options.usageUpdate ?? null)};
+    const usageUpdates = ${JSON.stringify(options.usageUpdates ?? null)};
+    const usageUpdate = usageUpdates !== null ? (usageUpdates[turn - 1] ?? null) : ${JSON.stringify(options.usageUpdate ?? null)};
     if (usageUpdate !== null) {
       out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "fake-session", update: { sessionUpdate: "usage_update", ...usageUpdate } } });
     }
@@ -1591,4 +1594,45 @@ test("ACP cold resume honors ResumeOptions.effort and delivers image attachments
     .split("\n")
     .map((line) => JSON.parse(line) as Record<string, unknown>);
   expect(sessions.at(-1)?.["_meta"]).toEqual({ claudeCode: { options: { extraArgs: { effort: "max" } } } });
+});
+
+test("ACP emits per-turn costUsd deltas across multi-turn cumulative usage_update costs (P0-2)", async () => {
+  control = claudeCodeControl({
+    harness: "fake",
+    command: [await fakeAgent({
+      turnMs: 0,
+      runs: "claude-sonnet-4-6",
+      usageUpdates: [
+        { size: 200_000, used: 1000, cost: { amount: 0.10, currency: "USD" } },
+        { size: 200_000, used: 2500, cost: { amount: 0.25, currency: "USD" } },
+        { size: 200_000, used: 4500, cost: { amount: 0.45, currency: "USD" } },
+        // Counter reset below previous cumulative cost should emit current as delta.
+        { size: 200_000, used: 500, cost: { amount: 0.05, currency: "USD" } },
+      ],
+      promptUsage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
+    })],
+  });
+
+  const { session } = await control.start({ prompt: promptFromText("t1") });
+  const t1 = await collect(control.life(session), (seen) => kinds(seen).includes("turn-ended:1"));
+  const t2p = collect(control.life(session), (seen) => kinds(seen).includes("turn-ended:2"));
+  await control.send(session, "t2");
+  const t2 = await t2p;
+  const t3p = collect(control.life(session), (seen) => kinds(seen).includes("turn-ended:3"));
+  await control.send(session, "t3");
+  const t3 = await t3p;
+  const t4p = collect(control.life(session), (seen) => kinds(seen).includes("turn-ended:4"));
+  await control.send(session, "t4");
+  const t4 = await t4p;
+
+  const costs = [t1, t2, t3, t4].map((events) => {
+    const end = events.find((e) => e.kind === "turn-ended");
+    return end && end.kind === "turn-ended" ? { scope: end.usage?.scope, costUsd: end.usage?.costUsd } : undefined;
+  });
+  expect(costs).toEqual([
+    { scope: "turn", costUsd: 0.10 },
+    { scope: "turn", costUsd: 0.15 },
+    { scope: "turn", costUsd: 0.20 },
+    { scope: "turn", costUsd: 0.05 },
+  ]);
 });

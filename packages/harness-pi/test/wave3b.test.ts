@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
@@ -312,4 +312,35 @@ test("pi forwards image PromptAttachments on start, send, and resume, and refuse
   ]);
   expect(prompts[1]?.["images"]).toEqual([{ type: "image", data: "AAAA", mimeType: "image/jpeg" }]);
   expect(prompts[2]?.["images"]).toEqual([{ type: "image", data: pngBytes.toString("base64"), mimeType: "image/png" }]);
+});
+
+test("pi hardens local image reads against non-images, symlinks, non-regular files, and >20 MiB files (P0-1)", async () => {
+  const pi = side();
+  const secretPath = join(dir, "secret.txt");
+  const leakPng = join(dir, "leak.png");
+  await writeFile(secretPath, "root:x:0:0:root:/root:/bin/sh\n");
+  await symlink(secretPath, leakPng);
+  const subDir = join(dir, "dir.png");
+  await mkdir(subDir);
+  const hugePng = join(dir, "huge.png");
+  await writeFile(hugePng, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  await truncate(hugePng, 20 * 1024 * 1024 + 1);
+
+  for (const badPath of [secretPath, leakPng, subDir, "/dev/zero", hugePng]) {
+    await expect(
+      pi.start({ prompt: { sections: [], attachments: [{ kind: "image", source: { path: badPath } }] } }),
+    ).rejects.toBeInstanceOf(Unsupported);
+  }
+});
+
+test("pi listModels caches and coalesces concurrent ephemeral spawns (P1-7)", async () => {
+  const pi = side({ model: "bifrost/minimax/MiniMax-M3.1-Flash" });
+  const [m1, m2, m3] = await Promise.all([pi.listModels(), pi.listModels(), pi.listModels()]);
+  const m4 = await pi.listModels();
+
+  expect(m1).toHaveLength(2);
+  expect(m2).toEqual(m1);
+  expect(m3).toEqual(m1);
+  expect(m4).toEqual(m1);
+  expect(await readLog("spawns.log")).toHaveLength(1);
 });

@@ -425,6 +425,9 @@ class LiveSession {
   /** Latest ACP `usage_update` notification received during the active turn. */
   turnUsageUpdate?: Acp.UsageUpdate;
 
+  /** Last cumulative USD cost reported by ACP `usage_update` on this session, for per-turn deltas. */
+  prevCumulativeCostUsd?: number;
+
   /** Per-turn SDK usage forwarded by the adapter before the prompt completes/rejects. */
   pendingUsage?: TurnUsage;
 
@@ -1807,7 +1810,18 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
     const outcome = turnOutcomeOf(answered, forwarded);
     const diagnostic = answered.ok ? undefined : promptAccessFailure(answered);
     const failure = outcome === "failed" ? turnFailureOf(answered, forwarded, diagnostic) : undefined;
-    const usage = acpTurnUsage(answered, turnUsageUpdate, pendingUsage, session.model, outcome !== "completed");
+    const usage = acpTurnUsage(
+      answered,
+      turnUsageUpdate,
+      pendingUsage,
+      session.model,
+      outcome !== "completed",
+      session.prevCumulativeCostUsd,
+    );
+    const cumulativeCostUsd = acpCumulativeCostUsd(turnUsageUpdate);
+    if (cumulativeCostUsd !== undefined) {
+      session.prevCumulativeCostUsd = cumulativeCostUsd;
+    }
     session.emit({
       kind: "turn-ended", turn, at: Date.now(), outcome,
       ...(diagnostic === undefined ? { answer: text } : { diagnostic }),
@@ -1844,6 +1858,19 @@ export function claudeAcpControl(options: ClaudeAcpControlOptions): ClaudeAcpSes
   }
 }
 
+function acpCumulativeCostUsd(usageUpdate: Acp.UsageUpdate | undefined): number | undefined {
+  return usageUpdate?.cost != null &&
+    usageUpdate.cost.currency.toUpperCase() === "USD" &&
+    Number.isFinite(usageUpdate.cost.amount) &&
+    usageUpdate.cost.amount >= 0
+    ? usageUpdate.cost.amount
+    : undefined;
+}
+
+function roundUsd(value: number): number {
+  return Math.round(value * 1_000_000_000) / 1_000_000_000;
+}
+
 /** Extract `TurnUsage` from ACP `PromptResponse.usage`, `usage_update`, or forwarded SDK usage. */
 function acpTurnUsage(
   answered: RpcOutcome,
@@ -1851,15 +1878,18 @@ function acpTurnUsage(
   forwardedUsage: TurnUsage | undefined,
   model: ModelName | undefined,
   incomplete: boolean,
+  prevCumulativeCostUsd?: number,
 ): TurnUsage | undefined {
   const contextWindow = usageUpdate !== undefined && usageUpdate.size > 0 ? usageUpdate.size : undefined;
-  const costUsd =
-    usageUpdate?.cost != null &&
-    usageUpdate.cost.currency.toUpperCase() === "USD" &&
-    Number.isFinite(usageUpdate.cost.amount) &&
-    usageUpdate.cost.amount >= 0
-      ? usageUpdate.cost.amount
-      : undefined;
+  const cumulativeCostUsd = acpCumulativeCostUsd(usageUpdate);
+  const turnCostUsd =
+    cumulativeCostUsd === undefined
+      ? undefined
+      : prevCumulativeCostUsd === undefined
+        ? cumulativeCostUsd
+        : cumulativeCostUsd >= prevCumulativeCostUsd
+          ? roundUsd(cumulativeCostUsd - prevCumulativeCostUsd)
+          : cumulativeCostUsd;
 
   if (answered.ok && typeof answered.result === "object" && answered.result !== null) {
     const rawUsage = (answered.result as Record<string, unknown>)["usage"];
@@ -1874,7 +1904,7 @@ function acpTurnUsage(
         ...(u.thoughtTokens != null ? { thought: u.thoughtTokens } : {}),
         total: u.totalTokens,
         ...(contextWindow === undefined ? {} : { contextWindow }),
-        ...(costUsd === undefined ? {} : { costUsd }),
+        ...(turnCostUsd === undefined ? {} : { costUsd: turnCostUsd }),
         ...(model === undefined ? {} : { model }),
         ...(incomplete ? { incomplete: true } : {}),
         scope: "turn",
@@ -1896,7 +1926,7 @@ function acpTurnUsage(
       output: 0,
       total: usageUpdate.used,
       ...(contextWindow === undefined ? {} : { contextWindow }),
-      ...(costUsd === undefined ? {} : { costUsd }),
+      ...(cumulativeCostUsd === undefined ? {} : { costUsd: cumulativeCostUsd }),
       ...(model === undefined ? {} : { model }),
       incomplete: true,
       scope: "cumulative",

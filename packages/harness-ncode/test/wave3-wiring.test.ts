@@ -8,7 +8,7 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
@@ -426,5 +426,24 @@ describe("Wave 3B ncode wiring", () => {
       { type: "text", text: "resumed" },
       { type: "image", data: "aW1hZ2UtZGF0YQ==", mimeType: "image/jpeg" },
     ]);
+  });
+
+  test("hardens local image reads against symlinks to non-images, non-regular files, and >20 MiB files (P0-1)", async () => {
+    const { control: ctrl } = await startFakeNcode();
+    const secretPath = join(dir, "secret.txt");
+    const leakPng = join(dir, "leak.png");
+    await writeFile(secretPath, "not-an-image");
+    await symlink(secretPath, leakPng);
+    const subDir = join(dir, "dir.png");
+    await mkdir(subDir);
+    const hugePng = join(dir, "huge.png");
+    await writeFile(hugePng, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    await truncate(hugePng, 20 * 1024 * 1024 + 1);
+
+    for (const badPath of [leakPng, subDir, "/dev/zero", hugePng]) {
+      await expect(
+        ctrl.start({ prompt: { sections: [], attachments: [{ kind: "image", source: { path: badPath } }] }, cwd: dir }),
+      ).rejects.toBeInstanceOf(Unsupported);
+    }
   });
 });

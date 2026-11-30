@@ -6,7 +6,7 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
@@ -136,7 +136,30 @@ for await (const chunk of Bun.stdin.stream()) {
           update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok:" + text } },
         },
       });
-      if (text === "usage-update-only") {
+      if (text.startsWith("cost-turn:")) {
+        const amount = Number(text.slice("cost-turn:".length));
+        send({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: {
+            sessionId: SESSION_ID,
+            update: {
+              sessionUpdate: "usage_update",
+              used: 2048,
+              size: 131072,
+              cost: { amount, currency: "USD" },
+            },
+          },
+        });
+        send({
+          jsonrpc: "2.0",
+          id: msg.id,
+          result: {
+            stopReason: "end_turn",
+            usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 },
+          },
+        });
+      } else if (text === "usage-update-only") {
         send({
           jsonrpc: "2.0",
           method: "session/update",
@@ -315,5 +338,53 @@ describe("Wave 3B deepseek wiring", () => {
       { type: "text", text: "inspect" },
       { type: "image", data: jpgBytes.toString("base64"), mimeType: "image/jpeg" },
     ]);
+  });
+
+  test("emits per-turn costUsd deltas across multi-turn cumulative usage_update costs (P0-2)", async () => {
+    // Unit-level check for extractTurnUsage delta + reset semantics
+    const r = { usage: { inputTokens: 100, outputTokens: 50, totalTokens: 150 } };
+    expect(extractTurnUsage(r, { size: 131072, costUsd: 0.10 }, "deepseek-v4-pro", undefined)?.costUsd).toBe(0.10);
+    expect(extractTurnUsage(r, { size: 131072, costUsd: 0.25 }, "deepseek-v4-pro", 0.10)?.costUsd).toBe(0.15);
+    expect(extractTurnUsage(r, { size: 131072, costUsd: 0.45 }, "deepseek-v4-pro", 0.25)?.costUsd).toBe(0.20);
+    expect(extractTurnUsage(r, { size: 131072, costUsd: 0.05 }, "deepseek-v4-pro", 0.45)?.costUsd).toBe(0.05);
+
+    // End-to-end multi-turn session delta check
+    const { control: ctrl } = await startFakeDeepSeek();
+    const { session } = await ctrl.start({ prompt: promptFromText(""), cwd: dir });
+
+    const costs: Array<{ scope: string | undefined; costUsd: number | undefined }> = [];
+    for (const amount of [0.10, 0.25, 0.45, 0.05]) {
+      const wait = collectTurnEvents(ctrl.life(session));
+      await ctrl.send(session, `cost-turn:${amount}`);
+      const end = (await wait).find((e) => e.kind === "turn-ended");
+      if (end?.kind === "turn-ended") {
+        costs.push({ scope: end.usage?.scope, costUsd: end.usage?.costUsd });
+      }
+    }
+    expect(costs).toEqual([
+      { scope: "turn", costUsd: 0.10 },
+      { scope: "turn", costUsd: 0.15 },
+      { scope: "turn", costUsd: 0.20 },
+      { scope: "turn", costUsd: 0.05 },
+    ]);
+  });
+
+  test("hardens local image reads against symlinks to non-images, non-regular files, and >20 MiB files (P0-1)", async () => {
+    const { control: ctrl } = await startFakeDeepSeek();
+    const secretPath = join(dir, "secret.txt");
+    const leakPng = join(dir, "leak.png");
+    await writeFile(secretPath, "not-an-image");
+    await symlink(secretPath, leakPng);
+    const subDir = join(dir, "dir.png");
+    await mkdir(subDir);
+    const hugePng = join(dir, "huge.png");
+    await writeFile(hugePng, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+    await truncate(hugePng, 20 * 1024 * 1024 + 1);
+
+    for (const badPath of [leakPng, subDir, "/dev/zero", hugePng]) {
+      await expect(
+        ctrl.start({ prompt: { sections: [], attachments: [{ kind: "image", source: { path: badPath } }] }, cwd: dir }),
+      ).rejects.toBeInstanceOf(Unsupported);
+    }
   });
 });

@@ -21,8 +21,7 @@
 
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { extname } from "node:path";
+import { open, stat } from "node:fs/promises";
 import { z } from "zod";
 
 import { assertNever, NotSent, timestamp } from "@niwa-labs/core";
@@ -172,25 +171,86 @@ export const NCODE_LAUNCH: LaunchCapabilities = {
 /** Multimodal prompt/send attachments Ncode ACP supports (`image` via ACP `ImageContent` blocks). */
 export const NCODE_ATTACHMENTS: AttachmentCapabilities = { image: true, file: false };
 
-const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".gif": "image/gif",
-  ".webp": "image/webp",
-  ".bmp": "image/bmp",
-  ".svg": "image/svg+xml",
-  ".avif": "image/avif",
-  ".heic": "image/heic",
-  ".heif": "image/heif",
-};
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+type SniffedImageMime = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
 
-function sniffImageMime(bytes: Uint8Array): string | undefined {
-  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+function sniffImageMime(bytes: Uint8Array): SniffedImageMime | undefined {
+  if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
   if (bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return "image/gif";
   if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return "image/webp";
   return undefined;
+}
+
+async function readBoundedImageFile(
+  harness: SessionId["harness"],
+  ability: "start" | "resume" | "send",
+  filePath: string,
+): Promise<{ readonly bytes: Buffer; readonly mime: SniffedImageMime }> {
+  const readError = (reason: string): Error => {
+    const detail = `could not read image attachment "${filePath}": ${reason}`;
+    return ability === "send"
+      ? new InputNotSent(harness, "send", detail)
+      : new Unavailable(harness, "control", ability, detail);
+  };
+  let preStat;
+  try {
+    preStat = await stat(filePath);
+  } catch (error) {
+    throw readError(error instanceof Error ? error.message : String(error));
+  }
+  if (!preStat.isFile()) {
+    throw new Unsupported(harness, "control", ability, `image attachment "${filePath}" is not a regular file`);
+  }
+  if (preStat.size > MAX_IMAGE_BYTES) {
+    throw new Unsupported(harness, "control", ability, `image attachment "${filePath}" exceeds the ${MAX_IMAGE_BYTES} byte limit`);
+  }
+  let handle;
+  try {
+    handle = await open(filePath, "r");
+  } catch (error) {
+    throw readError(error instanceof Error ? error.message : String(error));
+  }
+  let bytes: Buffer;
+  try {
+    const fstat = await handle.stat();
+    if (!fstat.isFile()) {
+      throw new Unsupported(harness, "control", ability, `image attachment "${filePath}" is not a regular file`);
+    }
+    if (fstat.size > MAX_IMAGE_BYTES) {
+      throw new Unsupported(harness, "control", ability, `image attachment "${filePath}" exceeds the ${MAX_IMAGE_BYTES} byte limit`);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.min(64 * 1024, Math.max(4096, fstat.size || 4096));
+    while (true) {
+      const remaining = MAX_IMAGE_BYTES + 1 - total;
+      const buf = Buffer.allocUnsafe(Math.min(chunkSize, remaining));
+      const { bytesRead } = await handle.read(buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > MAX_IMAGE_BYTES) {
+        throw new Unsupported(harness, "control", ability, `image attachment "${filePath}" exceeds the ${MAX_IMAGE_BYTES} byte limit`);
+      }
+      chunks.push(buf.subarray(0, bytesRead));
+    }
+    bytes = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
+  } catch (error) {
+    if (error instanceof Unsupported) throw error;
+    throw readError(error instanceof Error ? error.message : String(error));
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+  const mime = sniffImageMime(bytes);
+  if (mime === undefined) {
+    throw new Unsupported(
+      harness,
+      "control",
+      ability,
+      `image attachment "${filePath}" is not a recognized image (expected PNG, JPEG, GIF, or WebP magic bytes)`,
+    );
+  }
+  return { bytes, mime };
 }
 
 function buildPromptBlocks(
@@ -1031,20 +1091,8 @@ export function ncodeControl(options: NcodeControlOptions): NcodeSessionControl 
         continue;
       }
       if ("path" in source) {
-        let bytes: Buffer;
-        try {
-          bytes = await readFile(source.path);
-        } catch (error) {
-          const reason = error instanceof Error ? error.message : String(error);
-          throw ability === "send"
-            ? new InputNotSent(harnessId, "send", `could not read image attachment "${source.path}": ${reason}`)
-            : unavailable(ability, `could not read image attachment "${source.path}": ${reason}`);
-        }
-        const mimeType = IMAGE_MIME_BY_EXT[extname(source.path).toLowerCase()] ?? sniffImageMime(bytes);
-        if (mimeType === undefined) {
-          throw new Unsupported(harnessId, "control", ability, `unsupported image media type for "${source.path}"`);
-        }
-        blocks.push({ type: "image", data: bytes.toString("base64"), mimeType });
+        const { bytes, mime } = await readBoundedImageFile(harnessId, ability, source.path);
+        blocks.push({ type: "image", data: bytes.toString("base64"), mimeType: mime });
         continue;
       }
       throw new Unsupported(harnessId, "control", ability, "artifact attachment sources are not supported directly by Ncode");

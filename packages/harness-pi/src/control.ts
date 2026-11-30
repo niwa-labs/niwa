@@ -44,9 +44,9 @@
  */
 
 import { existsSync } from "node:fs";
-import { readdir, readFile, realpath, stat } from "node:fs/promises";
+import { open, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { extname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { assertNever, OptionIdSchema, pickedOptions } from "@niwa-labs/core";
@@ -306,18 +306,10 @@ export const PI_CONTROL_CAPABILITIES = {
 const PI_ATTACHMENTS = { image: true, file: false } as const;
 type PiImageContent = z.output<typeof ImageContentSchema>;
 
-const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".gif": "image/gif",
-  ".webp": "image/webp",
-  ".svg": "image/svg+xml",
-  ".bmp": "image/bmp",
-  ".avif": "image/avif",
-};
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+type SniffedImageMime = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
 
-function inferImageMime(path: string, bytes: Buffer): string {
+function sniffImageMime(bytes: Uint8Array): SniffedImageMime | undefined {
   if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
   if (bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return "image/gif";
@@ -334,7 +326,77 @@ function inferImageMime(path: string, bytes: Buffer): string {
   ) {
     return "image/webp";
   }
-  return IMAGE_MIME_BY_EXT[extname(path).toLowerCase()] ?? "image/png";
+  return undefined;
+}
+
+async function readBoundedImageFile(
+  harness: HarnessId,
+  ability: "start" | "resume" | "send",
+  filePath: string,
+  displayPath: string,
+): Promise<{ readonly bytes: Buffer; readonly mime: SniffedImageMime }> {
+  const readError = (reason: string): Error => {
+    const detail = `could not read image attachment "${displayPath}": ${reason}`;
+    return ability === "send" ? new InputNotSent(harness, "send", detail) : new Unavailable(harness, "control", ability, detail);
+  };
+  let preStat;
+  try {
+    preStat = await stat(filePath);
+  } catch (error) {
+    throw readError(error instanceof Error ? error.message : String(error));
+  }
+  if (!preStat.isFile()) {
+    throw new Unsupported(harness, "control", ability, `image attachment "${displayPath}" is not a regular file`);
+  }
+  if (preStat.size > MAX_IMAGE_BYTES) {
+    throw new Unsupported(harness, "control", ability, `image attachment "${displayPath}" exceeds the ${MAX_IMAGE_BYTES} byte limit`);
+  }
+  let handle;
+  try {
+    handle = await open(filePath, "r");
+  } catch (error) {
+    throw readError(error instanceof Error ? error.message : String(error));
+  }
+  let bytes: Buffer;
+  try {
+    const fstat = await handle.stat();
+    if (!fstat.isFile()) {
+      throw new Unsupported(harness, "control", ability, `image attachment "${displayPath}" is not a regular file`);
+    }
+    if (fstat.size > MAX_IMAGE_BYTES) {
+      throw new Unsupported(harness, "control", ability, `image attachment "${displayPath}" exceeds the ${MAX_IMAGE_BYTES} byte limit`);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.min(64 * 1024, Math.max(4096, fstat.size || 4096));
+    while (true) {
+      const remaining = MAX_IMAGE_BYTES + 1 - total;
+      const buf = Buffer.allocUnsafe(Math.min(chunkSize, remaining));
+      const { bytesRead } = await handle.read(buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > MAX_IMAGE_BYTES) {
+        throw new Unsupported(harness, "control", ability, `image attachment "${displayPath}" exceeds the ${MAX_IMAGE_BYTES} byte limit`);
+      }
+      chunks.push(buf.subarray(0, bytesRead));
+    }
+    bytes = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
+  } catch (error) {
+    if (error instanceof Unsupported) throw error;
+    throw readError(error instanceof Error ? error.message : String(error));
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+  const mime = sniffImageMime(bytes);
+  if (mime === undefined) {
+    throw new Unsupported(
+      harness,
+      "control",
+      ability,
+      `image attachment "${displayPath}" is not a recognized image (expected PNG, JPEG, GIF, or WebP magic bytes)`,
+    );
+  }
+  return { bytes, mime };
 }
 
 function validatePiAttachments(
@@ -364,18 +426,12 @@ async function resolvePiImages(
       images.push(ImageContentSchema.parse({ type: "image", data: attachment.source.base64, mimeType: attachment.source.mime }));
     } else if ("path" in attachment.source) {
       const target = resolve(cwd, attachment.source.path);
-      let bytes: Buffer;
-      try {
-        bytes = await readFile(target);
-      } catch (error) {
-        const detail = `could not read image attachment "${attachment.source.path}": ${error instanceof Error ? error.message : String(error)}`;
-        throw ability === "send" ? new InputNotSent(harness, "send", detail) : new Unavailable(harness, "control", ability, detail);
-      }
+      const { bytes, mime } = await readBoundedImageFile(harness, ability, target, attachment.source.path);
       images.push(
         ImageContentSchema.parse({
           type: "image",
           data: bytes.toString("base64"),
-          mimeType: inferImageMime(target, bytes),
+          mimeType: mime,
         }),
       );
     }
@@ -898,6 +954,9 @@ export class PiControl implements PiSessionControl {
   readonly #spawning = new Set<Promise<unknown>>();
   /** The last open of each session id: opens of one id run one after another. */
   readonly #exclusiveWork = new Map<string | LiveSession, Promise<void>>();
+  static readonly #MODELS_CACHE_TTL_MS = 60_000;
+  #cachedModels: { readonly models: readonly HarnessModel[]; readonly expiresAt: number } | undefined;
+  #inflightModels: Promise<readonly HarnessModel[]> | undefined;
   #disposed = false;
 
   constructor(options: PiControlOptions) {
@@ -1257,24 +1316,44 @@ export class PiControl implements PiSessionControl {
     if (this.#disposed) {
       throw new Unavailable(this.#harness, "control", "listModels", "the control side is disposed");
     }
-    const live = [...this.#sessions.values()].find((session) => !session.ended && !session.stopping);
-    if (live !== undefined) {
-      const response = await this.#call(live, "get_available_models");
-      if (response.command !== "get_available_models") {
-        throw new Unavailable(this.#harness, "control", "listModels", `pi answered "${response.command}"`);
-      }
-      return mapPiModels(response.data.models, this.#options.model ?? live.currentModel);
+    if (this.#cachedModels !== undefined && Date.now() < this.#cachedModels.expiresAt) {
+      return this.#cachedModels.models;
     }
-    const cwd = resolve(this.#options.cwd ?? process.cwd());
-    const ephemeral = await this.#spawnEphemeral(cwd);
-    try {
-      const response = await this.#call(ephemeral, "get_available_models");
-      if (response.command !== "get_available_models") {
-        throw new Unavailable(this.#harness, "control", "listModels", `pi answered "${response.command}"`);
+    if (this.#inflightModels !== undefined) {
+      return this.#inflightModels;
+    }
+    const request = (async (): Promise<readonly HarnessModel[]> => {
+      const live = [...this.#sessions.values()].find((session) => !session.ended && !session.stopping);
+      let models: readonly HarnessModel[];
+      if (live !== undefined) {
+        const response = await this.#call(live, "get_available_models");
+        if (response.command !== "get_available_models") {
+          throw new Unavailable(this.#harness, "control", "listModels", `pi answered "${response.command}"`);
+        }
+        models = mapPiModels(response.data.models, this.#options.model ?? live.currentModel);
+      } else {
+        const cwd = resolve(this.#options.cwd ?? process.cwd());
+        const ephemeral = await this.#spawnEphemeral(cwd);
+        try {
+          const response = await this.#call(ephemeral, "get_available_models");
+          if (response.command !== "get_available_models") {
+            throw new Unavailable(this.#harness, "control", "listModels", `pi answered "${response.command}"`);
+          }
+          models = mapPiModels(response.data.models, this.#options.model ?? ephemeral.currentModel);
+        } finally {
+          await this.#stopSession(ephemeral);
+        }
       }
-      return mapPiModels(response.data.models, this.#options.model ?? ephemeral.currentModel);
+      if (!this.#disposed) {
+        this.#cachedModels = { models, expiresAt: Date.now() + PiControl.#MODELS_CACHE_TTL_MS };
+      }
+      return models;
+    })();
+    this.#inflightModels = request;
+    try {
+      return await request;
     } finally {
-      await this.#stopSession(ephemeral);
+      if (this.#inflightModels === request) this.#inflightModels = undefined;
     }
   }
 
@@ -1292,6 +1371,8 @@ export class PiControl implements PiSessionControl {
 
   async dispose(): Promise<void> {
     this.#disposed = true;
+    this.#cachedModels = undefined;
+    this.#inflightModels = undefined;
     this.#sessions.clear();
     this.#systemAppends.clear();
     // A process that is still being started stops itself the moment it is returned, and the dispose

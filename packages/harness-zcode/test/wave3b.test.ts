@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { chmod, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { z } from "zod";
 
 import {
   LifeEventSchema,
+  Unavailable,
   Unsupported,
   promptFromText,
 } from "@niwa-labs/harness";
@@ -47,7 +49,11 @@ process.stdin.on("data", (chunk) => {
     } else if (req.method === "session/create") {
       send({ id: req.id, result: { session: { sessionId: sid, model: { providerId: "minimax", modelId: "MiniMax-M3.1-Flash" } } } });
     } else if (req.method === "session/resume") {
-      send({ id: req.id, result: { session: { sessionId: sid, model: { providerId: "minimax", modelId: "MiniMax-M3.1-Flash" } } } });
+      if (process.env.FAKE_FAIL_RESUME === "1") {
+        send({ id: req.id, error: { code: -32000, message: "simulated resume failure" } });
+      } else {
+        send({ id: req.id, result: { session: { sessionId: sid, model: { providerId: "minimax", modelId: "MiniMax-M3.1-Flash" } } } });
+      }
     } else if (req.method === "session/subscribe") {
       send({ id: req.id, result: { ok: true } });
       emit("session.created", { mode: "edit", contextWindow: 200000 });
@@ -163,6 +169,55 @@ process.stdin.on("data", (chunk) => {
           },
           toolCallCount: 0,
           duration: 20,
+          resultType: "success",
+          inputId,
+        });
+      } else if (content === "subagent-dedup") {
+        // Emit overlapping child session/event AND parent part.subagent events for the same childId.
+        emit("session.created", { mode: "edit", contextWindow: 1000 }, "child_dup_1", "turn_c1");
+        emit("turn.started", { turnNumber: 1, input: "go" }, "child_dup_1", "turn_c1");
+        emit("part.started", {
+          part: {
+            partId: "child_dup_1",
+            sessionId: sid,
+            messageId: "m1",
+            type: "subagent",
+            prompt: "review patch",
+            description: "Review",
+            agent: "reviewer",
+          },
+        });
+        emit("part.upserted", {
+          part: {
+            partId: "child_dup_1",
+            sessionId: sid,
+            messageId: "m1",
+            type: "subagent",
+            prompt: "review patch",
+            description: "Review",
+            agent: "reviewer",
+          },
+        });
+        emit("turn.completed", { response: "done", tokenCount: 10, toolCallCount: 0, duration: 5, resultType: "success" }, "child_dup_1", "turn_c1");
+        emit("session.closed", { reason: "done" }, "child_dup_1", "turn_c1");
+        emit("part.upserted", {
+          part: {
+            partId: "child_dup_1",
+            sessionId: sid,
+            messageId: "m1",
+            type: "subagent",
+            prompt: "review patch",
+            description: "Review",
+            agent: "reviewer",
+          },
+        });
+        emit("turn.completed", { response: "dedup ok", tokenCount: 10, toolCallCount: 0, duration: 5, resultType: "success", inputId });
+      } else if (content.includes("Answer with JSON only")) {
+        emit("turn.completed", {
+          response: JSON.stringify({ ok: true }),
+          tokenCount: 10,
+          toolCallCount: 0,
+          duration: 5,
           resultType: "success",
           inputId,
         });
@@ -355,4 +410,75 @@ test("zcode forwards image and file attachments on session/send and refuses arti
   // Steering a busy turn with attachments fails closed with Unsupported.
   await c.send(session, "hold-busy");
   await expect(c.send(session, "steer-img", { into: "turn", attachments: [image] })).rejects.toBeInstanceOf(Unsupported);
+});
+
+test("zcode deduplicates subagent started and finished events across child and parent streams (P1-5)", async () => {
+  const c = makeControl();
+  const { session } = await c.start({ prompt: promptFromText("subagent-dedup"), cwd: dir });
+  const events = await collectUntilTurnEnd(c, session);
+  const subagents = events.filter((e) => e.kind === "subagent" && e.childId === "child_dup_1");
+  expect(subagents.filter((e) => e.phase === "started")).toHaveLength(1);
+  expect(subagents.filter((e) => e.phase === "finished")).toHaveLength(1);
+  expect(subagents.map((e) => e.phase)).toEqual(["started", "updated", "finished"]);
+});
+
+test("zcode ask() forwards prompt.attachments and refuses unsupported artifact sources (P1-3)", async () => {
+  const c = makeControl();
+  const { session } = await c.start({ prompt: promptFromText(""), cwd: dir });
+  const image: PromptAttachment = { kind: "image", source: { base64: "iVBORw==", mime: "image/png" }, name: "ask.png" };
+  const artifact: PromptAttachment = {
+    kind: "image",
+    source: { artifact: { digest: `sha256:${"f".repeat(64)}`, size: 4, type: "image/png" } },
+  };
+  await expect(
+    c.ask(session, { prompt: { sections: [{ id: "p", tier: "volatile", text: "bad" }], attachments: [artifact] }, schema: z.object({ ok: z.boolean() }) }),
+  ).rejects.toBeInstanceOf(Unsupported);
+
+  const answer = await c.ask(session, {
+    prompt: { sections: [{ id: "p", tier: "volatile", text: "classify image" }], attachments: [image] },
+    schema: z.object({ ok: z.boolean() }),
+  });
+  expect(answer.value).toEqual({ ok: true });
+
+  const sends = await readSends();
+  expect(sends.at(-1)?.["attachments"]).toEqual([
+    { kind: "image", filename: "ask.png", dataBase64: "iVBORw==", mimeType: "image/png" },
+  ]);
+});
+
+test("zcode carriedHub never leaks when validation or replacement session/resume fails (P0-4)", async () => {
+  const c = makeControl();
+  const { session } = await c.start({ prompt: promptFromText(""), cwd: dir });
+
+  // 1. Throwing attachment validation on surface-changing resume must not kill held session or detach hub.
+  const badArtifact: PromptAttachment = {
+    kind: "file",
+    source: { artifact: { digest: `sha256:${"1".repeat(64)}`, size: 4, type: "text/plain" } },
+  };
+  await expect(
+    c.resume(session, {
+      cwd: dir,
+      servers: [{ name: "srv", command: "true", args: [], env: {} }],
+      prompt: { sections: [{ id: "p", tier: "volatile", text: "x" }], attachments: [badArtifact] },
+    }),
+  ).rejects.toBeInstanceOf(Unsupported);
+  expect(await c.state(session)).toBe("idle");
+
+  // 2. Mid-resume failure after detachHub must close carriedHub so active life() loop exits cleanly.
+  const watching = (async () => {
+    for await (const _ of c.life(session)) {
+      // waits until hub closes
+    }
+  })();
+  await expect(
+    c.resume(session, {
+      cwd: dir,
+      servers: [{ name: "srv-fail", command: "true", args: [], env: {} }],
+      env: { FAKE_DIR: dir, FAKE_FAIL_RESUME: "1" },
+    }),
+  ).rejects.toBeInstanceOf(Unavailable);
+  await Promise.race([
+    watching,
+    new Promise<never>((_, reject) => setTimeout(() => reject(new Error("carriedHub leaked open")), 2000)),
+  ]);
 });

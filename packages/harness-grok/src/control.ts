@@ -12,8 +12,8 @@
  */
 
 import { existsSync, readdirSync } from "node:fs";
-import { readFile } from "node:fs/promises";
-import { extname, join } from "node:path";
+import { open, stat } from "node:fs/promises";
+import { join } from "node:path";
 import { z } from "zod";
 
 import { AcpPermissionBridge } from "@niwa-labs/acp";
@@ -105,26 +105,88 @@ export const GROK_ATTACHMENTS: AttachmentCapabilities = { image: true, file: fal
 
 const CANCELLED_REPLY = { outcome: CANCELLED };
 const MAX_TRACKED_TOOL_CALLS = 256;
+const CLOSED_SESSION_RETAIN_MS = 5_000;
 
-const IMAGE_MIME_BY_EXT: Readonly<Record<string, string>> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".gif": "image/gif",
-  ".webp": "image/webp",
-  ".bmp": "image/bmp",
-  ".svg": "image/svg+xml",
-  ".avif": "image/avif",
-  ".heic": "image/heic",
-  ".heif": "image/heif",
-};
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+type SniffedImageMime = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
 
-function sniffImageMime(bytes: Uint8Array): string | undefined {
-  if (bytes.length >= 8 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
+function sniffImageMime(bytes: Uint8Array): SniffedImageMime | undefined {
+  if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
   if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
   if (bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return "image/gif";
   if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return "image/webp";
   return undefined;
+}
+
+async function readBoundedImageFile(
+  harness: Harness["id"],
+  ability: "start" | "resume" | "send",
+  filePath: string,
+): Promise<{ readonly bytes: Buffer; readonly mime: SniffedImageMime }> {
+  const readError = (reason: string): Error => {
+    const detail = `could not read image attachment "${filePath}": ${reason}`;
+    return ability === "send"
+      ? new InputNotSent(harness, "send", detail)
+      : new Unavailable(harness, "control", ability, detail);
+  };
+  let preStat;
+  try {
+    preStat = await stat(filePath);
+  } catch (error) {
+    throw readError(error instanceof Error ? error.message : String(error));
+  }
+  if (!preStat.isFile()) {
+    throw new Unsupported(harness, "control", ability, `image attachment "${filePath}" is not a regular file`);
+  }
+  if (preStat.size > MAX_IMAGE_BYTES) {
+    throw new Unsupported(harness, "control", ability, `image attachment "${filePath}" exceeds the ${MAX_IMAGE_BYTES} byte limit`);
+  }
+  let handle;
+  try {
+    handle = await open(filePath, "r");
+  } catch (error) {
+    throw readError(error instanceof Error ? error.message : String(error));
+  }
+  let bytes: Buffer;
+  try {
+    const fstat = await handle.stat();
+    if (!fstat.isFile()) {
+      throw new Unsupported(harness, "control", ability, `image attachment "${filePath}" is not a regular file`);
+    }
+    if (fstat.size > MAX_IMAGE_BYTES) {
+      throw new Unsupported(harness, "control", ability, `image attachment "${filePath}" exceeds the ${MAX_IMAGE_BYTES} byte limit`);
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    const chunkSize = Math.min(64 * 1024, Math.max(4096, fstat.size || 4096));
+    while (true) {
+      const remaining = MAX_IMAGE_BYTES + 1 - total;
+      const buf = Buffer.allocUnsafe(Math.min(chunkSize, remaining));
+      const { bytesRead } = await handle.read(buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > MAX_IMAGE_BYTES) {
+        throw new Unsupported(harness, "control", ability, `image attachment "${filePath}" exceeds the ${MAX_IMAGE_BYTES} byte limit`);
+      }
+      chunks.push(buf.subarray(0, bytesRead));
+    }
+    bytes = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
+  } catch (error) {
+    if (error instanceof Unsupported) throw error;
+    throw readError(error instanceof Error ? error.message : String(error));
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
+  const mime = sniffImageMime(bytes);
+  if (mime === undefined) {
+    throw new Unsupported(
+      harness,
+      "control",
+      ability,
+      `image attachment "${filePath}" is not a recognized image (expected PNG, JPEG, GIF, or WebP magic bytes)`,
+    );
+  }
+  return { bytes, mime };
 }
 
 const DATA_KEYWORDS = new Set(["enum", "const", "default", "examples"]);
@@ -339,17 +401,42 @@ export function parseAnswerJson(text: string): unknown {
   }
 }
 
+function isSafeSessionSegment(native: string): boolean {
+  return (
+    native !== "" &&
+    native !== "." &&
+    native !== ".." &&
+    !native.includes("/") &&
+    !native.includes("\\") &&
+    !native.includes("\0")
+  );
+}
+
 /** Find a session's persisted cwd from `$GROK_HOME/sessions/<cwd>/<native>/summary.json` if remembered state is absent. */
 function findPersistedCwd(home: string, native: string): string | undefined {
+  if (!isSafeSessionSegment(native)) return undefined;
   const root = join(home, "sessions");
   if (!existsSync(root)) return undefined;
   try {
     for (const cwdDir of readdirSync(root, { withFileTypes: true })) {
       if (!cwdDir.isDirectory()) continue;
-      const summaryPath = join(root, cwdDir.name, native, "summary.json");
+      const cwdPath = join(root, cwdDir.name);
+      let sessionDirs;
+      try {
+        sessionDirs = readdirSync(cwdPath, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      const matched = sessionDirs.find((entry) => entry.isDirectory() && entry.name === native);
+      if (matched === undefined) continue;
+      const summaryPath = join(cwdPath, matched.name, "summary.json");
       if (!existsSync(summaryPath)) continue;
-      const decoded = decodeURIComponent(cwdDir.name);
-      return realPlace(decoded);
+      try {
+        const decoded = decodeURIComponent(cwdDir.name);
+        return realPlace(decoded);
+      } catch {
+        return realPlace(cwdDir.name);
+      }
     }
   } catch {
     return undefined;
@@ -377,6 +464,7 @@ export function grokControl(
   };
 
   const sessions = new Map<string, Session>();
+  const closedSessionTimers = new Map<Session, ReturnType<typeof setTimeout>>();
   const remembered = new Map<string, RememberedSession>();
   const systemAppends = new SystemAppendStore();
   const launching = new Set<Promise<Session>>();
@@ -402,20 +490,8 @@ export function grokControl(
         continue;
       }
       if ("path" in source) {
-        let bytes: Buffer;
-        try {
-          bytes = await readFile(source.path);
-        } catch (error) {
-          const reason = error instanceof Error ? error.message : String(error);
-          throw ability === "send"
-            ? new InputNotSent(harness, "send", `could not read image attachment "${source.path}": ${reason}`)
-            : unavailable(ability, `could not read image attachment "${source.path}": ${reason}`);
-        }
-        const mimeType = IMAGE_MIME_BY_EXT[extname(source.path).toLowerCase()] ?? sniffImageMime(bytes);
-        if (mimeType === undefined) {
-          throw unsupported(ability, `unsupported image media type for "${source.path}"`);
-        }
-        blocks.push({ type: "image", data: bytes.toString("base64"), mimeType });
+        const { bytes, mime } = await readBoundedImageFile(harness, ability, source.path);
+        blocks.push({ type: "image", data: bytes.toString("base64"), mimeType: mime });
         continue;
       }
       throw unsupported(ability, "artifact attachment sources are not supported directly by Grok");
@@ -431,12 +507,6 @@ export function grokControl(
     if (disposed) throw unavailable(ability, "the control side is closed");
     requireTools(harness, GROK_TOOLS, plan.tools);
     requireLaunch(harness, GROK_LAUNCH, { mode: plan.mode, effort: effort ?? plan.effort });
-    if (ability === "resume" && normalizeSystemAppend(plan.systemAppend) !== undefined) {
-      throw unsupported(
-        "resume",
-        "Grok only supports native systemAppend at session start, not on resume",
-      );
-    }
     if (plan.visible?.disabledTools?.length) {
       throw unsupported(ability, "Grok cannot disable individual tools");
     }
@@ -582,12 +652,23 @@ export function grokControl(
       else await session.wire.close();
       await session.active?.done;
       session.finish();
-      if (session.hub.bufferedCount === 0) forgetClosed(session);
+      if (session.hub.bufferedCount === 0) {
+        forgetClosed(session);
+      } else {
+        const timer = setTimeout(() => forgetClosed(session), CLOSED_SESSION_RETAIN_MS);
+        timer.unref?.();
+        closedSessionTimers.set(session, timer);
+      }
     });
     return session.closing;
   }
 
   function forgetClosed(session: Session): void {
+    const timer = closedSessionTimers.get(session);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      closedSessionTimers.delete(session);
+    }
     if (sessions.get(session.wire.nativeId) === session) sessions.delete(session.wire.nativeId);
   }
 
@@ -820,6 +901,7 @@ export function grokControl(
         await plan.named?.(id);
       } catch (error) {
         await closeSession(session);
+        forgetClosed(session);
         throw error;
       }
       const text = plan.prompt.sections.map(({ text }) => text).join("\n\n");
@@ -846,8 +928,15 @@ export function grokControl(
         if (session?.closing) await session.closing;
         if (session && !session.ended) {
           if (plan.box) throw unsupported("resume", LIVE_PROCESS_REFUSAL);
+          systemAppends.assertLiveUnchanged(harness, { ...plan, nativeId: id.native });
           if (plan.reverse) session.permissions.setReverse(plan.reverse);
         } else {
+          if (normalizeSystemAppend(plan.systemAppend) !== undefined) {
+            throw unsupported(
+              "resume",
+              "Grok only supports native systemAppend at session start, not on cold resume",
+            );
+          }
           const former = remembered.get(id.native);
           const cwd =
             plan.cwd !== undefined
@@ -989,6 +1078,8 @@ export function grokControl(
 
     async dispose() {
       disposed = true;
+      for (const timer of closedSessionTimers.values()) clearTimeout(timer);
+      closedSessionTimers.clear();
       await Promise.allSettled(launching);
       await Promise.all([...sessions.values()].map((session) => closeSession(session)));
       sessions.clear();
