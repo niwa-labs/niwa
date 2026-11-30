@@ -163,6 +163,28 @@ const modelOption = () => {
   return JSON.parse(read(models));
 };
 
+const effortOption = () => {
+  if (flag("no-effort")) return undefined;
+  return {
+    id: "reasoning_effort",
+    name: "Reasoning effort",
+    category: "thought_level",
+    type: "select",
+    currentValue: "high",
+    options: [
+      { value: "off", name: "Off" },
+      { value: "low", name: "Low" },
+      { value: "high", name: "High" },
+      { value: "max", name: "Max" },
+    ],
+  };
+};
+
+let currentModel = modelOption();
+let currentEffort = effortOption();
+
+const allConfigOptions = () => [currentModel, ...(currentEffort ? [currentEffort] : [])];
+
 const capabilities = () => {
   const sessionCapabilities = {};
   if (!flag("no-resume")) sessionCapabilities.resume = {};
@@ -216,21 +238,28 @@ for await (const chunk of Bun.stdin.stream()) {
 
     if (message.method === "session/new") {
       if (flag("eof")) process.exit(4);
-      send({ jsonrpc: "2.0", id: message.id, result: { sessionId: "native-1", configOptions: [modelOption()] } });
+      currentModel = modelOption();
+      currentEffort = effortOption();
+      send({ jsonrpc: "2.0", id: message.id, result: { sessionId: "native-1", configOptions: allConfigOptions() } });
       continue;
     }
 
     if (message.method === "session/resume") {
       if (flag("eof")) process.exit(4);
+      currentModel = modelOption();
+      currentEffort = effortOption();
       // The bridge answers a resume without naming a session.
-      send({ jsonrpc: "2.0", id: message.id, result: { configOptions: [modelOption()] } });
+      send({ jsonrpc: "2.0", id: message.id, result: { configOptions: allConfigOptions() } });
       continue;
     }
 
     if (message.method === "session/set_config_option") {
-      const option = modelOption();
-      option.currentValue = message.params.value;
-      send({ jsonrpc: "2.0", id: message.id, result: { configOptions: [option] } });
+      if (message.params.configId === "reasoning_effort" && currentEffort) {
+        currentEffort = { ...currentEffort, currentValue: message.params.value };
+      } else {
+        currentModel = { ...currentModel, currentValue: message.params.value };
+      }
+      send({ jsonrpc: "2.0", id: message.id, result: { configOptions: allConfigOptions() } });
       continue;
     }
 

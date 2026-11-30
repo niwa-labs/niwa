@@ -283,6 +283,14 @@ export function modelOptionOf(answer: unknown): ConfigOption | undefined {
 }
 
 /**
+ * The reasoning effort option of a session is advertised under the ACP category `thought_level`.
+ */
+export function effortOptionOf(answer: unknown): ConfigOption | undefined {
+  const options = configOptionsOf(answer);
+  return options.find((option) => option.category === "thought_level");
+}
+
+/**
  * The MCP servers of a session, in the dialect of the DeepSeek bridge.
  *
  * ACP carries the environment of a stdio server as an ordered list of `{ name, value }`
@@ -320,6 +328,9 @@ export class DeepSeekAcpSession {
 
   /** The id the agent gave the session. */
   nativeId = "";
+
+  /** The latest configOptions advertised by the agent for this session. */
+  configOptions: unknown = undefined;
 
   /** Whether the child is gone. */
   ended = false;
@@ -416,8 +427,20 @@ export class DeepSeekAcpSession {
    */
   #onNotification(notification: AgentNotification): void {
     if (!belongsToSession(notification, this.nativeId)) return;
+    this.#takeConfigOptions(notification);
     this.#takeText(notification);
     this.onUpdate?.(notification);
+  }
+
+  #takeConfigOptions(notification: AgentNotification): void {
+    if (notification.method !== "session/update") return;
+    const params = notification.params;
+    if (!isRecord(params)) return;
+    const update = params["update"];
+    if (!isRecord(update) || update["sessionUpdate"] !== "config_option_update") return;
+    if (Array.isArray(update["configOptions"])) {
+      this.configOptions = update["configOptions"];
+    }
   }
 
   /**
@@ -655,6 +678,7 @@ export class DeepSeekAcpTransport {
       answer = { sessionId: options.resume, configOptions: result["configOptions"] };
     }
     session.nativeId = answer.sessionId;
+    session.configOptions = answer.configOptions;
 
     return answer;
   }
@@ -687,9 +711,49 @@ export class DeepSeekAcpTransport {
       { sessionId: session.nativeId, configId: option.id, value: model },
       "session/set_config_option",
     );
+    if (Array.isArray(applied["configOptions"])) {
+      session.configOptions = applied["configOptions"];
+    }
     const configured = modelOptionOf(applied["configOptions"]);
     if (configured?.currentValue !== model) {
       throw new DeepSeekRequestFailed("DeepSeek did not confirm the selected model", "uncertain");
+    }
+    return configured;
+  }
+
+  /**
+   * Set the reasoning effort of a session, when the caller asked for one.
+   *
+   * Like `applyModel`, only a value advertised under the `thought_level` config option is sent;
+   * an unadvertised value is refused before calling `session/set_config_option`.
+   */
+  async applyEffort(
+    session: DeepSeekAcpSession,
+    option: ConfigOption | undefined,
+    effort: string | undefined,
+  ): Promise<ConfigOption | undefined> {
+    if (effort === undefined || effort === "" || option?.currentValue === effort) return option;
+    if (option === undefined) {
+      throw new DeepSeekRequestFailed("the agent advertises no reasoning effort option", "unsent");
+    }
+    if (!option.values.includes(effort)) {
+      throw new DeepSeekRequestFailed(
+        "the agent does not advertise the requested reasoning effort",
+        "unsent",
+      );
+    }
+    const applied = await this.request(
+      session,
+      "session/set_config_option",
+      { sessionId: session.nativeId, configId: option.id, value: effort },
+      "session/set_config_option",
+    );
+    if (Array.isArray(applied["configOptions"])) {
+      session.configOptions = applied["configOptions"];
+    }
+    const configured = effortOptionOf(applied["configOptions"]);
+    if (configured?.currentValue !== effort) {
+      throw new DeepSeekRequestFailed("DeepSeek did not confirm the selected reasoning effort", "uncertain");
     }
     return configured;
   }
@@ -863,6 +927,7 @@ export interface DeepSeekConnection {
   create(servers?: readonly McpServerSpec[]): Promise<void>;
   resume(native: string, servers?: readonly McpServerSpec[]): Promise<void>;
   setModel(model?: string): Promise<string | undefined>;
+  setEffort(effort?: string): Promise<string | undefined>;
   prompt(text: string, options: { timeoutMs: number; onWritten: () => void }): Promise<DeepSeekTurnOutcome>;
   cancel(): void;
   close(): Promise<void>;
@@ -883,10 +948,8 @@ export async function openDeepSeek(options: DeepSeekAcpOptions & {
   session.onRequest = options.onRequest;
   session.onUpdate = options.onUpdate;
   session.onEnd = options.onEnd;
-  let selectedModel: ConfigOption | undefined;
   const open = async (servers?: readonly McpServerSpec[], resume?: string) => {
-    const answer = await transport.openSession(session, { cwd: options.cwd, servers, resume });
-    selectedModel = modelOptionOf(answer.configOptions);
+    await transport.openSession(session, { cwd: options.cwd, servers, resume });
   };
   return {
     get nativeId() { return session.nativeId; },
@@ -896,8 +959,12 @@ export async function openDeepSeek(options: DeepSeekAcpOptions & {
     create: (servers) => open(servers),
     resume: (native, servers) => open(servers, native),
     async setModel(model) {
-      selectedModel = await transport.applyModel(session, selectedModel, model);
-      return selectedModel?.currentValue;
+      const configured = await transport.applyModel(session, modelOptionOf(session.configOptions), model);
+      return configured?.currentValue;
+    },
+    async setEffort(effort) {
+      const configured = await transport.applyEffort(session, effortOptionOf(session.configOptions), effort);
+      return configured?.currentValue;
     },
     prompt: (text, turn) => transport.prompt(session, text, turn),
     cancel: () => transport.cancel(session),

@@ -12,9 +12,11 @@
  * receipts of the turns and the outcome of a turn, and never reads the journal itself.
  *
  * What the bridge does not serve is named rather than emulated: reading the history, inserting a
- * prompt, a native structured answer, the choice of an effort level and a hold on the tool set are
- * all unsupported. A question is still asked: with no structured output of its own, a session is
- * asked by a request and answers through niwa's `submit-answer` action, as pi's does.
+ * prompt, a native structured answer and a hold on the tool set are all unsupported. Model and
+ * reasoning effort (`off`, `low`, `high`, `max`) are set through ACP `session/set_config_option`
+ * against the values the bridge advertises. A question is still asked: with no structured output
+ * of its own, a session is asked by a request and answers through niwa's `submit-answer` action,
+ * as pi's does.
  *
  * The compatibility of an installation is settled by the handshake, not by a version: the version
  * of the CLI and the version of the protocol are two different things, and only the handshake says
@@ -31,8 +33,9 @@ import { DSH_BIN_ENV, DSH_HOME_ENV, deepseekProfile, dshHome } from "./profile.t
 import { DEEPSEEK_ACP_ARGS } from "./protocol.ts";
 
 export { boxedPosture, deepseekConfinement } from "./confinement.ts";
-export { DEEPSEEK_LAUNCH, DEEPSEEK_MODES, deepseekControl } from "./control.ts";
+export { DEEPSEEK_EFFORTS, DEEPSEEK_LAUNCH, DEEPSEEK_MODES, deepseekControl } from "./control.ts";
 export type { DeepSeekControlOptions, DeepSeekSessionControl } from "./control.ts";
+export { deepseekRpcFailure, deepseekTurnFailure } from "./failure.ts";
 
 export {
   DEFAULT_DSH_HOME,

@@ -13,6 +13,7 @@ import {
   DeepSeekRefused,
   configOptionsOf,
   deepSeekAcpTransport,
+  effortOptionOf,
   mcpServersOf,
   modelOptionOf,
 } from "../src/protocol.ts";
@@ -187,6 +188,47 @@ test("a model the agent did not advertise is refused by name, and nothing is set
     handshake(transport, session, { cwd: dir, servers: undefined, model: "deepseek-v9-imaginary" }),
   ).rejects.toThrow("does not advertise the requested model");
   expect(methodsOf(dir)).toEqual(["initialize", "session/new"]);
+});
+
+test("reasoning effort is set via thought_level config option, skipped when unchanged, and refused when unadvertised", async () => {
+  const dir = await peerDir("deepseek-effort");
+  const transport = transportOf(dir);
+  const session = await spawnPeer(transport, dir, undefined);
+  await transport.initialize(session);
+  const answer = await transport.openSession(session, { cwd: dir });
+  const initialEffort = effortOptionOf(answer.configOptions);
+  expect(initialEffort?.id).toBe("reasoning_effort");
+  expect(initialEffort?.currentValue).toBe("high");
+  expect(initialEffort?.values).toEqual(["off", "low", "high", "max"]);
+
+  const same = await transport.applyEffort(session, initialEffort, "high");
+  expect(same?.currentValue).toBe("high");
+  expect(methodsOf(dir)).toEqual(["initialize", "session/new"]);
+
+  const changed = await transport.applyEffort(session, initialEffort, "max");
+  expect(changed?.currentValue).toBe("max");
+  expect(paramsOf(dir, "session/set_config_option")).toEqual({
+    sessionId: "native-1",
+    configId: "reasoning_effort",
+    value: "max",
+  });
+
+  await expect(transport.applyEffort(session, changed, "medium")).rejects.toThrow(
+    "does not advertise the requested reasoning effort",
+  );
+});
+
+test("requesting effort when the peer advertises no thought_level option is refused", async () => {
+  const dir = await peerDir("deepseek-no-effort");
+  writeFileSync(join(dir, "no-effort"), "");
+  const transport = transportOf(dir);
+  const session = await spawnPeer(transport, dir, undefined);
+  await transport.initialize(session);
+  const answer = await transport.openSession(session, { cwd: dir });
+  expect(effortOptionOf(answer.configOptions)).toBeUndefined();
+  await expect(transport.applyEffort(session, effortOptionOf(answer.configOptions), "low")).rejects.toThrow(
+    "advertises no reasoning effort option",
+  );
 });
 
 test("a peer that speaks another protocol version is refused before a session is asked for", async () => {

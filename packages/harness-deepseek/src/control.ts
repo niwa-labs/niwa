@@ -1,4 +1,3 @@
-import { acpRpcFailure, acpStopFailure } from "@niwa-labs/acp";
 import type { AgentNotification, AgentRequest } from "@niwa-labs/acp";
 import {
   DEFAULT_TURN_TIMEOUT_MS,
@@ -16,8 +15,9 @@ import type {
 } from "@niwa-labs/harness";
 import { LIVE_PROCESS_REFUSAL, realPlace } from "@niwa-labs/sandbox";
 
+import { deepseekTurnFailure } from "./failure.ts";
 import { CANCELLED, permissionAsk } from "./permission.ts";
-import { DEEPSEEK_ACP_ARGS, DeepSeekRequestFailed, failureText, openDeepSeek, rejectionText } from "./protocol.ts";
+import { DEEPSEEK_ACP_ARGS, DeepSeekRequestFailed, failureText, modelOptionOf, openDeepSeek, rejectionText } from "./protocol.ts";
 import type { DeepSeekConnection, DeepSeekTurnOutcome } from "./protocol.ts";
 import { DSH_BIN_ENV, dshHome } from "./profile.ts";
 import {
@@ -34,7 +34,17 @@ import {
  */
 export const DEEPSEEK_MODES = ["ask"] as const;
 
-export const DEEPSEEK_LAUNCH: LaunchCapabilities = { model: true, effort: [], modes: [...DEEPSEEK_MODES] };
+/**
+ * The reasoning effort levels DeepSeek Harness advertises via ACP `thought_level` (`reasoning_effort`).
+ * The bridge validates the selected level against the active model's advertised options.
+ */
+export const DEEPSEEK_EFFORTS = ["off", "low", "high", "max"] as const;
+
+export const DEEPSEEK_LAUNCH: LaunchCapabilities = {
+  model: true,
+  effort: [...DEEPSEEK_EFFORTS],
+  modes: [...DEEPSEEK_MODES],
+};
 
 /** The tool modes DeepSeek can hold a session to, beyond `all`: none. */
 export const DEEPSEEK_TOOLS = { niwaOnly: false, allow: false };
@@ -64,17 +74,50 @@ interface Turn {
 
 type Listener = (event?: LifeEvent) => void;
 
+interface ToolCallMeta {
+  readonly title?: string;
+  readonly kind?: string;
+  readonly rawInput?: unknown;
+  readonly locations?: unknown;
+}
+
+const MAX_TRACKED_TOOL_CALLS = 256;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 class Session {
   readonly queue: Turn[] = [];
   readonly pending = new Map<AgentRequest["id"], AbortController>();
+  readonly toolCalls = new Map<string, ToolCallMeta>();
   readonly listeners = new Set<Listener>();
   early: LifeEvent[] | undefined = [];
+  lastModel?: string;
   lastTurn = 0;
   active?: Turn;
   closing?: Promise<void>;
   ended = false;
 
   constructor(readonly wire: DeepSeekConnection, public reverse?: ReverseHandler) {}
+
+  rememberToolCall(id: string, meta: ToolCallMeta): void {
+    const previous = this.toolCalls.get(id);
+    this.toolCalls.set(id, {
+      ...(previous?.title !== undefined ? { title: previous.title } : {}),
+      ...(previous?.kind !== undefined ? { kind: previous.kind } : {}),
+      ...(previous?.rawInput !== undefined ? { rawInput: previous.rawInput } : {}),
+      ...(previous?.locations !== undefined ? { locations: previous.locations } : {}),
+      ...(meta.title !== undefined ? { title: meta.title } : {}),
+      ...(meta.kind !== undefined ? { kind: meta.kind } : {}),
+      ...(meta.rawInput !== undefined ? { rawInput: meta.rawInput } : {}),
+      ...(meta.locations !== undefined ? { locations: meta.locations } : {}),
+    });
+    if (this.toolCalls.size > MAX_TRACKED_TOOL_CALLS) {
+      const oldest = this.toolCalls.keys().next().value;
+      if (oldest !== undefined) this.toolCalls.delete(oldest);
+    }
+  }
 
   emit(event: LifeEvent): void {
     if (this.early && event.kind !== "activity") {
@@ -128,7 +171,7 @@ export function deepseekControl(
     closeTimeoutMs: options.callTimeoutMs ?? SESSION_CLOSE_TIMEOUT_MS,
   };
   const sessions = new Map<string, Session>();
-  const remembered = new Map<string, { cwd: string; model?: string }>();
+  const remembered = new Map<string, { cwd: string; model?: string; effort?: string }>();
   const launching = new Set<Promise<Session>>();
   const resuming = new Map<string, Promise<void>>();
   let disposed = false;
@@ -136,14 +179,39 @@ export function deepseekControl(
   const unavailable = (ability: string, detail: string) => new Unavailable(harness, "control", ability, detail);
   const unsupported = (ability: string, detail: string) => new Unsupported(harness, "control", ability, detail);
 
-  function validate(ability: string, plan: Pick<ResumeOptions, "tools" | "mode" | "visible" | "blocks">, effort?: string): void {
+  function validate(
+    ability: string,
+    plan: Pick<ResumeOptions, "tools" | "mode" | "visible" | "blocks" | "systemAppend">,
+    effort?: string,
+  ): void {
     if (disposed) throw unavailable(ability, "the control side is closed");
     requireTools(harness, DEEPSEEK_TOOLS, plan.tools);
     requireLaunch(harness, DEEPSEEK_LAUNCH, { mode: plan.mode, effort });
+    if (plan.systemAppend !== undefined && plan.systemAppend.length > 0) {
+      // `dsh --profile acp` has no system-prompt append flag or ACP param, and `dsh-system-prompt`'s
+      // `personaSuffix` overwrites user config and runs strict `{{variable}}` interpolation.
+      throw unsupported(ability, "DeepSeek does not support native systemAppend");
+    }
     if (plan.visible?.disabledTools?.length) throw unsupported(ability, "DeepSeek cannot disable individual tools");
     if (plan.blocks && Object.keys(plan.blocks).some((name) => name !== "deepseek")) {
       throw unsupported(ability, "DeepSeek accepts only its own options block");
     }
+  }
+
+  function enrichPermissionParams(session: Session, params: Record<string, unknown>): Record<string, unknown> {
+    const toolCall = params["toolCall"];
+    if (!isRecord(toolCall)) return params;
+    const callId = toolCall["toolCallId"];
+    if (typeof callId !== "string" || callId === "") return params;
+    const known = session.toolCalls.get(callId);
+    if (known === undefined) return params;
+    const merged: Record<string, unknown> = { ...toolCall };
+    if (merged["title"] === undefined && known.title !== undefined) merged["title"] = known.title;
+    if (merged["name"] === undefined && known.title !== undefined) merged["name"] = known.title;
+    if (merged["kind"] === undefined && known.kind !== undefined) merged["kind"] = known.kind;
+    if (merged["rawInput"] === undefined && known.rawInput !== undefined) merged["rawInput"] = known.rawInput;
+    if (merged["locations"] === undefined && known.locations !== undefined) merged["locations"] = known.locations;
+    return { ...params, toolCall: merged };
   }
 
   async function answerPermission(session: Session, request: AgentRequest): Promise<void> {
@@ -154,8 +222,8 @@ export function deepseekControl(
       return;
     }
     if (
-      wire.nativeId === "" || !params || typeof params !== "object" ||
-      !("sessionId" in params) || params.sessionId !== wire.nativeId ||
+      wire.nativeId === "" || !isRecord(params) ||
+      !("sessionId" in params) || params["sessionId"] !== wire.nativeId ||
       !session.active || session.closing || !session.reverse || session.pending.has(id)
     ) {
       wire.reply(id, CANCELLED_REPLY);
@@ -166,7 +234,8 @@ export function deepseekControl(
     const cancel = () => wire.reply(id, CANCELLED_REPLY);
     controller.signal.addEventListener("abort", cancel, { once: true });
     try {
-      const ask = permissionAsk(params);
+      const enriched = enrichPermissionParams(session, params);
+      const ask = permissionAsk(enriched);
       const answer = await session.reverse(sessionId(harness, wire.nativeId), {
         question: ask.question, raw: { method, params }, signal: controller.signal,
       });
@@ -183,13 +252,55 @@ export function deepseekControl(
 
   function onUpdate(session: Session, notification: AgentNotification): void {
     const params = notification.params;
-    if (!params || typeof params !== "object") return;
+    if (!isRecord(params)) return;
     if (notification.method === "$/cancel_request" && "requestId" in params) {
-      const id = params.requestId;
+      const id = params["requestId"];
       if (typeof id === "string" || typeof id === "number") session.pending.get(id)?.abort();
     }
-    if (notification.method === "session/update" && session.active) {
-      session.emit({ kind: "activity", at: Date.now(), detail: "DeepSeek session update" });
+    if (notification.method !== "session/update") return;
+    const update = params["update"];
+    const kind = isRecord(update) && typeof update["sessionUpdate"] === "string" ? update["sessionUpdate"] : undefined;
+
+    if (kind === "config_option_update" && isRecord(update)) {
+      const currentModel = modelOptionOf(update["configOptions"])?.currentValue;
+      if (currentModel && currentModel !== session.lastModel) {
+        session.lastModel = currentModel;
+        const prev = remembered.get(session.wire.nativeId);
+        if (prev) remembered.set(session.wire.nativeId, { ...prev, model: currentModel });
+        session.emit({ kind: "model", model: modelName(currentModel) });
+      }
+    }
+
+    if ((kind === "tool_call" || kind === "tool_call_update") && isRecord(update)) {
+      const callId = typeof update["toolCallId"] === "string" && update["toolCallId"] !== "" ? update["toolCallId"] : undefined;
+      const title = typeof update["title"] === "string" && update["title"].trim() !== "" ? update["title"].trim() : undefined;
+      const toolKind = typeof update["kind"] === "string" && update["kind"].trim() !== "" ? update["kind"].trim() : undefined;
+      if (callId !== undefined) {
+        session.rememberToolCall(callId, {
+          ...(title !== undefined ? { title } : {}),
+          ...(toolKind !== undefined ? { kind: toolKind } : {}),
+          ...(Object.hasOwn(update, "rawInput") ? { rawInput: update["rawInput"] } : {}),
+          ...(Array.isArray(update["locations"]) ? { locations: update["locations"] } : {}),
+        });
+      }
+      if (session.active) {
+        const tool = title ?? (callId !== undefined ? session.toolCalls.get(callId)?.title : undefined);
+        const status = typeof update["status"] === "string" ? update["status"] : undefined;
+        const detail = kind === "tool_call"
+          ? tool ? `DeepSeek tool call: ${tool}` : "DeepSeek tool call"
+          : status ? `DeepSeek tool call ${status}` : "DeepSeek tool update";
+        session.emit({ kind: "activity", at: Date.now(), detail, ...(tool !== undefined ? { tool } : {}) });
+      }
+      return;
+    }
+
+    if (session.active) {
+      const detail =
+        kind === "agent_thought_chunk" ? "DeepSeek reasoning"
+          : kind === "agent_message_chunk" ? "DeepSeek response"
+            : kind === "usage_update" ? "DeepSeek usage update"
+              : "DeepSeek session update";
+      session.emit({ kind: "activity", at: Date.now(), detail });
     }
   }
 
@@ -212,7 +323,14 @@ export function deepseekControl(
     if (sessions.get(session.wire.nativeId) === session) sessions.delete(session.wire.nativeId);
   }
 
-  async function open(ability: string, cwd: string, plan: Pick<ResumeOptions, "env" | "box" | "posture" | "servers" | "reverse">, model?: string, native?: string): Promise<Session> {
+  async function open(
+    ability: string,
+    cwd: string,
+    plan: Pick<ResumeOptions, "env" | "box" | "posture" | "servers" | "reverse">,
+    model?: string,
+    effort?: string,
+    native?: string,
+  ): Promise<Session> {
     const opening = (async () => {
       let session: Session | undefined;
       try {
@@ -227,11 +345,17 @@ export function deepseekControl(
         if (native === undefined) await wire.create(plan.servers);
         else await wire.resume(native, plan.servers);
         const runningModel = await wire.setModel(model);
+        const runningEffort = await wire.setEffort(effort);
         if (disposed || wire.ended) throw unavailable(ability, "the ACP connection closed during setup");
         const previous = sessions.get(wire.nativeId);
         if (previous && !previous.ended) throw unavailable(ability, "DeepSeek returned an already active session ID");
+        session.lastModel = runningModel;
         sessions.set(wire.nativeId, session);
-        remembered.set(wire.nativeId, { cwd, model: runningModel });
+        remembered.set(wire.nativeId, {
+          cwd,
+          ...(runningModel === undefined ? {} : { model: runningModel }),
+          ...(runningEffort === undefined ? {} : { effort: runningEffort }),
+        });
         if (runningModel) session.emit({ kind: "model", model: modelName(runningModel) });
         return session;
       } catch (error) {
@@ -250,6 +374,7 @@ export function deepseekControl(
 
   function run(session: Session, turn: Turn): Promise<void> {
     session.active = turn;
+    session.toolCalls.clear();
     session.emit({ kind: "turn-started", turn: turn.number, at: Date.now() });
     let take!: () => void;
     const written = new Promise<void>((confirm) => { take = confirm; });
@@ -267,8 +392,9 @@ export function deepseekControl(
           : failureText(outcome.timedOut ? "DeepSeek did not finish the turn in time" : "The ACP connection closed during prompt delivery",
             { error: outcome.error, stderr: session.wire.stderr });
       session.cancelPermissions();
+      session.toolCalls.clear();
       const turnOutcome = completed ? "completed" : lost && !outcome.ok && outcome.dispatch === "uncertain" ? "unknown" : "failed";
-      const failure = turnOutcome === "failed" ? (outcome.ok ? acpStopFailure(stopReason) : acpRpcFailure(outcome)) : undefined;
+      const failure = turnOutcome === "failed" ? deepseekTurnFailure(outcome, stopReason) : undefined;
       session.emit({
         kind: "turn-ended", turn: turn.number, at: Date.now(),
         outcome: turnOutcome,
@@ -307,9 +433,11 @@ export function deepseekControl(
   }
 
   return {
+    contextChannels: { turnContext: true, emptyStart: true },
+
     async start(plan: StartOptions) {
       validate("start", plan, plan.effort);
-      const session = await open("start", realPlace(plan.cwd ?? process.cwd()), plan, plan.model ?? instance.model);
+      const session = await open("start", realPlace(plan.cwd ?? process.cwd()), plan, plan.model ?? instance.model, plan.effort);
       const id = sessionId(harness, session.wire.nativeId);
       try { await plan.named?.(id); } catch (error) {
         await closeSession(session);
@@ -341,13 +469,35 @@ export function deepseekControl(
           const former = remembered.get(id.native);
           const cwd = plan.cwd === undefined ? former?.cwd : realPlace(plan.cwd);
           if (!cwd || (former && cwd !== former.cwd)) throw unavailable("resume", "DeepSeek requires the original working directory");
-          session = await open("resume", cwd, plan, plan.model ?? former?.model ?? instance.model, id.native);
+          session = await open("resume", cwd, plan, plan.model ?? former?.model ?? instance.model, former?.effort, id.native);
         }
         const text = plan.prompt?.sections.map(({ text }) => text).join("\n\n");
         if (text?.trim()) await deliver(session, text);
       })();
       resuming.set(id.native, work);
       try { await work; } finally { resuming.delete(id.native); }
+    },
+
+    async attachIdle(id, plan) {
+      validate("resume", plan);
+      const existing = sessions.get(id.native);
+      if ((existing && !existing.ended) || existing?.closing || resuming.has(id.native)) {
+        throw unavailable("resume", "the session already has a live process or launch in progress");
+      }
+      const work = (async () => {
+        const former = remembered.get(id.native);
+        const cwd = plan.cwd === undefined ? former?.cwd : realPlace(plan.cwd);
+        if (!cwd || (former && cwd !== former.cwd)) {
+          throw unavailable("resume", "DeepSeek requires the original working directory");
+        }
+        // `dsh` holds a kernel flock write lease on the session directory, so `session/resume`
+        // refuses any live external writer and returns an idle session with no prompt sent.
+        await open("resume", cwd, plan, plan.model ?? former?.model ?? instance.model, former?.effort, id.native);
+      })();
+      resuming.set(id.native, work);
+      try { await work; } finally {
+        if (resuming.get(id.native) === work) resuming.delete(id.native);
+      }
     },
 
     async send(id, message, plan) {

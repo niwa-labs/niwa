@@ -20,7 +20,7 @@ import { chmod, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
-import { discover, Unsupported, harnessId, requireLaunch, requireOwnBlocks, requireTools } from "@niwa-labs/harness";
+import { discover, Unsupported, harnessId, requireLaunch, requireOwnBlocks, requireTools, resolvePosture } from "@niwa-labs/harness";
 import type { DiscoverEnv, KindOptions, OptionBlocks } from "@niwa-labs/harness";
 import { nodeResolution, realPlace, resolveProfile, sandbox } from "@niwa-labs/sandbox";
 import { tempDir } from "@niwa-labs/testing";
@@ -218,10 +218,10 @@ test("only the abilities that are implemented are declared", () => {
   // `ask` is declared without `structuredOutput`: the session answers through `submit-answer`.
   expect(deepseekSides.control?.ask).toBe(true);
 
-  // A native structured answer, an effort level and a hold on the tool set are not served.
+  // A native structured answer and a hold on the tool set are not served; reasoning effort is.
   expect(deepseekSides.control?.structuredOutput).toBe(false);
   expect(DEEPSEEK_CAPABILITIES.control.structuredOutput).toEqual({ supported: false });
-  expect(DEEPSEEK_CAPABILITIES.control.launch.effort).toEqual([]);
+  expect(DEEPSEEK_CAPABILITIES.control.launch.effort).toEqual(["off", "low", "high", "max"]);
   expect(DEEPSEEK_CAPABILITIES.control.tools).toEqual({
     niwaOnly: { supported: false },
     allow: { supported: false },
@@ -261,10 +261,13 @@ test("the only mode of a session is ask: auto and full are refused by name", () 
   }
 });
 
-test("an effort level is refused by name: the bridge serves none", () => {
+test("advertised reasoning effort levels are accepted and unknown levels are refused by name", () => {
+  for (const effort of ["off", "low", "high", "max"] as const) {
+    expect(() => requireLaunch(harnessId("deepseek-a"), DEEPSEEK_LAUNCH, { effort })).not.toThrow();
+  }
   let refusal: unknown;
   try {
-    requireLaunch(harnessId("deepseek-a"), DEEPSEEK_LAUNCH, { effort: "high" });
+    requireLaunch(harnessId("deepseek-a"), DEEPSEEK_LAUNCH, { effort: "medium" });
   } catch (error) {
     refusal = error;
   }
@@ -414,6 +417,10 @@ test("the kind declares its sandbox, and a boxed session turns it off through an
     expect(boxed.launch.files?.[0]?.content).toContain("approval: ask");
     // Unboxed it is the harness's own, untouched.
     expect(confinement?.resolve({ mode: "ask", confinement: { boxed: false }, home })).toEqual({
+      inner: "on", approval: "ask", launch: {}, enforcedBy: { reach: "harness", approval: "harness" },
+    });
+    // `box: "harness"` keeps the harness's own OS sandbox enabled.
+    expect(resolvePosture(confinement, { mode: "ask", confinement: { boxed: false, inner: "required" }, home })).toEqual({
       inner: "on", approval: "ask", launch: {}, enforcedBy: { reach: "harness", approval: "harness" },
     });
   } finally {

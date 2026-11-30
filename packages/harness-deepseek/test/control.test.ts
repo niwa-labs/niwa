@@ -60,12 +60,27 @@ let sessionId = "dsh-1";
 let promptCount = 0;
 
 const route = (model) => JSON.stringify(["deepseek-official", model]);
-const configOptions = [{ id: "model", name: "Model", category: "model", type: "select", currentValue: route("deepseek-v4-flash"), options: [
-          { group: "deepseek-official", name: "DeepSeek", options: [
-            { value: route("deepseek-v4-flash"), name: "DeepSeek V4 Flash" },
-            { value: route("deepseek-v4-pro"), name: "DeepSeek V4 Pro" },
-          ] },
-        ] }];
+let currentModelValue = route("deepseek-v4-flash");
+let currentEffortValue = has("off-only-effort") ? "off" : "high";
+const makeConfigOptions = () => [
+  { id: "model", name: "Model", category: "model", type: "select", currentValue: currentModelValue, options: [
+    { group: "deepseek-official", name: "DeepSeek", options: [
+      { value: route("deepseek-v4-flash"), name: "DeepSeek V4 Flash" },
+      { value: route("deepseek-v4-pro"), name: "DeepSeek V4 Pro" },
+    ] },
+  ] },
+  ...(has("no-effort") ? [] : [{
+    id: "reasoning_effort", name: "Reasoning effort", category: "thought_level", type: "select", currentValue: currentEffortValue,
+    options: has("off-only-effort")
+      ? [{ value: "off", name: "Off" }]
+      : [
+          { value: "off", name: "Off" },
+          { value: "low", name: "Low" },
+          { value: "high", name: "High" },
+          { value: "max", name: "Max" },
+        ],
+  }]),
+];
 
 for await (const chunk of Bun.stdin.stream()) {
   buffer += new TextDecoder().decode(chunk);
@@ -90,7 +105,7 @@ for await (const chunk of Bun.stdin.stream()) {
         send({ jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "cwd must be an absolute path: " + message.params.cwd } });
         continue;
       }
-      send({ jsonrpc: "2.0", id: message.id, result: { sessionId, configOptions } });
+      send({ jsonrpc: "2.0", id: message.id, result: { sessionId, configOptions: makeConfigOptions() } });
       if (has("deaf-input")) {
         // The agent stops reading its input and stays alive: a line longer than the pipe waits for
         // a reader that never comes, and the write of it is never confirmed.
@@ -113,13 +128,18 @@ for await (const chunk of Bun.stdin.stream()) {
           continue;
         }
       }
-      send({ jsonrpc: "2.0", id: message.id, result: { configOptions } });
+      send({ jsonrpc: "2.0", id: message.id, result: { configOptions: makeConfigOptions() } });
     }
     else if (message.method === "session/set_config_option") {
       log("config.log", message.params);
-      send({ jsonrpc: "2.0", id: message.id, result: { configOptions: [
-        { id: "model", name: "Model", category: "model", type: "select", currentValue: message.params.value, options: [] },
-      ] } });
+      if (message.params.configId === "reasoning_effort") {
+        currentEffortValue = message.params.value;
+      } else {
+        currentModelValue = message.params.value;
+        // Switching models resets reasoning effort to the model default, mirroring dsh-acp.
+        currentEffortValue = has("off-only-effort") ? "off" : "high";
+      }
+      send({ jsonrpc: "2.0", id: message.id, result: { configOptions: makeConfigOptions() } });
     }
     else if (message.method === "session/prompt") {
       log("prompts.log", message.params);
@@ -139,6 +159,43 @@ for await (const chunk of Bun.stdin.stream()) {
             { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
             { optionId: "reject-once", name: "Reject", kind: "reject_once" },
           ],
+        } });
+      }
+      if (has("ask-permission-correlated")) {
+        send({ jsonrpc: "2.0", method: "session/update", params: {
+          sessionId,
+          update: { sessionUpdate: "tool_call", toolCallId: "call-corr", title: "bash", kind: "other", status: "in_progress", rawInput: { command: "git status" } },
+        } });
+        send({ jsonrpc: "2.0", id: "perm-corr", method: "session/request_permission", params: {
+          sessionId,
+          toolCall: { toolCallId: "call-corr" },
+          options: [
+            { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+            { optionId: "reject-once", name: "Reject", kind: "reject_once" },
+          ],
+        } });
+      }
+      if (has("emit-rich-updates")) {
+        send({ jsonrpc: "2.0", method: "session/update", params: {
+          sessionId,
+          update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } },
+        } });
+        send({ jsonrpc: "2.0", method: "session/update", params: {
+          sessionId,
+          update: { sessionUpdate: "tool_call", toolCallId: "call-2", title: "read_file", kind: "other", status: "in_progress", rawInput: { path: "README.md" } },
+        } });
+        send({ jsonrpc: "2.0", method: "session/update", params: {
+          sessionId,
+          update: { sessionUpdate: "tool_call_update", toolCallId: "call-2", status: "completed", content: [] },
+        } });
+        send({ jsonrpc: "2.0", method: "session/update", params: {
+          sessionId,
+          update: { sessionUpdate: "usage_update", used: 1200, size: 128000 },
+        } });
+        currentModelValue = route("deepseek-v4-pro");
+        send({ jsonrpc: "2.0", method: "session/update", params: {
+          sessionId,
+          update: { sessionUpdate: "config_option_update", configOptions: makeConfigOptions() },
         } });
       }
       if (has("unknown-request")) {
@@ -650,11 +707,120 @@ test("the tools the DeepSeek bridge cannot hold a session to are refused before 
   expect(await sessionRequestsOf()).toEqual([]);
 });
 
-test("the effort the agent chooses for itself is refused by name", async () => {
+test("contextChannels declares turnContext and emptyStart without native systemAppend", async () => {
   control = await fakeControl();
-  await expect(control.start({ prompt: promptFromText(""), cwd: dir, effort: "high" })).rejects.toMatchObject({
+  expect(control.contextChannels).toEqual({ turnContext: true, emptyStart: true });
+  await expect(control.start({ prompt: promptFromText(""), cwd: dir, systemAppend: "host rule" })).rejects.toMatchObject({
+    name: "Unsupported",
+    side: "control",
+    ability: "start",
+  });
+  expect(await sessionRequestsOf()).toEqual([]);
+
+  const { session } = await control.start({ prompt: promptFromText(""), cwd: dir, systemAppend: "" });
+  await expect(control.resume(session, { systemAppend: "host rule" })).rejects.toMatchObject({
+    name: "Unsupported",
+    side: "control",
+    ability: "resume",
+  });
+});
+
+test("model and reasoning effort are applied in order, unknown effort is refused before launch, and effort survives cold resume", async () => {
+  control = await fakeControl();
+  await expect(control.start({ prompt: promptFromText(""), cwd: dir, effort: "medium" })).rejects.toMatchObject({
     name: "Unsupported",
   });
+  expect(await sessionRequestsOf()).toEqual([]);
+
+  const { session } = await control.start({
+    prompt: promptFromText(""),
+    cwd: dir,
+    model: JSON.stringify(["deepseek-official", "deepseek-v4-pro"]),
+    effort: "max",
+  });
+  const calls = await configCallsOf();
+  expect(calls).toEqual([
+    { sessionId: "dsh-1", configId: "model", value: JSON.stringify(["deepseek-official", "deepseek-v4-pro"]) },
+    { sessionId: "dsh-1", configId: "reasoning_effort", value: "max" },
+  ]);
+
+  await control.close(session);
+  await control.resume(session, { cwd: dir });
+  const afterResume = await configCallsOf();
+  expect(afterResume.slice(2)).toEqual([
+    { sessionId: "dsh-1", configId: "model", value: JSON.stringify(["deepseek-official", "deepseek-v4-pro"]) },
+    { sessionId: "dsh-1", configId: "reasoning_effort", value: "max" },
+  ]);
+});
+
+test("an effort level not advertised by the active model is refused cleanly before sending any prompt", async () => {
+  control = await fakeControl({ files: ["off-only-effort"] });
+  await expect(control.start({ prompt: promptFromText("answer:never"), cwd: dir, effort: "high" })).rejects.toThrow(
+    "does not advertise the requested reasoning effort",
+  );
+  expect(await promptsOf()).toEqual([]);
+});
+
+test("permission requests with only toolCallId inherit tool metadata from preceding tool_call updates", async () => {
+  control = await fakeControl({ files: ["ask-permission-correlated"] });
+  const asked: Array<{ title: string; detail?: string; tool?: string; target?: string }> = [];
+  const { session } = await control.start({
+    prompt: promptFromText("answer:ok"),
+    cwd: dir,
+    reverse: async (_id, request) => {
+      asked.push({
+        title: request.question.title,
+        detail: request.question.detail,
+        tool: request.question.subject?.tool,
+        target: request.question.subject?.target,
+      });
+      return { ids: ["allow-once" as never] };
+    },
+  });
+  await firstTurnEnded(control.life(session));
+  expect(asked).toEqual([
+    {
+      title: "bash",
+      detail: JSON.stringify({ command: "git status" }),
+      tool: "bash",
+      target: JSON.stringify({ command: "git status" }),
+    },
+  ]);
+  const answers = await answersOf();
+  expect(answers[0]?.["result"]).toEqual({ outcome: { outcome: "selected", optionId: "allow-once" } });
+});
+
+test("session/update notifications surface tool activity details and config_option_update model changes", async () => {
+  control = await fakeControl({ files: ["emit-rich-updates"] });
+  const { session } = await control.start({ prompt: promptFromText(""), cwd: dir });
+  const events = firstTurnEnded(control.life(session));
+  await control.send(session, "answer:done");
+  const seen = await events;
+  const activities = seen.filter((event) => event.kind === "activity");
+  expect(activities).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ kind: "activity", detail: "DeepSeek reasoning" }),
+      expect.objectContaining({ kind: "activity", detail: "DeepSeek tool call: read_file", tool: "read_file" }),
+      expect.objectContaining({ kind: "activity", detail: "DeepSeek tool call completed", tool: "read_file" }),
+      expect.objectContaining({ kind: "activity", detail: "DeepSeek usage update" }),
+    ]),
+  );
+  const models = seen.filter((event) => event.kind === "model").map((event) => event.model);
+  expect(models).toContain(JSON.stringify(["deepseek-official", "deepseek-v4-pro"]));
+});
+
+test("attachIdle opens a fresh idle process for a cold session and refuses live sessions", async () => {
+  control = await fakeControl();
+  const { session } = await control.start({ prompt: promptFromText(""), cwd: dir });
+  // Live session is refused by attachIdle.
+  await expect(control.attachIdle!(session, { cwd: dir })).rejects.toThrow("already has a live process");
+
+  await control.close(session);
+  await control.attachIdle!(session, { cwd: dir });
+  expect(await control.state(session)).toBe("idle");
+  expect(await promptsOf()).toEqual([]);
+  const requests = await sessionRequestsOf();
+  expect(requests.filter((request) => request["method"] === "session/resume")).toHaveLength(1);
 });
 
 test.each([
@@ -667,6 +833,21 @@ test.each([
     "structured 429 with retryAfterMs",
     `rpc-error:${JSON.stringify({ code: -32603, message: "Rate limited", data: { status: 429, retryAfterMs: 1500 } })}`,
     { kind: "rate-limit", retryAfterMs: 1500, code: "acp:-32603" },
+  ],
+  [
+    "structured dsh-llm RATE_LIMIT with providerRetryAfterMs",
+    `rpc-error:${JSON.stringify({ code: -32603, message: "Internal error", data: { code: "RATE_LIMIT", providerRetryAfterMs: 2500 } })}`,
+    { kind: "rate-limit", retryAfterMs: 2500, code: "RATE_LIMIT" },
+  ],
+  [
+    "dsh-acp -32603 turn failed insufficient balance",
+    `rpc-error:${JSON.stringify({ code: -32603, message: "Internal error: turn failed: Insufficient Balance" })}`,
+    { kind: "quota", code: "QUOTA" },
+  ],
+  [
+    "dsh-acp -32603 turn failed HTTP 429",
+    `rpc-error:${JSON.stringify({ code: -32603, message: "Internal error: turn failed: DeepSeek Messages request failed (429)" })}`,
+    { kind: "rate-limit", code: "http:429" },
   ],
   [
     "internal error (-32603)",
