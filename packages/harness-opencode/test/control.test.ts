@@ -25,6 +25,7 @@ import { tempDir } from "@niwa-labs/testing";
 
 import { OPENCODE_LAUNCH, opencodeControl } from "../src/control.ts";
 import type { OpenCodeControlOptions, OpenCodeSessionControl } from "../src/control.ts";
+import { OPENCODE_CAPABILITIES } from "../src/index.ts";
 
 let dir = "";
 let bin = "";
@@ -234,7 +235,11 @@ test("a model goes to the create, split at its first slash; one that is not name
   expect(await signsOf({ prompt: promptFromText(""), cwd: cwd() })).toContain("model");
   await expect(c.start({ prompt: hello, cwd: cwd(), model: "no-provider" })).rejects.toMatchObject({ code: "Unsupported" });
   expect(spawns.length).toBe(2);
-  expect(OPENCODE_LAUNCH).toEqual({ model: true, effort: [], modes: ["auto", "full"] });
+  expect(OPENCODE_LAUNCH).toEqual({
+    model: true,
+    effort: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+    modes: ["auto", "full"],
+  });
 });
 
 test("the MCP servers of a session go to the child as an OPENCODE_CONFIG_CONTENT document", async () => {
@@ -261,9 +266,134 @@ test("the installation home names the child's XDG data directory", async () => {
 
 test("a tool set this kind cannot hold is refused by name, before any process is born", async () => {
   const c = control();
-  await expect(c.start({ prompt: hello, cwd: cwd(), tools: "niwa-only" })).rejects.toMatchObject({ code: "Unsupported" });
   await expect(c.start({ prompt: hello, cwd: cwd(), tools: { allow: ["read"] } })).rejects.toMatchObject({ code: "Unsupported" });
+  await expect(
+    c.start({
+      prompt: hello,
+      cwd: cwd(),
+      tools: "niwa-only",
+      servers: [{ name: "opencode", command: "x", args: [], env: {} }],
+    }),
+  ).rejects.toMatchObject({ code: "Unsupported" });
   expect(spawns).toEqual([]);
+});
+
+test("tools niwa-only denies built-in tools, allows only MCP server tools, and is verified on resume", async () => {
+  const servers = [{ name: "niwa", command: "niwa", args: ["mcp"], env: {}, tools: ["session.list", "session_send"] }];
+  const first = control();
+  const { session } = await first.start({
+    prompt: promptFromText(""),
+    cwd: cwd(),
+    mode: "auto",
+    tools: "niwa-only",
+    servers,
+  });
+  const created = (await bodiesOf("/api/session"))[0];
+  expect(created?.["permissions"]).toEqual([
+    { action: "*", resource: "*", effect: "deny" },
+    { action: "niwa_session_list", resource: "*", effect: "ask" },
+    { action: "niwa_session_send", resource: "*", effect: "ask" },
+  ]);
+  // A live process refuses switching back to all tools.
+  await expect(first.resume(session, { tools: "all" })).rejects.toMatchObject({ code: "Unsupported" });
+  await first.dispose();
+
+  // Cold resume with matching mode, tools and servers succeeds.
+  const second = control();
+  await second.resume(session, { cwd: cwd(), mode: "auto", tools: "niwa-only", servers });
+  await second.dispose();
+
+  // Cold resume with mismatched tool mode, mode, or widened MCP tool list is refused.
+  const third = control();
+  await expect(third.resume(session, { cwd: cwd(), mode: "auto", tools: "all" })).rejects.toThrow(/permissions differ/);
+  await expect(third.resume(session, { cwd: cwd(), mode: "full", tools: "niwa-only", servers })).rejects.toThrow(/permissions differ/);
+  await expect(
+    third.resume(session, {
+      cwd: cwd(),
+      mode: "auto",
+      tools: "niwa-only",
+      servers: [{ name: "niwa", command: "niwa", args: ["mcp"], env: {}, tools: ["session.list", "session_send", "extra"] }],
+    }),
+  ).rejects.toThrow(/permissions differ/);
+});
+
+test("contextChannels are declared and systemAppend uses OpenCode session instruction entries", async () => {
+  const first = control();
+  expect(first.contextChannels).toEqual({
+    turnContext: true,
+    emptyStart: true,
+    systemAppend: { start: true, coldResume: true },
+  });
+  const { session } = await first.start({
+    prompt: hello,
+    cwd: cwd(),
+    systemAppend: "Always follow host rules.",
+  });
+  await turnsEnded(first, session);
+
+  const requests = await logOf("requests.log");
+  const entryPath = `/api/experimental/session/${session.native}/instructions/entries/niwa-system`;
+  const putIdx = requests.findIndex((r) => r["method"] === "PUT" && r["path"] === entryPath);
+  const promptIdx = requests.findIndex((r) => r["method"] === "POST" && r["path"] === `/api/session/${session.native}/prompt`);
+  expect(putIdx).toBeGreaterThan(-1);
+  expect(promptIdx).toBeGreaterThan(putIdx);
+  expect(requests[putIdx]?.["body"]).toEqual({ value: "Always follow host rules." });
+
+  // A running process refuses changing systemAppend.
+  await expect(first.resume(session, { systemAppend: "Changed on live process" })).rejects.toMatchObject({ code: "Unsupported" });
+  await first.dispose();
+
+  // Cold resume with updated systemAppend updates the persisted entry.
+  const second = control();
+  await second.resume(session, { cwd: cwd(), systemAppend: "Updated on cold resume." });
+  const storedAfterUpdate = JSON.parse(await readFile(join(cwd(), "instructions.json"), "utf8")) as Record<string, Record<string, unknown>>;
+  expect(storedAfterUpdate[session.native]).toEqual({ "niwa-system": "Updated on cold resume." });
+  await second.dispose();
+
+  // Cold resume omitting systemAppend keeps the persisted entry untouched.
+  const third = control();
+  await third.resume(session, { cwd: cwd() });
+  const storedAfterOmit = JSON.parse(await readFile(join(cwd(), "instructions.json"), "utf8")) as Record<string, Record<string, unknown>>;
+  expect(storedAfterOmit[session.native]).toEqual({ "niwa-system": "Updated on cold resume." });
+  await third.dispose();
+
+  // Cold resume with explicit systemAppend: undefined clears the persisted entry.
+  const fourth = control();
+  await fourth.resume(session, { cwd: cwd(), systemAppend: undefined });
+  const storedAfterClear = JSON.parse(await readFile(join(cwd(), "instructions.json"), "utf8")) as Record<string, Record<string, unknown>>;
+  expect(storedAfterClear[session.native]).toEqual({});
+});
+
+test("effort maps to model.variant on start, resolves default model when omitted, and refuses invalid levels", async () => {
+  const c = control();
+  await expect(c.start({ prompt: hello, cwd: cwd(), effort: "turbo" })).rejects.toMatchObject({ code: "Unsupported" });
+  expect(spawns).toEqual([]);
+
+  await c.start({ prompt: promptFromText(""), cwd: cwd(), model: "fake/sonnet", effort: "high" });
+  await c.start({ prompt: promptFromText(""), cwd: cwd(), effort: "medium" });
+  const bodies = await bodiesOf("/api/session");
+  expect(bodies[0]?.["model"]).toEqual({ providerID: "fake", id: "sonnet", variant: "high" });
+  expect(bodies[1]?.["model"]).toEqual({ providerID: "fake", id: "default-model", variant: "medium" });
+
+  await expect(
+    c.start({ prompt: promptFromText(""), cwd: cwd(), effort: "high", env: { FAKE_NO_DEFAULT_MODEL: "1" } }),
+  ).rejects.toMatchObject({ code: "Unavailable" });
+  await expect(
+    c.start({ prompt: promptFromText(""), cwd: cwd(), model: "fake/sonnet", effort: "high", env: { FAKE_OMIT_VARIANT: "1" } }),
+  ).rejects.toMatchObject({ code: "Unavailable" });
+});
+
+test("failed turn-ended events include captured server stderr when present", async () => {
+  const c = control();
+  const { session } = await c.start({ prompt: promptFromText(""), cwd: cwd() });
+  const ended = turnsEnded(c, session);
+  await c.send(session, "fail-stderr");
+  const turnEnd = (await ended).find((event) => event.kind === "turn-ended");
+  expect(turnEnd).toMatchObject({
+    kind: "turn-ended",
+    outcome: "failed",
+    stderr: expect.stringContaining("fatal provider stderr line"),
+  });
 });
 
 test("a message to a busy session waits for the turn after, and goes when the running turn ends", async () => {
@@ -775,14 +905,23 @@ test("opencode passes the control conformance suite", async () => {
     machine: machineId("machine-1"),
     home: dir,
     sides: {
-      control: { start: true, resume: true, send: true, interrupt: true, ask: true, structuredOutput: true, launch: OPENCODE_LAUNCH },
+      control: {
+        start: true,
+        resume: true,
+        send: true,
+        interrupt: true,
+        ask: true,
+        structuredOutput: true,
+        launch: OPENCODE_LAUNCH,
+        tools: { niwaOnly: true, allow: false },
+      },
     },
   };
   const own = control();
   // The suite starts sessions with no directory of their own: the fake keeps its state in the
   // session's directory, which every control here works in.
   const suite = { ...own, start: (options: Parameters<OpenCodeSessionControl["start"]>[0]) => own.start({ cwd: cwd(), ...options }) };
-  const report = await controlConformance("opencode", { instance, control: suite })();
+  const report = await controlConformance("opencode", { instance, control: suite, declared: OPENCODE_CAPABILITIES })();
   expect(report.results.filter((result) => !result.passed).map((result) => `${result.name}: ${result.detail ?? ""}`)).toEqual([]);
   expect(report.results.length).toBeGreaterThan(15);
 });

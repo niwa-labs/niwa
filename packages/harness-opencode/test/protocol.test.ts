@@ -157,3 +157,126 @@ test("eventAction maps session.execution.failed and session.execution.interrupte
     });
   }
 });
+
+test("opencodeTurnFailure classifies context-limit from explicit types, HTTP 413, and structured provider bodies", () => {
+  expect(opencodeTurnFailure({ type: "provider.context-limit", message: "too long" })).toEqual({
+    kind: "context-limit",
+    code: "provider.context-limit",
+  });
+  expect(opencodeTurnFailure({ type: "provider.context-overflow", message: "overflow" })).toEqual({
+    kind: "context-limit",
+    code: "provider.context-overflow",
+  });
+  expect(opencodeTurnFailure({ type: "provider.invalid-request", message: "payload too large", status: 413 })).toEqual({
+    kind: "context-limit",
+    code: "provider.invalid-request",
+  });
+  expect(
+    opencodeTurnFailure({
+      type: "provider.invalid-request",
+      message: "bad request",
+      status: 400,
+      response: { body: JSON.stringify({ error: { code: "context_length_exceeded", message: "too many tokens" } }) },
+    }),
+  ).toEqual({ kind: "context-limit", code: "context_length_exceeded" });
+  expect(
+    opencodeTurnFailure({
+      type: "provider.invalid-request",
+      message: "bad request",
+      status: 400,
+      response: { body: JSON.stringify({ error: { type: "model_context_window_exceeded" } }) },
+    }),
+  ).toEqual({ kind: "context-limit", code: "model_context_window_exceeded" });
+  expect(
+    opencodeTurnFailure({
+      type: "provider.invalid-request",
+      message: "bad request",
+      status: 400,
+      response: { body: JSON.stringify({ error: { type: "request_too_large" } }) },
+    }),
+  ).toEqual({ kind: "context-limit", code: "request_too_large" });
+
+  // Free-text messages without structured error codes are never regexed into context-limit.
+  expect(
+    opencodeTurnFailure({
+      type: "provider.invalid-request",
+      message: "prompt is too long",
+      status: 400,
+      response: { body: JSON.stringify({ error: { message: "prompt is too long" } }) },
+    }),
+  ).toEqual({ kind: "provider", code: "provider.invalid-request" });
+
+  // Structured body classification preserves outer retryAfterMs when body omits it.
+  expect(
+    opencodeTurnFailure({
+      type: "provider.unknown",
+      message: "server busy",
+      retryAfterMs: 3000,
+      response: { body: JSON.stringify({ error: { type: "overloaded_error" } }) },
+    }),
+  ).toEqual({ kind: "overloaded", retryAfterMs: 3000, code: "overloaded_error" });
+});
+
+test("eventAction surfaces compaction lifecycle and retry backoff as activity signs", () => {
+  expect(
+    eventAction(
+      {
+        id: "evt_c1",
+        created: 10,
+        type: "session.compaction.started",
+        durable,
+        data: { sessionID: "ses_1", reason: "auto" },
+      },
+      NO_TOOLS,
+    ),
+  ).toEqual({ do: "activity", detail: "compaction started (auto)" });
+
+  expect(
+    eventAction(
+      {
+        id: "evt_c2",
+        created: 11,
+        type: "session.compaction.ended",
+        durable,
+        data: { sessionID: "ses_1", reason: "manual", text: "summary" },
+      },
+      NO_TOOLS,
+    ),
+  ).toEqual({ do: "activity", detail: "compaction ended (manual)" });
+
+  expect(
+    eventAction(
+      {
+        id: "evt_c3",
+        created: 12,
+        type: "session.compaction.failed",
+        durable,
+        data: {
+          sessionID: "ses_1",
+          reason: "auto",
+          error: { type: "provider.timeout", message: "timed out" },
+        },
+      },
+      NO_TOOLS,
+    ),
+  ).toEqual({ do: "activity", detail: "compaction failed (auto): provider.timeout: timed out" });
+
+  expect(
+    eventAction(
+      {
+        id: "evt_r1",
+        created: 13,
+        type: "session.retry.scheduled",
+        durable,
+        data: {
+          sessionID: "ses_1",
+          assistantMessageID: "msg_1",
+          attempt: 2,
+          at: 14,
+          error: { type: "provider.rate-limit", message: "429" },
+        },
+      },
+      NO_TOOLS,
+    ),
+  ).toEqual({ do: "activity", detail: "retry scheduled (attempt 2): provider.rate-limit: 429" });
+});

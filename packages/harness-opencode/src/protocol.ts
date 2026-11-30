@@ -10,7 +10,7 @@
  * turn in flight, not signs a driver needs; the ended events say what they came to.
  */
 
-import { ProtocolNameSchema, classifyHttpStatus, turnFailure } from "@niwa-labs/harness";
+import { ProtocolNameSchema, classifyHttpStatus, classifyStructuredError, turnFailure } from "@niwa-labs/harness";
 import type { ProtocolName, TurnFailure } from "@niwa-labs/harness";
 import type { EventSubscribeOutput, FormCreated, PermissionAsked, SessionStructuredError, V2EventRpc } from "@opencode/client";
 
@@ -76,6 +76,65 @@ const OPENCODE_QUOTA_TYPES = new Set([
   "provider.chatgpt-limit",
 ]);
 
+const OPENCODE_CONTEXT_LIMIT_TYPES = new Set([
+  "provider.context-limit",
+  "provider.context-overflow",
+]);
+
+/** Structured machine error codes emitted by providers for context overflow beyond `@niwa-labs/harness`'s default set. */
+const EXTRA_CONTEXT_LIMIT_CODES = new Set([
+  "model_context_window_exceeded",
+  "request_too_large",
+]);
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function findExtraContextLimitCode(raw: unknown, depth = 0): string | undefined {
+  if (!isPlainRecord(raw) || depth > 2) return undefined;
+  for (const key of ["providerErrorCode", "errorCode", "reason", "code", "type"] as const) {
+    const value = raw[key];
+    if (typeof value === "string") {
+      const normalized = value.trim().toLowerCase().replace(/[\s-]+/g, "_");
+      if (EXTRA_CONTEXT_LIMIT_CODES.has(normalized)) return value.trim();
+    }
+  }
+  for (const nested of ["attribution", "error", "data"] as const) {
+    const found = findExtraContextLimitCode(raw[nested], depth + 1);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+/**
+ * Inspect a provider's structured JSON error body (never regexing free-text messages) to recover
+ * classifications such as `context-limit` that OpenCode collapses into `provider.invalid-request`.
+ */
+function classifyProviderBody(error: SessionStructuredError): TurnFailure | undefined {
+  const body = error.response?.body;
+  if (body === undefined || body.trim() === "") return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return undefined;
+  }
+  if (!isPlainRecord(parsed)) return undefined;
+  const extraContext = findExtraContextLimitCode(parsed);
+  if (extraContext !== undefined) return turnFailure("context-limit", { code: extraContext });
+  const classified = classifyStructuredError(parsed, error.type);
+  if (classified === undefined) return undefined;
+  if (
+    (classified.kind === "rate-limit" || classified.kind === "overloaded") &&
+    classified.retryAfterMs === undefined &&
+    error.retryAfterMs !== undefined
+  ) {
+    return turnFailure(classified.kind, { retryAfterMs: error.retryAfterMs, code: classified.code });
+  }
+  return classified;
+}
+
 /** Translate OpenCode's SessionStructuredError into a structured TurnFailure. */
 export function opencodeTurnFailure(error: SessionStructuredError | undefined): TurnFailure {
   if (error === undefined) return turnFailure("harness");
@@ -92,10 +151,18 @@ export function opencodeTurnFailure(error: SessionStructuredError | undefined): 
   if (error.type === "provider.overloaded") {
     return turnFailure("overloaded", { retryAfterMs: error.retryAfterMs, code: error.type });
   }
+  if (OPENCODE_CONTEXT_LIMIT_TYPES.has(error.type)) {
+    return turnFailure("context-limit", { code: error.type });
+  }
   if (error.type === "provider.internal" && (error.status === 503 || error.status === 529)) {
     return turnFailure("overloaded", { retryAfterMs: error.retryAfterMs, code: error.type });
   }
+  if (error.type === "provider.invalid-request" && error.status === 413) {
+    return turnFailure("context-limit", { code: error.type });
+  }
   if (error.type.startsWith("provider.")) {
+    const fromBody = classifyProviderBody(error);
+    if (fromBody !== undefined) return fromBody;
     if (error.status !== undefined) {
       return classifyHttpStatus(error.status, { retryAfterMs: error.retryAfterMs, code: error.type }) ?? turnFailure("provider", { code: error.type });
     }
@@ -171,15 +238,22 @@ export function eventAction(ev: ServerEvent, names: ToolNames): EventAction {
       return { do: "activity", detail: `the tool ${names.nameOf(ev.data.id) ?? ev.data.id} failed: ${errorOf(ev.data.error, "no reason given")}`, tool: names.nameOf(ev.data.id) };
     case "session.inbox.delivered":
       return { do: "activity", detail: "a queued message was taken into a turn" };
+    case "session.retry.scheduled":
+      return { do: "activity", detail: `retry scheduled (attempt ${ev.data.attempt}): ${errorOf(ev.data.error, "retrying")}` };
+    case "session.compaction.started":
+      return { do: "activity", detail: `compaction started (${ev.data.reason})` };
+    case "session.compaction.ended":
+      return { do: "activity", detail: `compaction ended (${ev.data.reason})` };
+    case "session.compaction.failed":
+      return { do: "activity", detail: `compaction failed (${ev.data.reason}): ${errorOf(ev.data.error, "no reason given")}` };
 
     // -- the bookkeeping of the server's own state -------------------------
     // First delivery on a fresh subscription: the hello of the stream.
     case "server.connected":
     // Mirrors the execution events (and flaps through `retry` while an execution stands).
     case "session.status":
-    // An execution that ran out of nothing stands; the retry event only announces its next try.
+    // An execution that ran out of nothing stands.
     case "session.idle":
-    case "session.retry.scheduled":
     // niwa's own queue is what niwa shows: the inbox echo says what this side already knows.
     case "session.inbox.enqueued":
     case "session.inbox.cancelled":
@@ -205,11 +279,8 @@ export function eventAction(ev: ServerEvent, names: ToolNames): EventAction {
     case "session.agent.selected":
     case "session.model.selected":
     case "session.usage.updated":
-    // Compaction, reverts, shells, skills and synthetic messages: housekeeping of a turn's record.
-    case "session.compaction.started":
+    // Compaction stream tokens, reverts, shells, skills and synthetic messages: housekeeping of a turn's record.
     case "session.compaction.delta":
-    case "session.compaction.ended":
-    case "session.compaction.failed":
     case "session.revert.staged":
     case "session.revert.cleared":
     case "session.revert.committed":

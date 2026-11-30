@@ -60,13 +60,22 @@ import type {
   SessionState,
   StartOptions,
   StartedSession,
+  ToolsMode,
   VisibleActions,
 } from "@niwa-labs/harness";
 import { BoxSpecSchema, LIVE_PROCESS_REFUSAL, sandboxOf, spawnAgent } from "@niwa-labs/sandbox";
 import type { AgentProcess, BoxRequest } from "@niwa-labs/sandbox";
 
 import { boxedEnvironment, matchesListener, writesRuntime } from "./box.ts";
-import { MODE_PERMISSIONS, OPENCODE_MODES, hasModePermissions, requireOpenCodeMode } from "./permissions.ts";
+import {
+  OPENCODE_MODES,
+  hasModePermissions,
+  hasNiwaOnlyModeEffect,
+  hasPermissions,
+  isNiwaOnlyPermissions,
+  requireOpenCodeMode,
+  sessionPermissions,
+} from "./permissions.ts";
 import type { OpenCodeMode } from "./permissions.ts";
 import { OpenCodePipe, OpenCodePipeUnsent } from "./pipe-client.ts";
 import { OPENCODE_RUNTIME_VERSION, PIPE_ORIGIN, PROXY_CLOSE_ENV } from "./pipe-wire.ts";
@@ -87,11 +96,18 @@ import {
 } from "./server.ts";
 import type { ServerChild } from "./server.ts";
 
+/** Reasoning effort variants supported by OpenCode v2 (`@opencode/ai` `ReasoningEfforts`). */
+export const OPENCODE_EFFORTS = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+
 /**
- * What an OpenCode session takes at launch: a model as `providerId/modelId`. opencode v2 names no
- * effort levels of its own, so none are declared.
+ * What an OpenCode session takes at launch: a model as `providerId/modelId` and an optional
+ * reasoning effort variant (`model.variant`).
  */
-export const OPENCODE_LAUNCH: LaunchCapabilities = { model: true, effort: [], modes: [...OPENCODE_MODES] };
+export const OPENCODE_LAUNCH: LaunchCapabilities = {
+  model: true,
+  effort: [...OPENCODE_EFFORTS],
+  modes: [...OPENCODE_MODES],
+};
 
 /** What happens when a tool asks for permission: the answer to a request the session still makes. */
 export type OpenCodePermissionPolicy = "allow" | "deny";
@@ -117,6 +133,8 @@ export interface OpenCodeControlOptions {
   readonly permissions?: OpenCodePermissionPolicy;
   /** The model sessions talk to, as `providerId/modelId`, when the caller does not choose one per start. */
   readonly model?: string;
+  /** The reasoning effort variant sessions start with when the caller does not choose one per start. */
+  readonly effort?: string;
   /** How long one call waits for its answer, in milliseconds. */
   readonly callTimeoutMs?: number;
   /** How long a turn waits for its end, in milliseconds. */
@@ -143,6 +161,8 @@ const DEFAULT_STOP_GRACE_MS = 1_500;
 const STDERR_TAIL_CHARS = 2000;
 /** The server version this control side speaks: the major of the pinned client. */
 const REQUIRED_MAJOR = 2;
+/** API-managed instruction entry key (`api/niwa-system`) used for native `systemAppend`. */
+const SYSTEM_APPEND_KEY = "niwa-system";
 
 /** How many turn signs are kept for the first watcher of a session. */
 const UNWATCHED_LIMIT = 64;
@@ -252,6 +272,8 @@ class LiveSession {
   ended = false;
   /** What the process was launched with. */
   launch: Launch = { env: undefined, box: undefined, servers: undefined };
+  /** The tool mode the session was started or attached with (`"niwa-only"` vs default/`"all"`). */
+  toolsMode: ToolsMode | undefined;
   cwd: string | undefined;
   failure: string | undefined;
   stderrTail = "";
@@ -420,8 +442,8 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
   const resuming = new Map<string, Promise<void>>();
   let disposed = false;
 
-  /** The tool modes this side can hold a session to: none but `all` (capabilities.ts). */
-  const TOOLS = { niwaOnly: false, allow: false } as const;
+  /** The tool modes this side can hold a session to: `all` and `niwa-only`, not per-tool allowlists. */
+  const TOOLS = { niwaOnly: true, allow: false } as const;
 
   /**
    * A tool this kind cannot switch off is refused by name, never silently left on: opencode v2
@@ -726,10 +748,12 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
     session.busy = false;
     if (end.error !== undefined) session.emit({ kind: "activity", at, detail: end.error });
     const result = { ...end, response: session.answer, messages: session.turnMessages };
+    const stderr = end.outcome === "failed" ? session.stderrTail.trim() : "";
     session.emit({
       kind: "turn-ended", turn: session.turn, at, outcome: end.outcome, answer: result.response,
       ...(end.outcome === "failed" && end.error !== undefined ? { diagnostic: end.error } : {}),
       ...(end.outcome === "failed" && end.failure !== undefined ? { failure: end.failure } : {}),
+      ...(stderr === "" ? {} : { stderr }),
       ...(result.messages.length === 0 ? {} : { readAnswer: () => readTurnAnswer(session, result) }),
     });
     session.settleTurn(result);
@@ -1115,9 +1139,39 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
     return session;
   }
 
-  function checkResumeOptions(found: SessionGetOutput, mode: OpenCodeMode | undefined, model: string | undefined): void {
-    if (mode !== undefined && !hasModePermissions(mode, found.permissions)) {
-      throw unavailable("resume", `the session's permissions differ from mode "${mode}"`);
+  function checkResumeOptions(
+    found: SessionGetOutput,
+    mode: OpenCodeMode | undefined,
+    model: string | undefined,
+    tools: ToolsMode | undefined,
+    servers: readonly McpServerSpec[] | undefined,
+  ): void {
+    if (mode !== undefined) {
+      if (tools === "niwa-only") {
+        const expected = sessionPermissions(harnessId, "resume", mode, tools, servers);
+        if (!hasPermissions(expected, found.permissions)) {
+          throw unavailable("resume", `the session's permissions differ from mode "${mode}" with tools "niwa-only"`);
+        }
+      } else if (tools === "all") {
+        if (!hasModePermissions(mode, found.permissions)) {
+          throw unavailable("resume", `the session's permissions differ from mode "${mode}"`);
+        }
+      } else {
+        const matched = isNiwaOnlyPermissions(found.permissions)
+          ? hasNiwaOnlyModeEffect(mode, found.permissions)
+          : hasModePermissions(mode, found.permissions);
+        if (!matched) {
+          throw unavailable("resume", `the session's permissions differ from mode "${mode}"`);
+        }
+      }
+    } else if (tools !== undefined) {
+      const storedNiwaOnly = isNiwaOnlyPermissions(found.permissions);
+      if ((tools === "niwa-only") !== storedNiwaOnly) {
+        throw unavailable(
+          "resume",
+          `the session's permissions differ from tools "${typeof tools === "string" ? tools : "allow"}"`,
+        );
+      }
     }
     if (model !== undefined) {
       if (found.model === undefined) {
@@ -1132,6 +1186,37 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
 
   function readSession(session: LiveSession, native: string): Promise<SessionGetOutput> {
     return call(session, "resume", (options) => session.client!.session.get({ sessionID: native }, options));
+  }
+
+  /**
+   * Install or clear host-authorized `systemAppend` via OpenCode v2's API-managed session
+   * instruction entry (`api/niwa-system`). Entries written before the first turn enter the
+   * model's system prompt directly; updates on cold resume supersede previous values cleanly.
+   */
+  async function syncSystemAppend(
+    session: LiveSession,
+    ability: "start" | "resume",
+    sessionID: string,
+    systemAppend: string | undefined,
+    explicitClear: boolean,
+  ): Promise<void> {
+    if (systemAppend !== undefined && systemAppend.length > 0) {
+      await call(session, ability, (opts) =>
+        session.client!.experimental.session.instructions.entry.put(
+          { sessionID, key: SYSTEM_APPEND_KEY, value: systemAppend },
+          opts,
+        ),
+      );
+      return;
+    }
+    if (explicitClear) {
+      await call(session, ability, (opts) =>
+        session.client!.experimental.session.instructions.entry.remove(
+          { sessionID, key: SYSTEM_APPEND_KEY },
+          opts,
+        ),
+      );
+    }
   }
 
   async function resumeTurn(session: LiveSession, text: string): Promise<void> {
@@ -1163,8 +1248,14 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
     let carried: Set<Watcher> | undefined;
     if (held !== undefined && !held.ended && !held.stopping) {
       if (resumeOptions?.box !== undefined) throw new Unsupported(harnessId, "control", "resume", LIVE_PROCESS_REFUSAL);
-      if (mode !== undefined || resumeOptions?.model !== undefined) {
-        checkResumeOptions(await readSession(held, id.native), mode, resumeOptions?.model);
+      if (resumeOptions?.systemAppend !== undefined && resumeOptions.systemAppend.length > 0) {
+        throw new Unsupported(harnessId, "control", "resume", "cannot change systemAppend on a running OpenCode session");
+      }
+      if (resumeOptions?.tools !== undefined && (resumeOptions.tools === "niwa-only") !== (held.toolsMode === "niwa-only")) {
+        throw new Unsupported(harnessId, "control", "resume", "cannot change tools mode on a running OpenCode session");
+      }
+      if (mode !== undefined || resumeOptions?.model !== undefined || resumeOptions?.tools !== undefined) {
+        checkResumeOptions(await readSession(held, id.native), mode, resumeOptions?.model, resumeOptions?.tools, launch.servers);
         if (held.ended || held.stopping) throw unavailable("resume", held.failure ?? "the session's server stopped during resume");
       }
       // What the process was born with is what it keeps: a resume that names the same servers
@@ -1219,7 +1310,14 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
     try {
       // A session this server does not know cannot be resumed: opencode keeps its sessions in the
       // state directory of the installation, which the child was pointed at by its environment.
-      checkResumeOptions(await readSession(session, id.native), mode, resumeOptions?.model);
+      const found = await readSession(session, id.native);
+      checkResumeOptions(found, mode, resumeOptions?.model, resumeOptions?.tools, launch.servers);
+      session.toolsMode = resumeOptions?.tools ?? (isNiwaOnlyPermissions(found.permissions) ? "niwa-only" : undefined);
+      const explicitClear =
+        resumeOptions !== undefined &&
+        Object.hasOwn(resumeOptions, "systemAppend") &&
+        (resumeOptions.systemAppend === undefined || resumeOptions.systemAppend === "");
+      await syncSystemAppend(session, "resume", id.native, resumeOptions?.systemAppend, explicitClear);
       session.nativeId = id.native;
       await subscribe(session);
       if (session.ended || session.stopping) throw unavailable("resume", session.failure ?? "the session's server stopped during resume");
@@ -1239,16 +1337,22 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
   // -- the contract ---------------------------------------------------------
 
   return {
+    contextChannels: {
+      turnContext: true,
+      emptyStart: true,
+      systemAppend: { start: true, coldResume: true },
+    },
+
     async start(startOptions: StartOptions): Promise<StartedSession> {
       // Everything this kind cannot do is refused before the child is spawned.
       const model = startOptions.model ?? options.model;
+      const effort = startOptions.effort ?? options.effort;
       const mode = modeOf(startOptions.mode, options.mode, OPENCODE_LAUNCH);
       requireOpenCodeMode(harnessId, "start", mode);
-      requireLaunch(harnessId, OPENCODE_LAUNCH, { model, mode, effort: startOptions.effort });
-      // opencode v2 has no tool switch of its own beyond the permission actions, so a session
-      // cannot be held to a tool set: what is asked for is refused by name, never silently dropped.
+      requireLaunch(harnessId, OPENCODE_LAUNCH, { model, mode, effort });
       requireTools(harnessId, TOOLS, startOptions.tools);
       requireNoDisabledTools(startOptions.visible, "start");
+      const expectedPermissions = sessionPermissions(harnessId, "start", mode, startOptions.tools, startOptions.servers);
       const selection = model === undefined || model === "" ? undefined : parseModel(harnessId, model);
       const cwd = startOptions.cwd ?? startOptions.box?.spec.cwd ?? process.cwd();
 
@@ -1256,22 +1360,41 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
       session.cwd = cwd;
       session.reverse = startOptions.reverse;
       session.launch = { env: startOptions.env, box: startOptions.box, servers: startOptions.servers };
+      session.toolsMode = startOptions.tools;
       session.pinnedModel = selection === undefined ? undefined : `${selection.providerID}/${selection.id}`;
       try {
-        const created = await call(session, "start", (options) =>
+        let modelInput: { providerID: string; id: string; variant?: string } | undefined =
+          selection === undefined
+            ? undefined
+            : { providerID: selection.providerID, id: selection.id, ...(effort === undefined ? {} : { variant: effort }) };
+        if (modelInput === undefined && effort !== undefined) {
+          const defaultModel = await call(session, "start", (opts) =>
+            session.client!.model.default({ location: { directory: cwd } }, opts),
+          );
+          if (defaultModel.data == null) {
+            throw unavailable("start", `effort "${effort}" requires a model, and the server has no default model configured`);
+          }
+          modelInput = { providerID: defaultModel.data.providerID, id: defaultModel.data.id, variant: effort };
+          session.pinnedModel = `${modelInput.providerID}/${modelInput.id}`;
+        }
+        const created = await call(session, "start", (opts) =>
           session.client!.session.create(
             {
               location: { directory: cwd },
-              ...(selection === undefined ? {} : { model: { providerID: selection.providerID, id: selection.id } }),
-              permissions: [...MODE_PERMISSIONS[mode]],
+              ...(modelInput === undefined ? {} : { model: modelInput }),
+              permissions: [...expectedPermissions],
             },
-            options,
+            opts,
           ),
         );
         if (created.id === "") throw unavailable("start", "the server created a session without naming it");
-        if (!hasModePermissions(mode, created.permissions)) {
+        if (!hasPermissions(expectedPermissions, created.permissions)) {
           throw unavailable("start", `the server did not confirm the session permissions for mode "${mode}"`);
         }
+        if (effort !== undefined && created.model?.variant !== effort) {
+          throw unavailable("start", `the server did not confirm effort variant "${effort}" for this session`);
+        }
+        await syncSystemAppend(session, "start", created.id, startOptions.systemAppend, false);
         session.nativeId = created.id;
         // The subscription is up before the first prompt is admitted: without it no turn of the
         // session can be seen to end.

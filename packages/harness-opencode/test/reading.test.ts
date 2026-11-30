@@ -14,6 +14,7 @@ import { tempDir } from "@niwa-labs/testing";
 import { startFakeServer } from "./fixtures/serve.ts";
 import type { FakeServer } from "./fixtures/serve.ts";
 import { OpenCodeReading } from "../src/reading.ts";
+import { opencodeToolShape } from "../src/tools.ts";
 
 const HARNESS = harnessId("opencode-test");
 const id = (native: string) => sessionId(HARNESS, native);
@@ -402,4 +403,11 @@ test("the offline reader opens a checkpointed WAL database without recreating it
   expect(await side.coverage(id("ses_offline"))).toMatchObject({ status: "empty" });
   expect(await readdir(home)).toEqual(["opencode.db"]);
   expect(await readFile(path)).toEqual(before);
+});
+
+test("opencodeToolShape maps OpenCode v2 built-in tool names including shell, execute, skill, and question", () => {
+  expect(opencodeToolShape("shell", { command: "git status" })).toEqual({ category: "shell", target: "git status" });
+  expect(opencodeToolShape("execute", { code: "tools.read()" })).toEqual({ category: "shell" });
+  expect(opencodeToolShape("skill", { name: "review" })).toEqual({ category: "read", target: "review" });
+  expect(opencodeToolShape("question", { title: "Pick one" })).toEqual({ category: "other" });
 });

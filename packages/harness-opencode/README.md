@@ -106,8 +106,12 @@ Configure credentials through the [OpenCode provider connection settings](https:
   session that asks for permission or opens an interactive form can wait for
   a response in OpenCode.
 - A lost event-stream connection ends control of the current process. Resume
-  the session to continue. History watching, session inserts, effort levels
-  and tool-name allowlists (including Niwa-only tools) are unsupported.
+  the session to continue. History watching, session inserts, and per-tool
+  allowlists or disabled-tool lists are unsupported (OpenCode v2 groups tools
+  such as `edit`, `write` and `patch` under one `edit` permission action).
+  `tools: "niwa-only"` is supported via session-level wildcard deny plus
+  explicit MCP tool rules, `effort` maps to `model.variant`, and
+  `systemAppend` uses OpenCode v2's session instruction entries.
 
 ## Verification
 

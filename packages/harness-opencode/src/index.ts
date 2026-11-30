@@ -8,11 +8,11 @@
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
-import { NO_INSERT, NoOptions, UNSUPPORTED, VERIFIED, defineHarnessKind, kindOptions } from "@niwa-labs/harness";
+import { ADMITTED, NO_INSERT, NoOptions, UNSUPPORTED, VERIFIED, defineHarnessKind, kindOptions } from "@niwa-labs/harness";
 import type { HarnessBinding, InstanceOptions, KindCapabilities, SideCapabilities } from "@niwa-labs/harness";
 
 import { xdgRootsOf } from "./box.ts";
-import { OPENCODE_LAUNCH, opencodeControl } from "./control.ts";
+import { OPENCODE_EFFORTS, OPENCODE_LAUNCH, opencodeControl } from "./control.ts";
 import type { OpenCodeControlOptions } from "./control.ts";
 import { OpenCodeReading } from "./reading.ts";
 import { opencodeWorker } from "./runtime.ts";
@@ -20,7 +20,7 @@ import { installationHome } from "./server.ts";
 
 export { OpenCodeReading } from "./reading.ts";
 export type { OpenCodeReadingOptions } from "./reading.ts";
-export { opencodeControl, OPENCODE_LAUNCH } from "./control.ts";
+export { opencodeControl, OPENCODE_EFFORTS, OPENCODE_LAUNCH } from "./control.ts";
 export type { OpenCodeControlOptions, OpenCodePermissionPolicy, OpenCodeSessionControl } from "./control.ts";
 
 /**
@@ -41,15 +41,15 @@ export const opencodeSides: SideCapabilities = {
     ask: true,
     structuredOutput: true,
     launch: OPENCODE_LAUNCH,
-    tools: { niwaOnly: false, allow: false },
+    tools: { niwaOnly: true, allow: false },
   },
 };
 
 /**
- * What the kind declares it can serve. Everything but watch and tools was proved against a live
- * opencode v2 server (`test/live/control.test.ts`): sessions started, resumed, sent, interrupted
- * and asked by schema, and read back from the server's own storage. Watching a session while it
- * grows and holding one to a tool set are not served.
+ * What the kind declares it can serve. Core session lifecycle and reading were proved against a
+ * live opencode v2 server (`test/live/control.test.ts`); `niwaOnly` tool isolation and reasoning
+ * effort variants are admitted from `@opencode/core@2.3.2` and verified against the bundled server.
+ * Watching a session while it grows and per-tool allowlists are not served.
  */
 export const OPENCODE_CAPABILITIES: KindCapabilities = {
   reading: { list: VERIFIED, read: VERIFIED, watch: UNSUPPORTED },
@@ -60,8 +60,8 @@ export const OPENCODE_CAPABILITIES: KindCapabilities = {
     interrupt: VERIFIED,
     ask: VERIFIED,
     structuredOutput: VERIFIED,
-    launch: { model: VERIFIED, effort: [], modes: OPENCODE_LAUNCH.modes },
-    tools: { niwaOnly: UNSUPPORTED, allow: UNSUPPORTED },
+    launch: { model: VERIFIED, effort: OPENCODE_LAUNCH.effort, modes: OPENCODE_LAUNCH.modes },
+    tools: { niwaOnly: ADMITTED, allow: UNSUPPORTED },
   },
   insert: NO_INSERT,
 };

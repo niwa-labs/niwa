@@ -9,9 +9,12 @@ import type { ToolShape, ToolTable } from "@niwa-labs/harness";
  * table does not name — an MCP server's, a plugin's — is shaped by `shapeOf`'s own rules.
  */
 export const OPENCODE_TOOLS: ToolTable = {
+  shell: { category: "shell", target: ["command"] },
   bash: { category: "shell", target: ["command"] },
+  execute: { category: "shell" },
   read: { category: "read", target: ["filePath"] },
   list: { category: "read", target: ["directory", "path"] },
+  skill: { category: "read", target: ["name"] },
   write: { category: "edit", target: ["filePath"] },
   edit: { category: "edit", target: ["filePath"] },
   patch: { category: "edit" },
@@ -23,6 +26,7 @@ export const OPENCODE_TOOLS: ToolTable = {
   todoread: { category: "plan" },
   task: { category: "subagent", target: ["description", "prompt"] },
   subagent: { category: "subagent", target: ["description", "prompt"] },
+  question: { category: "other" },
 };
 
 /** A call of an opencode tool, in the common model's words. */

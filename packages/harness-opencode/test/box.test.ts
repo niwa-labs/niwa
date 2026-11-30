@@ -95,12 +95,32 @@ test("the boxed worker reopens its SQLite session and does not use the configure
     const plan = boxes.plan({ cwd: work, owner: binding.instance.id, defaults: { allow: [] }, writes: [{ path: tmp, from: "temp" }], network: true });
     const { spec } = admit(plan, adapter, () => undefined, { env: { TMPDIR: tmp } });
     const box = { sandbox: adapter, spec };
-    const { session } = await control.start({ cwd: work, prompt: promptFromText(""), box });
+    const { session } = await control.start({
+      cwd: work,
+      prompt: promptFromText(""),
+      box,
+      mode: "auto",
+      model: "openai/gpt-5",
+      effort: "high",
+      tools: "niwa-only",
+      servers: [{ name: "niwa", command: "/missing-mcp", args: [], env: {}, tools: ["session_list"] }],
+      systemAppend: "Host-authorized system instructions.",
+    });
     await control.close?.(session);
     expect(await Bun.file(join(home, env.OPENCODE_DB)).exists()).toBe(true);
-    await control.resume(session, { cwd: work, box });
+    await control.resume(session, {
+      cwd: work,
+      box,
+      mode: "auto",
+      tools: "niwa-only",
+      servers: [{ name: "niwa", command: "/missing-mcp", args: [], env: {}, tools: ["session_list"] }],
+      systemAppend: "Updated system instructions.",
+    });
     expect(await control.state(session)).toBe("idle");
-    expect(launch).toHaveBeenCalledTimes(2);
+    await control.close?.(session);
+    await control.resume(session, { cwd: work, box, systemAppend: undefined });
+    expect(await control.state(session)).toBe("idle");
+    expect(launch).toHaveBeenCalledTimes(3);
     for (const [actual, argv] of launch.mock.calls) {
       expect(actual.listen).toBeUndefined();
       expect(actual.net).toEqual([]);

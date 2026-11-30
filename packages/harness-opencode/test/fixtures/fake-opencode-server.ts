@@ -55,11 +55,12 @@ const store = (name: string, value: unknown): void => writeFileSync(`${dir}/${na
 interface Kept {
   readonly id: string;
   readonly directory: string;
-  readonly model?: { id: string; providerID: string };
+  readonly model?: { id: string; providerID: string; variant?: string };
   readonly permissions?: Array<Record<string, unknown>>;
   readonly title?: string;
 }
 let kept: Kept[] = load<Kept[]>("sessions.json", []);
+let instructionEntries: Record<string, Record<string, unknown>> = load<Record<string, Record<string, unknown>>>("instructions.json", {});
 const messages = new Map<string, Array<Record<string, unknown>>>();
 let messageSeq = 0;
 let userSeq = 0;
@@ -181,7 +182,10 @@ async function runTurn(sessionID: string, text: string): Promise<void> {
     setTimeout(() => process.exit(3), 50);
     return;
   }
-  if (intent === "fail") {
+  if (intent === "fail" || intent === "fail-stderr") {
+    if (intent === "fail-stderr") {
+      process.stderr.write("fatal provider stderr line\n");
+    }
     // The failure comes a moment after the admission, so a watcher that subscribed between the
     // two still sees the turn end.
     setTimeout(() => {
@@ -307,11 +311,12 @@ const server = Bun.serve({
     const url = new URL(request.url);
     const path = url.pathname;
     // The body is read once, here: a Request body cannot be read twice.
+    const hasBody = request.method === "POST" || request.method === "PUT" || request.method === "PATCH";
     const body: Record<string, unknown> =
-      request.method === "POST" ? ((await request.json().catch(() => ({}))) as Record<string, unknown>) : {};
+      hasBody ? ((await request.json().catch(() => ({}))) as Record<string, unknown>) : {};
     if (!path.startsWith("/control/")) {
       if (!authorized(request)) return refuse("UnauthorizedError", "the password was not given");
-      log("requests.log", { method: request.method, path, body: request.method === "POST" ? body : undefined });
+      log("requests.log", { method: request.method, path, body: hasBody ? body : undefined });
     }
     const parts = path.split("/").filter((part) => part !== "");
 
@@ -319,14 +324,64 @@ const server = Bun.serve({
       return Response.json({ version, pid: process.pid, urls: [], paths: { tmp: "/tmp" } });
     }
 
+    if (request.method === "GET" && path === "/api/model/default") {
+      if (process.env["FAKE_NO_DEFAULT_MODEL"] === "1") {
+        return Response.json({ location: { directory: dir }, data: null });
+      }
+      return Response.json({
+        location: { directory: dir },
+        data: { id: "default-model", providerID: "fake", name: "Fake Default" },
+      });
+    }
+
+    if (
+      parts[0] === "api" &&
+      parts[1] === "experimental" &&
+      parts[2] === "session" &&
+      parts[4] === "instructions" &&
+      parts[5] === "entries"
+    ) {
+      const sessionID = decodeURIComponent(parts[3] ?? "");
+      if (!kept.some((session) => session.id === sessionID)) {
+        return refuse("SessionNotFoundError", `the session ${sessionID} was not found`, 404);
+      }
+      if (request.method === "GET" && parts.length === 6) {
+        const entries = instructionEntries[sessionID] ?? {};
+        return Response.json({ data: Object.entries(entries).map(([key, value]) => ({ key, value })) });
+      }
+      if (parts.length === 7) {
+        const key = decodeURIComponent(parts[6] ?? "");
+        const entries = { ...(instructionEntries[sessionID] ?? {}) };
+        if (request.method === "PUT") {
+          entries[key] = body["value"];
+          instructionEntries = { ...instructionEntries, [sessionID]: entries };
+          store("instructions.json", instructionEntries);
+          return new Response(null, { status: 204 });
+        }
+        if (request.method === "DELETE") {
+          delete entries[key];
+          instructionEntries = { ...instructionEntries, [sessionID]: entries };
+          store("instructions.json", instructionEntries);
+          return new Response(null, { status: 204 });
+        }
+      }
+    }
+
     if (request.method === "POST" && path === "/api/session") {
       sessionSeq += 1;
       const id = `ses_fake-${sessionSeq}`;
       const directory = String((body.location as { directory?: string } | undefined)?.directory ?? dir);
+      const rawModel = body.model as Kept["model"] | undefined | null;
+      const model =
+        rawModel === undefined || rawModel === null
+          ? undefined
+          : process.env["FAKE_OMIT_VARIANT"] === "1"
+            ? { id: rawModel.id, providerID: rawModel.providerID }
+            : rawModel;
       const keptSession: Kept = {
         id,
         directory,
-        ...(body.model === undefined || body.model === null ? {} : { model: body.model as Kept["model"] }),
+        ...(model === undefined ? {} : { model }),
         ...(body.permissions === undefined || body.permissions === null ? {} : { permissions: body.permissions as Array<Record<string, unknown>> }),
         ...(body.title === undefined || body.title === null ? {} : { title: String(body.title) }),
       };
