@@ -44,6 +44,38 @@ export interface StopProcessGroupOptions {
 
 const trackedProcesses = new WeakSet<object>();
 const closedProcesses = new WeakSet<object>();
+const liveDetachedPids = new Set<number>();
+let exitHookInstalled = false;
+
+function reapLiveDetachedGroups(): void {
+  if (process.platform === "win32") return;
+  for (const pid of liveDetachedPids) {
+    if (pid <= 0) continue;
+    try {
+      process.kill(-pid, "SIGTERM");
+    } catch {
+      // Group already gone.
+    }
+  }
+  liveDetachedPids.clear();
+}
+
+/**
+ * Register a detached child process group leader so that if this parent exits unexpectedly
+ * without disposing its control sides, every still-live detached group receives `SIGTERM`.
+ * Returns an idempotent release function to call once the child closes or exits.
+ */
+export function trackDetachedPid(pid: number | undefined): () => void {
+  if (pid === undefined || pid <= 0 || process.platform === "win32") return () => {};
+  liveDetachedPids.add(pid);
+  if (!exitHookInstalled) {
+    exitHookInstalled = true;
+    process.once("exit", reapLiveDetachedGroups);
+  }
+  return () => {
+    liveDetachedPids.delete(pid);
+  };
+}
 
 /** Record that a process's `close` lifecycle is tracked by `@niwa-labs/sandbox`. */
 export function markProcessTracked(child: object): void {
@@ -161,6 +193,8 @@ export async function stopProcessGroup(child: StoppableProcess, options: StopPro
       signalProcessGroup(child, "SIGTERM");
     });
     if (closed) {
+      // Leader closed right after SIGTERM; reap any stdio-detached descendants still lingering in `-pid`.
+      signalGroupOnly(child, "SIGKILL");
       return;
     }
     await waitForClose(child, killGraceMs, () => {

@@ -258,3 +258,47 @@ test("stopProcessGroup skips process.kill(-pid, SIGKILL) when process is already
     process.kill = originalKill;
   }
 });
+
+test("stopProcessGroup reaps a stdio-detached stubborn grandchild when leader exits on SIGTERM", async () => {
+  const child = await spawnAgent({
+    harness: "t",
+    program: "/bin/sh",
+    args: ["-c", "(trap '' TERM; sleep 60 </dev/null >/dev/null 2>&1) & echo $!; trap 'exit 0' TERM; while true; do sleep 1; done"],
+    detached: true,
+  });
+  const out = lineReader(child);
+  const grandchild = Number(await out.next());
+  try {
+    expect(alive(grandchild)).toBe(true);
+    await stopProcessGroup(child, { graceMs: 2_000 });
+    for (let i = 0; i < 50 && alive(grandchild); i++) await sleep(20);
+    expect(alive(grandchild)).toBe(false);
+  } finally {
+    if (alive(grandchild)) process.kill(grandchild, "SIGKILL");
+  }
+});
+
+test("spawnAgent detached children are signalled on parent process exit if not explicitly disposed", async () => {
+  const launcher = new URL("../src/index.ts", import.meta.url).pathname;
+  const script = `
+    import { spawnAgent } from ${JSON.stringify(launcher)};
+    const child = await spawnAgent({
+      harness: "t",
+      program: "/bin/sh",
+      args: ["-c", "sleep 60"],
+      detached: true,
+    });
+    console.log(String(child.pid));
+    process.exit(0);
+  `;
+  const run = Bun.spawnSync([process.execPath, "-e", script], { stdout: "pipe", stderr: "pipe", timeout: 10_000 });
+  expect(run.exitCode).toBe(0);
+  const pid = Number(run.stdout.toString().trim());
+  expect(Number.isInteger(pid) && pid > 0).toBe(true);
+  try {
+    for (let i = 0; i < 50 && alive(pid); i++) await sleep(20);
+    expect(alive(pid)).toBe(false);
+  } finally {
+    if (alive(pid)) process.kill(pid, "SIGKILL");
+  }
+});

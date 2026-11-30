@@ -88,6 +88,67 @@ ClaudeAcpAgent.prototype.canUseTool = function (this: InstanceType<typeof Claude
 
 installTurnForwarding(ClaudeAcpAgent.prototype);
 
+interface TeardownSession {
+  readonly input?: { end?: () => unknown };
+  readonly query?: { close?: () => unknown; return?: () => unknown };
+}
+
+interface TeardownAgent {
+  readonly sessions?: Record<string, TeardownSession | undefined>;
+  readonly backgroundTerminals?: Record<string, { kill?: () => unknown; release?: () => unknown } | undefined>;
+}
+
+const activeAgents = new Set<TeardownAgent>();
+const originalInitialize = ClaudeAcpAgent.prototype.initialize;
+ClaudeAcpAgent.prototype.initialize = async function (this: InstanceType<typeof ClaudeAcpAgent>, request) {
+  activeAgents.add(this as unknown as TeardownAgent);
+  return await originalInitialize.call(this, request);
+};
+
+let shuttingDown = false;
+function shutdownAdapter(): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const closing: Promise<unknown>[] = [];
+  for (const agent of activeAgents) {
+    for (const session of Object.values(agent.sessions ?? {})) {
+      if (session === undefined) continue;
+      try {
+        session.input?.end?.();
+      } catch {
+        // Ignore already-closed input stream.
+      }
+      try {
+        const result = session.query?.close ? session.query.close() : session.query?.return?.();
+        if (result !== undefined && typeof (result as PromiseLike<unknown>).then === "function") {
+          closing.push(Promise.resolve(result).catch(() => {}));
+        }
+      } catch {
+        // Ignore already-closed query.
+      }
+    }
+    for (const term of Object.values(agent.backgroundTerminals ?? {})) {
+      if (term === undefined) continue;
+      try {
+        term.kill?.();
+        term.release?.();
+      } catch {
+        // Ignore already-closed terminal.
+      }
+    }
+  }
+  activeAgents.clear();
+  const exit = (): void => {
+    process.exit(0);
+  };
+  const force = setTimeout(exit, 250);
+  force.unref?.();
+  void Promise.allSettled(closing).then(() => {
+    clearTimeout(force);
+    exit();
+  });
+}
+
 // What the adapter's own entry does before it serves: the managed settings, and stdout kept for ACP.
 const managedSettings = loadManagedSettings();
 if (managedSettings) applyEnvironmentSettings(managedSettings);
@@ -98,5 +159,13 @@ console.debug = console.error;
 process.on("unhandledRejection", () => {
   console.error("Unhandled rejection in the Claude ACP adapter");
 });
+// Exit cleanly and tear down child Claude sessions if the parent dies (stdin EOF / broken pipe)
+// or signals us directly, so detached adapter processes never leak as orphans.
+process.stdin.once("end", shutdownAdapter);
+process.stdin.once("close", shutdownAdapter);
+process.stdout.once("error", shutdownAdapter);
+process.stdout.once("close", shutdownAdapter);
+process.once("SIGTERM", shutdownAdapter);
+process.once("SIGINT", shutdownAdapter);
 runAcp();
 process.stdin.resume();

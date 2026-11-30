@@ -82,5 +82,5 @@ export type {
   BoxSandboxName,
   SpawnEvent,
 } from "./launch.ts";
-export { DEFAULT_STOP_GRACE_MS, signalProcessGroup, stopProcessGroup } from "./process.ts";
+export { DEFAULT_STOP_GRACE_MS, signalProcessGroup, stopProcessGroup, trackDetachedPid } from "./process.ts";
 export type { SignalableProcess, StopProcessGroupOptions, StoppableProcess } from "./process.ts";

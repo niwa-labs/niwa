@@ -6,7 +6,7 @@
  * outlives its parent holds the output pipes open, and a run waiting for them would never end.
  */
 
-import type { LaunchedBox } from "@niwa-labs/sandbox";
+import { trackDetachedPid, type LaunchedBox } from "@niwa-labs/sandbox";
 
 import type { OutputCapture } from "./artifact.ts";
 import { ProcRefusal } from "./refusal.ts";
@@ -138,6 +138,8 @@ export async function supervise(child: LaunchedBox, capture: OutputCapture, opti
 export function launchPlain(cmd: readonly string[], cwd: string, env: Readonly<Record<string, string>>): LaunchedBox {
   try {
     const child = Bun.spawn([...cmd], { cwd, env: { ...env }, stdin: "pipe", stdout: "pipe", stderr: "pipe", detached: true });
+    const release = trackDetachedPid(child.pid);
+    void child.exited.finally(release);
     return {
       pid: child.pid,
       stdin: child.stdin,

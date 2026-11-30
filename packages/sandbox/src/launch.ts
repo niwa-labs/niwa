@@ -17,7 +17,7 @@ import { PassThrough, Writable } from "node:stream";
 import type { Readable } from "node:stream";
 
 import { nono } from "./nono.ts";
-import { markProcessClosed, markProcessTracked, trackProcessClose } from "./process.ts";
+import { markProcessClosed, markProcessTracked, trackDetachedPid, trackProcessClose } from "./process.ts";
 import { BoxRefused, keychainReadRefusal, listenRefusal, requireSandbox, socketBindRefusals } from "./sandbox.ts";
 import type { BoxPolicy, LaunchedBox, Sandbox, SandboxManifest, SandboxName } from "./sandbox.ts";
 import { boxSpec } from "./spec.ts";
@@ -244,9 +244,11 @@ class BoxedProcess extends EventEmitter implements AgentProcess {
   #closed: Outcome | undefined;
   #failure: Error | undefined;
   #input: InputOperation | undefined;
+  readonly #detached: boolean;
 
-  constructor() {
+  constructor(detached = false) {
     super();
+    this.#detached = detached;
     markProcessTracked(this);
     // The callback and stream still report the error to readers. A caller that just writes and
     // watches the process exit need not install a second, otherwise-unhandled error listener.
@@ -293,6 +295,10 @@ class BoxedProcess extends EventEmitter implements AgentProcess {
 
   attach(box: LaunchedBox): void {
     this.#box = box;
+    if (this.#detached) {
+      const release = trackDetachedPid(box.pid);
+      this.once("close", release);
+    }
     if (this.#unsent !== undefined) box.kill(this.#unsent);
     if (this.#input !== undefined) void this.#sendInput(this.#input, box.stdin);
     // Do not hold the input callbacks behind a sandbox's cleanup or a blocked sink write.
@@ -464,6 +470,11 @@ function spawnPlain(launch: AgentLaunch): PipedProcess {
     detached: launch.detached ?? false,
   });
   trackProcessClose(child);
+  if (launch.detached === true) {
+    const release = trackDetachedPid(child.pid);
+    child.once("close", release);
+    child.once("error", release);
+  }
   return child;
 }
 
@@ -496,7 +507,7 @@ export async function spawnAgent(launch: AgentLaunch): Promise<AgentProcess> {
   const { sandbox, spec } = await admitBox(launch, launch.box, needsManifest);
   const options = boxLaunchOptions(launch);
   announce(launch, argvOf(launch), sandbox.name);
-  const child = new BoxedProcess();
+  const child = new BoxedProcess(options.detached);
   child.attach(await sandbox.launch(spec, argvOf(launch), options));
   return child;
 }
@@ -510,7 +521,7 @@ export async function spawnAgent(launch: AgentLaunch): Promise<AgentProcess> {
 export function spawnAgentNow(launch: AgentLaunch): AgentProcess {
   const request = launch.box;
   if (request === undefined) return spawnPlain(launch);
-  const child = new BoxedProcess();
+  const child = new BoxedProcess(launch.detached ?? false);
   void admitBox(launch, request)
     .then(({ sandbox, spec }) => {
       const options = boxLaunchOptions(launch);
