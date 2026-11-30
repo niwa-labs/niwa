@@ -17,6 +17,7 @@ import { PassThrough, Writable } from "node:stream";
 import type { Readable } from "node:stream";
 
 import { nono } from "./nono.ts";
+import { markProcessClosed, markProcessTracked, trackProcessClose } from "./process.ts";
 import { BoxRefused, keychainReadRefusal, listenRefusal, requireSandbox, socketBindRefusals } from "./sandbox.ts";
 import type { BoxPolicy, LaunchedBox, Sandbox, SandboxManifest, SandboxName } from "./sandbox.ts";
 import { boxSpec } from "./spec.ts";
@@ -246,6 +247,7 @@ class BoxedProcess extends EventEmitter implements AgentProcess {
 
   constructor() {
     super();
+    markProcessTracked(this);
     // The callback and stream still report the error to readers. A caller that just writes and
     // watches the process exit need not install a second, otherwise-unhandled error listener.
     this.stdin.on("error", () => {});
@@ -349,6 +351,7 @@ class BoxedProcess extends EventEmitter implements AgentProcess {
     if (this.#failure !== undefined && this.listenerCount("error") > 0) this.emit("error", this.#failure);
     await drained;
     this.#closed = outcome;
+    markProcessClosed(this);
     this.emit("close", outcome.code, outcome.signal);
   }
 
@@ -358,6 +361,7 @@ class BoxedProcess extends EventEmitter implements AgentProcess {
     // Kept before anyone is told, so a listener that comes later is told the same.
     this.#failure = failure;
     this.#closed = { code: null, signal: null };
+    markProcessClosed(this);
     this.#closeInput(failure);
     this.stdout.end();
     this.stderr.end();
@@ -453,12 +457,14 @@ function argvOf(launch: AgentLaunch): string[] {
 function spawnPlain(launch: AgentLaunch): PipedProcess {
   if (launch.privateEnv !== undefined) throw new TypeError("Private launch environment requires a box");
   announce(launch, argvOf(launch), undefined);
-  return spawn(launch.program, [...launch.args], {
+  const child = spawn(launch.program, [...launch.args], {
     cwd: launch.cwd,
     env: { ...inherited(launch.unset ?? []), ...launch.env },
     stdio: ["pipe", "pipe", "pipe"],
     detached: launch.detached ?? false,
   });
+  trackProcessClose(child);
+  return child;
 }
 
 function boxLaunchOptions(launch: AgentLaunch) {
