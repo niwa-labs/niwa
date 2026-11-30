@@ -20,10 +20,10 @@ import {
   DelegationMessageParams,
   DelegationStopParams,
   DelegationTranscriptParams,
-  MCODE_METHODS,
   MCODE_PROVIDER_API_KEY_ENV,
-  McodeReading,
   NCODE_AUTH_METHOD_IDS,
+  NCODE_METHODS,
+  NcodeReading,
   SESSION_HISTORY,
   SessionHistoryResult,
   delegationGetParams,
@@ -31,19 +31,19 @@ import {
   delegationStopParams,
   delegationTranscriptParams,
   isSteerNotTakenError,
-  mcodeControl,
   ncodeAuthMethodRegion,
   ncodeAuthMethods,
+  ncodeControl,
   ncodeMarks,
   ncodeSessionErrorDiagnostic,
   ncodeSessionErrorFailure,
   parseNcodePromptResponse,
   parseNcodeSessionError,
-  type McodeSessionControl,
+  type NcodeSessionControl,
 } from "../src/index.ts";
 
 let dir = "";
-let control: McodeSessionControl | undefined;
+let control: NcodeSessionControl | undefined;
 
 afterEach(async () => {
   await control?.dispose();
@@ -106,7 +106,7 @@ interface FakeNcodeOptions {
   readonly promptScenario?: Record<string, unknown>;
 }
 
-async function startFakeNcode(options: FakeNcodeOptions = {}): Promise<McodeSessionControl> {
+async function startFakeNcode(options: FakeNcodeOptions = {}): Promise<NcodeSessionControl> {
   dir = await tempDir("ncode-08b86dcf");
   const configPath = join(dir, "config.json");
   await writeFile(
@@ -468,10 +468,9 @@ for await (const chunk of Bun.stdin.stream()) {
   const binary = join(dir, "ncode");
   await writeFile(binary, script);
   await chmod(binary, 0o755);
-  return mcodeControl({
+  return ncodeControl({
     mode: "full",
     harness: harnessId("ncode-08b86dcf"),
-    lineage: "fork",
     binary,
   });
 }
@@ -488,7 +487,7 @@ describe("1. initialize & authenticate — 4 region-aware authMethods + delegati
       _meta: {
         "minimax-code/extensions": {
           version: 1,
-          methods: [...MCODE_METHODS, SESSION_HISTORY],
+          methods: [...NCODE_METHODS, SESSION_HISTORY],
           notifications: [],
         },
       },
@@ -511,8 +510,8 @@ describe("1. initialize & authenticate — 4 region-aware authMethods + delegati
     expect(ncodeAuthMethodRegion("minimax-code-login-global")).toBe("en");
     expect(ncodeAuthMethodRegion("minimax-code-api-key-global")).toBe("en");
 
-    expect(MCODE_METHODS).toContain(DELEGATION_MESSAGE);
-    expect(MCODE_METHODS).toContain(DELEGATION_TRANSCRIPT);
+    expect(NCODE_METHODS).toContain(DELEGATION_MESSAGE);
+    expect(NCODE_METHODS).toContain(DELEGATION_TRANSCRIPT);
   });
 });
 
@@ -527,7 +526,7 @@ describe("2. lazy session/new — deferred materialization and empty pending his
     expect(started.session.native).toBe("mvs_5e65e5523c0d40b686644c16f11c96df");
 
     // Pending session is NOT on disk / in reading list before first prompt.
-    const reading = new McodeReading({ harness: harnessId("ncode-08b86dcf"), home: dir, perSessionHistory: true });
+    const reading = new NcodeReading({ harness: harnessId("ncode-08b86dcf"), home: dir });
     const listed = [];
     for await (const info of reading.list()) listed.push(info);
     expect(listed).toEqual([]);

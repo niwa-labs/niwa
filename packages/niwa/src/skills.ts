@@ -6,7 +6,8 @@
 import type { KindSkills } from "@niwa-labs/harness";
 import { claudeCodeSkills } from "@niwa-labs/harness-claude";
 import { codexSkills } from "@niwa-labs/harness-codex";
-import { mcodeSkills, ncodeSkills } from "@niwa-labs/harness-mcode";
+import { mcodeSkills } from "@niwa-labs/harness-mcode";
+import { ncodeSkills } from "@niwa-labs/harness-ncode";
 import { opencodeSkills } from "@niwa-labs/harness-opencode";
 import { piSkills } from "@niwa-labs/harness-pi";
 import { zcodeSkills } from "@niwa-labs/harness-zcode";

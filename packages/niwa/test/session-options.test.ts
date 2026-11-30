@@ -38,7 +38,8 @@ import type {
   StartedSession,
 } from "@niwa-labs/harness";
 import { CODEX_OPTIONS, codexKind } from "@niwa-labs/harness-codex";
-import { mcodeKind, ncodeKind } from "@niwa-labs/harness-mcode";
+import { mcodeKind } from "@niwa-labs/harness-mcode";
+import { ncodeKind } from "@niwa-labs/harness-ncode";
 import { piKind } from "@niwa-labs/harness-pi";
 import { zcodeKind } from "@niwa-labs/harness-zcode";
 import { sessions } from "@niwa-labs/sessions";

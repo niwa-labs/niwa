@@ -391,7 +391,7 @@ test("a running session refuses a new box or tool set instead of keeping the old
 });
 
 test("no harness spawns a process of its own: the funnel is the only user of child_process for agents", async () => {
-  const roots = ["acp", "harness", "harness-claude", "harness-codex", "harness-mcode", "harness-pi", "harness-zcode"].map((name) => `packages/${name}/src`);
+  const roots = ["acp", "harness", "harness-claude", "harness-codex", "harness-mcode", "harness-ncode", "harness-pi", "harness-zcode"].map((name) => `packages/${name}/src`);
   const found: string[] = [];
   for (const root of roots) {
     for (const entry of await readdir(join(import.meta.dir, "../../..", root), { recursive: true })) {

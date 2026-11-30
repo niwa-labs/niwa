@@ -23,10 +23,12 @@ import { sessions } from "@niwa-labs/sessions";
 import { eventually, tempDir, tempHome, live } from "@niwa-labs/testing";
 
 import { MCODE_LAUNCH, mcodeControl } from "@niwa-labs/harness-mcode";
-import type { McodeSessionControl, MinimaxLineage } from "@niwa-labs/harness-mcode";
+import type { McodeSessionControl } from "@niwa-labs/harness-mcode";
+import { ncodeControl } from "@niwa-labs/harness-ncode";
+import type { NcodeSessionControl } from "@niwa-labs/harness-ncode";
 
 let dir = "";
-let control: McodeSessionControl | undefined;
+let control: McodeSessionControl | NcodeSessionControl | undefined;
 const closers: Array<() => Promise<void>> = [];
 
 beforeEach(async () => {
@@ -96,7 +98,7 @@ const fallback = (frameId: string, requestId: string, question: string, choices:
  * request where the script says so, and then ends the turn. A `session/cancel` ends the turn as
  * cancelled at once. It logs the params of `initialize` and every reply it gets.
  */
-async function fakeAgent(script: readonly Step[], lineage: MinimaxLineage = "fork"): Promise<string> {
+async function fakeAgent(script: readonly Step[], lineage: "upstream" | "fork" = "fork"): Promise<string> {
   const path = join(dir, "mcode");
   await writeFile(
     path,
@@ -190,9 +192,13 @@ const installation = (kind: "mcode" | "ncode"): Harness => ({
 
 async function stack(
   script: readonly Step[],
-  lineage: MinimaxLineage = "fork",
+  lineage: "upstream" | "fork" = "fork",
 ): Promise<{ niwa: Host; records: StoredRecord[] }> {
-  const side = mcodeControl({ harness: HARNESS, lineage, binary: await fakeAgent(script, lineage), mode: "ask" });
+  const binary = await fakeAgent(script, lineage);
+  const side =
+    lineage === "fork"
+      ? ncodeControl({ harness: HARNESS, binary, mode: "ask" })
+      : mcodeControl({ harness: HARNESS, binary, mode: "ask" });
   control = side;
   const home = await tempHome();
   const niwa = createNiwa({ home: home.path });
@@ -405,7 +411,7 @@ test("the questionnaire form is declared only when the session has a place for i
 
   await control?.dispose();
   await rm(join(dir, "initialize.log"));
-  const bare = mcodeControl({ harness: HARNESS, lineage: "fork", binary: join(dir, "mcode"), mode: "ask" });
+  const bare = ncodeControl({ harness: HARNESS, binary: join(dir, "mcode"), mode: "ask" });
   control = bare;
   await bare.start({ prompt: promptFromText(""), cwd: dir });
   expect((await logOf<{ clientCapabilities: Record<string, unknown> }>("initialize.log"))[0]?.clientCapabilities.elicitation).toBeUndefined();
@@ -501,11 +507,11 @@ test("a questionnaire the control side cannot make into questions is refused, so
 
 // -- live --------------------------------------------------------------------------------------
 
-test.skipIf(!live || Bun.which("mcode") === null)(
-  "the real mcode asks for permission in mode ask, and the answer given through request.answer lets it write",
+test.skipIf(!live || Bun.which("ncode") === null)(
+  "the real ncode asks for permission in mode ask, and the answer given through request.answer lets it write",
   async () => {
     const home = await tempHome();
-    const side = mcodeControl({ harness: HARNESS, lineage: "fork", mode: "ask", model: "minimax/MiniMax-M3.1-Flash", turnTimeoutMs: 120_000 });
+    const side = ncodeControl({ harness: HARNESS, mode: "ask", model: "minimax/MiniMax-M3.1-Flash", turnTimeoutMs: 120_000 });
     const niwa = createNiwa({ home: home.path });
     niwa.use(requests({ bind: () => owner }));
     niwa.use(sessions({ harnesses: [{ instance: installation("ncode"), control: side }] }));

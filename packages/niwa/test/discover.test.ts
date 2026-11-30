@@ -23,7 +23,8 @@ import { HARNESS_DISCOVER_ACTION, HarnessProposed, harnessDiscovery } from "@niw
 import type { HarnessDiscoverOutput } from "@niwa-labs/sessions";
 import { claudeCodeKind, CLAUDE_CODE_ADAPTER, claudeSdkKind } from "@niwa-labs/harness-claude";
 
-import { mcodeKind, ncodeKind } from "@niwa-labs/harness-mcode";
+import { mcodeKind } from "@niwa-labs/harness-mcode";
+import { ncodeKind } from "@niwa-labs/harness-ncode";
 import { tempDir, tempHome } from "@niwa-labs/testing";
 
 /** The version the fake binary says. */

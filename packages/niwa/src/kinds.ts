@@ -33,8 +33,8 @@ export type { DeepSeekInstanceOptions, DeepSeekOptions } from "@niwa-labs/harnes
 export { mcode, mcodeKind, mcodeSides } from "@niwa-labs/harness-mcode";
 export type { McodeInstanceOptions, McodeOptions, McodeReadingOptions } from "@niwa-labs/harness-mcode";
 
-export { ncode, ncodeKind, ncodeSides } from "@niwa-labs/harness-mcode";
-export type { NcodeInstanceOptions, NcodeOptions } from "@niwa-labs/harness-mcode";
+export { NCODE_OPTIONS, ncode, ncodeKind, ncodeSides } from "@niwa-labs/harness-ncode";
+export type { NcodeControlOptions, NcodeInstanceOptions, NcodeOptions, NcodeReadingOptions, NcodeSessionOptions } from "@niwa-labs/harness-ncode";
 
 export { PI_KIND, PI_OPTIONS, pi, piKind, piSides } from "@niwa-labs/harness-pi";
 export type { PiInstanceOptions, PiOptions, PiReadingOptions } from "@niwa-labs/harness-pi";

@@ -54,14 +54,8 @@ import {
   claudeSdkKind,
   claudeSdkSides,
 } from "@niwa-labs/harness-claude";
-import {
-  mcode,
-  mcodeKind,
-  mcodeSides,
-  ncode,
-  ncodeKind,
-  ncodeSides,
-} from "@niwa-labs/harness-mcode";
+import { mcode, mcodeKind, mcodeSides } from "@niwa-labs/harness-mcode";
+import { ncode, ncodeKind, ncodeSides } from "@niwa-labs/harness-ncode";
 import { CODEX_HARNESS, codex, codexKind, codexSides, writeCodexFixtures } from "@niwa-labs/harness-codex";
 import { zcode, zcodeKind, zcodeSides } from "@niwa-labs/harness-zcode";
 import { PI_EXTENSION_FILE, PiControl, pi, piKind, piSides } from "@niwa-labs/harness-pi";

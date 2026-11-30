@@ -1,11 +1,10 @@
 /**
- * The ACP dialect of the published MiniMax Code (`@minimax-ai/code` 0.7.1, `mcode acp`), over the
- * official ACP snapshot it serves (`@agentclientprotocol/sdk` 1.3.0, generated).
+ * The ACP dialect of the published MiniMax Code (`@minimax-ai/code` 0.7.1–0.8.0, `mcode acp`),
+ * over the official ACP snapshot it serves (`@agentclientprotocol/sdk` 1.3.0, generated).
  *
  * Hand-written, since MiniMax Code publishes no schema for its extensions, from its bundle
  * (`chunks/run-acp-command-*.js`): the extension advertisement in the `initialize` reply, the
- * extension methods and notifications, the `set_mode` transition. Only what upstream sends is
- * here; what the owner's fork adds is `../ncode/protocol.ts`, which this file never reads.
+ * extension methods and notifications, informational service chunks, and the delegation methods.
  */
 
 import { z } from "zod";
@@ -56,6 +55,21 @@ export type McodeMethod = (typeof MCODE_METHODS)[number];
 export const McodePermissionMode = z.enum(["default", "auto", "bypassPermissions"]);
 export type McodePermissionMode = z.output<typeof McodePermissionMode>;
 
+/** The `_meta` of service speech (`agent_message_chunk` with `informational: true`). */
+export const McodeInformationalMeta = z.object({
+  informational: z.literal(true),
+  severity: z.enum(["warning", "info"]).optional().catch(undefined),
+  subscriptionStatus: z.enum(["waiting", "recovered", "exhausted", "cancelled"]).optional().catch(undefined),
+  nextRetryAtMs: z.number().optional().catch(undefined),
+  compactionStage: z.enum(["preparing", "installed", "failed"]).optional().catch(undefined),
+});
+
+/** Whether an `agent_message_chunk` is service speech rather than model answer text. */
+export function isInformationalChunk(update: Acp.SessionUpdate): boolean {
+  if (update.sessionUpdate !== "agent_message_chunk") return false;
+  return McodeInformationalMeta.safeParse(update._meta).success;
+}
+
 /** The extension notifications, sent to a client that opted in to them. */
 const McodeExtNotification = [
   z.object({
@@ -91,3 +105,133 @@ export type McodeAgentNotification = z.output<typeof McodeAgentNotification>;
 export const McodeAgentRequest = Acp.AgentToClientRequest;
 export type McodeAgentRequest = z.output<typeof McodeAgentRequest>;
 
+/** Delegation extension method names (all enforce strict top-level parameter allowlists). */
+export const DELEGATION_GET = "mcode/session/delegation/get";
+export const DELEGATION_STOP = "mcode/session/delegation/stop";
+export const DELEGATION_MESSAGE = "mcode/session/delegation/message";
+export const DELEGATION_TRANSCRIPT = "mcode/session/delegation/transcript";
+
+const OptionalMeta = z.record(z.string(), z.unknown()).optional();
+
+/** Strict params for `mcode/session/delegation/get`. */
+export const DelegationGetParams = z
+  .object({
+    sessionId: z.string().min(1),
+    _meta: OptionalMeta,
+  })
+  .strict();
+export type DelegationGetParams = z.output<typeof DelegationGetParams>;
+
+/** Strict params for `mcode/session/delegation/stop` (omit `targetSessionId` to stop the whole tree). */
+export const DelegationStopParams = z
+  .object({
+    sessionId: z.string().min(1),
+    targetSessionId: z.string().min(1).optional(),
+    _meta: OptionalMeta,
+  })
+  .strict();
+export type DelegationStopParams = z.output<typeof DelegationStopParams>;
+
+/** Strict params for `mcode/session/delegation/message`. */
+export const DelegationMessageParams = z
+  .object({
+    sessionId: z.string().min(1),
+    targetSessionId: z.string().min(1),
+    text: z.string(),
+    clientRequestId: z.string().min(1).optional(),
+    _meta: OptionalMeta,
+  })
+  .strict();
+export type DelegationMessageParams = z.output<typeof DelegationMessageParams>;
+
+/** Strict params for `mcode/session/delegation/transcript` (`limit` integer 1..100). */
+export const DelegationTranscriptParams = z
+  .object({
+    sessionId: z.string().min(1),
+    targetSessionId: z.string().min(1),
+    limit: z.number().int().min(1).max(100).optional(),
+    before: z.string().min(1).optional(),
+    _meta: OptionalMeta,
+  })
+  .strict();
+export type DelegationTranscriptParams = z.output<typeof DelegationTranscriptParams>;
+
+/** Build a strictly allowlisted payload for `mcode/session/delegation/get`. */
+export function delegationGetParams(input: DelegationGetParams): DelegationGetParams {
+  return DelegationGetParams.parse({
+    sessionId: input.sessionId,
+    ...(input._meta === undefined ? {} : { _meta: input._meta }),
+  });
+}
+
+/** Build a strictly allowlisted payload for `mcode/session/delegation/stop`. */
+export function delegationStopParams(input: DelegationStopParams): DelegationStopParams {
+  return DelegationStopParams.parse({
+    sessionId: input.sessionId,
+    ...(input.targetSessionId === undefined ? {} : { targetSessionId: input.targetSessionId }),
+    ...(input._meta === undefined ? {} : { _meta: input._meta }),
+  });
+}
+
+/** Build a strictly allowlisted payload for `mcode/session/delegation/message`. */
+export function delegationMessageParams(input: DelegationMessageParams): DelegationMessageParams {
+  return DelegationMessageParams.parse({
+    sessionId: input.sessionId,
+    targetSessionId: input.targetSessionId,
+    text: input.text,
+    ...(input.clientRequestId === undefined ? {} : { clientRequestId: input.clientRequestId }),
+    ...(input._meta === undefined ? {} : { _meta: input._meta }),
+  });
+}
+
+/** Build a strictly allowlisted payload for `mcode/session/delegation/transcript`. */
+export function delegationTranscriptParams(input: DelegationTranscriptParams): DelegationTranscriptParams {
+  return DelegationTranscriptParams.parse({
+    sessionId: input.sessionId,
+    targetSessionId: input.targetSessionId,
+    ...(input.limit === undefined ? {} : { limit: input.limit }),
+    ...(input.before === undefined ? {} : { before: input.before }),
+    ...(input._meta === undefined ? {} : { _meta: input._meta }),
+  });
+}
+
+/** Response of `mcode/session/delegation/get`. */
+export const DelegationSnapshot = z.object({
+  schemaVersion: z.number().int(),
+  rootSessionId: z.string().min(1),
+  members: z.array(z.unknown()),
+});
+export const DelegationGetResult = z.object({
+  snapshot: DelegationSnapshot,
+});
+export type DelegationGetResult = z.output<typeof DelegationGetResult>;
+
+/** Response of `mcode/session/delegation/stop`. */
+export const DelegationStopReceipt = z.object({
+  schemaVersion: z.number().int(),
+  rootSessionId: z.string().min(1),
+  targetSessionId: z.string().min(1).optional(),
+  stoppedSessionIds: z.array(z.string().min(1)),
+  failedSessionIds: z.array(z.string().min(1)),
+});
+export const DelegationStopResult = z.object({
+  receipt: DelegationStopReceipt,
+});
+export type DelegationStopResult = z.output<typeof DelegationStopResult>;
+
+/** Response of `mcode/session/delegation/message`. */
+export const DelegationMessageResult = z.object({
+  targetSessionId: z.string().min(1),
+  turnId: z.string().min(1),
+  mode: z.enum(["steered", "duplicate"]),
+});
+export type DelegationMessageResult = z.output<typeof DelegationMessageResult>;
+
+/** Response of `mcode/session/delegation/transcript`. */
+export const DelegationTranscriptResult = z.object({
+  targetSessionId: z.string().min(1),
+  updates: z.array(Acp.SessionUpdate),
+  hasMore: z.boolean(),
+  nextCursor: z.string().min(1).optional(),
+});
+export type DelegationTranscriptResult = z.output<typeof DelegationTranscriptResult>;

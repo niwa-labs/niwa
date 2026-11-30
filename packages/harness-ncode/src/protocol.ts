@@ -1,11 +1,12 @@
 /**
- * What the owner's fork of MiniMax Code (Ncode 0.1.4 / MCode 0.7.10 port) adds to the ACP
- * dialect of upstream (`../mcode/protocol.ts`): read only for an `ncode` session, never for an
- * upstream one.
+ * The ACP dialect of Ncode (the owner's fork of MiniMax Code, Ncode 0.1.4 / MCode 0.7.10 port),
+ * over the official ACP snapshot (`@agentclientprotocol/sdk` 1.3.0, generated).
  *
- * Hand-written, since the fork publishes no schema, from its sources (the ACP layer:
+ * Hand-written, since Ncode publishes no schema, from its sources (the ACP layer:
  * agent, updates, extensions and interactions; the runtime port):
  *
+ * - extension advertisement in the `initialize` reply (`minimax-code/extensions`) and its
+ *   extension methods and notifications;
  * - region-aware `authMethods` (`cn` / `global` x `terminal` / `env_var` via `MCODE_PROVIDER_API_KEY`);
  * - the working mode of a session, `_meta["minimax-code/permissionMode"]` on `session/new`,
  *   `session/load` and `session/resume`, and the -32603 refusal of a daemon that cannot take it;
@@ -24,13 +25,88 @@
 
 import { z } from "zod";
 
+import { Acp13 as Acp } from "@niwa-labs/acp";
 import { assertNever } from "@niwa-labs/core";
 import { ProtocolNameSchema, turnFailure } from "@niwa-labs/harness";
 import type { TurnFailure } from "@niwa-labs/harness";
-import { Acp, McodePermissionMode } from "../mcode/protocol.ts";
 
-/** The name niwa gives the fork's protocol in the unknowns it records. */
+export { Acp };
+
+/** The name niwa gives Ncode's protocol in the unknowns it records. */
 export const NCODE_ACP_PROTOCOL = ProtocolNameSchema.parse(`acp-${Acp.ACP_SDK_VERSION}/ncode`);
+
+/** The `_meta` key of the extensions, in the client's capabilities and in the `initialize` reply. */
+export const EXTENSIONS_META = "minimax-code/extensions";
+
+/** What the `initialize` reply says of the extensions it serves. */
+export const NcodeExtensions = z.object({
+  version: z.number().int(),
+  methods: z.array(z.string()),
+  notifications: z.array(z.string()),
+});
+
+/** The `_meta` of the `initialize` reply. */
+export const NcodeInitializeMeta = z.object({ [EXTENSIONS_META]: NcodeExtensions });
+
+/** The core extension methods Ncode shares with upstream (goal methods only while goals are on). */
+export const NCODE_METHODS = [
+  "session/activate",
+  "mcode/session/activate",
+  "mcode/session/steer",
+  "mcode/session/queue/list",
+  "mcode/session/queue/enqueue",
+  "mcode/session/queue/update",
+  "mcode/session/queue/delete",
+  "mcode/session/queue/steer",
+  "mcode/session/goal/get",
+  "mcode/session/goal/create",
+  "mcode/session/goal/patch",
+  "mcode/session/goal/clear",
+  "mcode/session/delegation/get",
+  "mcode/session/delegation/stop",
+  "mcode/session/delegation/message",
+  "mcode/session/delegation/transcript",
+] as const;
+export type NcodeMethod = (typeof NCODE_METHODS)[number];
+
+/** The values of the `permissionMode` config option. */
+export const NcodePermissionMode = z.enum(["default", "auto", "bypassPermissions"]);
+export type NcodePermissionMode = z.output<typeof NcodePermissionMode>;
+
+/** The extension notifications, sent to a client that opted in to them. */
+const NcodeExtNotification = [
+  z.object({
+    jsonrpc: z.literal("2.0").optional(),
+    method: z.literal("mcode/session/current_session_update"),
+    params: z.object({ sessionId: Acp.SessionId.nullable() }),
+  }),
+  z.object({
+    jsonrpc: z.literal("2.0").optional(),
+    method: z.literal("mcode/session/queue_update"),
+    params: z.object({ sessionId: Acp.SessionId, items: z.array(z.unknown()) }),
+  }),
+  z.object({
+    jsonrpc: z.literal("2.0").optional(),
+    method: z.literal("mcode/session/goal_update"),
+    params: z.object({ sessionId: Acp.SessionId, goal: z.unknown(), goalId: z.string().optional() }),
+  }),
+  z.object({
+    jsonrpc: z.literal("2.0").optional(),
+    method: z.literal("mcode/session/delegation_update"),
+    params: z.object({ sessionId: Acp.SessionId, snapshot: z.unknown() }),
+  }),
+] as const;
+
+/** A notification Ncode sends the client: the snapshot's own and its extensions. */
+export const NcodeAgentNotification = z.discriminatedUnion("method", [
+  ...Acp.AgentToClientNotification.options,
+  ...NcodeExtNotification,
+]);
+export type NcodeAgentNotification = z.output<typeof NcodeAgentNotification>;
+
+/** A request Ncode sends the client: the snapshot's own. */
+export const NcodeAgentRequest = Acp.AgentToClientRequest;
+export type NcodeAgentRequest = z.output<typeof NcodeAgentRequest>;
 
 /** Environment variable read once at ACP startup for `env_var` API-key authentication. */
 export const MCODE_PROVIDER_API_KEY_ENV = "MCODE_PROVIDER_API_KEY";
@@ -112,21 +188,20 @@ export const PERMISSION_MODE_META = "minimax-code/permissionMode";
 export const TOOL_POLICY_META = "minimax-code/toolPolicy";
 
 /**
- * An allow-list of the fork's built-in tools, as the fork's `_meta` carries it. The empty list is
- * valid (no built-in tool at all); niwa's `niwa-only` mode is the same intent with the stronger
- * launcher gates, but the wire accepts what the fork accepts.
+ * An allow-list of Ncode's built-in tools, as `_meta` carries it. The empty list is valid (no
+ * built-in tool at all); niwa's `niwa-only` mode is the same intent with the stronger launcher
+ * gates, but the wire accepts what Ncode accepts.
  */
 export const NcodeToolPolicy = z.object({ allow: z.array(z.string().min(1)) }).strict();
 export type NcodeToolPolicy = z.output<typeof NcodeToolPolicy>;
 
 /**
- * The `_meta` of `session/new`, `session/load` and `session/resume`: upstream's `permissionMode`
- * values, per session, and the fork's tool policy beside them. The tool policy is optional: a
- * session that names none keeps the fork's previous mode (every built-in tool when it never had
- * one).
+ * The `_meta` of `session/new`, `session/load` and `session/resume`: per-session `permissionMode`
+ * and optional `toolPolicy` beside it. A session that names no tool policy keeps its previous mode
+ * (every built-in tool when it never had one).
  */
 export const NcodeSessionMeta = z.object({
-  [PERMISSION_MODE_META]: McodePermissionMode,
+  [PERMISSION_MODE_META]: NcodePermissionMode,
   [TOOL_POLICY_META]: NcodeToolPolicy.optional(),
 });
 export type NcodeSessionMeta = z.output<typeof NcodeSessionMeta>;
@@ -153,7 +228,7 @@ export function refusesToolPolicy(code: number | undefined, message: string): bo
   return code === TOOL_POLICY_UNSUPPORTED.code && message.includes(TOOL_POLICY_UNSUPPORTED.message);
 }
 
-/** `mcode/session/tools`: the built-in tool surface of one session, as the fork serves it. */
+/** `mcode/session/tools`: the built-in tool surface of one session, as Ncode serves it. */
 export const SESSION_TOOLS = "mcode/session/tools";
 
 /** The stable catalog entry of one built-in tool: its name and where it comes from. */
@@ -162,7 +237,7 @@ export const NcodeSessionTool = z.object({ name: z.string().min(1), source: z.en
 /**
  * The answer of `mcode/session/tools`: the policy (the supplied MCP server names beside the
  * allow-list), the stable catalog, the basis `effective` was computed on, and the effective set.
- * `basis` is optional so an older fork's answer (before the field existed) still parses.
+ * `basis` is optional so an older Ncode build's answer (before the field existed) still parses.
  */
 export const SessionToolsResult = z.object({
   policy: z.union([
@@ -182,7 +257,7 @@ export const SessionToolsResult = z.object({
 });
 export type SessionToolsResult = z.output<typeof SessionToolsResult>;
 
-/** The decision the fork marks a tool call with. */
+/** The decision Ncode marks a tool call with. */
 export const NcodePermissionMark = z.object({
   decision: z.enum(["allow", "deny"]),
   decidedBy: z.enum(["classifier", "rule", "mode", "hook", "user"]),
@@ -220,7 +295,7 @@ function variantOf<K extends Acp.SessionUpdate["sessionUpdate"]>(kind: K): Updat
 
 const toolMeta = { _meta: NcodeToolMeta.nullable().optional().catch(undefined) };
 
-/** A session update of the fork: upstream's, with the fork's `_meta` where the fork puts it. */
+/** A session update of Ncode: ACP's, with Ncode's `_meta` where Ncode puts it. */
 export const NcodeSessionUpdate = z
   .discriminatedUnion("sessionUpdate", [
     variantOf("user_message_chunk"),
@@ -240,7 +315,7 @@ export const NcodeSessionUpdate = z
   .brand<"NcodeSessionUpdate">();
 export type NcodeSessionUpdate = z.output<typeof NcodeSessionUpdate>;
 
-/** What the fork adds to an update: service speech, compaction stage, tool permission mark, and subscription retry state. */
+/** What Ncode adds to an update: service speech, compaction stage, tool permission mark, and subscription retry state. */
 export interface NcodeUpdateMarks {
   readonly informational: boolean;
   readonly permission: NcodePermissionMark | undefined;
@@ -252,7 +327,7 @@ export interface NcodeUpdateMarks {
   };
 }
 
-/** The fork's marks on an update upstream's reading already accepted. */
+/** Ncode's marks on an update ACP's reading already accepted. */
 export function ncodeMarks(update: Acp.SessionUpdate): NcodeUpdateMarks {
   const fork = NcodeSessionUpdate.parse(update);
   switch (fork.sessionUpdate) {
@@ -274,7 +349,6 @@ export function ncodeMarks(update: Acp.SessionUpdate): NcodeUpdateMarks {
     case "tool_call":
     case "tool_call_update":
       return { informational: false, permission: fork._meta?.["minimax-code/permission"] };
-    // The fork adds nothing to the other updates.
     case "user_message_chunk":
     case "agent_thought_chunk":
     case "plan":
@@ -461,7 +535,7 @@ const NCODE_AUTH_ERROR_CODES = new Set([
 ]);
 
 /**
- * Classify MiniMax Code / Ncode-specific structured RPC `error.data` codes that generic
+ * Classify Ncode-specific structured RPC `error.data` codes that generic
  * `classifyStructuredError` does not name (`INTERACTIVE_AUTH_REQUIRED`, `SESSION_BUSY`, etc.).
  */
 export function classifyNcodeRpcError(data: unknown): TurnFailure | undefined {

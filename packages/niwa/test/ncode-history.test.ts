@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { gzipSync } from "node:zlib";
 
 import { sessionId } from "@niwa-labs/harness";
-import { ncode } from "@niwa-labs/harness-mcode";
+import { ncode } from "@niwa-labs/harness-ncode";
 import { readTranscript } from "@niwa-labs/history";
 import { tempHome } from "@niwa-labs/testing";
 

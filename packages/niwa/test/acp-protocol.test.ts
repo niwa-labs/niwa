@@ -29,11 +29,14 @@ import {
   mcodeControl,
   McodeAgentNotification,
   McodeAgentRequest,
+} from "@niwa-labs/harness-mcode";
+import {
+  ncodeControl,
   NcodeSessionUpdate,
   ncodeMarks,
   refusesSessionMode,
-} from "@niwa-labs/harness-mcode";
-import type { MinimaxLineage, NcodeSessionUpdate as NcodeUpdate } from "@niwa-labs/harness-mcode";
+} from "@niwa-labs/harness-ncode";
+import type { NcodeSessionUpdate as NcodeUpdate } from "@niwa-labs/harness-ncode";
 import { tempDir } from "@niwa-labs/testing";
 
 import { REPLAY_SESSION, replayAgent, signsOf, untilTurnEnds, update } from "./fixtures/acp-replay.ts";
@@ -339,7 +342,7 @@ test("Claude Code: the options of a start stand over the instance's, and a resum
 // MiniMax Code: upstream, and the fork over it
 // ---------------------------------------------------------------------------
 
-async function minimaxSide(lineage: MinimaxLineage, replayed: readonly unknown[]) {
+async function minimaxSide(lineage: "upstream" | "fork", replayed: readonly unknown[]) {
   const captured = await frames("mcode-0.7.1-upstream");
   const upstream = captured.find((frame) => frame["id"] === 1)?.["result"] as { _meta?: Record<string, { methods: string[] }> };
   // The capture is of the published build. The fork also serves the turn status and the history, and
@@ -356,12 +359,10 @@ async function minimaxSide(lineage: MinimaxLineage, replayed: readonly unknown[]
             },
           },
         };
-  return mcodeControl({
-    mode: "full",
-    harness: harnessId("replay"),
-    lineage,
-    binary: await replayAgent(dir, replayed, initialize),
-  });
+  const binary = await replayAgent(dir, replayed, initialize);
+  return lineage === "upstream"
+    ? mcodeControl({ mode: "full", harness: harnessId("replay"), binary })
+    : ncodeControl({ mode: "full", harness: harnessId("replay"), binary });
 }
 
 test("upstream: every captured frame parses with upstream's dialect", async () => {

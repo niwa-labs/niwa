@@ -22,7 +22,7 @@ import { afterEach, expect, test } from "bun:test";
 import { z } from "zod";
 
 import { promptFromText, type SessionControl } from "@niwa-labs/harness";
-import { ncode } from "../../src/ncode/index.ts";
+import { ncode } from "../../src/index.ts";
 import { live } from "@niwa-labs/testing";
 
 let control: SessionControl | undefined;
