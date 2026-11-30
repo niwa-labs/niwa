@@ -10,7 +10,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { notificationAction, requestAction, sessionEventAction } from "../src/dispatch.ts";
+import { notificationAction, requestAction, sessionEventAction, zcodeTurnFailure } from "../src/dispatch.ts";
 import type { EventAction, RequestAction } from "../src/dispatch.ts";
 import {
   ANSWER_SCHEMAS,
@@ -332,8 +332,64 @@ test("ZCode provider rate limits carry structured retry metadata", () => {
     .toEqual({ kind: "overloaded", code: "http:529" });
   expect(classify({ attribution: { source: "provider", reason: "overloaded" }, data: { retryAfterMs: 900 } }))
     .toEqual({ kind: "overloaded", retryAfterMs: 900, code: "overloaded" });
+  expect(classify({ attribution: { source: "provider", reason: "provider_overloaded", providerErrorCode: "1312", retryable: true } }))
+    .toEqual({ kind: "overloaded", code: "1312" });
+  expect(classify({ attribution: { source: "provider", providerErrorCode: "engine_overloaded_error", retryable: true } }))
+    .toEqual({ kind: "overloaded", code: "engine_overloaded_error" });
   expect(classify({ attribution: { source: "provider", statusCode: 503, retryable: false } }))
     .toEqual({ kind: "provider", code: "http:503" });
+
+  // ZCode 0.18.0 native enums and Z.AI / MiniMax quota business codes
+  for (const quotaCode of ["1308", "1310", "1313", "1316", "1321", "2056", "20097", "credit_balance_exhausted", "organization_spend_limit_exceeded"]) {
+    expect(classify({
+      code: "model_rate_limited",
+      attribution: { source: "provider", reason: "rate_limited", providerErrorCode: quotaCode, retryable: false },
+    })).toEqual({ kind: "quota", code: quotaCode });
+  }
+  expect(classify({ code: "model_context_exceeded", attribution: { source: "provider", reason: "context_exceeded" } }))
+    .toEqual({ kind: "context-limit", code: "context_exceeded" });
+  expect(classify({ code: "model_context_exceeded" }))
+    .toEqual({ kind: "context-limit", code: "model_context_exceeded" });
+  expect(classify({ code: "model_request_auth_missing", attribution: { source: "provider", reason: "auth_failed" } }))
+    .toEqual({ kind: "auth", code: "auth_failed" });
+  expect(classify({ attribution: { source: "provider", providerErrorCode: "1006" } }))
+    .toEqual({ kind: "auth", code: "1006" });
+  expect(classify({ attribution: { source: "provider", providerErrorCode: "3007" } }))
+    .toEqual({ kind: "auth", code: "3007" });
+  expect(classify({ code: "model_rate_limited", attribution: { source: "provider", providerErrorCode: "3002", retryable: true } }))
+    .toEqual({ kind: "rate-limit", code: "3002" });
+  expect(classify({ attribution: { source: "provider", providerErrorCode: "rate_limit_reached_error", retryable: true }, data: { retryAfterMs: 450 } }))
+    .toEqual({ kind: "rate-limit", retryAfterMs: 450, code: "rate_limit_reached_error" });
+  expect(zcodeTurnFailure({ attribution: { source: "provider", providerErrorCode: "rate_limit_reached_error", retryable: true }, retryAfterMs: 450 }))
+    .toEqual({ kind: "rate-limit", retryAfterMs: 450, code: "rate_limit_reached_error" });
+  expect(classify({ attribution: { source: "network", reason: "network_error", retryable: true } }))
+    .toEqual({ kind: "provider", code: "network_error" });
+});
+
+test("tool, permission, and compaction session events carry structured activity metadata", () => {
+  const actionOf = (type: string, payload: unknown) => {
+    const read = readNotification("session/event", envelope(type, payload));
+    if (read.kind !== "known" || read.notification.method !== "session/event") throw new Error("not read");
+    return sessionEventAction(read.notification.params);
+  };
+  expect(actionOf("tool.updated", { kind: "started", toolCallId: "c1", toolName: "Read", startedAt: 1 }))
+    .toEqual({ do: "activity", detail: "tool.updated", tool: "Read" });
+  expect(actionOf("permission.requested", EVENT_PAYLOADS["permission.requested"]))
+    .toEqual({ do: "activity", detail: "permission.requested", tool: "Bash" });
+  expect(actionOf("part.started", {
+    part: { partId: "p1", sessionId: "sess_a", messageId: "m1", type: "tool", callId: "c1", tool: "Grep", state: { status: "pending", input: {}, raw: "" } },
+  })).toEqual({ do: "activity", detail: "part.started", tool: "Grep" });
+  expect(actionOf("part.upserted", {
+    part: { partId: "p2", sessionId: "sess_a", messageId: "m1", type: "compaction", auto: true },
+  })).toEqual({ do: "activity", detail: "compaction" });
+  expect(actionOf("part.upserted", {
+    part: { partId: "p3", sessionId: "sess_a", messageId: "m1", type: "timeline", timelineType: "context_compaction", display: "separator", status: "completed" },
+  })).toEqual({ do: "activity", detail: "compaction:completed" });
+});
+
+test("newer v4 side-channel notifications such as ZCode 0.18.0 turn-admission are ignored as side-channel", () => {
+  expect(readNotification("v4/telemetry/turn-admission", { version: 1, kind: "turn.admission" }))
+    .toEqual({ kind: "side-channel", method: "v4/telemetry/turn-admission" });
 });
 
 test("a session event framed as { event } by some bundles is read as the event it holds", () => {

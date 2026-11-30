@@ -1145,3 +1145,200 @@ test("cold resume restores the last confirmed assistant model from ZCode's datab
   });
   await c.dispose();
 });
+
+test("zcodeControl declares turnContext and emptyStart context channels and refuses native systemAppend", async () => {
+  const c = control();
+  expect(c.contextChannels).toEqual({ turnContext: true, emptyStart: true });
+  await expect(c.start({ prompt: hello, cwd: dir, systemAppend: "host instructions" })).rejects.toMatchObject({ code: "Unsupported" });
+  expect(spawned).toEqual([]);
+
+  // Omitted or empty systemAppend is accepted (sessions passes undefined when channel is unavailable).
+  const { session } = await c.start({ prompt: promptFromText(""), cwd: dir, systemAppend: undefined });
+  await expect(c.resume(session, { systemAppend: "host instructions" })).rejects.toMatchObject({ code: "Unsupported" });
+  await c.resume(session, { systemAppend: undefined });
+  await c.dispose();
+
+  const cold = control();
+  await expect(cold.resume(session, { cwd: dir, model: "bad-no-slash" as never })).rejects.toMatchObject({ code: "Unsupported" });
+  expect(spawned).toHaveLength(1);
+});
+
+test("dynamicWorkflow block is preserved across held-process replacement and triggers replacement when changed", async () => {
+  const c = control();
+  const s1 = { name: "niwa", command: "niwa", args: [], env: {} };
+  const s2 = { name: "extra", command: "extra", args: [], env: {} };
+  const { session } = await c.start({
+    prompt: promptFromText(""),
+    cwd: dir,
+    servers: [s1],
+    blocks: { zcode: { dynamicWorkflow: true } },
+  });
+  expect(spawned).toHaveLength(1);
+  // Replacing the process for a server change preserves dynamicWorkflow from the original launch.
+  await c.resume(session, { servers: [s1, s2] });
+  expect(spawned).toHaveLength(2);
+  expect((await requestsOf("session/resume"))[0]).toMatchObject({
+    dynamicWorkflowEnabled: true,
+    dynamicWorkflowMode: "alwaysOn",
+  });
+  // Changing dynamicWorkflow mode on an idle held session replaces the process with the new mode.
+  await c.resume(session, { blocks: { zcode: { dynamicWorkflow: "onDemand" } } });
+  expect(spawned).toHaveLength(3);
+  expect((await requestsOf("session/resume"))[1]).toMatchObject({
+    dynamicWorkflowEnabled: true,
+    dynamicWorkflowMode: "onDemand",
+  });
+});
+
+test("allow-list includes ZCode-sanitized MCP tool names when server or tool names carry punctuation", async () => {
+  const c = control();
+  const dotted = { name: "my.srv", command: "mcp", args: [], env: {}, tools: ["a.b", "plain_tool"] };
+  await c.start({ prompt: promptFromText(""), cwd: dir, servers: [dotted], tools: "niwa-only" });
+  expect((await requestsOf("session/create"))[0]?.["toolAllowlist"]).toEqual([
+    "mcp__my.srv__a.b",
+    "mcp__my_srv__a_b",
+    "mcp__my.srv__plain_tool",
+    "mcp__my_srv__plain_tool",
+  ]);
+});
+
+test("subagent events keep parent alive with subagent detail and tool name; compaction and tool events emit activity metadata", async () => {
+  const childEvent = {
+    eventId: "ev-sub-1",
+    sessionId: "sess_subagent_agent_1",
+    seq: 1,
+    timestamp: Date.now(),
+    type: "tool.updated",
+    payload: { kind: "started", toolCallId: "c-sub", toolName: "Read", startedAt: 1 },
+  };
+  await writeFile(
+    join(dir, "script.json"),
+    JSON.stringify([
+      { event: { type: "tool.updated", payload: { kind: "started", toolCallId: "c1", toolName: "Grep", startedAt: 1 } } },
+      { event: { type: "part.upserted", payload: { part: { partId: "p-cmp", sessionId: "sess_fake-1", messageId: "m1", type: "compaction", auto: true } } } },
+    ]),
+  );
+  const events = await signsOf(control(), "script");
+  const activities = events.flatMap((event) => (event.kind === "activity" ? [event] : []));
+  expect(activities.some((a) => a.detail === "tool.updated" && a.tool === "Grep")).toBe(true);
+  expect(activities.some((a) => a.detail === "compaction")).toBe(true);
+
+  // Verify subagent event emitted on a separate sessionId does not complete the parent turn and carries tool.
+  const subFake = join(dir, "zcode-sub");
+  await writeFile(
+    subFake,
+    `#!/usr/bin/env bun
+const out = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+let buf = "";
+process.stdin.on("data", (chunk) => {
+  buf += chunk.toString("utf8");
+  for (let i = buf.indexOf("\\n"); i !== -1; i = buf.indexOf("\\n")) {
+    const msg = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    if (msg.method === "runtime/capabilities") out({ id: msg.id, result: {} });
+    else if (msg.method === "session/create") out({ id: msg.id, result: { session: { sessionId: "sess_parent", mode: "edit" } } });
+    else if (msg.method === "session/subscribe") out({ id: msg.id, result: {} });
+    else if (msg.method === "session/send") {
+      out({ id: msg.id, result: { accepted: true, sessionId: "sess_parent" } });
+      out({ method: "session/event", params: { eventId: "e1", sessionId: "sess_parent", turnId: "t1", seq: 1, timestamp: 1, type: "turn.started", payload: { turnNumber: 1, input: msg.params.content, inputId: msg.params.inputId } } });
+      out({ method: "session/event", params: ${JSON.stringify(childEvent)} });
+      out({ method: "session/event", params: { eventId: "e2", sessionId: "sess_subagent_agent_1", turnId: "t-sub", seq: 2, timestamp: 2, type: "turn.completed", payload: { response: "sub done", tokenCount: 1, toolCallCount: 1, duration: 1, resultType: "success" } } });
+      out({ method: "session/event", params: { eventId: "e3", sessionId: "sess_parent", turnId: "t1", seq: 3, timestamp: 3, type: "turn.completed", payload: { response: "parent done", tokenCount: 1, toolCallCount: 0, duration: 1, resultType: "success", inputId: msg.params.inputId } } });
+    }
+  }
+});
+`,
+  );
+  await chmod(subFake, 0o755);
+  const subEvents = await signsOf(control({ binary: subFake }), "go");
+  expect(subEvents.some((e) => e.kind === "activity" && e.detail === "subagent:tool.updated" && e.tool === "Read")).toBe(true);
+  expect(subEvents.some((e) => e.kind === "activity" && e.detail === "subagent:turn.completed")).toBe(true);
+  expect(subEvents.find((e) => e.kind === "turn-ended")).toMatchObject({ outcome: "completed", answer: "parent done" });
+});
+
+test("attachIdle attaches a confirmed-idle saved session in a fresh process and refuses live or busy sessions", async () => {
+  const idleFake = join(dir, "zcode-idle");
+  await writeFile(
+    idleFake,
+    `#!/usr/bin/env bun
+const { existsSync } = await import("node:fs");
+const dir = import.meta.dir;
+const out = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+let buf = "";
+process.stdin.on("data", (chunk) => {
+  buf += chunk.toString("utf8");
+  for (let i = buf.indexOf("\\n"); i !== -1; i = buf.indexOf("\\n")) {
+    const msg = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    if (msg.method === "runtime/capabilities") out({ id: msg.id, result: {} });
+    else if (msg.method === "session/subscribe") out({ id: msg.id, result: {} });
+    else if (msg.method === "session/resume") {
+      const sid = msg.params.sessionId;
+      if (existsSync(dir + "/attach-no-projection")) {
+        out({ id: msg.id, result: { session: { sessionId: sid, mode: "edit" } } });
+      } else if (existsSync(dir + "/attach-busy")) {
+        out({ id: msg.id, result: { session: { sessionId: sid, mode: "edit" }, projection: { sessionId: sid, status: "running" }, runtime: { eventSeq: 1, stateRevision: 1, pendingRequestIds: [], activeTurnId: "t1" } } });
+      } else {
+        out({ id: msg.id, result: { session: { sessionId: sid, mode: "edit" }, projection: { sessionId: sid, status: "idle" }, runtime: { eventSeq: 2, stateRevision: 1, pendingRequestIds: [] } } });
+      }
+    }
+  }
+});
+`,
+  );
+  await chmod(idleFake, 0o755);
+  const id = sessionId(harnessId("zcode-fake"), "sess_saved");
+
+  // Missing projection/runtime snapshot: refused as unconfirmed idle.
+  await writeFile(join(dir, "attach-no-projection"), "");
+  const c1 = control({ binary: idleFake });
+  await expect(c1.attachIdle!(id, { cwd: dir })).rejects.toThrow("confirmed idle");
+  expect(await c1.state(id)).toBe("unknown");
+  await rm(join(dir, "attach-no-projection"));
+
+  // Active turn in snapshot: refused as unconfirmed idle.
+  await writeFile(join(dir, "attach-busy"), "");
+  await expect(c1.attachIdle!(id, { cwd: dir })).rejects.toThrow("confirmed idle");
+  expect(await c1.state(id)).toBe("unknown");
+  await rm(join(dir, "attach-busy"));
+
+  // Confirmed idle: attaches cleanly, then refuses a second attach while held.
+  await c1.attachIdle!(id, { cwd: dir });
+  expect(await c1.state(id)).toBe("idle");
+  await expect(c1.attachIdle!(id, { cwd: dir })).rejects.toThrow("already has a process");
+  await c1.dispose();
+
+  // A crashed process entry (`ended === true`) does not block attachIdle recovery.
+  const crashAndAttach = join(dir, "zcode-crash-attach");
+  await writeFile(
+    crashAndAttach,
+    `#!/usr/bin/env bun
+const out = (m) => process.stdout.write(JSON.stringify(m) + "\\n");
+let buf = "";
+process.stdin.on("data", (chunk) => {
+  buf += chunk.toString("utf8");
+  for (let i = buf.indexOf("\\n"); i !== -1; i = buf.indexOf("\\n")) {
+    const msg = JSON.parse(buf.slice(0, i));
+    buf = buf.slice(i + 1);
+    if (msg.method === "runtime/capabilities") out({ id: msg.id, result: {} });
+    else if (msg.method === "session/create") out({ id: msg.id, result: { session: { sessionId: "sess_dead", mode: "edit" } } });
+    else if (msg.method === "session/subscribe") out({ id: msg.id, result: {} });
+    else if (msg.method === "session/send") process.exit(2);
+    else if (msg.method === "session/resume") {
+      out({ id: msg.id, result: { session: { sessionId: msg.params.sessionId, mode: "edit" }, projection: { sessionId: msg.params.sessionId, status: "idle" }, runtime: { eventSeq: 1, stateRevision: 1, pendingRequestIds: [] } } });
+    }
+  }
+});
+`,
+  );
+  await chmod(crashAndAttach, 0o755);
+  const c2 = control({ binary: crashAndAttach });
+  const { session: dead } = await c2.start({ prompt: promptFromText(""), cwd: dir });
+  const closed = (async () => { for await (const _ of c2.life(dead)) { /* drain */ } })();
+  await c2.send(dead, "crash").catch(() => {});
+  await closed;
+  expect(await c2.state(dead)).toBe("unknown");
+  await c2.attachIdle!(dead, { cwd: dir });
+  expect(await c2.state(dead)).toBe("idle");
+  await c2.dispose();
+});

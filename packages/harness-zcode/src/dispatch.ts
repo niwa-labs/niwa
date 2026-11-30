@@ -25,6 +25,7 @@ const ErrorDetails = z.object({
   type: z.string().optional(),
   code: z.string().optional(),
   retryable: z.boolean().optional(),
+  retryAfterMs: z.number().nonnegative().optional().catch(undefined),
   attribution: z.object({
     source: z.string().optional(),
     reason: z.string().optional(),
@@ -35,60 +36,105 @@ const ErrorDetails = z.object({
   data: z.object({ retryAfterMs: z.number().nonnegative().optional() }).optional().catch(undefined),
 });
 
-/** Translate ZCode's provider attribution and Z.AI model error codes. */
+const CONTEXT_LIMIT_REASONS = new Set(["context_exceeded", "context_length_exceeded", "context_window_exceeded"]);
+const CONTEXT_LIMIT_CODES = new Set(["1261", "model_context_exceeded", "context_length_exceeded", "context_window_exceeded"]);
+
+const QUOTA_REASONS = new Set([
+  "quota_exceeded",
+  "billing_error",
+  "insufficient_quota",
+  "usage_limit_exceeded",
+  "credit_limit_exceeded",
+  "credits_required",
+]);
+// ZCode maps these provider business codes (Z.AI coding plan/account quota, MiniMax quota, etc.)
+// to `code: "model_rate_limited"` with `retryable: false`, so check them before rate-limit rules.
+const QUOTA_CODES = new Set([
+  "1308",
+  "1310",
+  "1313",
+  "1316",
+  "1317",
+  "1318",
+  "1319",
+  "1320",
+  "1321",
+  "2056",
+  "20097",
+  "insufficient_quota",
+  "credit_balance_exhausted",
+  "organization_spend_limit_exceeded",
+  "project_spend_limit_exceeded",
+  "organization_usage_limit_exceeded",
+  "exceeded_current_quota_error",
+]);
+
+const AUTH_REASONS = new Set(["auth_failed", "authentication", "authentication_failed", "unauthorized", "auth_required", "permission_denied"]);
+const AUTH_CODES = new Set(["1006", "3007", "model_request_auth_missing", "authentication_error", "authentication_failed", "invalid_api_key"]);
+
+const RATE_LIMIT_REASONS = new Set(["rate_limited", "rate_limit", "rate_limit_exceeded", "too_many_requests"]);
+const RATE_LIMIT_CODES = new Set(["1302", "1303", "1305", "3002", "rate_limit_reached_error", "rate_limit_error"]);
+
+const OVERLOADED_REASONS = new Set(["provider_overloaded", "overloaded", "overloaded_error", "server_overloaded", "service_unavailable"]);
+const OVERLOADED_CODES = new Set(["1312", "engine_overloaded_error", "overloaded_error"]);
+
+/** Translate ZCode's provider attribution and Z.AI / MiniMax model error codes. */
 export function zcodeTurnFailure(error: unknown): TurnFailure {
   const parsed = ErrorDetails.safeParse(error);
   if (!parsed.success) return turnFailure("harness");
-  const { attribution, code, type, retryable: retryableField, data } = parsed.data;
+  const { attribution, code, type, retryable: retryableField, retryAfterMs: directRetryAfterMs, data } = parsed.data;
   const retryable = attribution?.retryable ?? retryableField;
+  const retryAfterMs = data?.retryAfterMs ?? directRetryAfterMs;
+  const providerCode = attribution?.providerErrorCode ?? "";
+  const reason = attribution?.reason ?? "";
+  const errorCode = code ?? "";
+  const errorType = type ?? "";
   const machineCode =
     attribution?.providerErrorCode ??
     attribution?.reason ??
     (code !== undefined && code !== "execution" ? code : undefined) ??
     (attribution?.statusCode !== undefined ? `http:${attribution.statusCode}` : undefined);
 
-  if (
-    attribution?.providerErrorCode === "1261" ||
-    attribution?.reason === "context_length_exceeded" ||
-    code === "context_length_exceeded"
-  ) {
+  if (CONTEXT_LIMIT_CODES.has(providerCode) || CONTEXT_LIMIT_REASONS.has(reason) || CONTEXT_LIMIT_CODES.has(errorCode) || CONTEXT_LIMIT_CODES.has(errorType)) {
     return turnFailure("context-limit", { code: machineCode });
   }
-  if (
-    attribution?.statusCode === 402 ||
-    attribution?.reason === "quota_exceeded" ||
-    attribution?.reason === "billing_error" ||
-    code === "insufficient_quota"
-  ) {
+  if (attribution?.statusCode === 402 || QUOTA_REASONS.has(reason) || QUOTA_CODES.has(providerCode) || QUOTA_CODES.has(errorCode)) {
     return turnFailure("quota", { code: machineCode });
   }
   if (
     attribution?.statusCode === 401 ||
     attribution?.statusCode === 403 ||
-    attribution?.reason === "authentication" ||
-    attribution?.reason === "unauthorized" ||
-    code === "authentication_error"
+    AUTH_REASONS.has(reason) ||
+    AUTH_CODES.has(providerCode) ||
+    AUTH_CODES.has(errorCode) ||
+    AUTH_CODES.has(errorType)
   ) {
     return turnFailure("auth", { code: machineCode });
   }
-  const rateLimit =
-    attribution?.statusCode === 429 ||
-    attribution?.reason === "rate_limited" ||
-    code === "model_rate_limited" ||
-    type === "model_rate_limited" ||
-    ["1302", "1303", "1305"].includes(attribution?.providerErrorCode ?? code ?? "");
-  if (rateLimit) {
+  const overloaded =
+    attribution?.statusCode === 503 ||
+    attribution?.statusCode === 529 ||
+    OVERLOADED_REASONS.has(reason) ||
+    OVERLOADED_CODES.has(providerCode) ||
+    OVERLOADED_CODES.has(errorCode);
+  if (overloaded) {
     return retryable !== false
-      ? turnFailure("rate-limit", { retryAfterMs: data?.retryAfterMs, code: machineCode })
+      ? turnFailure("overloaded", { retryAfterMs, code: machineCode })
       : turnFailure("provider", { code: machineCode });
   }
-  if (
-    (attribution?.statusCode === 503 || attribution?.statusCode === 529 || attribution?.reason === "overloaded") &&
-    retryable !== false
-  ) {
-    return turnFailure("overloaded", { retryAfterMs: data?.retryAfterMs, code: machineCode });
+  const rateLimit =
+    attribution?.statusCode === 429 ||
+    RATE_LIMIT_REASONS.has(reason) ||
+    errorCode === "model_rate_limited" ||
+    errorType === "model_rate_limited" ||
+    RATE_LIMIT_CODES.has(providerCode) ||
+    RATE_LIMIT_CODES.has(errorCode);
+  if (rateLimit) {
+    return retryable !== false
+      ? turnFailure("rate-limit", { retryAfterMs, code: machineCode })
+      : turnFailure("provider", { code: machineCode });
   }
-  if (attribution?.source === "provider" || attribution?.statusCode !== undefined) {
+  if (attribution?.source === "provider" || attribution?.source === "network" || attribution?.statusCode !== undefined) {
     return turnFailure("provider", { code: machineCode });
   }
   return turnFailure("harness", { code: machineCode });
@@ -101,7 +147,7 @@ export type EventAction =
   /** The server stopped waiting for a request: what it asked is no longer wanted. */
   | { readonly do: "stop-asking"; readonly requestId: string | undefined; readonly toolCallId: string | undefined; readonly detail: string }
   /** A sign of life, told in the session's log by `detail`. */
-  | { readonly do: "activity"; readonly detail: string }
+  | { readonly do: "activity"; readonly detail: string; readonly tool?: string }
   /** Nothing: it means nothing to a session's driver. */
   | { readonly do: "ignore" };
 
@@ -151,6 +197,24 @@ export function sessionEventAction(event: SessionEvent): EventAction {
     case "userInput.resolved":
       return { do: "stop-asking", requestId: event.payload?.requestId, toolCallId: undefined, detail: event.type };
     // The rest are signs of life. The request a `*.requested` event announces comes as a request of its own, which is answered there.
+    case "part.started":
+    case "part.upserted": {
+      const part = event.payload?.part;
+      if (part?.type === "tool") return { do: "activity", detail: event.type, tool: part.tool };
+      if (part?.type === "compaction") return { do: "activity", detail: "compaction" };
+      if (part?.type === "timeline" && part.timelineType === "context_compaction") {
+        return { do: "activity", detail: part.status !== undefined && part.status !== "" ? `compaction:${part.status}` : "compaction" };
+      }
+      return sign;
+    }
+    case "tool.updated": {
+      const tool = event.payload !== undefined && "toolName" in event.payload ? event.payload.toolName : undefined;
+      return tool !== undefined && tool !== "" ? { do: "activity", detail: event.type, tool } : sign;
+    }
+    case "permission.requested": {
+      const tool = event.payload?.toolName;
+      return tool !== undefined && tool !== "" ? { do: "activity", detail: event.type, tool } : sign;
+    }
     case "session.created":
     case "session.resumed":
     case "session.updated":
@@ -161,13 +225,9 @@ export function sessionEventAction(event: SessionEvent): EventAction {
     case "turn.steerDrained":
     case "message.upserted":
     case "message.removed":
-    case "part.started":
     case "part.delta":
-    case "part.upserted":
     case "part.removed":
     case "model.streaming":
-    case "tool.updated":
-    case "permission.requested":
     case "userInput.requested":
     case "checkpoint.created":
     case "rewind.triggered":

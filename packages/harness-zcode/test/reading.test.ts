@@ -309,10 +309,23 @@ test("every part type ZCode writes has a deliberate mapping: a record, none, or 
 test("the compaction record carries the summary the compaction left", async () => {
   writeSession(db, "sess_a", [
     { id: "ms", data: { role: "user", summary: { body: "the story so far" } }, parts: [{ type: "text", text: "continued from..." }] },
-    { id: "mb", data: { role: "assistant", time: { created: 1, completed: 1 } }, parts: [{ type: "compaction", summaryMessageId: "ms" }, { type: "compaction", summaryMessageId: "missing" }] },
+    { id: "mt", data: { role: "user", metadata: { visibility: "model-only" } }, parts: [{ type: "text", text: "summary in part" }] },
+    {
+      id: "mb",
+      data: { role: "assistant", time: { created: 1, completed: 1 } },
+      parts: [
+        { type: "compaction", summaryMessageId: "ms" },
+        { type: "compaction", summaryMessageId: "mt" },
+        { type: "compaction", summaryMessageId: "missing" },
+      ],
+    },
   ]);
   const records = await all(reading().read(id("sess_a")));
-  expect(records).toMatchObject([{ kind: "compaction", summary: "the story so far" }, { kind: "compaction", summary: "" }]);
+  expect(records).toMatchObject([
+    { kind: "compaction", summary: "the story so far" },
+    { kind: "compaction", summary: "summary in part" },
+    { kind: "compaction", summary: "" },
+  ]);
 });
 
 test("coverage says not-scanned for records unread, and unavailable for a session that is not there", async () => {

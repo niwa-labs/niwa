@@ -20,8 +20,11 @@ export const ZCODE_TOOLS: ToolTable = {
   WebSearch: { category: "web", target: ["query"] },
   TodoWrite: { category: "plan" },
   TodoRead: { category: "plan" },
+  EnterPlanMode: { category: "plan" },
+  ExitPlanMode: { category: "plan" },
   Agent: { category: "subagent", target: ["description"] },
   Task: { category: "subagent", target: ["description"] },
+  Skill: { category: "other", target: ["skill", "name"] },
 };
 
 /** A call of a ZCode tool, in the common model's words. */

@@ -86,7 +86,7 @@ function fit<M extends string, S extends z.ZodType>(method: M, schema: S, params
 
 const isNotificationMethod = (method: string): method is NotificationMethod => Object.hasOwn(NOTIFICATION_SCHEMAS, method);
 const isRequestMethod = (method: string): method is RequestMethod => Object.hasOwn(REQUEST_SCHEMAS, method);
-const isV4 = (method: string): boolean => (V4_NOTIFICATION_METHODS as readonly string[]).includes(method);
+const isV4 = (method: string): boolean => (V4_NOTIFICATION_METHODS as readonly string[]).includes(method) || method.startsWith("v4/");
 const isSessionEventType = (type: string): boolean => (SESSION_EVENT_TYPES as readonly string[]).includes(type);
 
 function parseNotification(method: NotificationMethod, params: unknown): Notification | undefined {

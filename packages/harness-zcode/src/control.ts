@@ -222,6 +222,11 @@ const SessionReadResultSchema = z.object({
   }),
 });
 
+const IdleSnapshotSchema = z.object({
+  projection: SessionReadResultSchema.shape.projection,
+  runtime: SessionReadResultSchema.shape.runtime,
+});
+
 /** The result of one call. A refusal is an outcome, not a rejection. */
 interface Outcome {
   readonly ok: boolean;
@@ -290,6 +295,7 @@ interface Launch {
   readonly servers: readonly McpServerSpec[] | undefined;
   readonly tools: ToolsMode | undefined;
   readonly visible: VisibleActions | undefined;
+  readonly blocks: StartOptions["blocks"] | undefined;
 }
 
 /** A watcher gets events, then `undefined` once when the child is gone. */
@@ -336,7 +342,7 @@ class LiveSession {
   /** The surface (servers, allow-list, deny-list) the process was given, as JSON; a resume compares it. */
   surface = "{}";
   /** What the process was launched with. */
-  launch: Launch = { env: undefined, box: undefined, servers: undefined, tools: undefined, visible: undefined };
+  launch: Launch = { env: undefined, box: undefined, servers: undefined, tools: undefined, visible: undefined, blocks: undefined };
   cwd: string | undefined;
   failure: string | undefined;
   stderrTail = "";
@@ -742,7 +748,8 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
     // A subagent's turn is not this session's, but its progress is still a sign of life so the parent does not appear stuck.
     const event = notification.method === "session/event" ? notification.params : undefined;
     if (event !== undefined && event.sessionId !== session.nativeId) {
-      session.emit({ kind: "activity", at: Date.now(), detail: `subagent:${event.type}` });
+      const tool = action.do === "activity" ? action.tool : undefined;
+      session.emit({ kind: "activity", at: Date.now(), detail: `subagent:${event.type}`, ...(tool === undefined ? {} : { tool }) });
       return;
     }
     const fresh = event !== undefined && event.seq > session.eventSeq;
@@ -755,7 +762,7 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
         }
         return;
       case "activity":
-        session.emit({ kind: "activity", at: Date.now(), detail: action.detail });
+        session.emit({ kind: "activity", at: Date.now(), detail: action.detail, ...(action.tool === undefined ? {} : { tool: action.tool }) });
         return;
       case "ignore":
         return;
@@ -934,8 +941,12 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
       }
     }
     const messageId = session.nativeTurnStart?.messageId;
+    const failed = end.outcome !== "completed";
+    const stderr = failed ? session.stderrTail.trim() : "";
     session.emit({
-      kind: "turn-ended", turn: session.turn, at, outcome: end.outcome === "completed" ? "completed" : "failed", answer: end.response,
+      kind: "turn-ended", turn: session.turn, at, outcome: failed ? "failed" : "completed", answer: end.response,
+      ...(failed && end.error !== undefined ? { diagnostic: end.error } : {}),
+      ...(stderr !== "" ? { stderr } : {}),
       ...(end.failure === undefined ? {} : { failure: end.failure }),
       ...(messageId === undefined ? {} : { readAnswer: () => turnAnswer(session, messageId) }),
     });
@@ -1365,23 +1376,49 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
     return {};
   }
 
+  function rejectSystemAppend(ability: "start" | "resume", value: string | undefined): void {
+    if (value !== undefined && value.length > 0) {
+      throw new Unsupported(harnessId, "control", ability, "ZCode does not support native systemAppend");
+    }
+  }
+
+  function isConfirmedIdle(nativeId: string, result: unknown): boolean {
+    const snapshot = IdleSnapshotSchema.safeParse(result);
+    if (!snapshot.success) return false;
+    const { projection, runtime } = snapshot.data;
+    return projection.sessionId === nativeId
+      && runtime.activeTurnId === undefined
+      && runtime.activeTurnKind === undefined
+      && runtime.pendingRequestIds.length === 0
+      && (projection.status === "idle" || projection.status === "completed" || projection.status === "error");
+  }
+
   /**
    * Takes the session on in a process of this side, and says what is left to do once it is: the turn of
    * the resume's prompt, which the caller runs after letting go of the session.
    */
-  async function resumeSession(id: SessionId, resumeOptions?: ResumeOptions): Promise<(() => Promise<void>) | undefined> {
-    const text = resumeOptions?.prompt === undefined ? "" : promptText(resumeOptions.prompt);
-    const named = surfaceOf(resumeOptions?.servers, resumeOptions?.tools, resumeOptions?.visible, options.mcp);
+  async function resumeSession(id: SessionId, resumeOptions?: ResumeOptions, requireIdle = false): Promise<(() => Promise<void>) | undefined> {
+    rejectSystemAppend("resume", resumeOptions?.systemAppend);
+    if (resumeOptions?.model !== undefined && resumeOptions.model !== "") parseModel(harnessId, resumeOptions.model);
+    const text = requireIdle || resumeOptions?.prompt === undefined ? "" : promptText(resumeOptions.prompt);
+    const named = {
+      ...surfaceOf(resumeOptions?.servers, resumeOptions?.tools, resumeOptions?.visible, options.mcp),
+      ...dynamicWorkflowOf(resumeOptions?.blocks),
+    };
     let launch: Launch = {
       env: resumeOptions?.env,
       box: resumeOptions?.box,
       servers: resumeOptions?.servers,
       tools: resumeOptions?.tools,
       visible: resumeOptions?.visible,
+      blocks: resumeOptions?.blocks,
     };
 
     // A held session continues in its own child: a second child would be a second writer.
     const held = sessions.get(id.native);
+    if (requireIdle && held !== undefined && !held.ended) {
+      throw unavailable("resume", "the session already has a process");
+    }
     if (held?.closing !== undefined) await held.closing;
     let carried: Watcher[] = [];
     if (held !== undefined && !held.ended && !held.stopping) {
@@ -1396,8 +1433,12 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
         servers: resumeOptions?.servers ?? held.launch.servers,
         tools: resumeOptions?.tools ?? held.launch.tools,
         visible: resumeOptions?.visible ?? held.launch.visible,
+        blocks: resumeOptions?.blocks ?? held.launch.blocks,
       };
-      const surface = surfaceOf(launch.servers, launch.tools, launch.visible, options.mcp);
+      const surface = {
+        ...surfaceOf(launch.servers, launch.tools, launch.visible, options.mcp),
+        ...dynamicWorkflowOf(launch.blocks),
+      };
       const changed = Object.keys(named).length > 0 && JSON.stringify(surface) !== held.surface;
       if (!changed) {
         // The resume is accepted: its caller names where the reverse requests go from now on.
@@ -1420,6 +1461,7 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
       await stopSession(held);
     }
     const surface = surfaceOf(launch.servers, launch.tools, launch.visible, options.mcp);
+    const workflow = dynamicWorkflowOf(launch.blocks);
 
     // The session is resumed in the directory it ran in: the database's, else the one the caller says
     // it started in. One neither knows is resumed where this process is, and the CLI says whether it has it.
@@ -1433,16 +1475,19 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
     }
     session.cwd = cwd;
     session.reverse = resumeOptions?.reverse ?? held?.reverse;
-    session.surface = JSON.stringify(surface);
+    session.surface = JSON.stringify({ ...surface, ...workflow });
     session.launch = launch;
     try {
       const resumed = await call(session, "session/resume", {
         sessionId: id.native,
         ...wire(cwd),
         ...surface,
-        ...dynamicWorkflowOf(resumeOptions?.blocks),
+        ...workflow,
       });
       if (!resumed.ok) throw unavailable("resume", resumed.error ?? "the CLI did not resume the session");
+      if (requireIdle && !isConfirmedIdle(id.native, resumed.result)) {
+        throw unavailable("resume", "the exact native session could not be confirmed idle");
+      }
       // ZCode restores the mode of a resumed session itself, from its last assistant message (the
       // project's default when it has none), and a resume names none: a session that comes back in
       // another mode than niwa started it in is not run.
@@ -1483,29 +1528,62 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
 
   // -- the contract ---------------------------------------------------------
 
+  async function runResume(id: SessionId, resumeOptions?: ResumeOptions, requireIdle = false): Promise<void> {
+    // Resumes of one session go one at a time through the lookup, the launch and the publishing of its
+    // process: two that both found it absent would launch two app-servers, and the later would hide the
+    // earlier. The lock is let go before the prompt's turn, which can run for hours.
+    const previous = resuming.get(id.native);
+    let release: () => void = () => {};
+    const mine = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = (previous ?? Promise.resolve()).then(() => mine);
+    resuming.set(id.native, tail);
+    let afterwards: (() => Promise<void>) | undefined;
+    try {
+      await previous;
+      afterwards = await resumeSession(id, resumeOptions, requireIdle);
+    } finally {
+      release();
+      if (resuming.get(id.native) === tail) resuming.delete(id.native);
+    }
+    await afterwards?.();
+  }
+
   return {
+    contextChannels: { turnContext: true, emptyStart: true },
+
     async start(startOptions: StartOptions): Promise<StartedSession> {
       // Everything ZCode cannot do is refused before the child is spawned.
+      rejectSystemAppend("start", startOptions.systemAppend);
       const model = startOptions.model ?? options.model;
       const effort = startOptions.effort ?? options.effort;
       const mode = modeOf(startOptions.mode, options.mode, ZCODE_LAUNCH);
       requireLaunch(harnessId, ZCODE_LAUNCH, { model, effort, mode });
       const surface = surfaceOf(startOptions.servers, startOptions.tools, startOptions.visible, options.mcp);
+      const workflow = dynamicWorkflowOf(startOptions.blocks);
       if (model !== undefined && model !== "") parseModel(harnessId, model);
       const cwd = startOptions.cwd ?? process.cwd();
 
       const session = await spawnSession(cwd, startOptions);
       session.cwd = cwd;
       session.reverse = startOptions.reverse;
-      session.surface = JSON.stringify(surface);
-      session.launch = { env: startOptions.env, box: startOptions.box, servers: startOptions.servers, tools: startOptions.tools, visible: startOptions.visible };
+      session.surface = JSON.stringify({ ...surface, ...workflow });
+      session.launch = {
+        env: startOptions.env,
+        box: startOptions.box,
+        servers: startOptions.servers,
+        tools: startOptions.tools,
+        visible: startOptions.visible,
+        blocks: startOptions.blocks,
+      };
       try {
         const created = await call(session, "session/create", {
           ...wire(cwd),
           // The mode is always named: left out, the session would take the one the user's or the project's config sets.
           mode: SESSION_MODES[mode],
           ...surface,
-          ...dynamicWorkflowOf(startOptions.blocks),
+          ...workflow,
         });
         if (!created.ok) throw unavailable("start", created.error ?? "the CLI did not create a session");
         const snapshot = asRecord(asRecord(created.result)["session"]);
@@ -1545,26 +1623,16 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
       }
     },
 
-    async resume(id: SessionId, resumeOptions?: ResumeOptions): Promise<void> {
-      // Resumes of one session go one at a time through the lookup, the launch and the publishing of its
-      // process: two that both found it absent would launch two app-servers, and the later would hide the
-      // earlier. The lock is let go before the prompt's turn, which can run for hours.
-      const previous = resuming.get(id.native);
-      let release: () => void = () => {};
-      const mine = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      const tail = (previous ?? Promise.resolve()).then(() => mine);
-      resuming.set(id.native, tail);
-      let afterwards: (() => Promise<void>) | undefined;
-      try {
-        await previous;
-        afterwards = await resumeSession(id, resumeOptions);
-      } finally {
-        release();
-        if (resuming.get(id.native) === tail) resuming.delete(id.native);
+    resume(id: SessionId, resumeOptions?: ResumeOptions): Promise<void> {
+      return runResume(id, resumeOptions, false);
+    },
+
+    async attachIdle(id: SessionId, plan: Omit<ResumeOptions, "prompt">): Promise<void> {
+      const held = sessions.get(id.native);
+      if (disposed || (held !== undefined && !held.ended) || resuming.has(id.native)) {
+        throw unavailable("resume", "the session already has a process or a launch");
       }
-      await afterwards?.();
+      await runResume(id, plan, true);
     },
 
     async send(id: SessionId, message: string, sendOptions?: SendOptions): Promise<DeliveryReceipt> {
@@ -1720,6 +1788,18 @@ function modelRefOf(value: unknown): ModelRef | undefined {
  * pass only when the allow-list names them itself. What the installation sets for a server by its
  * name (`ZcodeControlOptions.mcp`) is added to that server's entry.
  */
+/** ZCode registers MCP tools with non-alphanumeric runs collapsed to single underscores. */
+function sanitizeMcpSegment(value: string): string {
+  const sanitized = value.replace(/[^a-zA-Z0-9_-]/g, "_").replace(/_+/g, "_");
+  return sanitized.length > 0 ? sanitized : "unknown";
+}
+
+function mcpToolNames(serverName: string, toolName: string): string[] {
+  const exact = `mcp__${serverName}__${toolName}`;
+  const sanitized = `mcp__${sanitizeMcpSegment(serverName)}__${sanitizeMcpSegment(toolName)}`;
+  return sanitized === exact ? [exact] : [exact, sanitized];
+}
+
 function surfaceOf(
   servers: readonly McpServerSpec[] | undefined,
   mode: ToolsMode | undefined,
@@ -1733,7 +1813,7 @@ function surfaceOf(
   const served =
     own === undefined
       ? []
-      : (servers ?? []).flatMap((server) => (server.tools ?? []).map((tool) => `mcp__${server.name}__${tool}`));
+      : (servers ?? []).flatMap((server) => (server.tools ?? []).flatMap((tool) => mcpToolNames(server.name, tool)));
   const allowed = own === undefined ? undefined : [...new Set([...own, ...served])];
   return {
     ...(hasServers

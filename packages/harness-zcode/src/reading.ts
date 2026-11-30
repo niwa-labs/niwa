@@ -259,10 +259,20 @@ function recordsOf(
   }
 }
 
-/** The summary a compaction left, in the message it names. */
+/** The summary a compaction left, in the message it names (from `summary.body` or its text parts). */
 function summaryOf(db: Database, messageId: string): string | undefined {
   const found = db.query("select data from message where id = ?").get(messageId) as { data: string } | null;
-  return found === null ? undefined : readMessage(found.data)?.summary?.body;
+  if (found === null) return undefined;
+  const body = readMessage(found.data)?.summary?.body;
+  if (body !== undefined && body !== "") return body;
+  const parts = db.query("select data from part where message_id = ? order by sequence").all(messageId) as Array<{ data: string }>;
+  const text = parts
+    .flatMap((row) => {
+      const read = readPart(row.data);
+      return read.kind === "part" && read.part.type === "text" && read.part.text !== "" ? [read.part.text] : [];
+    })
+    .join("\n\n");
+  return text === "" ? undefined : text;
 }
 
 /** The records of a session in the order they sit, with where each is. Only what follows `after` is given. */
