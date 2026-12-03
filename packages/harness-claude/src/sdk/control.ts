@@ -256,6 +256,14 @@ class LiveSession {
   readonly resultWaiters: Array<(result: SDKResultMessage | undefined) => void> = [];
   readonly nameWaiters: Array<{ resolve: (id: string) => void; reject: (error: Error) => void }> =
     [];
+  /** Resolves when the query consumer loop exits. */
+  done: Promise<void> = Promise.resolve();
+  /** Resolves when the spawned child process (if any) closes. */
+  childClosed: Promise<void> | undefined;
+  /** Sends a signal to the spawned child process if it has not exited yet. */
+  killChild: ((signal: NodeJS.Signals) => void) | undefined;
+  /** True once the spawned child process has fired `close`. */
+  childExited = false;
 
   constructor(
     readonly query: ReturnType<SdkQuery>,
@@ -480,6 +488,33 @@ class LiveSession {
     this.input.close();
     this.query.close();
     this.end(reason);
+  }
+
+  /** Stops the query and waits for the underlying child process (if any) and consumer loop to exit. */
+  async closeAndWait(reason: string, graceMs = 2_000): Promise<void> {
+    this.stop(reason);
+    const waitBounded = async (promise: Promise<void>, ms: number): Promise<boolean> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          promise.then(() => true),
+          new Promise<boolean>((resolve) => {
+            timer = setTimeout(() => resolve(false), ms);
+            timer.unref?.();
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    if (this.childClosed !== undefined && !this.childExited) {
+      const exited = await waitBounded(this.childClosed, graceMs);
+      if (!exited && !this.childExited) {
+        this.killChild?.("SIGKILL");
+        await waitBounded(this.childClosed, Math.min(graceMs, 1_000));
+      }
+    }
+    await waitBounded(this.done, Math.min(graceMs, 1_000));
   }
 }
 
@@ -738,19 +773,19 @@ export class ClaudeSdkControl implements SessionControl {
     return session.busy ? "running" : "idle";
   }
 
-  /** Stops the query of one session and lets it go: the session is the harness's to resume later. */
+  /** Stops the query of one session and waits for its process to exit: the session is the harness's to resume later. */
   async close(id: SessionId): Promise<void> {
     const session = this.#sessions.get(id.native);
     if (session === undefined) return;
     this.#sessions.delete(id.native);
-    session.stop("the session was closed");
+    await session.closeAndWait("the session was closed");
   }
 
   /** Stops every query this side started, including a start still in progress. */
   async dispose(): Promise<void> {
     this.#disposed = true;
     this.#sessions.clear();
-    for (const session of [...this.#owned]) session.stop("the control side is disposed");
+    await Promise.all([...this.#owned].map((session) => session.closeAndWait("the control side is disposed")));
   }
 
   // -- the internals --------------------------------------------------------
@@ -765,6 +800,8 @@ export class ClaudeSdkControl implements SessionControl {
     const gated = options.permissionMode !== "bypassPermissions" || reverse !== undefined;
     const spawn = options.spawnClaudeCodeProcess;
     let childClosed: Promise<void> | undefined;
+    let childExited = false;
+    let killChild: ((signal: NodeJS.Signals) => void) | undefined;
     const startupFailure = async (reason: string): Promise<string> => {
       // The SDK can settle on exit before a custom spawn's stderr pipe finishes draining.
       if (childClosed !== undefined) {
@@ -776,6 +813,7 @@ export class ClaudeSdkControl implements SessionControl {
       startup?.finishStderr();
       return startup?.describe(reason) ?? reason;
     };
+    let sessionRef: LiveSession | undefined;
     let query: ReturnType<SdkQuery>;
     try {
       query = this.#query({
@@ -784,20 +822,38 @@ export class ClaudeSdkControl implements SessionControl {
           ...options,
           abortController: abort,
           ...(gated ? { canUseTool: (tool, toolInput, context) => this.#canUseTool(session, tool, toolInput, context) } : {}),
-          ...(startup === undefined ? {} : {
-            spawnClaudeCodeProcess: (spawnOptions) => {
-              const child = spawn(spawnOptions);
+          spawnClaudeCodeProcess: (spawnOptions) => {
+            const child = spawn(spawnOptions);
+            if (startup !== undefined) {
               const stderr = child.stderr;
               stderr.setEncoding("utf8");
               stderr.on("data", startup.stderr);
-              childClosed = new Promise<void>((resolve) => {
-                child.once("close", () => resolve());
-              });
               child.once("error", (error) => startup.error(error));
               child.once("exit", (code) => startup.exit(code));
-              return child;
-            },
-          }),
+            }
+            killChild = (signal) => {
+              if (!childExited && child.exitCode === null && child.signalCode === null) {
+                try {
+                  child.kill(signal);
+                } catch {
+                  // Already exited.
+                }
+              }
+            };
+            childClosed = new Promise<void>((resolve) => {
+              child.once("close", () => {
+                childExited = true;
+                if (sessionRef !== undefined) sessionRef.childExited = true;
+                resolve();
+              });
+            });
+            if (sessionRef !== undefined) {
+              sessionRef.childClosed = childClosed;
+              sessionRef.killChild = killChild;
+              sessionRef.childExited = childExited;
+            }
+            return child;
+          },
         },
       });
     } catch (error) {
@@ -807,8 +863,12 @@ export class ClaudeSdkControl implements SessionControl {
       throw this.#unavailable("start", startup.describe("Claude SDK query creation failed"));
     }
     const session = new LiveSession(query, input, abort, nativeId, reverse);
+    sessionRef = session;
+    session.childClosed = childClosed;
+    session.killChild = killChild;
+    session.childExited = childExited;
     this.#owned.add(session);
-    void (async () => {
+    session.done = (async () => {
       try {
         for await (const message of query) {
           if (startup !== undefined && session.nativeId === "" && message.type === "result") {
