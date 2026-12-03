@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.4.0 — 2026-12-03
+
+- Run workflows in a native host service with a single step and wait replay
+  layer, call-site lowering across local module imports, and hybrid
+  child-process parking so long-running waits release memory and survive host
+  restarts without re-executing handlers.
+- Revise or reset workflow runs in any active, sleeping, or paused state by
+  validating the updated script first, marking the previous run superseded, and
+  starting a linked run that inherits completed steps, deadlines, open owner
+  questions, live agent sessions, and compatible child runs.
+- Separate session conversation lifetime from process attachment so host
+  restarts and detached processes preserve conversations for lazy reattachment,
+  and transfer live sessions cleanly across workflow revisions while closing
+  superseded grants.
+- Drive Claude Code directly through the Claude Agent SDK without a third-party
+  ACP proxy or runtime patches, with PreToolUse tool allowlist guards,
+  empty-start session naming, transcript ask receipts, process-group teardown,
+  and a minimal sandbox profile narrowed to the Claude binary.
+- Fold unfinished host invocations and wait slots directly from the journal on
+  startup, support cancelling waiting invocations, pin built-in plugin versions
+  across code updates, and add Cockpit controls for live workflow revision,
+  superseded run lineage, and plugin version migration.
+- Add Grok Build harness support over ACP and split Ncode into its own harness
+  package alongside upstream MiniMax Code.
+- Surface MCP server status diagnostics, multimodal image attachments, model
+  discovery, session delegation, per-turn cost deltas, and inline Cockpit
+  workflow rails, and bundle fingerprinted Cockpit assets with automatic
+  release pruning during client installation.
+
 ## 0.3.0 — 2026-11-30
 
 - Choose between Niwa's outer sandbox and a harness's own OS sandbox per
