@@ -4,8 +4,7 @@
  *
  *   bun scripts/gen-acp.ts <path to schema.json> <sdk version> <output .ts file>
  *
- * The snapshots in src/generated/ and the SDK versions their schemas come from:
- *   0.14.1 — the version @zed-industries/claude-code-acp 0.16.2 pins
+ * The snapshot in src/generated/ and the SDK version its schema comes from:
  *   1.3.0  — the version the MiniMax Code fork pins; the upstream @minimax-ai/code 0.7.1 bundle serves
  *            the same method and update sets: `mcp/connect` without 1.6's `compaction_update`
  *

@@ -27,5 +27,4 @@ export type {
   AcpPermissionRequest,
   AcpToolCallInfo,
 } from "./permission-bridge.ts";
-export * as Acp014 from "./generated/acp-0.14.ts";
 export * as Acp13 from "./generated/acp-1.3.ts";

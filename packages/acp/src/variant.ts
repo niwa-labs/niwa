@@ -16,7 +16,7 @@ import type { ProtocolName, VariantName } from "@niwa-labs/harness";
 
 /** A message the snapshot of a protocol does not know. */
 export interface UnknownVariant {
-  /** The protocol, as niwa names its snapshot (`acp-0.14/claude-code`, ...). */
+  /** The protocol, as niwa names its snapshot (`acp-1.3.0/mcode`, ...). */
   readonly protocol: ProtocolName;
   /** The value of the discriminator, as far as it could be read. */
   readonly variant: VariantName;

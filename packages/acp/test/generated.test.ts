@@ -1,11 +1,8 @@
 import { expect, test } from "bun:test";
 
-import { Acp014, Acp13 } from "../src/index.ts";
+import { Acp13 } from "../src/index.ts";
 
-const snapshots = [
-  ["0.14", Acp014],
-  ["1.3", Acp13],
-] as const;
+const snapshots = [["1.3", Acp13]] as const;
 
 test("a response keeps its result whatever method it answers", () => {
   for (const [, acp] of snapshots) {
