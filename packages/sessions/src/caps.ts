@@ -17,7 +17,7 @@ import type { JournalReader, Seq } from "@niwa-labs/core";
 import type { DeliveryReceipt } from "@niwa-labs/harness";
 
 import type { SessionRef } from "./identity.ts";
-import { SessionEnded, SessionTurnEnded, SessionTurnStarted } from "./records.ts";
+import { SessionDetached, SessionEnded, SessionTurnEnded, SessionTurnStarted } from "./records.ts";
 
 /** How long a waiting call sleeps before it looks again when nothing is committed. */
 const LOOK_AGAIN_MS = 1000;
@@ -124,7 +124,11 @@ export class HarnessCaps {
     const last = (type: string): Seq | undefined => journal.find({ type: type as never, field: "session", equals: ref }).at(-1)?.seq;
     const start = last(SessionTurnStarted.name);
     const began = start === undefined || start <= this.deps.servedAfter() ? undefined : start;
-    const ended = Math.max(last(SessionTurnEnded.name) ?? 0, last(SessionEnded.name) ?? 0);
+    const ended = Math.max(
+      last(SessionTurnEnded.name) ?? 0,
+      last(SessionDetached.name) ?? 0,
+      last(SessionEnded.name) ?? 0,
+    );
     const reached = this.#reached.get(ref);
     if (reached !== undefined) {
       // The journal caught up with the call: from here it says whether the turn runs.

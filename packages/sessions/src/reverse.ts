@@ -27,7 +27,7 @@ import { QuestionName, RequestCreated, answeredBy, requestAsk, requestCancel, re
 
 import { SessionRefSchema, sessionRef } from "./identity.ts";
 import type { SessionRef } from "./identity.ts";
-import { SessionEnded } from "./records.ts";
+import { SessionDetached, SessionEnded } from "./records.ts";
 
 /** The id of one reverse request. */
 export const ReverseIdSchema = z.string().min(1).brand<"ReverseId">();
@@ -129,7 +129,7 @@ export interface ReverseRouting {
 /** Install the handlers of reverse requests into the plugin. */
 export function installReverse(api: PluginApi): ReverseRouting {
   /** The handlers of this process that wait for an answer, by request: a process that was restarted has none. */
-  const waiting = new Map<ReverseId, (answer: Answer) => void>();
+  const waiting = new Map<ReverseId, { session: SessionRef; resolve: (answer: Answer) => void }>();
 
   /**
    * The request the starter was asked for a reverse question, when there is one: what the handler of
@@ -141,14 +141,17 @@ export function installReverse(api: PluginApi): ReverseRouting {
     return (await step(requestFind, { cause: asked.id, question: REVERSE_QUESTION }, { key })).id;
   };
 
-  /** Is a permission of this key allowed for the rest of the session? Only the answers since the last end of the session count. */
+  /** Is a permission of this key allowed for the rest of the attachment? Only the answers since the last detach or end count. */
   const remembered = (session: SessionRef, key: string): boolean => {
     const journal = api.journal?.();
     if (journal === undefined) return false;
-    const ended = journal.find({ type: SessionEnded.name, field: "session", equals: session }).at(-1)?.seq ?? seq(0);
+    const bounded = Math.max(
+      journal.find({ type: SessionEnded.name, field: "session", equals: session }).at(-1)?.seq ?? seq(0),
+      journal.find({ type: SessionDetached.name, field: "session", equals: session }).at(-1)?.seq ?? seq(0),
+    );
     return journal
       .find({ type: SessionReverseAnswered.name, field: "session", equals: session })
-      .some((stored) => stored.seq > ended && SessionReverseAnswered.schema.safeParse(stored.data).data?.always === key);
+      .some((stored) => stored.seq > bounded && SessionReverseAnswered.schema.safeParse(stored.data).data?.always === key);
   };
 
   /** The route that decides a permission without asking anybody, when one does. */
@@ -192,26 +195,96 @@ export function installReverse(api: PluginApi): ReverseRouting {
         answer: given.answer,
         ...(given.always === undefined ? {} : { always: given.always }),
       });
-      waiting.get(data.id)?.(given.answer);
+      waiting.get(data.id)?.resolve(given.answer);
     } catch (error) {
       // The wait for the starter suspends the handler; it is run again when the answer comes.
       if (isSuspend(error)) throw error;
       // Whatever ended the ask, the harness is answered: a turn never hangs on a question.
-      waiting.get(data.id)?.({ cancelled: true });
+      waiting.get(data.id)?.resolve({ cancelled: true });
       if (!endedWithoutAnswer(error)) throw error;
       await closeUnanswered(step, data);
     }
   });
 
-  api.on(SessionReverseCancelled, { id: "session-reverse-cancel" }, async (data, step) => {
+  api.on(SessionReverseCancelled, { id: "session-reverse-cancel", concurrency: Number.POSITIVE_INFINITY }, async (data, step) => {
     // The harness no longer waits: the request is closed, and the ask that waits on it ends.
     const request = await requestOf(step, data.id, "find");
     if (request !== undefined) await step.outcome(requestCancel, { id: request, by: data.starter, reason: "the harness stopped waiting" }, { key: "cancel" });
   });
 
+  // When a process detaches, cancel any unanswered reverse requests belonging to that attachment.
+  api.on(SessionDetached, { id: "session-reverse-detach", concurrency: Number.POSITIVE_INFINITY }, async (data, step, detached) => {
+    for (const [id, entry] of [...waiting.entries()]) {
+      if (entry.session !== data.session) continue;
+      entry.resolve({ cancelled: true });
+      waiting.delete(id);
+    }
+    const journal = api.journal?.();
+    if (journal === undefined) return;
+    const answered = new Set(
+      journal.find({ type: SessionReverseAnswered.name, field: "session", equals: data.session })
+        .flatMap((row) => {
+          const parsed = SessionReverseAnswered.schema.safeParse(row.data);
+          return parsed.success ? [parsed.data.id] : [];
+        }),
+    );
+    const cancelled = new Set(
+      journal.find({ type: SessionReverseCancelled.name, field: "session", equals: data.session })
+        .flatMap((row) => {
+          const parsed = SessionReverseCancelled.schema.safeParse(row.data);
+          return parsed.success ? [parsed.data.id] : [];
+        }),
+    );
+    for (const row of journal.find({ type: SessionReverseAsked.name, field: "session", equals: data.session })) {
+      if (row.seq >= detached.seq) continue;
+      const parsed = SessionReverseAsked.schema.safeParse(row.data);
+      if (!parsed.success || parsed.data.route !== "starter") continue;
+      if (answered.has(parsed.data.id) || cancelled.has(parsed.data.id)) continue;
+      await step.emit(
+        SessionReverseCancelled,
+        { id: parsed.data.id, session: data.session, starter: parsed.data.starter },
+        { key: `detach-cancel:${parsed.data.id}` },
+      );
+    }
+  });
+
+  // On host boot, no in-process harness is waiting for reverse questions from an earlier host epoch:
+  // cancel any unanswered starter reverse requests so their open niwa requests and parked handlers close.
+  api.service(() => {
+    const journal = api.journal?.();
+    if (journal === undefined) return () => {};
+    const answered = new Set(
+      journal.since(seq(0), [SessionReverseAnswered.name]).flatMap((row) => {
+        const parsed = SessionReverseAnswered.schema.safeParse(row.data);
+        return parsed.success ? [parsed.data.id] : [];
+      }),
+    );
+    const cancelled = new Set(
+      journal.since(seq(0), [SessionReverseCancelled.name]).flatMap((row) => {
+        const parsed = SessionReverseCancelled.schema.safeParse(row.data);
+        return parsed.success ? [parsed.data.id] : [];
+      }),
+    );
+    const orphans: Array<{ id: ReverseId; session: SessionRef; starter: Address }> = [];
+    for (const row of journal.since(seq(0), [SessionReverseAsked.name])) {
+      const parsed = SessionReverseAsked.schema.safeParse(row.data);
+      if (!parsed.success || parsed.data.route !== "starter") continue;
+      if (answered.has(parsed.data.id) || cancelled.has(parsed.data.id) || waiting.has(parsed.data.id)) continue;
+      orphans.push({ id: parsed.data.id, session: parsed.data.session, starter: parsed.data.starter });
+    }
+    if (orphans.length > 0) {
+      void (async () => {
+        for (const orphan of orphans) {
+          await api.emit(SessionReverseCancelled, orphan, { id: `reverse-orphan-cancel:${orphan.id}` }).catch(() => undefined);
+        }
+      })();
+    }
+    return () => {};
+  });
+
   // The harness may stop waiting before the handler of the question has written its request: the
   // handler above then finds nothing to close, so the request is closed when it is written.
-  api.on(RequestCreated, { id: "session-reverse-late-cancel" }, async (data, step, created) => {
+  api.on(RequestCreated, { id: "session-reverse-late-cancel", concurrency: Number.POSITIVE_INFINITY }, async (data, step, created) => {
     if (data.question !== REVERSE_QUESTION || created.cause === null) return;
     const journal = api.journal?.();
     const asked = SessionReverseAsked.schema.safeParse(journal?.get(created.cause)?.data);
@@ -235,9 +308,9 @@ export function installReverse(api: PluginApi): ReverseRouting {
         return answer;
       }
 
-      const answered = new Promise<Answer>((resolve) => waiting.set(reverse, resolve));
+      const answered = new Promise<Answer>((resolve) => waiting.set(reverse, { session, resolve }));
       const stopped = (): void => {
-        waiting.get(reverse)?.({ cancelled: true });
+        waiting.get(reverse)?.resolve({ cancelled: true });
         waiting.delete(reverse);
         void api.emit(SessionReverseCancelled, { id: reverse, session, starter }).catch(() => {});
       };

@@ -5,6 +5,7 @@ import { Badge, IdChip, MiniPhaseTrack, StateRing, cn, formatAgo, type WorkState
 
 import { runsAction, type RunEntry } from "./actions.ts";
 import { groupByDirectory, type RunGroup } from "./groups.ts";
+import { runEntryWorkState } from "./run-chip.tsx";
 
 /** What a run's state is called in a ring: a paused run waits for a decision. */
 export function ringOf(state: RunEntry["state"]): WorkState {
@@ -15,7 +16,7 @@ function RunRow({ entry }: { entry: RunEntry }) {
   return (
     <li data-slot="run-row" data-state={entry.state} className="flex min-w-0 flex-col gap-1 py-2">
       <div className="flex min-w-0 items-center gap-2">
-        <StateRing state={ringOf(entry.state)} />
+        <StateRing state={runEntryWorkState(entry)} />
         <PageLink to={`/runs/${encodeURIComponent(entry.run)}`} className="min-w-0 wrap-anywhere text-sm font-semibold hover:underline focus-visible:underline">
           {entry.name}
         </PageLink>

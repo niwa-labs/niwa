@@ -210,9 +210,13 @@ export function closureOf(file: string): SourceClosure | undefined {
     files.set(next, bytes);
     // A data file (`./table.json`) is part of the version by its bytes; it is not read for imports.
     if (!isCode(next)) continue;
-    for (const { path } of transpiler.scanImports(bytes.toString("utf8"))) {
-      const found = localImport(next, path);
-      if (found !== undefined) pending.push(found);
+    try {
+      for (const { path } of transpiler.scanImports(bytes.toString("utf8"))) {
+        const found = localImport(next, path);
+        if (found !== undefined) pending.push(found);
+      }
+    } catch {
+      // Syntax errors in script files are reported by workflow.check rather than aborting closure discovery.
     }
   }
   return { entry, files };
@@ -223,8 +227,12 @@ export function packageImportsOf(closure: SourceClosure): string[] {
   const named = new Set<string>();
   for (const [path, bytes] of closure.files) {
     if (!isCode(path)) continue;
-    for (const { path: specifier } of transpiler.scanImports(bytes.toString("utf8"))) {
-      if (!specifier.startsWith(".") && !specifier.startsWith("/")) named.add(specifier);
+    try {
+      for (const { path: specifier } of transpiler.scanImports(bytes.toString("utf8"))) {
+        if (!specifier.startsWith(".") && !specifier.startsWith("/")) named.add(specifier);
+      }
+    } catch {
+      // Syntax errors are reported by workflow.check.
     }
   }
   return [...named].sort();

@@ -18,6 +18,7 @@ import type { Host } from "@niwa-labs/testing";
 import { workflow, workflowCheck, workflowGuide, workflowResume, workflowStart } from "../src/index.ts";
 
 import { scriptChecker } from "../src/check.ts";
+import { hashScriptClosure } from "../src/lowering.ts";
 import { scriptTyping } from "../src/script-types.ts";
 
 const homes: Array<{ cleanup(): Promise<void> }> = [];
@@ -158,23 +159,26 @@ test("the hash of the script is pinned at the start and decides what a resume is
     ofType(await host.records.read(), "workflow.run.finished").length === count;
   await eventually(() => finished(1), 20_000);
   const records = await host.records.read();
-  expect(ofType(records, "workflow.run.requested")[0]?.data).toMatchObject({ hash: sha256(text) });
-  expect(ofType(records, "workflow.run.started")[0]?.data).toMatchObject({ hash: sha256(text) });
+  const initialHash = hashScriptClosure(file)!.hash;
+  expect(ofType(records, "workflow.run.requested")[0]?.data).toMatchObject({ hash: initialHash });
+  expect(ofType(records, "workflow.run.started")[0]?.data).toMatchObject({ hash: initialHash });
 
-  // The same bytes saved again: a replay, not a revision.
+  // The same bytes saved again: a replay (no revision report), not an edited revision.
   await writeFile(file, text);
   const replay = await host.call(workflowResume, { run });
-  expect(replay).toEqual({ run, finished: false });
+  expect(replay.superseded).toBe(run);
+  expect(replay.revision).toBeUndefined();
   await eventually(async () => ofType(await host.records.read(), "workflow.run.started").length === 2, 20_000);
   await eventually(() => finished(2), 20_000);
 
   // One byte changed: a revision.
   await writeFile(file, `${text}// edited\n`);
-  const revised = await host.call(workflowResume, { run });
+  const revised = await host.call(workflowResume, { run: replay.run });
+  expect(revised.superseded).toBe(replay.run);
   expect(revised.revision).toBeDefined();
   await eventually(async () => ofType(await host.records.read(), "workflow.run.started").length === 3, 20_000);
   const starts = ofType(await host.records.read(), "workflow.run.started");
-  expect(starts[2]?.data).toMatchObject({ hash: sha256(`${text}// edited\n`) });
+  expect(starts[2]?.data).toMatchObject({ hash: hashScriptClosure(file)!.hash });
 }, 30_000);
 
 /** What the guide says its actions are, and what the declarations expose of them. */

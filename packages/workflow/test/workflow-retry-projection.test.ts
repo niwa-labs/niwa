@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { CORE_TYPES, recordId, seq } from "@niwa-labs/core";
+import { recordId, seq } from "@niwa-labs/core";
 import type { JournalReader, RecordTypeName, StoredRecord } from "@niwa-labs/core";
 import { requestAsk } from "@niwa-labs/requests/records";
 import { SessionStarted } from "@niwa-labs/sessions/records";
@@ -7,12 +7,13 @@ import { SessionStarted } from "@niwa-labs/sessions/records";
 import { WorkflowInspection, inspectRun } from "../src/inspect.ts";
 import { inspectAction } from "../src/cockpit/actions.ts";
 import { WAIT_NAME } from "../src/bridge.ts";
-import { PhaseEntered, RunFinished, RunId, RunRequested, RunStarted, StepPhase } from "../src/records.ts";
+import { PhaseEntered, RunFinished, RunId, RunPaused, RunRequested, RunStarted, RunSuperseded, StepPhase, StepResolved, StepSettled, StepStarted } from "../src/records.ts";
 import { runEntry, statusOf } from "../src/status.ts";
 
 function fixture(start = true) {
-  const run = RunId.parse("run-58a60f");
-  let invocation = "workflow/fixture";
+  let run = RunId.parse("run-58a60f");
+  let settledSeq = 0;
+  let runSeq = 0;
   const records: StoredRecord[] = [];
   const journal: JournalReader = {
     get: (id) => records.find((row) => row.id === id),
@@ -26,8 +27,8 @@ function fixture(start = true) {
   function add(type: RecordTypeName, data: Record<string, unknown>, identifier = String(records.length)) {
     const id = recordId(identifier);
     records.push({
-      id, type, data: { invocation, ...data }, seq: seq(records.length + 1), cause: null, root: id,
-      actor: { kind: "handler", handler: "workflow/run", invocation },
+      id, type, data, seq: seq(records.length + 1), cause: null, root: id,
+      actor: { kind: "plugin", plugin: "workflow" },
       at: 1_700_000_000_000 + records.length, schema: 1, stream: "main",
     } as StoredRecord);
   }
@@ -41,70 +42,108 @@ function fixture(start = true) {
   add(PhaseEntered.name, { run, branch: "p1.1", phase: "parallel wait" });
   add(StepPhase.name, { run, key: agent, phase: "agent" });
   add(StepPhase.name, { run, key: parallel, phase: "parallel wait" });
-  function intent(key: string, action: string, input: unknown, attempt = 1) {
-    const operationId = invocation + "/" + key + (attempt === 1 ? "" : "#" + attempt);
-    const base = invocation + "/step/" + key + (attempt === 1 ? "" : "/attempt/" + attempt);
-    add(CORE_TYPES.stepIntent, { key, action, input, operationId, ...(action === "test.write" ? { effect: "write" } : {}) }, base + "/intent");
+  function intent(
+    key: string,
+    action: string,
+    input: unknown,
+    attempt = 1,
+    wait?: Record<string, unknown>,
+  ) {
+    const operationId = `${run}/${key}#${String(attempt)}`;
+    const base = `${run}/step/${key}#${String(attempt)}`;
+    add(
+      StepStarted.name,
+      {
+        run,
+        key,
+        attempt,
+        action,
+        input,
+        inputHash: "h",
+        operationId,
+        ...(action === "test.write" || action.startsWith("session.start.") ? { effect: "write", recovery: "do-not-repeat" } : {}),
+        ...(wait === undefined ? {} : { wait }),
+      },
+      `${base}/started`,
+    );
     return {
-      session: (id: string) => add(SessionStarted.name, { run, id, session: "codex-sol native-" + id }, operationId + "/emit/1"),
-      end: (status: string, value?: unknown) => add(CORE_TYPES.stepOutcome, { key, outcome: { status, value } }, base + "/outcome"),
+      operationId,
+      session: (id: string) => add(SessionStarted.name, { run, id, session: "codex-sol native-" + id }, `${operationId}/emit/1`),
+      end: (status: string, value?: unknown, resource?: Record<string, unknown>) =>
+        add(
+          StepSettled.name,
+          {
+            run,
+            key,
+            attempt,
+            settledSeq: ++settledSeq,
+            outcome:
+              status === "unknown"
+                ? { status: "unknown", reason: "unknown" }
+                : status === "failed"
+                  ? { status: "failed", error: typeof value === "string" ? value : "failed" }
+                  : { status, ...(value === undefined ? {} : { value }) },
+            ...(resource === undefined ? {} : { resource }),
+          },
+          `${base}/settled`,
+        ),
     };
   }
   function startAgent(attempt: number, id: string) {
     const owner = intent(agent, "session.start.codex-sol", { prompt: "work" }, attempt);
-    const namespace = agent + (attempt === 1 ? "" : "." + attempt);
-    const launch = intent(namespace + ".step-1", "session.start", {});
-    launch.session(id);
-    launch.end("completed");
+    owner.session(id);
     return owner;
   }
-  function restart(execution?: string) {
-    invocation = "workflow/" + (execution ?? "restart");
-    add(RunRequested.name, { run, file, args: {}, phases, execution });
-    add(RunStarted.name, { run, file, args: {}, phases });
+  function revise() {
+    const prev = run;
+    run = RunId.parse(`run-58a61${String(++runSeq)}`);
+    settledSeq = 0;
+    add(RunSuperseded.name, { run: prev, by: run });
+    add(RunRequested.name, { run, file, args: {}, phases, resumedFrom: prev });
+    add(RunStarted.name, { run, file, args: {}, phases, resumedFrom: prev });
     add(PhaseEntered.name, { run, branch: "p1.0", phase: "agent" });
     add(StepPhase.name, { run, key: agent, phase: "agent" });
+    return run;
   }
-  return { run, journal, add, intent, startAgent, agent, parallel, restart };
+  return { run, journal, add, intent, startAgent, agent, parallel, revise };
 }
 
-test("inspection explains kernel refusal before the workflow callback starts", () => {
+test("inspection diagnoses queued, paused, and cancelled runs cleanly", () => {
   const { run, journal, add } = fixture(false);
-  const requested = journal.find({ type: RunRequested.name }).at(-1)!;
-  const invocation = "inv:workflow/workflow.run.requested:" + requested.id;
-  add(CORE_TYPES.invocationAdmitted, { invocation, handler: "workflow/workflow.run.requested", record: requested.id }, invocation);
-  add(CORE_TYPES.invocationState, { invocation, state: "paused", reason: "plugin version unavailable: fixture" }, "kernel-refusal");
+  expect(inspectRun(journal, run)?.diagnosis).toMatchObject({ cause: "queued" });
+  add(RunPaused.name, { run, reason: "script error", attempt: 0, choices: ["retry", "cancel"] }, "pause-rec");
   expect(inspectRun(journal, run)?.diagnosis).toMatchObject({
-    cause: "handler-version-unavailable", invocation, record: "kernel-refusal",
+    cause: "workflow-paused",
+    reason: "script error",
+    record: "pause-rec",
   });
-  add(CORE_TYPES.invocationState, { invocation, state: "done", reason: "cancelled" }, "kernel-cancel");
+  add(RunFinished.name, { run, outcome: { status: "cancelled" } }, "cancel-rec");
   const cancelled = inspectRun(journal, run);
-  expect(cancelled?.diagnosis).toMatchObject({ cause: "cancelled", record: "kernel-cancel" });
+  expect(cancelled?.diagnosis).toMatchObject({ cause: "cancelled", record: "cancel-rec" });
   expect(cancelled?.origin.finishedAt).toBe(cancelled?.observedAt);
 });
 
-test("unknown writes retain the execution that first attempted them across revisions", () => {
-  const { run, journal, intent, restart } = fixture();
-  restart("second-execution");
+test("unknown writes retain their uncertain effect diagnosis across revisions", () => {
+  const { run, journal, intent, revise } = fixture();
   intent("publish", "test.write", {}).end("unknown");
-  restart("third-execution");
   expect(inspectRun(journal, run)?.diagnosis).toMatchObject({
-    execution: "third-execution",
-    uncertainEffects: [{ execution: "second-execution", action: "test.write", key: "publish", reason: "unknown" }],
+    uncertainEffects: [{ action: "test.write", key: "publish", reason: "unknown" }],
+  });
+  revise();
+  expect(inspectRun(journal, run)?.diagnosis).toMatchObject({
+    cause: "cancelled",
+    uncertainEffects: [{ action: "test.write", key: "publish", reason: "unknown" }],
   });
 });
 
-test("retry keeps both session attempts and ignores a still-open wait owned by the unknown attempt", () => {
+test("retry keeps both session attempts and waits for the active step", () => {
   const { run, journal, add, intent, startAgent, agent, parallel } = fixture();
   const historical = startAgent(1, "s-a795ed");
-  intent(agent + ".wait-1", WAIT_NAME, { type: "session.old" });
   historical.end("unknown");
-  add(CORE_TYPES.invocationResolved, { key: agent, attempt: 0, choice: "retry" });
-  expect(inspectRun(journal, run)?.status.waiting).toBeUndefined();
+  add(StepResolved.name, { run, key: agent, attempt: 1, choice: "retry" });
 
   const current = startAgent(2, "s-d550d1");
-  const event = intent(parallel, WAIT_NAME, { type: "test.release" });
-  add(CORE_TYPES.invocationState, { state: "waiting" });
+  const event = intent(parallel, WAIT_NAME, { type: "test.release" }, 1, { kind: "record", type: "test.release", since: 0 });
 
   const inspect = () => WorkflowInspection.parse(inspectRun(journal, run));
   const active = inspect();
@@ -120,7 +159,7 @@ test("retry keeps both session attempts and ignores a still-open wait owned by t
   expect(active.phases[0]?.steps[0]?.id).not.toBe(active.phases[0]?.steps[1]?.id);
   expect(active.phases[1]?.steps).toMatchObject([{ status: "running", waitEvent: "test.release", branch: "p1.1" }]);
 
-  current.end("completed");
+  current.end("completed", {}, { kind: "session", id: "s-d550d1", ref: "codex-sol native-s-d550d1" });
   expect(inspect().status.waiting).toBe("wait test.release");
   event.end("completed");
   add(RunFinished.name, { run, outcome: { status: "done", result: null } });
@@ -130,12 +169,13 @@ test("retry keeps both session attempts and ignores a still-open wait owned by t
   expect(finished.phases.flatMap((phase) => phase.steps).map((step) => step.status)).toEqual(["unknown", "completed", "completed"]);
 });
 
-test("retry resolution retires an open attempt before the new intent and cancellation affects the current attempt", () => {
+test("retry resolution clears the pause and cancellation affects the subsequent attempt", () => {
   const { run, journal, add, startAgent, agent } = fixture();
-  startAgent(1, "s-a795ed");
-  add(CORE_TYPES.invocationResolved, { key: agent, attempt: 0, choice: "retry" });
+  const first = startAgent(1, "s-a795ed");
+  first.end("unknown");
+  add(StepResolved.name, { run, key: agent, attempt: 1, choice: "retry" });
   expect(inspectRun(journal, run)?.phases[0]?.steps).toMatchObject([
-    { status: "unknown", historical: true, session: "s-a795ed" },
+    { status: "unknown", session: "s-a795ed" },
   ]);
   expect(statusOf(journal, run).waiting).toBeUndefined();
 
@@ -149,23 +189,25 @@ test("retry resolution retires an open attempt before the new intent and cancell
   ]);
 });
 
-test("restarting a run keeps prior invocation rows and waits for the current invocation", () => {
-  const { run, journal, startAgent, restart } = fixture();
+test("revising a run records a superseded predecessor and waits for the new run", () => {
+  const { run, journal, startAgent, revise } = fixture();
   startAgent(1, "s-a795ed");
-  restart();
+  const nextRun = revise();
   startAgent(1, "s-d550d1");
-  const inspected = inspectRun(journal, run);
-  expect(inspected?.status.waiting).toBe("session codex-sol s-d550d1");
-  expect(inspected?.phases[0]?.steps).toMatchObject([
-    { status: "unknown", historical: true, session: "s-a795ed" },
+  const prevInspected = inspectRun(journal, run);
+  expect(prevInspected?.status.supersededBy).toBe(nextRun);
+  const nextInspected = inspectRun(journal, nextRun);
+  expect(nextInspected?.status.resumedFrom).toBe(run);
+  expect(nextInspected?.status.waiting).toBe("session codex-sol s-d550d1");
+  expect(nextInspected?.phases[0]?.steps).toMatchObject([
     { status: "running", session: "s-d550d1" },
   ]);
 });
 
 test("the end of an old owner question remains with that attempt after a new one starts", () => {
   const { run, journal, intent, agent } = fixture();
-  intent(agent, requestAsk.name, {});
-  intent(agent + "~ended", "workflow.ask.ended", {}).end("completed", { ended: "expired" });
+  const first = intent(agent, requestAsk.name, {});
+  first.end("failed", "expired");
   intent(agent, requestAsk.name, {}, 2);
   const inspected = inspectRun(journal, run);
   expect(inspected?.phases[0]?.steps).toMatchObject([

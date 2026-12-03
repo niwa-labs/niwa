@@ -9,7 +9,7 @@ import { DashboardRuns } from "../src/cockpit/dashboard.tsx";
 import { RunPage } from "../src/cockpit/run-page.tsx";
 import { workflowStepLabel, workflowTimeline } from "../src/cockpit/timeline.ts";
 import { inspectRun } from "../src/inspect.ts";
-import { PhaseEntered, RunFinished, RunId, RunRequested, RunStarted, StepPhase } from "../src/records.ts";
+import { PhaseEntered, RunFinished, RunId, RunRequested, RunStarted, StepPhase, StepSettled, StepStarted, type StepResource } from "../src/records.ts";
 
 function tower() {
   const run = RunId.parse("run-bd11d2");
@@ -38,27 +38,43 @@ function tower() {
   add(RunStarted.name, origin);
   add(PhaseEntered.name, { run, phase, branch: "" });
 
-  function intent(key: string, action: string, input: unknown) {
+  let settledSeq = 0;
+  function intent(key: string, action: string, input: unknown, extra: { branch?: string; phase?: string; resource?: StepResource } = {}) {
     const id = invocation + "/step/" + key;
     const operationId = invocation + "/" + key;
-    add(CORE_TYPES.stepIntent, { key, action, input, operationId }, id + "/intent");
+    add(StepStarted.name, {
+      run,
+      key,
+      attempt: 1,
+      action,
+      input,
+      inputHash: "h-" + key,
+      operationId,
+      ...extra,
+    }, id + "/intent");
     return {
       emit: (type: RecordTypeName, value: Record<string, unknown>) => add(type, value, operationId + "/emit/1"),
-      finish: (value: unknown, status = "completed") => add(CORE_TYPES.stepOutcome, { key, outcome: { status, value } }, id + "/outcome"),
+      finish: (value: unknown, status: "completed" | "failed" = "completed", resource?: StepResource) =>
+        add(StepSettled.name, {
+          run,
+          key,
+          attempt: 1,
+          settledSeq: ++settledSeq,
+          outcome: status === "completed" ? { status: "completed", value } : { status: "failed", error: "failed" },
+          ...(resource === undefined ? {} : { resource }),
+        }, id + "/outcome"),
     };
   }
   function call(label: string, action: string, input: unknown = {}, branch = "") {
     const key = branch + "label:" + label;
     add(StepPhase.name, { run, phase, key });
-    return intent(key, action, input);
+    return intent(key, action, input, { ...(branch ? { branch } : {}), phase });
   }
   function open(topic: string, id: string, box?: false) {
     const ref = "codex-sol fake-" + id;
     const launch = call(topic, "session.start.codex-sol");
-    const nested = intent("label:" + topic + ".step-1", "session.start", {});
-    nested.emit(SessionStarted.name, { run, id, session: ref, ...(box === false ? { box } : {}) });
-    nested.finish({ session: id, ref });
-    launch.finish({ session: id, ref });
+    add(SessionStarted.name, { run, id, session: ref, ...(box === false ? { box } : {}) });
+    launch.finish({ session: id, ref }, "completed", { kind: "session", id, ref });
     return { id, ref, topic };
   }
   function send({ topic, id }: ReturnType<typeof open>, label = topic + "-send") {
@@ -125,7 +141,7 @@ test("Tower keeps agent links on the compact desk and its chronological axis in 
   const inspection = tower();
   inspection.sessions[0]!.boxed = true;
   inspection.diagnosis!.uncertainEffects.push({
-    execution: inspection.run, key: "publish", action: "fixture.publish", operation: "operation",
+    key: "publish", action: "fixture.publish", operation: "operation",
     record: "effect/evidence", reason: "unknown",
   });
   expect(inspection.sessions.find(session => session.id === "s-d550d1")?.boxed).toBe(false);

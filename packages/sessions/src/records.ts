@@ -67,7 +67,6 @@ const BoxDiagnosis = {
 
 const LaunchContext = {
   retry: RetryEffectSchema.optional(),
-  execution: z.string().optional(),
   run: z.string().min(1).optional(),
   parentSession: SessionRefSchema.optional(),
   /** Effective access items, including defaults; the starting point for nested boxes. */
@@ -88,7 +87,7 @@ export const SessionStarted = record(
     session: SessionRefSchema,
     ...LaunchContext,
     /** A new independent lifetime of the same native session. The original start remains its lineage. */
-    recovered: z.object({ operation: z.string(), evidence: z.string(), run: z.string(), execution: z.string() }).optional(),
+    recovered: z.object({ operation: z.string(), evidence: z.string(), run: z.string() }).optional(),
     /** The id niwa gave it, issued from the starting call. */
     id: NiwaSessionIdSchema,
     /** The working directory it was started in, when it was given one. */
@@ -293,6 +292,67 @@ export const SessionEnded = record(
 );
 
 /**
+ * The live process attachment of a session detached (control stream closed, process exited, or
+ * host shut down). The conversation itself remains alive on disk and can be reattached later.
+ */
+export const SessionDetached = record(
+  "session.detached",
+  z.object({
+    /** The session whose process attachment ended. */
+    session: SessionRefSchema,
+    /** The mark of the detached attachment, when known. */
+    mark: z.string().optional(),
+    /** Why the process detached. */
+    reason: z.string(),
+  }),
+);
+
+/** Ownership of a workflow session transferred from one run to another. */
+export const SessionTransferred = record(
+  "session.transferred",
+  z.object({
+    /** The session whose ownership transferred. */
+    session: SessionRefSchema,
+    /** The run that previously owned the session. */
+    fromRun: z.string(),
+    /** The run that now owns the session. */
+    toRun: z.string(),
+  }),
+);
+
+/**
+ * How a tracked turn settled, with the exact semantics of `session.turn-wait`: its answer (parsed against the schema the
+ * tracked send was given, when it had one), or the reason there is none. A group wait reports this per handle; a
+ * handle it names as pending has not settled.
+ */
+export const TurnSettledResult = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("completed"), value: z.json(), usage: TurnUsageSchema.optional() }),
+  z.object({ status: z.literal("handled") }),
+  z.object({
+    status: z.literal("ended"),
+    how: TurnEnding.exclude(["completed"]),
+    diagnostic: z.string().optional(),
+    failure: TurnFailureSchema.optional(),
+    usage: TurnUsageSchema.optional(),
+  }),
+  z.object({ status: z.literal("no-answer") }),
+  z.object({ status: z.literal("invalid-answer") }),
+]);
+
+/** Terminal settlement record for a tracked turn, keyed by its operation id for parkable waits. */
+export const SessionTurnSettled = record(
+  "session.turn.settled",
+  z.object({
+    /** The session the tracked turn belongs to. */
+    session: SessionRefSchema,
+    /** The operation id of the tracked turn. */
+    operation: z.string(),
+    /** The final settled outcome of the turn. */
+    result: TurnSettledResult,
+  }),
+);
+
+/**
  * Where an attachment came from.
  *
  * - `explicit` — a person or a plugin chose it;
@@ -484,6 +544,17 @@ export const SessionStartFailed = record(
   }),
 );
 
+/** Durable intent for a native `session.ask` call so `check(operation)` works outside host invocations too. */
+export const SessionAskStarted = record(
+  "session.ask.started",
+  z.object({
+    session: SessionRefSchema,
+    operation: z.string().min(1),
+    schema: JsonSchemaValue,
+  }),
+  { providerOnly: "sessions" },
+);
+
 /** The record types this module declares, in the order they are declared. */
 export const SESSION_TYPES = [
   SessionStarted,
@@ -496,13 +567,17 @@ export const SESSION_TYPES = [
   SessionMcpStatus,
   SessionUnknownVariant,
   SessionCompacted,
+  SessionDetached,
   SessionEnded,
+  SessionTransferred,
   SessionBelongs,
   SessionMarked,
   SessionBoxManifest,
   SessionInputSending,
   SessionInputSettled,
+  SessionAskStarted,
   SessionTurnResult,
+  SessionTurnSettled,
   SessionRetryScheduled,
   SessionRetryCancelled,
   SessionRetryStopped,

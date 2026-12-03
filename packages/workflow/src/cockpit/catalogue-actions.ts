@@ -81,17 +81,46 @@ export const catalogue = {
   stats: reference<typeof workflowStats>("workflow.stats"),
   revise: {
     name: "workflow.revise",
-    input: z.object({ run: z.string(), file: z.string() }),
-    output: z.object({ revision: z.unknown() }),
+    input: z.object({
+      run: z.string(),
+      file: z.string().optional(),
+      id: z.string().optional(),
+      version: z.string().optional(),
+      latest: z.boolean().optional(),
+      from: z.string().optional(),
+    }),
+    output: z.object({
+      run: z.string(),
+      superseded: z.string(),
+      finished: z.boolean(),
+      revision: z.unknown(),
+    }),
   },
   pause: { name: "workflow.pause", input: z.object({ run: z.string() }), output: z.unknown() },
   resume: {
     name: "workflow.resume",
-    input: z.object({ run: z.string(), choice: z.enum(["retry", "skip"]) }),
+    input: z.object({ run: z.string(), choice: z.enum(["retry", "skip", "cancel", "recheck"]).optional(), from: z.string().optional() }),
     output: z.unknown(),
   },
   continue: { name: "workflow.continue", input: z.object({ run: z.string(), pause: z.string() }), output: z.unknown() },
 };
 
-export const catalogueEvents = { types: ["workflow.*", "request.*", "niwa.invocation.state", "niwa.invocation.resolved", "niwa.step.*", "session.turn.*", "session.started", "session.ended", "timer.sleep.requested", "timer.fired"] };
+// `workflow.*` covers `workflow.run.superseded`, `workflow.step.started`, `workflow.step.settled`, `workflow.step.reused`.
+export const catalogueEvents = {
+  types: [
+    "workflow.*",
+    "request.*",
+    "niwa.invocation.state",
+    "niwa.invocation.resolved",
+    "niwa.invocation.moved",
+    "niwa.step.*",
+    "session.turn.*",
+    "session.started",
+    "session.detached",
+    "session.transferred",
+    "session.ended",
+    "timer.sleep.requested",
+    "timer.fired",
+  ],
+};
 export const workflowPath = (id: string) => "/workflows/" + encodeURIComponent(id);

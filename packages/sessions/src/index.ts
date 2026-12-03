@@ -144,9 +144,11 @@ import {
   ActivityToolSchema,
   SessionActivity,
   SessionAdvisor,
+  SessionAskStarted,
   SessionBelongs,
   SessionBoxManifest,
   SessionCompacted,
+  SessionDetached,
   SessionInputSending,
   SessionInputSettled,
   SessionStartNamed,
@@ -159,8 +161,10 @@ import {
   SessionModel,
   SessionStarted,
   SessionSubagent,
+  SessionTransferred,
   SessionTurnEnded,
   SessionTurnResult,
+  SessionTurnSettled,
   SessionTurnStarted,
   SessionUnknownVariant,
   sameAddress,
@@ -184,6 +188,7 @@ import {
   sessionBelong,
   sessionGet,
   sessionEnd,
+  sessionHandoff,
   sessionInterrupt,
   sessionList,
   SESSION_LIST_DEFAULT,
@@ -601,7 +606,6 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     // The last record before this host served: turns that began by then ran in processes of another host.
     let servedAfter = seq(0);
     const openingSeq = () => api.journal?.()?.openingSeq ?? servedAfter;
-    let shuttingDown = false;
     let retryNow = Date.now;
     // The tracked sends whose outcome is not written yet, by session, each with the operation it was made under.
     const pendingTracked = new Map<SessionRef, Set<{ done: Promise<void>; operation: string }>>();
@@ -611,14 +615,142 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       await interruptsRunning.get(ref)?.catch(() => undefined);
     };
     const recovering = new Set<SessionRef>();
+    const attaching = new Set<SessionRef>();
     const launchingContext = new Set<SessionRef>();
     const resuming = new Map<SessionRef, number>();
+    const sessionLocks = new Map<SessionRef, Promise<void>>();
+    const withSessionLock = async <T>(ref: SessionRef, fn: () => Promise<T>): Promise<T> => {
+      const prev = sessionLocks.get(ref) ?? Promise.resolve();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const tail = prev.then(() => gate);
+      sessionLocks.set(ref, tail);
+      await prev;
+      try {
+        return await fn();
+      } finally {
+        release();
+        if (sessionLocks.get(ref) === tail) sessionLocks.delete(ref);
+      }
+    };
+    const openTracked = new Map<SessionRef, Set<string>>();
+    let settleChain: Promise<void> = Promise.resolve();
+    const settledInJournal = (journal: JournalReader, ref: SessionRef, operation: string): boolean =>
+      journal
+        .find({ type: SessionTurnSettled.name, field: "operation", equals: operation })
+        .some((row) => SessionTurnSettled.schema.safeParse(row.data).data?.session === ref);
+    const settledResultOf = (
+      journal: JournalReader,
+      ref: SessionRef,
+      operation: string,
+    ): z.output<typeof TurnSettledResult> | undefined => {
+      const row = journal
+        .find({ type: SessionTurnSettled.name, field: "operation", equals: operation })
+        .findLast((stored) => SessionTurnSettled.schema.safeParse(stored.data).data?.session === ref);
+      return row === undefined ? undefined : SessionTurnSettled.schema.parse(row.data).result;
+    };
+    const settleTrackedFor = (refs: Iterable<SessionRef>): Promise<void> => {
+      const targets = [...new Set(refs)];
+      if (targets.length === 0) return settleChain;
+      settleChain = settleChain
+        .then(async () => {
+          const journal = api.journal?.();
+          if (journal === undefined) return;
+          for (const ref of targets) {
+            const ops = openTracked.get(ref);
+            if (ops === undefined || ops.size === 0) continue;
+            for (const operation of [...ops]) {
+              if (settledInJournal(journal, ref, operation)) {
+                ops.delete(operation);
+                continue;
+              }
+              const sent = inputOf(ref, operation);
+              if (sent === undefined) {
+                ops.delete(operation);
+                continue;
+              }
+              const result = settledOf(ref, sent, journal);
+              if (result === undefined) continue;
+              ops.delete(operation);
+              const id = `turn-settled:${createHash("sha256").update(stableJson([ref, operation])).digest("hex")}`;
+              await api.emit(SessionTurnSettled, { session: ref, operation, result }, { id }).catch(() => undefined);
+            }
+            if (ops.size === 0) openTracked.delete(ref);
+          }
+        })
+        .catch(() => undefined);
+      return settleChain;
+    };
     type SendOutput = z.output<typeof sessionSend.output>;
     const sendsRunning = new Map<string, { digest: string; answer: Promise<SendOutput> }>();
     api.service((service) => {
       retryNow = service.now;
       servedAfter = api.journal?.()?.last() ?? seq(0);
-      return () => {};
+      openTracked.clear();
+      const journal = api.journal?.();
+      if (journal !== undefined) {
+        const already = new Set<string>();
+        for (const row of journal.since(seq(0), [SessionTurnSettled.name])) {
+          const parsed = SessionTurnSettled.schema.safeParse(row.data);
+          if (parsed.success) already.add(`${parsed.data.session}\0${parsed.data.operation}`);
+        }
+        for (const row of journal.since(seq(0), [SessionInputSettled.name])) {
+          const parsed = SessionInputSettled.schema.safeParse(row.data);
+          if (!parsed.success) continue;
+          const { session, operation, outcome, track } = parsed.data;
+          if (track === undefined || track.lineage !== undefined || outcome.status !== "accepted") continue;
+          if (already.has(`${session}\0${operation}`)) continue;
+          const set = openTracked.get(session) ?? new Set<string>();
+          set.add(operation);
+          openTracked.set(session, set);
+        }
+        if (openTracked.size > 0) void settleTrackedFor(openTracked.keys());
+      }
+      const stopCommit = api.onCommit((records) => {
+        const toCheck = new Set<SessionRef>();
+        for (const row of records) {
+          if (row.type === SessionInputSettled.name) {
+            const parsed = SessionInputSettled.schema.safeParse(row.data);
+            if (
+              parsed.success &&
+              parsed.data.track !== undefined &&
+              parsed.data.track.lineage === undefined &&
+              parsed.data.outcome.status === "accepted"
+            ) {
+              const set = openTracked.get(parsed.data.session) ?? new Set<string>();
+              set.add(parsed.data.operation);
+              openTracked.set(parsed.data.session, set);
+              toCheck.add(parsed.data.session);
+            }
+          } else if (row.type === SessionTurnSettled.name) {
+            const parsed = SessionTurnSettled.schema.safeParse(row.data);
+            if (parsed.success) {
+              const set = openTracked.get(parsed.data.session);
+              set?.delete(parsed.data.operation);
+              if (set !== undefined && set.size === 0) openTracked.delete(parsed.data.session);
+            }
+          } else if (
+            row.type === SessionTurnResult.name ||
+            row.type === SessionRetryCancelled.name ||
+            row.type === SessionRetryStopped.name ||
+            row.type === SessionDetached.name ||
+            row.type === SessionEnded.name
+          ) {
+            const session = SessionRefSchema.safeParse((row.data as { session?: unknown }).session);
+            if (session.success && openTracked.has(session.data)) toCheck.add(session.data);
+          }
+        }
+        if (toCheck.size > 0) {
+          queueMicrotask(() => {
+            void settleTrackedFor(toCheck);
+          });
+        }
+      });
+      return () => {
+        stopCommit();
+      };
     });
 
     /**
@@ -645,7 +777,6 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     api.service(() => {
       const stopped = new Set<SessionControl>();
       return async (): Promise<void> => {
-        shuttingDown = true;
         for (const binding of bindings) {
           const control = binding.control;
           if (control === undefined || stopped.has(control)) continue;
@@ -692,7 +823,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
      * The delivery is a step: a step is not made twice, so a question is not asked twice
      * after a restart.
      */
-    api.on(RequestCreated, { id: "session-question" }, async (data, step) => {
+    api.on(RequestCreated, { id: "session-question", concurrency: Number.POSITIVE_INFINITY }, async (data, step) => {
       if (data.to.kind !== "session") return;
       await step<SessionSendInput, SessionSendOutput>(SESSION_SEND, {
         session: `${data.to.harness} ${data.to.id}`,
@@ -703,6 +834,24 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         }),
       });
     });
+
+    /** The run that currently owns a session: the latest transfer target, else its starting run (none once recovered). */
+    const ownerRunOf = (ref: SessionRef): string | undefined => {
+      const journal = api.journal?.();
+      if (journal === undefined) return undefined;
+      const startedRow = journal.find({ type: SessionStarted.name, field: "session", equals: ref }).at(-1);
+      if (startedRow === undefined) return undefined;
+      const started = SessionStarted.schema.safeParse(startedRow.data);
+      if (!started.success || started.data.recovered !== undefined) return undefined;
+      const transferredRow = journal
+        .find({ type: SessionTransferred.name, field: "session", equals: ref, after: startedRow.seq })
+        .at(-1);
+      if (transferredRow !== undefined) {
+        const parsed = SessionTransferred.schema.safeParse(transferredRow.data);
+        if (parsed.success) return parsed.data.toRun;
+      }
+      return started.data.run;
+    };
 
     // Control of another session lets a caller speak through its grant and box.
     // A run can direct its own sessions; a helper can direct itself and its descendants.
@@ -716,14 +865,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         throw new SessionRefusal("independent-session", "only the current session and the owner can direct this recovered session");
       }
       const own = principal?.kind === "session" ? sessionOfMark(principal.id) : undefined;
-      const run = principal?.kind === "run" ? runIdOfPrincipal(principal.id) : own === undefined ? undefined : startedOf(own)?.run;
-      const target = startedOf(ref);
-      if (run === undefined && target?.run === undefined) return;
-      if (run !== undefined && run === target?.run) {
-        if (principal?.kind === "run") {
-          if (principal.id === (target?.execution ?? target?.run)) return;
-          throw new SessionRefusal("earlier-execution", "this session belongs to an earlier execution; recompute from the step that opened the conversation");
-        }
+      const run = principal?.kind === "run" ? runIdOfPrincipal(principal.id) : own === undefined ? undefined : ownerRunOf(own);
+      const targetRun = ownerRunOf(ref);
+      if (run === undefined && targetRun === undefined) return;
+      if (run !== undefined && run === targetRun) {
+        if (principal?.kind === "run") return;
         const seen = new Set<SessionRef>();
         for (let next: SessionRef | undefined = ref; next !== undefined && !seen.has(next); next = startedOf(next)?.parentSession) {
           if (next === own) return;
@@ -1015,8 +1161,15 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 assertNever(event, "sign of life");
             }
           }
-          // The control side closes the stream of a session only when the session is over.
-          if (!ending.has(ref) && !(shuttingDown && pendingRetries(ref).length > 0)) await api.emit(SessionEnded, { session: ref, reason: "the control side closed the session" });
+          // The control side closes the stream when the process attachment ends; the conversation itself stays alive.
+          if (!ending.has(ref) && !ended(ref)) {
+            const currentMark = lastLaunchOf(ref)?.mark;
+            await api.emit(SessionDetached, {
+              session: ref,
+              ...(currentMark === undefined ? {} : { mark: currentMark }),
+              reason: "the control side closed the session",
+            });
+          }
         } catch {
           // The stream stopped, or the host closed. What was written stays; the state of the
           // session reads as unknown from here on.
@@ -1554,23 +1707,66 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     };
 
 
-    const sessionGrantClosed = (mark: string): boolean => (api.journal?.()?.find({
-      type: AccessClosed.name, field: "principal.id", equals: mark,
-    }) ?? []).some((row) => AccessClosed.schema.parse(row.data).principal.kind === "session");
+    const ROTATE_GRANT_REASON = "session reattached with a new mark";
+    const HANDOFF_GRANT_REASON = "session handed off to another run";
+
+    const lastMarkRowOf = (ref: SessionRef) =>
+      api.journal?.()?.find({ type: SessionMarked.name, field: "session", equals: ref }).at(-1);
+
+    const lastTransferRowOf = (ref: SessionRef) =>
+      api.journal?.()?.find({ type: SessionTransferred.name, field: "session", equals: ref }).at(-1);
+
+    const sessionGrantCloseRows = (mark: string) =>
+      (api.journal?.()?.find({ type: AccessClosed.name, field: "principal.id", equals: mark }) ?? [])
+        .map((row) => AccessClosed.schema.parse(row.data))
+        .filter((data) => data.principal.kind === "session");
+
+    const sessionGrantClosed = (mark: string): boolean => sessionGrantCloseRows(mark).length > 0;
+
+    const sessionGrantClosedInternally = (mark: string): boolean =>
+      sessionGrantCloseRows(mark).some((data) => data.reason === ROTATE_GRANT_REASON || data.reason === HANDOFF_GRANT_REASON);
+
+    const runGrantClosed = (runId: string): boolean => (api.journal?.()?.find({
+      type: AccessClosed.name, field: "principal.id", equals: runId,
+    }) ?? []).some((row) => AccessClosed.schema.parse(row.data).principal.kind === "run");
+
+    const closeOpenSessionGrants = async (ref: SessionRef, reason: string, exceptMark?: string): Promise<void> => {
+      const journal = api.journal?.();
+      if (journal === undefined) return;
+      for (const row of journal.find({ type: SessionMarked.name, field: "session", equals: ref })) {
+        const parsed = SessionMarked.schema.safeParse(row.data);
+        if (!parsed.success) continue;
+        const mark = parsed.data.mark;
+        if (mark === exceptMark || sessionGrantClosed(mark)) continue;
+        await api.call(actionName("access.grant.close"), {
+          principal: principalOf("session", mark),
+          reason,
+        }).catch(() => undefined);
+      }
+    };
+
+    const isActiveMarkBeforeTransfer = (session: SessionRef, mark: string): boolean => {
+      const lastMark = lastMarkRowOf(session);
+      if (lastMark === undefined) return false;
+      const parsed = SessionMarked.schema.safeParse(lastMark.data);
+      if (!parsed.success || parsed.data.mark !== mark) return false;
+      const lastTransfer = lastTransferRowOf(session);
+      if (lastTransfer !== undefined && lastTransfer.seq > lastMark.seq) return false;
+      return true;
+    };
 
     // A close and the first mark can arrive in either order. The second record
     // always observes the first, including when a host replays its handlers.
     api.on(SessionMarked, { id: "check-mark-lifetime", concurrency: Infinity }, async ({ session, mark }, step) => {
       if (sessionGrantClosed(mark)) {
-        if (lastLaunchOf(session)?.mark === mark) await step(sessionEnd, { session, reason: "its grant was closed", mark });
-      } else if (ended(session) && managedLifetime(session)) {
+        if (!sessionGrantClosedInternally(mark) && isActiveMarkBeforeTransfer(session, mark)) {
+          await step(sessionEnd, { session, reason: "its grant was closed", mark });
+        }
+      } else if (ended(session)) {
         await step.outcome(actionName("access.grant.close"), { principal: principalOf("session", mark), reason: "the session ended" });
       }
     });
     api.on(SessionEnded, { id: "close-run-session-grants", concurrency: Infinity }, async ({ session }, step, end) => {
-      const start = api.journal?.()?.find({ type: SessionStarted.name, field: "session", equals: session }).findLast(row => row.seq < end.seq);
-      const context = start && SessionStarted.schema.parse(start.data);
-      if (context?.run === undefined && context?.recovered === undefined) return;
       for (const row of api.journal?.()?.find({ type: SessionMarked.name, field: "session", equals: session }) ?? []) {
         const { mark } = SessionMarked.schema.parse(row.data);
         if (row.seq < end.seq && !sessionGrantClosed(mark)) await step.outcome(actionName("access.grant.close"), {
@@ -1595,11 +1791,6 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           return parsed.success ? [parsed.data] : [];
         })
         .at(-1);
-
-    const managedLifetime = (ref: SessionRef): boolean => {
-      const start = startedOf(ref);
-      return start?.run !== undefined || start?.recovered !== undefined;
-    };
 
     const checkActiveControl = (ref: SessionRef, caller: Caller, recoveryDelivery = false): void => {
       authorizeControl(ref, caller);
@@ -1965,15 +2156,17 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     };
 
     /**
-     * A session whose grant was closed is stopped: the turn it runs is interrupted through
-     * the action that does it, and its end is written. The token it holds buys nothing any more.
+     * A session whose active grant was closed externally is stopped: the turn it runs is interrupted
+     * through the action that does it, and its end is written. Internal grant closures for mark
+     * rotation or run handoff only detach the old attachment and leave the conversation alive.
      */
-    api.on(AccessClosed, { id: "session-grant-closed" }, async (data, step) => {
+    api.on(AccessClosed, { id: "session-grant-closed", concurrency: Number.POSITIVE_INFINITY }, async (data, step) => {
       if (data.principal.kind !== "session") return;
+      if (data.reason === ROTATE_GRANT_REASON || data.reason === HANDOFF_GRANT_REASON) return;
       const session = sessionOfMark(data.principal.id);
       if (session === undefined) return;
       // A harness that cannot interrupt, or a session with no turn, is not a reason to keep it.
-      if (lastLaunchOf(session)?.mark === data.principal.id) {
+      if (isActiveMarkBeforeTransfer(session, data.principal.id)) {
         await step(sessionEnd, { session, reason: `its grant was closed: ${data.reason}`, mark: data.principal.id });
       }
     });
@@ -2018,7 +2211,6 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               id: sessionIds.issue(ctx.operationId),
               cwd: reserved.cwd,
               run: reserved.run,
-              execution: reserved.execution,
               parentSession: reserved.parentSession,
               ...(reserved.retry === undefined ? {} : { retry: reserved.retry }),
               boxAccess: reserved.boxAccess,
@@ -2138,8 +2330,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         if (parent?.run !== undefined && parentSession !== undefined && ended(parentSession)) {
           throw new SessionRefusal("ended-parent", "the session that asked for a helper has ended");
         }
-        const run = principal?.kind === "run" ? runIdOfPrincipal(principal.id) : parent?.run;
-        const execution = principal?.kind === "run" ? principal.id : parent?.execution;
+        const run = principal?.kind === "run" ? runIdOfPrincipal(principal.id) : parentSession === undefined ? undefined : ownerRunOf(parentSession);
         if (parent?.run !== undefined && (input.worktree !== undefined ||
           (input.cwd !== undefined && (parent.cwd === undefined || realpathSync(input.cwd) !== realpathSync(parent.cwd))))) {
           throw new SessionRefusal("different-project", "a helper starts in its parent's working directory");
@@ -2225,7 +2416,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         const boxed = launch.boxed;
         const boxAccess = boxed === undefined ? undefined : { only: boxed.plan.request.items.map(({ item }) => item) };
         const context = {
-          run, execution, parentSession, ...(retry === undefined ? {} : { retry }),
+          run, parentSession, ...(retry === undefined ? {} : { retry }),
           disabledTools: [...visible.disabledTools], boxAccess,
           tools: run === undefined && parent === undefined ? input.tools : tools,
         };
@@ -2357,13 +2548,19 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           ...(input.schema === undefined ? {} : { schema: input.schema }),
           ...(retry === undefined ? {} : { retry }),
         };
-        await ctx.emit(SessionInputSettled, { session: ref, operation, outcome: { status: "accepted", receipt: first }, track });
-        // The receipt names the turn of a first prompt that an interrupt of the session was confirmed over
-        // while the start ran: the turn ends as interrupted, and nothing of it is retried.
-        if (interrupting.get(ref)?.inputs.has(operation)) {
-          await cancelRetry(ref, track, first.turn, (data) => ctx.emit(SessionRetryCancelled, data));
+        attaching.add(ref);
+        try {
+          await ctx.emit(SessionInputSettled, { session: ref, operation, outcome: { status: "accepted", receipt: first }, track });
+          // The receipt names the turn of a first prompt that an interrupt of the session was confirmed over
+          // while the start ran: the turn ends as interrupted, and nothing of it is retried.
+          if (interrupting.get(ref)?.inputs.has(operation)) {
+            await cancelRetry(ref, track, first.turn, (data) => ctx.emit(SessionRetryCancelled, data));
+          }
+          follow(control, ref, id);
+        } finally {
+          attaching.delete(ref);
+          if (!followed.has(ref)) void settleTrackedFor([ref]);
         }
-        follow(control, ref, id);
         observedStart = true;
         observeLaunch({
           stage: "start",
@@ -2401,287 +2598,441 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       }
     };
 
-    const resumeAction = (check?: () => void, recoveryDelivery = false) => action(sessionResume, {
-        // A resume that was cut off may have happened, so it is not made again.
-        recovery: "do-not-repeat",
-        effect: "write",
-        world: "local",
-        run: async (input, ctx) => {
-          const { ref, id, control } = controlOf(input.session, "resume", ctx.caller);
-          const instance = instanceOf(bindings, id.harness);
-          if (input.effort !== undefined) {
-            requireLaunch(instance.id, instance.sides.control?.launch ?? { model: false, effort: [], modes: [] }, { effort: input.effort });
+    const narrowRequestedForIssuer = (
+      issuer: Caller,
+      harness: string,
+      restored: ReturnType<typeof lastLaunchOf>,
+      explicitVisible: VisibleActionsInput | undefined,
+      owned: ReturnType<typeof startedOf>,
+      ownerRun: string | undefined,
+    ): { requested: VisibleActionsInput | undefined; visible: VisibleActions; rules: Grant } => {
+      if (explicitVisible !== undefined) {
+        const requested: VisibleActionsInput = {
+          ...explicitVisible,
+          disabledTools: [...new Set([...(owned?.disabledTools ?? []), ...(explicitVisible.disabledTools ?? [])])],
+        };
+        const visible = visibleFor(harness, callsOf(requested));
+        let rules = grantOfSession(issuer, requested, visible);
+        if (ownerRun !== undefined && restored !== undefined) {
+          const kept = narrow(restored.rules, specsOf(rules), { irreversible: (name) => api.effectOf(name) === "irreversible" });
+          if ("refused" in kept) throw new SessionRefusal("wider-than-session", "a resumed session cannot widen its grant");
+          rules = kept.rules;
+        }
+        return { requested, visible, rules };
+      }
+      if (restored === undefined) {
+        const visible = visibleFor(harness, undefined);
+        return { requested: undefined, visible, rules: grantOfSession(issuer, undefined, visible) };
+      }
+      const issuerRights = api.rights(issuer);
+      if (issuerRights === "unlimited") {
+        const requested = restored.request;
+        const visible = visibleFor(harness, callsOf(requested));
+        const rules = grantOfSession(issuer, requested, visible);
+        return { requested, visible, rules };
+      }
+      const ownNames = new Set<string>([SUBMIT_ANSWER_ACTION, sessionOpenQuestions.name, accessMine]);
+      const restoredActions = (restored.request.actions ?? []).filter((spec) => {
+        const entry = rule(spec);
+        return entry.verb !== "call" || !ownNames.has(String(entry.name));
+      });
+      const direct = api.narrow(issuer, restoredActions);
+      let effectiveActions: typeof restoredActions;
+      if (!("refused" in direct)) {
+        effectiveActions = restoredActions;
+      } else {
+        const seen = new Set<string>();
+        const intersected: typeof restoredActions = [];
+        const add = (spec: (typeof restoredActions)[number]) => {
+          const key = stableJson(spec);
+          if (!seen.has(key)) {
+            seen.add(key);
+            intersected.push(spec);
           }
-          const rawPrompt = input.prompt;
-          requireAttachments(id.harness, "resume", instance.sides.control?.attachments, rawPrompt?.attachments);
-          const resolvedResumeAttachments = resolveAttachments(rawPrompt?.attachments, ctx.caller);
-          const prompt =
-            rawPrompt === undefined || resolvedResumeAttachments === undefined
-              ? rawPrompt
-              : { ...rawPrompt, attachments: resolvedResumeAttachments };
-          // A resume with a prompt begins a turn: a harness at its ceiling takes it once one of its turns ends.
-          // A resume without a prompt takes no turn slot.
-          checkActiveControl(ref, ctx.caller, recoveryDelivery);
-          resuming.set(ref, (resuming.get(ref) ?? 0) + 1);
-          let slot: Slot | undefined;
-          let publishing = false;
-          let observedResume = false;
-          let resumeCwd: string | undefined;
-          let resumeMode: SessionMode | undefined;
-          let resumeSandbox: string | undefined;
-          let resumeSessionId: NiwaSessionId | undefined;
-          let resumeMark: string | undefined;
-          try {
-            slot = prompt === undefined ? undefined : await caps.admit(id.harness, ref);
-            checkActiveControl(ref, ctx.caller, recoveryDelivery);
-            // A resume that is given no `visible` takes the grant the session was last launched
-            // with: the session is the same, and so are its tools, its box and its rights.
-            const restored = lastLaunchOf(ref);
-            const owned = startedOf(ref);
-            resumeSessionId = owned?.id;
-            resumeMode = owned?.mode;
-            const reuseGrant = check !== undefined || managedLifetime(ref);
-            check?.();
-            if (reuseGrant && (ended(ref) || restored === undefined || sessionGrantClosed(restored.mark))) {
-              throw new SessionRefusal("ended-session", "the session no longer has a live grant");
-            }
-            const issuer = owned?.run === undefined
-              ? check === undefined ? ctx.caller : restored?.parent ?? ctx.caller
-              : restored?.parent ?? callerOf(principalOf("run", owned.run));
-            const requested = input.visible === undefined ? restored?.request : {
-              ...input.visible, disabledTools: [...new Set([...(owned?.disabledTools ?? []), ...(input.visible.disabledTools ?? [])])],
-            };
-            const visible = visibleFor(id.harness, callsOf(requested));
-            let rules = grantOfSession(issuer, requested, visible);
-            if (reuseGrant && restored !== undefined) {
-              const kept = narrow(restored.rules, specsOf(rules), { irreversible: (name) => api.effectOf(name) === "irreversible" });
-              if ("refused" in kept) throw new SessionRefusal("wider-than-session", "a resumed session cannot widen its grant");
-              rules = kept.rules;
-            }
-            // A process that is still running keeps what it was born with: only a process that is
-            // gone is launched again, and only then are its tools, box and servers asked for.
-            const priorState = await control.state(id);
-            const gone = priorState === "unknown";
-            if (owned?.recovered !== undefined && gone && prompt !== undefined) {
-              throw new SessionRefusal("recovery-needs-attach", "attach the recovered session without a prompt before sending");
-            }
-            if (gone && (options.environmentContext !== undefined || launchEnvironment.current(ref) !== undefined)) {
-              if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "another cold launch is preparing its context");
-              launchingContext.add(ref);
-              publishing = true;
-            }
-            const launches = input.visible !== undefined || gone;
-            // The directory the session was started in: a harness that loads a session by it needs the same one.
-            const startedIn = restored?.cwd ?? startedOf(ref)?.cwd;
-            resumeCwd = startedIn;
-            const inheritedBox = reuseGrant ? owned?.boxAccess : undefined;
-            const request = owned?.box === false || owned?.box === "harness" || !reuseGrant ? owned?.box : inheritedBox;
-            const resumeBoxChoice = resolveBoxChoice(id.harness, request, inheritedBox);
-            if (launches) {
-              requirePlainChild(request, issuer);
-              requireHarnessBox(resumeBoxChoice, issuer);
-            }
-            let launch = launches ? await launchFor(rules, startedIn, id.harness, request, issuer, inheritedBox, owned?.mode, visible.actions) : undefined;
-            resumeSandbox = launch === undefined ? undefined : launchSandboxName(launch);
-            // A process launched again keeps the tools the session was started with, within its grant.
-            const tools = launch === undefined ? undefined : toolsOfSession(startedOf(ref)?.tools, launch.tools);
-            // Relaunch the same run-owned principal, including its current grant
-            // and children. A second identity could outlive a later narrowing.
-            const mark = reuseGrant && restored !== undefined ? restored.mark : randomUUID();
-            if (reuseGrant && restored !== undefined) {
-              const current = api.rights(callerOf(principalOf("session", mark)));
-              if (sessionGrantClosed(mark) || current === "unlimited" || stableJson(specsOf(current)) !== stableJson(specsOf(restored.rules))) {
-                if (launch?.boxed !== undefined) rmSync(launch.boxed.temp, { recursive: true, force: true });
-                throw new SessionRefusal("grant-changed", "the session grant changed while it was resuming");
-              }
-            }
-            const realPrompt = prompt !== undefined && hasTurn(prompt);
-            // Let host signal handlers veto resume before mutating turn counters, preparing environment artifacts, or launching the harness.
-            try {
-              const verdict = signalBus.state === "active"
-                ? await signalBus.bail(SessionBeforeResume, {
-                    session: ref,
-                    harness: id.harness,
-                    ...(startedIn === undefined ? {} : { cwd: startedIn }),
-                    ...((input.effort ?? owned?.effort) === undefined ? {} : { effort: input.effort ?? owned?.effort }),
-                    coldLaunch: gone,
-                    hasPrompt: realPrompt,
-                    caller: signalCallerOf(ctx.caller),
-                  })
-                : { bailed: false as const };
-              if (verdict.bailed) {
-                observedResume = true;
-                observeLaunch({
-                  stage: "resume",
-                  outcome: "refused",
-                  harness: id.harness,
-                  ...(resumeSessionId === undefined ? {} : { session: resumeSessionId }),
-                  ref,
-                  ...(startedIn === undefined ? {} : { cwd: startedIn }),
-                  ...(resumeMode === undefined ? {} : { mode: resumeMode }),
-                  ...(resumeSandbox === undefined ? {} : { sandbox: resumeSandbox }),
-                  refusalCode: verdict.value.code,
-                  reason: verdict.value.reason,
-                });
-                throw new SessionRefusal(verdict.value.code, verdict.value.reason);
-              }
-            } catch (error) {
-              if (launch?.boxed !== undefined) rmSync(launch.boxed.temp, { recursive: true, force: true });
-              throw error;
-            }
-            // A process that is launched again counts its turns from 1: the records go on from the last.
-            if (gone) restart(ref);
-            if (launches) resumeMark = mark;
-            const contextPlan = gone ? await launchEnvironment.prepare(ctx, {
-              mark, harness: id.harness, stage: "coldResume", control, cwd: startedIn,
-              temp: launch?.boxed?.temp, request: launch?.boxed?.box, model: modelOf(ref), mode: owned?.mode,
-              tools, disabled: visible.disabledTools, previous: launchEnvironment.current(ref),
-            }).catch((error: unknown) => {
-              if (launch?.boxed !== undefined) rmSync(launch.boxed.temp, { recursive: true, force: true });
-              throw error;
-            }) : undefined;
-            launch = withPreparedBox(launch, contextPlan);
-            check?.();
-            checkActiveControl(ref, ctx.caller, recoveryDelivery);
-            const token = tokenFor(mark, rules, issuer);
-            const servers = launches ? serversOf(visible.actions, mark, token) : undefined;
-            // The session is named already: the pairing is written before the harness takes it
-            // on, so the server it is given finds the session from its first list of tools.
-            await ctx.emit(SessionMarked, { session: ref, mark });
-            const started = startedOf(ref);
-            const mode = started?.mode;
-            const effort = input.effort ?? started?.effort;
-            resumeMode = mode;
-            // The session starts again with the model the harness named for it, not the alias it was asked for.
-            const model = modelOf(ref);
-            const resumeWith = (text?: string) => recording(mark, id.harness, launch, ctx, () => {
-              check?.();
-              checkActiveControl(ref, ctx.caller, recoveryDelivery);
-              const options = {
-                ...(contextPlan === undefined ? {} : { systemAppend: contextPlan.systemAppend }),
-                ...(mode === undefined ? {} : { mode }),
-                ...(effort === undefined ? {} : { effort }),
-                ...(model === undefined ? {} : { model }),
-                ...blocksOfSession(started),
-                ...(prompt === undefined ? {} : { prompt: withTurnContext(prompt, text) }),
-                ...(launches && startedIn !== undefined ? { cwd: startedIn } : {}),
-                ...(launches && requested !== undefined ? { visible } : {}),
-                ...(servers === undefined ? {} : { servers }),
-                env: { [TOKEN_ENV]: token, ...launchEnv(launch) },
-                reverse: reverse.handlerFor(rules, owned?.run === undefined ? starterOf(issuer) : owner, ownToolPrefix(visible.actions)),
-                ...launchOptions(launch, mark),
-                ...(tools === undefined ? {} : { tools }),
-              };
-              // Recovery never makes a new process writable without checking native idle state.
-              if (recoveryDelivery || (owned?.recovered !== undefined && gone)) {
-                if (control.attachIdle === undefined) throw new SessionRefusal("cold-attach-unsupported", "the installation cannot confirm idle attachment");
-                return control.attachIdle(id, options);
-              }
-              return control.resume(id, options);
-            });
-            const trackedTurnNumber = realPrompt && (gone || priorState === "idle")
-              ? (gone
-                  ? countOf(ref).offset + 1
-                  : Math.max(countOf(ref).last, ...acceptedTurns(ref).map((t) => t.turn)) + 1)
-              : undefined;
-            const operation = realPrompt ? ctx.operationId : undefined;
-            let finishPending: (() => void) | undefined;
-            let pendingEntry: { done: Promise<void>; operation: string } | undefined;
-            if (trackedTurnNumber !== undefined && operation !== undefined) {
-              const done = new Promise<void>((resolve) => {
-                finishPending = resolve;
-              });
-              pendingEntry = { done, operation };
-              const set = pendingTracked.get(ref) ?? new Set();
-              set.add(pendingEntry);
-              pendingTracked.set(ref, set);
-            }
-            let receipt: DeliveryReceipt | undefined;
-            let handle: z.output<typeof SessionTurnHandle> | undefined;
-            try {
-              if (gone) {
-                // Bind the revision before dispatch so a restart can find an unsettled first input.
-                await launchEnvironment.ready(ctx, ref, contextPlan);
-                await launchEnvironment.first(ctx, contextPlan, ctx.operationId, realPrompt, resumeWith);
-              } else {
-                await launchEnvironment.input(ctx, ref, ctx.operationId, realPrompt, resumeWith);
-              }
-              if (trackedTurnNumber !== undefined && operation !== undefined) {
-                const digest = createHash("sha256").update(stableJson([ref, rawPrompt])).digest("hex");
-                receipt = { status: "started", turn: trackedTurnNumber };
-                handle = { session: ref, operation, turn: trackedTurnNumber };
-                await ctx.emit(SessionInputSending, { session: ref, operation, digest });
-                await ctx.emit(SessionInputSettled, { session: ref, operation, outcome: { status: "accepted", receipt }, track: {} });
-              } else if (realPrompt) {
-                receipt = { status: "queued" };
-              }
-            } finally {
-              if (pendingEntry !== undefined) {
-                const set = pendingTracked.get(ref);
-                set?.delete(pendingEntry);
-                if (set !== undefined && set.size === 0) pendingTracked.delete(ref);
-                finishPending?.();
-              }
-            }
-            slot?.reached(ref, receipt ?? { status: "started" });
-            follow(control, ref, id);
+        };
+        for (const spec of restoredActions) {
+          if (!("refused" in api.narrow(issuer, [spec]))) add(spec);
+        }
+        for (const spec of specsOf(issuerRights)) {
+          const entry = rule(spec);
+          if (entry.verb === "call" && ownNames.has(String(entry.name))) continue;
+          const kept = narrow(restored.rules, [spec], { irreversible: (name) => api.effectOf(name) === "irreversible" });
+          if (!("refused" in kept)) add(spec);
+        }
+        effectiveActions = intersected;
+      }
+      const requested: VisibleActionsInput = {
+        actions: effectiveActions,
+        disabledTools: restored.request.disabledTools,
+      };
+      const visible = visibleFor(harness, callsOf(requested));
+      const rules = grantOfSession(issuer, requested, visible);
+      return { requested, visible, rules };
+    };
+
+    const issuerForAttach = (ref: SessionRef, caller: Caller, restored: ReturnType<typeof lastLaunchOf>): Caller => {
+      const ownerRun = ownerRunOf(ref);
+      if (ownerRun !== undefined) {
+        if (runGrantClosed(ownerRun)) {
+          throw new SessionRefusal("ended-session", "the owning run's grant is closed");
+        }
+        if (caller.kind === "client" && caller.principal?.kind === "run") return caller;
+        return callerOf(principalOf("run", ownerRun));
+      }
+      return caller.kind === "handler" ? restored?.parent ?? caller : caller;
+    };
+
+    const attachLocked = async (params: {
+      ref: SessionRef;
+      id: SessionId;
+      control: SessionControl;
+      caller: Caller;
+      ctx: ActionContext;
+      prompt?: Prompt;
+      rawPrompt?: Prompt;
+      effort?: string;
+      visible?: VisibleActionsInput;
+      check?: () => void;
+      recoveryDelivery?: boolean;
+      admitSlot?: boolean;
+    }): Promise<z.output<typeof sessionResume.output>> => {
+      const { ref, id, control, caller, ctx, prompt, rawPrompt, effort: requestedEffort, visible: explicitVisible, check, recoveryDelivery = false, admitSlot = false } = params;
+      if (ended(ref)) {
+        throw new SessionRefusal("ended-session", "the session has ended");
+      }
+      resuming.set(ref, (resuming.get(ref) ?? 0) + 1);
+      let slot: Slot | undefined;
+      let publishing = false;
+      let observedResume = false;
+      let resumeCwd: string | undefined;
+      let resumeMode: SessionMode | undefined;
+      let resumeSandbox: string | undefined;
+      let resumeSessionId: NiwaSessionId | undefined;
+      let resumeMark: string | undefined;
+      let issuedFreshMark: string | undefined;
+      try {
+        slot = admitSlot && prompt !== undefined ? await caps.admit(id.harness, ref) : undefined;
+        check?.();
+        checkActiveControl(ref, caller, recoveryDelivery);
+        if (ended(ref)) {
+          throw new SessionRefusal("ended-session", "the session has ended");
+        }
+        const restored = lastLaunchOf(ref);
+        const owned = startedOf(ref);
+        const ownerRun = ownerRunOf(ref);
+        resumeSessionId = owned?.id;
+        resumeMode = owned?.mode;
+
+        const issuer = issuerForAttach(ref, caller, restored);
+        const { requested, visible, rules } = narrowRequestedForIssuer(issuer, id.harness, restored, explicitVisible, owned, ownerRun);
+
+        const priorState = await control.state(id);
+        const markClosed = restored !== undefined && sessionGrantClosed(restored.mark);
+        const gone = priorState === "unknown" || markClosed;
+        if (owned?.recovered !== undefined && gone && prompt !== undefined) {
+          throw new SessionRefusal("recovery-needs-attach", "attach the recovered session without a prompt before sending");
+        }
+        if (gone && (options.environmentContext !== undefined || launchEnvironment.current(ref) !== undefined)) {
+          if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "another cold launch is preparing its context");
+          launchingContext.add(ref);
+          publishing = true;
+        }
+        const launches = explicitVisible !== undefined || gone;
+        const startedIn = restored?.cwd ?? owned?.cwd;
+        resumeCwd = startedIn;
+        const inheritedBox = owned?.parentSession !== undefined ? owned.boxAccess : undefined;
+        const request = owned?.box === false || owned?.box === "harness" ? owned.box : owned?.box ?? inheritedBox;
+        const resumeBoxChoice = resolveBoxChoice(id.harness, request, inheritedBox);
+        if (launches) {
+          requirePlainChild(request, issuer);
+          requireHarnessBox(resumeBoxChoice, issuer);
+        }
+        let launch = launches ? await launchFor(rules, startedIn, id.harness, request, issuer, inheritedBox, owned?.mode, visible.actions) : undefined;
+        resumeSandbox = launch === undefined ? undefined : launchSandboxName(launch);
+        const tools = launch === undefined ? undefined : toolsOfSession(owned?.tools, launch.tools);
+        // Cold launches always mint a fresh mark and close any older open session grants
+        // so at most one open session:<mark> grant exists per conversation.
+        const mark = gone || restored === undefined ? randomUUID() : restored.mark;
+        const realPrompt = prompt !== undefined && hasTurn(prompt);
+        // Let host signal handlers veto resume before mutating turn counters, preparing environment artifacts, or launching the harness.
+        try {
+          const verdict = signalBus.state === "active"
+            ? await signalBus.bail(SessionBeforeResume, {
+                session: ref,
+                harness: id.harness,
+                ...(startedIn === undefined ? {} : { cwd: startedIn }),
+                ...((requestedEffort ?? owned?.effort) === undefined ? {} : { effort: requestedEffort ?? owned?.effort }),
+                coldLaunch: gone,
+                hasPrompt: realPrompt,
+                caller: signalCallerOf(caller),
+              })
+            : { bailed: false as const };
+          if (verdict.bailed) {
             observedResume = true;
             observeLaunch({
               stage: "resume",
-              outcome: "resumed",
+              outcome: "refused",
               harness: id.harness,
               ...(resumeSessionId === undefined ? {} : { session: resumeSessionId }),
               ref,
               ...(startedIn === undefined ? {} : { cwd: startedIn }),
-              ...(effort === undefined ? {} : { effort }),
-              ...(mode === undefined ? {} : { mode }),
+              ...(resumeMode === undefined ? {} : { mode: resumeMode }),
               ...(resumeSandbox === undefined ? {} : { sandbox: resumeSandbox }),
+              refusalCode: verdict.value.code,
+              reason: verdict.value.reason,
             });
-            return {
-              resumed: true,
-              ...(resumeSessionId === undefined ? {} : { session: resumeSessionId }),
-              ref,
-              ...(startedIn === undefined ? {} : { cwd: startedIn }),
-              ...(effort === undefined ? {} : { effort }),
-              ...(mode === undefined ? {} : { mode }),
-              coldLaunch: gone,
-              ...(operation === undefined ? {} : { operation }),
-              ...(receipt === undefined ? {} : { receipt }),
-              ...(handle === undefined ? {} : { handle }),
-            };
-          } catch (error) {
-            slot?.release();
-            let hints: DenialHint[] | undefined;
-            if (resumeMark !== undefined) {
-              const view = boxViews.get(resumeMark);
-              boxViews.delete(resumeMark);
-              const explained = diagnosis(resumeMark, view, error);
-              attachWireHints(error, explained.hints);
-              hints = explained.hints;
-            }
-            if (!observedResume) {
-              observeLaunch({
-                stage: "resume",
-                outcome: error instanceof SessionRefusal ? "refused" : "failed",
-                harness: id.harness,
-                ...(resumeSessionId === undefined ? {} : { session: resumeSessionId }),
-                ref,
-                ...(resumeCwd === undefined ? {} : { cwd: resumeCwd }),
-                ...(resumeMode === undefined ? {} : { mode: resumeMode }),
-                ...(resumeSandbox === undefined ? {} : { sandbox: resumeSandbox }),
-                ...(error instanceof SessionRefusal ? { refusalCode: error.code } : {}),
-                reason: error instanceof Error ? error.message : String(error),
-                ...(hints === undefined ? {} : { hints }),
-              });
-            }
-            throw error;
-          } finally {
-            if (publishing) launchingContext.delete(ref);
-            const left = (resuming.get(ref) ?? 1) - 1;
-            if (left === 0) resuming.delete(ref);
-            else resuming.set(ref, left);
+            throw new SessionRefusal(verdict.value.code, verdict.value.reason);
           }
-        },
+        } catch (error) {
+          if (launch?.boxed !== undefined) rmSync(launch.boxed.temp, { recursive: true, force: true });
+          throw error;
+        }
+        // If the previous process was still alive but its grant was closed, stop it before cold-launching a new one.
+        if (gone && priorState !== "unknown") {
+          await control.close?.(id);
+        }
+        // A process that is launched again counts its turns from 1: the records go on from the last.
+        if (gone) restart(ref);
+        if (launches) resumeMark = mark;
+        const contextPlan = gone ? await launchEnvironment.prepare(ctx, {
+          mark, harness: id.harness, stage: "coldResume", control, cwd: startedIn,
+          temp: launch?.boxed?.temp, request: launch?.boxed?.box, model: modelOf(ref), mode: owned?.mode,
+          tools, disabled: visible.disabledTools, previous: launchEnvironment.current(ref),
+        }).catch((error: unknown) => {
+          if (launch?.boxed !== undefined) rmSync(launch.boxed.temp, { recursive: true, force: true });
+          throw error;
+        }) : undefined;
+        launch = withPreparedBox(launch, contextPlan);
+        check?.();
+        checkActiveControl(ref, caller, recoveryDelivery);
+        if (gone) {
+          await closeOpenSessionGrants(ref, ROTATE_GRANT_REASON);
+        }
+        const token = tokenFor(mark, rules, issuer);
+        if (gone || restored === undefined) issuedFreshMark = mark;
+        const servers = launches ? serversOf(visible.actions, mark, token) : undefined;
+        // The session is named already: the pairing is written before the harness takes it
+        // on, so the server it is given finds the session from its first list of tools.
+        await ctx.emit(SessionMarked, { session: ref, mark });
+        const started = startedOf(ref);
+        const mode = started?.mode;
+        const effort = requestedEffort ?? started?.effort;
+        resumeMode = mode;
+        const model = modelOf(ref);
+        const resumeWith = (text?: string) => recording(mark, id.harness, launch, ctx, () => {
+          check?.();
+          checkActiveControl(ref, caller, recoveryDelivery);
+          const resumeOpts = {
+            ...(contextPlan === undefined ? {} : { systemAppend: contextPlan.systemAppend }),
+            ...(mode === undefined ? {} : { mode }),
+            ...(effort === undefined ? {} : { effort }),
+            ...(model === undefined ? {} : { model }),
+            ...blocksOfSession(started),
+            ...(prompt === undefined ? {} : { prompt: withTurnContext(prompt, text) }),
+            ...(launches && startedIn !== undefined ? { cwd: startedIn } : {}),
+            ...(launches && requested !== undefined ? { visible } : {}),
+            ...(servers === undefined ? {} : { servers }),
+            env: { [TOKEN_ENV]: token, ...launchEnv(launch) },
+            reverse: reverse.handlerFor(rules, ownerRun === undefined ? starterOf(issuer) : owner, ownToolPrefix(visible.actions)),
+            ...launchOptions(launch, mark),
+            ...(tools === undefined ? {} : { tools }),
+          };
+          // Recovery never makes a new process writable without checking native idle state.
+          if (recoveryDelivery || (owned?.recovered !== undefined && gone)) {
+            if (control.attachIdle === undefined) throw new SessionRefusal("cold-attach-unsupported", "the installation cannot confirm idle attachment");
+            return control.attachIdle(id, resumeOpts);
+          }
+          return control.resume(id, resumeOpts);
+        });
+        const trackedTurnNumber = realPrompt && (gone || priorState === "idle")
+          ? (gone
+              ? countOf(ref).offset + 1
+              : Math.max(countOf(ref).last, ...acceptedTurns(ref).map((t) => t.turn)) + 1)
+          : undefined;
+        const operation = realPrompt ? ctx.operationId : undefined;
+        let finishPending: (() => void) | undefined;
+        let pendingEntry: { done: Promise<void>; operation: string } | undefined;
+        if (trackedTurnNumber !== undefined && operation !== undefined) {
+          const done = new Promise<void>((resolve) => {
+            finishPending = resolve;
+          });
+          pendingEntry = { done, operation };
+          const set = pendingTracked.get(ref) ?? new Set();
+          set.add(pendingEntry);
+          pendingTracked.set(ref, set);
+        }
+        let receipt: DeliveryReceipt | undefined;
+        let handle: z.output<typeof SessionTurnHandle> | undefined;
+        try {
+          if (gone) {
+            // Bind the revision before dispatch so a restart can find an unsettled first input.
+            await launchEnvironment.ready(ctx, ref, contextPlan);
+            await launchEnvironment.first(ctx, contextPlan, ctx.operationId, realPrompt, resumeWith);
+          } else {
+            await launchEnvironment.input(ctx, ref, ctx.operationId, realPrompt, resumeWith);
+          }
+          if (trackedTurnNumber !== undefined && operation !== undefined) {
+            const digest = createHash("sha256").update(stableJson([ref, rawPrompt])).digest("hex");
+            receipt = { status: "started", turn: trackedTurnNumber };
+            handle = { session: ref, operation, turn: trackedTurnNumber };
+            await ctx.emit(SessionInputSending, { session: ref, operation, digest });
+            await ctx.emit(SessionInputSettled, { session: ref, operation, outcome: { status: "accepted", receipt }, track: {} });
+          } else if (realPrompt) {
+            receipt = { status: "queued" };
+          }
+        } finally {
+          if (pendingEntry !== undefined) {
+            const set = pendingTracked.get(ref);
+            set?.delete(pendingEntry);
+            if (set !== undefined && set.size === 0) pendingTracked.delete(ref);
+            finishPending?.();
+          }
+        }
+        slot?.reached(ref, receipt ?? { status: "started" });
+        follow(control, ref, id);
+        issuedFreshMark = undefined;
+        observedResume = true;
+        observeLaunch({
+          stage: "resume",
+          outcome: "resumed",
+          harness: id.harness,
+          ...(resumeSessionId === undefined ? {} : { session: resumeSessionId }),
+          ref,
+          ...(startedIn === undefined ? {} : { cwd: startedIn }),
+          ...(effort === undefined ? {} : { effort }),
+          ...(mode === undefined ? {} : { mode }),
+          ...(resumeSandbox === undefined ? {} : { sandbox: resumeSandbox }),
+        });
+        return {
+          resumed: true,
+          ...(resumeSessionId === undefined ? {} : { session: resumeSessionId }),
+          ref,
+          ...(startedIn === undefined ? {} : { cwd: startedIn }),
+          ...(effort === undefined ? {} : { effort }),
+          ...(mode === undefined ? {} : { mode }),
+          coldLaunch: gone,
+          ...(operation === undefined ? {} : { operation }),
+          ...(receipt === undefined ? {} : { receipt }),
+          ...(handle === undefined ? {} : { handle }),
+        };
+      } catch (error) {
+        slot?.release();
+        if (issuedFreshMark !== undefined && !sessionGrantClosed(issuedFreshMark)) {
+          await api.call(actionName("access.grant.close"), {
+            principal: principalOf("session", issuedFreshMark),
+            reason: ROTATE_GRANT_REASON,
+          }).catch(() => undefined);
+        }
+        let hints: DenialHint[] | undefined;
+        if (resumeMark !== undefined) {
+          const view = boxViews.get(resumeMark);
+          boxViews.delete(resumeMark);
+          const explained = diagnosis(resumeMark, view, error);
+          attachWireHints(error, explained.hints);
+          hints = explained.hints;
+        }
+        if (!observedResume) {
+          observeLaunch({
+            stage: "resume",
+            outcome: error instanceof SessionRefusal ? "refused" : "failed",
+            harness: id.harness,
+            ...(resumeSessionId === undefined ? {} : { session: resumeSessionId }),
+            ref,
+            ...(resumeCwd === undefined ? {} : { cwd: resumeCwd }),
+            ...(resumeMode === undefined ? {} : { mode: resumeMode }),
+            ...(resumeSandbox === undefined ? {} : { sandbox: resumeSandbox }),
+            ...(error instanceof SessionRefusal ? { refusalCode: error.code } : {}),
+            reason: error instanceof Error ? error.message : String(error),
+            ...(hints === undefined ? {} : { hints }),
+          });
+        }
+        throw error;
+      } finally {
+        if (publishing) launchingContext.delete(ref);
+        const left = (resuming.get(ref) ?? 1) - 1;
+        if (left === 0) resuming.delete(ref);
+        else resuming.set(ref, left);
+      }
+    };
+
+    /**
+     * Ensure a live process is attached to this conversation under a valid grant before delivering
+     * an ask, send, or retry continuation. Serialized per conversation so two processes never attach
+     * simultaneously.
+     */
+    const ensureAttached = async (
+      ref: SessionRef,
+      caller: Caller,
+      ctx: ActionContext,
+      opts?: { check?: () => void; recoveryDelivery?: boolean },
+    ): Promise<void> => {
+      if (ended(ref)) {
+        throw new SessionRefusal("ended-session", "the session has ended");
+      }
+      const id = sessionOf(ref);
+      const binding = bindings.find((one) => one.instance.id === id.harness);
+      if (binding?.control === undefined) return;
+      const control = binding.control;
+      await withSessionLock(ref, async () => {
+        if (ended(ref)) {
+          throw new SessionRefusal("ended-session", "the session has ended");
+        }
+        opts?.check?.();
+        checkActiveControl(ref, caller, opts?.recoveryDelivery);
+        const priorState = await control.state(id);
+        const restored = lastLaunchOf(ref);
+        const markClosed = restored !== undefined && sessionGrantClosed(restored.mark);
+        if (priorState !== "unknown" && !markClosed) return;
+        if (!supports(binding.instance, "control", "resume") && !markClosed) return;
+        requireAbility(binding.instance, "control", "resume");
+        await attachLocked({
+          ref,
+          id,
+          control,
+          caller,
+          ctx,
+          check: opts?.check,
+          recoveryDelivery: opts?.recoveryDelivery,
+        });
+      });
+    };
+
+    const resumeAction = (check?: () => void, recoveryDelivery = false) => action(sessionResume, {
+      // A resume that was cut off may have happened, so it is not made again.
+      recovery: "do-not-repeat",
+      effect: "write",
+      world: "local",
+      run: async (input, ctx) => {
+        const { ref, id, control } = controlOf(input.session, "resume", ctx.caller);
+        const instance = instanceOf(bindings, id.harness);
+        if (input.effort !== undefined) {
+          requireLaunch(instance.id, instance.sides.control?.launch ?? { model: false, effort: [], modes: [] }, { effort: input.effort });
+        }
+        const rawPrompt = input.prompt;
+        requireAttachments(id.harness, "resume", instance.sides.control?.attachments, rawPrompt?.attachments);
+        const resolvedResumeAttachments = resolveAttachments(rawPrompt?.attachments, ctx.caller);
+        const prompt =
+          rawPrompt === undefined || resolvedResumeAttachments === undefined
+            ? rawPrompt
+            : { ...rawPrompt, attachments: resolvedResumeAttachments };
+        checkActiveControl(ref, ctx.caller, recoveryDelivery);
+        return await withSessionLock(ref, () =>
+          attachLocked({
+            ref,
+            id,
+            control,
+            caller: ctx.caller,
+            ctx,
+            prompt,
+            rawPrompt,
+            effort: input.effort,
+            visible: input.visible,
+            check,
+            recoveryDelivery,
+            admitSlot: true,
+          }),
+        );
+      },
     });
     api.action(resumeAction());
 
@@ -2750,6 +3101,7 @@ ${message}`,
       };
       if (operation === undefined) {
         checkActiveControl(ref, ctx.caller, recoveryDelivery);
+        await ensureAttached(ref, ctx.caller, ctx, { check: retrying?.check, recoveryDelivery });
         return answerOf(await deliver(await caps.admit(id.harness, ref)));
       }
 
@@ -2777,6 +3129,10 @@ ${message}`,
       }
 
       const run = async (): Promise<SendOutput> => {
+        if (retrying !== undefined) await waitForInterrupt(ref);
+        retrying?.check();
+        checkActiveControl(ref, ctx.caller, recoveryDelivery);
+        await ensureAttached(ref, ctx.caller, ctx, { check: retrying?.check, recoveryDelivery });
         // Wait for capacity before writing an intent that would otherwise mean possibly sent.
         const slot = await caps.admit(id.harness, ref);
         try {
@@ -2849,9 +3205,13 @@ ${message}`,
           }
           return { dispatched: false };
         };
-        const mark = lastLaunchOf(ref)?.mark;
-        const closed = () => ending.has(ref) || ended(ref) || startedOf(ref)?.recovered !== undefined ||
-          (mark !== undefined && sessionGrantClosed(mark));
+        const ownerRun = ownerRunOf(ref);
+        const closed = () => {
+          if (ending.has(ref) || ended(ref) || startedOf(ref)?.recovered !== undefined) return true;
+          if (ownerRun !== undefined) return runGrantClosed(ownerRun);
+          const currentMark = lastLaunchOf(ref)?.mark;
+          return currentMark !== undefined && sessionGrantClosed(currentMark) && !sessionGrantClosedInternally(currentMark);
+        };
         const newer = () => (api.journal?.()?.find({ type: SessionTurnStarted.name, field: "session", equals: ref }) ?? [])
           .some((row) => SessionTurnStarted.schema.parse(row.data).turn > retry.previousTurn) ||
           acceptedTurns(ref).some(({ turn }) => turn > retry.previousTurn);
@@ -2870,10 +3230,7 @@ ${message}`,
           await waitForInterrupt(ref);
           check();
           if (state === "running") return stop("superseded");
-          if (state === "unknown") {
-            if (mark === undefined) return stop("dispatch-failed");
-            await resumeAction(check).run({ session: ref }, ctx);
-          }
+          await ensureAttached(ref, ctx.caller, ctx, { check });
           const { receipt } = await send({ session: ref, message: "Продолжай", operation, schema: track.schema }, ctx, {
             track: { ...track, lineage: { logicalTurn: retry.logicalTurn, attempt: retry.attempt } },
             check,
@@ -2944,8 +3301,9 @@ ${message}`,
 
       if (sent.track?.retry !== undefined && ended(ref)) return { status: "ended", how: "interrupted" };
       const after = sent.seq;
-      if (after <= openingSeq() || !followed.has(ref) || turn <= countOf(ref).offset ||
-        journal.find({ type: SessionEnded.name, field: "session", equals: ref, after }).length > 0) {
+      if (after <= openingSeq() || (!followed.has(ref) && !attaching.has(ref) && !resuming.has(ref)) || turn <= countOf(ref).offset ||
+        journal.find({ type: SessionEnded.name, field: "session", equals: ref, after }).length > 0 ||
+        journal.find({ type: SessionDetached.name, field: "session", equals: ref, after }).length > 0) {
         return { status: "ended", how: "unknown" };
       }
       return undefined;
@@ -2972,7 +3330,7 @@ ${message}`,
         ctx.signal?.throwIfAborted();
         const journal = api.journal?.();
         if (journal === undefined) return { status: "ended", how: "unknown" };
-        const settled = settledOf(ref, sent, journal);
+        const settled = settledResultOf(journal, ref, input.operation) ?? settledOf(ref, sent, journal);
         if (settled !== undefined) return settled;
         const left = Math.ceil(deadline - performance.now());
         if (left <= 0) return { status: "timed-out" };
@@ -3013,7 +3371,9 @@ ${message}`,
         const done: z.output<typeof sessionTurnWaitMany.output>["done"] = [];
         const pending: z.output<typeof sessionTurnWaitMany.output>["pending"] = [];
         for (const wait of waits) {
-          const settled = journal === undefined ? { status: "ended", how: "unknown" } as const : settledOf(wait.ref, wait.sent, journal);
+          const settled = journal === undefined
+            ? { status: "ended", how: "unknown" } as const
+            : settledResultOf(journal, wait.ref, wait.handle.operation) ?? settledOf(wait.ref, wait.sent, journal);
           if (settled === undefined) pending.push({ index: wait.index, handle: wait.handle });
           else done.push({ index: wait.index, handle: wait.handle, result: settled });
         }
@@ -3107,82 +3467,86 @@ ${message}`,
             throw new SessionRefusal("cold-attach-unsupported", "the installation cannot confirm that the same native session is idle");
           }
           if (!attached) {
-            if (diagnosis.version !== input.version) throw new SessionRefusal("stale-recovery", "the session changed since recovery-inspect");
-            if (diagnosis.blockers.length > 0 || source?.run === undefined || source.cwd === undefined || diagnosis.execution === undefined) {
-              throw new SessionRefusal("recovery-blocked", diagnosis.blockers.join(", "));
-            }
-            if (processOwned(ref) || await control.state(id) !== "unknown") {
-              throw new SessionRefusal("process-still-owned", "the prior control process has not released this session");
-            }
-
-            const cwd = source.cwd;
-            const requested = {
-              actions: input.visible?.actions ?? [],
-              disabledTools: [...new Set([...(source.disabledTools ?? []), ...(input.visible?.disabledTools ?? [])])],
-            };
-            const visible = visibleFor(id.harness, callsOf(requested));
-            const rules = grantOfSession(ctx.caller, requested, visible);
-            let launch = await launchFor(rules, cwd, id.harness, input.box, ctx.caller, undefined, source.mode, visible.actions);
-            const mark = randomUUID();
-            const tools = toolsOfSession(source.tools, launch.tools);
-            let contextPlan: PreparedContext | undefined;
-            try {
-              contextPlan = await launchEnvironment.prepare(ctx, {
-                mark, harness: id.harness, stage: "coldResume", control, cwd, temp: launch.boxed?.temp, request: launch.boxed?.box,
-                model: modelOf(ref), mode: source.mode, tools, disabled: visible.disabledTools, previous: launchEnvironment.current(ref), reviewed: true,
-              });
-              launch = withPreparedBox(launch, contextPlan) ?? launch;
-              requireTools(id.harness, instanceOf(bindings, id.harness).sides.control?.tools, tools);
-              if (recoverySnapshot(ref).diagnosis.version !== input.version || processOwned(ref) || ctx.signal?.aborted) {
-                throw new SessionRefusal("stale-recovery", "the session changed or the recovery was cancelled before attachment");
+            const attachResult = await withSessionLock(ref, async (): Promise<z.output<typeof sessionRecover.output> | undefined> => {
+              if (diagnosis.version !== input.version) throw new SessionRefusal("stale-recovery", "the session changed since recovery-inspect");
+              if (diagnosis.blockers.length > 0 || diagnosis.run === undefined || source === undefined || source.cwd === undefined) {
+                throw new SessionRefusal("recovery-blocked", diagnosis.blockers.join(", "));
               }
-              await ctx.emit(SessionRecoveryClaimed, {
-                session: ref, run: source.run, execution: diagnosis.execution, version: input.version,
-                operation, digest, evidence: input.evidence, mark,
-              });
-            } catch (error) {
-              if (launch.boxed !== undefined) rmSync(launch.boxed.temp, { recursive: true, force: true });
-              throw error;
-            }
-            let attachedHere = false;
-            try {
-              const token = tokenFor(mark, rules, ctx.caller);
-              const servers = serversOf(visible.actions, mark, token);
-              await recording(mark, id.harness, launch, ctx, () => attach(id, {
-                cwd, visible, servers, model: modelOf(ref), mode: source.mode, tools,
-                ...(source.effort === undefined ? {} : { effort: source.effort }),
-                ...(contextPlan?.systemAppend === undefined ? {} : { systemAppend: contextPlan.systemAppend }),
-                ...blocksOfSession(source),
-                env: { [TOKEN_ENV]: token, ...launchEnv(launch) },
-                reverse: reverse.handlerFor(rules, owner, ownToolPrefix(visible.actions)),
-                ...launchOptions(launch, mark),
-              }));
-              attachedHere = true;
-              await ctx.emitAll([
-                { type: SessionStarted, data: {
-                  session: ref, id: source.id, cwd, mode: source.mode, options: source.options, tools,
+              if (processOwned(ref) || await control.state(id) !== "unknown") {
+                throw new SessionRefusal("process-still-owned", "the prior control process has not released this session");
+              }
+
+              const cwd = source.cwd;
+              const requested = {
+                actions: input.visible?.actions ?? [],
+                disabledTools: [...new Set([...(source.disabledTools ?? []), ...(input.visible?.disabledTools ?? [])])],
+              };
+              const visible = visibleFor(id.harness, callsOf(requested));
+              const rules = grantOfSession(ctx.caller, requested, visible);
+              let launch = await launchFor(rules, cwd, id.harness, input.box, ctx.caller, undefined, source.mode, visible.actions);
+              const mark = randomUUID();
+              const tools = toolsOfSession(source.tools, launch.tools);
+              let contextPlan: PreparedContext | undefined;
+              try {
+                contextPlan = await launchEnvironment.prepare(ctx, {
+                  mark, harness: id.harness, stage: "coldResume", control, cwd, temp: launch.boxed?.temp, request: launch.boxed?.box,
+                  model: modelOf(ref), mode: source.mode, tools, disabled: visible.disabledTools, previous: launchEnvironment.current(ref), reviewed: true,
+                });
+                launch = withPreparedBox(launch, contextPlan) ?? launch;
+                requireTools(id.harness, instanceOf(bindings, id.harness).sides.control?.tools, tools);
+                if (recoverySnapshot(ref).diagnosis.version !== input.version || processOwned(ref) || ctx.signal?.aborted) {
+                  throw new SessionRefusal("stale-recovery", "the session changed or the recovery was cancelled before attachment");
+                }
+                await ctx.emit(SessionRecoveryClaimed, {
+                  session: ref, run: diagnosis.run, version: input.version,
+                  operation, digest, evidence: input.evidence, mark,
+                });
+              } catch (error) {
+                if (launch.boxed !== undefined) rmSync(launch.boxed.temp, { recursive: true, force: true });
+                throw error;
+              }
+              let attachedHere = false;
+              try {
+                const token = tokenFor(mark, rules, ctx.caller);
+                const servers = serversOf(visible.actions, mark, token);
+                await recording(mark, id.harness, launch, ctx, () => attach(id, {
+                  cwd, visible, servers, model: modelOf(ref), mode: source.mode, tools,
                   ...(source.effort === undefined ? {} : { effort: source.effort }),
-                  box: input.box, disabledTools: [...visible.disabledTools],
-                  boxAccess: launch.boxed === undefined ? undefined : { only: launch.boxed.plan.request.items.map(({ item }) => item) },
-                  recovered: { operation, evidence: input.evidence, run: source.run, execution: diagnosis.execution },
-                } },
-                { type: SessionMarked, data: { session: ref, mark } },
-                ...(contextPlan === undefined ? [] : [{ type: SessionEnvironmentReady, data: { session: ref, revision: contextPlan.revision } }] as const),
-              ]);
-            } catch (error) {
-              if (attachedHere) await control.close?.(id).catch(() => undefined);
-              await ctx.step.outcome(actionName("access.grant.close"), { principal: principalOf("session", mark), reason: "recovery attachment failed" });
-              if (launch.boxed !== undefined) rmSync(launch.boxed.temp, { recursive: true, force: true });
-              return { ref, status: "attachment-uncertain", reason: error instanceof Error ? error.message : String(error) };
-            }
-            ending.delete(ref);
-            interrupting.delete(ref);
-            restart(ref);
-            follow(control, ref, id);
+                  ...(contextPlan?.systemAppend === undefined ? {} : { systemAppend: contextPlan.systemAppend }),
+                  ...blocksOfSession(source),
+                  env: { [TOKEN_ENV]: token, ...launchEnv(launch) },
+                  reverse: reverse.handlerFor(rules, owner, ownToolPrefix(visible.actions)),
+                  ...launchOptions(launch, mark),
+                }));
+                attachedHere = true;
+                await ctx.emitAll([
+                  { type: SessionStarted, data: {
+                    session: ref, id: source.id, cwd, mode: source.mode, options: source.options, tools,
+                    ...(source.effort === undefined ? {} : { effort: source.effort }),
+                    box: input.box, disabledTools: [...visible.disabledTools],
+                    boxAccess: launch.boxed === undefined ? undefined : { only: launch.boxed.plan.request.items.map(({ item }) => item) },
+                    recovered: { operation, evidence: input.evidence, run: diagnosis.run },
+                  } },
+                  { type: SessionMarked, data: { session: ref, mark } },
+                  ...(contextPlan === undefined ? [] : [{ type: SessionEnvironmentReady, data: { session: ref, revision: contextPlan.revision } }] as const),
+                ]);
+              } catch (error) {
+                if (attachedHere) await control.close?.(id).catch(() => undefined);
+                await ctx.step.outcome(actionName("access.grant.close"), { principal: principalOf("session", mark), reason: "recovery attachment failed" });
+                if (launch.boxed !== undefined) rmSync(launch.boxed.temp, { recursive: true, force: true });
+                return { ref, status: "attachment-uncertain", reason: error instanceof Error ? error.message : String(error) };
+              }
+              ending.delete(ref);
+              interrupting.delete(ref);
+              restart(ref);
+              follow(control, ref, id);
+              return undefined;
+            });
+            if (attachResult !== undefined) return attachResult;
           } else if (await control.state(id) === "unknown") {
             // A crash after handoff and before dispatch leaves a continuation to attach again
             // with its committed authority. An uncertain input never reaches here.
-            await resumeAction(undefined, true).run({ session: ref }, ctx);
+            await ensureAttached(ref, ctx.caller, ctx, { recoveryDelivery: true });
           }
           if (ctx.signal?.aborted) return { ref, status: "unsent", reason: "the recovery was cancelled before sending" };
           try {
@@ -3288,27 +3652,95 @@ ${message}`,
             return { ended: false };
           }
           if (ended(ref)) return { ended: false };
+          let endedHere = false;
           const close = async () => {
-            const id = sessionOf(ref);
-            const control = bindings.find((binding) => binding.instance.id === id.harness)?.control;
-            ending.add(ref);
-            try {
-              if (control !== undefined && instanceOf(bindings, id.harness).sides.control?.interrupt === true &&
-                  await control.state(id).catch(() => "unknown") === "running") {
-                interrupting.set(ref, goingOf(ref));
-                await control.interrupt(id).catch(() => interrupting.delete(ref));
+            await withSessionLock(ref, async () => {
+              if ((input.mark !== undefined && input.mark !== lastLaunchOf(ref)?.mark) || ended(ref)) return;
+              const id = sessionOf(ref);
+              const control = bindings.find((binding) => binding.instance.id === id.harness)?.control;
+              ending.add(ref);
+              try {
+                if (control !== undefined && instanceOf(bindings, id.harness).sides.control?.interrupt === true &&
+                    await control.state(id).catch(() => "unknown") === "running") {
+                  interrupting.set(ref, goingOf(ref));
+                  await control.interrupt(id).catch(() => interrupting.delete(ref));
+                }
+                await control?.close?.(id);
+                await ctx.emit(SessionEnded, { session: ref, reason: input.reason });
+                endedHere = true;
+              } finally {
+                if (!ended(ref)) ending.delete(ref);
               }
-              await control?.close?.(id);
-              await ctx.emit(SessionEnded, { session: ref, reason: input.reason });
-            } finally {
-              closing.delete(ref);
-              if (!ended(ref)) ending.delete(ref);
-            }
+            });
           };
-          const done = close();
+          const done = close().finally(() => {
+            closing.delete(ref);
+          });
           closing.set(ref, done);
           await done;
-          return { ended: true };
+          return { ended: endedHere };
+        },
+      }),
+    );
+
+    api.action(
+      action(sessionHandoff, {
+        // Handing off a session already owned by `toRun` is idempotent.
+        recovery: "repeat",
+        effect: "write",
+        world: "local",
+        run: async (input, ctx) => {
+          const ref = refOf(input.session);
+          const caller = ctx.caller;
+          const allowed =
+            caller.kind === "host" ||
+            caller.kind === "handler" ||
+            (caller.kind === "client" &&
+              (caller.principal?.kind === "owner" ||
+                (caller.principal?.kind === "run" && runIdOfPrincipal(caller.principal.id) === input.toRun)));
+          if (!allowed) {
+            throw new SessionRefusal("foreign-session", "only the host, owner, or receiving run can hand off a session");
+          }
+          if (recovering.has(ref)) {
+            throw new SessionRefusal("recovery-in-progress", "recovery is changing the session's authority");
+          }
+          return await withSessionLock(ref, async () => {
+            if (ended(ref)) {
+              throw new SessionRefusal("ended-session", "an ended session cannot be handed off");
+            }
+            const currentOwner = ownerRunOf(ref);
+            if (currentOwner === input.toRun) {
+              // Idempotent: ensure any marks issued before the transfer are closed.
+              const lastTransfer = lastTransferRowOf(ref);
+              if (lastTransfer !== undefined) {
+                for (const row of api.journal?.()?.find({ type: SessionMarked.name, field: "session", equals: ref }) ?? []) {
+                  if (row.seq >= lastTransfer.seq) continue;
+                  const parsed = SessionMarked.schema.safeParse(row.data);
+                  if (!parsed.success || sessionGrantClosed(parsed.data.mark)) continue;
+                  await api.call(actionName("access.grant.close"), {
+                    principal: principalOf("session", parsed.data.mark),
+                    reason: HANDOFF_GRANT_REASON,
+                  }).catch(() => undefined);
+                }
+              }
+              return { transferred: true };
+            }
+            if (currentOwner !== input.fromRun) {
+              throw new SessionRefusal(
+                "foreign-session",
+                `session "${ref}" belongs to ${currentOwner ?? "no run"}, not "${input.fromRun}"`,
+              );
+            }
+            const id = sessionOf(ref);
+            const control = bindings.find((binding) => binding.instance.id === id.harness)?.control;
+            if (control !== undefined && (await control.state(id).catch(() => "unknown")) !== "unknown") {
+              await control.close?.(id);
+            }
+            // Emit transfer before closing the previous run's grant so AccessClosed leaves the conversation alive.
+            await ctx.emit(SessionTransferred, { session: ref, fromRun: input.fromRun, toRun: input.toRun });
+            await closeOpenSessionGrants(ref, HANDOFF_GRANT_REASON);
+            return { transferred: true };
+          });
         },
       }),
     );
@@ -3360,7 +3792,9 @@ ${message}`,
               ? input.prompt
               : { ...input.prompt, attachments: resolvedAskAttachments };
           const schema = z.fromJSONSchema(input.schema);
+          await ensureAttached(ref, ctx.caller, ctx);
           if (supports(instance, "control", "structuredOutput")) {
+            await ctx.emit(SessionAskStarted, { session: ref, operation: ctx.operationId, schema: input.schema });
             const maxRetries = ASK_RETRIES;
             let prompt = askPrompt;
             let validation: AskAnswerValidationError | ValidationError | undefined;
@@ -3369,7 +3803,7 @@ ${message}`,
               const slot = await caps.admit(id.harness, ref);
               try {
                 ctx.signal?.throwIfAborted();
-                if (validation && (shuttingDown || closing.has(ref) || ended(ref) ||
+                if (validation && (closing.has(ref) || ended(ref) ||
                   interruptsRunning.has(ref) || interrupting.has(ref))) throw validation;
                 checkActiveControl(ref, ctx.caller);
                 if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
@@ -3429,12 +3863,20 @@ ${message}`,
         // an unknown outcome when it cannot establish how that prompt ended.
         check: async (operation) => {
           const journal = api.journal?.();
-          const intent = journal?.find({ type: CORE_TYPES.stepIntent, field: "operationId", equals: operation }).at(-1);
-          const asked = sessionAsk.input.safeParse((intent?.data as { input?: unknown } | undefined)?.input);
-          if (!asked.success) return { status: "unknown" };
+          const recorded = journal?.find({ type: SessionAskStarted.name, field: "operation", equals: operation }).at(-1);
+          const parsedAsk = recorded === undefined ? undefined : SessionAskStarted.schema.safeParse(recorded.data);
+          let targetSession: z.output<typeof SessionRefInput> | undefined = parsedAsk?.success ? parsedAsk.data.session : undefined;
+          let targetSchema: JsonSchemaValue | undefined = parsedAsk?.success ? parsedAsk.data.schema : undefined;
+          if (targetSession === undefined || targetSchema === undefined) {
+            const intent = journal?.find({ type: CORE_TYPES.stepIntent, field: "operationId", equals: operation }).at(-1);
+            const asked = sessionAsk.input.safeParse((intent?.data as { input?: unknown } | undefined)?.input);
+            if (!asked.success) return { status: "unknown" };
+            targetSession = asked.data.session;
+            targetSchema = asked.data.schema;
+          }
           let id: SessionId;
           try {
-            id = sessionOf(refOf(asked.data.session));
+            id = sessionOf(refOf(targetSession));
           } catch {
             return { status: "unknown" };
           }
@@ -3452,13 +3894,13 @@ ${message}`,
           if (receipt.stopReason !== "end_turn") {
             return { status: "failed", error: `the agent ended the question with ${receipt.stopReason}` };
           }
-          const parsed = z.fromJSONSchema(asked.data.schema).safeParse(receipt.value);
+          const parsed = z.fromJSONSchema(targetSchema).safeParse(receipt.value);
           // An answer that does not pass would have been asked again: what came of that is not known.
           return parsed.success ? { status: "completed", value: { value: parsed.data } } : { status: "unknown" };
         },
       }),
     );
-  });
+  }, { version: "1" });
 
   return Object.assign(made, { bind });
 }
@@ -3608,8 +4050,10 @@ export {
   SessionCompacted,
   SessionActivity,
   SessionAdvisor,
+  SessionAskStarted,
   SessionBelongs,
   SessionBoxManifest,
+  SessionDetached,
   SessionEnded,
   SessionMarked,
   SessionMcpStatus,
@@ -3618,8 +4062,10 @@ export {
   SessionStartUnsent,
   SessionStarted,
   SessionSubagent,
+  SessionTransferred,
   SessionTurnEnded,
   SessionTurnResult,
+  SessionTurnSettled,
   SessionTurnStarted,
   SessionUnknownVariant,
   sameAddress,
@@ -3655,6 +4101,7 @@ export {
   sessionBelong,
   sessionGet,
   sessionEnd,
+  sessionHandoff,
   sessionInterrupt,
   sessionList,
   sessionOpenQuestions,

@@ -62,7 +62,15 @@ async function start(niwa: Host, file: string): Promise<string> {
 }
 
 const resultsOf = async (niwa: Host): Promise<unknown[]> =>
-  ofType(await recordsOf(niwa), "workflow.run.finished").map((row) => Finished.parse(row.data).outcome.result);
+  ofType(await recordsOf(niwa), "workflow.run.finished")
+    .filter((row) => (row.data as { outcome?: { status?: string } }).outcome?.status === "done")
+    .map((row) => Finished.parse(row.data).outcome.result);
+
+const sleepStepsOf = async (niwa: Host, run?: string): Promise<StoredRecord[]> =>
+  ofType(await recordsOf(niwa), "workflow.step.started").filter((row) => {
+    const data = row.data as { run?: string; wait?: { kind?: string } };
+    return data.wait?.kind === "timer" && (run === undefined || data.run === run);
+  });
 
 const reasonsOf = async (niwa: Host): Promise<string[]> =>
   ofType(await recordsOf(niwa), "workflow.run.paused").map((row) => Paused.parse(row.data).reason);
@@ -86,23 +94,24 @@ test("a resume does not emit, ask or sleep again, and reads the same now and ran
        });`,
     );
     const run = await start(niwa, file);
-    await eventually(async () => (await count(niwa, "timer.sleep.requested")) === 1, 10_000, "the sleep should be armed");
+    await eventually(async () => (await sleepStepsOf(niwa, run)).length === 1, 10_000, "the sleep should be armed");
     await clock.advance(MINUTE);
     await eventually(async () => (await count(niwa, "request.created")) === 1, 10_000, "the owner should be asked");
     const id = (ofType(await recordsOf(niwa), "request.created")[0]?.data as { id: string }).id;
     await owner.call("request.answer" as ActionName, { id, answer: { ids: ["yes"] } } as never);
     await eventually(async () => (await resultsOf(niwa)).length === 1, 10_000, "the first run should finish");
 
-    // Much later, the run is resumed: the whole script is replayed, and nothing is done again.
+    // Much later, the run is resumed: steps are reused in a new run, and nothing is done again.
     await clock.advance(30 * MINUTE);
-    await niwa.call("workflow.resume" as ActionName, { run } as never);
+    const resumed = Started.parse(await niwa.call("workflow.resume" as ActionName, { run } as never));
+    expect(resumed.run).not.toBe(run);
     await eventually(async () => (await resultsOf(niwa)).length === 2, 10_000, "the replay should finish by itself");
 
     const [first, second] = await resultsOf(niwa);
     expect(second).toEqual(first);
     expect((first as { at: number }).at).toBe(START);
     expect(await count(niwa, "wf.demo.note")).toBe(1);
-    expect(await count(niwa, "timer.sleep.requested")).toBe(1);
+    expect((await sleepStepsOf(niwa)).length).toBe(1);
     expect(await count(niwa, "request.created")).toBe(1);
   } finally {
     await owner.close().catch(() => {});
@@ -115,7 +124,7 @@ test("a script edited while its run was away pauses the run for a revision, and 
   const first = await hostOn(home.path, testClock(START));
   const file = await write(home.path, `export default workflow({ output: z.string() }, async () => { await sleep("5m"); return "old"; });`);
   const run = await start(first, file);
-  await eventually(async () => (await count(first, "timer.sleep.requested")) === 1, 10_000, "the sleep should be armed");
+  await eventually(async () => (await sleepStepsOf(first, run)).length === 1, 10_000, "the sleep should be armed");
   await first.close();
 
   // The file is edited while the host is down; the new host finds the run again.
@@ -128,8 +137,9 @@ test("a script edited while its run was away pauses the run for a revision, and 
   await Bun.sleep(300);
   expect(await resultsOf(second)).toEqual([]);
 
-  // The owner resumes it: the edit is a revision, and the sleep goes on from its own moment.
-  await second.call("workflow.resume" as ActionName, { run } as never);
+  // The owner resumes it: the edit creates a revised run, and the sleep goes on from its own moment.
+  const revised = Started.parse(await second.call("workflow.resume" as ActionName, { run } as never));
+  expect(revised.run).not.toBe(run);
   await eventually(async () => (await resultsOf(second)).length === 1, 10_000, "the revised run should finish");
   expect(await resultsOf(second)).toEqual(["new"]);
 }, 30_000);
@@ -144,13 +154,13 @@ test("an emit that is the same on a resume is taken, not written again; one with
   const run = await start(niwa, file);
   await eventually(async () => (await resultsOf(niwa)).length === 1, 10_000, "the run should finish");
 
-  await niwa.call("workflow.resume" as ActionName, { run } as never);
+  const resumed = Started.parse(await niwa.call("workflow.resume" as ActionName, { run } as never));
   await eventually(async () => (await resultsOf(niwa)).length === 2, 10_000, "the resume should finish");
   expect(await count(niwa, "wf.demo.note")).toBe(1);
   expect(await count(niwa, "workflow.step.reused")).toBe(1);
 
   await writeFile(file, source("new"));
-  await niwa.call("workflow.resume" as ActionName, { run } as never);
+  await niwa.call("workflow.resume" as ActionName, { run: resumed.run } as never);
   await eventually(async () => (await resultsOf(niwa)).length === 3, 10_000, "the revision should finish");
   expect(await reasonsOf(niwa)).toEqual([]);
   const notes = (await niwa.records.read()).filter((row) => row.type === "wf.demo.note").map((row) => (row.data as { text: string }).text);

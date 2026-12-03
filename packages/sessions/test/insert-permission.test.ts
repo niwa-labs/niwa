@@ -283,3 +283,36 @@ test("a permission question whose time runs out answers the side deny, with the 
     await world.close();
   }
 });
+
+test("parallel permission questions do not block each other", async () => {
+  const world = await serve();
+  try {
+    await world.reporter.call(REPORT, asked("tool-par-1"));
+    await world.reporter.call(REPORT, asked("tool-par-2"));
+
+    // Both requests must be created concurrently while the first is still unanswered.
+    await eventually(
+      async () => (await recordsOf(world.ownerClient, RequestCreated.name)).length === 2,
+      10_000,
+      "both permission requests were not created concurrently",
+    );
+    const created = await recordsOf(world.ownerClient, RequestCreated.name);
+    const firstId = (created[0]?.data as { id: string }).id;
+    const secondId = (created[1]?.data as { id: string }).id;
+
+    // Answering the second request while the first is still open delivers the second answer immediately.
+    await world.ownerClient.call(REQUEST_ANSWER, { id: secondId, answer: { ids: ["allow"] } });
+    await eventually(() => world.answered.length === 1, 10_000, "second permission answer did not arrive");
+    expect(world.answered).toEqual([{ requestId: "tool-par-2", allow: true }]);
+
+    // Answering the first request afterwards completes both.
+    await world.ownerClient.call(REQUEST_ANSWER, { id: firstId, answer: { ids: ["deny"] } });
+    await eventually(() => world.answered.length === 2, 10_000, "first permission answer did not arrive");
+    expect(world.answered).toEqual([
+      { requestId: "tool-par-2", allow: true },
+      { requestId: "tool-par-1", allow: false },
+    ]);
+  } finally {
+    await world.close();
+  }
+});

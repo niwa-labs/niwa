@@ -51,7 +51,14 @@ async function started(niwa: Host, home: string, limits?: unknown): Promise<stri
   const file = join(home, "script.js");
   await writeFile(file, SCRIPT);
   const { run } = await call<{ run: string }>(niwa, "workflow.start", { file, ...(limits === undefined ? {} : { limits }) });
-  await eventually(async () => (await ofType(niwa, "timer.sleep.requested")).length === 1, 10_000, "the sleep should be armed");
+  await eventually(
+    async () => (await ofType(niwa, "workflow.step.started")).some(
+      (row) => (row.data as { run?: string; wait?: { kind?: string } }).run === run &&
+        (row.data as { wait?: { kind?: string } }).wait?.kind === "timer",
+    ),
+    10_000,
+    "the sleep should be armed",
+  );
   return run;
 }
 

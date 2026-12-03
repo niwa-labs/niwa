@@ -78,10 +78,9 @@ test("the key of an unlabeled call says its branch, and a run goes on cleanly", 
 
     // The keys of the calls say which branch they are in: the two branches have their own keys.
     // The observer feed can lag behind the side-effect counter: wait for the records themselves.
-    // The hold of the grant on each call is a step of its own, under `<key>~auth`: it is not a call.
     const callKeys = (): string[] =>
-      ofType(records, "niwa.step.intent").map(stepKeyOf).filter((key) => !key.endsWith("~auth"));
-    await eventually(() => callKeys().length >= 3, 20_000, "the observer should have seen the three step intents");
+      ofType(records, "workflow.step.started").map(stepKeyOf);
+    await eventually(() => callKeys().length >= 3, 20_000, "the observer should have seen the three step starts");
     const keys = callKeys();
     expect(keys).toHaveLength(3);
     // The two branches have keys of their own: no key belongs to both.

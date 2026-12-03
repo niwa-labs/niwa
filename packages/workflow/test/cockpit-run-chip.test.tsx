@@ -14,6 +14,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { runsAction, type RunEntry } from "../src/cockpit/actions.ts";
 import workflowCockpit from "../src/cockpit/index.tsx";
 import { runEntryCaption, runEntryRailStations, runEntryWorkState } from "../src/cockpit/run-chip.tsx";
+import { runSummary } from "../src/cockpit/run-summary.ts";
 
 const runningEntry: RunEntry = {
   run: "run-a1b2c3",
@@ -47,6 +48,12 @@ describe("workflow run chip mapping", () => {
     expect(
       runEntryWorkState({ ...runningEntry, state: "finished", about: "cancelled" }),
     ).toBe("stopped");
+    expect(
+      runEntryWorkState({ ...runningEntry, state: "finished", about: "superseded: run-next" }),
+    ).toBe("stopped");
+    expect(
+      runSummary({ ...runningEntry, state: "finished", about: "superseded: run-next" }),
+    ).toBe("Заменён ревизией · run-next");
     expect(
       runEntryWorkState({ ...runningEntry, state: "paused", requests: 1 }),
     ).toBe("waiting");

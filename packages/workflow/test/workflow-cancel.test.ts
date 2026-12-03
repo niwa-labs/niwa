@@ -26,38 +26,6 @@ const SCRIPT = fileURLToPath(new URL("./fixtures/cancel-script.js", import.meta.
 /** What the workflow actions answer. */
 const RunOutput = z.object({ run: z.string(), finished: z.boolean() });
 
-/** The state of an invocation, as the journal holds it. */
-const InvocationState = z.object({
-  invocation: z.string(),
-  state: z.string(),
-  reason: z.string().optional(),
-  choices: z.array(z.string()).optional(),
-  key: z.string().optional(),
-});
-
-/** The states of the invocations, in the order they happened. */
-function statesOf(seen: StoredRecord[]): Array<z.infer<typeof InvocationState>> {
-  const states: Array<z.infer<typeof InvocationState>> = [];
-  for (const record of seen) {
-    if (record.type !== "niwa.invocation.state") continue;
-    const parsed = InvocationState.safeParse(record.data);
-    if (parsed.success) states.push(parsed.data);
-  }
-  return states;
-}
-
-/** The last state of an invocation. */
-function lastStateOf(
-  seen: StoredRecord[],
-  invocation: string,
-): z.infer<typeof InvocationState> | undefined {
-  let last: z.infer<typeof InvocationState> | undefined;
-  for (const state of statesOf(seen)) {
-    if (state.invocation === invocation) last = state;
-  }
-  return last;
-}
-
 /** The records of one type, as the observer saw them. */
 function ofType(seen: StoredRecord[], type: string): StoredRecord[] {
   return seen.filter((record) => record.type === type);
@@ -126,36 +94,23 @@ test("a cancelled run stops its child process, and no call is made after it", as
       "the child process of the cancelled run should be gone",
     );
 
-    // 4. The run ended as cancelled, and the invocation of the run ended with it.
-    const finished = ofType(seen, "workflow.run.finished")[0];
-    expect((finished?.data as { run?: string; cancelled?: boolean }).run).toBe(started.run);
-    expect((finished?.data as { outcome?: { status?: string } }).outcome?.status).toBe("cancelled");
-
+    // 4. The run ended as cancelled without pausing on the cut-off call.
     await eventually(
-      () => {
-        const invocation = (seen.find((record) => record.type === "niwa.invocation.admitted")?.data as
-          | { invocation?: string }
-          | undefined)?.invocation;
-        if (invocation === undefined) return false;
-        return lastStateOf(seen, invocation)?.state === "done";
-      },
+      () => ofType(seen, "workflow.run.finished").length > 0,
       20_000,
-      "the invocation of the cancelled run should have ended",
+      "the cancelled run should have finished",
     );
-    const invocation = (seen.find((record) => record.type === "niwa.invocation.admitted")?.data as
-      | { invocation?: string }
-      | undefined)?.invocation;
-    // The invocation of the run ended: it is done, and it did not pause on the call that was cut
-    // off.
-    expect(lastStateOf(seen, invocation ?? "")?.state).toBe("done");
-    expect(statesOf(seen).some((state) => state.state === "paused")).toBe(false);
+    const finished = ofType(seen, "workflow.run.finished")[0];
+    expect((finished?.data as { run?: string }).run).toBe(started.run);
+    expect((finished?.data as { outcome?: { status?: string } }).outcome?.status).toBe("cancelled");
+    expect(ofType(seen, "workflow.run.paused")).toHaveLength(0);
 
     // 5. No call was made after the cancel: the second call of the script never happened.
     expect(counter(homePath, "cancel.agent").count()).toBe(1);
-    const intents = ofType(seen, "niwa.step.intent").filter(
+    const startedSteps = ofType(seen, "workflow.step.started").filter(
       (record) => (record.data as { action?: string }).action === "cancel.agent",
     );
-    expect(intents.length).toBe(1);
+    expect(startedSteps.length).toBe(1);
 
     await client.close().catch(() => {});
   } finally {

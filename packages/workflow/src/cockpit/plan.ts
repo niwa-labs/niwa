@@ -33,7 +33,7 @@ export function phaseState(phase: Inspection["phases"][number], status: Inspecti
   if (phase.state === "ahead") return "pending";
   if (status.state === "paused") return "waiting";
   if (status.outcome?.status === "failed") return "failed";
-  if (status.outcome?.status === "cancelled") return "stopped";
+  if (status.outcome?.status === "cancelled" || status.outcome?.status === "superseded") return "stopped";
   return status.state === "finished" ? "done" : "running";
 }
 
@@ -41,7 +41,11 @@ export function phaseState(phase: Inspection["phases"][number], status: Inspecti
 function runState(status: Inspection["status"]): WorkState {
   if (status.state === "paused") return "waiting";
   if (status.state === "running") return "running";
-  return status.outcome?.status === "failed" ? "failed" : status.outcome?.status === "cancelled" ? "stopped" : "done";
+  return status.outcome?.status === "failed"
+    ? "failed"
+    : status.outcome?.status === "cancelled" || status.outcome?.status === "superseded"
+      ? "stopped"
+      : "done";
 }
 
 export const STEPS_PHASE = "Steps";

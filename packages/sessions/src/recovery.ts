@@ -6,15 +6,14 @@ import { z } from "zod";
 import { SessionRefInput, SessionTurnHandle } from "./actions.ts";
 import { SessionRefSchema } from "./identity.ts";
 import {
-  DeliveryReceiptSchema, SessionEnded, SessionInputSending, SessionInputSettled, SessionMarked,
-  SessionStarted, SessionTurnEnded, SessionTurnStarted,
+  DeliveryReceiptSchema, SessionDetached, SessionEnded, SessionInputSending, SessionInputSettled, SessionMarked,
+  SessionStarted, SessionTransferred, SessionTurnEnded, SessionTurnStarted,
 } from "./records.ts";
 import { VisibleActionsInputSchema } from "./visible.ts";
 
 export const SessionRecoveryClaimed = record("session.recovery-claimed", z.object({
   session: SessionRefSchema,
   run: z.string(),
-  execution: z.string(),
   version: z.number().int().positive(),
   operation: z.string().min(1),
   digest: z.string().min(1),
@@ -31,7 +30,6 @@ export const SessionRecoveryDiagnosis = z.object({
   ref: SessionRefSchema,
   version: z.number().int().nonnegative(),
   run: z.string().optional(),
-  execution: z.string().optional(),
   blockers: z.array(Blocker),
   evidence: z.array(z.object({
     record: z.string(),
@@ -70,24 +68,27 @@ export function recoveryFacts(journal: JournalReader, session: z.infer<typeof Se
   const original = rows(SessionStarted.name)[0];
   const latest = rows(SessionStarted.name).at(-1);
   const source = original && SessionStarted.schema.parse(original.data);
-  const execution = source?.execution ?? source?.run;
+  const transferredRow = rows(SessionTransferred.name, original?.seq).at(-1);
+  const transferred = transferredRow && SessionTransferred.schema.parse(transferredRow.data);
+  const ownerRun = transferred?.toRun ?? source?.run;
   const claimRow = rows(SessionRecoveryClaimed.name).at(-1);
   const claim = claimRow && SessionRecoveryClaimed.schema.parse(claimRow.data);
   const end = rows(SessionEnded.name, original?.seq).at(-1);
+  const detached = rows(SessionDetached.name, original?.seq).at(-1);
   const marks = rows(SessionMarked.name);
   const closed = (kind: "run" | "session", id: string) => journal.find({
     type: AccessClosed.name, field: "principal.id", equals: id,
   }).findLast(row => AccessClosed.schema.parse(row.data).principal.kind === kind);
-  const executionClosed = execution && closed("run", execution);
+  const runClosed = ownerRun && closed("run", ownerRun);
   const markClosures = marks.map(row => closed("session", SessionMarked.schema.parse(row.data).mark));
   const diagnosis: z.infer<typeof SessionRecoveryDiagnosis> = {
-    ref: session, version: Math.max(latest?.seq ?? 0, end?.seq ?? 0, executionClosed ? executionClosed.seq : 0,
-      claimRow?.seq ?? 0, ...marks.map(row => row.seq), ...markClosures.map(row => row?.seq ?? 0)),
-    run: source?.run, execution, blockers: [], evidence: [], previousOperation: claim?.operation,
+    ref: session, version: Math.max(latest?.seq ?? 0, end?.seq ?? 0, detached?.seq ?? 0, transferredRow?.seq ?? 0,
+      runClosed ? runClosed.seq : 0, claimRow?.seq ?? 0, ...marks.map(row => row.seq), ...markClosures.map(row => row?.seq ?? 0)),
+    run: ownerRun, blockers: [], evidence: [], previousOperation: claim?.operation,
   };
-  if (source?.run === undefined) diagnosis.blockers.push("not-workflow-session");
+  if (ownerRun === undefined) diagnosis.blockers.push("not-workflow-session");
   if (source?.cwd === undefined) diagnosis.blockers.push("missing-cwd");
-  if (!executionClosed) diagnosis.blockers.push("execution-grant-open");
+  if (!runClosed) diagnosis.blockers.push("execution-grant-open");
   if (end === undefined) diagnosis.blockers.push("session-not-ended");
   if (marks.length === 0 || markClosures.some(row => row === undefined)) diagnosis.blockers.push("session-grant-open");
   if (claimRow !== undefined) diagnosis.blockers.push(latest?.seq !== original?.seq ? "already-recovered" : "attachment-uncertain");

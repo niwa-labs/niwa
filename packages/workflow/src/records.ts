@@ -17,7 +17,7 @@
  * journal holds them like any other step.
  */
 
-import { EntityDescription, JsonSchemaValue, JsonValueSchema, idSchema, principalSchema, record, stableJson } from "@niwa-labs/core";
+import { ArtifactRefSchema, EntityDescription, JsonSchemaValue, JsonValueSchema, idSchema, principalSchema, record, stableJson } from "@niwa-labs/core";
 import { Subscription } from "@niwa-labs/script";
 import { z } from "zod";
 
@@ -102,6 +102,8 @@ export const RunStarted = record(
     contract: ContractHash.optional(),
     /** The phases the script declares, in order: the plan the run's progress is shown against. Absent when it declares none. */
     phases: WorkflowPhases.optional(),
+    /** The earlier run this run superseded and imported state from, when born from an Amend / revision. */
+    resumedFrom: RunId.optional(),
     ...RunOrigin,
   }),
 );
@@ -170,6 +172,8 @@ export const RunPaused = record(
     reason: z.string(),
     /** The step it paused on, when it paused on one. */
     key: z.string().optional(),
+    /** The attempt of the paused step (0 when paused outside any step). */
+    attempt: z.number().int().nonnegative().optional(),
     /** The choices an owner may answer with. */
     choices: z.array(z.enum(["retry", "skip", "cancel", "recheck"])).optional(),
   }),
@@ -203,7 +207,7 @@ export const RunHoldRequested = record(
 /** Release only the specified request, so a duplicate cannot release a later pause. */
 export const RunContinued = record("workflow.run.continued", z.object({ run: RunId, pause: z.string() }));
 
-/** How a run ended: with the result the script returned, with an error, or by a cancel. */
+/** How a run ended: with the result the script returned, with an error, by a cancel, or superseded by a revision. */
 export const RunOutcome = z.discriminatedUnion("status", [
   /** The script returned, and what it returned passes its `output`. */
   z.object({ status: z.literal("done"), result: z.json() }),
@@ -213,6 +217,7 @@ export const RunOutcome = z.discriminatedUnion("status", [
     error: z.object({ code: z.literal("output-invalid"), message: z.string(), issues: z.array(Issue) }),
   }),
   z.object({ status: z.literal("cancelled") }),
+  z.object({ status: z.literal("superseded"), by: RunId }),
 ]);
 export type RunOutcome = z.infer<typeof RunOutcome>;
 
@@ -222,9 +227,22 @@ export const RunFinished = record(
   z.object({
     /** The run that finished. */
     run: RunId,
-    execution: z.string().optional(),
     /** How it ended. */
     outcome: RunOutcome,
+  }),
+  { providerOnly: "workflow" },
+);
+
+/** The run was superseded by a new run created through `workflow.revise` or an edited `workflow.resume`. */
+export const RunSuperseded = record(
+  "workflow.run.superseded",
+  z.object({
+    /** The superseded run. */
+    run: RunId,
+    /** The new run that replaced it. */
+    by: RunId,
+    /** Optional reason for the revision. */
+    reason: z.string().optional(),
   }),
   { providerOnly: "workflow" },
 );
@@ -232,10 +250,9 @@ export const RunFinished = record(
 /**
  * The run was asked for: a script, and the arguments it gets.
  *
- * The handler of the plugin is woken by this record, so the run is an invocation like any other.
+ * The native WorkflowRunner watches this record via `api.onCommit` and runs the script.
  */
 export const RunRequested = record("workflow.run.requested", z.object({
-  execution: z.string().optional(),
   /** The id of the run: the identity of this attempt at the script. */
   run: RunId,
   /** The file the script came from. */
@@ -244,7 +261,7 @@ export const RunRequested = record("workflow.run.requested", z.object({
   args: z.unknown(),
   /** The label of the run, when it has one. */
   label: z.string().optional(),
-  /** The sha256 of the script as it was read when the run was asked for; the run records it as the script it started. */
+  /** The sha256 of the script closure as it was read when the run was asked for. */
   hash: z.string().optional(),
   /** Whether the script process runs in a box (an empty one: no write, no network, a clean environment). Absent: it does not. */
   box: z.boolean().optional(),
@@ -252,21 +269,148 @@ export const RunRequested = record("workflow.run.requested", z.object({
   contract: ContractHash.optional(),
   /** The phases declared by the requested script, before any phase has been entered. */
   phases: WorkflowPhases.optional(),
+  /** The earlier run this run superseded and imported state from, when born from an Amend / revision. */
+  resumedFrom: RunId.optional(),
   /** Run again the steps from this one on: a step key, a key prefix of a branch or scope, or the title of a phase. */
   from: z.string().min(1).optional(),
   ...RunOrigin,
 }), { providerOnly: "workflow" });
 
-/** A call of the script was taken from an earlier start of the run instead of being made again. */
+/** What a parked step is waiting for so the host can wake it without keeping a child process alive. */
+export const StepWaitSpec = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("timer"), wakeAt: z.number().int() }),
+  z.object({
+    kind: z.literal("record"),
+    type: z.string().min(1),
+    filter: z.record(z.string(), z.unknown()).optional(),
+    since: z.number().int().nonnegative(),
+    wakeAt: z.number().int().optional(),
+  }),
+  z.object({ kind: z.literal("request"), requestId: z.string().min(1) }),
+  z.object({ kind: z.literal("child_run"), childRun: RunId }),
+  z.object({
+    kind: z.literal("session_turn"),
+    session: z.string().min(1),
+    operation: z.string().min(1),
+    turn: z.number().int().positive().optional(),
+    wakeAt: z.number().int().optional(),
+  }),
+  z.object({
+    kind: z.literal("session_turns"),
+    handles: z.array(z.object({
+      session: z.string().min(1),
+      operation: z.string().min(1),
+      turn: z.number().int().positive().optional(),
+    })).min(1),
+    until: z.enum(["first", "all"]),
+    wakeAt: z.number().int().optional(),
+  }),
+]);
+export type StepWaitSpec = z.infer<typeof StepWaitSpec>;
+
+/** A live external resource owned by a step of a run (for cleanup and Amend adoption). */
+export const StepResource = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("session"), id: z.string().min(1), ref: z.string().min(1) }),
+  z.object({ kind: z.literal("child_run"), id: RunId }),
+  z.object({ kind: z.literal("request"), id: z.string().min(1) }),
+]);
+export type StepResource = z.infer<typeof StepResource>;
+
+/** Durable outcome of a workflow step (value may be offloaded to an artifact when large). */
+export const StepOutcomeSchema = z.discriminatedUnion("status", [
+  z.object({ status: z.literal("completed"), value: z.unknown().optional(), artifact: ArtifactRefSchema.optional() }),
+  z.object({ status: z.literal("failed"), error: z.string(), errorName: z.string().optional(), effectPossible: z.boolean().optional() }),
+  z.object({
+    status: z.literal("denied"),
+    reason: z.string(),
+    denied: z.object({ grant: z.string(), missing: z.string(), record: z.string().optional() }).optional(),
+  }),
+  z.object({ status: z.literal("unknown"), reason: z.string().optional() }),
+  z.object({ status: z.literal("skipped") }),
+  z.object({ status: z.literal("cancelled"), reason: z.string() }),
+]);
+export type StepOutcome = z.infer<typeof StepOutcomeSchema>;
+
+/** A step of a workflow run began. */
+export const StepStarted = record(
+  "workflow.step.started",
+  z.object({
+    run: RunId,
+    key: z.string(),
+    attempt: z.number().int().positive(),
+    action: z.string(),
+    input: JsonValueSchema.optional(),
+    inputHash: z.string(),
+    operationId: z.string(),
+    effect: z.enum(["read", "record", "write", "irreversible"]).optional(),
+    recovery: z.enum(["repeat", "repeat-with-key", "do-not-repeat"]).optional(),
+    phase: z.string().optional(),
+    branch: z.string().optional(),
+    wait: StepWaitSpec.optional(),
+    resource: StepResource.optional(),
+  }),
+  { providerOnly: "workflow" },
+);
+
+/** A step of a workflow run settled with its durable outcome and monotonic settle order. */
+export const StepSettled = record(
+  "workflow.step.settled",
+  z.object({
+    run: RunId,
+    key: z.string(),
+    attempt: z.number().int().positive(),
+    settledSeq: z.number().int().positive(),
+    outcome: StepOutcomeSchema,
+    resource: StepResource.optional(),
+  }),
+  { providerOnly: "workflow" },
+);
+
+/** A step of a revised run reused a settled answer from its superseded predecessor. */
 export const StepReused = record(
   "workflow.step.reused",
   z.object({
     run: RunId,
     /** The key of the call. */
     key: z.string(),
-    /** The start of the run whose answer it took. */
-    from: z.string(),
+    /** The earlier run whose settled answer was taken. */
+    from: RunId,
+    action: z.string(),
+    input: JsonValueSchema.optional(),
+    inputHash: z.string(),
+    effect: z.enum(["read", "record", "write", "irreversible"]).optional(),
+    recovery: z.enum(["repeat", "repeat-with-key", "do-not-repeat"]).optional(),
+    phase: z.string().optional(),
+    branch: z.string().optional(),
+    settledSeq: z.number().int().positive(),
+    outcome: StepOutcomeSchema,
+    resource: StepResource.optional(),
   }),
+  { providerOnly: "workflow" },
+);
+
+/** The owner resolved a paused step (or script error) of a run. */
+export const StepResolved = record(
+  "workflow.step.resolved",
+  z.object({
+    run: RunId,
+    key: z.string().optional(),
+    attempt: z.number().int().nonnegative(),
+    choice: z.enum(["retry", "skip", "cancel", "recheck"]),
+  }),
+  { providerOnly: "workflow" },
+);
+
+/** A branch, scope, or step prefix of a run was cancelled (`workflow.stop` or `scope-cancel`). */
+export const StepsStopped = record(
+  "workflow.step.stopped",
+  z.object({
+    run: RunId,
+    prefixes: z.array(z.string().min(1)).min(1),
+    except: z.array(z.string().min(1)).optional(),
+    reason: z.string(),
+  }),
+  { providerOnly: "workflow" },
 );
 
 // The record a script starts on is read from its header, so the script package defines it.
@@ -559,7 +703,12 @@ export const WORKFLOW_TYPES = [
   RunHoldRequested,
   RunContinued,
   RunFinished,
+  RunSuperseded,
+  StepStarted,
+  StepSettled,
   StepReused,
+  StepResolved,
+  StepsStopped,
   ScopeOpened,
   ScopeBranched,
   ScopeSettled,

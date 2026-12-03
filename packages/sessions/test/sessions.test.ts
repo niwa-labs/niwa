@@ -27,6 +27,7 @@ import {
   SessionActivity,
   SessionBelongs,
   SessionCatalog,
+  SessionDetached,
   SessionEnded,
   SessionModel,
   sessionRef,
@@ -504,6 +505,10 @@ test("life: a turn open before the restart is unknown, a newer record proves run
   expect(lifeOf([started, fresh], BOOT)).toBe("running");
   const ended = stored(SessionTurnEnded.name, { session: ref, turn: 1 }, AFTER);
   expect(lifeOf([started, turn, ended], BOOT)).toBe("idle");
+  // Detaching cleanly between turns leaves the conversation idle; detaching mid-turn makes it unknown.
+  expect(lifeOf([started, stored(SessionDetached.name, { session: ref, reason: "closed" }, AFTER)], BOOT)).toBe("idle");
+  expect(lifeOf([started, turn, ended, stored(SessionDetached.name, { session: ref, reason: "closed" }, AFTER)], BOOT)).toBe("idle");
+  expect(lifeOf([started, fresh, stored(SessionDetached.name, { session: ref, reason: "crashed" }, AFTER)], BOOT)).toBe("unknown");
   expect(lifeOf([started, turn, stored(SessionEnded.name, { session: ref }, AFTER)], BOOT)).toBe("ended");
 });
 

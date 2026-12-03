@@ -78,6 +78,7 @@ export const Inspection = z.object({
         z.object({ status: z.literal("done"), result: z.unknown().optional() }),
         z.object({ status: z.literal("failed"), error: z.object({ message: z.string() }) }),
         z.object({ status: z.literal("cancelled") }),
+        z.object({ status: z.literal("superseded"), by: z.string() }),
       ])
       .optional(),
     reason: z.string().optional(),
@@ -85,6 +86,9 @@ export const Inspection = z.object({
     choices: z.array(z.string()).optional(),
     requests: z.array(z.string()),
     waiting: z.string().optional(),
+    revisable: z.boolean().optional(),
+    resumedFrom: z.string().optional(),
+    supersededBy: z.string().optional(),
   }),
   origin: z.object({
     file: z.string(),

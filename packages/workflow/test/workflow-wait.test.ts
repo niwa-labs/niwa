@@ -53,7 +53,7 @@ test("start with wait answers with the result when the run finishes", async () =
   expect(await statusOf(host, started.run)).toMatchObject({ state: "finished", outcome: { status: "done", result: { answer: 42 } } });
 }, 30_000);
 
-test("wait returns a paused run with its reason and the invocation to resolve", async () => {
+test("wait returns a paused run with its reason and choices", async () => {
   const { host, home } = await served();
   const file = await scriptIn(home, "boom.js", ['export default workflow({}, async () => { throw new Error("boom"); });']);
   const runBoom = ((await host.call(START, { file })) as { run: string }).run;
@@ -62,7 +62,7 @@ test("wait returns a paused run with its reason and the invocation to resolve", 
   expect(paused.reason).toContain("boom");
   // An error of the script outside any step has no step to skip.
   expect(paused.choices).toEqual(["retry", "cancel"]);
-  expect(paused.invocation).toBeString();
+  expect(paused.invocation).toBeUndefined();
 
   const { runs } = (await host.call(RUNS, {})) as { runs: string[] };
   expect(runs).toHaveLength(1);
@@ -114,7 +114,7 @@ test("a read filtered by run gives everything about that run: its records, its s
   const types = read.records.map((row) => String(row.type));
   expect(types).toContain("workflow.run.requested");
   expect(types).toContain("request.created");
-  expect(types.some((type) => type.startsWith("niwa.step."))).toBe(true);
+  expect(types.some((type) => type.startsWith("workflow.step."))).toBe(true);
   expect(read.records.some((row) => row.data.run === runOther)).toBe(false);
   expect(types).not.toContain("workflow.run.finished");
 }, 30_000);
@@ -201,7 +201,7 @@ test("a run that is going shows its phase and what it waits for: a sleep with it
   expect(status.waiting).toMatch(/^sleep nap until/);
 }, 30_000);
 
-test("timer.list shows the pending sleeps with who asked and the timers with their schedule", async () => {
+test("workflow sleep parks natively via service.schedule while timer.list shows scheduled timers", async () => {
   const home = await tempHome();
   homes.push(home);
   const host = createNiwa({ home: home.path });
@@ -209,16 +209,14 @@ test("timer.list shows the pending sleeps with who asked and the timers with the
   await host.serve();
   hosts.push(host);
   const file = await scriptIn(home.path, "napper.js", ['export default workflow({ output: z.number() }, async () => { await sleep("2h", { label: "nap" }); return 1; });']);
-  await host.call(START, { file });
+  const { run } = (await host.call(START, { file })) as { run: string };
+  await eventually(async () => (await statusOf(host, run, 200)).waiting?.startsWith("sleep nap until ") === true, 20_000, "the sleep should park");
+  const stepRows = await host.records.read({ types: ["workflow.step.started"], filter: { run } });
+  expect(stepRows.some((row) => (row.data as { wait?: { kind?: string } }).wait?.kind === "timer")).toBe(true);
   const list = async () => (await host.call(actionName("timer.list"), {})) as { sleeps: string[]; timers: Array<{ name: string; schedule: unknown; nextDue: number | null; lastFiring: string | null }> };
-  const started = Date.now();
-  while ((await list()).sleeps.length === 0 && Date.now() - started < 20_000) await Bun.sleep(100);
   const { sleeps, timers: scheduled } = await list();
-  expect(sleeps).toHaveLength(1);
-  expect(sleeps[0]).toMatch(/^\d\d:\d\d:\d\d {2}run-[0-9a-f]{6,8} {2}nap$/);
+  expect(sleeps).toEqual([]);
   expect(scheduled).toHaveLength(1);
   expect(scheduled[0]).toMatchObject({ name: "digest", schedule: { kind: "daily", time: "21:00" }, lastFiring: null });
   expect(scheduled[0]?.nextDue).toBeGreaterThan(Date.now());
-  const status = (await host.call(actionName("niwa.host.status"), {})) as { plugins: Array<{ name: string; summary?: Record<string, number> }> };
-  expect(status.plugins.find((one) => one.name === "timers")?.summary).toEqual({ sleeps: 1 });
 }, 30_000);

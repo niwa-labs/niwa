@@ -12,6 +12,7 @@ import type { StoredRecord, Timestamp } from "@niwa-labs/core";
 import {
   SessionActivity,
   SessionAdvisor,
+  SessionDetached,
   SessionEnded,
   SessionStarted,
   SessionTurnEnded,
@@ -30,6 +31,7 @@ export const LIFE_TYPES = [
   SessionActivity.name,
   SessionAdvisor.name,
   SessionUnknownVariant.name,
+  SessionDetached.name,
   SessionEnded.name,
 ];
 
@@ -39,9 +41,10 @@ export const LIFE_TYPES = [
  * - `ended` when the newest record is an ended one;
  * - no records: `unknown`;
  * - the last turn-started has no later turn-ended: the turn is open, and it is `running` only
- *   when the newest record was written at or after `bootedAt`, the moment this process began;
- *   otherwise nothing says what became of the turn, and the state is `unknown`;
- * - otherwise `idle`.
+ *   when no `session.detached` arrived after it and the newest record was written at or after
+ *   `bootedAt`, the moment this process began; otherwise nothing says what became of the turn,
+ *   and the state is `unknown`;
+ * - otherwise `idle` (including when the process detached cleanly between turns).
  */
 export function lifeOf(records: readonly StoredRecord[], bootedAt: Timestamp): LifeState {
   const last = records[records.length - 1];
@@ -50,11 +53,14 @@ export function lifeOf(records: readonly StoredRecord[], bootedAt: Timestamp): L
 
   let opened = -1;
   let closed = -1;
+  let detached = -1;
   for (const record of records) {
-    if (record.type === SessionStarted.name) opened = closed = -1;
+    if (record.type === SessionStarted.name) opened = closed = detached = -1;
     if (record.type === SessionTurnStarted.name) opened = record.seq;
     if (record.type === SessionTurnEnded.name) closed = record.seq;
+    if (record.type === SessionDetached.name) detached = record.seq;
   }
   if (opened <= closed) return "idle";
+  if (detached > opened) return "unknown";
   return last.at >= bootedAt ? "running" : "unknown";
 }

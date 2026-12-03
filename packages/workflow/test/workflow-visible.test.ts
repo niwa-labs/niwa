@@ -16,7 +16,7 @@ import type { ActionName } from "@niwa-labs/core";
 import { harnessId, machineId } from "@niwa-labs/harness";
 import type { Harness, SessionControl, SessionId, StartOptions } from "@niwa-labs/harness";
 import { SUBMIT_ANSWER_ACTION } from "@niwa-labs/sessions/records";
-import { createNiwa, sessions, tempDirSync, watch } from "@niwa-labs/testing";
+import { createNiwa, eventually, requests, sessions, tempDirSync } from "@niwa-labs/testing";
 import { workflow } from "../src/index.ts";
 
 
@@ -86,6 +86,7 @@ test("the session of an agent call sees the action that answers a question", asy
   const control = new FakeControl();
   const home = tempDirSync("session-sees-answer");
   const niwa = createNiwa({ home });
+  niwa.use(requests());
   niwa.use(
     sessions({
       harnesses: [{ instance: fakeInstance, control }],
@@ -114,21 +115,25 @@ test("the session of an agent call sees the action that answers a question", asy
     };
     expect(started.run).toBeDefined();
 
-    const observer = await watch(home);
-    await Bun.sleep(1500);
+    await eventually(async () => control.starts.length === 1, 10_000, "the session should start");
 
     // The session was started, and it sees the action that answers a question.
     expect(control.starts.length).toBe(1);
     expect(control.starts[0]?.visible?.actions).toContain(SUBMIT_ANSWER_ACTION);
 
-    // The steps of the agent call name the actions of the sessions module, as old journals do.
-    const intents = observer.seen
-      .filter((record) => record.type === "niwa.step.intent")
+    // The workflow step and underlying session/request records are recorded in the journal.
+    await eventually(
+      async () => (await niwa.records.read({ types: ["request.created"] })).length > 0,
+      10_000,
+      "session.ask should create a request",
+    );
+    const all = await niwa.records.read();
+    const startedSteps = all
+      .filter((record) => record.type === "workflow.step.started")
       .map((record) => (record.data as { action?: string }).action);
-    expect(intents).toContain("session.start");
-    expect(intents).toContain("session.ask");
-
-    await observer.stop();
+    expect(startedSteps).toContain("session.start.fake-harness");
+    expect(all.some((record) => record.type === "session.started")).toBe(true);
+    expect(all.some((record) => record.type === "request.created")).toBe(true);
   } finally {
     await niwa.close();
     rmSync(home, { recursive: true, force: true });

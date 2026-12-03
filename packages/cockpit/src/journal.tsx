@@ -32,6 +32,7 @@ const eventNames: Readonly<Record<string, string>> = {
   "niwa.call.settled": "Завершён вызов",
   "niwa.invocation.admitted": "Обработчик принял событие",
   "niwa.invocation.state": "Изменилось состояние обработчика",
+  "niwa.invocation.moved": "Обработчик перенесён на новую версию",
   "niwa.plugin.installed": "Установлен модуль",
   "niwa.plugin.uninstalled": "Удалён модуль",
   "niwa.record.refused": "Запись отклонена",
@@ -47,11 +48,14 @@ const eventNames: Readonly<Record<string, string>> = {
   "request.created": "Создан запрос",
   "request.answered": "Получен ответ",
   "session.started": "Начата сессия",
+  "session.detached": "Сессия отсоединена",
+  "session.transferred": "Сессия передана запуску",
   "session.ended": "Завершена сессия",
   "session.turn-started": "Начался ход сессии",
   "session.turn-ended": "Завершился ход сессии",
   "session.turn.started": "Начался ход сессии",
   "session.turn.ended": "Завершился ход сессии",
+  "session.turn.settled": "Завершён отслеживаемый ход сессии",
   "session.compacted": "Сжат контекст сессии",
   "session.subagent": "Субагент сессии",
   "task.created": "Создана задача",
@@ -60,6 +64,10 @@ const eventNames: Readonly<Record<string, string>> = {
   "workflow.run.requested": "Запрошен запуск",
   "workflow.run.started": "Начался запуск",
   "workflow.run.finished": "Завершился запуск",
+  "workflow.run.superseded": "Запуск заменён ревизией",
+  "workflow.step.started": "Начат шаг сценария",
+  "workflow.step.settled": "Завершён шаг сценария",
+  "workflow.step.reused": "Переиспользован шаг сценария",
 };
 
 type ChainRecord = {

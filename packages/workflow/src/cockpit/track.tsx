@@ -108,6 +108,7 @@ function SessionHeading({ moment }: { moment: Moment & { session: NonNullable<Mo
 function describeRun(status: Inspection["status"], activity: Activity | undefined, open: Step[]) {
   if (status.outcome?.status === "failed") return status.outcome.error.message;
   if (status.outcome?.status === "cancelled") return "Остановлен";
+  if (status.outcome?.status === "superseded") return "Заменён ревизией · " + status.outcome.by;
   if (status.state === "finished") return "Выполнение окончено";
   if (status.reason) return status.reason;
   if (activity === "human") return "Ждёт ответа владельца";

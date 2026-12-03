@@ -1,12 +1,12 @@
 import { describe, expect, test } from "bun:test";
 
-import { CORE_TYPES, recordId, seq, timestamp } from "@niwa-labs/core";
-import type { Actor, InvocationId, JournalQuery, JournalReader, RecordId, RecordTypeName, Seq, StoredRecord, Timestamp } from "@niwa-labs/core";
+import { recordId, seq, timestamp } from "@niwa-labs/core";
+import type { Actor, JournalQuery, JournalReader, RecordId, RecordTypeName, Seq, StoredRecord, Timestamp } from "@niwa-labs/core";
 import { modelName } from "@niwa-labs/harness";
 import { SessionModel, SessionStarted, SessionTurnEnded } from "@niwa-labs/sessions/records";
 
 import { inspectRun } from "../src/inspect.ts";
-import { RunFinished, RunId, RunRequested, RunStarted, WorkflowId, WorkflowVersion } from "../src/records.ts";
+import { RunFinished, RunId, RunRequested, RunStarted, StepSettled, StepStarted, WorkflowId, WorkflowVersion } from "../src/records.ts";
 import { StatsFold } from "../src/stats.ts";
 import { formatCostUsd, formatTokens, formatUsageCompact, formatUsageDetail } from "../src/cockpit/usage.ts";
 
@@ -45,6 +45,7 @@ class MemoryJournal implements JournalReader {
     return this.rows.filter((row) => {
       if (row.type !== q.type) return false;
       if (q.after !== undefined && row.seq <= q.after) return false;
+      if (q.field === undefined) return true;
       const value = fieldOf(row.data, q.field);
       return value === q.equals;
     });
@@ -79,10 +80,8 @@ describe("workflow.stats and workflow.inspect TurnUsage aggregation", () => {
     const v1 = WorkflowVersion.parse("a".repeat(64));
     const run1 = RunId.parse("run-00000001");
     const run2 = RunId.parse("run-00000002");
-    const inv1 = "inv-1" as InvocationId;
-    const inv2 = "inv-2" as InvocationId;
-    const actor1: Actor = { kind: "handler", handler: "workflow", invocation: inv1 };
-    const actor2: Actor = { kind: "handler", handler: "workflow", invocation: inv2 };
+    const actor1: Actor = { kind: "plugin", plugin: "workflow" };
+    const actor2: Actor = { kind: "plugin", plugin: "workflow" };
     const t0 = 1_700_000_000_000;
 
     // Run 1: two per-turn usage reports on claude via ask() + SessionStarted
@@ -95,30 +94,27 @@ describe("workflow.stats and workflow.inspect TurnUsage aggregation", () => {
       timestamp(t0 + 10),
     );
     journal.append(
-      { id: recordId("r1-i1"), type: CORE_TYPES.stepIntent, data: { invocation: inv1, key: "call-1", action: "session.start.ask", operationId: "op-1", input: {} }, actor: actor1 },
-      timestamp(t0 + 20),
-    );
-    journal.append(
       {
-        id: recordId("r1-i2"),
-        type: CORE_TYPES.stepIntent,
-        data: { invocation: inv1, key: "call-1.step-1", action: "session.start", operationId: "op-2", input: { harness: "claude", prompt: "hi" } },
+        id: recordId("r1-s1"),
+        type: StepStarted.name,
+        data: {
+          run: run1,
+          key: "ask#1",
+          attempt: 1,
+          action: "session.start.claude",
+          input: { harness: "claude", prompt: "hi" },
+          inputHash: "h1",
+          operationId: "op-1",
+          effect: "write",
+          recovery: "do-not-repeat",
+        },
         actor: actor1,
       },
-      timestamp(t0 + 25),
+      timestamp(t0 + 20),
     );
     journal.append(
       { id: recordId("r1-ss"), type: SessionStarted.name, data: { session: "claude s1", id: "s-000001", run: run1 }, actor: actor1 },
       timestamp(t0 + 30),
-    );
-    journal.append(
-      {
-        id: recordId("r1-o2"),
-        type: CORE_TYPES.stepOutcome,
-        data: { invocation: inv1, key: "call-1.step-1", outcome: { status: "completed", value: { ref: "claude s1" } } },
-        actor: actor1,
-      },
-      timestamp(t0 + 35),
     );
     journal.append(
       { id: recordId("r1-m1"), type: SessionModel.name, data: { session: "claude s1", model: modelName("claude-sonnet-4-6") }, actor: actor1 },
@@ -155,8 +151,15 @@ describe("workflow.stats and workflow.inspect TurnUsage aggregation", () => {
     journal.append(
       {
         id: recordId("r1-o1"),
-        type: CORE_TYPES.stepOutcome,
-        data: { invocation: inv1, key: "call-1", outcome: { status: "completed", value: "ok" } },
+        type: StepSettled.name,
+        data: {
+          run: run1,
+          key: "ask#1",
+          attempt: 1,
+          settledSeq: 1,
+          outcome: { status: "completed", value: "ok" },
+          resource: { kind: "session", id: "s-000001", ref: "claude s1" },
+        },
         actor: actor1,
       },
       timestamp(t0 + 70),
@@ -305,8 +308,7 @@ describe("workflow.stats and workflow.inspect TurnUsage aggregation", () => {
   test("omits usage and runUsage when no SessionTurnEnded reported usage", () => {
     const journal = new MemoryJournal();
     const run1 = RunId.parse("run-00000003");
-    const inv1 = "inv-nu" as InvocationId;
-    const actor1: Actor = { kind: "handler", handler: "workflow", invocation: inv1 };
+    const actor1: Actor = { kind: "plugin", plugin: "workflow" };
     journal.append(
       { id: recordId("nu-req"), type: RunRequested.name, data: { run: run1, file: "/tmp/nu.ts", args: {} }, actor: actor1 },
       timestamp(1_700_000_000_000),

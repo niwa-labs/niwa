@@ -61,7 +61,7 @@ test("the task ends in time: the script sleeps and finishes", async () => {
   // A wait sees only the records written after it began, and its timeout is armed once it has: a task that
   // is finished before the script waits is never seen, and the script waits for ever.
   await eventually(
-    async () => ofType(await recordsOf(niwa), "timer.sleep.requested").length === 1,
+    async () => ofType(await recordsOf(niwa), "workflow.step.started").some((row) => (row.data as { action?: string }).action === "workflow.script.wait"),
     10_000,
     "the script should wait for the task",
   );
@@ -69,7 +69,7 @@ test("the task ends in time: the script sleeps and finishes", async () => {
   await builder.call("task.finish" as ActionName, { task, result: "ok" } as never);
   await builder.close();
   await eventually(
-    async () => ofType(await recordsOf(niwa), "timer.sleep.requested").length === 2,
+    async () => ofType(await recordsOf(niwa), "workflow.step.started").some((row) => (row.data as { action?: string }).action === "workflow.script.sleep"),
     10_000,
     "the script should sleep after the task",
   );
@@ -86,7 +86,10 @@ test("the task is slow and the owner says no: the script gives up", async () => 
   const owner = await connect({ home: home.path, id: "owner:example", token: ownerTokenOf(home.path) });
   try {
     await niwa.call("workflow.start" as ActionName, { file: EXAMPLE } as never);
-    await eventually(async () => ofType(await recordsOf(niwa), "timer.sleep.requested").length === 1, 10_000);
+    await eventually(
+      async () => ofType(await recordsOf(niwa), "workflow.step.started").some((row) => (row.data as { action?: string }).action === "workflow.script.wait"),
+      10_000,
+    );
     await clock.advance(30 * MINUTE);
     await eventually(async () => ofType(await recordsOf(niwa), "request.created").length === 1, 10_000);
     const id = (ofType(await recordsOf(niwa), "request.created")[0]?.data as { id: string }).id;

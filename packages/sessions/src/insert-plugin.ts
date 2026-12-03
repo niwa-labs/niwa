@@ -158,7 +158,7 @@ export function insertPlugin(options: InsertPluginOptions = {}): Plugin {
 
     // The question reaches the owner as a request, and the answer comes back through the
     // routing to the side that asked.
-    api.on(PermissionAsked, async (data, step) => {
+    api.on(PermissionAsked, { concurrency: Number.POSITIVE_INFINITY }, async (data, step) => {
       const side = router.sideOf(data.session);
       // Nobody can carry the answer: the question stays a record, and nobody waits for it.
       if (side === undefined) return;
@@ -175,7 +175,7 @@ export function insertPlugin(options: InsertPluginOptions = {}): Plugin {
       };
       await router.answer(data.session, carried);
     });
-  });
+  }, { version: "1" });
 }
 
 /**

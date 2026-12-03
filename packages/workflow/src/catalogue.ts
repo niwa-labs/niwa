@@ -9,7 +9,7 @@ import { z } from "zod";
 
 import { JsonSchemaValue, actionName, actionRef } from "@niwa-labs/core";
 import { isOwnerGrant, matches } from "@niwa-labs/core";
-import type { ActionContext, ActionDescription, ActionName, Grant, JsonSchema } from "@niwa-labs/core";
+import type { ActionContext, ActionDescription, ActionName, ActionTarget, Grant, JsonSchema } from "@niwa-labs/core";
 import type { OptionsBlock } from "@niwa-labs/harness";
 import { harnessList } from "@niwa-labs/sessions/records";
 
@@ -63,12 +63,19 @@ function blocksByHarness(answer: { items: ReadonlyArray<{ name: string; block?: 
  * The actions of the host, the ones of them the caller may call, and the options block of each harness as the sessions
  * module binds it. A host with no sessions module binds no harness, so no harness takes a block.
  */
+export async function catalogueWith(
+  call: <I, O, In = I>(target: ActionTarget<I, O, In>, input: NoInfer<In>) => Promise<O>,
+  held: Grant | "unlimited",
+): Promise<{ actions: ActionDescription[]; callable: ActionName[]; rights: Grant | "unlimited"; blocks: ReadonlyMap<string, HarnessBlock> }> {
+  const described = await call(describeRef, {});
+  const actions = described.actions.map((action): ActionDescription => ({ ...action, name: actionName(action.name) }));
+  const blocks = actions.some((action) => action.name === harnessList.name) ? blocksByHarness(await call(harnessList, {})) : new Map<string, HarnessBlock>();
+  return { actions, callable: callableBy(actions, held), rights: held, blocks };
+}
+
 export async function catalogueFor(
   ctx: ActionContext,
   held: Grant | "unlimited",
 ): Promise<{ actions: ActionDescription[]; callable: ActionName[]; rights: Grant | "unlimited"; blocks: ReadonlyMap<string, HarnessBlock> }> {
-  const described = await ctx.step(describeRef, {});
-  const actions = described.actions.map((action): ActionDescription => ({ ...action, name: actionName(action.name) }));
-  const blocks = actions.some((action) => action.name === harnessList.name) ? blocksByHarness(await ctx.step(harnessList, {})) : new Map<string, HarnessBlock>();
-  return { actions, callable: callableBy(actions, held), rights: held, blocks };
+  return catalogueWith((target, input) => ctx.step(target, input), held);
 }

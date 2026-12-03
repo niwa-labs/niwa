@@ -32,7 +32,7 @@ const Revision = z.object({
   reused: z.array(z.object({ key: z.string() })),
   rerun: z.array(z.object({ key: z.string(), reason: z.string() })),
 });
-const Resumed = z.object({ run: z.string(), revision: Revision.optional() });
+const Resumed = z.object({ run: z.string(), superseded: z.string().optional(), revision: Revision.optional() });
 
 async function setup() {
   const home = await tempHome();
@@ -73,7 +73,12 @@ async function setup() {
   const records = (): Promise<StoredRecord[]> => niwa.records.read();
   const finished = async (run: string): Promise<unknown[]> =>
     (await records())
-      .filter((row) => row.type === "workflow.run.finished" && (row.data as { run: string }).run === run)
+      .filter(
+        (row) =>
+          row.type === "workflow.run.finished" &&
+          (row.data as { run: string; outcome?: { status?: string } }).run === run &&
+          (row.data as { outcome?: { status?: string } }).outcome?.status === "done",
+      )
       .map((row) => (row.data as { outcome: { result?: unknown } }).outcome.result);
   return {
     calls,
@@ -83,13 +88,15 @@ async function setup() {
     resume: async (run: string, from?: string) =>
       Resumed.parse(await call("workflow.resume", { run, ...(from === undefined ? {} : { from }) })),
     inspect: (run: string) => call<WorkflowInspection>("workflow.inspect", { run }),
-    /** Wait for the n-th end of the run, and give what it returned. */
-    ended: async (run: string, n: number): Promise<unknown> => {
-      await eventually(async () => (await finished(run)).length >= n, 15_000, `the run should end ${String(n)} times`);
-      return (await finished(run))[n - 1];
+    /** Wait for the run to finish and return its result. */
+    ended: async (run: string): Promise<unknown> => {
+      await eventually(async () => (await finished(run)).length >= 1, 15_000, `the run ${run} should end`);
+      return (await finished(run))[0];
     },
-    reusedKeys: async (): Promise<string[]> =>
-      (await records()).filter((row) => row.type === "workflow.step.reused").map((row) => (row.data as { key: string }).key),
+    reusedKeys: async (run?: string): Promise<string[]> =>
+      (await records())
+        .filter((row) => row.type === "workflow.step.reused" && (run === undefined || (row.data as { run: string }).run === run))
+        .map((row) => (row.data as { key: string }).key),
   };
 }
 
@@ -106,23 +113,24 @@ test("a changed call and what comes after it run; the unchanged prefix and an ef
   const t = await setup();
   await t.write(script("second"));
   const run = await t.start();
-  expect(await t.ended(run, 1)).toEqual(["first", "read:one", "second", "read:two", "write:once"]);
+  expect(await t.ended(run)).toEqual(["first", "read:one", "second", "read:two", "write:once"]);
   expect(t.calls).toEqual(["agent:first", "read:one", "agent:second", "read:two", "write:once"]);
 
   await t.write(script("second, changed"));
   const resumed = await t.resume(run);
+  expect(resumed.superseded).toBe(run);
   expect(resumed.revision?.reused.map((one) => one.key)).toEqual(["label:a", "label:r1", "label:w"]);
   expect(resumed.revision?.rerun.map((one) => [one.key, one.reason])).toEqual([
     ["label:b", "changed"],
     ["label:r2", "after a change"],
   ]);
-  expect(await t.ended(run, 2)).toEqual(["first", "read:one", "second, changed", "read:two", "write:once"]);
+  expect(await t.ended(resumed.run)).toEqual(["first", "read:one", "second, changed", "read:two", "write:once"]);
   // The changed call and the read after it ran; the write after it was made before, and is not made twice.
   expect(t.calls.slice(5)).toEqual(["agent:second, changed", "read:two"]);
-  expect(await t.reusedKeys()).toEqual(["label:a", "label:r1", "label:w"]);
+  expect(await t.reusedKeys(resumed.run)).toEqual(["label:a", "label:r1", "label:w"]);
 
-  // workflow.inspect says which steps a later start took, and which have an effect.
-  const steps = (await t.inspect(run)).steps;
+  // workflow.inspect says which steps the revised run took, and which have an effect.
+  const steps = (await t.inspect(resumed.run)).steps;
   const first = steps.filter((step) => step.key === "label:a");
   expect(first.map((step) => step.reused === true)).toEqual([true]);
   expect(steps.find((step) => step.key === "label:w")).toMatchObject({ reused: true, effect: true });
@@ -136,11 +144,11 @@ test("an agent call is its prompt and its harness: another effort takes the reco
   });`;
   await t.write(source("low"));
   const run = await t.start();
-  expect(await t.ended(run, 1)).toBe("same prompt");
+  expect(await t.ended(run)).toBe("same prompt");
   await t.write(source("high"));
   const resumed = await t.resume(run);
   expect(resumed.revision?.reused.map((one) => one.key)).toEqual(["label:only"]);
-  expect(await t.ended(run, 2)).toBe("same prompt");
+  expect(await t.ended(resumed.run)).toBe("same prompt");
   expect(t.calls).toEqual(["agent:same prompt"]);
 }, 30_000);
 
@@ -148,12 +156,12 @@ test("the owner asks for the steps from one on to run again: the effects before 
   const t = await setup();
   await t.write(script("second"));
   const run = await t.start();
-  await t.ended(run, 1);
+  await t.ended(run);
   const resumed = await t.resume(run, "label:b");
   expect(resumed.revision).toBeUndefined();
-  expect(await t.ended(run, 2)).toEqual(["first", "read:one", "second", "read:two", "write:once"]);
+  expect(await t.ended(resumed.run)).toEqual(["first", "read:one", "second", "read:two", "write:once"]);
   expect(t.calls.slice(5)).toEqual(["agent:second", "read:two"]);
-  expect(await t.reusedKeys()).toEqual(["label:a", "label:r1", "label:w"]);
+  expect(await t.reusedKeys(resumed.run)).toEqual(["label:a", "label:r1", "label:w"]);
 }, 30_000);
 
 test("the owner asks for a phase to run again: its steps run, and the steps before it are taken", async () => {
@@ -166,9 +174,9 @@ test("the owner asks for a phase to run again: its steps run, and the steps befo
     return [one.at, two.at];
   });`);
   const run = await t.start();
-  expect(await t.ended(run, 1)).toEqual([1, 2]);
-  await t.resume(run, "Judge");
-  expect(await t.ended(run, 2)).toEqual([1, 3]);
+  expect(await t.ended(run)).toEqual([1, 2]);
+  const resumed = await t.resume(run, "Judge");
+  expect(await t.ended(resumed.run)).toEqual([1, 3]);
   expect(t.calls).toEqual(["read:one", "read:two", "read:two"]);
 }, 30_000);
 
@@ -185,19 +193,19 @@ test("a change in one branch of a scope leaves the other branches taken, and wha
   });`;
   await t.write(source("x1"));
   const run = await t.start();
-  await t.ended(run, 1);
+  await t.ended(run);
   expect([...t.calls].sort()).toEqual(["agent:x1", "read:after", "read:x2", "read:y1", "read:y2"]);
   const before = t.calls.length;
 
   await t.write(source("x1, changed"));
   const resumed = await t.resume(run);
-  expect(resumed.revision?.reused.map((one) => one.key).sort()).toEqual(["@s.y.call-1", "@s.y.call-2"]);
+  expect(resumed.revision?.reused.map((one) => one.key).sort()).toEqual(["@s.y.niwa.rev.read#2", "@s.y.niwa.rev.read#3"]);
   expect(Object.fromEntries((resumed.revision?.rerun ?? []).map((one) => [one.key, one.reason]))).toEqual({
-    "@s.x.call-1": "changed",
-    "@s.x.call-2": "after a change",
-    "call-1": "after a change",
+    "@s.x.ask#1": "changed",
+    "@s.x.niwa.rev.read#1": "after a change",
+    "niwa.rev.read#4": "after a change",
   });
-  await t.ended(run, 2);
+  await t.ended(resumed.run);
   expect(t.calls.slice(before).sort()).toEqual(["agent:x1, changed", "read:after", "read:x2"]);
 }, 30_000);
 
@@ -205,9 +213,9 @@ test("a new run of the same script takes nothing: only the starts of one run sha
   const t = await setup();
   await t.write(script("second"));
   const one = await t.start();
-  await t.ended(one, 1);
+  await t.ended(one);
   const two = await t.start();
-  await t.ended(two, 1);
+  await t.ended(two);
   expect(t.calls).toEqual([
     "agent:first", "read:one", "agent:second", "read:two", "write:once",
     "agent:first", "read:one", "agent:second", "read:two", "write:once",

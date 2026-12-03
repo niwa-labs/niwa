@@ -1,0 +1,3041 @@
+/**
+ * Native `WorkflowRunner`: journal-backed execution engine for workflow runs.
+ *
+ * Replaces the legacy `api.on(RunRequested)` subscription model with a direct service driven by
+ * `RunStore` + `api.onCommit` + `api.call`:
+ * - Single-layer step cache (`workflow.step.started` / `workflow.step.settled` / `workflow.step.reused`).
+ * - Hybrid parking (`parkAfterMs`): waiting children stay warm for fast wakes, then exit cleanly.
+ * - Zero-spawn host boot for waiting and paused runs; automatic crash recovery via `api.checkAction`.
+ * - Unified parkable waits (`sleep`, `wait`, `ask`, `flow.<id>`, `session_turn`, `session_turns`).
+ * - Live `Amend` (`workflow.revise` & edited/from `workflow.resume`) with `ImportedCache`,
+ *   `session.handoff`, live adoption of open requests and child runs, and orphan cleanup on first park/finish.
+ */
+
+import { createHash } from "node:crypto";
+
+import {
+  CORE_TYPES,
+  CatchableError,
+  DeniedError,
+  NOW_ACTION,
+  RANDOM_ACTION,
+  StepCancelled,
+  actionName,
+  callerOf,
+  effectPossibleAfter,
+  grant,
+  grantId,
+  holds,
+  jsonOf,
+  keptOutcome,
+  keyUnder,
+  matches,
+  narrow,
+  owner,
+  principalOf,
+  recordId,
+  recordTypeName,
+  seq,
+  specsOf,
+  stableJson,
+  storedOutcome,
+  timestamp,
+} from "@niwa-labs/core";
+import type {
+  Action,
+  ArtifactStore,
+  Caller,
+  Effect,
+  JsonSchema,
+  JsonValue,
+  OperationId,
+  Principal,
+  RecordId,
+  RecordType,
+  Recovery,
+  StoredRecord,
+  Verb,
+} from "@niwa-labs/core";
+import type { PluginApi, ServiceContext } from "@niwa-labs/plugin";
+import { QuestionName, RequestAnswered, RequestCancelledRecord, RequestExpiredRecord, requestAsk, requestCancel } from "@niwa-labs/requests/records";
+import {
+  SessionStartReserved,
+  SessionStarted,
+  SessionTurnSettled,
+  sessionEnd,
+  sessionHandoff,
+  sessionTurnWait,
+  sessionTurnWaitMany,
+} from "@niwa-labs/sessions/records";
+import { scriptOn } from "@niwa-labs/script";
+import { z } from "zod";
+
+import { valueOf } from "./ask.ts";
+import { AskCancelled, AskExpired, SLEEP_NAME, WAIT_NAME, ofVersions, pausesRun, visibleOf } from "./bridge.ts";
+import type { ScopeOpenAnswer } from "./bridge.ts";
+import type { DescribeResult, Described } from "./describe.ts";
+import { contractOf } from "./describe.ts";
+import type { ScriptRequest } from "./language.ts";
+import { hashScriptClosure } from "./lowering.ts";
+import {
+  PhaseEntered,
+  PhaseLeft,
+  RunContinued,
+  RunFinished,
+  RunId,
+  RunLog,
+  RunPaused,
+  RunRequested,
+  RunStarted,
+  RunSuperseded,
+  ScopeBranched,
+  ScopeClosed,
+  ScopeOpened,
+  ScopeSettled,
+  StepPhase,
+  StepResolved,
+  StepReused,
+  StepSettled,
+  StepStarted,
+  StepsStopped,
+} from "./records.ts";
+import type { Issue, JsonSchemaValue, RunOutcome, StepOutcome, StepResource, StepWaitSpec, WorkflowId, WorkflowVersion } from "./records.ts";
+import { ReplaySettleOrder } from "./replay-order.ts";
+import { decide } from "./revise.ts";
+import type { CurrentCall, RecordedCall, RevisionReport } from "./revise.ts";
+import { DEFAULT_PARK_AFTER_MS, hasLiveChild, parkRun, runScript, stopRunAndWait } from "./runner.ts";
+import type { CallRequest, ScriptBox } from "./runner.ts";
+import { RunStore, stepInputHash, stopHolds } from "./run-store.ts";
+import type { RunRecordState, StepAttemptState } from "./run-store.ts";
+import type { StoredVersion } from "./store.ts";
+
+const RECORDS_READ = actionName("niwa.records.read");
+const SCRIPT_QUESTION = QuestionName.parse("workflow.ask");
+const StateChange = z.object({ name: z.string(), value: z.unknown() });
+const StartedSessionOut = z.object({ session: z.string().min(1), ref: z.string().min(1) });
+
+const ASK_ENDINGS: ReadonlyMap<string, string> = new Map([
+  [AskCancelled.name, "the owner cancelled the question, and the script does not catch AskCancelled: a retry would get the same cancel, so revise the script or cancel the run"],
+  [AskExpired.name, "nobody answered the question in time, and the script does not catch AskExpired: a retry would get the same end, so revise the script or cancel the run"],
+]);
+
+/** Refusal raised by workflow control actions and runner checks. */
+export interface RunnerRefusalFactory {
+  refusal(code: string, message: string): Error;
+  usesRefused(refused: readonly string[], who?: string): Error;
+}
+
+/** What `WorkflowRunner` needs from the workflow plugin shell. */
+export interface WorkflowRunnerDeps {
+  readonly api: PluginApi;
+  readonly store: RunStore;
+  readonly parkAfterMs?: number;
+  readonly boxFor: (boxed: boolean | undefined) => ScriptBox | undefined;
+  readonly describe: (file: string, box: ScriptBox | undefined, run?: string) => Promise<DescribeResult>;
+  readonly emitTypesOf: (described: Described | undefined) => Map<string, RecordType<unknown>>;
+  readonly recordType: (name: string) => RecordType<unknown> | undefined;
+  readonly actionFor: (harness: string | undefined) => Action<any, any> | undefined;
+  readonly actionNameOf: (harness: string | undefined) => string;
+  readonly startChildFlow: (args: {
+    workflowId: string;
+    input: unknown;
+    callerRun: RunId;
+    stepKey: string;
+    operationId: OperationId;
+  }) => Promise<RunId>;
+  readonly cancelTree: (run: RunId) => Promise<void>;
+  readonly watchDeadline: (run: string) => void;
+  readonly inputIssues: (input: JsonSchemaValue | undefined, startsOnRecords: boolean, args: unknown) => Issue[];
+  readonly outcomeOf: (output: Described["output"], returned: unknown) => RunOutcome;
+  readonly storedVersion: (id: WorkflowId, version: WorkflowVersion) => StoredVersion | undefined;
+  readonly errors: RunnerRefusalFactory;
+}
+
+interface WarmWaiter {
+  readonly run: RunId;
+  readonly key: string;
+  resolve(value: unknown): void;
+  reject(error: Error): void;
+}
+
+interface RecordWaitEntry {
+  readonly run: RunId;
+  readonly key: string;
+  readonly attempt: number;
+  readonly type: string;
+  readonly filter?: Record<string, unknown>;
+  readonly since: number;
+}
+
+interface RequestWaitEntry {
+  readonly run: RunId;
+  readonly key: string;
+  readonly attempt: number;
+  readonly requestId: string;
+}
+
+interface ChildRunWaitEntry {
+  readonly run: RunId;
+  readonly key: string;
+  readonly attempt: number;
+  childRun: RunId;
+}
+
+interface TurnWaitEntry {
+  readonly run: RunId;
+  readonly key: string;
+  readonly attempt: number;
+  readonly session: string;
+  readonly operation: string;
+}
+
+interface TurnsWaitEntry {
+  readonly run: RunId;
+  readonly key: string;
+  readonly attempt: number;
+  readonly handles: ReadonlyArray<{ session: string; ref: string; operation: string; turn?: number }>;
+  readonly until: "first" | "all";
+}
+
+interface AmendSession {
+  readonly newRun: RunId;
+  readonly oldRun: RunId;
+  readonly from?: string;
+  readonly imported: Map<string, StepAttemptState>;
+  readonly adoptedSessions: Set<string>;
+  readonly adoptedRequests: Set<string>;
+  readonly adoptedChildren: Set<RunId>;
+  readonly report: RevisionReport;
+  readonly fresh: Set<string>;
+  finalized: boolean;
+  readonly ready: Promise<{ revision: RevisionReport; finished: boolean }>;
+  resolveReady(answer: { revision: RevisionReport; finished: boolean }): void;
+}
+
+function digestOf(text: string): string {
+  return createHash("sha256").update(text).digest("hex").slice(0, 16);
+}
+
+function endOf(now: number, ms: number): number {
+  return Math.round(now + ms);
+}
+
+function stepOpId(run: RunId, key: string, attempt: number): OperationId {
+  return `${run}/${key}#${String(attempt)}` as OperationId;
+}
+
+function storedStepValue(outcome: StepOutcome, artifacts: ArtifactStore | undefined): unknown {
+  if (outcome.status !== "completed") return undefined;
+  if (outcome.artifact !== undefined) {
+    const read = storedOutcome(outcome, artifacts);
+    return read.status === "completed" ? read.value : undefined;
+  }
+  return outcome.value;
+}
+
+function outcomeToRecord(value: unknown, artifacts: ArtifactStore | undefined): StepOutcome {
+  const kept = keptOutcome({ status: "completed", value }, artifacts);
+  if (kept.status === "completed" && "artifact" in kept) {
+    return { status: "completed", artifact: kept.artifact };
+  }
+  return { status: "completed", value };
+}
+
+function toRecordedCall(step: StepAttemptState, artifacts: ArtifactStore | undefined): RecordedCall {
+  const finished = step.outcome?.status === "completed" || step.outcome?.status === "skipped";
+  const value =
+    step.outcome?.status === "skipped"
+      ? null
+      : step.outcome?.status === "completed"
+        ? jsonOf(storedStepValue(step.outcome, artifacts) ?? null)
+        : undefined;
+  return {
+    key: step.key,
+    action: step.action,
+    input: step.input,
+    finished,
+    ...(value === undefined ? {} : { outcome: value }),
+    ...(step.recovery === undefined ? {} : { recovery: step.recovery }),
+    run: "",
+  };
+}
+
+function reconstructDenied(outcome: Extract<StepOutcome, { status: "denied" }>): DeniedError {
+  return new DeniedError(
+    outcome.reason,
+    outcome.denied === undefined
+      ? undefined
+      : {
+          grant: grantId(outcome.denied.grant),
+          missing: outcome.denied.missing,
+          ...(outcome.denied.record === undefined ? {} : { record: recordId(outcome.denied.record) }),
+        },
+  );
+}
+
+function makeNamedError(message: string, name: string | undefined): Error {
+  const err = new Error(message);
+  if (name !== undefined && name !== "") err.name = name;
+  return err;
+}
+
+export class WorkflowRunner {
+  private ctx: ServiceContext | undefined;
+  private unsubCommit: (() => void) | undefined;
+  private closed = false;
+
+  /** Currently executing run promises (at most one `executeRun` active per `run`). */
+  private readonly activeRuns = new Map<string, Promise<void>>();
+  /** Runs that received a wake signal while `executeRun` was exiting/parking. */
+  private readonly pendingWakes = new Set<RunId>();
+  /** In-memory warm waiters keyed by `${run}\0${key}`. */
+  private readonly warmWaiters = new Map<string, WarmWaiter>();
+  /** In-memory manual-pause boundary waiters per run. */
+  private readonly manualWaiters = new Map<string, Set<() => void>>();
+  /** Active AbortControllers for non-wait steps in flight: run -> (key -> AbortController). */
+  private readonly inFlightAborts = new Map<string, Map<string, AbortController>>();
+  /** Scheduled timers for parkable waits & open scope deadlines: timerKey -> cancelFn. */
+  private readonly timers = new Map<string, () => void>();
+  /** Indexed record waits: recordType -> Map<slotKey, RecordWaitEntry>. */
+  private readonly recordWaiters = new Map<string, Map<string, RecordWaitEntry>>();
+  /** Indexed request waits: requestId -> Set<RequestWaitEntry>. */
+  private readonly requestWaiters = new Map<string, Set<RequestWaitEntry>>();
+  /** Indexed child-run waits: childRun -> Set<ChildRunWaitEntry>. */
+  private readonly childRunWaiters = new Map<string, Set<ChildRunWaitEntry>>();
+  /** Indexed single session-turn waits: `${sessionRef}\0${operation}` -> Set<TurnWaitEntry>. */
+  private readonly turnWaiters = new Map<string, Set<TurnWaitEntry>>();
+  /** Indexed group session-turn waits: `${sessionRef}\0${operation}` -> Set<TurnsWaitEntry>. */
+  private readonly turnsWaiters = new Map<string, Set<TurnsWaitEntry>>();
+  /** Active Amend sessions keyed by `newRun`. */
+  private readonly amends = new Map<string, AmendSession>();
+  /** Runs whose terminal cleanup has already been triggered. */
+  private readonly cleanedUp = new Set<string>();
+
+  constructor(private readonly deps: WorkflowRunnerDeps) {}
+
+  private slotKey(run: string, key: string): string {
+    return `${run}\0${key}`;
+  }
+
+  private turnIndexKey(sessionRef: string, operation: string): string {
+    return `${sessionRef}\0${operation}`;
+  }
+
+  private journal() {
+    const reader = this.deps.api.journal?.();
+    if (reader === undefined) throw new Error("the journal is not open yet");
+    return reader;
+  }
+
+  private clockNow(): number {
+    return this.ctx?.now() ?? Date.now();
+  }
+
+  private scheduleAt(at: number, fn: () => void): () => void {
+    if (this.ctx !== undefined) return this.ctx.schedule(at, fn);
+    const timer = setTimeout(fn, Math.max(0, at - Date.now()));
+    timer.unref?.();
+    return () => clearTimeout(timer);
+  }
+
+  private armTimer(id: string, at: number, fn: () => void): void {
+    this.clearTimer(id);
+    const cancel = this.scheduleAt(at, () => {
+      this.timers.delete(id);
+      if (!this.closed) fn();
+    });
+    this.timers.set(id, cancel);
+  }
+
+  private clearTimer(id: string): void {
+    const cancel = this.timers.get(id);
+    if (cancel !== undefined) {
+      this.timers.delete(id);
+      cancel();
+    }
+  }
+
+  private clearRunTimers(run: string): void {
+    const prefix = `${run}\0`;
+    for (const [id, cancel] of [...this.timers]) {
+      if (id.startsWith(prefix)) {
+        this.timers.delete(id);
+        cancel();
+      }
+    }
+  }
+
+  /**
+   * Start the native runner service: fold journal, subscribe `onCommit`, re-arm waits & timers
+   * WITHOUT spawning `child.ts` for waiting/paused runs, and recover only mid-step crashed runs.
+   */
+  start(serviceCtx: ServiceContext): () => Promise<void> {
+    this.closed = false;
+    this.ctx = serviceCtx;
+    const reader = this.journal();
+    this.deps.store.catchUp(reader);
+    this.unsubCommit = this.deps.api.onCommit((records) => this.handleCommit(records));
+
+    // Re-arm all non-finished runs on startup with 0 child spawns for waiting/paused runs.
+    const toRecover: RunId[] = [];
+    const toWake: RunId[] = [];
+    const editedOnBoot: Array<{ run: RunId; reason: string }> = [];
+
+    for (const state of this.deps.store.all()) {
+      if (state.finished !== undefined) continue;
+      this.deps.watchDeadline(state.run);
+      if (state.paused !== undefined) continue;
+
+      // Detect script edits or corrupt stored copies on boot without spawning child.ts.
+      const editProblem = this.checkScriptIntegrity(state);
+      if (editProblem !== undefined) {
+        editedOnBoot.push({ run: state.run, reason: editProblem });
+        continue;
+      }
+
+      // Re-arm open scope deadlines.
+      for (const [scope, opened] of state.openedScopes) {
+        if (opened.deadline !== undefined && !state.closedScopes.has(scope)) {
+          this.armScopeDeadline(state.run, scope, opened.deadline);
+        }
+      }
+
+      // Re-arm all open parkable waits (or mark them settled if already satisfied while down).
+      let settledAny = false;
+      for (const [key, wait] of [...state.openWaits]) {
+        const step = state.steps.get(key);
+        if (step === undefined || step.outcome !== undefined || step.cancelledByStop !== undefined) continue;
+        if (this.armOrSettleWaitOnBoot(state, step, wait)) settledAny = true;
+      }
+
+      const inFlight = this.deps.store.inFlightNonWaitSteps(state.run);
+      if (inFlight.length > 0) {
+        toRecover.push(state.run);
+      } else if (state.manualPause !== undefined) {
+        // Stay parked at manual/deadline pause — 0 spawns.
+      } else if (state.openWaits.size === 0 || settledAny) {
+        // Active run with no remaining open waits (or wait already satisfied while offline).
+        toWake.push(state.run);
+      }
+      // Otherwise: waiting run with open waits armed — 0 child spawns!
+    }
+
+    if (editedOnBoot.length > 0 || toRecover.length > 0 || toWake.length > 0) {
+      queueMicrotask(() => {
+        if (this.closed) return;
+        for (const { run, reason } of editedOnBoot) {
+          void this.emitPaused(run, reason, undefined, 0, ["cancel"]);
+        }
+        for (const run of toRecover) {
+          void this.recoverCrashedRun(run);
+        }
+        for (const run of toWake) {
+          this.wakeRun(run);
+        }
+      });
+    }
+
+    return async () => {
+      this.closed = true;
+      this.unsubCommit?.();
+      this.unsubCommit = undefined;
+      for (const cancel of this.timers.values()) cancel();
+      this.timers.clear();
+      // Abort in-flight step signals and stop/park all live child processes cleanly.
+      for (const map of this.inFlightAborts.values()) {
+        for (const controller of map.values()) controller.abort(new Error("host closing"));
+      }
+      this.inFlightAborts.clear();
+      const runs = [...this.activeRuns.keys()];
+      for (const run of runs) {
+        if (!parkRun(run)) void stopRunAndWait(run);
+      }
+      // Release any warm/manual waiters so promises settle cleanly.
+      for (const set of this.manualWaiters.values()) {
+        for (const wake of set) wake();
+      }
+      this.manualWaiters.clear();
+      await Promise.allSettled([...this.activeRuns.values()]);
+      for (const run of runs) {
+        await stopRunAndWait(run);
+      }
+      this.warmWaiters.clear();
+      this.recordWaiters.clear();
+      this.requestWaiters.clear();
+      this.childRunWaiters.clear();
+      this.turnWaiters.clear();
+      this.turnsWaiters.clear();
+      this.pendingWakes.clear();
+      this.ctx = undefined;
+    };
+  }
+
+  private checkScriptIntegrity(state: RunRecordState): string | undefined {
+    if (state.requested.workflow !== undefined && state.requested.version !== undefined) {
+      const stored = this.deps.storedVersion(state.requested.workflow, state.requested.version);
+      if (stored !== undefined && "problem" in stored) return stored.problem;
+    }
+    const onDisk = hashScriptClosure(state.requested.file)?.hash;
+    if (state.requested.hash !== undefined && onDisk !== undefined && onDisk !== state.requested.hash) {
+      return "the script was edited since the run began: the run needs a revision";
+    }
+    return undefined;
+  }
+
+  private armScopeDeadline(run: RunId, scope: string, deadline: number): void {
+    const id = `${run}\0scope-deadline\0${scope}`;
+    if (deadline <= this.clockNow()) {
+      queueMicrotask(() => {
+        if (!this.closed) this.wakeRun(run);
+      });
+      return;
+    }
+    this.armTimer(id, deadline, () => {
+      const state = this.deps.store.get(run);
+      if (state === undefined || state.finished !== undefined || state.closedScopes.has(scope)) return;
+      this.wakeRun(run);
+    });
+  }
+
+  /**
+   * Re-arm one open wait on startup. Returns `true` if the wait is already satisfied and scheduled
+   * for immediate settlement.
+   */
+  private armOrSettleWaitOnBoot(state: RunRecordState, step: StepAttemptState, wait: StepWaitSpec): boolean {
+    const { run } = state;
+    const { key, attempt } = step;
+    switch (wait.kind) {
+      case "timer": {
+        if (wait.wakeAt <= this.clockNow()) {
+          queueMicrotask(() => void this.settleWait(run, key, attempt, { status: "completed", value: null }));
+          return true;
+        }
+        this.armTimer(this.slotKey(run, key), wait.wakeAt, () => {
+          void this.settleWait(run, key, attempt, { status: "completed", value: null });
+        });
+        return false;
+      }
+      case "record": {
+        const found = this.findMatchingRecord(wait.type, wait.filter, wait.since);
+        if (found !== undefined) {
+          queueMicrotask(() => void this.settleWait(run, key, attempt, { status: "completed", value: { data: found.data, at: found.seq } }));
+          return true;
+        }
+        if (wait.wakeAt !== undefined && wait.wakeAt <= this.clockNow()) {
+          queueMicrotask(() => void this.settleWait(run, key, attempt, { status: "completed", value: { timedOut: true } }));
+          return true;
+        }
+        this.registerRecordWait({ run, key, attempt, type: wait.type, ...(wait.filter === undefined ? {} : { filter: wait.filter }), since: wait.since }, wait.wakeAt);
+        return false;
+      }
+      case "request": {
+        const req = this.deps.store.request(wait.requestId);
+        if (req !== undefined && req.status !== "open") {
+          queueMicrotask(() => void this.settleRequestWait(run, key, attempt, req.id));
+          return true;
+        }
+        this.registerRequestWait({ run, key, attempt, requestId: wait.requestId });
+        return false;
+      }
+      case "child_run": {
+        const target = this.deps.store.followSuperseded(wait.childRun);
+        const child = this.deps.store.get(target);
+        if (child?.finished !== undefined || child?.paused !== undefined) {
+          queueMicrotask(() => void this.settleChildRunWait(run, key, attempt, target));
+          return true;
+        }
+        this.registerChildRunWait({ run, key, attempt, childRun: target });
+        return false;
+      }
+      case "session_turn": {
+        const ref = this.deps.store.sessionByRefOrId(wait.session)?.ref ?? wait.session;
+        const settled = this.deps.store.settledTurn(ref, wait.operation);
+        if (settled !== undefined) {
+          queueMicrotask(() => void this.settleWait(run, key, attempt, outcomeToRecord(settled, this.deps.api.artifacts)));
+          return true;
+        }
+        if (wait.wakeAt !== undefined && wait.wakeAt <= this.clockNow()) {
+          queueMicrotask(() => void this.settleWait(run, key, attempt, { status: "completed", value: { status: "timed-out" } }));
+          return true;
+        }
+        this.registerTurnWait({ run, key, attempt, session: ref, operation: wait.operation }, wait.wakeAt);
+        return false;
+      }
+      case "session_turns": {
+        const handles = wait.handles.map((h) => ({
+          ...h,
+          ref: this.deps.store.sessionByRefOrId(h.session)?.ref ?? h.session,
+        }));
+        const ready = this.evaluateTurnsWait(handles, wait.until);
+        if (ready !== undefined) {
+          queueMicrotask(() => void this.settleWait(run, key, attempt, outcomeToRecord(ready, this.deps.api.artifacts)));
+          return true;
+        }
+        if (wait.wakeAt !== undefined && wait.wakeAt <= this.clockNow()) {
+          const timed = this.buildTurnsResult(handles, true);
+          queueMicrotask(() => void this.settleWait(run, key, attempt, outcomeToRecord(timed, this.deps.api.artifacts)));
+          return true;
+        }
+        this.registerTurnsWait({ run, key, attempt, handles, until: wait.until }, wait.wakeAt);
+        return false;
+      }
+    }
+  }
+
+  /** Check a step's durable outcome, including nested `session.ask` inside one-shot `session.start.<harness>`. */
+  private async checkStepOutcome(
+    run: RunId,
+    step: StepAttemptState,
+    principal: Principal,
+  ): Promise<{ status: "completed"; value: unknown; resource?: StepResource } | { status: "failed"; error: string } | { status: "unknown" }> {
+    const direct = await this.deps.api.checkAction(step.action, step.operationId as OperationId, principal);
+    if (direct.status !== "unknown") return direct;
+    const inputObj = step.input !== null && typeof step.input === "object" && !Array.isArray(step.input)
+      ? (step.input as Record<string, unknown>)
+      : undefined;
+    if (step.action.startsWith("session.start.") && inputObj?.prompt !== undefined) {
+      const nestedAsk = await this.deps.api.checkAction(
+        "session.ask",
+        `${step.operationId}/step-2` as OperationId,
+        principal,
+      );
+      if (nestedAsk.status === "failed") return nestedAsk;
+      if (nestedAsk.status === "completed") {
+        const raw = nestedAsk.value as { value?: unknown } | undefined;
+        const answer = raw !== undefined && typeof raw === "object" && "value" in raw ? raw.value : raw;
+        const started = this.deps.store.sessionByOperation(step.operationId, true);
+        let resource: StepResource | undefined;
+        if (started !== undefined) {
+          resource = { kind: "session", id: started.id, ref: started.ref };
+          if (!started.ended) {
+            await this.deps.api
+              .call(sessionEnd, { session: started.ref, reason: "workflow question finished" }, { as: principal })
+              .catch(() => undefined);
+          }
+        }
+        return { status: "completed", value: answer, ...(resource === undefined ? {} : { resource }) };
+      }
+    }
+    return { status: "unknown" };
+  }
+
+  /** Crash recovery for a run whose host died mid-execution of a non-wait step. */
+  private async recoverCrashedRun(run: RunId): Promise<void> {
+    if (this.closed) return;
+    const state = this.deps.store.get(run);
+    if (state === undefined || state.finished !== undefined || state.paused !== undefined) return;
+    const inFlight = this.deps.store.inFlightNonWaitSteps(run);
+    const principal = principalOf("run", run);
+
+    for (const step of inFlight) {
+      if (this.closed) return;
+      const recovery = step.recovery ?? this.deps.api.actionMeta(step.action)?.recovery ?? "do-not-repeat";
+      if (recovery === "repeat" || recovery === "repeat-with-key") continue;
+
+      const checked = await this.checkStepOutcome(run, step, principal);
+      if (this.closed) return;
+      if (checked.status === "completed") {
+        await this.emitStepSettled(run, step.key, step.attempt, outcomeToRecord(checked.value, this.deps.api.artifacts), checked.resource);
+      } else if (checked.status === "failed") {
+        await this.emitStepSettled(run, step.key, step.attempt, {
+          status: "failed",
+          error: checked.error,
+          effectPossible: true,
+        });
+        await this.emitPaused(run, checked.error, step.key, step.attempt, ["retry", "skip", "cancel"]);
+        return;
+      } else {
+        const reason = `step "${step.key}" (${step.action}) was interrupted before its outcome was recorded`;
+        await this.emitStepSettled(run, step.key, step.attempt, { status: "unknown", reason });
+        await this.emitPaused(run, reason, step.key, step.attempt, ["retry", "skip", "cancel", "recheck"]);
+        return;
+      }
+    }
+
+    const updated = this.deps.store.get(run);
+    if (updated === undefined || updated.finished !== undefined || updated.paused !== undefined || updated.manualPause !== undefined) return;
+    this.wakeRun(run);
+  }
+
+  /** Synchronous `api.onCommit` listener: folds into `RunStore` and schedules async reactions. */
+  private handleCommit(records: readonly StoredRecord[]): void {
+    if (this.closed) return;
+    const reactions: Array<() => void> = [];
+
+    for (const row of records) {
+      const prevSeq = this.deps.store.lastSeq;
+      this.deps.store.absorb(row);
+      if (row.seq <= prevSeq) continue;
+
+      // 1. Check indexed record waiters (any record type).
+      const byType = this.recordWaiters.get(row.type);
+      if (byType !== undefined && byType.size > 0) {
+        const knownType = this.deps.recordType(row.type);
+        const versionOk = knownType === undefined || row.schema === knownType.version;
+        if (versionOk) {
+          for (const [sKey, entry] of [...byType]) {
+            if (row.seq <= entry.since) continue;
+            if (!holds(row.data, entry.filter)) continue;
+            byType.delete(sKey);
+            if (byType.size === 0) this.recordWaiters.delete(row.type);
+            this.clearTimer(this.slotKey(entry.run, entry.key));
+            reactions.push(() => {
+              void this.settleWait(entry.run, entry.key, entry.attempt, {
+                status: "completed",
+                value: { data: row.data, at: row.seq },
+              });
+            });
+          }
+        }
+      }
+
+      // 2. React to workflow, request, and session lifecycle records.
+      switch (row.type) {
+        case RunRequested.name: {
+          const data = RunRequested.schema.parse(row.data);
+          reactions.push(() => {
+            this.deps.watchDeadline(data.run);
+            this.wakeRun(data.run);
+          });
+          break;
+        }
+        case RunContinued.name: {
+          const data = RunContinued.schema.parse(row.data);
+          reactions.push(() => {
+            const state = this.deps.store.get(data.run);
+            if (state === undefined || state.finished !== undefined || state.paused !== undefined) return;
+            if (state.manualPause === undefined) {
+              this.releaseManualWaiters(data.run);
+              if (state.openWaits.size === 0 || state.started === undefined) {
+                this.wakeRun(data.run);
+              }
+            }
+          });
+          break;
+        }
+        case StepResolved.name: {
+          const data = StepResolved.schema.parse(row.data);
+          if (data.choice !== "cancel") {
+            reactions.push(() => this.wakeRun(data.run));
+          }
+          break;
+        }
+        case StepsStopped.name: {
+          const data = StepsStopped.schema.parse(row.data);
+          reactions.push(() => void this.applyStepsStopped(data.run, data.prefixes, data.except ?? [], data.reason));
+          break;
+        }
+        case RunSuperseded.name: {
+          const data = RunSuperseded.schema.parse(row.data);
+          this.retargetChildRunWaiters(data.run, data.by);
+          break;
+        }
+        case RunFinished.name: {
+          const data = RunFinished.schema.parse(row.data);
+          if (data.outcome.status === "superseded") {
+            this.retargetChildRunWaiters(data.run, data.outcome.by);
+          } else {
+            this.clearRunTimers(data.run);
+            const waiters = this.childRunWaiters.get(data.run);
+            if (waiters !== undefined && waiters.size > 0) {
+              this.childRunWaiters.delete(data.run);
+              for (const entry of waiters) {
+                reactions.push(() => void this.settleChildRunWait(entry.run, entry.key, entry.attempt, data.run));
+              }
+            }
+            const reason =
+              data.outcome.status === "cancelled"
+                ? `the run ${data.run} that started it was cancelled`
+                : `the run ${data.run} finished`;
+            reactions.push(() => void this.closeRunResources(data.run, reason));
+          }
+          break;
+        }
+        case RunPaused.name: {
+          const data = RunPaused.schema.parse(row.data);
+          const waiters = this.childRunWaiters.get(data.run);
+          if (waiters !== undefined && waiters.size > 0) {
+            this.childRunWaiters.delete(data.run);
+            for (const entry of waiters) {
+              reactions.push(() => void this.settleChildRunWait(entry.run, entry.key, entry.attempt, data.run));
+            }
+          }
+          break;
+        }
+        case RequestAnswered.name:
+        case RequestCancelledRecord.name:
+        case RequestExpiredRecord.name: {
+          const id = (row.data as { id?: unknown }).id;
+          if (typeof id === "string") {
+            const waiters = this.requestWaiters.get(id);
+            if (waiters !== undefined && waiters.size > 0) {
+              this.requestWaiters.delete(id);
+              for (const entry of waiters) {
+                reactions.push(() => void this.settleRequestWait(entry.run, entry.key, entry.attempt, id));
+              }
+            }
+          }
+          break;
+        }
+        case SessionTurnSettled.name: {
+          const parsed = SessionTurnSettled.schema.safeParse(row.data);
+          if (parsed.success) {
+            const { session, operation, result } = parsed.data;
+            const tKey = this.turnIndexKey(session, operation);
+            const single = this.turnWaiters.get(tKey);
+            if (single !== undefined && single.size > 0) {
+              this.turnWaiters.delete(tKey);
+              for (const entry of single) {
+                this.clearTimer(this.slotKey(entry.run, entry.key));
+                reactions.push(() => void this.settleWait(entry.run, entry.key, entry.attempt, outcomeToRecord(result, this.deps.api.artifacts)));
+              }
+            }
+            const multi = this.turnsWaiters.get(tKey);
+            if (multi !== undefined && multi.size > 0) {
+              for (const entry of [...multi]) {
+                const evaluated = this.evaluateTurnsWait(entry.handles, entry.until);
+                if (evaluated !== undefined) {
+                  this.unregisterTurnsWait(entry);
+                  this.clearTimer(this.slotKey(entry.run, entry.key));
+                  reactions.push(() => void this.settleWait(entry.run, entry.key, entry.attempt, outcomeToRecord(evaluated, this.deps.api.artifacts)));
+                }
+              }
+            }
+          }
+          break;
+        }
+        case SessionStartReserved.name: {
+          const parsed = SessionStartReserved.schema.safeParse(row.data);
+          if (parsed.success && parsed.data.run !== undefined && parsed.data.mark !== undefined) {
+            const run = parsed.data.run;
+            const mark = parsed.data.mark;
+            const runState = this.deps.store.get(run);
+            const runEnded = runState?.finished !== undefined && runState.finished.outcome.status !== "superseded";
+            const ownerStep = this.deps.store.stepForOperation(run, parsed.data.operation);
+            const stopReason = ownerStep === undefined ? undefined : this.deps.store.stopReasonFor(run, ownerStep.key);
+            const scopeClosed = ownerStep !== undefined && this.deps.store.isKeyClosedInScope(run, ownerStep.key);
+            if (runEnded || stopReason !== undefined || scopeClosed) {
+              const reason = stopReason ?? (scopeClosed ? "the workflow scope ended" : `the run ${run} finished`);
+              reactions.push(() => {
+                void this.deps.api
+                  .call(actionName("access.grant.close"), {
+                    principal: principalOf("session", mark),
+                    reason,
+                  })
+                  .catch(() => undefined);
+              });
+            }
+          }
+          break;
+        }
+        case SessionStarted.name: {
+          const parsed = SessionStarted.schema.safeParse(row.data);
+          if (parsed.success && parsed.data.run !== undefined) {
+            const run = parsed.data.run;
+            const session = parsed.data.session;
+            const runState = this.deps.store.get(run);
+            const runEnded = runState?.finished !== undefined && runState.finished.outcome.status !== "superseded";
+            const opPrefix = row.id.includes("/emit/") ? row.id.slice(0, row.id.lastIndexOf("/emit/")) : "";
+            const ownerStep = opPrefix ? this.deps.store.stepForOperation(run, opPrefix) : undefined;
+            const stopReason = ownerStep === undefined ? undefined : this.deps.store.stopReasonFor(run, ownerStep.key);
+            const scopeClosed = ownerStep !== undefined && this.deps.store.isKeyClosedInScope(run, ownerStep.key);
+            if (runEnded || stopReason !== undefined || scopeClosed) {
+              const reason = stopReason ?? (scopeClosed ? "the workflow scope ended" : `the run ${run} finished`);
+              reactions.push(() => {
+                void this.deps.api
+                  .call(sessionEnd, { session, reason, workflowCleanup: true })
+                  .catch(() => undefined);
+              });
+            }
+          }
+          break;
+        }
+      }
+    }
+
+    if (reactions.length > 0) {
+      queueMicrotask(() => {
+        if (this.closed) return;
+        for (const fn of reactions) fn();
+      });
+    }
+  }
+
+  private retargetChildRunWaiters(oldChild: RunId, newChild: RunId): void {
+    const waiters = this.childRunWaiters.get(oldChild);
+    if (waiters === undefined || waiters.size === 0) return;
+    this.childRunWaiters.delete(oldChild);
+    let targetSet = this.childRunWaiters.get(newChild);
+    if (targetSet === undefined) {
+      targetSet = new Set();
+      this.childRunWaiters.set(newChild, targetSet);
+    }
+    for (const entry of waiters) {
+      entry.childRun = newChild;
+      targetSet.add(entry);
+    }
+  }
+
+  private registerRecordWait(entry: RecordWaitEntry, wakeAt: number | undefined): void {
+    let byType = this.recordWaiters.get(entry.type);
+    if (byType === undefined) {
+      byType = new Map();
+      this.recordWaiters.set(entry.type, byType);
+    }
+    const sKey = this.slotKey(entry.run, entry.key);
+    byType.set(sKey, entry);
+    if (wakeAt !== undefined) {
+      this.armTimer(sKey, wakeAt, () => {
+        byType?.delete(sKey);
+        if (byType?.size === 0) this.recordWaiters.delete(entry.type);
+        void this.settleWait(entry.run, entry.key, entry.attempt, { status: "completed", value: { timedOut: true } });
+      });
+    }
+  }
+
+  private registerRequestWait(entry: RequestWaitEntry): void {
+    let set = this.requestWaiters.get(entry.requestId);
+    if (set === undefined) {
+      set = new Set();
+      this.requestWaiters.set(entry.requestId, set);
+    }
+    set.add(entry);
+  }
+
+  private registerChildRunWait(entry: ChildRunWaitEntry): void {
+    let set = this.childRunWaiters.get(entry.childRun);
+    if (set === undefined) {
+      set = new Set();
+      this.childRunWaiters.set(entry.childRun, set);
+    }
+    set.add(entry);
+  }
+
+  private registerTurnWait(entry: TurnWaitEntry, wakeAt: number | undefined): void {
+    const tKey = this.turnIndexKey(entry.session, entry.operation);
+    let set = this.turnWaiters.get(tKey);
+    if (set === undefined) {
+      set = new Set();
+      this.turnWaiters.set(tKey, set);
+    }
+    set.add(entry);
+    if (wakeAt !== undefined) {
+      this.armTimer(this.slotKey(entry.run, entry.key), wakeAt, () => {
+        set?.delete(entry);
+        if (set?.size === 0) this.turnWaiters.delete(tKey);
+        void this.settleWait(entry.run, entry.key, entry.attempt, { status: "completed", value: { status: "timed-out" } });
+      });
+    }
+  }
+
+  private registerTurnsWait(entry: TurnsWaitEntry, wakeAt: number | undefined): void {
+    for (const h of entry.handles) {
+      const tKey = this.turnIndexKey(h.ref, h.operation);
+      let set = this.turnsWaiters.get(tKey);
+      if (set === undefined) {
+        set = new Set();
+        this.turnsWaiters.set(tKey, set);
+      }
+      set.add(entry);
+    }
+    if (wakeAt !== undefined) {
+      this.armTimer(this.slotKey(entry.run, entry.key), wakeAt, () => {
+        this.unregisterTurnsWait(entry);
+        const result = this.buildTurnsResult(entry.handles, true);
+        void this.settleWait(entry.run, entry.key, entry.attempt, outcomeToRecord(result, this.deps.api.artifacts));
+      });
+    }
+  }
+
+  private unregisterTurnsWait(entry: TurnsWaitEntry): void {
+    for (const h of entry.handles) {
+      const tKey = this.turnIndexKey(h.ref, h.operation);
+      const set = this.turnsWaiters.get(tKey);
+      if (set !== undefined) {
+        set.delete(entry);
+        if (set.size === 0) this.turnsWaiters.delete(tKey);
+      }
+    }
+  }
+
+  private buildTurnsResult(
+    handles: ReadonlyArray<{ session: string; ref: string; operation: string; turn?: number }>,
+    timedOut: boolean,
+  ): z.output<typeof sessionTurnWaitMany.output> {
+    const done: z.output<typeof sessionTurnWaitMany.output>["done"] = [];
+    const pending: z.output<typeof sessionTurnWaitMany.output>["pending"] = [];
+    handles.forEach((h, index) => {
+      const handle = { session: h.session, operation: h.operation, ...(h.turn === undefined ? {} : { turn: h.turn }) };
+      const settled = this.deps.store.settledTurn(h.ref, h.operation);
+      if (settled === undefined) pending.push({ index, handle });
+      else done.push({ index, handle, result: settled });
+    });
+    return { done, pending, timedOut };
+  }
+
+  private evaluateTurnsWait(
+    handles: ReadonlyArray<{ session: string; ref: string; operation: string; turn?: number }>,
+    until: "first" | "all",
+  ): z.output<typeof sessionTurnWaitMany.output> | undefined {
+    const built = this.buildTurnsResult(handles, false);
+    if (until === "first" ? built.done.length > 0 : built.pending.length === 0) return built;
+    return undefined;
+  }
+
+  private findMatchingRecord(type: string, filter: Record<string, unknown> | undefined, since: number): StoredRecord | undefined {
+    const knownType = this.deps.recordType(type);
+    for (const candidate of this.journal().query({ types: [recordTypeName(type)], ...(filter === undefined ? {} : { filter }), from: seq(since) })) {
+      if (knownType !== undefined && candidate.schema !== knownType.version) continue;
+      return candidate;
+    }
+    return undefined;
+  }
+
+  private async settleRequestWait(run: RunId, key: string, attempt: number, requestId: string): Promise<void> {
+    const req = this.deps.store.request(requestId);
+    if (req === undefined || req.status === "open") return;
+    const state = this.deps.store.get(run);
+    const step = state?.steps.get(key);
+    if (step === undefined || step.attempt !== attempt || step.outcome !== undefined) return;
+    if (req.status === "answered" && req.answer !== undefined) {
+      const question = (step.input as { input?: unknown } | null)?.input;
+      const value = question !== undefined && typeof question === "object" && question !== null
+        ? valueOf(question as Parameters<typeof valueOf>[0], req.answer)
+        : req.answer;
+      await this.settleWait(run, key, attempt, outcomeToRecord(value, this.deps.api.artifacts));
+      return;
+    }
+    if (req.status === "cancelled") {
+      await this.settleWait(run, key, attempt, {
+        status: "cancelled",
+        reason: "the question was cancelled",
+      });
+      return;
+    }
+    await this.settleWait(run, key, attempt, {
+      status: "failed",
+      error: "nobody answered the question in time",
+      errorName: AskExpired.name,
+      effectPossible: false,
+    });
+  }
+
+  private async settleChildRunWait(run: RunId, key: string, attempt: number, childRun: RunId): Promise<void> {
+    const target = this.deps.store.followSuperseded(childRun);
+    const child = this.deps.store.get(target);
+    if (child === undefined) return;
+    const state = this.deps.store.get(run);
+    const step = state?.steps.get(key);
+    if (step === undefined || step.attempt !== attempt || step.outcome !== undefined) return;
+
+    if (child.finished !== undefined) {
+      const outcome = child.finished.outcome;
+      if (outcome.status === "done") {
+        await this.settleWait(run, key, attempt, outcomeToRecord(outcome.result, this.deps.api.artifacts), { kind: "child_run", id: target });
+        return;
+      }
+      if (outcome.status === "failed") {
+        await this.settleWait(
+          run,
+          key,
+          attempt,
+          { status: "failed", error: `the run ${target} failed: ${outcome.error.message}`, errorName: "RunRefusal", effectPossible: true },
+          { kind: "child_run", id: target },
+        );
+        return;
+      }
+      if (outcome.status === "cancelled") {
+        await this.settleWait(
+          run,
+          key,
+          attempt,
+          { status: "failed", error: `the run ${target} was cancelled`, errorName: "RunRefusal", effectPossible: true },
+          { kind: "child_run", id: target },
+        );
+        return;
+      }
+      return;
+    }
+
+    if (child.paused !== undefined) {
+      await this.settleWait(
+        run,
+        key,
+        attempt,
+        {
+          status: "failed",
+          error: `the run ${target} paused: ${child.paused.reason}. Answer it with workflow.resume`,
+          errorName: "RunRefusal",
+          effectPossible: true,
+        },
+        { kind: "child_run", id: target },
+      );
+    }
+  }
+
+  /**
+   * Durably settle a parkable wait step and deliver the answer either directly to a warm `child.ts`
+   * (0 respawns!) or by waking a cold-parked run (unless manually paused).
+   */
+  private async settleWait(
+    run: RunId,
+    key: string,
+    attempt: number,
+    outcome: StepOutcome,
+    resource?: StepResource,
+  ): Promise<void> {
+    if (this.closed) return;
+    const state = this.deps.store.get(run);
+    if (state === undefined || state.finished !== undefined) return;
+    const step = state.steps.get(key);
+    if (step === undefined || step.attempt !== attempt || step.outcome !== undefined || step.cancelledByStop !== undefined) return;
+
+    await this.emitStepSettled(run, key, attempt, outcome, resource);
+
+    const refreshed = this.deps.store.get(run);
+    if (refreshed === undefined || refreshed.finished !== undefined) return;
+
+    // If manually paused / deadline paused, keep the recorded answer durably and park warm child without advancing!
+    if (refreshed.manualPause !== undefined) {
+      const sKey = this.slotKey(run, key);
+      const warm = this.warmWaiters.get(sKey);
+      this.warmWaiters.delete(sKey);
+      parkRun(run);
+      warm?.resolve(null);
+      return;
+    }
+
+    const warm = this.warmWaiters.get(this.slotKey(run, key));
+    if (warm !== undefined) {
+      this.warmWaiters.delete(this.slotKey(run, key));
+      this.deliverOutcomeToWaiter(warm, outcome, step.action);
+      return;
+    }
+
+    // Cold-parked run: wake it to replay from the newly settled step.
+    this.wakeRun(run);
+  }
+
+  private deliverOutcomeToWaiter(waiter: WarmWaiter, outcome: StepOutcome, action?: string): void {
+    switch (outcome.status) {
+      case "completed":
+        waiter.resolve(storedStepValue(outcome, this.deps.api.artifacts));
+        return;
+      case "skipped":
+        waiter.resolve(null);
+        return;
+      case "cancelled":
+        if (action === requestAsk.name) {
+          waiter.reject(new AskCancelled(outcome.reason));
+          return;
+        }
+        waiter.reject(new StepCancelled(waiter.key, outcome.reason));
+        return;
+      case "denied":
+        waiter.reject(reconstructDenied(outcome));
+        return;
+      case "failed": {
+        if (outcome.errorName === AskCancelled.name) {
+          waiter.reject(new AskCancelled(outcome.error));
+          return;
+        }
+        if (outcome.errorName === AskExpired.name) {
+          waiter.reject(new AskExpired(outcome.error));
+          return;
+        }
+        const err = makeNamedError(outcome.error, outcome.errorName);
+        pausesRun(err);
+        waiter.reject(err);
+        return;
+      }
+      case "unknown": {
+        const err = new Error(outcome.reason ?? "step outcome unknown");
+        pausesRun(err);
+        waiter.reject(err);
+        return;
+      }
+    }
+  }
+
+  /** Register an Amend session BEFORE `RunRequested` is emitted for `newRun`. */
+  registerAmend(newRun: RunId, oldRun: RunId, from: string | undefined): Promise<{ revision: RevisionReport; finished: boolean }> {
+    const oldState = this.deps.store.get(oldRun);
+    const imported = new Map<string, StepAttemptState>();
+    if (oldState !== undefined) {
+      for (const [key, step] of oldState.steps) {
+        imported.set(key, step);
+      }
+    }
+    let resolveReady: (answer: { revision: RevisionReport; finished: boolean }) => void = () => undefined;
+    const ready = new Promise<{ revision: RevisionReport; finished: boolean }>((resolve) => {
+      resolveReady = resolve;
+    });
+    const session: AmendSession = {
+      newRun,
+      oldRun,
+      ...(from === undefined ? {} : { from }),
+      imported,
+      adoptedSessions: new Set(),
+      adoptedRequests: new Set(),
+      adoptedChildren: new Set(),
+      report: { reused: [], rerun: [] },
+      fresh: new Set(),
+      finalized: false,
+      ready,
+      resolveReady,
+    };
+    this.amends.set(newRun, session);
+    return ready;
+  }
+
+  /** Complete an Amend session's orphan cleanup once `newRun` hits its first park, pause, or finish. */
+  private async finalizeAmend(run: RunId, finished: boolean): Promise<void> {
+    const amend = this.amends.get(run);
+    if (amend === undefined || amend.finalized) return;
+    amend.finalized = true;
+    this.amends.delete(run);
+
+    const { oldRun, newRun } = amend;
+    const reason = `superseded by ${newRun}`;
+
+    // 1. End un-adopted live sessions of oldRun.
+    for (const session of this.deps.store.liveSessionsOf(oldRun)) {
+      if (amend.adoptedSessions.has(session.ref)) continue;
+      await this.deps.api.call(sessionEnd, { session: session.ref, reason, workflowCleanup: true }).catch(() => undefined);
+    }
+    // 2. Cancel un-adopted open requests of oldRun.
+    for (const req of this.deps.store.openRequestTargetsOf(oldRun)) {
+      if (amend.adoptedRequests.has(req.id)) continue;
+      await this.deps.api.call(requestCancel, { id: req.id, reason, by: req.to }).catch(() => undefined);
+    }
+    // 3. Cancel un-adopted live child runs of oldRun.
+    for (const child of this.deps.store.childrenOf(oldRun)) {
+      const latestChild = this.deps.store.followSuperseded(child);
+      if (amend.adoptedChildren.has(child) || amend.adoptedChildren.has(latestChild)) continue;
+      const childState = this.deps.store.get(latestChild);
+      if (childState !== undefined && childState.finished === undefined) {
+        await this.deps.cancelTree(latestChild).catch(() => undefined);
+      }
+    }
+    // 4. Close oldRun's grant.
+    await this.deps.api
+      .call(actionName("access.grant.close"), { principal: principalOf("run", oldRun), reason })
+      .catch(() => undefined);
+
+    amend.resolveReady({ revision: amend.report, finished });
+  }
+
+  /** Stop a run's live child process, abort any in-flight steps, and wait until quiesced. */
+  async quiesceRun(run: RunId): Promise<void> {
+    this.clearRunTimers(run);
+    this.pendingWakes.delete(run);
+    const aborts = this.inFlightAborts.get(run);
+    if (aborts !== undefined) {
+      for (const controller of aborts.values()) controller.abort(new Error("run stopped"));
+      aborts.clear();
+    }
+    // Clean up warm waiters for this run.
+    for (const [k, waiter] of [...this.warmWaiters]) {
+      if (waiter.run === run) this.warmWaiters.delete(k);
+    }
+    this.releaseManualWaiters(run);
+    await stopRunAndWait(run);
+    const active = this.activeRuns.get(run);
+    if (active !== undefined) await active.catch(() => undefined);
+  }
+
+  /** Cancel a prefix of steps inside a running/waiting run (`workflow.stop` or `scope-cancel`). */
+  async stopSteps(run: RunId, prefixes: readonly string[], except: readonly string[], reason: string): Promise<void> {
+    await this.deps.api.emit(StepsStopped, {
+      run,
+      prefixes: [...prefixes],
+      ...(except.length === 0 ? {} : { except: [...except] }),
+      reason,
+    });
+    await this.applyStepsStopped(run, prefixes, except, reason);
+  }
+
+  private async applyStepsStopped(run: RunId, prefixes: readonly string[], except: readonly string[], reason: string): Promise<void> {
+    const rule = { prefixes, ...(except.length === 0 ? {} : { except }) };
+
+    // Abort in-flight non-wait calls matching the stop rule.
+    const aborts = this.inFlightAborts.get(run);
+    if (aborts !== undefined) {
+      for (const [key, controller] of [...aborts]) {
+        if (stopHolds(rule, key)) controller.abort(new StepCancelled(key, reason));
+      }
+    }
+
+    // Remove indexed waits & timers matching the stop rule and settle them as cancelled.
+    const state = this.deps.store.get(run);
+    let wokeCold = false;
+    if (state !== undefined) {
+      for (const step of state.steps.values()) {
+        if (!stopHolds(rule, step.key)) continue;
+        this.clearTimer(this.slotKey(run, step.key));
+        this.removeWaitIndexFor(run, step.key);
+        if (step.outcome === undefined) {
+          await this.emitStepSettled(run, step.key, step.attempt, { status: "cancelled", reason });
+          const warm = this.warmWaiters.get(this.slotKey(run, step.key));
+          if (warm !== undefined) {
+            this.warmWaiters.delete(this.slotKey(run, step.key));
+            warm.reject(new StepCancelled(step.key, reason));
+          } else {
+            wokeCold = true;
+          }
+        }
+      }
+    }
+
+    // End resources held under the stopped prefixes.
+    const held = this.deps.store.heldResourcesUnder(run, prefixes, except);
+    for (const session of held.sessions) {
+      await this.deps.api.call(sessionEnd, { session, reason, workflowCleanup: true }).catch(() => undefined);
+    }
+    for (const mark of held.marks) {
+      await this.deps.api
+        .call(actionName("access.grant.close"), { principal: principalOf("session", mark), reason })
+        .catch(() => undefined);
+    }
+    for (const reqId of held.requests) {
+      const req = this.deps.store.request(reqId);
+      if (req !== undefined && req.status === "open") {
+        await this.deps.api.call(requestCancel, { id: req.id, reason, by: req.to }).catch(() => undefined);
+      }
+    }
+    for (const child of held.children) {
+      await this.deps.cancelTree(child).catch(() => undefined);
+    }
+
+    if (wokeCold && !hasLiveChild(run) && state?.finished === undefined && state?.paused === undefined && state?.manualPause === undefined) {
+      this.wakeRun(run);
+    }
+  }
+
+  private removeWaitIndexFor(run: string, key: string): void {
+    const sKey = this.slotKey(run, key);
+    for (const [type, map] of [...this.recordWaiters]) {
+      map.delete(sKey);
+      if (map.size === 0) this.recordWaiters.delete(type);
+    }
+    for (const [reqId, set] of [...this.requestWaiters]) {
+      for (const entry of [...set]) {
+        if (entry.run === run && entry.key === key) set.delete(entry);
+      }
+      if (set.size === 0) this.requestWaiters.delete(reqId);
+    }
+    for (const [child, set] of [...this.childRunWaiters]) {
+      for (const entry of [...set]) {
+        if (entry.run === run && entry.key === key) set.delete(entry);
+      }
+      if (set.size === 0) this.childRunWaiters.delete(child);
+    }
+    for (const [tKey, set] of [...this.turnWaiters]) {
+      for (const entry of [...set]) {
+        if (entry.run === run && entry.key === key) set.delete(entry);
+      }
+      if (set.size === 0) this.turnWaiters.delete(tKey);
+    }
+    for (const [tKey, set] of [...this.turnsWaiters]) {
+      for (const entry of [...set]) {
+        if (entry.run === run && entry.key === key) set.delete(entry);
+      }
+      if (set.size === 0) this.turnsWaiters.delete(tKey);
+    }
+  }
+
+  /** Answer a paused run (`workflow.resume({ run, choice })`). */
+  async resolvePause(run: RunId, choice: "retry" | "skip" | "cancel" | "recheck"): Promise<{ finished: boolean }> {
+    const state = this.deps.store.get(run);
+    if (state === undefined) throw this.deps.errors.refusal("unknown-run", `unknown run "${run}"`);
+    const pause = state.paused;
+    if (state.finished !== undefined || pause === undefined) {
+      throw this.deps.errors.refusal("not-paused", `the run "${run}" is not paused on a step: there is nothing to ${choice}`);
+    }
+    const offered = pause.choices ?? [];
+    if (!offered.includes(choice)) {
+      throw this.deps.errors.refusal(
+        "choice-not-offered",
+        `the pause of the run "${run}" does not offer ${choice}: it offers ${offered.join(", ")}`,
+      );
+    }
+
+    if (choice === "cancel") {
+      await this.deps.api.emit(StepResolved, {
+        run,
+        ...(pause.key === undefined ? {} : { key: pause.key }),
+        attempt: pause.attempt,
+        choice: "cancel",
+      });
+      await this.deps.cancelTree(run);
+      return { finished: true };
+    }
+
+    if (choice === "recheck") {
+      if (pause.key === undefined) {
+        throw this.deps.errors.refusal("recheck-unknown", `the pause of the run "${run}" has no step to recheck`);
+      }
+      const step = state.steps.get(pause.key);
+      if (step === undefined) {
+        throw this.deps.errors.refusal("recheck-unknown", `the step "${pause.key}" of run "${run}" cannot be rechecked`);
+      }
+      const checked = await this.checkStepOutcome(run, step, principalOf("run", run));
+      if (checked.status === "unknown") {
+        throw this.deps.errors.refusal(
+          "recheck-unknown",
+          `the step the run "${run}" paused on is still unknown: nothing its actions can read now completes it`,
+        );
+      }
+      await this.deps.api.emit(StepResolved, { run, key: pause.key, attempt: step.attempt, choice: "recheck" });
+      if (checked.status === "completed") {
+        await this.emitStepSettled(run, step.key, step.attempt, outcomeToRecord(checked.value, this.deps.api.artifacts), checked.resource, "recheck");
+        this.wakeRun(run);
+      } else {
+        await this.emitStepSettled(
+          run,
+          step.key,
+          step.attempt,
+          {
+            status: "failed",
+            error: checked.error,
+            effectPossible: true,
+          },
+          undefined,
+          "recheck",
+        );
+        await this.emitPaused(run, checked.error, step.key, step.attempt, ["retry", "skip", "cancel"]);
+      }
+      return { finished: false };
+    }
+
+    if (choice === "skip") {
+      if (pause.key === undefined) {
+        throw this.deps.errors.refusal("choice-not-offered", `the pause of the run "${run}" has no step to skip`);
+      }
+      await this.deps.api.emit(StepResolved, { run, key: pause.key, attempt: pause.attempt, choice: "skip" });
+      await this.emitStepSettled(run, pause.key, pause.attempt, { status: "skipped" }, undefined, "skipped");
+      this.wakeRun(run);
+      return { finished: false };
+    }
+
+    // choice === "retry"
+    await this.deps.api.emit(StepResolved, {
+      run,
+      ...(pause.key === undefined ? {} : { key: pause.key }),
+      attempt: pause.attempt,
+      choice: "retry",
+    });
+    this.wakeRun(run);
+    return { finished: false };
+  }
+
+  /** Idempotently end live sessions, cancel open requests, and close the run's grant. */
+  async closeRunResources(run: RunId, reason: string): Promise<void> {
+    if (this.cleanedUp.has(run)) return;
+    this.cleanedUp.add(run);
+    for (const session of this.deps.store.liveSessionsOf(run)) {
+      await this.deps.api.call(sessionEnd, { session: session.ref, reason, workflowCleanup: true }).catch(() => undefined);
+    }
+    for (const mark of this.deps.store.reservedMarksOf(run)) {
+      await this.deps.api
+        .call(actionName("access.grant.close"), { principal: principalOf("session", mark), reason })
+        .catch(() => undefined);
+    }
+    for (const req of this.deps.store.openRequestTargetsOf(run)) {
+      await this.deps.api.call(requestCancel, { id: req.id, reason, by: req.to }).catch(() => undefined);
+    }
+    await this.deps.api
+      .call(actionName("access.grant.close"), { principal: principalOf("run", run), reason })
+      .catch(() => undefined);
+  }
+
+  private releaseManualWaiters(run: string): void {
+    const waiters = this.manualWaiters.get(run);
+    if (waiters === undefined) return;
+    this.manualWaiters.delete(run);
+    for (const wake of waiters) wake();
+  }
+
+  /** Schedule execution of `run` if not already executing (serializes per run). */
+  wakeRun(run: RunId): void {
+    if (this.closed) return;
+    const state = this.deps.store.get(run);
+    if (state === undefined || state.finished !== undefined || state.paused !== undefined) return;
+    if (this.activeRuns.has(run)) {
+      this.pendingWakes.add(run);
+      return;
+    }
+    const work = this.executeRun(run)
+      .catch((error: unknown) => {
+        console.error(`niwa: workflow runner error for ${run}: ${error instanceof Error ? error.message : String(error)}`);
+      })
+      .finally(() => {
+        this.activeRuns.delete(run);
+        if (!this.closed && this.pendingWakes.delete(run)) {
+          const again = this.deps.store.get(run);
+          if (again !== undefined && again.finished === undefined && again.paused === undefined && again.manualPause === undefined) {
+            this.wakeRun(run);
+          }
+        }
+      });
+    this.activeRuns.set(run, work);
+  }
+
+  private async emitStepStarted(data: z.output<typeof StepStarted.schema>): Promise<void> {
+    const id = recordId(`${data.run}/step/${data.key}#${String(data.attempt)}/started`);
+    await this.deps.api.emit(StepStarted, data, { id });
+  }
+
+  private async emitStepSettled(
+    run: RunId,
+    key: string,
+    attempt: number,
+    outcome: StepOutcome,
+    resource?: StepResource,
+    suffix?: string,
+  ): Promise<void> {
+    const state = this.deps.store.get(run);
+    const settledSeq = (state?.nextSettledSeq ?? 0) + 1;
+    const id = recordId(`${run}/step/${key}#${String(attempt)}/settled${suffix === undefined ? "" : `/${suffix}`}`);
+    await this.deps.api.emit(
+      StepSettled,
+      {
+        run,
+        key,
+        attempt,
+        settledSeq,
+        outcome,
+        ...(resource === undefined ? {} : { resource }),
+      },
+      { id },
+    );
+  }
+
+  private async emitPaused(
+    run: RunId,
+    reason: string,
+    key: string | undefined,
+    attempt: number,
+    choices: Array<"retry" | "skip" | "cancel" | "recheck">,
+  ): Promise<void> {
+    const state = this.deps.store.get(run);
+    if (state === undefined || state.finished !== undefined) return;
+    await this.deps.api.emit(RunPaused, {
+      run,
+      reason,
+      ...(key === undefined ? {} : { key }),
+      attempt,
+      choices,
+    });
+  }
+
+  private isAskRule(caller: Caller, action: string): boolean {
+    const rights = this.deps.api.rights(caller);
+    if (rights === "unlimited") return false;
+    return rights.rules.some((r) => r.verb === "call" && r.ask === true && matches(r.name, action));
+  }
+
+  private childGrantFitsNewRun(childRun: RunId, newRun: RunId): boolean {
+    const childRights = this.deps.api.rights(callerOf(principalOf("run", childRun)));
+    const parentRights = this.deps.api.rights(callerOf(principalOf("run", newRun)));
+    if (parentRights === "unlimited") return true;
+    if (childRights === "unlimited") return false;
+    const narrowed = narrow(parentRights, specsOf(childRights), {
+      irreversible: (name) => this.deps.api.effectOf(name) === "irreversible",
+    });
+    return !("refused" in narrowed);
+  }
+
+  /** Execute one run pass (spawning `child.ts` until done, paused, cancelled, or cold-parked). */
+  private async executeRun(run: RunId): Promise<void> {
+    const state = this.deps.store.get(run);
+    if (state === undefined || state.finished !== undefined || state.paused !== undefined) return;
+
+    const { file } = state.requested;
+    const args = state.requested.args ?? null;
+    const principal = principalOf("run", run);
+    const runCaller = callerOf(principal);
+
+    // 1. Verify script closure & stored copy integrity BEFORE spawning child.ts.
+    const editProblem = this.checkScriptIntegrity(state);
+    if (editProblem !== undefined) {
+      await this.emitPaused(run, editProblem, undefined, 0, ["cancel"]);
+      await this.finalizeAmend(run, false);
+      return;
+    }
+
+    const closure = hashScriptClosure(file);
+    const read = closure === undefined ? undefined : await this.deps.describe(file, this.deps.boxFor(state.requested.box), `describe:${run}`);
+    const described = read !== undefined && "described" in read && read.described.problems.length === 0 ? read.described : undefined;
+    const phases = state.requested.phases ?? described?.phases;
+    const contract = described === undefined ? undefined : contractOf(described);
+    const records = closure !== undefined && (await scriptOn({ file, text: closure.text })) !== undefined;
+    const changed =
+      described !== undefined && state.requested.contract !== undefined && contract !== state.requested.contract
+        ? this.deps.inputIssues(described.input, records, args)
+        : [];
+
+    // Emit RunStarted once for this run.
+    if (state.started === undefined) {
+      await this.deps.api.emit(
+        RunStarted,
+        {
+          run,
+          file,
+          args,
+          ...(state.requested.label === undefined ? {} : { label: state.requested.label }),
+          ...(state.requested.hash ?? closure?.hash ? { hash: state.requested.hash ?? closure?.hash } : {}),
+          ...((changed.length > 0 ? state.requested.contract : contract) === undefined
+            ? {}
+            : { contract: changed.length > 0 ? state.requested.contract : contract }),
+          ...(state.requested.box === true ? { box: true } : {}),
+          ...(phases === undefined ? {} : { phases }),
+          ...(state.requested.resumedFrom === undefined ? {} : { resumedFrom: state.requested.resumedFrom }),
+          ...(state.requested.workflow === undefined ? {} : { workflow: state.requested.workflow }),
+          ...(state.requested.version === undefined ? {} : { version: state.requested.version }),
+          ...(state.requested.installation === undefined ? {} : { installation: state.requested.installation }),
+          ...(state.requested.directory === undefined ? {} : { directory: state.requested.directory }),
+          ...(state.requested.parent === undefined ? {} : { parent: state.requested.parent }),
+          ...(state.requested.concurrency === undefined ? {} : { concurrency: state.requested.concurrency }),
+          ...(state.requested.limits === undefined ? {} : { limits: state.requested.limits }),
+          ...(state.requested.deadline === undefined ? {} : { deadline: state.requested.deadline }),
+          ...(state.requested.allow === undefined ? {} : { allow: state.requested.allow }),
+        },
+        { id: recordId(`${run}/started`) },
+      );
+    }
+
+    const stoppedReason =
+      closure !== undefined && described === undefined
+        ? `the module cannot be read for its schemas: ${read !== undefined && "failed" in read ? read.failed : (read?.described.problems.map((p) => p.message).join("; ") ?? "no reading")}`
+        : changed.length > 0
+          ? `contract-changed: the arguments of the run no longer pass the input of the script (${changed.map((i) => `${i.path === "" ? "input" : i.path}: ${i.message}`).join("; ")})`
+          : undefined;
+    if (stoppedReason !== undefined) {
+      await this.emitPaused(run, stoppedReason, undefined, 0, ["cancel"]);
+      await this.finalizeAmend(run, false);
+      return;
+    }
+
+    // If manually paused right at start (with no work in flight), stay parked without spawning child.ts.
+    if (state.manualPause !== undefined) {
+      await this.finalizeAmend(run, false);
+      return;
+    }
+
+    const titles = (phases ?? []).map((p) => p.title);
+    const emits = this.deps.emitTypesOf(described);
+    const amend = this.amends.get(run);
+
+    // Build deterministic replay settle-order gate from settled steps (and imported steps on Amend).
+    const orderEntries: Array<{ key: string; settledSeq?: number }> = [];
+    for (const step of state.steps.values()) {
+      if (step.settledSeq !== undefined) orderEntries.push({ key: step.key, settledSeq: step.settledSeq });
+    }
+    if (orderEntries.length === 0 && amend !== undefined) {
+      for (const step of amend.imported.values()) {
+        if (step.settledSeq !== undefined) orderEntries.push({ key: step.key, settledSeq: step.settledSeq });
+      }
+    }
+    const replayOrder = ReplaySettleOrder.fromSteps(orderEntries);
+
+    const shields = new Set<string>(this.deps.store.openShieldsOf(run));
+    const deadlines = new Set<() => void>();
+    const abortMap = new Map<string, AbortController>();
+    this.inFlightAborts.set(run, abortMap);
+
+    let stepFailed = false;
+    let parkingRun = false;
+    let pausedStep: { key: string; attempt: number; reason: string; choices: Array<"retry" | "skip" | "cancel" | "recheck"> } | undefined;
+    let lastDeniedStep: { key: string; attempt: number } | undefined;
+    const fresh = new Set<string>(amend?.fresh ?? []);
+    let notes: Promise<unknown> = Promise.resolve();
+    const noteOrdinals = new Map<string, number>();
+
+    const enqueueNote = (fn: () => Promise<unknown>): void => {
+      notes = notes.then(fn, fn);
+    };
+
+    const awaitManualBoundary = async (markWaiting: () => void): Promise<boolean> => {
+      while (!this.closed && !parkingRun) {
+        const cur = this.deps.store.get(run);
+        if (cur === undefined || cur.finished !== undefined) return false;
+        if (cur.manualPause === undefined) return true;
+        markWaiting();
+        await new Promise<void>((resolve) => {
+          let set = this.manualWaiters.get(run);
+          if (set === undefined) {
+            set = new Set();
+            this.manualWaiters.set(run, set);
+          }
+          set.add(resolve);
+        });
+      }
+      return false;
+    };
+
+    const authorizeStep = async (
+      key: string,
+      verb: Verb,
+      name: string,
+      how?: { input?: unknown; reason?: string; read?: true },
+    ): Promise<void> => {
+      const effect = verb === "call" ? this.deps.api.effectOf(name) : undefined;
+      if (effect === "write" || effect === "irreversible") {
+        const hold = this.deps.store.holdOver(run);
+        if (hold !== undefined) {
+          throw new DeniedError(
+            `the run is on hold (${String(hold.id)}): "${name}" ${effect === "write" ? "writes" : "cannot be undone"}, and is refused until the hold is released`,
+          );
+        }
+      }
+      await this.deps.api.authorize(runCaller, verb, name, {
+        ...(how?.input === undefined ? {} : { input: how.input }),
+        ...(how?.reason === undefined ? {} : { reason: how.reason }),
+        ...(how?.read === true ? { read: true as const } : {}),
+        step: key,
+        ...(state.requested.allow === undefined ? {} : { policy: state.requested.allow.version }),
+      });
+    };
+
+    const checkVisible = (action: string, input: unknown): void => {
+      const masks = visibleOf(action, input);
+      if (masks.length === 0) return;
+      const narrowed = this.deps.api.narrow(runCaller, masks);
+      if ("refused" in narrowed) {
+        throw this.deps.errors.usesRefused(
+          narrowed.refused.map((text) => text.replace(/^call:/, "")),
+          "a session of the run",
+        );
+      }
+    };
+
+    const referenced = (name: string, version: number | undefined): void => {
+      if (version === undefined) return;
+      const known = this.deps.recordType(name);
+      if (known === undefined) throw new Error(`the script names the record type "${name}", which the host does not know`);
+      if (known.version !== version) {
+        throw new Error(`the script names version ${String(version)} of the record type "${name}", and the host knows version ${String(known.version)}`);
+      }
+    };
+
+    /** Durable clock helper under `${key}~now` (reused on replay and Amend). */
+    const clockStep = async (clockKey: string, lineage: { after: boolean; recompute: boolean }): Promise<number> => {
+      const existing = this.deps.store.get(run)?.steps.get(clockKey);
+      if (existing?.outcome?.status === "completed") {
+        return storedStepValue(existing.outcome, this.deps.api.artifacts) as number;
+      }
+      if (amend !== undefined && !lineage.recompute) {
+        const before = amend.imported.get(clockKey);
+        if (before?.outcome?.status === "completed") {
+          const val = storedStepValue(before.outcome, this.deps.api.artifacts) as number;
+          await this.emitStepReused(run, amend.oldRun, clockKey, before, undefined, undefined);
+          return val;
+        }
+      }
+      const now = this.clockNow();
+      const attempt = (existing?.attempt ?? 0) + 1;
+      await this.emitStepStarted({
+        run,
+        key: clockKey,
+        attempt,
+        action: NOW_ACTION,
+        input: null,
+        inputHash: stepInputHash(NOW_ACTION, null),
+        operationId: stepOpId(run, clockKey, attempt),
+        effect: "read",
+        recovery: "repeat",
+      });
+      await this.emitStepSettled(run, clockKey, attempt, { status: "completed", value: now });
+      return now;
+    };
+
+    const registerWarmWait = (key: string, markWaiting: () => void): Promise<unknown> => {
+      markWaiting();
+      return new Promise<unknown>((resolve, reject) => {
+        this.warmWaiters.set(this.slotKey(run, key), { run, key, resolve, reject });
+      });
+    };
+
+    /** Replay an already-settled outcome in deterministic `ReplaySettleOrder`. */
+    const replayOutcome = (key: string, outcome: StepOutcome, action?: string): Promise<unknown> =>
+      replayOrder.settle(key, () => {
+        switch (outcome.status) {
+          case "completed":
+            return storedStepValue(outcome, this.deps.api.artifacts);
+          case "skipped":
+            return null;
+          case "cancelled":
+            if (action === requestAsk.name) throw new AskCancelled(outcome.reason);
+            throw new StepCancelled(key, outcome.reason);
+          case "denied":
+            throw reconstructDenied(outcome);
+          case "failed": {
+            if (outcome.errorName === AskCancelled.name) throw new AskCancelled(outcome.error);
+            if (outcome.errorName === AskExpired.name) throw new AskExpired(outcome.error);
+            const err = makeNamedError(outcome.error, outcome.errorName);
+            stepFailed = true;
+            throw pausesRun(err);
+          }
+          case "unknown": {
+            const err = new Error(outcome.reason ?? "step outcome unknown");
+            stepFailed = true;
+            throw pausesRun(err);
+          }
+        }
+      });
+
+    /**
+     * Check whether step `key` is already settled on this run, stopped, waiting on this run,
+     * or reusable from `amend.imported`. Returns `{ hit: true, value }` or `{ hit: false, attempt, prior }`.
+     */
+    const resolveCachedOrAmend = async (
+      req: CallRequest,
+      current: CurrentCall,
+      opts: { reportInRevision?: boolean; effect?: Effect; recovery?: Recovery } = {},
+    ): Promise<
+      | { hit: true; promise: Promise<unknown> }
+      | { hit: false; attempt: number; prior?: StepAttemptState; recompute: boolean; adopted?: StepWaitSpec }
+    > => {
+      const { key, phase, branch, after, markWaiting } = req;
+      const curState = this.deps.store.get(run);
+
+      // 1. Stopped by `workflow.stop` / `scope-cancel`?
+      const stopReason = this.deps.store.stopReasonFor(run, key);
+      const existing = curState?.steps.get(key);
+      if (stopReason !== undefined && existing?.outcome?.status !== "completed" && existing?.outcome?.status !== "skipped") {
+        replayOrder.skip(key);
+        if (existing !== undefined && existing.outcome === undefined) {
+          await this.emitStepSettled(run, key, existing.attempt, { status: "cancelled", reason: stopReason });
+        }
+        return { hit: true, promise: Promise.reject(new StepCancelled(key, stopReason)) };
+      }
+
+      // 2. Existing step on THIS run.
+      if (existing !== undefined) {
+        if (existing.outcome !== undefined) {
+          const retrying =
+            existing.resolution?.choice === "retry" &&
+            (existing.outcome.status === "failed" || existing.outcome.status === "unknown" || existing.outcome.status === "denied");
+          if (!retrying) {
+            return { hit: true, promise: replayOutcome(key, existing.outcome, existing.action) };
+          }
+          replayOrder.skip(key);
+          return { hit: false, attempt: existing.attempt + 1, prior: existing, recompute: false };
+        }
+        // Open parkable wait on THIS run: re-attach warm waiter without starting duplicate!
+        if (existing.wait !== undefined) {
+          replayOrder.skip(key);
+          return { hit: true, promise: registerWarmWait(key, markWaiting) };
+        }
+        // Cut-off repeat step after crash: re-execute with same attempt & operationId.
+        replayOrder.skip(key);
+        return { hit: false, attempt: existing.attempt, prior: existing, recompute: false };
+      }
+
+      // 3. Amend imported cache from superseded `oldRun`.
+      const recompute =
+        state.requested.from !== undefined &&
+        (keyUnder(key, state.requested.from) || (phase !== undefined && phase === state.requested.from));
+      if (amend !== undefined) {
+        const before = amend.imported.get(key);
+        // Live adoption for unfinished `ask` / `flow.<id>` waits in `oldRun`.
+        if (before !== undefined && before.outcome === undefined && before.wait !== undefined && before.cancelledByStop === undefined && !recompute) {
+          const same = decide({ ...toRecordedCall(before, this.deps.api.artifacts), finished: true, outcome: null }, current, { after: false, recompute: false }).taken;
+          if (same && before.wait.kind === "request") {
+            const reqState = this.deps.store.request(before.wait.requestId);
+            if (reqState !== undefined) {
+              amend.adoptedRequests.add(reqState.id);
+              return { hit: false, attempt: 1, prior: before, recompute: false, adopted: before.wait };
+            }
+          }
+          if (same && before.wait.kind === "child_run") {
+            const targetChild = this.deps.store.followSuperseded(before.wait.childRun);
+            const childState = this.deps.store.get(targetChild);
+            if (childState !== undefined && childState.finished?.outcome.status !== "cancelled" && this.childGrantFitsNewRun(targetChild, run)) {
+              amend.adoptedChildren.add(targetChild);
+              return { hit: false, attempt: 1, prior: before, recompute: false, adopted: { kind: "child_run", childRun: targetChild } };
+            }
+          }
+        }
+
+        const recorded = before === undefined ? undefined : toRecordedCall(before, this.deps.api.artifacts);
+        // Special handling for unanswered `ask` that ended with AskCancelled/AskExpired in oldRun:
+        if (
+          before !== undefined &&
+          before.action === requestAsk.name &&
+          (before.outcome?.status === "cancelled" ||
+            (before.outcome?.status === "failed" &&
+              (before.outcome.errorName === AskCancelled.name || before.outcome.errorName === AskExpired.name))) &&
+          !recompute &&
+          decide({ ...toRecordedCall(before, this.deps.api.artifacts), finished: true, outcome: null }, current, { after: false, recompute: false }).taken
+        ) {
+          await this.emitStepReused(run, amend.oldRun, key, before, phase, branch);
+          return { hit: true, promise: replayOutcome(key, before.outcome, before.action) };
+        }
+
+        const decided = decide(recorded, current, { after: after === true, recompute });
+        if (decided.taken && before !== undefined && before.outcome !== undefined) {
+          // If reusing a live session open step, hand ownership from oldRun -> newRun!
+          if (before.resource?.kind === "session") {
+            const sess = this.deps.store.sessionByRefOrId(before.resource.ref);
+            if (sess === undefined || !sess.ended) {
+              await this.deps.api.call(sessionHandoff, {
+                session: before.resource.ref,
+                fromRun: amend.oldRun,
+                toRun: run,
+              });
+              amend.adoptedSessions.add(before.resource.ref);
+            }
+          }
+          await this.emitStepReused(run, amend.oldRun, key, before, phase, branch);
+          if (opts.reportInRevision === true) {
+            amend.report.reused.push({ key, action: current.action, input: current.input, outcome: decided.outcome });
+          }
+          return { hit: true, promise: replayOutcome(key, before.outcome, before.action) };
+        }
+
+        // Not reused: mark fresh so downstream steps in this branch see `after: true`.
+        fresh.add(key);
+        amend.fresh.add(key);
+        if (opts.reportInRevision === true) {
+          amend.report.rerun.push({ key, action: current.action, input: current.input, reason: decided.taken ? "unfinished" : decided.reason });
+        }
+      }
+
+      replayOrder.skip(key);
+      return { hit: false, attempt: 1, recompute };
+    };
+
+    /** Execute a standard action call (`op: "call"` or `op: "agent"`). */
+    const executeActionCall = async (
+      req: CallRequest,
+      target: Action<any, any> | ReturnType<typeof actionName>,
+      name: string,
+      input: unknown,
+      opts: { reason?: string; agent?: boolean; read?: boolean },
+    ): Promise<unknown> => {
+      const { key, phase, branch, markWaiting } = req;
+      const jsonInput = jsonOf(input ?? null);
+      const cached = await resolveCachedOrAmend(
+        req,
+        { key, action: name, input: jsonInput, ...(opts.agent === true ? { agent: true } : {}) },
+        { reportInRevision: true },
+      );
+      if (cached.hit) return cached.promise;
+
+      if (!(await awaitManualBoundary(markWaiting))) return null;
+      const curState = this.deps.store.get(run);
+      if (curState === undefined || curState.finished !== undefined) return null;
+
+      // Re-check stop after manual pause release.
+      const stopReason = this.deps.store.stopReasonFor(run, key);
+      if (stopReason !== undefined) throw new StepCancelled(key, stopReason);
+
+      const attempt = cached.attempt;
+      const operationId = stepOpId(run, key, attempt);
+      const meta = this.deps.api.actionMeta(name);
+      const effect = meta?.effect;
+      const recovery = meta?.recovery;
+
+      // Special parkable action: `flow.<id>` (child workflow run).
+      if (name.startsWith("flow.")) {
+        return executeFlowCall(req, name, input, jsonInput, attempt, operationId, cached.prior, cached.adopted);
+      }
+
+      // Special parkable action: `session.turn-wait`.
+      if (name === sessionTurnWait.name) {
+        return executeSessionTurnWait(req, input, jsonInput, attempt, operationId, cached.recompute);
+      }
+
+      // Special parkable action: `session.turn-wait-many`.
+      if (name === sessionTurnWaitMany.name) {
+        return executeSessionTurnWaitMany(req, input, jsonInput, attempt, operationId, cached.recompute);
+      }
+
+      // Authorize & check visible before starting.
+      const askRule = !opts.read && this.isAskRule(runCaller, name);
+      try {
+        if (!askRule) {
+          await authorizeStep(key, "call", name, {
+            input,
+            ...(opts.reason === undefined ? {} : { reason: opts.reason }),
+            ...(opts.read === true ? { read: true as const } : {}),
+          });
+        } else {
+          // Still enforce hold even when delegating ask rule to `api.call`.
+          if (effect === "write" || effect === "irreversible") {
+            const hold = this.deps.store.holdOver(run);
+            if (hold !== undefined) {
+              throw new DeniedError(
+                `the run is on hold (${String(hold.id)}): "${name}" ${effect === "write" ? "writes" : "cannot be undone"}, and is refused until the hold is released`,
+              );
+            }
+          }
+        }
+        checkVisible(name, input);
+      } catch (error) {
+        if (error instanceof DeniedError) {
+          await this.emitStepStarted({
+            run,
+            key,
+            attempt,
+            action: name,
+            input: jsonInput,
+            inputHash: stepInputHash(name, jsonInput),
+            operationId,
+            ...(effect === undefined ? {} : { effect }),
+            ...(recovery === undefined ? {} : { recovery }),
+            ...(phase === undefined ? {} : { phase }),
+            ...(branch === undefined ? {} : { branch }),
+          });
+          await this.emitStepSettled(run, key, attempt, {
+            status: "denied",
+            reason: error.reason,
+            ...(error.denied === undefined
+              ? {}
+              : {
+                  denied: {
+                    grant: String(error.denied.grant),
+                    missing: error.denied.missing,
+                    ...(error.denied.record === undefined ? {} : { record: String(error.denied.record) }),
+                  },
+                }),
+          });
+          lastDeniedStep = { key, attempt };
+          throw error;
+        }
+        throw error;
+      }
+
+      // Emit StepStarted before executing the action (for hold inFlight & crash recovery).
+      if (cached.prior === undefined || cached.prior.attempt !== attempt) {
+        await this.emitStepStarted({
+          run,
+          key,
+          attempt,
+          action: name,
+          input: jsonInput,
+          inputHash: stepInputHash(name, jsonInput),
+          operationId,
+          ...(effect === undefined ? {} : { effect }),
+          ...(recovery === undefined ? {} : { recovery }),
+          ...(phase === undefined ? {} : { phase }),
+          ...(branch === undefined ? {} : { branch }),
+        });
+      }
+
+      const controller = new AbortController();
+      abortMap.set(key, controller);
+      try {
+        const runningCall = this.deps.api.call(target, input ?? {}, {
+          as: principal,
+          operationId,
+          ...(opts.reason === undefined ? {} : { reason: opts.reason }),
+          signal: controller.signal,
+        });
+        let onAbort: (() => void) | undefined;
+        const abortPromise = new Promise<never>((_, reject) => {
+          if (controller.signal.aborted) {
+            reject(controller.signal.reason ?? new Error("step aborted"));
+            return;
+          }
+          onAbort = () => reject(controller.signal.reason ?? new Error("step aborted"));
+          controller.signal.addEventListener("abort", onAbort, { once: true });
+        });
+        let value: unknown;
+        try {
+          value = await Promise.race([runningCall, abortPromise]);
+        } catch (raceError) {
+          void runningCall.catch(() => undefined);
+          throw raceError;
+        } finally {
+          if (onAbort !== undefined) controller.signal.removeEventListener("abort", onAbort);
+        }
+        let resource: StepResource | undefined;
+        if (name === "session.start" || name.startsWith("session.start.")) {
+          const parsed = StartedSessionOut.safeParse(value);
+          if (parsed.success) {
+            resource = { kind: "session", id: parsed.data.session, ref: parsed.data.ref };
+          } else {
+            const byOp = this.deps.store.sessionByOperation(operationId, true);
+            if (byOp !== undefined) resource = { kind: "session", id: byOp.id, ref: byOp.ref };
+          }
+        }
+        if (this.closed) throw new Error("host closing");
+        await this.emitStepSettled(run, key, attempt, outcomeToRecord(value, this.deps.api.artifacts), resource);
+        return value;
+      } catch (error) {
+        if (this.closed) throw error;
+        if (controller.signal.aborted) {
+          const why = controller.signal.reason;
+          if (why instanceof StepCancelled) {
+            if (this.deps.store.get(run)?.steps.get(key)?.outcome === undefined) {
+              await this.emitStepSettled(run, key, attempt, { status: "cancelled", reason: why.reason });
+            }
+            throw why;
+          }
+          throw error;
+        }
+        if (error instanceof DeniedError) {
+          await this.emitStepSettled(run, key, attempt, {
+            status: "denied",
+            reason: error.reason,
+            ...(error.denied === undefined
+              ? {}
+              : {
+                  denied: {
+                    grant: String(error.denied.grant),
+                    missing: error.denied.missing,
+                    ...(error.denied.record === undefined ? {} : { record: String(error.denied.record) }),
+                  },
+                }),
+          });
+          lastDeniedStep = { key, attempt };
+          throw error;
+        }
+        if (error instanceof CatchableError) {
+          throw error;
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        const errorName = error instanceof Error ? error.name : undefined;
+        await this.emitStepSettled(run, key, attempt, {
+          status: "failed",
+          error: message,
+          ...(errorName === undefined ? {} : { errorName }),
+          effectPossible: effectPossibleAfter(error),
+        });
+        stepFailed = true;
+        pausedStep ??= { key, attempt, reason: message, choices: ["retry", "skip", "cancel"] };
+        throw pausesRun(error);
+      } finally {
+        if (abortMap.get(key) === controller) abortMap.delete(key);
+      }
+    };
+
+    const executeFlowCall = async (
+      req: CallRequest,
+      name: string,
+      input: unknown,
+      jsonInput: JsonValue,
+      attempt: number,
+      operationId: OperationId,
+      prior: StepAttemptState | undefined,
+      adopted: StepWaitSpec | undefined,
+    ): Promise<unknown> => {
+      const { key, phase, branch, markWaiting } = req;
+      try {
+        await authorizeStep(key, "call", name, { input });
+      } catch (error) {
+        if (error instanceof DeniedError) {
+          await this.emitStepStarted({
+            run,
+            key,
+            attempt,
+            action: name,
+            input: jsonInput,
+            inputHash: stepInputHash(name, jsonInput),
+            operationId,
+            effect: "record",
+            recovery: "do-not-repeat",
+            ...(phase === undefined ? {} : { phase }),
+            ...(branch === undefined ? {} : { branch }),
+          });
+          await this.emitStepSettled(run, key, attempt, { status: "denied", reason: error.reason });
+          lastDeniedStep = { key, attempt };
+          throw error;
+        }
+        throw error;
+      }
+
+      let childRun: RunId;
+      if (adopted?.kind === "child_run") {
+        childRun = adopted.childRun;
+      } else if (prior?.resource?.kind === "child_run") {
+        // Retry after child paused on error: reuse existing child instead of creating a duplicate!
+        const existingChild = this.deps.store.followSuperseded(prior.resource.id);
+        const childState = this.deps.store.get(existingChild);
+        if (childState !== undefined && childState.finished?.outcome.status !== "cancelled" && childState.finished?.outcome.status !== "failed") {
+          childRun = existingChild;
+        } else {
+          childRun = await this.deps.startChildFlow({
+            workflowId: name.slice("flow.".length),
+            input: input ?? {},
+            callerRun: run,
+            stepKey: key,
+            operationId,
+          });
+        }
+      } else {
+        try {
+          childRun = await this.deps.startChildFlow({
+            workflowId: name.slice("flow.".length),
+            input: input ?? {},
+            callerRun: run,
+            stepKey: key,
+            operationId,
+          });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          const errorName = error instanceof Error ? error.name : undefined;
+          await this.emitStepStarted({
+            run,
+            key,
+            attempt,
+            action: name,
+            input: jsonInput,
+            inputHash: stepInputHash(name, jsonInput),
+            operationId,
+            effect: "record",
+            recovery: "do-not-repeat",
+            ...(phase === undefined ? {} : { phase }),
+            ...(branch === undefined ? {} : { branch }),
+          });
+          await this.emitStepSettled(run, key, attempt, {
+            status: "failed",
+            error: message,
+            ...(errorName === undefined ? {} : { errorName }),
+            effectPossible: false,
+          });
+          stepFailed = true;
+          pausedStep ??= { key, attempt, reason: message, choices: ["retry", "skip", "cancel"] };
+          throw pausesRun(error);
+        }
+      }
+
+      const waitSpec: StepWaitSpec = { kind: "child_run", childRun };
+      const resource: StepResource = { kind: "child_run", id: childRun };
+      await this.emitStepStarted({
+        run,
+        key,
+        attempt,
+        action: name,
+        input: jsonInput,
+        inputHash: stepInputHash(name, jsonInput),
+        operationId,
+        effect: "record",
+        recovery: "do-not-repeat",
+        ...(phase === undefined ? {} : { phase }),
+        ...(branch === undefined ? {} : { branch }),
+        wait: waitSpec,
+        resource,
+      });
+
+      const target = this.deps.store.followSuperseded(childRun);
+      const childState = this.deps.store.get(target);
+      if (childState?.finished !== undefined || childState?.paused !== undefined) {
+        await this.settleChildRunWait(run, key, attempt, target);
+        const settled = this.deps.store.get(run)?.steps.get(key)?.outcome;
+        if (settled !== undefined) return replayOutcome(key, settled);
+      }
+
+      const waitPromise = registerWarmWait(key, markWaiting);
+      this.registerChildRunWait({ run, key, attempt, childRun: target });
+      return waitPromise;
+    };
+
+    const executeSessionTurnWait = async (
+      req: CallRequest,
+      input: unknown,
+      jsonInput: JsonValue,
+      attempt: number,
+      operationId: OperationId,
+      recompute: boolean,
+    ): Promise<unknown> => {
+      const { key, phase, branch, markWaiting } = req;
+      try {
+        await authorizeStep(key, "call", sessionTurnWait.name, { input });
+      } catch (error) {
+        if (error instanceof DeniedError) {
+          lastDeniedStep = { key, attempt };
+          throw error;
+        }
+        throw error;
+      }
+
+      const parsed = sessionTurnWait.input.safeParse(input);
+      if (!parsed.success) {
+        return this.deps.api.call(sessionTurnWait, input as never, { as: principal, operationId });
+      }
+      const { session, operation, turn, timeoutMs } = parsed.data;
+      const targetSession = typeof session === "object" ? `${session.harness} ${session.native}` : session;
+      const sessState = this.deps.store.sessionByRefOrId(targetSession);
+      // Verify the tracked send exists and belongs to this run; otherwise let `sessions` produce its refusal.
+      if (sessState === undefined || (sessState.ownerRun !== undefined && sessState.ownerRun !== run) || !this.hasAcceptedTrackedSend(sessState.ref, operation, turn)) {
+        return this.deps.api.call(sessionTurnWait, input as never, { as: principal, operationId });
+      }
+
+      const wakeAt =
+        timeoutMs === undefined
+          ? undefined
+          : endOf(await clockStep(`${key}~now`, { after: req.after === true, recompute }), timeoutMs);
+      const waitSpec: StepWaitSpec = {
+        kind: "session_turn",
+        session: sessState.ref,
+        operation,
+        ...(turn === undefined ? {} : { turn }),
+        ...(wakeAt === undefined ? {} : { wakeAt }),
+      };
+
+      await this.emitStepStarted({
+        run,
+        key,
+        attempt,
+        action: sessionTurnWait.name,
+        input: jsonInput,
+        inputHash: stepInputHash(sessionTurnWait.name, jsonInput),
+        operationId,
+        effect: "read",
+        recovery: "repeat",
+        ...(phase === undefined ? {} : { phase }),
+        ...(branch === undefined ? {} : { branch }),
+        wait: waitSpec,
+      });
+
+      const already = this.deps.store.settledTurn(sessState.ref, operation);
+      if (already !== undefined) {
+        await this.emitStepSettled(run, key, attempt, outcomeToRecord(already, this.deps.api.artifacts));
+        return already;
+      }
+      if (wakeAt !== undefined && wakeAt <= this.clockNow()) {
+        const timed = { status: "timed-out" as const };
+        await this.emitStepSettled(run, key, attempt, { status: "completed", value: timed });
+        return timed;
+      }
+
+      const waitPromise = registerWarmWait(key, markWaiting);
+      this.registerTurnWait({ run, key, attempt, session: sessState.ref, operation }, wakeAt);
+      return waitPromise;
+    };
+
+    const executeSessionTurnWaitMany = async (
+      req: CallRequest,
+      input: unknown,
+      jsonInput: JsonValue,
+      attempt: number,
+      operationId: OperationId,
+      recompute: boolean,
+    ): Promise<unknown> => {
+      const { key, phase, branch, markWaiting } = req;
+      try {
+        await authorizeStep(key, "call", sessionTurnWaitMany.name, { input });
+      } catch (error) {
+        if (error instanceof DeniedError) {
+          lastDeniedStep = { key, attempt };
+          throw error;
+        }
+        throw error;
+      }
+
+      const parsed = sessionTurnWaitMany.input.safeParse(input);
+      if (!parsed.success) {
+        return this.deps.api.call(sessionTurnWaitMany, input as never, { as: principal, operationId });
+      }
+      const { handles, until, timeoutMs } = parsed.data;
+      const resolvedHandles: Array<{ session: string; ref: string; operation: string; turn?: number }> = [];
+      for (const h of handles) {
+        const sessState = this.deps.store.sessionByRefOrId(h.session);
+        if (sessState === undefined || (sessState.ownerRun !== undefined && sessState.ownerRun !== run) || !this.hasAcceptedTrackedSend(sessState.ref, h.operation, h.turn)) {
+          return this.deps.api.call(sessionTurnWaitMany, input as never, { as: principal, operationId });
+        }
+        resolvedHandles.push({ session: h.session, ref: sessState.ref, operation: h.operation, ...(h.turn === undefined ? {} : { turn: h.turn }) });
+      }
+
+      const wakeAt =
+        timeoutMs === undefined
+          ? undefined
+          : endOf(await clockStep(`${key}~now`, { after: req.after === true, recompute }), timeoutMs);
+      const waitSpec: StepWaitSpec = {
+        kind: "session_turns",
+        handles: handles.map((h) => ({ session: h.session, operation: h.operation, ...(h.turn === undefined ? {} : { turn: h.turn }) })),
+        until,
+        ...(wakeAt === undefined ? {} : { wakeAt }),
+      };
+
+      await this.emitStepStarted({
+        run,
+        key,
+        attempt,
+        action: sessionTurnWaitMany.name,
+        input: jsonInput,
+        inputHash: stepInputHash(sessionTurnWaitMany.name, jsonInput),
+        operationId,
+        effect: "read",
+        recovery: "repeat",
+        ...(phase === undefined ? {} : { phase }),
+        ...(branch === undefined ? {} : { branch }),
+        wait: waitSpec,
+      });
+
+      const already = this.evaluateTurnsWait(resolvedHandles, until);
+      if (already !== undefined) {
+        await this.emitStepSettled(run, key, attempt, outcomeToRecord(already, this.deps.api.artifacts));
+        return already;
+      }
+      if (wakeAt !== undefined && wakeAt <= this.clockNow()) {
+        const timed = this.buildTurnsResult(resolvedHandles, true);
+        await this.emitStepSettled(run, key, attempt, outcomeToRecord(timed, this.deps.api.artifacts));
+        return timed;
+      }
+
+      const waitPromise = registerWarmWait(key, markWaiting);
+      this.registerTurnsWait({ run, key, attempt, handles: resolvedHandles, until }, wakeAt);
+      return waitPromise;
+    };
+
+    const handleScriptCall = async (req: CallRequest): Promise<unknown> => {
+      await notes;
+      const { key, phase, branch, request, markWaiting } = req;
+
+      if (phase !== undefined && titles.includes(phase)) {
+        await this.deps.api.emit(StepPhase, { run, key, phase }, { id: recordId(`${run}/step-phase/${key}`) });
+      }
+
+      switch (request.op) {
+        case "agent": {
+          const target = this.deps.actionFor(request.input.harness);
+          if (target === undefined) {
+            const err = new Error(`no agent action is configured for "${this.deps.actionNameOf(request.input.harness)}"`);
+            stepFailed = true;
+            pausedStep ??= { key, attempt: 1, reason: err.message, choices: ["retry", "skip", "cancel"] };
+            throw pausesRun(err);
+          }
+          return executeActionCall(req, target, String(target.name), request.input, {
+            agent: request.input.prompt !== undefined,
+          });
+        }
+
+        case "call":
+          return executeActionCall(req, actionName(request.action), request.action, request.input, {
+            ...(request.reason === undefined ? {} : { reason: request.reason }),
+          });
+
+        case "sleep": {
+          const inputJson = jsonOf({ ms: request.ms });
+          const cached = await resolveCachedOrAmend(req, { key, action: SLEEP_NAME, input: inputJson });
+          if (cached.hit) return cached.promise;
+
+          if (!(await awaitManualBoundary(markWaiting))) return null;
+          const startAt = await clockStep(`${key}~now`, { after: req.after === true, recompute: cached.recompute });
+          const wakeAt = endOf(startAt, request.ms);
+          const attempt = cached.attempt;
+          const operationId = stepOpId(run, key, attempt);
+
+          await this.emitStepStarted({
+            run,
+            key,
+            attempt,
+            action: SLEEP_NAME,
+            input: inputJson,
+            inputHash: stepInputHash(SLEEP_NAME, inputJson),
+            operationId,
+            effect: "read",
+            recovery: "repeat",
+            ...(phase === undefined ? {} : { phase }),
+            ...(branch === undefined ? {} : { branch }),
+            wait: { kind: "timer", wakeAt },
+          });
+
+          if (wakeAt <= this.clockNow()) {
+            await this.emitStepSettled(run, key, attempt, { status: "completed", value: null });
+            return null;
+          }
+          const waitPromise = registerWarmWait(key, markWaiting);
+          this.armTimer(this.slotKey(run, key), wakeAt, () => {
+            void this.settleWait(run, key, attempt, { status: "completed", value: null });
+          });
+          return waitPromise;
+        }
+
+        case "wait": {
+          referenced(request.type, request.version);
+          const asked = jsonOf({ type: request.type, filter: request.filter ?? null });
+          const cached = await resolveCachedOrAmend(req, { key, action: WAIT_NAME, input: asked });
+          if (cached.hit) return cached.promise;
+
+          if (!(await awaitManualBoundary(markWaiting))) return null;
+          try {
+            await authorizeStep(key, "call", RECORDS_READ, { read: true });
+          } catch (error) {
+            if (error instanceof DeniedError) {
+              lastDeniedStep = { key, attempt: cached.attempt };
+              throw error;
+            }
+            throw error;
+          }
+
+          const attempt = cached.attempt;
+          const operationId = stepOpId(run, key, attempt);
+          const since = request.from ?? this.journal().last();
+          const wakeAt =
+            request.timeoutMs === undefined
+              ? undefined
+              : endOf(await clockStep(`${key}~now`, { after: req.after === true, recompute: cached.recompute }), request.timeoutMs);
+
+          const waitSpec: StepWaitSpec = {
+            kind: "record",
+            type: request.type,
+            ...(request.filter === undefined ? {} : { filter: request.filter }),
+            since,
+            ...(wakeAt === undefined ? {} : { wakeAt }),
+          };
+
+          await this.emitStepStarted({
+            run,
+            key,
+            attempt,
+            action: WAIT_NAME,
+            input: asked,
+            inputHash: stepInputHash(WAIT_NAME, asked),
+            operationId,
+            effect: "read",
+            recovery: "repeat",
+            ...(phase === undefined ? {} : { phase }),
+            ...(branch === undefined ? {} : { branch }),
+            wait: waitSpec,
+          });
+
+          const found = this.findMatchingRecord(request.type, request.filter, since);
+          if (found !== undefined) {
+            const val = { data: found.data, at: found.seq };
+            await this.emitStepSettled(run, key, attempt, outcomeToRecord(val, this.deps.api.artifacts));
+            return val;
+          }
+          if (wakeAt !== undefined && wakeAt <= this.clockNow()) {
+            const timed = { timedOut: true as const };
+            await this.emitStepSettled(run, key, attempt, { status: "completed", value: timed });
+            return timed;
+          }
+
+          const waitPromise = registerWarmWait(key, markWaiting);
+          this.registerRecordWait(
+            {
+              run,
+              key,
+              attempt,
+              type: request.type,
+              ...(request.filter === undefined ? {} : { filter: request.filter }),
+              since,
+            },
+            wakeAt,
+          );
+          // Re-check once after registering in case a record landed between StepStarted and register.
+          const raceFound = this.findMatchingRecord(request.type, request.filter, since);
+          if (raceFound !== undefined) {
+            this.removeWaitIndexFor(run, key);
+            this.clearTimer(this.slotKey(run, key));
+            void this.settleWait(run, key, attempt, outcomeToRecord({ data: raceFound.data, at: raceFound.seq }, this.deps.api.artifacts));
+          }
+          return waitPromise;
+        }
+
+        case "ask": {
+          const askedInput = jsonOf({ input: request.question });
+          const cached = await resolveCachedOrAmend(req, { key, action: requestAsk.name, input: askedInput });
+          if (cached.hit) return cached.promise;
+
+          if (!(await awaitManualBoundary(markWaiting))) return null;
+          const attempt = cached.attempt;
+          const operationId = stepOpId(run, key, attempt);
+          const deadline =
+            request.timeoutMs === undefined
+              ? undefined
+              : timestamp(endOf(await clockStep(`${key}~now`, { after: req.after === true, recompute: cached.recompute }), request.timeoutMs));
+
+          let requestId: string;
+          if (cached.adopted?.kind === "request") {
+            requestId = cached.adopted.requestId;
+          } else {
+            const created = await this.deps.api.call(
+              requestAsk,
+              {
+                to: owner,
+                from: { kind: "client", id: `run:${run}` },
+                question: SCRIPT_QUESTION,
+                input: request.question,
+                ...(deadline === undefined ? {} : { deadline }),
+              },
+              { operationId },
+            );
+            requestId = created.id;
+          }
+
+          const waitSpec: StepWaitSpec = { kind: "request", requestId };
+          const resource: StepResource = { kind: "request", id: requestId };
+          await this.emitStepStarted({
+            run,
+            key,
+            attempt,
+            action: requestAsk.name,
+            input: askedInput,
+            inputHash: stepInputHash(requestAsk.name, askedInput),
+            operationId,
+            effect: "record",
+            recovery: "do-not-repeat",
+            ...(phase === undefined ? {} : { phase }),
+            ...(branch === undefined ? {} : { branch }),
+            wait: waitSpec,
+            resource,
+          });
+
+          const reqState = this.deps.store.request(requestId);
+          if (reqState !== undefined && reqState.status !== "open") {
+            await this.settleRequestWait(run, key, attempt, requestId);
+            const settled = this.deps.store.get(run)?.steps.get(key)?.outcome;
+            if (settled !== undefined) return replayOutcome(key, settled);
+          }
+
+          const waitPromise = registerWarmWait(key, markWaiting);
+          this.registerRequestWait({ run, key, attempt, requestId });
+          return waitPromise;
+        }
+
+        case "emit": {
+          const type = emits.get(request.record);
+          if (type === undefined) {
+            throw new Error(`the script may emit only the records it declares in emits: "${request.record}" is not one`);
+          }
+          const parsed = type.schema.safeParse(request.data);
+          if (!parsed.success) {
+            throw new Error(`emit "${type.name}": the data does not pass the record's schema: ${z.prettifyError(parsed.error)}`);
+          }
+          const dataJson = jsonOf(parsed.data ?? null);
+          const cached = await resolveCachedOrAmend(req, { key, action: type.name, input: dataJson });
+          if (cached.hit) return cached.promise;
+
+          if (!(await awaitManualBoundary(markWaiting))) return null;
+          const attempt = cached.attempt;
+          const operationId = stepOpId(run, key, attempt);
+          try {
+            await authorizeStep(key, "emit", type.name);
+          } catch (error) {
+            if (error instanceof DeniedError) {
+              lastDeniedStep = { key, attempt };
+              throw error;
+            }
+            throw error;
+          }
+
+          await this.emitStepStarted({
+            run,
+            key,
+            attempt,
+            action: type.name,
+            input: dataJson,
+            inputHash: stepInputHash(type.name, dataJson),
+            operationId,
+            effect: "record",
+            recovery: "do-not-repeat",
+            ...(phase === undefined ? {} : { phase }),
+            ...(branch === undefined ? {} : { branch }),
+          });
+          // Link emitted record back to `RunRequested` so subscription reentry detection tracks lineage across chains.
+          await this.deps.api.emit(type, parsed.data, {
+            id: recordId(`${run}/emit/${key}`),
+            links: [state.requestedRecordId],
+          });
+          await this.emitStepSettled(run, key, attempt, { status: "completed", value: null });
+          return null;
+        }
+
+        case "read-state": {
+          const inputJson = jsonOf({ plugin: request.plugin });
+          const cached = await resolveCachedOrAmend(req, { key, action: "workflow.read.state", input: inputJson });
+          if (cached.hit) return cached.promise;
+
+          if (!(await awaitManualBoundary(markWaiting))) return null;
+          try {
+            await authorizeStep(key, "call", RECORDS_READ, { read: true });
+          } catch (error) {
+            if (error instanceof DeniedError) {
+              lastDeniedStep = { key, attempt: cached.attempt };
+              throw error;
+            }
+            throw error;
+          }
+
+          const attempt = cached.attempt;
+          const operationId = stepOpId(run, key, attempt);
+          await this.emitStepStarted({
+            run,
+            key,
+            attempt,
+            action: "workflow.read.state",
+            input: inputJson,
+            inputHash: stepInputHash("workflow.read.state", inputJson),
+            operationId,
+            effect: "read",
+            recovery: "repeat",
+            ...(phase === undefined ? {} : { phase }),
+            ...(branch === undefined ? {} : { branch }),
+          });
+          const values: Record<string, unknown> = {};
+          for (const row of this.journal().find({ type: CORE_TYPES.stateChanged, field: "plugin", equals: request.plugin })) {
+            const change = StateChange.safeParse(row.data);
+            if (change.success) values[change.data.name] = change.data.value;
+          }
+          await this.emitStepSettled(run, key, attempt, outcomeToRecord(values, this.deps.api.artifacts));
+          return values;
+        }
+
+        case "read-records": {
+          const versions = request.versions ?? {};
+          for (const [name, version] of Object.entries(versions)) referenced(name, version);
+          const read = await executeActionCall(req, RECORDS_READ, String(RECORDS_READ), request.query, { read: true });
+          return Object.keys(versions).length === 0 ? read : ofVersions(read, versions);
+        }
+
+        case "now": {
+          const cached = await resolveCachedOrAmend(req, { key, action: NOW_ACTION, input: null });
+          if (cached.hit) return cached.promise;
+
+          if (!(await awaitManualBoundary(markWaiting))) return null;
+          const attempt = cached.attempt;
+          const now = this.clockNow();
+          await this.emitStepStarted({
+            run,
+            key,
+            attempt,
+            action: NOW_ACTION,
+            input: null,
+            inputHash: stepInputHash(NOW_ACTION, null),
+            operationId: stepOpId(run, key, attempt),
+            effect: "read",
+            recovery: "repeat",
+            ...(phase === undefined ? {} : { phase }),
+            ...(branch === undefined ? {} : { branch }),
+          });
+          await this.emitStepSettled(run, key, attempt, { status: "completed", value: now });
+          return now;
+        }
+
+        case "random": {
+          const cached = await resolveCachedOrAmend(req, { key, action: RANDOM_ACTION, input: null });
+          if (cached.hit) return cached.promise;
+
+          if (!(await awaitManualBoundary(markWaiting))) return null;
+          const attempt = cached.attempt;
+          const dice = Math.random();
+          await this.emitStepStarted({
+            run,
+            key,
+            attempt,
+            action: RANDOM_ACTION,
+            input: null,
+            inputHash: stepInputHash(RANDOM_ACTION, null),
+            operationId: stepOpId(run, key, attempt),
+            effect: "read",
+            recovery: "repeat",
+            ...(phase === undefined ? {} : { phase }),
+            ...(branch === undefined ? {} : { branch }),
+          });
+          await this.emitStepSettled(run, key, attempt, { status: "completed", value: dice });
+          return dice;
+        }
+
+        case "scope-open": {
+          const deadline =
+            request.deadlineMs === undefined
+              ? undefined
+              : endOf(await clockStep(`scope-now:${request.scope}`, { after: false, recompute: false }), request.deadlineMs);
+          if (request.shield === true) shields.add(request.scope);
+          await this.deps.api.emit(
+            ScopeOpened,
+            {
+              run,
+              scope: request.scope,
+              onExit: request.onExit,
+              ...(deadline === undefined ? {} : { deadline }),
+              ...(request.onDeadline === undefined ? {} : { onDeadline: request.onDeadline }),
+              ...(request.shield === true ? { shield: true } : {}),
+              ...(request.concurrency === undefined ? {} : { concurrency: request.concurrency }),
+            },
+            { id: recordId(`${run}/scope-open/${request.scope}`) },
+          );
+          if (deadline !== undefined) this.armScopeDeadline(run, request.scope, deadline);
+          const cur = this.deps.store.get(run);
+          const known = new Map<string, ScopeOpenAnswer["known"][number]>();
+          for (const settled of cur?.settledBranches.get(request.scope) ?? []) {
+            known.set(settled.key, { key: settled.key, order: settled.order, outcome: settled.outcome });
+          }
+          const closed = cur?.closedScopes.get(request.scope);
+          const answer: ScopeOpenAnswer = {
+            ...(state.requested.concurrency === undefined ? {} : { concurrency: state.requested.concurrency }),
+            ...(deadline === undefined ? {} : { deadline }),
+            known: [...known.values()],
+            ...(closed === undefined ? {} : { closed }),
+          };
+          return answer;
+        }
+
+        case "scope-settled": {
+          const cur = this.deps.store.get(run);
+          const committed = cur?.settledBranches.get(request.scope) ?? [];
+          const before = committed.filter((one) => one.key === request.key).at(-1);
+          const order =
+            before !== undefined && before.outcome === request.outcome
+              ? before.order
+              : committed.reduce((highest, one) => Math.max(highest, one.order + 1), 0);
+          await this.deps.api.emit(
+            ScopeSettled,
+            {
+              run,
+              scope: request.scope,
+              key: request.key,
+              order,
+              outcome: request.outcome,
+              ...(request.error === undefined ? {} : { error: request.error }),
+            },
+            { id: recordId(`${run}/scope-settled/${request.scope}/${request.key}`) },
+          );
+          return { order };
+        }
+
+        case "scope-cancel": {
+          if (stepFailed) return null;
+          const except = [...shields].filter((open) => request.prefixes.some((prefix) => open !== prefix && keyUnder(open, prefix)));
+          await this.stopSteps(run, request.prefixes, except, request.reason);
+          return null;
+        }
+
+        case "scope-snapshot": {
+          const existing = this.deps.store.get(run)?.steps.get(key);
+          if (existing?.outcome?.status === "completed") {
+            return storedStepValue(existing.outcome, this.deps.api.artifacts);
+          }
+          const attempt = (existing?.attempt ?? 0) + 1;
+          await this.emitStepStarted({
+            run,
+            key,
+            attempt,
+            action: "workflow.scope.snapshot",
+            input: null,
+            inputHash: stepInputHash("workflow.scope.snapshot", null),
+            operationId: stepOpId(run, key, attempt),
+            effect: "read",
+            recovery: "repeat",
+          });
+          await this.emitStepSettled(run, key, attempt, { status: "completed", value: [...request.keys] });
+          return [...request.keys];
+        }
+
+        case "scope-deadline":
+          return new Promise((resolve) => {
+            let forget: () => void = () => undefined;
+            const answer = (fired: boolean): void => {
+              forget();
+              deadlines.delete(gone);
+              resolve({ fired });
+            };
+            const gone = (): void => answer(false);
+            deadlines.add(gone);
+            forget = this.scheduleAt(request.at, () => answer(true));
+          });
+
+        case "scope-close": {
+          shields.delete(request.scope);
+          this.clearTimer(`${run}\0scope-deadline\0${request.scope}`);
+          await this.deps.api.emit(
+            ScopeClosed,
+            { run, scope: request.scope, outcome: request.outcome },
+            { id: recordId(`${run}/scope-closed/${request.scope}`) },
+          );
+          const held = this.deps.store.heldResourcesUnder(run, [request.scope], []);
+          for (const session of held.sessions) {
+            await this.deps.api.call(sessionEnd, { session, reason: "the workflow scope ended", workflowCleanup: true }).catch(() => undefined);
+          }
+          for (const mark of held.marks) {
+            await this.deps.api
+              .call(actionName("access.grant.close"), { principal: principalOf("session", mark), reason: "the workflow scope ended" })
+              .catch(() => undefined);
+          }
+          for (const reqId of held.requests) {
+            const r = this.deps.store.request(reqId);
+            if (r !== undefined && r.status === "open") {
+              await this.deps.api.call(requestCancel, { id: r.id, reason: "the workflow scope ended", by: r.to }).catch(() => undefined);
+            }
+          }
+          for (const child of held.children) {
+            await this.deps.cancelTree(child).catch(() => undefined);
+          }
+          return null;
+        }
+      }
+    };
+
+    const ended = await runScript(
+      {
+        call: handleScriptCall,
+        fresh: (key) => fresh.has(key),
+        phase: ({ branch: br, ordinal, phase }) => {
+          if (titles.includes(phase)) {
+            enqueueNote(() =>
+              this.deps.api.emit(
+                PhaseEntered,
+                { run, branch: br, phase },
+                { id: recordId(`${run}/phase-entered/${br === "" ? "script" : br}/${String(ordinal)}`) },
+              ),
+            );
+          }
+        },
+        left: (br) => {
+          enqueueNote(() => this.deps.api.emit(PhaseLeft, { run, branch: br }, { id: recordId(`${run}/phase-left/${br}`) }));
+        },
+        branched: ({ scope, key }) => {
+          enqueueNote(() =>
+            this.deps.api.emit(ScopeBranched, { run, scope, key }, { id: recordId(`${run}/scope-branch/${scope}/${key}`) }),
+          );
+        },
+        log: (text) => {
+          const ord = (noteOrdinals.get("log") ?? 0) + 1;
+          noteOrdinals.set("log", ord);
+          enqueueNote(() => this.deps.api.emit(RunLog, { run, text }, { id: recordId(`${run}/log/${String(ord)}`) }));
+        },
+        onAllWaiting: () => {
+          void this.finalizeAmend(run, false);
+        },
+        onParking: () => {
+          parkingRun = true;
+          // Detach and settle in-memory warm waiters so `runner.ts` does not block waiting for parked promises.
+          for (const [k, waiter] of [...this.warmWaiters]) {
+            if (waiter.run === run) {
+              this.warmWaiters.delete(k);
+              waiter.resolve(null);
+            }
+          }
+          this.releaseManualWaiters(run);
+        },
+        stopped: () => {
+          parkingRun = true;
+          for (const controller of abortMap.values()) controller.abort(new Error("run stopped"));
+          for (const [k, waiter] of [...this.warmWaiters]) {
+            if (waiter.run === run) {
+              this.warmWaiters.delete(k);
+              waiter.resolve(null);
+            }
+          }
+          this.releaseManualWaiters(run);
+        },
+        gone: () => {
+          for (const answer of [...deadlines]) answer();
+          replayOrder.open();
+        },
+        parkAfterMs: this.deps.parkAfterMs ?? DEFAULT_PARK_AFTER_MS,
+      },
+      file,
+      args,
+      run,
+      this.deps.boxFor(state.requested.box),
+    ).finally(() => {
+      replayOrder.open();
+      if (this.inFlightAborts.get(run) === abortMap) this.inFlightAborts.delete(run);
+      return notes.catch(() => undefined);
+    });
+
+    await notes.catch(() => undefined);
+    if (this.closed) return;
+
+    // Clean exit after hybrid parking: stay parked until a wait or manual continue wakes us.
+    if (ended.parked === true) {
+      await this.finalizeAmend(run, false);
+      const afterPark = this.deps.store.get(run);
+      if (afterPark !== undefined && afterPark.finished === undefined && afterPark.paused === undefined && afterPark.manualPause === undefined) {
+        // If all open waits already settled while child was shutting down, wake immediately!
+        if (afterPark.openWaits.size === 0) {
+          this.pendingWakes.add(run);
+        }
+      }
+      return;
+    }
+
+    const latestState = this.deps.store.get(run);
+    if (ended.cancelled === true || latestState === undefined || latestState.finished !== undefined) {
+      await this.finalizeAmend(run, true);
+      return;
+    }
+
+    if (ended.ok) {
+      // Do not emit RunFinished while a manual/deadline pause is standing.
+      if (latestState.manualPause !== undefined) {
+        await this.finalizeAmend(run, false);
+        return;
+      }
+      const outcome = this.deps.outcomeOf(described?.output, ended.result);
+      await this.deps.api.emit(RunFinished, { run, outcome }, { id: recordId(`${run}/finished`) });
+      await this.finalizeAmend(run, true);
+      return;
+    }
+
+    // Script failed or paused on a step error.
+    if (pausedStep !== undefined) {
+      await this.emitPaused(run, pausedStep.reason, pausedStep.key, pausedStep.attempt, pausedStep.choices);
+      await this.finalizeAmend(run, false);
+      return;
+    }
+
+    const unanswered = ASK_ENDINGS.get(ended.errorName ?? "");
+    if (unanswered !== undefined) {
+      await this.emitPaused(run, unanswered, undefined, 0, ["cancel"]);
+      await this.finalizeAmend(run, false);
+      return;
+    }
+
+    const reason = ended.error ?? "the script failed";
+    if (ended.errorName === "Denied" && lastDeniedStep !== undefined) {
+      await this.emitPaused(run, reason, lastDeniedStep.key, lastDeniedStep.attempt, ["retry", "skip", "cancel"]);
+    } else {
+      await this.emitPaused(run, reason, undefined, 0, ["retry", "cancel"]);
+    }
+    await this.finalizeAmend(run, false);
+  }
+
+  private async emitStepReused(
+    run: RunId,
+    from: RunId,
+    key: string,
+    before: StepAttemptState,
+    phase: string | undefined,
+    branch: string | undefined,
+  ): Promise<void> {
+    if (before.outcome === undefined) return;
+    const state = this.deps.store.get(run);
+    const settledSeq = (state?.nextSettledSeq ?? 0) + 1;
+    await this.deps.api.emit(
+      StepReused,
+      {
+        run,
+        key,
+        from,
+        action: before.action,
+        input: before.input,
+        inputHash: before.inputHash,
+        ...(before.effect === undefined ? {} : { effect: before.effect }),
+        ...(before.recovery === undefined ? {} : { recovery: before.recovery }),
+        ...(phase ?? before.phase ? { phase: phase ?? before.phase } : {}),
+        ...(branch ?? before.branch ? { branch: branch ?? before.branch } : {}),
+        settledSeq,
+        outcome: before.outcome,
+        ...(before.resource === undefined ? {} : { resource: before.resource }),
+      },
+      { id: recordId(`${run}/step/${key}/reused`) },
+    );
+  }
+
+  private hasAcceptedTrackedSend(sessionRef: string, operation: string, expectedTurn: number | undefined): boolean {
+    const rows = this.journal().find({ type: recordTypeName("session.input.settled"), field: "operation", equals: operation });
+    const row = rows.findLast((r) => {
+      const data = r.data as { session?: unknown } | null;
+      return data?.session === sessionRef;
+    });
+    if (row === undefined) return false;
+    const data = row.data as {
+      track?: unknown;
+      outcome?: { status?: unknown; receipt?: { turn?: unknown } };
+    } | null;
+    if (data?.track === undefined || data.outcome?.status !== "accepted") return false;
+    if (expectedTurn !== undefined && data.outcome.receipt?.turn !== expectedTurn) return false;
+    return true;
+  }
+}
+
+export type { JsonSchema, RecordId };

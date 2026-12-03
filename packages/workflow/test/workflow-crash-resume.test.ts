@@ -74,9 +74,7 @@ test("Workflow resume: the finished calls are not repeated and the result is com
       () =>
         outcomes.some(
           (record) =>
-            record.type === "niwa.step.outcome" &&
-            // The hold of the grant on a call is a step of its own: it is not the call.
-            !(record.data as { key: string }).key.endsWith("~auth") &&
+            record.type === "workflow.step.settled" &&
             (record.data as { outcome?: { status?: string } }).outcome?.status === "completed",
         ),
       20_000,

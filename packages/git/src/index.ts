@@ -162,17 +162,18 @@ function liveSessionsIn(journal: JournalReader | undefined, dir: string, bootedA
   }
   return [...started].flatMap(([key, id]) => {
     const latest = last.get(key);
-    return latest !== undefined && latest.type !== "session.ended" && latest.at >= bootedAt ? [id] : [];
+    return latest !== undefined && latest.type !== "session.ended" && latest.type !== "session.detached" && latest.at >= bootedAt ? [id] : [];
   });
 }
 
-/** The records of the sessions module that say a session is alive, or that it ended. */
+/** The records of the sessions module that say a session is alive, detached, or ended. */
 const SESSION_LIFE_TYPES = [
   "session.started",
   "session.marked",
   "session.turn-started",
   "session.turn-ended",
   "session.activity",
+  "session.detached",
   "session.ended",
 ] as const;
 

@@ -35,16 +35,19 @@ test("manual pause drains admitted parallel operations and survives restart with
     ]);
 
     gate(home.path, "w1.hold.b").open();
-    const count = (key: string) => seen.filter((row) => row.type === "niwa.step.intent" &&
-      (row.data as { key: string }).key.startsWith(key)).length;
-    await eventually(() => count("manual-pause:") === 1, 10_000, "run reaches the boundary");
+    const settledCount = (key: string) =>
+      seen.filter((row) => row.type === "workflow.step.settled" && (row.data as { key: string }).key === key).length;
+    const startedCount = (key: string) =>
+      seen.filter((row) => row.type === "workflow.step.started" && (row.data as { key: string }).key.startsWith(key)).length;
+    await eventually(() => settledCount("p1.1.niwa.stub.hold#2") === 1, 10_000, "run reaches the boundary");
+    await Bun.sleep(100);
     expect((await owner.call(workflowInspect, { run })).status.manualPause?.state).toBe("requested");
-    expect(count("p1.1.call-2")).toBe(0);
+    expect(startedCount("p1.1.random#1")).toBe(0);
 
     gate(home.path, "w1.hold.a").open();
     expect((await owner.call(workflowWait, { run, timeoutMs: 5_000 })).manualPause).toEqual({ id: pause!, state: "paused" });
-    expect(count("p1.0.call-2")).toBe(0);
-    expect(count("p1.1.call-2")).toBe(0);
+    expect(startedCount("p1.0.now#1")).toBe(0);
+    expect(startedCount("p1.1.random#1")).toBe(0);
 
     await host.kill();
     await owner.close().catch(() => {});
@@ -58,7 +61,8 @@ test("manual pause drains admitted parallel operations and survives restart with
 
     expect((await again.call(workflowWait, { run, timeoutMs: 10_000 })).outcome?.status).toBe("done");
     expect(["a", "b"].map((name) => counter(home.path, `w1.hold.${name}`).count())).toEqual([1, 1]);
-    expect(count("manual-pause:")).toBe(1);
+    expect(startedCount("p1.0.now#1")).toBe(1);
+    expect(startedCount("p1.1.random#1")).toBe(1);
   } finally {
     await observed?.stop();
     await client?.close().catch(() => {});
@@ -81,8 +85,9 @@ test("an answered question stays recorded while its workflow is manually paused"
     await writeFile(file, `export default workflow({ output: z.boolean() }, async () => await ask.confirm("Go on?"));`);
     const { run } = await owner.call(workflowStart, { file });
     await eventually(
-      () => seen.some((row) => row.type === "niwa.invocation.state" &&
-        (row.data as { state: string }).state === "waiting"),
+      () => seen.some((row) => row.type === "workflow.step.started" &&
+        (row.data as { run?: string; wait?: { kind?: string } }).run === run &&
+        (row.data as { wait?: { kind?: string } }).wait?.kind === "request"),
       15_000,
       "the run should park on its question",
     );
@@ -93,11 +98,13 @@ test("an answered question stays recorded while its workflow is manually paused"
 
     await owner.call(requestAnswer, { id: asked.id, answer: { ids: ["yes"] } });
     await eventually(
-      () => seen.some((row) => row.type === "niwa.step.intent" &&
-        (row.data as { key: string }).key.startsWith("manual-pause:")),
+      () => seen.some((row) => row.type === "workflow.step.settled" &&
+        (row.data as { run?: string; key?: string }).run === run &&
+        (row.data as { key: string }).key.startsWith("ask.confirm#")),
       10_000,
-      "the answer should wake the invocation, which should stop at the pause boundary",
+      "the answer should wake the run, which should stop at the pause boundary",
     );
+    await Bun.sleep(100);
     expect(seen.some((row) => row.type === "workflow.run.finished")).toBe(false);
     expect((await owner.call(workflowInspect, { run })).status.requests).toEqual([]);
 

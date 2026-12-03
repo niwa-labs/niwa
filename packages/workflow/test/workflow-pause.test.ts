@@ -15,64 +15,40 @@ import { expect, test } from "bun:test";
 import { fileURLToPath } from "node:url";
 
 import type { ActionName, StoredRecord } from "@niwa-labs/core";
-import { REQUEST_OPEN } from "@niwa-labs/requests/records";
 import { counter, eventually, spawnHost, tempHome, watch, connectAsOwner } from "@niwa-labs/testing";
 import { z } from "zod";
 
 
 const HOST_SCRIPT = fileURLToPath(new URL("./fixtures/revision-host.ts", import.meta.url));
 const SCRIPT = fileURLToPath(new URL("./fixtures/revision-script.js", import.meta.url));
-const RESOLVE = "niwa.invocation.resolve" as ActionName;
+const RESUME = "workflow.resume" as ActionName;
+const RUNS = "workflow.runs" as ActionName;
+const WAIT = "workflow.wait" as ActionName;
 
 /** What the workflow actions answer. */
 const RunOutput = z.object({ run: z.string(), finished: z.boolean() });
 
-/** The list of what waits: the open requests and the invocations paused for a decision. */
-const Listed = z.object({ requests: z.array(z.record(z.string(), z.unknown())) });
-
-/** The state of an invocation, as the journal holds it. */
-const InvocationState = z.object({
-  invocation: z.string(),
-  state: z.string(),
-  reason: z.string().optional(),
-  choices: z.array(z.string()).optional(),
+const PausedRecord = z.object({
+  run: z.string(),
+  reason: z.string(),
   key: z.string().optional(),
+  attempt: z.number().optional(),
+  choices: z.array(z.string()).optional(),
 });
-
-/** The states of the invocations, in the order they happened. */
-function statesOf(seen: StoredRecord[]): Array<z.infer<typeof InvocationState>> {
-  const states: Array<z.infer<typeof InvocationState>> = [];
-  for (const record of seen) {
-    if (record.type !== "niwa.invocation.state") continue;
-    const parsed = InvocationState.safeParse(record.data);
-    if (parsed.success) states.push(parsed.data);
-  }
-  return states;
-}
-
-/** The last state of an invocation. */
-function lastStateOf(
-  seen: StoredRecord[],
-  invocation: string,
-): z.infer<typeof InvocationState> | undefined {
-  let last: z.infer<typeof InvocationState> | undefined;
-  for (const state of statesOf(seen)) {
-    if (state.invocation === invocation) last = state;
-  }
-  return last;
-}
-
-/** The paused invocations on the owner's list of what waits. */
-function pausedEntries(listed: z.infer<typeof Listed>): Array<Record<string, unknown>> {
-  return listed.requests.filter((entry) => entry.kind === "paused");
-}
 
 /** The records of one type, as the observer saw them. */
 function ofType(seen: StoredRecord[], type: string): StoredRecord[] {
   return seen.filter((record) => record.type === type);
 }
 
-test("rq-4: a failed call pauses the run, and the pause is a request the owner answers", async () => {
+function pausesOf(seen: StoredRecord[], run: string): Array<z.infer<typeof PausedRecord>> {
+  return ofType(seen, "workflow.run.paused").flatMap((record) => {
+    const parsed = PausedRecord.safeParse(record.data);
+    return parsed.success && parsed.data.run === run ? [parsed.data] : [];
+  });
+}
+
+test("rq-4: a failed call pauses the run, and the owner answers the pause", async () => {
   const home = await tempHome();
   const homePath = home.path;
   let host: ReturnType<typeof spawnHost> | undefined;
@@ -91,11 +67,11 @@ test("rq-4: a failed call pauses the run, and the pause is a request the owner a
     );
 
     await eventually(
-      () => statesOf(seen).some((state) => state.state === "paused"),
+      () => pausesOf(seen, started.run).length > 0,
       20_000,
       "the run should have paused",
     );
-    const pause = statesOf(seen).find((state) => state.state === "paused");
+    const pause = pausesOf(seen, started.run)[0];
     if (pause === undefined) throw new Error("the run did not pause");
 
     // The pause offers the choices of the core.
@@ -105,19 +81,18 @@ test("rq-4: a failed call pauses the run, and the pause is a request the owner a
     // The first call finished; the second failed.
     expect(counter(homePath, "revision.agent").count()).toBe(2);
 
-    // The run says it paused, and it is the run that was started.
-    const runPaused = ofType(seen, "workflow.run.paused")[0];
-    expect((runPaused?.data as { run?: string }).run).toBe(started.run);
-
-    // 2. The pause is on the owner's list of open requests, and it is the only thing there.
-    const listed = Listed.parse(await client.call(REQUEST_OPEN, {}));
-    const paused = pausedEntries(listed);
-    expect(paused).toHaveLength(1);
-    expect(paused[0]?.invocation).toBe(pause.invocation);
-    expect(paused[0]?.choices).toEqual(["retry", "skip", "cancel"]);
+    // 2. The pause is on the owner's list of paused runs, and wait reports its choices.
+    const pausedStatus = (await client.call(WAIT, { run: started.run, timeoutMs: 200 } as never)) as {
+      state: string;
+      choices?: string[];
+    };
+    expect(pausedStatus.state).toBe("paused");
+    expect(pausedStatus.choices).toEqual(["retry", "skip", "cancel"]);
+    const pausedRuns = ((await client.call(RUNS, { state: "paused" } as never)) as { entries: Array<{ run: string }> }).entries;
+    expect(pausedRuns.map((entry) => entry.run)).toEqual([started.run]);
 
     // 3. The owner answers "skip": the run goes on without the failed call.
-    await client.call(RESOLVE, { invocation: pause.invocation, choice: "skip" });
+    await client.call(RESUME, { run: started.run, choice: "skip" } as never);
 
     await eventually(
       () => ofType(seen, "workflow.run.finished").length > 0,
@@ -131,18 +106,15 @@ test("rq-4: a failed call pauses the run, and the pause is a request the owner a
       first: { answer: "answered: Study the core." },
       second: null,
     });
-
-    // The invocation ends as done after its handler returns, so its state follows the record of
-    // the finished run. The test waits for that state instead of reading it at once.
-    await eventually(
-      () => lastStateOf(seen, pause.invocation)?.state === "done",
-      20_000,
-      "the invocation should have ended as done after the skip",
-    );
+    expect(ofType(seen, "workflow.step.resolved")[0]?.data).toMatchObject({
+      run: started.run,
+      key: "label:work:second",
+      choice: "skip",
+    });
 
     // The failed call was not made again, and the run is not paused any more.
     expect(counter(homePath, "revision.agent").count()).toBe(2);
-    expect(pausedEntries(Listed.parse(await client.call(REQUEST_OPEN, {})))).toHaveLength(0);
+    expect(((await client.call(RUNS, { state: "paused" } as never)) as { entries: unknown[] }).entries).toHaveLength(0);
 
     await client.close().catch(() => {});
   } finally {
@@ -166,30 +138,32 @@ test("rq-4: the owner cancels the paused run, and it ends there", async () => {
     const seen = observed.seen;
 
     // The script runs and pauses on the call that failed.
-    await client.call("workflow.start" as never, { file: SCRIPT } as never);
+    const started = RunOutput.parse(
+      await client.call("workflow.start" as never, { file: SCRIPT } as never),
+    );
     await eventually(
-      () => statesOf(seen).some((state) => state.state === "paused"),
+      () => pausesOf(seen, started.run).length > 0,
       20_000,
       "the run should have paused",
     );
-    const pause = statesOf(seen).find((state) => state.state === "paused");
-    if (pause === undefined) throw new Error("the run did not pause");
     expect(counter(homePath, "revision.agent").count()).toBe(2);
 
     // The owner answers "cancel": the run ends, and the failed call is never made.
-    await client.call(RESOLVE, { invocation: pause.invocation, choice: "cancel" });
+    await client.call(RESUME, { run: started.run, choice: "cancel" } as never);
 
     await eventually(
-      () => lastStateOf(seen, pause.invocation)?.state === "done",
+      () => ofType(seen, "workflow.run.finished").length > 0,
       20_000,
       "the run should have ended after the cancel",
     );
-    expect(lastStateOf(seen, pause.invocation)?.reason).toBe("cancelled");
-    expect(ofType(seen, "workflow.run.finished")).toHaveLength(0);
+    expect(ofType(seen, "workflow.run.finished")[0]?.data).toMatchObject({
+      run: started.run,
+      outcome: { status: "cancelled" },
+    });
     expect(counter(homePath, "revision.agent").count()).toBe(2);
 
-    // The pause is not on the list of what waits any more.
-    expect(pausedEntries(Listed.parse(await client.call(REQUEST_OPEN, {})))).toHaveLength(0);
+    // The pause is not on the list of paused runs any more.
+    expect(((await client.call(RUNS, { state: "paused" } as never)) as { entries: unknown[] }).entries).toHaveLength(0);
 
     await client.close().catch(() => {});
   } finally {

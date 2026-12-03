@@ -82,7 +82,14 @@ export const ResumeInput = RunInput.extend({
   /** Started again from the top, run the steps from this one on instead of taking them from the earlier start. */
   from: From.optional(),
 });
-export const ReviseInput = z.object({ run: z.string(), file: z.string(), from: From.optional() });
+export const ReviseInput = z.object({
+  run: z.string(),
+  file: z.string().optional(),
+  id: IdText.optional(),
+  version: WorkflowVersion.optional(),
+  latest: z.boolean().optional(),
+  from: From.optional(),
+});
 
 export const RunOutput = z.object({ run: RunId, finished: z.boolean() });
 
@@ -155,9 +162,9 @@ export const GuideOutput = z.object({
   actions: z.array(z.object({ name: z.string(), description: z.string(), input: z.string() })),
 });
 
-export const ReviseOutput = RunOutput.extend({ revision: Revision });
+export const ReviseOutput = RunOutput.extend({ superseded: RunId, revision: Revision });
 
-export const ResumeOutput = RunOutput.extend({ revision: Revision.optional() });
+export const ResumeOutput = RunOutput.extend({ superseded: RunId.optional(), revision: Revision.optional() });
 
 export const workflowStart = actionRef("workflow.start", {
   description:

@@ -7,7 +7,6 @@ export const WorkflowCause = z.enum([
 ]);
 
 const UncertainEffect = z.object({
-  execution: z.string(),
   key: z.string(),
   action: z.string(),
   operation: z.string(),
@@ -16,7 +15,6 @@ const UncertainEffect = z.object({
 });
 
 export const WorkflowDiagnosis = z.object({
-  execution: z.string(),
   invocation: z.string().optional(),
   cause: WorkflowCause,
   reason: z.string().optional(),

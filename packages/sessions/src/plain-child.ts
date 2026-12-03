@@ -9,12 +9,11 @@ import { SessionMarked, SessionStarted } from "./records.ts";
 const RUN_REQUESTED = recordTypeName("workflow.run.requested");
 const Isolation = z.object({
   run: z.string(),
-  execution: z.string().optional(),
   box: z.boolean().optional(),
   parent: z.object({ run: z.string() }).optional(),
 });
 
-/** A plain child needs a real plain workflow execution and plain execution ancestors. */
+/** A plain child needs a real plain workflow run and plain run ancestors. */
 export function plainWorkflow(journal: JournalReader, principal: Principal): boolean {
   if (principal.kind !== "run") return false;
   let grant = birthGrant(journal, principal);
@@ -28,16 +27,14 @@ export function plainWorkflow(journal: JournalReader, principal: Principal): boo
     if (principal.kind === "run" ? request === undefined || Isolation.parse(request.data).box === true :
       !plainSession(journal, principal.id)) return false;
 
-    // The original request keeps the host-attributed caller across revisions, including
-    // starts by an unlimited caller whose grant has no parent link.
     const run = runIdOfPrincipal(principal.id);
     const origin = request === undefined || principal.id === run ? request : runRequest(journal, run);
     const namedParent = origin === undefined ? undefined : Isolation.parse(origin.data).parent;
     if (origin !== undefined && namedParent !== undefined) {
       const cause = origin.cause === null ? undefined : journal.get(origin.cause);
       const parentRun = cause === undefined ? undefined : isolationOf(cause);
-      if (parentRun?.run !== namedParent.run) return false;
-      principal = principalOf("run", parentRun.execution ?? parentRun.run);
+      if (parentRun !== undefined ? parentRun.run !== namedParent.run : runRequest(journal, namedParent.run) === undefined) return false;
+      principal = principalOf("run", namedParent.run);
       grant = birthGrant(journal, principal);
       continue;
     }
@@ -69,16 +66,17 @@ function birthGrant(journal: JournalReader, principal: Principal): StoredRecord 
     .find((row) => row.actor.kind === "host" && isGrantOf(row, principal));
 }
 
-function runRequest(journal: JournalReader, execution: string): StoredRecord | undefined {
-  const run = runIdOfPrincipal(execution);
+function runRequest(journal: JournalReader, principalId: string): StoredRecord | undefined {
+  const run = runIdOfPrincipal(principalId);
   return journal.find({ type: RUN_REQUESTED, field: "run", equals: run }).findLast((row) => {
     const info = isolationOf(row);
-    return info !== undefined && (info.execution ?? run) === execution;
+    return info !== undefined && info.run === run;
   });
 }
 
 function isolationOf(row: StoredRecord): z.output<typeof Isolation> | undefined {
-  const trusted = row.actor.issuedBy === "workflow" ||
+  const trusted = row.actor.kind === "host" ||
+    row.actor.issuedBy === "workflow" ||
     (row.actor.kind === "handler" && row.actor.handler.startsWith("workflow/"));
   if (row.type !== RUN_REQUESTED || !trusted) return undefined;
   const parsed = Isolation.safeParse(row.data);

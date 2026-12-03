@@ -6,6 +6,9 @@ export function runSummary(entry: RunEntry): string {
   if (entry.state === "finished") {
     if (entry.about.startsWith("failed: ")) return "Ошибка · " + entry.about.slice(8);
     if (entry.about === "cancelled") return "Остановлен";
+    if (entry.about === "superseded") return "Заменён ревизией";
+    if (entry.about.startsWith("superseded: ")) return "Заменён ревизией · " + entry.about.slice(12);
+    if (entry.about.startsWith("superseded by ")) return "Заменён ревизией · " + entry.about.slice(14);
     return "Выполнен";
   }
   if (entry.requests) return "Ждёт ответа";

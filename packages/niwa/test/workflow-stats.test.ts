@@ -184,7 +184,11 @@ test("a question to the owner and a sleep are human and timer time, and the run 
     await eventually(async () => (await asked()) !== undefined, 10_000, "the owner should be asked");
     await clock.advance(5_000);
     await owner.call(requestAnswer, { id: RequestCreated.schema.parse((await asked())?.data).id, answer: { ids: ["yes"] } });
-    await eventually(async () => (await host.records.read()).some((row) => row.type === "timer.sleep.requested"), 10_000, "the run should sleep");
+    await eventually(
+      async () => (await host.records.read()).some((row) => row.type === "workflow.step.started" && (row.data as { action?: string }).action === "workflow.script.sleep"),
+      10_000,
+      "the run should sleep",
+    );
     await clock.advance(60_000);
     await settled(host, run, "finished");
   } finally {

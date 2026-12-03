@@ -17,7 +17,7 @@ import { SessionRefSchema } from "./identity.ts";
 import type { NiwaSessionId, SessionRef } from "./identity.ts";
 import { LIFE_TYPES, lifeOf } from "./life.ts";
 import type { LifeState } from "./life.ts";
-import { SessionActivity, SessionBelongs, SessionMcpStatus, SessionModel, SessionStarted, SessionTurnEnded } from "./records.ts";
+import { SessionActivity, SessionBelongs, SessionMcpStatus, SessionModel, SessionStarted, SessionTransferred, SessionTurnEnded } from "./records.ts";
 import type { BelongingSource } from "./records.ts";
 
 /** What niwa knows about one session. Every field but the pointer may be absent. */
@@ -114,6 +114,13 @@ export class SessionCatalog {
       if (record.type === SessionStarted.name) {
         const started = SessionStarted.schema.safeParse(record.data);
         if (started.success && (!starts.has(ref) || started.data.recovered !== undefined)) starts.set(ref, { ...started.data, at: record.at });
+      }
+      if (record.type === SessionTransferred.name) {
+        const transferred = SessionTransferred.schema.safeParse(record.data);
+        const existing = starts.get(ref);
+        if (transferred.success && existing !== undefined && existing.recovered === undefined) {
+          starts.set(ref, { ...existing, run: transferred.data.toRun });
+        }
       }
       if (record.type === SessionActivity.name) activity.set(ref, record.at);
       if (record.type === SessionModel.name) {

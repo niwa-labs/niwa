@@ -71,12 +71,10 @@ const finished = async (host: Host): Promise<StoredRecord[]> => ofType(await rec
 
 /** How many runs wait for a record now. */
 async function waiting(host: Host): Promise<number> {
-  const latest = new Map<string, string>();
-  for (const row of ofType(await recordsOf(host), "niwa.invocation.state")) {
-    const data = row.data as { invocation: string; state: string };
-    if (data.invocation.startsWith("inv:workflow/workflow.run.requested")) latest.set(data.invocation, data.state);
-  }
-  return [...latest.values()].filter((state) => state === "waiting").length;
+  const { entries } = (await host.call(actionName("workflow.runs"), {})) as {
+    entries: Array<{ state: string; waiting?: string }>;
+  };
+  return entries.filter((entry) => entry.state === "running" && entry.waiting !== undefined).length;
 }
 
 const FOREVER = [
@@ -112,15 +110,19 @@ test("a run is cancelled, resumed and revised by whoever started it and by the o
   await expect(other.call(REVISE, { run, file })).rejects.toThrow(NOT_YOURS);
   expect(await finished(host)).toHaveLength(0);
 
-  // The ones who may act get as far as the run itself: it is still going, so it is not started again.
-  await expect(starter.call(RESUME, { run })).rejects.toThrow("still going");
-  await expect(owner.call(REVISE, { run, file })).rejects.toThrow("still going");
+  // The ones who may act can resume, revise (which supersedes into a new run), and cancel.
+  await expect(starter.call(RESUME, { run })).resolves.toMatchObject({ run, finished: false });
+  const revised = (await owner.call(REVISE, { run, file })) as { run: string; superseded: string };
+  expect(revised.superseded).toBe(run);
+  expect(revised.run).not.toBe(run);
+  await eventually(async () => (await waiting(host)) === 1, 20_000);
 
-  await owner.call(CANCEL, { run });
+  await owner.call(CANCEL, { run: revised.run });
+  expect(ofType(await recordsOf(host), "workflow.run.superseded")).toHaveLength(1);
   expect(await finished(host)).toHaveLength(1);
 
   const second = (await starter.call(START, { file })) as { run: string };
-  await eventually(async () => (await waiting(host)) === 2, 20_000);
+  await eventually(async () => (await waiting(host)) === 1, 20_000);
   await starter.call(CANCEL, { run: second.run });
   expect(await finished(host)).toHaveLength(2);
 }, 30_000);

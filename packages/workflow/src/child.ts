@@ -18,6 +18,9 @@
 //        bun child.ts describe <script url>
 
 import { AsyncLocalStorage } from "node:async_hooks";
+import { readFileSync, realpathSync } from "node:fs";
+import { dirname, relative } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { z } from "zod";
 
@@ -33,11 +36,13 @@ import { choiceQuestion, confirmQuestion, formQuestion, multiQuestion, textQuest
 import type { AskOption } from "./ask.ts";
 import { AGENT_REQUEST_FIELDS, PROTOCOL_PREFIX, WorkflowPhases, durationMs } from "./language.ts";
 import type { AgentOptions, ScriptRequest } from "./language.ts";
+import { currentWorkflowSite, formatStepKey, installWorkflowSiteHelpers, transformWorkflowSource, withWorkflowSite } from "./lowering.ts";
+import { closureOf, isCode } from "./registry.ts";
 
 const [mode, scriptUrl, argsJson] = process.argv.slice(2);
 
 let calls = 0;
-let outside = 0;
+const siteCounts = new Map<string, number>();
 const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; branch?: Branch | undefined; parked?: boolean; clock?: boolean }>();
 
 /**
@@ -125,7 +130,7 @@ function inBranch<T>(group: string, name: string, body: () => T | Promise<T>): P
   return BRANCH.run(branch, async () => {
     if (phase !== undefined) say({ kind: "phase", branch: path, ordinal: 0, phase });
     try {
-      return await body();
+      return await withWorkflowSite(undefined, () => body());
     } finally {
       // A stage that ran a call leaves the stages after it after a change.
       if (branch.diverged) diverge(parent);
@@ -165,18 +170,15 @@ const labels = new Set<string>();
  * that answers before another one does not take its place.
  */
 function keyOf(label: string | undefined): string {
+  const branch = BRANCH.getStore();
   if (label !== undefined) {
     if (label.includes("~")) throw new Error(`the label "${label}" holds "~", which is kept for the steps of a call`);
     if (labels.has(label)) throw new Error(`the label "${label}" is used twice in this run: a label names one call`);
     labels.add(label);
     // In a scope the key of a labeled call starts with the path of its branch, so a cancel of the branch holds it.
-    const inScope = BRANCH.getStore();
-    return inScope !== undefined && inScope.path.includes("@") ? `${inScope.path}.label:${label}` : `label:${label}`;
+    return branch !== undefined && branch.path.includes("@") ? `${branch.path}.label:${label}` : `label:${label}`;
   }
-  const branch = BRANCH.getStore();
-  if (branch === undefined) return `call-${String(++outside)}`;
-  branch.ordinal += 1;
-  return `${branch.path}.call-${String(branch.ordinal)}`;
+  return formatStepKey(branch?.path, undefined, currentWorkflowSite(), siteCounts);
 }
 
 const globals = globalThis as Record<string, unknown>;
@@ -214,7 +216,15 @@ function request(body: ScriptRequest, label: string | undefined): Promise<unknow
   return new Promise((resolve, reject) => {
     pending.set(ordinal, { resolve, reject, branch });
     holdWhileNeeded();
-    say({ kind: "call", ordinal, key, ...(phase === undefined ? {} : { phase }), ...(after ? { after: true } : {}), request: body });
+    say({
+      kind: "call",
+      ordinal,
+      key,
+      ...(branch === undefined ? {} : { branch: branch.path }),
+      ...(phase === undefined ? {} : { phase }),
+      ...(after ? { after: true } : {}),
+      request: body,
+    });
   }).finally(() => inflightLabels.delete(key));
 }
 
@@ -312,48 +322,56 @@ async function openSession(options: AgentOptions): Promise<ScriptSession> {
     return next;
   };
   const askTurn = (prompt: SessionPrompt, opts: { schema?: z.ZodType; label?: string } = {}) => {
+    const turnSite = currentWorkflowSite();
     // A harness has one conversation. Order concurrent calls into it.
-    return order(async () => {
-      const schema = opts.schema ?? z.object({ answer: z.string() });
-      const content = typeof prompt === "string" ? promptFromText(prompt) : prompt;
-      const output = await callOf("session.ask", { session: id, prompt: content, schema: answerSchema(schema) }, opts) as { value: unknown };
-      return schema.parseAsync(output.value);
-    });
+    return order(() =>
+      withWorkflowSite(turnSite, async () => {
+        const schema = opts.schema ?? z.object({ answer: z.string() });
+        const content = typeof prompt === "string" ? promptFromText(prompt) : prompt;
+        const output = await callOf("session.ask", { session: id, prompt: content, schema: answerSchema(schema) }, opts) as { value: unknown };
+        return schema.parseAsync(output.value);
+      }),
+    );
   };
-  const sendTurn = (prompt: SessionPrompt, opts: CallOptions & { schema?: z.ZodType; effects?: readonly ScriptRetryEffect[] } = {}) => order(async () => {
-    const schema = opts.schema;
-    const message = typeof prompt === "string" ? prompt : prompt.sections.map((part) => part.text).join("\n\n");
-    const { handle } = sessionTurnSend.output.parse(await callOf(sessionTurnSend.name, {
-      session: id,
-      message,
-      ...(opts.effects === undefined ? {} : { effects: opts.effects }),
-      ...(schema === undefined ? {} : { schema: answerSchema(schema) }),
-    }, opts));
-    const answer = {
-      ...handle,
-      async wait(options: CallOptions & { timeout?: Duration } = {}) {
-        const result = sessionTurnWait.output.parse(await callOf(sessionTurnWait.name, {
+  const sendTurn = (prompt: SessionPrompt, opts: CallOptions & { schema?: z.ZodType; effects?: readonly ScriptRetryEffect[] } = {}) => {
+    const turnSite = currentWorkflowSite();
+    return order(() =>
+      withWorkflowSite(turnSite, async () => {
+        const schema = opts.schema;
+        const message = typeof prompt === "string" ? prompt : prompt.sections.map((part) => part.text).join("\n\n");
+        const { handle } = sessionTurnSend.output.parse(await callOf(sessionTurnSend.name, {
+          session: id,
+          message,
+          ...(opts.effects === undefined ? {} : { effects: opts.effects }),
+          ...(schema === undefined ? {} : { schema: answerSchema(schema) }),
+        }, opts));
+        const answer = {
           ...handle,
-          ...(options.timeout === undefined ? {} : { timeoutMs: durationMs(options.timeout) }),
-        }, options));
-        if (result.status === "completed") return (schema ?? z.string()).parseAsync(result.value);
-        const turn = handle.turn === undefined ? "session message" : `session turn ${handle.turn}`;
-        if (result.status === "timed-out") {
-          const error = new Error(`waiting for ${turn} timed out`);
-          error.name = "SessionTurnTimedOut";
-          throw error;
-        }
-        if (result.status === "ended") {
-          const diagnostic = result.diagnostic === undefined ? "" : ` (${result.diagnostic})`;
-          throw new Error(`${turn}: ${result.how}${diagnostic}`);
-        }
-        throw new Error(`${turn}: ${result.status}`);
-      },
-    };
-    // The schema of the answer is what `wait` and a group wait parse the value with: it stays off the wire.
-    turnSchemas.set(answer, schema ?? z.string());
-    return answer;
-  });
+          async wait(options: CallOptions & { timeout?: Duration } = {}) {
+            const result = sessionTurnWait.output.parse(await callOf(sessionTurnWait.name, {
+              ...handle,
+              ...(options.timeout === undefined ? {} : { timeoutMs: durationMs(options.timeout) }),
+            }, options));
+            if (result.status === "completed") return (schema ?? z.string()).parseAsync(result.value);
+            const turn = handle.turn === undefined ? "session message" : `session turn ${handle.turn}`;
+            if (result.status === "timed-out") {
+              const error = new Error(`waiting for ${turn} timed out`);
+              error.name = "SessionTurnTimedOut";
+              throw error;
+            }
+            if (result.status === "ended") {
+              const diagnostic = result.diagnostic === undefined ? "" : ` (${result.diagnostic})`;
+              throw new Error(`${turn}: ${result.how}${diagnostic}`);
+            }
+            throw new Error(`${turn}: ${result.status}`);
+          },
+        };
+        // The schema of the answer is what `wait` and a group wait parse the value with: it stays off the wire.
+        turnSchemas.set(answer, schema ?? z.string());
+        return answer;
+      }),
+    );
+  };
   return {
     id,
     ref: started.ref,
@@ -362,36 +380,47 @@ async function openSession(options: AgentOptions): Promise<ScriptSession> {
     ask: askTurn as ScriptSession["ask"],
     send: sendTurn as ScriptSession["send"],
     end(opts) {
-      const close = async () => {
-        await callOf("session.end", { session: id, reason: "workflow session ended" }, opts);
-      };
+      const endSite = currentWorkflowSite();
+      const close = () =>
+        withWorkflowSite(endSite, async () => {
+          await callOf("session.end", { session: id, reason: "workflow session ended" }, opts);
+        });
       return ending ??= previous.then(close, close);
     },
   };
 }
 
 globals.session = (options: AgentOptions) => {
+  const sessionSite = currentWorkflowSite();
   let opened: Promise<ScriptSession> | undefined;
   let ended = false;
   const open = () => {
     if (ended) throw new Error("this workflow session has ended");
-    return opened ??= openSession(options);
+    return opened ??= withWorkflowSite(sessionSite, () => openSession(options));
   };
   return {
     // Awaiting a session opens it when the script needs its address before its first turn.
     then: (resolve: (session: ScriptSession) => unknown, reject: (error: unknown) => unknown) =>
       Promise.resolve().then(open).then(resolve, reject),
     ask: async (prompt: SessionPrompt, opts?: { label?: string; schema?: z.ZodType }) => {
+      const turnSite = currentWorkflowSite();
       const session = await open();
-      return opts?.schema === undefined ? session.ask(prompt, opts) : session.ask(prompt, { ...opts, schema: opts.schema });
+      return withWorkflowSite(turnSite, () =>
+        opts?.schema === undefined ? session.ask(prompt, opts) : session.ask(prompt, { ...opts, schema: opts.schema }),
+      );
     },
     send: async (prompt: SessionPrompt, opts?: CallOptions & { schema?: z.ZodType; effects?: readonly ScriptRetryEffect[] }) => {
+      const turnSite = currentWorkflowSite();
       const session = await open();
-      return opts === undefined ? session.send(prompt) : session.send(prompt, opts);
+      return withWorkflowSite(turnSite, () => (opts === undefined ? session.send(prompt) : session.send(prompt, opts)));
     },
     end: async (opts?: CallOptions) => {
+      const endSite = currentWorkflowSite();
       ended = true;
-      if (opened !== undefined) await (await opened).end(opts);
+      if (opened !== undefined) {
+        const session = await opened;
+        await withWorkflowSite(endSite, () => session.end(opts));
+      }
     },
   };
 };
@@ -484,7 +513,7 @@ function group(path: readonly string[]): unknown {
     return callOf(path.join("."), input, opts);
   };
   return new Proxy(target, {
-    get: (_target, name) => (typeof name === "symbol" || name === "then" ? undefined : group([...path, name])),
+    get: (_target, name) => (typeof name === "symbol" || name === "then" || name === "toJSON" ? undefined : group([...path, name])),
   });
 }
 globals.niwa = group([]);
@@ -835,7 +864,7 @@ function inGroup<T>(group: Group, path: string, member: Member | undefined, body
   return BRANCH.run(branch, async () => {
     if (own && phase !== undefined) say({ kind: "phase", branch: path, ordinal: 0, phase });
     try {
-      return await body();
+      return await withWorkflowSite(undefined, () => body());
     } finally {
       await closeStreams(branch.streams);
       if (branch.diverged) group.diverged = true;
@@ -1324,8 +1353,56 @@ globals.workflow = (declaration: Declared["declaration"], run: Declared["run"]):
 const isDeclared = (value: unknown): value is Declared =>
   typeof value === "object" && value !== null && (value as { niwaWorkflow?: unknown }).niwaWorkflow === true;
 
+function loaderFor(filename: string): "ts" | "tsx" | "js" | "jsx" {
+  if (/\.tsx$/i.test(filename)) return "tsx";
+  if (/\.jsx$/i.test(filename)) return "jsx";
+  if (/\.[cm]?js$/i.test(filename)) return "js";
+  return "ts";
+}
+
+function installLoweringPlugin(entryUrl: string): void {
+  installWorkflowSiteHelpers(globals);
+  let entryPath: string;
+  try {
+    entryPath = fileURLToPath(entryUrl);
+  } catch {
+    return;
+  }
+  const closure = closureOf(entryPath);
+  if (closure === undefined) return;
+  const entryDir = dirname(closure.entry);
+  const targets = new Map<string, { prefix?: string; loader: "ts" | "tsx" | "js" | "jsx" }>();
+  for (const file of closure.files.keys()) {
+    if (!isCode(file)) continue;
+    const prefix = file === closure.entry ? undefined : relative(entryDir, file);
+    const meta = { ...(prefix === undefined ? {} : { prefix }), loader: loaderFor(file) };
+    targets.set(file, meta);
+    try {
+      const real = realpathSync(file);
+      if (real !== file) targets.set(real, meta);
+    } catch {
+      // keep logical path
+    }
+  }
+  if (targets.size === 0) return;
+  const escapeRe = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const filter = new RegExp(`^(?:${[...targets.keys()].map(escapeRe).join("|")})$`);
+  Bun.plugin({
+    name: "niwa-workflow-lowering",
+    setup(build) {
+      build.onLoad({ filter }, (args) => {
+        const meta = targets.get(args.path);
+        const source = readFileSync(args.path, "utf8");
+        const transformed = transformWorkflowSource(source, args.path, meta?.prefix === undefined ? {} : { prefix: meta.prefix });
+        return { contents: transformed.code, loader: meta?.loader ?? loaderFor(args.path) };
+      });
+    },
+  });
+}
+
 /** The module of the script, and what it exports as its default: it must be what `workflow()` gave. */
 async function loadScript(): Promise<Declared> {
+  if (mode === "run" && scriptUrl !== undefined) installLoweringPlugin(scriptUrl);
   const loaded = (await import(scriptUrl as string)) as { default?: unknown };
   if (!isDeclared(loaded.default)) throw new Error("the script must export default workflow({ ... }, async (input) => { ... })");
   const { emits, phases } = loaded.default.declaration;

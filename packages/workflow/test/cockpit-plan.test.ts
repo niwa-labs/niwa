@@ -93,6 +93,7 @@ test("the current phase takes on how the run ended", () => {
   const phases = [{ title: "Build", state: "current" as const, steps: [] }];
   expect(planOf(inspection({ phases, status: { run: "r", state: "finished", requests: [], outcome: { status: "failed", error: { message: "boom" } } } }), plain)[0]?.state).toBe("failed");
   expect(planOf(inspection({ phases, status: { run: "r", state: "finished", requests: [], outcome: { status: "cancelled" } } }), plain)[0]?.state).toBe("stopped");
+  expect(planOf(inspection({ phases, status: { run: "r", state: "finished", requests: [], outcome: { status: "superseded", by: "run-2" } } }), plain)[0]?.state).toBe("stopped");
 });
 
 test("a step a later start took is shown as reused, and a step with an effect says so to the plan", () => {

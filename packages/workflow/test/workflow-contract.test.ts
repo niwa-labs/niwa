@@ -204,11 +204,9 @@ test("a changed contract stops a run whose recorded arguments no longer pass it,
   const before = (ofType(await recordsOf(host), "workflow.run.started")[0]?.data as { contract: string }).contract;
 
   await writeFile(stops, body("{ repo: z.string(), branch: z.string() }").join("\n"));
-  await host.call(workflowResume, { run: stopping });
-  const status = await untilPaused(host, stopping, "contract-changed");
-  expect(status).toMatchObject({ state: "paused", choices: ["cancel"] });
-  expect(status.reason).toContain("branch");
-  // The run keeps the contract it began under: a resume meets the same change.
+  await expect(host.call(workflowResume, { run: stopping })).rejects.toThrow(/branch/);
+  // Validate-before-touch leaves the old paused run untouched under its original contract.
+  expect((await host.call(workflowWait, { run: stopping, timeoutMs: 200 })).state).toBe("paused");
   const starts = ofType(await recordsOf(host), "workflow.run.started");
   expect((starts.at(-1)?.data as { contract: string }).contract).toBe(before);
 
@@ -217,11 +215,15 @@ test("a changed contract stops a run whose recorded arguments no longer pass it,
   expect((await host.call(workflowWait, { run: going, timeoutMs: 20_000 })).state).toBe("paused");
   // A field with a default: the recorded arguments still pass, so the run goes on under the new contract.
   await writeFile(goes, ["export default workflow({ input: z.object({ repo: z.string(), branch: z.string().default('main') }), output: z.number() }, async () => 7);"].join("\n"));
-  await host.call(workflowResume, { run: going });
-  await eventually(async () => (await host.call(workflowWait, { run: going, timeoutMs: 300 })).state === "finished", 20_000);
-  const after = await host.call(workflowWait, { run: going });
+  const resumed = await host.call(workflowResume, { run: going });
+  expect(resumed.superseded).toBe(going);
+  await eventually(async () => (await host.call(workflowWait, { run: resumed.run, timeoutMs: 300 })).state === "finished", 20_000);
+  const after = await host.call(workflowWait, { run: resumed.run });
   expect(after.outcome).toMatchObject({ status: "done", result: 7 });
-  const goesStarts = ofType(await recordsOf(host), "workflow.run.started").filter((row) => (row.data as { run: string }).run === going);
+  const goesStarts = ofType(await recordsOf(host), "workflow.run.started").filter((row) => {
+    const id = (row.data as { run: string }).run;
+    return id === going || id === resumed.run;
+  });
   expect(new Set(goesStarts.map((row) => (row.data as { contract: string }).contract)).size).toBe(2);
 }, 60_000);
 
@@ -236,8 +238,8 @@ test("a schema that the script imports changes the contract without changing the
   const { run: imported } = await host.call(workflowStart, { file, args: { repo: "niwa" } });
   expect((await host.call(workflowWait, { run: imported, timeoutMs: 20_000 })).state).toBe("paused");
   await writeFile(join(home, "input.ts"), shape(", branch: z.string()"));
-  await host.call(workflowResume, { run: imported });
-  expect(await untilPaused(host, imported, "contract-changed")).toMatchObject({ state: "paused", choices: ["cancel"] });
+  await expect(host.call(workflowResume, { run: imported })).rejects.toThrow(/branch/);
+  expect((await host.call(workflowWait, { run: imported, timeoutMs: 200 })).state).toBe("paused");
 }, 60_000);
 
 test("the typing rejects a wrong field of the input, a wrong result, a result with no output, and an argument for a script with none", async () => {

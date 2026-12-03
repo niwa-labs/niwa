@@ -1,5 +1,5 @@
 import { DataValue } from "@niwa-labs/ui-kit";
-import { PageLink, useAction, useCall, useViewer } from "@niwa-labs/cockpit-sdk";
+import { PageLink, useAction, useCall, useNavigate, useViewer } from "@niwa-labs/cockpit-sdk";
 import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { cancelAction, inspectAction, type RunEntry } from "./actions.ts";
@@ -18,7 +18,9 @@ export function RunCommands(props: Props) {
 }
 function Commands({ run, state, workflow }: Props) {
   const viewer = useViewer();
+  const navigate = useNavigate();
   const client = useQueryClient();
+  const [useLatest, setUseLatest] = useState(false);
   const inspect = useCall(inspectAction, { run }, { enabled: viewer.can(inspectAction), refreshOn: catalogueEvents });
   const status = inspect.data?.status;
   const manual = status?.manualPause;
@@ -32,6 +34,10 @@ function Commands({ run, state, workflow }: Props) {
   const refresh = () => void client.invalidateQueries({ queryKey: ["niwa", "call"] });
   const finished = (status?.state ?? state) === "finished";
   const stopped = status?.state === "paused";
+  const waiting = Boolean(status?.waiting) || Boolean((status as { waitingFor?: unknown } | undefined)?.waitingFor);
+  const canRevise =
+    (status?.revisable ?? (stopped || waiting || status?.outcome?.status === "failed")) &&
+    viewer.can(catalogue.revise);
   const originId = inspect.data?.origin.workflow ?? workflow;
   const launch = new URLSearchParams({ run, ...(originId ? { id: originId } : {}) });
   return (
@@ -76,26 +82,67 @@ function Commands({ run, state, workflow }: Props) {
           </button>
         )}
       </div>
-      {(stopped || status?.outcome?.status === "failed") && viewer.can(catalogue.revise) && (
+      {canRevise && (
         <details>
           <summary>Пересмотреть сценарий</summary>
           <form
             className="desk-form"
             onSubmit={(e) => {
               e.preventDefault();
-              const file = String(new FormData(e.currentTarget).get("file")).trim();
-              revise.mutate({ run, file }, { onSettled: refresh });
+              const form = new FormData(e.currentTarget);
+              const file = String(form.get("file") ?? "").trim();
+              const from = String(form.get("from") ?? "").trim();
+              const payload =
+                useLatest && originId
+                  ? { run, id: originId, latest: true, ...(from ? { from } : {}) }
+                  : { run, ...(file ? { file } : {}), ...(from ? { from } : {}) };
+              revise.mutate(payload, {
+                onSuccess: (data) => {
+                  refresh();
+                  if (data.run && data.run !== run) {
+                    navigate(`/runs/${encodeURIComponent(data.run)}`);
+                  }
+                },
+                onSettled: refresh,
+              });
             }}
           >
+            {originId && (
+              <label className="flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  name="latest"
+                  checked={useLatest}
+                  onChange={(e) => setUseLatest(e.target.checked)}
+                />
+                <span>Переключить на свежую зарегистрированную версию (latest)</span>
+              </label>
+            )}
+            {!useLatest && (
+              <label>
+                Исправленный файл
+                <input name="file" defaultValue={inspect.data?.origin.file} />
+              </label>
+            )}
             <label>
-              Исправленный файл
-              <input name="file" required defaultValue={inspect.data?.origin.file} />
+              Пересчитать с шага / фазы (необязательно)
+              <input name="from" placeholder="ключ шага или название фазы" />
             </label>
             <button disabled={pending}>Применить ревизию</button>
           </form>
         </details>
       )}
-      {revise.data && <DataValue value={revise.data.revision}/>}
+      {revise.data && (
+        <div className="flex flex-col gap-2">
+          {revise.data.run && revise.data.run !== run && (
+            <p className="text-sm">
+              Создана ревизия:{" "}
+              <PageLink to={`/runs/${encodeURIComponent(revise.data.run)}`}>{revise.data.run}</PageLink>
+            </p>
+          )}
+          <DataValue value={revise.data.revision} />
+        </div>
+      )}
       {error && <p role="alert">{error.message}</p>}
     </div>
   );

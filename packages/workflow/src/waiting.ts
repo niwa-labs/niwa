@@ -1,16 +1,14 @@
 /**
- * What a run that is going waits for, read from its journal: the
- * oldest open attempt of its latest start, in a few words.
+ * What a run that is going waits for, read from the folded `RunStore`: the oldest open step,
+ * formatted concisely for status lines and the cockpit.
  */
 
-import { WAIT_ACTION } from "@niwa-labs/core";
 import type { JournalReader } from "@niwa-labs/core";
-import { SessionStarted, SessionTurnStarted } from "@niwa-labs/sessions/records";
-import { SleepRequested, clockOf } from "@niwa-labs/timer/records";
+import { clockOf } from "@niwa-labs/timer/records";
 
-import { readAttempts } from "./attempts.ts";
-import { WAIT_NAME } from "./bridge.ts";
-import { RunRequested, RunStarted } from "./records.ts";
+import { SLEEP_NAME, WAIT_NAME } from "./bridge.ts";
+import { runStoreOf } from "./run-store.ts";
+import type { RunStore } from "./run-store.ts";
 
 const START = "session.start";
 
@@ -18,52 +16,70 @@ const START = "session.start";
 const labelOf = (key: string): string => key.replace(/^label:/, "");
 
 /**
- * What the run waits for: `sleep <label> until HH:MM:SS`, `ask <request>`, `session <harness> <session> turn N`, `wait <type>`, or the action it calls. Nothing when it is not waiting for anything.
+ * What the run waits for: `sleep <label> until HH:MM:SS`, `ask <request>`,
+ * `session <harness> <session> turn N`, `wait <type>`, `flow <child>`, or `call <action>`.
  */
-export function waitingFor(journal: JournalReader, run: string, requests: readonly string[]): string | undefined {
+export function waitingFor(journal: JournalReader, run: string, requests: readonly string[], store?: RunStore): string | undefined {
   const asked = requests[0];
   if (asked !== undefined) return `ask ${asked}`;
-  const requested = journal.find({ type: RunRequested.name, field: "run", equals: run }).at(-1);
-  const started = journal.find({ type: RunStarted.name, field: "run", equals: run, after: requested?.seq }).at(-1);
-  if (requested === undefined || started?.actor.kind !== "handler") return undefined;
-  const invocation = String(started.actor.invocation);
-  const { attempts } = readAttempts(journal, invocation);
-  const active = attempts.find((attempt) => attempt.open);
+  const folded = store ?? runStoreOf(journal);
+  const state = folded.get(run);
+  if (state === undefined || state.finished !== undefined) return undefined;
+
+  // Find the oldest open step (started, not settled, not stopped, not an internal ~ helper).
+  let active = undefined;
+  for (const step of state.steps.values()) {
+    if (step.outcome !== undefined || step.cancelledByStop !== undefined || step.key.includes("~")) continue;
+    if (active === undefined || step.startedSeq < active.startedSeq) active = step;
+  }
   if (active === undefined) return undefined;
-  const { action, key, operationId, input } = active.data;
-  const given = (input ?? {}) as { type?: unknown; types?: unknown; verb?: unknown; name?: unknown; session?: unknown; turn?: unknown };
+
+  const { action, key, wait, resource, input } = active;
+  if (wait !== undefined) {
+    switch (wait.kind) {
+      case "timer":
+        return `sleep ${labelOf(key)} until ${clockOf(wait.wakeAt)}`;
+      case "record":
+        return `wait ${wait.type}`;
+      case "request":
+        return `ask ${wait.requestId}`;
+      case "child_run":
+        return `flow ${folded.followSuperseded(wait.childRun)}`;
+      case "session_turn": {
+        const turn = wait.turn === undefined ? "" : ` turn ${String(wait.turn)}`;
+        return `session ${wait.session}${turn}`;
+      }
+      case "session_turns": {
+        const first = wait.handles[0];
+        return first === undefined ? "session turn" : `session ${first.session}`;
+      }
+    }
+  }
+
+  const given = (input !== null && typeof input === "object" && !Array.isArray(input) ? input : {}) as {
+    type?: unknown;
+    session?: unknown;
+    turn?: unknown;
+  };
   if (action === "session.turn-wait" && typeof given.session === "string") {
-    const turn = typeof given.turn === "number" ? ` turn ${given.turn}` : "";
+    const turn = typeof given.turn === "number" ? ` turn ${String(given.turn)}` : "";
     return `session ${given.session}${turn}`;
   }
   if (action === START || action.startsWith(`${START}.`) || action === "session.ask") {
-    const operations = new Set([operationId]);
-    const owned = new Set([active]);
-    for (const attempt of attempts) {
-      if (!attempt.superseded && attempt.parent && owned.has(attempt.parent)) {
-        owned.add(attempt);
-        if (attempt.data.action === START) operations.add(attempt.data.operationId);
-      }
+    const sessionTarget =
+      resource?.kind === "session"
+        ? folded.sessionByRefOrId(resource.ref)
+        : typeof given.session === "string"
+          ? folded.sessionByRefOrId(given.session)
+          : (folded.sessionByOperation(active.operationId) ?? folded.liveSessionsOf(run).at(-1));
+    if (sessionTarget === undefined) {
+      return action === "session.ask" ? "session turn" : `starting session ${action.slice(START.length + 1)}`.trim();
     }
-    const row = action === "session.ask" && typeof given.session === "string"
-      ? journal.find({ type: SessionStarted.name, field: "id", equals: given.session }).at(-1)
-      : journal.find({ type: SessionStarted.name }).findLast((row) =>
-          row.actor.kind === "handler" && row.actor.invocation === invocation &&
-          operations.has(row.id.replace(/\/emit\/\d+$/, "")));
-    if (row === undefined) return action === "session.ask" ? "session turn" : `starting session ${action.slice(START.length + 1)}`.trim();
-    const started = SessionStarted.schema.parse(row.data);
-    const turn = journal.find({ type: SessionTurnStarted.name, field: "session", equals: started.session }).at(-1);
-    const harness = started.session.slice(0, started.session.indexOf(" "));
-    return `session ${harness} ${started.id}${turn === undefined ? "" : ` turn ${String(SessionTurnStarted.schema.parse(turn.data).turn)}`}`;
+    const harness = sessionTarget.ref.slice(0, sessionTarget.ref.indexOf(" "));
+    const turn = sessionTarget.lastTurn === undefined ? "" : ` turn ${String(sessionTarget.lastTurn)}`;
+    return `session ${harness} ${sessionTarget.id}${turn}`;
   }
-  if (action === WAIT_ACTION || action === WAIT_NAME) {
-    if (given.type === "timer.slept") {
-      const sleeping = journal.find({ type: SleepRequested.name, field: "key", equals: `${invocation}:${key}` }).at(-1);
-      const until = sleeping === undefined ? "" : ` until ${clockOf(SleepRequested.schema.parse(sleeping.data).at)}`;
-      return `sleep ${labelOf(key)}${until}`;
-    }
-    return `wait ${typeof given.type === "string" ? given.type : Array.isArray(given.types) ? given.types.join(",") : labelOf(key)}`;
-  }
-  if (action === "workflow.authorize") return `permission ${String(given.verb)} ${String(given.name)}`;
+  if (action === SLEEP_NAME) return `sleep ${labelOf(key)}`;
+  if (action === WAIT_NAME) return `wait ${typeof given.type === "string" ? given.type : labelOf(key)}`;
   return `call ${action}`;
 }

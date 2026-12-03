@@ -132,7 +132,7 @@ test("a stop of a waiting run ends the wait of the branch it names, and the run 
     });
   });`);
   await eventually(
-    async () => ofType(await t.records(), "niwa.invocation.state").some((row) => (row.data as { state: string }).state === "waiting"),
+    async () => ofRun(await t.records(), "workflow.step.started", run).some((row) => (row.data as { wait?: unknown }).wait !== undefined),
     10_000,
     "the run should wait",
   );
@@ -153,7 +153,10 @@ test("a stop of a branch whose wait is suspended while another branch works take
   });`);
   await eventually(() => t.calls.includes("before"), 10_000, "the working branch should start");
   await eventually(
-    async () => ofType(await t.records(), "niwa.step.intent").some((row) => (row.data as { key: string }).key === "@both.waits.call-1"),
+    async () =>
+      ofRun(await t.records(), "workflow.step.started", run).some(
+        (row) => (row.data as { branch?: string; wait?: unknown }).branch === "@both.waits" && (row.data as { wait?: unknown }).wait !== undefined,
+      ),
     10_000,
     "the wait should begin",
   );
@@ -234,7 +237,7 @@ test("cancelling a run cancels its child runs, pausing it pauses them, and the l
   // A tree that may be one deep: the run may not start a child.
   const shallow = await t.start(parentSource, { limits: { depth: 1 } });
   await eventually(async () => ofRun(await t.records(), "workflow.run.paused", shallow).length > 0, 10_000, "the parent should pause");
-  const refusal = ofType(await t.records(), "niwa.step.outcome")
+  const refusal = ofType(await t.records(), "workflow.step.settled")
     .map((row) => row.data as { outcome: { status: string; error?: string } })
     .find((row) => row.outcome.error?.includes("deep") === true);
   expect(refusal?.outcome.error).toContain("would be 2 deep in its tree, and its limits allow 1");
@@ -251,7 +254,11 @@ test("a child run's deadline comes no later than its parent's", async () => {
     return await niwa.flow["${child}"]({});
   });`, { limits: { deadline: 60_000 } });
   // The child starts ten seconds into its parent: its own minute would end after the parent's.
-  await eventually(async () => ofType(await t.records(), "timer.sleep.requested").length === 1, 10_000, "the sleep should be armed");
+  await eventually(
+    async () => ofRun(await t.records(), "workflow.step.started", run).some((row) => (row.data as { wait?: { kind?: string } }).wait?.kind === "timer"),
+    10_000,
+    "the sleep should be armed",
+  );
   await t.clock.advance(10_000);
   await eventually(() => t.calls.includes("child-work"), 10_000, "the child should start");
   const requested = ofType(await t.records(), "workflow.run.requested").map((row) => row.data as { run: string; deadline?: number; parent?: { run: string } });
@@ -271,7 +278,11 @@ test("extending a run extends the child held to its deadline, and both go on", a
   const run = await t.start(`export default workflow({ output: z.json() }, async () => {
     return await niwa.flow["${child}"]({});
   });`, { limits: { deadline: 60_000 } });
-  await eventually(async () => ofType(await t.records(), "timer.sleep.requested").length === 1, 10_000, "the child should sleep");
+  await eventually(
+    async () => ofType(await t.records(), "workflow.step.started").some((row) => (row.data as { wait?: { kind?: string } }).wait?.kind === "timer"),
+    10_000,
+    "the child should sleep",
+  );
   await t.clock.advance(60_000);
   await t.clock.advance(120_000);
   await Bun.sleep(300);

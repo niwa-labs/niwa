@@ -64,10 +64,16 @@ test("a call an adjust moves outside the allow of its run is denied", async () =
   const done = (await starter.call(START, { file, allow, wait: true, timeoutMs: 20_000 })) as { outcome?: { result?: string } };
   expect(done.outcome?.result).not.toBe("commented");
   const decisions = (await host.records.read())
-    .filter((row) => row.type === CORE_TYPES.stepDecision)
-    .map((row) => row.data as { final: { repo?: string }; denied: boolean; reason?: string })
-    .filter((one) => one.final.repo === "acme/other");
-  expect(decisions).toEqual([expect.objectContaining({ denied: true, reason: expect.stringContaining("not in the grant") })]);
+    .filter((row) => row.type === CORE_TYPES.accessDecided)
+    .map((row) => row.data as { name: string; outcome: string; missing?: string; reason?: string })
+    .filter((one) => one.name === "forge.comment.create" && one.outcome === "denied");
+  expect(decisions).toEqual([
+    expect.objectContaining({
+      outcome: "denied",
+      missing: expect.stringContaining("acme/other"),
+      reason: expect.stringContaining("not in the grant"),
+    }),
+  ]);
 }, 60_000);
 
 test("the decision of a step of a run names the step and the version of its allow", async () => {

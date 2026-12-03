@@ -245,7 +245,10 @@ test("a script reads up to a position and waits on from it: records written in b
   await host.emit(Ping, { id: "old", size: 1, to: { id: "owner" } });
   const { run } = await host.call(workflowStart, { file });
   await eventually(
-    async () => (await host.records.read({ types: ["niwa.invocation.state"], filter: { state: "waiting" } })).length > 0,
+    async () => (await host.records.read({ types: ["workflow.step.started"] })).some((row) => {
+      const data = row.data as { run?: string; wait?: { kind?: string; type?: string } };
+      return data.run === run && data.wait?.kind === "record" && data.wait.type === "pong.sent";
+    }),
     20_000,
     "the run should wait for the pong",
   );

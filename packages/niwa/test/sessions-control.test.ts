@@ -1065,7 +1065,7 @@ test("the start returns with the receipt of its first turn, and the signs of tha
   // The turn began before the stream of life was opened, and its end comes after: both are
   // written, after the record that the session started.
   control.pushLife({ kind: "turn-ended", turn: 1 });
-  await eventually(() => typesOf(records).includes("session.turn-ended"));
+  await eventually(() => typesOf(records).includes("session.turn.settled"));
   expect(typesOf(records)).toEqual([
     "session.start.reserved",
     "session.started",
@@ -1075,23 +1075,26 @@ test("the start returns with the receipt of its first turn, and the signs of tha
     "session.turn-started",
     "session.turn-ended",
     "session.turn-result",
+    "session.turn.settled",
   ]);
 });
 
-test("a session the control side reports as over is written as ended, and so is one that was stopped with the host", async () => {
+test("a session the control side reports as over is written as detached (not ended), and so is one that was stopped with the host", async () => {
   const control = new FakeControl();
   const { niwa, records } = await serve(control, installation());
   await call(niwa, "session.start", { harness: HARNESS, prompt: "go" });
   control.endLife();
-  await eventually(() => typesOf(records).includes("session.ended"));
-  expect(records.find((record) => record.type === "session.ended")?.data).toMatchObject({ session: SESSION });
+  await eventually(() => typesOf(records).includes("session.detached"));
+  expect(records.find((record) => record.type === "session.detached")?.data).toMatchObject({ session: SESSION });
+  expect(typesOf(records)).not.toContain("session.ended");
 
   const second = new FakeControl();
   const host = await serve(second, installation());
   await call(host.niwa, "session.start", { harness: HARNESS, prompt: "go" });
   await host.stop();
   const reopened = await serve(new FakeControl(), installation(), { home: host.home });
-  await eventually(() => typesOf(reopened.records).includes("session.ended"));
+  await eventually(() => typesOf(reopened.records).includes("session.detached"));
+  expect(typesOf(reopened.records)).not.toContain("session.ended");
 });
 
 test("a session that may see niwa actions is given the niwa MCP server, and one that may not is given none", async () => {

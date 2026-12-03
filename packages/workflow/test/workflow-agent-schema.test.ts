@@ -22,7 +22,7 @@ import { onSpawn, spawnAgent, useSandbox } from "@niwa-labs/sandbox";
 import { SessionBoxManifest, SessionMarked, SessionStarted, SessionStartReserved, sessionStart } from "@niwa-labs/sessions/records";
 import { connectAsOwner, createNiwa, sessions, eventually, openBoxes, tempHome, unconfined } from "@niwa-labs/testing";
 import type { Host } from "@niwa-labs/testing";
-import { RunFinished, workflow, workflowCheck, workflowRegister, workflowStart } from "../src/index.ts";
+import { RunFinished, StepSettled, workflow, workflowCheck, workflowRegister, workflowStart } from "../src/index.ts";
 import type { RunStatus } from "../src/status.ts";
 
 const HARNESS = harnessId("fake-harness");
@@ -188,9 +188,9 @@ test("child session and standalone ask require both plain workflow isolation and
       expect(options.box).toBeUndefined();
     }
     const boxed = await host.call(workflowStart, { file: await script("boxed", true, true), box: true, wait: true, timeoutMs: 20_000 });
-    expect(boxed.outcome).toEqual({ status: "done", result: Array(2).fill(expect.stringContaining("PauseSignal")) });
+    expect(boxed.outcome).toEqual({ status: "done", result: Array(2).fill(expect.stringContaining("requires a plain workflow")) });
     const denied = await host.call(workflowStart, { file: await script("denied", false, true), wait: true, timeoutMs: 20_000 });
-    expect(denied.outcome).toEqual({ status: "done", result: Array(2).fill(expect.stringContaining("PauseSignal")) });
+    expect(denied.outcome).toEqual({ status: "done", result: Array(2).fill(expect.stringContaining("requires box.plain")) });
     const { id } = await host.call(workflowRegister, { file: await script("nested", true, true) });
     const parent = await scriptIn(home, "parent.ts", [
       "export default workflow({ output: z.json() }, async () => {",
@@ -198,8 +198,8 @@ test("child session and standalone ask require both plain workflow isolation and
       "});",
     ]);
     const nested = await host.call(workflowStart, { file: parent, box: true, wait: true, timeoutMs: 20_000 });
-    expect(nested.outcome).toEqual({ status: "done", result: Array(2).fill(expect.stringContaining("PauseSignal")) });
-    const refusals = (await host.records.read()).filter((row) => row.type === CORE_TYPES.stepOutcome)
+    expect(nested.outcome).toEqual({ status: "done", result: Array(2).fill(expect.stringContaining("requires a plain workflow")) });
+    const refusals = (await host.records.read()).filter((row) => row.type === StepSettled.name)
       .map((row) => row.data as { outcome: { error?: string; effectPossible?: boolean } });
     const isolationRefusals = refusals.filter(({ outcome }) => outcome.error?.includes("requires a plain workflow"));
     const grantRefusals = refusals.filter(({ outcome }) => outcome.error?.includes("requires box.plain"));
@@ -327,10 +327,10 @@ test("an answer that does not pass the schema is not returned: the step fails an
   const runInvalid = ((await host.call(START, { file })) as { run: string }).run;
   const paused = await statusOf(host, runInvalid);
   expect(paused.state).toBe("paused");
-  // The refusal is what the failed step says, in the journal.
+  // The refusal is what the failed step says, in the journal (with ASK_RETRIES=3 retries after detachment).
   const records = await host.records.read();
   expect(JSON.stringify(records.map((row) => row.data))).toContain("does not pass its schema");
-  expect(control.asked).toHaveLength(1);
+  expect(control.asked).toHaveLength(4);
 }, 30_000);
 
 test("a schema that JSON Schema cannot say fails in the script, before anything is asked", async () => {
@@ -363,18 +363,19 @@ test("a replay gives the recorded value without asking again: another schema tak
 
   // The session would now answer otherwise; the replay does not ask it.
   control.reply = { verdict: "approve", notes: [] };
-  await host.call(RESUME, { run: runReplay });
-  await eventually(async () => (await host.records.read()).filter((row) => row.type === "workflow.run.finished").length === 2, 20_000, "the replay should finish");
-  const finished = (await host.records.read()).filter((row) => row.type === "workflow.run.finished");
-  expect(finished[1]?.data).toMatchObject({ outcome: { result: { verdict: "changes", notes: ["x"] } } });
+  const replay = (await host.call(RESUME, { run: runReplay })) as { run: string; superseded?: string };
+  expect(replay.superseded).toBe(runReplay);
+  await eventually(async () => (await host.records.read()).filter((row) => row.type === "workflow.run.finished" && (row.data as { outcome?: { status?: string } }).outcome?.status === "done").length === 2, 20_000, "the replay should finish");
+  const finished = (await host.records.read()).filter((row) => row.type === "workflow.run.finished" && (row.data as { outcome?: { status?: string } }).outcome?.status === "done");
+  expect(finished[1]?.data).toMatchObject({ run: replay.run, outcome: { result: { verdict: "changes", notes: ["x"] } } });
   expect(control.asked).toHaveLength(1);
 
   // An agent call is its prompt and its harness: with another schema it is the same call, and its recorded answer is taken.
   await writeFile(file, lines('z.object({ verdict: z.string(), notes: z.array(z.string()), more: z.number().optional() })').join("\n"));
-  await host.call(RESUME, { run: runReplay });
-  await eventually(async () => (await host.records.read()).filter((row) => row.type === "workflow.run.finished").length === 3, 20_000, "the revision should finish");
-  const taken = (await host.records.read()).filter((row) => row.type === "workflow.run.finished");
-  expect(taken[2]?.data).toMatchObject({ outcome: { result: { verdict: "changes", notes: ["x"] } } });
+  const revised = (await host.call(RESUME, { run: replay.run })) as { run: string; superseded?: string };
+  await eventually(async () => (await host.records.read()).filter((row) => row.type === "workflow.run.finished" && (row.data as { outcome?: { status?: string } }).outcome?.status === "done").length === 3, 20_000, "the revision should finish");
+  const taken = (await host.records.read()).filter((row) => row.type === "workflow.run.finished" && (row.data as { outcome?: { status?: string } }).outcome?.status === "done");
+  expect(taken[2]?.data).toMatchObject({ run: revised.run, outcome: { result: { verdict: "changes", notes: ["x"] } } });
   expect(control.asked).toHaveLength(1);
   expect((await host.records.read()).filter((row) => row.type === "workflow.step.reused").map((row) => (row.data as { key: string }).key)).toEqual([
     "label:review",
@@ -383,8 +384,8 @@ test("a replay gives the recorded value without asking again: another schema tak
 
   // Another prompt is another call: the session is asked.
   await writeFile(file, lines('z.object({ verdict: z.string(), notes: z.array(z.string()) })').join("\n").replace("Review the diff", "Review the whole diff"));
-  await host.call(RESUME, { run: runReplay });
-  await eventually(async () => (await host.records.read()).filter((row) => row.type === "workflow.run.finished").length === 4, 20_000, "the changed prompt should run");
+  await host.call(RESUME, { run: revised.run });
+  await eventually(async () => (await host.records.read()).filter((row) => row.type === "workflow.run.finished" && (row.data as { outcome?: { status?: string } }).outcome?.status === "done").length === 4, 20_000, "the changed prompt should run");
   expect(control.asked).toHaveLength(2);
   expect(control.asked[1]?.prompt).toContain("Review the whole diff");
 }, 30_000);
@@ -427,13 +428,6 @@ test("a recomputed conversation gets fresh authority after restart and ignores a
   const { run } = await first.call(START, { file, wait: true }) as { run: string };
   await eventually(async () => control.closed.has("session-1") && (await first.records.read()).some(row =>
     row.type === "niwa.access.closed" && (row.data as { principal: { id: string } }).principal.id === run));
-  const invocationEnded = async (target: Host) => {
-    const rows = await target.records.read();
-    const actor = rows.filter(row => row.type === "workflow.run.started").at(-1)?.actor;
-    return actor?.kind === "handler" && rows.some(row => row.type === "niwa.invocation.state" &&
-      (row.data as { invocation: string; state: string }).invocation === actor.invocation && (row.data as { state: string }).state === "done");
-  };
-  await eventually(() => invocationEnded(first));
   const finished = (await first.records.read()).find(row => row.type === RunFinished.name)!;
   await first.close();
   hosts.splice(hosts.indexOf(first), 1);
@@ -445,13 +439,19 @@ test("a recomputed conversation gets fresh authority after restart and ignores a
   const gate = new Promise<void>(resolve => { release = resolve; });
   let asking = false;
   control.beforeAsk = async () => { asking = true; await gate; };
-  const attempts = await Promise.allSettled([host.call(RESUME, { run, from: "label:open" }), host.call(RESUME, { run, from: "label:open" })]);
-  expect(attempts.filter(result => result.status === "fulfilled")).toHaveLength(1);
+  const pending = Promise.allSettled([host.call(RESUME, { run, from: "label:open" }), host.call(RESUME, { run, from: "label:open" })]);
   await eventually(() => asking);
+  const supersededRow = (await host.records.read()).find(row => row.type === "workflow.run.superseded");
+  const resumedRun = (supersededRow?.data as { by?: string } | undefined)?.by!;
+  expect(resumedRun).toBeDefined();
   await host.emit(RunFinished, RunFinished.schema.parse(finished.data));
-  expect((await host.call(actionName("workflow.inspect"), { run }) as { status: RunStatus }).status.state).toBe("running");
+  expect((await host.call(actionName("workflow.inspect"), { run: resumedRun }) as { status: RunStatus }).status.state).toBe("running");
   release();
-  expect((await statusOf(host, run)).outcome).toEqual({ status: "done", result: "ok" });
+  const attempts = await pending;
+  const fulfilled = attempts.filter((result): result is PromiseFulfilledResult<{ run: string }> => result.status === "fulfilled");
+  expect(fulfilled).toHaveLength(1);
+  expect(fulfilled[0]!.value.run).toBe(resumedRun);
+  expect((await statusOf(host, resumedRun)).outcome).toEqual({ status: "done", result: "ok" });
   await eventually(() => control.closed.has("session-2"));
   await eventually(async () => {
     const grants = (await host.records.read()).filter(row => row.type === "niwa.access.closed")
@@ -459,14 +459,14 @@ test("a recomputed conversation gets fresh authority after restart and ignores a
     return new Set(grants.map(p => p.id)).size === 2;
   });
 
-  await eventually(() => invocationEnded(host));
-  await host.call(RESUME, { run, from: "label:turn" });
-  await eventually(async () => (await host.records.read()).some(row =>
-    JSON.stringify(row.data).includes("recompute from the step that opened the conversation")));
+  const turnOnly = (await host.call(RESUME, { run: resumedRun, from: "label:turn" })) as { run: string };
+  const paused = await statusOf(host, turnOnly.run);
+  expect(paused.state).toBe("paused");
+  expect(paused.reason).toMatch(/ended|outside the caller's run/);
   expect(control.asked).toHaveLength(2);
   const expanded = (await readFile(file, "utf8")).replace('"session.end"', '"session.end", "niwa.records.read"');
   await writeFile(file, expanded);
-  await expect(host.call(actionName("workflow.revise"), { run, file })).rejects.toThrow("niwa.records.read");
+  await expect(host.call(actionName("workflow.revise"), { run: turnOnly.run, file })).rejects.toThrow("niwa.records.read");
   expect(control.asked).toHaveLength(2);
 }, 30_000);
 

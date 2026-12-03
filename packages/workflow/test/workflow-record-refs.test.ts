@@ -74,7 +74,11 @@ test("a script waits for and reads an imported type: the data is typed by it and
   await host.emit(Ping, { id: "old", size: 1, to: { id: "owner" } });
   const { run } = await host.call(workflowStart, { file });
   await eventually(
-    async () => (await host.records.read({ types: ["niwa.invocation.state"], filter: { state: "waiting" } })).length > 0,
+    async () =>
+      (await host.records.read({ types: ["workflow.step.started"], filter: { run } })).some(
+        (row) => (row.data as { wait?: { kind?: string; type?: string } }).wait?.kind === "record" &&
+          (row.data as { wait?: { type?: string } }).wait?.type === Pong.name,
+      ),
     20_000,
     "the run should wait for the pong",
   );
@@ -286,7 +290,11 @@ test("a query a builder gives is waited for and read like its type: the data is 
   await host.emit(Ping, { id: "else", size: 1, to: { id: "else" } });
   const { run } = await host.call(workflowStart, { file });
   await eventually(
-    async () => (await host.records.read({ types: ["niwa.invocation.state"], filter: { state: "waiting" } })).length > 0,
+    async () =>
+      (await host.records.read({ types: ["workflow.step.started"], filter: { run } })).some(
+        (row) => (row.data as { wait?: { kind?: string; type?: string } }).wait?.kind === "record" &&
+          (row.data as { wait?: { type?: string } }).wait?.type === Pong.name,
+      ),
     20_000,
     "the run should wait for the pong",
   );

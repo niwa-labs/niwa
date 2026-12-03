@@ -25,8 +25,8 @@ export interface RecordedCall {
   outcome?: JsonValue;
   /** The recovery contract it was made under: anything but `repeat` has an effect. */
   recovery?: Recovery;
-  /** The start of the run that made it. */
-  invocation: string;
+  /** The run that made it. */
+  run: string;
 }
 
 /** One call of the script as it is now. */

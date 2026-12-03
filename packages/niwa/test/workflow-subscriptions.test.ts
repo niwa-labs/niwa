@@ -99,12 +99,26 @@ async function runGrants(host: Host): Promise<Array<{ principal: { kind: string;
     .filter((data) => data.principal.kind === "run");
 }
 
+/** The runs of the subscriptions that wait for a step right now. */
+const waitingCount = async (host: Host): Promise<number> => {
+  const rows = await recordsOf(host);
+  const doneRuns = new Set(ofType(rows, "workflow.run.finished").map((row) => (row.data as { run: string }).run));
+  const openWaits = new Set<string>();
+  for (const row of ofType(rows, "workflow.step.started")) {
+    const data = row.data as { run: string; key: string; wait?: unknown };
+    if (data.wait !== undefined && !doneRuns.has(data.run)) openWaits.add(`${data.run}\0${data.key}`);
+  }
+  for (const row of ofType(rows, "workflow.step.settled")) {
+    const data = row.data as { run: string; key: string };
+    openWaits.delete(`${data.run}\0${data.key}`);
+  }
+  const waiting = new Set<string>();
+  for (const entry of openWaits) waiting.add(entry.split("\0", 1)[0]!);
+  return waiting.size;
+};
+
 /** Is a run that a subscription started waiting? */
-const waitingRuns = async (host: Host): Promise<boolean> =>
-  ofType(await recordsOf(host), "niwa.invocation.state").some((row) => {
-    const state = row.data as { invocation: string; state: string };
-    return state.state === "waiting" && state.invocation.startsWith("inv:workflow/workflow.run.requested");
-  });
+const waitingRuns = async (host: Host): Promise<boolean> => (await waitingCount(host)) > 0;
 
 const profileRules = async (client: NiwaApi, name: string): Promise<string[]> =>
   ((await client.call(profileGet, { name })).rules ?? []).map(String).sort();
@@ -200,16 +214,6 @@ test("uninstall ends it: nothing starts any more and the profile is empty", asyn
   expect(ofType(await recordsOf(host), "niwa.invocation.admitted").filter((row) => String((row.data as { handler: string }).handler).includes("workflow.on:"))).toHaveLength(1);
   expect(await requested(host)).toBe(1);
 }, 30_000);
-
-/** The runs of the subscriptions that wait for a record now. */
-const waitingCount = async (host: Host): Promise<number> => {
-  const latest = new Map<string, string>();
-  for (const row of ofType(await recordsOf(host), "niwa.invocation.state")) {
-    const data = row.data as { invocation: string; state: string };
-    if (data.invocation.startsWith("inv:workflow/workflow.run.requested")) latest.set(data.invocation, data.state);
-  }
-  return [...latest.values()].filter((state) => state === "waiting").length;
-};
 
 /** The runs whose grant was closed. */
 const closedRuns = async (host: Host): Promise<string[]> =>

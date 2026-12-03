@@ -44,15 +44,19 @@ test("a run records the directory it was started for and keeps it through a resu
   expect(entries).toMatchObject([{ run, name: "plain", state: "finished", directory: "/work/project-a" }]);
   expect((await niwa.call(workflowInspect, { run })).origin.directory).toBe("/work/project-a");
 
-  await niwa.call(workflowResume, { run });
+  const resumed = await niwa.call(workflowResume, { run });
+  expect(resumed.superseded).toBe(run);
   await eventually(
-    async () => (await niwa.call(workflowInspect, { run })).origin.requestedAt !== undefined,
+    async () => (await niwa.call(workflowInspect, { run: resumed.run })).origin.requestedAt !== undefined,
     10_000,
     "the resumed run should be asked for",
   );
-  await niwa.call(workflowWait, { run, timeoutMs: 10_000 });
-  expect((await niwa.call(workflowRuns, {})).entries).toMatchObject([{ run, directory: "/work/project-a" }]);
-  expect((await niwa.call(workflowInspect, { run })).origin.directory).toBe("/work/project-a");
+  await niwa.call(workflowWait, { run: resumed.run, timeoutMs: 10_000 });
+  expect((await niwa.call(workflowRuns, {})).entries).toMatchObject([
+    { run, directory: "/work/project-a" },
+    { run: resumed.run, directory: "/work/project-a" },
+  ]);
+  expect((await niwa.call(workflowInspect, { run: resumed.run })).origin.directory).toBe("/work/project-a");
 }, 30_000);
 
 test("a start that names no directory has none, and a relative one is refused", async () => {

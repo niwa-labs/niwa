@@ -1,0 +1,1038 @@
+/**
+ * Journal-folded state of every workflow run (`RunStore`).
+ *
+ * `RunStore` folds `workflow.*`, `request.*`, `session.*`, and `niwa.access.granted` records
+ * synchronously from the journal (at startup via `catchUp` and on every commit via `api.onCommit`).
+ * Both `WorkflowRunner` and pure read projections (`status.ts`, `waiting.ts`, `inspect.ts`) read
+ * from this single source of truth — zero legacy invocation tables or `niwa.step.*` scanning.
+ */
+
+import { AccessGranted, CORE_TYPES, keyUnder, runIdOfPrincipal, seq, stableJson } from "@niwa-labs/core";
+import type { Address, Answer, Effect, JournalReader, JsonValue, Principal, RecordId, RecordTypeName, Recovery, Seq, StoredRecord } from "@niwa-labs/core";
+import { RequestAnswered, RequestCancelledRecord, RequestCreated, RequestExpiredRecord } from "@niwa-labs/requests/records";
+import type { RequestId } from "@niwa-labs/requests/records";
+import { SessionEnded, SessionMarked, SessionStartReserved, SessionStarted, SessionTransferred, SessionTurnSettled, SessionTurnStarted } from "@niwa-labs/sessions/records";
+import type { z } from "zod";
+
+import type { WorkflowPhases } from "./language.ts";
+import {
+  PhaseEntered,
+  PhaseLeft,
+  RunContinued,
+  RunDeadlineExtended,
+  RunFinished,
+  RunHoldRequested,
+  RunId,
+  RunPauseRequested,
+  RunPaused,
+  RunRequested,
+  RunStarted,
+  RunSuperseded,
+  ScopeClosed,
+  ScopeOpened,
+  ScopeSettled,
+  StepPhase,
+  StepResolved,
+  StepReused,
+  StepSettled,
+  StepStarted,
+  StepsStopped,
+} from "./records.ts";
+import type { RunOutcome, StepOutcome, StepResource, StepWaitSpec } from "./records.ts";
+
+/** Whether a stop rule covers a step key: at least one prefix matches and no `except` spares it. */
+export function stopHolds(stop: { readonly prefixes: readonly string[]; readonly except?: readonly string[] }, key: string): boolean {
+  return stop.prefixes.some((prefix) => keyUnder(key, prefix)) && !(stop.except ?? []).some((spared) => keyUnder(key, spared));
+}
+
+/** One attempt of a workflow step. */
+export interface StepAttemptState {
+  readonly key: string;
+  readonly attempt: number;
+  readonly action: string;
+  readonly input: JsonValue;
+  readonly inputHash: string;
+  readonly operationId: string;
+  readonly effect?: Effect;
+  readonly recovery?: Recovery;
+  readonly phase?: string;
+  readonly branch?: string;
+  readonly startedSeq: Seq;
+  readonly startedAt: number;
+  readonly startRecordId: RecordId;
+  readonly reusedFrom?: RunId;
+  wait?: StepWaitSpec;
+  resource?: StepResource;
+  settledSeq?: number;
+  settledAt?: number;
+  settledJournalSeq?: Seq;
+  settledRecordId?: RecordId;
+  outcome?: StepOutcome;
+  resolution?: { choice: "retry" | "skip" | "cancel" | "recheck"; at: number; seq: Seq; recordId: RecordId };
+  cancelledByStop?: { reason: string; at: number; seq: Seq; recordId: RecordId };
+}
+
+/** Manual pause or deadline pause standing on a run. */
+export interface ManualPauseState {
+  readonly id: RecordId;
+  readonly kind?: "deadline";
+  readonly deadline?: number;
+  readonly seq: Seq;
+  readonly at: number;
+}
+
+/** Effects hold standing on a run. */
+export interface HoldState {
+  readonly id: RecordId;
+  readonly tree: boolean;
+  readonly seq: Seq;
+  readonly at: number;
+}
+
+/** Step or script failure pause standing on a run. */
+export interface PauseState {
+  readonly reason: string;
+  readonly key?: string;
+  readonly attempt: number;
+  readonly choices?: Array<"retry" | "skip" | "cancel" | "recheck">;
+  readonly at: number;
+  readonly seq: Seq;
+  readonly recordId: RecordId;
+}
+
+/** Record of a `workflow.stop` / `scope-cancel` applied to a run. */
+export interface StopRecord {
+  readonly prefixes: readonly string[];
+  readonly except?: readonly string[];
+  readonly reason: string;
+  readonly seq: Seq;
+  readonly at: number;
+  readonly recordId: RecordId;
+}
+
+/** Complete folded state of one workflow run. */
+export interface RunRecordState {
+  readonly run: RunId;
+  requested: z.infer<typeof RunRequested.schema>;
+  requestedAt: number;
+  requestedSeq: Seq;
+  requestedRecordId: RecordId;
+  started?: z.infer<typeof RunStarted.schema>;
+  startedAt?: number;
+  startedSeq?: Seq;
+  startedRecordId?: RecordId;
+  resumedFrom?: RunId;
+  supersededBy?: RunId;
+  supersededAt?: number;
+  supersededSeq?: Seq;
+  supersededRecordId?: RecordId;
+  finished?: { readonly outcome: RunOutcome; readonly at: number; readonly seq: Seq; readonly recordId: RecordId };
+  paused?: PauseState;
+  manualPause?: ManualPauseState;
+  hold?: HoldState;
+  deadline?: number;
+  declaredPhases?: WorkflowPhases;
+  readonly branchPhases: Map<string, string>;
+  readonly reachedPhases: Set<string>;
+  readonly stepPhases: Map<string, string>;
+  /** Latest attempt per step key. */
+  readonly steps: Map<string, StepAttemptState>;
+  /** All attempts in chronological order (for inspection & diagnosis). */
+  readonly attempts: StepAttemptState[];
+  /** Open parkable waits keyed by step key. */
+  readonly openWaits: Map<string, StepWaitSpec>;
+  /** Latest resource per step key. */
+  readonly resources: Map<string, StepResource>;
+  /** Step keys that a successor run reused from this run. */
+  readonly reusedBySuccessor: Set<string>;
+  /** Monotonic per-run settle counter. */
+  nextSettledSeq: number;
+  /** Opened scopes keyed by scope path. */
+  readonly openedScopes: Map<string, z.infer<typeof ScopeOpened.schema>>;
+  /** Committed branch outcomes per scope path. */
+  readonly settledBranches: Map<string, Array<z.infer<typeof ScopeSettled.schema>>>;
+  /** Closed scope outcomes per scope path. */
+  readonly closedScopes: Map<string, z.infer<typeof ScopeClosed.schema>["outcome"]>;
+  /** Recorded step cancellations (`workflow.stop` / `scope-cancel`). */
+  readonly stops: StopRecord[];
+}
+
+/** Folded state of a request tracked for workflow asks. */
+export interface RequestRecordState {
+  readonly id: RequestId;
+  readonly to: Address;
+  readonly fromRun?: string;
+  status: "open" | "answered" | "cancelled" | "expired";
+  answer?: Answer;
+  at: number;
+  seq: Seq;
+}
+
+/** Folded state of a session tracked for workflow ownership & waiting display. */
+export interface SessionRecordState {
+  readonly ref: string;
+  readonly id: string;
+  readonly recordId: string;
+  ownerRun?: string;
+  ended: boolean;
+  lastTurn?: number;
+  startedAt: number;
+  startedSeq: Seq;
+}
+
+/** The record types folded by `RunStore`. */
+export const RUN_STORE_TYPES: readonly RecordTypeName[] = [
+  RunRequested.name,
+  RunStarted.name,
+  RunFinished.name,
+  RunSuperseded.name,
+  RunPaused.name,
+  RunPauseRequested.name,
+  RunDeadlineExtended.name,
+  RunHoldRequested.name,
+  RunContinued.name,
+  PhaseEntered.name,
+  PhaseLeft.name,
+  StepPhase.name,
+  StepStarted.name,
+  StepSettled.name,
+  StepReused.name,
+  StepResolved.name,
+  StepsStopped.name,
+  ScopeOpened.name,
+  ScopeSettled.name,
+  ScopeClosed.name,
+  RequestCreated.name,
+  RequestAnswered.name,
+  RequestCancelledRecord.name,
+  RequestExpiredRecord.name,
+  SessionStarted.name,
+  SessionStartReserved.name,
+  SessionMarked.name,
+  SessionTransferred.name,
+  SessionEnded.name,
+  SessionTurnStarted.name,
+  SessionTurnSettled.name,
+  CORE_TYPES.accessGranted,
+];
+
+const CHUNK = 5000;
+
+const turnKey = (session: string, operation: string): string => `${session}\0${operation}`;
+
+/** Synchronous, deterministic fold of all workflow runs and their linked resources. */
+export class RunStore {
+  private cursor: Seq = seq(0);
+  private readonly runs = new Map<string, RunRecordState>();
+  private readonly runOrder: RunId[] = [];
+  private readonly supersededBy = new Map<string, RunId>();
+  private readonly parentByRun = new Map<string, string>();
+  private readonly childrenByRun = new Map<string, Set<RunId>>();
+  private readonly starterByRun = new Map<string, Principal | undefined>();
+  private readonly requests = new Map<string, RequestRecordState>();
+  private readonly sessions = new Map<string, SessionRecordState>();
+  private readonly sessionRefById = new Map<string, string>();
+  private readonly reservedMarks = new Map<string, { mark: string; run?: string; operation: string }>();
+  private readonly sessionMarks = new Map<string, Set<string>>();
+  private readonly settledTurns = new Map<string, z.infer<typeof SessionTurnSettled.schema>["result"]>();
+
+  get lastSeq(): Seq {
+    return this.cursor;
+  }
+
+  /** Read and fold all records committed since the last cursor position. */
+  catchUp(journal: JournalReader): void {
+    if (typeof journal.last !== "function") {
+      const collected: StoredRecord[] = [];
+      for (const type of RUN_STORE_TYPES) {
+        for (const row of journal.find({ type, after: this.cursor })) collected.push(row);
+      }
+      collected.sort((a, b) => Number(a.seq) - Number(b.seq));
+      for (const row of collected) this.absorb(row);
+      return;
+    }
+    for (;;) {
+      const rows = journal.since(this.cursor, [...RUN_STORE_TYPES], CHUNK);
+      for (const row of rows) this.absorb(row);
+      if (rows.length < CHUNK) return;
+    }
+  }
+
+  /** Fold one committed record into the in-memory store. Idempotent by journal `seq`. */
+  absorb(row: StoredRecord): void {
+    if (row.seq <= this.cursor) return;
+    this.cursor = row.seq;
+    const at = Number(row.at);
+
+    switch (row.type) {
+      case RunRequested.name: {
+        const data = RunRequested.schema.parse(row.data);
+        const existing = this.runs.get(data.run);
+        if (existing === undefined) {
+          const state: RunRecordState = {
+            run: data.run,
+            requested: data,
+            requestedAt: at,
+            requestedSeq: row.seq,
+            requestedRecordId: row.id,
+            ...(data.resumedFrom === undefined ? {} : { resumedFrom: data.resumedFrom }),
+            ...(data.deadline === undefined ? {} : { deadline: data.deadline }),
+            ...(data.phases === undefined ? {} : { declaredPhases: data.phases }),
+            branchPhases: new Map(),
+            reachedPhases: new Set(),
+            stepPhases: new Map(),
+            steps: new Map(),
+            attempts: [],
+            openWaits: new Map(),
+            resources: new Map(),
+            reusedBySuccessor: new Set(),
+            nextSettledSeq: 0,
+            openedScopes: new Map(),
+            settledBranches: new Map(),
+            closedScopes: new Map(),
+            stops: [],
+          };
+          this.runs.set(data.run, state);
+          this.runOrder.push(data.run);
+        } else {
+          existing.requested = data;
+          existing.requestedAt = at;
+          existing.requestedSeq = row.seq;
+          existing.requestedRecordId = row.id;
+          if (data.resumedFrom !== undefined) existing.resumedFrom = data.resumedFrom;
+          if (data.deadline !== undefined) existing.deadline = data.deadline;
+          if (data.phases !== undefined) existing.declaredPhases = data.phases;
+        }
+        if (data.parent !== undefined) {
+          this.linkChild(data.parent.run, data.run);
+        }
+        return;
+      }
+
+      case RunStarted.name: {
+        const data = RunStarted.schema.parse(row.data);
+        const state = this.runs.get(data.run);
+        if (state === undefined) return;
+        state.started = data;
+        state.startedAt = at;
+        state.startedSeq = row.seq;
+        state.startedRecordId = row.id;
+        if (state.declaredPhases === undefined && data.phases !== undefined) {
+          state.declaredPhases = data.phases;
+        }
+        if (data.resumedFrom !== undefined) state.resumedFrom = data.resumedFrom;
+        return;
+      }
+
+      case RunSuperseded.name: {
+        const data = RunSuperseded.schema.parse(row.data);
+        const state = this.runs.get(data.run);
+        this.supersededBy.set(data.run, data.by);
+        if (state === undefined) return;
+        state.supersededBy = data.by;
+        state.supersededAt = at;
+        state.supersededSeq = row.seq;
+        state.supersededRecordId = row.id;
+        state.finished ??= {
+          outcome: { status: "superseded", by: data.by },
+          at,
+          seq: row.seq,
+          recordId: row.id,
+        };
+        delete state.paused;
+        state.openWaits.clear();
+        return;
+      }
+
+      case RunFinished.name: {
+        const data = RunFinished.schema.parse(row.data);
+        const state = this.runs.get(data.run);
+        if (data.outcome.status === "superseded") {
+          this.supersededBy.set(data.run, data.outcome.by);
+        }
+        if (state === undefined) return;
+        state.finished = { outcome: data.outcome, at, seq: row.seq, recordId: row.id };
+        if (data.outcome.status === "superseded") {
+          state.supersededBy = data.outcome.by;
+          state.supersededAt ??= at;
+          state.supersededSeq ??= row.seq;
+          state.supersededRecordId ??= row.id;
+        }
+        delete state.paused;
+        state.openWaits.clear();
+        return;
+      }
+
+      case RunPaused.name: {
+        const data = RunPaused.schema.parse(row.data);
+        const state = this.runs.get(data.run);
+        if (state === undefined || state.finished !== undefined) return;
+        const attempt = data.attempt ?? (data.key === undefined ? 0 : (state.steps.get(data.key)?.attempt ?? 0));
+        state.paused = {
+          reason: data.reason,
+          ...(data.key === undefined ? {} : { key: data.key }),
+          attempt,
+          ...(data.choices === undefined ? {} : { choices: data.choices }),
+          at,
+          seq: row.seq,
+          recordId: row.id,
+        };
+        return;
+      }
+
+      case RunPauseRequested.name: {
+        const data = RunPauseRequested.schema.parse(row.data);
+        const state = this.runs.get(data.run);
+        if (state === undefined) return;
+        state.manualPause = {
+          id: row.id,
+          ...(data.kind === undefined ? {} : { kind: data.kind }),
+          ...(data.deadline === undefined ? {} : { deadline: data.deadline }),
+          seq: row.seq,
+          at,
+        };
+        return;
+      }
+
+      case RunDeadlineExtended.name: {
+        const data = RunDeadlineExtended.schema.parse(row.data);
+        const state = this.runs.get(data.run);
+        if (state === undefined) return;
+        state.deadline = data.deadline;
+        return;
+      }
+
+      case RunHoldRequested.name: {
+        const data = RunHoldRequested.schema.parse(row.data);
+        const state = this.runs.get(data.run);
+        if (state === undefined) return;
+        state.hold = { id: row.id, tree: data.tree, seq: row.seq, at };
+        return;
+      }
+
+      case RunContinued.name: {
+        const data = RunContinued.schema.parse(row.data);
+        const state = this.runs.get(data.run);
+        if (state === undefined) return;
+        if (state.manualPause !== undefined && String(state.manualPause.id) === data.pause) {
+          delete state.manualPause;
+        }
+        if (state.hold !== undefined && String(state.hold.id) === data.pause) {
+          delete state.hold;
+        }
+        return;
+      }
+
+      case PhaseEntered.name: {
+        const data = PhaseEntered.schema.parse(row.data);
+        const state = this.runs.get(data.run);
+        if (state === undefined) return;
+        state.branchPhases.set(data.branch, data.phase);
+        state.reachedPhases.add(data.phase);
+        return;
+      }
+
+      case PhaseLeft.name: {
+        const data = PhaseLeft.schema.parse(row.data);
+        const state = this.runs.get(data.run);
+        if (state === undefined) return;
+        state.branchPhases.delete(data.branch);
+        return;
+      }
+
+      case StepPhase.name: {
+        const data = StepPhase.schema.parse(row.data);
+        const state = this.runs.get(data.run);
+        if (state === undefined) return;
+        state.stepPhases.set(data.key, data.phase);
+        return;
+      }
+
+      case StepStarted.name: {
+        const data = StepStarted.schema.parse(row.data);
+        const state = this.runs.get(data.run);
+        if (state === undefined) return;
+        const entry: StepAttemptState = {
+          key: data.key,
+          attempt: data.attempt,
+          action: data.action,
+          input: data.input ?? null,
+          inputHash: data.inputHash,
+          operationId: data.operationId,
+          ...(data.effect === undefined ? {} : { effect: data.effect }),
+          ...(data.recovery === undefined ? {} : { recovery: data.recovery }),
+          ...(data.phase === undefined ? {} : { phase: data.phase }),
+          ...(data.branch === undefined ? {} : { branch: data.branch }),
+          startedSeq: row.seq,
+          startedAt: at,
+          startRecordId: row.id,
+          ...(data.wait === undefined ? {} : { wait: data.wait }),
+          ...(data.resource === undefined ? {} : { resource: data.resource }),
+        };
+        state.attempts.push(entry);
+        state.steps.set(data.key, entry);
+        if (data.phase !== undefined) state.stepPhases.set(data.key, data.phase);
+        if (data.wait !== undefined) state.openWaits.set(data.key, data.wait);
+        else state.openWaits.delete(data.key);
+        if (data.resource !== undefined) {
+          state.resources.set(data.key, data.resource);
+          if (data.resource.kind === "child_run") this.linkChild(data.run, data.resource.id);
+        }
+        if (state.paused?.key === data.key) delete state.paused;
+        return;
+      }
+
+      case StepSettled.name: {
+        const data = StepSettled.schema.parse(row.data);
+        const state = this.runs.get(data.run);
+        if (state === undefined) return;
+        const entry =
+          state.attempts.findLast((one) => one.key === data.key && one.attempt === data.attempt) ??
+          state.steps.get(data.key);
+        if (entry !== undefined) {
+          entry.outcome = data.outcome;
+          entry.settledSeq = data.settledSeq;
+          entry.settledAt = at;
+          entry.settledJournalSeq = row.seq;
+          entry.settledRecordId = row.id;
+          if (data.resource !== undefined) {
+            entry.resource = data.resource;
+            state.resources.set(data.key, data.resource);
+            if (data.resource.kind === "child_run") this.linkChild(data.run, data.resource.id);
+          }
+        }
+        if (data.settledSeq > state.nextSettledSeq) state.nextSettledSeq = data.settledSeq;
+        state.openWaits.delete(data.key);
+        return;
+      }
+
+      case StepReused.name: {
+        const data = StepReused.schema.parse(row.data);
+        const state = this.runs.get(data.run);
+        const origin = this.runs.get(data.from);
+        if (origin !== undefined) origin.reusedBySuccessor.add(data.key);
+        if (state === undefined) return;
+        const entry: StepAttemptState = {
+          key: data.key,
+          attempt: 1,
+          action: data.action,
+          input: data.input ?? null,
+          inputHash: data.inputHash,
+          operationId: `${data.run}/${data.key}#reused`,
+          ...(data.effect === undefined ? {} : { effect: data.effect }),
+          ...(data.recovery === undefined ? {} : { recovery: data.recovery }),
+          ...(data.phase === undefined ? {} : { phase: data.phase }),
+          ...(data.branch === undefined ? {} : { branch: data.branch }),
+          startedSeq: row.seq,
+          startedAt: at,
+          startRecordId: row.id,
+          reusedFrom: data.from,
+          settledSeq: data.settledSeq,
+          settledAt: at,
+          settledJournalSeq: row.seq,
+          settledRecordId: row.id,
+          outcome: data.outcome,
+          ...(data.resource === undefined ? {} : { resource: data.resource }),
+        };
+        state.attempts.push(entry);
+        state.steps.set(data.key, entry);
+        if (data.phase !== undefined) state.stepPhases.set(data.key, data.phase);
+        if (data.resource !== undefined) {
+          state.resources.set(data.key, data.resource);
+          if (data.resource.kind === "child_run") this.linkChild(data.run, data.resource.id);
+        }
+        if (data.settledSeq > state.nextSettledSeq) state.nextSettledSeq = data.settledSeq;
+        state.openWaits.delete(data.key);
+        return;
+      }
+
+      case StepResolved.name: {
+        const data = StepResolved.schema.parse(row.data);
+        const state = this.runs.get(data.run);
+        if (state === undefined) return;
+        if (data.key !== undefined) {
+          const entry =
+            state.attempts.findLast((one) => one.key === data.key && one.attempt === data.attempt) ??
+            state.steps.get(data.key);
+          if (entry !== undefined) {
+            entry.resolution = { choice: data.choice, at, seq: row.seq, recordId: row.id };
+          }
+        }
+        if (state.paused !== undefined && data.choice !== "cancel") {
+          delete state.paused;
+        }
+        return;
+      }
+
+      case StepsStopped.name: {
+        const data = StepsStopped.schema.parse(row.data);
+        const state = this.runs.get(data.run);
+        if (state === undefined) return;
+        const stop: StopRecord = {
+          prefixes: data.prefixes,
+          ...(data.except === undefined ? {} : { except: data.except }),
+          reason: data.reason,
+          seq: row.seq,
+          at,
+          recordId: row.id,
+        };
+        state.stops.push(stop);
+        for (const step of state.steps.values()) {
+          if (step.outcome === undefined && step.cancelledByStop === undefined && stopHolds(stop, step.key)) {
+            step.cancelledByStop = { reason: data.reason, at, seq: row.seq, recordId: row.id };
+            state.openWaits.delete(step.key);
+          }
+        }
+        return;
+      }
+
+      case ScopeOpened.name: {
+        const data = ScopeOpened.schema.parse(row.data);
+        const state = this.runs.get(data.run);
+        if (state !== undefined) state.openedScopes.set(data.scope, data);
+        return;
+      }
+
+      case ScopeSettled.name: {
+        const data = ScopeSettled.schema.parse(row.data);
+        const state = this.runs.get(data.run);
+        if (state === undefined) return;
+        const list = state.settledBranches.get(data.scope) ?? [];
+        list.push(data);
+        state.settledBranches.set(data.scope, list);
+        return;
+      }
+
+      case ScopeClosed.name: {
+        const data = ScopeClosed.schema.parse(row.data);
+        const state = this.runs.get(data.run);
+        if (state !== undefined) state.closedScopes.set(data.scope, data.outcome);
+        return;
+      }
+
+      case RequestCreated.name: {
+        const parsed = RequestCreated.schema.safeParse(row.data);
+        if (!parsed.success) return;
+        const data = parsed.data;
+        const fromRun = data.from?.kind === "client" && data.from.id.startsWith("run:") ? data.from.id.slice("run:".length) : undefined;
+        this.requests.set(data.id, {
+          id: data.id,
+          to: data.to,
+          ...(fromRun === undefined ? {} : { fromRun }),
+          status: "open",
+          at,
+          seq: row.seq,
+        });
+        return;
+      }
+
+      case RequestAnswered.name: {
+        const parsed = RequestAnswered.schema.safeParse(row.data);
+        if (!parsed.success) return;
+        const req = this.requests.get(parsed.data.id);
+        if (req !== undefined && req.status === "open") {
+          req.status = "answered";
+          req.answer = parsed.data.answer;
+          req.at = at;
+          req.seq = row.seq;
+        }
+        return;
+      }
+
+      case RequestCancelledRecord.name: {
+        const parsed = RequestCancelledRecord.schema.safeParse(row.data);
+        if (!parsed.success) return;
+        const req = this.requests.get(parsed.data.id);
+        if (req !== undefined && req.status === "open") {
+          req.status = "cancelled";
+          req.at = at;
+          req.seq = row.seq;
+        }
+        return;
+      }
+
+      case RequestExpiredRecord.name: {
+        const parsed = RequestExpiredRecord.schema.safeParse(row.data);
+        if (!parsed.success) return;
+        const req = this.requests.get(parsed.data.id);
+        if (req !== undefined && req.status === "open") {
+          req.status = "expired";
+          req.at = at;
+          req.seq = row.seq;
+        }
+        return;
+      }
+
+      case SessionStarted.name: {
+        const parsed = SessionStarted.schema.safeParse(row.data);
+        if (!parsed.success) return;
+        const data = parsed.data;
+        this.sessions.set(data.session, {
+          ref: data.session,
+          id: data.id,
+          recordId: row.id,
+          ...(data.run === undefined ? {} : { ownerRun: data.run }),
+          ended: false,
+          startedAt: at,
+          startedSeq: row.seq,
+        });
+        this.sessionRefById.set(data.id, data.session);
+        return;
+      }
+
+      case SessionTransferred.name: {
+        const parsed = SessionTransferred.schema.safeParse(row.data);
+        if (!parsed.success) return;
+        const session = this.sessions.get(parsed.data.session);
+        if (session !== undefined) session.ownerRun = parsed.data.toRun;
+        return;
+      }
+
+      case SessionEnded.name: {
+        const parsed = SessionEnded.schema.safeParse(row.data);
+        if (!parsed.success) return;
+        const session = this.sessions.get(parsed.data.session);
+        if (session !== undefined) session.ended = true;
+        return;
+      }
+
+      case SessionTurnStarted.name: {
+        const parsed = SessionTurnStarted.schema.safeParse(row.data);
+        if (!parsed.success) return;
+        const session = this.sessions.get(parsed.data.session);
+        if (session !== undefined) session.lastTurn = parsed.data.turn;
+        return;
+      }
+
+      case SessionTurnSettled.name: {
+        const parsed = SessionTurnSettled.schema.safeParse(row.data);
+        if (!parsed.success) return;
+        this.settledTurns.set(turnKey(parsed.data.session, parsed.data.operation), parsed.data.result);
+        return;
+      }
+
+      case SessionStartReserved.name: {
+        const parsed = SessionStartReserved.schema.safeParse(row.data);
+        if (!parsed.success || parsed.data.mark === undefined) return;
+        this.reservedMarks.set(parsed.data.mark, {
+          mark: parsed.data.mark,
+          ...(parsed.data.run === undefined ? {} : { run: parsed.data.run }),
+          operation: parsed.data.operation,
+        });
+        return;
+      }
+
+      case SessionMarked.name: {
+        const parsed = SessionMarked.schema.safeParse(row.data);
+        if (!parsed.success) return;
+        let marks = this.sessionMarks.get(parsed.data.session);
+        if (marks === undefined) {
+          marks = new Set();
+          this.sessionMarks.set(parsed.data.session, marks);
+        }
+        marks.add(parsed.data.mark);
+        return;
+      }
+
+      case CORE_TYPES.accessGranted: {
+        const parsed = AccessGranted.schema.safeParse(row.data);
+        if (!parsed.success) return;
+        const data = parsed.data;
+        if (data.principal.kind !== "run") return;
+        const run = runIdOfPrincipal(data.principal.id);
+        if (!this.starterByRun.has(run)) {
+          this.starterByRun.set(run, data.parent?.principal);
+        }
+        if (data.parent?.principal?.kind === "run") {
+          const parentRun = runIdOfPrincipal(data.parent.principal.id);
+          const child = RunId.safeParse(run);
+          if (child.success) this.linkChild(parentRun, child.data);
+        }
+        return;
+      }
+    }
+  }
+
+  private linkChild(parent: string, child: RunId): void {
+    if (parent === child) return;
+    if (!this.parentByRun.has(child)) this.parentByRun.set(child, parent);
+    let set = this.childrenByRun.get(parent);
+    if (set === undefined) {
+      set = new Set();
+      this.childrenByRun.set(parent, set);
+    }
+    set.add(child);
+  }
+
+  get(run: string): RunRecordState | undefined {
+    return this.runs.get(run);
+  }
+
+  has(run: string): boolean {
+    return this.runs.has(run);
+  }
+
+  ids(): RunId[] {
+    return [...this.runOrder];
+  }
+
+  all(): IterableIterator<RunRecordState> {
+    return this.runs.values();
+  }
+
+  /** Follow any `RunSuperseded` chain to the latest run id. */
+  followSuperseded(run: RunId): RunId {
+    let current = run;
+    const seen = new Set<string>([current]);
+    for (;;) {
+      const next = this.supersededBy.get(current);
+      if (next === undefined || seen.has(next)) return current;
+      seen.add(next);
+      current = next;
+    }
+  }
+
+  parentOf(run: string): string | undefined {
+    return this.runs.get(run)?.requested.parent?.run ?? this.parentByRun.get(run);
+  }
+
+  childrenOf(run: string): RunId[] {
+    return [...(this.childrenByRun.get(run) ?? [])];
+  }
+
+  starterOf(run: string): Principal | undefined {
+    return this.starterByRun.get(run);
+  }
+
+  request(id: string): RequestRecordState | undefined {
+    return this.requests.get(id);
+  }
+
+  /** Open request ids currently belonging to or waited on by `run`. */
+  openRequestsOf(run: string): RequestId[] {
+    const state = this.runs.get(run);
+    const out = new Set<RequestId>();
+    if (state !== undefined) {
+      for (const wait of state.openWaits.values()) {
+        if (wait.kind === "request") {
+          const req = this.requests.get(wait.requestId);
+          if (req?.status === "open") out.add(req.id);
+        }
+      }
+    }
+    for (const req of this.requests.values()) {
+      if (req.status === "open" && req.fromRun === run) {
+        // Do not show a request on a superseded run if a live successor has adopted it.
+        if (state?.supersededBy !== undefined && this.isRequestAdopted(req.id, state.supersededBy)) continue;
+        out.add(req.id);
+      }
+    }
+    return [...out];
+  }
+
+  private isRequestAdopted(requestId: string, startRun: RunId): boolean {
+    const latest = this.followSuperseded(startRun);
+    const state = this.runs.get(latest);
+    if (state === undefined) return false;
+    for (const wait of state.openWaits.values()) {
+      if (wait.kind === "request" && wait.requestId === requestId) return true;
+    }
+    for (const res of state.resources.values()) {
+      if (res.kind === "request" && res.id === requestId) return true;
+    }
+    return false;
+  }
+
+  /** Open request records (id + addressee) owned by `run` (for cancellation/cleanup). */
+  openRequestTargetsOf(run: string): Array<{ id: RequestId; to: Address }> {
+    return this.openRequestsOf(run).flatMap((id) => {
+      const req = this.requests.get(id);
+      return req === undefined || req.status !== "open" ? [] : [{ id: req.id, to: req.to }];
+    });
+  }
+
+  /** Sessions currently owned by `run` that have not ended. */
+  liveSessionsOf(run: string): SessionRecordState[] {
+    const out: SessionRecordState[] = [];
+    for (const session of this.sessions.values()) {
+      if (session.ownerRun === run && !session.ended) out.push(session);
+    }
+    return out;
+  }
+
+  sessionByRefOrId(refOrId: string): SessionRecordState | undefined {
+    const direct = this.sessions.get(refOrId);
+    if (direct !== undefined) return direct;
+    const ref = this.sessionRefById.get(refOrId);
+    return ref === undefined ? undefined : this.sessions.get(ref);
+  }
+
+  sessionByOperation(operationId: string, includeEnded = false): SessionRecordState | undefined {
+    const prefix = `${operationId}/`;
+    let found: SessionRecordState | undefined;
+    for (const session of this.sessions.values()) {
+      if (session.recordId.startsWith(prefix) && (includeEnded || !session.ended)) found = session;
+    }
+    return found;
+  }
+
+  /** Settled result of a tracked session turn, when `SessionTurnSettled` has been committed. */
+  settledTurn(sessionRefOrId: string, operation: string): z.infer<typeof SessionTurnSettled.schema>["result"] | undefined {
+    const direct = this.settledTurns.get(turnKey(sessionRefOrId, operation));
+    if (direct !== undefined) return direct;
+    const ref = this.sessionRefById.get(sessionRefOrId);
+    return ref === undefined ? undefined : this.settledTurns.get(turnKey(ref, operation));
+  }
+
+  /** Non-wait, non-internal steps of `run` currently executing (started, not settled, not stopped). */
+  inFlightNonWaitSteps(run: string): StepAttemptState[] {
+    const state = this.runs.get(run);
+    if (state === undefined || state.finished !== undefined) return [];
+    const out: StepAttemptState[] = [];
+    for (const step of state.steps.values()) {
+      if (step.outcome !== undefined || step.cancelledByStop !== undefined) continue;
+      if (step.wait !== undefined) continue;
+      if (step.key.includes("~")) continue;
+      out.push(step);
+    }
+    return out;
+  }
+
+  /** Whether a step key was stopped by a `StepsStopped` record on this run. */
+  stopReasonFor(run: string, key: string): string | undefined {
+    const state = this.runs.get(run);
+    if (state === undefined) return undefined;
+    for (const stop of state.stops) {
+      if (stopHolds(stop, key)) return stop.reason;
+    }
+    return undefined;
+  }
+
+  /** Find the step attempt of `run` that owns `operation` (exact or `${step.operationId}/...` child step). */
+  stepForOperation(run: string, operation: string): StepAttemptState | undefined {
+    const state = this.runs.get(run);
+    if (state === undefined) return undefined;
+    for (const attempt of state.attempts) {
+      if (attempt.operationId === operation || operation.startsWith(`${attempt.operationId}/`)) return attempt;
+    }
+    return undefined;
+  }
+
+  /** Whether `key` lies inside a scope that has already closed in `run`. */
+  isKeyClosedInScope(run: string, key: string): boolean {
+    const state = this.runs.get(run);
+    if (state === undefined) return false;
+    for (const scope of state.closedScopes.keys()) {
+      if (keyUnder(key, scope)) return true;
+    }
+    return false;
+  }
+
+  /** All session reservation marks recorded for `run`. */
+  reservedMarksOf(run: string): string[] {
+    const out: string[] = [];
+    for (const entry of this.reservedMarks.values()) {
+      if (entry.run === run) out.push(entry.mark);
+    }
+    return out;
+  }
+
+  /** Effective hold covering `run`: its own, or a `tree: true` hold on an ancestor run. */
+  holdOver(run: string): HoldState | undefined {
+    const own = this.runs.get(run)?.hold;
+    if (own !== undefined) return own;
+    const seen = new Set<string>([run]);
+    for (let above = this.parentOf(run); above !== undefined && !seen.has(above); above = this.parentOf(above)) {
+      seen.add(above);
+      const hold = this.runs.get(above)?.hold;
+      if (hold !== undefined && hold.tree) return hold;
+    }
+    return undefined;
+  }
+
+  /** Open shielded scopes of `run` (opened with `shield: true` and not closed). */
+  openShieldsOf(run: string): string[] {
+    const state = this.runs.get(run);
+    if (state === undefined) return [];
+    const out: string[] = [];
+    for (const [scope, opened] of state.openedScopes) {
+      if (opened.shield === true && !state.closedScopes.has(scope)) out.push(scope);
+    }
+    return out;
+  }
+
+  /** Resources owned by steps under `prefixes` (excluding `except`) in `run`. */
+  heldResourcesUnder(
+    run: string,
+    prefixes: readonly string[],
+    except: readonly string[],
+  ): { sessions: string[]; marks: string[]; children: RunId[]; requests: RequestId[] } {
+    const state = this.runs.get(run);
+    if (state === undefined) return { sessions: [], marks: [], children: [], requests: [] };
+    const matched = (key: string): boolean =>
+      prefixes.some((prefix) => keyUnder(key, prefix)) && !except.some((spared) => keyUnder(key, spared));
+    const sessions = new Set<string>();
+    const marks = new Set<string>();
+    const children = new Set<RunId>();
+    const requests = new Set<RequestId>();
+    for (const [key, res] of state.resources) {
+      if (!matched(key)) continue;
+      if (res.kind === "session") {
+        const s = this.sessions.get(res.ref);
+        if (s === undefined || (!s.ended && s.ownerRun === run)) {
+          sessions.add(res.ref);
+          for (const m of this.sessionMarks.get(res.ref) ?? []) marks.add(m);
+        }
+      } else if (res.kind === "child_run") {
+        const latest = this.followSuperseded(res.id);
+        const child = this.runs.get(latest);
+        if (child === undefined || child.finished === undefined) children.add(latest);
+      } else if (res.kind === "request") {
+        const req = this.requests.get(res.id);
+        if (req?.status === "open") requests.add(req.id);
+      }
+    }
+    // Also collect sessions/marks of in-flight steps under `prefixes` whose StepSettled hasn't arrived yet.
+    for (const attempt of state.attempts) {
+      if (!matched(attempt.key)) continue;
+      const byOp = this.sessionByOperation(attempt.operationId);
+      if (byOp !== undefined && (!byOp.ended && (byOp.ownerRun === undefined || byOp.ownerRun === run))) {
+        sessions.add(byOp.ref);
+        for (const m of this.sessionMarks.get(byOp.ref) ?? []) marks.add(m);
+      }
+    }
+    for (const entry of this.reservedMarks.values()) {
+      if (entry.run !== run) continue;
+      const step = this.stepForOperation(run, entry.operation);
+      if (step !== undefined && matched(step.key)) marks.add(entry.mark);
+    }
+    // Also check children whose requested.parent.step falls under prefixes.
+    for (const childId of this.childrenOf(run)) {
+      const child = this.runs.get(childId);
+      const step = child?.requested.parent?.step;
+      if (step !== undefined && matched(step) && child !== undefined && child.finished === undefined) {
+        children.add(childId);
+      }
+    }
+    return { sessions: [...sessions], marks: [...marks], children: [...children], requests: [...requests] };
+  }
+}
+
+const cachedStores = new WeakMap<JournalReader, RunStore>();
+
+/** Return an up-to-date `RunStore` folded from `journal` (incremental O(delta) via WeakMap cache). */
+export function runStoreOf(journal: JournalReader): RunStore {
+  let store = cachedStores.get(journal);
+  const head = typeof journal.last === "function" ? journal.last() : undefined;
+  if (store === undefined || (head !== undefined && head < store.lastSeq)) {
+    store = new RunStore();
+    cachedStores.set(journal, store);
+  }
+  store.catchUp(journal);
+  return store;
+}
+
+/** Deterministic digest of a step input for matching/caching. */
+export function stepInputHash(action: string, input: JsonValue): string {
+  return stableJson({ action, input });
+}

@@ -2,19 +2,32 @@
  * `workflow.stats`: how the workflows did, folded from the journal.
  *
  * Nothing is written: the fold lives in memory, reads the journal by `seq` and catches up before
- * each answer, so a restart folds it again. Without an id it measures every workflow; with one it
- * measures that workflow version by version, or the two versions `compare` names, from `since` on.
+ * each answer, so a restart folds it again.
  */
 
-import { CORE_TYPES, IdText, WAIT_ACTION, actionRef, seq } from "@niwa-labs/core";
+import { IdText, WAIT_ACTION, actionRef, seq } from "@niwa-labs/core";
 import type { JournalReader, RecordTypeName, Seq, StoredRecord } from "@niwa-labs/core";
 import { UsageAccumulator, UsageTotalsSchema } from "@niwa-labs/harness";
 import type { UsageTotals } from "@niwa-labs/harness";
 import { requestAsk } from "@niwa-labs/requests/records";
-import { SessionModel, SessionReverseAnswered, SessionReverseAsked, SessionReverseCancelled, SessionStarted, SessionTurnEnded, sessionStart } from "@niwa-labs/sessions/records";
+import { SessionModel, SessionReverseAnswered, SessionReverseAsked, SessionReverseCancelled, SessionStarted, SessionTransferred, SessionTurnEnded, sessionStart } from "@niwa-labs/sessions/records";
 import { z } from "zod";
 
-import { PhaseEntered, RunFinished, RunId, RunOutcome, RunPaused, RunRequested, RunStarted, WorkflowId, WorkflowVersion } from "./records.ts";
+import { SLEEP_NAME } from "./bridge.ts";
+import {
+  PhaseEntered,
+  RunFinished,
+  RunId,
+  RunOutcome,
+  RunPaused,
+  RunRequested,
+  RunSuperseded,
+  StepResolved,
+  StepSettled,
+  StepStarted,
+  WorkflowId,
+  WorkflowVersion,
+} from "./records.ts";
 
 export { UsageTotalsSchema };
 export type { UsageTotals };
@@ -127,24 +140,25 @@ export const workflowStats = actionRef("workflow.stats", {
 
 /** What the numbers cannot say exactly. */
 const CAVEATS: readonly string[] = [
-  "A run revised or resumed under another version counts whole under the version it was last asked for.",
+  "A run revised or resumed under another version creates a new run counted under the version it ran.",
   "Time is the difference of the moments records were written; a pause waiting for a decision counts as other time.",
   "Human time of a session counts inside the agent call that asked it and is taken out of agent time.",
   "Scripts run by file, not registered, have no version: they show in the general view by file only.",
   "Token and cost totals count only turns whose harness reported usage.",
 ];
 
-/** The steps and records the fold reads. */
+/** The records the fold reads. */
 const FOLDED: readonly RecordTypeName[] = [
   RunRequested.name,
-  RunStarted.name,
   PhaseEntered.name,
   RunPaused.name,
   RunFinished.name,
-  CORE_TYPES.invocationState,
-  CORE_TYPES.stepIntent,
-  CORE_TYPES.stepOutcome,
+  RunSuperseded.name,
+  StepStarted.name,
+  StepSettled.name,
+  StepResolved.name,
   SessionStarted.name,
+  SessionTransferred.name,
   SessionModel.name,
   SessionTurnEnded.name,
   SessionReverseAsked.name,
@@ -152,43 +166,27 @@ const FOLDED: readonly RecordTypeName[] = [
   SessionReverseCancelled.name,
 ];
 
-/** How many records one read of the journal takes. */
 const CHUNK = 5000;
 
-const StepIntent = z.object({ invocation: z.string(), key: z.string(), action: z.string(), input: z.unknown().optional() });
-const StepOutcome = z.object({
-  invocation: z.string(),
-  key: z.string(),
-  outcome: z.object({ status: z.enum(["completed", "denied", "failed", "unknown"]), value: z.unknown().optional() }),
-});
-const InvocationState = z.object({ invocation: z.string(), state: z.string() });
-/** What `session.start` answers: the pair the harness and its id make, `ref`, which the records of the session carry (`session` is the niwa id). */
 const StartedSession = z.object({ ref: z.string() });
 const SessionStartedFold = z.object({ session: z.string(), run: z.string().optional() });
 
-/** The step key of a call made inside another call: `<outer>.step-<n>`, or `<outer>.<attempt>.step-<n>`. */
-const NESTED = /^(.*?)(?:\.\d+)?\.step-\d+$/;
-
-/** What a top-level step of a run spends its time on. */
 type StepKind = "agent" | "ask" | "timer" | "other";
 
 function kindOf(action: string): StepKind {
   if (action === sessionStart.name || action.startsWith(`${sessionStart.name}.`)) return "agent";
   if (action === requestAsk.name) return "ask";
-  if (action === WAIT_ACTION) return "timer";
+  if (action === SLEEP_NAME || action === WAIT_ACTION) return "timer";
   return "other";
 }
 
-/** One `ask()` call of a run. */
 interface AgentCall {
   harness?: string;
-  /** The ref of its session, the pair its records carry. */
   session?: string;
   ms: number;
   failed: boolean;
 }
 
-/** A run as the fold knows it. */
 interface RunFact {
   run: RunId;
   workflow?: WorkflowId;
@@ -199,7 +197,6 @@ interface RunFact {
   outcome?: RunOutcome["status"] | "paused";
   endedAt?: number;
   time: { agent: number; ask: number; reverse: number; timer: number };
-  /** Whether a human answered something for it: a question, a pause, a permission. */
   human: boolean;
   failures: Array<string | undefined>;
   calls: Map<string, AgentCall>;
@@ -211,15 +208,13 @@ interface RunFact {
 export class StatsFold {
   private next: Seq = seq(0);
   private readonly runs = new Map<string, RunFact>();
-  private readonly runOfInvocation = new Map<string, RunFact>();
-  private readonly intents = new Map<string, { at: number; action: string; input: unknown }>();
+  private readonly stepStarts = new Map<string, { at: number; action: string; input: unknown }>();
   private readonly runOfSession = new Map<string, RunFact>();
   private readonly harnessOfSession = new Map<string, string>();
   private readonly sessionUsage = new Map<string, UsageAccumulator>();
   private readonly modelOf = new Map<string, string>();
   private readonly reverseAsked = new Map<string, { at: number; session: string }>();
 
-  /** Reads what the journal holds past the fold. */
   catchUp(journal: JournalReader): void {
     for (;;) {
       const rows = journal.since(this.next, [...FOLDED], CHUNK);
@@ -228,7 +223,6 @@ export class StatsFold {
     }
   }
 
-  /** Folds one record in. */
   absorb(row: StoredRecord): void {
     this.next = row.seq;
     const at = Number(row.at);
@@ -252,17 +246,11 @@ export class StatsFold {
           });
           return;
         }
-        // A resume or a revision asks for the run again: it goes on, under the version it is asked for now.
         if (data.version !== undefined) known.version = data.version;
         known.file = data.file;
         if (known.outcome === "paused") known.human = true;
         delete known.outcome;
         delete known.endedAt;
-        return;
-      }
-      case RunStarted.name: {
-        const fact = this.runs.get(RunStarted.schema.parse(row.data).run);
-        if (fact !== undefined && row.actor.kind === "handler") this.runOfInvocation.set(String(row.actor.invocation), fact);
         return;
       }
       case PhaseEntered.name: {
@@ -273,7 +261,27 @@ export class StatsFold {
       }
       case RunPaused.name: {
         const fact = this.runs.get(RunPaused.schema.parse(row.data).run);
-        if (fact !== undefined && fact.outcome === undefined) fact.outcome = "paused";
+        if (fact !== undefined && fact.outcome === undefined) {
+          fact.outcome = "paused";
+          fact.failures.push(fact.phase);
+        }
+        return;
+      }
+      case StepResolved.name: {
+        const data = StepResolved.schema.parse(row.data);
+        const fact = this.runs.get(data.run);
+        if (fact !== undefined && data.choice !== "cancel") {
+          fact.human = true;
+          if (fact.outcome === "paused") delete fact.outcome;
+        }
+        return;
+      }
+      case RunSuperseded.name: {
+        const data = RunSuperseded.schema.parse(row.data);
+        const fact = this.runs.get(data.run);
+        if (fact === undefined) return;
+        fact.outcome = "superseded";
+        fact.endedAt = at;
         return;
       }
       case RunFinished.name: {
@@ -285,32 +293,61 @@ export class StatsFold {
         if (data.outcome.status === "failed") fact.failures.push(fact.phase);
         return;
       }
-      case CORE_TYPES.invocationState: {
-        const data = InvocationState.parse(row.data);
-        const fact = this.runOfInvocation.get(data.invocation);
-        if (fact === undefined) return;
-        if (data.state === "paused") {
-          fact.outcome = "paused";
-          fact.failures.push(fact.phase);
-        } else if (data.state === "running" && fact.outcome === "paused") {
-          // A pause answered with retry or skip: a human decided.
-          fact.human = true;
-          delete fact.outcome;
-        } else if (data.state === "done" && fact.outcome === undefined) {
-          // The invocation ended without an end of the run: it was cancelled while it paused.
-          fact.outcome = "cancelled";
-          fact.endedAt = at;
+      case StepStarted.name: {
+        const data = StepStarted.schema.parse(row.data);
+        if (this.runs.has(data.run)) {
+          this.stepStarts.set(`${data.run}\0${data.key}\0${String(data.attempt)}`, { at, action: data.action, input: data.input });
         }
         return;
       }
-      case CORE_TYPES.stepIntent: {
-        const data = StepIntent.parse(row.data);
-        if (this.runOfInvocation.has(data.invocation)) this.intents.set(`${data.invocation} ${data.key}`, { at, action: data.action, input: data.input });
-        return;
+      case StepSettled.name: {
+        const data = StepSettled.schema.parse(row.data);
+        const id = `${data.run}\0${data.key}\0${String(data.attempt)}`;
+        const started = this.stepStarts.get(id);
+        const fact = this.runs.get(data.run);
+        if (started === undefined || fact === undefined) return;
+        this.stepStarts.delete(id);
+        const ms = Math.max(0, at - started.at);
+        const kind = kindOf(started.action);
+        switch (kind) {
+          case "agent": {
+            const call = fact.calls.get(data.key) ?? { ms: 0, failed: false };
+            const harness =
+              started.action.startsWith(`${sessionStart.name}.`)
+                ? started.action.slice(sessionStart.name.length + 1)
+                : typeof (started.input as { harness?: unknown } | null)?.harness === "string"
+                  ? ((started.input as { harness: string }).harness)
+                  : call.harness;
+            if (harness !== undefined) call.harness = harness;
+            if (data.resource?.kind === "session") {
+              call.session = data.resource.ref;
+              this.runOfSession.set(data.resource.ref, fact);
+              if (call.harness !== undefined) this.harnessOfSession.set(data.resource.ref, call.harness);
+            } else if (data.outcome.status === "completed") {
+              const parsed = StartedSession.safeParse(data.outcome.value);
+              if (parsed.success) {
+                call.session = parsed.data.ref;
+                this.runOfSession.set(parsed.data.ref, fact);
+                if (call.harness !== undefined) this.harnessOfSession.set(parsed.data.ref, call.harness);
+              }
+            }
+            call.ms = ms;
+            call.failed = data.outcome.status !== "completed";
+            fact.calls.set(data.key, call);
+            fact.time.agent += ms;
+            return;
+          }
+          case "ask":
+            fact.time.ask += ms;
+            if (data.outcome.status === "completed") fact.human = true;
+            return;
+          case "timer":
+            fact.time.timer += ms;
+            return;
+          case "other":
+            return;
+        }
       }
-      case CORE_TYPES.stepOutcome:
-        this.stepEnded(StepOutcome.parse(row.data), at);
-        return;
       case SessionStarted.name: {
         const parsed = SessionStartedFold.safeParse(row.data);
         if (!parsed.success) return;
@@ -321,6 +358,13 @@ export class StatsFold {
           const fact = this.runs.get(data.run);
           if (fact !== undefined) this.runOfSession.set(data.session, fact);
         }
+        return;
+      }
+      case SessionTransferred.name: {
+        const parsed = SessionTransferred.schema.safeParse(row.data);
+        if (!parsed.success) return;
+        const fact = this.runs.get(parsed.data.toRun);
+        if (fact !== undefined) this.runOfSession.set(parsed.data.session, fact);
         return;
       }
       case SessionModel.name: {
@@ -363,62 +407,14 @@ export class StatsFold {
     }
   }
 
-  private stepEnded(data: z.infer<typeof StepOutcome>, at: number): void {
-    const id = `${data.invocation} ${data.key}`;
-    const intent = this.intents.get(id);
-    const fact = this.runOfInvocation.get(data.invocation);
-    if (intent === undefined || fact === undefined) return;
-    this.intents.delete(id);
-    const ms = at - intent.at;
-    const outer = NESTED.exec(data.key)?.[1];
-    if (outer !== undefined) {
-      // The start of the session inside an agent call names the harness and the session; it ends before the call does.
-      if (intent.action !== sessionStart.name || kindOf(this.intents.get(`${data.invocation} ${outer}`)?.action ?? "") !== "agent") return;
-      const call = fact.calls.get(outer) ?? { ms: 0, failed: false };
-      fact.calls.set(outer, call);
-      const input = sessionStart.input.safeParse(intent.input);
-      const started = StartedSession.safeParse(data.outcome.value);
-      if (input.success) call.harness = input.data.harness;
-      if (started.success) {
-        call.session = started.data.ref;
-        this.runOfSession.set(started.data.ref, fact);
-        if (call.harness !== undefined) this.harnessOfSession.set(started.data.ref, call.harness);
-      }
-      return;
-    }
-    const kind = kindOf(intent.action);
-    switch (kind) {
-      case "agent": {
-        const call = fact.calls.get(data.key) ?? { ms: 0, failed: false };
-        call.ms = ms;
-        call.failed = data.outcome.status !== "completed";
-        fact.calls.set(data.key, call);
-        fact.time.agent += ms;
-        return;
-      }
-      case "ask":
-        fact.time.ask += ms;
-        if (data.outcome.status === "completed") fact.human = true;
-        return;
-      case "timer":
-        fact.time.timer += ms;
-        return;
-      case "other":
-        return;
-    }
-  }
-
-  /** Every run asked for at or after `since`, in the order they were first asked for. */
   private factsSince(since: number | undefined): RunFact[] {
     return [...this.runs.values()].filter((fact) => since === undefined || fact.requestedAt >= since);
   }
 
-  /** The versions a workflow ran, the earliest first. */
   versionsOf(id: WorkflowId): WorkflowVersion[] {
     return [...new Set([...this.runs.values()].flatMap((fact) => (fact.workflow === id && fact.version !== undefined ? [fact.version] : [])))];
   }
 
-  /** The answer to `workflow.stats`, for a workflow already resolved to its id. */
   answer(input: { id?: WorkflowId; compare?: readonly [WorkflowVersion, WorkflowVersion]; since?: number }): StatsOutput {
     const facts = this.factsSince(input.since);
     if (input.id === undefined) {
@@ -470,7 +466,8 @@ export class StatsFold {
     const runUsage: Array<{ run: RunId; usage: UsageTotals }> = [];
     let clean = 0;
     for (const fact of facts) {
-      outcomes[fact.outcome ?? "running"] += 1;
+      const bucketKey = fact.outcome === "superseded" ? "cancelled" : (fact.outcome ?? "running");
+      outcomes[bucketKey] += 1;
       for (const phase of fact.failures) failures.set(phase ?? null, (failures.get(phase ?? null) ?? 0) + 1);
       const factUsage = fact.usage.snapshot();
       if (factUsage !== undefined) {

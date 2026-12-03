@@ -8,7 +8,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { CORE_TYPES, record, recordId, seq, streamId } from "@niwa-labs/core";
+import { record, recordId, seq, streamId } from "@niwa-labs/core";
 import type { ActionName, JournalReader, StoredRecord } from "@niwa-labs/core";
 import { plugin } from "@niwa-labs/plugin";
 import { createNiwa, requests, timers, counter, eventually, gate, spawnHost, tempHome, connectAsOwner, watch } from "@niwa-labs/testing";
@@ -17,7 +17,7 @@ import { workflow, workflowCheck, workflowGet, workflowInspect, workflowInstall,
 import { inspectRun } from "../src/inspect.ts";
 import { runEntry, statusOf, type RunStatus } from "../src/status.ts";
 
-import { PhaseEntered, PhaseLeft, RunId, RunRequested, RunStarted, StepPhase } from "../src/records.ts";
+import { PhaseEntered, PhaseLeft, RunId, RunRequested, RunStarted, RunSuperseded, StepPhase, StepStarted } from "../src/records.ts";
 import { scriptTyping } from "../src/script-types.ts";
 import { z } from "zod";
 
@@ -112,6 +112,7 @@ async function recordsOf(host: Host, type: string): Promise<StoredRecord[]> {
 
 test("the requested plan is all ahead before a start and stays authoritative after it", () => {
   const run = RunId.parse("run-000001");
+  const revisedRun = RunId.parse("run-000002");
   const origin = { run, args: null, file: "/script.ts" };
   const rows: StoredRecord[] = [];
   const write = (type: StoredRecord["type"], data: unknown) => {
@@ -121,8 +122,9 @@ test("the requested plan is all ahead before a start and stays authoritative aft
   const journal = {
     find: ({ type, field, equals, after = seq(0) }) => rows.filter((row) =>
       row.type === type && row.seq > after && (field === undefined || (row.data as Record<string, unknown>)[field] === equals)),
-    since: () => [],
-  } satisfies Pick<JournalReader, "find" | "since"> as JournalReader;
+    since: (from, types) => rows.filter((row) => row.seq > from && (types === undefined || types.includes(row.type))),
+    last: () => seq(rows.length),
+  } satisfies Pick<JournalReader, "find" | "since" | "last"> as JournalReader;
 
   write(RunRequested.name, origin);
   expect(statusOf(journal, run).phases).toBeUndefined();
@@ -131,53 +133,50 @@ test("the requested plan is all ahead before a start and stays authoritative aft
 
   const plan = [{ title: "Read" }, { title: "Review", detail: "revised plan" }];
   const ahead = plan.map((phase) => ({ ...phase, state: "ahead" }));
-  write(RunRequested.name, { ...origin, execution: run + "/revision", phases: plan });
-  expect(statusOf(journal, run)).toMatchObject({ phases: ahead, currentPhases: [] });
-  const inspection = inspectRun(journal, run);
+  write(RunSuperseded.name, { run, by: revisedRun });
+  write(RunRequested.name, { ...origin, run: revisedRun, resumedFrom: run, phases: plan });
+  expect(statusOf(journal, revisedRun)).toMatchObject({ phases: ahead, currentPhases: [] });
+  const inspection = inspectRun(journal, revisedRun);
   expect(inspection?.origin.startedAt).toBeUndefined();
   expect(inspection?.phases).toEqual(ahead.map((phase) => ({ ...phase, steps: [] })));
-  expect(runEntry(journal, run).phases).toEqual(ahead);
+  expect(runEntry(journal, revisedRun).phases).toEqual(ahead);
 
   // The file might no longer be readable or might have changed since the request.
-  write(RunStarted.name, { ...origin, phases: [{ title: "Changed on disk" }] });
-  expect(statusOf(journal, run).phases).toEqual(ahead);
+  write(RunStarted.name, { ...origin, run: revisedRun, phases: [{ title: "Changed on disk" }] });
+  expect(statusOf(journal, revisedRun).phases).toEqual(ahead);
 });
 
 test("nested action internals stay with their script step, while direct dotted labels can be outside phases", () => {
   const run = RunId.parse("run-000001");
   const phase = "Implement and verify";
   const origin = { run, args: null, file: "/script.ts", phases: [{ title: phase }] };
-  const invocation = "inv:workflow.run:phase-test";
-  const actor = { kind: "handler", handler: "workflow.run", invocation } as StoredRecord["actor"];
+  const actor = { kind: "plugin", plugin: "workflow" } as StoredRecord["actor"];
   const rows: StoredRecord[] = [];
   const write = (type: StoredRecord["type"], data: unknown, id = recordId(`row-${rows.length + 1}`)) => {
     rows.push({ id, type, data, seq: seq(rows.length + 1), at: 1_700_000_000_000 as StoredRecord["at"], stream: streamId("main"), schema: 1, actor, cause: null, root: id });
   };
-  const intent = (key: string, action = "test.call") => write(CORE_TYPES.stepIntent, {
-    invocation, key, action, operationId: `${invocation}/${key}`,
-  }, recordId(`${invocation}/step/${key}/intent`));
+  const step = (key: string, action = "test.call") => write(StepStarted.name, {
+    run, key, attempt: 1, action, input: null, inputHash: "h", operationId: `${run}/${key}`,
+  }, recordId(`${run}/step/${key}/started`));
   const journal = {
     find: ({ type, field, equals, after = seq(0) }) => rows.filter((row) =>
       row.type === type && row.seq > after && (field === undefined || (row.data as Record<string, unknown>)[field] === equals)),
     get: (id) => rows.find((row) => row.id === id),
-    since: () => [],
-  } satisfies Pick<JournalReader, "find" | "get" | "since"> as JournalReader;
+    since: (from, types) => rows.filter((row) => row.seq > from && (types === undefined || types.includes(row.type))),
+    last: () => seq(rows.length),
+  } satisfies Pick<JournalReader, "find" | "get" | "since" | "last"> as JournalReader;
 
   write(RunRequested.name, origin);
   write(RunStarted.name, origin);
   const key = "label:cockpit-scroll";
   write(StepPhase.name, { run, key, phase });
-  intent(key);
-  intent(`${key}.step-1`);
-  intent(`${key}.step-1.step-1`);
-  const direct = `${key}.step-1.step-2`;
-  intent(`${direct}~auth`, "workflow.authorize");
-  intent(direct);
-  intent("label:before-phase");
+  step(key);
+  step(`${key}~auth`, "workflow.authorize");
+  step("label:before-phase");
 
   const inspection = inspectRun(journal, run);
-  expect(inspection?.phases[0]?.steps.map((step) => step.key)).toEqual([key]);
-  expect(inspection?.steps.map((step) => step.key)).toEqual([direct, "label:before-phase"]);
+  expect(inspection?.phases[0]?.steps.map((s) => s.key)).toEqual([key]);
+  expect(inspection?.steps.map((s) => s.key)).toEqual(["label:before-phase"]);
 });
 
 test("phases at the top go one after another: each entry is a record of its own, and each step is in the phase it began in", async () => {
@@ -207,7 +206,7 @@ test("phases at the top go one after another: each entry is a record of its own,
     { run, branch: "", phase: "Ревью" },
     { run, branch: "", phase: "Фикс" },
   ]);
-  expect(entered.map((row) => String(row.id).split("/emit/").at(-1))).toEqual(["phase-entered:script:1", "phase-entered:script:2"]);
+  expect(entered.map((row) => String(row.id))).toEqual([`${run}/phase-entered/script/1`, `${run}/phase-entered/script/2`]);
   expect((await recordsOf(host, StepPhase.name)).map((row) => row.data)).toEqual([
     { run, key: "label:a", phase: "Ревью" },
     { run, key: "label:nap", phase: "Фикс" },
@@ -250,12 +249,12 @@ test("branches of a parallel inherit the phase they were made in and change only
   expect(inspected.status.phases?.map((phase) => phase.state)).toEqual(["current", "current", "ahead"]);
   expect(inspected.phases.map((phase) => phase.steps.map((step) => step.label))).toEqual([["reviewing"], ["fixing"], []]);
   // The branch that changed its phase wrote it under its own path; the one that did not is in the phase it was made in.
-  expect((await recordsOf(host, PhaseEntered.name)).map((row) => [String(row.id).split("/emit/").at(-1), (row.data as { phase: string }).phase])).toEqual(
+  expect((await recordsOf(host, PhaseEntered.name)).map((row) => [String(row.id), (row.data as { phase: string }).phase])).toEqual(
     expect.arrayContaining([
-      ["phase-entered:script:1", "Ревью"],
-      ["phase-entered:p1.0:0", "Ревью"],
-      ["phase-entered:p1.0:1", "Фикс"],
-      ["phase-entered:p1.1:0", "Ревью"],
+      [`${run}/phase-entered/script/1`, "Ревью"],
+      [`${run}/phase-entered/p1.0/0`, "Ревью"],
+      [`${run}/phase-entered/p1.0/1`, "Фикс"],
+      [`${run}/phase-entered/p1.1/0`, "Ревью"],
     ]),
   );
   const line = (await host.call(workflowRuns, {})).runs.find((item) => item.includes(run.slice(0, 8)));
@@ -392,7 +391,7 @@ test("an explicit version and its subscription keep their own plan when a new ve
   expect(recorded.find((row) => row.installation === installation.id)).toMatchObject({ version, phases: before });
 }, 30_000);
 
-test("resume and revise record the declaration from the file chosen for each new execution", async () => {
+test("resume and revise record the declaration from the file chosen for each new run", async () => {
   const { host, home } = await served();
   const file = await scriptIn(home, "original.ts", [
     'export default workflow({ phases: [{ title: "Original" }] }, async () => {});',
@@ -402,20 +401,22 @@ test("resume and revise record the declaration from the file chosen for each new
   await scriptIn(home, "original.ts", [
     'export default workflow({ phases: [{ title: "Edited", detail: "same file" }] }, async () => {});',
   ]);
-  await host.call(workflowResume, { run });
-  expect((await host.call(workflowWait, { run, timeoutMs: 15_000 })).state).toBe("finished");
+  const resumed = await host.call(workflowResume, { run });
+  expect(resumed.superseded).toBe(run);
+  expect((await host.call(workflowWait, { run: resumed.run, timeoutMs: 15_000 })).state).toBe("finished");
   const replacement = await scriptIn(home, "replacement.ts", [
     'export default workflow({ phases: [{ title: "Replacement" }] }, async () => {});',
   ]);
-  await host.call(workflowRevise, { run, file: replacement });
+  const revised = await host.call(workflowRevise, { run: resumed.run, file: replacement });
+  expect(revised.superseded).toBe(resumed.run);
   expect((await recordsOf(host, RunRequested.name)).map((row) => RunRequested.schema.parse(row.data))).toMatchObject([
     { run, file, phases: [{ title: "Original" }] },
-    { run, file, phases: [{ title: "Edited", detail: "same file" }] },
-    { run, file: replacement, phases: [{ title: "Replacement" }] },
+    { run: resumed.run, file, resumedFrom: run, phases: [{ title: "Edited", detail: "same file" }] },
+    { run: revised.run, file: replacement, resumedFrom: resumed.run, phases: [{ title: "Replacement" }] },
   ]);
 }, 30_000);
 
-test("the phases of branches survive a kill of the host: the replay writes the same records, and the run is in the same phases", async () => {
+test("the phases of branches survive a kill of the host: the replay writes no duplicate records, and the run is in the same phases", async () => {
   const home = await tempHome();
   homes.push(home);
   const file = join(home.path, "replay.js");
@@ -448,8 +449,6 @@ test("the phases of branches survive a kill of the host: the replay writes the s
     // b1 and c2 are in flight: one branch in Фикс, the other still in Ревью.
     await eventually(() => calls.count() === 3, 20_000);
     await eventually(async () => (await statusOf()).currentPhases?.join() === "Ревью,Фикс", 20_000);
-    const invocationOf = (row: StoredRecord): string => (row.actor.kind === "handler" ? String(row.actor.invocation) : "");
-    const before = new Set(seen.filter((row) => row.type === PhaseEntered.name).map(invocationOf));
 
     await first.kill();
     first = undefined;
@@ -467,12 +466,18 @@ test("the phases of branches survive a kill of the host: the replay writes the s
     const finished = (await again.call("workflow.wait" as ActionName, { run, timeoutMs: 20_000 } as never)) as RunStatus;
     expect(finished.state).toBe("finished");
     expect(finished.phases?.map((phase) => phase.state)).toEqual(["done", "done", "done"]);
-    // The replay wrote no record of a phase twice: each key once, in the invocation the run had before the kill.
-    const keysOf = (type: string): string[] => seen.filter((row) => row.type === type).map((row) => String(row.id).split("/emit/").at(-1) ?? "");
+    // The replay wrote no record of a phase twice: each key once, on the same run.
+    const keysOf = (type: string): string[] => seen.filter((row) => row.type === type).map((row) => String(row.id));
     await eventually(() => keysOf(PhaseLeft.name).length === 2, 10_000);
-    expect(keysOf(PhaseEntered.name).sort()).toEqual(["phase-entered:p1.0:0", "phase-entered:p1.0:1", "phase-entered:p1.1:0", "phase-entered:script:1", "phase-entered:script:2"]);
-    expect(keysOf(PhaseLeft.name).sort()).toEqual(["phase-left:p1.0", "phase-left:p1.1"]);
-    expect(new Set(seen.filter((row) => row.type === PhaseEntered.name).map(invocationOf))).toEqual(before);
+    expect(keysOf(PhaseEntered.name).sort()).toEqual([
+      `${run}/phase-entered/p1.0/0`,
+      `${run}/phase-entered/p1.0/1`,
+      `${run}/phase-entered/p1.1/0`,
+      `${run}/phase-entered/script/1`,
+      `${run}/phase-entered/script/2`,
+    ]);
+    expect(keysOf(PhaseLeft.name).sort()).toEqual([`${run}/phase-left/p1.0`, `${run}/phase-left/p1.1`]);
+    expect(new Set(seen.filter((row) => row.type === PhaseEntered.name).map((row) => (row.data as { run: string }).run))).toEqual(new Set([run]));
     await again.close().catch(() => {});
   } finally {
     await observer?.stop();

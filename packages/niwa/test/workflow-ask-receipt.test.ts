@@ -24,8 +24,8 @@ const SCRIPT = join(import.meta.dir, "fixtures/ask-receipt/script.js");
 type Seen = Awaited<ReturnType<typeof watch>>["seen"];
 
 function askOperation(seen: Seen): string {
-  const intent = seen.find((record) => record.type === "niwa.step.intent" && (record.data as { action?: unknown }).action === "session.ask");
-  const operation = (intent?.data as { operationId?: unknown } | undefined)?.operationId;
+  const started = seen.find((record) => record.type === "session.ask.started");
+  const operation = (started?.data as { operation?: unknown } | undefined)?.operation;
   if (typeof operation !== "string") throw new Error("the run asked no question");
   return operation;
 }

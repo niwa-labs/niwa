@@ -15,7 +15,7 @@ import { runSummary } from "./run-summary.ts";
 export function runEntryWorkState(entry: RunEntry): WorkState {
   if (entry.state === "finished") {
     if (entry.about.startsWith("failed:")) return "failed";
-    if (entry.about === "cancelled") return "stopped";
+    if (entry.about === "cancelled" || /^superseded\b/.test(entry.about)) return "stopped";
     return "done";
   }
   if (entry.requests > 0 || entry.manualPause || entry.state === "paused") return "waiting";

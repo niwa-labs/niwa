@@ -22,8 +22,6 @@ import {
   HarnessModelSchema,
   McpServerStatusSchema,
   PromptAttachmentSchema,
-  TurnFailureSchema,
-  TurnUsageSchema,
   UsageTotalsSchema,
   NestedRecordSchema,
   HarnessIdSchema,
@@ -46,7 +44,7 @@ import { CoverageSchema, ReadAnswerSchema, SearchMatchSchema, SearchQuerySchema,
 
 import { NiwaSessionIdSchema } from "./identity.ts";
 import { PromptInputSchema } from "./prompt.ts";
-import { BelongingSource, TurnEnding } from "./records.ts";
+import { BelongingSource, TurnSettledResult } from "./records.ts";
 import { VisibleActionsInputSchema } from "./visible.ts";
 
 /**
@@ -440,24 +438,7 @@ export const sessionTurnSend = actionRef("session.turn-send", {
   output: z.object({ receipt: DeliveryReceiptSchema, handle: SessionTurnHandle }),
 });
 
-/**
- * How a tracked turn settled, with the exact semantics of `session.turn-wait`: its answer (parsed against the schema the
- * tracked send was given, when it had one), or the reason there is none. A group wait reports this per handle; a
- * handle it names as pending has not settled.
- */
-export const TurnSettledResult = z.discriminatedUnion("status", [
-  z.object({ status: z.literal("completed"), value: z.json(), usage: TurnUsageSchema.optional() }),
-  z.object({ status: z.literal("handled") }),
-  z.object({
-    status: z.literal("ended"),
-    how: TurnEnding.exclude(["completed"]),
-    diagnostic: z.string().optional(),
-    failure: TurnFailureSchema.optional(),
-    usage: TurnUsageSchema.optional(),
-  }),
-  z.object({ status: z.literal("no-answer") }),
-  z.object({ status: z.literal("invalid-answer") }),
-]);
+export { TurnSettledResult };
 
 const TurnWaitResult = z.discriminatedUnion("status", [
   ...TurnSettledResult.options,
@@ -517,6 +498,17 @@ export const sessionEnd = actionRef("session.end", {
     "Ends a session: a turn it runs is interrupted where the harness can, its process is let go where the harness holds one, and its end is written with the reason. A session that already ended is left as it is.",
   input: z.object({ session: SessionRefInput, reason: z.string().min(1), mark: z.string().optional(), workflowCleanup: z.boolean().optional() }),
   output: z.object({ ended: z.boolean() }),
+});
+
+export const sessionHandoff = actionRef("session.handoff", {
+  description:
+    "Transfers ownership of a workflow session from one run to another, detaching any live process and closing the previous run's session grant so the receiving run can reattach under its own grant.",
+  input: z.object({
+    session: SessionRefInput,
+    fromRun: z.string().min(1),
+    toRun: z.string().min(1),
+  }),
+  output: z.object({ transferred: z.boolean() }),
 });
 
 export const sessionAsk = actionRef("session.ask", {

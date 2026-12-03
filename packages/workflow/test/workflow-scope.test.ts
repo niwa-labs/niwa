@@ -175,9 +175,9 @@ test("a scope gives the outcomes of its branches in the order the host committed
   expect(settled.map(({ key, order }) => [key, order])).toEqual(result.order.map(([key], index) => [key, index]));
   expect(settled.find((one) => one.key === "bad")?.outcome).toBe("failed");
   expect(ofType(all, "workflow.scope.closed").map((row) => row.data)).toEqual([{ run, scope: "@probe", outcome: "done" }]);
-  // Each branch joined the group before its first step: the record is written before the intent of its call.
+  // Each branch joined the group before its first step: the record is written before the step of its call.
   const joined = all.findIndex((row) => row.type === "workflow.scope.branched" && (row.data as { key: string }).key === "slow");
-  const called = all.findIndex((row) => row.type === "niwa.step.intent" && (row.data as { key: string }).key === "@probe.slow.call-1");
+  const called = all.findIndex((row) => row.type === "workflow.step.started" && (row.data as { key: string }).key === "@probe.slow.niwa.scope.work#1");
   expect(joined).toBeGreaterThanOrEqual(0);
   expect(joined).toBeLessThan(called);
 }, 30_000);
@@ -197,7 +197,7 @@ test("leaving a scope with onExit cancel cancels the branches left: their steps 
   expect(outcome.result).toEqual({ first: "quick", hung: { ok: false, error: { name: "Cancelled", message: "the scope was left" } } });
   expect(t.seen.aborted).toEqual(["hung"]);
   const all = await t.records();
-  const hungOutcome = ofType(all, "niwa.step.outcome").find((row) => (row.data as { key: string }).key === "@first.hung.call-1");
+  const hungOutcome = ofType(all, "workflow.step.settled").find((row) => (row.data as { key: string }).key === "@first.hung.niwa.scope.hang#1");
   expect((hungOutcome?.data as { outcome: unknown }).outcome).toEqual({ status: "cancelled", reason: "the scope was left" });
   expect(ofType(all, "workflow.scope.settled").find((row) => (row.data as { key: string }).key === "hung")?.data).toMatchObject({ outcome: "cancelled" });
 }, 30_000);
@@ -334,7 +334,7 @@ test("a branch that sleeps suspends the run while the block waits in next(), and
     });
   });`);
   await eventually(
-    async () => ofType(await t.records(), "niwa.invocation.state").some((row) => (row.data as { state: string }).state === "waiting"),
+    async () => ofType(await t.records(), "workflow.step.started").some((row) => (row.data as { run?: string; wait?: { kind?: string } }).run === run && (row.data as { wait?: { kind?: string } }).wait?.kind === "timer"),
     10_000,
     "the run should wait for the sleep",
   );
@@ -357,7 +357,7 @@ test("after a wake the outcomes come in the order the script read them before, w
     });
   });`);
   await eventually(
-    async () => ofType(await t.records(), "niwa.invocation.state").some((row) => (row.data as { state: string }).state === "waiting"),
+    async () => ofType(await t.records(), "workflow.step.started").some((row) => (row.data as { run?: string; wait?: { kind?: string } }).run === run && (row.data as { wait?: { kind?: string } }).wait?.kind === "timer"),
     10_000,
     "the run should wait for the sleep",
   );
@@ -381,13 +381,13 @@ test("a step of a branch that does not complete pauses the run: it is not an out
   const all = await t.records();
   expect(ofType(all, "workflow.run.finished")).toEqual([]);
   expect((ofType(all, "workflow.run.paused")[0]?.data as { choices: string[] }).choices).toEqual(["retry", "skip", "cancel"]);
-  expect(ofType(all, "niwa.step.cancelled")).toEqual([]);
+  expect(ofType(all, "workflow.step.stopped")).toEqual([]);
   expect(ofType(all, "workflow.scope.settled")).toEqual([]);
 }, 30_000);
 
 test("a branch that waits does not stop the others: they go on and record their steps before the run waits", async () => {
   const t = await setup();
-  await t.start(`export default workflow({ output: z.json() }, async () => {
+  const run = await t.start(`export default workflow({ output: z.json() }, async () => {
     return await scope("apart", undefined, async (s) => {
       s.start("waits", () => wait("stub.finished", { filter: { id: "never" } }));
       s.start("works", async () => { await niwa.scope.work({ name: "first", ms: 50 }); return niwa.scope.work({ name: "second" }); });
@@ -396,8 +396,11 @@ test("a branch that waits does not stop the others: they go on and record their 
   });`);
   await eventually(() => t.seen.calls.includes("second"), 10_000, "the working branch should go on");
   await eventually(
-    async () => ofType(await t.records(), "niwa.invocation.state").at(-1)?.data !== undefined &&
-      (ofType(await t.records(), "niwa.invocation.state").at(-1)?.data as { state: string }).state === "waiting",
+    async () =>
+      ofType(await t.records(), "workflow.step.started").some(
+        (row) => (row.data as { run?: string; wait?: unknown }).run === run && (row.data as { wait?: unknown }).wait !== undefined,
+      ) &&
+      ofType(await t.records(), "workflow.scope.settled").length === 1,
     10_000,
     "the run should wait",
   );
@@ -417,9 +420,9 @@ test("workflow.inspect lists the steps of scopes and of keyed parallel branches,
   expect((await t.ended(run)).status).toBe("done");
   const inspected = (await t.niwa.call("workflow.inspect" as ActionName, { run } as never)) as { steps: Array<{ key: string; branch?: string }> };
   expect(inspected.steps.map((step) => [step.key, step.branch]).sort()).toEqual([
-    ["@probe.call-1", "@probe"],
-    ["@probe.slow.call-1", "@probe.slow"],
-    ["p1.left.call-1", "p1.left"],
+    ["@probe.niwa.scope.work#2", "@probe"],
+    ["@probe.slow.niwa.scope.work#1", "@probe.slow"],
+    ["p1.left.niwa.scope.work#3", "p1.left"],
   ]);
 }, 30_000);
 
@@ -433,8 +436,10 @@ test("a race of two waits ends when the first record arrives, and the wait that 
     return won;
   });`);
   await eventually(
-    async () => ofType(await t.records(), "niwa.invocation.state").at(-1)?.data !== undefined &&
-      (ofType(await t.records(), "niwa.invocation.state").at(-1)?.data as { state: string }).state === "waiting",
+    async () =>
+      ofType(await t.records(), "workflow.step.started").filter(
+        (row) => (row.data as { run?: string; wait?: unknown }).run === run && (row.data as { wait?: unknown }).wait !== undefined,
+      ).length === 2,
     10_000,
     "the run should wait for both records",
   );
@@ -456,7 +461,10 @@ test("next() over a stream of waits gives the first record to arrive, and closin
     return first.key;
   });`);
   await eventually(
-    async () => (ofType(await t.records(), "niwa.invocation.state").at(-1)?.data as { state: string } | undefined)?.state === "waiting",
+    async () =>
+      ofType(await t.records(), "workflow.step.started").filter(
+        (row) => (row.data as { run?: string; wait?: unknown }).run === run && (row.data as { wait?: unknown }).wait !== undefined,
+      ).length === 2,
     10_000,
     "the run should wait for both records",
   );
@@ -477,7 +485,7 @@ test("the cancel of the branches left is the same on the replay, whichever of th
     });
   });`);
   await eventually(
-    async () => ofType(await t.records(), "niwa.step.intent").filter((row) => (row.data as { action: string }).action === "niwa.wait").length === 3,
+    async () => ofType(await t.records(), "workflow.step.started").filter((row) => (row.data as { action: string }).action === "workflow.script.wait").length === 3,
     10_000,
     "the run should wait for the three records",
   );
@@ -496,7 +504,7 @@ test("a branch that runs its own code after a wait is not stopped while another 
     });
   });`);
   await eventually(
-    async () => ofType(await t.records(), "niwa.step.intent").filter((row) => (row.data as { action: string }).action === "niwa.wait").length === 2,
+    async () => ofType(await t.records(), "workflow.step.started").filter((row) => (row.data as { action: string }).action === "workflow.script.wait").length === 2,
     10_000,
     "the run should wait for both records",
   );

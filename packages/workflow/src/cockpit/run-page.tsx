@@ -75,7 +75,7 @@ function RunSessions({ sessions }: { sessions: Inspection["sessions"] }) {
   );
 }
 
-const CAUSES: Record<NonNullable<Inspection["diagnosis"]>["cause"], string> = {
+const CAUSES: Record<string, string> = {
   queued: "Ожидает запуска",
   running: "Выполняется",
   waiting: "Ожидает события",
@@ -93,13 +93,14 @@ const CAUSES: Record<NonNullable<Inspection["diagnosis"]>["cause"], string> = {
   completed: "Завершён",
   failed: "Завершён с ошибкой",
   cancelled: "Отменён",
+  superseded: "Заменён ревизией",
 };
 
 function RunDiagnosis({ diagnosis }: { diagnosis: Inspection["diagnosis"] }) {
   if (diagnosis === undefined) return null;
   return (
     <section aria-label="Диагностика запуска" className="rounded-lg border p-3 text-sm">
-      <h3 className="font-semibold">{CAUSES[diagnosis.cause]}</h3>
+      <h3 className="font-semibold">{CAUSES[diagnosis.cause] ?? diagnosis.cause}</h3>
       {diagnosis.reason && <p>{diagnosis.reason}</p>}
       {diagnosis.step && <p>{diagnosis.step.action} · {diagnosis.step.key} {diagnosis.step.error}</p>}
       <PageLink to={"/journal?record=" + encodeURIComponent(diagnosis.record)}>Запись в журнале</PageLink>
@@ -134,6 +135,13 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
   }
 
   const { status, origin } = inspection.data;
+  const supersededBy = status.outcome?.status === "superseded" ? status.outcome.by : status.supersededBy;
+  const ringState =
+    status.outcome?.status === "failed"
+      ? "failed"
+      : status.outcome?.status === "cancelled" || status.outcome?.status === "superseded"
+        ? "stopped"
+        : ringOf(status.state);
   const phases = planOf(inspection.data, toStep);
   const current = phases.find((phase) => phase.state === "running" || phase.state === "waiting")?.id;
   const reread = (): void => void queryClient.invalidateQueries({ queryKey: ["niwa", "call"] });
@@ -148,7 +156,7 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
     <article data-slot="run-page" className="flex min-w-0 flex-col gap-4 p-4">
       <header className="flex min-w-0 flex-col gap-1">
         <div className="flex min-w-0 items-center gap-2">
-          <StateRing state={ringOf(status.state)} label={status.state} />
+          <StateRing state={ringState} label={status.state} />
           <h2 className="min-w-0 text-lg font-semibold">{origin.label ?? origin.file.split("/").at(-1) ?? run}</h2>
           <IdChip id={run} />
           {inspection.data.usage !== undefined && (
@@ -164,6 +172,22 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
         <p className="min-w-0 truncate text-xs text-muted-foreground" data-slot="run-directory">
           {origin.directory ? <FileRef path={origin.directory}/> : "Без рабочего каталога"}
         </p>
+        {status.resumedFrom && (
+          <p className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground" data-slot="run-resumed-from">
+            <span>Продолжен из</span>
+            <PageLink to={`/runs/${encodeURIComponent(status.resumedFrom)}`} className="font-mono underline-offset-2 hover:underline">
+              {status.resumedFrom}
+            </PageLink>
+          </p>
+        )}
+        {supersededBy && (
+          <p className="flex flex-wrap items-center gap-1.5 text-sm text-muted-foreground" data-slot="run-superseded">
+            <span className="nw-tag">Заменён ревизией</span>
+            <PageLink to={`/runs/${encodeURIComponent(supersededBy)}`} className="font-mono underline-offset-2 hover:underline">
+              {supersededBy}
+            </PageLink>
+          </p>
+        )}
       </header>
       <RunCommands run={run} state={status.state} workflow={origin.workflow} />
       <InspectedTrack
@@ -181,7 +205,7 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
         phases={phases}
         onRecompute={viewer.can(resumeAction) ? recompute : undefined}
         onStop={viewer.can(stopAction) ? halt : undefined}
-        canRecompute={() => status.state !== "running"}
+        canRecompute={() => status.state !== "running" && (status.revisable ?? (status.outcome?.status !== "cancelled" && status.outcome?.status !== "superseded"))}
         canStop={(target: PlanTarget) => status.state !== "finished" && (target.step !== undefined || target.phase === current)}
         explainRecompute={(target: PlanTarget) =>
           recomputeOf(inspection.data, target).from === undefined

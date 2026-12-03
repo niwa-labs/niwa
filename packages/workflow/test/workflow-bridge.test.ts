@@ -20,14 +20,13 @@ function ofType(seen: StoredRecord[], type: string): StoredRecord[] {
   return seen.filter((record) => record.type === type);
 }
 
-/** The state of the latest invocation of the workflow handler, as the journal holds it. */
-function stateOfRun(seen: StoredRecord[]): string | undefined {
-  let state: string | undefined;
-  for (const record of ofType(seen, "niwa.invocation.state")) {
-    const data = record.data as { invocation: string; state: string };
-    if (data.invocation.startsWith("inv:workflow/")) state = data.state;
-  }
-  return state;
+/** Whether the run is currently waiting on a parkable step (and not yet finished). */
+function isRunWaiting(seen: StoredRecord[], run: string): boolean {
+  const started = ofType(seen, "workflow.step.started").filter(
+    (record) => (record.data as { run?: string; wait?: unknown }).run === run && (record.data as { wait?: unknown }).wait !== undefined,
+  );
+  if (started.length === 0) return false;
+  return !ofType(seen, "workflow.run.finished").some((record) => (record.data as { run?: string }).run === run);
 }
 
 test("W1a a script calls an action and waits for a record; a restart repeats neither", async () => {
@@ -42,12 +41,12 @@ test("W1a a script calls an action and waits for a record; a restart repeats nei
     observed = await watch(home.path);
     const seen = observed.seen;
 
-    RunOutput.parse(
+    const { run } = RunOutput.parse(
       await client.call("workflow.start" as ActionName, { file: fileURLToPath(new URL("./fixtures/bridge-wait-script.js", import.meta.url)) } as never),
     );
     await eventually(() => counter(home.path, "w1.create").count() === 1, 20_000, "the thing should be made");
-    await eventually(() => stateOfRun(seen) === "waiting", 20_000, "the run should wait for the record");
-    expect(ofType(seen, "timer.sleep.requested")).toHaveLength(1);
+    await eventually(() => isRunWaiting(seen, run), 20_000, "the run should wait for the record");
+    expect(ofType(seen, "workflow.step.started").filter((row) => (row.data as { run?: string; wait?: { kind?: string } }).run === run && (row.data as { wait?: { kind?: string } }).wait?.kind === "record")).toHaveLength(1);
 
     // The host dies while the script waits.
     await first.kill();
@@ -57,7 +56,10 @@ test("W1a a script calls an action and waits for a record; a restart repeats nei
     second = spawnHost(HOST_SCRIPT, home.path);
     await second.ready();
     const again = await connectAsOwner(home.path);
-    await eventually(() => stateOfRun(seen) === "waiting", 20_000, "the run should keep waiting");
+    await eventually(async () => {
+      const inspected = await again.call("workflow.inspect" as ActionName, { run } as never) as { status: { state: string; waiting?: string } };
+      return inspected.status.state === "running" && inspected.status.waiting !== undefined;
+    }, 20_000, "the run should keep waiting");
     expect(ofType(seen, "workflow.run.finished")).toHaveLength(0);
 
     await again.call("stub.finish" as ActionName, { id: "t-lockfile" } as never);
@@ -68,9 +70,9 @@ test("W1a a script calls an action and waits for a record; a restart repeats nei
       made: { id: "t-lockfile" },
       done: { id: "t-lockfile" },
     });
-    // The thing was made once, and the wake of the timeout was asked for once.
+    // The thing was made once, and the wait step started once.
     expect(counter(home.path, "w1.create").count()).toBe(1);
-    expect(ofType(seen, "timer.sleep.requested")).toHaveLength(1);
+    expect(ofType(seen, "workflow.step.started").filter((row) => (row.data as { run?: string; wait?: { kind?: string } }).run === run && (row.data as { wait?: { kind?: string } }).wait?.kind === "record")).toHaveLength(1);
     await again.close().catch(() => {});
   } finally {
     await observed?.stop();
@@ -103,12 +105,12 @@ test("W1c calls that arrive in another order on a replay keep their results", as
     // The second branch answers first, and reads a random number. The first is still in flight.
     gate(home.path, "w1.hold.b").open();
     await eventually(
-      () => ofType(seen, "niwa.step.outcome").some((record) => (record.data as { key: string }).key === "p1.1.call-2"),
+      () => ofType(seen, "workflow.step.settled").some((record) => (record.data as { key: string }).key === "p1.1.random#1"),
       20_000,
       "the second branch should have read its random number",
     );
-    const recorded = ofType(seen, "niwa.step.outcome").find(
-      (record) => (record.data as { key: string }).key === "p1.1.call-2",
+    const recorded = ofType(seen, "workflow.step.settled").find(
+      (record) => (record.data as { key: string }).key === "p1.1.random#1",
     );
     const dice = (recorded?.data as { outcome: { value: number } }).outcome.value;
 
@@ -129,9 +131,9 @@ test("W1c calls that arrive in another order on a replay keep their results", as
     expect(counter(home.path, "w1.hold.b").count()).toBe(1);
     expect(counter(home.path, "w1.hold.a").count()).toBe(2);
     // The clock and the random number were read once each.
-    const keys = ofType(seen, "niwa.step.intent").map((record) => (record.data as { key: string }).key);
-    expect(keys.filter((key) => key === "p1.1.call-2")).toHaveLength(1);
-    expect(keys.filter((key) => key === "p1.0.call-2")).toHaveLength(1);
+    const keys = ofType(seen, "workflow.step.started").map((record) => (record.data as { key: string }).key);
+    expect(keys.filter((key) => key === "p1.1.random#1")).toHaveLength(1);
+    expect(keys.filter((key) => key === "p1.0.now#1")).toHaveLength(1);
   } finally {
     await observed?.stop();
     await first?.kill().catch(() => {});

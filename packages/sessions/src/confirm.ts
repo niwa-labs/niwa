@@ -145,7 +145,7 @@ export function harnessConfirm(options: HarnessConfirmOptions): Plugin {
       return () => {};
     });
 
-    api.on(HarnessProposed, async (data, step, record) => {
+    api.on(HarnessProposed, { concurrency: Number.POSITIVE_INFINITY }, async (data, step, record) => {
       const answer = await askOwner(step, data, record.id);
       // The question ended without an answer: the proposal stays a proposal.
       if (answer === undefined) return;
@@ -166,7 +166,7 @@ export function harnessConfirm(options: HarnessConfirmOptions): Plugin {
       await step.emit(HarnessConfirmed, confirmed);
       register(registry, binding);
     });
-  });
+  }, { version: "1" });
 }
 
 /**

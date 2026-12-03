@@ -54,7 +54,9 @@ const hasFinished = async (niwa: Host): Promise<boolean> =>
   ofType(await recordsOf(niwa), "workflow.run.finished").length > 0;
 
 const armed = async (niwa: Host, count = 1): Promise<boolean> =>
-  ofType(await recordsOf(niwa), "timer.sleep.requested").length >= count;
+  ofType(await recordsOf(niwa), "workflow.step.started").filter(
+    (row) => (row.data as { wait?: { wakeAt?: number } }).wait?.wakeAt !== undefined,
+  ).length >= count;
 
 test("W1b sleep records its wake-up moment on the first pass; a restart does not sleep again from the start", async () => {
   const home = await tempHome();
@@ -62,26 +64,23 @@ test("W1b sleep records its wake-up moment on the first pass; a restart does not
   const first = await hostOn(home.path, testClock(START));
   await run(first, home.path, `export default workflow({ output: z.string() }, async () => { await sleep("5m"); return "up"; });`);
   await eventually(() => armed(first), 10_000, "the sleep should be armed");
-  const request = ofType(await recordsOf(first), "timer.sleep.requested")[0]?.data as { at: number };
-  expect(request.at).toBe(START + 5 * MINUTE);
+  const request = ofType(await recordsOf(first), "workflow.step.started")
+    .find((row) => (row.data as { wait?: { kind?: string } }).wait?.kind === "timer")?.data as { wait?: { wakeAt?: number } };
+  expect(request.wait?.wakeAt).toBe(START + 5 * MINUTE);
   await first.close();
 
-  // The new host comes up two minutes later: the script is replayed from the top, and the sleep
-  // that began at the start of the run ends at its own moment, three minutes from now.
+  // The new host comes up two minutes later: the run re-arms the remaining timer on boot without
+  // replaying the script from the start, and wakes at its original moment, three minutes from now.
   const clock = testClock(START + 2 * MINUTE);
   const second = await hostOn(home.path, clock);
-  await eventually(
-    async () => (await recordsOf(second)).some((row) => row.type === "niwa.invocation.state"),
-    10_000,
-  );
   await clock.advance(3 * MINUTE - 1);
   expect(await hasFinished(second)).toBe(false);
   await clock.advance(1);
   await eventually(() => hasFinished(second), 10_000, "the run should wake");
   expect(await finishedOf(second)).toBe("up");
   const records = await recordsOf(second);
-  expect(ofType(records, "timer.sleep.requested")).toHaveLength(1);
-  expect(ofType(records, "timer.slept")).toHaveLength(1);
+  expect(ofType(records, "workflow.step.started").filter((row) => (row.data as { wait?: { kind?: string } }).wait?.kind === "timer")).toHaveLength(1);
+  expect(ofType(records, "workflow.step.settled").filter((row) => (row.data as { key?: string }).key === "sleep#1")).toHaveLength(1);
 }, 30_000);
 
 test("wait gives the data and the position of the record, or {timedOut: true} at the end of the timeout", async () => {
@@ -120,7 +119,7 @@ test("the wake of another sleep does not end a wait; the record does", async () 
   await eventually(() => armed(niwa, 2), 10_000, "both wakes should be armed");
   await clock.advance(MINUTE);
   await eventually(
-    async () => ofType(await recordsOf(niwa), "timer.slept").length === 1,
+    async () => ofType(await recordsOf(niwa), "workflow.step.settled").some((row) => (row.data as { key?: string }).key === "p1.1.sleep#1"),
     10_000,
     "the sleep should wake",
   );

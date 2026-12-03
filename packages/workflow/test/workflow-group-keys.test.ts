@@ -42,8 +42,8 @@ test("two groups of branches in one script have keys of their own", async () => 
         "",
       ].join("\n"),
     );
-    RunOutput.parse(await client.call("workflow.start" as never, { file: script } as never));
-    await eventually(() => seen.some((r) => r.type === "workflow.run.finished" || r.type === "niwa.invocation.state" && (r.data as { state?: string }).state === "paused"), 30_000, "the run should end");
+    const started = RunOutput.parse(await client.call("workflow.start" as never, { file: script } as never));
+    await eventually(() => seen.some((r) => r.type === "workflow.run.finished" || r.type === "workflow.run.paused"), 30_000, "the run should end");
 
     const finished = seen.find((r) => r.type === "workflow.run.finished");
     expect(finished).toBeDefined();
@@ -54,13 +54,11 @@ test("two groups of branches in one script have keys of their own", async () => 
       three: [answer("c1"), answer("c2 answered: c1")],
       four: [answer("d1"), answer("d2")],
     });
-    // Eight calls, eight keys; the hold of the grant on each call is a step of its own, under `<key>~auth`.
-    const actor = seen.find(r => r.type === "workflow.run.started")?.actor;
-    if (actor?.kind !== "handler") throw new Error("the script did not start");
+    // Eight calls, eight distinct keys.
     const keys = seen
-      .filter(r => r.type === "niwa.step.intent" && (r.data as { invocation: string }).invocation === actor.invocation)
-      .map((r) => (r.data as { key?: string }).key)
-      .filter((key) => !key?.endsWith("~auth"));
+      .filter((r) => r.type === "workflow.step.started" && (r.data as { run?: string }).run === started.run)
+      .map((r) => (r.data as { key?: string }).key);
+    expect(keys).toHaveLength(8);
     expect(new Set(keys).size).toBe(8);
     expect(counter(homePath, "revision.agent").count()).toBe(8);
     await client.close().catch(() => {});
