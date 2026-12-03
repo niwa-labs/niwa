@@ -296,9 +296,13 @@ async function decideIn<I, In = I>(opts: DecideOptions<I, In>): Promise<Decision
   const { effect } = classed;
 
   // 4. The grant's match: what is not listed is forbidden. It comes before the guards, and a guard
-  // cannot lift it: guards only add refusals.
+  // cannot lift it: guards only add refusals. A held grant that was closed or switched off denies
+  // the call immediately too, even when no adjust changed its target.
   const target = opts.action.target?.(checked.data);
-  let access = opts.standing === undefined ? undefined : permit(opts.standing, "call", opts.action.name, target, effect);
+  const standing =
+    opts.standing ??
+    (opts.held !== undefined && (opts.held.kind === "closed" || opts.held.kind === "off") ? opts.held : undefined);
+  let access = standing === undefined ? undefined : permit(standing, "call", opts.action.name, target, effect);
   // 4b. A rule that asks: the owner answers, now, about this call. The answer lets it through to
   // the guards, which may still refuse it.
   if (access !== undefined) {

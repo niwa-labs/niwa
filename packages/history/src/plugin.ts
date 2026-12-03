@@ -422,5 +422,5 @@ export function history(options: HistoryOptions): Plugin {
         watches.clear();
       };
     });
-  });
+  }, { version: "1" });
 }

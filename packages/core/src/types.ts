@@ -431,7 +431,7 @@ export interface Action<I, O, In = I> extends ActionRef<I, O, In> {
  *
  * "unknown" is the honest answer: the other side cannot say whether the effect happened.
  */
-export type CheckResult<O> =
+export type CheckResult<O = unknown> =
   | { status: "completed"; value: O }
   | { status: "failed"; error: string }
   | { status: "unknown" };

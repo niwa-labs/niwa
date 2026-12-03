@@ -698,7 +698,7 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
     api.on(SleepRequested, { id: "timer-sleep" }, (data) => {
       askSleep?.(data);
     });
-  });
+  }, { version: "1" });
 }
 
 /** How a timer says when it fires. */

@@ -332,7 +332,7 @@ test("a thrown handler keeps only its own key until the paused invocation is can
   }
 });
 
-test("restart preserves a keyed gap, replays the wait and skips completed admissions beyond it", async () => {
+test("restart preserves a keyed gap, restores the wait without replay and skips completed admissions beyond it", async () => {
   const home = await tempHome();
   const selected: number[] = [];
   const began: number[] = [];
@@ -366,13 +366,13 @@ test("restart preserves a keyed gap, replays the wait and skips completed admiss
     niwa = await serving(home.path, [producer(), keyed()]);
     const fourth = await niwa.emit(Item, { n: 4, kind: "b" });
     await eventually(() => began.includes(4));
-    expect(began).toEqual([1, 4]);
+    expect(began).toEqual([4]);
     expect([...new Set(selected)]).toEqual([2, 4]);
     expect(await admissionsOf(niwa)).toEqual([first.id, third.id, fourth.id]);
 
     await niwa.emit(Answer, { n: 1 });
     await eventually(async () => (await statesOf(niwa)).some((one) => one.invocation.endsWith(second.id) && one.state === "done"));
-    expect(began).toEqual([1, 4, 1, 2]);
+    expect(began).toEqual([4, 1, 2]);
     expect(await admissionsOf(niwa)).toEqual([first.id, third.id, fourth.id, second.id]);
     expect((await recordsOf(niwa, Echo.name)).map((row) => row.data)).toEqual([1, 3, 4, 2].map((n) => ({ n })));
     expect((await positionsOf(niwa)).at(-1)?.seq).toBe(fourth.seq);
@@ -381,7 +381,7 @@ test("restart preserves a keyed gap, replays the wait and skips completed admiss
     niwa = await serving(home.path, [producer(), keyed()]);
     const fifth = await niwa.emit(Item, { n: 5, kind: "a" });
     await eventually(() => began.includes(5));
-    expect(began).toEqual([1, 4, 1, 2, 5]);
+    expect(began).toEqual([4, 1, 2, 5]);
     expect(await admissionsOf(niwa)).toEqual([first.id, third.id, fourth.id, second.id, fifth.id]);
   } finally {
     await niwa.close();

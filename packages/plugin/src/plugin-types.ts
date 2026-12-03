@@ -7,6 +7,8 @@ import type {
   Action,
   ArtifactStore,
   ActionRef,
+  ActionTarget,
+  CheckResult,
   Effect,
   AdjustFn,
   Ask,
@@ -20,9 +22,12 @@ import type {
   Handler,
   JournalReader,
   LiveFrame,
+  OperationId,
   PluginName,
   PluginVersion,
+  Principal,
   RecordType,
+  Recovery,
   SecretStore,
   StoredRecord,
   Timestamp,
@@ -397,6 +402,38 @@ export interface PluginApi {
    * is not open to a plugin; this one is limited to what the plugin owns.
    */
   setProfile(name: string, rules: readonly RuleSpec[], by: Caller): Grant;
+  /**
+   * Call an action directly from a plugin service or action outside any invocation.
+   *
+   * When `opts.as` is given, the call runs as a client caller for that principal and is held to
+   * its grant (`atDoor = true`), recording access decisions and settling `ask` rules as at the
+   * door. Without `opts.as`, the call runs as the host.
+   */
+  call<I, O, In = I>(
+    target: ActionTarget<I, O, In>,
+    input: NoInfer<In>,
+    opts?: {
+      readonly as?: Principal;
+      readonly operationId?: OperationId;
+      readonly reason?: string;
+      readonly signal?: AbortSignal;
+    },
+  ): Promise<O>;
+  /**
+   * Ask an action's `check` handler what happened to a cut-off operation. Returns
+   * `{ status: "unknown" }` when the action is not found, declares no `check`, or its check throws.
+   */
+  checkAction<O = unknown>(name: string, operationId: OperationId, as?: Principal): Promise<CheckResult<O>>;
+  /**
+   * The effect class and recovery contract of a registered or catalogued action by name;
+   * undefined when no action of that name is served.
+   */
+  actionMeta(name: string): { readonly effect: Effect; readonly recovery: Recovery } | undefined;
+  /**
+   * Subscribe synchronously to committed record batches inside `publish()`, after feeds have
+   * received them. Returns a function that unsubscribes the listener.
+   */
+  onCommit(fn: (records: readonly StoredRecord[]) => void): () => void;
 }
 
 export interface Plugin {

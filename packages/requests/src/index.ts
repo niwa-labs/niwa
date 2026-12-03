@@ -131,7 +131,7 @@ export function askWith(bind: CallerBinding, ledger: RequestLedger): Action<z.in
       const from: Address | undefined =
         ctx.caller.kind === "client" && ctx.caller.principal?.kind === "run"
           ? { kind: "client", id: ctx.caller.id }
-          : (bind(ctx.caller) ?? (ctx.caller.kind === "client" ? undefined : input.from));
+          : ((ctx.caller.kind === "client" ? undefined : input.from) ?? bind(ctx.caller));
       // While this process waits, the zod schema of the value of a form checks it whole: JSON
       // Schema cannot say a refinement, and an answer that fails one must be refused, not written.
       // `check` is given only by a caller in this process. Outside an invocation this ask does not
@@ -592,7 +592,7 @@ export function requests(opts: RequestsOptions = {}): Plugin {
       if (data.answerPolicy === "owner-only" || resolvers.resolversFor(data.question).length === 0) return;
       await step(written.resolve, { id: data.id });
     });
-  });
+  }, { version: "1" });
 }
 export {
   AskAnswered,

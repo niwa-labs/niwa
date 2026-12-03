@@ -106,15 +106,21 @@ async function parked(niwa: ReturnType<typeof createNiwa>, count: number): Promi
  */
 function held(niwa: ReturnType<typeof createNiwa>) {
   const inner = niwa as unknown as {
-    waiting: Map<string, unknown>;
-    waitIndex: Map<string, Set<string>>;
-    waitFields: Map<string, Map<string, number>>;
+    invocations: {
+      unfinished(): IterableIterator<{ state: string }>;
+      waitIndex: Map<string, Set<string>>;
+      waitFields: Map<string, Map<string, number>>;
+    };
   };
+  let waiting = 0;
+  for (const entry of inner.invocations.unfinished()) {
+    if (entry.state === "waiting") waiting += 1;
+  }
   return {
-    waiting: inner.waiting.size,
-    slots: inner.waitIndex.size,
-    entries: [...inner.waitIndex.values()].reduce((sum, set) => sum + set.size, 0),
-    fields: Object.fromEntries([...inner.waitFields].map(([type, fields]) => [type, Object.fromEntries(fields)])),
+    waiting,
+    slots: inner.invocations.waitIndex.size,
+    entries: [...inner.invocations.waitIndex.values()].reduce((sum, set) => sum + set.size, 0),
+    fields: Object.fromEntries([...inner.invocations.waitFields].map(([type, fields]) => [type, Object.fromEntries(fields)])),
   };
 }
 
@@ -165,13 +171,13 @@ test("keyed waiters parked across a restart are indexed again: a record wakes on
     await second.niwa.serve();
     await parked(second.niwa, 5);
     await quiet();
-    // The restart ran every waiter once to park it again.
-    expect(second.state.runs).toBe(5);
+    // Waiting invocations are re-indexed from open intents on restart without re-running handlers.
+    expect(second.state.runs).toBe(0);
 
     await second.niwa.emit(Answer, { id: "k3" });
     expect(await settled(second.niwa, 1)).toEqual([3]);
     await quiet();
-    expect(second.state.runs).toBe(6);
+    expect(second.state.runs).toBe(1);
   } finally {
     await second.niwa.close();
     await home.cleanup();
@@ -295,9 +301,9 @@ test("a wait a parallel branch begins after the invocation was suspended is woke
     await niwa.emit(Answer, { id: "b" });
     await quiet();
     expect(state.runs).toBe(2);
-    // The run that b woke parked again before branch b settled its wait, so b's slot is still
-    // there: stale but harmless (at worst one wake too many), and gone with the next wake.
-    expect(held(niwa)).toEqual({ waiting: 1, slots: 2, entries: 2, fields: { [Answer.name]: { id: 2 } } });
+    // Branch b's wait settled when Answer "b" arrived, so b's slot was removed from the index
+    // and only branch a's open wait remains parked.
+    expect(held(niwa)).toEqual({ waiting: 1, slots: 1, entries: 1, fields: { [Answer.name]: { id: 1 } } });
 
     await niwa.emit(Answer, { id: "a" });
     expect(await paired(niwa)).toEqual(["a", "b"]);

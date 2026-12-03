@@ -62,6 +62,12 @@ export const MOVE_ACTION: ActionName = actionName("niwa.invocation.move");
  */
 export const CANCEL_STEPS_ACTION: ActionName = actionName("niwa.invocation.cancel-steps");
 
+/**
+ * The action the host registers for itself: cancel an invocation in waiting, paused, or running
+ * state.
+ */
+export const CANCEL_INVOCATION_ACTION: ActionName = actionName("niwa.invocation.cancel");
+
 /** What a cancel of steps says: which invocation, the keys whose steps it cancels, the ones it spares, and why. */
 export interface StepsCancelled {
   readonly invocation: InvocationId;
@@ -74,6 +80,7 @@ export interface StepsCancelled {
 
 /** Whether a key is the prefix or lies under it: the next character after the prefix starts a part of its own. */
 export function keyUnder(key: string, prefix: string): boolean {
+  if (prefix === "") return true;
   if (!key.startsWith(prefix)) return false;
   const next = key.charAt(prefix.length);
   return next === "" || next === "." || next === "~";

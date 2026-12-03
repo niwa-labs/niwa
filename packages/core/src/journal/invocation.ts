@@ -215,6 +215,8 @@ interface RunContext {
   failure: AppendFailure | undefined;
   /** True while this run has not written "running": it is a wake of a waiting invocation. */
   quiet: boolean;
+  /** True once `runInvocation` has returned, so late sibling branches do not flip a parked run back to "running". */
+  ended: boolean;
   /** The steps that are being run right now, by key: a second call under a key joins the first. */
   readonly flights: Map<StepKey, Flight>;
   /** The steps whose cut-off attempt is being rechecked: their outcome goes to the recheck record. */
@@ -316,9 +318,11 @@ export async function runInvocation(deps: RunnerDeps, inv: InvocationSpec): Prom
     abandoned: false,
     failure: undefined,
     quiet: inv.woken === true && latestState(deps.journal, inv.id) === "waiting",
+    ended: false,
     flights: new Map(),
     rechecking: new Set(),
   };
+  try {
   const step = makeStep(ctx);
   if (!ctx.quiet) writeState(ctx, "running");
   try {
@@ -370,6 +374,9 @@ export async function runInvocation(deps: RunnerDeps, inv: InvocationSpec): Prom
   }
   writeState(ctx, "done");
   return "done";
+  } finally {
+    ctx.ended = true;
+  }
 }
 
 /** The data the handler receives; a schema failure is a decision for an owner, not a crash. */
@@ -1491,14 +1498,17 @@ async function decideCall<I, O, In = I>(
   reason?: string,
   madeAs = false,
 ): Promise<Decision<I>> {
-  // A step made as a principal was held to its grant by whoever made it: a move by an adjust is held to it again.
+  // A step made as a principal was held to its grant by whoever made it: a closed or switched-off
+  // grant denies it immediately, and a move by an adjust is held to it again.
   const held = madeAs ? ctx.deps.standingOf?.(caller) : undefined;
+  const standing = held !== undefined && (held.kind === "closed" || held.kind === "off") ? held : undefined;
   return decide({
     intercepts: ctx.deps.interceptsOf(action.name),
     action,
     input,
     caller,
     ...(reason === undefined ? {} : { reason }),
+    ...(standing === undefined ? {} : { standing }),
     ...(held === undefined ? {} : { held }),
     // The intercept may need a call to the outside: it makes it as a step of this invocation,
     // under a key of its own.
@@ -1538,7 +1548,7 @@ function writeState(
 
 /** The first write of a woken run: the invocation is running now, not just looked at. */
 function startRunning(ctx: RunContext): void {
-  if (!ctx.quiet) return;
+  if (!ctx.quiet || ctx.ended) return;
   ctx.quiet = false;
   writeState(ctx, "running");
 }

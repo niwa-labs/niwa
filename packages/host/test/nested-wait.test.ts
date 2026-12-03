@@ -54,11 +54,13 @@ test("a wait three calls deep survives a restart: it is not judged as cut off an
     // A watcher of the restarted host reads the whole history.
     watcher = await watch(homePath);
 
+    // The restarted host restores the wait slots directly without replaying the chain.
     await eventually(
-      () => waitings(watcher!.seen) >= 2,
+      () => lastState(watcher!.seen)?.state === "waiting",
       15_000,
-      "the restarted host should resume the chain as waiting",
+      "the restarted host should keep the chain waiting",
     );
+    expect(waitings(watcher!.seen)).toBe(1);
     expect(lastState(watcher!.seen)?.state).toBe("waiting");
 
     await client.emit(Answer, { n: 1 });

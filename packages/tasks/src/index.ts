@@ -169,7 +169,7 @@ export function tasks(opts: TasksOptions = {}): Plugin {
         waiters.wake(data.task);
       },
     );
-  });
+  }, { version: "1" });
 }
 
 /**

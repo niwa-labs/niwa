@@ -68,12 +68,12 @@ test("a do-not-repeat action that waits inside itself keeps waiting across a res
       for await (const record of observer.records.since()) history.push(record);
     })().catch(() => {});
 
-    // The restarted host takes the step up again as waiting: a second "waiting" after the crash,
-    // and no pause.
+    // The restarted host restores the wait directly without replaying the action or writing a
+    // redundant state record, and never pauses.
     await eventually(
-      () => statesOf(history).filter((state) => state === "waiting").length >= 2,
+      () => statesOf(history).at(-1) === "waiting",
       15_000,
-      "the restarted host should resume the invocation as waiting",
+      "the restarted host should keep the invocation waiting",
     );
     expect(statesOf(history)).not.toContain("paused");
 

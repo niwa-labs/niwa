@@ -233,5 +233,5 @@ export function messages(opts?: MessagesOptions): Plugin {
         await step.emit(MessageDelivered, { message, receipt: sent.receipt });
       });
     }
-  });
+  }, { version: "1" });
 }

@@ -141,22 +141,17 @@ test("waiting survives a restart: the question is asked once and the answer stil
       }
     })().catch(() => {});
 
-    // The restarted host took the invocation up again: the journal grew by a
-    // state record after the crash, and the invocation is waiting — it neither
-    // ended nor broke.
+    // The restarted host restored the waiting invocation's wait slots directly without replaying
+    // the handler or writing redundant state records.
     await eventually(
-      () => {
-        const fresh = history.filter((record) => record.seq > beforeCrash);
-        return (
-          fresh.some((record) => record.type === STATE_TYPE) &&
-          lastState(history) === "waiting" &&
-          !statesOf(history).includes("done") &&
-          !statesOf(history).includes("paused")
-        );
-      },
+      () =>
+        lastState(history) === "waiting" &&
+        !statesOf(history).includes("done") &&
+        !statesOf(history).includes("paused"),
       15_000,
-      "the restarted host should resume the waiting invocation",
+      "the restarted host should keep the invocation waiting",
     );
+    expect(history.filter((record) => record.seq > beforeCrash && record.type === STATE_TYPE)).toHaveLength(0);
 
     // The question was not asked again, and nothing happened after it.
     expect(counter(homePath, "ask").count()).toBe(1);

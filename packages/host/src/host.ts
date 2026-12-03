@@ -42,11 +42,13 @@ import {
   OWNER,
   OWNER_TOKEN_FILE,
   principalOf,
+  CANCEL_INVOCATION_ACTION,
   CANCEL_STEPS_ACTION,
   MOVE_ACTION,
   RESOLVE_ACTION,
   attemptRecordId,
   attemptsOf,
+  cancelOf,
   resolveId,
   shortInvocation,
   CORE_TYPES,
@@ -81,6 +83,7 @@ import type {
   AuthorizeHow,
   Asker,
   CallOptions,
+  CheckResult,
   Grant,
   AdjustFn,
   AnyWaited,
@@ -106,6 +109,7 @@ import type {
   RecordId,
   RecordType,
   RecordTypeName,
+  Recovery,
   Seq,
   StreamId,
   Timestamp,
@@ -118,7 +122,6 @@ import type {
   RecordQuery,
   ResolvedQuery,
   WaitEntry,
-  WaitKey,
   WaitQuery,
   Waited,
 } from "@niwa-labs/core";
@@ -178,6 +181,8 @@ import { COCKPIT_MODULE, handlerSource, pluginVersion, pluginName, sealVersion }
 import { catalogOf } from "./cockpit-catalog.ts";
 import { StateStore } from "./state.ts";
 import { artifactStore, secretStore } from "./stores.ts";
+import { AdmittedData, InvocationIndex, MovedData, RunQueue, StateData } from "./invocation-index.ts";
+import type { RunSpec } from "./invocation-index.ts";
 import type { HostMessage, LiveSubscription, RecordFeed } from "@niwa-labs/client";
 import { isTrigger } from "@niwa-labs/plugin";
 import type { Trigger } from "@niwa-labs/plugin";
@@ -250,40 +255,11 @@ const ACCESS_TYPES = new Set<string>([
 /** The types the core writes itself: nothing outside writes them. */
 const CORE_TYPE_NAMES = new Set<string>(Object.values(CORE_TYPES));
 
-/** What the core wrote into an admitted record that the host reads back. */
-const AdmittedData = z.object({
-  handler: z.string().includes("/"),
-  record: z.string(),
-  pluginVersion: z.string().min(1),
-  keyed: z.object({ key: z.union([z.string(), z.number()]), cursor: z.number().int().nonnegative() }).optional(),
-});
 const AdmittedWithPosition = AdmittedData.extend({ recordSeq: z.number(), recordType: z.string() });
 const PositionData = z.object({ subscription: z.string(), seq: z.number().int().nonnegative(), reason: z.string() });
 
 /** Why a subscription's position moved past records without admitting them again. */
 type PassReason = "installed" | "filtered" | "schema" | "self" | "reentry" | "already-admitted";
-const StateData = z.object({
-  invocation: z.string(),
-  state: z.string(),
-  key: z.string().optional(),
-  choices: z.array(z.string()).optional(),
-});
-const MovedData = z.object({ to: z.string().min(1) });
-const IntentData = z.object({
-  invocation: z.string().optional(),
-  key: z.string().optional(),
-  action: z.string(),
-  input: z
-    .object({
-      type: z.string().optional(),
-      types: z.array(z.string()).optional(),
-      // A key that does not parse is no key: the wait is indexed by its type alone, which wakes
-      // it for more records than it needs but never for fewer. Failing the whole intent instead
-      // would drop the wait from the index and lose its wake.
-      key: z.object({ field: z.string(), equals: z.string() }).optional().catch(undefined),
-    })
-    .optional(),
-});
 
 /** What a handler says about the records it subscribes to, checked when it is registered. */
 interface Subscribing {
@@ -387,46 +363,14 @@ interface Installed {
   readonly readInSetup: Set<string>;
   /** What the plugin needs the host to serve, besides what it declares itself. */
   readonly needs: { readonly actions: Set<string>; readonly types: Set<string> };
+  /** Synchronous post-commit observers registered via `api.onCommit`. */
+  readonly commitListeners: Set<(records: readonly StoredRecord[]) => void>;
 }
 
 /** A handler of one version of one plugin, kept so work in flight can finish on it. */
 interface Pinned {
   readonly handler: Handler<any>;
   readonly type: AnyType;
-}
-
-/** One invocation the host has to run, as its admitted record says. */
-interface RunSpec {
-  readonly invocation: InvocationId;
-  readonly handlerId: HandlerId;
-  readonly record: StoredRecord;
-  readonly version: PluginVersion;
-  /** The key selected at admission, kept through waits, pauses and replay. */
-  readonly key: SubscriptionKey | undefined;
-}
-
-/** The occupied places of a subscription, including numeric admissions with no key. */
-interface ActiveSubscription {
-  size: number;
-  readonly keys: Map<SubscriptionKey | undefined, number>;
-}
-
-/** The index slot a wait sits in: its type alone, or the type with the field and value of its key. */
-function indexSlot(type: RecordTypeName, key: WaitKey | undefined): string {
-  return key === undefined ? type : JSON.stringify([type, key.field, key.equals]);
-}
-
-/** One thing a waiting invocation waits for: a record type, and the key a record of it must carry. */
-interface WaitSlot {
-  readonly type: RecordTypeName;
-  readonly key: WaitKey | undefined;
-}
-
-/** What a step intent waits for: nothing when it is not a wait, else each type under its key. */
-function slotsOf(intent: z.infer<typeof IntentData>): WaitSlot[] {
-  if (intent.action !== WAIT_ACTION || intent.input === undefined) return [];
-  const { type, types, key } = intent.input;
-  return (types ?? (type === undefined ? [] : [type])).map((name) => ({ type: recordTypeName(name), key }));
 }
 
 function pinKey(handler: HandlerId, version: PluginVersion): string {
@@ -602,7 +546,30 @@ function latestStates(journal: Journal): Map<string, string> {
   return states;
 }
 
-const MoveInput = z.object({ invocation: z.string() });
+const MoveInput = z
+  .object({
+    invocation: z.string().optional(),
+    all: z.boolean().optional(),
+  })
+  .refine(
+    (input) => (input.invocation !== undefined) !== (input.all === true),
+    "give either invocation or all: true",
+  );
+
+const MoveOutput = z.union([
+  z.object({ from: z.string(), to: z.string() }),
+  z.object({
+    moved: z.array(
+      z.object({
+        invocation: z.string(),
+        from: z.string(),
+        to: z.string(),
+      }),
+    ),
+  }),
+]);
+
+const CancelInvocationInput = z.object({ invocation: z.string() });
 
 /** What a cancel of steps names: the invocation, the key prefixes it gives up, the ones it spares, and why. */
 const CancelStepsInput = z.object({
@@ -691,30 +658,16 @@ class Niwa implements Host {
   /** Everything that watches the journal: the host's own subscriptions and the clients'. */
   private readonly feeds = new Set<Feed>();
   private readonly connections = new Set<Connection>();
-  /** The invocations that run; `again` says a run was asked for while it ran. */
-  private readonly running = new Map<InvocationId, { again: boolean; woken: boolean }>();
-  /** The invocations suspended on a wait, with what each of their open waits waits for. */
-  private readonly waiting = new Map<InvocationId, { slots: readonly WaitSlot[]; spec: RunSpec }>();
-  /** The invocations whose steps were cancelled while they ran: one that ends waiting runs again at once. */
-  private readonly cancelledWhileRunning = new Set<InvocationId>();
-  /**
-   * The waiting invocations by what wakes them: a wait without a key under its type, a keyed one
-   * under (type, field, value). A record looks up only the entries it can match, so it does not
-   * walk every waiter. Rebuilt by park() from the journal's wait intents, so it needs no storage.
-   */
-  private readonly waitIndex = new Map<string, Set<InvocationId>>();
-  /** For each type, the key fields some keyed waiter uses, with how many: the fields a record checks. */
-  private readonly waitFields = new Map<RecordTypeName, Map<string, number>>();
+  /** Journal-driven reducer of invocation states, subscription capacity slots, and wait lookup index. */
+  private readonly invocations = new InvocationIndex();
+  /** In-memory execution queue of currently running invocations. */
+  private readonly runQueue = new RunQueue();
   /** How far each subscription has looked: read from the journal on first use. */
   private readonly positions = new Map<HandlerId, Seq>();
   /** How far each subscription's position is kept in the journal: by a position record or an admission. */
   private readonly kept = new Map<HandlerId, Seq>();
-  /** The unfinished invocations of each subscription: admitted and not done, the waiting and the paused too. */
-  private readonly active = new Map<HandlerId, ActiveSubscription>();
   /** The subscribers read from the journal at the last look: they are read again at the next. */
   private readonly dynamic = new Set<HandlerId>();
-  /** The subscription of each unfinished invocation, to free its place when it is done. */
-  private readonly activeOf = new Map<InvocationId, { id: HandlerId; key: SubscriptionKey | undefined }>();
   /** The state of the plugins: values by key, projected from the journal. */
   private readonly states = new StateStore();
   /** The functions that stop the running services, by the plugin that declared them. */
@@ -724,6 +677,7 @@ class Niwa implements Host {
   private readonly resolver = this.resolveAction();
   private readonly mover = this.moveAction();
   private readonly canceller = this.cancelStepsAction();
+  private readonly invCanceller = this.cancelInvocationAction();
   private readonly installer = pluginInstallAction({
     check: (name) => this.checkModuleName(pluginName(name)),
     recorded: (id) => {
@@ -898,6 +852,7 @@ class Niwa implements Host {
       offers: [],
       readInSetup: new Set(),
       needs: { actions: new Set(), types: new Set() },
+      commitListeners: new Set(),
     };
     let inSetup = true;
     const offer = <T>(key: OfferKey<T>, value: T): void => {
@@ -1010,7 +965,8 @@ class Niwa implements Host {
       artifacts: this.artifacts,
       secrets: this.secrets,
       emit: async <T>(type: RecordType<T>, data: T, opts?: EmitOptions): Promise<StoredRecord> => {
-        if (this.plugins.get(plugin.name) !== installed || !installed.types.some((own) => own.name === type.name)) {
+        const declared = this.declaredType(type.name);
+        if (this.plugins.get(plugin.name) !== installed || declared === undefined || !installed.types.some((own) => own.name === declared.name)) {
           throw new UnknownType(type.name);
         }
         return this.write({ kind: "host" }, type.name, data, opts);
@@ -1046,6 +1002,48 @@ class Niwa implements Host {
         return this.access.setProfile(by, name, rules);
       },
       authorize: (caller, verb, name, how) => this.authorize(caller, verb, name, how),
+      call: async <I, O, In = I>(
+        target: ActionTarget<I, O, In>,
+        input: NoInfer<In>,
+        opts?: {
+          readonly as?: Principal;
+          readonly operationId?: OperationId;
+          readonly reason?: string;
+          readonly signal?: AbortSignal;
+        },
+      ): Promise<O> => {
+        live();
+        const caller = opts?.as === undefined ? ({ kind: "host" } as const) : this.callerOfPrincipal(opts.as);
+        const atDoor = opts?.as !== undefined;
+        const made =
+          opts?.operationId === undefined
+            ? undefined
+            : { actor: caller, operation: opts.operationId, began: () => {} };
+        return this.runAction(caller, target, input, atDoor, opts?.reason, made, opts?.signal);
+      },
+      checkAction: async <O = unknown>(name: string, operationId: OperationId, as?: Principal): Promise<CheckResult<O>> => {
+        live();
+        const found = this.resolveActionByName(name);
+        if (found?.check === undefined) return { status: "unknown" };
+        const caller = as === undefined ? ({ kind: "host" } as const) : this.callerOfPrincipal(as);
+        try {
+          return (await found.check(operationId, { operationId, caller })) as CheckResult<O>;
+        } catch {
+          return { status: "unknown" };
+        }
+      },
+      actionMeta: (name: string): { readonly effect: Effect; readonly recovery: Recovery } | undefined => {
+        live();
+        const found = this.resolveActionByName(name);
+        return found === undefined ? undefined : { effect: found.effect, recovery: found.recovery };
+      },
+      onCommit: (fn: (records: readonly StoredRecord[]) => void): (() => void) => {
+        live();
+        installed.commitListeners.add(fn);
+        return () => {
+          installed.commitListeners.delete(fn);
+        };
+      },
     });
 
     inSetup = false;
@@ -1208,7 +1206,8 @@ class Niwa implements Host {
     return {
       emit: async <T>(type: RecordType<T>, data: T, opts?: EmitOptions): Promise<StoredRecord> => {
         if (run.stopped) throw new Error(`the service of "${name}" has stopped: it writes nothing more`);
-        if (!own.some((declared) => declared.name === type.name)) {
+        const declared = this.declaredType(type.name);
+        if (declared === undefined || !own.some((entry) => entry.name === declared.name)) {
           throw new UnknownType(type.name);
         }
         return this.write({ kind: "host" }, type.name, data, opts);
@@ -1535,6 +1534,7 @@ class Niwa implements Host {
     this.actions.set(this.resolver.name, this.resolver);
     this.actions.set(this.mover.name, this.mover);
     this.actions.set(this.canceller.name, this.canceller);
+    this.actions.set(this.invCanceller.name, this.invCanceller);
     // And one more: the way anyone asks what a plugin would do differently over recorded records.
     // And the install of a plugin from a file: its target is the plugin, so a grant can limit it.
     this.actions.set(this.installer.name, this.installer);
@@ -1685,10 +1685,57 @@ class Niwa implements Host {
         const aborted = abortSteps(cancel);
         // A waiting invocation runs again, so the waits the cancel holds end; one that is running now runs
         // again if it ends waiting, since it may wait on a step the cancel holds.
-        const waiting = this.waiting.get(spec.invocation);
-        if (waiting !== undefined) this.schedule(waiting.spec);
-        else if (this.running.has(spec.invocation)) this.cancelledWhileRunning.add(spec.invocation);
+        const entry = this.invocations.get(spec.invocation);
+        if (this.runQueue.isRunning(spec.invocation)) this.runQueue.markStepsCancelled(spec.invocation);
+        else if (entry?.state === "waiting") this.schedule(entry.spec);
         return { aborted };
+      },
+    });
+  }
+
+  /**
+   * The action the host registers for itself: cancel an invocation in waiting, paused, or running
+   * state. Authorized for the owner or the plugin that owns the invocation's handler.
+   */
+  private cancelInvocationAction(): AnyAction {
+    return action(CANCEL_INVOCATION_ACTION, {
+      description:
+        "Cancel an unfinished invocation (waiting, paused, or running). Waiting and paused invocations end as done immediately; running invocations abort in-flight steps and end as done instead of parking or pausing.",
+      input: CancelInvocationInput,
+      output: z.object({ cancelled: z.boolean() }),
+      recovery: "repeat",
+      effect: "record",
+      world: "niwa",
+      run: async (input: z.infer<typeof CancelInvocationInput>, ctx) => {
+        const journal = this.requireJournal();
+        const admitted = journal.get(recordId(input.invocation));
+        const spec =
+          admitted?.type === CORE_TYPES.invocationAdmitted ? this.specOf(journal, admitted) : undefined;
+        if (spec === undefined) throw new Error(`unknown invocation "${input.invocation}"`);
+        const handlerPlugin = String(spec.handlerId).slice(0, String(spec.handlerId).lastIndexOf("/"));
+        const isHandlerPlugin =
+          (ctx.caller.kind === "client" &&
+            ctx.caller.principal?.kind === "plugin" &&
+            String(ctx.caller.principal.id) === handlerPlugin) ||
+          (ctx.caller.kind === "handler" &&
+            String(ctx.caller.handler).slice(0, String(ctx.caller.handler).lastIndexOf("/")) === handlerPlugin);
+        if (!isHandlerPlugin) {
+          if (ctx.caller.kind === "handler") {
+            throw new DeniedError("only the owner or the handler's plugin cancels an invocation");
+          }
+          requireOwner(ctx.caller, "or the handler's plugin cancels an invocation");
+        }
+        if (this.invocations.isDone(spec.invocation) || this.lastState(journal, spec.invocation)?.state === "done") {
+          return { cancelled: false };
+        }
+        if (this.runQueue.isRunning(spec.invocation)) {
+          this.runQueue.markCancelling(spec.invocation);
+          abortSteps({ invocation: spec.invocation, prefixes: [""], reason: "invocation cancelled" });
+          return { cancelled: true };
+        }
+        abortSteps({ invocation: spec.invocation, prefixes: [""], reason: "invocation cancelled" });
+        this.append([this.stateRecord(spec, "done", "cancelled")]);
+        return { cancelled: true };
       },
     });
   }
@@ -1704,38 +1751,64 @@ class Niwa implements Host {
   private moveAction(): AnyAction {
     return action(MOVE_ACTION, {
       description:
-        "Move an unfinished invocation onto the installed version of its plugin. Work is never moved by a restart.",
+        "Move an unfinished invocation (or all invocations paused with plugin version unavailable when all: true) onto the installed version of its plugin. Work is never moved by a restart.",
       input: MoveInput,
-      output: z.object({ from: z.string(), to: z.string() }),
+      output: MoveOutput,
       // The record of the move is written under the id of the operation: a call made again
       // finds it and moves nothing twice.
       recovery: "repeat",
       effect: "record",
       world: "niwa",
       run: async (input: z.infer<typeof MoveInput>, ctx) => {
+        requireOwner(ctx.caller, "moves an invocation onto the installed plugin version");
         const journal = this.requireJournal();
-        const admitted = journal.get(recordId(input.invocation));
+        if (input.all === true) {
+          const moved: Array<{ invocation: string; from: string; to: string }> = [];
+          for (const entry of [...this.invocations.unfinished()]) {
+            if (entry.state !== "paused") continue;
+            if (entry.reason === undefined || !entry.reason.includes("plugin version unavailable")) continue;
+            if (this.runQueue.isRunning(entry.spec.invocation)) continue;
+            const current = this.handlers.get(entry.spec.handlerId);
+            if (current === undefined || current.version === entry.spec.version) continue;
+            const spec = entry.spec;
+            const move = { from: spec.version, to: current.version };
+            const id = recordId(`mv:${ctx.operationId}:${spec.invocation}`);
+            if (journal.get(id) === undefined) {
+              this.append([
+                {
+                  ...this.invocationRecord(spec, "mv", CORE_TYPES.invocationMoved, { invocation: spec.invocation, ...move }, ctx.caller),
+                  id,
+                },
+              ]);
+            }
+            this.schedule({ ...spec, version: current.version });
+            moved.push({ invocation: spec.invocation, from: move.from, to: move.to });
+          }
+          return { moved };
+        }
+        const targetInvocation = input.invocation!;
+        const admitted = journal.get(recordId(targetInvocation));
         const spec =
           admitted?.type === CORE_TYPES.invocationAdmitted ? this.specOf(journal, admitted) : undefined;
-        if (spec === undefined) throw new Error(`unknown invocation "${input.invocation}"`);
+        if (spec === undefined) throw new Error(`unknown invocation "${targetInvocation}"`);
         const id = recordId(`mv:${ctx.operationId}`);
         const done = journal.get(id);
         if (done !== undefined) {
           const data = z.object({ from: z.string(), to: z.string() }).parse(done.data);
           return { from: data.from, to: data.to };
         }
-        if (this.lastState(journal, spec.invocation)?.state === "done") {
-          throw new Error(`invocation "${input.invocation}" is done: there is nothing to move`);
+        if (this.invocations.isDone(spec.invocation) || this.lastState(journal, spec.invocation)?.state === "done") {
+          throw new Error(`invocation "${targetInvocation}" is done: there is nothing to move`);
         }
         const current = this.handlers.get(spec.handlerId);
         if (current === undefined) {
           throw new Error(`no installed plugin has the handler "${spec.handlerId}": there is nothing to move onto`);
         }
         if (current.version === spec.version) {
-          throw new Error(`invocation "${input.invocation}" is already on version ${spec.version}`);
+          throw new Error(`invocation "${targetInvocation}" is already on version ${spec.version}`);
         }
-        if (this.running.has(spec.invocation)) {
-          throw new Error(`invocation "${input.invocation}" is running: move it when it waits or pauses`);
+        if (this.runQueue.isRunning(spec.invocation)) {
+          throw new Error(`invocation "${targetInvocation}" is running: move it when it waits or pauses`);
         }
         const move = { from: spec.version, to: current.version };
         this.append([
@@ -1744,7 +1817,6 @@ class Niwa implements Host {
             id,
           },
         ]);
-        this.unpark(spec.invocation);
         this.schedule({ ...spec, version: current.version });
         return move;
       },
@@ -1786,8 +1858,7 @@ class Niwa implements Host {
       this.requireProviders();
       this.positions.clear();
       this.kept.clear();
-      this.active.clear();
-      this.activeOf.clear();
+      this.invocations.clear();
       this.rebuild();
       this.resume(journal);
       this.pump(journal);
@@ -1896,6 +1967,13 @@ class Niwa implements Host {
   /** The caller of a message of a connection: who its token says it is, and the grant that limits it. */
   private callerOf(connection: Connection): Caller {
     const caller: Caller = { kind: "client", id: connection.caller, principal: connection.principal };
+    const grant = this.access.grantIdOf(caller);
+    return grant === undefined ? caller : { ...caller, grant };
+  }
+
+  /** The client caller for a principal, carrying its active grant when limited. */
+  private callerOfPrincipal(principal: Principal): Caller {
+    const caller = { kind: "client" as const, id: clientIdOf(`${principal.kind}:${principal.id}`), principal };
     const grant = this.access.grantIdOf(caller);
     return grant === undefined ? caller : { ...caller, grant };
   }
@@ -2013,7 +2091,7 @@ class Niwa implements Host {
     const plugins = [...this.plugins].filter(([name]) => name !== excluding);
     const names = new Set(plugins.map(([name]) => String(name)));
     const actions = new Set([
-      this.installer.name, this.uninstaller.name, this.resolver.name, this.mover.name, this.canceller.name,
+      this.installer.name, this.uninstaller.name, this.resolver.name, this.mover.name, this.canceller.name, this.invCanceller.name,
       ...this.readers.map((reader) => reader.name), ...this.accessActionList.map((entry) => entry.name),
       ...plugins.flatMap(([, entry]) => entry.actions.map((declared) => declared.name)),
     ]);
@@ -2056,17 +2134,44 @@ class Niwa implements Host {
     }
   }
 
-  /** Run the invocations that were not finished when the host stopped. */
+  /**
+   * Restore unfinished invocations from the journal on startup before services start.
+   *
+   * Waiting invocations whose plugin version is installed restore their wait slots directly
+   * without re-executing or replaying the handler (unless a matching record or step cancel
+   * already arrived after the invocation entered waiting). Waiting invocations whose plugin
+   * version is missing are scheduled so `execute()` records the "plugin version unavailable" pause.
+   */
   private resume(journal: Journal): void {
-    const states = latestStates(journal);
-    for (const row of journal.find({ type: CORE_TYPES.invocationAdmitted })) {
-      const state = states.get(row.id);
-      if (state === "done") continue;
-      const spec = this.specOf(journal, row);
-      if (spec === undefined) continue;
+    const unfinished = this.invocations.rebuild(journal);
+    for (const entry of unfinished) {
+      const { spec, state, stateSeq } = entry;
       // A paused invocation is unfinished: it holds its place in its subscription until it is decided.
-      this.hold(spec);
-      if (state !== "paused") this.schedule(spec);
+      if (state === "paused") continue;
+      if (state === "waiting") {
+        const pinned = this.pinned.get(pinKey(spec.handlerId, spec.version));
+        if (pinned === undefined) {
+          this.schedule(spec);
+          continue;
+        }
+        const slots = this.invocations.openSlotsOf(spec.invocation);
+        const keys = this.invocations.openWaitKeysOf(spec.invocation);
+        if (slots.length === 0 || keys.some((key) => cancelOf(journal, spec.invocation, key) !== undefined)) {
+          this.schedule(spec);
+          continue;
+        }
+        const after = stateSeq ?? seq(0);
+        const arrived = slots.some((slot) =>
+          journal.find({ type: slot.type, after }).some((row) => admits(slot.key, row.data)),
+        );
+        if (arrived) {
+          this.schedule(spec, true);
+          continue;
+        }
+        this.invocations.park(spec.invocation);
+        continue;
+      }
+      this.schedule(spec);
     }
   }
 
@@ -2151,7 +2256,7 @@ class Niwa implements Host {
           }
           continue;
         }
-        const active = this.active.get(id);
+        const active = this.invocations.activeOf(id);
         const concurrency = subscribing.concurrency;
         let key: SubscriptionKey | undefined;
         if (typeof concurrency === "number") {
@@ -2181,7 +2286,6 @@ class Niwa implements Host {
         const spec = this.admit(journal, id, entry.version, record, key === undefined ? undefined : { key, cursor: after });
         this.keep(id, after);
         if (spec !== undefined) {
-          this.hold(spec);
           this.schedule(spec);
         }
       }
@@ -2224,29 +2328,6 @@ class Niwa implements Host {
       if (row.actor.kind === "handler" && row.actor.handler === id) own.push(row.id);
     }
     return own;
-  }
-
-  /** Count an invocation among the unfinished ones of its subscription. */
-  private hold({ handlerId: id, invocation, key }: RunSpec): void {
-    if (this.activeOf.has(invocation)) return;
-    const active: ActiveSubscription = this.active.get(id) ?? { size: 0, keys: new Map() };
-    active.size++;
-    active.keys.set(key, (active.keys.get(key) ?? 0) + 1);
-    this.active.set(id, active);
-    this.activeOf.set(invocation, { id, key });
-  }
-
-  /** An invocation is done: its place in its subscription is free, and the next record may start. */
-  private release(invocation: InvocationId): void {
-    const held = this.activeOf.get(invocation);
-    if (held === undefined) return;
-    this.activeOf.delete(invocation);
-    const active = this.active.get(held.id)!;
-    const count = active.keys.get(held.key)!;
-    if (count === 1) active.keys.delete(held.key);
-    else active.keys.set(held.key, count - 1);
-    if (--active.size === 0) this.active.delete(held.id);
-    this.requestPump();
   }
 
   /** The position a subscription has kept in the journal moved to here. */
@@ -2422,37 +2503,30 @@ class Niwa implements Host {
 
   /** Run an invocation, or run it once more after the current run when it is running. */
   private schedule(spec: RunSpec, woken = false): void {
-    const running = this.running.get(spec.invocation);
-    if (running !== undefined) {
-      // The run that follows is a wake only when everything that asked for it was one.
-      running.woken = running.again ? running.woken && woken : woken;
-      running.again = true;
-      return;
-    }
-    const entry = { again: false, woken };
-    this.running.set(spec.invocation, entry);
-    void (async () => {
-      // Not inside the call that scheduled it: that call may be in the middle of a commit.
-      await Promise.resolve();
-      try {
-        do {
-          entry.again = false;
-          await this.execute(spec, entry.woken);
-        } while (entry.again && this.journal !== undefined);
-      } finally {
-        this.running.delete(spec.invocation);
-      }
-    })();
+    this.runQueue.schedule(spec, woken, {
+      isDone: (id) => this.invocations.isDone(id),
+      isOpen: () => this.journal !== undefined,
+      run: (nextSpec, nextWoken) => this.execute(nextSpec, nextWoken),
+    });
   }
 
   /** One run of an invocation. Never throws: what goes wrong is written down or reported. */
   private async execute(spec: RunSpec, woken: boolean): Promise<void> {
     const journal = this.journal;
     if (journal === undefined) return;
-    this.unpark(spec.invocation);
+    if (this.invocations.isDone(spec.invocation)) return;
+    if (this.runQueue.isCancelling(spec.invocation)) {
+      this.append([this.stateRecord(spec, "done", "cancelled")]);
+      return;
+    }
+    this.invocations.unparkById(spec.invocation);
     try {
       const pinned = this.pinned.get(pinKey(spec.handlerId, spec.version));
       if (pinned === undefined) {
+        if (this.runQueue.isCancelling(spec.invocation)) {
+          this.append([this.stateRecord(spec, "done", "cancelled")]);
+          return;
+        }
         this.append([
           this.stateRecord(
             spec,
@@ -2472,14 +2546,36 @@ class Niwa implements Host {
         parse: (data: unknown) => pinned.type.schema.parse(data),
         woken,
       });
+      if (this.runQueue.isCancelling(spec.invocation)) {
+        if (result !== "done" && !this.invocations.isDone(spec.invocation)) {
+          this.append([this.stateRecord(spec, "done", "cancelled")]);
+        }
+        return;
+      }
       if (result === "waiting") {
-        if (this.cancelledWhileRunning.delete(spec.invocation)) this.schedule(spec);
-        else this.park(journal, spec, before);
-      } else this.cancelledWhileRunning.delete(spec.invocation);
+        if (this.runQueue.consumeStepsCancelled(spec.invocation)) {
+          this.invocations.unparkById(spec.invocation);
+          this.schedule(spec);
+        } else if (!this.runQueue.willRunAgain(spec.invocation)) {
+          this.parkAfterRun(journal, spec, before);
+        }
+      } else {
+        this.runQueue.consumeStepsCancelled(spec.invocation);
+      }
     } catch (error) {
       if (this.journal === undefined) return; // the host is closed: nothing to say it to
       if (error instanceof LostOwnership) {
         this.fail(`running ${spec.invocation}`, error);
+        return;
+      }
+      if (this.runQueue.isCancelling(spec.invocation)) {
+        try {
+          if (!this.invocations.isDone(spec.invocation)) {
+            this.append([this.stateRecord(spec, "done", "cancelled")]);
+          }
+        } catch (writeError) {
+          this.fail(`cancelling ${spec.invocation}`, writeError);
+        }
         return;
       }
       // Any other failure of the host is recorded as a pause, so an owner sees it.
@@ -2493,111 +2589,24 @@ class Niwa implements Host {
   }
 
   /**
-   * An invocation suspended on a wait: remember what it waits for, so the record wakes it.
-   * A record of that type committed while it was still running would find nobody waiting: it
-   * is looked for here, in the same step, so no wake is lost.
+   * Ensure a waiting invocation is parked after `runInvocation` returns `"waiting"`.
    *
-   * A wait may name one type or several: a wait for the first of several types is woken by any
-   * of them.
+   * On a quiet wake no `niwa.invocation.state` record is written, so `publish()` did not re-index
+   * its wait slots; parking here restores them. If a matching record arrived while the invocation
+   * ran, wake it immediately instead of parking.
    */
-  private park(journal: Journal, spec: RunSpec, before: Seq): void {
-    const intents = journal.find({
-      type: CORE_TYPES.stepIntent,
-      field: "invocation",
-      equals: spec.invocation,
-    });
-    // Every wait that has no outcome is open: the invocation may be suspended on several at
-    // once (parallel steps that each wait), and a record that answers any of them must wake it.
-    // Only the last one would lose the wake of the others: two asks in parallel wait for the same
-    // type under different keys.
-    const slots = new Map<string, WaitSlot>();
-    for (const row of intents) {
-      const data = IntentData.safeParse(row.data);
-      if (!data.success || data.data.key === undefined) continue;
-      const open = slotsOf(data.data);
-      if (open.length === 0) continue;
-      if (journal.get(attemptRecordId(spec.invocation, stepKey(data.data.key), 0, "outcome")) !== undefined) continue;
-      for (const slot of open) slots.set(indexSlot(slot.type, slot.key), slot);
-    }
-    if (slots.size === 0) return;
-    // A record that arrived while it ran wakes it only if it can match one of the waits.
-    const arrived = [...slots.values()].some((slot) =>
+  private parkAfterRun(journal: Journal, spec: RunSpec, before: Seq): void {
+    const slots = this.invocations.openSlotsOf(spec.invocation);
+    if (slots.length === 0) return;
+    const arrived = slots.some((slot) =>
       journal.find({ type: slot.type, after: before }).some((row) => admits(slot.key, row.data)),
     );
     if (arrived) {
+      this.invocations.unparkById(spec.invocation);
       this.schedule(spec, true);
       return;
     }
-    this.index(spec, [...slots.values()]);
-  }
-
-  /**
-   * A wait begun after its invocation was parked: a parallel branch of the handler that was still
-   * going when another branch suspended it. The run has ended, so park() did not see this wait;
-   * it is indexed here, or the record that answers it would wake nobody.
-   */
-  private parkLate(record: StoredRecord): void {
-    const data = IntentData.safeParse(record.data);
-    if (!data.success || data.data.invocation === undefined) return;
-    const waiting = this.waiting.get(data.data.invocation as InvocationId);
-    if (waiting === undefined) return;
-    this.index(waiting.spec, slotsOf(data.data));
-  }
-
-  /** Put a waiting invocation in the index under the slots it waits on, besides those it has. */
-  private index(spec: RunSpec, added: readonly WaitSlot[]): void {
-    const had = this.waiting.get(spec.invocation)?.slots ?? [];
-    const known = new Set(had.map((slot) => indexSlot(slot.type, slot.key)));
-    // A slot listed twice (a wait for the same type twice) is indexed once: unpark undoes each slot
-    // it holds, so the counts of the fields stay in step with the slots.
-    const fresh = added.filter((slot) => {
-      const name = indexSlot(slot.type, slot.key);
-      if (known.has(name)) return false;
-      known.add(name);
-      return true;
-    });
-    this.waiting.set(spec.invocation, { slots: [...had, ...fresh], spec });
-    for (const { type, key } of fresh) {
-      const slot = indexSlot(type, key);
-      const set = this.waitIndex.get(slot) ?? new Set<InvocationId>();
-      set.add(spec.invocation);
-      this.waitIndex.set(slot, set);
-      if (key === undefined) continue;
-      const fields = this.waitFields.get(type) ?? new Map<string, number>();
-      fields.set(key.field, (fields.get(key.field) ?? 0) + 1);
-      this.waitFields.set(type, fields);
-    }
-  }
-
-  /** Forget a waiting invocation: it is running, moved, or woken. */
-  private unpark(invocation: InvocationId): void {
-    const waiting = this.waiting.get(invocation);
-    if (waiting === undefined) return;
-    this.waiting.delete(invocation);
-    for (const { type, key } of waiting.slots) {
-      const slot = indexSlot(type, key);
-      const set = this.waitIndex.get(slot);
-      set?.delete(invocation);
-      if (set?.size === 0) this.waitIndex.delete(slot);
-      if (key === undefined) continue;
-      const fields = this.waitFields.get(type);
-      const left = (fields?.get(key.field) ?? 1) - 1;
-      if (left > 0) fields?.set(key.field, left);
-      else fields?.delete(key.field);
-      if (fields?.size === 0) this.waitFields.delete(type);
-    }
-  }
-
-  /** The waiters a record can wake: those without a key on its type, and those whose key it carries. */
-  private waitersOf(record: StoredRecord): InvocationId[] {
-    const found = new Set<InvocationId>(this.waitIndex.get(indexSlot(record.type, undefined)));
-    const data = record.data as Record<string, unknown> | null;
-    for (const field of this.waitFields.get(record.type)?.keys() ?? []) {
-      const value = data?.[field];
-      if (typeof value !== "string") continue;
-      for (const id of this.waitIndex.get(indexSlot(record.type, { field, equals: value })) ?? []) found.add(id);
-    }
-    return [...found];
+    this.invocations.park(spec.invocation);
   }
 
   private invocationRecord(
@@ -2689,6 +2698,15 @@ class Niwa implements Host {
     return committed;
   }
 
+  /** Snapshot of synchronous `api.onCommit` observers across currently installed plugins. */
+  private commitListenersSnapshot(): Array<(records: readonly StoredRecord[]) => void> {
+    const listeners: Array<(records: readonly StoredRecord[]) => void> = [];
+    for (const installed of this.plugins.values()) {
+      for (const fn of installed.commitListeners) listeners.push(fn);
+    }
+    return listeners;
+  }
+
   /**
    * Hand committed records to the observers, and wake the work that waits for them.
    *
@@ -2700,25 +2718,31 @@ class Niwa implements Host {
     for (const feed of this.feeds) {
       for (const record of records) feed.push(record);
     }
+    let needPump = false;
     for (const record of records) {
-      if (record.type === CORE_TYPES.stepIntent) this.parkLate(record);
-      if (record.type === CORE_TYPES.invocationState) {
-        const state = StateData.safeParse(record.data);
-        if (state.success && state.data.state === "done") this.release(state.data.invocation as InvocationId);
+      const { releasedSlot } = this.invocations.fold(record, (id) => this.journal?.get(id));
+      if (releasedSlot) needPump = true;
+    }
+    for (const listener of this.commitListenersSnapshot()) {
+      try {
+        listener(records);
+      } catch (error) {
+        this.fail("commit listener", error);
       }
+    }
+    for (const record of records) {
       if (CORE_TYPE_NAMES.has(record.type)) {
         // A closed grant is the one core record that plugins react to: they stop what it covered.
-        if (record.type === CORE_TYPES.accessClosed) this.requestPump();
+        if (record.type === CORE_TYPES.accessClosed) needPump = true;
         continue;
       }
-      for (const invocation of this.waitersOf(record)) {
-        const waiting = this.waiting.get(invocation);
-        if (waiting === undefined) continue;
-        this.unpark(invocation);
-        this.schedule(waiting.spec, true);
+      for (const spec of this.invocations.waitersOf(record)) {
+        this.invocations.unparkById(spec.invocation);
+        this.schedule(spec, true);
       }
-      this.requestPump();
+      needPump = true;
     }
+    if (needPump) this.requestPump();
   }
 
   // --- the public API --------------------------------------------------------
@@ -2809,7 +2833,7 @@ class Niwa implements Host {
    * error that writes nothing. Only a declared type is written: the core's own are not.
    */
   private async write(
-    caller: Caller,
+    caller: NewRecord["actor"],
     name: RecordTypeName,
     data: unknown,
     opts?: EmitOptions,
@@ -2819,12 +2843,13 @@ class Niwa implements Host {
 
   private writeOwned(own: readonly AnyType[], entries: EmitBatch<readonly AnyType[], EmitOptions>): StoredRecord[] {
     return this.appendAll(entries.map(({type, data, opts}) => {
-      if (!own.some(declared => declared.name === type.name)) throw new UnknownType(type.name);
+      const declared = this.declaredType(type.name);
+      if (declared === undefined || !own.some(entry => entry.name === declared.name)) throw new UnknownType(type.name);
       return this.externalEntry({ kind: "host" }, type.name, data, opts);
     }));
   }
 
-  private externalEntry(caller: Caller, name: RecordTypeName, data: unknown, opts?: EmitOptions): AppendEntry {
+  private externalEntry(caller: NewRecord["actor"], name: RecordTypeName, data: unknown, opts?: EmitOptions): AppendEntry {
     const declared = this.declaredType(name);
     if (declared === undefined) throw new UnknownType(name);
     const parsed = declared.schema.safeParse(data);
@@ -3014,7 +3039,11 @@ class Niwa implements Host {
       // there is no invocation to record it in, so it goes through the same point as any other
       // call, with the same caller — and it stops with the caller's cancellation, as the call
       // it was made by does.
-      step: this.outsideStep(caller, signal),
+      step: this.outsideStep(
+        caller,
+        signal,
+        made === undefined ? undefined : { operation, ...(made.actor === undefined ? {} : { actor: made.actor }) },
+      ),
     });
     const checked = found.output.safeParse(output);
     if (!checked.success) {
@@ -3035,12 +3064,21 @@ class Niwa implements Host {
    * are today. The records it writes hang on the record before it, as the records of any other
    * call outside an invocation do.
    */
-  private outsideStep(caller: Caller, signal?: AbortSignal): ActionStep {
+  private outsideStep(caller: Caller, signal?: AbortSignal, parent?: { operation: OperationId; actor?: Caller }): ActionStep {
+    let ordinal = 0;
+    const childMade = (): MadeUnder | undefined =>
+      parent === undefined
+        ? undefined
+        : {
+            operation: `${parent.operation}/step-${String(++ordinal)}` as OperationId,
+            actor: parent.actor ?? caller,
+            began: () => {},
+          };
     const call = async <I, O, In = I>(
       target: ActionTarget<I, O, In>,
       input: NoInfer<In>,
     ): Promise<O> => {
-      const result = await this.outsideCall<I, O, In>(caller, target, input, false, undefined, undefined, signal);
+      const result = await this.outsideCall<I, O, In>(caller, target, input, false, undefined, childMade(), signal);
       switch (result.kind) {
         case "completed":
           return result.value;
@@ -3060,7 +3098,7 @@ class Niwa implements Host {
       ): Promise<Outcome<O>> => {
         let result: Awaited<ReturnType<typeof this.outsideCall<I, O, In>>>;
         try {
-          result = await this.outsideCall<I, O, In>(caller, target, input, false, undefined, undefined, signal);
+          result = await this.outsideCall<I, O, In>(caller, target, input, false, undefined, childMade(), signal);
         } catch (error) {
           // An error the caller catches belongs to the code that called the action, here as in an
           // invocation.
@@ -3107,9 +3145,7 @@ class Niwa implements Host {
     for (const feed of this.feeds) feed.close();
     this.feeds.clear();
     this.liveBus.close();
-    this.waiting.clear();
-    this.waitIndex.clear();
-    this.waitFields.clear();
+    this.invocations.clearWaits();
     // The services stop before the journal closes: a service that is still writing must find the
     // journal open, and a service that writes after the close would fail for no good reason.
     for (const name of [...this.stoppers.keys()]) this.stopServicesOf(name);
