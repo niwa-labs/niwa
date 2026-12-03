@@ -36,7 +36,7 @@ test("both Claude installations declare only their OAuth service for local login
   }
 });
 
-for (const kind of ["ACP", "SDK"] as const) {
+for (const kind of ["claudeCodeControl", "ClaudeSdkControl"] as const) {
   test(`${kind} supplies a configured key only to its boxed child`, async () => {
     const dir = await tempDir("boxed-auth");
     const wrapper = join(dir, "wrapper");
@@ -65,7 +65,9 @@ exit 19
       return SYNTHETIC;
     };
     const auth = { harness, home, executable, boxedApiKey: { ref: secret("EXISTING_CLAUDE_KEY"), store: { resolve } } };
-    const control = kind === "ACP" ? claudeCodeControl({ ...auth, callTimeoutMs: 3_000 }) : new ClaudeSdkControl({ ...auth, startTimeoutMs: 3_000 });
+    const control = kind === "claudeCodeControl"
+      ? claudeCodeControl({ ...auth, callTimeoutMs: 3_000 })
+      : new ClaudeSdkControl({ ...auth, startTimeoutMs: 3_000 });
     const box = { sandbox: nono({ binary: wrapper }), spec: { cwd: dir } };
     let resolutions = 0;
     const observed: unknown[] = [];
@@ -104,6 +106,7 @@ exit 19
 for (const [error, diagnostic] of [
   ["Not logged in · Please run /login", "not signed in"],
   ["CONNECT tunnel failed, response 403", "network denied"],
+  ["API Error: 401 invalid x-api-key", "authentication rejected"],
 ] as const) {
   test(`SDK turn after init reports ${diagnostic}`, async () => {
     const fake = fakeSdkQuery();
@@ -121,7 +124,7 @@ for (const [error, diagnostic] of [
         },
       };
     };
-    const control = new ClaudeSdkControl({ harness, query });
+    const control = claudeCodeControl({ harness, query });
     try {
       const { session } = await control.start({ prompt: promptFromText("test") });
       for await (const event of control.life(session)) {
@@ -138,14 +141,15 @@ for (const [error, diagnostic] of [
   });
 }
 
-test("ACP reports proxy denial, auth-required and API rejection separately", () => {
-  for (const [code, details, diagnostic] of [
-    [-32603, "CONNECT tunnel failed, response 403", "network denied"],
-    [-32000, "Authentication required", "not signed in"],
-    [-32603, "API Error: 401", "authentication rejected"],
+test("StartupDiagnostics reports proxy denial, auth-required and API rejection separately without leaking secrets", () => {
+  for (const [details, diagnostic] of [
+    ["CONNECT tunnel failed, response 403", "network denied"],
+    ["Authentication required", "not signed in"],
+    ["API Error: 401", "authentication rejected"],
   ] as const) {
     const signals = new StartupDiagnostics();
-    expect(signals.rpc("session/prompt", { code, error: "Unable to process prompt", data: { details: `${details} ${SYNTHETIC}` } })).not.toContain(SYNTHETIC);
+    signals.error(`${details} ${SYNTHETIC}`);
+    expect(signals.describe("Claude SDK failed")).not.toContain(SYNTHETIC);
     expect(signals.accessFailure()).toBe(diagnostic);
   }
 });

@@ -21,7 +21,7 @@ import type { StoredRecord } from "@niwa-labs/core";
 import { discover } from "@niwa-labs/harness";
 import { HARNESS_DISCOVER_ACTION, HarnessProposed, harnessDiscovery } from "@niwa-labs/sessions";
 import type { HarnessDiscoverOutput } from "@niwa-labs/sessions";
-import { claudeCodeKind, CLAUDE_CODE_ADAPTER, claudeSdkKind } from "@niwa-labs/harness-claude";
+import { claudeCodeKind, claudeSdkKind } from "@niwa-labs/harness-claude";
 
 import { mcodeKind } from "@niwa-labs/harness-mcode";
 import { ncodeKind } from "@niwa-labs/harness-ncode";
@@ -149,32 +149,36 @@ test("a kind with no binary is proposed on its home alone", async () => {
   }
 });
 
-test("claude-code is found through niwa's own adapter, with nothing on the PATH", async () => {
+test("claude-code is found on the PATH as claude, with its version and home", async () => {
   const root = await tempDir("discover");
   try {
+    const bin = join(root, "bin");
+    const path = await fakeBinary(bin, "claude", FAKE_VERSION);
     const home = join(root, ".claude");
     await mkdir(home, { recursive: true });
 
-    const { proposals, missing } = await discover([claudeCodeKind], { PATH: "", HOME: root });
+    const { proposals, missing } = await discover([claudeCodeKind], { PATH: bin, HOME: root });
 
     expect(missing).toEqual([]);
     expect(proposals).toHaveLength(1);
-    expect(proposals[0]?.binary?.path).toBe(CLAUDE_CODE_ADAPTER.path);
-    expect(proposals[0]?.binary?.version).toMatch(/^\d+\.\d+\.\d+/);
+    expect(proposals[0]?.binary?.path).toBe(path);
+    expect(proposals[0]?.binary?.version).toBe(FAKE_VERSION);
     expect(proposals[0]?.home).toBe(home);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
 
-test("the environment override wins over the bundled adapter", async () => {
+test("the environment override wins over the PATH for claude-code", async () => {
   const root = await tempDir("discover");
   try {
+    const onPath = join(root, "bin");
+    await fakeBinary(onPath, "claude", "1.0.0-on-path");
     const home = join(root, ".claude");
     await mkdir(home, { recursive: true });
-    const path = await fakeBinary(join(root, "override"), "claude-code-acp", "3.0.0-override");
+    const path = await fakeBinary(join(root, "override"), "claude", "3.0.0-override");
 
-    const { proposals } = await discover([claudeCodeKind], { PATH: "", HOME: root, CLAUDE_CODE_BIN: path });
+    const { proposals } = await discover([claudeCodeKind], { PATH: onPath, HOME: root, CLAUDE_CODE_BIN: path });
 
     expect(proposals[0]?.binary?.path).toBe(path);
     expect(proposals[0]?.binary?.version).toBe("3.0.0-override");

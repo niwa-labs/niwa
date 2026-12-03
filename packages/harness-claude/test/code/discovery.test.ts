@@ -1,10 +1,9 @@
-// The ACP adapter is a dependency of this package alone, so this package finds it and hands the
-// result to discovery; the harness package, which runs the discovery, never looks for it.
+// Claude Code discovery looks for the `claude` binary on PATH (or CLAUDE_CODE_BIN) and `~/.claude`.
+// `findBundled` is also checked on a synthetic package to keep the discovery helper covered.
 
 import { expect, test } from "bun:test";
 import { realpathSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
-import { createRequire } from "node:module";
+import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -12,74 +11,89 @@ import { discover, findBundled } from "@niwa-labs/harness";
 import type { BundledProgram } from "@niwa-labs/harness";
 import { tempDir } from "@niwa-labs/testing";
 
-import { CLAUDE_CODE_ADAPTER } from "../../src/code/control.ts";
 import { claudeCodeKind } from "../../src/code/index.ts";
 
-const ADAPTER = { package: "@zed-industries/claude-code-acp", entry: "dist/index.js" } as const;
+const SYNTHETIC_PKG = { package: "@example/synthetic-adapter", entry: "dist/index.js" } as const;
 
-/** A package directory that holds the adapter under its own `node_modules`, or none. */
-async function packageWith(root: string, name: string, adapterVersion?: string): Promise<string> {
+async function packageWith(root: string, name: string, version?: string): Promise<string> {
   const dir = join(root, name);
   await mkdir(join(dir, "src"), { recursive: true });
   await writeFile(join(dir, "package.json"), JSON.stringify({ name, type: "module" }));
-  if (adapterVersion !== undefined) {
-    const installed = join(dir, "node_modules", ADAPTER.package);
+  if (version !== undefined) {
+    const installed = join(dir, "node_modules", SYNTHETIC_PKG.package);
     await mkdir(join(installed, "dist"), { recursive: true });
-    await writeFile(join(installed, "package.json"), JSON.stringify({ name: ADAPTER.package, version: adapterVersion }));
-    await writeFile(join(installed, ADAPTER.entry), "");
+    await writeFile(join(installed, "package.json"), JSON.stringify({ name: SYNTHETIC_PKG.package, version }));
+    await writeFile(join(installed, SYNTHETIC_PKG.entry), "");
   }
   return dir;
 }
 
 const fileIn = (dir: string): string => pathToFileURL(join(dir, "src", "index.ts")).href;
 
-test("the adapter is found from the package that declares it, with its version", () => {
-  const resolved = createRequire(import.meta.url);
-  expect(CLAUDE_CODE_ADAPTER.package).toBe(ADAPTER.package);
-  expect(CLAUDE_CODE_ADAPTER.path).toBe(resolved.resolve(`${ADAPTER.package}/${ADAPTER.entry}`));
-  expect(CLAUDE_CODE_ADAPTER.version).toBe((resolved(`${ADAPTER.package}/package.json`) as { version: string }).version);
+async function fakeClaudeBinary(dir: string, name: string, version: string): Promise<string> {
+  await mkdir(dir, { recursive: true });
+  const bin = join(dir, name);
+  await writeFile(bin, `#!/bin/sh\necho "${version} (Claude Code)"\n`);
+  await chmod(bin, 0o755);
+  return bin;
+}
+
+test("harness-claude does not depend on @zed-industries/claude-code-acp or @niwa-labs/acp", async () => {
+  const manifest = (await Bun.file(join(import.meta.dir, "..", "..", "package.json")).json()) as {
+    dependencies?: Record<string, string>;
+  };
+  const deps = Object.keys(manifest.dependencies ?? {});
+  expect(deps).not.toContain("@zed-industries/claude-code-acp");
+  expect(deps).not.toContain("@niwa-labs/acp");
+  expect(deps).toContain("@anthropic-ai/claude-agent-sdk");
 });
 
-test("only harness-claude declares the adapter: the harness package does not", async () => {
-  const manifest = async (name: string): Promise<{ dependencies?: Record<string, string> }> =>
-    (await Bun.file(join(import.meta.dir, "..", "..", "..", name, "package.json")).json()) as { dependencies?: Record<string, string> };
-  expect(Object.keys((await manifest("harness-claude")).dependencies ?? {})).toContain(ADAPTER.package);
-  expect(Object.keys((await manifest("harness")).dependencies ?? {})).not.toContain(ADAPTER.package);
+test("claudeCodeKind discovers `claude` on PATH and honors CLAUDE_CODE_BIN override", async () => {
+  const root = realpathSync(await tempDir("claude-discovery"));
+  const home = join(root, ".claude");
+  await mkdir(home, { recursive: true });
+  const pathBin = await fakeClaudeBinary(join(root, "bin"), "claude", "2.1.321");
+  const overrideBin = await fakeClaudeBinary(join(root, "custom"), "my-claude", "2.1.999");
+
+  const found = await discover([claudeCodeKind], { HOME: root, PATH: join(root, "bin") });
+  expect(found.proposals).toHaveLength(1);
+  expect(found.proposals[0]?.binary?.path).toBe(pathBin);
+  expect(found.proposals[0]?.home).toBe(home);
+
+  const overridden = await discover([claudeCodeKind], {
+    HOME: root,
+    PATH: "",
+    CLAUDE_CODE_BIN: overrideBin,
+  });
+  expect(overridden.proposals).toHaveLength(1);
+  expect(overridden.proposals[0]?.binary?.path).toBe(overrideBin);
+
+  const missing = await discover([claudeCodeKind], { HOME: root, PATH: "" });
+  expect(missing.proposals).toEqual([]);
+  expect(missing.missing[0]?.reason).toContain("claude");
 });
 
-test("a package finds the adapter it holds, and one that does not hold it finds none", async () => {
-  const root = realpathSync(await tempDir("adapter"));
+test("findBundled resolves a synthetic dependency from the package that declares it and misses when absent", async () => {
+  const root = realpathSync(await tempDir("synthetic-bundled"));
   const holder = await packageWith(root, "holder", "9.8.7");
   const bystander = await packageWith(root, "bystander");
 
-  const found = findBundled(fileIn(holder), ADAPTER);
-  expect(found.path).toBe(join(holder, "node_modules", ADAPTER.package, ADAPTER.entry));
+  const found = findBundled(fileIn(holder), SYNTHETIC_PKG);
+  expect(found.path).toBe(join(holder, "node_modules", SYNTHETIC_PKG.package, SYNTHETIC_PKG.entry));
   expect(found.version).toBe("9.8.7");
-  expect(findBundled(fileIn(bystander), ADAPTER)).toEqual({ package: ADAPTER.package });
-});
+  expect(findBundled(fileIn(bystander), SYNTHETIC_PKG)).toEqual({ package: SYNTHETIC_PKG.package });
 
-test("discovery proposes the adapter the kind package found, not one the harness package would look for", async () => {
-  const root = realpathSync(await tempDir("adapter-discovery"));
-  const holder = await packageWith(root, "holder", "9.8.7");
   const home = join(root, "claude-home");
-  await mkdir(join(root, ".claude"), { recursive: true });
   await mkdir(home, { recursive: true });
-  const kind = claudeCodeKind;
-  const env = { HOME: root, PATH: "" };
-  const withAdapter = (bundled: BundledProgram) => ({ ...kind, detect: { bundled, home } });
+  const withBundled = (bundled: BundledProgram) => ({ ...claudeCodeKind, detect: { bundled, home } });
 
-  const found = await discover([withAdapter(findBundled(fileIn(holder), ADAPTER))], env);
-  expect(found.proposals[0]?.binary).toEqual({
-    path: join(holder, "node_modules", ADAPTER.package, ADAPTER.entry),
+  const proposed = await discover([withBundled(found)], { HOME: root, PATH: "" });
+  expect(proposed.proposals[0]?.binary).toEqual({
+    path: join(holder, "node_modules", SYNTHETIC_PKG.package, SYNTHETIC_PKG.entry),
     version: "9.8.7",
   });
 
-  const bystander = await packageWith(root, "bystander");
-  const missing = await discover([withAdapter(findBundled(fileIn(bystander), ADAPTER))], env);
-  expect(missing.proposals).toEqual([]);
-  expect(missing.missing[0]?.reason).toContain(ADAPTER.package);
-
-  // The kind as it is built here proposes the adapter this package resolves.
-  const own = await discover([kind], env);
-  expect(own.proposals[0]?.binary).toEqual({ path: CLAUDE_CODE_ADAPTER.path ?? "", version: CLAUDE_CODE_ADAPTER.version ?? "unknown" });
+  const absent = await discover([withBundled(findBundled(fileIn(bystander), SYNTHETIC_PKG))], { HOME: root, PATH: "" });
+  expect(absent.proposals).toEqual([]);
+  expect(absent.missing[0]?.reason).toContain(SYNTHETIC_PKG.package);
 });

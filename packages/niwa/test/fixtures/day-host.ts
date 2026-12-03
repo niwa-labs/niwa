@@ -62,10 +62,6 @@ const claudeKind = claudeCode({
   id: CLAUDE_HARNESS,
   home: CLAUDE_HOME,
   model: CLAUDE_MODEL,
-  control: {
-    // The ACP adapter is a dependency of the package, not a program on the PATH.
-    command: [join(import.meta.dir, "../../node_modules/.bin/claude-code-acp")],
-  },
 });
 
 const claudeInstance: Harness = {

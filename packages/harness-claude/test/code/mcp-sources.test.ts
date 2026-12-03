@@ -1,7 +1,7 @@
 /**
  * A session held to a set of tools is given the MCP servers niwa names and no other. These tests
- * run niwa's own adapter entry over a stand-in for the `claude` program that only records how it
- * was started, so what is proved is what reaches Claude Code's command line, not what a fake says.
+ * run the real SDK control side over a stand-in for the `claude` program that records its command
+ * line and stdin initialize control request, so what is proved is what reaches Claude Code.
  */
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
@@ -14,7 +14,7 @@ import { tempDir } from "@niwa-labs/testing";
 
 import { claudeCodeControl } from "../../src/code/control.ts";
 import type { ClaudeCodeSessionControl } from "../../src/code/control.ts";
-import { denialOf, toolGuardHooks } from "../../src/code/acp/tool-guard.ts";
+import { denialOf, toolGuardHooks } from "../../src/tool-guard.ts";
 
 let dir = "";
 let control: ClaudeCodeSessionControl | undefined;
@@ -40,7 +40,7 @@ async function commandLineOf(options: Partial<StartOptions>): Promise<string[]> 
     `#!/usr/bin/env bun\nimport { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2)) + "\\n");\nsetInterval(() => {}, 1000);\n`,
   );
   await chmod(program, 0o755);
-  control = claudeCodeControl({ harness: "mcp-sources", executable: program, callTimeoutMs: 2_500 });
+  control = claudeCodeControl({ harness: "mcp-sources", executable: program, startTimeoutMs: 1_500 });
   await expect(control.start({ prompt: promptFromText(""), ...options })).rejects.toThrow();
   const line = (await readFile(log, "utf8")).trim().split("\n")[0];
   return JSON.parse(line ?? "[]") as string[];
@@ -51,8 +51,7 @@ test("a session of niwa's tools only, or held to an allow-list, is started with 
     const argv = await commandLineOf({ tools, servers: [NIWA] });
     expect(argv).toContain("--strict-mcp-config");
     const config = JSON.parse(argv[argv.indexOf("--mcp-config") + 1] ?? "{}") as { mcpServers: Record<string, unknown> };
-    // The adapter's own in-process server of file and terminal tools (`acp`) has no tool the client lets it serve, and the guard denies any it names.
-    expect(Object.keys(config.mcpServers).filter((name) => name !== "acp")).toEqual(["niwa"]);
+    expect(Object.keys(config.mcpServers)).toEqual(["niwa"]);
     await control?.dispose();
     await rm(join(dir, "argv.log"), { force: true });
   }
@@ -62,7 +61,7 @@ test("a session with all of its tools keeps the MCP servers of the owner's setti
   expect(await commandLineOf({ tools: "all", servers: [NIWA] })).not.toContain("--strict-mcp-config");
 }, 20_000);
 
-test("systemAppend through the real ACP adapter reaches the spawned Claude process initialize request", async () => {
+test("systemAppend through the SDK reaches the spawned Claude process argv or initialize request", async () => {
   const stdinLog = join(dir, "stdin.log");
   const argvLog = join(dir, "argv.log");
   const program = join(dir, "claude-init.js");
@@ -78,11 +77,10 @@ for await (const chunk of process.stdin) {
   );
   await chmod(program, 0o755);
   const marker = "NIWA_TRUSTED_SYSTEM_APPEND_E2E";
-  control = claudeCodeControl({ harness: "system-append-e2e", executable: program, callTimeoutMs: 2_500 });
+  control = claudeCodeControl({ harness: "system-append-e2e", executable: program, startTimeoutMs: 1_500 });
   await expect(control.start({ prompt: promptFromText(""), systemAppend: marker })).rejects.toThrow();
   const argv = (await readFile(argvLog, "utf8").catch(() => "")).trim();
   const stdin = (await readFile(stdinLog, "utf8").catch(() => "")).trim();
-  // Depending on SDK transport, systemAppend is delivered via the initialize control request or --append-system-prompt.
   expect(`${argv}\n${stdin}`).toContain(marker);
 }, 20_000);
 
@@ -105,8 +103,9 @@ test("a session with all of its tools has no guard, a restricted one has a hook 
   expect(toolGuardHooks(undefined, ["Bash"])).toEqual([]);
   expect(toolGuardHooks({ servers: ["niwa"] }, ["Bash"])).toEqual([]);
   const [hook] = toolGuardHooks({ tools: [], servers: ["niwa"] }, ["Bash"]);
-  expect(await hook?.({ tool_name: "Bash" })).toMatchObject({
+  const ctx = { signal: new AbortController().signal };
+  expect(await hook?.({ hook_event_name: "PreToolUse", tool_name: "Bash" } as never, undefined, ctx)).toMatchObject({
     hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny" },
   });
-  expect(await hook?.({ tool_name: "mcp__niwa__x" })).toEqual({});
+  expect(await hook?.({ hook_event_name: "PreToolUse", tool_name: "mcp__niwa__x" } as never, undefined, ctx)).toEqual({});
 });

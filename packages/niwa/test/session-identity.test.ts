@@ -15,9 +15,11 @@
  */
 
 import { afterEach, expect, test } from "bun:test";
+import { appendFileSync, existsSync } from "node:fs";
 import { chmod, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { actionName, record, seq } from "@niwa-labs/core";
 import { createNiwa } from "@niwa-labs/host";
 import { plugin } from "@niwa-labs/plugin";
@@ -29,6 +31,7 @@ import { sessions } from "@niwa-labs/sessions";
 import { z } from "zod";
 
 import { claudeCode, claudeCodeSides } from "@niwa-labs/harness-claude";
+import type { SdkQuery } from "@niwa-labs/harness-claude";
 import { mcode, mcodeSides } from "@niwa-labs/harness-mcode";
 import { openBoxes, tempDir } from "@niwa-labs/testing";
 
@@ -162,6 +165,54 @@ interface Case {
   readonly build: (fake: Fake, id: ReturnType<typeof harnessId>) => { kind: HarnessKind; control: SessionControl | undefined; capabilities: ControlCapabilities };
 }
 
+function gatedClaudeQuery(fake: Fake): SdkQuery {
+  return ({ prompt, options: sdk }) => {
+    let closed = false;
+    appendFileSync(
+      fake.log,
+      JSON.stringify(
+        sdk.resume === undefined
+          ? { method: "session/new" }
+          : { method: "session/load", params: { sessionId: sdk.resume } },
+      ) + "\n",
+    );
+    async function* messages(): AsyncGenerator<SDKMessage> {
+      const input = prompt[Symbol.asyncIterator]();
+      let named = sdk.resume !== undefined;
+      for (;;) {
+        const next = await input.next();
+        if (next.done === true || closed) return;
+        if (!named) {
+          while (!closed && !existsSync(fake.gate)) await Bun.sleep(20);
+          if (closed) return;
+          named = true;
+          yield { type: "system", subtype: "init", session_id: NATIVE, model: "fake" } as unknown as SDKMessage;
+        }
+        yield {
+          type: "result",
+          subtype: "success",
+          is_error: false,
+          result: "ok",
+          session_id: sdk.resume ?? NATIVE,
+        } as unknown as SDKMessage;
+      }
+    }
+    const stream = messages();
+    return {
+      [Symbol.asyncIterator]: () => stream,
+      interrupt: async () => {},
+      close: () => {
+        closed = true;
+        try {
+          appendFileSync(fake.log, "stopped\n");
+        } catch {
+          // Directory already cleaned up.
+        }
+      },
+    };
+  };
+}
+
 const CASES: Case[] = [
   {
     name: "mcode",
@@ -177,7 +228,7 @@ const CASES: Case[] = [
     newResult: CLAUDE_NEW,
     loadResult: `{ sessionId: "${NATIVE}" }`,
     build: (fake, id) => {
-      const kind = claudeCode({ id: id, home: fake.dir, control: { command: [fake.path], permissions: "deny" } });
+      const kind = claudeCode({ id: id, home: fake.dir, control: { query: gatedClaudeQuery(fake), permissions: "deny" } });
       return { kind: kind.instance.kind, control: kind.control, capabilities: claudeCodeSides.control as ControlCapabilities };
     },
   },
@@ -200,10 +251,10 @@ for (const scenario of CASES) {
       for await (const record of niwa.records.since()) records.push(record);
     })().catch(() => {});
     cleanups.push(async () => {
+      if ("dispose" in control && typeof control.dispose === "function") await control.dispose();
       await writeFile(fake.stop, "");
       await eventually(async () => (await readFile(fake.log, "utf8").catch(() => "stopped")).includes("stopped"), "fake stop").catch(() => {});
       await niwa.close();
-      if ("dispose" in control && typeof control.dispose === "function") await control.dispose();
       await rm(fake.dir, { recursive: true, force: true });
     });
 

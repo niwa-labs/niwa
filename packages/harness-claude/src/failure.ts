@@ -11,8 +11,6 @@ export interface ClaudeRateLimitSnapshot {
 
 const CODE_MAX_LEN = 120;
 
-// Kept self-contained with type-only external imports so `code/acp/adapter.ts`
-// loads inside a boxed Claude process without requiring `@niwa-labs/harness` at runtime.
 function makeFailure(
   kind: TurnFailureKind,
   options?: { readonly retryAfterMs?: number; readonly code?: string },

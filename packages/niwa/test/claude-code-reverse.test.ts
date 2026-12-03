@@ -1,28 +1,29 @@
 /**
- * Reverse requests of Claude Code's ACP dialect.
+ * Reverse requests of Claude Code through the Claude Agent SDK.
  *
- * A fake ACP agent asks for permission and asks the questions of an AskUserQuestion call, the way
- * the adapter does (the tool call is announced with `session/update`, the permission is
- * `session/request_permission`, the questions are `_niwa/ask_user_question`). Some tests hand the
- * control side a handler and look at what it is given and how its answer is sent back; the others
- * run the whole way, through the sessions module and the requests module, to the one who started
- * the session. The live test at the end runs the real adapter and the real Claude Code.
+ * A scripted `SdkQuery` invokes `options.canUseTool(...)` for tool permissions and
+ * `AskUserQuestion` calls, emits `system/init` and `result`, and wires `AbortController` signals
+ * for tool cancellation and turn interrupts. Some tests hand the control side a handler and look
+ * at what it is given and how its answer is returned; the others run the whole way, through the
+ * sessions module and the requests module, to the one who started the session. The live tests at
+ * the end run the real Claude Code.
  */
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 
+import type { Options as SdkOptions, PermissionResult, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
 
 import { createNiwa } from "@niwa-labs/host";
-import { OptionIdSchema, seq, owner } from "@niwa-labs/core";
+import { OptionIdSchema, owner } from "@niwa-labs/core";
 import type { ActionName, Answer, StoredRecord } from "@niwa-labs/core";
 import type { Host } from "@niwa-labs/host";
 import { harnessId, harnessKind, machineId, promptFromText, sessionId } from "@niwa-labs/harness";
 import type { Harness, ReverseHandler, ReverseRequest, SessionControl, SessionId } from "@niwa-labs/harness";
 import { CLAUDE_CODE_LAUNCH, claudeCodeControl } from "@niwa-labs/harness-claude";
-import type { ClaudeCodeSessionControl } from "@niwa-labs/harness-claude";
+import type { ClaudeCodeSessionControl, SdkQuery } from "@niwa-labs/harness-claude";
 import { requests } from "@niwa-labs/requests";
 import { sessions } from "@niwa-labs/sessions";
 import { eventually, tempDir, tempHome, live } from "@niwa-labs/testing";
@@ -45,130 +46,165 @@ afterEach(async () => {
 const id = (text: string) => OptionIdSchema.parse(text);
 const picks = (...texts: string[]): Answer => ({ ids: texts.map(id) });
 
-/** What the fake agent does in its first turn, in order. */
-type Step =
-  | { readonly out: unknown }
-  | { readonly wait: string }
-  | { readonly waitCancel: true }
-  | { readonly ms: number };
+/** One `canUseTool` call the scripted `SdkQuery` makes during its first turn. */
+interface Step {
+  readonly tool: string;
+  readonly input: Record<string, unknown>;
+  readonly toolUseId: string;
+  readonly title?: string;
+  readonly description?: string;
+  readonly blockedPath?: string;
+  /** Default `true`. When `false`, fires `canUseTool` and ends the turn before waiting for its answer. */
+  readonly awaitResult?: boolean;
+  /** When `true`, aborts the tool call's `AbortController` right after invoking `canUseTool`. */
+  readonly cancelAfterStart?: boolean;
+  /** When `true`, keeps the turn open until `interrupt()` is called. */
+  readonly waitCancel?: boolean;
+}
 
-const toolCall = (callId: string, tool: string, kind: string, rawInput: unknown, locations?: Array<{ path: string }>): Step => ({
-  out: {
-    jsonrpc: "2.0",
-    method: "session/update",
-    params: {
-      sessionId: "fake-session",
-      update: { sessionUpdate: "tool_call", toolCallId: callId, kind, title: tool, rawInput, status: "pending", locations, _meta: { claudeCode: { toolName: tool } } },
-    },
-  },
+const permissionStep = (toolUseId: string, tool: string, title: string, input: Record<string, unknown>, extra: Partial<Step> = {}): Step => ({
+  tool,
+  input,
+  toolUseId,
+  title,
+  ...extra,
 });
 
-/** The permission request the adapter sends: the three options, and a tool call with a title and the input only. */
-const permission = (frameId: string, callId: string, title: string, rawInput: unknown): Step => ({
-  out: {
-    jsonrpc: "2.0",
-    id: frameId,
-    method: "session/request_permission",
-    params: {
-      sessionId: "fake-session",
-      options: [
-        { kind: "allow_always", name: "Always Allow", optionId: "allow_always" },
-        { kind: "allow_once", name: "Allow", optionId: "allow" },
-        { kind: "reject_once", name: "Reject", optionId: "reject" },
-      ],
-      toolCall: { toolCallId: callId, title, rawInput },
-    },
-  },
+const questionsStep = (toolUseId: string, asked: unknown[], extra: Partial<Step> = {}): Step => ({
+  tool: "AskUserQuestion",
+  input: { questions: asked },
+  toolUseId,
+  ...extra,
 });
 
-const questions = (frameId: string, callId: string, asked: unknown[]): Step => ({
-  out: { jsonrpc: "2.0", id: frameId, method: "_niwa/ask_user_question", params: { sessionId: "fake-session", toolCallId: callId, questions: asked } },
-});
+interface ServedReverseQuery {
+  readonly options: SdkOptions;
+}
 
 /**
- * A fake ACP adapter. In its first turn it plays `script`, waiting for the client's reply to a
- * request where the script says so, and then ends the turn. A `session/cancel` ends the turn as
- * cancelled at once. It logs the params of `session/new` and every reply and notification it gets.
+ * A minimal scripted `SdkQuery` for reverse-request tests: emits `system/init`, replays `script`
+ * via `options.canUseTool(...)` with per-call `AbortController`s, and emits `result`.
  */
-async function fakeAgent(script: readonly Step[]): Promise<string> {
-  const path = join(dir, "fake-acp");
-  await writeFile(
-    path,
-    `#!/usr/bin/env bun
-import { appendFileSync } from "node:fs";
-const log = (name, value) => appendFileSync(${JSON.stringify(dir)} + "/" + name, JSON.stringify(value) + "\\n");
-const out = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
-const script = ${JSON.stringify(script)};
-const replies = new Map();
-const waiters = new Map();
-let cancelWake;
-let turn = 0;
-async function play(job) {
-  turn += 1;
-  let cancelled = false;
-  if (turn === 1) {
-    for (const step of script) {
-      if (step.out !== undefined) out(step.out);
-      else if (step.ms !== undefined) await Bun.sleep(step.ms);
-      else if (step.wait !== undefined) {
-        const outcome = await Promise.race([
-          replies.has(step.wait) ? Promise.resolve("reply") : new Promise((resolve) => waiters.set(step.wait, () => resolve("reply"))),
-          new Promise((resolve) => { cancelWake = () => resolve("cancel"); }),
-        ]);
-        if (outcome === "cancel") { cancelled = true; break; }
-      } else if (step.waitCancel) {
-        await new Promise((resolve) => { cancelWake = resolve; });
-        cancelled = true;
-        break;
+function fakeReverseQuery(script: readonly Step[]): {
+  readonly query: SdkQuery;
+  readonly results: Array<PermissionResult | null>;
+  readonly served: ServedReverseQuery[];
+} {
+  const results: Array<PermissionResult | null> = [];
+  const served: ServedReverseQuery[] = [];
+
+  const query: SdkQuery = ({ prompt, options: sdk }) => {
+    served.push({ options: sdk });
+    const nativeSessionId = sdk.resume ?? "fake-session";
+    const activeToolAborts = new Set<AbortController>();
+    let cancelWake: (() => void) | undefined;
+    let interrupted = false;
+    let closed = false;
+
+    async function* messages(): AsyncGenerator<SDKMessage> {
+      const input = prompt[Symbol.asyncIterator]();
+      let named = false;
+      for (;;) {
+        const next = await input.next();
+        if (next.done === true || closed) return;
+        interrupted = false;
+
+        if (!named) {
+          named = true;
+          yield {
+            type: "system",
+            subtype: "init",
+            session_id: nativeSessionId,
+            model: sdk.model ?? "fake",
+          } as unknown as SDKMessage;
+        }
+
+        for (const step of script) {
+          if (closed || interrupted) break;
+          const canUseTool = sdk.canUseTool;
+          if (canUseTool === undefined) continue;
+
+          const toolAbort = new AbortController();
+          activeToolAborts.add(toolAbort);
+          const call = canUseTool(step.tool, step.input, {
+            signal: toolAbort.signal,
+            toolUseID: step.toolUseId,
+            requestId: `req-${step.toolUseId}`,
+            ...(step.title === undefined ? {} : { title: step.title }),
+            ...(step.description === undefined ? {} : { description: step.description }),
+            ...(step.blockedPath === undefined ? {} : { blockedPath: step.blockedPath }),
+          }).finally(() => {
+            activeToolAborts.delete(toolAbort);
+          });
+
+          if (step.awaitResult === false) {
+            void call.then((result) => results.push(result));
+            // Let the reverse handler start synchronously before the turn ends.
+            await Promise.resolve();
+            continue;
+          }
+
+          if (step.cancelAfterStart) {
+            await Promise.resolve();
+            toolAbort.abort();
+          }
+
+          if (step.waitCancel) {
+            const outcome = await Promise.race([
+              call.then((result) => ({ kind: "result" as const, result })),
+              new Promise<{ kind: "cancel" }>((resolve) => {
+                cancelWake = () => resolve({ kind: "cancel" });
+              }),
+            ]);
+            if (outcome.kind === "result") {
+              results.push(outcome.result);
+            } else {
+              results.push(await call);
+            }
+            break;
+          }
+
+          results.push(await call);
+        }
+
+        if (interrupted && script.some((step) => step.waitCancel)) {
+          yield {
+            type: "result",
+            subtype: "error_during_execution",
+            is_error: true,
+            errors: ["interrupted"],
+            session_id: nativeSessionId,
+          } as unknown as SDKMessage;
+        } else {
+          yield {
+            type: "result",
+            subtype: "success",
+            is_error: false,
+            result: "ok",
+            session_id: nativeSessionId,
+          } as unknown as SDKMessage;
+        }
       }
     }
-  }
-  out({ jsonrpc: "2.0", id: job.id, result: { stopReason: cancelled ? "cancelled" : "end_turn" } });
-}
-let buffer = "";
-for await (const chunk of process.stdin) {
-  buffer += chunk;
-  for (let at = buffer.indexOf("\\n"); at !== -1; at = buffer.indexOf("\\n")) {
-    const frame = JSON.parse(buffer.slice(0, at));
-    buffer = buffer.slice(at + 1);
-    if (frame.method === "initialize") {
-      out({ jsonrpc: "2.0", id: frame.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } });
-    } else if (frame.method === "session/new") {
-      log("sessions.log", frame.params);
-      out({ jsonrpc: "2.0", id: frame.id, result: { sessionId: "fake-session", modes: { currentModeId: "default", availableModes: [] }, models: { currentModelId: "default", availableModels: [] }, configOptions: [] } });
-    } else if (frame.method === "session/set_mode" || frame.method === "session/set_model") {
-      out({ jsonrpc: "2.0", id: frame.id, result: {} });
-    } else if (frame.method === "session/prompt") {
-      void play(frame);
-    } else if (frame.method === "session/cancel") {
-      log("cancel.log", frame.params);
-      cancelWake?.();
-    } else if (frame.method === undefined && frame.id !== undefined) {
-      log("replies.log", frame);
-      replies.set(frame.id, frame);
-      waiters.get(frame.id)?.();
-    } else if (frame.method === undefined || frame.id === undefined) {
-      log("notices.log", frame);
-    }
-  }
-}
-`,
-  );
-  await chmod(path, 0o755);
-  return path;
-}
 
-const repliesOf = async (): Promise<Array<{ id: string; result?: Record<string, unknown>; error?: unknown }>> =>
-  (await readFile(join(dir, "replies.log"), "utf8"))
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line) as { id: string; result?: Record<string, unknown>; error?: unknown });
+    const stream = messages();
+    return {
+      [Symbol.asyncIterator]: () => stream,
+      interrupt: async () => {
+        interrupted = true;
+        for (const controller of activeToolAborts) controller.abort();
+        cancelWake?.();
+      },
+      close: () => {
+        closed = true;
+        for (const controller of activeToolAborts) controller.abort();
+        cancelWake?.();
+      },
+    };
+  };
 
-const sessionRequestsOf = async (): Promise<Array<{ _meta?: { niwa?: { askUserQuestion?: boolean } } }>> =>
-  (await readFile(join(dir, "sessions.log"), "utf8"))
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line) as { _meta?: { niwa?: { askUserQuestion?: boolean } } });
+  return { query, results, served };
+}
 
 /** A handler that keeps what it was given, and answers with what the test says. */
 function handler(answer: (request: ReverseRequest, nth: number) => Promise<Answer> | Answer): { handler: ReverseHandler; seen: ReverseRequest[] } {
@@ -182,21 +218,21 @@ function handler(answer: (request: ReverseRequest, nth: number) => Promise<Answe
   };
 }
 
-async function startedWith(reverse: ReverseHandler | undefined, script: readonly Step[]): Promise<{ side: ClaudeCodeSessionControl; session: SessionId }> {
-  const side = claudeCodeControl({ harness: "fake", command: [await fakeAgent(script)], executable: "claude" });
+async function startedWith(
+  reverse: ReverseHandler | undefined,
+  script: readonly Step[],
+): Promise<{ side: ClaudeCodeSessionControl; session: SessionId; results: Array<PermissionResult | null>; served: ServedReverseQuery[] }> {
+  const fake = fakeReverseQuery(script);
+  const side = claudeCodeControl({ harness: "fake", query: fake.query });
   control = side;
   const { session } = await side.start({ prompt: promptFromText("go"), cwd: dir, ...(reverse === undefined ? {} : { reverse }) });
-  return { side, session };
+  return { side, session, results: fake.results, served: fake.served };
 }
 
 test("a permission request is a question with the tool and what it acts on, and only the once-only options of the agent", async () => {
   const { handler: given, seen } = handler(() => picks("allow"));
-  await startedWith(given, [
-    toolCall("tu-1", "Bash", "execute", { command: "ls" }),
-    permission("perm-1", "tu-1", "`ls`", { command: "ls" }),
-    { wait: "perm-1" },
-  ]);
-  await eventually(async () => (await repliesOf().catch(() => [])).length === 1);
+  const { results } = await startedWith(given, [permissionStep("tu-1", "Bash", "`ls`", { command: "ls" })]);
+  await eventually(() => results.length === 1);
 
   const question = seen[0]?.question;
   expect(question).toMatchObject({
@@ -208,37 +244,34 @@ test("a permission request is a question with the tool and what it acts on, and 
     ["allow", "allow_once"],
     ["reject", "reject_once"],
   ]);
-  expect(seen[0]?.raw.method).toBe("session/request_permission");
-  expect((await repliesOf())[0]?.result).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+  expect(seen[0]?.raw.method).toBe("canUseTool");
+  expect(results[0]).toEqual({ behavior: "allow", updatedInput: { command: "ls" } });
 });
 
 test("a path the agent announced is what the permission acts on", async () => {
   const { handler: given, seen } = handler(() => picks("reject"));
-  await startedWith(given, [
-    toolCall("tu-1", "Write", "edit", { file_path: "/tmp/a.txt", content: "x" }, [{ path: "/tmp/a.txt" }]),
-    permission("perm-1", "tu-1", "Write /tmp/a.txt", { file_path: "/tmp/a.txt", content: "x" }),
-    { wait: "perm-1" },
+  const { results } = await startedWith(given, [
+    permissionStep("tu-1", "Write", "Write /tmp/a.txt", { file_path: "/tmp/a.txt", content: "x" }),
   ]);
-  await eventually(async () => (await repliesOf().catch(() => [])).length === 1);
+  await eventually(() => results.length === 1);
   expect(seen[0]?.question).toMatchObject({ subject: { tool: "Write", kind: "edit", target: "/tmp/a.txt" } });
-  // Reject goes back as the agent's once-only reject.
-  expect((await repliesOf())[0]?.result).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
+  expect(results[0]).toEqual({ behavior: "deny", message: "the user refused the tool" });
 });
 
 test("a cancelled answer is a cancelled outcome", async () => {
   const { handler: given } = handler(() => ({ cancelled: true }));
-  await startedWith(given, [permission("perm-1", "tu-1", "`ls`", { command: "ls" }), { wait: "perm-1" }]);
-  await eventually(async () => (await repliesOf().catch(() => [])).length === 1);
-  expect((await repliesOf())[0]?.result).toEqual({ outcome: { outcome: "cancelled" } });
+  const { results } = await startedWith(given, [permissionStep("tu-1", "Bash", "`ls`", { command: "ls" })]);
+  await eventually(() => results.length === 1);
+  expect(results[0]).toEqual({ behavior: "deny", message: "the request was not answered" });
 });
 
 test("a handler that fails answers cancelled: the turn does not hang", async () => {
   const { handler: given } = handler(() => {
     throw new Error("boom");
   });
-  await startedWith(given, [permission("perm-1", "tu-1", "`ls`", { command: "ls" }), { wait: "perm-1" }]);
-  await eventually(async () => (await repliesOf().catch(() => [])).length === 1);
-  expect((await repliesOf())[0]?.result).toEqual({ outcome: { outcome: "cancelled" } });
+  const { results } = await startedWith(given, [permissionStep("tu-1", "Bash", "`ls`", { command: "ls" })]);
+  await eventually(() => results.length === 1);
+  expect(results[0]).toEqual({ behavior: "deny", message: "the request was not answered" });
 });
 
 test("an interrupt aborts what the agent waits for, and the request is answered cancelled", async () => {
@@ -247,14 +280,16 @@ test("an interrupt aborts what the agent waits for, and the request is answered 
     aborted = request.signal;
     return new Promise<Answer>((resolve) => request.signal.addEventListener("abort", () => resolve({ cancelled: true })));
   });
-  const { side, session } = await startedWith(given, [permission("perm-1", "tu-1", "`sleep 99`", { command: "sleep 99" }), { wait: "perm-1" }]);
+  const { side, session, results } = await startedWith(given, [
+    permissionStep("tu-1", "Bash", "`sleep 99`", { command: "sleep 99" }, { waitCancel: true }),
+  ]);
   await eventually(() => aborted !== undefined);
   expect(aborted?.aborted).toBe(false);
 
   await side.interrupt(session);
   expect(aborted?.aborted).toBe(true);
-  await eventually(async () => (await repliesOf().catch(() => [])).length === 1);
-  expect((await repliesOf())[0]?.result).toEqual({ outcome: { outcome: "cancelled" } });
+  await eventually(() => results.length === 1);
+  expect(results[0]).toEqual({ behavior: "deny", message: "the request was not answered" });
 });
 
 test("the end of the turn aborts what the agent was still waiting for", async () => {
@@ -264,10 +299,12 @@ test("the end of the turn aborts what the agent was still waiting for", async ()
     return new Promise<Answer>((resolve) => request.signal.addEventListener("abort", () => resolve({ cancelled: true })));
   });
   // The agent does not wait for the answer: it ends the turn with the request open.
-  await startedWith(given, [permission("perm-1", "tu-1", "`ls`", { command: "ls" })]);
+  const { results } = await startedWith(given, [
+    permissionStep("tu-1", "Bash", "`ls`", { command: "ls" }, { awaitResult: false }),
+  ]);
   await eventually(() => aborted?.aborted === true);
-  await eventually(async () => (await repliesOf().catch(() => [])).length === 1);
-  expect((await repliesOf())[0]?.result).toEqual({ outcome: { outcome: "cancelled" } });
+  await eventually(() => results.length === 1);
+  expect(results[0]).toEqual({ behavior: "deny", message: "the request was not answered" });
 });
 
 test("the questions of an AskUserQuestion call go one by one; labels, a comma-joined multi-select and a free text come back as answers", async () => {
@@ -277,44 +314,45 @@ test("the questions of an AskUserQuestion call go one by one; labels, a comma-jo
     if (question.kind === "multi") return picks("option-1", "option-3");
     return { text: "never" };
   });
-  await startedWith(given, [
-    questions("q-1", "tu-q", [
-      { question: "Which library?", header: "Library", multiSelect: false, options: [{ label: "date-fns", description: "small" }, { label: "dayjs", description: "tiny" }] },
-      { question: "Which features?", header: "Features", multiSelect: true, options: [{ label: "tz", description: "" }, { label: "locale", description: "" }, { label: "plugins", description: "" }] },
-    ]),
-    { wait: "q-1" },
-  ]);
-  await eventually(async () => (await repliesOf().catch(() => [])).length === 1);
+  const asked = [
+    { question: "Which library?", header: "Library", multiSelect: false, options: [{ label: "date-fns", description: "small" }, { label: "dayjs", description: "tiny" }] },
+    { question: "Which features?", header: "Features", multiSelect: true, options: [{ label: "tz", description: "" }, { label: "locale", description: "" }, { label: "plugins", description: "" }] },
+  ];
+  const { results } = await startedWith(given, [questionsStep("tu-q", asked)]);
+  await eventually(() => results.length === 1);
 
   expect(seen.map((request) => [request.question.kind, request.question.title, request.question.kind !== "permission" && request.question.kind !== "text" && request.question.kind !== "form" && request.question.allowOther])).toEqual([
     ["choice", "Which library?", true],
     ["multi", "Which features?", true],
   ]);
-  expect(seen[0]?.raw.method).toBe("_niwa/ask_user_question");
-  expect((await repliesOf())[0]?.result).toEqual({ answers: { "Which library?": "dayjs", "Which features?": "tz, plugins" } });
+  expect(seen[0]?.raw.method).toBe("canUseTool");
+  expect(results[0]).toEqual({
+    behavior: "allow",
+    updatedInput: { questions: asked, answers: { "Which library?": "dayjs", "Which features?": "tz, plugins" } },
+  });
 });
 
 test("a question answered with other words returns the words", async () => {
   const { handler: given } = handler(() => ({ text: "luxon" }));
-  await startedWith(given, [
-    questions("q-1", "tu-q", [{ question: "Which library?", header: "Library", multiSelect: false, options: [{ label: "date-fns" }, { label: "dayjs" }] }]),
-    { wait: "q-1" },
-  ]);
-  await eventually(async () => (await repliesOf().catch(() => [])).length === 1);
-  expect((await repliesOf())[0]?.result).toEqual({ answers: { "Which library?": "luxon" } });
+  const asked = [{ question: "Which library?", header: "Library", multiSelect: false, options: [{ label: "date-fns" }, { label: "dayjs" }] }];
+  const { results } = await startedWith(given, [questionsStep("tu-q", asked)]);
+  await eventually(() => results.length === 1);
+  expect(results[0]).toEqual({
+    behavior: "allow",
+    updatedInput: { questions: asked, answers: { "Which library?": "luxon" } },
+  });
 });
 
 test("a question nobody answers ends the call: the tool is told it was cancelled", async () => {
   const { handler: given } = handler(() => ({ cancelled: true }));
-  await startedWith(given, [
-    questions("q-1", "tu-q", [
+  const { results } = await startedWith(given, [
+    questionsStep("tu-q", [
       { question: "One?", header: "One", multiSelect: false, options: [{ label: "a" }, { label: "b" }] },
       { question: "Two?", header: "Two", multiSelect: false, options: [{ label: "a" }, { label: "b" }] },
     ]),
-    { wait: "q-1" },
   ]);
-  await eventually(async () => (await repliesOf().catch(() => [])).length === 1);
-  expect((await repliesOf())[0]?.result).toEqual({ cancelled: true });
+  await eventually(() => results.length === 1);
+  expect(results[0]).toEqual({ behavior: "deny", message: "the questions were not answered" });
 });
 
 test("the agent's cancel of a tool call aborts its questions", async () => {
@@ -323,24 +361,23 @@ test("the agent's cancel of a tool call aborts its questions", async () => {
     aborted = request.signal;
     return new Promise<Answer>((resolve) => request.signal.addEventListener("abort", () => resolve({ cancelled: true })));
   });
-  await startedWith(given, [
-    questions("q-1", "tu-q", [{ question: "One?", header: "One", multiSelect: false, options: [{ label: "a" }, { label: "b" }] }]),
-    { out: { jsonrpc: "2.0", method: "_niwa/cancel_request", params: { sessionId: "fake-session", toolCallId: "tu-q" } } },
-    { wait: "q-1" },
+  const { results } = await startedWith(given, [
+    questionsStep("tu-q", [{ question: "One?", header: "One", multiSelect: false, options: [{ label: "a" }, { label: "b" }] }], { cancelAfterStart: true }),
   ]);
   await eventually(() => aborted?.aborted === true);
-  await eventually(async () => (await repliesOf().catch(() => [])).length === 1);
-  expect((await repliesOf())[0]?.result).toEqual({ cancelled: true });
+  await eventually(() => results.length === 1);
+  expect(results[0]).toEqual({ behavior: "deny", message: "the questions were not answered" });
 });
 
-test("a session with a place for its reverse requests keeps AskUserQuestion; one without has it off as the adapter has it", async () => {
-  await startedWith(handler(() => picks("allow")).handler, []);
-  expect((await sessionRequestsOf())[0]?._meta?.niwa).toEqual({ askUserQuestion: true });
+test("a session with a place for its reverse requests keeps AskUserQuestion; one without disables it", async () => {
+  const withReverse = await startedWith(handler(() => picks("allow")).handler, []);
+  expect(withReverse.served[0]?.options.canUseTool).toBeDefined();
+  expect(withReverse.served[0]?.options.disallowedTools ?? []).not.toContain("AskUserQuestion");
   await control?.dispose();
-  await rm(join(dir, "sessions.log"));
+  control = undefined;
 
-  await startedWith(undefined, []);
-  expect((await sessionRequestsOf())[0]?._meta?.niwa).toBeUndefined();
+  const withoutReverse = await startedWith(undefined, []);
+  expect(withoutReverse.served[0]?.options.disallowedTools).toContain("AskUserQuestion");
 });
 
 // -- the whole way: sessions, requests, and the one who started the session ---------------------
@@ -355,8 +392,11 @@ const installation: Harness = {
   sides: { control: { start: true, resume: true, send: true, interrupt: true, ask: true, structuredOutput: false, launch: CLAUDE_CODE_LAUNCH, tools: { niwaOnly: true, allow: true } } },
 };
 
-async function stack(script: readonly Step[]): Promise<{ niwa: Host; records: StoredRecord[]; side: SessionControl }> {
-  const side = claudeCodeControl({ harness: HARNESS, command: [await fakeAgent(script)], executable: "claude" });
+async function stack(
+  script: readonly Step[],
+): Promise<{ niwa: Host; records: StoredRecord[]; side: SessionControl; results: Array<PermissionResult | null> }> {
+  const fake = fakeReverseQuery(script);
+  const side = claudeCodeControl({ harness: HARNESS, query: fake.query });
   control = side;
   const home = await tempHome();
   const niwa = createNiwa({ home: home.path });
@@ -371,7 +411,7 @@ async function stack(script: readonly Step[]): Promise<{ niwa: Host; records: St
     await niwa.close();
     await home.cleanup();
   });
-  return { niwa, records, side };
+  return { niwa, records, side, results: fake.results };
 }
 
 const call = <O>(niwa: Host, name: string, input: unknown): Promise<O> => niwa.call(name as ActionName, input) as Promise<O>;
@@ -399,11 +439,7 @@ async function nextRequest(niwa: Host, timeoutMs = 10_000): Promise<OpenRequest>
 }
 
 test("a permission of a claude session is a request to the starter, and the answer goes back natively", async () => {
-  const { niwa, records } = await stack([
-    toolCall("tu-1", "Bash", "execute", { command: "ls" }),
-    permission("perm-1", "tu-1", "`ls`", { command: "ls" }),
-    { wait: "perm-1" },
-  ]);
+  const { niwa, records, results } = await stack([permissionStep("tu-1", "Bash", "`ls`", { command: "ls" })]);
   await call(niwa, "session.start", { harness: HARNESS, prompt: "go", cwd: dir });
 
   const request = await nextRequest(niwa);
@@ -412,66 +448,56 @@ test("a permission of a claude session is a request to the starter, and the answ
   expect(request.input.options?.map((option) => option.flavor)).toEqual(["allow_once", "reject_once", "allow_always"]);
 
   await call(niwa, "request.answer", { id: request.id, answer: { ids: ["allow"] } });
-  await eventually(async () => (await repliesOf().catch(() => [])).length === 1);
-  expect((await repliesOf())[0]?.result).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+  await eventually(() => results.length === 1);
+  expect(results[0]).toEqual({ behavior: "allow", updatedInput: { command: "ls" } });
   await eventually(() => records.some((record) => record.type === "session.reverse.answered"));
 });
 
 test("reject goes back as the agent's reject", async () => {
-  const { niwa } = await stack([permission("perm-1", "tu-1", "`rm x`", { command: "rm x" }), { wait: "perm-1" }]);
+  const { niwa, results } = await stack([permissionStep("tu-1", "Bash", "`rm x`", { command: "rm x" })]);
   await call(niwa, "session.start", { harness: HARNESS, prompt: "go", cwd: dir });
   const request = await nextRequest(niwa);
   await call(niwa, "request.answer", { id: request.id, answer: { ids: ["reject"] } });
-  await eventually(async () => (await repliesOf().catch(() => [])).length === 1);
-  expect((await repliesOf())[0]?.result).toEqual({ outcome: { outcome: "selected", optionId: "reject" } });
+  await eventually(() => results.length === 1);
+  expect(results[0]).toEqual({ behavior: "deny", message: "the user refused the tool" });
 });
 
 test("allow always: niwa answers the next matching permission with the agent's allow once, and never asks again", async () => {
   const same = { command: "ls" };
-  const { niwa, records } = await stack([
-    toolCall("tu-1", "Bash", "execute", same),
-    permission("perm-1", "tu-1", "`ls`", same),
-    { wait: "perm-1" },
-    toolCall("tu-2", "Bash", "execute", same),
-    permission("perm-2", "tu-2", "`ls`", same),
-    { wait: "perm-2" },
+  const { niwa, records, results } = await stack([
+    permissionStep("tu-1", "Bash", "`ls`", same),
+    permissionStep("tu-2", "Bash", "`ls`", same),
   ]);
   await call(niwa, "session.start", { harness: HARNESS, prompt: "go", cwd: dir });
 
   const request = await nextRequest(niwa);
   await call(niwa, "request.answer", { id: request.id, answer: { ids: ["niwa.allow_always"] } });
-  await eventually(async () => (await repliesOf().catch(() => [])).length === 2);
+  await eventually(() => results.length === 2);
 
   // Both replies are the agent's once-only allow: its own allow_always was never chosen.
-  expect((await repliesOf()).map((reply) => reply.result)).toEqual([
-    { outcome: { outcome: "selected", optionId: "allow" } },
-    { outcome: { outcome: "selected", optionId: "allow" } },
+  expect(results).toEqual([
+    { behavior: "allow", updatedInput: same },
+    { behavior: "allow", updatedInput: same },
   ]);
   expect(records.filter((record) => record.type === "request.created").length).toBe(1);
   expect(records.filter((record) => record.type === "session.reverse.answered").map((record) => (record.data as { by: string }).by)).toEqual(["starter", "remembered"]);
 });
 
 test("a tool the grant covers is allowed with no request", async () => {
-  const { niwa, records } = await stack([
-    toolCall("tu-1", "Bash", "execute", { command: "ls" }),
-    permission("perm-1", "tu-1", "`ls`", { command: "ls" }),
-    { wait: "perm-1" },
-  ]);
+  const { niwa, records, results } = await stack([permissionStep("tu-1", "Bash", "`ls`", { command: "ls" })]);
   await call(niwa, "session.start", { harness: HARNESS, prompt: "go", cwd: dir, visible: { actions: ["tool:Bash"] } });
-  await eventually(async () => (await repliesOf().catch(() => [])).length === 1);
-  expect((await repliesOf())[0]?.result).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+  await eventually(() => results.length === 1);
+  expect(results[0]).toEqual({ behavior: "allow", updatedInput: { command: "ls" } });
   expect(records.filter((record) => record.type === "request.created")).toEqual([]);
   expect(records.find((record) => record.type === "session.reverse.answered")?.data).toMatchObject({ by: "grant" });
 });
 
 test("an AskUserQuestion of a claude session is a request per question to the starter", async () => {
-  const { niwa } = await stack([
-    questions("q-1", "tu-q", [
-      { question: "Which library?", header: "Library", multiSelect: false, options: [{ label: "date-fns", description: "small" }, { label: "dayjs", description: "tiny" }] },
-      { question: "Which features?", header: "Features", multiSelect: true, options: [{ label: "tz" }, { label: "locale" }] },
-    ]),
-    { wait: "q-1" },
-  ]);
+  const asked = [
+    { question: "Which library?", header: "Library", multiSelect: false, options: [{ label: "date-fns", description: "small" }, { label: "dayjs", description: "tiny" }] },
+    { question: "Which features?", header: "Features", multiSelect: true, options: [{ label: "tz" }, { label: "locale" }] },
+  ];
+  const { niwa, results } = await stack([questionsStep("tu-q", asked)]);
   await call(niwa, "session.start", { harness: HARNESS, prompt: "go", cwd: dir });
 
   const first = await nextRequest(niwa);
@@ -486,12 +512,17 @@ test("an AskUserQuestion of a claude session is a request per question to the st
   expect(second?.input).toMatchObject({ kind: "multi", title: "Which features?" });
   await call(niwa, "request.answer", { id: second?.id, answer: { ids: ["option-1", "option-2"] } });
 
-  await eventually(async () => (await repliesOf().catch(() => [])).length === 1);
-  expect((await repliesOf())[0]?.result).toEqual({ answers: { "Which library?": "date-fns", "Which features?": "tz, locale" } });
+  await eventually(() => results.length === 1);
+  expect(results[0]).toEqual({
+    behavior: "allow",
+    updatedInput: { questions: asked, answers: { "Which library?": "date-fns", "Which features?": "tz, locale" } },
+  });
 });
 
 test("when the agent cancels the turn, niwa's request is cancelled and closed", async () => {
-  const { niwa, records, side } = await stack([permission("perm-1", "tu-1", "`sleep 99`", { command: "sleep 99" }), { waitCancel: true }]);
+  const { niwa, records, side, results } = await stack([
+    permissionStep("tu-1", "Bash", "`sleep 99`", { command: "sleep 99" }, { waitCancel: true }),
+  ]);
   const { session } = await call<{ session: string }>(niwa, "session.start", { harness: HARNESS, prompt: "go", cwd: dir });
   await nextRequest(niwa);
 
@@ -500,7 +531,7 @@ test("when the agent cancels the turn, niwa's request is cancelled and closed", 
   await eventually(() => records.some((record) => record.type === "request.cancelled"));
   await eventually(() => records.some((record) => record.type === "session.reverse.answered"));
   expect(records.find((record) => record.type === "session.reverse.answered")?.data).toMatchObject({ by: "cancelled", answer: { cancelled: true } });
-  expect((await repliesOf())[0]?.result).toEqual({ outcome: { outcome: "cancelled" } });
+  expect(results[0]).toEqual({ behavior: "deny", message: "the request was not answered" });
   expect(await side.state(sessionId(harnessId(HARNESS), "fake-session"))).toBe("idle");
 });
 

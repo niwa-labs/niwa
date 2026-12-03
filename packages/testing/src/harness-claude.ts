@@ -112,6 +112,8 @@ export interface FakeCall {
 export function fakeSdkQuery(
   options: {
     firstTurnMs?: number;
+    /** Any user message containing this substring stays open until `interrupt()` or `close()`. */
+    holdText?: string;
     calls?: readonly FakeCall[];
     /** The names the program gives the models it is asked for by an alias: `system/init` says the name, not the alias. */
     models?: Readonly<Record<string, string>>;
@@ -136,26 +138,31 @@ export function fakeSdkQuery(
     const resumed = sdk.resume;
     const session = resumed ?? randomUUID();
     let cut: (() => void) | undefined;
+    let cutPending = false;
     let closed = false;
 
     async function* messages(): AsyncGenerator<SDKMessage> {
       try {
         let named = resumed !== undefined;
         let turn = 0;
-        for await (const _message of prompt) {
+        for await (const message of prompt) {
           if (closed) return;
-          let turnMs = TURN_MS;
+          const content = message.message.content;
+          const text = typeof content === "string" ? content : JSON.stringify(content);
+          let turnMs = options.holdText !== undefined && text.includes(options.holdText) ? Infinity : TURN_MS;
           turn += 1;
           if (!named) {
             named = true;
-            turnMs = options.firstTurnMs ?? TURN_MS;
+            if (Number.isFinite(turnMs)) turnMs = options.firstTurnMs ?? TURN_MS;
             yield init(session, sdk.model === undefined ? "fake" : (options.models?.[sdk.model] ?? sdk.model));
           }
-          let cutInCalls = false;
+          let cutInCalls = cutPending;
+          cutPending = false;
           for (const call of (options.calls ?? []).filter((entry) => (entry.turn ?? 1) === turn)) {
             if (cutInCalls) break;
             const ended = new AbortController();
             cut = () => {
+              cutPending = false;
               cutInCalls = true;
               ended.abort();
             };
@@ -173,13 +180,15 @@ export function fakeSdkQuery(
             clearTimeout(timer);
             cut = undefined;
           }
-          const interrupted = cutInCalls || (await new Promise<boolean>((resolve) => {
+          const interrupted = cutInCalls || cutPending || (await new Promise<boolean>((resolve) => {
             const timer = Number.isFinite(turnMs) ? setTimeout(() => resolve(false), turnMs) : undefined;
             cut = () => {
+              cutPending = false;
               clearTimeout(timer);
               resolve(true);
             };
           }));
+          cutPending = false;
           cut = undefined;
           // A question with a schema is answered with a value that passes it.
           yield result(session, "ok", sdk.outputFormat === undefined ? undefined : "ok", interrupted);
@@ -193,10 +202,12 @@ export function fakeSdkQuery(
     return {
       [Symbol.asyncIterator]: () => stream,
       interrupt: async () => {
+        cutPending = true;
         cut?.();
       },
       close: () => {
         closed = true;
+        cutPending = true;
         cut?.();
       },
     };

@@ -103,7 +103,7 @@ test("a question runs in the directory, with the effort and the tool switches th
       visible: { actions: [], disabledTools: ["Write"] },
     });
     await control.ask(id, { schema: z.string(), prompt: promptFromText("word?") });
-    expect(fake.served.at(-1)?.options).toMatchObject({ cwd: "/work/project", effort: "high", disallowedTools: ["Write"], resume: id.native });
+    expect(fake.served.at(-1)?.options).toMatchObject({ cwd: "/work/project", effort: "high", disallowedTools: ["Write", "AskUserQuestion"], resume: id.native });
   } finally {
     await control.dispose();
   }

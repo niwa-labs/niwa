@@ -7,7 +7,6 @@
 
 import { expect, test } from "bun:test";
 
-import { chmodSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { createNiwa } from "@niwa-labs/host";
@@ -17,32 +16,9 @@ import { HarnessInstanceRegistry, HarnessKindRegistry } from "@niwa-labs/harness
 import { claudeCodeKind } from "@niwa-labs/harness-claude";
 import { codexKind, codexSides, writeCodexFixtures } from "@niwa-labs/harness-codex";
 import { sessions } from "@niwa-labs/sessions";
-import { openBoxes, tempHome } from "@niwa-labs/testing";
+import { fakeSdkQuery, openBoxes, tempHome } from "@niwa-labs/testing";
 
 import { defaultComposition } from "../src/index.ts";
-
-/** A fake ACP adapter that records every model it is told to use, under the name it was given. */
-const AGENT = `#!/usr/bin/env bun
-import { appendFileSync } from "node:fs";
-const log = process.argv[2];
-const out = (frame) => process.stdout.write(JSON.stringify(frame) + "\\n");
-let buffer = "";
-for await (const chunk of process.stdin) {
-  buffer += chunk;
-  for (let at = buffer.indexOf("\\n"); at !== -1; at = buffer.indexOf("\\n")) {
-    const frame = JSON.parse(buffer.slice(0, at));
-    buffer = buffer.slice(at + 1);
-    if (frame.method === "initialize") out({ jsonrpc: "2.0", id: frame.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } });
-    else if (frame.method === "session/new") out({ jsonrpc: "2.0", id: frame.id, result: { sessionId: "s-" + process.pid, modes: { currentModeId: "default", availableModes: [] }, models: { currentModelId: "default", availableModels: [] }, configOptions: [] } });
-    else if (frame.method === "session/set_model") { appendFileSync(log, frame.params.modelId + "\\n"); out({ jsonrpc: "2.0", id: frame.id, result: {} }); }
-    else if (frame.method === "session/set_mode") out({ jsonrpc: "2.0", id: frame.id, result: {} });
-    else if (frame.method === "session/prompt") {
-      out({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-" + process.pid, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } } });
-      out({ jsonrpc: "2.0", id: frame.id, result: { stopReason: "end_turn" } });
-    }
-  }
-}
-`;
 
 const call = <O>(niwa: Host, name: string, input: unknown): Promise<O> => niwa.call(name as ActionName, input as never) as Promise<O>;
 
@@ -57,13 +33,14 @@ function registry(): HarnessInstanceRegistry {
 test("two installations of one kind start their sessions on their own models through the default composition", async () => {
   const home = await tempHome();
   try {
-    const agent = join(home.path, "fake-acp");
-    writeFileSync(agent, AGENT);
-    chmodSync(agent, 0o755);
+    const fakes = {
+      "claude-haiku": fakeSdkQuery(),
+      "claude-sonnet": fakeSdkQuery(),
+    } as const;
     const harnesses = registry();
     for (const [id, model] of [["claude-haiku", "haiku"], ["claude-sonnet", "sonnet"]] as const) {
       harnesses.register(
-        claudeCodeKind.bind({ id, model, home: join(home.path, id), control: { command: [agent, join(home.path, `${id}.models`)] } }),
+        claudeCodeKind.bind({ id, model, home: join(home.path, id), control: { query: fakes[id].query } }),
       );
     }
 
@@ -77,7 +54,7 @@ test("two installations of one kind start their sessions on their own models thr
     } finally {
       await niwa.close();
     }
-    const modelsOf = (id: string) => readFileSync(join(home.path, `${id}.models`), "utf8").trim().split("\n");
+    const modelsOf = (id: keyof typeof fakes) => fakes[id].asked().map((entry) => entry.model);
     expect(modelsOf("claude-haiku")).toEqual(["haiku", "opus"]);
     expect(modelsOf("claude-sonnet")).toEqual(["sonnet"]);
   } finally {

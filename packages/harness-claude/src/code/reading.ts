@@ -9,7 +9,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { nativeAskResult } from "./acp/native-ask-result.ts";
+import { nativeAskResult } from "./native-ask-result.ts";
 import { open, readFile, stat } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { join } from "node:path";

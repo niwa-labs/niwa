@@ -359,12 +359,16 @@ test("the reading side of the grok kind passes the conformance suite", async () 
 });
 
 test("the control side of the claude-code kind implements what is declared", async () => {
-  const fake = await fakeAgent(FAKE_CLAUDE_ACP);
+  const home = await tempDir("kinds-cc-control");
+  const fake = fakeSdkQuery({
+    holdText: "hold",
+    calls: [{ tool: "Bash", input: { command: "ls" } }],
+  });
   const kind = claudeCode({
     id: HARNESS,
-    home: fake.dir,
+    home,
     model: "haiku",
-    control: { command: [fake.path], permissions: "deny" },
+    control: { mode: "ask", permissions: "deny", query: fake.query },
   });
   const control = kind.control;
   if (control === undefined) throw new Error("the kind has no control side");
@@ -372,17 +376,13 @@ test("the control side of the claude-code kind implements what is declared", asy
   try {
     await checkControl(control);
 
-    const frames = await framesOf(fake.log);
     // The model of the options is the model the harness was asked for.
-    expect(frames.find((frame) => frame.method === "session/set_model")?.params).toMatchObject({
-      modelId: "haiku",
-    });
+    expect(fake.asked()[0]?.model).toBe("haiku");
     // The permission policy of the options is the policy that answered the request.
-    expect(
-      frames.find((frame) => frame.id === "perm-1" && frame.method === undefined)?.result,
-    ).toMatchObject({ outcome: { optionId: "reject" } });
+    expect(fake.outcomes()[0]).toEqual({ behavior: "deny", message: "the tool is not allowed" });
   } finally {
-    await stopFake(fake, control);
+    await disposeOf(control);
+    await rm(home, { recursive: true, force: true });
   }
 });
 
@@ -411,28 +411,30 @@ test("the control side of the codex kind implements what is declared", async () 
 });
 
 test("the control side of the claude-code kind passes the conformance suite", async () => {
-  const fake = await fakeAgent(FAKE_CLAUDE_ACP);
+  const home = await tempDir("kinds-cc-conformance");
+  const fake = fakeSdkQuery();
   const kind = claudeCode({
     id: HARNESS,
-    home: fake.dir,
+    home,
     model: "haiku",
-    control: { command: [fake.path], permissions: "deny" },
+    control: { permissions: "deny", turnTimeoutMs: 5_000, startTimeoutMs: 5_000, query: fake.query },
   });
   const control = kind.control;
   if (control === undefined) throw new Error("the kind has no control side");
 
   try {
     const report = await controlConformance("claude-code", {
-      instance: installation(kind.instance.kind, controlOf(claudeCodeSides), HARNESS, fake.dir),
+      instance: installation(kind.instance.kind, controlOf(claudeCodeSides), HARNESS, home),
       control,
       declared: definitionOf(kind).capabilities,
-      dispatched: async () => (await framesOf(fake.log)).length,
+      dispatched: async () => fake.served(),
     })();
     const failed = report.results.filter((result) => !result.passed);
     expect(failed.map((result) => `${result.name}: ${result.detail ?? ""}`)).toEqual([]);
     expect(report.passed).toBe(true);
   } finally {
-    await stopFake(fake, control);
+    await disposeOf(control);
+    await rm(home, { recursive: true, force: true });
   }
 });
 
@@ -948,68 +950,6 @@ for await (const chunk of process.stdin) {
       finish();
     } else if (frame.type === "extension_ui_response") {
       appendFileSync(log, JSON.stringify({ answered: frame.id, cancelled: frame.cancelled }) + "\\n");
-    }
-  }
-}
-`;
-
-/**
- * A fake ACP adapter: the one Claude Code is driven through.
- *
- * It answers the handshake, names a session, takes the model and the mode, and answers every
- * prompt with one JSON string. It asks for permission on its first prompt, so the policy of the
- * control side is the thing that answers it. A prompt that says "hold" is kept open until the
- * client cancels it, so a turn can be interrupted.
- */
-const FAKE_CLAUDE_ACP = `#!/usr/bin/env bun
-import { appendFileSync, existsSync } from "node:fs";
-const log = "@LOG@";
-const stop = "@STOP@";
-const out = (frame) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...frame }) + "\\n");
-setInterval(() => { if (existsSync(stop)) { appendFileSync(log, "stopped\\n"); process.exit(0); } }, 25);
-let pending = null;
-let asked = false;
-function reply(stopReason) {
-  if (pending === null) return;
-  const prompt = pending;
-  pending = null;
-  if (stopReason !== "cancelled") {
-    out({ method: "session/update", params: { sessionId: "fake-session", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "\\"ok\\"" } } } });
-  }
-  out({ id: prompt.id, result: { stopReason } });
-}
-let buffer = "";
-for await (const chunk of process.stdin) {
-  buffer += chunk;
-  for (let at = buffer.indexOf("\\n"); at !== -1; at = buffer.indexOf("\\n")) {
-    const frame = JSON.parse(buffer.slice(0, at));
-    buffer = buffer.slice(at + 1);
-    appendFileSync(log, JSON.stringify(frame) + "\\n");
-    if (frame.method === "initialize") {
-      out({ id: frame.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [] } });
-    } else if (frame.method === "session/new") {
-      out({ id: frame.id, result: { sessionId: "fake-session", modes: { currentModeId: "default", availableModes: [] }, models: { currentModelId: "default", availableModels: [] }, configOptions: [] } });
-    } else if (frame.method === "session/load") {
-      out({ id: frame.id, result: { sessionId: frame.params.sessionId } });
-    } else if (frame.method === "session/set_model" || frame.method === "session/set_mode") {
-      out({ id: frame.id, result: {} });
-    } else if (frame.method === "session/prompt") {
-      pending = frame;
-      const text = frame.params.prompt[0].text;
-      if (!asked) {
-        asked = true;
-        out({ id: "perm-1", method: "session/request_permission", params: { sessionId: "fake-session", options: [
-          { kind: "allow_once", name: "Allow", optionId: "allow" },
-          { kind: "reject_once", name: "Reject", optionId: "reject" },
-        ], toolCall: { toolCallId: "tu-1", title: "Bash", rawInput: { command: "ls" } } } });
-      } else if (!text.includes("hold")) {
-        reply("end_turn");
-      }
-      // A prompt that says "hold" stays open until the client cancels it.
-    } else if (frame.method === "session/cancel") {
-      reply("cancelled");
-    } else if (frame.method === undefined && frame.id === "perm-1") {
-      reply("end_turn");
     }
   }
 }

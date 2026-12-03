@@ -69,10 +69,6 @@ const askerKind = claudeCode({
   id: ASKER_HARNESS,
   home: ASKER_HOME,
   model: ASKER_MODEL,
-  control: {
-    // The ACP adapter is a dependency of the package, not a program on the PATH.
-    command: [join(import.meta.dir, "../../node_modules/.bin/claude-code-acp")],
-  },
 });
 
 /** The installation the asker of the check talks through. */

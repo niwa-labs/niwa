@@ -3,18 +3,25 @@
  *
  * The SDK runs the owner's Claude Code (the `claude` on the PATH, unless the instance names
  * another program), so a session it starts is an ordinary Claude Code session: the same files,
- * the same ids. The session id and the model are the ones in the `system/init` message.
- * Every query has an AbortController and is stopped by `dispose`; a message sent while a turn
- * runs goes into the query's input stream and is counted as queued.
+ * the same ids. A new session is named at launch (`sessionId` + `initializationResult`) before the
+ * first prompt goes out, so empty starts and `named` callbacks work cleanly; the model is updated
+ * from `system/init`. Every query has an AbortController, its spawned process leads its own
+ * process group, and `close`/`stop`/`dispose` tear down the group cleanly.
  */
 
-import { query as sdkQuery } from "@anthropic-ai/claude-agent-sdk";
+import { randomUUID } from "node:crypto";
+import type { UUID } from "node:crypto";
+import { homedir } from "node:os";
+import { join } from "node:path";
+
+import { BUILTIN_TOOL_NAMES, query as sdkQuery } from "@anthropic-ai/claude-agent-sdk";
 import type {
   CanUseTool,
   McpServerConfig,
   ModelInfo,
   Options as SdkOptions,
   PermissionResult,
+  SDKControlInitializeResponse,
   SDKMessage,
   SDKResultMessage,
   SDKUserMessage,
@@ -42,6 +49,7 @@ import type {
   SessionMode,
   AskAnswer,
   AskOptions,
+  AskReceipt,
   DeliveryReceipt,
   McpServerState,
   HarnessModel,
@@ -55,14 +63,21 @@ import type {
   SessionState,
   StartOptions,
   StartedSession,
-  VisibleActions,
   HarnessId,
   SessionId,
   ReverseHandler,
   TurnFailure,
   TurnUsage,
 } from "@niwa-labs/harness";
-import { LIVE_PROCESS_REFUSAL, requireBox, spawnAgentNow } from "@niwa-labs/sandbox";
+import {
+  DEFAULT_STOP_GRACE_MS,
+  LIVE_PROCESS_REFUSAL,
+  requireBox,
+  signalProcessGroup,
+  spawnAgentNow,
+  stopProcessGroup,
+} from "@niwa-labs/sandbox";
+import type { AgentProcess } from "@niwa-labs/sandbox";
 
 import { resolveClaudeImages } from "../attachments.ts";
 import type { ResolvedClaudeImage } from "../attachments.ts";
@@ -74,7 +89,10 @@ import { sandboxOptionOf } from "../confinement.ts";
 import { localClaude } from "../code/control.ts";
 import { claudeHomeEnv, claudePrivateEnv, claudeTempEnv } from "../code/needs.ts";
 import type { ClaudeBoxedApiKey } from "../code/needs.ts";
+import { ClaudeCodeReading } from "../code/reading.ts";
+import { parseAnswerJson, promptUuid } from "../code/receipts.ts";
 import { StartupDiagnostics } from "../startup-diagnostics.ts";
+import { toolGuardHooks } from "../tool-guard.ts";
 import { claudeBlockOf, claudeEnv } from "../code/options.ts";
 import type { ClaudeOptions } from "../code/options.ts";
 
@@ -145,6 +163,7 @@ export type SdkQuery = (params: {
 }) => AsyncIterable<SDKMessage> & {
   interrupt(): Promise<unknown>;
   close(): void;
+  initializationResult?(): Promise<SDKControlInitializeResponse>;
   supportedModels?(): Promise<ModelInfo[]>;
 };
 
@@ -181,8 +200,10 @@ export interface ClaudeSdkControlOptions {
   readonly permissions?: PermissionPolicy;
   /** How long a turn waits for its result, in milliseconds. */
   readonly turnTimeoutMs?: number;
-  /** How long a start waits for the SDK to name the session, in milliseconds. */
+  /** How long a start waits for the SDK to initialize/name the session, in milliseconds. */
   readonly startTimeoutMs?: number;
+  /** How long a graceful stop waits before hard-killing the process group, in milliseconds. */
+  readonly stopGraceMs?: number;
   /**
    * The Claude Code program the SDK runs, as a path. It defaults to the `claude` on the PATH: the
    * owner's own Claude Code, never the copy the SDK carries. A start with neither this nor a
@@ -235,7 +256,11 @@ class LiveSession {
    */
   readonly pending: Pending[] = [];
   ended = false;
-  /** The id the SDK gave the session; empty until the `system/init` message. */
+  /** Whether startup/initialization of this query has completed. */
+  initialized = false;
+  /** The reason passed to `end()`, if the session has ended. */
+  endReason: string | undefined;
+  /** The id the SDK gave the session; empty until named or `system/init`. */
   nativeId: string;
   /** The model the program named for the session in its `system/init` message; unset until then. */
   model: ModelName | undefined;
@@ -256,12 +281,13 @@ class LiveSession {
   readonly resultWaiters: Array<(result: SDKResultMessage | undefined) => void> = [];
   readonly nameWaiters: Array<{ resolve: (id: string) => void; reject: (error: Error) => void }> =
     [];
+  readonly endWaiters: Array<(reason: string) => void> = [];
   /** Resolves when the query consumer loop exits. */
   done: Promise<void> = Promise.resolve();
+  /** The spawned child process (if any), leader of its own process group. */
+  child: AgentProcess | undefined;
   /** Resolves when the spawned child process (if any) closes. */
   childClosed: Promise<void> | undefined;
-  /** Sends a signal to the spawned child process if it has not exited yet. */
-  killChild: ((signal: NodeJS.Signals) => void) | undefined;
   /** True once the spawned child process has fired `close`. */
   childExited = false;
 
@@ -299,7 +325,7 @@ class LiveSession {
     for (const controller of this.#asking) controller.abort();
   }
 
-  /** The `system/init` message names the session. */
+  /** Names the session (idempotent once named). */
   named(nativeId: string): void {
     if (this.nativeId !== "") return;
     this.nativeId = nativeId;
@@ -349,13 +375,13 @@ class LiveSession {
   }
 
   /** A message: written now when nothing runs, else queued behind what runs and what already waits. */
-  submit(text: string, images: readonly ResolvedClaudeImage[] = []): DeliveryReceipt {
+  submit(text: string, images: readonly ResolvedClaudeImage[] = [], uuid?: UUID): DeliveryReceipt {
     this.assigned += 1;
     const turn = this.assigned;
     const at = Date.now();
     const write = (): void => {
       this.running = true;
-      this.input.push(userMessage(text, images));
+      this.input.push(userMessage(text, images, uuid));
       this.#begin(turn);
     };
     if (this.busy) {
@@ -458,6 +484,14 @@ class LiveSession {
     this.#drain();
   }
 
+  /** Drop every queued entry waiting behind the active turn. */
+  dropPending(reason: string): void {
+    for (const entry of this.pending.splice(0)) {
+      entry.drop(reason);
+      this.emit({ kind: "turn-discarded", turn: entry.turn });
+    }
+  }
+
   /** The next entry that waits begins, when nothing runs. */
   #drain(): void {
     while (!this.ended && !this.busy) {
@@ -471,14 +505,17 @@ class LiveSession {
   end(reason: string): void {
     if (this.ended) return;
     this.ended = true;
+    this.endReason = reason;
+    const wasRunning = this.running;
     this.running = false;
-    for (const entry of this.pending.splice(0)) {
-      entry.drop(reason);
-      this.emit({ kind: "turn-discarded", turn: entry.turn });
+    if (wasRunning) {
+      this.emit({ kind: "turn-ended", turn: this.turn, at: Date.now(), outcome: "unknown" });
     }
+    this.dropPending(reason);
     this.#stopAsking();
     for (const waiter of this.resultWaiters.splice(0)) waiter(undefined);
     for (const waiter of this.nameWaiters.splice(0)) waiter.reject(new Error(reason));
+    for (const waiter of this.endWaiters.splice(0)) waiter(reason);
     this.#life.close();
   }
 
@@ -490,37 +527,52 @@ class LiveSession {
     this.end(reason);
   }
 
-  /** Stops the query and waits for the underlying child process (if any) and consumer loop to exit. */
-  async closeAndWait(reason: string, graceMs = 2_000): Promise<void> {
-    this.stop(reason);
-    const waitBounded = async (promise: Promise<void>, ms: number): Promise<boolean> => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        return await Promise.race([
-          promise.then(() => true),
-          new Promise<boolean>((resolve) => {
-            timer = setTimeout(() => resolve(false), ms);
-            timer.unref?.();
-          }),
-        ]);
-      } finally {
-        clearTimeout(timer);
-      }
-    };
-    if (this.childClosed !== undefined && !this.childExited) {
-      const exited = await waitBounded(this.childClosed, graceMs);
-      if (!exited && !this.childExited) {
-        this.killChild?.("SIGKILL");
-        await waitBounded(this.childClosed, Math.min(graceMs, 1_000));
-      }
+  /** Briefly wait for a spawned child process's stdio/close event so startup stderr finishes draining. */
+  async waitForChildDrain(ms = 100): Promise<void> {
+    if (this.childClosed === undefined || this.childExited) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        this.childClosed,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, ms);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
     }
-    await waitBounded(this.done, Math.min(graceMs, 1_000));
+  }
+
+  /** Stops the query and waits for the underlying process group (if any) and consumer loop to exit. */
+  async closeAndWait(reason: string, graceMs = DEFAULT_STOP_GRACE_MS): Promise<void> {
+    this.stop(reason);
+    if (this.child !== undefined) {
+      await stopProcessGroup(this.child, {
+        graceMs,
+        killGraceMs: Math.min(graceMs, 1_000),
+        closeStdin: true,
+        closed: this.childExited,
+      });
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        this.done,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, Math.min(graceMs, 1_000));
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 }
 
 /** The control side of the Claude Agent SDK. */
 export class ClaudeSdkControl implements SessionControl {
-  readonly contextChannels = { turnContext: true, emptyStart: false, systemAppend: { start: true, coldResume: true } };
+  readonly contextChannels = { turnContext: true, emptyStart: true, systemAppend: { start: true, coldResume: true } };
 
   readonly #harness: HarnessId;
   readonly #model: string | undefined;
@@ -529,10 +581,12 @@ export class ClaudeSdkControl implements SessionControl {
   readonly #permissions: PermissionPolicy;
   readonly #turnTimeoutMs: number;
   readonly #startTimeoutMs: number;
+  readonly #stopGraceMs: number;
   readonly #query: SdkQuery;
   readonly #claude: ClaudeOptions;
   readonly #home: string | undefined;
   readonly #privateEnv: ReturnType<typeof claudePrivateEnv>;
+  readonly #reading: ClaudeCodeReading;
   /** The sessions reachable by id. */
   readonly #sessions = new Map<string, LiveSession>();
   /** Every query this side started and has not seen end, so none can be forgotten. */
@@ -545,7 +599,7 @@ export class ClaudeSdkControl implements SessionControl {
   readonly #operations = new Map<string, Promise<unknown>>();
   /** What each session's process was given, so a question over the session runs under the same limits. */
   readonly #plans = new Map<string, ProcessPlan>();
-  /** Cached models returned by a live query's `supportedModels()`, when available. */
+  /** Cached models returned by a live query's `initializationResult()` or `supportedModels()`, when available. */
   #cachedModels: readonly HarnessModel[] | undefined;
   #disposed = false;
 
@@ -557,9 +611,11 @@ export class ClaudeSdkControl implements SessionControl {
     this.#claude = options.claude ?? {};
     this.#home = options.home;
     this.#privateEnv = claudePrivateEnv(options.boxedApiKey);
+    this.#reading = new ClaudeCodeReading({ harness: this.#harness, home: options.home ?? join(homedir(), ".claude") });
     this.#permissions = options.permissions ?? "allow";
     this.#turnTimeoutMs = options.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS;
     this.#startTimeoutMs = options.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS;
+    this.#stopGraceMs = options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS;
     this.#query = options.query ?? ((params) => this.#localQuery(options.executable, params));
   }
 
@@ -575,22 +631,13 @@ export class ClaudeSdkControl implements SessionControl {
   }
 
   /**
-   * Start a session; the id is the one the SDK named it with.
-   *
-   * The SDK names a session in the `system/init` message of its first turn, so the start returns
-   * when that turn has begun and been named, not when it ends.
+   * Start a session; when `initializationResult` is available (real SDK), the session is named
+   * with a fresh UUID and `options.named` is called before any first prompt goes out, so empty
+   * starts are supported and no orphaned session is created if `named` fails.
    */
   async start(options: StartOptions): Promise<StartedSession> {
     const { system, turn } = splitPrompt(options.prompt);
     const images = await resolveClaudeImages(this.#harness, "start", options.prompt.attachments);
-    if (turn === "" && images.length === 0) {
-      throw new Unsupported(
-        this.#harness,
-        "control",
-        "start",
-        "a session is named on its first turn, so a start needs a volatile section",
-      );
-    }
     const model = options.model ?? this.#model;
     const effort = options.effort ?? this.#effort;
     const mode = modeOf(options.mode, this.#mode, CLAUDE_SDK_LAUNCH);
@@ -611,15 +658,42 @@ export class ClaudeSdkControl implements SessionControl {
       mode,
       claude: { ...this.#claude, ...claudeBlockOf(options.blocks) },
     };
-    // The program names a session only once its first turn has begun, so the caller cannot be told
-    // the name before the prompt goes out: `named` is not called, and a start cut off in between
-    // leaves a session nobody can find.
+    const requestedSessionId = randomUUID();
     const startup = new StartupDiagnostics();
-    const session = this.#open(this.#sdkOptions(model, system, plan), "", plan.reverse, startup);
+    const session = this.#open(
+      { ...this.#sdkOptions(model, system, plan), sessionId: requestedSessionId },
+      "",
+      plan.reverse,
+      startup,
+    );
     let first: DeliveryReceipt | undefined;
     const nativeId = await this.#ownedBy(session, async () => {
+      const hasPrompt = turn !== "" || images.length > 0;
+      if (typeof session.query.initializationResult === "function") {
+        const init = await this.#awaitInit(session, startup, "start");
+        if (Array.isArray(init.models) && init.models.length > 0) {
+          this.#cachedModels = mapSdkModels(init.models, this.#model);
+        }
+        session.initialized = true;
+        session.named(requestedSessionId);
+        await options.named?.(makeSessionId(this.#harness, requestedSessionId));
+        if (this.#disposed) throw this.#unavailable("start", "the control side is disposed");
+        if (hasPrompt) first = this.#submit(session, turn, images);
+        return requestedSessionId;
+      }
+      if (!hasPrompt) {
+        session.initialized = true;
+        session.named(requestedSessionId);
+        await options.named?.(makeSessionId(this.#harness, requestedSessionId));
+        if (this.#disposed) throw this.#unavailable("start", "the control side is disposed");
+        return requestedSessionId;
+      }
       first = this.#submit(session, turn, images);
-      return await this.#awaitName(session, startup);
+      const id = await this.#awaitName(session, startup);
+      session.initialized = true;
+      await options.named?.(makeSessionId(this.#harness, id));
+      if (this.#disposed) throw this.#unavailable("start", "the control side is disposed");
+      return id;
     });
     this.#sessions.set(nativeId, session);
     this.#plans.set(nativeId, { ...plan, model: session.model ?? plan.model });
@@ -658,10 +732,12 @@ export class ClaudeSdkControl implements SessionControl {
     return this.#submit(session, message, images);
   }
 
-  /** Interrupt the running turn; the session takes the next message afterwards. */
+  /** Interrupt the running turn; clears queued turns and leaves the session usable. */
   async interrupt(id: SessionId): Promise<void> {
     const session = this.#require(id, "interrupt");
     if (!session.busy) throw this.#unavailable("interrupt", "no turn is running");
+    // An explicit stop clears the queue: firing messages that waited behind a cancelled turn would be a surprise.
+    session.dropPending("the turn was interrupted");
     // The turn that runs is a question's when one is: it is the query of its own that holds it.
     const running = session.questioned ?? session;
     try {
@@ -693,6 +769,13 @@ export class ClaudeSdkControl implements SessionControl {
     return await this.#inTurn(id, () => this.#askOnce(id, options, images));
   }
 
+  /** Recover a completed question from Claude Code's native session log by receipt key. */
+  async askReceipt(id: SessionId, receipt: string): Promise<AskReceipt | undefined> {
+    const found = await this.#reading.askResult(id, promptUuid(receipt));
+    if (found === undefined) return undefined;
+    return { stopReason: found.stopReason, value: parseAnswerJson(found.answer), at: timestamp(Date.now()) };
+  }
+
   async #askOnce<T>(id: SessionId, options: AskOptions<T>, images: readonly ResolvedClaudeImage[]): Promise<AskAnswer<T>> {
     const { system, turn } = splitPrompt(options.prompt);
     const stored = this.#plans.get(id.native);
@@ -703,6 +786,7 @@ export class ClaudeSdkControl implements SessionControl {
     const held = this.#sessions.get(id.native);
     const plan: ProcessPlan = { ...stored, claude: { ...stored.claude, ...claudeBlockOf(options.blocks) }, reverse: held?.reverse ?? stored.reverse };
     await requireBox(plan.box);
+    const uuid = options.receipt === undefined ? undefined : promptUuid(options.receipt);
     // Its own query over the same session id, under the limits the session's own process was given.
     const open = (): Questioning<AskAnswer<T>> => {
       const session = this.#open(
@@ -714,7 +798,8 @@ export class ClaudeSdkControl implements SessionControl {
         id.native,
         plan.reverse,
       );
-      session.submit(turn, images);
+      session.initialized = true;
+      session.submit(turn, images, uuid);
       const done = (async (): Promise<AskAnswer<T>> => {
         try {
           const result = await this.#runTurn(session);
@@ -723,7 +808,7 @@ export class ClaudeSdkControl implements SessionControl {
           if (!answer.success) throw new AskAnswerValidationError(this.#harness, answer.error.issues);
           return { session: id, value: answer.data, at: timestamp(Date.now()) };
         } finally {
-          session.stop("the question is over");
+          await session.closeAndWait("the question is over", this.#stopGraceMs);
         }
       })();
       return { session, done };
@@ -773,19 +858,24 @@ export class ClaudeSdkControl implements SessionControl {
     return session.busy ? "running" : "idle";
   }
 
-  /** Stops the query of one session and waits for its process to exit: the session is the harness's to resume later. */
+  /** Stops the query of one session and waits for its process group to exit: the session is the harness's to resume later. */
   async close(id: SessionId): Promise<void> {
     const session = this.#sessions.get(id.native);
     if (session === undefined) return;
     this.#sessions.delete(id.native);
-    await session.closeAndWait("the session was closed");
+    await session.closeAndWait("the session was closed", this.#stopGraceMs);
+  }
+
+  /** Stops a session and the process group it owns. */
+  async stop(id: SessionId): Promise<void> {
+    await this.close(id);
   }
 
   /** Stops every query this side started, including a start still in progress. */
   async dispose(): Promise<void> {
     this.#disposed = true;
     this.#sessions.clear();
-    await Promise.all([...this.#owned].map((session) => session.closeAndWait("the control side is disposed")));
+    await Promise.all([...this.#owned].map((session) => session.closeAndWait("the control side is disposed", this.#stopGraceMs)));
   }
 
   // -- the internals --------------------------------------------------------
@@ -796,19 +886,27 @@ export class ClaudeSdkControl implements SessionControl {
     const input = new MessageStream();
     const abort = new AbortController();
     // `full` lets every tool run and asks nothing, but a session with a place for its reverse
-    // requests still takes the questions of its agent.
+    // requests still takes the questions of its agent (`AskUserQuestion`).
     const gated = options.permissionMode !== "bypassPermissions" || reverse !== undefined;
     const spawn = options.spawnClaudeCodeProcess;
+    let spawnedChild: AgentProcess | undefined;
     let childClosed: Promise<void> | undefined;
     let childExited = false;
-    let killChild: ((signal: NodeJS.Signals) => void) | undefined;
     const startupFailure = async (reason: string): Promise<string> => {
       // The SDK can settle on exit before a custom spawn's stderr pipe finishes draining.
-      if (childClosed !== undefined) {
+      if (childClosed !== undefined && !childExited) {
         let timer: ReturnType<typeof setTimeout> | undefined;
-        const grace = new Promise<void>((resolve) => { timer = setTimeout(resolve, 100); });
-        await Promise.race([childClosed, grace]);
-        clearTimeout(timer);
+        try {
+          await Promise.race([
+            childClosed,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, 100);
+              timer.unref?.();
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
       }
       startup?.finishStderr();
       return startup?.describe(reason) ?? reason;
@@ -824,6 +922,7 @@ export class ClaudeSdkControl implements SessionControl {
           ...(gated ? { canUseTool: (tool, toolInput, context) => this.#canUseTool(session, tool, toolInput, context) } : {}),
           spawnClaudeCodeProcess: (spawnOptions) => {
             const child = spawn(spawnOptions);
+            spawnedChild = child;
             if (startup !== undefined) {
               const stderr = child.stderr;
               stderr.setEncoding("utf8");
@@ -831,25 +930,18 @@ export class ClaudeSdkControl implements SessionControl {
               child.once("error", (error) => startup.error(error));
               child.once("exit", (code) => startup.exit(code));
             }
-            killChild = (signal) => {
-              if (!childExited && child.exitCode === null && child.signalCode === null) {
-                try {
-                  child.kill(signal);
-                } catch {
-                  // Already exited.
-                }
-              }
-            };
             childClosed = new Promise<void>((resolve) => {
               child.once("close", () => {
                 childExited = true;
                 if (sessionRef !== undefined) sessionRef.childExited = true;
+                // Reap any orphaned descendants still lingering in the child's process group.
+                signalProcessGroup(child, "SIGKILL");
                 resolve();
               });
             });
             if (sessionRef !== undefined) {
+              sessionRef.child = child;
               sessionRef.childClosed = childClosed;
-              sessionRef.killChild = killChild;
               sessionRef.childExited = childExited;
             }
             return child;
@@ -864,8 +956,8 @@ export class ClaudeSdkControl implements SessionControl {
     }
     const session = new LiveSession(query, input, abort, nativeId, reverse);
     sessionRef = session;
+    session.child = spawnedChild;
     session.childClosed = childClosed;
-    session.killChild = killChild;
     session.childExited = childExited;
     this.#owned.add(session);
     session.done = (async () => {
@@ -876,14 +968,17 @@ export class ClaudeSdkControl implements SessionControl {
             session.end(await startupFailure("Claude SDK returned a result before system/init"));
             return;
           }
-          if (message.type === "system" && message.subtype === "init") startup?.finishStderr();
+          if ((message.type === "system" && message.subtype === "init") || (session.nativeId !== "" && message.type === "result")) {
+            session.initialized = true;
+            startup?.finishStderr();
+          }
           this.#handle(session, message);
         }
-        session.end(startup !== undefined && session.nativeId === ""
+        session.end(startup !== undefined && !session.initialized
           ? await startupFailure("Claude SDK query ended before system/init")
           : "the query ended");
       } catch (error) {
-        if (startup !== undefined && session.nativeId === "") {
+        if (startup !== undefined && !session.initialized) {
           startup.error(error);
           session.end(await startupFailure("Claude SDK query failed before system/init"));
         } else {
@@ -901,29 +996,48 @@ export class ClaudeSdkControl implements SessionControl {
     const append = [system, plan.systemAppend].filter(Boolean).join("\n\n");
     const claude = claudeEnv(plan.claude);
     const home = claudeHomeEnv(this.#home);
+    const keepClaudeCode = plan.env !== undefined && Object.hasOwn(plan.env, "CLAUDECODE");
     const env = Object.keys(home).length === 0 && Object.keys(claude).length === 0 ? plan.env : { ...home, ...plan.env, ...claude };
+    let sdkEnv: Record<string, string | undefined> | undefined;
+    if (env !== undefined) {
+      sdkEnv = { ...process.env, ...env };
+      if (!keepClaudeCode) delete sdkEnv.CLAUDECODE;
+    }
     const restricted = plan.tools !== undefined && plan.tools !== "all";
+    const allowedTools = !restricted ? undefined : plan.tools === "niwa-only" ? [] : [...plan.tools.allow];
     const servers = mcpServersOf(plan.servers);
+    const guardHooks = restricted
+      ? toolGuardHooks(
+          { tools: allowedTools, servers: (plan.servers ?? []).map((server) => server.name) },
+          BUILTIN_TOOL_NAMES,
+        )
+      : [];
+    const disabledTools = [
+      ...new Set([
+        ...(plan.visible?.disabledTools ?? []),
+        ...(plan.reverse === undefined ? [ASK_USER_QUESTION] : []),
+      ]),
+    ];
     const options: ProcessSdkOptions = {
       ...(model === undefined ? {} : { model }),
       ...(plan.cwd === undefined ? {} : { cwd: plan.cwd }),
       ...(plan.effort === undefined || plan.effort === "" ? {} : { effort: EffortLevel.parse(plan.effort) }),
-      ...(env === undefined ? {} : { env: { ...process.env, ...env } }),
+      ...(sdkEnv === undefined ? {} : { env: sdkEnv }),
       // The SDK's own allowlist of its built-in tools: none for a session of niwa's tools only.
-      ...(!restricted ? {} : { tools: plan.tools === "niwa-only" ? [] : [...plan.tools.allow] }),
+      ...(allowedTools === undefined ? {} : { tools: allowedTools }),
       // The servers of the session. A session held to a set of tools is given those servers and no
       // other: the ones of the owner's settings are no part of the set.
       ...(Object.keys(servers).length === 0 ? {} : { mcpServers: servers }),
       ...(restricted ? { strictMcpConfig: true } : {}),
+      // Second line of defense: PreToolUse hook blocks built-ins outside allow-list and ungranted MCP servers.
+      ...(guardHooks.length === 0 ? {} : { hooks: { PreToolUse: [{ hooks: guardHooks, onFailure: "block" }] } }),
       // The process is born in the funnel, like every other.
       spawnClaudeCodeProcess: (spawnOptions) => this.#spawn(spawnOptions, plan),
       // Constant and stable sections are the system prompt, so the cacheable prefix stays stable.
       ...(append === ""
         ? {}
         : { systemPrompt: { type: "preset", preset: "claude_code", append } }),
-      ...(plan.visible === undefined || plan.visible.disabledTools.length === 0
-        ? {}
-        : { disallowedTools: [...plan.visible.disabledTools] }),
+      ...(disabledTools.length === 0 ? {} : { disallowedTools: disabledTools }),
     };
     // In a box the box is the confinement: the program's own sandbox is pinned off, nothing else of its settings.
     Object.assign(options, sandboxOptionOf(plan.posture));
@@ -938,24 +1052,31 @@ export class ClaudeSdkControl implements SessionControl {
    * so a box is given only what is listed, not everything this process holds.
    */
   #spawn(spawnOptions: SpawnOptions, plan: ProcessPlan): ReturnType<typeof spawnAgentNow> {
+    const keepClaudeCode = plan.env !== undefined && Object.hasOwn(plan.env, "CLAUDECODE");
     const additions: Record<string, string> = {};
     const explicit = { ...claudeHomeEnv(this.#home), ...plan.env, ...claudeEnv(plan.claude) };
     for (const [name, value] of Object.entries(spawnOptions.env)) {
+      if (name === "CLAUDECODE" && !keepClaudeCode) continue;
       if (value !== undefined && (Object.hasOwn(explicit, name) || process.env[name] !== value)) additions[name] = value;
     }
+    // Claude Code refuses to start inside another Claude Code session, so unset CLAUDECODE unless explicitly provided.
+    const unset = Object.keys(process.env).filter((name) => !(name in spawnOptions.env));
+    if (!keepClaudeCode && !unset.includes("CLAUDECODE")) unset.push("CLAUDECODE");
     const child = spawnAgentNow({
       harness: this.#harness,
       program: spawnOptions.command,
       args: spawnOptions.args,
       cwd: spawnOptions.cwd,
+      // The child leads its own process group so stopProcessGroup reaches everything it started.
+      detached: true,
       env: { ...additions, ...claudeTempEnv(plan.box !== undefined, plan.env) },
       privateEnv: this.#privateEnv,
-      unset: Object.keys(process.env).filter((name) => !(name in spawnOptions.env)),
+      unset,
       box: plan.box,
     });
     // The SDK reads no stderr; an undrained pipe would stall the process.
     child.stderr.resume();
-    spawnOptions.signal.addEventListener("abort", () => child.kill("SIGTERM"), { once: true });
+    spawnOptions.signal.addEventListener("abort", () => signalProcessGroup(child, "SIGTERM"), { once: true });
     return child;
   }
 
@@ -1110,17 +1231,22 @@ export class ClaudeSdkControl implements SessionControl {
   }
 
   /** Writes a user message and says what became of it; "delivered" is never claimed. */
-  #submit(session: LiveSession, text: string, images: readonly ResolvedClaudeImage[] = []): DeliveryReceipt {
+  #submit(session: LiveSession, text: string, images: readonly ResolvedClaudeImage[] = [], uuid?: UUID): DeliveryReceipt {
     if (session.ended || session.input.closed) {
       throw new InputNotSent(this.#harness, "send", "the session is not running");
     }
-    return session.submit(text, images);
+    return session.submit(text, images, uuid);
   }
 
   /** Waits for the running turn and returns its result; a failed turn throws. */
-  async #runTurn(session: LiveSession): Promise<SDKResultMessage & { subtype: "success" }> {
+  async #runTurn(session: LiveSession, startup?: StartupDiagnostics): Promise<SDKResultMessage & { subtype: "success" }> {
     const result = await session.awaitResult(this.#turnTimeoutMs);
     if (result === undefined) {
+      if (startup !== undefined && !session.initialized) {
+        await session.waitForChildDrain();
+        startup.finishStderr();
+        throw this.#unavailable("turn", session.endReason ?? startup.describe("the turn did not end in time"));
+      }
       throw this.#unavailable("turn", "the turn did not end in time");
     }
     if (result.subtype !== "success" || result.is_error) {
@@ -1131,7 +1257,71 @@ export class ClaudeSdkControl implements SessionControl {
   }
 
   /**
-   * Waits for the SDK to name the session.
+   * Waits for `initializationResult()` with `#startTimeoutMs`, racing against an early crash or
+   * exit of the session so startup failures report immediately via `StartupDiagnostics`.
+   */
+  async #awaitInit(
+    session: LiveSession,
+    startup: StartupDiagnostics,
+    ability: "start" | "resume",
+  ): Promise<SDKControlInitializeResponse> {
+    const initFn = session.query.initializationResult;
+    if (typeof initFn !== "function") {
+      throw this.#unavailable(ability, "initializationResult is unavailable");
+    }
+    let timedOut = false;
+    let endedEarlyReason: string | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        timedOut = true;
+        reject(new Error("Claude SDK timed out waiting for initializationResult"));
+      }, this.#startTimeoutMs);
+      timer.unref?.();
+    });
+    let releaseEndWaiter: (() => void) | undefined;
+    const endedEarly = new Promise<never>((_resolve, reject) => {
+      if (session.ended) {
+        endedEarlyReason = session.endReason ?? "Claude SDK query ended before system/init";
+        reject(new Error(endedEarlyReason));
+        return;
+      }
+      const waiter = (reason: string) => {
+        endedEarlyReason = reason;
+        reject(new Error(reason));
+      };
+      session.endWaiters.push(waiter);
+      releaseEndWaiter = () => {
+        const at = session.endWaiters.indexOf(waiter);
+        if (at !== -1) session.endWaiters.splice(at, 1);
+      };
+    });
+    const initPromise = Promise.resolve().then(() => initFn.call(session.query));
+    initPromise.catch(() => {});
+    endedEarly.catch(() => {});
+    try {
+      const result = await Promise.race([initPromise, endedEarly, timeoutPromise]);
+      startup.finishStderr();
+      return result;
+    } catch (error) {
+      if (endedEarlyReason !== undefined) {
+        throw this.#unavailable(ability, endedEarlyReason);
+      }
+      startup.error(error);
+      await session.waitForChildDrain();
+      startup.finishStderr();
+      const base = timedOut
+        ? "Claude SDK timed out waiting for system/init"
+        : "Claude SDK query failed before system/init";
+      throw this.#unavailable(ability, startup.describe(base));
+    } finally {
+      clearTimeout(timer);
+      releaseEndWaiter?.();
+    }
+  }
+
+  /**
+   * Waits for the SDK to name the session (fallback path when `initializationResult` is absent).
    *
    * A first turn that ends before the session was named never will be: that is a refusal, not a
    * wait until the timeout.
@@ -1209,27 +1399,41 @@ export class ClaudeSdkControl implements SessionControl {
     };
     requireLaunch(this.#harness, CLAUDE_SDK_LAUNCH, { model, effort: plan.effort, mode: plan.mode });
     await requireBox(plan.box);
+    const startup = new StartupDiagnostics();
     const session = this.#open(
       { ...this.#sdkOptions(model, system, plan), resume: id.native },
       id.native,
       plan.reverse,
+      startup,
     );
-    this.#plans.set(id.native, plan);
-    if (turn !== "" || images.length > 0) {
-      await this.#ownedBy(session, async () => {
+    const hasPrompt = turn !== "" || images.length > 0;
+    await this.#ownedBy(session, async () => {
+      if (typeof session.query.initializationResult === "function") {
+        const init = await this.#awaitInit(session, startup, "resume");
+        if (Array.isArray(init.models) && init.models.length > 0) {
+          this.#cachedModels = mapSdkModels(init.models, this.#model);
+        }
+        session.initialized = true;
+      }
+      if (hasPrompt) {
         this.#submit(session, turn, images);
-        await this.#runTurn(session);
-      });
-    }
+        await this.#runTurn(session, startup);
+        session.initialized = true;
+      } else {
+        session.initialized = true;
+      }
+      if (this.#disposed) throw this.#unavailable("resume", "the control side is disposed");
+    });
+    this.#plans.set(id.native, { ...plan, model: session.model ?? plan.model });
     this.#sessions.set(id.native, session);
   }
 
-  /** Runs `work` on the query; if it fails, the query is stopped before the error goes up. */
+  /** Runs `work` on the query; if it fails, the query and its process group are stopped before the error goes up. */
   async #ownedBy<T>(session: LiveSession, work: () => Promise<T>): Promise<T> {
     try {
       return await work();
     } catch (error) {
-      session.stop(String(error));
+      await session.closeAndWait(String(error), this.#stopGraceMs);
       throw error;
     }
   }
@@ -1259,7 +1463,7 @@ function mcpServersOf(servers: readonly McpServerSpec[] | undefined): Record<str
 }
 
 /** A user message, in the SDK's shape. */
-function userMessage(text: string, images: readonly ResolvedClaudeImage[] = []): SDKUserMessage {
+function userMessage(text: string, images: readonly ResolvedClaudeImage[] = [], uuid?: UUID): SDKUserMessage {
   const content: SDKUserMessage["message"]["content"] =
     images.length === 0
       ? text
@@ -1274,6 +1478,7 @@ function userMessage(text: string, images: readonly ResolvedClaudeImage[] = []):
     type: "user",
     message: { role: "user", content },
     parent_tool_use_id: null,
+    ...(uuid === undefined ? {} : { uuid }),
   };
 }
 

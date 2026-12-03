@@ -1,11 +1,13 @@
 /**
- * The guard niwa's adapter entry puts before every tool call of a session held to a set of tools.
+ * The guard niwa puts before every tool call of a session held to a set of tools.
  *
  * The set is kept by what Claude Code is started with (its `tools`, and strict MCP config); the
  * guard is the second line: a call of a built-in tool the set leaves out, or of a tool of an MCP
  * server the session was not given, is denied before it runs, whatever the settings of the owner
  * loaded or any mode decided.
  */
+
+import type { HookCallback, HookJSONOutput } from "@anthropic-ai/claude-agent-sdk";
 
 /** What the guard holds a session to. */
 export interface ToolGuardConfig {
@@ -38,31 +40,31 @@ export function denialOf(config: ToolGuardConfig, tool: string, builtins: readon
 }
 
 /** The answer of a hook that denies a tool call. */
-function denial(reason: string): Record<string, unknown> {
-  return { hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "deny", permissionDecisionReason: reason } };
-}
-
-/** What the adapter gives a hook: the call, among other things. */
-interface HookCall {
-  readonly tool_name?: unknown;
+function denial(reason: string): HookJSONOutput {
+  return {
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: reason,
+    },
+  };
 }
 
 /**
- * The hooks that hold a session to its set, from the `_meta.niwa` of its `session/new` or
- * `session/load`: none for a session with all of its tools.
+ * The PreToolUse hooks that hold a session to its tool set: none for a session with all of its tools.
  */
 export function toolGuardHooks(
-  niwa: { readonly tools?: unknown; readonly servers?: unknown } | undefined,
+  spec: { readonly tools?: readonly string[]; readonly servers?: readonly string[] } | undefined,
   builtins: readonly string[],
-): Array<(input: HookCall) => Promise<Record<string, unknown>>> {
-  if (!Array.isArray(niwa?.tools)) return [];
+): HookCallback[] {
+  if (!Array.isArray(spec?.tools)) return [];
   const config: ToolGuardConfig = {
-    allow: niwa.tools.filter((tool): tool is string => typeof tool === "string"),
-    servers: Array.isArray(niwa.servers) ? niwa.servers.filter((server): server is string => typeof server === "string") : [],
+    allow: spec.tools.filter((tool): tool is string => typeof tool === "string"),
+    servers: Array.isArray(spec.servers) ? spec.servers.filter((server): server is string => typeof server === "string") : [],
   };
   return [
-    async (input) => {
-      const tool = typeof input.tool_name === "string" ? input.tool_name : undefined;
+    async (input): Promise<HookJSONOutput> => {
+      const tool = "tool_name" in input && typeof input.tool_name === "string" ? input.tool_name : undefined;
       const reason = tool === undefined ? undefined : denialOf(config, tool, builtins);
       return reason === undefined ? {} : denial(reason);
     },

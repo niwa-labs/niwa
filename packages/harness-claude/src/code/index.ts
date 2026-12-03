@@ -2,7 +2,7 @@
  * The Claude Code harness kind.
  *
  * It serves the reading side, the control side and the insert side. The reading side reads the
- * files Claude Code writes; the control side drives Claude Code over the Agent Client Protocol;
+ * files Claude Code writes; the control side drives Claude Code directly via the Claude Agent SDK;
  * the insert side is the plugin inside Claude Code, which is installed into the installation it
  * belongs to.
  */
@@ -14,7 +14,7 @@ import { ADMITTED, UNSUPPORTED, VERIFIED, defineHarnessKind } from "@niwa-labs/h
 import type { HarnessBinding, InstanceOptions, KindCapabilities, SideCapabilities } from "@niwa-labs/harness";
 
 import { claudeConfinement } from "../confinement.ts";
-import { CLAUDE_CODE_ADAPTER, claudeCodeControl } from "./control.ts";
+import { claudeCodeControl } from "./control.ts";
 import { CLAUDE_CODE_LAUNCH } from "./launch.ts";
 import type { ClaudeCodeControlOptions } from "./control.ts";
 import { installClaudeCodeInsert } from "./insert/index.ts";
@@ -37,9 +37,8 @@ export type {
  * The sides a Claude Code instance has by default.
  *
  * The reading side lists and reads the files Claude Code writes; it does not follow a session
- * while it grows. The control side starts, resumes, sends, interrupts and asks; the ACP
- * protocol carries no schema, so the schema goes into the question and the control side validates
- * the answer: `ask` returns a value that passed the schema.
+ * while it grows. The control side starts, resumes, sends, interrupts and asks; the SDK answers a
+ * question with a value that passed the schema natively.
  */
 export const claudeCodeSides: SideCapabilities = {
   reading: { list: true, read: true, watch: false },
@@ -77,19 +76,19 @@ export const CLAUDE_CODE_CAPABILITIES: KindCapabilities = {
 };
 
 /**
- * How a Claude Code installation is found: the ACP adapter that drives it, and the directory it
- * keeps its sessions in.
+ * How a Claude Code installation is found: the `claude` program on PATH (or `CLAUDE_CODE_BIN`)
+ * and the directory it keeps its sessions in.
  */
 const CLAUDE_CODE_DETECTION = {
-  bundled: CLAUDE_CODE_ADAPTER,
+  binary: "claude",
   home: "~/.claude",
 } as const;
 
 /** What an installation of Claude Code is given: its id, home and model, and how its control side is set up. */
 export interface ClaudeCodeInstanceOptions extends InstanceOptions {
   /**
-   * How the control side is set up: what it does with a permission request, the adapter it drives,
-   * the effort and the Claude options of its sessions. Its own defaults are used when it is absent.
+   * How the control side is set up: what it does with a permission request, the executable it
+   * drives, the effort and the Claude options of its sessions. Its own defaults are used when absent.
    */
   readonly control?: Omit<ClaudeCodeControlOptions, "harness" | "home" | "model">;
 }
@@ -109,30 +108,34 @@ export const claudeCodeKind = defineHarnessKind<ClaudeCodeInstanceOptions>({
   detect: CLAUDE_CODE_DETECTION,
   options: CLAUDE_OPTIONS,
   home: () => join(homedir(), ".claude"),
-  profile: { status: "admitted", of: ({ home, control }) => claudeProfile(home, control?.executable) },
+  profile: { status: "admitted", of: ({ home, binary, control }) => claudeProfile(home, control?.executable ?? binary?.path) },
   confinement: claudeConfinement,
-  bind: ({ id, home, model, effort, control }) => ({
-    reading: new ClaudeCodeReading({ harness: id, home }),
-    control: claudeCodeControl({
-      harness: id,
-      ...(control ?? {}),
-      ...(model === undefined ? {} : { model }),
-      ...(effort === undefined ? {} : { effort }),
-      home,
-    }),
-    insert: {
-      // The insert is put into the installation it belongs to: the plugin is written into the
-      // plugins directory of that installation, and the hooks report to the host at the home
-      // the caller names, through `niwa insert report`.
-      install: async (opts) => {
-        await installClaudeCodeInsert(join(home, "plugins"), {
-          home: opts.home,
-          harness: id,
-          ...(opts.cli === undefined ? {} : { cli: opts.cli }),
-        });
+  bind: ({ id, home, model, effort, binary, control }) => {
+    const executable = control?.executable ?? binary?.path;
+    return {
+      reading: new ClaudeCodeReading({ harness: id, home }),
+      control: claudeCodeControl({
+        harness: id,
+        ...(control ?? {}),
+        ...(executable === undefined ? {} : { executable }),
+        ...(model === undefined ? {} : { model }),
+        ...(effort === undefined ? {} : { effort }),
+        home,
+      }),
+      insert: {
+        // The insert is put into the installation it belongs to: the plugin is written into the
+        // plugins directory of that installation, and the hooks report to the host at the home
+        // the caller names, through `niwa insert report`.
+        install: async (opts) => {
+          await installClaudeCodeInsert(join(home, "plugins"), {
+            home: opts.home,
+            harness: id,
+            ...(opts.cli === undefined ? {} : { cli: opts.cli }),
+          });
+        },
       },
-    },
-  }),
+    };
+  },
 });
 
 /** One installation of Claude Code: `claude-code` at `~/.claude` unless the options say otherwise. */

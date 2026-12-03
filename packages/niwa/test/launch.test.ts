@@ -326,7 +326,7 @@ test("a start whose box cannot run fails with SandboxUnavailable in every harnes
   const sides: Array<[string, SessionControl]> = [
     ["pi", new PiControl({ mode: "full", harness: "pi-fake", binary })],
     ["codex", codexControl({ harness: "codex-fake", binary })],
-    ["claude-code", claudeCodeControl({ harness: "claude-fake", command: [binary] })],
+    ["claude-code", claudeCodeControl({ harness: "claude-fake", executable: binary })],
     ["mcode", mcodeControl({ mode: "full", harness: harnessId("mcode-fake"), binary })],
     ["zcode", zcodeControl({ harness: "zcode-fake", binary })],
     ["claude-sdk", new ClaudeSdkControl({ harness: harnessId("sdk-fake"), query: fakeSdkQuery().query })],
