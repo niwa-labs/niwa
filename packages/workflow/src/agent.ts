@@ -207,7 +207,7 @@ export function sessionAgent(harness: string, launch: HarnessLaunch = {}): Actio
       // The worktree goes when the work left nothing in it; otherwise the answer says where the work is.
       const now = await ctx.step(gitWorktreeGet, { id: worktree.id }, as);
       const changed = now.dirty || now.aheadOfBase > 0;
-      if (!changed && now.sessions.length === 0) {
+      if (!changed) {
         // Recheck at removal: concurrent work may have made this worktree dirty.
         await ctx.step(gitWorktreeRemove, { id: worktree.id }, as);
         return value;

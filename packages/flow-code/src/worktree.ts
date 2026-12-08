@@ -27,8 +27,8 @@ export async function makeWorktree(opts: { repo: string; base?: string; descript
 }
 
 /**
- * Remove a worktree. Without `force` the git module refuses one that is dirty, has commits its base
- * does not have or a live session in it: the worktree is kept, and the answer is false.
+ * Remove a worktree. Without `force` the git module refuses one that is dirty or has commits its base
+ * does not have: the worktree is kept, and the answer is false.
  */
 export async function removeWorktree(wt: Worktree, force = false): Promise<boolean> {
   try {

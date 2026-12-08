@@ -153,7 +153,7 @@ test("a worktree is made from the current branch, on a branch named like its id,
   expect(existsSync(join(made.path, "plain.txt"))).toBe(false);
 
   const now = await host.call(gitWorktreeGet, { id: made.id.slice(0, 5) });
-  expect(now).toMatchObject({ id: made.id, dirty: false, aheadOfBase: 0, sessions: [] });
+  expect(now).toMatchObject({ id: made.id, dirty: false, aheadOfBase: 0 });
   expect((await ofType(host, "git.worktree.created")).map((row) => row.data)).toEqual([made]);
 });
 
@@ -213,7 +213,7 @@ test("the list flags a worktree whose directory is gone and a directory of the s
 
   const { items } = await host.call(gitWorktreeList, {});
   const byId = new Map(items.map((item) => [item.id, item]));
-  expect(byId.get(kept.id)).toMatchObject({ state: "ok", dirty: false, aheadOfBase: 0, sessions: [] });
+  expect(byId.get(kept.id)).toMatchObject({ state: "ok", dirty: false, aheadOfBase: 0 });
   expect(byId.get(kept.id)?.ageDays).toBeGreaterThanOrEqual(0);
   expect(byId.get(lost.id)).toMatchObject({ state: "missing" });
   expect(byId.get("wt-0abcde" as never)).toMatchObject({ state: "orphan", path: join(home, "worktrees", "wt-0abcde") });
@@ -226,7 +226,7 @@ test("the list flags a worktree whose directory is gone and a directory of the s
   expect((await host.call(gitWorktreeList, {})).items.map((item) => item.id)).toEqual([kept.id]);
 });
 
-test("session.start({ worktree }) runs the session in a new worktree of its cwd, which a remove then refuses for the live session", async () => {
+test("session.start({ worktree }) runs the session in a new worktree of its cwd", async () => {
   const repo = await makeRepo();
   const { host, control } = await served(true);
 
@@ -238,9 +238,8 @@ test("session.start({ worktree }) runs the session in a new worktree of its cwd,
   expect(control.starts[0]?.cwd).toBe(made.path);
   const [record] = await ofType(host, "session.started");
   expect((record?.data as { cwd?: string }).cwd).toBe(made.path);
-  expect(await host.call(gitWorktreeGet, { id: made.id })).toMatchObject({ sessions: [started.session], description: "a session of claude-sonnet" });
-  expect(await refusalOf(host.call(gitWorktreeRemove, { id: made.id }))).toBe("live-session");
-  expect(await host.call(gitWorktreeRemove, { id: made.id, force: true })).toEqual({ id: made.id, removed: true });
+  expect(await host.call(gitWorktreeGet, { id: made.id })).toMatchObject({ description: "a session of claude-sonnet" });
+  expect(await host.call(gitWorktreeRemove, { id: made.id })).toEqual({ id: made.id, removed: true });
 });
 
 /** Run a script to its end on the host; the outcome it finished with. */

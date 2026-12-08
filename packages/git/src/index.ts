@@ -7,11 +7,11 @@
  *   copied in, as clones where the file system makes them.
  * - **git.worktree.list** shows the worktrees, and flags a recorded one whose directory is gone and a
  *   directory in the store that no record names.
- * - **git.worktree.get** shows one, with how it stands now: dirty, commits ahead of its base, the
- *   live niwa sessions in it.
+ * - **git.worktree.get** shows one, with how it stands now: dirty, commits ahead of its base, its
+ *   head and the verified remote of its base.
  * - **git.worktree.remove** removes the directory and the branch. It refuses a worktree that is
- *   dirty, ahead of its base (on its branch or on the head of its checkout), has a live session in it
- *   or cannot be read, unless forced; git's own refusal (a locked worktree) stands without force.
+ *   dirty, ahead of its base (on its branch or on the head of its checkout) or cannot be read,
+ *   unless forced; git's own refusal (a locked worktree) stands without force.
  * - **git.head.observe** records `git.head.moved` for each worktree whose head is on another commit
  *   than the last one recorded for it, and `git.remote.updated` for each whose verified remote is
  *   another than the last recorded. The module looks by itself when a session's turn ends in a
@@ -21,8 +21,8 @@
  * repository's configuration, so what happens on a forge can be tied to the worktrees of its project.
  *
  * The cleanup of old worktrees is a built-in workflow of the module (`workflows/worktree-cleanup.ts`), on a timer
- * the module offers: every day it reads the list and removes what is older than `cleanup.days`, clean, merged and
- * unused. `git({ cleanup: false })` turns it off; the host needs the timers and the workflow module for it.
+ * the module offers: every day it reads the list and removes what is older than `cleanup.days`, clean and merged.
+ * `git({ cleanup: false })` turns it off; the host needs the timers and the workflow module for it.
  *
  * Niwa never merges: the branch is what the work left, and merging it is the agent's or the owner's.
  * The id is issued from the record that reserves the worktree (its repository, base commit, branch and
@@ -34,7 +34,7 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { CatchableError, EntityDescription, IdIndex, action, idSchema, recordId, seq, stableJson } from "@niwa-labs/core";
-import type { ActionContext, IssuedId, JournalReader, RecordId, RecordTypeName, SessionRef, StoredRecord } from "@niwa-labs/core";
+import type { ActionContext, IssuedId, JournalReader, RecordId, RecordTypeName, SessionRef } from "@niwa-labs/core";
 import { BUILTIN_WORKFLOW, TIMER_OFFER, plugin } from "@niwa-labs/plugin";
 import type { Plugin, Subscriber } from "@niwa-labs/plugin";
 
@@ -62,7 +62,6 @@ export type WorktreeRefusalCode =
   | "occupied"
   | "dirty"
   | "ahead"
-  | "live-session"
   | "orphan"
   | "unverifiable"
   | "changed";
@@ -138,54 +137,14 @@ function within(path: string, dir: string): boolean {
   return path === dir || path.startsWith(`${dir}${sep}`);
 }
 
-/**
- * The niwa sessions alive in a directory, by their niwa ids, read from the sessions module's
- * records by name (the git module does not import it).
- *
- * A session is alive when it started in the directory (or below it), its last word is not that it
- * ended, and it said something since this host started: a session of an earlier host has no
- * process any more, as the processes of a host stop with it.
- */
-function liveSessionsIn(journal: JournalReader | undefined, dir: string, bootedAt: number): string[] {
-  if (journal === undefined) return [];
-  const started = new Map<string, string>();
-  for (const stored of journal.since(seq(0), ["session.started" as RecordTypeName])) {
-    const data = stored.data as { session?: unknown; id?: unknown; cwd?: unknown };
-    if (typeof data.cwd !== "string" || typeof data.id !== "string") continue;
-    if (within(real(data.cwd), dir)) started.set(stableJson(data.session), data.id);
-  }
-  if (started.size === 0) return [];
-  const last = new Map<string, StoredRecord>();
-  for (const stored of journal.since(seq(0), SESSION_LIFE_TYPES.map((name) => name as RecordTypeName))) {
-    const key = stableJson((stored.data as { session?: unknown }).session);
-    if (started.has(key)) last.set(key, stored);
-  }
-  return [...started].flatMap(([key, id]) => {
-    const latest = last.get(key);
-    return latest !== undefined && latest.type !== "session.ended" && latest.type !== "session.detached" && latest.at >= bootedAt ? [id] : [];
-  });
-}
-
-/** The records of the sessions module that say a session is alive, detached, or ended. */
-const SESSION_LIFE_TYPES = [
-  "session.started",
-  "session.marked",
-  "session.turn-started",
-  "session.turn-ended",
-  "session.activity",
-  "session.detached",
-  "session.ended",
-] as const;
-
-/** What the plugin knows to answer: the journal, the store and the moment the host started. */
+/** What the plugin knows to answer: the journal and the store. */
 interface Place {
   readonly journal: () => JournalReader | undefined;
   readonly store: () => string;
-  readonly bootedAt: number;
 }
 
 /** How a worktree stands, as the list and a get show it. */
-type Standing = Pick<WorktreeEntity, "dirty" | "aheadOfBase" | "sessions" | "head" | "remote">;
+type Standing = Pick<WorktreeEntity, "dirty" | "aheadOfBase" | "head" | "remote">;
 
 /** How a worktree stands, and what removing it would need to know. */
 interface Inspected {
@@ -198,7 +157,7 @@ interface Inspected {
 }
 
 /**
- * How a worktree stands now: dirty, ahead of its base, the sessions alive in it, its head and the remote of its base.
+ * How a worktree stands now: dirty, ahead of its base, its head and the remote of its base.
  *
  * Ahead counts what is reachable from the branch and from the head of the checkout, so work committed after
  * detaching the head is not lost with the branch.
@@ -232,9 +191,8 @@ async function inspect(place: Place, worktree: Worktree): Promise<Inspected> {
   } catch {
     sound = false;
   }
-  const sessions = present ? liveSessionsIn(place.journal(), real(worktree.path), place.bootedAt) : [];
   return {
-    standing: { dirty, aheadOfBase, sessions, ...(head === undefined ? {} : { head }), ...(remote === undefined ? {} : { remote }) },
+    standing: { dirty, aheadOfBase, ...(head === undefined ? {} : { head }), ...(remote === undefined ? {} : { remote }) },
     repo,
     tip,
     sound,
@@ -278,9 +236,6 @@ function cwdOfSession(journal: JournalReader | undefined, session: string): stri
 /** Why a worktree may not be removed, or undefined when it may. */
 function refusalOf(id: string, inspected: Inspected): WorktreeRefusal | undefined {
   const state = inspected.standing;
-  if (state.sessions.length > 0) {
-    return new WorktreeRefusal("live-session", `the worktree "${id}" has a live session in it (${state.sessions.join(", ")})`);
-  }
   if (!inspected.sound) {
     return new WorktreeRefusal("unverifiable", `the worktree "${id}" and its repository cannot both be read, so nothing says what would be lost`);
   }
@@ -407,7 +362,6 @@ export interface GitOptions {
 
 /** The git module. */
 export function git(options: GitOptions = {}): Plugin {
-  const bootedAt = Date.now();
   const cleanup = options.cleanup === false ? undefined : { daily: options.cleanup?.daily ?? "04:00", days: options.cleanup?.days ?? 30 };
   if (cleanup !== undefined && (!Number.isInteger(cleanup.days) || cleanup.days < 0)) {
     throw new TypeError(`git({ cleanup }): days is a whole number of days, not ${String(cleanup.days)}`);
@@ -420,7 +374,7 @@ export function git(options: GitOptions = {}): Plugin {
       api.offer(BUILTIN_WORKFLOW, {
         name: "worktree-cleanup",
         file: CLEANUP_SCRIPT,
-        description: "Remove old worktrees that are clean, merged and unused",
+        description: "Remove old worktrees that are clean and merged",
         triggers: ["timer.fired"],
       });
       api.action(action(gitCleanupConfig, { recovery: "repeat", effect: "read", world: "niwa", run: () => ({ days: cleanup.days }) }));
@@ -428,7 +382,7 @@ export function git(options: GitOptions = {}): Plugin {
 
     const journal = () => api.journal?.();
     const ids = worktreeIds(journal);
-    const place: Place = { journal, store: () => join(api.home(), "worktrees"), bootedAt };
+    const place: Place = { journal, store: () => join(api.home(), "worktrees") };
     const entries = () => fold(journal());
 
     api.declare(CheckoutVerified, WorktreeReserved, WorktreeCreated, WorktreeRemovalClaimed, WorktreeRemoved, HeadMoved, RemoteUpdated);
@@ -662,8 +616,6 @@ export function git(options: GitOptions = {}): Plugin {
         if ((await branchOf(path)) !== branch || (await headOf(path)) !== onlyIf.head || registeredWorktree(api, path)?.id !== id) {
           throw new WorktreeRefusal("changed", `the worktree "${id}" moved after its pull request was registered`);
         }
-        const sessions = liveSessionsIn(journal(), path, place.bootedAt);
-        if (sessions.length > 0) throw new WorktreeRefusal("live-session", `the worktree "${id}" has a live session in it (${sessions.join(", ")})`);
         const removed = await gitRun(repo, ["worktree", "remove", "--", path]);
         if (removed.code !== 0) throw new WorktreeRefusal("changed", `git keeps ${path}: ${removed.stderr.trim()}`);
       }

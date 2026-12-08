@@ -78,7 +78,7 @@ export const WorktreeRemoved = record(
   "git.worktree.removed",
   z.object({
     id: WorktreeId,
-    /** Whether it was removed past a refusal (dirty, ahead of its base, a live session in it). */
+    /** Whether it was removed past a refusal (dirty, ahead of its base). */
     forced: z.boolean(),
     branchKept: z.literal(true).optional(),
   }),

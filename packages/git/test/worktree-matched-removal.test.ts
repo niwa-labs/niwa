@@ -82,12 +82,11 @@ test("keep local-only files and reject changing the verified forge project", asy
   expect(existsSync(tree.path)).toBe(true);
 });
 
-test("keep a worktree when a session started inside it after inspection", async () => {
+test("remove a clean matching worktree even when a session record names its directory", async () => {
   const { host, tree, match } = await fixture();
-  expect((await host.call(gitWorktreeGet, { id: tree.id })).sessions).toEqual([]);
   await host.emit(Started, { session: "fixture native", id: "s-fixture", cwd: join(tree.path, "src") });
-  expect(await refusalOf(host.call(gitWorktreeRemove, match))).toBe("live-session");
-  expect(existsSync(tree.path)).toBe(true);
+  expect(await host.call(gitWorktreeRemove, match)).toEqual({ id: tree.id, removed: true });
+  expect(existsSync(tree.path)).toBe(false);
 });
 
 test("keep a different checkout placed at the same path, branch and HEAD", async () => {

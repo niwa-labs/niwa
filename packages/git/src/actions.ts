@@ -51,7 +51,7 @@ export const gitWorktreeList = listRef("git.worktree.list", {
   kind: "worktree",
   noun: "git worktree",
   detail:
-    "Each recorded one shows its age in days and how it stands now (dirty, commits ahead of its base, live sessions), which is what a cleanup reads, " +
+    "Each recorded one shows its age in days and how it stands now (dirty, commits ahead of its base), which is what a cleanup reads, " +
     "its head commit, and the remote a push of its base goes to (`host` and `path` of the project) when the repository's configuration verifies one. " +
     "`state` flags the odd ones: `missing` is a worktree whose directory is gone, `orphan` a directory in niwa's store that no record names.",
   item: {
@@ -65,7 +65,6 @@ export const gitWorktreeList = listRef("git.worktree.list", {
     /** How it stands now, as `git.worktree.get` says; absent for an orphan. */
     dirty: z.boolean().optional(),
     aheadOfBase: z.number().int().nonnegative().optional(),
-    sessions: z.array(z.string()).optional(),
     /** The commit its head is on now; absent for an orphan and a worktree whose directory is gone. */
     head: CommitId.optional(),
     /** The verified remote of its base; absent when none is. */
@@ -79,8 +78,6 @@ export const WorktreeEntity = Worktree.extend({
   dirty: z.boolean(),
   /** The commits on its branch that its base does not have. */
   aheadOfBase: z.number().int().nonnegative(),
-  /** The niwa sessions alive in it now. */
-  sessions: z.array(z.string()),
   /** The commit its head is on now; absent when its directory is gone. */
   head: CommitId.optional(),
   /** The verified remote of its base; absent when none is. */
@@ -91,14 +88,14 @@ export type WorktreeEntity = z.infer<typeof WorktreeEntity>;
 export const gitWorktreeGet = getRef("git.worktree.get", {
   kind: "worktree",
   noun: "git worktree",
-  detail: "It shows what the worktree was made from and how it stands: dirty, commits ahead of its base, the live sessions in it, its head and the verified remote of its base.",
+  detail: "It shows what the worktree was made from and how it stands: dirty, commits ahead of its base, its head and the verified remote of its base.",
   entity: WorktreeEntity,
 });
 
 export const gitWorktreeRemove = actionRef("git.worktree.remove", {
   description:
     "Remove a git worktree: its directory and its branch. It is refused when the worktree is dirty, has commits its base does not have " +
-    "(on its branch or on the head of its checkout), a live niwa session runs in it, or it cannot be read, unless `force`; " +
+    "(on its branch or on the head of its checkout), or it cannot be read, unless `force`; " +
     "git's own refusals (a locked worktree) stand without it. An orphan directory (no record, or one that took the place of a removed worktree) " +
     "is removed only with `force`. A worktree that is gone already is a no-op. With `onlyIf`, remove only the clean registered " +
     "checkout matching the local repository, branch, head and forge project. This mode retains the branch and uses no force.",
