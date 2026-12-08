@@ -9,7 +9,8 @@
 //   flight finishes on its own code;
 // - a client is named by the host from the connection, never by what it sends.
 
-import { chmodSync, existsSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import type { Database } from "bun:sqlite";
 import { homedir } from "node:os";
 
 import { z } from "zod";
@@ -137,7 +138,7 @@ import {
   stepKey,
   openJournal,
 } from "@niwa-labs/core/journal";
-import type { Permit, Placement, RunnerDeps } from "@niwa-labs/core/journal";
+import type { Permit, Placement, RunnerDeps, SqliteJournalHandle } from "@niwa-labs/core/journal";
 import { Doors, loadHostKey } from "./doors.ts";
 import {
   readOwnerToken,
@@ -182,8 +183,8 @@ import type { RunSpec } from "./invocation-index.ts";
 import type { HostMessage, LiveSubscription, RecordFeed } from "@niwa-labs/client";
 import { isTrigger } from "@niwa-labs/plugin";
 import type { Trigger } from "@niwa-labs/plugin";
-import type { OfferKey, Offered, HandlerOptions, Plugin, PluginNeeds, Service, ServiceContext, StateHandle, Subscribable, Subscriber, SubscriptionConcurrency, SubscriptionKey, SubscriptionStart } from "@niwa-labs/plugin";
-import type { Host, HostOptions } from "./host-types.ts";
+import type { AppliedMigration, DrizzleDb, OfferKey, Offered, HandlerOptions, Plugin, PluginDb, PluginDbTransaction, PluginMigration, PluginNeeds, Service, ServiceContext, StateHandle, Subscribable, Subscriber, SubscriptionConcurrency, SubscriptionKey, SubscriptionStart, SyncResult } from "@niwa-labs/plugin";
+import type { Host, HostDb, HostDbTransaction, HostOptions } from "./host-types.ts";
 
 /** The reader of an offer point that the host itself reads. */
 const HOST_READER = "host";
@@ -359,6 +360,8 @@ interface Installed {
   readonly needs: { readonly actions: Set<string>; readonly types: Set<string> };
   /** Synchronous post-commit observers registered via `api.onCommit`. */
   readonly commitListeners: Set<(records: readonly StoredRecord[]) => void>;
+  /** Additive SQLite migrations staged by this plugin via `api.db.migrate`. */
+  readonly migrations: PluginMigration[];
 }
 
 /** A handler of one version of one plugin, kept so work in flight can finish on it. */
@@ -729,11 +732,15 @@ class Niwa implements Host {
   private readonly liveBus = new LiveBus();
   /** This host takes the journal even from a living holder. */
   private readonly takeover: boolean;
+  /** Optional SQLite database override (e.g. `":memory:"` for in-memory tests). */
+  private readonly database: ":memory:" | undefined;
   /** The clock of this host: everything that reads the time or waits for it asks here. */
   private readonly clock: Clock;
   /** The identity of the socket file this host bound: only that file is this host's to remove. */
   private socketFile: string | undefined;
-  private journal: Journal | undefined;
+  private journal: SqliteJournalHandle | undefined;
+  /** Active synchronous `db.transaction` frames buffering records until outermost commit. */
+  private readonly txStack: Array<{ readonly committed: StoredRecord[] }> = [];
   private server: Bun.UnixSocketListener<Connection> | undefined;
   private serving: Promise<void> | undefined;
   private pumpQueued = false;
@@ -749,11 +756,32 @@ class Niwa implements Host {
     return existsSync(this.home) ? realpathSync(this.home) : this.home;
   }
 
-  constructor(opts: { home: string; takeover?: boolean; clock?: Clock; onStop?: () => void }) {
+  /** Host-level SQLite + Drizzle database surface. */
+  readonly db: HostDb;
+
+  constructor(opts: HostOptions) {
     this.onStop = opts.onStop ?? (() => void this.close());
     this.home = expandHome(opts.home);
+    this.database = opts.database;
     this.takeover = opts.takeover === true;
     this.clock = opts.clock ?? realClock();
+    const self = this;
+    this.db = {
+      get client(): DrizzleDb {
+        return self.requireJournal().drizzle;
+      },
+      get drizzle(): DrizzleDb {
+        return self.requireJournal().drizzle;
+      },
+      get sqlite(): Database {
+        return self.requireJournal().sqlite;
+      },
+      get open(): boolean {
+        return self.journal !== undefined;
+      },
+      transaction: <T>(fn: (tx: HostDbTransaction) => T & SyncResult<T>): T => self.runHostTransaction(fn),
+      appliedMigrations: (plugin?: string): AppliedMigration[] => self.requireJournal().appliedMigrations(plugin),
+    };
     // The actions of the host are registered before any plugin is: a host with none still has them.
     this.rebuild();
   }
@@ -844,8 +872,46 @@ class Niwa implements Host {
       readInSetup: new Set(),
       needs: { actions: new Set(), types: new Set() },
       commitListeners: new Set(),
+      migrations: [],
     };
     let inSetup = true;
+    const self = this;
+    const pluginDb: PluginDb = {
+      migrate: (migrations: readonly PluginMigration[]) => {
+        live();
+        if (inSetup) {
+          installed.migrations.push(...migrations);
+          return;
+        }
+        if (self.plugins.get(plugin.name) !== installed) {
+          throw new Error(`plugin "${plugin.name}" is not installed`);
+        }
+        installed.migrations.push(...migrations);
+        if (self.journal !== undefined) {
+          self.journal.migratePlugin(plugin.name, migrations);
+        }
+      },
+      get client(): DrizzleDb {
+        return self.requireJournal().drizzle;
+      },
+      get drizzle(): DrizzleDb {
+        return self.requireJournal().drizzle;
+      },
+      get sqlite(): Database {
+        return self.requireJournal().sqlite;
+      },
+      get open(): boolean {
+        return self.journal !== undefined;
+      },
+      transaction: <T>(fn: (tx: PluginDbTransaction) => T & SyncResult<T>): T => {
+        live();
+        if (self.plugins.get(plugin.name) !== installed) {
+          throw new Error(`plugin "${plugin.name}" is not installed`);
+        }
+        return self.runPluginTransaction(installed, fn);
+      },
+      appliedMigrations: (): AppliedMigration[] => self.requireJournal().appliedMigrations(plugin.name),
+    };
     const offer = <T>(key: OfferKey<T>, value: T): void => {
         // A plugin that read the point when it was installed would never see this offer: it is refused, not lost. A
         // new version of a plugin installed before the reader keeps its place, and its offers are read as it is.
@@ -858,6 +924,7 @@ class Niwa implements Host {
         installed.offers.push({ key, value });
     };
     const returned: unknown = plugin.setup({
+      db: pluginDb,
       declare: (...types: AnyType[]) => {
         // A trigger is a view of a type, not a type: declaring one would replace the type it narrows.
         for (const type of types as ReadonlyArray<Subscribable<any>>) {
@@ -1089,6 +1156,9 @@ class Niwa implements Host {
       if (options.commit !== undefined) this.requireProviders();
       this.prepareGuards(plugin.name, installed.types);
       guardIndexChanged = true;
+      if (this.journal !== undefined && installed.migrations.length > 0) {
+        this.journal.migratePlugin(plugin.name, installed.migrations);
+      }
       options.commit?.();
     } catch (error) {
       if (replaced === undefined) this.plugins.delete(plugin.name);
@@ -1522,7 +1592,7 @@ class Niwa implements Host {
     this.requestPump();
   }
 
-  private requireJournal(): Journal {
+  private requireJournal(): SqliteJournalHandle {
     if (this.journal === undefined) throw new Error("the host is not serving");
     return this.journal;
   }
@@ -1814,9 +1884,13 @@ class Niwa implements Host {
     if (!this.takeover && (await isLiveSocket(path))) {
       throw new WriterBusy(`another host is listening on ${path}`);
     }
-    const journal = openJournal(this.home, { takeover: this.takeover, clock: this.clock });
+    if (this.database === ":memory:") mkdirSync(this.home, { recursive: true });
+    const journal = openJournal(this.database ?? this.home, { takeover: this.takeover, clock: this.clock });
     this.journal = journal;
     try {
+      for (const [name, installed] of this.plugins) {
+        if (installed.migrations.length > 0) journal.migratePlugin(name, installed.migrations);
+      }
       journal.setGuards([...this.types.values()]);
       // The state is a projection of the journal: folded from it here, so a restart sees it.
       this.states.bind({ journal, append: (recs) => this.append(recs) });
@@ -2652,19 +2726,126 @@ class Niwa implements Host {
     return this.appendAll(records.map((record) => ({ record })));
   }
 
-  /** Commit the records with their links, then publish them. */
+  /** Commit the records with their links, then publish them (or defer until outer db transaction commits). */
   private appendAll(entries: AppendEntry[], batch?: RecordId): StoredRecord[] {
     let committed: StoredRecord[];
     try {
       committed = this.requireJournal().appendAll(entries, batch);
     } catch (error) {
-      if (error instanceof RecordRefused && error.newlyRecorded) this.publish([error.audit]);
+      if (error instanceof RecordRefused && error.newlyRecorded) {
+        if (this.txStack.length > 0) this.txStack.at(-1)!.committed.push(error.audit);
+        else this.publish([error.audit]);
+      }
       throw error;
+    }
+    if (this.txStack.length > 0) {
+      this.txStack.at(-1)!.committed.push(...committed);
+      return committed;
     }
     // What a record of access says takes effect before anything that watches the journal reacts.
     for (const row of committed) if (ACCESS_TYPES.has(row.type)) this.doors?.fold(row);
     this.publish(committed);
     return committed;
+  }
+
+  /** Execute a synchronous plugin Drizzle + SQLite transaction with atomic transactional emit. */
+  private runPluginTransaction<T>(
+    owner: Installed,
+    fn: (tx: PluginDbTransaction) => T & SyncResult<T>,
+  ): T {
+    return this.runDbTransaction(
+      (type, data, opts) => {
+        const declared = this.declaredType(type.name);
+        if (
+          this.plugins.get(owner.source.name) !== owner ||
+          declared === undefined ||
+          !owner.types.some((own) => own.name === declared.name)
+        ) {
+          throw new UnknownType(type.name);
+        }
+        return this.appendAll([this.externalEntry({ kind: "host" }, type.name, data, opts)])[0]!;
+      },
+      (entries) => {
+        if (this.plugins.get(owner.source.name) !== owner) {
+          throw new Error(`plugin "${owner.source.name}" is not installed`);
+        }
+        return this.writeOwned(owner.types, entries);
+      },
+      (nested) => this.runPluginTransaction(owner, nested),
+      fn,
+    );
+  }
+
+  /** Execute a synchronous host Drizzle + SQLite transaction with atomic transactional emit. */
+  private runHostTransaction<T>(fn: (tx: HostDbTransaction) => T & SyncResult<T>): T {
+    return this.runDbTransaction(
+      (type, data, opts) => this.appendAll([this.externalEntry({ kind: "host" }, type.name, data, opts)])[0]!,
+      (entries) =>
+        this.appendAll(
+          entries.map(({ type, data, opts }) => this.externalEntry({ kind: "host" }, type.name, data, opts)),
+        ),
+      (nested) => this.runHostTransaction(nested),
+      fn,
+    );
+  }
+
+  private runDbTransaction<Tx extends PluginDbTransaction | HostDbTransaction, T>(
+    emitOne: <R>(type: RecordType<R>, data: R, opts?: EmitOptions) => StoredRecord,
+    emitBatch: <const R extends readonly AnyType[]>(entries: EmitBatch<R, EmitOptions>) => StoredRecord[],
+    nested: <U>(fn: (tx: Tx) => U & SyncResult<U>) => U,
+    fn: (tx: Tx) => T & SyncResult<T>,
+  ): T {
+    const journal = this.requireJournal();
+    const frame = { committed: [] as StoredRecord[] };
+    let active = true;
+    const assertActive = (): void => {
+      if (!active) throw new Error("cannot emit on a finished database transaction");
+    };
+    const tx = Object.create(journal.drizzle, {
+      client: { value: journal.drizzle, enumerable: true },
+      sqlite: { value: journal.sqlite, enumerable: true },
+      emit: {
+        value: <R>(type: RecordType<R>, data: R, opts?: EmitOptions): StoredRecord => {
+          assertActive();
+          return emitOne(type, data, opts);
+        },
+        enumerable: true,
+      },
+      emitAll: {
+        value: <const R extends readonly AnyType[]>(entries: EmitBatch<R, EmitOptions>): StoredRecord[] => {
+          assertActive();
+          return emitBatch(entries);
+        },
+        enumerable: true,
+      },
+      transaction: {
+        value: <U>(inner: (innerTx: Tx) => U & SyncResult<U>): U => {
+          assertActive();
+          return nested(inner);
+        },
+        enumerable: true,
+      },
+    }) as Tx;
+
+    this.txStack.push(frame);
+    let result: T;
+    try {
+      result = journal.runInTransaction(() => fn(tx));
+    } catch (error) {
+      active = false;
+      this.txStack.pop();
+      throw error;
+    }
+    active = false;
+    this.txStack.pop();
+
+    if (this.txStack.length > 0) {
+      this.txStack.at(-1)!.committed.push(...frame.committed);
+    } else if (frame.committed.length > 0) {
+      for (const row of frame.committed) if (ACCESS_TYPES.has(row.type)) this.doors?.fold(row);
+      this.publish(frame.committed);
+    }
+    return result;
   }
 
   /** Snapshot of synchronous `api.onCommit` observers across currently installed plugins. */

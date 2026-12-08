@@ -1,4 +1,6 @@
 // The contracts of a plugin: what a plugin is given and what it hands over.
+import type { Database } from "bun:sqlite";
+import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import type { z } from "zod";
 import type { SEAL_VERSION } from "./plugin.ts";
 import type { Subscribable } from "./trigger.ts";
@@ -221,8 +223,105 @@ export interface PluginNeeds {
   readonly types?: ReadonlyArray<RecordType<any> | string>;
 }
 
+/** Typed Drizzle ORM client over the shared SQLite database (`<home>/journal.db`). */
+export type DrizzleDb = BunSQLiteDatabase<Record<string, never>>;
+
+/** Rejects Promise/thenable return values on synchronous database transaction callbacks. */
+export type SyncResult<T> = [Extract<T, PromiseLike<unknown>>] extends [never] ? unknown : never;
+
+/** One additive, rollback-safe schema migration scoped to a plugin. */
+export interface PluginMigration {
+  /** Strictly positive integer version unique within this plugin (1, 2, 3...). */
+  readonly version: number;
+  /** Short human-readable name recorded in `schema_migrations` (e.g. "init"). */
+  readonly name: string;
+  /**
+   * Additive SQL statement(s) executed inside the migration transaction.
+   * Use additive/idempotent DDL (`CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`,
+   * `ALTER TABLE ... ADD COLUMN`) so rolling back a self-updated plugin never breaks older code.
+   */
+  readonly sql?: string;
+  /**
+   * Optional synchronous migration callback executed inside the same transaction
+   * (after `sql`, if both are provided). Must not return a Promise or thenable.
+   */
+  readonly up?: (ctx: { readonly client: DrizzleDb; readonly sqlite: Database }) => void;
+}
+
+/** One applied migration row recorded in `schema_migrations`. */
+export interface AppliedMigration {
+  readonly plugin: string;
+  readonly version: number;
+  readonly name: string;
+  readonly appliedAt: number;
+}
+
+/**
+ * Synchronous Drizzle + SQLite transaction handle passed to `api.db.transaction(fn)`.
+ *
+ * Exposes all Drizzle query builders directly (`tx.select()`, `tx.insert()`, `tx.update()`,
+ * `tx.delete()`, etc.) alongside `tx.emit()` / `tx.emitAll()` so a plugin can write Drizzle rows
+ * and append journal records in the exact same SQLite transaction. `onCommit` listeners and
+ * subscription pumps run only after the outermost transaction commits (never on rollback).
+ */
+export interface PluginDbTransaction extends Omit<DrizzleDb, "transaction"> {
+  /** Typed Drizzle ORM client participating in this SQLite transaction. */
+  readonly client: DrizzleDb;
+  /** Raw `bun:sqlite` connection participating in this transaction (escape hatch for FTS5/PRAGMA). */
+  readonly sqlite: Database;
+  /**
+   * Append a record of one of this plugin's own declared types in the active SQLite transaction.
+   * Committed atomically with Drizzle writes; `onCommit`/pumps fire only after commit succeeds.
+   */
+  emit<T>(type: RecordType<T>, data: T, opts?: EmitOptions): StoredRecord;
+  /** Append multiple owned records atomically in the active SQLite transaction. */
+  emitAll<const T extends readonly RecordType<any>[]>(entries: EmitBatch<T, EmitOptions>): StoredRecord[];
+  /** Nested synchronous savepoint inside this transaction. */
+  transaction<T>(fn: (tx: PluginDbTransaction) => T & SyncResult<T>): T;
+}
+
+/**
+ * Plugin database surface over the host's single SQLite database (`<home>/journal.db`).
+ *
+ * Prefer `client` (Drizzle ORM) for normal tables; use `sqlite` only as an escape hatch for
+ * FTS5 virtual tables, PRAGMAs, or custom SQLite triggers.
+ */
+export interface PluginDb {
+  /**
+   * Register additive, versioned migrations scoped to this plugin's name.
+   *
+   * During `setup()` before `host.serve()`, migrations are staged and executed atomically when
+   * SQLite opens. When called on a serving host (or during dynamic `plugin.install()`), they
+   * execute in a synchronous SQLite transaction at install commit time.
+   */
+  migrate(migrations: readonly PluginMigration[]): void;
+  /**
+   * Typed Drizzle ORM client over the shared SQLite connection.
+   * Throws if accessed before the host is serving or after it closes.
+   */
+  readonly client: DrizzleDb;
+  /** Alias for `client` — typed Drizzle ORM handle over the shared SQLite connection. */
+  readonly drizzle: DrizzleDb;
+  /**
+   * Raw `bun:sqlite` `Database` connection over the shared SQLite file.
+   * Escape hatch for FTS5/PRAGMA/custom triggers — prefer `client` (Drizzle) for normal tables.
+   */
+  readonly sqlite: Database;
+  /** Whether the underlying SQLite database is currently open (true while the host is serving). */
+  readonly open: boolean;
+  /**
+   * Execute a synchronous callback inside a SQLite transaction (`BEGIN IMMEDIATE`, or `SAVEPOINT`
+   * when nested). Async callbacks / thenable return values are rejected and rolled back.
+   */
+  transaction<T>(fn: (tx: PluginDbTransaction) => T & SyncResult<T>): T;
+  /** Applied migrations recorded in `schema_migrations` for this plugin. */
+  appliedMigrations(): AppliedMigration[];
+}
+
 /** What a plugin's setup function receives. */
 export interface PluginApi {
+  /** Shared SQLite + Drizzle ORM database surface scoped to this plugin. */
+  readonly db: PluginDb;
   /** Declare record types this plugin writes or handles. */
   declare(...types: RecordType<any>[]): void;
   /** Offer a value at a point another plugin reads (`OfferKey`): the host records which plugin offered it. */

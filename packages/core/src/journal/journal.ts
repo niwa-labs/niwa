@@ -11,6 +11,7 @@
  */
 
 import { Database, type SQLQueryBindings } from "bun:sqlite";
+import { drizzle, type BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir } from "node:os";
@@ -52,7 +53,7 @@ import type {
  * It grows when the tables change. The statements that create the tables are idempotent, so a
  * journal of a lower version is brought forward by running them again.
  */
-const SCHEMA_VERSION = 5;
+const SCHEMA_VERSION = 6;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS records (
@@ -89,7 +90,62 @@ CREATE TABLE IF NOT EXISTS writer (
   pid      INTEGER NOT NULL,
   instance TEXT    NOT NULL
 );
+CREATE TABLE IF NOT EXISTS schema_migrations (
+  plugin     TEXT    NOT NULL,
+  version    INTEGER NOT NULL,
+  name       TEXT    NOT NULL,
+  applied_at INTEGER NOT NULL,
+  PRIMARY KEY (plugin, version)
+);
 `;
+
+/** Typed Drizzle ORM client over the shared `bun:sqlite` connection. */
+export type DrizzleDb = BunSQLiteDatabase<Record<string, never>>;
+
+/** One additive, rollback-safe schema migration scoped to a plugin. */
+export interface JournalMigration {
+  /** Strictly positive integer version unique within the plugin (1, 2, 3...). */
+  readonly version: number;
+  /** Short human-readable migration name recorded in `schema_migrations`. */
+  readonly name: string;
+  /** Additive SQL statement(s) to execute inside the migration transaction. */
+  readonly sql?: string;
+  /** Optional synchronous migration callback executed inside the same transaction. */
+  readonly up?: (ctx: { readonly client: DrizzleDb; readonly sqlite: Database }) => void;
+}
+
+/** One migration row recorded in `schema_migrations`. */
+export interface AppliedMigration {
+  readonly plugin: string;
+  readonly version: number;
+  readonly name: string;
+  readonly appliedAt: number;
+}
+
+/** The SQLite-backed journal handle opened by `openJournal`, exposing Drizzle and transactions. */
+export interface SqliteJournalHandle extends Journal {
+  /** Raw `bun:sqlite` connection (escape hatch for FTS5/PRAGMA/custom triggers). */
+  readonly sqlite: Database;
+  /** Typed Drizzle ORM client over the shared SQLite connection. */
+  readonly drizzle: DrizzleDb;
+  /**
+   * Execute `fn` synchronously inside a SQLite transaction (`BEGIN IMMEDIATE`, or `SAVEPOINT`
+   * when nested). Rejects async callbacks / thenable return values and rolls back on error.
+   */
+  runInTransaction<T>(fn: () => T): T;
+  /** Apply any unapplied additive migrations for `plugin` in one synchronous SQLite transaction. */
+  migratePlugin(plugin: string, migrations: readonly JournalMigration[]): AppliedMigration[];
+  /** List migrations recorded in `schema_migrations`, optionally filtered to one plugin. */
+  appliedMigrations(plugin?: string): AppliedMigration[];
+}
+
+function isThenable(value: unknown): value is PromiseLike<unknown> {
+  return (
+    (typeof value === "object" || typeof value === "function") &&
+    value !== null &&
+    typeof (value as { then?: unknown }).then === "function"
+  );
+}
 
 interface RecordRow {
   seq: number;
@@ -295,24 +351,163 @@ function batchDigest(entries: AppendEntry[]): string {
   })))).digest("hex");
 }
 
-class SqliteJournal implements Journal {
+class SqliteJournal implements SqliteJournalHandle {
   readonly instance: string;
   readonly epoch: number;
   readonly openingSeq: Seq;
 
   private readonly db: Database;
+  private readonly drizzleClient: DrizzleDb;
   /** The clock of the host: the moment a record was committed. */
   private readonly clock: Clock;
   private closed = false;
+  private savepointSeq = 0;
   private guards = new Map<RecordTypeName, RecordGuard<any, any>>();
   private families: RecordTypeName[] = [];
 
   constructor(db: Database, instance: string, epoch: number, clock: Clock) {
     this.db = db;
+    this.drizzleClient = drizzle(db);
     this.instance = instance;
     this.epoch = epoch;
     this.clock = clock;
     this.openingSeq = this.last();
+  }
+
+  get sqlite(): Database {
+    this.assertOpen();
+    return this.db;
+  }
+
+  get drizzle(): DrizzleDb {
+    this.assertOpen();
+    return this.drizzleClient;
+  }
+
+  runInTransaction<T>(fn: () => T): T {
+    this.assertOpen();
+    if (!this.db.inTransaction) {
+      this.db.run("BEGIN IMMEDIATE");
+      try {
+        this.assertOwnership();
+        const result = fn();
+        if (isThenable(result)) {
+          Promise.resolve(result).catch(() => undefined);
+          throw new TypeError("database transactions must be synchronous; async callbacks are not allowed");
+        }
+        this.db.run("COMMIT");
+        return result;
+      } catch (error) {
+        if (this.db.inTransaction) {
+          try {
+            this.db.run("ROLLBACK");
+          } catch {
+            // Already gone; the original error is the one that matters.
+          }
+        }
+        throw error;
+      }
+    }
+    const name = `niwa_tx_${++this.savepointSeq}`;
+    this.db.run(`SAVEPOINT ${name}`);
+    try {
+      const result = fn();
+      if (isThenable(result)) {
+        Promise.resolve(result).catch(() => undefined);
+        throw new TypeError("database transactions must be synchronous; async callbacks are not allowed");
+      }
+      this.db.run(`RELEASE SAVEPOINT ${name}`);
+      return result;
+    } catch (error) {
+      if (this.db.inTransaction) {
+        try {
+          this.db.run(`ROLLBACK TO SAVEPOINT ${name}`);
+          this.db.run(`RELEASE SAVEPOINT ${name}`);
+        } catch {
+          // Already rolled back; keep the original error.
+        }
+      }
+      throw error;
+    }
+  }
+
+  migratePlugin(plugin: string, migrations: readonly JournalMigration[]): AppliedMigration[] {
+    this.assertOpen();
+    if (typeof plugin !== "string" || plugin.trim().length === 0) {
+      throw new TypeError("migration plugin name must be a non-empty string");
+    }
+    if (migrations.length === 0) return [];
+    const seen = new Set<number>();
+    const validated: JournalMigration[] = [];
+    for (const migration of migrations) {
+      if (!Number.isInteger(migration.version) || migration.version < 1) {
+        throw new TypeError(`migration version for "${plugin}" must be a positive integer, got ${String(migration.version)}`);
+      }
+      if (typeof migration.name !== "string" || migration.name.trim().length === 0) {
+        throw new TypeError(`migration ${String(migration.version)} for "${plugin}" must have a non-empty name`);
+      }
+      if (seen.has(migration.version)) {
+        throw new TypeError(`plugin "${plugin}" declares duplicate migration version ${String(migration.version)}`);
+      }
+      if (migration.sql === undefined && migration.up === undefined) {
+        throw new TypeError(`migration ${String(migration.version)} ("${migration.name}") for "${plugin}" must specify sql or up`);
+      }
+      seen.add(migration.version);
+      validated.push(migration);
+    }
+    validated.sort((a, b) => a.version - b.version);
+
+    return this.runInTransaction(() => {
+      const rows = this.db
+        .query<{ version: number }, [string]>("SELECT version FROM schema_migrations WHERE plugin = ?")
+        .all(plugin);
+      const existing = new Set(rows.map((row) => row.version));
+      const applied: AppliedMigration[] = [];
+      for (const migration of validated) {
+        if (existing.has(migration.version)) continue;
+        if (migration.sql !== undefined) {
+          this.db.exec(migration.sql);
+        }
+        if (migration.up !== undefined) {
+          const result: unknown = migration.up({ client: this.drizzleClient, sqlite: this.db });
+          if (isThenable(result)) {
+            Promise.resolve(result).catch(() => undefined);
+            throw new TypeError(
+              `migration ${String(migration.version)} ("${migration.name}") for "${plugin}" must be synchronous; async callbacks are not allowed`,
+            );
+          }
+        }
+        const appliedAt = this.clock.now();
+        this.db.run(
+          "INSERT INTO schema_migrations (plugin, version, name, applied_at) VALUES (?, ?, ?, ?)",
+          [plugin, migration.version, migration.name, appliedAt],
+        );
+        existing.add(migration.version);
+        applied.push({ plugin, version: migration.version, name: migration.name, appliedAt });
+      }
+      return applied;
+    });
+  }
+
+  appliedMigrations(plugin?: string): AppliedMigration[] {
+    this.assertOpen();
+    type MigrationRow = { plugin: string; version: number; name: string; applied_at: number };
+    const rows =
+      plugin === undefined
+        ? this.db
+            .query<MigrationRow, []>("SELECT plugin, version, name, applied_at FROM schema_migrations ORDER BY plugin, version")
+            .all()
+        : this.db
+            .query<MigrationRow, [string]>(
+              "SELECT plugin, version, name, applied_at FROM schema_migrations WHERE plugin = ? ORDER BY version",
+            )
+            .all(plugin);
+    return rows.map((row) => ({
+      plugin: row.plugin,
+      version: row.version,
+      name: row.name,
+      appliedAt: row.applied_at,
+    }));
   }
 
   /** Rebuild the entity index with the currently installed folds, without re-admitting history. */
@@ -376,7 +571,7 @@ class SqliteJournal implements Journal {
   appendAll(entries: AppendEntry[], batch?: RecordId): StoredRecord[] {
     if (entries.length === 0 && batch === undefined) return [];
     this.assertOpen();
-    const result = inTransaction(this.db, () => {
+    const result = this.runInTransaction(() => {
       this.assertOwnership();
       if (batch !== undefined) {
         const digest = batchDigest(entries);
@@ -429,6 +624,7 @@ class SqliteJournal implements Journal {
               data: { ...(entry.terminalClaimOf === undefined ? {} : { terminalClaimOf: entry.terminalClaimOf }), intent: batch ?? entries[0]!.record.id, attempted: rec.id, recordType: rec.type, group: guard.group, entity, code: denial.code, reason: denial.reason },
             }, this.clock.now());
             this.db.run("INSERT INTO refused_intents VALUES (?, ?, ?)", [rec.id, batchDigest(entries), id]);
+            this.db.run("RELEASE SAVEPOINT admission");
             return RecordRefused.fromAudit(audit, true);
           }
         }
@@ -437,6 +633,7 @@ class SqliteJournal implements Journal {
         this.writeLinks(rec.id, entry.links);
         written.push(inserted);
       }
+      this.db.run("RELEASE SAVEPOINT admission");
       return written;
     });
     if (result instanceof RecordRefused) throw result;
@@ -681,14 +878,20 @@ class SqliteJournal implements Journal {
  * `takeover` takes the journal even from a living holder: it is an explicit operation, and the
  * holder learns it has lost ownership from its next write.
  */
-export function openJournal(home: string, opts: { takeover?: boolean; clock?: Clock } = {}): Journal {
-  const directory = expandHome(home);
-  mkdirSync(directory, { recursive: true });
-  const db = new Database(join(directory, JOURNAL_FILE), { create: true });
+export function openJournal(home: string, opts: { takeover?: boolean; clock?: Clock } = {}): SqliteJournalHandle {
+  const db =
+    home === ":memory:"
+      ? new Database(":memory:")
+      : (() => {
+          const directory = expandHome(home);
+          mkdirSync(directory, { recursive: true });
+          return new Database(join(directory, JOURNAL_FILE), { create: true });
+        })();
   try {
     db.run("PRAGMA journal_mode = WAL");
     db.run("PRAGMA busy_timeout = 5000");
     db.run("PRAGMA synchronous = FULL");
+    db.run("PRAGMA foreign_keys = ON");
     migrate(db);
     const instance = crypto.randomUUID();
     const epoch = claimWriter(db, instance, opts.takeover === true);

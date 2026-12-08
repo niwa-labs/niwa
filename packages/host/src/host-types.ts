@@ -1,12 +1,37 @@
 // How a host is opened, and what a host is.
-import type { Caller, Clock, Grant, PluginName, Principal, Token } from "@niwa-labs/core";
-import type { Plugin } from "@niwa-labs/plugin";
+import type { Database } from "bun:sqlite";
+import type { Caller, Clock, EmitBatch, EmitOptions, Grant, PluginName, Principal, RecordType, StoredRecord, Token } from "@niwa-labs/core";
+import type { AppliedMigration, DrizzleDb, Plugin, SyncResult } from "@niwa-labs/plugin";
 import type { NiwaApi } from "@niwa-labs/client";
+
+/** Synchronous Drizzle + SQLite transaction handle on the host itself. */
+export interface HostDbTransaction extends Omit<DrizzleDb, "transaction"> {
+  readonly client: DrizzleDb;
+  readonly sqlite: Database;
+  emit<T>(type: RecordType<T>, data: T, opts?: EmitOptions): StoredRecord;
+  emitAll<const T extends readonly RecordType<any>[]>(entries: EmitBatch<T, EmitOptions>): StoredRecord[];
+  transaction<T>(fn: (tx: HostDbTransaction) => T & SyncResult<T>): T;
+}
+
+/** Host-level database surface over `<home>/journal.db` (or `:memory:`). */
+export interface HostDb {
+  readonly client: DrizzleDb;
+  readonly drizzle: DrizzleDb;
+  readonly sqlite: Database;
+  readonly open: boolean;
+  transaction<T>(fn: (tx: HostDbTransaction) => T & SyncResult<T>): T;
+  appliedMigrations(plugin?: string): AppliedMigration[];
+}
 
 /** How a host is opened. */
 export interface HostOptions {
   /** The home of the host: where its journal, its socket and its state live. */
   home: string;
+  /**
+   * Optional SQLite database override: pass `":memory:"` for an in-memory SQLite database
+   * (used by fast tests; socket and keys still live under `home`).
+   */
+  database?: ":memory:";
   /** Take the journal even from a living holder. */
   takeover?: boolean;
   /** What `niwa.host.stop` does. Default: close the host. A process that serves it ends itself here. */
@@ -35,6 +60,8 @@ export interface Host extends NiwaApi {
   installed(name: PluginName): Plugin | undefined;
   /** Open the journal as the only writer, resume work, catch up, listen for clients. */
   serve(): Promise<void>;
+  /** Shared SQLite + Drizzle ORM database surface of this host. */
+  readonly db: HostDb;
   /**
    * Make a token for a principal, for a process that connects by itself (a plugin that lives out
    * of process, an external client). In-process only: nothing over the wire makes tokens.
