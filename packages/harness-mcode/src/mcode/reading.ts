@@ -57,6 +57,9 @@ import {
   durableSessions,
   messageIdOf,
   readDurableSession,
+  readView,
+  sessionDurablePath,
+  sessionStoreIds,
   STOP,
 } from "./durable.ts";
 import type { DurableTurn } from "./durable.ts";
@@ -78,8 +81,10 @@ import { mcodeChecklist, mcodeToolShape } from "./tools.ts";
 export interface McodeReadingOptions {
   /** The id of the installation this side serves. */
   readonly harness: HarnessId;
-  /** The directory that holds `v2/sessions`. */
+  /** The directory that holds `durable-history` and `v2/sessions`. */
   readonly home: string;
+  /** Whether to read Ncode's per-session durable SQLite stores under `durable-history/sessions/`. */
+  readonly perSessionStores?: boolean;
 }
 
 const CHUNK_SIZE = 65_536;
@@ -408,12 +413,16 @@ async function resumeAfterMessage(
 
 export class McodeReading implements SessionReading {
   readonly #harness: HarnessId;
+  readonly #home: string;
+  readonly #perSessionStores: boolean;
   readonly #sessionsRoot: string;
   readonly #durablePath: string;
   readonly #runtimeStatePath: string;
 
   constructor(options: McodeReadingOptions) {
     this.#harness = options.harness;
+    this.#home = options.home;
+    this.#perSessionStores = options.perSessionStores === true;
     this.#sessionsRoot = join(options.home, "v2", "sessions");
     this.#durablePath = durablePathOf(options.home);
     this.#runtimeStatePath = runtimeStatePathOf(options.home);
@@ -448,6 +457,14 @@ export class McodeReading implements SessionReading {
       listed.add(native);
       yield { id, ...(title !== undefined ? { title } : {}) };
     }
+    if (this.#perSessionStores) {
+      for (const native of sessionStoreIds(this.#home, wanted, listed)) {
+        const parsed = NativeSessionIdSchema.safeParse(native);
+        if (!parsed.success) continue;
+        const title = titles.get(native);
+        yield { id: { harness: this.#harness, native: parsed.data }, ...(title !== undefined ? { title } : {}) };
+      }
+    }
   }
 
   /**
@@ -459,7 +476,16 @@ export class McodeReading implements SessionReading {
    */
   async *read(id: SessionId, from?: Locator): AsyncIterable<SessionRecord> {
     checkedLocator(from);
-    yield* this.#readOf(id, await this.#find(id), from);
+    const turns = this.#sessionFileTurns(id);
+    if (turns !== undefined) yield* this.#readDurable(turns, from);
+    else yield* this.#readOf(id, await this.#find(id), from);
+  }
+
+  #sessionFileTurns(id: SessionId): DurableTurn[] | undefined {
+    if (!this.#perSessionStores) return undefined;
+    if (id.harness !== this.#harness) throw new Error("ncode: session belongs to another harness installation");
+    const path = sessionDurablePath(this.#home, id.native);
+    return path === undefined ? undefined : readView(path, id.native, true);
   }
 
   /** The records of a session whose directory is already found, or that has none. */
@@ -630,6 +656,8 @@ export class McodeReading implements SessionReading {
 
   /** The harness's own record, whole, at a locator of the current file. */
   async raw(id: SessionId, locator: Locator): Promise<unknown> {
+    const active = this.#sessionFileTurns(id);
+    if (active !== undefined) return this.#rawDurable(active, id.native, locator);
     const found = await this.#find(id);
     if (found === null) {
       const turns = this.#inDurable(id.native) ? this.#durableTurns(id.native) : null;
@@ -709,6 +737,8 @@ export class McodeReading implements SessionReading {
   }
 
   async #coverageOf(id: SessionId, from?: Locator): Promise<Coverage> {
+    const active = this.#sessionFileTurns(id);
+    if (active !== undefined) return this.#durableCoverage(active, from);
     const found = await this.#find(id);
     if (found === null) {
       const held = this.#durableHolds(id.native);

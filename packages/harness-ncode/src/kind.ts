@@ -13,11 +13,10 @@ import type { HarnessBinding, InstanceOptions, KindCapabilities, SideCapabilitie
 
 import { DEFAULT_BINARY, NCODE_ATTACHMENTS, NCODE_LAUNCH, ncodeControl } from "./control.ts";
 import type { NcodeControlOptions } from "./control.ts";
-import { durablePathOf } from "./durable.ts";
+import { DEFAULT_PROFILE, durablePathOf, homeOfProfile } from "@niwa-labs/harness-mcode/shared";
 import { distributionPrograms, externalToolsProgram, ncodeLauncher, versionedPrograms } from "./launcher.ts";
 import { NCODE_OPTIONS } from "./options.ts";
 import type { NcodeSessionOptions } from "./options.ts";
-import { DEFAULT_PROFILE, homeOfProfile } from "./paths.ts";
 import { NcodeReading } from "./reading.ts";
 
 /**

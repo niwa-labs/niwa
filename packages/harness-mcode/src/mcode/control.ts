@@ -1,57 +1,62 @@
 /**
- * The control side for upstream MiniMax Code (`@minimax-ai/code`).
+ * The shared ACP control side for MiniMax Code (`mcode`) and its fork (`ncode`).
  *
  * It speaks ACP — the Agent Client Protocol — over the child's stdin/stdout: a JSON-RPC
- * conversation with `mcode acp`. It never scrapes stdout: the protocol names the session, the
- * turns and the answers, and everything below is read off it.
+ * conversation with `mcode acp` / `ncode acp`. It never scrapes stdout: the protocol names the
+ * session, the turns and the answers, and everything below is read off it.
  *
- * It owns every `mcode` child it starts, each in its own process group, and stops them itself:
- * an in-protocol `session/cancel`, then SIGTERM to the group, then SIGKILL.
+ * It owns every child it starts, each in its own process group, and stops them itself: an
+ * in-protocol `session/cancel`, then SIGTERM to the group, then SIGKILL.
  */
 
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { open, stat } from "node:fs/promises";
 import { z } from "zod";
 
-import { assertNever, timestamp } from "@niwa-labs/core";
+import { assertNever, NotSent, timestamp } from "@niwa-labs/core";
 import type { Answer, Question } from "@niwa-labs/core";
 import {
   AskAnswerValidationError,
+  DEFAULT_TURN_TIMEOUT_MS,
+  HarnessIdSchema,
   InputNotSent,
   InputPossiblySent,
   LifeEventHub,
   SystemAppendStore,
-  describeToolsMode,
-  modeOf,
-  requireAttachments,
-  requireLaunch,
   Unavailable,
   Unsupported,
-  DEFAULT_TURN_TIMEOUT_MS,
+  describeToolsMode,
+  modeOf,
   modelName,
-  unknownVariantSigns,
-  HarnessIdSchema,
+  readBoundedImageFile,
+  requireAttachments,
+  requireLaunch,
   sessionId as makeSessionId,
   turnFailure,
+  unknownVariantSigns,
 } from "@niwa-labs/harness";
 import type {
-  AttachmentCapabilities,
-  DelegationControl,
-  Dispatch,
-  LaunchCapabilities,
-  PromptAttachment,
-  SessionMode,
   AskAnswer,
   AskOptions,
+  AttachmentCapabilities,
+  DelegationControl,
   DeliveryReceipt,
+  Dispatch,
+  HarnessId,
+  LaunchCapabilities,
   LifeEvent,
   McpServerSpec,
   ModelName,
+  PermissionMark,
   Prompt,
+  PromptAttachment,
+  ProtocolName,
   ResumeOptions,
+  ReverseHandler,
   SendOptions,
   SessionControl,
+  SessionId,
+  SessionMode,
   SessionState,
   StartOptions,
   StartedSession,
@@ -60,13 +65,18 @@ import type {
   TurnOutcome,
   TurnUsage,
   VisibleActions,
-  SessionId,
-  ReverseHandler,
 } from "@niwa-labs/harness";
 import { LIVE_PROCESS_REFUSAL, signalProcessGroup, spawnAgent, stopProcessGroup } from "@niwa-labs/sandbox";
 import type { AgentProcess } from "@niwa-labs/sandbox";
 
-import { acpRpcFailure, acpStopFailure, acpVariant, attachStdioAcp, readVariant } from "@niwa-labs/acp";
+import {
+  ACP_AUTH_REQUIRED,
+  acpRpcFailure,
+  acpStopFailure,
+  acpVariant,
+  attachStdioAcp,
+  readVariant,
+} from "@niwa-labs/acp";
 import type {
   AcpClient,
   AgentNotification,
@@ -106,15 +116,14 @@ import type {
   DelegationMessageResult,
   DelegationStopResult,
   DelegationTranscriptResult,
-  McodeMethod,
   McodePermissionMode,
   McodePromptUsage,
   McodeTurnMeta,
 } from "./protocol.ts";
 
 /**
- * What an upstream mcode session takes at launch: a model and the `thinkingEffort` option, set on
- * the session, and the `permissionMode` option for a working mode.
+ * What a MiniMax Code / Ncode session takes at launch: a model and the `thinkingEffort` option,
+ * set on the session, and the `permissionMode` option for a working mode.
  */
 export const MCODE_LAUNCH: LaunchCapabilities = {
   model: true,
@@ -125,88 +134,6 @@ export const MCODE_LAUNCH: LaunchCapabilities = {
 /** Multimodal prompt/send attachments MiniMax Code ACP supports (`image` via ACP `ImageContent` blocks). */
 export const MCODE_ATTACHMENTS: AttachmentCapabilities = { image: true, file: false };
 
-const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
-type SniffedImageMime = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
-
-function sniffImageMime(bytes: Uint8Array): SniffedImageMime | undefined {
-  if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
-  if (bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return "image/gif";
-  if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return "image/webp";
-  return undefined;
-}
-
-async function readBoundedImageFile(
-  harness: SessionId["harness"],
-  ability: "start" | "resume" | "send",
-  filePath: string,
-): Promise<{ readonly bytes: Buffer; readonly mime: SniffedImageMime }> {
-  const readError = (reason: string): Error => {
-    const detail = `could not read image attachment "${filePath}": ${reason}`;
-    return ability === "send"
-      ? new InputNotSent(harness, "send", detail)
-      : new Unavailable(harness, "control", ability, detail);
-  };
-  let preStat;
-  try {
-    preStat = await stat(filePath);
-  } catch (error) {
-    throw readError(error instanceof Error ? error.message : String(error));
-  }
-  if (!preStat.isFile()) {
-    throw new Unsupported(harness, "control", ability, `image attachment "${filePath}" is not a regular file`);
-  }
-  if (preStat.size > MAX_IMAGE_BYTES) {
-    throw new Unsupported(harness, "control", ability, `image attachment "${filePath}" exceeds the ${MAX_IMAGE_BYTES} byte limit`);
-  }
-  let handle;
-  try {
-    handle = await open(filePath, "r");
-  } catch (error) {
-    throw readError(error instanceof Error ? error.message : String(error));
-  }
-  let bytes: Buffer;
-  try {
-    const fstat = await handle.stat();
-    if (!fstat.isFile()) {
-      throw new Unsupported(harness, "control", ability, `image attachment "${filePath}" is not a regular file`);
-    }
-    if (fstat.size > MAX_IMAGE_BYTES) {
-      throw new Unsupported(harness, "control", ability, `image attachment "${filePath}" exceeds the ${MAX_IMAGE_BYTES} byte limit`);
-    }
-    const chunks: Buffer[] = [];
-    let total = 0;
-    const chunkSize = Math.min(64 * 1024, Math.max(4096, fstat.size || 4096));
-    while (true) {
-      const remaining = MAX_IMAGE_BYTES + 1 - total;
-      const buf = Buffer.allocUnsafe(Math.min(chunkSize, remaining));
-      const { bytesRead } = await handle.read(buf, 0, buf.length, null);
-      if (bytesRead === 0) break;
-      total += bytesRead;
-      if (total > MAX_IMAGE_BYTES) {
-        throw new Unsupported(harness, "control", ability, `image attachment "${filePath}" exceeds the ${MAX_IMAGE_BYTES} byte limit`);
-      }
-      chunks.push(buf.subarray(0, bytesRead));
-    }
-    bytes = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
-  } catch (error) {
-    if (error instanceof Unsupported) throw error;
-    throw readError(error instanceof Error ? error.message : String(error));
-  } finally {
-    await handle.close().catch(() => undefined);
-  }
-  const mime = sniffImageMime(bytes);
-  if (mime === undefined) {
-    throw new Unsupported(
-      harness,
-      "control",
-      ability,
-      `image attachment "${filePath}" is not a recognized image (expected PNG, JPEG, GIF, or WebP magic bytes)`,
-    );
-  }
-  return { bytes, mime };
-}
-
 function buildPromptBlocks(
   text: string,
   attachments?: readonly Record<string, unknown>[],
@@ -216,7 +143,7 @@ function buildPromptBlocks(
   return text.length > 0 ? [{ type: "text", text }, ...extra] : [...extra];
 }
 
-/** The `permissionMode` of an mcode session for each working mode. */
+/** The `permissionMode` of an mcode/ncode session for each working mode. */
 const PERMISSION_MODES = {
   ask: "default",
   auto: "auto",
@@ -302,7 +229,7 @@ export interface McodeSessionControl extends SessionControl {
 }
 
 /** A request that failed, and how far it got: only an `uncertain` one may have been done. */
-class RequestFailed extends Error {
+export class RequestFailed extends Error {
   constructor(
     message: string,
     readonly dispatch: Dispatch,
@@ -312,7 +239,7 @@ class RequestFailed extends Error {
 }
 
 /** An error the agent answered with, as JSON-RPC, and the code and structured data it came with. */
-class AgentRefusal extends RequestFailed {
+export class AgentRefusal extends RequestFailed {
   constructor(
     message: string,
     readonly code: number | undefined,
@@ -338,26 +265,26 @@ const STDERR_TAIL_CHARS = 2_000;
  */
 const EXTENSION_META = { [EXTENSIONS_META]: { version: 1, notifications: true } } as const;
 
-/** Extension methods served only by the Ncode fork: used to refuse an aliased fork binary. */
+/** Extension methods served only by the Ncode fork: used to distinguish upstream and fork binaries. */
 const FORK_ONLY_METHODS: readonly string[] = ["mcode/session/turn_status", "session/history"];
 
-/** Whether an initialize reply advertises one of upstream's extension methods. */
-function servesMethod(reply: Record<string, unknown>, method: McodeMethod): boolean {
+/** Whether an initialize reply advertises a given extension method. */
+export function servesExtensionMethod(reply: Record<string, unknown>, method: string): boolean {
   const meta = McodeInitializeMeta.safeParse(reply["_meta"]);
   return meta.success && meta.data[EXTENSIONS_META].methods.includes(method);
 }
 
-/** Whether an initialize reply came from the Ncode fork rather than published `@minimax-ai/code`. */
-function isForkReply(reply: Record<string, unknown>): boolean {
+/** Whether an initialize reply came from Ncode (`"ncode"`), upstream (`"upstream"`), or neither. */
+export function minimaxReplyIdentity(reply: Record<string, unknown>): "ncode" | "upstream" | undefined {
   const meta = McodeInitializeMeta.safeParse(reply["_meta"]);
-  if (!meta.success) return false;
+  if (!meta.success) return undefined;
   const methods = meta.data[EXTENSIONS_META].methods;
-  return FORK_ONLY_METHODS.some((method) => methods.includes(method));
+  return FORK_ONLY_METHODS.some((method) => methods.includes(method)) ? "ncode" : "upstream";
 }
 
 /** Whether an initialize reply advertises the steer request. */
 export function servesSteer(reply: Record<string, unknown>): boolean {
-  return servesMethod(reply, "mcode/session/steer");
+  return servesExtensionMethod(reply, "mcode/session/steer");
 }
 
 /** The shape of an ACP model option value: `m:<provider>:<model>:<variant>`. */
@@ -369,6 +296,13 @@ const OPTION_VALUE = /^m:[^:]*:[^:]+:(?:u|v:.*)$/;
  * A model id is `provider/model` or `provider/model#variant`, and it travels as a compact
  * record: `m:<provider>:<model>:<variant>`. The variant is `u` for "none selected" and
  * `v:<variant>` when one is named.
+ *
+ * The agent refuses a value it does not advertise: the options it offers are read from the
+ * session, and a value outside them is "Model selection is not advertised". So the value is
+ * matched against what the session advertised, and the advertised one that fits the id wins.
+ *
+ * A value that is already an option value is the agent's own naming of a model (the model a
+ * session ran): it is taken as it is.
  */
 export function mcodeModelOptionValue(
   modelId: string,
@@ -386,7 +320,13 @@ export function mcodeModelOptionValue(
   if (advertised !== undefined && advertised.length > 0) {
     const exact = advertised.find((option) => option.value === wanted);
     if (exact !== undefined) return exact.value;
+    // A variant that was named is the variant that is asked for: another one is another model's
+    // behaviour, so it is left to the agent to refuse.
     if (suffix !== "u") return wanted;
+    // The agent offers the same model, of the provider that was named, with other variants. A
+    // variant that is empty (`v:`) means "no thinking", and some models — MiniMax-M3.1-Flash
+    // among them — refuse it with an internal error, so a named variant is preferred over an
+    // empty one.
     const sameModel = advertised.filter((option) => {
       const parts = option.value.split(":");
       return (
@@ -422,31 +362,149 @@ function currentModelOf(configOptions: unknown): ModelName | undefined {
 }
 
 // ---------------------------------------------------------------------------
-// The wire
+// The wire & dialect contract
 // ---------------------------------------------------------------------------
 
+/** Normalized update marks supplied by the dialect (upstream or fork). */
+export interface MinimaxUpdateMarks {
+  readonly informational: boolean;
+  readonly permission?: PermissionMark;
+  readonly compactionStage?: "preparing" | "installed" | "failed";
+  readonly subscription?: {
+    readonly status: "waiting" | "recovered" | "exhausted" | "cancelled";
+    readonly nextRetryAtMs?: number;
+  };
+}
+
+/** Resolved child launch parameters produced by the dialect. */
+export interface MinimaxLaunchSpec {
+  readonly program: string;
+  readonly args: string[];
+  readonly env: Record<string, string>;
+  readonly niwaOnly: boolean;
+  readonly ptc: boolean;
+}
+
+/** Runtime helpers exposed to dialect hooks inside `createMinimaxAcpControl`. */
+export interface MinimaxDialectHelpers {
+  readonly turnTimeoutMs: number;
+  readonly cancelGraceMs: number;
+  readonly request: (
+    session: MinimaxAcpSession,
+    method: string,
+    params: Record<string, unknown>,
+    label: string,
+  ) => Promise<Record<string, unknown>>;
+  readonly unavailable: (ability: string, detail: string) => Unavailable;
+  readonly sleep: (ms: number) => Promise<void>;
+}
+
+/** Dialect hooks separating published `mcode` from the `ncode` fork. */
+export interface MinimaxAcpDialect {
+  readonly protocol: ProtocolName;
+  readonly defaultBinary: string;
+  readonly harnessLabel: string;
+  readonly artifactLabel: string;
+  readonly stopMarkedAlways: boolean;
+  readonly turnIdMetaKey?: string;
+  readonly checkTools: (
+    harnessId: HarnessId,
+    ability: string,
+    visible: VisibleActions | undefined,
+    tools?: ToolsMode,
+  ) => void;
+  readonly prepareLaunch: (
+    harnessId: HarnessId,
+    ability: "start" | "resume",
+    binary: string,
+    plan: Pick<StartOptions, "env" | "box" | "tools" | "systemAppend" | "blocks">,
+    nativeId?: string,
+  ) => MinimaxLaunchSpec;
+  readonly verifyInitialize: (
+    harnessId: HarnessId,
+    binary: string,
+    ability: "start" | "resume",
+    initialized: Record<string, unknown>,
+    session: MinimaxAcpSession,
+    tools: ToolsMode | undefined,
+    requireIdle: boolean,
+    helpers: MinimaxDialectHelpers,
+  ) => void;
+  readonly sessionOpenMeta?: (
+    permissionMode: McodePermissionMode,
+    tools: ToolsMode | undefined,
+  ) => Record<string, unknown> | undefined;
+  readonly mapSessionOpenError?: (error: unknown, method: string) => unknown;
+  readonly afterSessionNamed?: (
+    harnessId: HarnessId,
+    session: MinimaxAcpSession,
+    initialized: Record<string, unknown>,
+    existing: string | undefined,
+    tools: ToolsMode | undefined,
+    requireIdle: boolean,
+    helpers: MinimaxDialectHelpers,
+  ) => Promise<void>;
+  readonly afterHandshake?: (
+    harnessId: HarnessId,
+    ability: "start" | "resume",
+    session: MinimaxAcpSession,
+    tools: ToolsMode | undefined,
+    servers: readonly McpServerSpec[] | undefined,
+    requireIdle: boolean,
+    helpers: MinimaxDialectHelpers,
+  ) => Promise<void>;
+  readonly checkLiveResume?: (
+    harnessId: HarnessId,
+    session: MinimaxAcpSession,
+    resumeOptions: ResumeOptions | undefined,
+  ) => void;
+  readonly resolveColdResumeTools?: (
+    harnessId: HarnessId,
+    nativeId: string,
+    resumeOptions: ResumeOptions | undefined,
+  ) => ToolsMode | undefined;
+  readonly rememberStart?: (nativeId: string, session: MinimaxAcpSession) => void;
+  readonly clearRemembered?: () => void;
+  readonly updateMarks: (update: Acp.SessionUpdate) => MinimaxUpdateMarks;
+  readonly handlePromptError?: (
+    session: MinimaxAcpSession,
+    outcome: Extract<RpcOutcome, { readonly ok: false }>,
+  ) => boolean;
+  readonly classifyRpcError?: (data: unknown) => TurnFailure | undefined;
+  readonly isSteerNotTaken?: (code: number | undefined, data: unknown) => boolean;
+}
+
+/** The people waiting for a turn to settle. */
 interface TurnWaiters {
   readonly resolve: (result: TurnResult) => void;
   readonly reject: (error: Error) => void;
 }
 
-interface TurnResult {
+/** The result of a turn. */
+export interface TurnResult {
   readonly stopReason: string;
   readonly text: string;
   readonly chunks: number;
+  readonly messages: number;
   readonly usage?: McodePromptUsage;
   readonly turn?: McodeTurnMeta;
 }
 
+/** A message that waits behind the running turn. */
 interface QueuedMessage {
   readonly text: string;
   readonly attachments?: readonly Record<string, unknown>[];
+  /** The turn this message will run as: the receipt named it. */
   readonly turn: number;
+  /** A question waits for the answer of its turn; a plain message does not. */
   readonly ask?: TurnWaiters;
+  readonly structured?: boolean;
 }
 
-const STOP_TURN = "end_turn";
+/** The stop reason that means the agent finished its turn. */
+export const STOP_TURN = "end_turn";
 
+/** Whether a value is a JSON object. */
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -455,49 +513,119 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 // One session
 // ---------------------------------------------------------------------------
 
-class AcpSession {
+/** One ACP session: the child, the session id and the turn accounting. */
+export class MinimaxAcpSession {
+  /** The last turn number handed out; a receipt names the number its turn will run as. */
   turn = 0;
+  /** The turn that is running, when one is. */
   current = 0;
+  /** Whether a turn is running. */
   running = false;
+  /**
+   * Whether the agent said, in its initialize reply, that it serves `mcode/session/steer`: the
+   * request that lands a message in the turn that is running.
+   */
   steerable = false;
+  /**
+   * Whether the agent serves `mcode/session/turn_status`: the read of the turn a session has
+   * active, whichever client started it.
+   */
+  statusable = false;
+  /** The extension methods advertised by the agent in its `initialize` reply. */
   advertisedMethods: ReadonlySet<string> = new Set();
+  nativeTurnId: string | undefined;
+  recoveringNativeTurn = false;
+  subscriptionExhausted = false;
+  subscriptionRetryAfterMs: number | undefined;
   private lastModel: ModelName | undefined;
   private readonly toolNames = new Map<string, string>();
+  recoverDetached: ((turn: number, nativeTurnId: string) => void) | undefined;
+  /** Whether the child is gone. */
   ended = false;
+  /** Whether a stop was asked for: no more writes. */
   stopping = false;
+  /** The native session id, once the agent has named it. */
   nativeId = "";
-  /** What marks the MCP servers this agent was given so a stop can reap them. */
+  /**
+   * What marks the MCP servers this agent was given.
+   *
+   * mcode does not start them itself: a long-lived daemon does, in a process group of its own,
+   * so neither the agent's group nor its children reach them. The mark is in their environment,
+   * and a stop finds them by it.
+   */
   readonly mark = randomUUID();
+  /**
+   * Why the session takes no new work, while the agent holds a turn it did not let go of after its
+   * cancel and its grace: what is sent meanwhile would wait behind a turn that may never end.
+   */
+  held: string | undefined;
+  /** The last line written to the child, settled when its input has taken it or failed it. */
   get accepted(): Promise<void> {
     return this.wire.lastWrite;
   }
+  /** The text of the turn that is running. */
   private text = "";
+  structured = false;
   private chunks = 0;
+  private readonly messages = new Set<string>();
+  private lastMessageId: string | undefined;
+  /** The messages written while a turn ran; each becomes its turn when the previous one ends. */
   readonly queued: QueuedMessage[] = [];
+  /** Where this session's reverse requests go, when it has been given a place for them. */
   reverse: ReverseHandler | undefined;
+  /** The requests of the agent that wait for an answer, by the id the agent gave them. */
   private readonly asking = new Map<AbortController, string>();
 
   readonly hub = new LifeEventHub();
+  /** The stdio ACP wire to the agent: set as soon as the child is spawned, before anything is written. */
   wire!: StdioAcpWire;
+  /** The connection to the agent, backed by `wire`. */
   get client(): AcpClient {
     return this.wire.client;
   }
+  /** Who is waiting for the running turn to settle. */
   turnWaiters: TurnWaiters | undefined;
+  /** Who is waiting for no turn to be running. */
   private readonly idleWaiters: Array<() => void> = [];
+
+  /**
+   * Why the running turn is over its time, once it is: the turn was cancelled, and it ends as a
+   * failure when the agent answers the cancelled prompt.
+   */
   overdue: Error | undefined;
+
+  /**
+   * Who follows a turn the agent did not let go of in time, when the agent can say when it is
+   * over (`turn_status`). Unset, such a turn fails at the end of the grace and what waits goes out.
+   */
+  follow: ((turn: number, cancelledAt: number) => void) | undefined;
+
+  /** The built-in tool names the session was started with (`_meta["minimax-code/toolPolicy"]`); the fork's alone. */
+  toolAllow: readonly string[] | undefined;
+  /**
+   * Whether stop goes looking for the MCP servers the agent was given: only when it was given
+   * some on Ncode, or always on upstream mcode.
+   */
+  hasMarkedServers = false;
 
   constructor(
     readonly child: AgentProcess,
     readonly cwd: string,
+    readonly niwaOnly: boolean,
+    readonly ptc: boolean,
     readonly turnTimeoutMs: number,
+    /** How long a cancelled turn may take to answer before it is given up on. */
     readonly cancelGraceMs: number,
+    private readonly dialect: MinimaxAcpDialect,
   ) {}
 
+  /** The agent named the session. */
   named(nativeId: string): void {
     if (this.nativeId !== "") return;
     this.nativeId = nativeId;
   }
 
+  /** Drop what waits behind the running turn; a question that waited is told why. */
   dropQueue(reason: string): void {
     for (const message of this.queued.splice(0)) {
       message.ask?.reject(new Error(reason));
@@ -509,12 +637,14 @@ class AcpSession {
     this.hub.emit(event);
   }
 
+  /** A request of the agent begins to wait: the signal is aborted when the agent stops waiting for it. */
   startAsking(requestId: string): { readonly signal: AbortSignal; readonly done: () => void } {
     const controller = new AbortController();
     this.asking.set(controller, requestId);
     return { signal: controller.signal, done: () => this.asking.delete(controller) };
   }
 
+  /** The agent no longer waits for one request, or for any of them. */
   cancelAsking(requestId?: string): void {
     for (const [controller, asked] of [...this.asking]) {
       if (requestId !== undefined && asked !== requestId) continue;
@@ -523,23 +653,43 @@ class AcpSession {
     }
   }
 
+  /** Hand out the number of the next turn. */
   reserveTurn(): number {
     this.turn += 1;
     return this.turn;
   }
 
-  appendText(text: string): void {
+  /** A message ID identifies a group of append-only deltas. */
+  appendText(text: string, messageId?: string | null): void {
     if (!this.running) return;
     if (text.length > 0) this.chunks += 1;
+    if (this.structured) {
+      const id = messageId || undefined;
+      if (id !== this.lastMessageId) {
+        // An interleaved chunk from an earlier message cannot replace the latest.
+        if (id !== undefined && this.messages.has(id)) return;
+        if (id !== undefined) this.messages.add(id);
+        this.lastMessageId = id;
+        this.text = "";
+      }
+    }
     this.text += text;
   }
 
+  /** A tool invocation means the preceding message was intermediate. */
+  awaitAnswerAfterTool(): void {
+    this.lastMessageId = undefined;
+    this.text = "";
+  }
+
+  /** Emit `{ kind: "model" }` once per distinct model value reported by the agent. */
   reportModel(model: ModelName | undefined): void {
     if (model === undefined || model === this.lastModel) return;
     this.lastModel = model;
     this.emit({ kind: "model", model });
   }
 
+  /** Remember a tool call's name for subsequent `tool_call_update` activity events. */
   noteToolCall(toolCallId: string, title: string | null | undefined, terminal: boolean): string | undefined {
     const clean = typeof title === "string" && title.trim() !== "" ? title.trim() : undefined;
     const name = clean ?? this.toolNames.get(toolCallId);
@@ -551,16 +701,24 @@ class AcpSession {
     return name;
   }
 
-  beginTurn(turn: number): void {
+  beginTurn(turn: number, structured = false): void {
     this.current = turn;
+    this.nativeTurnId = this.recoverDetached ? randomUUID() : undefined;
+    this.recoveringNativeTurn = false;
+    this.subscriptionExhausted = false;
+    this.subscriptionRetryAfterMs = undefined;
     this.toolNames.clear();
     this.running = true;
     this.overdue = undefined;
     this.text = "";
+    this.structured = structured;
     this.chunks = 0;
+    this.messages.clear();
+    this.lastMessageId = undefined;
     this.emit({ kind: "turn-started", turn, at: Date.now() });
   }
 
+  /** Resolves when no turn is running. */
   whenIdle(): Promise<void> {
     if (!this.running) return Promise.resolve();
     return new Promise<void>((resolve) => {
@@ -568,13 +726,29 @@ class AcpSession {
     });
   }
 
+  /** Prefer the subscription-exhausted rate-limit mark when the turn later fails. */
+  resolveFailure(fallback: TurnFailure): TurnFailure {
+    return this.subscriptionExhausted
+      ? turnFailure("rate-limit", {
+          code: "subscription_exhausted",
+          ...(this.subscriptionRetryAfterMs === undefined ? {} : { retryAfterMs: this.subscriptionRetryAfterMs }),
+        })
+      : fallback;
+  }
+
+  /** The turn is over, however it ended: say how, and release those who wait for the idle. */
   private settle(
     outcome: TurnOutcome,
     details: { answer?: string; diagnostic?: string; failure?: TurnFailure; usage?: TurnUsage },
+    held?: string,
   ): void {
     this.running = false;
-    const failure = outcome === "failed" ? (details.failure ?? turnFailure("harness")) : undefined;
+    this.held = held;
+    const failure = outcome === "failed" ? (details.failure ?? this.resolveFailure(turnFailure("harness"))) : undefined;
+    this.subscriptionExhausted = false;
+    this.subscriptionRetryAfterMs = undefined;
     this.toolNames.clear();
+    // The turn is over: nothing it asked is waited for any more.
     this.cancelAsking();
     const { failure: _ignored, ...rest } = details;
     this.emit({
@@ -588,19 +762,22 @@ class AcpSession {
     for (const waiter of this.idleWaiters.splice(0)) waiter();
   }
 
+  /** The agent answered the prompt: the turn ended. */
   endTurn(result: TurnResult): void {
     const usage = mcodeTurnUsage(result.usage, result.turn, this.lastModel);
+    // Only an answer that says the turn ended of itself completed it; a cancel, a refusal or a limit did not.
     if (result.stopReason === STOP_TURN) {
       this.settle("completed", {
-        answer: result.text,
+        ...(this.structured ? {} : { answer: result.text }),
         ...(usage === undefined ? {} : { usage }),
       });
     } else {
       this.settle("failed", {
-        diagnostic: result.stopReason === "unknown"
-          ? "ACP returned no recognized stop reason"
-          : `ACP stopped the turn: ${result.stopReason}`,
-        failure: acpStopFailure(result.stopReason),
+        diagnostic:
+          result.stopReason === "unknown"
+            ? "ACP returned no recognized stop reason"
+            : `ACP stopped the turn: ${result.stopReason}`,
+        failure: this.resolveFailure(acpStopFailure(result.stopReason)),
         ...(usage === undefined ? {} : { usage }),
       });
     }
@@ -610,31 +787,39 @@ class AcpSession {
     this.drain();
   }
 
+  /**
+   * The turn did not end with an answer: the agent refused the prompt, or it ran out of time. It
+   * failed, unless nobody can tell what became of it.
+   */
   failTurn(
     reason: Error,
     diagnostic: string,
     outcome: TurnOutcome = "failed",
+    held?: string,
     failure?: TurnFailure,
   ): void {
     this.emit({ kind: "activity", at: Date.now(), detail: `the turn failed: ${reason.message}` });
-    this.settle(outcome, { diagnostic, ...(failure === undefined ? {} : { failure }) });
+    if (held !== undefined) this.dropQueue(held);
+    this.settle(outcome, { diagnostic, ...(failure === undefined ? {} : { failure }) }, held);
     const waiters = this.turnWaiters;
     this.turnWaiters = undefined;
     waiters?.reject(reason);
     this.drain();
   }
 
+  /** A message that waited becomes the next turn. */
   private drain(): void {
-    if (this.ended || this.stopping) return;
+    if (this.ended || this.stopping || this.held !== undefined) return;
     const next = this.queued.shift();
     if (next === undefined) return;
-    this.beginTurn(next.turn);
+    this.beginTurn(next.turn, next.structured);
     const settled = this.awaitTurn();
     if (next.ask === undefined) settled.catch(() => undefined);
     else settled.then(next.ask.resolve, next.ask.reject);
     this.sendPrompt(next.text, next.attachments);
   }
 
+  /** The child is gone: everyone waiting is released, the watchers are told to finish. */
   end(failure: string | undefined): void {
     if (this.ended) return;
     this.ended = true;
@@ -651,6 +836,7 @@ class AcpSession {
     this.hub.close();
   }
 
+  /** Register the waiter for the turn that is about to run. */
   awaitTurn(): Promise<TurnResult> {
     if (this.ended) return Promise.reject(new Error("the mcode process is gone"));
     return new Promise<TurnResult>((resolve, reject) => {
@@ -659,12 +845,21 @@ class AcpSession {
         if (this.turnWaiters !== waiters) return;
         const overdue = new Error("the turn did not end in time");
         this.overdue = overdue;
+        const cancelledAt = Date.now();
         this.notify("session/cancel", { sessionId: this.nativeId });
+        // A cancelled turn is answered with cancelled to what it still asks, as ACP wants.
         this.cancelAsking();
         this.emit({ kind: "activity", at: Date.now(), detail: "the turn did not end in time: it was cancelled" });
         grace = setTimeout(() => {
           if (this.turnWaiters !== waiters) return;
-          this.failTurn(overdue, "The turn timed out", "failed", turnFailure("harness", { code: "timeout" }));
+          if (this.follow !== undefined) {
+            this.turnWaiters = undefined;
+            waiters.reject(overdue);
+            this.emit({ kind: "activity", at: Date.now(), detail: "the cancelled turn was not let go: it is followed" });
+            this.follow(this.current, cancelledAt);
+            return;
+          }
+          this.failTurn(overdue, "The turn timed out", "failed", undefined, turnFailure("harness", { code: "timeout" }));
         }, this.cancelGraceMs);
       }, this.turnTimeoutMs);
       const waiters: TurnWaiters = {
@@ -683,24 +878,34 @@ class AcpSession {
     });
   }
 
+  /** Send a notification; a child that is stopping or gone is not written to. */
   notify(method: string, params: Record<string, unknown>): void {
     this.client.notify(method, params);
   }
 
+  /** Send one `session/prompt` for the running turn. */
   sendPrompt(
     text: string,
     attachments?: readonly Record<string, unknown>[],
   ): { readonly dispatch: Dispatch; readonly error: string } | undefined {
     const turn = this.current;
     let failed: { readonly dispatch: Dispatch; readonly error: string } | undefined;
+    const turnIdMetaKey = this.dialect.turnIdMetaKey;
     this.client.send(
       "session/prompt",
       {
         sessionId: this.nativeId,
         prompt: buildPromptBlocks(text, attachments),
+        ...(this.nativeTurnId === undefined || turnIdMetaKey === undefined
+          ? {}
+          : { _meta: { [turnIdMetaKey]: this.nativeTurnId } }),
       },
       (outcome) => {
-        if (!outcome.ok && (outcome.dispatch === "unsent" || (outcome.dispatch === "uncertain" && outcome.code === undefined && outcome.timedOut === undefined))) {
+        if (
+          !outcome.ok &&
+          (outcome.dispatch === "unsent" ||
+            (outcome.dispatch === "uncertain" && outcome.code === undefined && outcome.timedOut === undefined))
+        ) {
           failed = { dispatch: outcome.dispatch, error: outcome.error };
         }
         this.promptAnswered(turn, outcome);
@@ -710,20 +915,32 @@ class AcpSession {
     return failed;
   }
 
+  /** The answer to the prompt of `turn`. */
   promptAnswered(turn: number, outcome: RpcOutcome): void {
     if (turn !== this.current || !this.running) return;
     if (!outcome.ok) {
-      const reason = outcome.code === undefined
-        ? new Error(outcome.error)
-        : new AgentRefusal(outcome.error, outcome.code, outcome.dispatch, outcome.data);
-      const diagnostic = outcome.code !== undefined
-        ? `ACP rejected the prompt (RPC code ${outcome.code})`
-        : outcome.timedOut ? "ACP did not answer the prompt in time" : "ACP could not deliver the prompt";
-      this.failTurn(reason, diagnostic, "failed", acpRpcFailure(outcome));
+      if (this.dialect.handlePromptError?.(this, outcome) === true) return;
+      // Generic RPC error text can include provider payloads. Keep only the protocol code in the journal.
+      const reason =
+        outcome.code === undefined
+          ? new Error(outcome.error)
+          : new AgentRefusal(outcome.error, outcome.code, outcome.dispatch, outcome.data);
+      const diagnostic =
+        outcome.code !== undefined
+          ? `ACP rejected the prompt (RPC code ${outcome.code})`
+          : outcome.timedOut
+            ? "ACP did not answer the prompt in time"
+            : "ACP could not deliver the prompt";
+      const rpcFailure = this.dialect.classifyRpcError?.(outcome.data) ?? acpRpcFailure(outcome);
+      const failure =
+        outcome.code === ACP_AUTH_REQUIRED || rpcFailure.kind === "auth"
+          ? rpcFailure
+          : this.resolveFailure(rpcFailure);
+      this.failTurn(reason, diagnostic, "failed", undefined, failure);
       return;
     }
     if (this.overdue !== undefined) {
-      this.failTurn(this.overdue, "The turn timed out", "failed", turnFailure("harness", { code: "timeout" }));
+      this.failTurn(this.overdue, "The turn timed out", "failed", undefined, turnFailure("harness", { code: "timeout" }));
       return;
     }
     const parsed = parseMcodePromptResponse(outcome.result);
@@ -731,6 +948,7 @@ class AcpSession {
       stopReason: parsed.stopReason,
       text: this.text,
       chunks: this.chunks,
+      messages: this.messages.size,
       ...(parsed.usage === undefined ? {} : { usage: parsed.usage }),
       ...(parsed.turn === undefined ? {} : { turn: parsed.turn }),
     });
@@ -738,11 +956,29 @@ class AcpSession {
 }
 
 // ---------------------------------------------------------------------------
-// The control side
+// The shared control factory
 // ---------------------------------------------------------------------------
 
-export function mcodeControl(options: McodeControlOptions): McodeSessionControl {
-  const binary = options.binary ?? DEFAULT_BINARY;
+/** Internal handle returned alongside `McodeSessionControl` so `ncodeControl` can add fork-only methods. */
+export interface MinimaxControlInternals {
+  readonly control: McodeSessionControl;
+  readonly harnessId: HarnessId;
+  readonly sessionOf: (id: SessionId, ability: string) => MinimaxAcpSession;
+  readonly request: (
+    session: MinimaxAcpSession,
+    method: string,
+    params: Record<string, unknown>,
+    label: string,
+  ) => Promise<Record<string, unknown>>;
+  readonly unavailable: (ability: string, detail: string) => Unavailable;
+  readonly attachIdle: (id: SessionId, plan: Omit<ResumeOptions, "prompt">) => Promise<void>;
+}
+
+export function createMinimaxAcpControl(
+  options: McodeControlOptions,
+  dialect: MinimaxAcpDialect,
+): MinimaxControlInternals {
+  const binary = options.binary ?? dialect.defaultBinary;
   const permissions = options.permissions ?? "allow";
   const callTimeoutMs = options.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
   const cancelGraceMs = options.cancelGraceMs ?? callTimeoutMs;
@@ -752,31 +988,13 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
   const defaultEffort = options.effort;
   const harnessId = HarnessIdSchema.parse(options.harness);
 
-  const sessions = new Map<string, AcpSession>();
-  const owned = new Set<AcpSession>();
-  const launching = new Set<Promise<AcpSession>>();
+  /** The sessions reachable by id. */
+  const sessions = new Map<string, MinimaxAcpSession>();
+  /** Every child this side started and has not seen close, so none can be forgotten. */
+  const owned = new Set<MinimaxAcpSession>();
+  /** The processes being started: not owned yet, so a dispose waits for them. */
+  const launching = new Set<Promise<MinimaxAcpSession>>();
   let disposed = false;
-
-  /** Upstream mcode refuses every per-tool policy. */
-  function checkTools(ability: string, visible: VisibleActions | undefined, tools?: ToolsMode): void {
-    if (tools !== undefined && tools !== "all") {
-      throw new Unsupported(
-        harnessId,
-        "control",
-        ability,
-        `${describeToolsMode(tools)}: mcode's ACP takes no tool flag, and its --permission policy belongs to \`mcode exec\``,
-      );
-    }
-    const disabled = visible?.disabledTools ?? [];
-    if (disabled.length > 0) {
-      throw new Unsupported(
-        harnessId,
-        "control",
-        ability,
-        `mcode cannot switch off its tools (${disabled.map((tool) => `"${tool}"`).join(", ")})`,
-      );
-    }
-  }
 
   function unavailable(ability: string, detail: string): Unavailable {
     return new Unavailable(harnessId, "control", ability, detail);
@@ -796,45 +1014,56 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
         continue;
       }
       if ("path" in source) {
-        const { bytes, mime } = await readBoundedImageFile(harnessId, ability, source.path);
-        blocks.push({ type: "image", data: bytes.toString("base64"), mimeType: mime });
+        const { base64, mime } = await readBoundedImageFile(harnessId, ability, source.path);
+        blocks.push({ type: "image", data: base64, mimeType: mime });
         continue;
       }
-      throw new Unsupported(harnessId, "control", ability, "artifact attachment sources are not supported directly by MiniMax Code");
+      throw new Unsupported(
+        harnessId,
+        "control",
+        ability,
+        `artifact attachment sources are not supported directly by ${dialect.artifactLabel}`,
+      );
     }
     return blocks;
   }
 
   function refusal(ability: string, error: unknown): Error {
+    if (error instanceof NotSent) return error;
     if (error instanceof Unavailable) return error;
     return unavailable(ability, error instanceof Error ? error.message : String(error));
   }
 
   // -- the wire -------------------------------------------------------------
 
-  function handleGarbage(session: AcpSession, line: string): void {
+  function handleGarbage(session: MinimaxAcpSession, line: string): void {
     session.emit({
       kind: "activity",
       at: Date.now(),
-      detail: `a line of the agent's output could not be read: ${line.slice(0, 200)}`,
+      detail:
+        session.running && session.structured
+          ? "an ACP frame could not be read"
+          : `a line of the agent's output could not be read: ${line.slice(0, 200)}`,
     });
   }
 
-  const protocol = MCODE_ACP_PROTOCOL;
+  const protocol = dialect.protocol;
 
-  function emitUnknown(session: AcpSession, unknown: UnknownVariant): void {
-    for (const sign of unknownVariantSigns(Date.now(), unknown.protocol, unknown.variant, unknown.raw)) session.emit(sign);
+  function emitUnknown(session: MinimaxAcpSession, unknown: UnknownVariant): void {
+    for (const sign of unknownVariantSigns(Date.now(), unknown.protocol, unknown.variant, unknown.raw)) {
+      session.emit(sign);
+    }
   }
 
-  function refuse(session: AcpSession, requestId: RequestId, method: string): void {
+  function refuse(session: MinimaxAcpSession, requestId: RequestId, method: string): void {
     session.client.refuse(requestId, -32601, `niwa does not serve ${method}`);
   }
 
-  function refuseParams(session: AcpSession, requestId: RequestId, method: string, invalid: string): void {
+  function refuseParams(session: MinimaxAcpSession, requestId: RequestId, method: string, invalid: string): void {
     session.client.refuse(requestId, -32602, `invalid params of ${method}: ${invalid}`);
   }
 
-  function answerRequest(session: AcpSession, requestId: RequestId, message: AgentRequest): void {
+  function answerRequest(session: MinimaxAcpSession, requestId: RequestId, message: AgentRequest): void {
     const read = readVariant(McodeAgentRequest, message, protocol, acpVariant);
     if (!read.ok) {
       emitUnknown(session, read.unknown);
@@ -865,14 +1094,18 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
         refuse(session, requestId, asked.method);
         return;
       default:
-        assertNever(asked, "mcode ACP request");
+        assertNever(asked, `${dialect.harnessLabel} ACP request`);
     }
   }
 
-  function handleNotification(session: AcpSession, message: AgentNotification): void {
+  function handleNotification(session: MinimaxAcpSession, message: AgentNotification): void {
     const read = readVariant(McodeAgentNotification, message, protocol, acpVariant);
     if (!read.ok) {
-      emitUnknown(session, read.unknown);
+      if (session.running && session.structured && message.method === "session/update") {
+        session.emit({ kind: "activity", at: Date.now(), detail: "an ACP session update could not be decoded" });
+      } else {
+        emitUnknown(session, read.unknown);
+      }
       return;
     }
     const notification = read.value;
@@ -880,7 +1113,9 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     switch (notification.method) {
       case "session/update": {
         if (session.nativeId !== "" && notification.params.sessionId !== session.nativeId) return;
-        handleUpdate(session, notification.params.update, at);
+        const update = notification.params.update;
+        const marks = dialect.updateMarks(update);
+        handleUpdate(session, update, marks, at);
         return;
       }
       case "$/cancel_request": {
@@ -897,29 +1132,47 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
         session.emit({ kind: "activity", at, detail: notification.method });
         return;
       default:
-        assertNever(notification, "mcode ACP notification");
+        assertNever(notification, `${dialect.harnessLabel} ACP notification`);
     }
   }
 
-  function handleUpdate(session: AcpSession, update: Acp.SessionUpdate, at: number): void {
+  function handleUpdate(
+    session: MinimaxAcpSession,
+    update: Acp.SessionUpdate,
+    marks: MinimaxUpdateMarks,
+    at: number,
+  ): void {
+    if (marks.subscription !== undefined) {
+      if (marks.subscription.status === "exhausted") {
+        session.subscriptionExhausted = true;
+        session.subscriptionRetryAfterMs =
+          marks.subscription.nextRetryAtMs !== undefined && Number.isFinite(marks.subscription.nextRetryAtMs)
+            ? Math.max(0, Math.round(marks.subscription.nextRetryAtMs - at))
+            : undefined;
+      } else if (marks.subscription.status === "recovered") {
+        session.subscriptionExhausted = false;
+        session.subscriptionRetryAfterMs = undefined;
+      }
+    }
     switch (update.sessionUpdate) {
-      case "agent_message_chunk": {
-        const info = informationalMetaOf(update);
-        if (info !== undefined) {
-          if (info.compactionStage === "installed") {
+      case "agent_message_chunk":
+        if (marks.informational) {
+          if (marks.compactionStage === "installed") {
             session.emit({ kind: "compacted", at });
           }
           session.emit({ kind: "activity", at, detail: "informational" });
           return;
         }
         if (update.content.type === "text") {
-          session.appendText(update.content.text);
+          session.appendText(update.content.text, update.messageId);
         }
         session.emit({ kind: "activity", at, detail: "text" });
         return;
-      }
       case "tool_call":
       case "tool_call_update": {
+        if (update.sessionUpdate === "tool_call" && session.running && session.structured) {
+          session.awaitAnswerAfterTool();
+        }
         const terminal = update.status === "completed" || update.status === "failed";
         const tool = session.noteToolCall(update.toolCallId, update.title, terminal);
         session.emit({
@@ -927,14 +1180,20 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
           at,
           detail: update.sessionUpdate,
           ...(tool === undefined ? {} : { tool }),
+          ...(marks.permission === undefined ? {} : { permission: marks.permission }),
         });
         return;
       }
+      case "agent_thought_chunk":
+        if (session.structured && update.messageId) {
+          session.appendText("", update.messageId);
+        }
+        session.emit({ kind: "activity", at, detail: update.sessionUpdate });
+        return;
       case "config_option_update":
         session.reportModel(currentModelOf(update.configOptions));
         session.emit({ kind: "activity", at, detail: update.sessionUpdate });
         return;
-      case "agent_thought_chunk":
       case "user_message_chunk":
       case "plan":
       case "plan_update":
@@ -951,20 +1210,26 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
   }
 
   async function answerPermission(
-    session: AcpSession,
+    session: MinimaxAcpSession,
     requestId: RequestId,
     asked: Acp.RequestPermissionRequest,
     params: Record<string, unknown> | undefined,
   ): Promise<void> {
     if (session.reverse !== undefined) {
       const ask = permissionAsk(params);
-      const [answer] = (await reverseAnswer(session, session.reverse, requestId, [ask.question], "session/request_permission", params)) ?? [];
+      const [answer] =
+        (await reverseAnswer(session, session.reverse, requestId, [ask.question], "session/request_permission", params)) ??
+        [];
       replyTo(session, requestId, { outcome: answer === undefined ? { outcome: "cancelled" } : ask.outcomeOf(answer) });
       return;
     }
 
     if (isQuestionnaire(params)) {
-      session.emit({ kind: "activity", at: Date.now(), detail: "a question was left unanswered: the session has nowhere to ask it" });
+      session.emit({
+        kind: "activity",
+        at: Date.now(),
+        detail: "a question was left unanswered: the session has nowhere to ask it",
+      });
       replyTo(session, requestId, { outcome: { outcome: "cancelled" } });
       return;
     }
@@ -988,7 +1253,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
   }
 
   async function answerElicitation(
-    session: AcpSession,
+    session: MinimaxAcpSession,
     requestId: RequestId,
     params: Record<string, unknown> | undefined,
     handler: ReverseHandler,
@@ -998,7 +1263,14 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       session.client.refuse(requestId, -32602, "the questionnaire is not a form niwa can ask");
       return;
     }
-    const answers = await reverseAnswer(session, handler, requestId, steps.map((step) => step.question), "elicitation/create", params);
+    const answers = await reverseAnswer(
+      session,
+      handler,
+      requestId,
+      steps.map((step) => step.question),
+      "elicitation/create",
+      params,
+    );
     const content: Record<string, string | string[]> = {};
     for (const [index, step] of steps.entries()) {
       const answer = answers?.[index];
@@ -1013,7 +1285,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
   }
 
   async function reverseAnswer(
-    session: AcpSession,
+    session: MinimaxAcpSession,
     handler: ReverseHandler,
     requestId: RequestId,
     questions: readonly Question[],
@@ -1041,18 +1313,23 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     }
   }
 
-  function replyTo(session: AcpSession, requestId: RequestId, result: Record<string, unknown>): void {
+  function replyTo(session: MinimaxAcpSession, requestId: RequestId, result: Record<string, unknown>): void {
     session.client.reply(requestId, result);
   }
 
   // -- the child ------------------------------------------------------------
 
-  function forget(session: AcpSession): void {
+  function forget(session: MinimaxAcpSession): void {
     if (sessions.get(session.nativeId) === session) sessions.delete(session.nativeId);
   }
 
-  async function startProcess(cwd: string, plan: Pick<StartOptions, "env" | "box" | "systemAppend">): Promise<AcpSession> {
-    const launch = launchProcess(cwd, plan);
+  async function startProcess(
+    ability: "start" | "resume",
+    cwd: string,
+    plan: Pick<StartOptions, "env" | "box" | "tools" | "systemAppend" | "blocks">,
+    nativeId?: string,
+  ): Promise<MinimaxAcpSession> {
+    const launch = launchProcess(ability, cwd, plan, nativeId);
     launching.add(launch);
     try {
       return await launch;
@@ -1061,18 +1338,19 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     }
   }
 
-  async function launchProcess(cwd: string, plan: Pick<StartOptions, "env" | "box" | "systemAppend">): Promise<AcpSession> {
-    const args = ["acp"];
-    const env: Record<string, string> = { MCODE_DISABLE_TELEMETRY: "1", MCODE_SERVER_MODE: "off", ...plan.env };
-    if (plan.systemAppend !== undefined && plan.systemAppend.length > 0) {
-      args.push("--append-system-prompt", plan.systemAppend);
-    }
+  async function launchProcess(
+    ability: "start" | "resume",
+    cwd: string,
+    plan: Pick<StartOptions, "env" | "box" | "tools" | "systemAppend" | "blocks">,
+    nativeId?: string,
+  ): Promise<MinimaxAcpSession> {
+    const spec = dialect.prepareLaunch(harnessId, ability, binary, plan, nativeId);
     const child = await spawnAgent({
       harness: harnessId,
-      program: binary,
-      args,
+      program: spec.program,
+      args: spec.args,
       cwd,
-      env,
+      env: spec.env,
       detached: true,
       box: plan.box,
     });
@@ -1080,7 +1358,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       await stopProcessGroup(child, { graceMs: 0, killGraceMs: stopGraceMs });
       throw unavailable("start", "the control side is closed");
     }
-    const session = new AcpSession(child, cwd, turnTimeoutMs, cancelGraceMs);
+    const session = new MinimaxAcpSession(child, cwd, spec.niwaOnly, spec.ptc, turnTimeoutMs, cancelGraceMs, dialect);
     owned.add(session);
 
     // Keep swallowing late async EPIPE on stdin even after `wire.close()` detaches its listeners.
@@ -1106,9 +1384,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       signalProcessGroup(child, "SIGKILL");
       if (!session.stopping) void stopMarked(session.mark);
       const stderr = session.wire.stderr.text().trim();
-      session.end(
-        `${binary} exited with code ${String(code)}${stderr === "" ? "" : `: ${stderr}`}`,
-      );
+      session.end(`${binary} exited with code ${String(code)}${stderr === "" ? "" : `: ${stderr}`}`);
     });
     child.once("error", (error: Error) => {
       owned.delete(session);
@@ -1120,7 +1396,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
   }
 
   async function request(
-    session: AcpSession,
+    session: MinimaxAcpSession,
     method: string,
     params: Record<string, unknown>,
     label: string,
@@ -1133,14 +1409,25 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     throw new RequestFailed(outcome.error, outcome.dispatch);
   }
 
+  const dialectHelpers: MinimaxDialectHelpers = {
+    turnTimeoutMs,
+    cancelGraceMs,
+    request,
+    unavailable,
+    sleep,
+  };
+
   async function handshake(
-    session: AcpSession,
+    session: MinimaxAcpSession,
     model: string | undefined,
     effort: string | undefined,
     mode: SessionMode,
     existing: string | undefined,
     servers: readonly McpServerSpec[] | undefined,
+    tools?: ToolsMode,
+    requireIdle = false,
   ): Promise<string> {
+    const ability = existing === undefined ? "start" : "resume";
     const initialized = await request(
       session,
       "initialize",
@@ -1154,21 +1441,21 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       },
       "the initialize handshake",
     );
-    if (isForkReply(initialized)) {
-      throw unavailable(
-        existing === undefined ? "start" : "resume",
-        `${binary} answered as the fork, and this side speaks to the published build`,
-      );
-    }
     const initMeta = McodeInitializeMeta.safeParse(initialized["_meta"]);
     session.advertisedMethods = new Set(initMeta.success ? initMeta.data[EXTENSIONS_META].methods : []);
     session.steerable = servesSteer(initialized);
+    dialect.verifyInitialize(harnessId, binary, ability, initialized, session, tools, requireIdle, dialectHelpers);
 
     const permissionMode = PERMISSION_MODES[mode];
     const params: Record<string, unknown> = { cwd: session.cwd, mcpServers: mcpServersOf(servers, session.mark) };
+    session.hasMarkedServers = dialect.stopMarkedAlways || (servers?.length ?? 0) > 0;
     const method = existing === undefined ? "session/new" : "session/load";
     if (existing !== undefined) params["sessionId"] = existing;
-    const result = await request(session, method, params, method);
+    const openMeta = dialect.sessionOpenMeta?.(permissionMode, tools);
+    if (openMeta !== undefined) params["_meta"] = openMeta;
+    const result = await request(session, method, params, method).catch((error: unknown) => {
+      throw dialect.mapSessionOpenError ? dialect.mapSessionOpenError(error, method) : error;
+    });
     const reported = existing !== undefined ? existing : result["sessionId"];
     if (typeof reported !== "string" || reported === "") {
       throw new Error(`${method} did not return a session id`);
@@ -1177,6 +1464,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       throw new Error("the agent named another session than the one that was resumed");
     }
     session.named(reported);
+    await dialect.afterSessionNamed?.(harnessId, session, initialized, existing, tools, requireIdle, dialectHelpers);
 
     const settings: Array<{ configId: string; value: unknown }> = [];
     settings.push({ configId: "permissionMode", value: permissionMode });
@@ -1211,7 +1499,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     return prompt.sections.map((section) => section.text).join("\n\n");
   }
 
-  function sessionOf(id: SessionId, ability: string): AcpSession {
+  function sessionOf(id: SessionId, ability: string): MinimaxAcpSession {
     const session = sessions.get(id.native);
     if (session === undefined || session.ended || session.stopping) {
       throw unavailable(ability, `there is no running session "${id.native}"`);
@@ -1232,13 +1520,13 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
   }
 
   async function runTurn(
-    session: AcpSession,
+    session: MinimaxAcpSession,
     text: string,
     ability: string,
     attachments?: readonly Record<string, unknown>[],
   ): Promise<TurnResult> {
     if (session.running) throw unavailable(ability, "a turn is already running");
-    session.beginTurn(session.reserveTurn());
+    session.beginTurn(session.reserveTurn(), ability === "ask");
     const settled = session.awaitTurn();
     session.sendPrompt(text, attachments);
     try {
@@ -1249,7 +1537,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
   }
 
   async function queueTurn(
-    session: AcpSession,
+    session: MinimaxAcpSession,
     text: string,
     ability: string,
     attachments?: readonly Record<string, unknown>[],
@@ -1261,6 +1549,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
           ...(attachments === undefined || attachments.length === 0 ? {} : { attachments }),
           turn: session.reserveTurn(),
           ask: { resolve, reject },
+          structured: ability === "ask",
         });
       });
     } catch (error) {
@@ -1269,18 +1558,19 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
   }
 
   function turnOn(
-    session: AcpSession,
+    session: MinimaxAcpSession,
     text: string,
     ability: string,
     attachments?: readonly Record<string, unknown>[],
   ): Promise<TurnResult> {
+    if (session.held !== undefined) return Promise.reject(unavailable(ability, session.held));
     return session.running
       ? queueTurn(session, text, ability, attachments)
       : runTurn(session, text, ability, attachments);
   }
 
   async function deliver(
-    session: AcpSession,
+    session: MinimaxAcpSession,
     text: string,
     attachments?: readonly Record<string, unknown>[],
   ): Promise<DeliveryReceipt> {
@@ -1303,7 +1593,10 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     }
     let accepted: "taken" | "slow";
     try {
-      accepted = await Promise.race([session.accepted.then(() => "taken" as const), sleep(callTimeoutMs).then(() => "slow" as const)]);
+      accepted = await Promise.race([
+        session.accepted.then(() => "taken" as const),
+        sleep(callTimeoutMs).then(() => "slow" as const),
+      ]);
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
       if (session.running && session.current === turn) {
@@ -1311,13 +1604,18 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
           new Error(`the prompt could not be written: ${reason}`),
           "ACP could not write the prompt",
           "failed",
+          undefined,
           turnFailure("harness", { code: "transport" }),
         );
       }
       throw new InputNotSent(harnessId, "send", reason);
     }
     if (accepted === "slow") {
-      throw new InputPossiblySent(harnessId, "send", `the agent's input did not take the message within ${callTimeoutMs} ms; part of it may have been read`);
+      throw new InputPossiblySent(
+        harnessId,
+        "send",
+        `the agent's input did not take the message within ${callTimeoutMs} ms; part of it may have been read`,
+      );
     }
     return { status: "started", turn, at };
   }
@@ -1333,10 +1631,11 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     const attachments = await resolveImageAttachments("resume", resumeOptions?.prompt?.attachments);
     for (;;) {
       if (disposed) throw unavailable("resume", "the control side is closed");
-      checkTools("resume", resumeOptions?.visible, resumeOptions?.tools);
+      dialect.checkTools(harnessId, "resume", resumeOptions?.visible, resumeOptions?.tools);
       const session = sessions.get(id.native);
       const text = resumeOptions?.prompt === undefined ? "" : promptText(resumeOptions.prompt);
       if (session !== undefined && !session.ended && !session.stopping) {
+        dialect.checkLiveResume?.(harnessId, session, resumeOptions);
         if (resumeOptions?.box !== undefined) {
           throw new Unsupported(harnessId, "control", "resume", LIVE_PROCESS_REFUSAL);
         }
@@ -1348,6 +1647,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
         }
         if (resumeOptions?.reverse !== undefined) session.reverse = resumeOptions.reverse;
         if (text.length === 0 && attachments.length === 0) return;
+        if (session.held !== undefined) throw unavailable("resume", session.held);
         if (session.running) {
           session.queued.push({
             text,
@@ -1381,27 +1681,65 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     lastCwd: string | undefined,
     text: string,
     attachments: readonly Record<string, unknown>[] = [],
+    requireIdle = false,
   ): Promise<void> {
     const mode = modeOf(resumeOptions?.mode, options.mode, MCODE_LAUNCH);
     const effort = resumeOptions?.effort ?? rememberedEffort.get(id.native) ?? defaultEffort;
     requireLaunch(harnessId, MCODE_LAUNCH, { mode, effort });
+    const tools = dialect.resolveColdResumeTools
+      ? dialect.resolveColdResumeTools(harnessId, id.native, resumeOptions)
+      : resumeOptions?.tools;
     const systemAppend = systemAppends.resolveColdResume(id.native, resumeOptions);
     const plan = {
       ...(resumeOptions ?? {}),
+      ...(tools === undefined ? {} : { tools }),
       ...(systemAppend === undefined ? {} : { systemAppend }),
     };
-    const fresh = await startProcess(resumeOptions?.cwd ?? lastCwd ?? process.cwd(), plan);
+    const fresh = await startProcess("resume", resumeOptions?.cwd ?? lastCwd ?? process.cwd(), plan, id.native);
     fresh.reverse = resumeOptions?.reverse;
     try {
-      const nativeId = await handshake(fresh, resumeOptions?.model ?? defaultModel, effort, mode, id.native, resumeOptions?.servers);
+      const nativeId = await handshake(
+        fresh,
+        resumeOptions?.model ?? defaultModel,
+        effort,
+        mode,
+        id.native,
+        resumeOptions?.servers,
+        tools,
+        requireIdle,
+      );
+      await dialect.afterHandshake?.(
+        harnessId,
+        "resume",
+        fresh,
+        tools,
+        resumeOptions?.servers,
+        requireIdle,
+        dialectHelpers,
+      );
       systemAppends.remember(nativeId, systemAppend);
       if (effort !== undefined && effort !== "") rememberedEffort.set(nativeId, effort);
       else rememberedEffort.delete(nativeId);
+      dialect.rememberStart?.(nativeId, fresh);
       sessions.set(nativeId, fresh);
       if (text.length > 0 || attachments.length > 0) await turnOn(fresh, text, "resume", attachments);
     } catch (error) {
-      await stopSession(fresh);
+      await stopSession(fresh, !requireIdle);
       throw refusal("resume", error);
+    }
+  }
+
+  async function attachIdle(id: SessionId, plan: Omit<ResumeOptions, "prompt">): Promise<void> {
+    if (disposed || sessions.has(id.native) || resuming.has(id.native)) {
+      throw unavailable("resume", "the session already has a process or a launch");
+    }
+    dialect.checkTools(harnessId, "resume", plan.visible, plan.tools);
+    const work = resumeCold(id, plan, undefined, "", [], true);
+    resuming.set(id.native, work);
+    try {
+      await work;
+    } finally {
+      if (resuming.get(id.native) === work) resuming.delete(id.native);
     }
   }
 
@@ -1498,19 +1836,35 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
     transcript: delegationTranscript,
   };
 
-  return {
+  async function stopSession(session: MinimaxAcpSession, cancelTurn = true): Promise<void> {
+    owned.delete(session);
+    forget(session);
+    const child = session.child;
+    const gone = (): boolean => child.exitCode !== null || child.signalCode !== null;
+    if (!gone() && !session.stopping) {
+      if (cancelTurn && session.nativeId !== "") session.notify("session/cancel", { sessionId: session.nativeId });
+      session.stopping = true;
+    }
+    session.end(undefined);
+    if (child.pid === undefined) return;
+    await stopProcessGroup(child, { graceMs: stopGraceMs });
+    if (session.hasMarkedServers) await stopMarked(session.mark);
+  }
+
+  const control: McodeSessionControl = {
     contextChannels: { turnContext: true, emptyStart: true, systemAppend: { start: true, coldResume: true } },
     delegation,
+
     async start(startOptions: StartOptions): Promise<StartedSession> {
       if (disposed) throw unavailable("start", "the control side is closed");
-      checkTools("start", startOptions.visible, startOptions.tools);
+      dialect.checkTools(harnessId, "start", startOptions.visible, startOptions.tools);
       const attachments = await resolveImageAttachments("start", startOptions.prompt.attachments);
       const model = startOptions.model ?? defaultModel;
       const effort = startOptions.effort ?? defaultEffort;
       const mode = modeOf(startOptions.mode, options.mode, MCODE_LAUNCH);
       requireLaunch(harnessId, MCODE_LAUNCH, { model, effort, mode });
       const cwd = startOptions.cwd ?? process.cwd();
-      const session = await startProcess(cwd, startOptions);
+      const session = await startProcess("start", cwd, startOptions);
       session.reverse = startOptions.reverse;
       let nativeId: string;
       try {
@@ -1521,6 +1875,16 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
           mode,
           undefined,
           startOptions.servers,
+          startOptions.tools,
+        );
+        await dialect.afterHandshake?.(
+          harnessId,
+          "start",
+          session,
+          startOptions.tools,
+          startOptions.servers,
+          false,
+          dialectHelpers,
         );
       } catch (error) {
         await stopSession(session);
@@ -1533,6 +1897,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       } else {
         rememberedEffort.delete(nativeId);
       }
+      dialect.rememberStart?.(nativeId, session);
       const id = makeSessionId(harnessId, nativeId);
       try {
         await startOptions.named?.(id);
@@ -1546,7 +1911,9 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
         return { session: id, first: await deliver(session, text, attachments), mode };
       } catch (error) {
         await stopSession(session);
-        throw error instanceof InputNotSent ? unavailable("start", `the first message could not be written: ${error.message}`) : error;
+        throw error instanceof InputNotSent
+          ? unavailable("start", `the first message could not be written: ${error.message}`)
+          : error;
       }
     },
 
@@ -1558,6 +1925,7 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       if (session === undefined || session.ended || session.stopping) {
         throw new InputNotSent(harnessId, "send", `there is no running session "${id.native}"`);
       }
+      if (session.held !== undefined) throw new InputNotSent(harnessId, "send", session.held);
       const at = Date.now();
       if (sendOptions?.into === "turn" && attachments.length === 0 && session.running && session.steerable) {
         const turn = session.current;
@@ -1565,8 +1933,12 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
           await request(session, "mcode/session/steer", { sessionId: session.nativeId, text: message }, "the steer");
           return { status: "delivered", turn, at };
         } catch (error) {
-          if (session.ended || session.stopping) throw new InputPossiblySent(harnessId, "send", refusal("send", error).message);
-          if (!(error instanceof RequestFailed) || error.dispatch === "uncertain") {
+          if (session.ended || session.stopping) {
+            throw new InputPossiblySent(harnessId, "send", refusal("send", error).message);
+          }
+          const steerNotTaken =
+            error instanceof AgentRefusal && (dialect.isSteerNotTaken?.(error.code, error.data) ?? false);
+          if (!steerNotTaken && (!(error instanceof RequestFailed) || error.dispatch === "uncertain")) {
             const reason = error instanceof Error ? error.message : String(error);
             throw new InputPossiblySent(harnessId, "send", `${reason}; whether the message reached the turn is unknown`);
           }
@@ -1612,8 +1984,9 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       if (checked.success) return { session: id, value: checked.data, at: timestamp(Date.now()) };
 
       throw new AskAnswerValidationError(
-        harnessId, checked.error.issues,
-        `the answer did not pass the schema: ${issueKinds(checked.error)}; ACP ${answerShape(parsed)}, ${result.text.length} chars, ${result.chunks} text chunks`,
+        harnessId,
+        checked.error.issues,
+        `the answer did not pass the schema: ${issueKinds(checked.error)}; ACP ${answerShape(parsed)}, ${result.text.length} chars, ${result.chunks} text chunks, ${result.messages} named messages`,
       );
     },
 
@@ -1653,27 +2026,89 @@ export function mcodeControl(options: McodeControlOptions): McodeSessionControl 
       sessions.clear();
       systemAppends.clear();
       rememberedEffort.clear();
+      dialect.clearRemembered?.();
     },
   };
 
-  async function stopSession(session: AcpSession): Promise<void> {
-    owned.delete(session);
-    forget(session);
-    const child = session.child;
-    const gone = (): boolean => child.exitCode !== null || child.signalCode !== null;
-    if (!gone() && !session.stopping) {
-      if (session.nativeId !== "") session.notify("session/cancel", { sessionId: session.nativeId });
-      session.stopping = true;
-    }
-    session.end(undefined);
-    if (child.pid === undefined) return;
-    await stopProcessGroup(child, { graceMs: stopGraceMs });
-    await stopMarked(session.mark);
-  }
+  return { control, harnessId, sessionOf, request, unavailable, attachIdle };
 }
 
+// ---------------------------------------------------------------------------
+// Upstream published mcode dialect
+// ---------------------------------------------------------------------------
+
+const UPSTREAM_DIALECT: MinimaxAcpDialect = {
+  protocol: MCODE_ACP_PROTOCOL,
+  defaultBinary: DEFAULT_BINARY,
+  harnessLabel: "mcode",
+  artifactLabel: "MiniMax Code",
+  stopMarkedAlways: true,
+  checkTools(harnessId, ability, visible, tools) {
+    if (tools !== undefined && tools !== "all") {
+      throw new Unsupported(
+        harnessId,
+        "control",
+        ability,
+        `${describeToolsMode(tools)}: mcode's ACP takes no tool flag, and its --permission policy belongs to \`mcode exec\``,
+      );
+    }
+    const disabled = visible?.disabledTools ?? [];
+    if (disabled.length > 0) {
+      throw new Unsupported(
+        harnessId,
+        "control",
+        ability,
+        `mcode cannot switch off its tools (${disabled.map((tool) => `"${tool}"`).join(", ")})`,
+      );
+    }
+  },
+  prepareLaunch(_harnessId, _ability, binary, plan) {
+    const args = ["acp"];
+    if (plan.systemAppend !== undefined && plan.systemAppend.length > 0) {
+      args.push("--append-system-prompt", plan.systemAppend);
+    }
+    return {
+      program: binary,
+      args,
+      env: { MCODE_DISABLE_TELEMETRY: "1", MCODE_SERVER_MODE: "off", ...plan.env },
+      niwaOnly: false,
+      ptc: false,
+    };
+  },
+  verifyInitialize(_harnessId, binary, ability, initialized, _session, _tools, _requireIdle, helpers) {
+    if (minimaxReplyIdentity(initialized) === "ncode") {
+      throw helpers.unavailable(
+        ability,
+        `${binary} answered as the fork, and this side speaks to the published build`,
+      );
+    }
+  },
+  updateMarks(update) {
+    const info = informationalMetaOf(update);
+    if (info === undefined) return { informational: false };
+    return {
+      informational: true,
+      ...(info.compactionStage === undefined ? {} : { compactionStage: info.compactionStage }),
+      ...(info.subscriptionStatus === undefined
+        ? {}
+        : {
+            subscription: {
+              status: info.subscriptionStatus,
+              ...(info.nextRetryAtMs === undefined ? {} : { nextRetryAtMs: info.nextRetryAtMs }),
+            },
+          }),
+    };
+  },
+};
+
+export function mcodeControl(options: McodeControlOptions): McodeSessionControl {
+  return createMinimaxAcpControl(options, UPSTREAM_DIALECT).control;
+}
+
+/** The environment variable that marks the MCP servers of one agent. */
 const MARK_ENV = "NIWA_MCP_OWNER";
 
+/** The pids of the processes that carry a mark in their environment. */
 function markedPids(mark: string): number[] {
   const listed = spawnSync("ps", ["eww", "-ax", "-o", "pid=,command="], {
     encoding: "utf8",
@@ -1688,6 +2123,7 @@ function markedPids(mark: string): number[] {
   return found;
 }
 
+/** Stop the processes that carry a mark: SIGTERM, then SIGKILL for what stays. */
 async function stopMarked(mark: string): Promise<void> {
   const signalAll = (signal: NodeJS.Signals): number[] => {
     const pids = markedPids(mark);
@@ -1705,12 +2141,14 @@ async function stopMarked(mark: string): Promise<void> {
   signalAll("SIGKILL");
 }
 
+/** A wait that does not hold the loop open. */
 function sleep(ms: number): Promise<void> {
   return new Promise<void>((resolve) => {
     setTimeout(resolve, ms).unref();
   });
 }
 
+/** The JSON in an answer, or the answer itself when it is not JSON. */
 function parseJson(text: string): { readonly value: unknown; readonly format: "empty" | "json" | "text" } {
   const trimmed = text.trim();
   if (trimmed.length === 0) return { value: undefined, format: "empty" };
@@ -1734,6 +2172,7 @@ function answerShape({ value, format }: ReturnType<typeof parseJson>): string {
   return `${format} (${kind})`;
 }
 
+/** Schema paths can include keys supplied by the model. */
 function issueKinds(error: z.ZodError): string {
   return [...new Set(error.issues.map(({ code, path }) =>
     `${code} at ${path.length === 0 ? "root" : `depth ${path.length}`}`,

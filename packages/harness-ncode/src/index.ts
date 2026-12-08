@@ -22,9 +22,15 @@ export type {
   PermissionRequest,
 } from "./control.ts";
 
-export { openReadonlySqlite } from "./durable.ts";
+export {
+  DEFAULT_PROFILE,
+  homeNameOfProfile,
+  homeOfProfile,
+  logPathOf,
+  nativeIdFromDirName,
+  openReadonlySqlite,
+} from "@niwa-labs/harness-mcode/shared";
 export { FIXTURE_HARNESS, writeNcodeFixtures } from "./fixtures.ts";
-export { DEFAULT_PROFILE, homeNameOfProfile, homeOfProfile, logPathOf, nativeIdFromDirName } from "./paths.ts";
 
 export {
   DELEGATION_GET,
