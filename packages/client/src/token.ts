@@ -8,17 +8,17 @@ import { OWNER_TOKEN_FILE, TOKEN_ENV } from "@niwa-labs/core";
 import { expandHome } from "./home.ts";
 import type { Token } from "@niwa-labs/core";
 
-/** A token is 1 to 4 letters or digits. */
-const TOKEN_PATTERN = /^[A-Za-z0-9]{1,4}$/;
+/** A token is 1 to 32 letters or digits (32 chars for new tokens; shorter values kept for compatibility). */
+const TOKEN_PATTERN = /^[A-Za-z0-9]{1,32}$/;
 
 /**
  * A token, from a string a client sent or a file held.
  *
- * @throws when the text is not a token: more than 4 characters, or characters outside letters and digits.
+ * @throws when the text is not a token: more than 32 characters, or characters outside letters and digits.
  */
 export function token(text: string): Token {
   if (typeof text !== "string" || !TOKEN_PATTERN.test(text)) {
-    throw new TypeError("a token is 1 to 4 letters or digits");
+    throw new TypeError("a token is 1 to 32 letters or digits");
   }
   return text as Token;
 }

@@ -1,7 +1,7 @@
 /**
  * Doors: who a connection is, and what it may do.
  *
- * A token is a short random string a client shows in `hello`. The host keeps `HMAC(host.key,
+ * A token is a random string a client shows in `hello`. The host keeps `HMAC(host.key,
  * token)` in the journal, never the token, and the table folds from those records, so a restart
  * knows every token it made. What a connection is called does not matter: only the token says
  * who it is. The grants, the profiles and the switch are records too; the table is what they say.
@@ -28,8 +28,8 @@ import {
 } from "@niwa-labs/core";
 import type { GrantEntry, Standing, Caller, Grant, GrantId, Principal, StoredRecord, Token, TokenMac } from "@niwa-labs/core";
 
-/** The longest a token is, in characters. Short on purpose: the label of "who I am", not a vault. */
-const TOKEN_LENGTH = 4;
+/** The length of each newly generated token, in characters (62^32 ≈ 190 bits of entropy). */
+const TOKEN_LENGTH = 32;
 const TOKEN_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
 /** A new random token. */
@@ -189,7 +189,7 @@ export class Doors {
     return this.holders.has(mac);
   }
 
-  /** A token that is not in the table yet: the token is short, so a draw that hits one is made again. */
+  /** A token that is not in the table yet. */
   fresh(): Token {
     for (;;) {
       const candidate = newToken();

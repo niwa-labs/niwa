@@ -228,7 +228,7 @@ test("caller: a client is the sender the transport says, whatever the payload cl
   const host = createNiwa({ home: home.path });
   host.use(messages());
   await host.serve();
-  const client = await connect({ home: home.path, id: "alice" });
+  const client = await connect({ home: home.path, id: "alice", token: host.issueToken(principalOf("client", "alice")) });
 
   try {
     const sent = await client.call(messageSend(), {
@@ -286,7 +286,7 @@ test("caller: a client the binding does not know cannot pick its own address", a
   const host = createNiwa({ home: home.path });
   host.use(messages({ bind: () => undefined }));
   await host.serve();
-  const client = await connect({ home: home.path, id: "mallory" });
+  const client = await connect({ home: home.path, id: "mallory", token: host.issueToken(principalOf("client", "mallory")) });
 
   try {
     const refused = await client

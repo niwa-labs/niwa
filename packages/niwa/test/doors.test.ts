@@ -110,7 +110,7 @@ test("the owner's token is made at the first start, kept for the owner only, and
     await first.serve();
     const made = readOwnerToken(home.path);
     expect(made).toBeDefined();
-    expect(made?.length).toBeLessThanOrEqual(4);
+    expect(made?.length).toBe(32);
     expect(statSync(`${home.path}/owner.token`).mode & 0o777).toBe(0o600);
     expect(statSync(`${home.path}/host.key`).mode & 0o777).toBe(0o600);
     const issued = await first.records.read({ types: [CORE_TYPES.accessIssued] });
@@ -251,16 +251,36 @@ test("a surface takes the token of its environment before the owner's own", asyn
     expect(tokenOf(home.path, { NIWA_ID: "ab12" })).toBe(token("ab12"));
     // An empty variable is no variable.
     expect(tokenOf(home.path, { NIWA_ID: " " })).toBe(owners as Token);
-    expect(() => tokenOf(home.path, { NIWA_ID: "toolong" })).toThrow("1 to 4 letters or digits");
+    expect(() => tokenOf(home.path, { NIWA_ID: "a".repeat(33) })).toThrow("1 to 32 letters or digits");
     await host.close();
   } finally {
     await home.cleanup();
   }
 });
 
-test("a token is not more than 4 characters and nothing but letters and digits", () => {
+test("a token is 1 to 32 characters and nothing but letters and digits", () => {
   expect(() => token("")).toThrow();
-  expect(() => token("abcde")).toThrow();
+  expect(() => token("a".repeat(33))).toThrow();
   expect(() => token("a b")).toThrow();
   expect(token("aZ09")).toBe("aZ09" as Token);
+  const full = "aZ09bY18cX27dW36eV45fU54gT63hS72";
+  expect(token(full)).toBe(full as Token);
+});
+
+test("an unauthenticated connection stands on the tightened default profile (only insert.report)", async () => {
+  const { host, home } = await served();
+  const owner = await connectAsOwner(home.path);
+  const bare = await connect({ home: home.path, id: "unauthenticated" });
+  try {
+    const profile = await owner.call(actionName("access.profile.get"), { name: "default" });
+    expect(profile).toMatchObject({ name: "default", rules: ["call:insert.report"], set: false });
+    await expect(bare.call(actionName("task.create"), {})).rejects.toThrow("not in the grant");
+    await expect(bare.call(actionName("message.send"), {})).rejects.toThrow("not in the grant");
+    await expect(bare.call(actionName("doors.ping"), {})).rejects.toThrow("not in the grant");
+  } finally {
+    await bare.close();
+    await owner.close();
+    await host.close();
+    await home.cleanup();
+  }
 });

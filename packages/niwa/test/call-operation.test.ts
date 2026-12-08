@@ -222,7 +222,7 @@ test("an operation id from a client without a token is refused before the action
   homes.push(home);
   const host = createNiwa({ home: home.path });
   let tallied = 0;
-  const TALLY = actionName("task.tally");
+  const TALLY = actionName("insert.report");
   host.use(plugin("tally", (api) => {
     api.action(action(TALLY, {
       description: "Counts a call; the default profile allows it.",
