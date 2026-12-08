@@ -254,8 +254,7 @@ async function serve(
   const fresh = options.home === undefined ? await tempHome() : undefined;
   const homePath = options.home ?? fresh?.path ?? "";
   const niwa = createNiwa({ home: homePath });
-  // The requests module is here: a non-native ask is a request, and the requests module is
-  // what serves it.
+  // The requests module is installed for reverse permission prompts and request-id rejection tests.
   const made = sessions({ harnesses: [{ instance: harness, control }], niwaMcp: options.niwaMcp });
   niwa.use(requests({ bind: options.sessionBinding === true ? made.bind() : () => owner }));
   niwa.use(made);

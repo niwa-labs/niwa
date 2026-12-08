@@ -137,12 +137,6 @@ function within(path: string, dir: string): boolean {
   return path === dir || path.startsWith(`${dir}${sep}`);
 }
 
-/** What the plugin knows to answer: the journal and the store. */
-interface Place {
-  readonly journal: () => JournalReader | undefined;
-  readonly store: () => string;
-}
-
 /** How a worktree stands, as the list and a get show it. */
 type Standing = Pick<WorktreeEntity, "dirty" | "aheadOfBase" | "head" | "remote">;
 
@@ -162,7 +156,7 @@ interface Inspected {
  * Ahead counts what is reachable from the branch and from the head of the checkout, so work committed after
  * detaching the head is not lost with the branch.
  */
-async function inspect(place: Place, worktree: Worktree): Promise<Inspected> {
+async function inspect(worktree: Worktree): Promise<Inspected> {
   const present = existsSync(worktree.path);
   // A record can name a linked source checkout that went away. Recover the owner from the
   // surviving checkout so its refs can still be inspected and updated after it is removed.
@@ -199,7 +193,7 @@ async function inspect(place: Place, worktree: Worktree): Promise<Inspected> {
   };
 }
 
-const standing = async (place: Place, worktree: Worktree): Promise<Standing> => (await inspect(place, worktree)).standing;
+const standing = async (worktree: Worktree): Promise<Standing> => (await inspect(worktree)).standing;
 
 /** The last head recorded for each worktree: the one its last `git.head.moved` names, else none. */
 function recordedHeads(journal: JournalReader | undefined): Map<string, string> {
@@ -382,7 +376,7 @@ export function git(options: GitOptions = {}): Plugin {
 
     const journal = () => api.journal?.();
     const ids = worktreeIds(journal);
-    const place: Place = { journal, store: () => join(api.home(), "worktrees") };
+    const store = () => join(api.home(), "worktrees");
     const entries = () => fold(journal());
 
     api.declare(CheckoutVerified, WorktreeReserved, WorktreeCreated, WorktreeRemovalClaimed, WorktreeRemoved, HeadMoved, RemoteUpdated);
@@ -452,14 +446,14 @@ export function git(options: GitOptions = {}): Plugin {
               repo: worktree.repo,
               base: worktree.base,
               ageDays: Math.max(0, (now - at) / DAY_MS),
-              ...(await standing(place, worktree)),
+              ...(await standing(worktree)),
             })),
           );
-          const orphans = orphanDirs(place.store()).filter((name) => !named.has(name)).map((name) => ({
+          const orphans = orphanDirs(store()).filter((name) => !named.has(name)).map((name) => ({
             id: idSchema("worktree").parse(name),
             description: description("a directory no record names"),
             state: "orphan" satisfies WorktreeState,
-            path: join(place.store(), name),
+            path: join(store(), name),
           }));
           return { items: [...recorded, ...orphans] };
         },
@@ -475,7 +469,7 @@ export function git(options: GitOptions = {}): Plugin {
           const id = ids.require(input.id);
           const entry = entries().get(id);
           if (entry === undefined || entry.removed) throw new WorktreeRefusal("orphan", `the worktree "${id}" was removed`);
-          return { ...entry.worktree, ...(await standing(place, entry.worktree)) };
+          return { ...entry.worktree, ...(await standing(entry.worktree)) };
         },
       }),
     );
@@ -580,7 +574,7 @@ export function git(options: GitOptions = {}): Plugin {
       emit: (data: { id: WorktreeId; forced: boolean }) => Promise<unknown>,
     ): Promise<void> => {
       const { worktree } = entry;
-      const seen = await inspect(place, worktree);
+      const seen = await inspect(worktree);
       const refusal = refusalOf(worktree.id, seen);
       if (refusal !== undefined && !force) throw refusal;
       await dismantle({ ...worktree, repo: seen.repo }, force, seen);
@@ -649,7 +643,7 @@ export function git(options: GitOptions = {}): Plugin {
             }
             // A directory of the store that no record names, or that took the place of a worktree that was removed.
             const orphan = entry === undefined ? idSchema("worktree").safeParse(input.id) : idSchema("worktree").safeParse(entry.worktree.id);
-            const path = orphan.success ? join(place.store(), orphan.data) : undefined;
+            const path = orphan.success ? join(store(), orphan.data) : undefined;
             if (!orphan.success || path === undefined || !existsSync(path)) return { id: orphan.success ? orphan.data : input.id, removed: false };
             if (!force) throw new WorktreeRefusal("orphan", `${path} has no record, so nothing says what it holds: remove it with force`);
             const common = await commonDirOf(path);

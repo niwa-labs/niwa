@@ -35,9 +35,8 @@ export type PromptInput = z.input<typeof PromptInputSchema>;
 /**
  * The prompt of whatever the caller gave.
  *
- * Plain text becomes one volatile section in the input schema, before any intercept sees it, so everything
- * downstream deals with sections only. Sections must have distinct ids: an intercept that
- * replaces a section has to be able to say which one it means.
+ * Plain text becomes one volatile section in the input schema, so everything downstream deals
+ * with sections only. Sections must have distinct ids so each section can be identified unambiguously.
  */
 export function promptFrom(input: PromptInput): Prompt {
   if (typeof input === "string") return promptFromText(input);

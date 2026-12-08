@@ -2012,7 +2012,7 @@ class Niwa implements Host {
   }
 
   /**
-   * One `verb` on one `name` of a caller, held to its grant: the decision is recorded, a refusal throws.
+   * One `verb` on one `name` of a caller, held to its grant: denials are recorded and throw.
    * A call under a rule that asks puts the question to the owner as a call at the door does; an
    * emit or a read under such a rule is a denial.
    */

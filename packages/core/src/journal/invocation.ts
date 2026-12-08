@@ -560,10 +560,9 @@ interface SkippedOutcome {
  * check cannot say; a step with neither is fresh, so the decision is made and recorded first, then
  * the intent, and only then is the input checked and the action called.
  *
- * The decision is the intercepts' work: the adjusts run, the guards decide, and what was decided
- * is recorded with the requested and the final input. A step that already ended keeps its
- * decision, so the guards are not asked again. A new attempt — the owner said retry — is asked
- * again, because the call to the outside happens again.
+ * The decision records the grant check with the requested and final input. A step that already
+ * ended keeps its decision, so the permission check does not run again. A new attempt — the owner
+ * said retry — checks again, because the call to the outside happens again.
  */
 async function runStep<I, O, In = I>(
   ctx: RunContext,
@@ -1111,8 +1110,8 @@ function callerAs(ctx: RunContext, as: Principal | undefined): Caller {
  * The call an action makes inside an invocation.
  *
  * The nested call is a step of the same invocation, under the key of the step that made it
- * ("2.step-1"): it has an intent, an outcome, a replay, a recovery contract and the intercepts
- * of a top-level step. The key belongs to the step that made it, so it never takes a number
+ * ("2.step-1"): it has an intent, an outcome, a replay, a recovery contract and the permission
+ * check of a top-level step. The key belongs to the step that made it, so it never takes a number
  * away from the steps of the handler.
  *
  * A name nobody serves is a failed step: the invocation pauses on it, and the code that catches
@@ -1377,7 +1376,7 @@ function settle<O>(
   return { key, outcome };
 }
 
-/** What the intercepts decided: the requested and the final input, and a denial's reason. */
+/** What the permission check decided: the requested and final input, and a denial's reason. */
 function decisionRecord<I>(
   ctx: RunContext,
   key: StepKey,

@@ -51,7 +51,7 @@ export const PromptSchema = z.object({
 });
 export type Prompt = z.output<typeof PromptSchema>;
 
-/** Plain text becomes one volatile section, before any intercept sees it. */
+/** Plain text becomes one volatile section so downstream control code deals with sections only. */
 export function promptFromText(text: string): Prompt {
   return { sections: [{ id: "prompt", tier: "volatile", text }] };
 }

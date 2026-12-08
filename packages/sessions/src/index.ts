@@ -484,7 +484,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
   /**
    * The actions a session of a harness may see, with the one that answers a question.
    *
-   * A harness that cannot answer natively is asked through the request, and the session
+   * A harness that cannot answer natively is asked directly in a turn, and the session
    * answers it by calling `submit-answer`. That action must be among the ones the session
    * sees, or the question cannot be answered at all: it is added here.
    *
