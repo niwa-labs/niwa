@@ -4,100 +4,31 @@
  * The harness declares which of two ways it has:
  *
  * - it does structured output natively: it is asked and answers with a value;
- * - it does not: niwa asks it through a request. The question niwa asks of a session is
- *   a request, the request waits for the answer, and the answer comes back through
- *   `submit-answer`. The wait is a request, so it survives a restart.
+ * - it does not: niwa registers an in-memory turn-bound structured-answer slot, delivers
+ *   the prompt directly to the session's turn/send pipeline, and resolves it when that
+ *   session calls `submit-answer` with a value passing the Zod schema.
  *
- * An answer that does not pass the schema is never returned as a value. The request
- * refuses it, and the question stays open for a corrected answer.
+ * An answer that does not pass the schema is refused with clear validation errors and the
+ * pending slot stays open so the session can retry within the same turn.
  */
+
+import { randomUUID } from "node:crypto";
 
 import { z } from "zod";
 
-import { AnswerSchema, FormSchemaSchema, action, answerOfValue, toJsonSchema } from "@niwa-labs/core";
-import type { Action, ActionContext, Answer, JournalReader, Question, Address } from "@niwa-labs/core";
-
+import { JsonSchemaValue, ValidationError, action, toJsonSchema } from "@niwa-labs/core";
+import type { Action, ActionContext, Caller } from "@niwa-labs/core";
 import { PromptSchema } from "@niwa-labs/harness";
-import {
-  QuestionName, RequestAnswered, RequestCancelled, RequestCancelledRecord, RequestCreated, RequestExpired,
-  RequestExpiredRecord, RequestId, answeredBy, releaseAnswerCheck, requestAsk, requestResolve,
-} from "@niwa-labs/requests/records";
+import type { DeliveryReceipt } from "@niwa-labs/harness";
 
+import type { SessionRef } from "./identity.ts";
+import { SessionRefusal } from "./refusal.ts";
 
 /** The name of the action a session calls when the harness cannot answer natively. */
 export const SUBMIT_ANSWER_ACTION = "submit-answer";
 
-/** The name of the question a session's answer is asked with. */
-export const SESSION_QUESTION = QuestionName.parse("session.answer");
-
-/** How a session gives the value of an answer, by the kind of the question. */
-function valueText(question: Question): string {
-  switch (question.kind) {
-    case "form":
-      return "an object for an object, a number as a number, as JSON that passes the schema";
-    case "text":
-      return "the text";
-    case "multi":
-      return "the list of the ids of the options you pick";
-    case "choice":
-    case "confirm":
-    case "permission":
-      return "the id of the option you pick";
-  }
-}
-
-/** What the question puts besides its wording: the options, or the schema of the value. */
-function questionBody(question: Question): string[] {
-  switch (question.kind) {
-    case "form":
-      return ["The value must pass this schema:", JSON.stringify(question.schema, null, 2)];
-    case "text":
-      return [];
-    case "choice":
-    case "multi":
-    case "confirm":
-    case "permission":
-      return [
-        "The options:",
-        ...question.options.map((option) => `- ${option.id}: ${option.label}${option.description === undefined ? "" : ` (${option.description})`}`),
-      ];
-  }
-}
-
-/**
- * The text of a question, as the session that may answer it reads it.
- *
- * The text says what is asked, what the answer must look like — the question carries its own
- * options or schema, so it needs no process that knows it — and how the answer is given back.
- * The id of the request is in it twice: the session needs it to answer, and the answer is bound
- * to it.
- */
-export function questionText(args: {
-  /** The id of the request that waits for the answer. */
-  readonly request: string;
-  /** The name of the question. */
-  readonly question: string;
-  /** What was asked. */
-  readonly input: Question;
-}): string {
-  const lines = [
-    "niwa asks you a question.",
-    `Question: ${args.question}`,
-    `Request id: ${args.request}`,
-    "",
-    "What is asked:",
-    args.input.title,
-  ];
-  if (args.input.detail !== undefined) lines.push(args.input.detail);
-  const body = questionBody(args.input);
-  if (body.length > 0) lines.push("", ...body);
-  lines.push(
-    "",
-    `Answer with the niwa tool ${SUBMIT_ANSWER_ACTION}, request id ${args.request}`,
-    `Call it with question set to the request id above (not to the name of the question) and value set to the answer itself: ${valueText(args.input)}. If your tool can pass the value only as text, pass the JSON of the answer as that text.`,
-  );
-  return lines.join("\n");
-}
+/** Maximum settled question ids retained to distinguish stale/already-settled answers from unknown ones. */
+const MAX_SETTLED = 512;
 
 /** What was asked of a session, as the session reads it: a prompt is its sections' text. */
 function promptText(prompt: unknown): string {
@@ -106,164 +37,403 @@ function promptText(prompt: unknown): string {
   return typeof prompt === "string" ? prompt : (JSON.stringify(prompt, null, 2) ?? "");
 }
 
-/** What a wait in this process needs of the host: the journal to read, and a way to sleep until it grows. */
-export interface InProcessWait {
-  readonly journal: () => JournalReader | undefined;
-  readonly untilCommit: (ms: number, signal?: AbortSignal) => Promise<void>;
+/**
+ * The prompt delivered directly to a non-native session for a turn-bound structured answer.
+ *
+ * The question id is stated twice: the session passes it as `question` to `submit-answer`,
+ * and the pending slot is bound strictly to that id and owning session.
+ */
+export function formatAskPrompt(args: {
+  /** The id of the pending structured-answer slot. */
+  readonly id: string;
+  /** What is asked: the prompt of the session. */
+  readonly prompt: unknown;
+  /** The JSON Schema the answer must pass. */
+  readonly schema: JsonSchemaValue;
+}): string {
+  return [
+    "niwa asks you for a structured answer.",
+    `Question id: ${args.id}`,
+    "",
+    "What is asked:",
+    promptText(args.prompt),
+    "",
+    "The value must pass this schema:",
+    JSON.stringify(args.schema, null, 2),
+    "",
+    `Answer with the niwa tool ${SUBMIT_ANSWER_ACTION}, question id ${args.id}.`,
+    `Call it with question set to "${args.id}" and value set to the answer matching the schema above (an object as an object, a number as a number). If your tool layer can pass value only as text, pass the JSON of the answer as that text. If the answer fails validation, fix the reported issues and call ${SUBMIT_ANSWER_ACTION} again in this same turn.`,
+  ].join("\n");
 }
 
-/** The answer as the journal holds it, or the way the request ended: cancelled or expired are the errors a durable wait throws. */
-async function waitInProcess(ctx: ActionContext, id: RequestId, wait: InProcessWait): Promise<Answer> {
-  for (;;) {
-    ctx.signal?.throwIfAborted();
-    const journal = wait.journal();
-    if (journal === undefined) throw new Error(`the request "${id}" cannot be waited for: the journal is not open`);
-    const query = (type: typeof RequestAnswered.name) => journal.find({ type, field: "id", equals: id });
-    for (const stored of query(RequestAnswered.name)) {
-      const parsed = RequestAnswered.schema.safeParse(stored.data);
-      if (parsed.success) return parsed.data.answer;
-    }
-    if (query(RequestCancelledRecord.name).length > 0) throw new RequestCancelled(id);
-    if (query(RequestExpiredRecord.name).length > 0) throw new RequestExpired(id);
-    // A caller that cancelled is released at once, not at the next look.
-    await wait.untilCommit(1000, ctx.signal);
+/** An active pending structured-answer slot, bound strictly to one session and turn. */
+interface PendingSlot {
+  readonly id: string;
+  readonly session: SessionRef;
+  readonly schema: z.ZodType<unknown>;
+  readonly jsonSchema: JsonSchemaValue;
+  turn?: number;
+  steeredIntoRunningTurn: boolean;
+  delivered: boolean;
+  settled: boolean;
+  readonly deliveryDone: PromiseWithResolvers<void>;
+  readonly resolve: (value: unknown) => void;
+  readonly reject: (error: Error) => void;
+  readonly cleanup: () => void;
+}
+
+/** Handle returned by `PendingAsks.register` for the owning `askNonNative` call. */
+export interface PendingAskHandle {
+  readonly id: string;
+  readonly promise: Promise<unknown>;
+  markDelivered(receipt?: DeliveryReceipt): void;
+  fail(error: Error): void;
+}
+
+/** An open question exposed for the session's MCP tool schema injection. */
+export interface OpenAskQuestion {
+  readonly request: string;
+  readonly schema: JsonSchemaValue;
+}
+
+/** Format Zod validation issues into concise, actionable text for the answering agent. */
+function formatIssues(issues: readonly z.core.$ZodIssue[]): string {
+  return issues
+    .map((issue) => {
+      const path = issue.path.length > 0 ? `${issue.path.join(".")}: ` : "";
+      return `${path}${issue.message}`;
+    })
+    .join("; ");
+}
+
+/** Normalize an abort signal's reason into an Error. */
+function abortError(reason: unknown, id: string): Error {
+  if (reason instanceof Error) return reason;
+  if (typeof reason === "string" && reason.length > 0) return new Error(reason);
+  const error = new Error(`question "${id}" was aborted`);
+  error.name = "AbortError";
+  return error;
+}
+
+/**
+ * In-memory registry of active turn-bound structured-answer slots.
+ *
+ * Every slot is bound strictly to `(session, id, turn, schema, abortSignal)` and cleaned up
+ * on valid answer, delivery failure, turn completion/failure/discard, interrupt, abort,
+ * session close/detach/handoff, or host dispose.
+ */
+export class PendingAsks {
+  private readonly active = new Map<string, PendingSlot>();
+  private readonly settled = new Map<string, { readonly session: SessionRef; readonly status: "answered" | "closed" }>();
+
+  /** Number of currently active pending slots (for diagnostics and tests). */
+  get size(): number {
+    return this.active.size;
   }
+
+  /** Open questions currently awaiting an answer from `session`. */
+  openFor(session: SessionRef): OpenAskQuestion[] {
+    const out: OpenAskQuestion[] = [];
+    for (const slot of this.active.values()) {
+      if (slot.session === session) out.push({ request: slot.id, schema: slot.jsonSchema });
+    }
+    return out;
+  }
+
+  /** Register a pending structured-answer slot before delivering the prompt to the session. */
+  register(args: {
+    readonly id?: string;
+    readonly session: SessionRef;
+    readonly schema: z.ZodType<unknown>;
+    readonly jsonSchema: JsonSchemaValue;
+    readonly signal?: AbortSignal;
+  }): PendingAskHandle {
+    const id = args.id ?? `ask-${randomUUID()}`;
+    if (args.signal?.aborted) {
+      const error = abortError(args.signal.reason, id);
+      return {
+        id,
+        promise: Promise.reject(error),
+        markDelivered: () => {},
+        fail: () => {},
+      };
+    }
+
+    const deferred = Promise.withResolvers<unknown>();
+    const deliveryDone = Promise.withResolvers<void>();
+
+    const onAbort = (): void => {
+      fail(abortError(args.signal?.reason, id));
+    };
+
+    const slot: PendingSlot = {
+      id,
+      session: args.session,
+      schema: args.schema,
+      jsonSchema: args.jsonSchema,
+      steeredIntoRunningTurn: false,
+      delivered: false,
+      settled: false,
+      deliveryDone,
+      resolve: deferred.resolve,
+      reject: deferred.reject,
+      cleanup: () => {
+        args.signal?.removeEventListener("abort", onAbort);
+        this.active.delete(id);
+      },
+    };
+
+    const fail = (error: Error): void => {
+      if (slot.settled) return;
+      slot.settled = true;
+      slot.cleanup();
+      this.rememberSettled(id, slot.session, "closed");
+      slot.deliveryDone.resolve();
+      slot.reject(error);
+    };
+
+    const markDelivered = (receipt?: DeliveryReceipt): void => {
+      if (slot.settled) return;
+      slot.delivered = true;
+      if (receipt?.turn !== undefined) {
+        slot.turn = receipt.turn;
+      } else if (receipt?.status === "delivered") {
+        slot.steeredIntoRunningTurn = true;
+      }
+      slot.deliveryDone.resolve();
+    };
+
+    this.active.set(id, slot);
+    args.signal?.addEventListener("abort", onAbort, { once: true });
+
+    return {
+      id,
+      promise: deferred.promise,
+      markDelivered,
+      fail,
+    };
+  }
+
+  /** Validate caller identity and payload, resolving the active slot once valid. */
+  submit(args: {
+    readonly question: string;
+    readonly value: unknown;
+    readonly caller: Caller;
+    readonly sessionOfMark: (mark: string) => SessionRef | undefined;
+  }): { accepted: true } {
+    const slot = this.active.get(args.question);
+    if (slot === undefined) {
+      const prev = this.settled.get(args.question);
+      if (prev !== undefined) {
+        authorizeAnswerer(args.caller, prev.session, args.question, args.sessionOfMark);
+        throw new SessionRefusal(
+          "stale-question",
+          `question "${args.question}" is already ${prev.status} and no longer accepts answers`,
+        );
+      }
+      throw new SessionRefusal(
+        "unknown-question",
+        `question "${args.question}" does not exist or is no longer active`,
+      );
+    }
+
+    // Validate caller identity BEFORE validating payload so a wrong session cannot probe the schema or burn the slot.
+    authorizeAnswerer(args.caller, slot.session, args.question, args.sessionOfMark);
+
+    const parsed = parseAnswerValue(slot.schema, args.value);
+    if (!parsed.ok) {
+      throw new ValidationError(parsed.message, parsed.issues);
+    }
+
+    slot.settled = true;
+    slot.cleanup();
+    this.rememberSettled(slot.id, slot.session, "answered");
+    slot.deliveryDone.resolve();
+    slot.resolve(parsed.value);
+    return { accepted: true };
+  }
+
+  /** Wait until any in-flight ask deliveries for `session` have bound their turn receipts. */
+  async waitForDeliveries(session: SessionRef): Promise<void> {
+    const pending: Promise<void>[] = [];
+    for (const slot of this.active.values()) {
+      if (slot.session === session && !slot.delivered) {
+        pending.push(slot.deliveryDone.promise);
+      }
+    }
+    if (pending.length > 0) await Promise.all(pending);
+  }
+
+  /** Clean up and reject any pending slot bound to `turn` of `session` when that turn ends unanswered. */
+  failTurn(session: SessionRef, turn: number, how: string): void {
+    for (const slot of [...this.active.values()]) {
+      if (slot.session !== session || !slot.delivered) continue;
+      if (slot.turn === turn || (slot.turn === undefined && slot.steeredIntoRunningTurn)) {
+        this.closeSlot(
+          slot,
+          new Error(`turn ${turn} of session "${session}" ended (${how}) without submitting a valid answer`),
+        );
+      }
+    }
+  }
+
+  /** Clean up and reject all active pending slots belonging to `session`. */
+  failSession(session: SessionRef, reason: string): void {
+    for (const slot of [...this.active.values()]) {
+      if (slot.session !== session) continue;
+      this.closeSlot(slot, new Error(reason));
+    }
+  }
+
+  /** Clean up and reject every active pending slot on host shutdown/dispose. */
+  dispose(reason = "the host is stopping"): void {
+    for (const slot of [...this.active.values()]) {
+      this.closeSlot(slot, new Error(reason));
+    }
+  }
+
+  private closeSlot(slot: PendingSlot, error: Error): void {
+    if (slot.settled) return;
+    slot.settled = true;
+    slot.cleanup();
+    this.rememberSettled(slot.id, slot.session, "closed");
+    slot.deliveryDone.resolve();
+    slot.reject(error);
+  }
+
+  private rememberSettled(id: string, session: SessionRef, status: "answered" | "closed"): void {
+    this.settled.delete(id);
+    this.settled.set(id, { session, status });
+    while (this.settled.size > MAX_SETTLED) {
+      const oldest = this.settled.keys().next().value;
+      if (oldest === undefined) break;
+      this.settled.delete(oldest);
+    }
+  }
+}
+
+/** Verify that `caller` is allowed to submit an answer for `expectedSession`. */
+function authorizeAnswerer(
+  caller: Caller,
+  expectedSession: SessionRef,
+  question: string,
+  sessionOfMark: (mark: string) => SessionRef | undefined,
+): void {
+  if (caller.kind === "host" || caller.kind === "handler") return;
+  if (caller.kind === "client") {
+    if (caller.principal?.kind === "owner") return;
+    if (caller.principal?.kind === "session") {
+      const callerSession = sessionOfMark(caller.principal.id);
+      if (callerSession === expectedSession) return;
+    }
+  }
+  throw new SessionRefusal("foreign-session", `only the owning session can answer question "${question}"`);
+}
+
+/** Validate a submitted answer against `schema`, falling back to parsing JSON text when a tool layer stringifies values. */
+function parseAnswerValue(
+  schema: z.ZodType<unknown>,
+  value: unknown,
+): { ok: true; value: unknown } | { ok: false; message: string; issues: readonly z.core.$ZodIssue[] } {
+  const direct = schema.safeParse(value);
+  if (direct.success) return { ok: true, value: direct.data };
+
+  const firstError = `the answer is not valid: ${formatIssues(direct.error.issues)}`;
+  const decoded = jsonText(value);
+  if (decoded === undefined) {
+    return { ok: false, message: firstError, issues: direct.error.issues };
+  }
+
+  const parsed = schema.safeParse(decoded.value);
+  if (parsed.success) return { ok: true, value: parsed.data };
+
+  return {
+    ok: false,
+    message: `${firstError} (read as the JSON it holds: ${formatIssues(parsed.error.issues)})`,
+    issues: parsed.error.issues,
+  };
 }
 
 /**
  * Ask a session that cannot answer natively.
  *
- * The question niwa asks of a session is a request, addressed to that session: the request
- * waits for the answer, and the wait survives a restart. The answer comes back through
- * `submit-answer`.
- *
- * The question is a form: its value must pass `schema`. The zod schema is held while the ask
- * waits, so an answer that fails a refinement is refused and the question stays open.
- *
- * A call outside an invocation (made directly, from MCP) has nothing to suspend, so the request
- * does not wait: this waits for it in this process, with `wait`. That wait does not survive a
- * restart; a caller that gives up (its signal aborts) leaves the request open.
+ * Registers an in-memory pending structured-answer slot bound strictly to `(session, id, schema, signal)`,
+ * delivers the prompt directly through the session's turn/send pipeline, and resolves once the owning
+ * session submits a valid answer via `submit-answer`.
  */
 export async function askNonNative(
   ctx: ActionContext,
   args: {
     /** The session that may answer. */
-    readonly to: Address;
+    readonly session: SessionRef;
     /** What is asked: the prompt of the session. */
     readonly prompt: unknown;
     /** What the value of the answer must pass. */
     readonly schema: z.ZodType<unknown>;
-    /** How to wait in this process, for a call outside an invocation. */
-    readonly wait?: InProcessWait;
+    /** Pre-computed JSON Schema of `schema`, when already available. */
+    readonly jsonSchema?: JsonSchemaValue;
+    /** In-memory pending structured-answer registry. */
+    readonly pending: PendingAsks;
+    /** Deliver the formatted prompt directly into the session's turn/send pipeline. */
+    readonly deliver: (message: string) => Promise<DeliveryReceipt>;
   },
 ): Promise<unknown> {
   const parsedPrompt = PromptSchema.safeParse(args.prompt);
   if (parsedPrompt.success && parsedPrompt.data.attachments !== undefined && parsedPrompt.data.attachments.length > 0) {
-    throw new Error("non-native session.ask cannot deliver prompt attachments through requestAsk");
+    throw new Error("non-native session.ask cannot deliver prompt attachments");
   }
-  const asked = await ctx.step(requestAsk, {
-    to: args.to,
-    question: SESSION_QUESTION,
-    input: {
-      kind: "form",
-      title: "Answer the prompt",
-      detail: promptText(args.prompt),
-      schema: FormSchemaSchema.parse(toJsonSchema(args.schema, "input")),
-    },
-    check: args.schema,
+  ctx.signal?.throwIfAborted();
+  const jsonSchema = args.jsonSchema ?? JsonSchemaValue.parse(toJsonSchema(args.schema, "input"));
+  const slot = args.pending.register({
+    session: args.session,
+    schema: args.schema,
+    jsonSchema,
+    signal: ctx.signal,
   });
-  let answer: Answer;
-  if ("answer" in asked) {
-    answer = asked.answer;
-  } else if (ctx.invocation === undefined && args.wait !== undefined) {
-    try {
-      answer = await waitInProcess(ctx, asked.id, args.wait);
-    } finally {
-      // The ask held the check for this wait; the wait is over.
-      releaseAnswerCheck(asked.id);
-    }
-  } else {
-    answer = answeredBy(asked).answer;
+  // Avoid unhandled rejections if abort or delivery failure rejects before we await `slot.promise`.
+  void slot.promise.catch(() => {});
+  try {
+    const message = formatAskPrompt({
+      id: slot.id,
+      prompt: args.prompt,
+      schema: jsonSchema,
+    });
+    const receipt = await args.deliver(message);
+    slot.markDelivered(receipt);
+  } catch (error) {
+    slot.fail(error instanceof Error ? error : new Error(String(error)));
+    throw error;
   }
-  if (!("form" in answer)) throw new Error("the session answered a form with something else");
-  return answer.form;
+  return await slot.promise;
 }
 
 /**
- * The request with this exact id, with its question, as the journal holds it.
- *
- * Only the exact id the session was given names a request: a short text would have to be matched
- * against the requests of everyone, and a refusal that lists the candidates would show a session
- * the requests of others.
+ * The action a session calls to submit a structured answer for its active non-native `session.ask` turn.
  */
-function requestNamed(journal: JournalReader | undefined, id: string): { id: RequestId; input: Question } | undefined {
-  for (const stored of journal?.find({ type: RequestCreated.name, field: "id", equals: id }) ?? []) {
-    const parsed = RequestCreated.schema.safeParse(stored.data);
-    if (parsed.success) return { id: parsed.data.id, input: parsed.data.input };
-  }
-  return undefined;
-}
-
-/**
- * The action a session calls to answer a question.
- *
- * The question niwa asked of a session is a request: the id the session was given is the id
- * of that request, and the answer is given to the request by name.
- */
-export function submitAnswerAction(journal: () => JournalReader | undefined): Action<{ question: string; value: unknown }, { accepted: boolean }> {
+export function submitAnswerAction(
+  pending: PendingAsks,
+  sessionOfMark: (mark: string) => SessionRef | undefined,
+): Action<{ question: string; value: unknown }, { accepted: boolean }> {
   return action(SUBMIT_ANSWER_ACTION, {
     description:
-      "Answers the question niwa asked of a session. `value` is the answer as a plain value of the question: the object that passes its schema for a form, the id of the option picked for a choice, the list of ids for a multi, the text for a text; a tool layer that can only pass text may pass that JSON as text, and it is read as JSON when the value as given does not pass.",
+      "Answers an active structured-answer question put to this session. `question` is the question id delivered in the turn prompt, and `value` is the answer matching its schema; a tool layer that can only pass text may pass that JSON as text, and it is read as JSON when the value as given does not pass.",
     input: z.object({
-      /** The id of the request the question is, as it was given with the question: not its name. */
+      /** The id of the active question, as delivered in the turn prompt. */
       question: z.string().min(1),
-      /** The answer. It must fit the question, as given or read as JSON text. */
+      /** The answer matching the question's schema, as given or read as JSON text. */
       value: z.unknown(),
     }),
     output: z.object({ accepted: z.boolean() }),
-    // The answer is written under the id of the operation, and the first answer stands: a
-    // call that was cut off may be made again, and the same answer stands.
     recovery: "repeat",
     effect: "record",
     world: "niwa",
     async run(input, ctx) {
-      // The value is the answer given as a plain value; the question says which answer it is.
-      const named = requestNamed(journal(), input.question);
-      if (named === undefined) throw new Error(`the request "${input.question}" does not exist`);
-      const id = named.id;
-      /** Give a plain value as the answer. A refusal may be tried again as the JSON the value holds, unless it is final. */
-      const give = async (value: unknown): Promise<{ accepted: boolean } | { refused: string; final: boolean }> => {
-        const answer = AnswerSchema.safeParse(answerOfValue(named.input, value));
-        if (!answer.success) {
-          return { refused: `the value is not an answer to the question: ${answer.error.message}`, final: false };
-        }
-        // An answer to a request that was cancelled or expired, or that another answer closed,
-        // is not accepted, as the answer of the addressee is not.
-        const outcome = await ctx.step.outcome(requestResolve, { id, answer: answer.data });
-        switch (outcome.status) {
-          case "completed":
-            return { accepted: outcome.value.answered };
-          case "failed":
-            return { refused: outcome.error, final: false };
-          case "denied":
-            return { refused: outcome.reason, final: true };
-          case "unknown":
-            return { refused: "the answer could not be given: its outcome is unknown", final: true };
-          case "cancelled":
-            return { refused: `the answer was not given: ${outcome.reason}`, final: true };
-        }
-      };
-      const given = await give(input.value);
-      if ("accepted" in given) return given;
-      // Some tool layers pass an argument with no declared type as text: an answer that does not
-      // pass as given, and is JSON text, is read as that JSON. The question still decides.
-      const decoded = given.final ? undefined : jsonText(input.value);
-      if (decoded === undefined) throw new Error(given.refused);
-      const read = await give(decoded.value);
-      if ("accepted" in read) return read;
-      // The answer is refused as given and as read: what the model is told is both, as it cannot
-      // know which way it was taken.
-      throw new Error(`${given.refused} (read as the JSON it holds: ${read.refused})`);
+      return pending.submit({
+        question: input.question,
+        value: input.value,
+        caller: ctx.caller,
+        sessionOfMark,
+      });
     },
   });
 }

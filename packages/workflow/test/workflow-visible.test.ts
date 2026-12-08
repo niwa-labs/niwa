@@ -30,6 +30,7 @@ const HARNESS = harnessId("fake-harness");
  */
 class FakeControl implements SessionControl {
   readonly starts: StartOptions[] = [];
+  readonly sent: string[] = [];
   private counter = 0;
 
   async start(options: StartOptions): Promise<{ session: SessionId }> {
@@ -42,7 +43,8 @@ class FakeControl implements SessionControl {
     throw new Error("this session cannot be resumed");
   }
 
-  async send() {
+  async send(_id: SessionId, message: string) {
+    this.sent.push(message);
     return { status: "started" as const, turn: 1 };
   }
 
@@ -121,19 +123,20 @@ test("the session of an agent call sees the action that answers a question", asy
     expect(control.starts.length).toBe(1);
     expect(control.starts[0]?.visible?.actions).toContain(SUBMIT_ANSWER_ACTION);
 
-    // The workflow step and underlying session/request records are recorded in the journal.
+    // The workflow step delivers the structured-answer prompt directly to the session without writing requests.
     await eventually(
-      async () => (await niwa.records.read({ types: ["request.created"] })).length > 0,
+      () => control.sent.length > 0,
       10_000,
-      "session.ask should create a request",
+      "session.ask should deliver a prompt to the session",
     );
+    expect(control.sent[0]).toContain(SUBMIT_ANSWER_ACTION);
     const all = await niwa.records.read();
     const startedSteps = all
       .filter((record) => record.type === "workflow.step.started")
       .map((record) => (record.data as { action?: string }).action);
     expect(startedSteps).toContain("session.start.fake-harness");
     expect(all.some((record) => record.type === "session.started")).toBe(true);
-    expect(all.some((record) => record.type === "request.created")).toBe(true);
+    expect(all.some((record) => record.type === "request.created")).toBe(false);
   } finally {
     await niwa.close();
     rmSync(home, { recursive: true, force: true });

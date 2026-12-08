@@ -1,13 +1,15 @@
-// `session.ask` called directly (from MCP, a CLI, a test) on a harness that cannot answer natively.
+// Direct turn-bound structured JSON answers (`session.ask` + `submit-answer`) on a harness
+// without native structured output.
 //
-// A call outside an invocation has nothing to suspend, so the request the question is does not
-// wait by itself. The ask waits for the answer in this process: it returns the value once the
-// session answers, and fails the way a durable wait fails when the request is cancelled.
+// Non-native `session.ask` must NOT write any `@niwa-labs/requests` records: it registers an
+// in-memory turn-bound slot, delivers the prompt directly through the session send pipeline,
+// validates caller identity and Zod schema on `submit-answer`, and cleans up cleanly on turn
+// completion/failure, interrupt, abort, session end, or host dispose.
 
 import { afterEach, expect, test } from "bun:test";
 
-import { owner } from "@niwa-labs/core";
-import type { ActionName } from "@niwa-labs/core";
+import { actionName, grant, owner, principalOf } from "@niwa-labs/core";
+import type { ActionName, Token } from "@niwa-labs/core";
 import { harnessId, harnessKind, machineId, sessionId } from "@niwa-labs/harness";
 import type {
   AskAnswer,
@@ -18,31 +20,85 @@ import type {
   SessionControl,
   SessionId,
   SessionState,
+  StartOptions,
   StartedSession,
 } from "@niwa-labs/harness";
-import { createNiwa, eventually, requests, tempHome } from "@niwa-labs/testing";
+import { connect, connectAsOwner, createNiwa, eventually, requests, tempHome, token } from "@niwa-labs/testing";
 import type { Host } from "@niwa-labs/testing";
 
-import { SUBMIT_ANSWER_ACTION, sessions } from "../src/index.ts";
+import { SUBMIT_ANSWER_ACTION, sessionOpenQuestions, sessions } from "../src/index.ts";
 
 const HARNESS = "plain-harness";
 
-/** A control side without structured output: it names a session and answers nothing by itself. */
+/** A control side without structured output that tracks delivered messages and pushes life events per session. */
 class PlainControl implements SessionControl {
-  async start(): Promise<StartedSession> {
-    return { session: sessionId(harnessId(HARNESS), "session-1") };
+  readonly starts: StartOptions[] = [];
+  readonly sent: Array<{ session: string; message: string }> = [];
+  readonly interrupted: string[] = [];
+  private counter = 0;
+  private readonly turns = new Map<string, number>();
+  private readonly lifeQueues = new Map<string, LifeEvent[]>();
+  private readonly lifeWakes = new Map<string, () => void>();
+  private readonly lifeEnded = new Set<string>();
+
+  async start(options: StartOptions): Promise<StartedSession> {
+    this.starts.push(options);
+    this.counter += 1;
+    const native = `session-${this.counter}`;
+    return { session: sessionId(harnessId(HARNESS), native) };
   }
+
   async resume(): Promise<void> {}
-  async send(): Promise<DeliveryReceipt> {
-    return { status: "started", turn: 1 };
+
+  async send(id: SessionId, message: string): Promise<DeliveryReceipt> {
+    const turn = (this.turns.get(id.native) ?? 0) + 1;
+    this.turns.set(id.native, turn);
+    this.sent.push({ session: id.native, message });
+    return { status: "started", turn };
   }
-  async interrupt(): Promise<void> {}
+
+  async interrupt(id: SessionId): Promise<void> {
+    this.interrupted.push(id.native);
+  }
+
   async ask<T>(id: SessionId, _options: AskOptions<T>): Promise<AskAnswer<T>> {
     throw new Error(`asked natively: ${id.native}`);
   }
-  async *life(): AsyncIterable<LifeEvent> {
-    await new Promise<void>(() => {});
+
+  async *life(id: SessionId): AsyncIterable<LifeEvent> {
+    const native = id.native;
+    for (;;) {
+      const queue = this.lifeQueues.get(native);
+      const next = queue?.shift();
+      if (next !== undefined) {
+        yield next;
+        continue;
+      }
+      if (this.lifeEnded.has(native)) return;
+      await new Promise<void>((resolve) => {
+        this.lifeWakes.set(native, resolve);
+      });
+    }
   }
+
+  pushLife(native: string, event: LifeEvent): void {
+    const queue = this.lifeQueues.get(native) ?? [];
+    queue.push(event);
+    this.lifeQueues.set(native, queue);
+    this.lifeWakes.get(native)?.();
+  }
+
+  endLife(native: string): void {
+    this.lifeEnded.add(native);
+    this.lifeWakes.get(native)?.();
+  }
+
+  async dispose(): Promise<void> {
+    for (const native of [...this.lifeWakes.keys()]) {
+      this.endLife(native);
+    }
+  }
+
   async state(): Promise<SessionState> {
     return "idle";
   }
@@ -53,66 +109,386 @@ const installation: Harness = {
   kind: harnessKind("plain-kind"),
   machine: machineId("machine-1"),
   home: "/tmp/plain-home",
-  sides: { control: { start: true, resume: true, send: true, interrupt: true, ask: true, structuredOutput: false, launch: { model: false, effort: [], modes: [] }, tools: { niwaOnly: true, allow: true } } },
+  sides: {
+    control: {
+      start: true,
+      resume: true,
+      send: true,
+      interrupt: true,
+      ask: true,
+      structuredOutput: false,
+      launch: { model: false, effort: [], modes: [] },
+      tools: { niwaOnly: true, allow: true },
+    },
+  },
 };
 
 const SCHEMA = { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] };
+const COUNT_SCHEMA = { type: "object", properties: { count: { type: "integer" } }, required: ["count"] };
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
-  for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup().catch(() => {});
 });
 
 const call = <O>(niwa: Host, name: string, input: unknown): Promise<O> => niwa.call(name as ActionName, input) as Promise<O>;
 
-async function served(): Promise<{ niwa: Host; session: string }> {
+function extractQuestionId(message: string): string {
+  const match = /Question id: (\S+)/.exec(message);
+  if (match?.[1] === undefined) throw new Error(`no question id found in prompt:\n${message}`);
+  return match[1];
+}
+
+async function served() {
   const home = await tempHome();
+  const control = new PlainControl();
   const niwa = createNiwa({ home: home.path });
-  niwa.use(requests({ bind: () => owner }));
-  niwa.use(sessions({ harnesses: [{ instance: installation, control: new PlainControl() }] }));
+  const sessionsPlugin = sessions({
+    harnesses: [{ instance: installation, control }],
+    niwaMcp: { command: "niwa", args: ["mcp"] },
+  });
+  niwa.use(requests({ bind: sessionsPlugin.bind(() => owner) }));
+  niwa.use(sessionsPlugin);
   await niwa.serve();
-  cleanups.push(async () => {
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
     await niwa.close();
     await home.cleanup();
-  });
-  const { session } = await call<{ session: string }>(niwa, "session.start", { harness: HARNESS, prompt: "go" });
-  return { niwa, session };
+  };
+  cleanups.push(close);
+
+  const startSession = async () => {
+    const idx = control.starts.length;
+    const started = await call<{ session: string; ref: string }>(niwa, "session.start", {
+      harness: HARNESS,
+      prompt: "init",
+      visible: { actions: ["submit-answer"] },
+    });
+    const env = control.starts[idx]?.servers?.[0]?.env;
+    const secret = env?.NIWA_ID;
+    const mark = env?.NIWA_SESSION_MARK;
+    if (secret === undefined || mark === undefined) throw new Error("session MCP credentials missing");
+    const client = await connect({ home: home.path, token: token(secret) });
+    cleanups.push(() => client.close());
+    return { ...started, native: started.ref.split(" ")[1] ?? "", mark, client };
+  };
+
+  return { niwa, home: home.path, control, startSession, close };
 }
 
-/** The one open request the session was asked. */
-async function sessionRequest(niwa: Host): Promise<string> {
-  let found: string | undefined;
-  await eventually(async () => {
-    const { requests: open } = await call<{ requests: Array<{ id?: string; question?: string }> }>(niwa, "request.open", {});
-    found = open.find((entry) => entry.question === "session.answer")?.id;
-    return found !== undefined;
-  });
-  if (found === undefined) throw new Error("the session was not asked");
-  return found;
-}
+test("valid answer resolves with zero request.created records written and JSON-text fallback works", async () => {
+  const { niwa, control, startSession } = await served();
+  const s = await startSession();
 
-test("a direct session.ask on a harness without structured output waits for the answer and returns the value", async () => {
-  const { niwa, session } = await served();
-  const asked = call<{ value: unknown }>(niwa, "session.ask", { session, prompt: { sections: [{ id: "q", tier: "volatile", text: "say ok" }] }, schema: SCHEMA });
+  const asked = call<{ value: unknown }>(niwa, "session.ask", {
+    session: s.session,
+    prompt: { sections: [{ id: "q", tier: "volatile", text: "say ok" }] },
+    schema: SCHEMA,
+  });
   void asked.catch(() => {});
-  const id = await sessionRequest(niwa);
-  // The ask is still waiting: it did not fail with "is still open".
-  await Bun.sleep(100);
-  expect(await call(niwa, "request.get", { id })).toMatchObject({ status: "open" });
 
-  // A value that does not pass the schema is refused and the ask goes on waiting.
-  await expect(call(niwa, SUBMIT_ANSWER_ACTION, { question: id, value: { answer: 7 } })).rejects.toThrow();
-  expect(await call(niwa, "request.get", { id })).toMatchObject({ status: "open" });
+  await eventually(() => control.sent.length === 1);
+  const delivered = control.sent[0]!;
+  expect(delivered.message).toContain("say ok");
+  expect(delivered.message).toContain(SUBMIT_ANSWER_ACTION);
+  const id = extractQuestionId(delivered.message);
 
-  expect(await call(niwa, SUBMIT_ANSWER_ACTION, { question: id, value: { answer: "ok" } })).toEqual({ accepted: true });
+  // Zero request.created records were written to the journal.
+  expect(await niwa.records.read({ types: ["request.created"] })).toHaveLength(0);
+
+  // `session.open-questions` exposes the active slot from memory.
+  expect(await s.client.call(sessionOpenQuestions, { mark: s.mark })).toEqual({
+    questions: [{ request: id, schema: SCHEMA }],
+  });
+
+  // Submitting as JSON text succeeds and resolves the waiting ask.
+  expect(await s.client.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: '{"answer":"ok"}' })).toEqual({
+    accepted: true,
+  });
   expect(await asked).toEqual({ value: { answer: "ok" } });
+
+  // Slot is cleaned up and still zero request.created records exist.
+  expect(await s.client.call(sessionOpenQuestions, { mark: s.mark })).toEqual({ questions: [] });
+  expect(await niwa.records.read({ types: ["request.created", "request.answered"] })).toHaveLength(0);
 });
 
-test("a direct session.ask fails as a durable wait does when the request is cancelled", async () => {
-  const { niwa, session } = await served();
-  const asked = call(niwa, "session.ask", { session, prompt: { sections: [{ id: "q", tier: "volatile", text: "say ok" }] }, schema: SCHEMA });
+test("invalid schema payload is rejected with clear errors without burning the turn slot", async () => {
+  const { niwa, control, startSession } = await served();
+  const s = await startSession();
+
+  const asked = call<{ value: unknown }>(niwa, "session.ask", {
+    session: s.session,
+    prompt: "give answer",
+    schema: SCHEMA,
+  });
   void asked.catch(() => {});
-  const id = await sessionRequest(niwa);
-  await call(niwa, "request.cancel", { id, reason: "not needed" });
-  await expect(asked).rejects.toThrow(/was cancelled/);
+
+  await eventually(() => control.sent.length === 1);
+  const id = extractQuestionId(control.sent[0]!.message);
+
+  // Wrong field type rejected without burning the slot.
+  await expect(s.client.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: { answer: 7 } })).rejects.toThrow(
+    /not valid/,
+  );
+  // Plain non-JSON string rejected without burning the slot.
+  await expect(s.client.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: "not-an-object" })).rejects.toThrow(
+    /not valid/,
+  );
+  // Invalid JSON text reports both direct and JSON-parsed failures without burning the slot.
+  await expect(s.client.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: '{"answer":42}' })).rejects.toThrow(
+    /read as the JSON it holds/,
+  );
+
+  // Slot is still open for retry within the same turn.
+  expect(await s.client.call(sessionOpenQuestions, { mark: s.mark })).toEqual({
+    questions: [{ request: id, schema: SCHEMA }],
+  });
+
+  // Valid retry resolves cleanly.
+  expect(await s.client.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: { answer: "fixed" } })).toEqual({
+    accepted: true,
+  });
+  expect(await asked).toEqual({ value: { answer: "fixed" } });
+});
+
+test("wrong-session caller and non-session clients are rejected without burning the owning session slot", async () => {
+  const { niwa, home, control, startSession } = await served();
+  const s1 = await startSession();
+  const s2 = await startSession();
+
+  const runToken: Token = niwa.issueToken(principalOf("run", "run-intruder"), { grant: grant([SUBMIT_ANSWER_ACTION]) });
+  const runClient = await connect({ home, token: runToken });
+  cleanups.push(() => runClient.close());
+
+  const asked = call<{ value: unknown }>(niwa, "session.ask", {
+    session: s1.session,
+    prompt: "secret question for s1",
+    schema: SCHEMA,
+  });
+  void asked.catch(() => {});
+
+  await eventually(() => control.sent.length === 1);
+  const id = extractQuestionId(control.sent[0]!.message);
+
+  // Session 2 cannot answer session 1's question (even with a valid payload).
+  await expect(
+    s2.client.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: { answer: "hijacked" } }),
+  ).rejects.toThrow(/only the owning session/);
+
+  // A run principal cannot answer a session's question either.
+  await expect(
+    runClient.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: { answer: "hijacked-by-run" } }),
+  ).rejects.toThrow(/only the owning session/);
+
+  // Session 1's slot is still intact and accepts the real answer.
+  expect(await s1.client.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: { answer: "genuine" } })).toEqual({
+    accepted: true,
+  });
+  expect(await asked).toEqual({ value: { answer: "genuine" } });
+});
+
+test("duplicate, stale, and unknown answers are rejected cleanly", async () => {
+  const { niwa, control, startSession } = await served();
+  const s = await startSession();
+
+  // Unknown id rejected cleanly.
+  await expect(
+    s.client.call(actionName(SUBMIT_ANSWER_ACTION), { question: "ask-does-not-exist", value: { answer: "x" } }),
+  ).rejects.toThrow(/does not exist/);
+
+  const asked = call<{ value: unknown }>(niwa, "session.ask", {
+    session: s.session,
+    prompt: "once only",
+    schema: SCHEMA,
+  });
+  void asked.catch(() => {});
+
+  await eventually(() => control.sent.length === 1);
+  const id = extractQuestionId(control.sent[0]!.message);
+
+  expect(await s.client.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: { answer: "first" } })).toEqual({
+    accepted: true,
+  });
+  expect(await asked).toEqual({ value: { answer: "first" } });
+
+  // Duplicate submission (different or identical payload) rejected as already answered.
+  await expect(
+    s.client.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: { answer: "second" } }),
+  ).rejects.toThrow(/already answered/);
+  await expect(
+    s.client.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: { answer: "first" } }),
+  ).rejects.toThrow(/already answered/);
+});
+
+test("turn end cleans up slot and rejects waiter cleanly, while an unrelated turn end leaves it open", async () => {
+  const { niwa, control, startSession } = await served();
+  const s = await startSession();
+
+  // Send an earlier unrelated turn (turn 1) before the ask (turn 2).
+  await call(niwa, "session.send", { session: s.session, message: "warmup" });
+
+  const asked = call<{ value: unknown }>(niwa, "session.ask", {
+    session: s.session,
+    prompt: "answer before turn 2 ends",
+    schema: SCHEMA,
+  });
+  void asked.catch(() => {});
+
+  await eventually(() => control.sent.length === 2);
+  const id = extractQuestionId(control.sent[1]!.message);
+
+  // Turn 1 ending must NOT reject turn 2's pending slot.
+  control.pushLife(s.native, { kind: "turn-ended", turn: 1, outcome: "completed" });
+  await Bun.sleep(50);
+  expect(await s.client.call(sessionOpenQuestions, { mark: s.mark })).toEqual({
+    questions: [{ request: id, schema: SCHEMA }],
+  });
+
+  // Turn 2 ending without submit-answer cleans up the slot and rejects the waiter cleanly.
+  control.pushLife(s.native, { kind: "turn-ended", turn: 2, outcome: "completed" });
+  await expect(asked).rejects.toThrow(/turn 2.*ended.*without submitting a valid answer/);
+
+  // Slot is gone and late submit-answer is rejected as stale.
+  expect(await s.client.call(sessionOpenQuestions, { mark: s.mark })).toEqual({ questions: [] });
+  await expect(
+    s.client.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: { answer: "too late" } }),
+  ).rejects.toThrow(/already closed/);
+});
+
+test("abort signal, session interrupt, session end, and host dispose clean up pending slots cleanly", async () => {
+  // 1. Caller AbortSignal aborts wait cleanly.
+  {
+    const { home, control, startSession } = await served();
+    const s = await startSession();
+    const ownerClient = await connectAsOwner(home);
+    cleanups.push(() => ownerClient.close());
+    const controller = new AbortController();
+
+    const asked = ownerClient.call(
+      actionName("session.ask"),
+      { session: s.session, prompt: "will abort", schema: SCHEMA },
+      { signal: controller.signal },
+    );
+    void asked.catch(() => {});
+    await eventually(() => control.sent.length === 1);
+    const id = extractQuestionId(control.sent[0]!.message);
+
+    controller.abort("caller gave up");
+    await expect(asked).rejects.toThrow();
+    await eventually(async () => (await s.client.call(sessionOpenQuestions, { mark: s.mark })).questions.length === 0);
+    await expect(
+      s.client.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: { answer: "late" } }),
+    ).rejects.toThrow(/already closed/);
+  }
+
+  // 2. session.interrupt cleans up slot and rejects waiter cleanly.
+  {
+    const { niwa, control, startSession } = await served();
+    const s = await startSession();
+
+    const asked = call(niwa, "session.ask", { session: s.session, prompt: "will interrupt", schema: SCHEMA });
+    void asked.catch(() => {});
+    await eventually(() => control.sent.length === 1);
+    const id = extractQuestionId(control.sent[0]!.message);
+
+    await call(niwa, "session.interrupt", { session: s.session });
+    await expect(asked).rejects.toThrow(/was interrupted/);
+    expect(await s.client.call(sessionOpenQuestions, { mark: s.mark })).toEqual({ questions: [] });
+    await expect(
+      s.client.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: { answer: "late" } }),
+    ).rejects.toThrow(/already closed/);
+  }
+
+  // 3. session.end cleans up slot and rejects waiter cleanly.
+  {
+    const { niwa, control, startSession } = await served();
+    const s = await startSession();
+
+    const asked = call(niwa, "session.ask", { session: s.session, prompt: "will end", schema: SCHEMA });
+    void asked.catch(() => {});
+    await eventually(() => control.sent.length === 1);
+    const id = extractQuestionId(control.sent[0]!.message);
+
+    await call(niwa, "session.end", { session: s.session, reason: "done" });
+    await expect(asked).rejects.toThrow(/ended before submitting an answer/);
+    await expect(
+      s.client.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: { answer: "late" } }),
+    ).rejects.toThrow();
+  }
+
+  // 4. Host dispose rejects active waiter cleanly without hanging.
+  {
+    const { niwa, control, startSession, close } = await served();
+    const s = await startSession();
+
+    const asked = call(niwa, "session.ask", { session: s.session, prompt: "host stopping", schema: SCHEMA });
+    void asked.catch(() => {});
+    await eventually(() => control.sent.length === 1);
+
+    await close();
+    await expect(asked).rejects.toThrow(/stopping|closed|detached/i);
+  }
+});
+
+test("concurrent asks on two distinct sessions stay completely isolated", async () => {
+  const { niwa, control, startSession } = await served();
+  const s1 = await startSession();
+  const s2 = await startSession();
+
+  const ask1 = call<{ value: unknown }>(niwa, "session.ask", {
+    session: s1.session,
+    prompt: "question for s1",
+    schema: SCHEMA,
+  });
+  const ask2 = call<{ value: unknown }>(niwa, "session.ask", {
+    session: s2.session,
+    prompt: "question for s2",
+    schema: COUNT_SCHEMA,
+  });
+  void ask1.catch(() => {});
+  void ask2.catch(() => {});
+
+  await eventually(() => control.sent.length === 2);
+  const msg1 = control.sent.find((entry) => entry.session === s1.native);
+  const msg2 = control.sent.find((entry) => entry.session === s2.native);
+  expect(msg1).toBeDefined();
+  expect(msg2).toBeDefined();
+
+  const id1 = extractQuestionId(msg1!.message);
+  const id2 = extractQuestionId(msg2!.message);
+  expect(id1).not.toBe(id2);
+
+  // Each session sees only its own open question and schema.
+  expect(await s1.client.call(sessionOpenQuestions, { mark: s1.mark })).toEqual({
+    questions: [{ request: id1, schema: SCHEMA }],
+  });
+  expect(await s2.client.call(sessionOpenQuestions, { mark: s2.mark })).toEqual({
+    questions: [{ request: id2, schema: COUNT_SCHEMA }],
+  });
+
+  // Cross-session answers are refused without burning either slot.
+  await expect(s1.client.call(actionName(SUBMIT_ANSWER_ACTION), { question: id2, value: { count: 3 } })).rejects.toThrow(
+    /only the owning session/,
+  );
+  await expect(
+    s2.client.call(actionName(SUBMIT_ANSWER_ACTION), { question: id1, value: { answer: "x" } }),
+  ).rejects.toThrow(/only the owning session/);
+
+  // Answer session 2 first; session 1 remains open and unaffected.
+  expect(await s2.client.call(actionName(SUBMIT_ANSWER_ACTION), { question: id2, value: { count: 42 } })).toEqual({
+    accepted: true,
+  });
+  expect(await ask2).toEqual({ value: { count: 42 } });
+  expect(await s1.client.call(sessionOpenQuestions, { mark: s1.mark })).toEqual({
+    questions: [{ request: id1, schema: SCHEMA }],
+  });
+
+  // Answer session 1; both resolve cleanly with zero request.created records.
+  expect(await s1.client.call(actionName(SUBMIT_ANSWER_ACTION), { question: id1, value: { answer: "from-s1" } })).toEqual({
+    accepted: true,
+  });
+  expect(await ask1).toEqual({ value: { answer: "from-s1" } });
+  expect(await niwa.records.read({ types: ["request.created"] })).toHaveLength(0);
 });

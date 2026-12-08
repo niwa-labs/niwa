@@ -62,7 +62,6 @@ import {
   seq,
   specsOf,
   toolNameOf,
-  valueSchemaOf,
 } from "@niwa-labs/core";
 import { CORE_TYPES } from "@niwa-labs/core";
 import { COCKPIT_MODULE, SIGNAL_HANDLER, plugin, bindingOf } from "@niwa-labs/plugin";
@@ -120,13 +119,11 @@ import type {
 } from "@niwa-labs/harness";
 import { BoxRefused, HARNESS_BOX, HARNESS_BOX_RULE, PLAIN_CHILD_RULE, UNBOXED, admit, boxManifest, confinementOf, denialHints, onBoxManifest, requireSandbox, sandbox as sandboxHost, sandboxOf } from "@niwa-labs/sandbox";
 import type { BoxAccess, BoxProfile, BoxAccessInput, BoxPlan, BoxRequest, BoxView, Confinement, DenialHint, SandboxHost, SessionBoxDefault, SessionBoxDefaultInput, SessionBoxInput } from "@niwa-labs/sandbox";
-import { RequestCreated, requestOpen } from "@niwa-labs/requests/records";
-
 import { heldRule, inheritedLaunch, isLaunchRule, toolsOfGrant, toolsOfSession } from "./box.ts";
 import { plainWorkflow } from "./plain-child.ts";
 import { SessionRefusal } from "./refusal.ts";
 import { REVERSE_TYPES, installReverse } from "./reverse.ts";
-import { askNonNative, questionText, submitAnswerAction, SUBMIT_ANSWER_ACTION } from "./ask.ts";
+import { PendingAsks, askNonNative, submitAnswerAction, SUBMIT_ANSWER_ACTION } from "./ask.ts";
 import { SessionRecoveryClaimed, recoveryFacts, sessionRecover, sessionRecoveryInspect } from "./recovery.ts";
 import { hasTurn, launchContext, SessionEnvironmentInput, SessionEnvironmentPrepared, SessionEnvironmentReady, withTurnContext } from "./environment.ts";
 import type { EnvironmentContextOptions, PreparedContext } from "./environment.ts";
@@ -168,9 +165,7 @@ import {
   SessionTurnStarted,
   SessionUnknownVariant,
   sameAddress,
-  SESSION_SEND,
 } from "./records.ts";
-import type { SessionSendInput, SessionSendOutput } from "./records.ts";
 import {
   BoxProfileSummarySchema,
   SessionRefInput,
@@ -392,9 +387,8 @@ function keptRaw(raw: JsonValue): JsonValue {
  * The sessions plugin.
  *
  * It keeps no record state of its own: the catalog is built from niwa's session records and from
- * what the reading sides list. Nothing is copied out of a harness. The only thing held in memory
- * is the sessions whose signs of life are followed. A question that waits for an answer is a
- * request, so it is in the journal and not in this process.
+ * what the reading sides list. Nothing is copied out of a harness. In memory it tracks live
+ * control-side streams and active turn-bound structured-answer slots for non-native asks.
  */
 export function sessions(options: SessionsOptions = {}): SessionsPlugin {
   const bindings = resolveBindings(options);
@@ -765,7 +759,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       if (found === undefined) throw new UnknownId(input, "session");
       return found.ref;
     };
-    api.action(submitAnswerAction(() => api.journal?.()));
+    const pendingAsks = new PendingAsks();
+    api.action(submitAnswerAction(pendingAsks, (mark) => sessionOfMark(mark)));
 
     /**
      * The control sides this plugin holds are stopped when the host stops.
@@ -777,6 +772,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     api.service(() => {
       const stopped = new Set<SessionControl>();
       return async (): Promise<void> => {
+        pendingAsks.dispose("the host is stopping");
         for (const binding of bindings) {
           const control = binding.control;
           if (control === undefined || stopped.has(control)) continue;
@@ -811,28 +807,6 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         await write(made.manifest, made.argv);
       });
       return async () => stop();
-    });
-
-    /**
-     * A question niwa asked of a session reaches the session.
-     *
-     * The request is what waits for the answer; the session is told nothing by it. So the
-     * session that may answer gets the question as a message, with the id of the request it
-     * must answer by, and how to answer it.
-     *
-     * The delivery is a step: a step is not made twice, so a question is not asked twice
-     * after a restart.
-     */
-    api.on(RequestCreated, { id: "session-question", concurrency: Number.POSITIVE_INFINITY }, async (data, step) => {
-      if (data.to.kind !== "session") return;
-      await step<SessionSendInput, SessionSendOutput>(SESSION_SEND, {
-        session: `${data.to.harness} ${data.to.id}`,
-        message: questionText({
-          request: data.id,
-          question: data.question,
-          input: data.input,
-        }),
-      });
     });
 
     /** The run that currently owns a session: the latest transfer target, else its starting run (none once recovered). */
@@ -1027,7 +1001,10 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 const discarded = event.kind === "turn-discarded";
                 // The receipt binds this physical completion to the tracked operation. An interrupt
                 // can arrive while the completion is waiting for that receipt.
-                await Promise.all([...pendingTracked.get(ref) ?? []].map((pending) => pending.done));
+                await Promise.all([
+                  ...[...pendingTracked.get(ref) ?? []].map((pending) => pending.done),
+                  pendingAsks.waitForDeliveries(ref),
+                ]);
                 await waitForInterrupt(ref);
                 const tracked = trackedTurn(ref, turn);
                 if (tracked?.retry !== undefined && api.journal?.()?.find({ type: SessionTurnResult.name, field: "session", equals: ref })
@@ -1080,6 +1057,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 } else if (!discarded) {
                   await api.emit(SessionTurnEnded, data);
                 }
+                pendingAsks.failTurn(ref, turn, how);
                 break;
               }
               case "activity":
@@ -1162,6 +1140,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             }
           }
           // The control side closes the stream when the process attachment ends; the conversation itself stays alive.
+          pendingAsks.failSession(ref, `session "${ref}" detached before submitting an answer`);
           if (!ending.has(ref) && !ended(ref)) {
             const currentMark = lastLaunchOf(ref)?.mark;
             await api.emit(SessionDetached, {
@@ -1174,6 +1153,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           // The stream stopped, or the host closed. What was written stays; the state of the
           // session reads as unknown from here on.
         } finally {
+          pendingAsks.failSession(ref, `session "${ref}" detached before submitting an answer`);
           followed.delete(ref);
         }
       })();
@@ -3614,6 +3594,7 @@ ${message}`,
               const { control, id } = controlOf(ref, "interrupt", ctx.caller);
               await control.interrupt(id);
               interrupting.set(ref, goingOf(ref));
+              pendingAsks.failSession(ref, `session "${ref}" was interrupted before submitting an answer`);
             }
             if (retries.length > 0) {
               await ctx.emitAll(retries.map((logicalTurn) => ({
@@ -3666,6 +3647,7 @@ ${message}`,
                   await control.interrupt(id).catch(() => interrupting.delete(ref));
                 }
                 await control?.close?.(id);
+                pendingAsks.failSession(ref, `session "${ref}" ended before submitting an answer`);
                 await ctx.emit(SessionEnded, { session: ref, reason: input.reason });
                 endedHere = true;
               } finally {
@@ -3736,6 +3718,7 @@ ${message}`,
             if (control !== undefined && (await control.state(id).catch(() => "unknown")) !== "unknown") {
               await control.close?.(id);
             }
+            pendingAsks.failSession(ref, `session "${ref}" was handed off before submitting an answer`);
             // Emit transfer before closing the previous run's grant so AccessClosed leaves the conversation alive.
             await ctx.emit(SessionTransferred, { session: ref, fromRun: input.fromRun, toRun: input.toRun });
             await closeOpenSessionGrants(ref, HANDOFF_GRANT_REASON);
@@ -3752,24 +3735,11 @@ ${message}`,
         effect: "read",
         world: "niwa",
         run: async (input, ctx) => {
-          const journal = api.journal?.();
-          if (journal === undefined) return { questions: [] };
           const principal = ctx.caller.kind === "client" ? ctx.caller.principal : undefined;
           if (principal?.kind === "session" && principal.id !== input.mark) throw new SessionRefusal("foreign-mark", "the mark belongs to another session");
           const session = sessionOfMark(input.mark);
           if (session === undefined) return { questions: [] };
-          // The questions are the requests module's open requests addressed to the session, as
-          // a non-native ask addresses them.
-          const id = sessionOf(session);
-          const { requests: open } = await ctx.step(requestOpen, {
-            to: { kind: "session", harness: id.harness, id: id.native },
-          });
-          const questions: { request: string; schema: JsonSchemaValue }[] = [];
-          for (const entry of open) {
-            if ("kind" in entry) continue;
-            questions.push({ request: entry.id, schema: valueSchemaOf(entry.input) });
-          }
-          return { questions };
+          return { questions: pendingAsks.openFor(session) };
         },
       }),
     );
@@ -3846,15 +3816,15 @@ ${message}`,
               "attachments on session.ask require native structured output; use session.turn-send with schema instead",
             );
           }
-          // The harness cannot answer natively: the question niwa asks of the session is a
-          // request, and the answer comes back through `submit-answer`. The request waits, and
-          // the wait survives a restart.
+          // The harness cannot answer natively: register a turn-bound structured-answer slot,
+          // deliver the prompt directly through the session send pipeline, and resolve via `submit-answer`.
           const value = await askNonNative(ctx, {
-            to: { kind: "session", harness: id.harness, id: id.native },
+            session: ref,
             prompt: askPrompt,
             schema,
-            // Called directly (from MCP) there is no invocation to suspend: wait here.
-            wait: { journal: () => api.journal?.(), untilCommit: (ms, signal) => api.untilCommit(ms, signal) },
+            jsonSchema: input.schema,
+            pending: pendingAsks,
+            deliver: async (message) => (await send({ session: ref, message }, ctx)).receipt,
           });
           return { value };
         },
@@ -4074,12 +4044,13 @@ export {
 } from "./records.ts";
 export type { DeliveryReceipt, SessionSendInput, SessionSendOutput } from "./records.ts";
 export {
-  SESSION_QUESTION,
+  PendingAsks,
   SUBMIT_ANSWER_ACTION,
   askNonNative,
-  questionText,
+  formatAskPrompt,
   submitAnswerAction,
 } from "./ask.ts";
+export type { OpenAskQuestion, PendingAskHandle } from "./ask.ts";
 export { sessionPreflight } from "./preflight.ts";
 export type { PreflightContext, PreflightFailure, SessionPreflightCheck, SessionPreflightOptions } from "./preflight.ts";
 export { PromptInputSchema, promptFrom } from "./prompt.ts";

@@ -21,7 +21,7 @@ import {
 } from "@niwa-labs/testing";
 import type { Host } from "@niwa-labs/testing";
 
-import { SUBMIT_ANSWER_ACTION, submitAnswerAction } from "../src/index.ts";
+import { PendingAsks, SUBMIT_ANSWER_ACTION, submitAnswerAction } from "../src/index.ts";
 
 const ran: string[] = [];
 
@@ -39,7 +39,7 @@ const probe = plugin("self-answer-probe", (api) => {
       },
     }),
   );
-  api.action(submitAnswerAction(() => api.journal?.()));
+  api.action(submitAnswerAction(new PendingAsks(), () => undefined));
 });
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -111,7 +111,7 @@ test("a session cannot answer the access ask about its own call, by submit-answe
   });
 
   const answer = pick("once");
-  expect(await s.watcher.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: "once" })).toEqual({ accepted: false });
+  expect(await refusal(s.watcher.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: "once" }))).toContain("does not exist");
   expect(await s.watcher.call(REQUEST_RESOLVE, { id, answer })).toEqual({ answered: false });
   expect(await refusal(s.watcher.call(REQUEST_ANSWER, { id, answer }))).toContain("Only the owner");
 

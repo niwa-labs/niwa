@@ -71,7 +71,7 @@ export {
   sessionSend,
   sessionStart,
 } from "./actions.ts";
-export { SESSION_QUESTION, SUBMIT_ANSWER_ACTION } from "./ask.ts";
+export { SUBMIT_ANSWER_ACTION } from "./ask.ts";
 export { NiwaSessionIdSchema, SessionRefSchema, sessionOf, sessionRef } from "./identity.ts";
 export type { NiwaSessionId, SessionRef } from "./identity.ts";
 export { lifeOf } from "./life.ts";

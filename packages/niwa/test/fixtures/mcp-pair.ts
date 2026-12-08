@@ -18,12 +18,14 @@ export async function mcpPair(
   visible?: readonly string[],
   mark?: string,
   token: Token | undefined = readOwnerToken(home),
+  refreshMs?: number,
 ): Promise<McpPair> {
   const mcp = createMcpServer({
     home,
     ...(visible === undefined ? {} : { visible }),
     ...(mark === undefined ? {} : { mark }),
     ...(token === undefined ? {} : { token }),
+    ...(refreshMs === undefined ? {} : { refreshMs }),
   });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "check", version: "0.1.0" });

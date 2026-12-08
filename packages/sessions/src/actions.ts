@@ -512,7 +512,7 @@ export const sessionHandoff = actionRef("session.handoff", {
 });
 
 export const sessionAsk = actionRef("session.ask", {
-  description: "Asks a session and returns a value that passed a schema. A harness with structured output answers natively; for the others the session is given the question's id and calls `submit-answer`.",
+  description: "Asks a session and returns a value that passed a schema. A harness with structured output answers natively; for the others the session is given the question's id in its turn and calls `submit-answer`.",
   input: z.object({
     session: SessionRefInput,
     prompt: PromptInputSchema,
@@ -522,9 +522,9 @@ export const sessionAsk = actionRef("session.ask", {
   output: z.object({ value: z.unknown() }),
 });
 
-/** One open question of a session: the request that waits, and the schema its answer must pass. */
+/** One open question of a session: the active question id, and the schema its answer must pass. */
 export const OpenQuestionSchema = z.object({
-  /** The id of the request: what `submit-answer` takes as `question`. */
+  /** The id of the active question: what `submit-answer` takes as `question`. */
   request: z.string().min(1),
   /** The schema of the answer, as JSON Schema. `{}` when nothing says what it must pass. */
   schema: JsonSchemaValue,

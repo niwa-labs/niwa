@@ -38,9 +38,9 @@ import {
   modelName,
   sessionId,
 } from "@niwa-labs/harness";
-import { QuestionName, REQUEST_CANCEL, RequestAnswered, RequestCreated, requests } from "@niwa-labs/requests";
+import { QuestionName, RequestAnswered, RequestCreated, requests } from "@niwa-labs/requests";
 import { SUBMIT_ANSWER_ACTION, SessionTurnEnded, sessions } from "@niwa-labs/sessions";
-import { eventually, tempHome, pick, requestIdOf } from "@niwa-labs/testing";
+import { eventually, tempHome, requestIdOf } from "@niwa-labs/testing";
 import { catalogOf } from "@niwa-labs/mcp";
 import { mcpPair } from "./fixtures/mcp-pair.ts";
 import { z } from "zod";
@@ -48,6 +48,12 @@ import { z } from "zod";
 const HARNESS = "fake-harness";
 const SESSION = `${HARNESS} session-1`;
 const SCHEMA = { type: "object", properties: { answer: { type: "string" } }, required: ["answer"] };
+
+function questionIdOf(message: string): string {
+  const match = /Question id: (\S+)/.exec(message);
+  if (match?.[1] === undefined) throw new Error(`no question id found in prompt:\n${message}`);
+  return match[1];
+}
 
 /** The fake control side. */
 class FakeControl implements SessionControl {
@@ -556,54 +562,51 @@ test("a native ask corrects the answer in the same session and stops on the firs
   expect(control.asks).toHaveLength(2);
 });
 
-test("without structured output the session submits the answer by the request id", async () => {
+test("without structured output the session submits the answer by the question id", async () => {
   const control = new FakeControl();
   const { niwa, records } = await serve(control, installation({ structuredOutput: false }), {
     with: asker(SESSION),
   });
 
   await niwa.emit(Ask, {});
-  await eventually(() => records.some((record) => record.type === RequestCreated.name), 10_000, "no request");
-  const created = records.find((record) => record.type === RequestCreated.name);
-  const request = (created?.data as { id: string }).id;
+  await eventually(() => control.sent.length === 1, 10_000, "no question delivered");
+  const question = questionIdOf(control.sent[0] ?? "");
+  expect(records.filter((record) => record.type === RequestCreated.name)).toHaveLength(0);
 
-  // An answer that does not pass the schema is refused, and the request stays open.
-  await expect(call(niwa, SUBMIT_ANSWER_ACTION, { question: request, value: { answer: 42 } })).rejects.toThrow(
+  // An answer that does not pass the schema is refused, and the slot stays open.
+  await expect(call(niwa, SUBMIT_ANSWER_ACTION, { question, value: { answer: 42 } })).rejects.toThrow(
     "not valid",
   );
   // Text that is not JSON, or JSON that does not pass, is refused the same way.
-  await expect(call(niwa, SUBMIT_ANSWER_ACTION, { question: request, value: "yes" })).rejects.toThrow("not valid");
-  await expect(call(niwa, SUBMIT_ANSWER_ACTION, { question: request, value: '{"answer":42}' })).rejects.toThrow(
+  await expect(call(niwa, SUBMIT_ANSWER_ACTION, { question, value: "yes" })).rejects.toThrow("not valid");
+  await expect(call(niwa, SUBMIT_ANSWER_ACTION, { question, value: '{"answer":42}' })).rejects.toThrow(
     "not valid",
   );
   // A tool layer that passes the answer as JSON text: the text is read as the JSON it holds.
-  expect(await call(niwa, SUBMIT_ANSWER_ACTION, { question: request, value: '{"answer":"yes"}' })).toEqual({
+  expect(await call(niwa, SUBMIT_ANSWER_ACTION, { question, value: '{"answer":"yes"}' })).toEqual({
     accepted: true,
   });
 
-  // A request is answered once: a second answer writes nothing.
-  expect(await call(niwa, SUBMIT_ANSWER_ACTION, { question: request, value: { answer: "no" } })).toEqual({
-    accepted: false,
-  });
-  expect(await call(niwa, SUBMIT_ANSWER_ACTION, { question: request, value: { answer: "yes" } })).toEqual({
-    accepted: true,
-  });
-  await eventually(
-    () => records.filter((record) => record.type === "request.answered").length === 1,
-    10_000,
-    "the request was answered twice",
+  // A question is answered once: duplicate answers are rejected cleanly.
+  await expect(call(niwa, SUBMIT_ANSWER_ACTION, { question, value: { answer: "no" } })).rejects.toThrow(
+    /already answered/,
   );
+  await expect(call(niwa, SUBMIT_ANSWER_ACTION, { question, value: { answer: "yes" } })).rejects.toThrow(
+    /already answered/,
+  );
+  expect(records.filter((record) => record.type === RequestCreated.name)).toHaveLength(0);
+  expect(records.filter((record) => record.type === "request.answered")).toHaveLength(0);
 });
 
-test("submit-answer inside an invocation records the refusal as given, then the answer read as JSON text", async () => {
+test("submit-answer inside an invocation accepts an answer read as JSON text", async () => {
   const control = new FakeControl();
-  const Submit = record("session-ask.submit", z.object({ request: z.string(), value: z.string() }));
+  const Submit = record("session-ask.submit", z.object({ question: z.string(), value: z.string() }));
   const Submitted = record("session-ask.submitted", z.object({ accepted: z.boolean() }));
   const submitter = plugin("session-submitter", (api) => {
     api.declare(Submit, Submitted);
     api.on(Submit, async (data, step) => {
       const result = await step<unknown, { accepted: boolean }>(actionName(SUBMIT_ANSWER_ACTION), {
-        question: data.request,
+        question: data.question,
         value: data.value,
       });
       await step.emit(Submitted, { accepted: result.accepted });
@@ -614,31 +617,26 @@ test("submit-answer inside an invocation records the refusal as given, then the 
   });
 
   await niwa.emit(Ask, {});
-  await eventually(() => records.some((record) => record.type === RequestCreated.name), 10_000, "no request");
-  const request = ((records.find((record) => record.type === RequestCreated.name))?.data as { id: string }).id;
+  await eventually(() => control.sent.length === 1, 10_000, "no question delivered");
+  const question = questionIdOf(control.sent[0] ?? "");
 
-  await niwa.emit(Submit, { request, value: '{"answer":"yes"}' });
+  await niwa.emit(Submit, { question, value: '{"answer":"yes"}' });
   await eventually(() => records.some((record) => record.type === Submitted.name), 10_000, "not submitted");
   expect(records.find((record) => record.type === Submitted.name)?.data).toEqual({ accepted: true });
-
-  // The step as given is recorded as failed, the step as read as completed: a replay returns both.
-  const outcomes = records
-    .filter((record) => record.type === "niwa.step.outcome")
-    .map((record) => record.data as { invocation: string; key: string; outcome: { status: string } })
-    .filter((data) => data.invocation.startsWith("inv:session-submitter") && data.key.includes(".step-"));
-  expect(outcomes.map((data) => data.outcome.status)).toEqual(["failed", "completed"]);
+  await eventually(() => records.some((record) => record.type === Answered.name), 10_000, "not answered");
+  expect(records.find((record) => record.type === Answered.name)?.data).toEqual({ answer: { answer: "yes" } });
 });
 
 test("an answer that passes as given is not read as JSON text, and one refused both ways says both", async () => {
   const control = new FakeControl();
-  const { niwa, records } = await serve(control, installation({ structuredOutput: false }), {
+  const { niwa } = await serve(control, installation({ structuredOutput: false }), {
     with: asker(SESSION),
   });
   await niwa.emit(Ask, {});
-  await eventually(() => records.some((record) => record.type === RequestCreated.name), 10_000, "no request");
-  const request = ((records.find((record) => record.type === RequestCreated.name))?.data as { id: string }).id;
+  await eventually(() => control.sent.length === 1, 10_000, "no question delivered");
+  const question = questionIdOf(control.sent[0] ?? "");
 
-  const refused = await call(niwa, SUBMIT_ANSWER_ACTION, { question: request, value: '{"answer":42}' }).then(
+  const refused = await call(niwa, SUBMIT_ANSWER_ACTION, { question, value: '{"answer":42}' }).then(
     () => "",
     (error: Error) => error.message,
   );
@@ -646,48 +644,54 @@ test("an answer that passes as given is not read as JSON text, and one refused b
   expect(refused).toContain("read as the JSON it holds");
 });
 
-test("submit-answer takes the plain value of a choice, a multi and a text, and the JSON text of it", async () => {
+test("submit-answer rejects request ids and validates array, enum, and string schemas directly or as JSON text", async () => {
   const control = new FakeControl();
   const { niwa, records } = await serve(control, installation({ structuredOutput: false }));
-  const asked = async (name: string, input: unknown): Promise<string> => {
-    await niwa.emit(RequestCreated, {
-      id: requestIdOf(name),
-      to: owner,
-      question: QuestionName.parse(`plain.${name}`),
-      input: QuestionSchema.parse(input),
-    });
-    return requestIdOf(name);
-  };
-  const options = ["a", "b", "c"].map((id) => ({ id, label: id, flavor: "plain" }));
-  const multi = await asked("multi", { kind: "multi", title: "some", options });
-  const choice = await asked("choice", { kind: "choice", title: "one", options });
-  const text = await asked("text", { kind: "text", title: "say" });
+  const reqId = requestIdOf("plain");
+  await niwa.emit(RequestCreated, {
+    id: reqId,
+    to: owner,
+    question: QuestionName.parse("plain.choice"),
+    input: QuestionSchema.parse({ kind: "text", title: "say" }),
+  });
+  await expect(call(niwa, SUBMIT_ANSWER_ACTION, { question: reqId, value: "hello" })).rejects.toThrow(/does not exist/);
+  expect(records.filter((record) => record.type === RequestAnswered.name)).toHaveLength(0);
 
-  // A multi given as the text of a JSON list: the list is read, and the question decides.
-  await expect(call(niwa, SUBMIT_ANSWER_ACTION, { question: multi, value: '["a","zzz"]' })).rejects.toThrow("not valid");
-  expect(await call(niwa, SUBMIT_ANSWER_ACTION, { question: multi, value: '["a","c"]' })).toEqual({ accepted: true });
-  expect(await call(niwa, SUBMIT_ANSWER_ACTION, { question: choice, value: "b" })).toEqual({ accepted: true });
-  expect(await call(niwa, SUBMIT_ANSWER_ACTION, { question: text, value: "hello" })).toEqual({ accepted: true });
+  const listAsk = call<{ value: unknown }>(niwa, "session.ask", {
+    session: SESSION,
+    prompt: "pick some",
+    schema: { type: "array", items: { enum: ["a", "b", "c"] } },
+  });
+  void listAsk.catch(() => {});
+  await eventually(() => control.sent.length === 1, 10_000, "no list ask");
+  const listId = questionIdOf(control.sent[0] ?? "");
+  await expect(call(niwa, SUBMIT_ANSWER_ACTION, { question: listId, value: '["a","zzz"]' })).rejects.toThrow("not valid");
+  expect(await call(niwa, SUBMIT_ANSWER_ACTION, { question: listId, value: '["a","c"]' })).toEqual({ accepted: true });
+  expect(await listAsk).toEqual({ value: ["a", "c"] });
 
-  const answered = records
-    .filter((record) => record.type === RequestAnswered.name)
-    .map((record) => RequestAnswered.schema.parse(record.data));
-  expect(answered.map((data) => data.answer)).toEqual([pick("a", "c"), pick("b"), { text: "hello" }]);
+  const textAsk = call<{ value: unknown }>(niwa, "session.ask", {
+    session: SESSION,
+    prompt: "say hello",
+    schema: { type: "string", minLength: 1 },
+  });
+  void textAsk.catch(() => {});
+  await eventually(() => control.sent.length === 2, 10_000, "no text ask");
+  const textId = questionIdOf(control.sent[1] ?? "");
+  expect(await call(niwa, SUBMIT_ANSWER_ACTION, { question: textId, value: "hello" })).toEqual({ accepted: true });
+  expect(await textAsk).toEqual({ value: "hello" });
 });
 
-test("an answer that came before the request was answered is not lost", async () => {
+test("an answer resolves the waiting ask and delivers the value to the caller", async () => {
   const control = new FakeControl();
   const { niwa, records } = await serve(control, installation({ structuredOutput: false }), {
     with: asker(SESSION),
   });
 
   await niwa.emit(Ask, {});
-  await eventually(() => records.some((record) => record.type === RequestCreated.name), 10_000, "no request");
-  const created = records.find((record) => record.type === RequestCreated.name);
-  const request = (created?.data as { id: string }).id;
+  await eventually(() => control.sent.length === 1, 10_000, "no question delivered");
+  const question = questionIdOf(control.sent[0] ?? "");
 
-  // The answer comes first, the request is answered by it, and the ask goes on.
-  expect(await call(niwa, SUBMIT_ANSWER_ACTION, { question: request, value: { answer: "early" } })).toEqual({
+  expect(await call(niwa, SUBMIT_ANSWER_ACTION, { question, value: { answer: "early" } })).toEqual({
     accepted: true,
   });
   await eventually(
@@ -699,24 +703,21 @@ test("an answer that came before the request was answered is not lost", async ()
   expect(answered?.data).toEqual({ answer: { answer: "early" } });
 });
 
-test("an answer to a request that was cancelled is not accepted and writes nothing", async () => {
+test("an answer to a question whose turn ended is rejected cleanly", async () => {
   const control = new FakeControl();
-  const { niwa, records } = await serve(control, installation({ structuredOutput: false }), {
-    with: asker(SESSION),
-  });
+  const { niwa } = await serve(control, installation({ structuredOutput: false, interrupt: true }));
+  await call(niwa, "session.start", { harness: HARNESS, prompt: "go" });
 
-  await niwa.emit(Ask, {});
-  await eventually(() => records.some((record) => record.type === RequestCreated.name), 10_000, "no request");
-  const created = records.find((record) => record.type === RequestCreated.name);
-  const request = (created?.data as { id: string }).id;
+  const asked = call(niwa, "session.ask", { session: SESSION, prompt: "good?", schema: SCHEMA });
+  void asked.catch(() => {});
+  await eventually(() => control.sent.length === 1, 10_000, "no question delivered");
+  const question = questionIdOf(control.sent[0] ?? "");
 
-  await call(niwa, REQUEST_CANCEL, { id: request, reason: "not now" });
-  await eventually(() => records.some((record) => record.type === "request.cancelled"), 10_000, "not cancelled");
-
-  expect(await call(niwa, SUBMIT_ANSWER_ACTION, { question: request, value: { answer: "late" } })).toEqual({
-    accepted: false,
-  });
-  expect(records.filter((record) => record.type === "request.answered")).toHaveLength(0);
+  await call(niwa, "session.interrupt", { session: SESSION });
+  await expect(asked).rejects.toThrow(/was interrupted/);
+  await expect(call(niwa, SUBMIT_ANSWER_ACTION, { question, value: { answer: "late" } })).rejects.toThrow(
+    /already closed/,
+  );
 });
 
 test("signs of life become session records, once per session, saying only that they happened", async () => {
@@ -1186,28 +1187,22 @@ test("a resume passes the servers the same way a start does", async () => {
   expect(control.resumes[1]?.env?.["NIWA_ID"]).toBeTruthy();
 });
 
-test("rq-2: a non-native ask is a request addressed to the session, and the answer goes back through it", async () => {
+test("rq-2: a non-native ask delivers directly to the session without writing requests, and resolves via submit-answer", async () => {
   const control = new FakeControl();
   const { niwa, records } = await serve(control, installation({ structuredOutput: false }), {
     with: asker(SESSION),
   });
 
-  // The ask happens inside an invocation: the handler waits for the answer.
   await niwa.emit(Ask, {});
 
-  // The question niwa asks of the session is a request, and it is addressed to the session.
-  await eventually(() => records.some((record) => record.type === RequestCreated.name), 10_000, "no request");
-  const created = records.find((record) => record.type === RequestCreated.name);
-  const asked = created?.data as { id: string; to: unknown; question: string };
-  expect(asked.to).toEqual({ kind: "session", harness: HARNESS, id: "session-1" });
-  expect(asked.question).toBe("session.answer");
+  await eventually(() => control.sent.length === 1, 10_000, "no question delivered");
+  const question = questionIdOf(control.sent[0] ?? "");
+  expect(records.filter((record) => record.type === RequestCreated.name)).toHaveLength(0);
 
-  // The session answers with the id of the request: the answer goes back through it.
-  expect(await call(niwa, SUBMIT_ANSWER_ACTION, { question: asked.id, value: { answer: "yes" } })).toEqual({
+  expect(await call(niwa, SUBMIT_ANSWER_ACTION, { question, value: { answer: "yes" } })).toEqual({
     accepted: true,
   });
 
-  // The handler gets the value.
   await eventually(
     () => records.some((record) => record.type === Answered.name),
     10_000,
@@ -1215,6 +1210,7 @@ test("rq-2: a non-native ask is a request addressed to the session, and the answ
   );
   const answered = records.find((record) => record.type === Answered.name);
   expect(answered?.data).toEqual({ answer: { answer: "yes" } });
+  expect(records.filter((record) => record.type === RequestCreated.name)).toHaveLength(0);
 });
 
 test("rq-2: a session answers the question addressed to it with its own token, and no session answers another's", async () => {
@@ -1238,76 +1234,37 @@ test("rq-2: a session answers the question addressed to it with its own token, a
   const other = await clientOf(1);
 
   await niwa.emit(Ask, {});
-  await eventually(() => records.some((record) => record.type === RequestCreated.name), 10_000, "no request");
-  const request = (records.find((record) => record.type === RequestCreated.name)?.data as { id: string }).id;
+  await eventually(() => control.sent.length === 1, 10_000, "no question delivered");
+  const question = questionIdOf(control.sent[0] ?? "");
 
-  await expect(other.call(actionName(SUBMIT_ANSWER_ACTION), { question: request, value: { answer: "no" } })).rejects.toThrow(
-    "only the addressee",
+  await expect(other.call(actionName(SUBMIT_ANSWER_ACTION), { question, value: { answer: "no" } })).rejects.toThrow(
+    "only the owning session",
   );
-  expect(await addressee.call(actionName(SUBMIT_ANSWER_ACTION), { question: request, value: { answer: "yes" } })).toEqual({
+  expect(await addressee.call(actionName(SUBMIT_ANSWER_ACTION), { question, value: { answer: "yes" } })).toEqual({
     accepted: true,
   });
   await eventually(() => records.some((record) => record.type === Answered.name), 10_000, "the handler did not get the answer");
   expect(records.find((record) => record.type === Answered.name)?.data).toEqual({ answer: { answer: "yes" } });
 });
 
-test("rq-2: a restart in between leaves the ask waiting, and the answer after it ends the wait", async () => {
-  const control = new FakeControl();
-  const first = await serve(control, installation({ structuredOutput: false }), { with: asker(SESSION) });
-  await first.niwa.emit(Ask, {});
-  await eventually(() => first.records.some((record) => record.type === RequestCreated.name), 10_000, "no request");
-  const created = first.records.find((record) => record.type === RequestCreated.name);
-  const request = (created?.data as { id: string }).id;
-
-  await first.stop();
-  const second = await serve(control, installation({ structuredOutput: false }), {
-    with: asker(SESSION),
-    home: first.home,
-  });
-  // The host read its journal: the request is still the one that waits, and nothing was answered.
-  await eventually(
-    () => second.records.some((record) => record.type === RequestCreated.name),
-    10_000,
-    "the journal was not read",
-  );
-  expect(second.records.filter((record) => record.type === Answered.name)).toHaveLength(0);
-  expect(second.records.filter((record) => record.type === RequestCreated.name)).toHaveLength(1);
-
-  expect(await call(second.niwa, SUBMIT_ANSWER_ACTION, { question: request, value: { answer: "yes" } })).toEqual({
-    accepted: true,
-  });
-  await eventually(
-    () => second.records.some((record) => record.type === Answered.name),
-    10_000,
-    "the ask did not go on after the restart",
-  );
-  expect(second.records.find((record) => record.type === Answered.name)?.data).toEqual({ answer: { answer: "yes" } });
-  expect(second.records.filter((record) => record.type === RequestCreated.name)).toHaveLength(1);
-});
-
-test("rq-6: the question reaches the session, with the request id and how to answer it", async () => {
+test("rq-6: the question reaches the session, with the question id and how to answer it", async () => {
   const control = new FakeControl();
   const { niwa, records } = await serve(control, installation({ structuredOutput: false }), {
     with: asker(SESSION),
   });
 
   await niwa.emit(Ask, {});
-  await eventually(() => records.some((record) => record.type === RequestCreated.name), 10_000, "no request");
-  const created = records.find((record) => record.type === RequestCreated.name);
-  const request = (created?.data as { id: string }).id;
-
-  // The session is told the question, the id it must answer by, and how to answer.
   await eventually(() => control.sent.length > 0, 10_000, "the question did not reach the session");
   const text = control.sent[0] ?? "";
-  expect(text).toContain(request);
+  const question = questionIdOf(text);
+  expect(text).toContain(question);
   expect(text).toContain("good?");
   // The schema the answer must pass is in the text too.
   expect(text).toContain("answer");
   expect(text).toContain(SUBMIT_ANSWER_ACTION);
-  expect(text).toContain(request);
 
-  // The session answers by the request id, and the ask goes on.
-  expect(await call(niwa, SUBMIT_ANSWER_ACTION, { question: request, value: { answer: "yes" } })).toEqual({
+  // The session answers by the question id, and the ask goes on.
+  expect(await call(niwa, SUBMIT_ANSWER_ACTION, { question, value: { answer: "yes" } })).toEqual({
     accepted: true,
   });
   await eventually(
@@ -1316,49 +1273,6 @@ test("rq-6: the question reaches the session, with the request id and how to ans
     "the ask did not go on",
   );
   expect(records.find((record) => record.type === Answered.name)?.data).toEqual({ answer: { answer: "yes" } });
-});
-
-test("rq-6: a restart in between does not ask the session twice", async () => {
-  const control = new FakeControl();
-  const first = await serve(control, installation({ structuredOutput: false }), { with: asker(SESSION) });
-  await first.niwa.emit(Ask, {});
-  await eventually(
-    () => first.records.some((record) => record.type === RequestCreated.name),
-    10_000,
-    "no request",
-  );
-  const created = first.records.find((record) => record.type === RequestCreated.name);
-  const request = (created?.data as { id: string }).id;
-  await eventually(() => control.sent.length === 1, 10_000, "the question did not reach the session");
-
-  await first.stop();
-  const second = await serve(control, installation({ structuredOutput: false }), {
-    with: asker(SESSION),
-    home: first.home,
-  });
-  await eventually(
-    () => second.records.some((record) => record.type === RequestCreated.name),
-    10_000,
-    "the journal was not read",
-  );
-
-  // The question was asked once: the delivery is a step, so a restart does not ask again.
-  await eventually(() => control.sent.length >= 1, 10_000, "the question did not reach the session");
-  // A second delivery would come after the restart has read the journal, so the count is
-  // read after the host had its chance to make one.
-  await new Promise((resolve) => setTimeout(resolve, 500));
-  expect(control.sent).toHaveLength(1);
-
-  // The answer after the restart ends the wait.
-  expect(await call(second.niwa, SUBMIT_ANSWER_ACTION, { question: request, value: { answer: "yes" } })).toEqual({
-    accepted: true,
-  });
-  await eventually(
-    () => second.records.some((record) => record.type === Answered.name),
-    10_000,
-    "the ask did not go on after the restart",
-  );
-  expect(second.records.find((record) => record.type === Answered.name)?.data).toEqual({ answer: { answer: "yes" } });
 });
 
 /** The record that starts a session from inside an invocation, and the one that says it was started. */
@@ -1462,11 +1376,10 @@ test("ans-1: the niwa MCP server of a session shows submit_answer with the exact
   expect(plain.properties.question.enum).toBeUndefined();
   expect(plain.properties.value).toEqual({});
 
-  // One question: its request id is the only `question`, and `value` is its answer schema.
+  // One question: its question id is the only `question`, and `value` is its answer schema.
   await niwa.emit(Ask, {});
-  await eventually(() => records.filter((record) => record.type === RequestCreated.name).length === 1, 10_000, "no request");
-  const ids = () =>
-    records.filter((record) => record.type === RequestCreated.name).map((record) => (record.data as { id: string }).id);
+  await eventually(() => control.sent.length === 1, 10_000, "no question delivered");
+  const ids = () => control.sent.map(questionIdOf);
   const one = await submitAnswer();
   expect(one.properties.question.enum).toEqual(ids());
   expect(one.properties.value).toMatchObject(SCHEMA);
@@ -1474,7 +1387,7 @@ test("ans-1: the niwa MCP server of a session shows submit_answer with the exact
 
   // Two questions: either id, and the value passes either schema.
   await niwa.emit(Ask, {});
-  await eventually(() => ids().length === 2, 10_000, "no second request");
+  await eventually(() => control.sent.length === 2, 10_000, "no second question delivered");
   const two = await submitAnswer();
   expect(two.properties.question.enum?.sort()).toEqual([...ids()].sort());
   expect((two.properties.value.anyOf as unknown[]).length).toBe(2);
@@ -1491,7 +1404,7 @@ test("ans-1: the niwa MCP server of a session shows submit_answer with the exact
   const stranger = await mcpPair(home, ["session.send", SUBMIT_ANSWER_ACTION], "not-a-mark");
   open.unshift(stranger.close);
   await niwa.emit(Ask, {});
-  await eventually(() => ids().length === 3, 10_000, "no third request");
+  await eventually(() => control.sent.length === 3, 10_000, "no third question delivered");
   const unmarked = await submitAnswer(stranger.client);
   expect(unmarked.properties.question.enum).toBeUndefined();
   // The marked server sees the question its session is asked.
@@ -1521,7 +1434,7 @@ test("ans-1: listing the tools of the niwa MCP server writes nothing to the jour
   };
   await quiet();
   await niwa.emit(Ask, {});
-  await eventually(() => records.filter((record) => record.type === RequestCreated.name).length === 1, 10_000, "no request");
+  await eventually(() => control.sent.length === 1, 10_000, "no question delivered");
   await new Promise((resolve) => setTimeout(resolve, 200));
   await quiet();
 });
@@ -1533,9 +1446,11 @@ test("ans-1: the niwa MCP server sends tools/list_changed only when the tools of
     with: asker(SESSION),
   });
   await call(niwa, "session.start", { harness: HARNESS, prompt: "go", visible: { actions: ["session.send"] } });
-  const mark = control.starts[0]?.servers?.[0]?.env.NIWA_SESSION_MARK;
+  const env = control.starts[0]?.servers?.[0]?.env;
+  const mark = env?.NIWA_SESSION_MARK;
+  const secret = env?.NIWA_ID;
   await eventually(() => typesOf(records).includes("session.marked"));
-  const pair = await mcpPair(home, ["session.send", SUBMIT_ANSWER_ACTION], mark);
+  const pair = await mcpPair(home, ["session.send", SUBMIT_ANSWER_ACTION], mark, token(secret ?? ""), 40);
   open.unshift(pair.close);
   expect(pair.client.getServerCapabilities()?.tools?.listChanged).toBe(true);
 
@@ -1549,7 +1464,7 @@ test("ans-1: the niwa MCP server sends tools/list_changed only when the tools of
       properties: { question: { enum?: string[] }; value: Record<string, unknown> };
     };
   };
-  const settle = () => new Promise((resolve) => setTimeout(resolve, 300));
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 200));
   const plain = await submitAnswer();
   await settle();
   expect(changed).toBe(0);
@@ -1572,7 +1487,7 @@ test("ans-1: the niwa MCP server sends tools/list_changed only when the tools of
   expect(changed).toBe(1);
 
   // The question is answered: a notification, and the tool is as before.
-  const id = records.filter((record) => record.type === RequestCreated.name).map((record) => (record.data as { id: string }).id)[0];
+  const id = questionIdOf(control.sent[0] ?? "");
   expect(await call(niwa, SUBMIT_ANSWER_ACTION, { question: id, value: { answer: "yes" } })).toEqual({ accepted: true });
   await eventually(() => changed === 2, 10_000, "no list_changed for the answer");
   expect(await submitAnswer()).toEqual(plain);

@@ -29,11 +29,13 @@ const HARNESS = "plain-harness";
 
 /** A control side without structured output: it names a session and answers nothing by itself. */
 class PlainControl implements SessionControl {
+  readonly sent: string[] = [];
   async start(): Promise<StartedSession> {
     return { session: sessionId(harnessId(HARNESS), "session-1") };
   }
   async resume(): Promise<void> {}
-  async send(): Promise<DeliveryReceipt> {
+  async send(_id: SessionId, message: string): Promise<DeliveryReceipt> {
+    this.sent.push(message);
     return { status: "started", turn: 1 };
   }
   async interrupt(): Promise<void> {}
@@ -66,8 +68,9 @@ const call = <O>(niwa: Host, name: string, input: unknown): Promise<O> => niwa.c
 test("a direct call of session.start.<harness> with a prompt waits for the session's answer", async () => {
   const home = await tempHome();
   const niwa = createNiwa({ home: home.path });
+  const control = new PlainControl();
   niwa.use(requests({ bind: () => owner }));
-  niwa.use(sessions({ harnesses: [{ instance: installation, control: new PlainControl() }], niwaMcp: { command: "niwa", args: ["mcp"] } }));
+  niwa.use(sessions({ harnesses: [{ instance: installation, control }], niwaMcp: { command: "niwa", args: ["mcp"] } }));
   niwa.use(plugin("agent-shortcut", (api) => {
     api.action(sessionAgent(HARNESS));
   }));
@@ -79,12 +82,10 @@ test("a direct call of session.start.<harness> with a prompt waits for the sessi
 
   const started = call<{ answer: string }>(niwa, `session.start.${HARNESS}`, { prompt: "say ok" });
   void started.catch(() => {});
-  let id: string | undefined;
-  await eventually(async () => {
-    const { requests: open } = await call<{ requests: Array<{ id?: string; question?: string }> }>(niwa, "request.open", {});
-    id = open.find((entry) => entry.question === "session.answer")?.id;
-    return id !== undefined;
-  });
+  await eventually(() => control.sent.length === 1);
+  const id = /Question id: (\S+)/.exec(control.sent[0] ?? "")?.[1];
+  expect(id).toBeString();
+  expect(await niwa.records.read({ types: ["request.created"] })).toHaveLength(0);
   expect(await call(niwa, SUBMIT_ANSWER_ACTION, { question: id, value: { answer: "ok" } })).toEqual({ accepted: true });
   expect(await started).toEqual({ answer: "ok" });
 });
