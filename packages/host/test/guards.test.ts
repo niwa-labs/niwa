@@ -2,7 +2,7 @@
 
 import { expect, test } from "bun:test";
 
-import { action, deny, record, seq } from "@niwa-labs/core";
+import { action, record, seq } from "@niwa-labs/core";
 import { createNiwa } from "@niwa-labs/host";
 import { plugin } from "@niwa-labs/plugin";
 import type { ActionContext, NewRecord, StoredRecord } from "@niwa-labs/core";
@@ -10,7 +10,7 @@ import type { StateHandle } from "@niwa-labs/plugin";
 import { eventually, tempHome, connectAsOwner } from "@niwa-labs/testing";
 import { z } from "zod";
 
-import { runInvocation, NO_INTERCEPTS, openJournal } from "@niwa-labs/core/journal";
+import { runInvocation, openJournal } from "@niwa-labs/core/journal";
 import type { InvocationSpec, RunnerDeps } from "@niwa-labs/core/journal";
 import { CORE_TYPES, recordId, streamId } from "@niwa-labs/core";
 import type { HandlerId, InvocationId } from "@niwa-labs/core";
@@ -78,7 +78,6 @@ test("a handler that swallows the refusal of the journal does not continue", asy
     },
     appendAll: (entries) => journal.appendAll(entries),
     resolveAction: () => undefined,
-    interceptsOf: () => NO_INTERCEPTS,
     emit: () => Promise.reject(new Error("no emit in this test")),
   };
   const wake = journal.append({
@@ -215,85 +214,6 @@ test("the answer to a paused invocation is written by the caller who gave it", a
   }
 });
 
-test("a wake of a call waiting inside an action asks no guard again and writes nothing", async () => {
-  const Reply = record("guards.reply", z.object({ ok: z.boolean() }));
-  let guards = 0;
-  const ran: string[] = [];
-  const ask = action("guards.ask", {
-    description: "Waits for a good reply.",
-    input: z.object({ text: z.string() }),
-    output: z.object({ text: z.string() }),
-    recovery: "do-not-repeat",
-    effect: "write",
-    async run(input, ctx) {
-      ran.push(input.text);
-      await ctx.wait(Reply, { filter: { ok: true } });
-      return input;
-    },
-  });
-  const h = await hosted((api) => {
-    api.declare(Start, Reply);
-    api.action(ask);
-    api.guard(ask, () => ((guards += 1) > 1 ? deny("asked again") : undefined));
-    api.on(Start, async (_data, step) => {
-      await step(ask, { text: "requested" });
-    });
-  });
-  try {
-    await h.niwa.emit(Start, {});
-    await eventually(() => h.states().at(-1)?.state === "waiting", 10_000, "the call waits");
-    const before = (await h.niwa.records.read()).filter((r) => r.stream.startsWith("invocation:")).length;
-
-    await h.niwa.emit(Reply, { ok: false });
-    await eventually(() => ran.length === 2, 10_000, "the wake does not enter the call again");
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    expect((await h.niwa.records.read()).filter((r) => r.stream.startsWith("invocation:"))).toHaveLength(before);
-    expect(guards).toBe(1);
-
-    await h.niwa.emit(Reply, { ok: true });
-    await eventually(() => h.states().at(-1)?.state === "done", 10_000, "the answer ends it");
-    expect(ran).toEqual(["requested", "requested", "requested"]);
-    expect(guards).toBe(1);
-  } finally {
-    await h.close();
-  }
-});
-
-test("a waiting call whose adjust now decides otherwise is decided again, and a denial is recorded", async () => {
-  const Reply = record("guards.reply", z.object({ ok: z.boolean() }));
-  let adjusts = 0;
-  const ask = action("guards.ask", {
-    description: "Waits for a good reply.",
-    input: z.object({ text: z.string() }),
-    output: z.object({ text: z.string() }),
-    recovery: "do-not-repeat",
-    effect: "write",
-    async run(input, ctx) {
-      await ctx.wait(Reply, { filter: { ok: true } });
-      return input;
-    },
-  });
-  const h = await hosted((api) => {
-    api.declare(Start, Reply);
-    api.action(ask);
-    api.adjust(ask, () => ({ text: `adjusted-${String((adjusts += 1))}` }));
-    api.guard(ask, (input) => (input.text === "adjusted-1" ? undefined : deny("changed")));
-    api.on(Start, async (_data, step) => {
-      await step(ask, { text: "requested" });
-    });
-  });
-  try {
-    await h.niwa.emit(Start, {});
-    await eventually(() => h.states().at(-1)?.state === "waiting", 10_000, "the call waits");
-    await h.niwa.emit(Reply, { ok: false });
-    await eventually(() => h.states().at(-1)?.state === "paused", 10_000, "the denial pauses it");
-    const decisions = (await h.niwa.records.read()).filter((r) => r.type === CORE_TYPES.stepDecision);
-    expect(decisions.map((r) => (r.data as { denied: boolean; reason?: string }).reason)).toEqual([undefined, "changed"]);
-  } finally {
-    await h.close();
-  }
-});
-
 /** The waiting action of the wake tests: it enters again on every reply, and `again` runs from the second entry on. */
 function waitingAsk(entered: { count: number }, again: (ctx: ActionContext) => void | Promise<void>, Reply: ReturnType<typeof record<{ ok: boolean }>>) {
   return action("guards.ask", {
@@ -310,62 +230,6 @@ function waitingAsk(entered: { count: number }, again: (ctx: ActionContext) => v
     },
   });
 }
-
-test("a re-decision that matches the latest recorded one is not recorded again", async () => {
-  const Reply = record("guards.reply", z.object({ ok: z.boolean() }));
-  const entered = { count: 0 };
-  let adjusts = 0;
-  const ask = waitingAsk(entered, () => {}, Reply);
-  const h = await hosted((api) => {
-    api.declare(Start, Reply);
-    api.action(ask);
-    // The first call is adjusted to "a", every later one to "b": the decision changes once and settles.
-    api.adjust(ask, () => ({ text: (adjusts += 1) === 1 ? "a" : "b" }));
-    api.on(Start, async (_data, step) => {
-      await step(ask, { text: "requested" });
-    });
-  });
-  try {
-    await h.niwa.emit(Start, {});
-    await eventually(() => h.states().at(-1)?.state === "waiting", 10_000, "the call waits");
-    await h.niwa.emit(Reply, { ok: false });
-    await eventually(() => entered.count === 2, 10_000, "the first wake");
-    await h.niwa.emit(Reply, { ok: false });
-    await eventually(() => entered.count === 3, 10_000, "the second wake");
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    const decisions = (await h.niwa.records.read()).filter((r) => r.type === CORE_TYPES.stepDecision);
-    expect(decisions.map((r) => (r.data as { final: { text: string } }).final.text)).toEqual(["a", "b"]);
-  } finally {
-    await h.close();
-  }
-});
-
-test("a guard that denies a waiting call on the same final input records the denial", async () => {
-  const Reply = record("guards.reply", z.object({ ok: z.boolean() }));
-  const entered = { count: 0 };
-  let guards = 0;
-  const ask = waitingAsk(entered, () => {}, Reply);
-  const h = await hosted((api) => {
-    api.declare(Start, Reply);
-    api.action(ask);
-    // The adjust always gives the same final input, so only the guard's answer differs between wakes.
-    api.adjust(ask, () => ({ text: "fixed" }));
-    api.guard(ask, () => ((guards += 1) > 1 ? deny("not any more") : undefined));
-    api.on(Start, async (_data, step) => {
-      await step(ask, { text: "requested" });
-    });
-  });
-  try {
-    await h.niwa.emit(Start, {});
-    await eventually(() => h.states().at(-1)?.state === "waiting", 10_000, "the call waits");
-    await h.niwa.emit(Reply, { ok: false });
-    await eventually(() => h.states().at(-1)?.state === "paused", 10_000, "the denial pauses it");
-    const decisions = (await h.niwa.records.read()).filter((r) => r.type === CORE_TYPES.stepDecision);
-    expect(decisions.map((r) => (r.data as { denied: boolean }).denied)).toEqual([false, true]);
-  } finally {
-    await h.close();
-  }
-});
 
 for (const op of ["get", "set", "update", "take", "emit"] as const) {
   test(`a woken run that first writes with a state ${op} says running before that write, once`, async () => {

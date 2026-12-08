@@ -5,7 +5,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { z } from "zod";
 
-import { CORE_TYPES, action, actionName, deny, grant, owner as ownerAddress, principalOf, seq } from "@niwa-labs/core";
+import { CORE_TYPES, action, actionName, grant, owner as ownerAddress, principalOf, seq } from "@niwa-labs/core";
 import type { RuleSpec, Token } from "@niwa-labs/core";
 import { plugin } from "@niwa-labs/plugin";
 import { HostError, connect, createNiwa, eventually, tempHome, testClock, connectAsOwner, pick } from "@niwa-labs/testing";
@@ -30,11 +30,8 @@ const probe = plugin("ask-probe", (api) => {
         return { ran: input.n };
       },
     });
-  const guarded = make("probe.guarded");
   api.action(make("probe.run"));
   api.action(make("probe.other"));
-  api.action(guarded);
-  api.guard(guarded, (input) => (input.n === "no" ? deny("the guard says no") : undefined));
 });
 
 const AskedList = z.object({
@@ -228,14 +225,6 @@ test("a cancelled question and a host with nobody to ask are denials too", async
 
   const bare = await served([{ do: "probe.run", ask: true }], { requests: false });
   expect((await denial(call(bare.subject, "probe.run", "a"))).message).toContain("not answered");
-  expect(ran).toEqual([]);
-});
-
-test("the guards still run after an allowed ask and may refuse", async () => {
-  const s = await served([{ do: "probe.guarded", ask: true }]);
-  const pending = denial(call(s.subject, "probe.guarded", "no"));
-  await s.answer("run");
-  expect((await pending).message).toContain("the guard says no");
   expect(ran).toEqual([]);
 });
 

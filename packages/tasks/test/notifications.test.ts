@@ -8,7 +8,7 @@ import type { Address, Caller, RecordTypeName } from "@niwa-labs/core";
 import { MessageSent } from "@niwa-labs/messages/records";
 import { plugin } from "@niwa-labs/plugin";
 import type { CallerBinding } from "@niwa-labs/plugin";
-import { connectAsOwner, createNiwa, messageSend, messages, tempHome } from "@niwa-labs/testing";
+import { connectAsOwner, createNiwa, messages, tempHome } from "@niwa-labs/testing";
 import type { Host } from "@niwa-labs/testing";
 
 import { taskCreate, taskFail, taskFinish, taskReport, taskResult, tasks } from "../src/index.ts";
@@ -28,16 +28,36 @@ const input = (text = "Move it.") => ({
   reportTo: OWNER,
 });
 
+/** Wrap `messages` to intercept `message.send` calls in tests that delay delivery. */
+function messagesWithHook(onSend?: (input: { body: { type: string } }) => Promise<void> | void) {
+  const base = messages({ bind });
+  if (onSend === undefined) return base;
+  return plugin("messages", (api) => {
+    base.setup({
+      ...api,
+      action: (declared) => {
+        if (declared.name !== "message.send") return api.action(declared);
+        api.action({
+          ...declared,
+          run: async (input, ctx) => {
+            await onSend(input as { body: { type: string } });
+            return declared.run(input, ctx);
+          },
+        });
+      },
+    });
+  });
+}
+
 /** A host with the tasks module, and a client that speaks as the worker. */
 async function served(
-  extra: ReadonlyArray<ReturnType<typeof plugin>>,
+  onSend: ((input: { body: { type: string } }) => Promise<void> | void) | undefined,
   run: (host: Host, worker: Awaited<ReturnType<typeof connectAsOwner>>) => Promise<void>,
 ) {
   const home = await tempHome();
   const niwa = createNiwa({ home: home.path });
-  niwa.use(messages({ bind }));
+  niwa.use(messagesWithHook(onSend));
   niwa.use(tasks({ messages: { bind } }));
-  for (const each of extra) niwa.use(each);
   await niwa.serve();
   const worker = await connectAsOwner(home.path, "worker");
   try {
@@ -69,61 +89,61 @@ test("the end of a task is reported after its updates, even when the last update
   let release: () => void = () => {};
   const held = new Promise<void>((resolve) => (release = resolve));
   let entered = 0;
-  const slow = plugin("slow-updates", (api) => {
-    api.guard(messageSend(), async (message) => {
+
+  await served(
+    async (message) => {
       if (message.body.type !== "update") return;
       entered += 1;
       await held;
-    });
-  });
+    },
+    async (niwa, worker) => {
+      const { id } = await niwa.call(taskCreate, input());
+      await worker.call(taskReport, { task: id, text: "half way" });
+      await eventually(() => entered >= 1, "the delivery of the update should have started");
+      await worker.call(taskFinish, { task: id, result: "done" });
 
-  await served([slow], async (niwa, worker) => {
-    const { id } = await niwa.call(taskCreate, input());
-    await worker.call(taskReport, { task: id, text: "half way" });
-    await eventually(() => entered >= 1, "the delivery of the update should have started");
-    await worker.call(taskFinish, { task: id, result: "done" });
+      // The end is written and the update is still on its way: the end waits for it.
+      await Bun.sleep(300);
+      expect((await toOwner(niwa)).map((message) => message.body.type)).toEqual([]);
 
-    // The end is written and the update is still on its way: the end waits for it.
-    await Bun.sleep(300);
-    expect((await toOwner(niwa)).map((message) => message.body.type)).toEqual([]);
-
-    release();
-    await eventually(async () => (await toOwner(niwa)).length >= 2, "the owner should have been told both");
-    expect((await toOwner(niwa)).map((message) => message.body.type)).toEqual(["update", "result"]);
-  });
+      release();
+      await eventually(async () => (await toOwner(niwa)).length >= 2, "the owner should have been told both");
+      expect((await toOwner(niwa)).map((message) => message.body.type)).toEqual(["update", "result"]);
+    },
+  );
 }, 30_000);
 
 test("an end that waits for a late update holds no end of another task", async () => {
   let release: () => void = () => {};
   const held = new Promise<void>((resolve) => (release = resolve));
   let entered = 0;
-  const slow = plugin("slow-updates", (api) => {
-    api.guard(messageSend(), async (message) => {
+
+  await served(
+    async (message) => {
       if (message.body.type !== "update") return;
       entered += 1;
       await held;
-    });
-  });
+    },
+    async (niwa, worker) => {
+      const slowTask = (await niwa.call(taskCreate, input("slow"))).id;
+      await worker.call(taskReport, { task: slowTask, text: "half way" });
+      await eventually(() => entered >= 1, "the delivery of the update should have started");
+      await worker.call(taskFinish, { task: slowTask, result: "slow done" });
 
-  await served([slow], async (niwa, worker) => {
-    const slowTask = (await niwa.call(taskCreate, input("slow"))).id;
-    await worker.call(taskReport, { task: slowTask, text: "half way" });
-    await eventually(() => entered >= 1, "the delivery of the update should have started");
-    await worker.call(taskFinish, { task: slowTask, result: "slow done" });
+      const quick = (await niwa.call(taskCreate, input("quick"))).id;
+      await worker.call(taskFinish, { task: quick, result: "quick done" });
+      await eventually(async () => (await toOwner(niwa)).some((message) => message.body.text === "quick done"), "the other task should have been reported");
+      expect((await toOwner(niwa)).map((message) => message.body.text)).toEqual(["quick done"]);
 
-    const quick = (await niwa.call(taskCreate, input("quick"))).id;
-    await worker.call(taskFinish, { task: quick, result: "quick done" });
-    await eventually(async () => (await toOwner(niwa)).some((message) => message.body.text === "quick done"), "the other task should have been reported");
-    expect((await toOwner(niwa)).map((message) => message.body.text)).toEqual(["quick done"]);
-
-    release();
-    await eventually(async () => (await toOwner(niwa)).length >= 3, "the slow task should be reported too");
-    expect((await toOwner(niwa)).filter((message) => message.task === slowTask).map((message) => message.body.type)).toEqual(["update", "result"]);
-  });
+      release();
+      await eventually(async () => (await toOwner(niwa)).length >= 3, "the slow task should be reported too");
+      expect((await toOwner(niwa)).filter((message) => message.task === slowTask).map((message) => message.body.type)).toEqual(["update", "result"]);
+    },
+  );
 }, 30_000);
 
 test("a result too large for a message is kept as an artifact, and the end of the next task is still reported", async () => {
-  await served([], async (niwa, worker) => {
+  await served(undefined, async (niwa, worker) => {
     const big = "x".repeat(150 * 1024);
     const first = (await niwa.call(taskCreate, input("big"))).id;
     await worker.call(taskFinish, { task: first, result: big });
@@ -147,7 +167,7 @@ test("a result too large for a message is kept as an artifact, and the end of th
 }, 30_000);
 
 test("a failure whose reason is too large for a message is kept as an artifact too", async () => {
-  await served([], async (niwa, worker) => {
+  await served(undefined, async (niwa, worker) => {
     const reason = "e".repeat(100 * 1024);
     const { id } = await niwa.call(taskCreate, input());
     await worker.call(taskFail, { task: id, reason });
@@ -161,7 +181,7 @@ test("a failure whose reason is too large for a message is kept as an artifact t
 }, 30_000);
 
 test("an end that no record could hold is refused before anything is written, and the task stays open", async () => {
-  await served([], async (niwa, worker) => {
+  await served(undefined, async (niwa, worker) => {
     const { id } = await niwa.call(taskCreate, input());
     await expect(worker.call(taskFinish, { task: id, result: "y".repeat(RECORD_DATA_LIMIT) })).rejects.toThrow("more than a record holds");
     await worker.call(taskFinish, { task: id, result: "fits" });

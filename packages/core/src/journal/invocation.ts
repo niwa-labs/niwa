@@ -14,7 +14,7 @@ import type { Standing } from "../access.ts";
 import type { InvocationScope } from "../invocation-scope.ts";
 import { NOW_ACTION, RANDOM_ACTION, RUNNING, SuspendSignal, WAIT_ACTION, offeredChoices, stepKey } from "../invocation-scope.ts";
 import { decide } from "./intercept.ts";
-import type { Decision, Intercepts, Issues } from "./intercept.ts";
+import type { Decision, Issues } from "./intercept.ts";
 import {
   attemptOperationId,
   attemptRecordId,
@@ -106,15 +106,7 @@ export interface RunnerDeps {
   /** The actions of the host, by name. A step never needs it: a step has the action by value. */
   resolveAction(name: string): Action<any, any> | undefined;
   /**
-   * The intercepts registered on an action, by name.
-   *
-   * A step of an invocation passes through them like any other call: the adjusts run, the guards
-   * decide. An action nobody registered an intercept on has none.
-   */
-  interceptsOf(name: string): Intercepts;
-  /**
-   * What a principal a step is made as stands on. The one who made the step held the call to it as
-   * requested; a call an adjust moves to another target is held to it again. Absent, it is not.
+   * What a principal a step is made as stands on: a closed or switched-off grant denies the step.
    */
   standingOf?(caller: Caller): Standing;
   /**
@@ -388,27 +380,8 @@ function parseRecord(ctx: RunContext, inv: InvocationSpec): unknown {
   }
 }
 
-/**
- * How the key a caller gave a step becomes the key the step is recorded under. The handler's keys
- * are its own; the keys of an intercept are put under the step it intercepts.
- */
-type KeyScope = <O extends StepOptions>(opts: O | undefined) => O | undefined;
-
-/** The part of a key that marks the steps of an intercept: no step of a handler may hold it. */
-const INTERCEPT_MARK = "~guard~";
-
-/** The keys of a handler are its own, except that none may fall into the namespace of an intercept. */
-const handlerScope: KeyScope = (opts) => {
-  if (opts?.key?.includes(INTERCEPT_MARK)) {
-    throw new TypeError(
-      `step key must not contain "${INTERCEPT_MARK}", it names the steps of an intercept: ${JSON.stringify(opts.key)}`,
-    );
-  }
-  return opts;
-};
-
-/** The step function handed to the handler, or to an intercept when `scope` says so. */
-function makeStep(ctx: RunContext, scope: KeyScope = handlerScope): Step {
+/** The step function handed to the handler. */
+function makeStep(ctx: RunContext): Step {
   /**
    * The action a step calls: the one it holds, or the one the host has under that name.
    *
@@ -430,13 +403,13 @@ function makeStep(ctx: RunContext, scope: KeyScope = handlerScope): Step {
     if (action === undefined) {
       // A name nobody serves: the invocation pauses on the step, and the code that catches the
       // typed error cannot hide that.
-      const key = nextKey(ctx, scope(opts));
+      const key = nextKey(ctx, opts);
       const missing = new UnknownAction(targetName(target));
       ctx.pause ??= `step ${key}: ${missing.message}`;
       ctx.pauseKey ??= key;
       throw missing;
     }
-    const { key, outcome } = await runStep(ctx, action, input, scope(opts));
+    const { key, outcome } = await runStep(ctx, action, input, opts);
     if (outcome.status === "completed") return outcome.value;
     // The owner said skip: the step is not called and the code continues without it.
     if (outcome.status === "skipped") return undefined as O;
@@ -453,59 +426,36 @@ function makeStep(ctx: RunContext, scope: KeyScope = handlerScope): Step {
       const action = actionOf(target);
       if (action === undefined) {
         // The step still takes its key, so the steps after it keep theirs.
-        nextKey(ctx, scope(opts));
+        nextKey(ctx, opts);
         return {
           status: "failed",
           error: new UnknownAction(targetName(target)).message,
           effectPossible: false,
         };
       }
-      const result = await runStep(ctx, action, input, scope(opts));
+      const result = await runStep(ctx, action, input, opts);
       if (result.outcome.status === "skipped") {
         return { status: "failed", error: `step ${result.key}: skipped`, effectPossible: false };
       }
       return result.outcome;
     },
     wait: async <T>(type: RecordType<T>, opts?: StepOptions & WaitQuery<T>): Promise<Waited<T>> =>
-      awaitRecords(ctx, nextKey(ctx, scope(opts)), [{ type, ...(opts?.filter === undefined ? {} : { filter: opts.filter }) }], opts?.from).then(
+      awaitRecords(ctx, nextKey(ctx, opts), [{ type, ...(opts?.filter === undefined ? {} : { filter: opts.filter }) }], opts?.from).then(
         (found) => ({ data: found.data as T, at: found.at }),
       ),
     emit: async <T>(
       type: RecordType<T>,
       data: T,
       opts?: StepEmitOptions,
-    ): Promise<StoredRecord> => first(stepEmits(ctx, [{type, data, opts}], emitKey(ctx, scope(opts)), false)),
-    emitAll: async <const T extends readonly RecordType<any>[]>(entries: EmitBatch<T, Pick<StepEmitOptions, "links">>, opts?: StepOptions) => stepEmits(ctx, entries, emitKey(ctx, scope(opts)), true),
+    ): Promise<StoredRecord> => first(stepEmits(ctx, [{type, data, opts}], emitKey(ctx, opts), false)),
+    emitAll: async <const T extends readonly RecordType<any>[]>(entries: EmitBatch<T, Pick<StepEmitOptions, "links">>, opts?: StepOptions) => stepEmits(ctx, entries, emitKey(ctx, opts), true),
     abandon: (): void => {
       ctx.abandoned = true;
     },
     now: async (opts?: StepOptions): Promise<number> =>
-      readValue(ctx, NOW_ACTION, ctx.deps.now(), scope(opts)),
+      readValue(ctx, NOW_ACTION, ctx.deps.now(), opts),
     random: async (opts?: StepOptions): Promise<number> =>
-      readValue(ctx, RANDOM_ACTION, Math.random(), scope(opts)),
-  });
-}
-
-/**
- * The step function an intercept gets.
- *
- * An intercept that itself needs a call to the outside makes it as a step of the invocation that
- * is calling the action: the call is recorded, and a replay answers
- * with what was recorded. No transaction is held while it waits.
- *
- * The keys are put under the intercepted step and its attempt —
- * `${intercepted}~guard~a${attempt}~${name}` — and the handler may not use a key with that mark,
- * so a step of an intercept is never the step of the handler. The name is the explicit key behind
- * `k.`, or the ordinal of the key-less calls, so the two never meet either. A new attempt of the
- * intercepted step has a namespace of its own: the guards are asked again, not answered from the
- * previous attempt. Intercepts of one call share the ordinal; an explicit key is shared by them.
- */
-function interceptStep(ctx: RunContext, intercepted: StepKey, attempt: number): Step {
-  let ordinal = 0;
-  return makeStep(ctx, (opts) => {
-    const own = opts?.key;
-    const name = own === undefined ? String((ordinal += 1)) : `k.${own}`;
-    return { ...opts, key: `${intercepted}${INTERCEPT_MARK}a${attempt}~${name}` } as NonNullable<typeof opts>;
+      readValue(ctx, RANDOM_ACTION, Math.random(), opts),
   });
 }
 
@@ -742,12 +692,12 @@ async function runStepOnce<I, O, In = I>(
   if (intent === undefined) {
     // Fresh: the decision is made and recorded before the intent, so the journal shows what was
     // decided and what was run.
-    const decided = await decideCall(ctx, caller, action, input, key, attempt, opts?.reason, as !== undefined);
+    const decided = await decideCall(ctx, caller, action, input, opts?.reason, as !== undefined);
     if (decided.kind === "invalid") {
       // The intent is written even when the call never happened, so the journal shows what was
       // called. It is written together with the outcome: an intent alone reads as a call that
       // was cut off.
-      const error = describeIssues(invalidMessage(action.name, decided.which), decided.issues);
+      const error = describeIssues(invalidMessage(action.name), decided.issues);
       const outcome: Outcome<O> = { status: "failed", error, effectPossible: false };
       commitAll(ctx, [
         intentRecord(ctx, key, action.name, held, operation, attempt, action.recovery, action.effect),
@@ -829,19 +779,17 @@ async function runStepOnce<I, O, In = I>(
   }
 
   // Entering a waiting call again is not a new call to the outside: the decision it was
-  // made with stands. When no adjust changed the input, the intercepts are not asked again and the
-  // call goes on with the input in hand: the journal holds its JSON, not the value itself.
+  // made with stands, and the call goes on with the input in hand.
   const latest = suspended || reentered ? latestDecision(ctx, key, attempt) : undefined;
   const stands = latest === undefined ? undefined : readDecision(latest);
   if (stands !== undefined && !stands.denied && stableJson(stands.final) === stableJson(stands.requested)) {
     return callAction(ctx, as, key, action, parsed.data, operation, attempt);
   }
 
-  // The call is made again: the guards are asked again, and a decision other than the one that
-  // stands is recorded, a denial with its reason among them.
-  const decided = await decideCall(ctx, caller, action, input, key, attempt, opts?.reason, as !== undefined);
+  // The call is made again: decide again, and record any changed decision.
+  const decided = await decideCall(ctx, caller, action, input, opts?.reason, as !== undefined);
   if (decided.kind === "invalid") {
-    const error = describeIssues(invalidMessage(action.name, decided.which), decided.issues);
+    const error = describeIssues(invalidMessage(action.name), decided.issues);
     return settle<O>(ctx, key, { status: "failed", error, effectPossible: false }, attempt);
   }
   const changed =
@@ -1480,39 +1428,30 @@ function readDecision(row: StoredRecord): { requested: unknown; final: unknown; 
   return { requested: holder.requested, final: holder.final, denied: holder.denied === true, effect: holder.effect };
 }
 
-/** What an invalid input is called, when the caller asked for it or an adjust produced it. */
-function invalidMessage(name: ActionName, which: "requested" | "final"): string {
-  return which === "requested"
-    ? `input of ${name} does not match its schema`
-    : `the adjusted input of ${name} does not match its schema`;
+/** What an invalid input is called. */
+function invalidMessage(name: ActionName): string {
+  return `input of ${name} does not match its schema`;
 }
 
-/** The decision of one call: the intercepts run, and what they decided is here. */
+/** The decision of one call: schema validation, effect classification, and held-grant check. */
 async function decideCall<I, O, In = I>(
   ctx: RunContext,
   caller: Caller,
   action: Action<I, O, In>,
   input: NoInfer<In>,
-  key: StepKey,
-  attempt: number,
   reason?: string,
   madeAs = false,
 ): Promise<Decision<I>> {
   // A step made as a principal was held to its grant by whoever made it: a closed or switched-off
-  // grant denies it immediately, and a move by an adjust is held to it again.
+  // grant denies it immediately.
   const held = madeAs ? ctx.deps.standingOf?.(caller) : undefined;
   const standing = held !== undefined && (held.kind === "closed" || held.kind === "off") ? held : undefined;
   return decide({
-    intercepts: ctx.deps.interceptsOf(action.name),
     action,
     input,
     caller,
     ...(reason === undefined ? {} : { reason }),
     ...(standing === undefined ? {} : { standing }),
-    ...(held === undefined ? {} : { held }),
-    // The intercept may need a call to the outside: it makes it as a step of this invocation,
-    // under a key of its own.
-    step: interceptStep(ctx, key, attempt),
   });
 }
 

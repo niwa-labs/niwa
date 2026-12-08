@@ -1,11 +1,11 @@
-// The prompt is normalized by the input schema, so intercepts see sections, never raw text.
+// The prompt is normalized by the input schema into sections, never raw text.
 
 import { expect, test } from "bun:test";
 
-import { action, deny } from "@niwa-labs/core";
+import { action } from "@niwa-labs/core";
 import { z } from "zod";
 
-import { decide, newIntercepts } from "@niwa-labs/core/journal";
+import { decide } from "@niwa-labs/core/journal";
 import { PromptInputSchema } from "@niwa-labs/sessions";
 
 const Take = action("prompt-norm.take", {
@@ -20,22 +20,9 @@ const Take = action("prompt-norm.take", {
 const CALLER = { kind: "host" } as const;
 const SECTIONS = { sections: [{ id: "prompt", tier: "volatile" as const, text: "hello" }] };
 
-test("plain text reaches the adjusts and the guards as sections, and the decision stays JSON-stable", async () => {
-  const intercepts = newIntercepts();
-  const seenByAdjust: unknown[] = [];
-  const seenByGuard: unknown[] = [];
-  intercepts.adjusts.push((input: { prompt: unknown }) => {
-    seenByAdjust.push(input.prompt);
-  });
-  intercepts.guards.push((input: { prompt: unknown }) => {
-    seenByGuard.push(input.prompt);
-    return undefined;
-  });
+test("plain text is normalized to sections, and the decision stays JSON-stable", async () => {
+  const decision = await decide({ action: Take, input: { prompt: "hello" }, caller: CALLER });
 
-  const decision = await decide({ intercepts, action: Take, input: { prompt: "hello" }, caller: CALLER });
-
-  expect(seenByAdjust).toEqual([SECTIONS]);
-  expect(seenByGuard).toEqual([SECTIONS]);
   expect(decision.kind).toBe("allowed");
   if (decision.kind !== "allowed") return;
   expect(decision.requested).toEqual({ prompt: SECTIONS });
@@ -45,19 +32,9 @@ test("plain text reaches the adjusts and the guards as sections, and the decisio
   expect(Take.input.parse(decision.final)).toEqual(decision.final);
 });
 
-test("a guard that denies on a section sees the text it would have denied", async () => {
-  const intercepts = newIntercepts();
-  intercepts.guards.push((input: { prompt: { sections: Array<{ text: string }> } }) =>
-    input.prompt.sections.some((section) => section.text.includes("forbidden")) ? deny("no") : undefined,
-  );
-  const decision = await decide({ intercepts, action: Take, input: { prompt: "a forbidden word" }, caller: CALLER });
-  expect(decision.kind).toBe("denied");
-});
-
 test("sections with a repeated id are an invalid input, not a throw inside the run", async () => {
   const section = { id: "x", tier: "volatile", text: "t" };
   const decision = await decide({
-    intercepts: newIntercepts(),
     action: Take,
     input: { prompt: { sections: [section, section] } },
     caller: CALLER,

@@ -7,10 +7,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 
-import { ARTIFACT_THRESHOLD, CORE_TYPES, NotSent, action, deny, recordId, streamId, record } from "../src/index.ts";
+import { ARTIFACT_THRESHOLD, CORE_TYPES, NotSent, action, recordId, streamId, record } from "../src/index.ts";
 import type { Action, ArtifactRef, ArtifactStore, HandlerId, InvocationId, NewRecord, Recovery, StoredRecord } from "../src/index.ts";
-import { NO_INTERCEPTS, openJournal, runInvocation } from "../src/journal.ts";
-import type { InvocationSpec, Intercepts, RunResult, RunnerDeps } from "../src/journal.ts";
+import { openJournal, runInvocation } from "../src/journal.ts";
+import type { InvocationSpec, RunResult, RunnerDeps } from "../src/journal.ts";
 
 const homes: string[] = [];
 afterAll(async () => {
@@ -23,7 +23,7 @@ const INVOCATION = "inv:step/start:rec-wake" as InvocationId;
 type Handle = (data: unknown, step: Parameters<InvocationSpec["handler"]>[1]) => Promise<void>;
 
 /** A journal with one waking record, and the runs of handlers over it. */
-async function bench(options: { intercepts?: Intercepts; artifacts?: ArtifactStore } = {}) {
+async function bench(options: { artifacts?: ArtifactStore } = {}) {
   const path = await mkdtemp(join(tmpdir(), "niwa-step-test-"));
   homes.push(path);
   let journal = openJournal(path);
@@ -48,7 +48,6 @@ async function bench(options: { intercepts?: Intercepts; artifacts?: ArtifactSto
     },
     appendAll: (entries) => journal.appendAll(entries),
     resolveAction: () => undefined,
-    interceptsOf: () => options.intercepts ?? NO_INTERCEPTS,
     emit: () => Promise.reject(new Error("no emit in this test")),
     admitEmit: () => { throw new Error("no emit in this test"); },
     ...(options.artifacts === undefined ? {} : { artifacts: options.artifacts }),
@@ -91,7 +90,7 @@ function counted<O>(
   recovery: Recovery,
   output: z.ZodType<O>,
   result: () => unknown,
-  extra: { delay?: number; check?: Action<unknown, O>["check"] } = {},
+  extra: { delay?: number; check?: Action<unknown, O>["check"]; classify?: Action<unknown, O>["classify"] } = {},
 ) {
   const calls = { count: 0 };
   const made = action(name, {
@@ -101,6 +100,7 @@ function counted<O>(
     recovery,
     effect: "write",
     ...(extra.check === undefined ? {} : { check: extra.check }),
+    ...(extra.classify === undefined ? {} : { classify: extra.classify }),
     run: async () => {
       calls.count += 1;
       if (extra.delay !== undefined) await Bun.sleep(extra.delay);
@@ -146,8 +146,12 @@ test("another call under a key that is being run is judged by what the first one
 test("a denied step is written whole or not at all, so a restart never finds it cut off", async () => {
   const seen: unknown[] = [];
   for (let writes = 0; writes <= 3; writes++) {
-    const b = await bench({ intercepts: { adjusts: [], guards: [() => deny("not now")] } });
-    const { made, calls } = counted("step.send", "do-not-repeat", Any, () => ({ n: 1 }));
+    const b = await bench();
+    const { made, calls } = counted("step.send", "do-not-repeat", Any, () => ({ n: 1 }), {
+      classify: () => {
+        throw new Error("not now");
+      },
+    });
     // The run is cut off after `writes` writes of step records, then the host starts again.
     let written = 0;
     b.cutOffWhen((recs) => {
@@ -260,8 +264,13 @@ test("a call that a check found complete gives its value as the output schema re
 
 test.each(["owner", "audit"] as const)("a recorded owner pause takes precedence over a sibling wait with %s first", async (first) => {
   let denied = true;
-  const b = await bench({ intercepts: { adjusts: [], guards: [() => denied ? deny("not now") : undefined] } });
-  const { made, calls } = counted("step.bind", "do-not-repeat", Any, () => ({ n: 1 }));
+  const b = await bench();
+  const { made, calls } = counted("step.bind", "do-not-repeat", Any, () => ({ n: 1 }), {
+    classify: () => {
+      if (denied) throw new Error("not now");
+      return "write";
+    },
+  });
   const key = "@lane.owner.label:bind";
   const waitKey = "@lane.audit.label:sleep";
   const handler: Handle = async (_data, step) => {

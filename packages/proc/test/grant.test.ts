@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 
 import { grant, isCallTarget, principalOf } from "@niwa-labs/core";
+import type { RuleSpec } from "@niwa-labs/core";
 import { plugin } from "@niwa-labs/plugin";
 import { connect } from "@niwa-labs/testing";
 import type { NiwaApi } from "@niwa-labs/testing";
@@ -24,7 +25,7 @@ afterEach(async () => {
 async function served(options: TestProcOptions = { sandbox: recordingSandbox() }) {
   const host = await procHost(options);
   hosts.push(host);
-  const as = async (rules: string[]): Promise<NiwaApi> => {
+  const as = async (rules: readonly RuleSpec[]): Promise<NiwaApi> => {
     const token = host.niwa.issueToken(principalOf("session", "caller"), { grant: grant(rules) });
     const client = await connect({ home: host.home, id: "session:caller", token });
     clients.push(client);
@@ -91,17 +92,17 @@ test("a link that is moved after the grant was checked does not move the command
   const there = realpathSync(dirIn(host.home, "there"));
   const link = join(host.home, "link");
   symlinkSync(here, link);
-  // A guard runs after the grant was matched and before the command starts: the window of the race.
+  // An ask runs after the grant target was resolved and before the command starts: the window of the race.
   host.niwa.use(
     plugin("mover", (api) => {
-      api.guard(procRun, () => {
+      api.asker(async () => {
         rmSync(link);
         symlinkSync(there, link);
-        return undefined;
+        return "once";
       });
     }),
   );
-  const caller = await as([`proc.run@${here}`]);
+  const caller = await as([{ do: `proc.run@${here}`, ask: true }]);
   await expect(caller.call(procRun, { cmd: ["/usr/bin/touch", "ran"], cwd: link, timeout: 10_000 })).rejects.toThrow(/changed/);
   expect(existsSync(join(there, "ran"))).toBe(false);
   expect(existsSync(join(here, "ran"))).toBe(false);

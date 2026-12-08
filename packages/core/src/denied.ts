@@ -1,15 +1,10 @@
 /**
- * Denials: the refusal a guard returns, the error a refused call throws, and the two reasons the
- * owner's question ends in. They are contracts any plugin may use; `decide`, which produces them,
- * lives with the journal runtime in intercept.ts.
+ * Denials: the error a refused call throws, and the two reasons the owner's question ends in.
+ * They are contracts any plugin may use; `decide`, which produces them, lives with the journal
+ * runtime in intercept.ts.
  */
 
-import type { Denial, GrantId, RecordId } from "./types.ts";
-
-/** A refusal: what a guard returns to stop a call, and the reason it is recorded with. */
-export function deny(reason: string): Denial {
-  return { kind: "denial", reason };
-}
+import type { GrantId, RecordId } from "./types.ts";
 
 /**
  * What a refusal by a grant says: whose grant, and the rule it lacks.

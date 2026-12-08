@@ -1,33 +1,17 @@
 /**
- * Intercepts: what runs before an action.
+ * Call decision: what runs before an action.
  *
  * `decide` is the one point every call passes through. The order is the contract:
- * validate the requested input, run the adjusts, validate the result, class the call by that
- * final input, match the caller's grant, ask the guards about that final input. The caller records the decision, then the intent, and
+ * validate the input, class the call by that input, match the caller's grant, and settle
+ * an `ask` rule when one applies. The caller records the decision, then the intent, and
  * only then runs the action.
  */
-
-import { AsyncLocalStorage } from "node:async_hooks";
 
 import type { Standing } from "../access.ts";
 import { effectOfCall } from "../action.ts";
 import { NOT_ANSWERED, REFUSED_BY_OWNER } from "../denied.ts";
 import { OWNER_GRANT_ID, isCallTarget, match, ruleText } from "../grant.ts";
-import type {
-  Action,
-  ActionName,
-  AdjustFn,
-  Ask,
-  AskScope,
-  Caller,
-  Denial,
-  Effect,
-  GrantId,
-  GuardFn,
-  InterceptContext,
-  Step,
-  Verb,
-} from "../types.ts";
+import type { Action, Ask, AskScope, Caller, Effect, GrantId, Verb } from "../types.ts";
 
 /** The issues of a schema that refused a value: what the schema reported. */
 export type Issues = readonly { path: readonly PropertyKey[]; message: string }[];
@@ -120,33 +104,6 @@ export async function settleAsk(access: Permit, call: SettleAsk): Promise<Permit
     : { allowed: true, grant, rule, answered: outcome };
 }
 
-/** The intercepts registered on one action: the adjusts and the guards, in registration order. */
-export interface Intercepts {
-  readonly adjusts: AdjustFn<any>[];
-  readonly guards: GuardFn<any>[];
-}
-
-/** No intercepts at all: what an action nobody touched runs with. */
-export const NO_INTERCEPTS: Intercepts = { adjusts: [], guards: [] };
-
-/** A fresh set of intercepts for one action. */
-export function newIntercepts(): Intercepts {
-  return { adjusts: [], guards: [] };
-}
-
-/** The actions whose intercepts are running right now, outermost first. */
-const CHAIN = new AsyncLocalStorage<readonly ActionName[]>();
-
-/** Is this value a denial? A guard returns it, and nothing else is a refusal. */
-export function isDenial(value: unknown): value is Denial {
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    (value as { kind?: unknown }).kind === "denial" &&
-    typeof (value as { reason?: unknown }).reason === "string"
-  );
-}
-
 /** What was decided about one call. */
 export type Decision<I> =
   /** The call may run, with this input. */
@@ -154,12 +111,12 @@ export type Decision<I> =
       readonly kind: "allowed";
       readonly requested: I;
       readonly final: I;
-      /** The class of the call, as the action classes its final input. */
+      /** The class of the call, as the action classes its input. */
       readonly effect: Effect;
       /** What the grant said, when one decided the call. */
       readonly access?: Permit;
     }
-  /** A guard refused the call, with this reason. */
+  /** The call was refused, with this reason. */
   | {
       readonly kind: "denied";
       readonly requested: I;
@@ -170,11 +127,9 @@ export type Decision<I> =
       /** What the grant said, when the grant is what refused it. */
       readonly access?: Extract<Permit, { allowed: false }>;
     }
-  /** The input did not fit: the requested one, or the one an adjust produced. */
+  /** The input did not fit the action's schema. */
   | {
       readonly kind: "invalid";
-      /** Which input did not fit. */
-      readonly which: "requested" | "final";
       /** The input as it was requested. */
       readonly requested: unknown;
       /** The input that did not fit. */
@@ -185,8 +140,6 @@ export type Decision<I> =
 
 /** What one call needs to be decided. */
 export interface DecideOptions<I, In = I> {
-  /** The intercepts registered on the action. */
-  readonly intercepts: Intercepts;
   /** The action that is being called. */
   readonly action: Action<I, any, In>;
   /** The input as it was requested. */
@@ -194,24 +147,10 @@ export interface DecideOptions<I, In = I> {
   /** Who is calling. */
   readonly caller: Caller;
   /**
-   * The step function of the invocation that is calling the action.
-   *
-   * It is absent when the call is made outside an invocation: there is no invocation whose step
-   * the intercept could make its own call as.
-   */
-  readonly step?: Step;
-  /**
    * What the caller stands on. Given for the call a client makes at the door: a call a running
    * action makes inside itself is the plugin's own work and is not matched against the grant again.
    */
   readonly standing?: Standing;
-  /**
-   * What the principal a step is made as stands on, when whoever made the step held the call to it
-   * already, as it was requested. An adjust that moves the call to another target moves it under
-   * the grant again: the call is made with its final input, and that is what the grant must allow.
-   * Nobody is asked about a moved call: the owner was asked, if at all, about another one.
-   */
-  readonly held?: Standing;
   /** Why the caller makes the call: it is shown in the question the owner is asked. */
   readonly reason?: string;
   /**
@@ -223,194 +162,46 @@ export interface DecideOptions<I, In = I> {
 
 /** Decide one call: a step inside an invocation and a call from outside both come here. */
 export async function decide<I, In = I>(opts: DecideOptions<I, In>): Promise<Decision<I>> {
-  // An intercept that calls an action whose intercepts are already running is a cycle: it would
-  // never end, so the inner call is refused.
-  const chain = CHAIN.getStore() ?? [];
-  if (chain.includes(opts.action.name)) {
-    return {
-      kind: "denied",
-      requested: opts.input as I,
-      final: opts.input as I,
-      reason: `intercept cycle: ${[...chain, opts.action.name].join(" -> ")}`,
-    };
-  }
-  return CHAIN.run([...chain, opts.action.name], () => decideIn(opts));
-}
-
-async function decideIn<I, In = I>(opts: DecideOptions<I, In>): Promise<Decision<I>> {
-  const ctx: InterceptContext = {
-    caller: opts.caller,
-    action: opts.action.name,
-    ...(opts.step === undefined ? {} : { step: opts.step }),
-  };
-
-  // 1. The requested input is validated.
+  // 1. Validate the input against the action's schema.
   const requested = opts.action.input.safeParse(opts.input);
   if (!requested.success) {
     return {
       kind: "invalid",
-      which: "requested",
       requested: opts.input,
       final: opts.input,
       issues: requested.error.issues,
     };
   }
 
-  // 2. The adjusts run, in registration order. An adjust that returns nothing leaves the input
-  // as it was: what it changed in the copy it was given is still a change.
-  let adjusted: I = requested.data;
-  for (const adjust of opts.intercepts.adjusts) {
-    // Every adjust gets its own deep copy of the input. An adjust that changes the input in
-    // place cannot change what the decision records as the requested input: the copy it
-    // changed is not the one the decision holds.
-    const own = copyOf(adjusted);
-    const changed = await adjust(own, ctx);
-    adjusted = changed === undefined ? own : (changed as I);
-  }
-
-  // 3. The resulting input is validated again: an adjust cannot smuggle in what the action
-  // would refuse. It is validated whatever the adjusts returned: an adjust that changes the input
-  // in place has changed it, whether it says so or not. With no adjust at all nothing could have
-  // changed it: the input is the one just parsed, and a schema whose output is not its input is
-  // not made to parse its own output.
-  const checked =
-    opts.intercepts.adjusts.length === 0
-      ? ({ success: true, data: requested.data } as const)
-      : opts.action.input.safeParse(adjusted);
-  if (!checked.success) {
-    return {
-      kind: "invalid",
-      which: "final",
-      requested: requested.data,
-      final: adjusted,
-      issues: checked.error.issues,
-    };
-  }
-
-  // 3b. The class of the call, from the input it is made with: what the grant matches below and what
-  // the call is recorded as. A call that cannot be classed does not run.
-  const classed = await effectOfCall(opts.action, checked.data);
+  // 2. Class the call from its parsed input. A call that cannot be classed does not run.
+  const classed = await effectOfCall(opts.action, requested.data);
   if ("refused" in classed) {
-    return { kind: "denied", requested: requested.data, final: checked.data, reason: classed.refused };
+    return { kind: "denied", requested: requested.data, final: requested.data, reason: classed.refused };
   }
   const { effect } = classed;
 
-  // 4. The grant's match: what is not listed is forbidden. It comes before the guards, and a guard
-  // cannot lift it: guards only add refusals. A held grant that was closed or switched off denies
-  // the call immediately too, even when no adjust changed its target.
-  const target = opts.action.target?.(checked.data);
-  const standing =
-    opts.standing ??
-    (opts.held !== undefined && (opts.held.kind === "closed" || opts.held.kind === "off") ? opts.held : undefined);
-  let access = standing === undefined ? undefined : permit(standing, "call", opts.action.name, target, effect);
-  // 4b. A rule that asks: the owner answers, now, about this call. The answer lets it through to
-  // the guards, which may still refuse it.
+  // 3. Match the caller's grant and settle an `ask` rule if one applies.
+  const target = opts.action.target?.(requested.data);
+  let access = opts.standing === undefined ? undefined : permit(opts.standing, "call", opts.action.name, target, effect);
   if (access !== undefined) {
     access = await settleAsk(access, {
       caller: opts.caller,
       name: opts.action.name,
-      input: checked.data,
+      input: requested.data,
       ...(opts.ask === undefined ? {} : { ask: opts.ask }),
       ...(target === undefined ? {} : { target }),
       ...(opts.reason === undefined ? {} : { reason: opts.reason }),
     });
   }
   if (access !== undefined && !access.allowed) {
-    return { kind: "denied", requested: requested.data, final: checked.data, reason: access.reason, effect, access };
-  }
-  // 4c. A call held to its grant as it was requested, and moved by an adjust: the target it is
-  // moved to must be allowed too.
-  if (opts.held !== undefined && opts.intercepts.adjusts.length > 0 && target !== opts.action.target?.(requested.data)) {
-    const moved = permit(opts.held, "call", opts.action.name, target, effect);
-    if (!moved.allowed) {
-      const where = target === undefined ? "no target" : `"${target}"`;
-      const reason = moved.asks === true ? `an adjust moved the call to ${where}, which asks the owner, and a moved call is not asked: it is denied` : moved.reason;
-      return { kind: "denied", requested: requested.data, final: checked.data, reason, effect, access: { ...moved, reason } };
-    }
-  }
-
-  // 5. The guards run against that final input; one denial is enough.
-  for (const guard of opts.intercepts.guards) {
-    const answer = await guard(checked.data, ctx);
-    if (isDenial(answer)) {
-      return {
-        kind: "denied",
-        requested: requested.data,
-        final: checked.data,
-        reason: answer.reason,
-        effect,
-        ...(access === undefined
-          ? {}
-          : {
-              access: {
-                allowed: false as const,
-                reason: answer.reason,
-                ...(access.grant === undefined ? {} : { grant: access.grant }),
-                ...(access.rule === undefined ? {} : { rule: access.rule }),
-              },
-            }),
-      };
-    }
+    return { kind: "denied", requested: requested.data, final: requested.data, reason: access.reason, effect, access };
   }
 
   return {
     kind: "allowed",
     requested: requested.data,
-    final: checked.data,
+    final: requested.data,
     effect,
     ...(access === undefined ? {} : { access }),
   };
-}
-
-/**
- * A deep copy of the input, for one adjust.
- *
- * The copy is what an adjust may change in place: the input the decision records as the
- * requested one is the one the caller asked for, and an adjust that changes its own copy
- * cannot change that.
- *
- * Plain objects, arrays, dates, maps and sets are copied all the way down. Anything else — a
- * question holds its schemas, an input may hold a function or an instance of a class — is a
- * leaf and is passed on as it is: `structuredClone` would refuse the whole input for one such
- * value, and the plain fields next to it would then be changed in place, in the requested input.
- * A leaf that an adjust changes in place is changed for everyone; the input is validated again
- * either way.
- */
-function copyOf<I>(input: I): I {
-  return copyValue(input, new Map()) as I;
-}
-
-function copyValue(value: unknown, seen: Map<object, unknown>): unknown {
-  if (value === null || typeof value !== "object") return value;
-  const known = seen.get(value);
-  if (known !== undefined) return known;
-  if (Array.isArray(value)) {
-    const copy: unknown[] = new Array<unknown>(value.length);
-    seen.set(value, copy);
-    for (let i = 0; i < value.length; i++) copy[i] = copyValue(value[i], seen);
-    return copy;
-  }
-  if (value instanceof Date) return new Date(value.getTime());
-  if (value instanceof Map) {
-    const copy = new Map<unknown, unknown>();
-    seen.set(value, copy);
-    for (const [k, v] of value) copy.set(copyValue(k, seen), copyValue(v, seen));
-    return copy;
-  }
-  if (value instanceof Set) {
-    const copy = new Set<unknown>();
-    seen.set(value, copy);
-    for (const v of value) copy.add(copyValue(v, seen));
-    return copy;
-  }
-  const proto: unknown = Object.getPrototypeOf(value);
-  if (proto !== Object.prototype && proto !== null) return value;
-  const copy: Record<PropertyKey, unknown> = Object.create(proto) as Record<PropertyKey, unknown>;
-  seen.set(value, copy);
-  for (const key of Reflect.ownKeys(value)) {
-    const descriptor = Object.getOwnPropertyDescriptor(value, key);
-    if (descriptor === undefined || !descriptor.enumerable) continue;
-    copy[key] = copyValue((value as Record<PropertyKey, unknown>)[key], seen);
-  }
-  return copy;
 }

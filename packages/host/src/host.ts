@@ -85,7 +85,6 @@ import type {
   CallOptions,
   CheckResult,
   Grant,
-  AdjustFn,
   AnyWaited,
   AppendEntry,
   Caller,
@@ -94,7 +93,6 @@ import type {
   Description,
   EmitOptions,
   EmitBatch,
-  GuardFn,
   Handler,
   HandlerId,
   InvocationId,
@@ -127,9 +125,7 @@ import type {
 } from "@niwa-labs/core";
 import { describe as buildDescription } from "./describe.ts";
 import {
-  NO_INTERCEPTS,
   decide,
-  newIntercepts,
   permit,
   settleAsk,
   admits,
@@ -141,7 +137,7 @@ import {
   stepKey,
   openJournal,
 } from "@niwa-labs/core/journal";
-import type { Intercepts, Permit, Placement, RunnerDeps } from "@niwa-labs/core/journal";
+import type { Permit, Placement, RunnerDeps } from "@niwa-labs/core/journal";
 import { Doors, loadHostKey } from "./doors.ts";
 import {
   readOwnerToken,
@@ -343,8 +339,6 @@ interface Installed {
   readonly types: AnyType[];
   readonly actions: AnyAction[];
   readonly handlers: HandlerEntry[];
-  /** The intercepts the plugin registered, by the name of the action they are on. */
-  readonly intercepts: Map<ActionName, Intercepts>;
   /** The services the plugin declared: they run while the host serves. */
   readonly services: Service[];
   /** The profiles the plugin declared: the only ones it may set. */
@@ -652,8 +646,6 @@ class Niwa implements Host {
   /** The types each action may write: the ones its own plugin declares. */
   private readonly typesOf = new Map<ActionName, Set<RecordTypeName>>();
   private readonly actions = new Map<ActionName, AnyAction>();
-  /** The intercepts of the current plugins, by the name of the action they are on. */
-  private readonly intercepts = new Map<ActionName, Intercepts>();
   private readonly handlers = new Map<HandlerId, Served>();
   /** Everything that watches the journal: the host's own subscriptions and the clients'. */
   private readonly feeds = new Set<Feed>();
@@ -844,7 +836,6 @@ class Niwa implements Host {
       types: [],
       actions: [],
       handlers: [],
-      intercepts: new Map(),
       services: [],
       profiles: new Set(),
       catalogs: [],
@@ -892,16 +883,6 @@ class Niwa implements Host {
       },
       subscribers: (read: () => readonly Subscriber[]) => {
         installed.subscribers.push(read);
-      },
-      adjust: (target: ActionRef<any, any>, fn: AdjustFn<any>) => {
-        const set = installed.intercepts.get(target.name) ?? newIntercepts();
-        set.adjusts.push(fn);
-        installed.intercepts.set(target.name, set);
-      },
-      guard: (target: ActionRef<any, any>, fn: GuardFn<any>) => {
-        const set = installed.intercepts.get(target.name) ?? newIntercepts();
-        set.guards.push(fn);
-        installed.intercepts.set(target.name, set);
       },
       live: (channel: string, frame: LiveFrame) => {
         this.liveBus.send(channelName(channel), frameFor(channel, frame));
@@ -1499,7 +1480,6 @@ class Niwa implements Host {
     this.typeOwners.clear();
     this.families.length = 0;
     this.handlers.clear();
-    this.intercepts.clear();
     for (const [name, installed] of this.plugins) {
       for (const type of installed.types) {
         if (type.providerOnly !== undefined && type.providerOnly !== name) throw new TypeError(`"${type.name}" requires provider "${type.providerOnly}"`);
@@ -1510,14 +1490,6 @@ class Niwa implements Host {
       for (const declared of installed.actions) {
         this.actions.set(declared.name, declared);
         this.typesOf.set(declared.name, new Set(installed.types.map((type) => type.name)));
-      }
-      for (const [target, set] of installed.intercepts) {
-        // The intercepts of several plugins on one action are one list, and the order of
-        // registration is the order they run in.
-        const current = this.intercepts.get(target) ?? newIntercepts();
-        current.adjusts.push(...set.adjusts);
-        current.guards.push(...set.guards);
-        this.intercepts.set(target, current);
       }
       for (const entry of installed.handlers) {
         this.handlers.set(handlerIdOf(`${name}/${entry.name}`), {
@@ -2645,13 +2617,6 @@ class Niwa implements Host {
       append: (records) => this.append(records),
       appendAll: (entries, batch) => this.appendAll(entries, batch),
       resolveAction: (name) => this.resolveActionByName(name),
-      interceptsOf: (name) => {
-        try {
-          return this.intercepts.get(actionName(name)) ?? NO_INTERCEPTS;
-        } catch {
-          return NO_INTERCEPTS; // not a valid name: no such action
-        }
-      },
       standingOf: (caller) => this.access.standing(caller),
       emit: async (action, caller, entries, batch, claim) => this.emitAs(action, caller, entries, batch, claim),
       admitEmit: (caller, name, data) => {
@@ -2950,11 +2915,9 @@ class Niwa implements Host {
       const denied = this.detailsOf(answer, record);
       return { kind: "denied", reason: answer.reason, ...(denied === undefined ? {} : { denied }) };
     }
-    // The same point every call passes through: the intercepts decide, and a call that was denied
-    // is refused with the code "Denied".
+    // The same point every call passes through: schema, effect, and grant decide.
     const standing = atDoor ? this.access.standing(caller) : undefined;
     const decision = await decide({
-      intercepts: this.intercepts.get(name) ?? NO_INTERCEPTS,
       action: found,
       input,
       caller,

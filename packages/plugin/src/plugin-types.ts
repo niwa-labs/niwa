@@ -10,7 +10,6 @@ import type {
   ActionTarget,
   CheckResult,
   Effect,
-  AdjustFn,
   Ask,
   Asker,
   AuthorizeHow,
@@ -18,7 +17,6 @@ import type {
   EmitOptions,
   EmitBatch,
   Grant,
-  GuardFn,
   Handler,
   JournalReader,
   LiveFrame,
@@ -252,16 +250,6 @@ export interface PluginApi {
    * record made is served from the moment it is committed. A declared action of the same name wins.
    */
   catalog(read: () => readonly Action<any, any>[]): void;
-  /**
-   * Run before an action and may change its input. The intercept is kept by the action's name,
-   * so a typed reference is enough: a plugin need not hold the action it adjusts.
-   *
-   * The intercept sees the parsed input, `I`, not what a caller may write down (`In`): it runs
-   * after the schema, so a branded field is branded here.
-   */
-  adjust<I, In = I>(action: ActionRef<I, any, In>, fn: AdjustFn<NoInfer<I>>): void;
-  /** Run before an action and may deny it. Like `adjust`, a typed reference is enough. */
-  guard<I, In = I>(action: ActionRef<I, any, In>, fn: GuardFn<NoInfer<I>>): void;
   /**
    * Send a live frame on a channel.
    *

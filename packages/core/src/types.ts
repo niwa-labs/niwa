@@ -608,53 +608,6 @@ export type Ask = (question: AskQuestion) => Promise<AskOutcome>;
  */
 export type Asker = (question: AskQuestion, now: Timestamp) => Promise<AskOutcome>;
 
-/** A refusal: what a guard returns to stop a call, and the reason it is recorded with. */
-export interface Denial {
-  readonly kind: "denial";
-  /** Why the call was refused. It is recorded with the decision. */
-  readonly reason: string;
-}
-
-/** What an intercept sees: the caller of the call, and the action it is about. */
-export interface InterceptContext {
-  /** Who is calling. Bound by the runtime or the transport, never by a payload. */
-  readonly caller: Caller;
-  /** The action being called. */
-  readonly action: ActionName;
-  /**
-   * The step function of the invocation that is calling the action.
-   *
-   * An intercept that itself needs a call to the outside makes it as a step of that invocation: the call is recorded, and a replay answers with what was
-   * recorded. The keys of the steps it makes are namespaced under the intercepted step, so they
-   * are not the steps of the handler and not the steps of another intercept.
-   *
-   * Absent when the call is made outside an invocation: there is no invocation to make a step of.
-   */
-  readonly step?: Step;
-}
-
-/**
- * An adjust: it receives the input and may return a changed one.
- *
- * Returning nothing leaves the input as it was. The returned input is validated again, so an
- * adjust cannot smuggle in something the action would refuse.
- */
-export type AdjustFn<I> = (
-  input: I,
-  ctx: InterceptContext,
-) => I | undefined | Promise<I | undefined>;
-
-/**
- * A guard: it receives the final input and may deny the call.
- *
- * Returning nothing allows the call. One denial is enough: the first guard that denies stops the
- * rest.
- */
-export type GuardFn<I> = (
-  input: I,
-  ctx: InterceptContext,
-) => void | Denial | Promise<void | Denial>;
-
 export type InvocationState = "admitted" | "running" | "waiting" | "done" | "paused";
 
 /** A record in a trace: the record, and how far down from the start it is. */

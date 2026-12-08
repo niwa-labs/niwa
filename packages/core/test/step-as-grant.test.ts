@@ -1,5 +1,5 @@
 // Steps made as a principal (`step(..., { as })`) must be immediately denied when that
-// principal's grant is closed or access is switched off — even when no adjust changes the target.
+// principal's grant is closed or access is switched off.
 
 import { afterAll, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -18,7 +18,7 @@ import {
   streamId,
 } from "../src/index.ts";
 import type { HandlerId, InvocationId, Standing } from "../src/index.ts";
-import { NO_INTERCEPTS, decide, openJournal, runInvocation } from "../src/journal.ts";
+import { decide, openJournal, runInvocation } from "../src/journal.ts";
 import type { RunnerDeps } from "../src/journal.ts";
 
 const homes: string[] = [];
@@ -66,7 +66,6 @@ async function runWithStanding(standing: Standing) {
     append: (recs) => journal.appendMany(recs),
     appendAll: (entries) => journal.appendAll(entries),
     resolveAction: (name) => (name === echo.name ? echo : undefined),
-    interceptsOf: () => NO_INTERCEPTS,
     standingOf: () => standing,
     emit: () => Promise.reject(new Error("no emit in this test")),
     admitEmit: (_caller, _type, data) => ({ data, version: 1 }),
@@ -109,7 +108,7 @@ test("step with { as } is immediately denied when access is switched off", async
   expect(res.decisions).toEqual([expect.objectContaining({ denied: true, reason: "all access is switched off" })]);
 });
 
-test("step with { as } proceeds when the principal's grant is limited and no adjust moves target", async () => {
+test("step with { as } proceeds when the principal's grant is limited", async () => {
   const standing: Standing = { kind: "limited", id: grantId("grant-2"), grant: grant(["asgrant.echo@hello"]) };
   const res = await runWithStanding(standing);
   expect(res.result).toBe("done");
@@ -117,16 +116,15 @@ test("step with { as } proceeds when the principal's grant is limited and no adj
   expect(res.outcome).toEqual({ status: "completed", value: { text: "hello" } });
 });
 
-test("decide() immediately denies a held standing that is closed or off even with no intercepts", async () => {
+test("decide() immediately denies a standing that is closed or off", async () => {
   const echo = makeEchoAction({ count: 0 });
   const caller = { kind: "client" as const, id: "run:r1" as never, principal: principalOf("run", "r1") };
 
   const closedDecision = await decide({
-    intercepts: NO_INTERCEPTS,
     action: echo,
     input: { text: "hello" },
     caller,
-    held: { kind: "closed", id: grantId("grant-3"), reason: "revoked" },
+    standing: { kind: "closed", id: grantId("grant-3"), reason: "revoked" },
   });
   expect(closedDecision.kind).toBe("denied");
   if (closedDecision.kind === "denied") {
@@ -134,11 +132,10 @@ test("decide() immediately denies a held standing that is closed or off even wit
   }
 
   const offDecision = await decide({
-    intercepts: NO_INTERCEPTS,
     action: echo,
     input: { text: "hello" },
     caller,
-    held: { kind: "off" },
+    standing: { kind: "off" },
   });
   expect(offDecision.kind).toBe("denied");
   if (offDecision.kind === "denied") {

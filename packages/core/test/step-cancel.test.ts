@@ -10,7 +10,7 @@ import { z } from "zod";
 
 import { CORE_TYPES, StepCancelled, action, cancelHolds, record, recordId, streamId } from "../src/index.ts";
 import type { HandlerId, InvocationId, StepsCancelled, StoredRecord } from "../src/index.ts";
-import { NO_INTERCEPTS, abortSteps, openJournal, runInvocation } from "../src/journal.ts";
+import { abortSteps, openJournal, runInvocation } from "../src/journal.ts";
 import type { InvocationSpec, RunResult, RunnerDeps } from "../src/journal.ts";
 
 const homes: string[] = [];
@@ -44,7 +44,6 @@ async function bench() {
     append: (recs) => journal.appendMany(recs),
     appendAll: (entries) => journal.appendAll(entries),
     resolveAction: () => undefined,
-    interceptsOf: () => NO_INTERCEPTS,
     emit: () => Promise.reject(new Error("no emit in this test")),
     admitEmit: (_caller, _type, data) => ({ data, version: 1 }),
   };

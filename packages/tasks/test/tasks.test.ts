@@ -468,24 +468,36 @@ test("mt-2: a result that is not text is carried along as it is", async () => {
 
 test("mt-2: a replay after a restart sends nothing twice", async () => {
   const home = await tempHome();
-  // The guard holds the message of the first host inside its step: the invocation of
-  // the handler stays unfinished, so the second host runs it again.
+  // Hold the first host's `message.send` inside its step so the handler's invocation stays
+  // unfinished and the second host runs it again.
   let holding = true;
   let entered = 0;
   const held = new Promise<void>(() => {});
-  const guard = (): Plugin =>
-    plugin("report-guard", (api) => {
-      api.guard(messageSend(), async (input) => {
-        if (input.body.type !== "update") return;
-        entered += 1;
-        if (holding) await held;
+  const heldMessages = (): Plugin => {
+    const base = messages({ bind });
+    return plugin("messages", (api) => {
+      base.setup({
+        ...api,
+        action: (declared) => {
+          if (declared.name !== "message.send") return api.action(declared);
+          api.action({
+            ...declared,
+            run: async (input, ctx) => {
+              if ((input as { body: { type: string } }).body.type === "update") {
+                entered += 1;
+                if (holding) await held;
+              }
+              return declared.run(input, ctx);
+            },
+          });
+        },
       });
     });
+  };
 
   const first = createNiwa({ home: home.path });
-  first.use(messages({ bind }));
+  first.use(heldMessages());
   first.use(tasks({ messages: { bind } }));
-  first.use(guard());
   await first.serve();
 
   try {
@@ -493,7 +505,7 @@ test("mt-2: a replay after a restart sends nothing twice", async () => {
     const again = (await first.call(taskCreate, contractOf())).id;
     await client.call(taskReport, { task: again, text: "half way" });
 
-    // The handler of the report is at its step, waiting for the guard.
+    // The handler of the report is at its step, waiting in the held action.
     await eventually(() => entered >= 1, 10_000, "the handler should have reached its step");
     await client.close().catch(() => {});
     await first.close().catch(() => {});
@@ -502,9 +514,8 @@ test("mt-2: a replay after a restart sends nothing twice", async () => {
     // again: the message is the same fact, so it is not written twice.
     holding = false;
     const second = createNiwa({ home: home.path });
-    second.use(messages({ bind }));
+    second.use(heldMessages());
     second.use(tasks({ messages: { bind } }));
-    second.use(guard());
     await second.serve();
     try {
       // The handler ran again: the step was reached a second time.
