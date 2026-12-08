@@ -50,10 +50,26 @@ test("the servers of a session reach the SDK by name, and a session held to a se
     await control.start({ prompt: promptFromText("two"), servers: [NIWA], tools: { allow: ["Read"] } });
     expect(fake.served[1]?.options).toMatchObject({ tools: ["Read"], strictMcpConfig: true });
 
-    // A session with all of its tools is not cut off from the owner's own servers.
+    // By default (isolated context), even an unrestricted session isolates MCP config and filesystem settings.
     await control.start({ prompt: promptFromText("three") });
-    expect(fake.served[2]?.options.strictMcpConfig).toBeUndefined();
+    expect(fake.served[2]?.options.strictMcpConfig).toBe(true);
+    expect(fake.served[2]?.options.settingSources).toEqual([]);
     expect(fake.served[2]?.options.mcpServers).toBeUndefined();
+
+    await control.start({ prompt: promptFromText("four"), tools: "all" });
+    expect(fake.served[3]?.options.strictMcpConfig).toBe(true);
+    expect(fake.served[3]?.options.settingSources).toEqual([]);
+
+    // Explicit owner mode with unrestricted tools leaves the owner's own servers and settings standing.
+    await control.start({ prompt: promptFromText("five"), context: "owner" });
+    expect(fake.served[4]?.options.strictMcpConfig).toBeUndefined();
+    expect(fake.served[4]?.options.settingSources).toEqual(["user", "project", "local"]);
+    expect(fake.served[4]?.options.mcpServers).toBeUndefined();
+
+    // Owner mode with restricted tools still locks MCP servers to niwa's list.
+    await control.start({ prompt: promptFromText("six"), context: "owner", servers: [NIWA], tools: "niwa-only" });
+    expect(fake.served[5]?.options.strictMcpConfig).toBe(true);
+    expect(fake.served[5]?.options.settingSources).toEqual(["user", "project", "local"]);
   } finally {
     await control.dispose();
   }

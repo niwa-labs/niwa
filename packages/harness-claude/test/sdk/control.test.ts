@@ -559,9 +559,11 @@ test("a boxed posture pins the program's sandbox off in the options of every que
     const plain = new ClaudeSdkControl({ harness: harnessId("claude-sdk-fake"), query: fake.query });
     await plain.start({ prompt: promptFromText("three"), mode: "ask" });
     expect(fake.asked().at(-1)?.sandbox).toBeUndefined();
-    expect(fake.asked().at(-1)?.settings).toBeUndefined();
+    expect(fake.asked().at(-1)?.settings).toEqual({ autoMemoryEnabled: false });
     await plain.start({ prompt: promptFromText("four"), mode: "ask", posture: { ...boxed("ask"), inner: "none" } });
     expect(fake.asked().at(-1)?.sandbox).toBeUndefined();
+    await plain.start({ prompt: promptFromText("five"), mode: "ask", context: "owner" });
+    expect(fake.asked().at(-1)?.settings).toBeUndefined();
     await plain.dispose();
   } finally {
     await control.dispose();

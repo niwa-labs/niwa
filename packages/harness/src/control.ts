@@ -72,6 +72,20 @@ export interface ToolAllowance {
 }
 
 /**
+ * How much ambient workspace and user configuration a session reads at launch:
+ *
+ * - `isolated`: no user, project or local settings files, no user MCP servers; only what niwa passes.
+ * - `project`: project settings (`.claude/settings.json`, `CLAUDE.md`) from the working directory,
+ *   still no user or local settings and no user MCP servers.
+ * - `owner`: the owner's own settings and MCP servers stand alongside whatever niwa passes.
+ */
+export const ContextModeSchema = z.enum(["isolated", "project", "owner"]);
+export type ContextMode = z.output<typeof ContextModeSchema>;
+
+/** The context mode a worker session uses when nothing says otherwise. */
+export const DEFAULT_CONTEXT_MODE: ContextMode = "isolated";
+
+/**
  * The tools a session may use, for its whole life:
  *
  * - `all`: the harness's own tools, as the harness has them;
@@ -569,6 +583,8 @@ export interface StartOptions {
   readonly env?: Readonly<Record<string, string>>;
   /** The tools the session may use; the harness's own when absent. */
   readonly tools?: ToolsMode;
+  /** How much ambient user and workspace configuration the session reads; defaults to `"isolated"` where supported. */
+  readonly context?: ContextMode;
   /** Run the session's process in a sandbox (L2): the process is started through the `spawnAgent` funnel. */
   readonly box?: BoxRequest;
   /**
@@ -617,6 +633,8 @@ export interface ResumeOptions {
   readonly env?: Readonly<Record<string, string>>;
   /** The tools the session may use, as in `StartOptions`: the ones it was started with. */
   readonly tools?: ToolsMode;
+  /** How much ambient user and workspace configuration a cold launch reads; defaults to what the session started with. */
+  readonly context?: ContextMode;
   /** The box of the session's process, as in `StartOptions`. */
   readonly box?: BoxRequest;
   /** The posture of the session's process, as in `StartOptions`. */

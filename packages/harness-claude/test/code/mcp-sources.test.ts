@@ -57,8 +57,11 @@ test("a session of niwa's tools only, or held to an allow-list, is started with 
   }
 }, 20_000);
 
-test("a session with all of its tools keeps the MCP servers of the owner's settings", async () => {
-  expect(await commandLineOf({ tools: "all", servers: [NIWA] })).not.toContain("--strict-mcp-config");
+test("an isolated session with all tools still sets --strict-mcp-config, while context: 'owner' keeps the owner's MCP servers", async () => {
+  expect(await commandLineOf({ tools: "all", servers: [NIWA] })).toContain("--strict-mcp-config");
+  await control?.dispose();
+  await rm(join(dir, "argv.log"), { force: true });
+  expect(await commandLineOf({ tools: "all", servers: [NIWA], context: "owner" })).not.toContain("--strict-mcp-config");
 }, 20_000);
 
 test("systemAppend through the SDK reaches the spawned Claude process argv or initialize request", async () => {

@@ -88,6 +88,8 @@ export interface ClaudeSdkInstanceOptions extends InstanceOptions {
   readonly executable?: string;
   /** The working mode, when the caller does not choose one per start. Default: `auto`. */
   readonly mode?: ClaudeSdkControlOptions["mode"];
+  /** How much ambient user and workspace configuration a session reads when the caller does not choose per start. Default: `isolated`. */
+  readonly context?: ClaudeSdkControlOptions["context"];
   /** What happens when a tool asks for permission, in the modes that can ask. */
   readonly permissions?: ClaudeSdkControlOptions["permissions"];
   /** The options of the Claude kind, when the caller does not give them per start. */
@@ -115,7 +117,7 @@ export const claudeSdkKind = defineHarnessKind<ClaudeSdkInstanceOptions>({
   home: () => join(homedir(), ".claude"),
   profile: { status: "admitted", of: ({ home, executable }) => claudeProfile(home, executable) },
   confinement: claudeConfinement,
-  bind: ({ id, home, model, effort, executable, mode, permissions, claude, boxedApiKey, turnTimeoutMs, startTimeoutMs }) => ({
+  bind: ({ id, home, model, effort, executable, mode, context, permissions, claude, boxedApiKey, turnTimeoutMs, startTimeoutMs }) => ({
     reading: new ClaudeCodeReading({ harness: id, home }),
     control: new ClaudeSdkControl({
       harness: id,
@@ -125,6 +127,7 @@ export const claudeSdkKind = defineHarnessKind<ClaudeSdkInstanceOptions>({
       ...(effort === undefined ? {} : { effort }),
       ...(executable === undefined ? {} : { executable }),
       ...(mode === undefined ? {} : { mode }),
+      ...(context === undefined ? {} : { context }),
       ...(permissions === undefined ? {} : { permissions }),
       ...(claude === undefined ? {} : { claude }),
       ...(turnTimeoutMs === undefined ? {} : { turnTimeoutMs }),

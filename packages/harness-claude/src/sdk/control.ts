@@ -25,6 +25,7 @@ import type {
   SDKMessage,
   SDKResultMessage,
   SDKUserMessage,
+  SettingSource,
   SpawnOptions,
 } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
@@ -32,6 +33,8 @@ import { z } from "zod";
 import type { Answer, Question } from "@niwa-labs/core";
 import { timestamp } from "@niwa-labs/core";
 import {
+  ContextModeSchema,
+  DEFAULT_CONTEXT_MODE,
   InputNotSent,
   LifeEventHub,
   modeOf,
@@ -45,6 +48,7 @@ import {
   sessionId as makeSessionId,
 } from "@niwa-labs/harness";
 import type {
+  ContextMode,
   LaunchCapabilities,
   SessionMode,
   AskAnswer,
@@ -107,6 +111,7 @@ import { MessageStream } from "./stream.ts";
  */
 type ProcessPlan = Pick<StartOptions, "systemAppend" | "env" | "tools" | "box" | "reverse" | "servers" | "cwd" | "visible" | "posture"> & {
   readonly mode: SessionMode;
+  readonly context: ContextMode;
   readonly claude: ClaudeOptions;
   readonly model: string | undefined;
   readonly effort: string | undefined;
@@ -184,6 +189,13 @@ export const CLAUDE_SDK_LAUNCH: LaunchCapabilities = {
 /** The SDK's permission mode for each working mode. */
 const PERMISSION_MODES = { ask: "default", auto: "auto", full: "bypassPermissions" } as const;
 
+/** Filesystem settings sources Claude Code loads for each context isolation mode. */
+const SETTING_SOURCES: Record<ContextMode, readonly SettingSource[]> = {
+  isolated: [],
+  project: ["project"],
+  owner: ["user", "project", "local"],
+};
+
 /** What the control side needs. */
 export interface ClaudeSdkControlOptions {
   /** Existing host secret for direct Anthropic API access in a box. */
@@ -196,6 +208,8 @@ export interface ClaudeSdkControlOptions {
   readonly effort?: string;
   /** The working mode, when the caller does not choose one per start. Default: `auto`. */
   readonly mode?: SessionMode;
+  /** How much ambient user and workspace configuration a session reads when the caller does not choose per start. Default: `isolated`. */
+  readonly context?: ContextMode;
   /** What happens when a tool asks for permission, in the modes that can ask. */
   readonly permissions?: PermissionPolicy;
   /** How long a turn waits for its result, in milliseconds. */
@@ -578,6 +592,7 @@ export class ClaudeSdkControl implements SessionControl {
   readonly #model: string | undefined;
   readonly #effort: string | undefined;
   readonly #mode: SessionMode | undefined;
+  readonly #context: ContextMode;
   readonly #permissions: PermissionPolicy;
   readonly #turnTimeoutMs: number;
   readonly #startTimeoutMs: number;
@@ -608,6 +623,7 @@ export class ClaudeSdkControl implements SessionControl {
     this.#model = options.model;
     this.#effort = options.effort;
     this.#mode = options.mode;
+    this.#context = options.context === undefined ? DEFAULT_CONTEXT_MODE : ContextModeSchema.parse(options.context);
     this.#claude = options.claude ?? {};
     this.#home = options.home;
     this.#privateEnv = claudePrivateEnv(options.boxedApiKey);
@@ -641,6 +657,7 @@ export class ClaudeSdkControl implements SessionControl {
     const model = options.model ?? this.#model;
     const effort = options.effort ?? this.#effort;
     const mode = modeOf(options.mode, this.#mode, CLAUDE_SDK_LAUNCH);
+    const context = options.context === undefined ? this.#context : ContextModeSchema.parse(options.context);
     requireLaunch(this.#harness, CLAUDE_SDK_LAUNCH, { model, effort, mode });
     await requireBox(options.box);
     const plan: ProcessPlan = {
@@ -656,6 +673,7 @@ export class ClaudeSdkControl implements SessionControl {
       model,
       effort,
       mode,
+      context,
       claude: { ...this.#claude, ...claudeBlockOf(options.blocks) },
     };
     const requestedSessionId = randomUUID();
@@ -1005,6 +1023,10 @@ export class ClaudeSdkControl implements SessionControl {
     }
     const restricted = plan.tools !== undefined && plan.tools !== "all";
     const allowedTools = !restricted ? undefined : plan.tools === "niwa-only" ? [] : [...plan.tools.allow];
+    const settingSources = [...SETTING_SOURCES[plan.context]];
+    const strictMcp = plan.context !== "owner" || restricted;
+    // User auto-memory lives under ~/.claude/projects/<cwd>/memory/, so keep it off unless the owner opted in.
+    const settings = plan.context === "owner" ? undefined : { autoMemoryEnabled: false };
     const servers = mcpServersOf(plan.servers);
     const guardHooks = restricted
       ? toolGuardHooks(
@@ -1025,10 +1047,12 @@ export class ClaudeSdkControl implements SessionControl {
       ...(sdkEnv === undefined ? {} : { env: sdkEnv }),
       // The SDK's own allowlist of its built-in tools: none for a session of niwa's tools only.
       ...(allowedTools === undefined ? {} : { tools: allowedTools }),
-      // The servers of the session. A session held to a set of tools is given those servers and no
-      // other: the ones of the owner's settings are no part of the set.
+      settingSources,
+      ...(settings === undefined ? {} : { settings }),
+      // The servers of the session. Isolated/project workers and tool-restricted sessions receive only
+      // the servers niwa passes so ambient user MCP servers do not leak.
       ...(Object.keys(servers).length === 0 ? {} : { mcpServers: servers }),
-      ...(restricted ? { strictMcpConfig: true } : {}),
+      ...(strictMcp ? { strictMcpConfig: true } : {}),
       // Second line of defense: PreToolUse hook blocks built-ins outside allow-list and ungranted MCP servers.
       ...(guardHooks.length === 0 ? {} : { hooks: { PreToolUse: [{ hooks: guardHooks, onFailure: "block" }] } }),
       // The process is born in the funnel, like every other.
@@ -1357,14 +1381,19 @@ export class ClaudeSdkControl implements SessionControl {
       if (options?.tools !== undefined || options?.box !== undefined) {
         throw new Unsupported(this.#harness, "control", "resume", LIVE_PROCESS_REFUSAL);
       }
-      const heldDisabled = this.#plans.get(id.native)?.visible?.disabledTools ?? [];
+      const heldPlan = this.#plans.get(id.native);
+      const heldDisabled = heldPlan?.visible?.disabledTools ?? [];
       const disabledChanged = visible !== undefined && !sameTools(visible.disabledTools, heldDisabled);
-      if (system !== "" || options?.systemAppend || disabledChanged) {
+      const contextChanged =
+        options?.context !== undefined && ContextModeSchema.parse(options.context) !== (heldPlan?.context ?? this.#context);
+      if (system !== "" || options?.systemAppend || disabledChanged || contextChanged) {
         throw new Unsupported(
           this.#harness,
           "control",
           "resume",
-          "a running session cannot take a new system prompt or tool set",
+          contextChanged
+            ? "a running session cannot change its context isolation"
+            : "a running session cannot take a new system prompt or tool set",
         );
       }
       // The one who resumes names where the session's reverse requests go from now on.
@@ -1382,6 +1411,7 @@ export class ClaudeSdkControl implements SessionControl {
     // names, niwa records them, else the ones this side held).
     const before = this.#plans.get(id.native);
     const model = options?.model ?? before?.model ?? this.#model;
+    const context = options?.context !== undefined ? ContextModeSchema.parse(options.context) : (before?.context ?? this.#context);
     const plan: ProcessPlan = {
       systemAppend: options !== undefined && Object.hasOwn(options, "systemAppend") ? options.systemAppend : before?.systemAppend,
       env: options?.env,
@@ -1395,6 +1425,7 @@ export class ClaudeSdkControl implements SessionControl {
       model,
       effort: options?.effort ?? before?.effort ?? this.#effort,
       mode: modeOf(options?.mode, this.#mode, CLAUDE_SDK_LAUNCH),
+      context,
       claude: { ...(before?.claude ?? this.#claude), ...claudeBlockOf(options?.blocks) },
     };
     requireLaunch(this.#harness, CLAUDE_SDK_LAUNCH, { model, effort: plan.effort, mode: plan.mode });

@@ -5,7 +5,7 @@
  * own `claude` executable in its own process group.
  */
 
-import type { SessionControl, SessionId, SessionMode } from "@niwa-labs/harness";
+import type { ContextMode, SessionControl, SessionId, SessionMode } from "@niwa-labs/harness";
 
 import type { ClaudeBoxedApiKey } from "./needs.ts";
 import type { ClaudeOptions } from "./options.ts";
@@ -49,6 +49,8 @@ export interface ClaudeCodeControlOptions {
   readonly permissions?: PermissionPolicy;
   /** The working mode, when the caller does not choose one per start. Default: `auto`. */
   readonly mode?: SessionMode;
+  /** How much ambient user and workspace configuration a session reads when the caller does not choose per start. Default: `isolated`. */
+  readonly context?: ContextMode;
   /** How long a start waits for initialization, in milliseconds. */
   readonly startTimeoutMs?: number;
   /** Legacy alias for `startTimeoutMs`, kept for callers that pass `callTimeoutMs`. */
@@ -102,6 +104,7 @@ export function claudeCodeControl(options: ClaudeCodeControlOptions): ClaudeCode
     ...(options.executable === undefined ? {} : { executable: options.executable }),
     ...(options.permissions === undefined ? {} : { permissions: options.permissions }),
     ...(options.mode === undefined ? {} : { mode: options.mode }),
+    ...(options.context === undefined ? {} : { context: options.context }),
     ...(startTimeoutMs === undefined ? {} : { startTimeoutMs }),
     ...(options.turnTimeoutMs === undefined ? {} : { turnTimeoutMs: options.turnTimeoutMs }),
     ...(options.stopGraceMs === undefined ? {} : { stopGraceMs: options.stopGraceMs }),

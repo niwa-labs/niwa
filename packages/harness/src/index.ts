@@ -524,6 +524,8 @@ export type {
 export {
   CompactionTriggerSchema,
   ContextChannelsSchema,
+  ContextModeSchema,
+  DEFAULT_CONTEXT_MODE,
   DelegationGetResultSchema,
   DelegationMessageOptionsSchema,
   DelegationMessageResultSchema,
@@ -582,6 +584,7 @@ export type {
   AskOptions,
   CompactionTrigger,
   ContextChannels,
+  ContextMode,
   DelegationControl,
   DelegationGetResult,
   DelegationMessageOptions,
