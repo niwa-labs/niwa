@@ -6,7 +6,7 @@ import { afterEach, expect, test } from "bun:test";
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
-import { actionName, grant, principalOf } from "@niwa-labs/core";
+import { CORE_TYPES, actionName, grant, principalOf } from "@niwa-labs/core";
 import { connect } from "@niwa-labs/client";
 import type { NiwaApi } from "@niwa-labs/client";
 import { createNiwa } from "@niwa-labs/host";
@@ -57,6 +57,23 @@ test("allow narrows a run to the targets it names, and an allow wider than the r
   expect(done.outcome?.result?.other).toContain("not in the grant");
   const requested = (await host.records.read()).filter((row) => row.type === RunRequested.name).map((row) => RunRequested.schema.parse(row.data));
   expect(requested.find((one) => one.run === done.run)?.allow).toEqual({ rules: allow, version: expect.stringMatching(/^[0-9a-f]{64}$/) });
+
+  // Only the denied step writes a `niwa.access.decided` record (allowed steps do not bloat the journal).
+  const decided = await host.records.read({ types: [CORE_TYPES.accessDecided] });
+  const runDecisions = decided.filter((row) => (row.data as { principal?: { id?: string } }).principal?.id === done.run);
+  expect(runDecisions).toHaveLength(1);
+  expect(runDecisions[0]?.data).toMatchObject({
+    verb: "call",
+    name: "forge.comment.create",
+    outcome: "denied",
+    step: expect.any(String),
+    policy: expect.stringMatching(/^[0-9a-f]{64}$/),
+  });
+  expect(await host.call(actionName("access.explain"), { record: runDecisions[0]?.id })).toMatchObject({
+    outcome: "denied",
+    verb: "call",
+    name: "forge.comment.create",
+  });
 
   await expect(starter.call(START, { file, allow: ["forge.pr.merge"] })).rejects.toThrow("allow only narrows the run: forge.pr.merge is not");
 }, 60_000);

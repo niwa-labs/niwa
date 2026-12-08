@@ -276,8 +276,9 @@ export class AccessControl {
     this.host.commit(records);
   }
 
-  /** Record one decision of a grant: who, what, which rule, and the outcome. */
+  /** Record one denied decision of a grant: who, what, which rule, and why it was refused. */
   decided(caller: Caller, standing: Standing, verb: Verb, name: string, answer: Permit, at?: { step?: string; policy?: string }): RecordId | undefined {
+    if (answer.allowed) return undefined;
     if (caller.kind !== "client" || caller.principal === undefined) return undefined;
     if (standing.kind === "unlimited" || (standing.kind === "limited" && standing.id === OWNER_GRANT_ID)) return undefined;
     const data = {
@@ -285,11 +286,10 @@ export class AccessControl {
       verb,
       name,
       ...(answer.grant === undefined ? {} : { grant: answer.grant }),
-      outcome: answer.allowed ? "allowed" : "denied",
+      outcome: "denied" as const,
       ...(answer.rule === undefined ? {} : { rule: answer.rule }),
-      ...(answer.allowed && answer.answered !== undefined ? { answered: answer.answered } : {}),
-      ...(answer.allowed ? {} : { reason: answer.reason }),
-      ...(answer.allowed || answer.missing === undefined ? {} : { missing: answer.missing }),
+      reason: answer.reason,
+      ...(answer.missing === undefined ? {} : { missing: answer.missing }),
       ...(at?.step === undefined ? {} : { step: at.step }),
       ...(at?.policy === undefined ? {} : { policy: at.policy }),
     };

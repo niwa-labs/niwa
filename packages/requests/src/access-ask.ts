@@ -59,6 +59,11 @@ export class PendingAsks {
     return new Promise((resolve) => this.waiting.set(id, resolve));
   }
 
+  /** Whether a call in this process is currently waiting on this request. */
+  has(id: RequestId): boolean {
+    return this.waiting.has(id);
+  }
+
   /** A request that is not waited for any more. */
   forget(id: RequestId): void {
     this.waiting.delete(id);

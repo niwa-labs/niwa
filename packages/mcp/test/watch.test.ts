@@ -167,3 +167,20 @@ test("a session that looks again looks less often while its tools stay as they a
   await settle(130);
   expect(host.described - after).toBeGreaterThanOrEqual(2);
 });
+
+test("a session whose visible list excludes niwa.records.read polls without probing the journal", async () => {
+  const host = new FakeHost();
+  host.readMode = "denied";
+  host.actions = [declared("a.one")];
+  const { names, changed } = await started(host, { visible: ["a.one", "a.two"], refreshMs: 30 });
+  expect(await names()).toEqual(["a_one"]);
+  await settle();
+  expect(host.subscriptions).toEqual([]);
+  // No probe of `niwa.records.read` means no spurious `niwa.access.decided` denial in the journal.
+  expect(host.calls.filter((call) => call.action === "niwa.records.read")).toEqual([]);
+
+  host.actions = [declared("a.one"), declared("a.two")];
+  await until(() => changed() === 1, "the notification");
+  expect(await names()).toEqual(["a_one", "a_two"]);
+  expect(host.calls.filter((call) => call.action === "niwa.records.read")).toEqual([]);
+});

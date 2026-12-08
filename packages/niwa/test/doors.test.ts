@@ -186,15 +186,24 @@ test("a closed record type is also written by a subject whose grant has an emit 
     const written = await allowed.emit(Closed, { n: 5 });
     expect(written.actor).toMatchObject({ kind: "client", principal: { kind: "session", id: "mark-emit" }, grant: expect.any(String) });
     await narrow.emit(Closed, { n: 6 });
-    // A rule that asks is, for now, a refusal with the reason "ask"; and the refusal is a decision record.
+    // A rule that asks is, for now, a refusal with the reason "ask"; only denials are written as decision records.
     await expect(asking.emit(Closed, { n: 7 })).rejects.toThrow("ask");
     const decided = await host.records.read({ types: [CORE_TYPES.accessDecided] });
     const verdicts = decided.map((row) => row.data as { verb: string; name: string; outcome: string });
     expect(verdicts.filter((row) => row.verb === "emit" && row.name === "doors.closed").map((row) => row.outcome)).toEqual([
-      "allowed",
-      "allowed",
       "denied",
     ]);
+    // `access.explain` works for both the denied decision record and the written record.
+    const denialRecord = decided.find((row) => (row.data as { verb: string; name: string }).name === "doors.closed");
+    expect(await host.call(actionName("access.explain"), { record: denialRecord?.id })).toMatchObject({
+      outcome: "denied",
+      verb: "emit",
+      name: "doors.closed",
+    });
+    expect(await host.call(actionName("access.explain"), { record: written.id })).toMatchObject({
+      outcome: "written",
+      rule: "emit:doors.closed",
+    });
   } finally {
     for (const client of clients) await client.close();
     await host.close();

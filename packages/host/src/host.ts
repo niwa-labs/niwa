@@ -1984,8 +1984,10 @@ class Niwa implements Host {
             ? found
             : { ...found, reason: found.reason === "ask" ? "ask" : closed };
     }
-    const decision = this.access.decided(caller, standing, "emit", type, answer);
-    if (!answer.allowed) throw new DeniedError(answer.reason, this.detailsOf(answer, decision));
+    if (!answer.allowed) {
+      const decision = this.access.decided(caller, standing, "emit", type, answer);
+      throw new DeniedError(answer.reason, this.detailsOf(answer, decision));
+    }
   }
 
   /**
@@ -2038,11 +2040,13 @@ class Niwa implements Host {
         ...(how?.reason === undefined ? {} : { reason: how.reason }),
       });
     }
-    const decision = this.access.decided(caller, standing, verb, name, answer, {
-      ...(how?.step === undefined ? {} : { step: how.step }),
-      ...(how?.policy === undefined ? {} : { policy: how.policy }),
-    });
-    if (!answer.allowed) throw new DeniedError(answer.reason, this.detailsOf(answer, decision));
+    if (!answer.allowed) {
+      const decision = this.access.decided(caller, standing, verb, name, answer, {
+        ...(how?.step === undefined ? {} : { step: how.step }),
+        ...(how?.policy === undefined ? {} : { policy: how.policy }),
+      });
+      throw new DeniedError(answer.reason, this.detailsOf(answer, decision));
+    }
   }
 
   private detailsOf(answer: Extract<Permit, { allowed: false }>, record: RecordId | undefined): DeniedDetails | undefined {
@@ -2924,17 +2928,6 @@ class Niwa implements Host {
       ...(standing === undefined ? {} : { standing, ask: this.askOwner() }),
       ...(reason === undefined ? {} : { reason }),
     });
-    // A subject a grant limits has every decision written down, whether it ran or not.
-    const written =
-      standing === undefined || decision.kind === "invalid"
-        ? undefined
-        : this.access.decided(
-            caller,
-            standing,
-            "call",
-            name,
-            decision.access ?? (decision.kind === "denied" ? { allowed: false, reason: decision.reason } : { allowed: true }),
-          );
     if (decision.kind === "invalid") {
       return {
         kind: "invalid-input",
@@ -2945,6 +2938,18 @@ class Niwa implements Host {
       };
     }
     if (decision.kind === "denied") {
+      // Only denials are journaled in `niwa.access.decided`, so `access.explain` works for refusals
+      // without bloating the journal on every allowed call.
+      const written =
+        standing === undefined
+          ? undefined
+          : this.access.decided(
+              caller,
+              standing,
+              "call",
+              name,
+              decision.access ?? { allowed: false, reason: decision.reason },
+            );
       const denied = decision.access === undefined ? undefined : this.detailsOf(decision.access, written);
       return { kind: "denied", reason: decision.reason, ...(denied === undefined ? {} : { denied }) };
     }

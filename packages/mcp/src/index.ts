@@ -193,6 +193,12 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
 
   const watch = async (): Promise<void> => {
     const { api } = await bindingOf(undefined);
+    // A session whose visible list excludes `niwa.records.read` cannot follow the journal;
+    // go straight to polling instead of probing and triggering a spurious denial record.
+    if (opts.visible !== undefined && !opts.visible.includes(RECORDS_READ_ACTION)) {
+      await poll(api);
+      return;
+    }
     try {
       await follow(api);
     } catch (error) {

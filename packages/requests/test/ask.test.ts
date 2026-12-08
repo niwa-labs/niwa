@@ -11,7 +11,7 @@ import { plugin } from "@niwa-labs/plugin";
 import { HostError, connect, createNiwa, eventually, tempHome, testClock, connectAsOwner, pick } from "@niwa-labs/testing";
 import type { Host, NiwaApi, TestClock } from "@niwa-labs/testing";
 
-import { REQUEST_ANSWER, REQUEST_CANCEL, REQUEST_OPEN, RequestAnswered, requests } from "../src/index.ts";
+import { REQUEST_ANSWER, REQUEST_ASK, REQUEST_CANCEL, REQUEST_GET, REQUEST_OPEN, RequestAnswered, requests } from "../src/index.ts";
 
 
 /** The inputs the probe was run with, in order: what the owner let through is what ran. */
@@ -228,15 +228,64 @@ test("a cancelled question and a host with nobody to ask are denials too", async
   expect(ran).toEqual([]);
 });
 
-test("the decision of an allowed ask records the scope that let it through", async () => {
+test("an allowed ask records access.answered without writing allowed access.decided spam; a refused ask records denied access.decided", async () => {
   const s = await served([{ do: "probe.run", ask: true }]);
   const pending = call(s.subject, "probe.run", "a");
   await s.answer("once");
   await pending;
-  const rows = await s.host.records.read({ types: [CORE_TYPES.accessDecided] });
-  expect(rows.map((row) => row.data)).toContainEqual(
-    expect.objectContaining({ name: "probe.run", outcome: "allowed", answered: "once", rule: "call:probe.run" }),
+  const answered = await s.host.records.read({ types: [CORE_TYPES.accessAnswered] });
+  expect(answered.map((row) => row.data)).toContainEqual(
+    expect.objectContaining({ name: "probe.run", scope: "once" }),
   );
+  expect(await s.host.records.read({ types: [CORE_TYPES.accessDecided] })).toEqual([]);
+
+  const refused = denial(call(s.subject, "probe.run", "b"));
+  await s.answer("no");
+  const error = await refused;
+  const decided = await s.host.records.read({ types: [CORE_TYPES.accessDecided] });
+  expect(decided).toHaveLength(1);
+  expect(decided[0]?.data).toMatchObject({ name: "probe.run", outcome: "denied", rule: "call:probe.run" });
+  expect(error.denied?.record).toBe(decided[0]?.id);
+  expect(await s.host.call(actionName("access.explain"), { record: decided[0]?.id })).toMatchObject({
+    outcome: "denied",
+    verb: "call",
+    name: "probe.run",
+  });
+});
+
+test("stale open access.ask requests from a prior process are cancelled on host boot while other open requests survive", async () => {
+  const home = await tempHome();
+  const first = await served([{ do: "probe.run", ask: true }], { home });
+  // Create a normal (non-access.ask) request that should survive restart.
+  const other = (await first.owner.call(REQUEST_ASK, {
+    to: ownerAddress,
+    question: "release.confirm",
+    input: { kind: "choice", title: "Ship release?", options: [{ id: "yes", label: "Yes", flavor: "plain" }, { id: "no", label: "No", flavor: "plain" }] },
+  })) as { id: string };
+
+  // Start a call that opens an `access.ask` request and leave it unanswered when the host shuts down.
+  const pending = call(first.subject, "probe.run", "dangling").catch(() => undefined);
+  await eventually(async () => (await first.open()).some((req) => req.question === "access.ask"));
+  const askId = (await first.open()).find((req) => req.question === "access.ask")?.id ?? "";
+  expect(askId).not.toBe("");
+
+  await first.close();
+  await pending;
+
+  // Boot a new host over the same home: stale `access.ask` is cancelled automatically, normal request remains open.
+  const restarted = createNiwa({ home: home.path });
+  restarted.use(probe, requests());
+  await restarted.serve();
+  const owner = await connectAsOwner(home.path);
+  try {
+    const open = AskedList.parse(await owner.call(REQUEST_OPEN, {})).requests;
+    expect(open.map((req) => req.id)).toEqual([other.id]);
+    expect(await owner.call(REQUEST_GET, { id: askId })).toMatchObject({ id: askId, status: "cancelled" });
+  } finally {
+    await owner.close();
+    await restarted.close();
+    await home.cleanup();
+  }
 });
 
 test("an emit grant on a provider-only answer leaves the question open for its owner", async () => {

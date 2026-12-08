@@ -22,7 +22,7 @@ import { COCKPIT_MODULE, plugin, bindingOf } from "@niwa-labs/plugin";
 import { fileURLToPath } from "node:url";
 import type { CallerBinding, Plugin } from "@niwa-labs/plugin";
 
-import { PendingAsks, outcomeOf, requestOf } from "./access-ask.ts";
+import { ACCESS_ASK, PendingAsks, outcomeOf, requestOf } from "./access-ask.ts";
 import { AskInput, AskOutput, OpenOutput, requestAnswer, requestAsk, requestCancel, requestFind, requestGet, requestList, requestOpen, requestResolve } from "./actions.ts";
 import { entityOf, itemOf } from "./entity.ts";
 import { holdAnswerCheck, releaseAnswerCheck } from "./question.ts";
@@ -551,6 +551,29 @@ export function requests(opts: RequestsOptions = {}): Plugin {
 
       rearm = () => arm(false);
       clock = () => ctx.now();
+      // Cancel any open `access.ask` requests left dangling from a prior process lifetime:
+      // `PendingAsks` lives in memory, so nobody can wake on them and callers must retry.
+      const staleAsks = [...ledger.requests().values()].filter(
+        (state) => state.status === "open" && state.created.question === ACCESS_ASK && !asks.has(state.created.id),
+      );
+      if (staleAsks.length > 0) {
+        void ctx
+          .emitAll(
+            staleAsks.map((state) => ({
+              type: RequestCancelledRecord,
+              data: { id: state.created.id, reason: "host restarted while waiting for access approval" },
+              opts: { id: recordId(`boot-cancel:${state.created.id}`) },
+            })),
+          )
+          .catch((error) => {
+            if (stopped) return;
+            console.error(
+              `niwa: could not cancel stale access.ask requests on boot: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            );
+          });
+      }
       // The requests that were already past their deadline when the host started end now.
       arm(false);
       return () => {
