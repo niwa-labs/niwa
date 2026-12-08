@@ -1131,9 +1131,12 @@ export class WorkflowRunner {
         }
         waiter.reject(new StepCancelled(waiter.key, outcome.reason));
         return;
-      case "denied":
-        waiter.reject(reconstructDenied(outcome));
+      case "denied": {
+        const err = reconstructDenied(outcome);
+        pausesRun(err);
+        waiter.reject(err);
         return;
+      }
       case "failed": {
         if (outcome.errorName === AskCancelled.name) {
           waiter.reject(new AskCancelled(outcome.error));
@@ -1769,7 +1772,7 @@ export class WorkflowRunner {
             if (action === requestAsk.name) throw new AskCancelled(outcome.reason);
             throw new StepCancelled(key, outcome.reason);
           case "denied":
-            throw reconstructDenied(outcome);
+            throw pausesRun(reconstructDenied(outcome));
           case "failed": {
             if (outcome.errorName === AskCancelled.name) throw new AskCancelled(outcome.error);
             if (outcome.errorName === AskExpired.name) throw new AskExpired(outcome.error);
@@ -2003,7 +2006,7 @@ export class WorkflowRunner {
                 }),
           });
           lastDeniedStep = { key, attempt };
-          throw error;
+          throw pausesRun(error);
         }
         throw error;
       }
@@ -2092,7 +2095,7 @@ export class WorkflowRunner {
                 }),
           });
           lastDeniedStep = { key, attempt };
-          throw error;
+          throw pausesRun(error);
         }
         if (error instanceof CatchableError) {
           throw error;
@@ -2143,7 +2146,7 @@ export class WorkflowRunner {
           });
           await this.emitStepSettled(run, key, attempt, { status: "denied", reason: error.reason });
           lastDeniedStep = { key, attempt };
-          throw error;
+          throw pausesRun(error);
         }
         throw error;
       }
@@ -2248,7 +2251,7 @@ export class WorkflowRunner {
       } catch (error) {
         if (error instanceof DeniedError) {
           lastDeniedStep = { key, attempt };
-          throw error;
+          throw pausesRun(error);
         }
         throw error;
       }
@@ -2322,7 +2325,7 @@ export class WorkflowRunner {
       } catch (error) {
         if (error instanceof DeniedError) {
           lastDeniedStep = { key, attempt };
-          throw error;
+          throw pausesRun(error);
         }
         throw error;
       }
@@ -2459,7 +2462,7 @@ export class WorkflowRunner {
           } catch (error) {
             if (error instanceof DeniedError) {
               lastDeniedStep = { key, attempt: cached.attempt };
-              throw error;
+              throw pausesRun(error);
             }
             throw error;
           }
@@ -2611,7 +2614,7 @@ export class WorkflowRunner {
           } catch (error) {
             if (error instanceof DeniedError) {
               lastDeniedStep = { key, attempt };
-              throw error;
+              throw pausesRun(error);
             }
             throw error;
           }
@@ -2649,7 +2652,7 @@ export class WorkflowRunner {
           } catch (error) {
             if (error instanceof DeniedError) {
               lastDeniedStep = { key, attempt: cached.attempt };
-              throw error;
+              throw pausesRun(error);
             }
             throw error;
           }

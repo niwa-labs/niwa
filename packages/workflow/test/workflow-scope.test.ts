@@ -511,3 +511,27 @@ test("a branch that runs its own code after a wait is not stopped while another 
   await t.niwa.call("stub.finish" as ActionName, { id: "a" } as never);
   expect(await t.ended(run)).toEqual({ status: "done", result: { key: "a", value: "a" } });
 }, 30_000);
+
+test("a denied step inside a scope branch pauses the run instead of settling the branch as a regular failure", async () => {
+  const t = await setup();
+  const run = await t.start(
+    `export default workflow({ uses: ["scope.work"], output: z.json() }, async () => {
+      const done = await scope("lane", { onExit: "cancel" }, async (s) => {
+        const owner = s.start("owner", () => call("scope.work", { name: "x" }, { label: "work" }));
+        s.start("audit", () => sleep("1h", { label: "audit-sleep" }));
+        await s.next();
+        return owner.settled();
+      });
+      return { swallowed: done };
+    });`,
+    { allow: [] },
+  );
+  const outcome = await t.ended(run);
+  expect(outcome.status).toBe("paused");
+  const paused = ofType(await t.records(), "workflow.run.paused").find((row) => (row.data as { run: string }).run === run);
+  expect(paused?.data).toMatchObject({
+    run,
+    key: "@lane.owner.label:work",
+    choices: ["retry", "skip", "cancel"],
+  });
+}, 30_000);
