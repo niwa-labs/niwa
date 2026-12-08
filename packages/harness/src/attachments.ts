@@ -6,6 +6,10 @@
 import { constants } from "node:fs";
 import { open, stat } from "node:fs/promises";
 
+import { Unavailable, Unsupported } from "./capabilities.ts";
+import { InputNotSent } from "./delivery.ts";
+import type { Harness } from "./instance.ts";
+
 /** Default maximum bytes read for a single attachment file (20 MiB). */
 export const DEFAULT_MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 
@@ -20,6 +24,14 @@ export interface ReadSafeAttachmentOptions {
   readonly expectImage?: boolean;
 }
 
+/** Options for {@link readBoundedImageFile}. */
+export interface ReadBoundedImageOptions {
+  /** Maximum permitted file size in bytes. Default: 20 MiB (`DEFAULT_MAX_ATTACHMENT_BYTES`). */
+  readonly maxBytes?: number;
+  /** Path label used in error messages (e.g. caller-relative path when `filePath` was resolved against `cwd`). */
+  readonly displayPath?: string;
+}
+
 /** Validated attachment bytes and sniffed image MIME (when recognized). */
 export interface SafeAttachmentFile<Mime extends SafeImageMime | undefined = SafeImageMime | undefined> {
   readonly data: Buffer;
@@ -27,6 +39,9 @@ export interface SafeAttachmentFile<Mime extends SafeImageMime | undefined = Saf
   readonly mime: Mime;
   readonly size: number;
 }
+
+/** Internal marker for policy/format rejections (non-regular file, size cap, invalid magic bytes). */
+class AttachmentValidationError extends Error {}
 
 /**
  * Sniff an image MIME type strictly from magic bytes:
@@ -96,6 +111,45 @@ export async function readSafeAttachmentFile(
   filePath: string,
   opts: ReadSafeAttachmentOptions = {},
 ): Promise<SafeAttachmentFile<SafeImageMime | undefined>> {
+  return readAttachmentCore(filePath, opts, filePath);
+}
+
+/**
+ * Read and validate a local image attachment for a harness control operation, mapping policy
+ * rejections (non-regular file, exceeding `maxBytes`, or unrecognized magic bytes) to `Unsupported`
+ * and file-system read failures to `InputNotSent` (for `"send"`) or `Unavailable` (for `"start"` / `"resume"`).
+ */
+export async function readBoundedImageFile(
+  harness: Harness["id"],
+  ability: "start" | "send" | "resume",
+  filePath: string,
+  opts: ReadBoundedImageOptions = {},
+): Promise<SafeAttachmentFile<SafeImageMime>> {
+  const label = opts.displayPath ?? filePath;
+  try {
+    return (await readAttachmentCore(
+      filePath,
+      { expectImage: true, maxBytes: opts.maxBytes },
+      label,
+    )) as SafeAttachmentFile<SafeImageMime>;
+  } catch (error) {
+    if (error instanceof AttachmentValidationError) {
+      throw new Unsupported(harness, "control", ability, `image ${error.message}`);
+    }
+    if (error instanceof RangeError) throw error;
+    const reason = error instanceof Error ? error.message : String(error);
+    const detail = `could not read image attachment "${label}": ${reason}`;
+    throw ability === "send"
+      ? new InputNotSent(harness, "send", detail)
+      : new Unavailable(harness, "control", ability, detail);
+  }
+}
+
+async function readAttachmentCore(
+  filePath: string,
+  opts: ReadSafeAttachmentOptions,
+  label: string,
+): Promise<SafeAttachmentFile<SafeImageMime | undefined>> {
   const maxBytes = opts.maxBytes ?? DEFAULT_MAX_ATTACHMENT_BYTES;
   if (!Number.isFinite(maxBytes) || maxBytes < 0) {
     throw new RangeError(`maxBytes must be a non-negative finite number, got ${String(maxBytes)}`);
@@ -104,11 +158,11 @@ export async function readSafeAttachmentFile(
   // Stat before open so FIFOs or blocking device nodes are rejected without blocking `open()`.
   const preStat = await stat(filePath);
   if (!preStat.isFile()) {
-    throw new Error(`attachment "${filePath}" is not a regular file`);
+    throw new AttachmentValidationError(`attachment "${label}" is not a regular file`);
   }
   if (preStat.size > maxBytes) {
-    throw new Error(
-      `attachment "${filePath}" is ${String(preStat.size)} bytes, exceeding the ${String(maxBytes)} byte limit`,
+    throw new AttachmentValidationError(
+      `attachment "${label}" is ${String(preStat.size)} bytes, exceeding the ${String(maxBytes)} byte limit`,
     );
   }
 
@@ -117,11 +171,11 @@ export async function readSafeAttachmentFile(
   try {
     const fdStat = await handle.stat();
     if (!fdStat.isFile()) {
-      throw new Error(`attachment "${filePath}" is not a regular file`);
+      throw new AttachmentValidationError(`attachment "${label}" is not a regular file`);
     }
     if (fdStat.size > maxBytes) {
-      throw new Error(
-        `attachment "${filePath}" is ${String(fdStat.size)} bytes, exceeding the ${String(maxBytes)} byte limit`,
+      throw new AttachmentValidationError(
+        `attachment "${label}" is ${String(fdStat.size)} bytes, exceeding the ${String(maxBytes)} byte limit`,
       );
     }
 
@@ -137,8 +191,8 @@ export async function readSafeAttachmentFile(
       if (bytesRead === 0) break;
       total += bytesRead;
       if (total > maxBytes) {
-        throw new Error(
-          `attachment "${filePath}" exceeds the ${String(maxBytes)} byte limit`,
+        throw new AttachmentValidationError(
+          `attachment "${label}" exceeds the ${String(maxBytes)} byte limit`,
         );
       }
       chunks.push(Buffer.from(scratch.subarray(0, bytesRead)));
@@ -147,8 +201,8 @@ export async function readSafeAttachmentFile(
     const data = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
     const mime = sniffImageMime(data);
     if (opts.expectImage === true && mime === undefined) {
-      throw new Error(
-        `attachment "${filePath}" is not a recognized image (magic bytes did not match PNG, JPEG, GIF, or WebP)`,
+      throw new AttachmentValidationError(
+        `attachment "${label}" is not a recognized image (magic bytes did not match PNG, JPEG, GIF, or WebP)`,
       );
     }
 

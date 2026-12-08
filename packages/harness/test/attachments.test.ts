@@ -6,7 +6,16 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, test } from "bun:test";
 
-import { DEFAULT_MAX_ATTACHMENT_BYTES, readSafeAttachmentFile, sniffImageMime } from "../src/index.ts";
+import {
+  DEFAULT_MAX_ATTACHMENT_BYTES,
+  InputNotSent,
+  Unavailable,
+  Unsupported,
+  harnessId,
+  readBoundedImageFile,
+  readSafeAttachmentFile,
+  sniffImageMime,
+} from "../src/index.ts";
 
 const PNG_BYTES = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00]);
 const JPEG_BYTES = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
@@ -116,5 +125,45 @@ describe("sniffImageMime and readSafeAttachmentFile", () => {
         await new Promise<void>((resolve) => server.close(() => resolve()));
       }
     }
+  });
+});
+
+describe("readBoundedImageFile", () => {
+  test("reads valid images and maps policy vs I/O errors with displayPath", async () => {
+    const dir = await makeTempDir();
+    const h = harnessId("test-harness");
+    const pngPath = join(dir, "ok.png");
+    const txtPath = join(dir, "bad.png");
+    const missingPath = join(dir, "missing.png");
+    await writeFile(pngPath, PNG_BYTES);
+    await writeFile(txtPath, "not-an-image");
+
+    const loaded = await readBoundedImageFile(h, "start", pngPath);
+    expect(loaded.mime).toBe("image/png");
+    expect(loaded.base64).toBe(PNG_BYTES.toString("base64"));
+
+    await expect(
+      readBoundedImageFile(h, "start", txtPath, { displayPath: "rel/bad.png" }),
+    ).rejects.toMatchObject({
+      name: "Unsupported",
+      message: expect.stringContaining('image attachment "rel/bad.png" is not a recognized image'),
+    });
+
+    await expect(readBoundedImageFile(h, "start", dir)).rejects.toBeInstanceOf(Unsupported);
+    await expect(readBoundedImageFile(h, "start", pngPath, { maxBytes: 4 })).rejects.toBeInstanceOf(Unsupported);
+
+    await expect(
+      readBoundedImageFile(h, "start", missingPath, { displayPath: "rel/missing.png" }),
+    ).rejects.toBeInstanceOf(Unavailable);
+    await expect(
+      readBoundedImageFile(h, "start", missingPath, { displayPath: "rel/missing.png" }),
+    ).rejects.toThrow(/rel\/missing\.png/);
+
+    await expect(
+      readBoundedImageFile(h, "send", missingPath, { displayPath: "rel/missing.png" }),
+    ).rejects.toBeInstanceOf(InputNotSent);
+    await expect(
+      readBoundedImageFile(h, "send", missingPath, { displayPath: "rel/missing.png" }),
+    ).rejects.toThrow(/rel\/missing\.png/);
   });
 });

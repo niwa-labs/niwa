@@ -44,7 +44,7 @@
  */
 
 import { existsSync } from "node:fs";
-import { open, readdir, realpath, stat } from "node:fs/promises";
+import { readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -64,6 +64,7 @@ import {
   modelName,
   NIWA_SESSION_ENV,
   normalizeSystemAppend,
+  readBoundedImageFile,
   requireAttachments,
   requireLaunch,
   sessionId as makeSessionId,
@@ -306,99 +307,6 @@ export const PI_CONTROL_CAPABILITIES = {
 const PI_ATTACHMENTS = { image: true, file: false } as const;
 type PiImageContent = z.output<typeof ImageContentSchema>;
 
-const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
-type SniffedImageMime = "image/png" | "image/jpeg" | "image/gif" | "image/webp";
-
-function sniffImageMime(bytes: Uint8Array): SniffedImageMime | undefined {
-  if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return "image/png";
-  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
-  if (bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) return "image/gif";
-  if (
-    bytes.length >= 12 &&
-    bytes[0] === 0x52 &&
-    bytes[1] === 0x49 &&
-    bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
-  ) {
-    return "image/webp";
-  }
-  return undefined;
-}
-
-async function readBoundedImageFile(
-  harness: HarnessId,
-  ability: "start" | "resume" | "send",
-  filePath: string,
-  displayPath: string,
-): Promise<{ readonly bytes: Buffer; readonly mime: SniffedImageMime }> {
-  const readError = (reason: string): Error => {
-    const detail = `could not read image attachment "${displayPath}": ${reason}`;
-    return ability === "send" ? new InputNotSent(harness, "send", detail) : new Unavailable(harness, "control", ability, detail);
-  };
-  let preStat;
-  try {
-    preStat = await stat(filePath);
-  } catch (error) {
-    throw readError(error instanceof Error ? error.message : String(error));
-  }
-  if (!preStat.isFile()) {
-    throw new Unsupported(harness, "control", ability, `image attachment "${displayPath}" is not a regular file`);
-  }
-  if (preStat.size > MAX_IMAGE_BYTES) {
-    throw new Unsupported(harness, "control", ability, `image attachment "${displayPath}" exceeds the ${MAX_IMAGE_BYTES} byte limit`);
-  }
-  let handle;
-  try {
-    handle = await open(filePath, "r");
-  } catch (error) {
-    throw readError(error instanceof Error ? error.message : String(error));
-  }
-  let bytes: Buffer;
-  try {
-    const fstat = await handle.stat();
-    if (!fstat.isFile()) {
-      throw new Unsupported(harness, "control", ability, `image attachment "${displayPath}" is not a regular file`);
-    }
-    if (fstat.size > MAX_IMAGE_BYTES) {
-      throw new Unsupported(harness, "control", ability, `image attachment "${displayPath}" exceeds the ${MAX_IMAGE_BYTES} byte limit`);
-    }
-    const chunks: Buffer[] = [];
-    let total = 0;
-    const chunkSize = Math.min(64 * 1024, Math.max(4096, fstat.size || 4096));
-    while (true) {
-      const remaining = MAX_IMAGE_BYTES + 1 - total;
-      const buf = Buffer.allocUnsafe(Math.min(chunkSize, remaining));
-      const { bytesRead } = await handle.read(buf, 0, buf.length, null);
-      if (bytesRead === 0) break;
-      total += bytesRead;
-      if (total > MAX_IMAGE_BYTES) {
-        throw new Unsupported(harness, "control", ability, `image attachment "${displayPath}" exceeds the ${MAX_IMAGE_BYTES} byte limit`);
-      }
-      chunks.push(buf.subarray(0, bytesRead));
-    }
-    bytes = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, total);
-  } catch (error) {
-    if (error instanceof Unsupported) throw error;
-    throw readError(error instanceof Error ? error.message : String(error));
-  } finally {
-    await handle.close().catch(() => undefined);
-  }
-  const mime = sniffImageMime(bytes);
-  if (mime === undefined) {
-    throw new Unsupported(
-      harness,
-      "control",
-      ability,
-      `image attachment "${displayPath}" is not a recognized image (expected PNG, JPEG, GIF, or WebP magic bytes)`,
-    );
-  }
-  return { bytes, mime };
-}
-
 function validatePiAttachments(
   harness: HarnessId,
   ability: "start" | "resume" | "send",
@@ -426,11 +334,13 @@ async function resolvePiImages(
       images.push(ImageContentSchema.parse({ type: "image", data: attachment.source.base64, mimeType: attachment.source.mime }));
     } else if ("path" in attachment.source) {
       const target = resolve(cwd, attachment.source.path);
-      const { bytes, mime } = await readBoundedImageFile(harness, ability, target, attachment.source.path);
+      const { base64, mime } = await readBoundedImageFile(harness, ability, target, {
+        displayPath: attachment.source.path,
+      });
       images.push(
         ImageContentSchema.parse({
           type: "image",
-          data: bytes.toString("base64"),
+          data: base64,
           mimeType: mime,
         }),
       );
