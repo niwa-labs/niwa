@@ -21,7 +21,7 @@ import {
 } from "@niwa-labs/testing";
 import type { Host } from "@niwa-labs/testing";
 
-import { PendingAsks, SUBMIT_ANSWER_ACTION, submitAnswerAction } from "../src/index.ts";
+import { PendingTurnAsks, SUBMIT_ANSWER_ACTION, submitAnswerAction } from "../src/index.ts";
 
 const ran: string[] = [];
 
@@ -39,7 +39,7 @@ const probe = plugin("self-answer-probe", (api) => {
       },
     }),
   );
-  api.action(submitAnswerAction(new PendingAsks(), () => undefined));
+  api.action(submitAnswerAction(new PendingTurnAsks(), () => undefined));
 });
 
 const cleanups: Array<() => Promise<void>> = [];

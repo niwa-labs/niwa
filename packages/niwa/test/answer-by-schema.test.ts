@@ -216,32 +216,15 @@ test.skipIf(!(live && Bun.which("mcode")))(
       expect(value.answer).toBe(42);
 
       const records = await client.records.read();
-      const created = must(
-        recordsOf(records, "request.created").find((entry) => {
-          const data = entry.data as { to?: { kind?: string; harness?: string } } | undefined;
-          return data?.to?.kind === "session" && data.to.harness === MCODE_HARNESS;
-        }),
-        "the record of the request the session was asked",
-      );
-      const requestId = (created.data as { id: string }).id;
-      expect((created.data as { question: string }).question).toBe("session.answer");
-
-      // The session received the question: niwa sent it a message that names the request and
-      // says to answer with submit-answer.
-      const delivered = recordsOf(records, "niwa.step.intent").filter((entry) => {
-        const data = entry.data as { action?: string; input?: { message?: string } };
-        const message = data.input?.message ?? "";
-        return data.action === "session.send" && message.includes(requestId) && message.includes("submit-answer");
+      // Non-native structured answers run directly on turn-bound slots with zero session-addressed requests.
+      const sessionRequests = recordsOf(records, "request.created").filter((entry) => {
+        const data = entry.data as { to?: { kind?: string; harness?: string } } | undefined;
+        return data?.to?.kind === "session" && data.to.harness === MCODE_HARNESS;
       });
-      expect(delivered.length).toBeGreaterThan(0);
+      expect(sessionRequests).toHaveLength(0);
 
-      // And the request was answered, by the session, not by the owner.
-      expect(recordsOf(records, "request.answered").some((entry) => JSON.stringify(entry.data).includes(requestId))).toBe(
-        true,
-      );
-
-      // A schema nothing satisfies: whatever the session submits is refused, so the request
-      // stays open and the ask never comes back as a value.
+      // A schema nothing satisfies: whatever the session submits is refused, so the ask never
+      // returns a valid value and writes no session-addressed request.
       const stuck = client.call(actionName("session.start"), {
         harness: MCODE_HARNESS,
         prompt: "Reply with the single word ok.",
@@ -250,6 +233,11 @@ test.skipIf(!(live && Bun.which("mcode")))(
         visible: { actions: ["submit-answer"] },
       }) as Promise<{ session: string; ref: string }>;
       const second = await stuck;
+      const markedRow = recordsOf(await client.records.read(), "session.marked").findLast((entry) => {
+        const data = entry.data as { session?: string; mark?: string } | undefined;
+        return data?.session === second.ref;
+      });
+      const secondMark = (markedRow?.data as { mark?: string } | undefined)?.mark;
       void client.call(actionName("schema.ask"), { session: second.session, schema: "impossible" }).catch(() => undefined);
       await Bun.sleep(90_000);
       const after = await client.records.read();
@@ -260,23 +248,22 @@ test.skipIf(!(live && Bun.which("mcode")))(
       for (const entry of answers) {
         expect(Answer.parse(entry.data).value).toBeUndefined();
       }
-      // The address of a session carries the harness's own id, the last word of its reference.
-      const nativeId = second.ref.split(" ").at(-1) ?? second.ref;
-      const secondRequests = recordsOf(after, "request.created").filter(
-        (entry) => entry !== created && JSON.stringify(entry.data).includes(nativeId),
-      );
-      expect(secondRequests.length).toBeGreaterThan(0);
-      for (const entry of secondRequests) {
-        const id = (entry.data as { id: string }).id;
-        expect(
-          recordsOf(after, "request.answered").some((answered) => JSON.stringify(answered.data).includes(id)),
-        ).toBe(false);
-      }
+      const secondRequests = recordsOf(after, "request.created").filter((entry) => {
+        const data = entry.data as { to?: { kind?: string } } | undefined;
+        return data?.to?.kind === "session";
+      });
+      expect(secondRequests).toHaveLength(0);
+      const openQuestions =
+        secondMark === undefined
+          ? []
+          : ((await client.call(actionName("session.open-questions"), { mark: secondMark })) as {
+              questions: Array<{ request: string }>;
+            }).questions;
 
       console.log(
-        `non-native: request ${requestId} answered through submit-answer ${JSON.stringify(value)} ` +
+        `non-native: answered through submit-answer ${JSON.stringify(value)} ` +
           `in ${String(valid.elapsedMs)} ms (total ${String(Date.now() - startedAt)} ms); ` +
-          `impossible schema: ${String(answers.length)} answers, none a value, ${String(secondRequests.length)} open request(s)`,
+          `impossible schema: ${String(answers.length)} answers, none a value, ${String(openQuestions.length)} open question(s)`,
       );
     } finally {
       await api?.close();

@@ -260,7 +260,7 @@ async function exactAnswerTool(
 }
 
 /** The records that open or close a question of a session, or say which session a mark names. */
-const QUESTION_RECORDS = ["session.marked", "request.created", "request.answered", "request.cancelled", "request.expired"].map(recordTypeName);
+const QUESTION_RECORDS = ["session.marked", "session.turn-started", "session.turn-ended", "session.ended", "session.detached"].map(recordTypeName);
 
 /** The records that open or close a task, and so change what the caller owes a result for. */
 const TASK_RECORDS = ["task.created", "task.done"].map(recordTypeName);

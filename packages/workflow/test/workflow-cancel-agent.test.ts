@@ -11,8 +11,9 @@ import { join } from "node:path";
 import { seq } from "@niwa-labs/core";
 import type { StoredRecord } from "@niwa-labs/core";
 import { harnessId, harnessKind, machineId, sessionId } from "@niwa-labs/harness";
-import type { Harness, SessionControl, SessionId } from "@niwa-labs/harness";
+import type { Harness, SessionControl, SessionId, StartOptions } from "@niwa-labs/harness";
 import { requestOpen } from "@niwa-labs/requests/records";
+import { sessionOpenQuestions } from "@niwa-labs/sessions/records";
 import { createNiwa, requests, eventually, tempHome, sessions } from "@niwa-labs/testing";
 import type { Host } from "@niwa-labs/testing";
 import { workflow, workflowCancel, workflowStart } from "../src/index.ts";
@@ -22,9 +23,12 @@ const HARNESS = harnessId("fake-harness");
 /** A control side whose turn lasts until it is interrupted, and then fails. */
 class InterruptibleControl implements SessionControl {
   asking = false;
+  readonly sent: string[] = [];
+  mark: string | undefined;
   private fail: ((error: Error) => void) | undefined;
 
-  async start(): Promise<{ session: SessionId }> {
+  async start(options: StartOptions): Promise<{ session: SessionId }> {
+    this.mark = options.servers?.[0]?.env.NIWA_SESSION_MARK;
     return { session: sessionId(HARNESS, "session-1") };
   }
 
@@ -32,7 +36,8 @@ class InterruptibleControl implements SessionControl {
     throw new Error("this session cannot be resumed");
   }
 
-  async send() {
+  async send(_id: SessionId, message: string) {
+    this.sent.push(message);
     return { status: "started" as const, turn: 1 };
   }
 
@@ -57,7 +62,7 @@ class InterruptibleControl implements SessionControl {
   }
 }
 
-/** The harness the fake side serves; one that cannot answer natively asks through a request to the session. */
+/** The harness the fake side serves; one that cannot answer natively answers via `submit-answer`. */
 const instanceOf = (structuredOutput: boolean): Harness => ({
   id: HARNESS,
   kind: harnessKind("fake-kind"),
@@ -94,12 +99,17 @@ async function cancelledMidTurn(structuredOutput: boolean): Promise<void> {
   const file = join(home.path, "script.js");
   await writeFile(file, `export default workflow({ output: z.json() }, async () => { return await ask({ harness: "fake-harness" }, "Work."); });`);
   const { run } = await niwa.call(workflowStart, { file });
-  // A harness that answers natively is in its turn; one that does not has asked the session through a request.
+  // A harness that answers natively is in its turn; one that does not has delivered the structured-answer prompt directly.
   await eventually(
-    async () => (structuredOutput ? control.asking : (await niwa.call(requestOpen, {})).requests.length === 1),
+    () => (structuredOutput ? control.asking : control.sent.length === 1),
     10_000,
     "the agent turn should be in flight",
   );
+  if (!structuredOutput) {
+    expect(control.mark).toBeString();
+    expect((await niwa.call(sessionOpenQuestions, { mark: control.mark! })).questions).toHaveLength(1);
+    expect((await niwa.call(requestOpen, {})).requests).toEqual([]);
+  }
 
   await niwa.call(workflowCancel, { run });
   // The turn fails because of the cancel; give its failure the time to reach the invocation.
@@ -117,13 +127,16 @@ async function cancelledMidTurn(structuredOutput: boolean): Promise<void> {
   const states = records.filter((row) => row.type === "niwa.invocation.state").map((row) => (row.data as { state: string }).state);
   expect(states).not.toContain("paused");
   expect((await niwa.call(requestOpen, {})).requests).toEqual([]);
+  if (!structuredOutput && control.mark !== undefined) {
+    expect((await niwa.call(sessionOpenQuestions, { mark: control.mark })).questions).toEqual([]);
+  }
   // The session of the agent call goes with the run.
   expect(records.filter((row) => row.type === "session.ended").map((row) => (row.data as { reason: string }).reason)).toEqual([`the run ${run} that started it was cancelled`]);
 }
 
 test("cancelling a run in the middle of an agent turn leaves no pause and no question", () => cancelledMidTurn(true), 30_000);
 
-test("cancelling a run that waits for a session to answer through a request leaves no pause and no question", () => cancelledMidTurn(false), 30_000);
+test("cancelling a run that waits for a session to answer through submit-answer leaves no pause and no question", () => cancelledMidTurn(false), 30_000);
 
 test("cancelling a run that asks the owner a question withdraws the question", async () => {
   const home = await tempHome();

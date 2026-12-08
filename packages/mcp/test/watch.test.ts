@@ -58,7 +58,7 @@ test("a promoted built-in workflow, a new task and a record of no interest are t
   expect(host.subscriptions[0]?.types).toEqual(
     expect.arrayContaining(["workflow.registered", "workflow.rechecked", "workflow.builtin.promoted", "task.created", "task.done"]),
   );
-  expect(host.subscriptions[0]?.types).not.toContain("request.created");
+  expect(host.subscriptions[0]?.types).not.toContain("session.turn-started");
 
   host.actions = [{ ...declared("a.one"), description: "The promoted version." }];
   host.commit("workflow.builtin.promoted");
@@ -77,14 +77,16 @@ test("the questions of a session are followed only when the server serves a sess
   const first = await started(marked, { mark: "mark-1", refreshMs: 600_000 });
   await first.names();
   await until(() => marked.subscriptions.length === 1, "the watch to start");
-  expect(marked.subscriptions[0]?.types).toEqual(expect.arrayContaining(["request.created", "session.marked", "workflow.registered"]));
+  expect(marked.subscriptions[0]?.types).toEqual(
+    expect.arrayContaining(["session.turn-started", "session.turn-ended", "session.ended", "session.detached", "session.marked", "workflow.registered"]),
+  );
 
   const plain = new FakeHost();
   plain.actions = [declared("a.one")];
   const second = await started(plain, { refreshMs: 600_000 });
   await second.names();
   await until(() => plain.subscriptions.length === 1, "the watch to start");
-  expect(plain.subscriptions[0]?.types).not.toContain("request.created");
+  expect(plain.subscriptions[0]?.types).not.toContain("session.turn-started");
 });
 
 test("the watch starts from the end of the journal without reading its history", async () => {

@@ -157,30 +157,21 @@ test.skipIf(!(live && Bun.which("mcode")))(
       const sessionAnswer = SessionAnswer.parse(outcome.sessionAnswer);
       expect(sessionAnswer.answer.toLowerCase()).toContain("teal");
 
-      // The journal tells the story: the request of the session was answered through
-      // "submit-answer", and the request of the owner was answered by the owner.
+      // The journal tells the story: the owner's request was created and answered by the owner,
+      // while the non-native session ask resolved directly through `submit-answer` with zero
+      // session-addressed requests written.
       const created = recordsOf(records, "request.created").map((record) =>
         RequestCreatedData.parse(record.data),
       );
-      const sessionQuestions = created.filter((entry) => entry.question === "session.answer");
-      expect(sessionQuestions).toHaveLength(1);
-      expect(sessionQuestions[0]?.to.kind).toBe("session");
+      const sessionQuestions = created.filter((entry) => entry.to.kind === "session" || entry.question === "session.answer");
+      expect(sessionQuestions).toHaveLength(0);
 
       const answeredRecords = recordsOf(records, "request.answered");
-      // Two requests ended: the one of the session and the one of the owner.
-      expect(answeredRecords.length).toBeGreaterThanOrEqual(2);
       const ownerAnswered = answeredRecords.find((record) => {
         const data = record.data as { id?: string } | undefined;
         return data?.id === requestId;
       });
       expect(ownerAnswered).toBeDefined();
-      // The session answered its own request.
-      expect(
-        answeredRecords.some((record) => {
-          const data = record.data as { id?: string } | undefined;
-          return data?.id === sessionQuestions[0]?.id;
-        }),
-      ).toBe(true);
 
       console.log(`live timings: the scenario finished in ${String(elapsedMs)} ms`);
       console.log(`answers: owner=${JSON.stringify(outcome.ownerAnswer)} session=${JSON.stringify(outcome.sessionAnswer)}`);

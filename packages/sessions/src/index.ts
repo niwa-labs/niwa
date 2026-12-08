@@ -123,7 +123,7 @@ import { heldRule, inheritedLaunch, isLaunchRule, toolsOfGrant, toolsOfSession }
 import { plainWorkflow } from "./plain-child.ts";
 import { SessionRefusal } from "./refusal.ts";
 import { REVERSE_TYPES, installReverse } from "./reverse.ts";
-import { PendingAsks, askNonNative, submitAnswerAction, SUBMIT_ANSWER_ACTION } from "./ask.ts";
+import { PendingTurnAsks, askNonNative, submitAnswerAction, SUBMIT_ANSWER_ACTION } from "./ask.ts";
 import { SessionRecoveryClaimed, recoveryFacts, sessionRecover, sessionRecoveryInspect } from "./recovery.ts";
 import { hasTurn, launchContext, SessionEnvironmentInput, SessionEnvironmentPrepared, SessionEnvironmentReady, withTurnContext } from "./environment.ts";
 import type { EnvironmentContextOptions, PreparedContext } from "./environment.ts";
@@ -759,7 +759,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       if (found === undefined) throw new UnknownId(input, "session");
       return found.ref;
     };
-    const pendingAsks = new PendingAsks();
+    const pendingAsks = new PendingTurnAsks();
+    const followGenerations = new Map<SessionRef, number>();
     api.action(submitAnswerAction(pendingAsks, (mark) => sessionOfMark(mark)));
 
     /**
@@ -953,6 +954,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     const follow = (control: SessionControl, ref: SessionRef, id: SessionId): void => {
       if (followed.has(ref)) return;
       followed.add(ref);
+      const generation = (followGenerations.get(ref) ?? 0) + 1;
+      followGenerations.set(ref, generation);
       // A busy turn reports a sign of life many times a second: one record in a few seconds says it as well.
       let activeAt = -Infinity;
       // The latest decision seen since the last record: a record carries it, so a burst of marked
@@ -967,6 +970,12 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const unknown = new Set<string>();
       // Latest MCP status snapshot per server: skip identical consecutive updates to avoid journal spam.
       const lastMcp = new Map<string, string>();
+      let streamCutoff: number | undefined;
+      const failDetached = (): void => {
+        if (followGenerations.get(ref) !== generation) return;
+        streamCutoff ??= pendingAsks.currentSeq();
+        pendingAsks.failSession(ref, `session "${ref}" detached before submitting an answer`, { maxSeq: streamCutoff });
+      };
       const loop = (async () => {
         try {
           for await (const event of control.life(id)) {
@@ -992,6 +1001,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                   // the harness reports the end.
                   await cancelRetry(ref, trackedTurn(ref, turn), turn, (data) => api.emit(SessionRetryCancelled, data));
                 } else interrupting.delete(ref);
+                pendingAsks.bindNextTurn(ref, turn);
                 await api.emit(SessionTurnStarted, { session: ref, turn });
                 break;
               }
@@ -1140,7 +1150,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             }
           }
           // The control side closes the stream when the process attachment ends; the conversation itself stays alive.
-          pendingAsks.failSession(ref, `session "${ref}" detached before submitting an answer`);
+          failDetached();
           if (!ending.has(ref) && !ended(ref)) {
             const currentMark = lastLaunchOf(ref)?.mark;
             await api.emit(SessionDetached, {
@@ -1153,7 +1163,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           // The stream stopped, or the host closed. What was written stays; the state of the
           // session reads as unknown from here on.
         } finally {
-          pendingAsks.failSession(ref, `session "${ref}" detached before submitting an answer`);
+          failDetached();
           followed.delete(ref);
         }
       })();
@@ -2039,6 +2049,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
 
     /** The harness counts from 1 again: the next turn it names goes on after the last one written. */
     const restart = (ref: SessionRef): void => {
+      followGenerations.set(ref, (followGenerations.get(ref) ?? 0) + 1);
       const count = countOf(ref);
       // A receipt can reserve a number that was never started, including in a dead host's queue.
       for (const { turn } of acceptedTurns(ref)) count.last = Math.max(count.last, turn);
@@ -4044,7 +4055,7 @@ export {
 } from "./records.ts";
 export type { DeliveryReceipt, SessionSendInput, SessionSendOutput } from "./records.ts";
 export {
-  PendingAsks,
+  PendingTurnAsks,
   SUBMIT_ANSWER_ACTION,
   askNonNative,
   formatAskPrompt,

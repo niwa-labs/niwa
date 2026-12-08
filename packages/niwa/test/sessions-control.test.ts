@@ -1360,7 +1360,7 @@ test("ans-1: the niwa MCP server of a session shows submit_answer with the exact
   await call(niwa, "session.start", { harness: HARNESS, prompt: "go", visible: { actions: ["session.send"] } });
   const mark = control.starts[0]?.servers?.[0]?.env.NIWA_SESSION_MARK;
   expect(mark).toBeString();
-  const pair = await mcpPair(home, ["session.send", SUBMIT_ANSWER_ACTION], mark);
+  const pair = await mcpPair(home, ["session.send", SUBMIT_ANSWER_ACTION, "niwa.records.read"], mark);
   open.unshift(pair.close);
 
   const submitAnswer = async (client = pair.client) => {
@@ -1419,7 +1419,7 @@ test("ans-1: listing the tools of the niwa MCP server writes nothing to the jour
   });
   await call(niwa, "session.start", { harness: HARNESS, prompt: "go", visible: { actions: ["session.send"] } });
   const mark = control.starts[0]?.servers?.[0]?.env.NIWA_SESSION_MARK;
-  const pair = await mcpPair(home, ["session.send", SUBMIT_ANSWER_ACTION], mark);
+  const pair = await mcpPair(home, ["session.send", SUBMIT_ANSWER_ACTION, "niwa.records.read"], mark);
   open.unshift(pair.close);
   await eventually(() => typesOf(records).includes("session.marked"));
 
@@ -1439,18 +1439,16 @@ test("ans-1: listing the tools of the niwa MCP server writes nothing to the jour
   await quiet();
 });
 
-test("ans-1: the niwa MCP server sends tools/list_changed only when the tools of its session change", async () => {
+test("ans-1: the niwa MCP server sends tools/list_changed in follow mode when session turns open and close a question", async () => {
   const control = new FakeControl();
   const { niwa, records, home } = await serve(control, installation({ structuredOutput: false }), {
     niwaMcp: { command: "bun", args: [new URL("../bin/niwa.ts", import.meta.url).pathname, "mcp"] },
     with: asker(SESSION),
   });
   await call(niwa, "session.start", { harness: HARNESS, prompt: "go", visible: { actions: ["session.send"] } });
-  const env = control.starts[0]?.servers?.[0]?.env;
-  const mark = env?.NIWA_SESSION_MARK;
-  const secret = env?.NIWA_ID;
+  const mark = control.starts[0]?.servers?.[0]?.env.NIWA_SESSION_MARK;
   await eventually(() => typesOf(records).includes("session.marked"));
-  const pair = await mcpPair(home, ["session.send", SUBMIT_ANSWER_ACTION], mark, token(secret ?? ""), 40);
+  const pair = await mcpPair(home, ["session.send", SUBMIT_ANSWER_ACTION, "niwa.records.read"], mark);
   open.unshift(pair.close);
   expect(pair.client.getServerCapabilities()?.tools?.listChanged).toBe(true);
 
@@ -1474,8 +1472,10 @@ test("ans-1: the niwa MCP server sends tools/list_changed only when the tools of
   await settle();
   expect(changed).toBe(0);
 
-  // A question opens: a notification, and the new list holds its schema.
+  // A question opens and its turn starts: follow mode receives `session.turn-started` and refreshes the schema.
   await niwa.emit(Ask, {});
+  await eventually(() => control.sent.length === 1, 10_000, "no question delivered");
+  control.pushLife({ kind: "turn-started", turn: 1 });
   await eventually(() => changed === 1, 10_000, "no list_changed for the question");
   const asked = await submitAnswer();
   expect(asked.properties.value).toMatchObject(SCHEMA);
@@ -1486,9 +1486,10 @@ test("ans-1: the niwa MCP server sends tools/list_changed only when the tools of
   await settle();
   expect(changed).toBe(1);
 
-  // The question is answered: a notification, and the tool is as before.
+  // The question is answered and the turn ends: follow mode receives `session.turn-ended` and restores the plain tool.
   const id = questionIdOf(control.sent[0] ?? "");
   expect(await call(niwa, SUBMIT_ANSWER_ACTION, { question: id, value: { answer: "yes" } })).toEqual({ accepted: true });
+  control.pushLife({ kind: "turn-ended", turn: 1, outcome: "completed" });
   await eventually(() => changed === 2, 10_000, "no list_changed for the answer");
   expect(await submitAnswer()).toEqual(plain);
   await settle();

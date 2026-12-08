@@ -72,6 +72,7 @@ interface PendingSlot {
   readonly session: SessionRef;
   readonly schema: z.ZodType<unknown>;
   readonly jsonSchema: JsonSchemaValue;
+  readonly registeredSeq: number;
   turn?: number;
   steeredIntoRunningTurn: boolean;
   delivered: boolean;
@@ -82,7 +83,7 @@ interface PendingSlot {
   readonly cleanup: () => void;
 }
 
-/** Handle returned by `PendingAsks.register` for the owning `askNonNative` call. */
+/** Handle returned by `PendingTurnAsks.register` for the owning `askNonNative` call. */
 export interface PendingAskHandle {
   readonly id: string;
   readonly promise: Promise<unknown>;
@@ -122,13 +123,19 @@ function abortError(reason: unknown, id: string): Error {
  * on valid answer, delivery failure, turn completion/failure/discard, interrupt, abort,
  * session close/detach/handoff, or host dispose.
  */
-export class PendingAsks {
+export class PendingTurnAsks {
   private readonly active = new Map<string, PendingSlot>();
   private readonly settled = new Map<string, { readonly session: SessionRef; readonly status: "answered" | "closed" }>();
+  private nextSeq = 0;
 
   /** Number of currently active pending slots (for diagnostics and tests). */
   get size(): number {
     return this.active.size;
+  }
+
+  /** Monotonic registration sequence watermark for scoping detach cleanup to prior slots. */
+  currentSeq(): number {
+    return this.nextSeq;
   }
 
   /** Open questions currently awaiting an answer from `session`. */
@@ -171,6 +178,7 @@ export class PendingAsks {
       session: args.session,
       schema: args.schema,
       jsonSchema: args.jsonSchema,
+      registeredSeq: ++this.nextSeq,
       steeredIntoRunningTurn: false,
       delivered: false,
       settled: false,
@@ -194,6 +202,10 @@ export class PendingAsks {
 
     const markDelivered = (receipt?: DeliveryReceipt): void => {
       if (slot.settled) return;
+      if (receipt?.status === "handled") {
+        fail(new Error(`session "${slot.session}" handled the prompt without starting a turn or submitting an answer`));
+        return;
+      }
       slot.delivered = true;
       if (receipt?.turn !== undefined) {
         slot.turn = receipt.turn;
@@ -264,6 +276,17 @@ export class PendingAsks {
     if (pending.length > 0) await Promise.all(pending);
   }
 
+  /** Bind the oldest delivered slot of `session` with no turn number yet (e.g. unnumbered `queued`) to `turn`. */
+  bindNextTurn(session: SessionRef, turn: number): void {
+    for (const slot of this.active.values()) {
+      if (slot.session !== session || !slot.delivered || slot.turn !== undefined || slot.steeredIntoRunningTurn) {
+        continue;
+      }
+      slot.turn = turn;
+      return;
+    }
+  }
+
   /** Clean up and reject any pending slot bound to `turn` of `session` when that turn ends unanswered. */
   failTurn(session: SessionRef, turn: number, how: string): void {
     for (const slot of [...this.active.values()]) {
@@ -277,10 +300,11 @@ export class PendingAsks {
     }
   }
 
-  /** Clean up and reject all active pending slots belonging to `session`. */
-  failSession(session: SessionRef, reason: string): void {
+  /** Clean up and reject active pending slots belonging to `session`, optionally bounded to `maxSeq`. */
+  failSession(session: SessionRef, reason: string, opts?: { readonly maxSeq?: number }): void {
     for (const slot of [...this.active.values()]) {
       if (slot.session !== session) continue;
+      if (opts?.maxSeq !== undefined && slot.registeredSeq > opts.maxSeq) continue;
       this.closeSlot(slot, new Error(reason));
     }
   }
@@ -373,7 +397,7 @@ export async function askNonNative(
     /** Pre-computed JSON Schema of `schema`, when already available. */
     readonly jsonSchema?: JsonSchemaValue;
     /** In-memory pending structured-answer registry. */
-    readonly pending: PendingAsks;
+    readonly pending: PendingTurnAsks;
     /** Deliver the formatted prompt directly into the session's turn/send pipeline. */
     readonly deliver: (message: string) => Promise<DeliveryReceipt>;
   },
@@ -411,7 +435,7 @@ export async function askNonNative(
  * The action a session calls to submit a structured answer for its active non-native `session.ask` turn.
  */
 export function submitAnswerAction(
-  pending: PendingAsks,
+  pending: PendingTurnAsks,
   sessionOfMark: (mark: string) => SessionRef | undefined,
 ): Action<{ question: string; value: unknown }, { accepted: boolean }> {
   return action(SUBMIT_ANSWER_ACTION, {

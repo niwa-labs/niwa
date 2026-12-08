@@ -26,7 +26,8 @@ import type {
 import { connect, connectAsOwner, createNiwa, eventually, requests, tempHome, token } from "@niwa-labs/testing";
 import type { Host } from "@niwa-labs/testing";
 
-import { SUBMIT_ANSWER_ACTION, sessionOpenQuestions, sessions } from "../src/index.ts";
+import { PendingTurnAsks, SUBMIT_ANSWER_ACTION, sessionOpenQuestions, sessions } from "../src/index.ts";
+import { z } from "zod";
 
 const HARNESS = "plain-harness";
 
@@ -35,6 +36,7 @@ class PlainControl implements SessionControl {
   readonly starts: StartOptions[] = [];
   readonly sent: Array<{ session: string; message: string }> = [];
   readonly interrupted: string[] = [];
+  nextReceipt?: DeliveryReceipt;
   private counter = 0;
   private readonly turns = new Map<string, number>();
   private readonly lifeQueues = new Map<string, LifeEvent[]>();
@@ -51,9 +53,14 @@ class PlainControl implements SessionControl {
   async resume(): Promise<void> {}
 
   async send(id: SessionId, message: string): Promise<DeliveryReceipt> {
+    this.sent.push({ session: id.native, message });
+    if (this.nextReceipt !== undefined) {
+      const receipt = this.nextReceipt;
+      this.nextReceipt = undefined;
+      return receipt;
+    }
     const turn = (this.turns.get(id.native) ?? 0) + 1;
     this.turns.set(id.native, turn);
-    this.sent.push({ session: id.native, message });
     return { status: "started", turn };
   }
 
@@ -491,4 +498,82 @@ test("concurrent asks on two distinct sessions stay completely isolated", async 
   });
   expect(await ask1).toEqual({ value: { answer: "from-s1" } });
   expect(await niwa.records.read({ types: ["request.created"] })).toHaveLength(0);
+});
+
+test("handled receipt rejects immediately without hanging and leaves no open slot", async () => {
+  const { niwa, control, startSession } = await served();
+  const s = await startSession();
+  control.nextReceipt = { status: "handled" };
+
+  await expect(
+    call(niwa, "session.ask", {
+      session: s.session,
+      prompt: "handled without turn",
+      schema: SCHEMA,
+    }),
+  ).rejects.toThrow(/handled the prompt without starting a turn/);
+
+  expect(await s.client.call(sessionOpenQuestions, { mark: s.mark })).toEqual({ questions: [] });
+});
+
+test("queued receipt without a turn number binds to the next turn-started and cleans up on turn-ended", async () => {
+  const { niwa, control, startSession } = await served();
+  const s = await startSession();
+
+  // Start an unrelated turn 1, then queue the non-native ask with no turn number.
+  await call(niwa, "session.send", { session: s.session, message: "earlier turn" });
+  control.pushLife(s.native, { kind: "turn-started", turn: 1 });
+  control.nextReceipt = { status: "queued" };
+
+  const asked = call<{ value: unknown }>(niwa, "session.ask", {
+    session: s.session,
+    prompt: "queued structured ask",
+    schema: SCHEMA,
+  });
+  void asked.catch(() => {});
+
+  await eventually(() => control.sent.length === 2);
+  const id = extractQuestionId(control.sent[1]!.message);
+
+  // Turn 1 ending must NOT fail the queued ask before its own turn starts.
+  control.pushLife(s.native, { kind: "turn-ended", turn: 1, outcome: "completed" });
+  await Bun.sleep(50);
+  expect(await s.client.call(sessionOpenQuestions, { mark: s.mark })).toEqual({
+    questions: [{ request: id, schema: SCHEMA }],
+  });
+
+  // Turn 2 starts -> binds the queued slot; turn 2 ends unanswered -> rejects cleanly.
+  control.pushLife(s.native, { kind: "turn-started", turn: 2 });
+  control.pushLife(s.native, { kind: "turn-ended", turn: 2, outcome: "completed" });
+  await expect(asked).rejects.toThrow(/turn 2.*ended.*without submitting a valid answer/);
+  expect(await s.client.call(sessionOpenQuestions, { mark: s.mark })).toEqual({ questions: [] });
+  await expect(
+    s.client.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: { answer: "too late" } }),
+  ).rejects.toThrow(/already closed/);
+});
+
+test("scoped failSession only rejects slots registered before the stream cutoff", async () => {
+  const pending = new PendingTurnAsks();
+  const ref = `${HARNESS} session-1` as never;
+  const schema = z.object({ answer: z.string() });
+
+  const oldSlot = pending.register({ session: ref, schema, jsonSchema: SCHEMA });
+  void oldSlot.promise.catch(() => {});
+  const cutoff = pending.currentSeq();
+
+  const freshSlot = pending.register({ session: ref, schema, jsonSchema: SCHEMA });
+  pending.failSession(ref, "old process detached", { maxSeq: cutoff });
+
+  await expect(oldSlot.promise).rejects.toThrow(/old process detached/);
+  expect(pending.openFor(ref)).toEqual([{ request: freshSlot.id, schema: SCHEMA }]);
+  expect(
+    pending.submit({
+      question: freshSlot.id,
+      value: { answer: "still alive" },
+      caller: { kind: "host" },
+      sessionOfMark: () => undefined,
+    }),
+  ).toEqual({ accepted: true });
+  expect(await freshSlot.promise).toEqual({ answer: "still alive" });
+  expect(pending.size).toBe(0);
 });
