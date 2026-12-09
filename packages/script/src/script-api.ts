@@ -69,10 +69,40 @@ export interface ScriptSession {
   readonly worktree?: Omit<AskWorktree, "changed">;
   ask<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: { schema: S; label?: string }): Promise<import("zod").z.output<S>>;
   ask(prompt: SessionPrompt, options?: { label?: string }): Promise<{ answer: string }>;
+  /** Send one prompt and wait for its answer (step-by-step alias of `ask`). */
+  turn<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: { schema: S; label?: string }): Promise<import("zod").z.output<S>>;
+  turn(prompt: SessionPrompt, options?: { label?: string }): Promise<{ answer: string }>;
   send<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; schema: S }): Promise<ScriptTurn<import("zod").z.output<S>>>;
   send(prompt: SessionPrompt, options?: CallOptions & { effects?: readonly ScriptRetryEffect[]; schema?: undefined }): Promise<ScriptTurn<string>>;
   send<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; schema?: S }): Promise<ScriptTurn<string | import("zod").z.output<S>>>;
+  /** Start a tracked turn without blocking; wait later via `turn.wait()` or `wait.any({ kind: "turn", turn })`. */
+  startTurn<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; schema: S }): Promise<ScriptTurn<import("zod").z.output<S>>>;
+  startTurn(prompt: SessionPrompt, options?: CallOptions & { effects?: readonly ScriptRetryEffect[]; schema?: undefined }): Promise<ScriptTurn<string>>;
+  startTurn<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; schema?: S }): Promise<ScriptTurn<string | import("zod").z.output<S>>>;
+  /** Interrupt the active turn of this session. */
+  interrupt(options?: CallOptions): Promise<{ interrupted: boolean }>;
+  /** End this session (idempotent on repeated calls and cache replay). */
   end(options?: CallOptions): Promise<void>;
+  /** Supports `await using s = await sessions.open(...)` (idempotent on cache replay). */
+  [Symbol.asyncDispose](): Promise<void>;
+}
+
+/** Structured question payload passed to `requests.create(...)`. */
+export type ScriptRequestQuestion =
+  | { readonly kind: "confirm"; readonly text: string }
+  | { readonly kind: "text"; readonly text: string }
+  | { readonly kind: "choice"; readonly text: string; readonly options: readonly AskOption[] };
+
+/** Result of non-blocking `requests.create(...)`: composable inside `wait.any({ kind: "request", id })`. */
+export interface ScriptCreatedRequest {
+  readonly id: string;
+  readonly status: "open";
+}
+
+/** Result of `requests.wait(id, opts?)` once answered. */
+export interface ScriptRequestWaitResult {
+  readonly id: string;
+  readonly answer: unknown;
 }
 
 /** One thing a box asks for: a profile by its name, `"project"`, `"toolchains"`, or a path or a host. */
@@ -306,7 +336,17 @@ export interface ScriptApi {
   call(name: string, input: unknown, opts?: CallOptions): Promise<any>;
   /** `niwa.task.create(input, { label })` is `call("task.create", input, { label })`; the wrappers are generated. */
   niwa: ActionGroup;
-  session(options: TrackedSessionOptions): Pick<ScriptSession, "ask" | "send" | "end"> & PromiseLike<ScriptSession>;
+  session(options: TrackedSessionOptions): Pick<ScriptSession, "ask" | "turn" | "send" | "startTurn" | "interrupt" | "end" | typeof Symbol.asyncDispose> & PromiseLike<ScriptSession>;
+  /** Step-by-step session handle supporting `await using s = await sessions.open(...)`. */
+  sessions: {
+    open(options: TrackedSessionOptions): Promise<ScriptSession>;
+  };
+  /** Separate non-blocking request primitives composable with `wait.any`. */
+  requests: {
+    create(question: ScriptRequestQuestion, opts?: AskCallOptions): Promise<ScriptCreatedRequest>;
+    wait(id: string, opts?: AskCallOptions): Promise<ScriptRequestWaitResult>;
+    cancel(id: string, opts?: CallOptions & { reason?: string }): Promise<{ id: string }>;
+  };
   /**
    * Group waits over turn handles `session.send` returned. One call and one deadline cover the whole
    * group; nothing is sent, consumed or cancelled, and a handle either answer names can be waited for

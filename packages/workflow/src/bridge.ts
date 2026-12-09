@@ -13,6 +13,9 @@ export const WAIT_NAME = actionName("workflow.script.wait");
 /** The name of a multi-channel `wait.any` step. */
 export const WAIT_ANY_NAME = actionName("workflow.wait.any");
 
+/** Action name of a durable wait on an already-created request id (`requests.wait`). */
+export const REQUEST_WAIT_NAME = actionName("workflow.request.wait");
+
 /** The name of a durable sleep step. */
 export const SLEEP_NAME = actionName("workflow.script.sleep");
 

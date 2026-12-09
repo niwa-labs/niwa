@@ -47,10 +47,17 @@ interface NiwaSession {
   readonly worktree?: Omit<NiwaSessionWorktree, "changed">;
   ask<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: { schema: S; label?: string }): Promise<import("zod").z.output<S>>;
   ask(prompt: NiwaPrompt, options?: { label?: string }): Promise<{ answer: string }>;
+  turn<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: { schema: S; label?: string }): Promise<import("zod").z.output<S>>;
+  turn(prompt: NiwaPrompt, options?: { label?: string }): Promise<{ answer: string }>;
   send<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; schema: S }): Promise<NiwaTurn<import("zod").z.output<S>>>;
   send(prompt: NiwaPrompt, options?: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; schema?: undefined }): Promise<NiwaTurn<string>>;
   send<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; schema?: S }): Promise<NiwaTurn<string | import("zod").z.output<S>>>;
+  startTurn<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; schema: S }): Promise<NiwaTurn<import("zod").z.output<S>>>;
+  startTurn(prompt: NiwaPrompt, options?: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; schema?: undefined }): Promise<NiwaTurn<string>>;
+  startTurn<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; schema?: S }): Promise<NiwaTurn<string | import("zod").z.output<S>>>;
+  interrupt(options?: NiwaCallOptions): Promise<{ interrupted: boolean }>;
   end(options?: NiwaCallOptions): Promise<void>;
+  [Symbol.asyncDispose](): Promise<void>;
 }
 /** How one turn of a group wait ended: its answer, or the reason there is none. */
 type NiwaTurnOutcome<T> = { status: "completed"; value: T } | { status: "ended"; how: "interrupted" | "failed" | "unknown"; diagnostic?: string; failure?: { kind: "rate-limit" | "overloaded" | "auth" | "quota" | "context-limit" | "provider" | "harness"; retryAfterMs?: number; code?: string } } | { status: "handled" } | { status: "no-answer" } | { status: "invalid-answer" };
@@ -85,7 +92,21 @@ type NiwaBoxItem = string | { read: string } | { write: string } | { net: string
 /** What ask({ box }) takes: items added to the host's default (allow), or put instead of it (only). Beyond the default takes the run's box.* rules. */
 type NiwaSessionBox = false | { allow: NiwaBoxItem[] } | { only: NiwaBoxItem[] };
 type NiwaAskSessionOptions = NiwaSessionOptions & { effects?: never };
-declare function session(options: NiwaSessionOptions): Pick<NiwaSession, "ask" | "send" | "end"> & PromiseLike<NiwaSession>;
+declare function session(options: NiwaSessionOptions): Pick<NiwaSession, "ask" | "turn" | "send" | "startTurn" | "interrupt" | "end" | typeof Symbol.asyncDispose> & PromiseLike<NiwaSession>;
+declare const sessions: {
+  open(options: NiwaSessionOptions): Promise<NiwaSession>;
+};
+type NiwaRequestQuestion =
+  | { readonly kind: "confirm"; readonly text: string }
+  | { readonly kind: "text"; readonly text: string }
+  | { readonly kind: "choice"; readonly text: string; readonly options: readonly NiwaAskOption[] };
+interface NiwaCreatedRequest { readonly id: string; readonly status: "open" }
+interface NiwaRequestWaitResult { readonly id: string; readonly answer: unknown }
+declare const requests: {
+  create(question: NiwaRequestQuestion, opts?: NiwaAskOptions): Promise<NiwaCreatedRequest>;
+  wait(id: string, opts?: NiwaAskOptions): Promise<NiwaRequestWaitResult>;
+  cancel(id: string, opts?: NiwaCallOptions & { reason?: string }): Promise<{ id: string }>;
+};
 declare function agent(name: "agent.tell" extends keyof NiwaActions ? string : never): { tell(text: string, options?: NiwaCallOptions): Promise<{ message: string }> };
 /** Reset a long-running loop cleanly: settle this run as continued and start a fresh successor with nextInput and empty step cache. */
 declare function continueAsNew(nextInput: unknown, opts?: { label?: string }): Promise<never>;

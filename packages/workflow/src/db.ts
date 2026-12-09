@@ -502,7 +502,7 @@ function waitColumnsFromSpec(wait: StepWaitSpec): {
         targetId: null,
       };
     case "request":
-      return { kind: "request", wakeAt: null, eventType: null, filterJson: null, sinceSeq: null, targetId: wait.requestId };
+      return { kind: "request", wakeAt: wait.wakeAt ?? null, eventType: null, filterJson: null, sinceSeq: null, targetId: wait.requestId };
     case "child_run":
       return { kind: "child_run", wakeAt: null, eventType: null, filterJson: null, sinceSeq: null, targetId: wait.childRun };
     case "session_turn":

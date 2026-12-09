@@ -58,7 +58,7 @@ import type {
 } from "@niwa-labs/core";
 import { tryKvService } from "@niwa-labs/kv/records";
 import type { PluginApi, ServiceContext } from "@niwa-labs/plugin";
-import { QuestionName, RequestAnswered, RequestCancelledRecord, RequestExpiredRecord, requestAsk, requestCancel } from "@niwa-labs/requests/records";
+import { QuestionName, RequestAnswered, RequestCancelledRecord, RequestExpiredRecord, requestAsk, requestCancel, requestCreate } from "@niwa-labs/requests/records";
 import {
   SessionStartReserved,
   SessionStarted,
@@ -73,7 +73,7 @@ import { scriptOn } from "@niwa-labs/script";
 import { z } from "zod";
 
 import { valueOf } from "./ask.ts";
-import { AskCancelled, AskExpired, SLEEP_NAME, WAIT_ANY_NAME, WAIT_NAME, ofVersions, pausesRun, visibleOf } from "./bridge.ts";
+import { AskCancelled, AskExpired, REQUEST_WAIT_NAME, SLEEP_NAME, WAIT_ANY_NAME, WAIT_NAME, ofVersions, pausesRun, visibleOf } from "./bridge.ts";
 import type { ScopeOpenAnswer } from "./bridge.ts";
 import { WorkflowDb } from "./db.ts";
 import type { DescribeResult, Described } from "./describe.ts";
@@ -720,7 +720,18 @@ export class WorkflowRunner {
           queueMicrotask(() => void this.settleRequestWait(run, key, attempt, req.id));
           return true;
         }
-        this.registerRequestWait({ run, key, attempt, requestId: wait.requestId });
+        if (wait.wakeAt !== undefined && wait.wakeAt <= this.clockNow()) {
+          queueMicrotask(() =>
+            void this.settleWait(run, key, attempt, {
+              status: "failed",
+              error: "nobody answered the question in time",
+              errorName: AskExpired.name,
+              effectPossible: false,
+            }),
+          );
+          return true;
+        }
+        this.registerRequestWait({ run, key, attempt, requestId: wait.requestId }, wait.wakeAt);
         return false;
       }
       case "child_run": {
@@ -1012,6 +1023,7 @@ export class WorkflowRunner {
             if (waiters !== undefined && waiters.size > 0) {
               this.requestWaiters.delete(id);
               for (const entry of waiters) {
+                this.clearTimer(this.slotKey(entry.run, entry.key));
                 reactions.push(() => void this.settleRequestWait(entry.run, entry.key, entry.attempt, id));
               }
             }
@@ -1186,13 +1198,25 @@ export class WorkflowRunner {
     }
   }
 
-  private registerRequestWait(entry: RequestWaitEntry): void {
+  private registerRequestWait(entry: RequestWaitEntry, wakeAt?: number): void {
     let set = this.requestWaiters.get(entry.requestId);
     if (set === undefined) {
       set = new Set();
       this.requestWaiters.set(entry.requestId, set);
     }
     set.add(entry);
+    if (wakeAt !== undefined) {
+      this.armTimer(this.slotKey(entry.run, entry.key), wakeAt, () => {
+        set?.delete(entry);
+        if (set?.size === 0) this.requestWaiters.delete(entry.requestId);
+        void this.settleWait(entry.run, entry.key, entry.attempt, {
+          status: "failed",
+          error: "nobody answered the question in time",
+          errorName: AskExpired.name,
+          effectPossible: false,
+        });
+      });
+    }
   }
 
   private registerChildRunWait(entry: ChildRunWaitEntry): void {
@@ -1624,6 +1648,10 @@ export class WorkflowRunner {
     const step = state?.steps.get(key);
     if (step === undefined || step.attempt !== attempt || step.outcome !== undefined) return;
     if (req.status === "answered" && req.answer !== undefined) {
+      if (step.action === REQUEST_WAIT_NAME) {
+        await this.settleWait(run, key, attempt, outcomeToRecord({ id: req.id, answer: req.answer }, this.deps.api.artifacts));
+        return;
+      }
       const question = (step.input as { input?: unknown } | null)?.input;
       const value = question !== undefined && typeof question === "object" && question !== null
         ? valueOf(question as Parameters<typeof valueOf>[0], req.answer)
@@ -1777,7 +1805,7 @@ export class WorkflowRunner {
         waiter.resolve(null);
         return;
       case "cancelled":
-        if (action === requestAsk.name) {
+        if (action === requestAsk.name || action === REQUEST_WAIT_NAME) {
           waiter.reject(new AskCancelled(outcome.reason));
           return;
         }
@@ -2460,7 +2488,7 @@ export class WorkflowRunner {
           case "skipped":
             return null;
           case "cancelled":
-            if (action === requestAsk.name) throw new AskCancelled(outcome.reason);
+            if (action === requestAsk.name || action === REQUEST_WAIT_NAME) throw new AskCancelled(outcome.reason);
             throw new StepCancelled(key, outcome.reason);
           case "denied":
             throw pausesRun(reconstructDenied(outcome));
@@ -3391,6 +3419,104 @@ export class WorkflowRunner {
           return waitPromise;
         }
 
+        case "request-create": {
+          const askedInput = jsonOf({ input: request.question });
+          const cached = await resolveCachedOrAmend(req, { key, action: requestCreate.name, input: askedInput });
+          if (cached.hit) return cached.promise;
+
+          if (!(await awaitManualBoundary(markWaiting))) return null;
+          const attempt = cached.attempt;
+          const operationId = stepOpId(run, key, attempt);
+          const deadline =
+            request.timeoutMs === undefined
+              ? undefined
+              : timestamp(endOf(await clockStep(`${key}~now`, { after: req.after === true, recompute: cached.recompute }), request.timeoutMs));
+
+          const created = await this.deps.api.call(
+            requestCreate,
+            {
+              to: owner,
+              from: { kind: "client", id: `run:${run}` },
+              question: SCRIPT_QUESTION,
+              input: request.question,
+              ...(deadline === undefined ? {} : { deadline }),
+            },
+            { operationId },
+          );
+          const resource: StepResource = { kind: "request", id: created.id };
+          await this.emitStepStarted({
+            run,
+            key,
+            attempt,
+            action: requestCreate.name,
+            input: askedInput,
+            inputHash: stepInputHash(requestCreate.name, askedInput),
+            operationId,
+            effect: "record",
+            recovery: "do-not-repeat",
+            ...(phase === undefined ? {} : { phase }),
+            ...(branch === undefined ? {} : { branch }),
+            resource,
+          });
+          await this.emitStepSettled(run, key, attempt, outcomeToRecord(created, this.deps.api.artifacts), resource);
+          return created;
+        }
+
+        case "request-wait": {
+          const waitInput = jsonOf({ id: request.id });
+          const cached = await resolveCachedOrAmend(req, { key, action: REQUEST_WAIT_NAME, input: waitInput });
+          if (cached.hit) return cached.promise;
+
+          if (!(await awaitManualBoundary(markWaiting))) return null;
+          const attempt = cached.attempt;
+          const operationId = stepOpId(run, key, attempt);
+          const wakeAt =
+            request.timeoutMs === undefined
+              ? undefined
+              : endOf(await clockStep(`${key}~now`, { after: req.after === true, recompute: cached.recompute }), request.timeoutMs);
+
+          const waitSpec: StepWaitSpec = {
+            kind: "request",
+            requestId: request.id,
+            ...(wakeAt === undefined ? {} : { wakeAt }),
+          };
+          await this.emitStepStarted({
+            run,
+            key,
+            attempt,
+            action: REQUEST_WAIT_NAME,
+            input: waitInput,
+            inputHash: stepInputHash(REQUEST_WAIT_NAME, waitInput),
+            operationId,
+            effect: "read",
+            recovery: "repeat",
+            ...(phase === undefined ? {} : { phase }),
+            ...(branch === undefined ? {} : { branch }),
+            wait: waitSpec,
+          });
+
+          const reqState = this.deps.store.request(request.id);
+          if (reqState !== undefined && reqState.status !== "open") {
+            await this.settleRequestWait(run, key, attempt, request.id);
+            const settled = this.deps.store.get(run)?.steps.get(key)?.outcome;
+            if (settled !== undefined) return replayOutcome(key, settled, REQUEST_WAIT_NAME);
+          }
+          if (wakeAt !== undefined && wakeAt <= this.clockNow()) {
+            await this.settleWait(run, key, attempt, {
+              status: "failed",
+              error: "nobody answered the question in time",
+              errorName: AskExpired.name,
+              effectPossible: false,
+            });
+            const settled = this.deps.store.get(run)?.steps.get(key)?.outcome;
+            if (settled !== undefined) return replayOutcome(key, settled, REQUEST_WAIT_NAME);
+          }
+
+          const waitPromise = registerWarmWait(key, markWaiting);
+          this.registerRequestWait({ run, key, attempt, requestId: request.id }, wakeAt);
+          return waitPromise;
+        }
+
         case "ask": {
           const askedInput = jsonOf({ input: request.question });
           const cached = await resolveCachedOrAmend(req, { key, action: requestAsk.name, input: askedInput });
@@ -3409,7 +3535,7 @@ export class WorkflowRunner {
             requestId = cached.adopted.requestId;
           } else {
             const created = await this.deps.api.call(
-              requestAsk,
+              requestCreate,
               {
                 to: owner,
                 from: { kind: "client", id: `run:${run}` },

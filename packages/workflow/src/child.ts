@@ -373,23 +373,45 @@ async function openSession(options: AgentOptions): Promise<ScriptSession> {
       }),
     );
   };
+  const endSession = (opts?: CallOptions): Promise<void> => {
+    const endSite = currentWorkflowSite();
+    const close = () =>
+      withWorkflowSite(endSite, async () => {
+        await callOf("session.end", { session: id, reason: "workflow session ended" }, opts);
+      });
+    return (ending ??= previous.then(close, close));
+  };
+  const interruptTurn = (opts?: CallOptions): Promise<{ interrupted: boolean }> => {
+    const intSite = currentWorkflowSite();
+    return withWorkflowSite(
+      intSite,
+      () => callOf("session.interrupt", { session: id }, opts) as Promise<{ interrupted: boolean }>,
+    );
+  };
   return {
     id,
     ref: started.ref,
     address: { kind: "session", harness: started.ref.slice(0, separator), id: started.ref.slice(separator + 1) },
     ...(started.worktree === undefined ? {} : { worktree: started.worktree }),
     ask: askTurn as ScriptSession["ask"],
+    turn: askTurn as ScriptSession["turn"],
     send: sendTurn as ScriptSession["send"],
-    end(opts) {
-      const endSite = currentWorkflowSite();
-      const close = () =>
-        withWorkflowSite(endSite, async () => {
-          await callOf("session.end", { session: id, reason: "workflow session ended" }, opts);
-        });
-      return ending ??= previous.then(close, close);
+    startTurn: sendTurn as ScriptSession["startTurn"],
+    interrupt: interruptTurn,
+    end: endSession,
+    async [Symbol.asyncDispose]() {
+      if (ending !== undefined) {
+        await ending;
+        return;
+      }
+      await endSession({ label: `${options.label ?? id}:end` });
     },
   };
 }
+
+globals.sessions = {
+  open: (options: AgentOptions): Promise<ScriptSession> => openSession(options),
+};
 
 globals.session = (options: AgentOptions) => {
   const sessionSite = currentWorkflowSite();
@@ -399,28 +421,45 @@ globals.session = (options: AgentOptions) => {
     if (ended) throw new Error("this workflow session has ended");
     return opened ??= withWorkflowSite(sessionSite, () => openSession(options));
   };
+  const askOrTurn = async (prompt: SessionPrompt, opts?: { label?: string; schema?: z.ZodType }) => {
+    const turnSite = currentWorkflowSite();
+    const session = await open();
+    return withWorkflowSite(turnSite, () =>
+      opts?.schema === undefined ? session.ask(prompt, opts) : session.ask(prompt, { ...opts, schema: opts.schema }),
+    );
+  };
+  const sendOrStartTurn = async (prompt: SessionPrompt, opts?: CallOptions & { schema?: z.ZodType; effects?: readonly ScriptRetryEffect[] }) => {
+    const turnSite = currentWorkflowSite();
+    const session = await open();
+    return withWorkflowSite(turnSite, () => (opts === undefined ? session.send(prompt) : session.send(prompt, opts)));
+  };
+  const endLazy = async (opts?: CallOptions) => {
+    const endSite = currentWorkflowSite();
+    ended = true;
+    if (opened !== undefined) {
+      const session = await opened;
+      await withWorkflowSite(endSite, () => session.end(opts));
+    }
+  };
   return {
     // Awaiting a session opens it when the script needs its address before its first turn.
     then: (resolve: (session: ScriptSession) => unknown, reject: (error: unknown) => unknown) =>
       Promise.resolve().then(open).then(resolve, reject),
-    ask: async (prompt: SessionPrompt, opts?: { label?: string; schema?: z.ZodType }) => {
-      const turnSite = currentWorkflowSite();
+    ask: askOrTurn,
+    turn: askOrTurn,
+    send: sendOrStartTurn,
+    startTurn: sendOrStartTurn,
+    interrupt: async (opts?: CallOptions) => {
+      const intSite = currentWorkflowSite();
       const session = await open();
-      return withWorkflowSite(turnSite, () =>
-        opts?.schema === undefined ? session.ask(prompt, opts) : session.ask(prompt, { ...opts, schema: opts.schema }),
-      );
+      return withWorkflowSite(intSite, () => session.interrupt(opts));
     },
-    send: async (prompt: SessionPrompt, opts?: CallOptions & { schema?: z.ZodType; effects?: readonly ScriptRetryEffect[] }) => {
-      const turnSite = currentWorkflowSite();
-      const session = await open();
-      return withWorkflowSite(turnSite, () => (opts === undefined ? session.send(prompt) : session.send(prompt, opts)));
-    },
-    end: async (opts?: CallOptions) => {
-      const endSite = currentWorkflowSite();
+    end: endLazy,
+    async [Symbol.asyncDispose]() {
       ended = true;
       if (opened !== undefined) {
         const session = await opened;
-        await withWorkflowSite(endSite, () => session.end(opts));
+        await session[Symbol.asyncDispose]();
       }
     },
   };
@@ -725,6 +764,58 @@ function askOwner(question: Question, opts: AskOptions): Promise<unknown> {
     opts.label,
   );
 }
+
+function toQuestion(raw: unknown): Question {
+  if (raw === null || typeof raw !== "object" || typeof (raw as { kind?: unknown }).kind !== "string") {
+    throw new TypeError("requests.create(question): question must be { kind: 'confirm' | 'text' | 'choice', text, ... }");
+  }
+  const q = raw as { kind: string; text?: unknown; options?: readonly AskOption[] };
+  if (typeof q.text !== "string") {
+    throw new TypeError("requests.create(question): question.text must be a string");
+  }
+  switch (q.kind) {
+    case "confirm":
+      return confirmQuestion(q.text);
+    case "text":
+      return textQuestion(q.text);
+    case "choice":
+      if (!Array.isArray(q.options)) throw new TypeError("requests.create(question): choice requires options");
+      return choiceQuestion(q.text, q.options);
+    default:
+      throw new TypeError(`requests.create(question): unsupported kind "${q.kind}"`);
+  }
+}
+
+globals.requests = {
+  create: (question: unknown, opts: AskOptions = {}): Promise<unknown> =>
+    request(
+      {
+        op: "request-create",
+        question: toQuestion(question),
+        ...(opts.timeout === undefined ? {} : { timeoutMs: durationMs(opts.timeout) }),
+      },
+      opts.label,
+    ),
+  wait: (id: string, opts: AskOptions = {}): Promise<unknown> => {
+    if (typeof id !== "string" || id.trim() === "") {
+      return Promise.reject(new TypeError("requests.wait(id): id must be a non-empty string"));
+    }
+    return request(
+      {
+        op: "request-wait",
+        id,
+        ...(opts.timeout === undefined ? {} : { timeoutMs: durationMs(opts.timeout) }),
+      },
+      opts.label,
+    );
+  },
+  cancel: (id: string, opts: CallOptions & { reason?: string } = {}): Promise<unknown> => {
+    if (typeof id !== "string" || id.trim() === "") {
+      return Promise.reject(new TypeError("requests.cancel(id): id must be a non-empty string"));
+    }
+    return callOf("request.cancel", { id, ...(opts.reason === undefined ? {} : { reason: opts.reason }) }, opts);
+  },
+};
 
 globals.ask = Object.assign((options: AgentOptions, prompt: SessionPrompt) => {
   if (!options || typeof options !== "object" || prompt === undefined) {
@@ -1621,6 +1712,8 @@ if (mode === "describe") {
   globals.wait = stub("wait");
   globals.niwa = stub("niwa");
   globals.ask = stub("ask");
+  globals.sessions = stub("sessions");
+  globals.requests = stub("requests");
   globals.read = stub("read");
   globals.turns = stub("turns");
   try {

@@ -113,6 +113,13 @@ export function answeredBy(output: z.infer<typeof AskOutput>): z.infer<typeof As
   return output;
 }
 
+export const requestCreate = actionRef("request.create", {
+  description:
+    "Create an open request and return { id, status: \"open\" } immediately without blocking, even inside a workflow or handler step. Wait for settlement separately via wait.any({ kind: \"request\", id }), requests.wait(id), or request.get.",
+  input: AskInput,
+  output: AskOpen,
+});
+
 export const requestAsk = actionRef("request.ask", {
   description:
     "Ask a question. As a step of a workflow or of a handler it waits for the answer (the wait survives a restart) and returns the answer with the id of the request. Called directly, from the CLI or MCP, it cannot wait: it creates the request and returns at once {id, status: \"open\"}; poll request.get with that id until its status is no longer open, and read the answer there.",
@@ -211,6 +218,7 @@ export const requestResolve = actionRef("request.resolve", {
   output: z.object({ answered: z.boolean() }),
 });
 
+export const REQUEST_CREATE: ActionName = actionName("request.create");
 export const REQUEST_ASK: ActionName = actionName("request.ask");
 export const REQUEST_ANSWER: ActionName = actionName("request.answer");
 export const REQUEST_CANCEL: ActionName = actionName("request.cancel");

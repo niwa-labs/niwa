@@ -23,7 +23,7 @@ import { fileURLToPath } from "node:url";
 import type { CallerBinding, Plugin } from "@niwa-labs/plugin";
 
 import { ACCESS_ASK, PendingAsks, outcomeOf, requestOf } from "./access-ask.ts";
-import { AskInput, AskOutput, OpenOutput, requestAnswer, requestAsk, requestCancel, requestFind, requestGet, requestList, requestOpen, requestResolve } from "./actions.ts";
+import { AskInput, AskOpen, AskOutput, OpenOutput, requestAnswer, requestAsk, requestCancel, requestCreate, requestFind, requestGet, requestList, requestOpen, requestResolve } from "./actions.ts";
 import { entityOf, itemOf } from "./entity.ts";
 import { holdAnswerCheck, releaseAnswerCheck } from "./question.ts";
 import {
@@ -103,6 +103,63 @@ function createdRecordOf(operation: OperationId): RecordId {
   return recordId(`${operation}/emit/1`);
 }
 
+function createOpenRequest(
+  bind: CallerBinding,
+  store: RequestStore,
+  input: z.infer<typeof AskInput>,
+  ctx: {
+    readonly caller: Caller;
+    readonly operationId: OperationId;
+    readonly db: {
+      transaction<T>(fn: (tx: { client: Parameters<RequestStore["insertCreated"]>[0]; emit<D>(type: RecordType<D>, data: D): { id: RecordId; cause: RecordId | null; seq: import("@niwa-labs/core").Seq } }) => T): T;
+    };
+  },
+): { id: RequestId; seq: import("@niwa-labs/core").Seq } {
+  if (input.answerPolicy === "owner-only" && input.to.kind !== "owner") {
+    throw new Error("An owner-only request must address the owner");
+  }
+  const id = store.issueId(createdRecordOf(ctx.operationId));
+  const from: Address | undefined =
+    ctx.caller.kind === "client" && ctx.caller.principal?.kind === "run"
+      ? { kind: "client", id: ctx.caller.id }
+      : ((ctx.caller.kind === "client" ? undefined : input.from) ?? bind(ctx.caller));
+  if (input.check !== undefined) holdAnswerCheck(id, input.check);
+  const data = {
+    id,
+    to: input.to,
+    ...(input.answerPolicy === undefined ? {} : { answerPolicy: input.answerPolicy }),
+    question: input.question,
+    input: input.input,
+    ...(from === undefined ? {} : { from }),
+    ...(input.deadline === undefined ? {} : { deadline: input.deadline }),
+  };
+  const created = ctx.db.transaction((tx) => {
+    const record = tx.emit(RequestCreated, data);
+    store.insertCreated(tx.client, data, { seedRecordId: record.id, cause: record.cause, seq: record.seq });
+    return record;
+  });
+  return { id, seq: created.seq };
+}
+
+/**
+ * The action that creates an open request and returns `{ id, status: "open" }` immediately
+ * without blocking, even when called from inside a handler or workflow step.
+ */
+export function createWith(
+  bind: CallerBinding,
+  store: RequestStore,
+): Action<z.infer<typeof AskInput>, z.infer<typeof AskOpen>, z.input<typeof AskInput>> {
+  return action(requestCreate, {
+    recovery: "repeat",
+    effect: "record",
+    world: "niwa",
+    async run(input, ctx) {
+      const { id } = createOpenRequest(bind, store, input, ctx);
+      return { id, status: "open" as const };
+    },
+  });
+}
+
 /**
  * The action that asks a question and waits for the answer.
  *
@@ -124,35 +181,8 @@ export function askWith(bind: CallerBinding, store: RequestStore): Action<z.infe
     effect: "record",
     world: "niwa",
     async run(input, ctx) {
-      if (input.answerPolicy === "owner-only" && input.to.kind !== "owner") throw new Error("An owner-only request must address the owner");
-      const id = store.issueId(createdRecordOf(ctx.operationId));
-      // A run asks as itself, whatever the host binds its other callers to: the owner sees who asks.
-      // A client is held to its binding; a handler or the host, in-process, may say who asks.
-      const from: Address | undefined =
-        ctx.caller.kind === "client" && ctx.caller.principal?.kind === "run"
-          ? { kind: "client", id: ctx.caller.id }
-          : ((ctx.caller.kind === "client" ? undefined : input.from) ?? bind(ctx.caller));
-      if (input.check !== undefined) holdAnswerCheck(id, input.check);
-      try {
-        const data = {
-          id,
-          to: input.to,
-          ...(input.answerPolicy === undefined ? {} : { answerPolicy: input.answerPolicy }),
-          question: input.question,
-          input: input.input,
-          ...(from === undefined ? {} : { from }),
-          ...(input.deadline === undefined ? {} : { deadline: input.deadline }),
-        };
-        ctx.db.transaction((tx) => {
-          const record = tx.emit(RequestCreated, data);
-          store.insertCreated(tx.client, data, { seedRecordId: record.id, cause: record.cause, seq: record.seq });
-          return record;
-        });
-        return { id, status: "open" as const };
-      } catch (error) {
-        releaseAnswerCheck(id);
-        throw error;
-      }
+      const { id } = createOpenRequest(bind, store, input, ctx);
+      return { id, status: "open" as const };
     },
   });
 }
@@ -439,6 +469,7 @@ export function requests(opts: RequestsOptions = {}): Plugin {
     const written = requestActions(store, bind, resolvers, expiry);
     api.summarize(() => ({ open: store.countOpen() }));
 
+    api.action(createWith(bind, store));
     api.action(askWith(bind, store));
     api.action(written.answer);
     api.action(written.cancel);
@@ -612,6 +643,7 @@ export {
   REQUEST_ANSWER,
   REQUEST_ASK,
   REQUEST_CANCEL,
+  REQUEST_CREATE,
   REQUEST_FIND,
   REQUEST_GET,
   REQUEST_LIST,
@@ -622,6 +654,7 @@ export {
   requestAnswer,
   requestAsk,
   requestCancel,
+  requestCreate,
   requestFind,
   requestGet,
   requestList,

@@ -192,6 +192,16 @@ export const ScriptRequest = z.discriminatedUnion("op", [
     question: QuestionSchema,
     timeoutMs: z.number().optional(),
   }),
+  z.object({
+    op: z.literal("request-create"),
+    question: QuestionSchema,
+    timeoutMs: z.number().optional(),
+  }),
+  z.object({
+    op: z.literal("request-wait"),
+    id: z.string().min(1),
+    timeoutMs: z.number().optional(),
+  }),
   /** `emit()`: a record the script declares in `emits`, by its short name; the host writes it under `wf.<name>.`. */
   z.object({ op: z.literal("emit"), record: z.string().min(1), data: z.unknown() }),
   z.object({ op: z.literal("read-state"), plugin: z.string().min(1) }),

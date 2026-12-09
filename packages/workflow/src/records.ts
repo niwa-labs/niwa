@@ -295,7 +295,7 @@ export const StepWaitSpec = z.discriminatedUnion("kind", [
     since: z.number().int().nonnegative(),
     wakeAt: z.number().int().optional(),
   }),
-  z.object({ kind: z.literal("request"), requestId: z.string().min(1) }),
+  z.object({ kind: z.literal("request"), requestId: z.string().min(1), wakeAt: z.number().int().optional() }),
   z.object({ kind: z.literal("child_run"), childRun: RunId }),
   z.object({
     kind: z.literal("session_turn"),
