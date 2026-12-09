@@ -6,7 +6,7 @@
  * runtime that runs invocations (invocation.ts, in the journal entry) writes the scope.
  */
 
-import { AsyncLocalStorage } from "node:async_hooks";
+import type { AsyncLocalStorage } from "node:async_hooks";
 
 import { actionName } from "./action.ts";
 import { attemptRecordId } from "./outcome.ts";
@@ -38,10 +38,23 @@ const SUSPEND_SYMBOL = Symbol.for("niwa.core.suspend-signal");
 
 const globals = globalThis as Record<PropertyKey, unknown>;
 
+function createRunningStorage(): AsyncLocalStorage<InvocationScope> | undefined {
+  const existing = globals[RUNNING_SYMBOL] as AsyncLocalStorage<InvocationScope> | undefined;
+  if (existing !== undefined) return existing;
+  const asyncHooks = typeof process !== "undefined" ? process.getBuiltinModule?.("node:async_hooks") : undefined;
+  if (asyncHooks === undefined) return undefined;
+  const created = new asyncHooks.AsyncLocalStorage<InvocationScope>();
+  globals[RUNNING_SYMBOL] = created;
+  return created;
+}
+
 /** The scope of the running invocation, shared across duplicate module instances via `Symbol.for`. */
 export const RUNNING: AsyncLocalStorage<InvocationScope> =
-  (globals[RUNNING_SYMBOL] as AsyncLocalStorage<InvocationScope> | undefined) ??
-  ((globals[RUNNING_SYMBOL] = new AsyncLocalStorage<InvocationScope>()) as AsyncLocalStorage<InvocationScope>);
+  createRunningStorage() ??
+  ({
+    getStore: () => undefined,
+    run: (_store: InvocationScope, fn: (...args: any[]) => any, ...args: any[]) => fn(...args),
+  } as AsyncLocalStorage<InvocationScope>);
 
 /** The invocation that is running right now, or nothing when the code runs outside one. */
 export function currentInvocation(): InvocationScope | undefined {

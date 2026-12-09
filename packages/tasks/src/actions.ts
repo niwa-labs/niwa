@@ -9,11 +9,11 @@
 
 import { z } from "zod";
 
-import { JsonValueSchema, actionRef, getRef, listRef, Address } from "@niwa-labs/core";
-
-import { ResultSchema } from "@niwa-labs/messages/records";
+import { JsonSchemaValue, JsonValueSchema, actionRef, getRef, listRef, Address } from "@niwa-labs/core";
 
 import { TaskContract, TaskId, TaskKind, TaskOutcome } from "./records.ts";
+
+const ResultSchema = JsonSchemaValue;
 
 /** The input of the action that makes a task: the contract without its id, which niwa issues. */
 export const CreateInput = TaskContract.omit({ id: true }).strict();

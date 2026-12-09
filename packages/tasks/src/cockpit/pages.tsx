@@ -1,31 +1,33 @@
 /** The host's tasks, grouped by state, with the contract and outcome of each task. */
 
 import { EntityLink, PageCommands, PageLink, useCall, type PageProps } from "@niwa-labs/cockpit-sdk";
+import type { Address } from "@niwa-labs/core";
 import { CopyValue, DataValue, PageSection, SchemaView, StateRing } from "@niwa-labs/ui-kit";
 import type { z } from "zod";
 
-import { getAction, listAction, type Address, type TaskItem } from "./actions.ts";
+import { taskGet, taskList, type TaskEntity } from "../actions.ts";
+
+type TaskItem = z.output<typeof taskList.output>["items"][number];
 
 const refreshOn = { types: ["task.*"] };
 
-function runIdOfAddress(address: z.infer<typeof Address>): string | undefined {
-  if (address.id === undefined) return undefined;
-  if (address.kind === "run") return address.id;
+function runIdOfAddress(address: Address): string | undefined {
+  if (!("id" in address) || address.id === undefined) return undefined;
   if (address.kind === "client" && address.id.startsWith("run:")) return address.id.slice(4);
   if (/^run-[0-9a-z-]+$/i.test(address.id)) return address.id;
   return undefined;
 }
 
-function TaskAddress({ address }: { address: z.infer<typeof Address> }) {
+function TaskAddress({ address }: { address: Address }) {
   if (address.kind === "owner") return <>Владелец</>;
   const runId = runIdOfAddress(address);
   if (runId !== undefined) return <EntityLink entity={{ kind: "run", id: runId }} short />;
-  if (address.kind === "task" && address.id) return <EntityLink entity={{ kind: "task", id: address.id }} short />;
-  if (address.kind === "session" && address.id) {
+  if (address.kind === "task") return <EntityLink entity={{ kind: "task", id: address.id }} short />;
+  if (address.kind === "session") {
     const label = [address.harness, address.id].filter(Boolean).join(" · ");
     return <EntityLink entity={address.id} label={label} />;
   }
-  return <>{address.id ?? address.kind}</>;
+  return <>{address.id}</>;
 }
 
 function TaskRow({ task }: { task: TaskItem }) {
@@ -62,7 +64,7 @@ function TaskRow({ task }: { task: TaskItem }) {
 }
 
 export function TasksPage() {
-  const tasks = useCall(listAction, {}, { refreshOn });
+  const tasks = useCall(taskList, {}, { refreshOn });
   if (tasks.isPending) return <p role="status">Загружаю задачи…</p>;
   if (tasks.isError) return <p role="alert">Не удалось загрузить задачи.</p>;
   const open = tasks.data.items.filter((task) => task.status === "open").toReversed();
@@ -84,10 +86,10 @@ export function TasksPage() {
 }
 
 export function TaskPage({ params }: PageProps<"/tasks/$taskId">) {
-  const task = useCall(getAction, { id: params.taskId }, { refreshOn });
+  const task = useCall(taskGet, { id: params.taskId }, { refreshOn });
   if (task.isPending) return <p role="status">Загружаю задачу…</p>;
   if (task.isError) return <p role="alert">Не удалось загрузить задачу.</p>;
-  const { data } = task;
+  const data = task.data as unknown as TaskEntity;
   const state = data.status === "open" ? "running" : data.outcome?.status === "failure" ? "failed" : "done";
   const status = state === "running" ? "В работе" : state === "failed" ? "Не выполнена" : "Завершена";
   return (

@@ -1,7 +1,7 @@
 import { runSummary } from "./run-summary.ts";
 import { PageLink, useCall, useViewer, type HomeTileProps } from "@niwa-labs/cockpit-sdk";
 import { useEffect, useMemo } from "react";
-import { runsAction, type RunEntry } from "./actions.ts";
+import { workflowRuns, type RunEntry } from "../actions.ts";
 import { catalogueEvents } from "./catalogue-actions.ts";
 import { CopyValue } from "@niwa-labs/ui-kit";
 import { IsolationMark } from "./isolation-mark.tsx";
@@ -20,7 +20,7 @@ function bucket(run: RunEntry) {
   return /^(sleep |wait )/.test(run.waiting ?? "") ? "waiting" : "running";
 }
 function useRuns() {
-  return useCall(runsAction, {}, { refreshOn: catalogueEvents });
+  return useCall(workflowRuns, {}, { refreshOn: catalogueEvents });
 }
 
 export function RunSummary({ project }: HomeTileProps) {

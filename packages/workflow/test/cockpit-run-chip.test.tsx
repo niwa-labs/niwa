@@ -11,7 +11,7 @@ import {
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { runsAction, type RunEntry } from "../src/cockpit/actions.ts";
+import { workflowRuns, type RunEntry } from "../src/actions.ts";
 import workflowCockpit from "../src/cockpit/index.tsx";
 import { runEntryCaption, runEntryRailStations, runEntryWorkState } from "../src/cockpit/run-chip.tsx";
 import { runSummary } from "../src/cockpit/run-summary.ts";
@@ -61,11 +61,11 @@ describe("workflow run chip mapping", () => {
 
   test("EntityLink renders the live mini workflow rail when the run is cached and falls back to IdChip otherwise", async () => {
     const queries = new QueryClient();
-    queries.setQueryData(callKey(runsAction, {}), { entries: [runningEntry] });
+    queries.setQueryData(callKey(workflowRuns, {}), { entries: [runningEntry] });
     const host = httpHostClient();
     const services = {
       host,
-      viewer: createViewer({ id: "owner", owner: true, actions: [runsAction.name] }),
+      viewer: createViewer({ id: "owner", owner: true, actions: [workflowRuns.name] }),
       records: createRecordStream(host),
     };
     const { registry } = await loadPlugins(

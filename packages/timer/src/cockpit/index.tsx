@@ -1,27 +1,10 @@
 import { definePlugin, EntityLink, PageLink, recordList, useCall, useProjection } from "@niwa-labs/cockpit-sdk";
 import { Badge, PageSection } from "@niwa-labs/ui-kit";
-import { z } from "zod";
 
-const schedule = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("every"), ms: z.number() }),
-  z.object({ kind: z.literal("at"), at: z.number() }),
-  z.object({ kind: z.literal("daily"), time: z.string() }),
-]);
-const timer = z.object({
-  name: z.string(),
-  description: z.string(),
-  schedule,
-  nextDue: z.number().nullable(),
-});
-type Timer = z.infer<typeof timer>;
-const list = {
-  name: "timer.list",
-  input: z.object({}),
-  output: z.object({ sleeps: z.array(z.string()), timers: z.array(timer) }),
-};
+import { TimerFired, timerList, type TimerEntity } from "../records.ts";
+
 const refreshOn = { types: ["timer.*"] };
 const recent = recordList({ types: ["timer.fired", "timer.slept"] }, 30);
-const firing = z.object({ timer: z.string(), due: z.number() });
 const dateTime = new Intl.DateTimeFormat("ru", { dateStyle: "medium", timeStyle: "medium" });
 const durationFormats = {
   hour: new Intl.NumberFormat("ru", { style: "unit", unit: "hour", unitDisplay: "long" }),
@@ -45,7 +28,7 @@ function Interval({ value }: { value: number }) {
   return <>Интервал · {parts.join(" ")}</>;
 }
 
-function Schedule({ value }: { value: Timer["schedule"] }) {
+function Schedule({ value }: { value: TimerEntity["schedule"] }) {
   switch (value.kind) {
     case "daily": return <>Ежедневно в {value.time} по времени хоста</>;
     case "every": return <Interval value={value.ms} />;
@@ -53,16 +36,16 @@ function Schedule({ value }: { value: Timer["schedule"] }) {
   }
 }
 
-function nameOf(entry: Timer): string {
+function nameOf(entry: TimerEntity): string {
   const automatic = /^(?:every \d+(?:\.\d+)?ms|daily \d\d:\d\d(?::\d\d)?|at \d{4}-\d\d-\d\dT[^\s]+)$/;
   return automatic.test(entry.description) ? entry.name : entry.description;
 }
 
-function pending(timers: Timer[]): Timer[] {
+function pending(timers: TimerEntity[]): TimerEntity[] {
   return timers.filter((item) => item.nextDue !== null).sort((a, b) => (a.nextDue ?? Infinity) - (b.nextDue ?? Infinity));
 }
 
-function TimerRows({ rows }: { rows: Timer[] }) {
+function TimerRows({ rows }: { rows: TimerEntity[] }) {
   return (
     <ul className="divide-y">
       {rows.map((entry) => (
@@ -102,7 +85,7 @@ function WaitingSteps({ sleeps }: { sleeps: string[] }) {
 }
 
 function TimerTile() {
-  const timers = useCall(list, {}, { refreshOn });
+  const timers = useCall(timerList, {}, { refreshOn });
   const upcoming = timers.data ? pending(timers.data.timers) : [];
   return (
     <PageSection title="Таймеры">
@@ -118,12 +101,12 @@ function TimerTile() {
 }
 
 function Timers() {
-  const timers = useCall(list, {}, { refreshOn });
+  const timers = useCall(timerList, {}, { refreshOn });
   const events = useProjection(recent);
   const upcoming = timers.data ? pending(timers.data.timers) : [];
   const next = upcoming[0];
   const finished = timers.data?.timers.filter((entry) => entry.nextDue === null) ?? [];
-  const names = new Map(timers.data?.timers.map((entry) => [entry.name, nameOf(entry)]));
+  const names = new Map<string, string>(timers.data?.timers.map((entry) => [entry.name, nameOf(entry)]));
   return (
     <>
       <PageSection title="Расписание">
@@ -149,7 +132,7 @@ function Timers() {
         {events.length === 0 ? <p>Срабатываний и пробуждений пока нет.</p> : (
           <ul className="divide-y">
             {events.toReversed().map((record) => {
-              const parsed = firing.safeParse(record.data);
+              const parsed = TimerFired.schema.safeParse(record.data);
               const fired = record.type === "timer.fired";
               const title = fired && parsed.success
                 ? names.get(parsed.data.timer) ?? parsed.data.timer
@@ -175,7 +158,7 @@ function Timers() {
 export default definePlugin({
   id: "timers",
   setup(ctx) {
-    if (!ctx.viewer.can(list)) return;
+    if (!ctx.viewer.can(timerList)) return;
     ctx.pages.add({ path: "/timers", title: "Таймеры", nav: { order: 37 }, commandHeading: true, component: Timers });
     ctx.slots.register("home.tile", { key: "timers", order: 30, component: TimerTile });
   },

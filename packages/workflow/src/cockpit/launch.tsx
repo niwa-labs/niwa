@@ -7,10 +7,12 @@ import {
   useCall,
   useNavigate,
   useViewer,
+  type ActionRefLike,
   type PageProps,
 } from "@niwa-labs/cockpit-sdk";
 import { useState, type FormEvent } from "react";
-import { inspectAction as catalogueRunArgs } from "./actions.ts";
+import type { z } from "zod";
+import { workflowInspect as catalogueRunArgs, type WorkflowInspection, type WorkflowVersionEntry } from "../actions.ts";
 import { catalogue, catalogueEvents } from "./catalogue-actions.ts";
 
 const FILE_ARGS: FormSchema = {
@@ -29,15 +31,18 @@ export function LaunchPage({ search }: PageProps) {
     { id },
     { enabled: !!id && viewer.can(catalogue.get), refreshOn: catalogueEvents },
   );
-  const start = useAction(catalogue.start);
-  const latest = entity.data?.versions.filter((v) => !v.candidate && !v.superseded).at(-1);
+  const start = useAction(
+    catalogue.start as ActionRefLike<unknown, { run: string }, z.input<typeof catalogue.start.input>>,
+  );
+  const versions = (entity.data as unknown as { versions: z.infer<typeof WorkflowVersionEntry>[] } | undefined)?.versions;
+  const latest = versions?.filter((v) => !v.candidate && !v.superseded).at(-1);
   const fields = latest?.input as FormSchema | undefined;
   const original = useCall(
     catalogueRunArgs,
     { run: search.run ?? "" },
     { enabled: !!search.run && viewer.can(catalogueRunArgs) },
   );
-  const previous = original.data?.origin;
+  const previous = (original.data as unknown as WorkflowInspection | undefined)?.origin;
   const args = previous?.args;
   const showArguments = !!fields || !id || args !== undefined;
   const schema = fields ?? FILE_ARGS;
@@ -59,7 +64,7 @@ export function LaunchPage({ search }: PageProps) {
           ...(label ? { label } : {}),
           ...(directory ? { directory } : {}),
         },
-        { onSuccess: (result) => navigate("/runs/" + encodeURIComponent(result.run)) },
+        { onSuccess: (result: { run: string }) => navigate("/runs/" + encodeURIComponent(result.run)) },
       );
     } catch (error) {
       setError(error instanceof Error ? error.message : "Проверьте аргументы запуска.");

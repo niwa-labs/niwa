@@ -1,13 +1,16 @@
 /** What a form of a question turns into: the answer the host takes, or the reason it cannot be sent yet. */
 
-import type { Answer, Question } from "./actions.ts";
+import type { AnswerSchema, JsonValue, Question, QuestionInput } from "@niwa-labs/core";
+import type { z } from "zod";
+
+type AnswerInput = z.input<typeof AnswerSchema>;
 
 /** What the person has filled in so far. */
 export type Filled = { picked: readonly string[]; text: string; form?: unknown };
 
 export const EMPTY: Filled = { picked: [], text: "" };
 
-export type Built = { answer: Answer } | { problem: string };
+export type Built = { answer: AnswerInput } | { problem: string };
 
 const ADDRESS_LABELS: Record<string, string> = {
   owner: "Владелец", agent: "Агент", session: "Сессия", task: "Задача", client: "Клиент", strategy: "Стратегия",
@@ -20,7 +23,7 @@ export function addressText(address: { kind: string; id?: string | undefined; ha
 }
 
 /** The answer a question takes from what was filled in; a problem says what is missing or wrong. */
-export function answerOf(question: Question, filled: Filled): Built {
+export function answerOf(question: Question | QuestionInput, filled: Filled): Built {
   // A question that takes "other" has two ways to answer: pick from its options, or write one of your own.
   // Both at once is not an answer, and the text is never dropped in silence.
   if ("allowOther" in question && question.allowOther === true && filled.text.trim() !== "") {
@@ -40,7 +43,7 @@ export function answerOf(question: Question, filled: Filled): Built {
     case "text":
       return filled.text.trim() === "" ? { problem: "Напишите ответ." } : { answer: { text: filled.text } };
     case "form":
-      return filled.form === undefined ? { problem: "Заполните форму." } : { answer: { form: filled.form } };
+      return filled.form === undefined ? { problem: "Заполните форму." } : { answer: { form: filled.form as JsonValue } };
   }
 }
 

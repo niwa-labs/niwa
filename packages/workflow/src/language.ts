@@ -24,6 +24,9 @@ import type { SessionBoxInput } from "@niwa-labs/sandbox";
 import { TurnEffectsSchema } from "@niwa-labs/sessions/records";
 import type { Duration, ScriptRetryEffect } from "@niwa-labs/script";
 
+import { ScopeClosing, ScopeOutcome } from "./contracts.ts";
+export { ScopeClosing, ScopeOutcome, WorkflowPhase, WorkflowPhases } from "./contracts.ts";
+
 /**
  * The prefix of a line of the protocol between the child and the parent.
  *
@@ -79,23 +82,6 @@ export function agentActionName(harness: string | undefined): ActionName {
   return base as ActionName;
 }
 
-/** A phase a script declares in `workflow({ phases })`: a title, and a line of what is done in it. */
-export const WorkflowPhase = z.strictObject({
-  title: z.string().regex(/\S/, "a phase has a title"),
-  detail: z.string().min(1).optional(),
-});
-export type WorkflowPhase = z.infer<typeof WorkflowPhase>;
-
-/** The phases of a script, in the order they come: `phase(title)` names one by its title, so no two share one. */
-export const WorkflowPhases = z.array(WorkflowPhase).superRefine((phases, ctx) => {
-  const seen = new Set<string>();
-  for (const [index, phase] of phases.entries()) {
-    if (seen.has(phase.title)) ctx.addIssue({ code: "custom", path: [index, "title"], message: `the phase "${phase.title}" is declared twice` });
-    seen.add(phase.title);
-  }
-});
-export type WorkflowPhases = z.infer<typeof WorkflowPhases>;
-
 /** The prefix of the record types a script may emit: its own. */
 export const SCRIPT_TYPES = "wf.";
 
@@ -119,14 +105,6 @@ export function durationMs(value: Duration): number {
   }
   return Math.round(Number(amount) * (UNITS[unit] ?? 1));
 }
-
-/** How a branch of a group ended. */
-export const ScopeOutcome = z.enum(["done", "failed", "cancelled"]);
-export type ScopeOutcome = z.infer<typeof ScopeOutcome>;
-
-/** How a group closed: its block returned, threw, or ran out of time. */
-export const ScopeClosing = z.enum(["done", "failed", "deadline"]);
-export type ScopeClosing = z.infer<typeof ScopeClosing>;
 
 /** The fields of an `ask()` request: every other key of it is an options block. */
 export const AgentRequestFields = z.object({

@@ -1,11 +1,12 @@
 import { readFields, SchemaFields, useAction, useViewer, type FormSchema } from "@niwa-labs/cockpit-sdk";
+import type { JsonValue, QuestionOption } from "@niwa-labs/core";
 import { Button, cn } from "@niwa-labs/ui-kit";
 import { useState } from "react";
 
-import { answerAction, overrideAction, type OpenRequest, type Option } from "./actions.ts";
+import { requestAnswer, requestResolve, type OpenRequest } from "../actions.ts";
 import { answerOf, EMPTY, type Built, type Filled } from "./answers.ts";
 
-function OptionButton({ option, selected, onPick }: { option: Option; selected: boolean; onPick: () => void }) {
+function OptionButton({ option, selected, onPick }: { option: QuestionOption; selected: boolean; onPick: () => void }) {
   return (
     <button
       type="button"
@@ -22,14 +23,14 @@ function OptionButton({ option, selected, onPick }: { option: Option; selected: 
   );
 }
 
-export function AnswerForm({ request, onSent }: { request: OpenRequest; onSent: () => void }) {
+export function AnswerForm({ request, onSent }: { request: Pick<OpenRequest, "id" | "to" | "answerPolicy" | "input">; onSent: () => void }) {
   const question = request.input;
   const viewer = useViewer();
   const overriding = viewer.owner && request.to.kind !== "owner" && request.answerPolicy !== "owner-only";
-  const answer = useAction(answerAction);
-  const override = useAction(overrideAction);
+  const answer = useAction(requestAnswer);
+  const override = useAction(requestResolve);
   const send = overriding ? override : answer;
-  const allowed = viewer.can(overriding ? overrideAction : answerAction);
+  const allowed = viewer.can(overriding ? requestResolve : requestAnswer);
   const [filled, setFilled] = useState<Filled>(EMPTY);
   const [problem, setProblem] = useState<string>();
 
@@ -62,7 +63,7 @@ export function AnswerForm({ request, onSent }: { request: OpenRequest; onSent: 
         try {
           const value = schema === undefined
             ? filled
-            : { ...filled, form: readFields(schema, new FormData(event.currentTarget)) };
+            : { ...filled, form: readFields(schema, new FormData(event.currentTarget)) as JsonValue };
           submit(answerOf(question, value));
         } catch (error) {
           setProblem(error instanceof Error ? error.message : "Проверьте заполненные поля.");

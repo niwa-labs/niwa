@@ -7,7 +7,7 @@
  * schedule, and the write time is when the host got to it.
  */
 
-import { actionRef, queryOf, record } from "@niwa-labs/core";
+import { EntityDescription, actionRef, idSchema, queryOf, record } from "@niwa-labs/core";
 import type { TypeQuery } from "@niwa-labs/core";
 import { z } from "zod";
 
@@ -147,3 +147,41 @@ export function clockOf(at: number, now: number = Date.now()): string {
   const day = String(date.getDate()).padStart(2, "0");
   return `${month}-${day} ${time}`;
 }
+
+/** How a timer says when it fires. */
+export const TimerSchedule = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("every"), ms: z.number() }),
+  z.object({ kind: z.literal("at"), at: z.number() }),
+  z.object({ kind: z.literal("daily"), time: z.string() }),
+]);
+export type TimerSchedule = z.infer<typeof TimerSchedule>;
+
+/** One timer as `timer.list` and `timer.get` show it. */
+export const TimerEntity = z.object({
+  /** The author's name for the timer: what the firings carry and what `timer.get` takes. */
+  name: TimerId,
+  description: EntityDescription,
+  schedule: TimerSchedule,
+  /** What the timer does with the dues missed while the host was down. */
+  missed: z.enum(["once", "skip"]),
+  /** The next moment the timer is due, in milliseconds since the epoch; null when it is done. */
+  nextDue: z.number().nullable(),
+  /** The firing with the latest due, null when the timer has not fired. */
+  lastFiring: idSchema("firing").nullable(),
+});
+export type TimerEntity = z.infer<typeof TimerEntity>;
+
+/** What `timer.list` shows: the pending sleeps, one line each, and the timers. */
+export const timerList = actionRef("timer.list", {
+  description:
+    "The pending sleeps and the timers. A sleep is one line: the moment it ends, the run or invocation that asked and its label. A timer is its name, description, schedule, next due and the id of its last firing; take a name from here to get one.",
+  input: z.object({}),
+  output: z.object({ sleeps: z.array(z.string()), timers: z.array(TimerEntity) }),
+});
+
+/** One timer by its name. */
+export const timerGet = actionRef("timer.get", {
+  description: "Get one timer by its name: its description, schedule, next due and the id of its last firing.",
+  input: z.object({ name: z.string().min(1) }),
+  output: TimerEntity,
+});

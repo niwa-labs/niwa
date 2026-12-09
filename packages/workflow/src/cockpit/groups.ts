@@ -1,6 +1,6 @@
 /** Runs grouped in blocks by the directory they were started for: one block per project. */
 
-import type { RunEntry } from "./actions.ts";
+import type { RunEntry } from "../actions.ts";
 
 export type RunGroup = {
   /** The directory, or undefined for the runs that were started with none. */

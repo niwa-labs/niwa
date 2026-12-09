@@ -21,23 +21,20 @@ import { ArtifactRefSchema, EntityDescription, JsonSchemaValue, JsonValueSchema,
 import { Subscription } from "@niwa-labs/script";
 import { z } from "zod";
 
-import { ScopeClosing, ScopeOutcome, WorkflowPhases } from "./language.ts";
+import {
+  ContractHash,
+  InstallationId,
+  Issue,
+  RunId,
+  RunOutcome,
+  ScopeClosing,
+  ScopeOutcome,
+  WorkflowId,
+  WorkflowPhases,
+  WorkflowVersion,
+} from "./contracts.ts";
 
-/** The id of a run: `run-3fa9c2`, issued by niwa. */
-export const RunId = idSchema("run");
-export type RunId = z.infer<typeof RunId>;
-
-/** The id of a registered workflow: `wf-a3f9c2`, issued at its first registration. */
-export const WorkflowId = idSchema("workflow");
-export type WorkflowId = z.infer<typeof WorkflowId>;
-
-/** The id of an installation: `sub-3fa9c2`, issued when the script is installed. */
-export const InstallationId = idSchema("subscription");
-export type InstallationId = z.infer<typeof InstallationId>;
-
-/** A version of a workflow: the sha256 of its source closure, the entry file and the local files it imports. */
-export const WorkflowVersion = z.string().regex(/^[0-9a-f]{64}$/, "a version is a sha256 in hex").brand<"WorkflowVersion">();
-export type WorkflowVersion = z.infer<typeof WorkflowVersion>;
+export { ContractHash, InstallationId, Issue, RunId, RunOutcome, WorkflowId, WorkflowVersion } from "./contracts.ts";
 
 /** Where a run came from, when it is more than a file: the workflow and the version it runs, the installation that started it, the directory it was started for. */
 const RunOrigin = {
@@ -68,14 +65,6 @@ const RunOrigin = {
 };
 
 export { JsonSchemaValue };
-
-/** The hash of the contract of a script: its input and output schemas, as the host reads them. */
-export const ContractHash = z.string().regex(/^[0-9a-f]{64}$/, "a contract hash is a sha256 in hex").brand<"ContractHash">();
-export type ContractHash = z.infer<typeof ContractHash>;
-
-/** A field of a value that did not pass a schema. */
-export const Issue = z.object({ path: z.string(), message: z.string() });
-export type Issue = z.infer<typeof Issue>;
 
 /** The run started: a script, and the arguments it was given. */
 export const RunStarted = record(
@@ -206,20 +195,6 @@ export const RunHoldRequested = record(
 
 /** Release only the specified request, so a duplicate cannot release a later pause. */
 export const RunContinued = record("workflow.run.continued", z.object({ run: RunId, pause: z.string() }));
-
-/** How a run ended: with the result the script returned, with an error, by a cancel, or superseded by a revision. */
-export const RunOutcome = z.discriminatedUnion("status", [
-  /** The script returned, and what it returned passes its `output`. */
-  z.object({ status: z.literal("done"), result: z.json() }),
-  /** The run ended with no result of the script: what it returned does not pass its `output`. */
-  z.object({
-    status: z.literal("failed"),
-    error: z.object({ code: z.literal("output-invalid"), message: z.string(), issues: z.array(Issue) }),
-  }),
-  z.object({ status: z.literal("cancelled") }),
-  z.object({ status: z.literal("superseded"), by: RunId }),
-]);
-export type RunOutcome = z.infer<typeof RunOutcome>;
 
 /** The run finished: how it ended. */
 export const RunFinished = record(

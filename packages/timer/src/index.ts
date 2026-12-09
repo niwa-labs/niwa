@@ -75,7 +75,7 @@ import { COCKPIT_MODULE, TIMER_OFFER, plugin, trigger } from "@niwa-labs/plugin"
 import type { MissedRule, Plugin, PluginDb, PluginMigration, ServiceContext, TimerDef, TimerOffer, Trigger } from "@niwa-labs/plugin";
 import { z } from "zod";
 
-import { SleepRequested, TimerFired, TimerId, TimerSlept, clockOf, readSleepKey, sleepKey, timerFiredQuery, timerId, timerSleepRequest } from "./records.ts";
+import { SleepRequested, TimerEntity, TimerFired, TimerId, TimerSchedule, TimerSlept, clockOf, readSleepKey, sleepKey, timerFiredQuery, timerGet, timerId, timerList, timerSleepRequest } from "./records.ts";
 import type {
   SleepKey,
   SleepRequestedData,
@@ -83,7 +83,7 @@ import type {
   TimerSleptData,
 } from "./records.ts";
 
-export { SleepRequested, TimerFired, TimerId, TimerSlept, clockOf, readSleepKey, sleepKey, timerFiredQuery, timerId, timerSleepRequest } from "./records.ts";
+export { SleepRequested, TimerEntity, TimerFired, TimerId, TimerSchedule, TimerSlept, clockOf, readSleepKey, sleepKey, timerFiredQuery, timerGet, timerId, timerList, timerSleepRequest } from "./records.ts";
 export type {
   SleepKey,
   SleepRequestedData,
@@ -725,44 +725,6 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
     });
   }, { version: "1" });
 }
-
-/** How a timer says when it fires. */
-const TimerSchedule = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("every"), ms: z.number() }),
-  z.object({ kind: z.literal("at"), at: z.number() }),
-  z.object({ kind: z.literal("daily"), time: z.string() }),
-]);
-type TimerSchedule = z.infer<typeof TimerSchedule>;
-
-/** One timer as `timer.list` and `timer.get` show it. */
-export const TimerEntity = z.object({
-  /** The author's name for the timer: what the firings carry and what `timer.get` takes. */
-  name: TimerId,
-  description: EntityDescription,
-  schedule: TimerSchedule,
-  /** What the timer does with the dues missed while the host was down. */
-  missed: z.enum(["once", "skip"]),
-  /** The next moment the timer is due, in milliseconds since the epoch; null when it is done. */
-  nextDue: z.number().nullable(),
-  /** The firing with the latest due, null when the timer has not fired. */
-  lastFiring: idSchema("firing").nullable(),
-});
-export type TimerEntity = z.infer<typeof TimerEntity>;
-
-/** What `timer.list` shows: the pending sleeps, one line each, and the timers. */
-export const timerList = actionRef("timer.list", {
-  description:
-    "The pending sleeps and the timers. A sleep is one line: the moment it ends, the run or invocation that asked and its label. A timer is its name, description, schedule, next due and the id of its last firing; take a name from here to get one.",
-  input: z.object({}),
-  output: z.object({ sleeps: z.array(z.string()), timers: z.array(TimerEntity) }),
-});
-
-/** One timer by its name. */
-export const timerGet = actionRef("timer.get", {
-  description: "Get one timer by its name: its description, schedule, next due and the id of its last firing.",
-  input: z.object({ name: z.string().min(1) }),
-  output: TimerEntity,
-});
 
 /** The schedule of a timer, as data. */
 function scheduleOf(def: TimerDef): TimerSchedule {

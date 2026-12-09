@@ -2,7 +2,7 @@ import { FileRef, CopyValue } from "@niwa-labs/ui-kit";
 import { useCall } from "@niwa-labs/cockpit-sdk";
 import { formatDuration, PageSection } from "@niwa-labs/ui-kit";
 import { useState } from "react";
-import type { Measures } from "../stats.ts";
+import type { Measures } from "../contracts.ts";
 import { catalogue, catalogueEvents } from "./catalogue-actions.ts";
 import { formatCostUsd, formatTokens, formatUsageCompact, formatUsageDetail } from "./usage.ts";
 

@@ -2,7 +2,7 @@
 
 import { expect, test } from "bun:test";
 
-import type { RunEntry } from "../src/cockpit/actions.ts";
+import type { RunEntry } from "../src/actions.ts";
 import { directoryName, groupByDirectory } from "../src/cockpit/groups.ts";
 
 function entry(run: string, requestedAt: string, directory?: string): RunEntry {

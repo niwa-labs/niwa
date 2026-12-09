@@ -1,53 +1,20 @@
 import { definePlugin, EntityLink, PageCommands, PageLink, useCall, type PageProps } from "@niwa-labs/cockpit-sdk";
+import type { Address } from "@niwa-labs/core";
 import { Badge, CopyValue, DataValue, PageSection, SchemaView } from "@niwa-labs/ui-kit";
 import { useState } from "react";
-import { z } from "zod";
+import type { z } from "zod";
 
+import { MessageKind, messageGetRef, messageListRef } from "../actions.ts";
+import type { Message as MessageRecord } from "../envelope.ts";
 import { resultValue } from "../text.ts";
 
-const kind = z.enum(["assignment", "update", "question", "answer", "result", "failure"]);
-const labels: Record<z.infer<typeof kind>, string> = {
+const labels: Record<z.infer<typeof MessageKind>, string> = {
   assignment: "Поручение",
   update: "Сообщение",
   question: "Вопрос",
   answer: "Ответ",
   result: "Результат",
   failure: "Ошибка",
-};
-const address = z.object({ kind: z.string(), id: z.string().optional(), harness: z.string().optional() });
-type Address = z.infer<typeof address>;
-const list = {
-  name: "message.list",
-  input: z.object({}),
-  output: z.object({
-    items: z.array(z.object({
-      id: z.string(),
-      description: z.string(),
-      from: address,
-      to: address,
-      kind,
-      task: z.string().optional(),
-    })),
-  }),
-};
-const get = {
-  name: "message.get",
-  input: z.object({ id: z.string() }),
-  output: z.object({
-    id: z.string(),
-    from: address,
-    to: address,
-    body: z.object({
-      type: kind,
-      text: z.string(),
-      kind: z.string().optional(),
-      question: z.string().optional(),
-      reason: z.string().optional(),
-      result: z.unknown().optional(),
-      data: z.unknown().optional(),
-    }),
-    task: z.string().optional(),
-  }),
 };
 const refreshOn = { types: ["message.*"] };
 
@@ -64,7 +31,7 @@ function Participant({ value }: { value: Address }) {
 }
 
 function Messages() {
-  const inbox = useCall(list, {}, { refreshOn });
+  const inbox = useCall(messageListRef, {}, { refreshOn });
   const [filter, setFilter] = useState("");
   const query = filter.trim().toLowerCase();
   const rows = inbox.data?.items.toReversed().filter((message) =>
@@ -115,10 +82,10 @@ function Messages() {
 }
 
 function Message({ params }: PageProps<"/messages/$id">) {
-  const message = useCall(get, { id: params.id }, { refreshOn });
+  const message = useCall(messageGetRef, { id: params.id }, { refreshOn });
   if (message.isPending) return <p role="status">Загружаю сообщение…</p>;
   if (message.isError) return <p role="alert">Не удалось загрузить сообщение.</p>;
-  const { data } = message;
+  const data = message.data as unknown as MessageRecord;
   const { body } = data;
   const result = body.type === "result" ? resultValue(body.text) : undefined;
   const largeResult = body.type === "result" && body.text.startsWith("The result is ") &&
@@ -126,6 +93,7 @@ function Message({ params }: PageProps<"/messages/$id">) {
   const attachment = body.type === "result" && (
     body.data === body.text || (result !== undefined && JSON.stringify(body.data) === JSON.stringify(result))
   ) ? undefined : body.data;
+  const question = "question" in body ? body.question : undefined;
   return (
     <article className="desk-page">
       <header className="min-w-0 flex flex-col gap-2">
@@ -137,7 +105,7 @@ function Message({ params }: PageProps<"/messages/$id">) {
           <PageCommands commands={[{ action: "message.send", label: "Ответить", preset: {
             to: data.from,
             ...(data.task && { task: data.task }),
-            body: { type: "answer", ...(body.question && { question: body.question }) },
+            body: { type: "answer", ...(question && { question }) },
           } }]} />
         )}
       </header>
@@ -151,11 +119,11 @@ function Message({ params }: PageProps<"/messages/$id">) {
           <div><dt>Отправитель</dt><dd><Participant value={data.from} /></dd></div>
           <div><dt>Получатель</dt><dd><Participant value={data.to} /></dd></div>
           {data.task && <div><dt>Задача</dt><dd><EntityLink entity={{ kind: "task", id: data.task }} /></dd></div>}
-          {body.kind && <div><dt>Вид работы</dt><dd>{body.kind}</dd></div>}
-          {body.reason && body.reason !== body.text && <div><dt>Причина</dt><dd><DataValue value={body.reason} /></dd></div>}
+          {"kind" in body && body.kind && <div><dt>Вид работы</dt><dd>{body.kind}</dd></div>}
+          {"reason" in body && body.reason && body.reason !== body.text && <div><dt>Причина</dt><dd><DataValue value={body.reason} /></dd></div>}
         </dl>
       </PageSection>
-      {body.result !== undefined && <PageSection title="Ожидаемый результат"><SchemaView schema={body.result} /></PageSection>}
+      {"result" in body && body.result !== undefined && <PageSection title="Ожидаемый результат"><SchemaView schema={body.result} /></PageSection>}
       {attachment !== undefined && <PageSection title="Приложение"><DataValue value={attachment} /></PageSection>}
     </article>
   );

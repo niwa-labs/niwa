@@ -11,6 +11,20 @@ import { z } from "zod";
 import { EntityDescription, IdText, JsonValueSchema, actionRef, getRef, listRef } from "@niwa-labs/core";
 
 import {
+  Measures,
+  RunEntry,
+  RunState,
+  RunStatus,
+  StatsInput,
+  StatsOutput,
+  StatsSubject,
+  VersionStats,
+  WorkflowInspection,
+  WorkflowPhases,
+  WorkflowStep,
+} from "./contracts.ts";
+import type { UsageTotals } from "./contracts.ts";
+import {
   Builtin,
   CheckProblem,
   ContractHash,
@@ -24,9 +38,20 @@ import {
   WorkflowId,
   WorkflowVersion,
 } from "./records.ts";
-import { WorkflowPhases } from "./language.ts";
-import { RunEntry, RunState, RunStatus } from "./status.ts";
-import { WorkflowInspection } from "./inspect.ts";
+
+export {
+  Measures,
+  RunEntry,
+  RunState,
+  RunStatus,
+  StatsInput,
+  StatsOutput,
+  StatsSubject,
+  VersionStats,
+  WorkflowInspection,
+  WorkflowStep,
+} from "./contracts.ts";
+export type { UsageTotals };
 
 /** An absolute path: a POSIX root, or a drive letter and a separator. */
 const ABSOLUTE_PATH = /^(\/|[A-Za-z]:[\\/])/;
@@ -416,4 +441,11 @@ export const workflowGet = getRef("workflow.get", {
     /** The built-in it is, and the plugin that ships it. */
     builtin: Builtin.optional(),
   }),
+});
+
+export const workflowStats = actionRef("workflow.stats", {
+  description:
+    "How the workflows did, from the journal: runs, outcomes (done, failed, cancelled, paused, running), durations, the time split between agents, humans (questions, permissions), timers and the rest, failures by phase, agent calls by harness and model, and the clean rate (done with no human input). Without id every workflow; with id one workflow version by version (a version is the hash of its code), or the two versions `compare` names. `since` keeps the runs asked for from then on.",
+  input: StatsInput,
+  output: StatsOutput,
 });

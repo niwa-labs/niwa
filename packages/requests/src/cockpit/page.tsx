@@ -1,13 +1,21 @@
 /** Open requests and paused work waiting for a decision. */
 
 import { EntityLink, useAction, useCall, useViewer } from "@niwa-labs/cockpit-sdk";
+import { RESOLVE_ACTION, type Question } from "@niwa-labs/core";
 import { Badge, Button, DataValue, fieldLabel, PageSection, stepPause, StepPauseLabel } from "@niwa-labs/ui-kit";
 import { useQueryClient } from "@tanstack/react-query";
+import { z } from "zod";
 
+import { requestOpen, type OpenPaused, type OpenRequest } from "../actions.ts";
 import { AnswerForm } from "./answer-form.tsx";
-import { openAction, resolveAction, type OpenPaused, type OpenRequest, type Question } from "./actions.ts";
 import { addressText, subjectLines } from "./answers.ts";
 import { RequestHistory } from "./history.tsx";
+
+const resolveAction = {
+  name: RESOLVE_ACTION,
+  input: z.object({ invocation: z.string(), choice: z.string() }),
+  output: z.unknown(),
+} as const;
 
 const QUESTION_LABELS: Record<Question["kind"], string> = {
   choice: "Выбор варианта",
@@ -104,12 +112,13 @@ export function RequestsTile() { return <RequestsPage home />; }
 
 export function RequestsPage({ home = false }: { home?: boolean } = {}) {
   const queryClient = useQueryClient();
-  const open = useCall(openAction, {}, { refreshOn: { types: ["request.*", "niwa.invocation.state"] } });
+  const open = useCall(requestOpen, {}, { refreshOn: { types: ["request.*", "niwa.invocation.state"] } });
   const reread = (): void => void queryClient.invalidateQueries({ queryKey: ["niwa", "call"] });
-  const questions = open.data?.requests.filter((entry): entry is OpenRequest =>
+  const entries = open.data?.requests as unknown as Array<OpenRequest | OpenPaused> | undefined;
+  const questions = entries?.filter((entry): entry is OpenRequest =>
     "input" in entry && (!home || entry.to.kind === "owner"),
   ) ?? [];
-  const paused = open.data?.requests.filter((entry): entry is OpenPaused => "invocation" in entry) ?? [];
+  const paused = entries?.filter((entry): entry is OpenPaused => "invocation" in entry) ?? [];
   if (home && open.data && questions.length + paused.length === 0) return null;
   return (
     <>

@@ -1,5 +1,5 @@
 import { stepPause } from "@niwa-labs/ui-kit";
-import type { RunEntry } from "./actions.ts";
+import type { RunEntry } from "../actions.ts";
 
 /** The CLI's "about" text can contain truncated serialised output. Full results belong to the run detail. */
 export function runSummary(entry: RunEntry): string {

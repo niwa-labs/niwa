@@ -2,7 +2,7 @@ import { DataValue } from "@niwa-labs/ui-kit";
 import { PageLink, useAction, useCall, useNavigate, useViewer } from "@niwa-labs/cockpit-sdk";
 import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
-import { cancelAction, inspectAction, type RunEntry } from "./actions.ts";
+import { workflowCancel, workflowInspect, type RunEntry, type WorkflowInspection } from "../actions.ts";
 import { catalogue, catalogueEvents, workflowPath } from "./catalogue-actions.ts";
 
 type Props = { run: string; state: RunEntry["state"]; workflow?: string | undefined; compact?: boolean };
@@ -21,13 +21,14 @@ function Commands({ run, state, workflow }: Props) {
   const navigate = useNavigate();
   const client = useQueryClient();
   const [useLatest, setUseLatest] = useState(false);
-  const inspect = useCall(inspectAction, { run }, { enabled: viewer.can(inspectAction), refreshOn: catalogueEvents });
-  const status = inspect.data?.status;
+  const inspect = useCall(workflowInspect, { run }, { enabled: viewer.can(workflowInspect), refreshOn: catalogueEvents });
+  const inspection = inspect.data as unknown as WorkflowInspection | undefined;
+  const status = inspection?.status;
   const manual = status?.manualPause;
   const pause = useAction(catalogue.pause);
   const resume = useAction(catalogue.resume);
   const onward = useAction(catalogue.continue);
-  const cancel = useAction(cancelAction);
+  const cancel = useAction(workflowCancel);
   const revise = useAction(catalogue.revise);
   const pending = pause.isPending || resume.isPending || onward.isPending || cancel.isPending || revise.isPending;
   const error = pause.error ?? resume.error ?? onward.error ?? cancel.error ?? revise.error ?? inspect.error;
@@ -38,7 +39,7 @@ function Commands({ run, state, workflow }: Props) {
   const canRevise =
     (status?.revisable ?? (stopped || waiting || status?.outcome?.status === "failed")) &&
     viewer.can(catalogue.revise);
-  const originId = inspect.data?.origin.workflow ?? workflow;
+  const originId = inspection?.origin.workflow ?? workflow;
   const launch = new URLSearchParams({ run, ...(originId ? { id: originId } : {}) });
   return (
     <div className="desk-controls">
@@ -71,7 +72,7 @@ function Commands({ run, state, workflow }: Props) {
                 {choice === "retry" ? "Повторить шаг" : "Пропустить шаг"}
               </button>
             ))}
-        {!finished && viewer.can(cancelAction) && (
+        {!finished && viewer.can(workflowCancel) && (
           <button
             disabled={pending}
             onClick={() => {
@@ -121,7 +122,7 @@ function Commands({ run, state, workflow }: Props) {
             {!useLatest && (
               <label>
                 Исправленный файл
-                <input name="file" defaultValue={inspect.data?.origin.file} />
+                <input name="file" defaultValue={inspection?.origin.file} />
               </label>
             )}
             <label>

@@ -2,7 +2,7 @@
 
 import type { PhasePlanPhase, PhasePlanStep, WorkState } from "@niwa-labs/ui-kit";
 
-import type { Inspection, Step } from "./actions.ts";
+import type { WorkflowInspection as Inspection, WorkflowStep as Step } from "../actions.ts";
 import type { PlanTarget } from "@niwa-labs/ui-kit";
 
 const STEP_STATE: Readonly<Record<Step["status"], WorkState>> = {

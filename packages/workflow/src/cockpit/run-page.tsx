@@ -5,7 +5,7 @@ import { EntityLink, PageLink, useAction, useCall, useViewer, type PageProps } f
 import { useQueryClient } from "@tanstack/react-query";
 import { PhasePlan, StateRing, formatAgo, formatDuration, type PhasePlanStep, type PlanTarget } from "@niwa-labs/ui-kit";
 
-import { inspectAction, resumeAction, stopAction, type Inspection, type Step } from "./actions.ts";
+import { workflowInspect, workflowResume, workflowStop, type WorkflowInspection as Inspection, type WorkflowStep as Step } from "../actions.ts";
 import { planOf, recomputeOf, stepDuration, stepState, stopOf } from "./plan.ts";
 import { InspectedTrack } from "./track.tsx";
 import { catalogueEvents } from "./catalogue-actions.ts";
@@ -120,9 +120,9 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
   const run = params.runId;
   const viewer = useViewer();
   const queryClient = useQueryClient();
-  const inspection = useCall(inspectAction, { run }, { refreshOn: catalogueEvents });
-  const resume = useAction(resumeAction);
-  const stop = useAction(stopAction);
+  const inspection = useCall(workflowInspect, { run }, { refreshOn: catalogueEvents });
+  const resume = useAction(workflowResume);
+  const stop = useAction(workflowStop);
 
   if (inspection.isPending) return <p className="p-4 text-sm text-muted-foreground">Загружаю запуск…</p>;
   if (inspection.isError) {
@@ -134,7 +134,8 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
     );
   }
 
-  const { status, origin } = inspection.data;
+  const data = inspection.data as unknown as Inspection;
+  const { status, origin } = data;
   const supersededBy = status.outcome?.status === "superseded" ? status.outcome.by : status.supersededBy;
   const ringState =
     status.outcome?.status === "failed"
@@ -142,14 +143,14 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
       : status.outcome?.status === "cancelled" || status.outcome?.status === "superseded"
         ? "stopped"
         : ringOf(status.state);
-  const phases = planOf(inspection.data, toStep);
+  const phases = planOf(data, toStep);
   const current = phases.find((phase) => phase.state === "running" || phase.state === "waiting")?.id;
   const reread = (): void => void queryClient.invalidateQueries({ queryKey: ["niwa", "call"] });
 
   // A step or a phase runs again from where it is, the steps before it taken from the run as it was; a step stops on its
   // own and the run goes on, a phase row stops the whole run.
-  const recompute = (target: PlanTarget): void => resume.mutate(recomputeOf(inspection.data, target), { onSettled: reread });
-  const halt = (target: PlanTarget): void => stop.mutate(stopOf(inspection.data, target), { onSettled: reread });
+  const recompute = (target: PlanTarget): void => resume.mutate(recomputeOf(data, target), { onSettled: reread });
+  const halt = (target: PlanTarget): void => stop.mutate(stopOf(data, target), { onSettled: reread });
   const failure = resume.error ?? stop.error;
 
   return (
@@ -159,13 +160,13 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
           <StateRing state={ringState} label={status.state} />
           <h2 className="min-w-0 text-lg font-semibold">{origin.label ?? origin.file.split("/").at(-1) ?? run}</h2>
           <IdChip id={run} />
-          {inspection.data.usage !== undefined && (
+          {data.usage !== undefined && (
             <span
               data-slot="run-usage"
               className="ml-auto shrink-0 text-xs text-muted-foreground tabular-nums"
-              title={formatUsageDetail(inspection.data.usage)}
+              title={formatUsageDetail(data.usage)}
             >
-              {formatUsageCompact(inspection.data.usage)}
+              {formatUsageCompact(data.usage)}
             </span>
           )}
         </div>
@@ -192,23 +193,23 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
       <RunCommands run={run} state={status.state} workflow={origin.workflow} />
       <InspectedTrack
         key={run}
-        inspection={inspection.data}
+        inspection={data}
         detail={!inHomePanel}
         chronological={inHomePanel}
         defaultOrientation={inHomePanel ? "vertical" : "horizontal"}
       />
       {status.outcome?.status === "done" && status.outcome.result !== undefined && <details open><summary>Результат</summary><DataValue value={status.outcome.result}/></details>}
       {viewer.owner && origin.sourceSeq && <a className="text-sm underline" target="_blank" rel="noreferrer" href={"/api/source?seq=" + origin.sourceSeq}>Открыть исходник этого запуска ↗</a>}
-      <RunDiagnosis diagnosis={inspection.data.diagnosis} />
+      <RunDiagnosis diagnosis={data.diagnosis} />
       <details className="nw-plan-controls"><summary>Управление фазами и шагами</summary>
       <PhasePlan
         phases={phases}
-        onRecompute={viewer.can(resumeAction) ? recompute : undefined}
-        onStop={viewer.can(stopAction) ? halt : undefined}
+        onRecompute={viewer.can(workflowResume) ? recompute : undefined}
+        onStop={viewer.can(workflowStop) ? halt : undefined}
         canRecompute={() => status.state !== "running" && (status.revisable ?? (status.outcome?.status !== "cancelled" && status.outcome?.status !== "superseded"))}
         canStop={(target: PlanTarget) => status.state !== "finished" && (target.step !== undefined || target.phase === current)}
         explainRecompute={(target: PlanTarget) =>
-          recomputeOf(inspection.data, target).from === undefined
+          recomputeOf(data, target).from === undefined
             ? "Restart the run from the top. The workflow reuses recorded results where it can. Calls that run again may repeat a message or another external change."
             : undefined
         }
@@ -219,7 +220,7 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
         }
       />
       </details>
-      <RunSessions sessions={inspection.data.sessions} />
+      <RunSessions sessions={data.sessions} />
       {failure === null ? null : <p role="alert" className="text-sm text-destructive">{failure.message}</p>}
     </article>
   );

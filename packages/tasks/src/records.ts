@@ -9,11 +9,11 @@
  * The kind of work is an open label: a plain string, never a closed list in the core.
  */
 
-import { Address, EntityDescription, JsonValueSchema, idSchema, principalSchema, queryOf, record } from "@niwa-labs/core";
+import { Address, EntityDescription, JsonSchemaValue, JsonValueSchema, idSchema, principalSchema, queryOf, record } from "@niwa-labs/core";
 import type { Id, TypeQuery } from "@niwa-labs/core";
 import { z } from "zod";
 
-import { ResultSchema } from "@niwa-labs/messages/records";
+const ResultSchema = JsonSchemaValue;
 
 /** The id of a task: `task-3fa9c2`. Niwa issues it when the task is made; the creator never chooses it. */
 export const TaskId = idSchema("task");

@@ -12,8 +12,8 @@ import {
   type ExecutionStep,
   type ExecutionTrackOrientation,
 } from "@niwa-labs/ui-kit";
-import { z } from "zod";
-import { inspectAction, type Inspection, type RunEntry, type Step } from "./actions.ts";
+import { timerList, type TimerEntity } from "@niwa-labs/timer/records";
+import { workflowInspect, type RunEntry, type WorkflowInspection as Inspection, type WorkflowStep as Step } from "../actions.ts";
 import { catalogueEvents } from "./catalogue-actions.ts";
 import { phaseState, stepState } from "./plan.ts";
 import { workflowStepLabel, workflowTimeline, type Moment } from "./timeline.ts";
@@ -34,18 +34,13 @@ function runActivity(status: Inspection["status"], open: Step[]): Activity | und
   return open.length ? "working" : "starting";
 }
 
-const schedule = {
-  name: "timer.list",
-  input: z.object({}),
-  output: z.object({ timers: z.array(z.object({ name: z.string(), nextDue: z.number().nullable() })) }),
-};
-type Timers = z.infer<typeof schedule.output>["timers"];
+type Timers = TimerEntity[];
 function useRunTimers(open: readonly Step[]): Timers {
   const viewer = useViewer();
   const schedules = useCall(
-    schedule,
+    timerList,
     {},
-    { enabled: viewer.can(schedule) && open.some((s) => s.timerName !== undefined), refreshOn: { types: ["timer.*"] } },
+    { enabled: viewer.can(timerList) && open.some((s) => s.timerName !== undefined), refreshOn: { types: ["timer.*"] } },
   );
   return schedules.data?.timers ?? [];
 }
@@ -263,14 +258,15 @@ function previewSteps(moments: readonly Moment[], data: Inspection, timers: Time
 export function RunTrack({ entry, waiting }: { entry: RunEntry; waiting: boolean }) {
   const viewer = useViewer();
   const inspection = useCall(
-    inspectAction,
+    workflowInspect,
     { run: entry.run },
-    { enabled: viewer.can(inspectAction), refreshOn: catalogueEvents },
+    { enabled: viewer.can(workflowInspect), refreshOn: catalogueEvents },
   );
   const finished = entry.state === "finished";
   // The list and the inspection refresh independently. A finished row must not
   // render the cached active track while its final inspection is in flight.
-  const data = finished && inspection.data?.status.state !== "finished" ? undefined : inspection.data;
+  const inspected = inspection.data as unknown as Inspection | undefined;
+  const data = finished && inspected?.status.state !== "finished" ? undefined : inspected;
   const open = data ? [...data.steps, ...data.phases.flatMap(p => p.steps)]
     .filter(s => !s.historical && !s.endedAt && s.status === "running") : [];
   const timers = useRunTimers(open);

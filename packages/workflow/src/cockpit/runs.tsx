@@ -3,7 +3,7 @@
 import { useCall, PageLink } from "@niwa-labs/cockpit-sdk";
 import { Badge, IdChip, MiniPhaseTrack, StateRing, cn, formatAgo, type WorkState } from "@niwa-labs/ui-kit";
 
-import { runsAction, type RunEntry } from "./actions.ts";
+import { workflowRuns, type RunEntry } from "../actions.ts";
 import { groupByDirectory, type RunGroup } from "./groups.ts";
 import { runEntryWorkState } from "./run-chip.tsx";
 
@@ -59,7 +59,7 @@ export function RunBlock({ group }: { group: RunGroup }) {
 
 /** The runs grouped by directory. Reads again when a record of a workflow run arrives. */
 export function Runs({ limit = 200, className }: { limit?: number; className?: string }) {
-  const runs = useCall(runsAction, { limit }, { refreshOn: { types: ["workflow.run.*", "workflow.phase.*"] } });
+  const runs = useCall(workflowRuns, { limit }, { refreshOn: { types: ["workflow.run.*", "workflow.phase.*"] } });
   if (runs.isPending) return <p className="text-sm text-muted-foreground">Loading runs…</p>;
   if (runs.isError) return <p role="alert" className="text-sm text-destructive">The runs could not be read: {runs.error.message}</p>;
   const groups = groupByDirectory(runs.data.entries);

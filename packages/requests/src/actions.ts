@@ -84,6 +84,7 @@ export const OpenRequest = z.object({
   from: Address.optional(),
   deadline: z.number().optional(),
 });
+export type OpenRequest = z.infer<typeof OpenRequest>;
 
 /** A paused invocation is a request with typed choices, listed with the questions. */
 export const OpenPaused = z.object({
@@ -93,6 +94,7 @@ export const OpenPaused = z.object({
   key: z.string().optional(),
   reason: z.string().optional(),
 });
+export type OpenPaused = z.infer<typeof OpenPaused>;
 
 export const OpenOutput = z.object({ requests: z.array(z.union([OpenRequest, OpenPaused])) });
 
@@ -138,6 +140,7 @@ export const requestOpen = actionRef("request.open", {
 
 /** How a request stands: waiting, or how it ended. */
 export const RequestStatus = z.enum(["open", "answered", "cancelled", "expired"]);
+export type RequestStatus = z.infer<typeof RequestStatus>;
 
 /** The fields of a request that a list and a read both show. */
 const GLANCE = {
@@ -169,6 +172,7 @@ export const RequestEntity = z.object({
   /** Who answered or cancelled it, when the caller was bound to an address. */
   by: Address.optional(),
 });
+export type RequestEntity = z.infer<typeof RequestEntity>;
 
 export const requestGet = getRef("request.get", {
   kind: "request",

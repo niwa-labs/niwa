@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 
 import { describeRecompute } from "@niwa-labs/ui-kit";
 import { decide } from "../src/revise.ts";
-import type { Inspection, Step } from "../src/cockpit/actions.ts";
+import type { WorkflowInspection as Inspection, WorkflowStep as Step } from "../src/actions.ts";
 import { planOf, recomputeOf, stepDuration, stepState, STEPS_PHASE, stopOf } from "../src/cockpit/plan.ts";
 
 function step(id: string, status: Step["status"], extra: Partial<Step> = {}): Step {
@@ -18,6 +18,7 @@ function inspection(over: Partial<Inspection>): Inspection {
     origin: { file: "/w/a.js", requestedAt: "2026-01-01T00:00:00.000Z" },
     phases: [],
     steps: [],
+    sessions: [],
     ...over,
   };
 }

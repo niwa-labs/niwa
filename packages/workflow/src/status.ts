@@ -4,100 +4,33 @@
 
 import { shortRun } from "@niwa-labs/core";
 import type { JournalReader, RecordId } from "@niwa-labs/core";
-import { PendingExternalItemSchema } from "@niwa-labs/plugin";
-import { z } from "zod";
 
-import { WorkflowPhase } from "./language.ts";
-import { RunId, RunOutcome } from "./records.ts";
+import {
+  InFlight,
+  PendingOperations,
+  PhaseProgress,
+  PhaseState,
+  RunEntry,
+  RunHold,
+  RunOutcome,
+  RunState,
+  RunStatus,
+} from "./contracts.ts";
 import { runStoreOf } from "./run-store.ts";
 import type { HoldState, ManualPauseState, RunRecordState, RunStore } from "./run-store.ts";
 import { waitingFor } from "./waiting.ts";
 
-/** What a run is: it goes on, it waits for a decision, or it ended. */
-export const RunState = z.enum(["running", "paused", "finished"]);
-export type RunState = z.infer<typeof RunState>;
-
-/** Where a run is in a declared phase: a branch is in it now, it was passed, or it is still to come. */
-export const PhaseState = z.enum(["done", "current", "ahead"]);
-export type PhaseState = z.infer<typeof PhaseState>;
-
-/** A declared phase of a run, with where the run is in it: derived from the phases its branches entered, stored nowhere. */
-export const PhaseProgress = WorkflowPhase.extend({ state: PhaseState });
-export type PhaseProgress = z.infer<typeof PhaseProgress>;
-
-/** An operation a run began that has not ended: what a hold waits for before it is `held`. */
-export const InFlight = z.object({
-  run: z.string(),
-  key: z.string(),
-  action: z.string(),
-  effect: z.enum(["write", "irreversible"]),
-  operationId: z.string().optional(),
-});
-export type InFlight = z.infer<typeof InFlight>;
-
-/** What one plugin has begun outside niwa and not ended while a run is held, as the plugin lists it. */
-export const PendingOperations = z.object({
-  plugin: z.string(),
-  /** What the operations are: "armed merges". */
-  label: z.string(),
-  items: z.array(PendingExternalItemSchema),
-  /** Why the plugin could not be asked, when it could not: its operations are then unknown, not none. */
-  unavailable: z.string().optional(),
-});
-export type PendingOperations = z.infer<typeof PendingOperations>;
-
-/**
- * A hold of a run: `holding` while operations that write are still going, listed in `inFlight`,
- * and `held` once every one of them has ended. New writes are refused in both.
- */
-export const RunHold = z.object({
-  id: z.string(),
-  state: z.enum(["holding", "held"]),
-  /** The hold covers the runs this run started, at any depth. */
-  tree: z.boolean(),
-  inFlight: z.array(InFlight),
-  /**
-   * What plugins began outside niwa that is still pending, by plugin (`PENDING_EXTERNAL`): the hold
-   * stops the run's writes, not these. Absent when no plugin offers any.
-   */
-  pending: z.array(PendingOperations).optional(),
-});
-export type RunHold = z.infer<typeof RunHold>;
-
-export const RunStatus = z.object({
-  run: z.string(),
-  state: RunState,
-  /** A pause that holds the run at its next boundary: one asked for, or (`kind: "deadline"`) the run's deadline that came. */
-  manualPause: z.object({ id: z.string(), state: z.enum(["requested", "paused"]), kind: z.literal("deadline").optional() }).optional(),
-  /** The hold of the run, while one stands. */
-  hold: RunHold.optional(),
-  /** How the run ended, for a run that finished. */
-  outcome: RunOutcome.optional(),
-  /** Why the run paused. */
-  reason: z.string().optional(),
-  /**
-   * What may be answered to the pause: `workflow.resume` with one of these; at a deadline,
-   * `extend` (`workflow.extend`) or `cancel` (`workflow.cancel`).
-   */
-  choices: z.array(z.string()).optional(),
-  /** Legacy field kept optional for wire compatibility; native runs have no host invocation. */
-  invocation: z.string().optional(),
-  /** The questions the run asked that nobody has answered yet. */
-  requests: z.array(z.string()),
-  /** The phases the run is in now, in the declared order. Absent when the script declares none. */
-  currentPhases: z.array(z.string()).optional(),
-  /** The phases the script declares, in order, each done, current or ahead. Absent when it declares none. */
-  phases: z.array(PhaseProgress).optional(),
-  /** What a run that is going waits for: `sleep nap until 14:30:00`, `ask req-…`, `session …`, `wait <type>`. */
-  waiting: z.string().optional(),
-  /** Whether the run can be revised (`workflow.revise`): true for any run not cancelled or superseded. */
-  revisable: z.boolean().optional(),
-  /** The earlier run this run superseded when born from an Amend / revision. */
-  resumedFrom: RunId.optional(),
-  /** The newer run that superseded this run via Amend / revision. */
-  supersededBy: RunId.optional(),
-});
-export type RunStatus = z.infer<typeof RunStatus>;
+export {
+  InFlight,
+  PendingOperations,
+  PhaseProgress,
+  PhaseState,
+  RunEntry,
+  RunHold,
+  RunOutcome,
+  RunState,
+  RunStatus,
+} from "./contracts.ts";
 
 /** Was the run ever asked for? */
 export function runExists(journal: JournalReader, run: string): boolean {
@@ -326,27 +259,6 @@ function outcomeLine(outcome: RunOutcome): string {
 function aboutRun(status: RunStatus): string {
   return status.state === "paused" ? (status.reason ?? "") : status.outcome !== undefined ? outcomeLine(status.outcome) : phaseLine(status);
 }
-
-/** A run of a list as fields: what a page needs to group and show runs without reading each one. */
-export const RunEntry = z.object({
-  boxed: z.boolean().optional(),
-  run: z.string(),
-  name: z.string(),
-  state: RunState,
-  /** The directory the run was started for; absent for a run started with none. */
-  directory: z.string().optional(),
-  workflow: z.string().optional(),
-  phases: z.array(PhaseProgress).optional(),
-  waiting: z.string().optional(),
-  manualPause: z.boolean().optional(),
-  /** When the run was last asked for: its start, or the resume that began it again. */
-  requestedAt: z.iso.datetime(),
-  /** A few words of what the run is up to or how it ended. */
-  about: z.string(),
-  /** The questions the run asked that nobody has answered yet. */
-  requests: z.number().int().nonnegative(),
-});
-export type RunEntry = z.infer<typeof RunEntry>;
 
 /** One run of the list, as fields. */
 export function runEntry(journal: JournalReader, run: string, store?: RunStore): RunEntry {

@@ -2,7 +2,7 @@
 
 import { recordId, storedOutcome } from "@niwa-labs/core";
 import type { ArtifactStore, JournalReader, RecordTypeName, Seq, StoredRecord } from "@niwa-labs/core";
-import { UsageAccumulator, UsageTotalsSchema } from "@niwa-labs/harness";
+import { UsageAccumulator } from "@niwa-labs/harness";
 import { requestAsk } from "@niwa-labs/requests/records";
 import {
   NiwaSessionIdSchema,
@@ -20,82 +20,14 @@ import {
 } from "@niwa-labs/sessions/records";
 import { z } from "zod";
 
-import { WorkflowDiagnosis } from "./diagnosis-schema.ts";
+import { WorkflowInspection, WorkflowStep } from "./contracts.ts";
 import { diagnoseWorkflow } from "./diagnosis.ts";
-import { InstallationId, RunId, WorkflowId, WorkflowVersion } from "./records.ts";
-import type { StepOutcome } from "./records.ts";
+import type { RunId, StepOutcome } from "./records.ts";
 import { runStoreOf } from "./run-store.ts";
 import type { StepAttemptState } from "./run-store.ts";
-import { PhaseProgress, RunStatus, statusOf } from "./status.ts";
+import { statusOf } from "./status.ts";
 
-const ReceivedAt = z.iso.datetime();
-
-export const WorkflowStep = z.object({
-  id: z.string(),
-  label: z.string(),
-  key: z.string(),
-  action: z.string(),
-  branch: z.string().optional(),
-  prompt: z.string().optional(),
-  waitEvent: z.string().optional(),
-  dueAt: ReceivedAt.optional(),
-  /** A predictable timer.fired filter: empty matches the next scheduled timer. */
-  timerName: z.string().optional(),
-  /** The step belongs to a superseded attempt. */
-  historical: z.boolean().optional(),
-  startedAt: ReceivedAt,
-  endedAt: ReceivedAt.optional(),
-  status: z.enum(["running", "paused", "completed", "failed", "unknown", "skipped", "cancelled"]),
-  session: NiwaSessionIdSchema.optional(),
-  sequence: z.number().optional(),
-  endSequence: z.number().optional(),
-  sessionResult: z.enum(["sent", "queued", "handled", "completed", "ended", "no-answer", "invalid-answer", "timed-out", "closed", "already-closed"]).optional(),
-  sessionEndRecord: z.string().optional(),
-  /** The declared phase the step belongs to, when the script named one. */
-  phase: z.string().optional(),
-  /** The call has an effect: it was made under a contract other than repeat, so running it again repeats the effect. */
-  effect: z.boolean().optional(),
-  /** A later start of the run took this step's answer instead of making the call again. */
-  reused: z.boolean().optional(),
-});
-export type WorkflowStep = z.infer<typeof WorkflowStep>;
-
-export const WorkflowInspection = z.object({
-  run: RunId,
-  status: RunStatus,
-  diagnosis: WorkflowDiagnosis.optional(),
-  observedAt: ReceivedAt.optional(),
-  origin: z.object({
-    file: z.string(),
-    args: z.unknown().optional(),
-    label: z.string().optional(),
-    workflow: WorkflowId.optional(),
-    version: WorkflowVersion.optional(),
-    installation: InstallationId.optional(),
-    directory: z.string().optional(),
-    requestedAt: ReceivedAt,
-    sourceSeq: z.number().optional(),
-    startedAt: ReceivedAt.optional(),
-    finishedAt: ReceivedAt.optional(),
-  }),
-  sessions: z.array(z.object({
-    boxed: z.boolean().optional(),
-    id: NiwaSessionIdSchema,
-    ref: z.string(),
-    parentSession: z.string().optional(),
-    startedAt: ReceivedAt,
-    startSequence: z.number().optional(),
-    end: z.object({ at: ReceivedAt, sequence: z.number(), record: z.string() }).optional(),
-    usage: UsageTotalsSchema.optional(),
-  })),
-  /** Aggregated token, cache and USD spend totals across sessions of this run that reported usage. */
-  usage: UsageTotalsSchema.optional(),
-  /** The phases the script declares, in order, each done, current or ahead, with the steps that named it. Empty when it declares none. */
-  phases: z.array(PhaseProgress.extend({ steps: z.array(WorkflowStep) })),
-  /** The steps that named no phase. */
-  steps: z.array(WorkflowStep),
-});
-export type WorkflowInspection = z.infer<typeof WorkflowInspection>;
+export { WorkflowInspection, WorkflowStep } from "./contracts.ts";
 
 const Prompt = z.object({
   prompt: z.union([z.string(), z.object({ sections: z.array(z.object({ text: z.string() })) }).transform(({ sections }) => sections.map(({ text }) => text).join("\n\n"))]),

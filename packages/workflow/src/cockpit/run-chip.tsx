@@ -7,7 +7,7 @@
 import { useCall, useNavigate, useViewer, type EntityChipProps } from "@niwa-labs/cockpit-sdk";
 import { IdChip, WorkflowRunLinkChip, type WorkState, type WorkflowRailStation } from "@niwa-labs/ui-kit";
 
-import { runsAction, type RunEntry } from "./actions.ts";
+import { workflowRuns, type RunEntry } from "../actions.ts";
 import { catalogueEvents } from "./catalogue-actions.ts";
 import { runSummary } from "./run-summary.ts";
 
@@ -94,9 +94,9 @@ export function RunInlinePreview({
 export function RunEntityChip({ id, href, navigate, label, short, className }: EntityChipProps) {
   const viewer = useViewer();
   const runs = useCall(
-    runsAction,
+    workflowRuns,
     {},
-    { enabled: viewer.can(runsAction), refreshOn: catalogueEvents, staleTime: 10_000 },
+    { enabled: viewer.can(workflowRuns), refreshOn: catalogueEvents, staleTime: 10_000 },
   );
   const entry = runs.data?.entries.find((item) => item.run === id);
   if (entry === undefined) {

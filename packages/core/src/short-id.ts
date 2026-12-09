@@ -7,13 +7,13 @@
  * with the candidates listed.
  */
 
-import { createHash } from "node:crypto";
-
 import { AmbiguousId } from "./errors.ts";
 
 /** An invocation: `inv_` and eight hex digits of the hash of its id. */
 export function shortInvocation(id: string): string {
-  return `inv_${createHash("sha256").update(id).digest("hex").slice(0, 8)}`;
+  const cryptoMod = typeof process !== "undefined" ? process.getBuiltinModule?.("node:crypto") : undefined;
+  if (cryptoMod === undefined) throw new Error("node:crypto is unavailable in this environment");
+  return `inv_${cryptoMod.createHash("sha256").update(id).digest("hex").slice(0, 8)}`;
 }
 
 /** A run: `run_1a2b3c4d`, the start of the long id a run is given. */

@@ -5,7 +5,7 @@ import { requestAsk } from "@niwa-labs/requests/records";
 import { SessionStarted } from "@niwa-labs/sessions/records";
 
 import { WorkflowInspection, inspectRun } from "../src/inspect.ts";
-import { inspectAction } from "../src/cockpit/actions.ts";
+import { workflowInspect } from "../src/actions.ts";
 import { WAIT_NAME } from "../src/bridge.ts";
 import { PhaseEntered, RunFinished, RunId, RunPaused, RunRequested, RunStarted, RunSuperseded, StepPhase, StepResolved, StepSettled, StepStarted } from "../src/records.ts";
 import { runEntry, statusOf } from "../src/status.ts";
@@ -150,7 +150,7 @@ test("retry keeps both session attempts and waits for the active step", () => {
   expect(active.status.waiting).toBe("session codex-sol s-d550d1");
   expect(statusOf(journal, run).waiting).toBe(active.status.waiting);
   expect(runEntry(journal, run).waiting).toBe(active.status.waiting);
-  expect(inspectAction.output.parse(active).phases[0]?.steps.map((step) => step.historical)).toEqual([true, undefined]);
+  expect(workflowInspect.output.parse(active).phases[0]?.steps.map((step) => step.historical)).toEqual([true, undefined]);
   expect(active.sessions.map((session) => session.id)).toEqual(["s-a795ed", "s-d550d1"]);
   expect(active.phases[0]?.steps).toMatchObject([
     { status: "unknown", historical: true, session: "s-a795ed", branch: "p1.0", endedAt: expect.any(String) },

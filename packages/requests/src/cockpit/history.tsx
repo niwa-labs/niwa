@@ -1,45 +1,19 @@
 import { PageLink, useCall, useViewer, type PageProps } from "@niwa-labs/cockpit-sdk";
+import type { Answer, Question } from "@niwa-labs/core";
 import { Badge, CopyValue, DataValue, PageSection, SchemaView } from "@niwa-labs/ui-kit";
 import { useState } from "react";
-import { z } from "zod";
 
-import { Address, Answer, Question } from "./actions.ts";
+import { requestGet, requestList, type RequestEntity, type RequestStatus as State } from "../actions.ts";
 import { AnswerForm } from "./answer-form.tsx";
 import { addressText } from "./answers.ts";
 
 const closedStates = ["answered", "cancelled", "expired"] as const;
-const states = z.enum(["open", ...closedStates]);
-type State = z.infer<typeof states>;
 
 const LABELS: Record<State, string> = {
   open: "Ждёт ответа",
   answered: "Есть ответ",
   cancelled: "Отменён",
   expired: "Срок истёк",
-};
-const glance = z.object({
-  id: z.string(),
-  description: z.string(),
-  status: states,
-  from: Address.optional(),
-  to: Address,
-  deadline: z.number().optional(),
-});
-const list = {
-  name: "request.list",
-  input: z.object({ status: states.optional() }),
-  output: z.object({ items: z.array(glance) }),
-};
-const get = {
-  name: "request.get",
-  input: z.object({ id: z.string() }),
-  output: glance.extend({
-    input: Question,
-    question: z.string(),
-    answerPolicy: z.literal("owner-only").optional(),
-    answer: Answer.optional(),
-    by: Address.optional(),
-  }),
 };
 const refreshOn = { types: ["request.*"] };
 
@@ -50,8 +24,8 @@ function RequestStatus({ status }: { status: State }) {
 export function RequestHistory() {
   const viewer = useViewer();
   const [status, setStatus] = useState<"" | (typeof closedStates)[number]>("");
-  const result = useCall(list, status ? { status } : {}, { enabled: viewer.can(list), refreshOn });
-  if (!viewer.can(list)) return null;
+  const result = useCall(requestList, status ? { status } : {}, { enabled: viewer.can(requestList), refreshOn });
+  if (!viewer.can(requestList)) return null;
   const entries = result.data?.items.filter((request) => request.status !== "open").toReversed();
   return (
     <PageSection title="История запросов" actions={
@@ -93,7 +67,8 @@ export function RequestHistory() {
   );
 }
 
-function AnswerValue({ input, answer }: { input: z.infer<typeof Question>; answer: z.infer<typeof Answer> }) {
+function AnswerValue({ input, answer }: { input: Question; answer: Answer }) {
+  if ("cancelled" in answer) return <p>Запрос отменён.</p>;
   if ("text" in answer) return <p className="whitespace-pre-wrap wrap-anywhere">{answer.text}</p>;
   if ("form" in answer) return <DataValue value={answer.form} />;
   const options = "options" in input ? input.options : [];
@@ -106,10 +81,10 @@ function AnswerValue({ input, answer }: { input: z.infer<typeof Question>; answe
 }
 
 export function RequestDetail({ params }: PageProps<"/requests/$id">) {
-  const got = useCall(get, { id: params.id }, { refreshOn });
+  const got = useCall(requestGet, { id: params.id }, { refreshOn });
   if (got.isPending) return <p role="status">Загружаю запрос…</p>;
   if (got.isError) return <p role="alert">Не удалось загрузить запрос.</p>;
-  const request = got.data;
+  const request = got.data as unknown as RequestEntity;
   return (
     <article className="desk-page">
       <header className="min-w-0 flex flex-col gap-2">

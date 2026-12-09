@@ -5,7 +5,7 @@
  * each answer, so a restart folds it again.
  */
 
-import { IdText, WAIT_ACTION, actionRef, seq } from "@niwa-labs/core";
+import { WAIT_ACTION, seq } from "@niwa-labs/core";
 import type { JournalReader, RecordTypeName, Seq, StoredRecord } from "@niwa-labs/core";
 import { UsageAccumulator, UsageTotalsSchema } from "@niwa-labs/harness";
 import type { UsageTotals } from "@niwa-labs/harness";
@@ -13,7 +13,9 @@ import { requestAsk } from "@niwa-labs/requests/records";
 import { SessionModel, SessionReverseAnswered, SessionReverseAsked, SessionReverseCancelled, SessionStarted, SessionTransferred, SessionTurnEnded, sessionStart } from "@niwa-labs/sessions/records";
 import { z } from "zod";
 
+import { workflowStats } from "./actions.ts";
 import { SLEEP_NAME } from "./bridge.ts";
+import { Measures, Spread, StatsInput, StatsOutput, StatsSubject, VersionStats } from "./contracts.ts";
 import {
   PhaseEntered,
   RunFinished,
@@ -29,114 +31,8 @@ import {
   WorkflowVersion,
 } from "./records.ts";
 
-export { UsageTotalsSchema };
+export { Measures, StatsInput, StatsOutput, StatsSubject, UsageTotalsSchema, VersionStats, workflowStats };
 export type { UsageTotals };
-
-/** The share of runs that ended `done` with no human input, or null when no run ended. */
-const Rate = z.number().min(0).max(1).nullable();
-
-/** A spread of durations in milliseconds. */
-export const Spread = z.object({ n: z.number().int(), p50: z.number(), p90: z.number(), max: z.number() });
-export type Spread = z.infer<typeof Spread>;
-
-/** What the runs of a workflow, or of one version of it, came to. */
-export const Measures = z.object({
-  runs: z.number().int(),
-  outcomes: z.object({
-    done: z.number().int(),
-    failed: z.number().int(),
-    cancelled: z.number().int(),
-    paused: z.number().int(),
-    running: z.number().int(),
-  }),
-  /** The runs that ended `done` with no question to a human, no answered pause and no permission asked of the starter. */
-  clean: z.number().int(),
-  /** `clean` over the runs that ended (done, failed, cancelled). */
-  cleanRate: Rate,
-  /** From the request of a run to its end, over the runs that ended. Absent when none ended. */
-  duration: Spread.optional(),
-  /** Where the time of the runs that ended went, summed. `other` is what the rest leaves of the wall time. */
-  time: z.object({
-    agentMs: z.number(),
-    humanMs: z.number(),
-    /** Of `humanMs`: the questions of the script (`ask`). */
-    askMs: z.number(),
-    /** Of `humanMs`: what the sessions asked their starter (permissions, questions). */
-    reverseMs: z.number(),
-    timerMs: z.number(),
-    otherMs: z.number(),
-  }),
-  /** The steps that failed and paused a run, and the runs that ended `failed`, by the phase the run was in. */
-  failures: z.array(z.object({ phase: z.string().nullable(), count: z.number().int() })),
-  /** The `ask()` calls, by harness and the model the session ran (null until the harness named it). */
-  agentCalls: z.array(
-    z.object({
-      harness: z.string(),
-      model: z.string().nullable(),
-      calls: z.number().int(),
-      failed: z.number().int(),
-      ms: z.number(),
-      usage: UsageTotalsSchema.optional(),
-    }),
-  ),
-  /** Token, cache, and USD spend totals across turns of these runs that reported usage. Absent when none did. */
-  usage: UsageTotalsSchema.optional(),
-  /** Token, cache, and USD spend totals per run, for runs whose turns reported usage. Absent when none did. */
-  runUsage: z.array(z.object({ run: RunId, usage: UsageTotalsSchema })).optional(),
-});
-export type Measures = z.infer<typeof Measures>;
-
-/** What a row of the general view is about: a registered workflow, or a script file run without registration. */
-export const StatsSubject = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("workflow"), id: WorkflowId }),
-  z.object({ kind: z.literal("script"), file: z.string() }),
-]);
-export type StatsSubject = z.infer<typeof StatsSubject>;
-
-/** The measures of one version of a workflow, with when its runs were asked for. */
-export const VersionStats = z.object({
-  version: WorkflowVersion,
-  /** Absent for a version `compare` named that has no runs. */
-  firstRunAt: z.number().int().optional(),
-  lastRunAt: z.number().int().optional(),
-  measures: Measures,
-});
-export type VersionStats = z.infer<typeof VersionStats>;
-
-export const StatsInput = z.object({
-  /** One registered workflow, by its id or a text that names it. Absent: every workflow. */
-  id: IdText.optional(),
-  /** With `id`: only these two versions (a version or a unique start of one), in this order. */
-  compare: z.tuple([z.string().min(1), z.string().min(1)]).optional(),
-  /** Only the runs asked for at or after this moment, in milliseconds since the epoch. */
-  since: z.number().int().nonnegative().optional(),
-});
-export type StatsInput = z.infer<typeof StatsInput>;
-
-export const StatsOutput = z.discriminatedUnion("scope", [
-  z.object({
-    scope: z.literal("all"),
-    total: Measures,
-    workflows: z.array(z.object({ subject: StatsSubject, measures: Measures })),
-    caveats: z.array(z.string()),
-  }),
-  z.object({
-    scope: z.literal("workflow"),
-    id: WorkflowId,
-    total: Measures,
-    /** The versions that ran, the earliest first; with `compare`, the two it names. */
-    versions: z.array(VersionStats),
-    caveats: z.array(z.string()),
-  }),
-]);
-export type StatsOutput = z.infer<typeof StatsOutput>;
-
-export const workflowStats = actionRef("workflow.stats", {
-  description:
-    "How the workflows did, from the journal: runs, outcomes (done, failed, cancelled, paused, running), durations, the time split between agents, humans (questions, permissions), timers and the rest, failures by phase, agent calls by harness and model, and the clean rate (done with no human input). Without id every workflow; with id one workflow version by version (a version is the hash of its code), or the two versions `compare` names. `since` keeps the runs asked for from then on.",
-  input: StatsInput,
-  output: StatsOutput,
-});
 
 /** What the numbers cannot say exactly. */
 const CAVEATS: readonly string[] = [

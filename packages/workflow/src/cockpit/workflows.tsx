@@ -6,7 +6,8 @@ import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { catalogue, catalogueEvents, workflowPath } from "./catalogue-actions.ts";
 import { Statistics } from "./statistics.tsx";
-import { runsAction } from "./actions.ts";
+import type { z } from "zod";
+import { workflowRuns } from "../actions.ts";
 
 function Contract({ title, value }: { title: string; value: unknown }) {
   if (value === undefined || (Array.isArray(value) && value.length === 0)) return null;
@@ -28,6 +29,7 @@ export function WorkflowCatalogue({ search }: PageProps<"/workflows">) {
   const [file, setFile] = useState("");
   const [id, setId] = useState("");
   const busy = check.isPending || register.isPending;
+  const checked = check.data as unknown as z.infer<typeof catalogue.check.output> | undefined;
   const tabs = [
     { key: "catalogue", label: "Каталог", allowed: viewer.can(catalogue.list) },
     { key: "statistics", label: "Статистика", allowed: viewer.can(catalogue.stats) },
@@ -168,19 +170,19 @@ export function WorkflowCatalogue({ search }: PageProps<"/workflows">) {
               )}
             </div>
           </form>
-          {check.data && (
+          {checked && (
             <div role="status">
-              <strong>{check.data.ok ? "Проверка пройдена" : "Ошибка проверки"}</strong> ·{" "}
-              <FileRef path={check.data.file} />
-              {[...check.data.errors, ...(check.data.warnings ?? [])].map((e, i) => (
+              <strong>{checked.ok ? "Проверка пройдена" : "Ошибка проверки"}</strong> ·{" "}
+              <FileRef path={checked.file} />
+              {[...checked.errors, ...(checked.warnings ?? [])].map((e, i) => (
                 <p key={i}>
                   <FileRef path={e.file} /> · строка {e.line}, столбец {e.column} · {e.message}
                 </p>
               ))}
-              <p>{check.data.description}</p>
-              <Contract title="Вход" value={check.data.input} />
-              <Contract title="Выход" value={check.data.output} />
-              <Contract title="События" value={check.data.emits} />
+              <p>{checked.description}</p>
+              <Contract title="Вход" value={checked.input} />
+              <Contract title="Выход" value={checked.output} />
+              <Contract title="События" value={checked.emits} />
             </div>
           )}
           {register.data && (
@@ -212,10 +214,11 @@ function Installation({ id, builtin }: { id: string; builtin: boolean }) {
     { enabled: viewer.can(catalogue.installation), refreshOn: catalogueEvents },
   );
   const remove = useAction(catalogue.uninstall);
+  const installation = got.data as unknown as z.infer<typeof catalogue.installation.output> | undefined;
   return (
     <li>
-      <b>{got.data?.description ?? id}</b> <CopyValue value={id} />
-      {got.data && <Contract title="Условия запуска" value={got.data.on} />}
+      <b>{installation?.description ?? id}</b> <CopyValue value={id} />
+      {installation && <Contract title="Условия запуска" value={installation.on} />}
       {got.error && <p role="alert">{got.error.message}</p>}
       {!builtin && viewer.can(catalogue.uninstall) && (
         <button
@@ -237,10 +240,10 @@ export function WorkflowDetails({ params }: PageProps<"/workflows/$workflowId">)
   const id = params.workflowId;
   const viewer = useViewer();
   const got = useCall(catalogue.get, { id }, { enabled: viewer.can(catalogue.get), refreshOn: catalogueEvents });
-  const history = useCall(runsAction, {}, { enabled: viewer.can(runsAction), refreshOn: catalogueEvents });
+  const history = useCall(workflowRuns, {}, { enabled: viewer.can(workflowRuns), refreshOn: catalogueEvents });
   const install = useAction(catalogue.install);
   const client = useQueryClient();
-  const entity = got.data;
+  const entity = got.data as unknown as z.infer<typeof catalogue.get.output> | undefined;
   if (!entity)
     return (
       <article className="desk-page">
@@ -356,7 +359,7 @@ export function WorkflowDetails({ params }: PageProps<"/workflows/$workflowId">)
           </form>
         )}
       </section>
-      {viewer.can(runsAction) && (
+      {viewer.can(workflowRuns) && (
         <section className="desk-section">
           <h2>Запуски</h2>
           {history.error ? (

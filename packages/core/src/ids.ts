@@ -7,8 +7,6 @@
  * registry below.
  */
 
-import { createHash } from "node:crypto";
-
 import { z } from "zod";
 
 import { UnknownId } from "./errors.ts";
@@ -67,7 +65,9 @@ export function idSchema<K extends IdKind>(kind: K): z.ZodType<Id<K>, string> {
 
 /** The hash an id of a kind is cut from: the kind goes in, so one seed gives different ids to different kinds. */
 function hashOf(kind: IdKind, seed: string): string {
-  return createHash("sha256").update(`${kind}\0${seed}`).digest("hex");
+  const cryptoMod = typeof process !== "undefined" ? process.getBuiltinModule?.("node:crypto") : undefined;
+  if (cryptoMod === undefined) throw new Error("node:crypto is unavailable in this environment");
+  return cryptoMod.createHash("sha256").update(`${kind}\0${seed}`).digest("hex");
 }
 
 /** An id that already exists, and the seed it was issued from. */

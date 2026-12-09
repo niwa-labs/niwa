@@ -4,7 +4,7 @@ import { CORE_TYPES, recordId, seq, type JournalReader, type RecordTypeName, typ
 import { SessionEnded, SessionStarted } from "@niwa-labs/sessions/records";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { renderToStaticMarkup } from "react-dom/server";
-import { inspectAction, runsAction } from "../src/cockpit/actions.ts";
+import { workflowInspect, workflowRuns } from "../src/actions.ts";
 import { DashboardRuns } from "../src/cockpit/dashboard.tsx";
 import { RunPage } from "../src/cockpit/run-page.tsx";
 import { workflowStepLabel, workflowTimeline } from "../src/cockpit/timeline.ts";
@@ -107,7 +107,7 @@ function tower() {
   wait(primitives).finish({ status: "completed", value: { checked: true } });
   close(primitives);
   add(RunFinished.name, { run, outcome: { status: "done", result: null } });
-  return inspectAction.output.parse(inspectRun(journal, run));
+  return workflowInspect.output.parse(inspectRun(journal, run));
 }
 
 test("Tower phases order lifecycle and receipt events across overlaps and preserve general actions", () => {
@@ -147,14 +147,14 @@ test("Tower keeps agent links on the compact desk and its chronological axis in 
   expect(inspection.sessions.find(session => session.id === "s-d550d1")?.boxed).toBe(false);
   expect(inspection.sessions.find(session => session.id === "s-03a28c")?.boxed).toBeUndefined();
   const queries = new QueryClient();
-  queries.setQueryData(callKey(runsAction, {}), { entries: [{
+  queries.setQueryData(callKey(workflowRuns, {}), { entries: [{
     run: inspection.run, name: "Tower prestudy", state: "paused",
     requestedAt: inspection.origin.requestedAt, about: "done", requests: 0,
   }] });
-  queries.setQueryData(callKey(inspectAction, { run: inspection.run }), inspection);
+  queries.setQueryData(callKey(workflowInspect, { run: inspection.run }), inspection);
   const host = httpHostClient();
   const services = {
-    host, viewer: createViewer({ id: "owner", owner: true, actions: [runsAction.name, inspectAction.name] }),
+    host, viewer: createViewer({ id: "owner", owner: true, actions: [workflowRuns.name, workflowInspect.name] }),
     records: createRecordStream(host),
   };
   const { registry } = await loadPlugins([{ id: "sessions", load: async () => ({ default: definePlugin({

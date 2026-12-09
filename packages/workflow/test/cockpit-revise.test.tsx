@@ -14,7 +14,7 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { inspectAction, type Inspection } from "../src/cockpit/actions.ts";
+import { workflowInspect, type WorkflowInspection as Inspection } from "../src/actions.ts";
 import { RunCommands } from "../src/cockpit/run-commands.tsx";
 import { RunPage } from "../src/cockpit/run-page.tsx";
 
@@ -97,7 +97,7 @@ async function renderStatic(view: React.ReactNode, queries: QueryClient, actions
 test("RunPage renders superseded and resumedFrom lineage links", async () => {
   const queries = new QueryClient();
   queries.setQueryData(
-    callKey(inspectAction, { run: "run-old" }),
+    callKey(workflowInspect, { run: "run-old" }),
     makeInspection({
       state: "finished",
       revisable: false,
@@ -106,7 +106,7 @@ test("RunPage renders superseded and resumedFrom lineage links", async () => {
       outcome: { status: "superseded", by: "run-new" },
     }),
   );
-  const html = await renderStatic(<RunPage params={{ runId: "run-old" }} search={{}} />, queries, [inspectAction.name]);
+  const html = await renderStatic(<RunPage params={{ runId: "run-old" }} search={{}} />, queries, [workflowInspect.name]);
   expect(html).toContain('data-slot="run-resumed-from"');
   expect(html).toContain('href="/runs/run-prev"');
   expect(html).toContain('data-slot="run-superseded"');
@@ -117,7 +117,7 @@ test("RunPage renders superseded and resumedFrom lineage links", async () => {
 test("RunCommands shows revise form for waiting/revisable runs and submits latest + from then navigates", async () => {
   const queries = new QueryClient();
   const inspected = makeInspection({ state: "running", waiting: "sleep nap", revisable: true }, "wf-demo");
-  queries.setQueryData(callKey(inspectAction, { run: "run-old" }), inspected);
+  queries.setQueryData(callKey(workflowInspect, { run: "run-old" }), inspected);
 
   const calls: Array<{ action: string; input: unknown }> = [];
   const navigated: string[] = [];
@@ -136,7 +136,7 @@ test("RunCommands shows revise form for waiting/revisable runs and submits lates
   });
   const services = {
     host,
-    viewer: createViewer({ id: "owner", owner: true, actions: [inspectAction.name, "workflow.revise"] }),
+    viewer: createViewer({ id: "owner", owner: true, actions: [workflowInspect.name, "workflow.revise"] }),
     records: createRecordStream(host),
   };
   const { registry } = await loadPlugins(

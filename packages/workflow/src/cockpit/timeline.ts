@@ -1,4 +1,4 @@
-import type { Inspection, Step } from "./actions.ts";
+import type { WorkflowInspection as Inspection, WorkflowStep as Step } from "../actions.ts";
 
 type Session = Inspection["sessions"][number];
 type Boundary = "start" | "end" | "continuation" | "reference";
@@ -81,7 +81,7 @@ function byTime(a: Pick<Moment, "at" | "sequence">, b: Pick<Moment, "at" | "sequ
 export function workflowTimeline(inspection: Inspection): Moment[][] {
   const steps = [...inspection.phases.map(phase => phase.steps), inspection.steps];
   const timelines: Moment[][] = steps.map(() => []);
-  const sessions = new Map(inspection.sessions.map(session => [session.id, session]));
+  const sessions = new Map<string, Inspection["sessions"][number]>(inspection.sessions.map(session => [session.id, session]));
   const bySession = new Map<string, Array<{ step: Step; section: number }>>();
   steps.forEach((sectionSteps, section) => {
     for (const step of sectionSteps) {
