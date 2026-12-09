@@ -28,7 +28,7 @@ import { NotSent, OptionIdSchema, action, client, optionsOf, owner, providerWrot
 import type { Action, ActionContext, Answer, Caller, JournalReader, Outcome, RecordType, SpeaksFor, StoredRecord } from "@niwa-labs/core";
 import { AgentTurnFailed, AgentTurnQueued, AgentTurnReplied, agentTell } from "@niwa-labs/agent/records";
 import { bindingOf, plugin } from "@niwa-labs/plugin";
-import type { CallerBinding, Plugin, PluginApi, ServiceContext } from "@niwa-labs/plugin";
+import type { CallerBinding, Plugin, PluginApi, PluginDb, ServiceContext } from "@niwa-labs/plugin";
 import { createHash } from "node:crypto";
 
 import { z } from "zod";
@@ -60,6 +60,19 @@ import {
   type UserId,
   type UpdateId,
 } from "./bot.ts";
+import {
+  TELEGRAM_MIGRATIONS,
+  TelegramStore,
+  telegramOffsetsTable,
+  telegramPostedRequestsTable,
+} from "./store.ts";
+
+export {
+  TELEGRAM_MIGRATIONS,
+  TelegramStore,
+  telegramOffsetsTable,
+  telegramPostedRequestsTable,
+} from "./store.ts";
 
 export const TELEGRAM_SEND = "telegram.send";
 export const TELEGRAM_RECEIVED = "telegram.received";
@@ -226,9 +239,6 @@ function fromPoller(record: StoredRecord): boolean {
 /** A day, in milliseconds: how long Telegram keeps an update nobody confirmed. */
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-/** The record types the polling service restores its offset from. */
-const OFFSET_TYPES = [Received, Ignored, Pressed];
-
 export const TelegramReplyDelivery = record("telegram.reply.delivery", z.object({
   turn: z.string(), bot: z.string(), chat: chatSchema, replyTo: messageSchema,
   status: z.enum(["sent", "unsent", "possibly-sent"]), sentParts: z.number().int().nonnegative(),
@@ -350,9 +360,9 @@ export class TelegramService {
   private readonly hooks: TelegramHooks;
   readonly botId: string;
   private readonly offsetTtl: number;
-  private emit: ServiceContext["emit"] | undefined;
+  private db: PluginDb | undefined;
+  private store: TelegramStore | undefined;
   private now: ServiceContext["now"] | undefined;
-  private journal: JournalReader | undefined;
   private offset = 0;
   /** The run of update ids the offset belongs to. */
   private epoch = 0;
@@ -376,32 +386,26 @@ export class TelegramService {
   }
 
   /**
-   * Start polling. The offset continues after the newest update of this bot the journal holds, as
-   * long as that update is recent; the returned function stops the loop and the poll in flight.
+   * Start polling. The offset continues from `telegram_offsets` while the last activity is within
+   * `offsetTtl`; the returned function stops the loop and the poll in flight.
    */
-  start(ctx: ServiceContext, journal: JournalReader | undefined): () => void {
-    this.emit = ctx.emit;
+  start(ctx: ServiceContext, db: PluginDb, store: TelegramStore): () => void {
+    this.db = db;
+    this.store = store;
     this.now = () => ctx.now();
-    this.journal = journal;
     this.newRun();
-    if (journal !== undefined) {
-      const mine = journal
-        .since(0 as never, OFFSET_TYPES.map((type) => type.name))
-        .filter((stored) => fromPoller(stored) && (stored.data as { bot?: string }).bot === this.botId);
-      const newest = mine.at(-1);
-      if (newest !== undefined && ctx.now() - newest.at <= this.offsetTtl) {
-        const epoch = (newest.data as { epoch: number }).epoch;
-        const known = mine.filter((stored) => (stored.data as { epoch: number }).epoch === epoch);
-        this.epoch = epoch;
-        this.lastActivity = newest.at;
-        this.offset = Math.max(...known.map((stored) => (stored.data as { update: number }).update + 1));
-      }
+    const saved = store.offsetOf(this.botId);
+    if (saved !== undefined && ctx.now() - saved.lastActivity <= this.offsetTtl) {
+      this.epoch = saved.epoch;
+      this.lastActivity = saved.lastActivity;
+      this.offset = saved.offset;
     }
     const abort = new AbortController();
     void this.poll(abort.signal);
     return () => {
       abort.abort();
-      this.emit = undefined;
+      this.db = undefined;
+      this.store = undefined;
     };
   }
 
@@ -521,9 +525,17 @@ export class TelegramService {
     );
   }
 
-  private async write<T>(type: RecordType<T>, data: T, id?: string): Promise<void> {
-    if (this.emit === undefined) throw new Error("the telegram service is not running");
-    await this.emit(type, data, id === undefined ? undefined : { id });
+  private async write<T extends { bot: string; epoch: number; update: UpdateId }>(
+    type: RecordType<T>,
+    data: T,
+    id: string,
+  ): Promise<void> {
+    if (this.db === undefined || this.store === undefined) throw new Error("the telegram service is not running");
+    const store = this.store;
+    this.db.transaction((tx) => {
+      const record = tx.emit(type, data, { id });
+      store.saveOffset(tx.client, data.bot, data.epoch, Number(data.update) + 1, record.at);
+    });
   }
 }
 
@@ -624,8 +636,9 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
     },
   });
 
-  /** The journal, when the host gives the plugin one: the requests are read from it. */
+  /** The journal and store, bound when the plugin sets up on the host. */
   let journal: (() => JournalReader | undefined) | undefined;
+  let postedStore: TelegramStore | undefined;
 
   /** Post a request addressed to the owner: what it asks, as the message and the buttons that answer it. */
   const postRequest = action(TELEGRAM_POST_REQUEST, {
@@ -644,7 +657,7 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
       const options = optionsOf(created.input);
       const shown = render(created);
       const sent = await service.client.sendMessage(opts.owner, shown.text, shown.keyboard);
-      await ctx.emit(Posted, {
+      const posted = {
         bot: service.botId,
         request: created.id,
         chat: opts.owner,
@@ -653,6 +666,10 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
         kind: created.input.kind,
         allowOther: "allowOther" in created.input && created.input.allowOther,
         choices: options.map((option) => option.id),
+      };
+      ctx.db.transaction((tx) => {
+        tx.emit(Posted, posted);
+        postedStore?.recordPosted(tx.client, posted);
       });
       return { messageId: sent.message_id, chat: opts.owner };
     },
@@ -660,6 +677,9 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
 
   const built = plugin(PLUGIN_NAME, (api: PluginApi) => {
     journal = () => api.journal?.();
+    api.db.migrate(TELEGRAM_MIGRATIONS);
+    const store = new TelegramStore(api.db);
+    postedStore = store;
     api.declare(Received, Ignored, Posted, Pressed, TelegramReplyDelivery);
     if (opts.agent !== undefined) {
       api.needs({ actions: [agentTell], types: [AgentTurnQueued, AgentTurnFailed, AgentTurnReplied] });
@@ -704,7 +724,7 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
       // A reply to the message that shows a request answers it: it is the owner's answer, not a
       // word to the agent.
       const shown =
-        data.reply === undefined ? undefined : await postedFor(api, { bot: data.bot, chat: data.chat, message: data.reply }, 0);
+        data.reply === undefined ? undefined : await postedFor(store, { bot: data.bot, chat: data.chat, message: data.reply }, 0);
       if (shown !== undefined) {
         const read = answerFromReply(shown, data.text);
         if ("problem" in read) return void (await step.outcome(send, { text: fit(read.problem) }));
@@ -735,7 +755,7 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
         if (!("ids" in answer) || answer.ids[0] !== RETRY) return;
       }
     });
-    api.service((ctx) => service.start(ctx, api.journal?.()));
+    api.service((ctx) => service.start(ctx, api.db, store));
 
     // A request addressed to the owner is shown to him: a message with the choices as buttons.
     // Each request is posted on its own: a post that fails is reported and leaves the requests
@@ -743,7 +763,7 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
     // this surface was installed is posted too; one that is ended or already shown is passed over.
     api.on(RequestCreated, { id: "request", from: "start" }, async (data: Created, step, record) => {
       if (!providerWrote(record, "requests") || data.to.kind !== "owner") return;
-      if (ended(api, data.id) || postedTo(api, data.id, service.botId, opts.owner)) return;
+      if (ended(api, data.id) || store.postedTo(data.id, service.botId, opts.owner)) return;
       const outcome = await step.outcome(postRequest, { request: data.id });
       if (outcome.status === "completed") return;
       console.error(`niwa: telegram: the request "${data.id}" was not posted: ${reasonOf(outcome)}`);
@@ -761,7 +781,7 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
       };
       const parsed = parseCallback(data.data);
       if (parsed === undefined) return void (await told("Unknown button"));
-      const posted = await postedFor(api, { bot: data.bot, chat: data.chat, message: data.message }, POSTED_WAIT_MS);
+      const posted = await postedFor(store, { bot: data.bot, chat: data.chat, message: data.message }, POSTED_WAIT_MS);
       const answer = posted?.choices[parsed.index];
       if (posted === undefined || answer === undefined) {
         return void (await told("Not accepted", "That button does not belong to a request that is open here."));
@@ -805,16 +825,6 @@ function createdOf(journal: JournalReader, request: string): Created | undefined
   return parsed.success ? parsed.data : undefined;
 }
 
-/** Whether the request is already shown in the chat of the bot: one message of it is enough. */
-function postedTo(api: PluginApi, request: string, bot: string, chat: ChatId): boolean {
-  const journal = api.journal?.();
-  if (journal === undefined) return false;
-  return journal.find({ type: Posted.name, field: "request", equals: request }).some((stored) => {
-    const parsed = Posted.schema.safeParse(stored.data);
-    return providerWrote(stored, "telegram") && parsed.success && parsed.data.bot === bot && parsed.data.chat === chat;
-  });
-}
-
 /** A message of a chat of a bot: a message id alone is not unique. */
 interface MessageAddress {
   readonly bot: string;
@@ -829,20 +839,13 @@ interface MessageAddress {
  * committed waits for it up to `waitMs`: the owner pressed a button, and the press is not lost.
  */
 async function postedFor(
-  api: PluginApi,
+  store: TelegramStore,
   at: MessageAddress,
   waitMs: number,
 ): Promise<z.infer<typeof Posted.schema> | undefined> {
   const deadline = Date.now() + waitMs;
   for (;;) {
-    const found = api
-      .journal?.()
-      ?.find({ type: Posted.name, field: "message", equals: at.message })
-      .flatMap((stored) => {
-        const parsed = Posted.schema.safeParse(stored.data);
-        return providerWrote(stored, "telegram") && parsed.success && parsed.data.bot === at.bot && parsed.data.chat === at.chat ? [parsed.data] : [];
-      })
-      .at(-1);
+    const found = store.postedFor(at.bot, at.chat, at.message);
     if (found !== undefined) return found;
     if (Date.now() >= deadline) return undefined;
     await Bun.sleep(POSTED_POLL_MS);
