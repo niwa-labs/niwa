@@ -13,6 +13,7 @@
     "@niwa-labs/digest": "workspace:*",
     "@niwa-labs/harness": "workspace:*",
     "@niwa-labs/plugin": "workspace:*",
+    "drizzle-orm": "^0.45.4",
     "zod": "^4.6.7"
   }
 }

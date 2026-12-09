@@ -8,5 +8,7 @@ export type { ReadAnswer, ReadQuery, ReadingBinding } from "./read.ts";
 export type { SearchMatch, SearchQuery, SessionListing } from "./records.ts";
 export { history } from "./plugin.ts";
 export type { HistoryOptions } from "./plugin.ts";
+export { HISTORY_MIGRATIONS, HistoryStore, historyOwnedSessionsTable, historyWatchesTable } from "./store.ts";
+export type { WatchStanding } from "./store.ts";
 export { DEFAULT_WATCH_TIMING, SYSTEM_CLOCK, watchSession } from "./watch.ts";
 export type { Progress, WatchClock, WatchEvent, WatchOptions, WatchTiming } from "./watch.ts";
