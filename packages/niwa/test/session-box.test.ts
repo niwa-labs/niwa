@@ -259,9 +259,6 @@ test("an external MCP client starts Codex Luna in an external linked checkout wi
   const denied = await start(limited, { box: { allow: [{ read: common }] } });
   expect(denied.isError).toBe(true);
   expect(JSON.stringify(denied)).toContain("box.read@" + common);
-  const partial = await start(limited, { box: { allow: [{ read: admin }] } });
-  expect(partial.isError).toBe(true);
-  expect(JSON.stringify(partial)).toContain("common Git directory " + common);
   const blocked = await start(limited, { cwd: privateHome });
   expect(blocked.isError).toBe(true);
   expect(JSON.stringify(blocked)).toContain("Choose a cwd outside that home, or start the owning harness other");

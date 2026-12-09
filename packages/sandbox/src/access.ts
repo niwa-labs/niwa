@@ -24,9 +24,9 @@
  * caller holds them against the grant, since the sandbox knows nothing of grants.
  */
 
-import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 
 import { z } from "zod";
 
@@ -191,16 +191,14 @@ export interface SandboxOptions {
 export interface PlanInput {
   /** The working directory of the box, absolute. */
   readonly cwd: string;
-  /** Active registration from the host Git registry, never from the box request. */
-  readonly worktree?: { readonly id: string; readonly path: string; readonly repo: string };
   /** The host's default for this kind of box. */
   readonly defaults: BoxAccess | BoxAccessInput;
   /** What the call asked for. */
   readonly request?: BoxAccess | BoxAccessInput | undefined;
-  /** Checks a caller's rule before the planner inspects external Git metadata. Admission still checks every rule. */
-  readonly holdsRule?: (rule: string) => boolean;
   /** The installation whose profile the box takes as its own, whatever the request says. */
   readonly owner?: string;
+  /** Places the box reads whatever the request says, with where each came from. */
+  readonly reads?: readonly { readonly path: string; readonly from: Origin }[];
   /** Places the box writes whatever the request says, with where each came from. */
   readonly writes?: readonly { readonly path: string; readonly from: Origin }[];
   /**
@@ -756,7 +754,6 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
     }
   };
 
-  const metadataAccess: PathNeed[] = [];
   for (const { item, from } of request.items) {
     const fromCall = from === "call";
     if (item === "project") {
@@ -795,26 +792,19 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
       const free = given.some((one) => covers(one, place));
       const rule = `box.${mode}@${placeTarget(place)}`;
       if (fromCall) needs(free, rule);
-      if (!fromCall || free || input.holdsRule?.(rule) !== false) metadataAccess.push({ path: place, mode, from });
     }
   }
   for (const { name, origin } of pendingBuiltins) {
     if (name === "project") grantProject(origin);
     else grantToolchains(origin);
   }
-  for (const write of input.writes ?? []) paths.push({ path: realPlace(write.path, home), mode: "write", from: write.from });
-  const writesProject = paths.some((need) => need.mode === "write" && covers(need.path, cwd));
-  const readsProject = metadataAccess.some((need) => covers(need.path, cwd));
-  if (closedAt(cwd) === undefined && (writesProject || (input.worktree === undefined && readsProject))) {
-    try {
-      for (const need of repositoryOf(cwd, input.worktree, metadataAccess, (path) => closedAt(path) !== undefined)) {
-        if (!paths.some((one) => one.mode === "write" && covers(one.path, need.path))) paths.push(need);
-      }
-    } catch (error) {
-      if (!(error instanceof BoxRefused)) throw error;
-      refusals.push(...error.reasons);
+  for (const read of input.reads ?? []) {
+    const path = realPlace(read.path, home);
+    if (!paths.some((one) => one.mode === "write" && covers(one.path, path))) {
+      paths.push({ path, mode: "read", from: read.from });
     }
   }
+  for (const write of input.writes ?? []) paths.push({ path: realPlace(write.path, home), mode: "write", from: write.from });
 
   // The probes, once every other path is known: each existing file they find is read, unless a path
   // of the box already covers it, and a closed one is left out and said so.
@@ -909,104 +899,6 @@ function distinctNeeds(needs: readonly PathNeed[]): PathNeed[] {
 function distinctHosts(hosts: readonly { host: string; from: Origin }[]): { host: string; from: Origin }[] {
   const seen = new Set<string>();
   return hosts.filter((one) => (seen.has(one.host) ? false : (seen.add(one.host), true)));
-}
-
-/** Read a small regular pointer without following links or waiting on special files. */
-function gitPointer(path: string): string {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size === 0 || stat.size > 8192) throw new Error("invalid Git pointer");
-    const buffer = Buffer.alloc(stat.size + 1);
-    if (readSync(fd, buffer, 0, buffer.length, 0) !== stat.size) throw new Error("Git pointer changed");
-    return buffer.toString("utf8", 0, stat.size);
-  } finally {
-    closeSync(fd);
-  }
-}
-
-/** External metadata of a linked checkout. Only a host registration can add a path to the box. */
-export function repositoryOf(
-  dir: string,
-  registered?: PlanInput["worktree"],
-  authorized: readonly PathNeed[] = [],
-  isClosed: (path: string) => boolean = () => false,
-): PathNeed[] {
-  const refuse = (why: string): never => {
-    throw new BoxRefused([{ code: "not-granted", message: `Git metadata for ${dir}: ${why}` }]);
-  };
-  const requireOpen = (path: string, label: string) => {
-    if (isClosed(path)) {
-      throw new BoxRefused([{ code: "closed", message: `Git metadata for ${dir}: ${label} ${path} is closed. Choose a checkout whose Git metadata the box may read` }]);
-    }
-  };
-  const checkDirectory = (path: string, label: string) => {
-    requireOpen(path, label);
-    const grant = authorized.find((need) => covers(need.path, path));
-    if (grant === undefined) {
-      return refuse(`${label} ${path} needs explicit read access. After verifying it, add ${JSON.stringify({ read: path })} to box.allow or box.only and authorize box.read@${placeTarget(path)} if required`);
-    }
-    // Check from the granted root down. A symlink cannot redirect inspection outside the grant.
-    const directories = [path];
-    for (let dir = path; dir !== grant.path;) {
-      dir = dirname(dir);
-      directories.push(dir);
-    }
-    return directories.reverse().every((dir) => lstatSync(dir).isDirectory());
-  };
-  for (let at = dir; ; at = dirname(at)) {
-    const dot = join(at, ".git");
-    let entry;
-    try {
-      entry = lstatSync(dot, { throwIfNoEntry: false });
-    } catch {
-      return refuse(`cannot inspect ${dot}`);
-    }
-    const expected = registered?.path === at ? registered : undefined;
-    if (expected || entry) {
-      if (entry?.isDirectory() && !expected) return [];
-      const invalid = () => refuse(`cannot verify ${expected ? "registered checkout" : "checkout pointer"} at ${dot}. From the checkout, run git rev-parse --path-format=absolute --git-dir --git-common-dir`);
-      if (!entry?.isFile() || entry.size > 8192) return invalid();
-      try {
-        if (!expected) requireOpen(dot, "checkout pointer");
-        const name = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(gitPointer(dot))?.[1];
-        if (!name || name.includes("\0")) return invalid();
-        const pointed = resolve(at, name);
-        if (!expected) {
-          if (!checkDirectory(pointed, "checkout Git directory")) return invalid();
-          const commonFile = join(pointed, "commondir");
-          requireOpen(commonFile, "Git common directory pointer");
-          if (lstatSync(commonFile, { throwIfNoEntry: false }) === undefined) return [];
-          const name = /^([^\r\n\0]+)\r?\n?$/.exec(gitPointer(commonFile))?.[1];
-          if (!name) return invalid();
-          const common = resolve(pointed, name);
-          if (!checkDirectory(common, "common Git directory")) return invalid();
-          return [];
-        }
-        const { id, repo } = expected;
-        if (!isAbsolute(repo) || basename(id) !== id || !id || id === "." || id === "..") return invalid();
-        const common = join(repo, ".git");
-        const admin = join(common, "worktrees", id);
-        if (pointed !== admin || realPlace(admin) !== admin || !statSync(admin).isDirectory()) return invalid();
-        const pointer = (file: string) => {
-          return resolve(admin, gitPointer(join(admin, file)).trimEnd());
-        };
-        if (pointer("gitdir") !== dot || pointer("commondir") !== common) return invalid();
-        const paths: PathNeed[] = [{ path: admin, mode: "write", from: "repository" }, { path: common, mode: "read", from: "repository" }];
-        for (const part of ["objects", "refs", "logs"]) {
-          const path = join(common, part);
-          const stat = lstatSync(path, { throwIfNoEntry: false });
-          if (stat && !stat.isDirectory()) return invalid();
-          paths.push({ path, mode: "write", from: "repository" });
-        }
-        return paths;
-      } catch (error) {
-        if (error instanceof BoxRefused) throw error;
-        return invalid();
-      }
-    }
-    if (dirname(at) === at) return [];
-  }
 }
 
 /** The places `toolchains` reads: the PATH, Homebrew, and the programs of every profile a box may ask for. */

@@ -42,13 +42,14 @@ test("a create cut off after its checkout, made again after the base moved, reco
   expect(journal.of("git.worktree.created")).toEqual([]);
   commitIn(repo, "moved-on.txt");
 
-  const made = await run<Worktree>(actions, journal, "git.worktree.create", { repo, ...NOTE }, "create-1");
+  const made = await run<Worktree & { sandbox?: { read: string[]; write: string[] } }>(actions, journal, "git.worktree.create", { repo, ...NOTE }, "create-1");
 
   expect(made.baseSha).toBe(reservedAt);
   expect(gitIn(made.path, "rev-parse", "HEAD")).toBe(reservedAt);
   expect(existsSync(join(made.path, "moved-on.txt"))).toBe(false);
   expect(journal.of("git.worktree.reserved")).toHaveLength(1);
-  expect(journal.of("git.worktree.created").map((row) => row.data)).toEqual([made]);
+  const { sandbox: _grants, ...record } = made;
+  expect(journal.of("git.worktree.created").map((row) => row.data)).toEqual([record]);
 });
 
 test("a create made again does not take a branch of that name that is somewhere else", async () => {

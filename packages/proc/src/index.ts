@@ -32,7 +32,6 @@
  */
 
 import type { PluginApi } from "@niwa-labs/plugin";
-import type { PlanInput } from "@niwa-labs/sandbox";
 import { randomUUID } from "node:crypto";
 import { mkdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -43,7 +42,7 @@ import type { ActionContext } from "@niwa-labs/core";
 import { plugin } from "@niwa-labs/plugin";
 import type { Plugin } from "@niwa-labs/plugin";
 import { BoxRefused, SandboxUnavailable, admit, boxManifest, nono, realPlace, requireSandbox, sandbox as sandboxHost, sandboxOf } from "@niwa-labs/sandbox";
-import type { BoxAccess, BoxSpec, Sandbox, SandboxHost, SandboxManifest } from "@niwa-labs/sandbox";
+import type { BoxAccess, BoxSpec, Origin, Sandbox, SandboxHost, SandboxManifest } from "@niwa-labs/sandbox";
 
 import { OutputCapture } from "./artifact.ts";
 import { ProcRefusal } from "./refusal.ts";
@@ -56,6 +55,13 @@ export { boxRules } from "./box-rules.ts";
 export { ProcRefusal } from "./refusal.ts";
 export type { ProcRefusalCode } from "./refusal.ts";
 
+/** Plain extra read/write sandbox path grants resolved by the host for a working directory. */
+export interface SandboxPathGrants {
+  readonly read?: readonly string[];
+  readonly write?: readonly string[];
+  readonly from?: Origin;
+}
+
 /** What the module is given. Every field has a default. */
 export interface ProcOptions {
   /**
@@ -64,8 +70,8 @@ export interface ProcOptions {
    * keeps closed. Default: the catalog alone.
    */
   readonly sandbox?: SandboxHost;
-  /** Trusted host lookup for Git metadata required by a managed checkout. */
-  readonly worktreeFor?: (api: Pick<PluginApi, "home" | "journal">, cwd: string) => PlanInput["worktree"];
+  /** Trusted host lookup for additional sandbox read/write path grants required by `cwd`. */
+  readonly grantsFor?: (api: Pick<PluginApi, "home" | "journal">, cwd: string) => SandboxPathGrants | undefined;
   /** What a run's box has when the call asks for nothing. Default `{ allow: ["toolchains", "git"] }`. */
   readonly box?: BoxAccess;
   /** The most bytes of output kept in an artifact. Default: 16 MiB. */
@@ -239,19 +245,29 @@ export function proc(options: ProcOptions = {}): Plugin {
           const temp = join(cwd, `.niwa-tmp-${randomUUID()}`);
           const rights = api.rights(ctx.caller);
           const held = (needed: string) => rights === "unlimited" ? needed : coveringRule(rights, needed);
-          const plan = await beforeStart(async () => boxes.plan({
-            cwd,
-            worktree: options.worktreeFor?.(api, cwd),
-            defaults: boxDefault,
-            request: input.box,
-            holdsRule: (needed) => held(needed) !== undefined,
-            writes: [
-              { path: cwd, from: "cwd" },
-              { path: temp, from: "temp" },
-            ],
-            closed: [...closedPlacesOf(home()), api.secrets.dir].map((path) => ({ path, from: "niwa" })),
-            network: false,
-          }));
+          const plan = await beforeStart(async () => {
+            let extra: SandboxPathGrants | undefined;
+            try {
+              extra = options.grantsFor?.(api, cwd);
+            } catch (error) {
+              if (error instanceof BoxRefused) throw error;
+              throw new BoxRefused([{ code: "not-granted", message: error instanceof Error ? error.message : String(error) }]);
+            }
+            const origin = extra?.from ?? "repository";
+            return boxes.plan({
+              cwd,
+              defaults: boxDefault,
+              request: input.box,
+              reads: (extra?.read ?? []).map((path) => ({ path, from: origin })),
+              writes: [
+                { path: cwd, from: "cwd" },
+                { path: temp, from: "temp" },
+                ...(extra?.write ?? []).map((path) => ({ path, from: origin })),
+              ],
+              closed: [...closedPlacesOf(home()), api.secrets.dir].map((path) => ({ path, from: "niwa" })),
+              network: false,
+            });
+          });
           const env = { ...baseEnv(), TMPDIR: temp, TMP: temp, TEMP: temp, ...input.env };
           const admitted = await beforeStart(async () =>
             admit(plan, sandbox, held, { env }),

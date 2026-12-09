@@ -115,6 +115,6 @@ If the Go installation is outside the readable toolchain paths, grant read acces
 installation directory too. Git operations that update the index, refs or objects need separate
 write authorization for the metadata they change.
 
-The external checkout pointers validate coverage of the requested paths. Only a verified host
-registration supplies additional Git paths automatically. If a cwd is inside another harness's
-closed home, choose a cwd outside that home or start the harness that owns it.
+The sandbox itself does not inspect Git pointers or worktrees; it accepts explicit `reads` and
+`writes` path grants. Managed worktree metadata resolution lives in `@niwa-labs/git`. If a cwd is
+inside another harness's closed home, choose a cwd outside that home or start the harness that owns it.

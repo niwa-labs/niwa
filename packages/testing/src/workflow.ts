@@ -13,7 +13,7 @@ import { z } from "zod";
 import { counter, gate } from "./index.ts";
 
 export { describe } from "@niwa-labs/host";
-export { CLEANUP_TIMER, WorktreeRefusal, git, registeredWorktree } from "@niwa-labs/git";
+export { CLEANUP_TIMER, WorktreeRefusal, git, registeredWorktree, worktreeGrantsFor } from "@niwa-labs/git";
 export { historyRead } from "@niwa-labs/history/records";
 export { kv } from "@niwa-labs/kv";
 export { messages } from "@niwa-labs/messages";

@@ -50,6 +50,16 @@ import type { WorktreeEntity, WorktreeState } from "./actions.ts";
 import { aheadOf, branchOf, commitOf, commonDirOf, copyIncluded, currentBase, gitOut, gitRun, headOf, isDirty, repoOf, topOf, verifiedRemote } from "./git.ts";
 import { registeredWorktree, verifyCheckout } from "./registration.ts";
 export { registeredWorktree } from "./registration.ts";
+import { tryResolveWorktreeGrants } from "./sandbox.ts";
+export {
+  GitMetadataRefusal,
+  WorktreeSandboxGrants,
+  inspectLinkedCheckout,
+  resolveWorktreeGrants,
+  tryResolveWorktreeGrants,
+  worktreeGrantsFor,
+} from "./sandbox.ts";
+export type { GitSandboxRefusalCode, InspectLinkedCheckoutOptions, WorktreeTarget } from "./sandbox.ts";
 import { CheckoutVerified, HeadMoved, RemoteUpdated, WorktreeCreated, WorktreeRemovalClaimed, WorktreeRemoved, WorktreeReserved } from "./record-types.ts";
 import type { RemovalMatch, Worktree, WorktreeId } from "./record-types.ts";
 import { GIT_MIGRATIONS, GitStore, gitSessionCwdsTable, gitWorktreesTable } from "./store.ts";
@@ -325,7 +335,10 @@ export function git(options: GitOptions = {}): Plugin {
           const birth = birthOf(ctx);
           const id = worktrees.issueId(birth);
           const known = worktrees.get(id);
-          if (known !== undefined) return known.worktree;
+          if (known !== undefined) {
+            const sandbox = tryResolveWorktreeGrants(known.worktree);
+            return { ...known.worktree, ...(sandbox === undefined ? {} : { sandbox }) };
+          }
           // What an earlier attempt reserved is what this one makes: the base is not read again.
           const earlier = journal()?.get(birth);
           let reserved: ReturnType<typeof WorktreeReserved.schema.parse>;
@@ -361,7 +374,8 @@ export function git(options: GitOptions = {}): Plugin {
             const record = tx.emit(WorktreeCreated, worktree);
             worktrees.recordCreated(tx.client, worktree, record);
           });
-          return worktree;
+          const sandbox = tryResolveWorktreeGrants(worktree);
+          return { ...worktree, ...(sandbox === undefined ? {} : { sandbox }) };
         },
       }),
     );
@@ -408,7 +422,8 @@ export function git(options: GitOptions = {}): Plugin {
           const id = worktrees.requireId(input.id);
           const entry = worktrees.get(id);
           if (entry === undefined || entry.removed) throw new WorktreeRefusal("orphan", `the worktree "${id}" was removed`);
-          return { ...entry.worktree, ...(await standing(entry.worktree)) };
+          const sandbox = tryResolveWorktreeGrants(entry.worktree);
+          return { ...entry.worktree, ...(await standing(entry.worktree)), ...(sandbox === undefined ? {} : { sandbox }) };
         },
       }),
     );
@@ -638,6 +653,7 @@ function orphanDirs(store: string): string[] {
 }
 
 export {
+  CreatedWorktree,
   SessionWorktree,
   gitCleanupConfig,
   gitHeadObserve,

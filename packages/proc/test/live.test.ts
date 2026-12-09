@@ -19,7 +19,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, test } from "bun:test";
 
-import { nono, sandbox as sandboxHost, srt } from "@niwa-labs/sandbox";
+import { nono, srt } from "@niwa-labs/sandbox";
 import { live } from "@niwa-labs/testing";
 
 import { procRun } from "../src/index.ts";
@@ -116,10 +116,14 @@ for (const sandbox of [nono()]) {
       const home = realpathSync(mkdtempSync(join(tmpdir(), "niwa-proc-home-")));
       const main = dirIn(home, "repo");
       const tree = join(home, "worktrees", "wt-1");
-      const boxes = sandboxHost();
-      const worktree = { path: tree, repo: main, id: "wt-1" };
-      const registered = { ...boxes, plan: (input: Parameters<typeof boxes.plan>[0]) => boxes.plan({ ...input, worktree }) };
-      const host = await procHost({ sandbox, boxes: registered }, home);
+      const common = join(main, ".git");
+      const host = await procHost({
+        sandbox,
+        grantsFor: (_api, cwd) => cwd === tree ? {
+          read: [common],
+          write: [join(common, "worktrees", "wt-1"), join(common, "objects"), join(common, "refs"), join(common, "logs")],
+        } : undefined,
+      }, home);
       try {
         const git = (cwd: string, ...args: string[]) => {
           const done = Bun.spawnSync(["git", "-c", "user.name=niwa", "-c", "user.email=niwa@example.com", ...args], { cwd, stderr: "pipe" });

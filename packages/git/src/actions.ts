@@ -10,7 +10,7 @@ import { z } from "zod";
 
 import { EntityDescription, SessionRefSchema, actionRef, getRef, listRef } from "@niwa-labs/core";
 
-import { CommitId, RemovalMatch, Worktree, WorktreeId, WorktreeRemote } from "./record-types.ts";
+import { CommitId, RemovalMatch, Worktree, WorktreeId, WorktreeRemote, WorktreeSandboxGrants } from "./record-types.ts";
 
 /** What a worktree is made from for `session.start`, `session()` and `ask()`: `true`, or the parts to choose. */
 export const WorktreeOption = z.union([
@@ -30,6 +30,13 @@ export type WorktreeOptionGiven = z.input<typeof WorktreeOption>;
 export const SessionWorktree = Worktree.pick({ id: true, path: true, branch: true });
 export type SessionWorktree = z.infer<typeof SessionWorktree>;
 
+/** A created worktree together with its resolved plain sandbox read/write path grants. */
+export const CreatedWorktree = Worktree.extend({
+  /** Plain sandbox path grants resolved from the checkout's verified Git metadata; absent if the checkout cannot be verified on replay. */
+  sandbox: WorktreeSandboxGrants.optional(),
+});
+export type CreatedWorktree = z.infer<typeof CreatedWorktree>;
+
 export const gitWorktreeCreate = actionRef("git.worktree.create", {
   description:
     "Make a git worktree: a checkout of `repo` (any directory inside it) on a new branch named like its id, in a directory niwa keeps. " +
@@ -40,7 +47,7 @@ export const gitWorktreeCreate = actionRef("git.worktree.create", {
     base: z.string().min(1).optional(),
     description: EntityDescription,
   }),
-  output: Worktree,
+  output: CreatedWorktree,
 });
 
 /** Where a worktree in the list stands: as recorded, its directory gone, or a directory with no record. */
@@ -82,6 +89,8 @@ export const WorktreeEntity = Worktree.extend({
   head: CommitId.optional(),
   /** The verified remote of its base; absent when none is. */
   remote: WorktreeRemote.optional(),
+  /** Plain sandbox path grants resolved from the checkout's verified Git metadata; absent when missing or unverifiable. */
+  sandbox: WorktreeSandboxGrants.optional(),
 });
 export type WorktreeEntity = z.infer<typeof WorktreeEntity>;
 

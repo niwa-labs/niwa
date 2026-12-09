@@ -10,7 +10,7 @@
 import { dirname, join, resolve } from "node:path";
 import { agents as agentsModule } from "@niwa-labs/agent";
 import type { AgentOptions } from "@niwa-labs/agent";
-import { git, registeredWorktree } from "@niwa-labs/git";
+import { git, worktreeGrantsFor } from "@niwa-labs/git";
 import type { GitOptions } from "@niwa-labs/git";
 import type { HarnessInstanceRegistry } from "@niwa-labs/harness";
 import { history } from "@niwa-labs/history";
@@ -81,7 +81,7 @@ export function defaultComposition(options: DefaultCompositionOptions): Plugin[]
     harnesses: options.harnesses,
     environmentContext: options.environmentContext,
     sandbox: boxes,
-    worktreeFor: registeredWorktree,
+    grantsFor: worktreeGrantsFor,
     ...(options.box?.sessions === undefined ? {} : { box: options.box.sessions }),
     ...(options.box?.sessionsByHarness === undefined ? {} : { boxByHarness: options.box.sessionsByHarness }),
     // The server declares what it reads in a box itself: a host needs no `niwa-mcp` profile for it.
@@ -105,7 +105,7 @@ export function defaultComposition(options: DefaultCompositionOptions): Plugin[]
     history({ harnesses: options.harnesses }),
     insertPlugin(),
     made,
-    proc({ sandbox: boxes, worktreeFor: registeredWorktree, ...(options.box?.proc === undefined ? {} : { box: options.box.proc }) }),
+    proc({ sandbox: boxes, grantsFor: worktreeGrantsFor, ...(options.box?.proc === undefined ? {} : { box: options.box.proc }) }),
     boxRules(),
     agents,
     workflow(options.workflow),

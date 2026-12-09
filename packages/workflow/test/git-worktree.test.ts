@@ -15,7 +15,7 @@ import { gitHeadObserve, gitWorktreeCreate, gitWorktreeGet, gitWorktreeList, git
 import { NoOptions, harnessId, kindOptions, machineId, sessionId } from "@niwa-labs/harness";
 import type { AskAnswer, AskOptions, Harness, SessionControl, SessionId, StartOptions, StartedSession } from "@niwa-labs/harness";
 import { SessionTurnEnded, sessionStart } from "@niwa-labs/sessions/records";
-import { createNiwa, CLEANUP_TIMER, WorktreeRefusal, git, registeredWorktree, sessions, timer, timerList, timers, eventually, tempHome } from "@niwa-labs/testing";
+import { createNiwa, CLEANUP_TIMER, WorktreeRefusal, git, sessions, timer, timerList, timers, eventually, tempHome, worktreeGrantsFor } from "@niwa-labs/testing";
 import type { Host } from "@niwa-labs/testing";
 import { workflow, workflowInstallationList } from "../src/index.ts";
 
@@ -105,7 +105,7 @@ async function served(withSessions = false): Promise<{ host: Host; home: string;
   if (withSessions) {
     host.use(sessions({
       harnesses: [{ instance, control, options: kindOptions("claude", NoOptions) }],
-      worktreeFor: registeredWorktree,
+      grantsFor: worktreeGrantsFor,
     }));
     host.use(workflow({ harnesses: [HARNESS] }));
   }
@@ -154,7 +154,18 @@ test("a worktree is made from the current branch, on a branch named like its id,
 
   const now = await host.call(gitWorktreeGet, { id: made.id.slice(0, 5) });
   expect(now).toMatchObject({ id: made.id, dirty: false, aheadOfBase: 0 });
-  expect((await ofType(host, "git.worktree.created")).map((row) => row.data)).toEqual([made]);
+  const { sandbox: grants, ...record } = made;
+  expect(grants).toEqual({
+    read: [join(repo, ".git")],
+    write: [
+      join(repo, ".git", "worktrees", made.id),
+      join(repo, ".git", "objects"),
+      join(repo, ".git", "refs"),
+      join(repo, ".git", "logs"),
+    ],
+  });
+  expect(now.sandbox).toEqual(grants);
+  expect((await ofType(host, "git.worktree.created")).map((row) => row.data)).toEqual([record]);
 });
 
 test("a detached HEAD is the base by its commit; an explicit base is taken as given", async () => {

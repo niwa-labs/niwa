@@ -26,7 +26,6 @@ export {
   itemText,
   lintProfiles,
   placeTarget,
-  repositoryOf,
   sandbox,
   planSpec,
 } from "./access.ts";

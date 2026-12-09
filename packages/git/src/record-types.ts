@@ -54,6 +54,13 @@ export const WorktreeCreated = record("git.worktree.created", Worktree);
 
 export const WorktreeCoordinates = Worktree.pick({id: true, path: true, repo: true});
 
+/** Plain serializable read/write path grants needed by a sandboxed process in a Git worktree. */
+export const WorktreeSandboxGrants = z.strictObject({
+  read: z.array(z.string().min(1)),
+  write: z.array(z.string().min(1)),
+});
+export type WorktreeSandboxGrants = z.infer<typeof WorktreeSandboxGrants>;
+
 /** The git plugin attests the checkout as the host before publishing its creation. */
 export const CheckoutVerified = record("git.worktree.verified", WorktreeCoordinates.extend({
   creation: z.string().min(1),

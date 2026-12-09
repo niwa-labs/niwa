@@ -24,7 +24,6 @@
  */
 
 import type { PluginApi } from "@niwa-labs/plugin";
-import type { PlanInput } from "@niwa-labs/sandbox";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -305,8 +304,8 @@ export interface SessionsOptions {
    * so every other box finds that installation's places closed. Default: the catalog alone.
    */
   readonly sandbox?: SandboxHost;
-  /** Trusted host lookup for Git metadata required by a managed checkout. */
-  readonly worktreeFor?: (api: Pick<PluginApi, "home" | "journal">, cwd: string) => PlanInput["worktree"];
+  /** Trusted host lookup for additional sandbox read/write path grants required by `cwd`. */
+  readonly grantsFor?: (api: Pick<PluginApi, "home" | "journal">, cwd: string) => { readonly read?: readonly string[]; readonly write?: readonly string[]; readonly from?: string } | undefined;
   /**
    * What a session's box has when its start asks for nothing: `allow` (the default
    * `["project", "toolchains", "git"]`), `only`, or `"harness"` to run with the harness's own OS
@@ -1632,17 +1631,18 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const temp = realpathSync(mkdtempSync(join(tmpdir(), "niwa-box-")));
       const rights = api.rights(caller);
       try {
+        const extraGrants = cwd === undefined ? undefined : options.grantsFor?.(api, cwd);
+        const grantOrigin = extraGrants?.from ?? "repository";
         const plan = boxes.plan({
           cwd: cwd ?? process.cwd(),
-          worktree: cwd === undefined ? undefined : options.worktreeFor?.(api, cwd),
           ...(cwd === undefined ? { noProject: "the session names no working directory" } : {}),
           defaults: choice.defaults,
           request: choice.request,
-          holdsRule: (needed) => heldRule(rights, needed) !== undefined,
           owner: harness,
           profiles: serverProfiles,
           sessionTemp: temp,
-          writes: [{ path: temp, from: "temp" }],
+          reads: (extraGrants?.read ?? []).map((path) => ({ path, from: grantOrigin })),
+          writes: [{ path: temp, from: "temp" }, ...(extraGrants?.write ?? []).map((path) => ({ path, from: grantOrigin }))],
           closed: [...closedPlacesOf(api.home()), api.secrets.dir].map((path) => ({ path, from: "niwa" })),
           network: true,
         });

@@ -271,3 +271,28 @@ test("a directory that is not there is refused", async () => {
   writeFileSync(join(host.home, "file"), "");
   await expect(host.niwa.call(procRun, { cmd: ["/usr/bin/true"], cwd: join(host.home, "file"), timeout: 1000 })).rejects.toThrow(/not a directory/);
 });
+
+test("grantsFor supplies plain read and write grants to the box and converts lookup errors into refusals", async () => {
+  const box = recordingSandbox();
+  let mode: "grant" | "fail" = "grant";
+  let extraRead = "";
+  let extraWrite = "";
+  const host = await start({
+    sandbox: box,
+    grantsFor: () => {
+      if (mode === "fail") throw new Error("unverifiable checkout metadata");
+      return { read: [extraRead], write: [extraWrite] };
+    },
+  });
+  const cwd = dirIn(host.home, "work");
+  extraRead = realpathSync(dirIn(host.home, "meta-read"));
+  extraWrite = realpathSync(dirIn(host.home, "meta-write"));
+
+  const result = await host.niwa.call(procRun, { cmd: ["/usr/bin/true"], cwd, timeout: 5_000 });
+  expect(result.exit).toBe(0);
+  expect(result.box.paths).toContainEqual({ path: extraRead, mode: "read", from: "repository" });
+  expect(result.box.paths).toContainEqual({ path: extraWrite, mode: "write", from: "repository" });
+
+  mode = "fail";
+  await expect(host.niwa.call(procRun, { cmd: ["/usr/bin/true"], cwd, timeout: 5_000 })).rejects.toThrow(/unverifiable checkout metadata/);
+});

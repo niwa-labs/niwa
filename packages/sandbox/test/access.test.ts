@@ -456,84 +456,73 @@ test("a box whose working directory nobody chose is not given it to write, and s
   expect(plan.skipped).toEqual([{ place: at("work"), from: "project", why: "the session names no working directory" }]);
 });
 
-test("a box that writes its directory gets what git keeps of it outside: a worktree's own git directory, and the shared objects and refs", () => {
+test("a box accepts explicit read and write path grants without inspecting Git pointers, while enforcing closed boundaries", () => {
   const main = at("main");
   const tree = at("trees", "wt1");
-  mkdirSync(main);
-  const git = (args: string[]) => {
-    const made = Bun.spawnSync(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", ...args], {
-      cwd: main, env: { ...process.env, PATH: savedPath, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" }, stderr: "pipe",
-    });
-    if (made.exitCode !== 0) throw new Error(made.stderr.toString());
-  };
-  git(["init", "-q"]);
-  git(["commit", "-q", "--allow-empty", "-m", "fixture"]);
-  git(["worktree", "add", "-qb", "fixture", tree]);
-  const input = { cwd: tree, defaults: { allow: ["project"] }, network: false } as const;
-  const worktree = { id: "wt1", path: tree, repo: main };
   const common = join(main, ".git");
   const admin = join(common, "worktrees", "wt1");
-  for (const binding of [undefined, { ...worktree, id: "unrelated" }]) {
-    const denied = host().plan({ ...input, ...(binding && { worktree: binding }) });
-    expect(denied.refusals[0]?.code).toBe("not-granted");
-    if (!binding) expect(denied.refusals[0]?.message).toContain(JSON.stringify({ read: admin }));
-    expect(denied.paths.some((need) => need.from === "repository")).toBe(false);
-  }
-  const adminOnly = host().plan({ ...input, request: { allow: [{ read: admin }] } });
-  expect(adminOnly.refusals[0]?.message).toContain("common Git directory " + common + " needs explicit read access");
-  const unapproved = host().plan({ ...input, request: { allow: [{ read: admin }] }, holdsRule: () => false });
-  expect(unapproved.refusals[0]?.message).toContain("checkout Git directory " + admin);
-  expect(unapproved.refusals[0]?.message).not.toContain("common Git directory");
-  for (const request of [{ allow: [{ read: common }] }, { only: [{ write: "." }, { read: common }] }, { only: [{ read: "." }, { read: common }] }]) {
-    const external = host().plan({ ...input, request, holdsRule: () => true });
-    expect(external.refusals).toEqual([]);
-    expect(external.rules).toContain("box.read@" + common);
-    expect(external.paths.filter((need) => need.from === "repository" || need.path.startsWith(common)))
-      .toEqual([{ path: common, mode: "read", from: "call" }]);
-    expect(() => admit(external, srt(), () => undefined)).toThrow("box.read@" + common);
-    const confined = admit(external, nono(), (rule) => rule);
-    expect(confined.manifest.policy.read).toEqual({ only: expect.arrayContaining([common]) });
-    expect(confined.manifest.policy.write.some((path) => path.startsWith(common))).toBe(false);
-  }
-  for (const path of [join(tree, ".git"), admin, join(admin, "commondir")]) {
-    const closed = sandbox().plan({ ...input, request: { allow: [{ read: common }] },
-      closed: [{ path, from: "niwa" }] });
-    expect(closed.refusals).toEqual([{ code: "closed", message: expect.stringContaining(path) }]);
-  }
-  const explicit = host().plan({ ...input, request: { allow: [{ write: join(main, ".git") }] } });
-  expect(explicit.refusals).toEqual([]);
-  expect(explicit.paths.some((need) => need.from === "repository")).toBe(false);
-  expect(() => admit(explicit, nono(), () => undefined)).toThrow(BoxRefused);
-  const plan = host().plan({ ...input, worktree });
-  expect(plan.refusals).toEqual([]);
-  expect(plan.paths).toContainEqual({ path: join(main, ".git", "worktrees", "wt1"), mode: "write", from: "repository" });
-  expect(plan.paths).toContainEqual({ path: join(main, ".git"), mode: "read", from: "repository" });
-  for (const part of ["objects", "refs", "logs"]) expect(plan.paths).toContainEqual({ path: join(main, ".git", part), mode: "write", from: "repository" });
-  // Its configuration and hooks are read, never written.
-  expect(allows(plan, join(main, ".git"), "write")).toBe(false);
-  // A box that only reads its directory gets nothing of the repository.
-  const reading = host().plan({ cwd: tree, worktree, defaults: { allow: [{ read: "." }] }, network: false });
-  expect(reading.paths.some((need) => need.from === "repository")).toBe(false);
-  // A plain subdirectory carries no independent grant on its parent.
-  mkdirSync(join(main, "pkg"));
-  const inner = host().plan({ cwd: join(main, "pkg"), defaults: { allow: ["project"] }, network: false });
-  expect(inner.paths).not.toContainEqual({ path: join(main, ".git"), mode: "write", from: "repository" });
+  mkdirSync(join(admin), { recursive: true });
+  mkdirSync(tree, { recursive: true });
+  writeFileSync(join(tree, ".git"), `gitdir: ${admin}\n`);
 
-  const outside = at("outside-git");
-  mkdirSync(outside);
-  writeFileSync(join(admin, "commondir"), outside + "\n");
-  const separate = host().plan({ ...input, request: { allow: [{ read: admin }] } });
-  expect(separate.refusals[0]?.message).toContain(JSON.stringify({ read: outside }));
-  const both = host().plan({ ...input, request: { allow: [{ read: admin }, { read: outside }] } });
-  expect(both.refusals).toEqual([]);
-  expect(both.paths.some((need) => need.from === "repository")).toBe(false);
-  writeFileSync(join(outside, "commondir"), "/ungranted\n");
-  const alias = join(common, "worktrees", "alias");
-  symlinkSync(outside, alias);
-  writeFileSync(join(tree, ".git"), "gitdir: " + alias + "\n");
-  const redirected = host().plan({ ...input, request: { allow: [{ read: common }] } });
-  expect(redirected.refusals[0]?.message).toContain("cannot verify checkout pointer");
-  expect(redirected.refusals[0]?.message).not.toContain("/ungranted");
+  // The sandbox itself knows nothing about `.git` pointers or worktrees: without explicit grants,
+  // it neither inspects `.git` nor adds repository paths.
+  const plain = host().plan({ cwd: tree, defaults: { allow: ["project"] }, network: false });
+  expect(plain.refusals).toEqual([]);
+  expect(plain.paths.some((need) => need.from === "repository")).toBe(false);
+  expect(allows(plain, common, "read")).toBe(false);
+
+  // Explicit read/write path grants (such as those resolved by `@niwa-labs/git`) flow straight through.
+  const granted = host().plan({
+    cwd: tree,
+    defaults: { allow: ["project"] },
+    reads: [{ path: common, from: "repository" }],
+    writes: [
+      { path: admin, from: "repository" },
+      { path: join(common, "objects"), from: "repository" },
+      { path: join(common, "refs"), from: "repository" },
+      { path: join(common, "logs"), from: "repository" },
+    ],
+    network: false,
+  });
+  expect(granted.refusals).toEqual([]);
+  expect(granted.paths).toContainEqual({ path: admin, mode: "write", from: "repository" });
+  expect(granted.paths).toContainEqual({ path: common, mode: "read", from: "repository" });
+  for (const part of ["objects", "refs", "logs"]) {
+    expect(granted.paths).toContainEqual({ path: join(common, part), mode: "write", from: "repository" });
+  }
+  expect(allows(granted, common, "write")).toBe(false);
+
+  // A read grant already covered by an explicit write grant is not duplicated as read-only.
+  const alreadyWritable = host().plan({
+    cwd: tree,
+    defaults: { allow: ["project"] },
+    request: { allow: [{ write: common }] },
+    reads: [{ path: common, from: "repository" }],
+    network: false,
+  });
+  expect(alreadyWritable.refusals).toEqual([]);
+  expect(alreadyWritable.paths.some((need) => need.path === common && need.mode === "read")).toBe(false);
+  expect(alreadyWritable.paths).toContainEqual({ path: common, mode: "write", from: "call" });
+
+  // Explicit read/write grants still obey closed boundaries.
+  const closedRead = sandbox().plan({
+    cwd: tree,
+    defaults: { allow: ["project"] },
+    reads: [{ path: common, from: "repository" }],
+    closed: [{ path: common, from: "niwa" }],
+    network: false,
+  });
+  expect(closedRead.refusals).toEqual([{ code: "closed", message: expect.stringContaining(common) }]);
+
+  const closedWrite = sandbox().plan({
+    cwd: tree,
+    defaults: { allow: ["project"] },
+    writes: [{ path: admin, from: "repository" }],
+    closed: [{ path: admin, from: "niwa" }],
+    network: false,
+  });
+  expect(closedWrite.refusals).toEqual([{ code: "closed", message: expect.stringContaining(admin) }]);
 });
 
 test("the toolchains read what each profile of the catalog reads, and nothing it writes, nor anything of a host's profile", () => {
