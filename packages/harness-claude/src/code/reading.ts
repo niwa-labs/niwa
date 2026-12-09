@@ -34,6 +34,7 @@ import {
   LocatorSchema,
   NOT_SCANNED,
   NativeSessionIdSchema,
+  canonicalStorageRoot,
   failedCoverage,
   insertedRanges,
   takeImages,
@@ -169,8 +170,14 @@ async function prefixOf(handle: FileHandle, count: number): Promise<Buffer> {
   return buffer.subarray(0, bytesRead);
 }
 
+const PREFIX_HASH_RE = /^(?:[0-9a-f]{16}|[0-9a-f]{64})$/;
+
 function hashOf(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
+}
+
+function hashesCompatible(a: string, b: string): boolean {
+  return a.startsWith(b) || b.startsWith(a);
 }
 
 /**
@@ -181,7 +188,7 @@ async function positionHolds(handle: FileHandle, position: Position): Promise<bo
   const { size } = await handle.stat();
   if (position.offset >= size) return false;
   const head = await prefixOf(handle, position.prefixBytes);
-  if (head.length !== position.prefixBytes || hashOf(head) !== position.prefixHash) return false;
+  if (head.length !== position.prefixBytes || !hashOf(head).startsWith(position.prefixHash)) return false;
   if (position.offset === 0) return true;
   const before = Buffer.alloc(1);
   const { bytesRead } = await handle.read(before, 0, 1, position.offset - 1);
@@ -198,7 +205,7 @@ function makeLocator(head: Buffer, line: RawLine, after: number): Locator {
   const final = line.complete ? line.byte + line.bytes.length + 1 : line.byte;
   const prefix = head.subarray(0, Math.min(final, head.length));
   return LocatorSchema.parse(
-    `claude-code:v1:${prefix.length}:${hashOf(prefix)}:${line.byte}:${line.complete ? after : 0}`,
+    `claude-code:v1:${prefix.length}:${hashOf(prefix).slice(0, 16)}:${line.byte}:${line.complete ? after : 0}`,
   );
 }
 
@@ -212,6 +219,7 @@ function decodeLocator(locator: Locator): Position {
     tag !== "claude-code" ||
     version !== "v1" ||
     hash === undefined ||
+    !PREFIX_HASH_RE.test(hash) ||
     numbers.some((n) => !Number.isSafeInteger(n) || n < 0)
   ) {
     throw new Error(`claude-code: locator ${locator} is not of this side's form`);
@@ -230,6 +238,26 @@ export class ClaudeCodeReading implements SessionReading {
 
   /** A line that does not parse is returned as text, an unfamiliar shape as it is. */
   readonly rawSchema = z.union([RawRecordSchema, z.json()]);
+
+  samePosition(a: Locator, b: Locator): boolean {
+    if (a === b) return true;
+    try {
+      const pa = decodeLocator(a);
+      const pb = decodeLocator(b);
+      return (
+        pa.prefixBytes === pb.prefixBytes &&
+        pa.offset === pb.offset &&
+        pa.after === pb.after &&
+        hashesCompatible(pa.prefixHash, pb.prefixHash)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  storageGroup() {
+    return { root: canonicalStorageRoot(this.#projectsRoot), format: "claude" };
+  }
 
   /** The sessions on disk. */
   async *list(filter?: SessionFilter): AsyncIterable<SessionInfo> {

@@ -140,10 +140,12 @@ describe("sessionPreflight plugin", () => {
       const started = await niwa2.call(sessionStart, { harness: "codex", prompt: "", cwd: workdir });
       expect(control2.starts).toHaveLength(1);
 
-      // Warm resume does not run preflight even if customBlock is true.
+      // Warm resume does not run preflight even if customBlock is true (coldLaunch:false is omitted in summary mode).
       customBlock = true;
       const warm = await niwa2.call(sessionResume, { session: started.session });
-      expect(warm.coldLaunch).toBe(false);
+      expect(warm.coldLaunch).toBeUndefined();
+      const warmFull = await niwa2.call(sessionResume, { session: started.session, detail: "full" });
+      expect(warmFull.coldLaunch).toBe(false);
 
       // Cold resume runs preflight and vetoes via custom check.
       control2.gone = true;

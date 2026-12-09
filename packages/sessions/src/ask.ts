@@ -483,13 +483,10 @@ export function submitAnswerAction(
   sessionOfMark: (mark: string) => SessionRef | undefined,
 ): Action<{ question: string; value: unknown }, { accepted: boolean }> {
   return action(SUBMIT_ANSWER_ACTION, {
-    description:
-      "Answers an active structured-answer question put to this session. `question` is the question id delivered in the turn prompt, and `value` is the answer matching its schema; a tool layer that can only pass text may pass that JSON as text, and it is read as JSON when the value as given does not pass.",
+    description: "Submit the structured JSON answer matching an active question id prompted in this session.",
     input: z.object({
-      /** The id of the active question, as delivered in the turn prompt. */
-      question: z.string().min(1),
-      /** The answer matching the question's schema, as given or read as JSON text. */
-      value: z.unknown(),
+      question: z.string().min(1).describe("Question id shown in the turn prompt"),
+      value: z.unknown().describe("JSON value (or JSON text) matching the question schema"),
     }),
     output: z.object({ accepted: z.boolean() }),
     recovery: "repeat",

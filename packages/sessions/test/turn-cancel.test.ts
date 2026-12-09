@@ -76,11 +76,10 @@ test("an aborted wait is released at once and leaves the turns and the other cal
     expect(await client.call(sessionTurnWait, { ...second.handle, timeoutMs: 3000 })).toEqual({ status: "completed", value: "second answer" });
     expect(await client.call(sessionTurnWaitMany, { handles: [handle, second.handle], until: "all", timeoutMs: 3000 })).toEqual({
       done: [
-        { index: 0, handle, result: { status: "completed", value: "after cancel" } },
-        { index: 1, handle: second.handle, result: { status: "completed", value: "second answer" } },
+        { index: 0, result: { status: "completed", value: "after cancel" } },
+        { index: 1, result: { status: "completed", value: "second answer" } },
       ],
       pending: [],
-      timedOut: false,
     });
   } finally {
     await client.close();
@@ -132,9 +131,8 @@ test("a cancelled wait over the wire stops on the host, and the operation stays 
       };
       const retry = await retryUnder();
       expect(retry).toEqual({
-        done: [{ index: 0, handle, result: { status: "completed", value: "wire answer" } }],
+        done: [{ index: 0, result: { status: "completed", value: "wire answer" } }],
         pending: [],
-        timedOut: false,
       });
 
       // The operation settled: an identical call under it answers the same, and the turn with it.

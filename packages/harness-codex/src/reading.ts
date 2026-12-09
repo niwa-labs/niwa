@@ -56,6 +56,7 @@ import {
   NOT_SCANNED,
   NativeSessionIdSchema,
   TitleCache,
+  canonicalStorageRoot,
   failedCoverage,
   insertedRanges,
   titleFromText,
@@ -142,6 +143,12 @@ interface Position {
   readonly after: number;
 }
 
+const DIGEST_HEX_RE = /^(?:[0-9a-f]{16}|[0-9a-f]{64})$/;
+
+function digestsCompatible(a: string, b: string): boolean {
+  return a.startsWith(b) || b.startsWith(a);
+}
+
 /**
  * The locator of one record: the revision it was taken from, and where it sits in it.
  *
@@ -156,7 +163,7 @@ function makeLocator(line: RawLine, after: number): Locator {
   // the digest then holds when the line is completed, and the tail is read again.
   const delivered = line.complete ? after : 0;
   return LocatorSchema.parse(
-    `codex:v2:${line.through}:${line.digest}:${line.line}:${line.byte}:${delivered}`,
+    `codex:v2:${line.through}:${line.digest.slice(0, 16)}:${line.line}:${line.byte}:${delivered}`,
   );
 }
 
@@ -173,6 +180,7 @@ function decodeLocator(locator: Locator): Position {
     tag !== "codex" ||
     version !== "v2" ||
     digest === undefined ||
+    !DIGEST_HEX_RE.test(digest) ||
     !Number.isSafeInteger(throughBytes) ||
     throughBytes < 0 ||
     !Number.isSafeInteger(lineNumber) ||
@@ -386,6 +394,27 @@ export class CodexReading implements SessionReading {
   /** A line that does not parse is returned as text, an unfamiliar shape as it is. */
   readonly rawSchema: z.ZodType<unknown> = z.json();
 
+  samePosition(a: Locator, b: Locator): boolean {
+    if (a === b) return true;
+    try {
+      const pa = decodeLocator(a);
+      const pb = decodeLocator(b);
+      return (
+        pa.through === pb.through &&
+        pa.line === pb.line &&
+        pa.byte === pb.byte &&
+        pa.after === pb.after &&
+        digestsCompatible(pa.digest, pb.digest)
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  storageGroup() {
+    return { root: canonicalStorageRoot(this.sessionsRoot), format: "codex" };
+  }
+
   /** The sessions of the installation, oldest first. */
   async *list(filter?: SessionFilter): AsyncIterable<SessionInfo> {
     const names = await this.#threadNames();
@@ -564,7 +593,8 @@ export class CodexReading implements SessionReading {
    */
   async #positionHolds(rollout: Rollout, position: Position): Promise<boolean> {
     try {
-      return (await this.#digestThrough(rollout, position.through)) === position.digest;
+      const fullDigest = await this.#digestThrough(rollout, position.through);
+      return fullDigest !== undefined && fullDigest.startsWith(position.digest);
     } catch {
       return false;
     }

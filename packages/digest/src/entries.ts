@@ -30,14 +30,34 @@ const ChecklistProgressSchema = z.object({
   items: z.array(ChecklistItemSchema),
 });
 
+/** Field names supported for chunked reading of oversized transcript entries. */
+export const ReadFieldSchema = z.enum(["text", "input", "output", "summary", "raw"]);
+export type ReadField = z.output<typeof ReadFieldSchema>;
+
+/** Continuation pointer for reading a truncated field in UTF-8 chunks via `session.read`/`history.read`. */
+export const ReadFullHintSchema = z.object({
+  atLocator: LocatorSchema,
+  groupIndex: z.number().int().nonnegative().optional(),
+  field: ReadFieldSchema,
+  offsetBytes: z.number().int().nonnegative(),
+});
+export type ReadFullHint = z.output<typeof ReadFullHintSchema>;
+
+const TruncationFields = {
+  truncated: z.literal(true).optional(),
+  locator: LocatorSchema.optional(),
+  totalBytes: z.number().int().nonnegative().optional(),
+  readFull: ReadFullHintSchema.optional(),
+};
+
 /** One entry of a digest. */
 export const DigestEntrySchema = z.discriminatedUnion("kind", [
-  /** What the person said, whole, without what the harness wrapped around it. */
-  z.object({ kind: z.literal("user"), text: z.string(), source: SourceSchema }),
-  /** What the agent said, whole. */
-  z.object({ kind: z.literal("assistant"), text: z.string(), source: SourceSchema }),
-  /** What the agent thought, whole; a sealed thought has no text. */
-  z.object({ kind: z.literal("thinking"), text: z.string(), redacted: z.boolean(), source: SourceSchema }),
+  /** What the person said, without what the harness wrapped around it. */
+  z.object({ kind: z.literal("user"), text: z.string(), source: SourceSchema.optional(), ...TruncationFields }),
+  /** What the agent said. */
+  z.object({ kind: z.literal("assistant"), text: z.string(), source: SourceSchema.optional(), ...TruncationFields }),
+  /** What the agent thought; a sealed thought has no text. */
+  z.object({ kind: z.literal("thinking"), text: z.string(), redacted: z.boolean(), source: SourceSchema.optional(), ...TruncationFields }),
   /**
    * A tool call on one line: what it does, what it is about, how it ended, its arguments cut short,
    * and its result cut in the middle. Paths are written once and referred to by the file index after.
@@ -51,9 +71,10 @@ export const DigestEntrySchema = z.discriminatedUnion("kind", [
     args: z.string().optional(),
     status: CallStatusSchema,
     result: z.string().optional(),
-    source: SourceSchema,
+    source: SourceSchema.optional(),
     /** The record of the result, when it was read. */
     resultSource: SourceSchema.optional(),
+    ...TruncationFields,
   }),
   /** The result of a call made before what was read. */
   z.object({
@@ -61,22 +82,27 @@ export const DigestEntrySchema = z.discriminatedUnion("kind", [
     callId: z.string().min(1),
     status: CallStatusSchema,
     result: z.string().optional(),
-    source: SourceSchema,
+    source: SourceSchema.optional(),
+    ...TruncationFields,
   }),
-  z.object({ kind: z.literal("compaction"), summary: z.string(), source: SourceSchema }),
-  z.object({ kind: z.literal("checklist"), ...ChecklistProgressSchema.shape, source: SourceSchema }),
+  z.object({ kind: z.literal("compaction"), summary: z.string(), source: SourceSchema.optional(), ...TruncationFields }),
+  z.object({ kind: z.literal("checklist"), ...ChecklistProgressSchema.shape, source: SourceSchema.optional(), ...TruncationFields }),
   z.object({
     kind: z.literal("permission"),
     tool: z.string().optional(),
     outcome: z.enum(["allowed", "denied", "unanswered"]),
-    source: SourceSchema,
+    source: SourceSchema.optional(),
   }),
-  z.object({ kind: z.literal("nested"), child: SessionIdSchema, source: SourceSchema }),
+  z.object({ kind: z.literal("nested"), child: SessionIdSchema, source: SourceSchema.optional() }),
 ]);
 export type DigestEntry = z.output<typeof DigestEntrySchema>;
 
-/** A message with the record it came from. */
-const SaidSchema = z.object({ text: z.string(), source: SourceSchema });
+/** A message with optional provenance and truncation continuation metadata. */
+const SaidSchema = z.object({
+  text: z.string(),
+  source: SourceSchema.optional(),
+  ...TruncationFields,
+});
 
 /** A session in brief: what was asked, what was answered, what was changed and how far it got. */
 export const BriefSchema = z.object({

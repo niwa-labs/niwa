@@ -199,6 +199,10 @@ describe("MCP server diagnostics and effort across sessions surfaces", () => {
       const entry = await niwa.call(sessionGet, { id: started.session });
       expect(entry.mcpServers).toEqual([
         { server: "broken-mcp", status: "failed", error: "spawn EACCES", reason: "process_crash" },
+      ]);
+      const entryFull = await niwa.call(sessionGet, { id: started.session, detail: "full" });
+      expect(entryFull.mcpServers).toEqual([
+        { server: "broken-mcp", status: "failed", error: "spawn EACCES", reason: "process_crash" },
         { server: "niwa", status: "connected", toolCount: 9, source: "sdk" },
       ]);
     } finally {

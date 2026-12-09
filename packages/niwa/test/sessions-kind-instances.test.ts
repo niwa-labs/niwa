@@ -83,7 +83,7 @@ test("the history of each installation is read in its own home and named by its 
         );
       expect(await listed("codex-luna")).toEqual([`codex-luna ${lunaSession}`]);
       expect(await listed("codex-sol")).toEqual([`codex-sol ${solSession}`]);
-      const read = await call<{ records: unknown[] }>(niwa, "history.read", { session: { harness: "codex-sol", native: solSession } });
+      const read = await call<{ records: unknown[] }>(niwa, "history.read", { session: { harness: "codex-sol", native: solSession }, mode: "full" });
       expect(read.records.length).toBeGreaterThan(0);
     } finally {
       await niwa.close();
@@ -104,7 +104,7 @@ test("harness.list and harness.get show each installation with its kind, its mod
     niwa.use(sessions({ harnesses }));
     await niwa.serve();
     try {
-      const { items } = await call<{ items: Array<Record<string, unknown>> }>(niwa, "harness.list", {});
+      const { items } = await call<{ items: Array<Record<string, unknown>> }>(niwa, "harness.list", { includeCapabilities: true });
       expect(items.map(({ name, kind, model }) => ({ name, kind, model }))).toEqual([
         { name: "claude-code", kind: "claude-code", model: undefined },
         { name: "codex-luna", kind: "codex", model: "gpt-6-luna" },

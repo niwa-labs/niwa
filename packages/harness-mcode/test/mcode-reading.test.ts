@@ -2,6 +2,7 @@
 // compacted, with a broken line; plus resume by locator and detection of a rewritten file.
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -381,4 +382,34 @@ test("list respects limit and avoids full-table scanning unrelated rows in runti
     ["mvs_newest", "Newest title"],
     ["mvs_oldest", "Oldest title"],
   ]);
+});
+
+test("mcode emits 16-hex locators, dual-decodes 64-hex locators, reports samePosition and supersetRank", async () => {
+  const path = journalOf("mvs_run1");
+  const line1 = user("one");
+  const line2 = user("two");
+  writeFileSync(path, line1 + line2);
+
+  const side = reading();
+  const records = await all(side.read(ID));
+  expect(records).toHaveLength(2);
+  const loc1 = String(records[0]!.locator);
+  const parts = loc1.split(":");
+  expect(parts).toHaveLength(6);
+  expect(parts[0]).toBe("mcode");
+  expect(parts[3]).toHaveLength(16);
+
+  const fullPrefixHash = createHash("sha256").update(readFileSync(path).subarray(0, Math.min(Buffer.byteLength(line1, "utf8"), 4096))).digest("hex");
+  const prior64 = `${parts[0]}:${parts[1]}:${parts[2]}:${fullPrefixHash}:${parts[4]}:${parts[5]}` as Locator;
+  expect(side.samePosition?.(prior64, records[0]!.locator)).toBe(true);
+  expect(side.samePosition?.(records[0]!.locator, prior64)).toBe(true);
+  expect(side.samePosition?.(prior64, records[1]!.locator)).toBe(false);
+
+  const resumed = await all(side.read(ID, prior64));
+  expect(resumed).toHaveLength(1);
+  expect(resumed[0]).toMatchObject({ kind: "user", text: "two" });
+
+  expect(side.storageGroup?.()).toMatchObject({ format: "minimax", supersetRank: 0 });
+  const ncodeSide = new McodeReading({ harness: harnessId("ncode-test"), home, perSessionStores: true });
+  expect(ncodeSide.storageGroup?.()).toMatchObject({ format: "minimax", supersetRank: 1 });
 });

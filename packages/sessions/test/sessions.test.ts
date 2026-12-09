@@ -233,7 +233,7 @@ test("list merges niwa's records with the reading side and states a failing side
     journal,
   );
 
-  const all = await actions["session.list"]!({});
+  const all = await actions["session.list"]!({ includeBelongings: true });
   expect(all.sessions.map((s: { ref: string }) => s.ref)).toEqual(["a s1", "a s2"]);
   // The readable title the reading side gives is listed next to the pointer; none is invented.
   expect(all.sessions[0]).toMatchObject({ ref: "a s1", title: "the release" });
@@ -251,6 +251,7 @@ test("list merges niwa's records with the reading side and states a failing side
 
   const filtered = await actions["session.list"]!({ cwd: "/v" });
   expect(filtered.sessions.map((s: { ref: string }) => s.ref)).toEqual(["a s2"]);
+  expect(filtered.belongings).toBeUndefined();
 });
 
 test("list pages through sessions of every harness, newest first, each exactly once", async () => {
@@ -264,13 +265,14 @@ test("list pages through sessions of every harness, newest first, each exactly o
   const actions = install({ harnesses });
   const list = actions["session.list"]!;
 
-  // With no limit said, one page is bounded and says where the rest is.
+  // With no limit said, one page is bounded to 20 and signals continuation via hasMore/nextCursor.
   const first = await list({});
-  expect(first.sessions).toHaveLength(100);
+  expect(first.sessions).toHaveLength(20);
   expect(first.total).toBe(1150);
+  expect(first.hasMore).toBe(true);
   expect(first.nextCursor).toBeDefined();
-  expect(first.hint).toContain("nextCursor");
-  expect(first.belongings).toEqual([]);
+  expect(first.hint).toBeUndefined();
+  expect(first.belongings).toBeUndefined();
 
   const seen: string[] = [];
   const times: number[] = [];
@@ -324,12 +326,11 @@ test("managed list reads the journal without listing harness sessions", async ()
   const actions = install({ harnesses: [{ instance: instance("a", true), reading }] }, journal);
   const list = actions["session.list"]!;
 
-  const own = await list({ managedOnly: true, harness: "a", cwd: "/w" });
+  const own = await list({ managedOnly: true, harness: "a", cwd: "/w", includeBelongings: true });
   expect(own).toEqual({
     sessions: [{ ref: managed, id: "s-a1a1a1", cwd: "/w", model: "model-actually-running", startedAt: BEFORE, state: "unknown" }],
     total: 1,
     belongings: [{ session: managed, to, source: "explicit" }],
-    unreadable: [],
   });
   expect(listed).toBe(0);
 
@@ -351,20 +352,20 @@ test("read passes the harness's records through and never states ignorance as em
     undefined,
   );
 
-  const whole = await actions["session.read"]!({ session: "a s1" });
+  const whole = await actions["session.read"]!({ session: "a s1", mode: "full", locators: "all" });
   expect(whole.records.map((r: { locator: string }) => r.locator)).toEqual(["l1", "l2"]);
   expect(whole.coverage).toEqual({ status: "empty" });
-  expect(whole.page).toBeUndefined();
+  expect(whole.page).toEqual({ hasEarlier: false });
 
   const continued = await actions["session.read"]!({ session: "a s1", from: "l1" });
   expect(continued.records.map((r: { locator: string }) => r.locator)).toEqual(["l2"]);
-  expect(continued.page).toBeUndefined();
+  expect(continued.page).toEqual({ hasEarlier: true, hasLater: false });
 
-  const torn = await actions["session.read"]!({ session: { harness: "t", native: "s1" } });
+  const torn = await actions["session.read"]!({ session: { harness: "t", native: "s1" }, mode: "full" });
   expect(torn.records).toHaveLength(1);
   expect(torn.coverage).toEqual({ status: "failed", reason: "torn file" });
 
-  const none = await actions["session.read"]!({ session: "n s1" });
+  const none = await actions["session.read"]!({ session: "n s1", mode: "full" });
   expect(none.records).toEqual([]);
   expect(none.coverage.status).toBe("unavailable");
 
@@ -374,24 +375,25 @@ test("read passes the harness's records through and never states ignorance as em
 
 test("read windows page back exclusively in harness order", async () => {
   const records = Array.from({ length: 8 }, (_, index) => text(`l${index + 1}`));
+  const clean = (slice: SessionRecord[]) => slice.map(({ incomplete: _incomplete, ...rest }) => rest);
   const actions = install({ harnesses: [{ instance: instance("a", true), reading: fakeReading({ records }) }] }, undefined);
-  const read = async (before?: string) => actions["session.read"]!({ session: "a s1", window: { limit: 3, before } });
+  const read = async (before?: string) => actions["session.read"]!({ session: "a s1", window: { limit: 3, before }, locators: "all" });
 
   const latest = await read();
-  expect(latest.records).toEqual(records.slice(5));
-  expect(latest.page).toEqual({ hasEarlier: true });
-  expect(latest.coverage).toEqual({ status: "not-scanned" });
+  expect(latest.records).toEqual(clean(records.slice(5)));
+  expect(latest.page).toEqual({ hasEarlier: true, before: "l6" });
+  expect(latest.coverage).toBeUndefined();
 
   const previous = await read(latest.records[0].locator);
-  expect(previous.records).toEqual(records.slice(2, 5));
-  expect(previous.page).toEqual({ hasEarlier: true });
+  expect(previous.records).toEqual(clean(records.slice(2, 5)));
+  expect(previous.page).toEqual({ hasEarlier: true, before: "l3" });
 
   const first = await read(previous.records[0].locator);
-  expect(first.records).toEqual(records.slice(0, 2));
+  expect(first.records).toEqual(clean(records.slice(0, 2)));
   expect(first.page).toEqual({ hasEarlier: false });
 
   const exact = await read("l4");
-  expect(exact.records).toEqual(records.slice(0, 3));
+  expect(exact.records).toEqual(clean(records.slice(0, 3)));
   expect(exact.page).toEqual({ hasEarlier: false });
 
   const beforeFirst = await read("l1");
@@ -401,6 +403,7 @@ test("read windows page back exclusively in harness order", async () => {
 
 test("read windows distinguish an unknown locator from incomplete and unavailable reads", async () => {
   const records = [text("l1"), text("l2"), text("l3"), text("l4")];
+  const clean = (slice: SessionRecord[]) => slice.map(({ incomplete: _incomplete, ...rest }) => rest);
   const actions = install({
     harnesses: [
       { instance: instance("a", true), reading: fakeReading({ records }) },
@@ -408,7 +411,7 @@ test("read windows distinguish an unknown locator from incomplete and unavailabl
       { instance: instance("n", false) },
     ],
   }, undefined);
-  const read = async (session: string, before?: string) => actions["session.read"]!({ session, window: { limit: 2, before } });
+  const read = async (session: string, before?: string) => actions["session.read"]!({ session, window: { limit: 2, before }, locators: "all" });
 
   const unknown = await read("a s1", "stale");
   expect(unknown.records).toEqual([]);
@@ -416,9 +419,9 @@ test("read windows distinguish an unknown locator from incomplete and unavailabl
   expect(unknown.page).toEqual({ hasEarlier: false });
 
   const partial = await read("t s1");
-  expect(partial.records).toEqual(records.slice(1, 3));
+  expect(partial.records).toEqual(clean(records.slice(1, 3)));
   expect(partial.coverage).toEqual({ status: "failed", reason: "torn file" });
-  expect(partial.page).toEqual({ hasEarlier: true });
+  expect(partial.page).toEqual({ hasEarlier: true, before: "l2" });
 
   const unverified = await read("t s1", "l4");
   expect(unverified.records).toEqual([]);
@@ -426,8 +429,8 @@ test("read windows distinguish an unknown locator from incomplete and unavailabl
   expect(unverified.page).toEqual({ hasEarlier: false });
 
   const found = await read("t s1", "l3");
-  expect(found.records).toEqual(records.slice(0, 2));
-  expect(found.coverage).toEqual({ status: "not-scanned" });
+  expect(found.records).toEqual(clean(records.slice(0, 2)));
+  expect(found.coverage).toBeUndefined();
   expect(found.page).toEqual({ hasEarlier: false });
 
   const unavailable = await read("n s1", "l1");
@@ -449,7 +452,7 @@ test("read rejects invalid windows before accessing the reading side", async () 
 
 test("a digest read gives entries in windows that go on from next, carrying the file index; a brief sums the session up", async () => {
   const records = [
-    { kind: "user", text: "fix it", locator: "l1", incomplete: false },
+    { kind: "user", text: `fix it ${"a".repeat(280)}`, locator: "l1", incomplete: false },
     { kind: "tool-call", callId: "c1", name: "Read", category: "read", target: "/r/a.ts", input: { file_path: "/r/a.ts" }, locator: "l2", incomplete: false },
     { kind: "tool-result", callId: "c1", output: "x".repeat(2_000), ok: true, locator: "l3", incomplete: false },
     { kind: "tool-call", callId: "c2", name: "Edit", category: "edit", target: "/r/a.ts", input: { file_path: "/r/a.ts" }, locator: "l4", incomplete: false },
@@ -458,8 +461,8 @@ test("a digest read gives entries in windows that go on from next, carrying the 
   const actions = install({ harnesses: [{ instance: instance("a", true), reading: fakeReading({ records }) }] }, undefined);
   const read = actions["session.read"]!;
 
-  const first = await read({ session: "a s1", mode: "digest", budget: 100 });
-  expect(first.records).toEqual([]);
+  const first = await read({ session: "a s1", mode: "digest", budget: 256 });
+  expect(first.records).toBeUndefined();
   expect(first.digest.view.entries.map((entry: { kind: string }) => entry.kind)).toEqual(["user", "tool"]);
   expect(first.digest.next).toBe("l2");
   const second = await read({ session: "a s1", mode: "digest", from: first.digest.next, files: first.digest.files });
@@ -521,15 +524,15 @@ test("read returns the content of the records, each kind with its own fields", a
     undefined,
   );
 
-  const result = await actions["session.read"]!({ session: "a s1" });
+  const result = await actions["session.read"]!({ session: "a s1", mode: "full", locators: "all", includeUnknown: true });
   expect(result.records).toEqual([
-    { kind: "user", text: "what is the plan?", locator: "l1", at: 10, incomplete: false },
-    { kind: "assistant", text: "we ship it on friday", model: "m", locator: "l2", at: 20, incomplete: false },
-    { kind: "tool-call", callId: "c1", name: "read", category: "read", target: "plan.md", input: { path: "plan.md" }, locator: "l3", incomplete: false },
-    { kind: "tool-result", callId: "c1", name: "read", output: "the plan", ok: true, locator: "l4", incomplete: false },
-    { kind: "compaction", summary: "the plan is friday", locator: "l5", incomplete: false },
-    { kind: "nested", child: { harness: "a", native: "child-1" }, locator: "l6", incomplete: false },
-    { kind: "unknown", locator: "l7", incomplete: false },
+    { kind: "user", text: "what is the plan?", locator: "l1", at: 10 },
+    { kind: "assistant", text: "we ship it on friday", model: "m", locator: "l2", at: 20 },
+    { kind: "tool-call", callId: "c1", name: "read", category: "read", target: "plan.md", input: { path: "plan.md" }, locator: "l3" },
+    { kind: "tool-result", callId: "c1", name: "read", output: "the plan", ok: true, locator: "l4" },
+    { kind: "compaction", summary: "the plan is friday", locator: "l5" },
+    { kind: "nested", child: { harness: "a", native: "child-1" }, locator: "l6" },
+    { kind: "unknown", locator: "l7" },
   ]);
   // The raw data of an unfamiliar record is not published: it is asked for on demand.
   expect(Object.keys(result.records[6])).not.toContain("raw");
@@ -641,7 +644,7 @@ test("belong: the catalog lists the belonging with its source, and saying it twi
     expect(said).toMatchObject({ session, to, source: "explicit", known: false });
 
     // The catalog shows the belonging, with the source it was written with.
-    const listed = await client.call<unknown, { belongings: unknown[] }>("session.list" as ActionName, {});
+    const listed = await client.call<unknown, { belongings?: unknown[] }>("session.list" as ActionName, { includeBelongings: true });
     expect(listed.belongings).toEqual([{ session, to, source: "explicit" }]);
 
     // Saying the same thing again is one fact, not two: nothing new is written.
@@ -655,7 +658,7 @@ test("belong: the catalog lists the belonging with its source, and saying it twi
 
     // Another address is another belonging.
     await client.call("session.belong" as ActionName, { session, to: { kind: "task", id: "t1" }, source: "explicit" });
-    const both = await client.call<unknown, { belongings: unknown[] }>("session.list" as ActionName, {});
+    const both = await client.call<unknown, { belongings?: unknown[] }>("session.list" as ActionName, { includeBelongings: true });
     expect(both.belongings).toEqual([
       { session, to, source: "explicit" },
       { session, to: { kind: "task", id: "t1" }, source: "explicit" },
@@ -711,7 +714,7 @@ test("search finds the records that hold every word, with their index and a snip
   const both = await actions["session.search"]!({ session: "a s1", query: "plan FRIDAY" });
   expect(both.matches.map((m: { index: number }) => m.index)).toEqual([1, 4]);
   expect(both.matches[0]).toEqual({ index: 1, kind: "assistant", locator: "l2", snippet: "We ship the PLAN on Friday" });
-  expect(both.more).toBe(false);
+  expect(both.hasMore).toBeUndefined();
   expect(both.coverage).toEqual({ status: "empty" });
 
   // A tool call is searched by its name and its input.
@@ -721,10 +724,11 @@ test("search finds the records that hold every word, with their index and a snip
   // Limit and offset page through the matches.
   const first = await actions["session.search"]!({ session: "a s1", query: "plan", limit: 2 });
   expect(first.matches.map((m: { index: number }) => m.index)).toEqual([0, 1]);
-  expect(first.more).toBe(true);
+  expect(first.hasMore).toBe(true);
+  expect(first.nextCursor).toBeDefined();
   const rest = await actions["session.search"]!({ session: "a s1", query: "plan", limit: 2, offset: 2 });
   expect(rest.matches.map((m: { index: number }) => m.index)).toEqual([2, 4]);
-  expect(rest.more).toBe(false);
+  expect(rest.hasMore).toBeUndefined();
 
   // A snippet is cut around the first word that matched.
   const long = install(

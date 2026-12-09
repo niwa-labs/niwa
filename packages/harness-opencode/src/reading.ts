@@ -44,6 +44,7 @@ import {
   LocatorSchema,
   NOT_SCANNED,
   NativeSessionIdSchema,
+  canonicalStorageRoot,
   failedCoverage,
   modelName,
   takeImages,
@@ -336,22 +337,36 @@ export class OpenCodeReading implements SessionReading {
   readonly #harness: HarnessId;
   readonly #transport: OpenCodeClient | OpenCodeHistory;
   readonly #callTimeoutMs: number;
+  readonly #storageRoot: string;
+  readonly #storageFormat: string;
 
   constructor(options: OpenCodeReadingOptions) {
     this.#harness = HarnessIdSchema.parse(options.harness);
     this.#callTimeoutMs = options.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
     if (options.server !== undefined) {
       this.#transport = OpenCode.make({ baseUrl: options.server.url, headers: authOf(options.server.password) });
+      this.#storageRoot = options.server.url;
+      this.#storageFormat = "opencode-server";
     } else {
       const data = options.env?.["XDG_DATA_HOME"] ?? process.env["XDG_DATA_HOME"];
       const userHome = options.env?.[process.platform === "win32" ? "USERPROFILE" : "HOME"] || homedir();
       const home = installationHome(options.home ?? resolve(data || join(userHome, ".local", "share"), "opencode"));
       const storage = storageEnvOf(options.env);
-      this.#transport = new OpenCodeHistory(home, storage["OPENCODE_DB"] ?? "opencode.db");
+      const dbName = storage["OPENCODE_DB"] ?? "opencode.db";
+      this.#transport = new OpenCodeHistory(home, dbName);
+      this.#storageRoot = join(home, dbName);
+      this.#storageFormat = "opencode";
     }
   }
 
   readonly rawSchema = RawRecordSchema;
+
+  storageGroup() {
+    return {
+      root: this.#storageFormat === "opencode" ? canonicalStorageRoot(this.#storageRoot) : this.#storageRoot,
+      format: this.#storageFormat,
+    };
+  }
 
   /** The options every HTTP call takes. */
   #callOptions(): OpenCode.RequestOptions {

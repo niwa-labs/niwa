@@ -171,8 +171,9 @@ test("an agent made while the host runs is listed beside the composition's, a ta
 
   await asOwner(host, "agent.tell", { agent: "rin", text: "hello" });
   await until(host.records, "agent.turn.delivered");
-  const got = await call<{ status: string; session?: string; queued: number }>(host, "agent.get", { agent: "rin" });
-  expect(got).toMatchObject({ name: "rin", status: "asleep", queued: 0 });
+  const got = await call<{ status: string; session?: string; queued?: number }>(host, "agent.get", { agent: "rin" });
+  expect(got).toMatchObject({ name: "rin", status: "asleep" });
+  expect(got.queued).toBeUndefined();
   expect(got.session).toBeDefined();
   const bounds = await call<{ grant?: string[] }>(host, "agent.bounds", { agent: "rin" });
   expect(bounds.grant).toContain("call:task.list");

@@ -22,6 +22,7 @@ import {
   EMPTY,
   LocatorSchema,
   NOT_SCANNED,
+  canonicalStorageRoot,
   failedCoverage,
   insertedRanges,
   sessionId,
@@ -439,6 +440,23 @@ export class GrokReading implements SessionReading {
   constructor(harness: HarnessId, options: GrokReadingOptions = {}) {
     this.#harness = harness;
     this.#sessionsRoot = join(grokHome(options.home), "sessions");
+  }
+
+  samePosition(a: Locator, b: Locator): boolean {
+    if (a === b) return true;
+    const pa = parseLocator(a);
+    const pb = parseLocator(b);
+    if (pa === undefined || pb === undefined) return false;
+    return (
+      pa.prefixBytes === pb.prefixBytes &&
+      pa.offset === pb.offset &&
+      pa.after === pb.after &&
+      (pa.prefixHash.startsWith(pb.prefixHash) || pb.prefixHash.startsWith(pa.prefixHash))
+    );
+  }
+
+  storageGroup() {
+    return { root: canonicalStorageRoot(this.#sessionsRoot), format: "grok" };
   }
 
   async #scanLocations(): Promise<SessionLocation[]> {

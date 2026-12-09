@@ -9,9 +9,11 @@ export {
   DigestEntrySchema,
   DigestModeSchema,
   DigestViewSchema,
+  ReadFieldSchema,
+  ReadFullHintSchema,
   SourceSchema,
 } from "./entries.ts";
-export type { Brief, CallStatus, DigestEntry, DigestMode, DigestView, Source } from "./entries.ts";
+export type { Brief, CallStatus, DigestEntry, DigestMode, DigestView, ReadField, ReadFullHint, Source } from "./entries.ts";
 export { EMPTY_FILE_INDEX, FileIndexSchema, FileIndexer, IndexedFileSchema, fileRef } from "./files.ts";
 export type { FileIndex, IndexedFile } from "./files.ts";
 export { cutEnd, cutMarker, cutMiddle } from "./truncate.ts";

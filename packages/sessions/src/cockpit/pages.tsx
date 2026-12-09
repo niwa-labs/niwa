@@ -36,12 +36,18 @@ function formatCostUsd(costUsd: number): string {
 }
 
 function formatSessionUsage(usage: UsageTotals): { label: string; title: string } {
-  const parts = [`${formatTokens(usage.total)} tok`];
-  if (usage.costUsd > 0) parts.push(formatCostUsd(usage.costUsd));
-  const detail = [`вход ${formatTokens(usage.input)}`, `выход ${formatTokens(usage.output)}`];
-  if (usage.cachedRead > 0) detail.push(`кэш ${formatTokens(usage.cachedRead)}`);
-  if (usage.thought > 0) detail.push(`мысли ${formatTokens(usage.thought)}`);
-  if (usage.costUsd > 0) detail.push(formatCostUsd(usage.costUsd));
+  const total = usage.total ?? 0;
+  const input = usage.input ?? 0;
+  const output = usage.output ?? 0;
+  const cachedRead = usage.cachedRead ?? 0;
+  const thought = usage.thought ?? 0;
+  const costUsd = usage.costUsd ?? 0;
+  const parts = [`${formatTokens(total)} tok`];
+  if (costUsd > 0) parts.push(formatCostUsd(costUsd));
+  const detail = [`вход ${formatTokens(input)}`, `выход ${formatTokens(output)}`];
+  if (cachedRead > 0) detail.push(`кэш ${formatTokens(cachedRead)}`);
+  if (thought > 0) detail.push(`мысли ${formatTokens(thought)}`);
+  if (costUsd > 0) detail.push(formatCostUsd(costUsd));
   return { label: parts.join(" · "), title: detail.join(" · ") };
 }
 
@@ -265,7 +271,7 @@ export function SessionPage({ params }: PageProps<"/sessions/$sessionId">) {
 }
 
 function SessionTranscript({ id }: { id: string }) {
-  const read = useCall(sessionRead, { session: id, window: { limit: 200 } }, { refreshOn: { types: ["session.*"] } });
+  const read = useCall(sessionRead, { session: id, mode: "full", window: { limit: 200 } }, { refreshOn: { types: ["session.*"] } });
   const session = useCall(sessionGet, { id }, {
     enabled: /^s-[0-9a-z-]+$/i.test(id),
     refreshOn: { types: ["session.turn-started", "session.turn-ended", "session.ended", "session.mcp-status"] },
@@ -277,10 +283,12 @@ function SessionTranscript({ id }: { id: string }) {
   const [lastTail, setLastTail] = useState(tail);
   if (tail !== lastTail) {
     setLastTail(tail);
-    const boundary = tail?.records[0]?.locator;
-    const overlap = boundary && lastTail?.records.findIndex(record => record.locator === boundary);
+    const tailRecords = tail?.records ?? [];
+    const lastTailRecords = lastTail?.records ?? [];
+    const boundary = tailRecords[0]?.locator;
+    const overlap = boundary && lastTailRecords.findIndex(record => record.locator === boundary);
     if (typeof overlap === "number" && overlap > 0) {
-      setHistory({ records: [...(history?.records ?? []), ...lastTail!.records.slice(0, overlap)], hasEarlier: history?.hasEarlier ?? !!lastTail?.page?.hasEarlier });
+      setHistory({ records: [...(history?.records ?? []), ...lastTailRecords.slice(0, overlap)], hasEarlier: history?.hasEarlier ?? !!lastTail?.page?.hasEarlier });
     } else if (overlap === -1) {
       setHistory(undefined);
     }
@@ -289,17 +297,18 @@ function SessionTranscript({ id }: { id: string }) {
   const items = useMemo(() => itemsOf(records), [records]);
   const last = items.at(-1);
   const activeKey = last?.kind === "tool" && last.state === "running" && session.data?.state === "running" ? last.key : undefined;
-  const before = records[0]?.locator;
+  const before = records[0]?.locator ?? tail?.page?.before;
   const canLoad = !!before && (history?.hasEarlier ?? tail?.page?.hasEarlier);
   async function loadEarlier() {
     if (!canLoad || !before || loading.current) return;
     loading.current = true;
     try {
-      const page = await earlier.mutateAsync({ session: id, window: { limit: 200, before } });
+      const page = await earlier.mutateAsync({ session: id, mode: "full", window: { limit: 200, before } });
       if (page.coverage?.status === "unavailable") throw new Error(page.coverage.reason);
+      const pageRecords = page.records ?? [];
       setHistory(current => ({
-        records: [...page.records, ...(current?.records ?? [])],
-        hasEarlier: !!page.page?.hasEarlier && !!page.records[0]?.locator && page.records[0].locator !== before,
+        records: [...pageRecords, ...(current?.records ?? [])],
+        hasEarlier: !!page.page?.hasEarlier && !!(page.page?.before ?? pageRecords[0]?.locator) && (page.page?.before ?? pageRecords[0]?.locator) !== before,
       }));
     } catch {
       // A subsequent scroll to the top retries the same window.

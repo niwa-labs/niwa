@@ -5,7 +5,7 @@
 
 import { z } from "zod";
 
-import { Address, JsonSchemaValue, actionRef, getRef, idSchema } from "@niwa-labs/core";
+import { Address, FieldChunkSchema, JsonSchemaValue, actionRef, idSchema } from "@niwa-labs/core";
 import type { Id } from "@niwa-labs/core";
 
 /** The id niwa gives a session it started: `s-3fa9c2`. */
@@ -113,16 +113,16 @@ export const McpServerStatusSchema = z.object({
 });
 export type McpServerStatus = z.output<typeof McpServerStatusSchema>;
 
-/** Aggregated token, cache, and USD spend totals across turns that reported usage. */
+/** Aggregated token, cache, and USD spend totals across turns that reported usage. Zero optional counters may be omitted. */
 export const UsageTotalsSchema = z.object({
   turns: z.number().int().nonnegative(),
   input: z.number().int().nonnegative(),
   output: z.number().int().nonnegative(),
-  cachedRead: z.number().int().nonnegative(),
-  cachedWrite: z.number().int().nonnegative(),
-  thought: z.number().int().nonnegative(),
+  cachedRead: z.number().int().nonnegative().optional(),
+  cachedWrite: z.number().int().nonnegative().optional(),
+  thought: z.number().int().nonnegative().optional(),
   total: z.number().int().nonnegative(),
-  costUsd: z.number().nonnegative(),
+  costUsd: z.number().nonnegative().optional(),
 });
 export type UsageTotals = z.output<typeof UsageTotalsSchema>;
 
@@ -224,10 +224,7 @@ export const SessionEntrySchema = z.object({
   id: NiwaSessionIdSchema.optional(),
   /** The pointer: which harness, and which session of it, `<harness> <native>`. */
   ref: z.string().min(1),
-  /**
-   * A readable title: the harness's own name or summary of the session, else its first message
-   * from a person, trimmed to about 60 characters. Absent when neither is known.
-   */
+  /** A readable title: the harness's own name or summary, else its first user message. */
   title: z.string().optional(),
   run: z.string().optional(),
   cwd: z.string().optional(),
@@ -258,62 +255,61 @@ export const BelongingSchema = z.object({
 export const UnreadableSchema = z.object({ harness: z.string().min(1), reason: z.string() });
 
 /** How many sessions a page of `session.list` holds when no limit is said. */
-export const SESSION_LIST_DEFAULT = 100;
-/** The most sessions one page may hold: a page must stay far below the wire line limit. */
+export const SESSION_LIST_DEFAULT = 20;
+/** The most sessions one page may hold. */
 export const SESSION_LIST_MAX = 500;
 
 export const sessionList = actionRef("session.list", {
-  description: "Lists the sessions niwa knows about, most recently active first and a page at a time (`nextCursor` gives the next page), each with a readable title when one is known, and whom each serves.",
+  description:
+    "List agent sessions known to Niwa, most recently active first. Deduplicates shared homes (default limit 20); use session.get for full diagnostics.",
   input: z.object({
-    /** Only sessions of this harness. */
-    harness: z.string().min(1).optional(),
-    /** Only sessions in this working directory. */
-    cwd: z.string().min(1).optional(),
-    managedOnly: z.boolean().describe("List only sessions that niwa started, using its own catalog.").optional(),
-    limit: z.number().int().positive().max(SESSION_LIST_MAX).describe(`How many sessions one page holds; ${SESSION_LIST_DEFAULT} when not said.`).optional(),
-    cursor: z.string().min(1).describe("The `nextCursor` of the previous page: the page that follows it. Keep the other fields the same.").optional(),
+    harness: z.string().min(1).optional().describe("Filter by harness installation id"),
+    cwd: z.string().min(1).optional().describe("Filter by working directory path"),
+    managedOnly: z.boolean().optional().describe("Only sessions launched by Niwa (default false)"),
+    state: SessionStateSchema.optional().describe("Filter by session state (\"running\", \"idle\", \"ended\", \"unknown\")"),
+    run: z.string().min(1).optional().describe("Filter by owning workflow run id (run-...)"),
+    since: z.number().int().nonnegative().optional().describe("Only sessions active at or after epoch ms"),
+    includeBelongings: z.boolean().optional().describe("Include session ownership bindings (default false)"),
+    includeMcpServers: z.enum(["issues", "all"]).optional().describe("MCP server filter (\"issues\" default or \"all\")"),
+    includeUsage: z.boolean().optional().describe("Include token and cost counters (default true)"),
+    limit: z.number().int().positive().max(SESSION_LIST_MAX).optional().describe("Max sessions per page (default 20, max 500)"),
+    cursor: z.string().min(1).optional().describe("Pagination cursor from previous nextCursor"),
   }),
   output: z.object({
-    /** One page of the sessions, the most recently active first. */
     sessions: z.array(SessionEntrySchema),
-    /** How many sessions match in all, across every page. */
     total: z.number().int().nonnegative(),
-    /** Pass as `cursor` to get the next page; absent on the last page. */
     nextCursor: z.string().min(1).optional(),
-    /** Says that the page is not the whole list, and how to get the rest; absent on the last page. */
+    hasMore: z.literal(true).optional(),
     hint: z.string().optional(),
-    /** The attachments of the listed sessions, each with its source. */
-    belongings: z.array(BelongingSchema),
-    unreadable: z.array(UnreadableSchema),
+    belongings: z.array(BelongingSchema).optional(),
+    unreadable: z.array(UnreadableSchema).optional(),
   }),
 });
 
-export const sessionGet = getRef("session.get", {
-  kind: "session",
-  noun: "session niwa started",
-  detail: "It says the harness and the harness's own id of the session, its state, and whom it serves.",
-  entity: SessionEntrySchema.extend({
+export const sessionGet = actionRef("session.get", {
+  description:
+    "Read one managed session's harness, native ref, state, token usage, and MCP health by id or fragment. Pass detail for healthy MCP servers and belongings.",
+  input: z.object({
+    id: z.string().min(1).describe("Managed session id (s-...) or unique fragment"),
+    detail: z.enum(["summary", "full"]).optional().describe("Include healthy MCP servers, zero counters, and belongings"),
+  }),
+  output: SessionEntrySchema.extend({
     id: NiwaSessionIdSchema,
-    /** Whom the session serves, each with its source. */
-    belongings: z.array(BelongingSchema),
+    belongings: z.array(BelongingSchema).optional(),
   }),
 });
 
 export const sessionBelong = actionRef("session.belong", {
-  description: "Says whom a session serves: the address it belongs to, with the source of the choice. The same session and the same address are one belonging, however many times it is said.",
+  description: "Bind a session to the owner, agent, or entity address it serves.",
   input: z.object({
-    /** The session that serves this address. */
-    session: SessionRefInput,
-    /** Whom the session serves. */
-    to: Address,
-    /** Where the attachment came from. */
-    source: z.literal("explicit"),
+    session: SessionRefInput.describe("Session id (s-...) or { harness, native } ref"),
+    to: Address.describe("Owner, agent, or entity address served"),
+    source: z.literal("explicit").describe("Provenance label for this binding"),
   }),
   output: z.object({
     session: z.string().min(1),
     to: Address,
     source: z.literal("explicit"),
-    /** True when the belonging was already written and nothing new was said. */
     known: z.boolean(),
   }),
 });
@@ -326,11 +322,26 @@ export const CoverageSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("unavailable"), reason: z.string() }),
 ]);
 
+export const ReadFieldSchema = z.enum(["text", "input", "output", "summary", "raw"]);
+export type ReadField = z.output<typeof ReadFieldSchema>;
+
+export const ReadFullHintSchema = z.object({
+  atLocator: LocatorSchema,
+  groupIndex: z.number().int().nonnegative().optional(),
+  field: ReadFieldSchema,
+  offsetBytes: z.number().int().nonnegative(),
+});
+export type ReadFullHint = z.output<typeof ReadFullHintSchema>;
+
 const StoredEventFields = {
-  locator: LocatorSchema,
+  locator: LocatorSchema.optional(),
   at: z.number().int().nonnegative().optional(),
-  incomplete: z.boolean().default(false),
+  incomplete: z.boolean().optional(),
   reanchored: z.literal(true).optional(),
+  truncated: z.literal(true).optional(),
+  groupIndex: z.number().int().nonnegative().optional(),
+  totalBytes: z.number().int().nonnegative().optional(),
+  readFull: ReadFullHintSchema.optional(),
 };
 
 /** Stored transcript record kinds (mirrors `@niwa-labs/history/records` `SessionRecordSchema`). */
@@ -415,7 +426,21 @@ export const SessionRecordSchema = z.discriminatedUnion("kind", [
 ]);
 export type SessionRecord = z.output<typeof SessionRecordSchema>;
 
+export const SessionRecordKindSchema = z.enum([
+  "user",
+  "assistant",
+  "thinking",
+  "tool-call",
+  "tool-result",
+  "checklist",
+  "permission",
+  "compaction",
+  "nested",
+  "unknown",
+]);
+
 export const DigestModeSchema = z.enum(["full", "digest", "brief"]);
+export const ReadLocatorsSchema = z.enum(["edges", "all", "none"]);
 
 export const IndexedFileSchema = z.object({
   id: z.number().int().positive(),
@@ -443,10 +468,17 @@ const ChecklistProgressSchema = z.object({
   items: z.array(ChecklistItemSchema),
 });
 
+const EntryTruncationFields = {
+  truncated: z.literal(true).optional(),
+  locator: LocatorSchema.optional(),
+  totalBytes: z.number().int().nonnegative().optional(),
+  readFull: ReadFullHintSchema.optional(),
+};
+
 export const DigestEntrySchema = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("user"), text: z.string(), source: SourceSchema }),
-  z.object({ kind: z.literal("assistant"), text: z.string(), source: SourceSchema }),
-  z.object({ kind: z.literal("thinking"), text: z.string(), redacted: z.boolean(), source: SourceSchema }),
+  z.object({ kind: z.literal("user"), text: z.string(), source: SourceSchema.optional(), ...EntryTruncationFields }),
+  z.object({ kind: z.literal("assistant"), text: z.string(), source: SourceSchema.optional(), ...EntryTruncationFields }),
+  z.object({ kind: z.literal("thinking"), text: z.string(), redacted: z.boolean(), source: SourceSchema.optional(), ...EntryTruncationFields }),
   z.object({
     kind: z.literal("tool"),
     callId: z.string().min(1),
@@ -456,28 +488,30 @@ export const DigestEntrySchema = z.discriminatedUnion("kind", [
     args: z.string().optional(),
     status: CallStatusSchema,
     result: z.string().optional(),
-    source: SourceSchema,
+    source: SourceSchema.optional(),
     resultSource: SourceSchema.optional(),
+    ...EntryTruncationFields,
   }),
   z.object({
     kind: z.literal("result"),
     callId: z.string().min(1),
     status: CallStatusSchema,
     result: z.string().optional(),
-    source: SourceSchema,
+    source: SourceSchema.optional(),
+    ...EntryTruncationFields,
   }),
-  z.object({ kind: z.literal("compaction"), summary: z.string(), source: SourceSchema }),
-  z.object({ kind: z.literal("checklist"), ...ChecklistProgressSchema.shape, source: SourceSchema }),
+  z.object({ kind: z.literal("compaction"), summary: z.string(), source: SourceSchema.optional(), ...EntryTruncationFields }),
+  z.object({ kind: z.literal("checklist"), ...ChecklistProgressSchema.shape, source: SourceSchema.optional(), ...EntryTruncationFields }),
   z.object({
     kind: z.literal("permission"),
     tool: z.string().optional(),
     outcome: z.enum(["allowed", "denied", "unanswered"]),
-    source: SourceSchema,
+    source: SourceSchema.optional(),
   }),
-  z.object({ kind: z.literal("nested"), child: SessionIdSchema, source: SourceSchema }),
+  z.object({ kind: z.literal("nested"), child: SessionIdSchema, source: SourceSchema.optional() }),
 ]);
 
-const SaidSchema = z.object({ text: z.string(), source: SourceSchema });
+const SaidSchema = z.object({ text: z.string(), source: SourceSchema.optional(), ...EntryTruncationFields });
 
 export const BriefSchema = z.object({
   asked: z.array(SaidSchema),
@@ -497,57 +531,102 @@ export const DigestReadSchema = z.object({
   ]),
   next: LocatorSchema.nullable(),
   upto: LocatorSchema.nullable(),
-  files: FileIndexSchema,
+  files: FileIndexSchema.optional(),
+  filesReset: z.literal(true).optional(),
   omitted: z.number().int().nonnegative(),
   restarted: z.boolean(),
 });
 
 const readFields = {
-  from: z.string().min(1).optional(),
+  mode: DigestModeSchema.optional().describe("View mode (\"digest\" default, \"brief\", or \"full\")"),
+  from: z.string().min(1).optional().describe("Continue forward after this locator (conflicts with window)"),
   window: z
     .object({
       limit: z.number().int().positive().max(250),
       before: z.string().min(1).optional(),
     })
-    .describe(
-      "Return limit records immediately before the given locator, or from the end of the transcript, widened to take in every record of the locator the page starts in: a page never splits one, so more than limit may come back. Cannot be combined with from.",
-    )
+    .describe("Backward slice ({ limit, before? }; conflicts with from/digest)")
     .optional(),
-  mode: DigestModeSchema.optional(),
-  budget: z.number().int().positive().optional(),
-  files: FileIndexSchema.optional(),
+  limit: z.number().int().positive().max(250).optional().describe("Max records in full forward mode (default 20, max 250)"),
+  budget: z
+    .number()
+    .int()
+    .min(256)
+    .max(40_000)
+    .optional()
+    .describe("Response budget in tokens for digest/brief (default 4000, max 40000)"),
+  locators: ReadLocatorsSchema.optional().describe("Locators in full mode (\"edges\" default, \"all\", or \"none\")"),
+  sources: z.boolean().optional().describe("Include per-entry source locators in digest/brief (default false)"),
+  includeThinking: z.boolean().optional().describe("Include reasoning blocks in digest/brief (default false)"),
+  includeUnknown: z.boolean().optional().describe("Include unrecognized raw harness records (default false)"),
+  files: FileIndexSchema.optional().describe("File dictionary carried across incremental digest pages"),
+  atLocator: z.string().min(1).optional().describe("Exact record locator for chunked large-field read"),
+  groupIndex: z.number().int().nonnegative().optional().describe("0-based record index within atLocator group"),
+  field: ReadFieldSchema.optional().describe("Field to chunk (\"text\", \"input\", \"output\", \"summary\", \"raw\")"),
+  offsetBytes: z.number().int().nonnegative().optional().describe("UTF-8 byte offset for chunked field read"),
+  maxBytes: z
+    .number()
+    .int()
+    .min(1_024)
+    .max(65_536)
+    .optional()
+    .describe("Max UTF-8 page or chunk bytes (default 16384, max 65536)"),
 } as const;
 
 export function readInput<Session extends z.ZodType>(session: Session) {
   return z
     .object({ session, ...readFields })
     .refine((input) => input.from === undefined || input.window === undefined, "from and window cannot be combined")
-    .refine((input) => input.window === undefined || input.mode === undefined || input.mode === "full", "window reads records: it takes no digest or brief");
+    .refine(
+      (input) => input.window === undefined || input.mode === undefined || input.mode === "full",
+      "window reads records: it takes no digest or brief",
+    )
+    .refine(
+      (input) => input.atLocator === undefined || (input.from === undefined && input.window === undefined),
+      "atLocator cannot be combined with from or window",
+    )
+    .refine(
+      (input) =>
+        input.atLocator !== undefined ||
+        (input.field === undefined && input.offsetBytes === undefined && input.groupIndex === undefined),
+      "field, offsetBytes, and groupIndex require atLocator",
+    );
 }
 
 export const ReadAnswerSchema = z.object({
-  records: z.array(SessionRecordSchema),
-  coverage: CoverageSchema,
+  records: z.array(SessionRecordSchema).optional(),
+  coverage: CoverageSchema.optional(),
   page: z
     .object({
       hasEarlier: z.boolean(),
+      before: z.string().min(1).optional(),
+      hasLater: z.boolean().optional(),
+      nextLocator: z.string().min(1).optional(),
     })
     .optional(),
+  omittedUnknown: z.number().int().positive().optional(),
   digest: DigestReadSchema.optional(),
+  chunk: FieldChunkSchema.optional(),
 });
 
 export const sessionRead = actionRef("session.read", {
-  description: "Reads the transcript of a session through the harness's reading side. The transcript is never written into niwa's journal.",
-  input: readInput(SessionRefInput),
+  description:
+    "Read a session transcript in digest, brief, or full mode. Defaults to digest (4000-token budget); pass mode=\"full\" (edge locators, limit 20), window, from, or atLocator for raw text.",
+  input: readInput(SessionRefInput.describe("Session id (s-...) or { harness, native } ref")),
   output: ReadAnswerSchema,
 });
 
 export const MAX_SEARCH_LIMIT = 200;
 
 export const SearchQuerySchema = z.object({
-  query: z.string().trim().min(1),
-  limit: z.number().int().positive().max(MAX_SEARCH_LIMIT).optional(),
-  offset: z.number().int().nonnegative().optional(),
+  query: z.string().trim().min(1).describe("Space-separated words (all must match, case-insensitive)"),
+  kind: z
+    .union([SessionRecordKindSchema, z.array(SessionRecordKindSchema).min(1)])
+    .optional()
+    .describe("Filter matches by transcript record kind"),
+  limit: z.number().int().positive().max(MAX_SEARCH_LIMIT).optional().describe("Max matches returned (default 10, max 200)"),
+  offset: z.number().int().nonnegative().optional().describe("Skip first N matches (conflicts with cursor)"),
+  cursor: z.string().min(1).optional().describe("Pagination cursor from previous nextCursor"),
 });
 
 export const SearchMatchSchema = z.object({
@@ -555,119 +634,129 @@ export const SearchMatchSchema = z.object({
   kind: z.string().min(1),
   locator: z.string().min(1),
   snippet: z.string(),
+  truncated: z.literal(true).optional(),
 });
 
 export const sessionSearch = actionRef("session.search", {
-  description: "Searches the transcript of a session through the harness's reading side: the records that hold every word of the query, case aside, each with its index and a short snippet. The index is the one session records are counted by from the start, as agent.fetch-from-old fetches them.",
+  description:
+    "Search a session transcript for case-insensitive keyword matches with snippets and locators (default limit 10, max 200).",
   input: SearchQuerySchema.extend({
-    /** The session to search. */
-    session: SessionRefInput,
-  }),
+    session: SessionRefInput.describe("Session id (s-...) or { harness, native } ref"),
+  }).refine((input) => input.offset === undefined || input.cursor === undefined, "offset and cursor cannot be combined"),
   output: z.object({
-    /** The records that matched, in the harness's order. */
     matches: z.array(SearchMatchSchema),
-    /** True when there are more matches after these. */
-    more: z.boolean(),
-    /** How much of the session was actually read: a failed read is not "no matches". */
-    coverage: CoverageSchema,
+    hasMore: z.literal(true).optional(),
+    nextCursor: z.string().min(1).optional(),
+    coverage: CoverageSchema.optional(),
   }),
 });
 
 export const sessionRunning = actionRef("session.running", {
   description:
-    "What is running now, one line each: the sessions niwa runs, the latest first. A session whose state cannot be known is reported as unknown, never as idle. With all, the sessions found on the machine that niwa does not run are listed too.",
+    "List currently active Niwa sessions (default limit 20, max 100). Pass all=true to include unmanaged local sessions.",
   input: z.object({
-    /** Only sessions of this harness. */
-    harness: z.string().min(1).optional(),
-    /** At most this many lines of each list. Default: 20. */
-    limit: z.number().int().positive().optional(),
-    /** Add the sessions found on the machine that niwa does not run: their state cannot be known. */
-    all: z.boolean().optional(),
+    harness: z.string().min(1).optional().describe("Filter by harness installation id"),
+    all: z.boolean().optional().describe("Include unmanaged running sessions found on disk (default false)"),
+    limit: z.number().int().positive().max(100).optional().describe("Max sessions returned (default 20, max 100)"),
   }),
   output: z.object({
-    /** `<session>  <last activity>  <model>  <title>`. */
     running: z.array(z.string()),
-    /** The sessions whose state cannot be known right now, in the same form. */
-    unknown: z.array(z.string()),
-    /** How many sessions were left out of the two lists by the limit. */
-    omitted: z.number().int().nonnegative(),
-    unreadable: z.array(UnreadableSchema),
+    unknown: z.array(z.string()).optional(),
+    omitted: z.number().int().positive().optional(),
+    unreadable: z.array(UnreadableSchema).optional(),
   }),
 });
 
 export const sessionTurnWait = actionRef("session.turn-wait", {
-  description: "Wait for the exact turn named by a tracked session.send handle. A timeout leaves the turn running. Outside a workflow the default timeout is 30 seconds.",
-  input: SessionTurnHandle.extend({ session: SessionRefInput, timeoutMs: TurnTimeout }),
+  description: "Wait for a tracked session turn handle to settle (default 30s outside workflows; timeout leaves turn running).",
+  input: SessionTurnHandle.extend({
+    session: SessionRefInput.describe("Session id (s-...) or {harness, native} from handle"),
+    operation: TurnOperation.describe("Turn operation id from handle"),
+    turn: TurnNumber.optional().describe("Turn sequence number from handle"),
+    timeoutMs: TurnTimeout.describe("Wait timeout in ms (default 30000 outside workflows)"),
+  }),
   output: TurnWaitResult,
 });
 
-/** The most handles one group wait may hold: a wait is one answer, not a catalogue of the host. */
-export const TURN_WAIT_MANY_MAX = 64;
+/** Maximum handles accepted in one `session.turn-wait-many` batch. */
+export const TURN_WAIT_MANY_MAX = 100;
 
 export const sessionTurnWaitMany = actionRef("session.turn-wait-many", {
   description:
-    "Wait for a group of tracked turns at once: until the first of them settles on any outcome (a failure settles it too), or until every one has. The answer names the entries that settled and the handles still pending, each by its index among the handles given and in their order, and whether the deadline ran out; one handle listed twice is answered twice, once per place. Nothing is sent, consumed or cancelled: a handle named pending, and one named done, can be waited for again. Every handle and the caller's right to it is checked before anything is reported, so one unknown handle refuses the whole call. A timeout is not an error: the turns keep running. Outside a workflow the default timeout is 30 seconds.",
+    "Wait for the first or all tracked turn handles in a batch (max 100) to settle, returning done and pending indices without cancelling.",
   input: z.object({
-    handles: z.array(SessionTurnHandle).min(1).max(TURN_WAIT_MANY_MAX),
-    /** `first`: wake when any handle settles. `all`: wake when every handle has. */
-    until: z.enum(["first", "all"]),
-    timeoutMs: TurnTimeout,
+    handles: z
+      .array(SessionTurnHandle)
+      .min(1)
+      .max(TURN_WAIT_MANY_MAX)
+      .describe("Tracked handles ([{ session, operation, turn }], max 100)"),
+    until: z.enum(["first", "all"]).describe("Settle condition (\"first\" or \"all\")"),
+    timeoutMs: TurnTimeout.describe("Wait timeout in ms (default 30000 outside workflows)"),
   }),
   output: z.object({
-    /** The handles that settled, in the order their handles were given, each with how its turn ended. */
-    done: z.array(z.object({
-      /** The index of the handle among the handles given. */
-      index: z.number().int().nonnegative(),
-      handle: SessionTurnHandle,
-      result: TurnSettledResult,
-    })),
-    /** The handles still pending, in the order they were given. */
-    pending: z.array(z.object({
-      index: z.number().int().nonnegative(),
-      handle: SessionTurnHandle,
-    })),
-    /** True when the deadline ran out before the wait was satisfied. */
-    timedOut: z.boolean(),
+    done: z.array(
+      z.object({
+        index: z.number().int().nonnegative(),
+        handle: SessionTurnHandle.optional(),
+        result: TurnSettledResult,
+      }),
+    ),
+    pending: z.array(
+      z.object({
+        index: z.number().int().nonnegative(),
+        handle: SessionTurnHandle.optional(),
+      }),
+    ),
+    timedOut: z.boolean().optional(),
   }),
 });
 
 export const sessionInterrupt = actionRef("session.interrupt", {
-  description: "Interrupts the running turn of a session. It happens only on an explicit request, and only where the harness declares it can.",
-  input: z.object({ session: SessionRefInput, workflowCleanup: z.boolean().optional() }),
+  description: "Interrupt the active turn of a running session when supported by its harness.",
+  input: z.object({
+    session: SessionRefInput.describe("Session id (s-...) or { harness, native } ref"),
+    workflowCleanup: z.boolean().optional().describe("Internal workflow cleanup flag"),
+  }),
   output: z.object({ interrupted: z.boolean() }),
 });
 
 export const sessionEnd = actionRef("session.end", {
-  description:
-    "Ends a session: a turn it runs is interrupted where the harness can, its process is let go where the harness holds one, and its end is written with the reason. A session that already ended is left as it is.",
-  input: z.object({ session: SessionRefInput, reason: z.string().min(1), mark: z.string().optional(), workflowCleanup: z.boolean().optional() }),
+  description: "End a session, interrupting any active turn, releasing its process, and recording the reason.",
+  input: z.object({
+    session: SessionRefInput.describe("Session id (s-...) or { harness, native } ref"),
+    reason: z.string().min(1).describe("Audit reason for ending the session"),
+    mark: z.string().optional().describe("Optional session MCP mark guard"),
+    workflowCleanup: z.boolean().optional().describe("Internal workflow cleanup flag"),
+  }),
   output: z.object({ ended: z.boolean() }),
 });
 
 export const sessionHandoff = actionRef("session.handoff", {
-  description:
-    "Transfers ownership of a workflow session from one run to another, detaching any live process and closing the previous run's session grant so the receiving run can reattach under its own grant.",
+  description: "Transfer ownership and session grant of a managed session from one workflow run to another.",
   input: z.object({
-    session: SessionRefInput,
-    fromRun: z.string().min(1),
-    toRun: z.string().min(1),
+    session: SessionRefInput.describe("Managed session id (s-...)"),
+    fromRun: z.string().min(1).describe("Current owning run id (run-...)"),
+    toRun: z.string().min(1).describe("Receiving run id (run-...)"),
   }),
   output: z.object({ transferred: z.boolean() }),
 });
 
 /** One open question of a session: the active question id, and the schema its answer must pass. */
 export const OpenQuestionSchema = z.object({
-  /** The id of the active question: what `submit-answer` takes as `question`. */
   request: z.string().min(1),
-  /** The schema of the answer, as JSON Schema. `{}` when nothing says what it must pass. */
   schema: JsonSchemaValue,
 });
 
 export const sessionOpenQuestions = actionRef("session.open-questions", {
-  description: "Lists the open questions of the session that a niwa MCP server with this mark serves, each with the schema its answer must pass. An unknown mark has none.",
+  description: "List open structured-output questions and schemas pending for a session MCP mark (default limit 20).",
   input: z.object({
-    /** The mark the niwa MCP server was given in NIWA_SESSION_MARK. */
-    mark: z.string().min(1),
+    mark: z.string().min(1).describe("Session MCP server mark token"),
+    limit: z.number().int().positive().max(100).optional().describe("Max open questions per page (default 20, max 100)"),
+    cursor: z.string().min(1).optional().describe("Pagination cursor from previous nextCursor"),
   }),
-  output: z.object({ questions: z.array(OpenQuestionSchema) }),
+  output: z.object({
+    questions: z.array(OpenQuestionSchema),
+    hasMore: z.literal(true).optional(),
+    nextCursor: z.string().min(1).optional(),
+  }),
 });

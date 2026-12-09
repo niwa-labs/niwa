@@ -36,7 +36,7 @@
 
 import { createHash } from "node:crypto";
 import { open, readdir, stat } from "node:fs/promises";
-import { basename, dirname, join, resolve as resolvePath } from "node:path";
+import { basename, dirname, join, relative, resolve as resolvePath, sep } from "node:path";
 import { z } from "zod";
 
 import { assertNever, jsonOf, timestamp } from "@niwa-labs/core";
@@ -45,6 +45,7 @@ import {
   LocatorSchema,
   NOT_SCANNED,
   TitleCache,
+  canonicalStorageRoot,
   failedCoverage,
   sessionId,
   takeImages,
@@ -235,36 +236,41 @@ function startedAtOfFileName(name: string): number | undefined {
 /* --------------------------------------------------------------- locators */
 
 /**
- * A locator is `pi:v1:<prefixBytes>:<prefixHash>:<offset>:<after>`.
+ * A locator is `pi:v3:<fileKey16>:<prefixLen36>:<byte36>:<after36>`.
  *
- * The head of the file it was taken from is hashed, so a file that was rewritten or truncated is
- * detected instead of being read as something it is not. The offset is the start of the line, and
- * `after` is how many of that line's records were already delivered: reading from a locator gives
- * what FOLLOWS the record it was taken from.
- *
- * The hash covers only the bytes that are final by the end of that line. A session that is still
- * running grows, and the locators it already gave out must keep naming the same records.
+ * `fileKey16` hashes the session file's path relative to `sessionsRoot` together with the SHA-256
+ * of the file head up to the end of the line, so a locator from another session or a rewritten
+ * file is refused without embedding the full filesystem path. `decodeLocator` also accepts prior
+ * `pi:v2:<encodedPath>:<prefixLen10>:<sha256_64>:<byte10>:<after10>` locators stored in SQLite.
  */
 const LOCATOR_TAG = "pi";
-const LOCATOR_VERSION = "v2";
+const LOCATOR_VERSION = "v3";
+const PRIOR_LOCATOR_VERSION = "v2";
+const FILE_KEY_RE = /^[0-9a-f]{16}$/;
+const SHA256_64_RE = /^[0-9a-f]{64}$/;
+const BASE36_RE = /^[0-9a-z]+$/;
+const BASE10_RE = /^\d+$/;
 
 /** Bytes of the head of the file the revision hashes. */
 const PREFIX_BYTES = 4096;
 
-/**
- * A locator read back.
- *
- * The path is the identity of the file the record was in: two sessions of the same project can
- * begin with the very same bytes, and a locator that does not say which file it belongs to would
- * be accepted by the other one.
- */
-type Position = {
-  readonly path: string;
-  readonly prefixBytes: number;
-  readonly prefixHash: string;
-  readonly offset: number;
-  readonly after: number;
-};
+/** A locator read back (compact v3 or prior v2). */
+type Position =
+  | {
+      readonly format: "v3";
+      readonly fileKey: string;
+      readonly prefixBytes: number;
+      readonly offset: number;
+      readonly after: number;
+    }
+  | {
+      readonly format: "v2";
+      readonly path: string;
+      readonly prefixBytes: number;
+      readonly prefixHash: string;
+      readonly offset: number;
+      readonly after: number;
+    };
 
 /** The bytes of the head of a file, and how many were read. */
 async function prefixOf(path: string, count: number): Promise<Buffer> {
@@ -282,16 +288,42 @@ function hashOf(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
 }
 
+function relPathInRoot(root: string, filePath: string): string {
+  return relative(root, filePath).split(sep).join("/");
+}
+
+function fileKeyOf(relPath: string, prefixSha256Hex: string): string {
+  return createHash("sha256").update(`${relPath}\0${prefixSha256Hex}`).digest("hex").slice(0, 16);
+}
+
+function parseBase36Int(raw: string | undefined): number {
+  if (raw === undefined || !BASE36_RE.test(raw)) return Number.NaN;
+  const parsed = Number.parseInt(raw, 36);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : Number.NaN;
+}
+
+function parseBase10Int(raw: string | undefined): number {
+  if (raw === undefined || !BASE10_RE.test(raw)) return Number.NaN;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : Number.NaN;
+}
+
 /**
  * Does the position still mean what it meant? A session file is only appended to, so its head
  * stays; a rewritten or truncated file fails the hash, the size, or the line boundary.
  */
-async function positionHolds(path: string, position: Position): Promise<boolean> {
+async function positionHolds(root: string, path: string, position: Position): Promise<boolean> {
+  if (position.format === "v2" && position.path !== path) return false;
   const info = await stat(path);
   if (position.offset >= info.size) return false;
   const head = await prefixOf(path, position.prefixBytes);
   if (head.length !== position.prefixBytes) return false;
-  if (hashOf(head) !== position.prefixHash) return false;
+  const headHash = hashOf(head);
+  if (position.format === "v3") {
+    if (fileKeyOf(relPathInRoot(root, path), headHash) !== position.fileKey) return false;
+  } else {
+    if (headHash !== position.prefixHash) return false;
+  }
   if (position.offset === 0) return true;
   const handle = await open(path, "r");
   try {
@@ -311,43 +343,74 @@ async function positionHolds(path: string, position: Position): Promise<boolean>
  * records of that line were already delivered, the half-written tail included: reading from a
  * locator gives what FOLLOWS the record it was taken from.
  */
-function makeLocator(path: string, head: Buffer, line: RawLine, after: number): Locator {
+function makeLocator(root: string, path: string, head: Buffer, line: RawLine, after: number): Locator {
   const final = line.complete ? line.byte + line.bytes.length + 1 : line.byte;
   const prefix = head.subarray(0, Math.min(final, head.length));
+  const key = fileKeyOf(relPathInRoot(root, path), hashOf(prefix));
   return LocatorSchema.parse(
-    `${LOCATOR_TAG}:${LOCATOR_VERSION}:${encodeURIComponent(path)}:${prefix.length}:${hashOf(
-      prefix,
-    )}:${line.byte}:${after}`,
+    `${LOCATOR_TAG}:${LOCATOR_VERSION}:${key}:${prefix.length.toString(36)}:${line.byte.toString(36)}:${after.toString(36)}`,
   );
 }
+
 /** A locator that is not this side's own is refused by name. */
 function decodeLocator(locator: Locator): Position {
   const parts = locator.split(":");
-  const [tag, version, path, bytes, hash, offset, after] = parts;
-  const numbers = [bytes, offset, after].map(Number);
-  if (
-    parts.length !== 7 ||
-    tag !== LOCATOR_TAG ||
-    version !== LOCATOR_VERSION ||
-    path === undefined ||
-    hash === undefined ||
-    numbers.some((n) => !Number.isSafeInteger(n) || n < 0)
-  ) {
-    throw new Error(`pi: the locator "${locator}" is not of this side's form`);
+  if (parts.length === 6 && parts[0] === LOCATOR_TAG && parts[1] === LOCATOR_VERSION) {
+    const [, , fileKey, bytes, offset, after] = parts;
+    const prefixBytes = parseBase36Int(bytes);
+    const byteOffset = parseBase36Int(offset);
+    const delivered = parseBase36Int(after);
+    if (
+      fileKey !== undefined &&
+      FILE_KEY_RE.test(fileKey) &&
+      !Number.isNaN(prefixBytes) &&
+      !Number.isNaN(byteOffset) &&
+      !Number.isNaN(delivered)
+    ) {
+      return { format: "v3", fileKey, prefixBytes, offset: byteOffset, after: delivered };
+    }
   }
-  let decoded: string;
+  if (parts.length === 7 && parts[0] === LOCATOR_TAG && parts[1] === PRIOR_LOCATOR_VERSION) {
+    const [, , path, bytes, hash, offset, after] = parts;
+    const prefixBytes = parseBase10Int(bytes);
+    const byteOffset = parseBase10Int(offset);
+    const delivered = parseBase10Int(after);
+    if (
+      path !== undefined &&
+      hash !== undefined &&
+      SHA256_64_RE.test(hash) &&
+      !Number.isNaN(prefixBytes) &&
+      !Number.isNaN(byteOffset) &&
+      !Number.isNaN(delivered)
+    ) {
+      let decoded: string;
+      try {
+        decoded = decodeURIComponent(path);
+      } catch {
+        throw new Error(`pi: the locator "${locator}" is not of this side's form`);
+      }
+      return { format: "v2", path: decoded, prefixBytes, prefixHash: hash, offset: byteOffset, after: delivered };
+    }
+  }
+  throw new Error(`pi: the locator "${locator}" is not of this side's form`);
+}
+
+function samePiPosition(root: string, a: Locator, b: Locator): boolean {
+  if (a === b) return true;
+  let pa: Position;
+  let pb: Position;
   try {
-    decoded = decodeURIComponent(path);
+    pa = decodeLocator(a);
+    pb = decodeLocator(b);
   } catch {
-    throw new Error(`pi: the locator "${locator}" is not of this side's form`);
+    return false;
   }
-  return {
-    path: decoded,
-    prefixBytes: numbers[0]!,
-    prefixHash: hash,
-    offset: numbers[1]!,
-    after: numbers[2]!,
-  };
+  if (pa.prefixBytes !== pb.prefixBytes || pa.offset !== pb.offset || pa.after !== pb.after) return false;
+  if (pa.format === "v3" && pb.format === "v3") return pa.fileKey === pb.fileKey;
+  if (pa.format === "v2" && pb.format === "v2") return pa.path === pb.path && pa.prefixHash === pb.prefixHash;
+  const v3 = pa.format === "v3" ? pa : (pb as Extract<Position, { format: "v3" }>);
+  const v2 = pa.format === "v2" ? pa : (pb as Extract<Position, { format: "v2" }>);
+  return fileKeyOf(relPathInRoot(root, v2.path), v2.prefixHash) === v3.fileKey;
 }
 
 /* --------------------------------------------------------------- the files */
@@ -950,6 +1013,14 @@ export function piReading(options: PiReadingOptions): SessionReading {
   return {
     rawSchema: PI_RAW_SCHEMA,
 
+    samePosition(a: Locator, b: Locator): boolean {
+      return samePiPosition(root, a, b);
+    },
+
+    storageGroup() {
+      return { root: canonicalStorageRoot(root), format: "pi" };
+    },
+
     async *list(filter?: SessionFilter): AsyncIterable<SessionInfo> {
       const wanted = filter?.natives === undefined ? undefined : new Set(filter.natives);
       // One id names one session: of several files with the same id, the one written last.
@@ -1015,32 +1086,32 @@ export function piReading(options: PiReadingOptions): SessionReading {
       // A locator names the file it was taken from. One that names another session is refused, and
       // one whose file was rewritten no longer names a record: both are said out loud, because
       // answering with the whole session again would look like the session had been read.
-      if (position !== undefined && position.path !== session.path) {
+      if (position !== undefined && position.format === "v2" && position.path !== session.path) {
         throw new Error(
           `pi: the locator was taken from another session, not from "${id.native}"`,
         );
       }
-      if (position !== undefined && !(await positionHolds(session.path, position))) {
+      if (position !== undefined && !(await positionHolds(root, session.path, position))) {
         throw new Error(
-          `pi: the locator no longer names a record of "${id.native}": its file was rewritten`,
+          `pi: the locator no longer names a record of "${id.native}": taken from another session or its file was rewritten`,
         );
       }
       // The sessions spawned inside this one are found on every read, because the locator of a
       // nested record counts them.
       for await (const { record, line, after } of walk(session, position)) {
-        yield { ...record, locator: makeLocator(session.path, head, line, after) } as SessionRecord;
+        yield { ...record, locator: makeLocator(root, session.path, head, line, after) } as SessionRecord;
       }
     },
     async raw(id: SessionId, locator: Locator): Promise<unknown> {
       const position = decodeLocator(locator);
       const session = await findSession(id);
       if (session === null) throw new Error(`pi: the session "${id.native}" is not on disk`);
-      if (position.path !== session.path) {
+      if (position.format === "v2" && position.path !== session.path) {
         throw new Error(`pi: the locator was taken from another session, not from "${id.native}"`);
       }
-      if (!(await positionHolds(session.path, position))) {
+      if (!(await positionHolds(root, session.path, position))) {
         throw new Error(
-          `pi: the locator does not belong to the current file of "${id.native}"`,
+          `pi: the locator does not belong to the current file of "${id.native}" (taken from another session or rewritten)`,
         );
       }
       for await (const line of scanLines(session.path, position.offset)) {
@@ -1065,7 +1136,7 @@ export function piReading(options: PiReadingOptions): SessionReading {
         // The sessions spawned inside this one are counted too: they are records of this session,
         // and a range that holds them is not empty.
         const resume =
-          position !== undefined && (await positionHolds(session.path, position))
+          position !== undefined && (await positionHolds(root, session.path, position))
             ? position
             : undefined;
         for await (const _placed of walk(session, resume)) return NOT_SCANNED;

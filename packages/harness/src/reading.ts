@@ -4,6 +4,8 @@
  * through this side on demand.
  */
 
+import { realpathSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
 
 import type { Timestamp } from "@niwa-labs/core";
@@ -180,6 +182,16 @@ export type StoredSessionEvent = SessionRecord;
 /** The kind of a session record, by name. */
 export type SessionRecordKind = SessionRecord["kind"];
 
+/** Canonical physical storage descriptor used to deduplicate shared-home harness installations. */
+export interface SessionStorageGroup {
+  /** Canonical realpath of the sessions storage root on disk. */
+  readonly root: string;
+  /** Storage format family ("claude", "codex", "minimax", "pi", "grok", "opencode", "zcode", "deepseek"). */
+  readonly format: string;
+  /** Higher rank means strict superset reader for the same root+format (e.g. ncode=1 with perSessionStores over mcode=0). */
+  readonly supersetRank?: number;
+}
+
 /**
  * The reading side of a harness. An undeclared ability is refused by name and an installation that
  * cannot serve one says so (capabilities.ts).
@@ -202,6 +214,44 @@ export interface SessionReading {
 
   /** Coverage of a session, or of the range after `from`. */
   coverage(id: SessionId, from?: Locator): Promise<Coverage>;
+
+  /** Whether two locators refer to the same canonical position across compatible encodings. */
+  samePosition?(a: Locator, b: Locator): boolean;
+
+  /** Physical storage group descriptor for deduplicating shared-home installations. */
+  storageGroup?(): SessionStorageGroup | undefined;
+}
+
+/** Compare two locators using the reading adapter's canonical equivalence when available. */
+export function sameLocatorPosition(
+  reading: Pick<SessionReading, "samePosition"> | undefined,
+  a: Locator,
+  b: Locator,
+): boolean {
+  if (a === b) return true;
+  return reading?.samePosition?.(a, b) ?? false;
+}
+
+/** Resolve a path to its canonical realpath, resolving the nearest existing ancestor when absent. */
+export function canonicalStorageRoot(targetPath: string): string {
+  const abs = resolve(targetPath);
+  try {
+    return realpathSync(abs);
+  } catch {
+    const tail: string[] = [];
+    let current = abs;
+    for (;;) {
+      const parent = dirname(current);
+      if (parent === current) return abs;
+      tail.unshift(current.slice(parent.length).replace(/^[/\\]+/, ""));
+      current = parent;
+      try {
+        return join(realpathSync(current), ...tail);
+      } catch {
+        // Keep walking upward.
+      }
+    }
+  }
 }
 
 /**

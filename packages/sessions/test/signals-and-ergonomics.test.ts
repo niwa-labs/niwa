@@ -126,7 +126,8 @@ describe("sessions signal consumer & ergonomics", () => {
       expect(startSchema.properties[field]?.description, `missing description on ${field}`).toBeTruthy();
     }
     expect(startSchema.properties["harness"]?.description).toContain("harness.list");
-    expect(startSchema.properties["box"]?.description).toContain("session.box-profiles");
+    expect(sessionStart.description).toContain("session.box-profiles");
+    expect(startSchema.properties["box"]?.description).toBeTruthy();
     expect(startSchema.additionalProperties?.description).toContain("harness.get");
 
     const resumeSchema = toJsonSchema(sessionResume.input, "input") as { properties: Record<string, { description?: string }> };
@@ -207,8 +208,9 @@ describe("sessions signal consumer & ergonomics", () => {
         cwd: home.path,
         mode: "auto",
         sandbox: "srt",
-        operation: "op-start-1",
+        handle: { operation: "op-start-1" },
       });
+      expect(started.operation).toBeUndefined();
       // Idempotent retry returns the exact same enriched object.
       const replayed = await niwa.call(actionName("session.start"), {
         harness: HARNESS,
@@ -258,8 +260,10 @@ describe("sessions signal consumer & ergonomics", () => {
         mode: "auto",
         coldLaunch: true,
         receipt: { status: "started", turn: 2 },
-        handle: { session: started.ref, turn: 2, operation: resumed.operation },
+        handle: { session: started.ref, turn: 2 },
       });
+      expect(resumed.handle?.operation).toBeTruthy();
+      expect(resumed.operation).toBeUndefined();
 
       // Complete turn 1 (local to the restarted process, mapped to session turn 2) and wait via handle.
       control.pushLife({ kind: "turn-ended", turn: 1, outcome: "completed", answer: "resumed answer" });
@@ -313,7 +317,6 @@ describe("sessions signal consumer & ergonomics", () => {
       expect(result.profiles).toContainEqual({
         name: "custom-ci",
         source: "host",
-        sensitive: false,
         use: ["git"],
       });
       expect(result.profiles.some((p) => p.name === "git-auth" && p.sensitive === true)).toBe(true);

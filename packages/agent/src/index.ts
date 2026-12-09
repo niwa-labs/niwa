@@ -20,7 +20,24 @@
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
-import { RecordRefused, UnknownId, action, actionName, actionRef, agent as agentAddress, addressText, isOwnerGrant, owner as ownerAddress, providerWrote } from "@niwa-labs/core";
+import {
+  DEFAULT_PAGE_LIMIT,
+  RecordRefused,
+  UnknownId,
+  ValidationError,
+  action,
+  actionName,
+  actionRef,
+  addressText,
+  agent as agentAddress,
+  decodeCursor,
+  encodeCursor,
+  hashCursorFilter,
+  isOwnerGrant,
+  owner as ownerAddress,
+  providerWrote,
+  sliceFieldUtf8,
+} from "@niwa-labs/core";
 import type { ActionContext, Address, Caller, HandlerContext, StoredRecord } from "@niwa-labs/core";
 import { z } from "zod";
 import { AGENT, BUILTIN_WORKFLOW, bindingOf, plugin, trigger } from "@niwa-labs/plugin";
@@ -81,7 +98,7 @@ import {
 } from "./records.ts";
 import type { AgentDefinitionInput, AgentStatus, TurnAuthor, TurnSource } from "./records.ts";
 
-import { readDigest } from "./digest.ts";
+import { readDigest, sameLocatorPosition } from "./digest.ts";
 import {
   AGENT_MIGRATIONS,
   AgentStore,
@@ -146,8 +163,13 @@ export interface AgentPlugin extends Plugin {
 /** The script of the built-in workflow that reads the digests of attached sessions. */
 const DIGEST_SCRIPT = fileURLToPath(new URL("./workflows/session-digest.ts", import.meta.url));
 
-/** How many of its latest facts a briefing shows. */
+/** How many of its latest facts or items per source a briefing shows before pointing to the full list. */
 const BRIEFING_FACTS = 5;
+const BRIEFING_SOURCE_LIMIT = 5;
+const DEFAULT_BRIEFING_BUDGET = 2_000;
+const MAX_BRIEFING_BYTES = 32_000;
+const OffsetCursorSchema = z.object({ offset: z.number().int().nonnegative() });
+const BriefingCursorSchema = z.object({ offsetBytes: z.number().int().nonnegative() });
 
 /** The messages to an agent's address: what fills its inbox. */
 const SentToAgent = trigger(MessageSent, { name: "message.sent:agent", filter: { "to.kind": "agent" } });
@@ -302,6 +324,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
 
     api.action(
       action(agentInternalTurnQueue, {
+        internal: true,
         recovery: "repeat",
         effect: "record",
         world: "niwa",
@@ -317,6 +340,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
     );
     api.action(
       action(agentInternalTurnRoute, {
+        internal: true,
         recovery: "repeat",
         effect: "record",
         world: "niwa",
@@ -332,6 +356,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
     );
     api.action(
       action(agentInternalSessionStart, {
+        internal: true,
         recovery: "repeat",
         effect: "record",
         world: "niwa",
@@ -347,6 +372,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
     );
     api.action(
       action(agentInternalTurnDeliver, {
+        internal: true,
         recovery: "repeat",
         effect: "record",
         world: "niwa",
@@ -362,6 +388,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
     );
     api.action(
       action(agentInternalTurnFail, {
+        internal: true,
         recovery: "repeat",
         effect: "record",
         world: "niwa",
@@ -632,9 +659,25 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
       return { kind: "transcript", text: `${lines.join("\n")}\n\n${pointer}` };
     };
 
-    /** The briefing of an agent: where its work stands and what it keeps current. */
-    const briefingOf = async (name: string, ctx: ActionContext): Promise<string> => {
+    /** The briefing of an agent: where its work stands and what it keeps current, bounded by UTF-8 budget + cursor. */
+    const briefingOf = async (
+      name: string,
+      ctx: ActionContext,
+      opts: { readonly budget?: number; readonly cursor?: string } = {},
+    ): Promise<{ readonly text: string; readonly hasMore?: true; readonly nextCursor?: string }> => {
       const { definition } = require(name);
+      const filterHash = hashCursorFilter({ agent: name });
+      const offsetBytes =
+        opts.cursor === undefined
+          ? 0
+          : decodeCursor(opts.cursor, {
+              action: agentBriefing.name,
+              filterHash,
+              keySchema: BriefingCursorSchema,
+            }).key.offsetBytes;
+      const budget = opts.budget ?? DEFAULT_BRIEFING_BUDGET;
+      const maxBytes = Math.min(budget * 4, MAX_BRIEFING_BYTES);
+
       const main = mainOf(name);
       const address = agentAddress(name);
       const runsOn = definition.harness ?? `the role ${definition.role ?? ""}`;
@@ -646,32 +689,63 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
       ];
       const waiting = waitingOf(name);
       if (waiting.length > 0) {
-        sections.push(["Waiting in its inbox:", ...waiting.map((turn) => `- ${turn.turn} from ${authorText(turn.author)}: ${firstLine(turn.text)}`)].join("\n"));
+        const shown = waiting.slice(0, BRIEFING_SOURCE_LIMIT);
+        const lines = [
+          "Waiting in its inbox:",
+          ...shown.map((turn) => `- ${turn.turn} from ${authorText(turn.author)}: ${firstLine(turn.text)}`),
+        ];
+        if (waiting.length > shown.length) {
+          lines.push(`(${String(waiting.length - shown.length)} more waiting in inbox; inspect via agent.get({ agent: "${name}" }).)`);
+        }
+        sections.push(lines.join("\n"));
       }
       if (api.actionMeta(taskList.name) !== undefined) {
-        const listed = await ctx.step.outcome(taskList, { status: "open" });
+        const listed = await ctx.step.outcome(taskList, { status: "open", askedBy: address, limit: DEFAULT_PAGE_LIMIT });
         if (listed.status === "completed") {
           const openTasks = listed.value.items.filter(
-            (task) => task.askedBy !== undefined && task.askedBy.kind === "agent" && task.askedBy.id === name,
+            (task) => task.askedBy === undefined || (task.askedBy.kind === "agent" && task.askedBy.id === name),
           );
           if (openTasks.length > 0) {
-            sections.push(["Tasks it asked for that are open:", ...openTasks.map((task) => `- ${task.id}: ${task.description} (${addressText(task.responsible)})`)].join("\n"));
+            const shown = openTasks.slice(0, BRIEFING_SOURCE_LIMIT);
+            const lines = [
+              "Tasks it asked for that are open:",
+              ...shown.map((task) => `- ${task.id}: ${task.description} (${addressText(task.responsible)})`),
+            ];
+            if (openTasks.length > shown.length || listed.value.hasMore === true) {
+              lines.push(
+                `(More open tasks exist; read them via task.list({ status: "open", askedBy: { kind: "agent", id: "${name}" } }).)`,
+              );
+            }
+            sections.push(lines.join("\n"));
           }
         }
       }
       if (api.actionMeta(requestOpen.name) !== undefined) {
         const own = new Set(store.mainSessionRefs(name));
-        const opened = await ctx.step.outcome(requestOpen, { to: ownerAddress });
+        const opened = await ctx.step.outcome(requestOpen, { to: ownerAddress, limit: DEFAULT_PAGE_LIMIT });
         if (opened.status === "completed") {
           const asks = opened.value.requests.filter((request) => {
-            if ("kind" in request) return false;
             const from: Address | undefined = request.from;
             if (from === undefined) return false;
             if (from.kind === "agent") return from.id === address.id;
             return from.kind === "session" && own.has(`${from.harness} ${from.id}`);
           });
           if (asks.length > 0) {
-            sections.push(["Its questions to the owner that wait:", ...asks.map((request) => `- ${"kind" in request ? "" : request.id}: ${"kind" in request ? "" : firstLine(request.input.title)}`)].join("\n"));
+            const shown = asks.slice(0, BRIEFING_SOURCE_LIMIT);
+            const lines = [
+              "Its questions to the owner that wait:",
+              ...shown.map((request) => {
+                const title =
+                  typeof request.title === "string"
+                    ? request.title
+                    : (request as { readonly input?: { readonly title?: string } }).input?.title ?? request.question;
+                return `- ${request.id}: ${firstLine(title)}`;
+              }),
+            ];
+            if (asks.length > shown.length || opened.value.hasMore === true) {
+              lines.push(`(More open questions exist; read them via request.open({ to: { kind: "owner" } }).)`);
+            }
+            sections.push(lines.join("\n"));
           }
         }
       }
@@ -684,7 +758,23 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         const parsed = written.status === "completed" ? BriefingSectionOutput.safeParse(written.value) : undefined;
         if (parsed?.success === true && parsed.data.text.trim() !== "") sections.push(`${value.title}:\n${parsed.data.text.trim()}`);
       }
-      return sections.join("\n\n");
+      const full = sections.join("\n\n");
+      const chunk = sliceFieldUtf8({
+        field: "briefing",
+        content: full,
+        offsetBytes,
+        maxBytes,
+        envelopeOverheadBytes: 128,
+      });
+      if (chunk.nextOffsetBytes !== undefined) {
+        const nextCursor = encodeCursor({
+          a: agentBriefing.name,
+          f: filterHash,
+          k: { offsetBytes: chunk.nextOffsetBytes },
+        });
+        return { text: chunk.text, hasMore: true as const, nextCursor };
+      }
+      return { text: chunk.text };
     };
 
     api.action(
@@ -724,18 +814,43 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: async () => ({
-          items: [...defined().values()].map(({ definition, source }) => {
-            const main = mainOf(definition.name);
-            return {
-              name: definition.name,
-              address: { kind: "agent" as const, id: definition.name },
-              source,
-              status: statusOf(definition.name),
-              ...(main === undefined ? {} : { session: main.session }),
-            };
-          }),
-        }),
+        run: async (input) => {
+          const limit = input.limit ?? DEFAULT_PAGE_LIMIT;
+          const filterHash = hashCursorFilter({ status: input.status ?? null });
+          const offset =
+            input.cursor === undefined
+              ? 0
+              : decodeCursor(input.cursor, {
+                  action: agentList.name,
+                  filterHash,
+                  keySchema: OffsetCursorSchema,
+                }).key.offset;
+          const all = [...defined().values()]
+            .map(({ definition, source }) => {
+              const main = mainOf(definition.name);
+              return {
+                name: definition.name,
+                address: { kind: "agent" as const, id: definition.name },
+                source,
+                status: statusOf(definition.name),
+                ...(main === undefined ? {} : { session: main.session }),
+              };
+            })
+            .filter((item) => input.status === undefined || item.status === input.status);
+          const page = all.slice(offset, offset + limit);
+          const nextOffset = offset + page.length;
+          const hasMore = nextOffset < all.length;
+          return {
+            items: page,
+            total: all.length,
+            ...(hasMore
+              ? {
+                  hasMore: true as const,
+                  nextCursor: encodeCursor({ a: agentList.name, f: filterHash, k: { offset: nextOffset } }),
+                }
+              : {}),
+          };
+        },
       }),
     );
 
@@ -747,15 +862,99 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         run: async (input) => {
           const { definition, source } = require(input.agent);
           const main = mainOf(input.agent);
-          return {
+          const queued = waitingOf(definition.name).length;
+          const allAttached = store.activeAttachmentsForAgent(definition.name).map((one) => ({ session: one.session, cwd: one.cwd }));
+          const wantFullDefinition = input.includeDefinition === true || input.section === "definition";
+          const definitionView = wantFullDefinition
+            ? definition
+            : {
+                name: definition.name,
+                ...(definition.harness === undefined ? {} : { harness: definition.harness }),
+                ...(definition.role === undefined ? {} : { role: definition.role }),
+                ...(definition.model === undefined ? {} : { model: definition.model }),
+                ...(definition.effort === undefined ? {} : { effort: definition.effort }),
+                tools: definition.tools,
+                ...(definition.project === undefined ? {} : { project: definition.project }),
+                handsCount: definition.hands.length,
+                hasPrompt: definition.prompt.length > 0,
+                hasCharacter: definition.character !== undefined,
+              };
+          const base = {
             name: definition.name,
             address: { kind: "agent" as const, id: definition.name },
             source,
             status: statusOf(definition.name),
             ...(main === undefined ? {} : { session: main.session }),
-            definition,
-            queued: waitingOf(definition.name).length,
-            attached: store.activeAttachmentsForAgent(definition.name).map((one) => ({ session: one.session, cwd: one.cwd })),
+            definition: definitionView,
+            ...(queued > 0 ? { queued } : {}),
+          };
+
+          if (input.section === "hands") {
+            const limit = input.limit ?? DEFAULT_PAGE_LIMIT;
+            const filterHash = hashCursorFilter({ agent: definition.name, section: "hands" });
+            const offset =
+              input.cursor === undefined
+                ? 0
+                : decodeCursor(input.cursor, { action: agentGet.name, filterHash, keySchema: OffsetCursorSchema }).key.offset;
+            const page = definition.hands.slice(offset, offset + limit);
+            const nextOffset = offset + page.length;
+            const hasMore = nextOffset < definition.hands.length;
+            return {
+              ...base,
+              hands: page,
+              ...(hasMore
+                ? {
+                    hasMore: true as const,
+                    nextCursor: encodeCursor({ a: agentGet.name, f: filterHash, k: { offset: nextOffset } }),
+                  }
+                : {}),
+            };
+          }
+
+          if (input.section === "attached") {
+            const limit = input.limit ?? DEFAULT_PAGE_LIMIT;
+            const filterHash = hashCursorFilter({ agent: definition.name, section: "attached" });
+            const offset =
+              input.cursor === undefined
+                ? 0
+                : decodeCursor(input.cursor, { action: agentGet.name, filterHash, keySchema: OffsetCursorSchema }).key.offset;
+            const page = allAttached.slice(offset, offset + limit);
+            const nextOffset = offset + page.length;
+            const hasMore = nextOffset < allAttached.length;
+            return {
+              ...base,
+              attached: page,
+              attachedCount: allAttached.length,
+              ...(hasMore
+                ? {
+                    hasMore: true as const,
+                    nextCursor: encodeCursor({ a: agentGet.name, f: filterHash, k: { offset: nextOffset } }),
+                  }
+                : {}),
+            };
+          }
+
+          if (input.cursor !== undefined) {
+            throw new ValidationError('cursor on "agent.get" requires section: "hands" or "attached"');
+          }
+
+          const attachedLimit = input.limit ?? DEFAULT_PAGE_LIMIT;
+          const attachedPage = allAttached.slice(0, attachedLimit);
+          const hasMoreAttached = allAttached.length > attachedPage.length;
+          return {
+            ...base,
+            ...(attachedPage.length > 0 ? { attached: attachedPage } : {}),
+            ...(hasMoreAttached
+              ? {
+                  attachedCount: allAttached.length,
+                  hasMore: true as const,
+                  nextCursor: encodeCursor({
+                    a: agentGet.name,
+                    f: hashCursorFilter({ agent: definition.name, section: "attached" }),
+                    k: { offset: attachedPage.length },
+                  }),
+                }
+              : {}),
           };
         },
       }),
@@ -845,8 +1044,16 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
 
     /** The harness installation of a kind, as the sessions module lists them: one, or the one named after the kind. */
     const installationOf = async (kind: string, ctx: ActionContext): Promise<string> => {
-      const { items } = await ctx.step(harnessList, {});
-      const ofKind = items.filter((item) => item.kind === kind);
+      const ofKind: Array<{ readonly name: string; readonly kind: string }> = [];
+      let cursor: string | undefined;
+      for (let page = 0; page < 20; page += 1) {
+        const listed = await ctx.step(harnessList, { kind, limit: 100, ...(cursor === undefined ? {} : { cursor }) });
+        for (const item of listed.items) {
+          if (item.kind === kind) ofKind.push(item);
+        }
+        if (listed.nextCursor === undefined) break;
+        cursor = listed.nextCursor;
+      }
       const chosen = ofKind.length === 1 ? ofKind[0] : ofKind.find((item) => item.name === kind);
       if (chosen === undefined) {
         throw new AgentRefusal(
@@ -883,10 +1090,16 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
           let pending: true | undefined = before?.pending ? true : undefined;
           if (before?.agent !== name || before.cwd !== input.cwd) {
             // Where the transcript stands now: the agent learns what the session does from here on.
-            const tail = await ctx.step.outcome(sessionRead, { session, window: { limit: 1 } });
-            const from = tail.status === "completed" ? tail.value.records.at(-1)?.locator : undefined;
-            pending = tail.status !== "completed" || tail.value.coverage.status === "failed" || tail.value.coverage.status === "unavailable"
-              || (from === undefined && tail.value.coverage.status !== "empty") ? true : undefined;
+            const tail = await ctx.step.outcome(sessionRead, { session, mode: "full", window: { limit: 1 } });
+            const coverageStatus = tail.status === "completed" ? tail.value.coverage?.status : undefined;
+            const from = tail.status === "completed" ? tail.value.records?.at(-1)?.locator : undefined;
+            pending =
+              tail.status !== "completed" ||
+              coverageStatus === "failed" ||
+              coverageStatus === "unavailable" ||
+              (from === undefined && coverageStatus !== "empty")
+                ? true
+                : undefined;
             const payload = { agent: name, session, cwd: input.cwd, ...(pending ? { pending } : from === undefined ? {} : { from }) };
             const bound = ctx.db.transaction((tx) => {
               const record = tx.emit(AgentAttached, payload);
@@ -895,8 +1108,15 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
             });
             attachment = String(bound.id);
           }
+          const includeBriefing = input.includeBriefing === true;
           if (store.currentAttachment(session)?.id !== attachment) {
-            return { agent: name, session, watching: false, briefing: "This attachment was replaced or detached before its watch completed." };
+            const note = "This attachment was replaced or detached before its watch completed.";
+            return {
+              agent: name,
+              session,
+              watching: false,
+              ...(includeBriefing ? { briefing: note } : { hint: note }),
+            };
           }
           const watched = await ctx.step.outcome(historyWatch, {
             session: { harness, native: input.native },
@@ -908,7 +1128,9 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
             ...(before !== undefined && before.agent !== name ? { replaced: before.agent } : {}),
             ...(pending && attachmentOf(session)?.pending ? { pending } : {}),
             watching: watched.status === "completed" && watched.value.watching,
-            briefing: await briefingOf(name, ctx),
+            ...(includeBriefing
+              ? { briefing: (await briefingOf(name, ctx)).text }
+              : { hint: `Read the agent briefing with agent.briefing({ agent: "${name}" }).` }),
           };
         },
       }),
@@ -959,7 +1181,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
 
         const current = () => {
           const bound = attachmentOf(input.session);
-          if (bound?.attachment !== input.attachment || bound.upto !== input.from || Boolean(bound.pending) !== Boolean(input.pending)) return undefined;
+          if (bound?.attachment !== input.attachment || !sameLocatorPosition(bound.upto, input.from) || Boolean(bound.pending) !== Boolean(input.pending)) return undefined;
           return bound;
         };
         if (current() === undefined) return { more: false, stale: true as const };
@@ -1005,7 +1227,11 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: async (input, ctx) => ({ text: await briefingOf(input.agent, ctx) }),
+        run: async (input, ctx) =>
+          briefingOf(input.agent, ctx, {
+            ...(input.budget === undefined ? {} : { budget: input.budget }),
+            ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+          }),
       }),
     );
 
@@ -1045,7 +1271,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         working: all.filter((name) => statusOf(name) === "working").length,
       };
     });
-  }, { version: "1" }) as AgentPlugin;
+  }, { version: "1", summary: "Persistent agents, inbox turns, attachments, and briefings" }) as AgentPlugin;
 
   made.bind = (fallback) => (caller) => {
     const address = fallback(caller);

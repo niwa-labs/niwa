@@ -36,11 +36,11 @@ async function asOwner<O>(host: AgentHost, name: string, input: unknown): Promis
   }
 }
 
-type Attached = { agent: string; session: string; replaced?: string; watching: boolean; briefing: string };
+type Attached = { agent: string; session: string; replaced?: string; watching: boolean; briefing?: string };
 
 test("a native session found by its kind is attached, watched, and answered with the briefing; attaching it elsewhere replaces the agent", async () => {
   const host = await served({ agents: [RIN, BOB] });
-  const attached = await asOwner<Attached>(host, "agent.attach", { agent: "rin", kind: KIND, native: "ext-1", cwd: "/work" });
+  const attached = await asOwner<Attached>(host, "agent.attach", { agent: "rin", kind: KIND, native: "ext-1", cwd: "/work", includeBriefing: true });
   expect(attached).toMatchObject({ agent: "rin", session: `${HARNESS} ext-1`, watching: true });
   expect(attached.replaced).toBeUndefined();
   expect(attached.briefing).toContain("Agent rin (agent:rin), new;");

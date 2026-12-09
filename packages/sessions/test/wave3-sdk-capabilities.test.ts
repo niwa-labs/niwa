@@ -407,6 +407,17 @@ describe("Wave 3A sessions SDK capabilities", () => {
         input: 1500,
         output: 300,
         cachedRead: 300,
+        thought: 50,
+        total: 2150,
+        costUsd: 0.015,
+      });
+
+      const gotFull = await host.call(sessionGet, { id: started.session, detail: "full" });
+      expect(gotFull.usage).toEqual({
+        turns: 2,
+        input: 1500,
+        output: 300,
+        cachedRead: 300,
         cachedWrite: 0,
         thought: 50,
         total: 2150,

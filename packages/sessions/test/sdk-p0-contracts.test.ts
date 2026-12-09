@@ -386,7 +386,10 @@ describe("Wave 2 SDK P0 contracts", () => {
     );
     try {
       await client.serve();
-      const listed = await client.call(harnessList, {});
+      const listedCompact = await client.call(harnessList, {});
+      expect(listedCompact.items.find((item) => item.name === HARNESS)?.contextChannels).toBeUndefined();
+
+      const listed = await client.call(harnessList, { detail: "full" });
       const rich = listed.items.find((item) => item.name === HARNESS);
       const plain = listed.items.find((item) => item.name === HARNESS_PLAIN);
 
@@ -397,14 +400,14 @@ describe("Wave 2 SDK P0 contracts", () => {
       });
       expect(plain?.contextChannels).toBeUndefined();
 
-      const gotRich = await client.call(harnessGet, { name: HARNESS });
+      const gotRich = await client.call(harnessGet, { name: HARNESS, detail: "full" });
       expect(gotRich.contextChannels).toEqual({
         turnContext: true,
         emptyStart: false,
         systemAppend: { start: true, coldResume: true },
       });
 
-      const gotPlain = await client.call(harnessGet, { name: HARNESS_PLAIN });
+      const gotPlain = await client.call(harnessGet, { name: HARNESS_PLAIN, detail: "full" });
       expect(gotPlain.contextChannels).toBeUndefined();
     } finally {
       await client.close();

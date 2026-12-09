@@ -60,9 +60,9 @@ async function host() {
 
 test("history.read gives the records whole, every field of them, from a locator on", async () => {
   const call = await host();
-  const all = await call("history.read", { session: ID });
-  expect(all.records).toEqual(RECORDS);
-  expect(all.coverage).toEqual({ status: "not-scanned" });
+  const all = await call("history.read", { session: ID, mode: "full", locators: "all" });
+  expect(all.records).toEqual(RECORDS.map(({ incomplete: _incomplete, ...rest }) => rest));
+  expect(all.coverage).toBeUndefined();
   const rest = await call("history.read", { session: ID, from: "L2" });
   expect(rest.records.map((record: SessionRecord) => record.locator)).toEqual(["L3"]);
 });
@@ -70,7 +70,7 @@ test("history.read gives the records whole, every field of them, from a locator 
 test("history.read gives a window of a digest or a brief, and the files an edit named", async () => {
   const call = await host();
   const digest = await call("history.read", { session: ID, mode: "digest" });
-  expect(digest.records).toEqual([]);
+  expect(digest.records).toBeUndefined();
   expect(digest.digest.next).toBeNull();
   expect(digest.digest.restarted).toBe(false);
   expect(digest.digest.view.entries.map((entry: { kind: string }) => entry.kind)).toEqual(["user", "assistant", "tool"]);
@@ -83,7 +83,7 @@ test("history.read takes a window of the last records, and refuses what cannot g
   const call = await host();
   const tail = await call("history.read", { session: ID, window: { limit: 2 } });
   expect(tail.records.map((record: SessionRecord) => record.locator)).toEqual(["L2", "L3"]);
-  expect(tail.page).toEqual({ hasEarlier: true });
+  expect(tail.page).toEqual({ hasEarlier: true, before: "L2" });
   await expect(call("history.read", { session: ID, from: "L1", window: { limit: 1 } })).rejects.toThrow("from and window cannot be combined");
   await expect(call("history.read", { session: ID, window: { limit: 1 }, mode: "digest" })).rejects.toThrow("window reads records");
 });
@@ -91,7 +91,7 @@ test("history.read takes a window of the last records, and refuses what cannot g
 test("history.read of a session of a harness that is not served says so in its coverage", async () => {
   const call = await host();
   const none = await call("history.read", { session: { harness: "elsewhere", native: "x" } });
-  expect(none.records).toEqual([]);
+  expect(none.records).toBeUndefined();
   expect(none.coverage.status).toBe("unavailable");
 });
 
@@ -130,20 +130,20 @@ test("history.list names the sessions the reading sides hold, latest change firs
   const all = await call("history.list", {});
   expect(all.sessions.map((entry: { session: { native: string } }) => entry.session.native)).toEqual(["new", "old", "undated"]);
   expect(all.sessions[0]).toEqual({ session: { harness: "h", native: "new" }, title: "fix it", updatedAt: 3 });
-  expect(all.more).toBe(false);
+  expect(all.hasMore).toBeUndefined();
   expect(all.unreadable).toEqual([{ harness: "g", reason: "the sessions directory is gone" }]);
   const cut = await call("history.list", { harness: "h", limit: 2 });
   expect(cut.sessions).toHaveLength(2);
-  expect(cut.more).toBe(true);
-  expect(cut.unreadable).toEqual([]);
+  expect(cut.hasMore).toBe(true);
+  expect(cut.unreadable).toBeUndefined();
 });
 
 test("history.search finds the records that hold the words, and says when it could not look", async () => {
   const call = await host();
   const found = await call("history.search", { session: ID, query: "FIX" });
   expect(found.matches).toMatchObject([{ index: 0, kind: "user", locator: "L1" }]);
-  expect(found.more).toBe(false);
-  expect(found.coverage).toEqual({ status: "not-scanned" });
+  expect(found.hasMore).toBeUndefined();
+  expect(found.coverage).toBeUndefined();
   const none = await call("history.search", { session: { harness: "elsewhere", native: "x" }, query: "fix" });
   expect(none.matches).toEqual([]);
   expect(none.coverage.status).toBe("unavailable");

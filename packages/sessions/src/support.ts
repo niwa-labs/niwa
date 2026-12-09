@@ -28,19 +28,21 @@ import type { Harness, HarnessInstanceRegistry } from "@niwa-labs/harness";
 /** The question, one variant per side: the ability must be one the side has. */
 const SupportsInput = z.discriminatedUnion("side", [
   z.object({
-    harness: z.string().min(1),
-    side: z.literal("reading"),
-    ability: z.enum(ReadingCapabilitiesSchema.keyof().options),
+    harness: z.string().min(1).describe("Harness installation id from harness.list"),
+    side: z.literal("reading").describe("Capability side (\"reading\", \"control\", or \"insert\")"),
+    ability: z.enum(ReadingCapabilitiesSchema.keyof().options).describe("Capability key to check on that side"),
   }),
   z.object({
-    harness: z.string().min(1),
-    side: z.literal("control"),
-    ability: z.enum(ControlCapabilitiesSchema.omit({ launch: true, tools: true, attachments: true, processModel: true }).keyof().options),
+    harness: z.string().min(1).describe("Harness installation id from harness.list"),
+    side: z.literal("control").describe("Capability side (\"reading\", \"control\", or \"insert\")"),
+    ability: z
+      .enum(ControlCapabilitiesSchema.omit({ launch: true, tools: true, attachments: true, processModel: true }).keyof().options)
+      .describe("Capability key to check on that side"),
   }),
   z.object({
-    harness: z.string().min(1),
-    side: z.literal("insert"),
-    ability: z.enum(InsertCapabilitiesSchema.keyof().options),
+    harness: z.string().min(1).describe("Harness installation id from harness.list"),
+    side: z.literal("insert").describe("Capability side (\"reading\", \"control\", or \"insert\")"),
+    ability: z.enum(InsertCapabilitiesSchema.keyof().options).describe("Capability key to check on that side"),
   }),
 ]);
 
@@ -54,8 +56,7 @@ const SupportsOutput = z.object({
 
 /** Can this harness do this? The typed reference a caller imports to ask. */
 export const harnessSupports = actionRef("harness.supports", {
-  description:
-    "Whether a harness declares an ability on one of its sides (reading, control, insert). It answers what the instance declares; whether the installation can serve it right now is known at the call.",
+  description: "Check whether a harness installation declares a specific reading, control, or insert capability.",
   input: SupportsInput,
   output: SupportsOutput,
 });
@@ -89,5 +90,5 @@ export function harnessSupport(registry: HarnessInstanceRegistry): Plugin {
         }),
       }),
     );
-  });
+  }, { summary: "Query declared harness reading and control capabilities" });
 }

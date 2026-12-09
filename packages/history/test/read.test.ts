@@ -1,11 +1,10 @@
 import { expect, test } from "bun:test";
 
-import { sourceOf } from "@niwa-labs/digest";
 import { LocatorSchema, harnessId, sessionId } from "@niwa-labs/harness";
 import type { Harness, SessionReading, SessionRecord } from "@niwa-labs/harness";
 
-import { readTranscript } from "../src/index.ts";
-import { DigestReadSchema } from "../src/records.ts";
+import { listSessions, readTranscript, searchSession } from "../src/index.ts";
+import { DigestReadSchema, ReadAnswerSchema } from "../src/records.ts";
 
 const H = harnessId("h");
 const ID = sessionId(H, "s1");
@@ -41,15 +40,30 @@ const reading: SessionReading = {
     const start = from === undefined ? 0 : records.findIndex((record) => record.locator === from) + 1;
     yield* records.slice(start);
   },
-  raw: async () => undefined,
+  raw: async (_id, loc) => ({ rawAt: loc }),
   rawSchema: { parse: (value: unknown) => value } as never,
   coverage: async () => ({ status: "not-scanned" }),
 };
 
-test("a read gives every field of a record, so its digest source is the record's own", async () => {
-  const answer = await readTranscript({ instance, reading }, ID, {});
-  expect(answer.records).toEqual(records);
-  expect(answer.records.map((record) => sourceOf(record as SessionRecord).digest)).toEqual(records.map((record) => sourceOf(record).digest));
+test("a bare read defaults to digest without empty records or not-scanned coverage; full mode applies edge locators and omits incomplete:false", async () => {
+  const bare = await readTranscript({ instance, reading }, ID, {});
+  expect(ReadAnswerSchema.parse(bare)).toEqual(bare);
+  expect(bare.records).toBeUndefined();
+  expect(bare.coverage).toBeUndefined();
+  expect(bare.digest?.view).toMatchObject({
+    mode: "digest",
+    entries: [{ kind: "user", text: "see [image image/png] this" }, { kind: "tool", target: "[F1] a.ts, [F2] b.ts" }],
+  });
+
+  const fullEdges = await readTranscript({ instance, reading }, ID, { mode: "full" });
+  expect(fullEdges.records?.map((r) => r.locator)).toEqual([at(1), undefined, at(3)]);
+  expect(fullEdges.records?.every((r) => r.incomplete === undefined)).toBe(true);
+
+  const fullAll = await readTranscript({ instance, reading }, ID, { mode: "full", locators: "all" });
+  expect(fullAll.records?.map((r) => r.locator)).toEqual([at(1), at(2), at(3)]);
+
+  const fullNone = await readTranscript({ instance, reading }, ID, { mode: "full", locators: "none" });
+  expect(fullNone.records?.every((r) => r.locator === undefined)).toBe(true);
 });
 
 test("a digest read says it started over when the reading side did, and carries the marks of a message into the digest", async () => {
@@ -61,7 +75,7 @@ test("a digest read says it started over when the reading side did, and carries 
   expect(later.digest?.restarted).toBe(false);
 });
 
-test("pages going back never split the records of one locator, so no record is unreachable", async () => {
+test("pages going back never split the records of one locator and emit page.before", async () => {
   const shared: SessionRecord[] = [
     { kind: "user", text: "a", locator: at(1), incomplete: false },
     { kind: "assistant", text: "b1", locator: at(2), incomplete: false },
@@ -69,19 +83,126 @@ test("pages going back never split the records of one locator, so no record is u
     { kind: "assistant", text: "c", locator: at(3), incomplete: false },
   ];
   const sharing: SessionReading = { ...reading, async *read() { yield* shared; } };
-  const texts = (answer: { records: unknown[] }) => (answer.records as Array<{ text: string }>).map((record) => record.text);
+  const texts = (answer: { records?: unknown[] }) => ((answer.records ?? []) as Array<{ text: string }>).map((record) => record.text);
 
   const last = await readTranscript({ instance, reading: sharing }, ID, { window: { limit: 2 } });
-  // The page is the last two records, widened to take in the whole of the locator it starts in.
   expect(texts(last)).toEqual(["b1", "b2", "c"]);
-  expect(last.page).toEqual({ hasEarlier: true });
+  expect(last.page).toEqual({ hasEarlier: true, before: at(2) });
 
   const earlier = await readTranscript({ instance, reading: sharing }, ID, { window: { limit: 2, before: "L2" } });
   expect(texts(earlier)).toEqual(["a"]);
   expect(earlier.page).toEqual({ hasEarlier: false });
 
-  // One locator holding more records than the limit is one page.
   const crowded = await readTranscript({ instance, reading: sharing }, ID, { window: { limit: 1, before: "L3" } });
   expect(texts(crowded)).toEqual(["b1", "b2"]);
-  expect(crowded.page).toEqual({ hasEarlier: true });
+  expect(crowded.page).toEqual({ hasEarlier: true, before: at(2) });
+});
+
+test("unknown records are omitted by default in full mode with omittedUnknown count and atLocator reads large fields in UTF-8 chunks", async () => {
+  const bigText = "Hello🌍".repeat(500);
+  const mixed: SessionRecord[] = [
+    { kind: "user", text: bigText, locator: at(1), incomplete: false },
+    { kind: "unknown", raw: { ignored: true }, locator: at(2), incomplete: false },
+    { kind: "assistant", text: "done", locator: at(3), incomplete: false },
+  ];
+  const mixedReading: SessionReading = { ...reading, async *read() { yield* mixed; } };
+
+  const full = await readTranscript({ instance, reading: mixedReading }, ID, { mode: "full", maxBytes: 1024 });
+  expect(full.omittedUnknown).toBe(1);
+  expect(full.records?.some((r) => r.kind === "unknown")).toBe(false);
+
+  const chunk1 = await readTranscript({ instance, reading: mixedReading }, ID, {
+    atLocator: at(1),
+    field: "text",
+    offsetBytes: 0,
+    maxBytes: 1024,
+  });
+  expect(chunk1.chunk?.field).toBe("text");
+  expect(chunk1.chunk?.nextOffsetBytes).toBeGreaterThan(0);
+
+  let rebuilt = chunk1.chunk!.text;
+  let offset = chunk1.chunk!.nextOffsetBytes;
+  while (offset !== undefined) {
+    const next = await readTranscript({ instance, reading: mixedReading }, ID, {
+      atLocator: at(1),
+      field: "text",
+      offsetBytes: offset,
+      maxBytes: 1024,
+    });
+    rebuilt += next.chunk!.text;
+    offset = next.chunk!.nextOffsetBytes;
+  }
+  expect(rebuilt).toBe(bigText);
+});
+
+test("listSessions deduplicates shared-home bindings using highest supersetRank reader and canonical installation id", async () => {
+  let mcodeScans = 0;
+  let ncodeScans = 0;
+  const sharedRoot = "/tmp/shared-minimax";
+  const mcodeBinding = {
+    instance: { ...instance, id: harnessId("mcode-flash") },
+    reading: {
+      ...reading,
+      storageGroup: () => ({ root: sharedRoot, format: "minimax", supersetRank: 0 }),
+      async *list() {
+        mcodeScans += 1;
+        yield { id: sessionId(harnessId("mcode-flash"), "s-shared"), updatedAt: 1000 as never };
+      },
+    },
+  };
+  const ncodeBinding = {
+    instance: { ...instance, id: harnessId("ncode") },
+    reading: {
+      ...reading,
+      storageGroup: () => ({ root: sharedRoot, format: "minimax", supersetRank: 1 }),
+      async *list() {
+        ncodeScans += 1;
+        yield { id: sessionId(harnessId("ncode"), "s-shared"), updatedAt: 2000 as never };
+        yield { id: sessionId(harnessId("ncode"), "s-per-session"), updatedAt: 3000 as never };
+      },
+    },
+  };
+
+  const listed = await listSessions([ncodeBinding, mcodeBinding], {});
+  // Scanned once using supersetRank=1 (ncode), attributed to canonical (mcode-flash < ncode).
+  expect(ncodeScans).toBe(1);
+  expect(mcodeScans).toBe(0);
+  expect(listed.sessions.map((s) => `${s.session.harness}:${s.session.native}`)).toEqual([
+    "mcode-flash:s-per-session",
+    "mcode-flash:s-shared",
+  ]);
+  expect(listed.hasMore).toBeUndefined();
+  expect(listed.unreadable).toBeUndefined();
+
+  // Explicit harness filter scans only that harness and preserves its harness id.
+  const onlyNcode = await listSessions([ncodeBinding, mcodeBinding], { harness: "ncode", limit: 1 });
+  expect(onlyNcode.sessions.map((s) => `${s.session.harness}:${s.session.native}`)).toEqual(["ncode:s-per-session"]);
+  expect(onlyNcode.hasMore).toBe(true);
+  expect(onlyNcode.nextCursor).toBeDefined();
+
+  const page2 = await listSessions([ncodeBinding, mcodeBinding], { harness: "ncode", limit: 1, cursor: onlyNcode.nextCursor });
+  expect(page2.sessions.map((s) => `${s.session.harness}:${s.session.native}`)).toEqual(["ncode:s-shared"]);
+  expect(page2.hasMore).toBeUndefined();
+  expect(page2.nextCursor).toBeUndefined();
+});
+
+test("searchSession supports kind filter, cursor pagination, and omits not-scanned coverage", async () => {
+  const many: SessionRecord[] = [
+    { kind: "user", text: "needle alpha", locator: at(1), incomplete: false },
+    { kind: "assistant", text: "needle beta", locator: at(2), incomplete: false },
+    { kind: "user", text: "needle gamma", locator: at(3), incomplete: false },
+  ];
+  const r: SessionReading = { ...reading, async *read() { yield* many; } };
+  const page1 = await searchSession({ instance, reading: r }, ID, { query: "needle", kind: "user", limit: 1 });
+  expect(page1.coverage).toBeUndefined();
+  expect(page1.matches).toHaveLength(1);
+  expect(page1.matches[0]?.index).toBe(0);
+  expect(page1.hasMore).toBe(true);
+  expect(page1.nextCursor).toBeDefined();
+
+  const page2 = await searchSession({ instance, reading: r }, ID, { query: "needle", kind: "user", limit: 1, cursor: page1.nextCursor });
+  expect(page2.matches).toHaveLength(1);
+  expect(page2.matches[0]?.index).toBe(2);
+  expect(page2.hasMore).toBeUndefined();
+  expect(page2.nextCursor).toBeUndefined();
 });

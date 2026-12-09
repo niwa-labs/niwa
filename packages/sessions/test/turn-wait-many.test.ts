@@ -131,30 +131,21 @@ test("turn-wait-many wakes on the first terminal outcome, and waits for all unde
     // Nothing settled: a look with no budget names every handle pending, in input order.
     expect(await many([one.handle, two.handle, three.handle], "first", 0)).toEqual({
       done: [],
-      pending: [
-        { index: 0, handle: one.handle },
-        { index: 1, handle: two.handle },
-        { index: 2, handle: three.handle },
-      ],
+      pending: [{ index: 0 }, { index: 1 }, { index: 2 }],
       timedOut: true,
     });
 
     // The first terminal outcome wakes `first`; the sibling turns keep running.
     write("turn-started 1\nturn-ended 1 completed group one\n");
     expect(await many([one.handle, two.handle, three.handle], "first", 3000)).toEqual({
-      done: [{ index: 0, handle: one.handle, result: { status: "completed", value: "group one" } }],
-      pending: [{ index: 1, handle: two.handle }, { index: 2, handle: three.handle }],
-      timedOut: false,
+      done: [{ index: 0, result: { status: "completed", value: "group one" } }],
+      pending: [{ index: 1 }, { index: 2 }],
     });
 
     // `all` shares one deadline: on its expiry the partial state comes back, nothing is cancelled.
     expect(await many([one.handle, two.handle, three.handle, failed.handle], "all", 60)).toEqual({
-      done: [{ index: 0, handle: one.handle, result: { status: "completed", value: "group one" } }],
-      pending: [
-        { index: 1, handle: two.handle },
-        { index: 2, handle: three.handle },
-        { index: 3, handle: failed.handle },
-      ],
+      done: [{ index: 0, result: { status: "completed", value: "group one" } }],
+      pending: [{ index: 1 }, { index: 2 }, { index: 3 }],
       timedOut: true,
     });
 
@@ -163,36 +154,33 @@ test("turn-wait-many wakes on the first terminal outcome, and waits for all unde
     write('turn-started 2\nturn-ended 2 completed {"count": 2}\nturn-started 4\nturn-ended 4 failed\n');
     expect(await waiting).toEqual({
       done: [
-        { index: 0, handle: one.handle, result: { status: "completed", value: "group one" } },
-        { index: 1, handle: two.handle, result: { status: "completed", value: { count: 2 } } },
-        { index: 2, handle: failed.handle, result: { status: "ended", how: "failed" } },
+        { index: 0, result: { status: "completed", value: "group one" } },
+        { index: 1, result: { status: "completed", value: { count: 2 } } },
+        { index: 2, result: { status: "ended", how: "failed" } },
       ],
       pending: [],
-      timedOut: false,
     });
 
     // A failure wakes `first` too, and an already-settled handle is done with no wait at all.
     expect(await many([three.handle, failed.handle], "first", 0)).toEqual({
-      done: [{ index: 1, handle: failed.handle, result: { status: "ended", how: "failed" } }],
-      pending: [{ index: 0, handle: three.handle }],
-      timedOut: false,
+      done: [{ index: 1, result: { status: "ended", how: "failed" } }],
+      pending: [{ index: 0 }],
     });
 
     // Duplicate handles are deliberate: the same handle is answered once per place.
     expect(await many([one.handle, one.handle], "all", 0)).toEqual({
       done: [
-        { index: 0, handle: one.handle, result: { status: "completed", value: "group one" } },
-        { index: 1, handle: one.handle, result: { status: "completed", value: "group one" } },
+        { index: 0, result: { status: "completed", value: "group one" } },
+        { index: 1, result: { status: "completed", value: "group one" } },
       ],
       pending: [],
-      timedOut: false,
     });
 
     // The group wait consumed nothing: the single wait still answers, on a handle the group named done.
     expect(await client.call(sessionTurnWait, { ...one.handle, timeoutMs: 0 })).toEqual({ status: "completed", value: "group one" });
     write("turn-started 3\nturn-ended 3 completed three answer\n");
     const settled = await many([one.handle, two.handle, three.handle, failed.handle], "all", 3000);
-    expect(settled.timedOut).toBe(false);
+    expect(settled.timedOut).toBeUndefined();
     expect(settled.pending).toEqual([]);
     expect(settled.done.map((entry) => [entry.index, entry.result.status])).toEqual([[0, "completed"], [1, "completed"], [2, "completed"], [3, "ended"]]);
 
@@ -217,9 +205,8 @@ test("group waits and start handles read the same after a restart, and a turn lo
     expect(await before.call(sessionTurnWaitMany, {
       handles: [started.handle!, open.handle], until: "first", timeoutMs: 3000,
     })).toEqual({
-      done: [{ index: 0, handle: started.handle!, result: { status: "completed", value: "kept" } }],
-      pending: [{ index: 1, handle: open.handle }],
-      timedOut: false,
+      done: [{ index: 0, result: { status: "completed", value: "kept" } }],
+      pending: [{ index: 1 }],
     });
     await before.close();
     await host.kill();
@@ -232,11 +219,10 @@ test("group waits and start handles read the same after a restart, and a turn lo
         handles: [started.handle!, open.handle], until: "all", timeoutMs: 0,
       })).toEqual({
         done: [
-          { index: 0, handle: started.handle!, result: { status: "completed", value: "kept" } },
-          { index: 1, handle: open.handle, result: { status: "ended", how: "unknown" } },
+          { index: 0, result: { status: "completed", value: "kept" } },
+          { index: 1, result: { status: "ended", how: "unknown" } },
         ],
         pending: [],
-        timedOut: false,
       });
       expect(await after.call(sessionTurnWait, { ...started.handle!, timeoutMs: 0 })).toEqual({ status: "completed", value: "kept" });
     } finally {

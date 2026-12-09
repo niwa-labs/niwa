@@ -40,7 +40,10 @@ export const SessionRetryStopped = record("session.retry-stopped", RetryLink.ext
 }), { providerOnly: "sessions" });
 
 export const sessionRetryContinue = actionRef("session.retry-continue", {
-  description: "Dispatch a scheduled session retry after its durable sleep.",
-  input: RetryLink.pick({ session: true, operation: true }),
+  description: "Dispatch a scheduled session turn retry after its durable backoff sleep.",
+  input: z.object({
+    session: SessionRefSchema.describe("Managed session id (s-...)"),
+    operation: z.string().min(1).describe("Tracked turn operation id"),
+  }),
   output: z.object({ dispatched: z.boolean() }),
 });

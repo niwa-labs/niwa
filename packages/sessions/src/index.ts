@@ -45,6 +45,9 @@ import {
   accessMine,
   actionName,
   callerOf,
+  decodeCursor,
+  encodeCursor,
+  hashCursorFilter,
   principalOf,
   action,
   assertNever,
@@ -75,6 +78,7 @@ import {
   HarnessInstanceRegistry,
   InputNotSent,
   InputPossiblySent,
+  NoOptions,
   Unsupported,
   failureStderr,
   blocksOf,
@@ -88,9 +92,10 @@ import {
   requireOwnBlocks,
   requireTools,
   resolvePosture,
+  sessionId,
   supports,
 } from "@niwa-labs/harness";
-import { readTranscript, searchSession } from "@niwa-labs/history";
+import { groupReadableBindings, readTranscript, searchSession } from "@niwa-labs/history";
 import type {
   ContextMode,
   DeliveryReceipt,
@@ -204,6 +209,7 @@ import {
 } from "./records.ts";
 import {
   BoxProfileSummarySchema,
+  SessionEntrySchema,
   SessionRefInput,
   SessionTurnHandle,
   sessionAsk,
@@ -265,36 +271,118 @@ const MIRRORED_SESSION_TYPES = new Set<string>([
 /** The plugin name. */
 const PLUGIN_NAME = "sessions";
 
-/** How many sessions `session.running` lists of each kind when it is not told. */
+/** How many sessions `session.running` lists in total when it is not told. */
 const DEFAULT_RUNNING_LIMIT = 20;
+const DEFAULT_HARNESS_LIST_LIMIT = 10;
+const DEFAULT_HARNESS_MODELS_LIMIT = 10;
+const DEFAULT_BOX_PROFILES_LIMIT = 10;
+const DEFAULT_DELEGATION_LIMIT = 20;
+const DEFAULT_OPEN_QUESTIONS_LIMIT = 20;
+const MAX_STOP_RECEIPTS = 64;
 
-/** Where a page of sessions ends: the activity time and the ref of its last session. */
-const PageCursor = z.tuple([z.number(), z.string()]);
+const SessionListCursorKeySchema = z.object({
+  recency: z.number(),
+  ref: z.string().min(1),
+});
+
+const OffsetCursorKeySchema = z.object({
+  offset: z.number().int().nonnegative(),
+});
+
+const NameCursorKeySchema = z.object({
+  name: z.string().min(1),
+});
+
+const StopReceiptCursorKeySchema = z.object({
+  id: z.string().min(1),
+  offset: z.number().int().nonnegative(),
+});
 
 const recency = (entry: SessionEntry): number => entry.lastActivityAt ?? entry.startedAt ?? 0;
 
+function compactUsageTotals(
+  usage: SessionEntry["usage"],
+  keepZeros: boolean,
+): z.output<typeof SessionEntrySchema>["usage"] {
+  if (usage === undefined) return undefined;
+  if (!keepZeros && usage.turns === 0) return undefined;
+  if (keepZeros) return usage;
+  return {
+    turns: usage.turns,
+    input: usage.input,
+    output: usage.output,
+    ...(usage.cachedRead !== undefined && usage.cachedRead > 0 ? { cachedRead: usage.cachedRead } : {}),
+    ...(usage.cachedWrite !== undefined && usage.cachedWrite > 0 ? { cachedWrite: usage.cachedWrite } : {}),
+    ...(usage.thought !== undefined && usage.thought > 0 ? { thought: usage.thought } : {}),
+    total: usage.total,
+    ...(usage.costUsd !== undefined && usage.costUsd > 0 ? { costUsd: usage.costUsd } : {}),
+  };
+}
+
+function projectMcpServers(
+  servers: SessionEntry["mcpServers"],
+  mode: "issues" | "all",
+): SessionEntry["mcpServers"] {
+  if (servers === undefined || servers.length === 0) return undefined;
+  const filtered =
+    mode === "all"
+      ? servers
+      : servers.filter((s) => s.status === "failed" || s.status === "needs-auth");
+  return filtered.length === 0 ? undefined : filtered;
+}
+
+function projectSessionEntry(
+  entry: SessionEntry,
+  opts: {
+    readonly includeUsage: boolean;
+    readonly includeMcpServers: "issues" | "all";
+    readonly keepZeroUsage: boolean;
+  },
+): z.output<typeof SessionEntrySchema> {
+  const { usage: rawUsage, mcpServers: rawMcp, ...rest } = entry;
+  const usage = opts.includeUsage ? compactUsageTotals(rawUsage, opts.keepZeroUsage) : undefined;
+  const mcpServers = projectMcpServers(rawMcp, opts.includeMcpServers);
+  return {
+    ...rest,
+    ...(usage === undefined ? {} : { usage }),
+    ...(mcpServers === undefined ? {} : { mcpServers }),
+  };
+}
+
 /**
- * One page of the sessions, the most recently active first. The cursor names the last session
- * given, not an offset, so a session that appears or ends between two calls moves none of the
- * others across a page.
+ * One page of the sessions, the most recently active first, with an opaque filter-bound cursor.
  */
-function pageOf(entries: readonly SessionEntry[], limit: number, cursor: string | undefined): { page: SessionEntry[]; nextCursor?: string } {
+function pageOf(
+  entries: readonly SessionEntry[],
+  limit: number,
+  cursor: string | undefined,
+  filterHash: string,
+): { page: SessionEntry[]; hasMore: boolean; nextCursor?: string } {
   const ordered = [...entries].sort((a, b) => recency(b) - recency(a) || a.ref.localeCompare(b.ref));
   let start = 0;
   if (cursor !== undefined) {
-    let after: z.infer<typeof PageCursor>;
-    try {
-      after = PageCursor.parse(JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")));
-    } catch {
-      throw new Error("the cursor is not one that session.list gave: pass nextCursor of the previous page unchanged");
-    }
-    start = ordered.findIndex((entry) => recency(entry) < after[0] || (recency(entry) === after[0] && entry.ref.localeCompare(after[1]) > 0));
+    const after = decodeCursor(cursor, {
+      action: "session.list",
+      filterHash,
+      keySchema: SessionListCursorKeySchema,
+    }).key;
+    start = ordered.findIndex(
+      (entry) => recency(entry) < after.recency || (recency(entry) === after.recency && entry.ref.localeCompare(after.ref) > 0),
+    );
     if (start < 0) start = ordered.length;
   }
   const page = ordered.slice(start, start + limit);
   const last = page.at(-1);
-  if (last === undefined || start + limit >= ordered.length) return { page };
-  return { page, nextCursor: Buffer.from(JSON.stringify([recency(last), last.ref])).toString("base64url") };
+  if (last === undefined || start + limit >= ordered.length) return { page, hasMore: false };
+  return {
+    page,
+    hasMore: true,
+    nextCursor: encodeCursor({
+      a: "session.list",
+      f: filterHash,
+      k: { recency: recency(last), ref: last.ref },
+    }),
+  };
 }
 
 /** A session as one line: its id (the pointer for a session niwa did not start), the time of its last sign of life, its model, and its title. */
@@ -1553,11 +1641,24 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       void loop.finally(() => loops.delete(loop));
     };
 
+    const delegationStopReceipts = new Map<
+      string,
+      {
+        readonly schemaVersion?: number;
+        readonly rootSessionId: string;
+        readonly targetSessionId?: string;
+        readonly stoppedSessionIds: readonly string[];
+        readonly failedSessionIds: readonly string[];
+      }
+    >();
+
     /**
      * The catalog, merged with what the reading sides list.
      *
-     * A side that cannot list is named in `unreadable`: its sessions may exist, and the answer
-     * must not read as "there are none".
+     * When `harness` is omitted, shared-home installations are deduplicated by physical storage
+     * group (`${format}:${root}`): each group is scanned once via the reader with highest
+     * `supersetRank`, managed sessions retain their exact managed `harness` and `id`, and purely
+     * external sessions are attributed to the canonical installation of that group.
      */
     const survey = async (
       harness: string | undefined,
@@ -1568,23 +1669,81 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const catalog = new SessionCatalog();
       const managed = api.db.open ? dbListSessions(api.db.client, bootedAt, { harness, cwd }) : [];
       for (const entry of managed) catalog.remember(entry);
-      // The sessions niwa runs are the ones its indexed Drizzle table holds; the others are found on the machine.
       const own = new Set(managed.map((entry) => entry.ref));
-      const { listed, unreadable } = managedOnly
-        ? { listed: [], unreadable: [] }
-        : await listFromSides(bindings, harness, cwd, sideLimit);
-      for (const info of listed) {
-        catalog.remember({
-          ref: sessionRef(info.id),
-          title: info.title,
-          cwd: info.cwd,
-          startedAt: info.startedAt,
-          lastActivityAt: info.updatedAt,
-          state: "unknown",
-        });
+      if (managedOnly) {
+        const entries = managed
+          .filter((entry) => harness === undefined || sessionOf(entry.ref).harness === harness)
+          .filter((entry) => cwd === undefined || entry.cwd === cwd);
+        return { catalog, entries, unreadable: [] as { harness: string; reason: string }[], own };
       }
-      const entries = (managedOnly ? managed : catalog.all())
-        .filter((entry) => harness === undefined || sessionOf(entry.ref).harness === harness)
+
+      if (harness !== undefined) {
+        const { listed, unreadable } = await listFromSides(bindings, harness, cwd, sideLimit);
+        for (const info of listed) {
+          catalog.remember({
+            ref: sessionRef(info.id),
+            title: info.title,
+            cwd: info.cwd,
+            startedAt: info.startedAt,
+            lastActivityAt: info.updatedAt,
+            state: "unknown",
+          });
+        }
+        const entries = catalog
+          .all()
+          .filter((entry) => sessionOf(entry.ref).harness === harness)
+          .filter((entry) => cwd === undefined || entry.cwd === cwd);
+        return { catalog, entries, unreadable, own };
+      }
+
+      const groups = groupReadableBindings(bindings);
+      const groupByHarness = new Map<string, string>();
+      for (const group of groups) {
+        for (const member of group.bindings) groupByHarness.set(member.instance.id, group.key);
+      }
+      const managedByGroupNative = new Map<string, SessionEntry[]>();
+      for (const entry of managed) {
+        const parsed = sessionOf(entry.ref);
+        const groupKey = groupByHarness.get(parsed.harness);
+        if (groupKey === undefined) continue;
+        const composite = `${groupKey}\u0000${parsed.native}`;
+        const list = managedByGroupNative.get(composite);
+        if (list === undefined) managedByGroupNative.set(composite, [entry]);
+        else list.push(entry);
+      }
+      const { groups: scannedGroups, unreadable } = await listFromStorageGroups(groups, cwd, sideLimit);
+      for (const { group, items } of scannedGroups) {
+        const seenNative = new Set<string>();
+        for (const info of items) {
+          if (seenNative.has(info.id.native)) continue;
+          seenNative.add(info.id.native);
+          const existingManaged = managedByGroupNative.get(`${group.key}\u0000${info.id.native}`);
+          if (existingManaged !== undefined && existingManaged.length > 0) {
+            // Enrich managed sessions in this shared storage group without creating unmanaged duplicates.
+            for (const entry of existingManaged) {
+              catalog.remember({
+                ref: entry.ref,
+                title: info.title,
+                cwd: info.cwd,
+                startedAt: info.startedAt,
+                lastActivityAt: info.updatedAt,
+                state: "unknown",
+              });
+            }
+            continue;
+          }
+          catalog.remember({
+            ref: sessionRef(sessionId(group.canonical.instance.id, info.id.native)),
+            title: info.title,
+            cwd: info.cwd,
+            startedAt: info.startedAt,
+            lastActivityAt: info.updatedAt,
+            state: "unknown",
+          });
+        }
+      }
+      const entries = catalog
+        .all()
         .filter((entry) => cwd === undefined || entry.cwd === cwd);
       return { catalog, entries, unreadable, own };
     };
@@ -1596,31 +1755,50 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
 
     /**
      * Does the indexed belongings table already hold this belonging?
-     *
-     * The record is one fact of the pair: the same session and the same address are one
-     * belonging, however many times they are said.
      */
     const belongs = (ref: SessionRef, to: Address): boolean =>
       api.db.open ? dbHasBelonging(api.db.client, ref, to) : false;
 
     api.action(
       action(sessionList, {
-        // A read changes nothing: it may be made again.
         recovery: "repeat",
         effect: "read",
         world: "niwa",
         run: async (input) => {
-          const { entries, unreadable } = await survey(input.harness, input.cwd, input.managedOnly);
-          const { page, nextCursor } = pageOf(entries, input.limit ?? SESSION_LIST_DEFAULT, input.cursor);
-          const belongings = api.db.open ? dbBelongingsFor(api.db.client, new Set(page.map((entry) => entry.ref))) : [];
+          const { entries: surveyed, unreadable } = await survey(input.harness, input.cwd, input.managedOnly);
+          const entries = surveyed.filter((entry) => {
+            if (input.state !== undefined && entry.state !== input.state) return false;
+            if (input.run !== undefined && entry.run !== input.run) return false;
+            if (input.since !== undefined && recency(entry) < input.since) return false;
+            return true;
+          });
+          const filterHash = hashCursorFilter({
+            harness: input.harness ?? null,
+            cwd: input.cwd ?? null,
+            managedOnly: input.managedOnly ?? false,
+            state: input.state ?? null,
+            run: input.run ?? null,
+            since: input.since ?? null,
+          });
+          const { page, hasMore, nextCursor } = pageOf(entries, input.limit ?? SESSION_LIST_DEFAULT, input.cursor, filterHash);
+          const projected = page.map((entry) =>
+            projectSessionEntry(entry, {
+              includeUsage: input.includeUsage ?? true,
+              includeMcpServers: input.includeMcpServers ?? "issues",
+              keepZeroUsage: false,
+            }),
+          );
+          const belongings =
+            input.includeBelongings === true && api.db.open
+              ? dbBelongingsFor(api.db.client, new Set(page.map((entry) => entry.ref)))
+              : [];
           return {
-            sessions: page,
+            sessions: projected,
             total: entries.length,
-            ...(nextCursor === undefined
-              ? {}
-              : { nextCursor, hint: `${page.length} of ${entries.length} sessions shown: pass nextCursor as cursor for the next page, or narrow by harness or cwd.` }),
-            belongings,
-            unreadable,
+            ...(nextCursor === undefined ? {} : { nextCursor }),
+            ...(hasMore ? { hasMore: true as const } : {}),
+            ...(belongings.length === 0 ? {} : { belongings }),
+            ...(unreadable.length === 0 ? {} : { unreadable }),
           };
         },
       }),
@@ -1628,7 +1806,6 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
 
     api.action(
       action(sessionGet, {
-        // A read changes nothing: it may be made again.
         recovery: "repeat",
         effect: "read",
         world: "niwa",
@@ -1637,8 +1814,18 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           const { catalog } = await survey(sessionOf(ref).harness, undefined, true);
           const entry = catalog.get(ref);
           if (entry?.id === undefined) throw new UnknownId(input.id, "session");
+          const full = input.detail === "full";
+          const projected = projectSessionEntry(entry, {
+            includeUsage: true,
+            includeMcpServers: full ? "all" : "issues",
+            keepZeroUsage: full,
+          });
           const belongings = api.db.open ? dbBelongingsFor(api.db.client, new Set([ref])) : [];
-          return { ...entry, id: entry.id, belongings };
+          return {
+            ...projected,
+            id: entry.id,
+            ...(belongings.length === 0 ? {} : { belongings }),
+          };
         },
       }),
     );
@@ -1688,33 +1875,53 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         world: "local",
         run: async (input) => {
           const id = sessionOf(refOf(input.session));
-          return await searchSession(bindings.find((candidate) => candidate.instance.id === id.harness), id, input);
+          return await searchSession(
+            bindings.find((candidate) => candidate.instance.id === id.harness),
+            id,
+            input,
+            "session.search",
+          );
         },
       }),
     );
 
-    // The harnesses as they are bound: the same bindings session.start refuses a foreign block by, so what these say
-    // and what a start takes agree.
-    const harnessItem = (binding: HarnessBinding) => {
+    const primaryByKind = new Map<string, string>();
+    for (const binding of [...bindings].sort((a, b) => a.instance.id.localeCompare(b.instance.id))) {
+      if (!primaryByKind.has(binding.instance.kind)) primaryByKind.set(binding.instance.kind, binding.instance.id);
+    }
+
+    const harnessItem = (
+      binding: HarnessBinding,
+      opts: { readonly includeCapabilities: boolean; readonly includeOptions: boolean; readonly fullDetail: boolean },
+    ) => {
       const channels = binding.control?.contextChannels;
+      const niwaOnly = binding.instance.sides.control?.tools?.niwaOnly;
+      const minimalCaps =
+        niwaOnly === undefined ? {} : { control: { tools: { niwaOnly } } };
+      const hasOptionsSchema = binding.options !== undefined && (opts.includeOptions || opts.fullDetail);
+      const nonEmptyBlock = binding.options !== undefined && binding.options.schema !== NoOptions;
       return {
         name: binding.instance.id,
         kind: binding.instance.kind,
         ...(binding.instance.model === undefined ? {} : { model: binding.instance.model }),
         ...(binding.instance.effort === undefined ? {} : { effort: binding.instance.effort }),
-        capabilities: binding.instance.sides,
-        ...(binding.options === undefined
-          ? {}
-          : { block: binding.options.block, options: JsonSchemaValue.parse(z.toJSONSchema(binding.options.schema, { io: "input" })) }),
+        ...(binding.options !== undefined && (nonEmptyBlock || opts.includeOptions || opts.fullDetail)
+          ? { block: binding.options.block }
+          : {}),
+        root: binding.instance.home,
+        ...(primaryByKind.get(binding.instance.kind) === binding.instance.id ? { primary: true as const } : {}),
+        capabilities: opts.includeCapabilities || opts.fullDetail ? binding.instance.sides : minimalCaps,
+        ...(hasOptionsSchema && binding.options !== undefined
+          ? { options: JsonSchemaValue.parse(z.toJSONSchema(binding.options.schema, { io: "input" })) }
+          : {}),
         sandbox: {
           inner: binding.confinement?.inner ?? ("none" as const),
           supportsHarnessBox: binding.confinement !== undefined && binding.confinement.inner !== "none",
           ...(binding.confinement?.scope === undefined ? {} : { scope: binding.confinement.scope }),
-          ...(binding.confinement?.note === undefined ? {} : { note: binding.confinement.note }),
+          ...(opts.fullDetail && binding.confinement?.note !== undefined ? { note: binding.confinement.note } : {}),
         },
-        ...(channels === undefined
-          ? {}
-          : {
+        ...(opts.fullDetail && channels !== undefined
+          ? {
               contextChannels: {
                 turnContext: channels.turnContext,
                 emptyStart: channels.emptyStart,
@@ -1722,18 +1929,67 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                   ? {}
                   : { systemAppend: { start: channels.systemAppend.start, coldResume: channels.systemAppend.coldResume } }),
               },
-            }),
+            }
+          : {}),
       };
     };
+
     api.action(
       action(harnessList, {
-        // A read of how the harnesses are bound: it may be made again.
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: () => ({ items: bindings.map(harnessItem) }),
+        run: (input) => {
+          const fullDetail = input.detail === "full";
+          const includeCapabilities = input.includeCapabilities === true || fullDetail;
+          const includeOptions = input.includeOptions === true || fullDetail;
+          const filtered = [...bindings]
+            .filter((b) => input.kind === undefined || b.instance.kind === input.kind)
+            .filter((b) => input.name === undefined || b.instance.id === input.name || b.instance.id.startsWith(input.name))
+            .sort((a, b) => a.instance.id.localeCompare(b.instance.id));
+
+          const filterHash = hashCursorFilter({
+            kind: input.kind ?? null,
+            name: input.name ?? null,
+            includeCapabilities,
+            includeOptions,
+            detail: input.detail ?? null,
+          });
+          const afterName =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, {
+                  action: "harness.list",
+                  filterHash,
+                  keySchema: NameCursorKeySchema,
+                }).key.name;
+
+          const start =
+            afterName === undefined
+              ? 0
+              : (() => {
+                  const idx = filtered.findIndex((b) => b.instance.id.localeCompare(afterName) > 0);
+                  return idx < 0 ? filtered.length : idx;
+                })();
+          const limit = input.limit ?? DEFAULT_HARNESS_LIST_LIMIT;
+          const page = filtered.slice(start, start + limit);
+          const hasMore = start + limit < filtered.length;
+          const last = page.at(-1);
+          const nextCursor =
+            hasMore && last !== undefined
+              ? encodeCursor({ a: "harness.list", f: filterHash, k: { name: last.instance.id } })
+              : undefined;
+
+          return {
+            items: page.map((binding) => harnessItem(binding, { includeCapabilities, includeOptions, fullDetail })),
+            total: filtered.length,
+            ...(hasMore ? { hasMore: true as const } : {}),
+            ...(nextCursor === undefined ? {} : { nextCursor }),
+          };
+        },
       }),
     );
+
     api.action(
       action(harnessGet, {
         recovery: "repeat",
@@ -1742,13 +1998,17 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         run: (input) => {
           const binding = bindings.find((one) => one.instance.id === input.name);
           if (binding === undefined) throw new Error(`harness "${input.name}" is not known: harness.list names the harnesses`);
+          const fullDetail = input.detail === "full";
+          const item = harnessItem(binding, { includeCapabilities: true, includeOptions: true, fullDetail });
           return {
-            ...harnessItem(binding),
+            ...item,
+            capabilities: binding.instance.sides,
             machine: binding.instance.machine,
           };
         },
       }),
     );
+
     api.action(
       action(harnessModels, {
         recovery: "repeat",
@@ -1757,29 +2017,108 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         run: async (input) => {
           const binding = bindings.find((one) => one.instance.id === input.harness);
           if (binding === undefined) throw new Error(`harness "${input.harness}" is not known: harness.list names the harnesses`);
-          if (binding.control?.listModels !== undefined) {
-            const models = await binding.control.listModels();
-            return { harness: binding.instance.id, models: [...models], source: "live" as const };
-          }
+          const filterHash = hashCursorFilter({
+            harness: input.harness,
+            provider: input.provider ?? null,
+            query: input.query ?? null,
+          });
+          const offset =
+            input.cursor === undefined
+              ? 0
+              : decodeCursor(input.cursor, {
+                  action: "harness.models",
+                  filterHash,
+                  keySchema: OffsetCursorKeySchema,
+                }).key.offset;
+          const limit = input.limit ?? DEFAULT_HARNESS_MODELS_LIMIT;
+
+          const source: "live" | "configured" = binding.control?.listModels !== undefined ? "live" : "configured";
+          const rawModels =
+            binding.control?.listModels !== undefined
+              ? [...(await binding.control.listModels())]
+              : binding.instance.model !== undefined
+                ? [{ id: binding.instance.model, default: true }]
+                : [];
+
+          const wantProvider = input.provider?.toLowerCase();
+          const wantQuery = input.query?.toLowerCase();
+          const filtered = rawModels
+            .filter((model) => wantProvider === undefined || (model.provider ?? "").toLowerCase() === wantProvider)
+            .filter(
+              (model) =>
+                wantQuery === undefined ||
+                model.id.toLowerCase().includes(wantQuery) ||
+                (model.name ?? "").toLowerCase().includes(wantQuery),
+            )
+            .sort((a, b) => {
+              const byDefault = Number(b.default === true) - Number(a.default === true);
+              if (byDefault !== 0) return byDefault;
+              const byProvider = (a.provider ?? "").localeCompare(b.provider ?? "");
+              if (byProvider !== 0) return byProvider;
+              return a.id.localeCompare(b.id);
+            });
+
+          const slice = filtered.slice(offset, offset + limit).map((model) => ({
+            id: model.id,
+            ...(model.name !== undefined && model.name !== model.id ? { name: model.name } : {}),
+            ...(model.provider !== undefined && model.provider !== model.id ? { provider: model.provider } : {}),
+            ...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow }),
+            ...(model.reasoning === true ? { reasoning: true } : {}),
+            ...(model.default === true ? { default: true } : {}),
+          }));
+          const hasMore = offset + limit < filtered.length;
+          const nextCursor = hasMore
+            ? encodeCursor({ a: "harness.models", f: filterHash, k: { offset: offset + limit } })
+            : undefined;
+
           return {
             harness: binding.instance.id,
-            models: binding.instance.model !== undefined ? [{ id: binding.instance.model, default: true }] : [],
-            source: "configured" as const,
+            models: slice,
+            source,
+            ...(hasMore ? { hasMore: true as const } : {}),
+            ...(nextCursor === undefined ? {} : { nextCursor }),
           };
         },
       }),
     );
+
     api.action(
       action(sessionDelegationGet, {
         recovery: "repeat",
         effect: "read",
         world: "local",
         run: async (input, ctx) => {
-          const { id, delegation } = delegationOf(input.session, ctx.caller);
-          return await delegation.get(id);
+          const { ref, id, delegation } = delegationOf(input.session, ctx.caller);
+          const filterHash = hashCursorFilter({ session: ref });
+          const offset =
+            input.cursor === undefined
+              ? 0
+              : decodeCursor(input.cursor, {
+                  action: "session.delegation.get",
+                  filterHash,
+                  keySchema: OffsetCursorKeySchema,
+                }).key.offset;
+          const limit = input.limit ?? DEFAULT_DELEGATION_LIMIT;
+          const result = await delegation.get(id);
+          const allMembers = result.snapshot.members;
+          const pageMembers = allMembers.slice(offset, offset + limit);
+          const hasMore = offset + limit < allMembers.length;
+          const nextCursor = hasMore
+            ? encodeCursor({ a: "session.delegation.get", f: filterHash, k: { offset: offset + limit } })
+            : undefined;
+          return {
+            snapshot: {
+              ...result.snapshot,
+              members: pageMembers,
+            },
+            totalMembers: allMembers.length,
+            ...(hasMore ? { hasMore: true as const } : {}),
+            ...(nextCursor === undefined ? {} : { nextCursor }),
+          };
         },
       }),
     );
+
     api.action(
       action(sessionDelegationStop, {
         recovery: "repeat",
@@ -1788,14 +2127,84 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         run: async (input, ctx) => {
           const { ref, id, delegation } = delegationOf(input.session, ctx.caller);
           checkActiveControl(ref, ctx.caller);
+          const limit = input.limit ?? DEFAULT_DELEGATION_LIMIT;
+          const filterHash = hashCursorFilter({ session: ref, targetSessionId: input.targetSessionId ?? null });
+
+          if (input.cursor !== undefined) {
+            const decoded = decodeCursor(input.cursor, {
+              action: "session.delegation.stop",
+              filterHash,
+              keySchema: StopReceiptCursorKeySchema,
+            }).key;
+            const cached = delegationStopReceipts.get(decoded.id);
+            if (cached === undefined) {
+              throw new ValidationError("the delegation stop receipt cursor has expired or is unknown");
+            }
+            const pageStopped = cached.stoppedSessionIds.slice(decoded.offset, decoded.offset + limit);
+            const hasMore = decoded.offset + limit < cached.stoppedSessionIds.length;
+            const nextCursor = hasMore
+              ? encodeCursor({
+                  a: "session.delegation.stop",
+                  f: filterHash,
+                  k: { id: decoded.id, offset: decoded.offset + limit },
+                })
+              : undefined;
+            return {
+              receipt: {
+                ...(cached.schemaVersion === undefined ? {} : { schemaVersion: cached.schemaVersion }),
+                rootSessionId: cached.rootSessionId,
+                ...(cached.targetSessionId === undefined ? {} : { targetSessionId: cached.targetSessionId }),
+                stoppedSessionIds: [...pageStopped],
+                stoppedCount: cached.stoppedSessionIds.length,
+                failedSessionIds: [...cached.failedSessionIds],
+                ...(hasMore ? { hasMore: true as const } : {}),
+                ...(nextCursor === undefined ? {} : { nextCursor }),
+              },
+            };
+          }
+
           if (ended(ref)) throw new SessionRefusal("ended-session", "the session has ended");
-          return await delegation.stop(
+          const result = await delegation.stop(
             id,
             input.targetSessionId === undefined ? undefined : { targetSessionId: input.targetSessionId },
           );
+          const fullStopped = result.receipt.stoppedSessionIds;
+          const pageStopped = fullStopped.slice(0, limit);
+          const hasMore = limit < fullStopped.length;
+          let nextCursor: string | undefined;
+          if (hasMore) {
+            const receiptId = randomUUID();
+            if (delegationStopReceipts.size >= MAX_STOP_RECEIPTS) {
+              const oldest = delegationStopReceipts.keys().next().value;
+              if (oldest !== undefined) delegationStopReceipts.delete(oldest);
+            }
+            delegationStopReceipts.set(receiptId, {
+              ...(result.receipt.schemaVersion === undefined ? {} : { schemaVersion: result.receipt.schemaVersion }),
+              rootSessionId: result.receipt.rootSessionId,
+              ...(result.receipt.targetSessionId === undefined ? {} : { targetSessionId: result.receipt.targetSessionId }),
+              stoppedSessionIds: [...fullStopped],
+              failedSessionIds: [...result.receipt.failedSessionIds],
+            });
+            nextCursor = encodeCursor({
+              a: "session.delegation.stop",
+              f: filterHash,
+              k: { id: receiptId, offset: limit },
+            });
+          }
+          return {
+            receipt: {
+              ...result.receipt,
+              stoppedSessionIds: [...pageStopped],
+              stoppedCount: fullStopped.length,
+              failedSessionIds: [...result.receipt.failedSessionIds],
+              ...(hasMore ? { hasMore: true as const } : {}),
+              ...(nextCursor === undefined ? {} : { nextCursor }),
+            },
+          };
         },
       }),
     );
+
     api.action(
       action(sessionDelegationMessage, {
         recovery: "do-not-repeat",
@@ -1813,6 +2222,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         },
       }),
     );
+
     api.action(
       action(sessionDelegationTranscript, {
         recovery: "repeat",
@@ -1822,7 +2232,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           const { id, delegation } = delegationOf(input.session, ctx.caller);
           return await delegation.transcript(id, {
             targetSessionId: input.targetSessionId,
-            ...(input.limit === undefined ? {} : { limit: input.limit }),
+            limit: input.limit ?? DEFAULT_DELEGATION_LIMIT,
             ...(input.before === undefined ? {} : { before: input.before }),
           });
         },
@@ -1831,7 +2241,6 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
 
     api.action(
       action(sessionRunning, {
-        // A read changes nothing: it may be made again.
         recovery: "repeat",
         effect: "read",
         world: "niwa",
@@ -1844,11 +2253,15 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             shown.filter((entry) => entry.state === state).sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
           const running = latestFirst("running");
           const unknown = latestFirst("unknown");
+          const takeRunning = running.slice(0, limit);
+          const remaining = Math.max(0, limit - takeRunning.length);
+          const takeUnknown = unknown.slice(0, remaining);
+          const omitted = (running.length - takeRunning.length) + (unknown.length - takeUnknown.length);
           return {
-            running: running.slice(0, limit).map(runningLine),
-            unknown: unknown.slice(0, limit).map(runningLine),
-            omitted: Math.max(0, running.length - limit) + Math.max(0, unknown.length - limit),
-            unreadable,
+            running: takeRunning.map(runningLine),
+            ...(takeUnknown.length === 0 ? {} : { unknown: takeUnknown.map(runningLine) }),
+            ...(omitted === 0 ? {} : { omitted }),
+            ...(unreadable.length === 0 ? {} : { unreadable }),
           };
         },
       }),
@@ -2521,18 +2934,30 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           if (operation.startsWith("session-retry:")) {
             throw new SessionRefusal("operation-conflict", "this operation prefix is reserved for sessions");
           }
-          const digest = createHash("sha256").update(stableJson([ctx.caller.kind === "client" ? ctx.caller.principal ?? ctx.caller.id : ctx.caller.kind, input])).digest("hex");
+          const compactStartAnswer = (
+            answer: z.output<typeof sessionStart.output>,
+          ): z.output<typeof sessionStart.output> => {
+            if (input.detail === "full") return answer;
+            if (answer.handle !== undefined && answer.operation === answer.handle.operation) {
+              const { operation: _op, ...rest } = answer;
+              return rest;
+            }
+            return answer;
+          };
+          const digestInput = { ...input };
+          delete (digestInput as { detail?: unknown }).detail;
+          const digest = createHash("sha256").update(stableJson([ctx.caller.kind === "client" ? ctx.caller.principal ?? ctx.caller.id : ctx.caller.kind, digestInput])).digest("hex");
           const conflict = () => new SessionRefusal("operation-conflict", `operation "${operation}" was another input of a session`);
           // A retry while the start runs waits for it: the harness is asked once.
           const running = startsRunning.get(operation);
           if (running !== undefined) {
             if (running.digest !== digest) throw conflict();
-            return await running.answer;
+            return compactStartAnswer(await running.answer);
           }
           const before = startUnder(operation, input.context);
           if (before !== undefined) {
             if (before.digest !== digest || before.answer === undefined) throw conflict();
-            return before.answer;
+            return compactStartAnswer(before.answer);
           }
           // A start that was cut off after it asked its harness is never asked again: the session it made is
           // answered when the harness named one, and otherwise its prompt may have gone with a session nobody knows.
@@ -2599,12 +3024,12 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             await ctx.emit(SessionInputSettled, { session: ref, operation, outcome: { status: "possibly-sent", reason } });
             const answer = startUnder(operation, input.context)?.answer;
             if (answer === undefined) throw new Error(`the start under operation "${operation}" was written and cannot be read back`);
-            return answer;
+            return compactStartAnswer(answer);
           }
           const answer = starting(input, ctx, operation, digest);
           startsRunning.set(operation, { digest, answer });
           try {
-            return await answer;
+            return compactStartAnswer(await answer);
           } finally {
             startsRunning.delete(operation);
           }
@@ -2618,7 +3043,46 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         effect: "read",
         world: "local",
         idempotent: true,
-        run: () => {
+        run: (input) => {
+          const fullDetail = input.detail === "full";
+          const filterHash = hashCursorFilter({
+            name: input.name ?? null,
+            source: input.source ?? null,
+            sensitive: input.sensitive ?? null,
+            detail: input.detail ?? null,
+          });
+          const afterName =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, {
+                  action: "session.box-profiles",
+                  filterHash,
+                  keySchema: NameCursorKeySchema,
+                }).key.name;
+          const limit = input.limit ?? DEFAULT_BOX_PROFILES_LIMIT;
+
+          const allProfiles = boxes
+            .describe()
+            .filter((entry) => input.name === undefined || entry.name === input.name || entry.name.startsWith(input.name))
+            .filter((entry) => input.source === undefined || entry.source === input.source)
+            .filter((entry) => input.sensitive === undefined || entry.sensitive === input.sensitive)
+            .sort((a, b) => a.name.localeCompare(b.name));
+
+          const start =
+            afterName === undefined
+              ? 0
+              : (() => {
+                  const idx = allProfiles.findIndex((entry) => entry.name.localeCompare(afterName) > 0);
+                  return idx < 0 ? allProfiles.length : idx;
+                })();
+          const page = allProfiles.slice(start, start + limit);
+          const hasMore = start + limit < allProfiles.length;
+          const last = page.at(-1);
+          const nextCursor =
+            hasMore && last !== undefined
+              ? encodeCursor({ a: "session.box-profiles", f: filterHash, k: { name: last.name } })
+              : undefined;
+
           const defaultBox = cloneBoxDefault(boxDefault);
           const defaultByHarness = Object.keys(boxByHarness).length === 0
             ? undefined
@@ -2628,12 +3092,14 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             defaultBox,
             ...(defaultByHarness === undefined ? {} : { defaultByHarness }),
             builtins: ["project", "toolchains"] as Array<"project" | "toolchains">,
-            profiles: boxes.describe().map((entry) => ({
+            profiles: page.map((entry) => ({
               name: entry.name,
               source: entry.source,
-              sensitive: entry.sensitive,
-              use: [...entry.use],
+              ...(entry.sensitive ? { sensitive: true } : {}),
+              ...((fullDetail || entry.use.length > 0) && entry.use.length > 0 ? { use: [...entry.use] } : {}),
             })),
+            ...(hasMore ? { hasMore: true as const } : {}),
+            ...(nextCursor === undefined ? {} : { nextCursor }),
           };
         },
       }),
@@ -3533,7 +3999,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             ? rawPrompt
             : { ...rawPrompt, attachments: resolvedResumeAttachments };
         checkActiveControl(ref, ctx.caller);
-        return await withSessionLock(ref, () =>
+        const answer = await withSessionLock(ref, () =>
           attachLocked({
             ref,
             id,
@@ -3549,6 +4015,13 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             admitSlot: true,
           }),
         );
+        if (input.detail === "full") return answer;
+        const compacted = { ...answer };
+        if (compacted.coldLaunch === false) delete compacted.coldLaunch;
+        if (compacted.handle !== undefined && compacted.operation === compacted.handle.operation) {
+          delete compacted.operation;
+        }
+        return compacted;
       },
     });
     api.action(resumeAction());
@@ -3897,10 +4370,10 @@ ${message}`,
           const settled = journal === undefined
             ? { status: "ended", how: "unknown" } as const
             : settledResultOf(journal, wait.ref, wait.handle.operation) ?? settledOf(wait.ref, wait.sent, journal);
-          if (settled === undefined) pending.push({ index: wait.index, handle: wait.handle });
-          else done.push({ index: wait.index, handle: wait.handle, result: settled });
+          if (settled === undefined) pending.push({ index: wait.index });
+          else done.push({ index: wait.index, result: settled });
         }
-        if (input.until === "first" ? done.length > 0 : pending.length === 0) return { done, pending, timedOut: false };
+        if (input.until === "first" ? done.length > 0 : pending.length === 0) return { done, pending };
         const left = Math.ceil(deadline - performance.now());
         if (left <= 0) return { done, pending, timedOut: true };
         // A caller that cancelled its request is released from the wait at once, not at the next poll.
@@ -4179,9 +4652,29 @@ ${message}`,
         run: async (input, ctx) => {
           const principal = ctx.caller.kind === "client" ? ctx.caller.principal : undefined;
           if (principal?.kind === "session" && principal.id !== input.mark) throw new SessionRefusal("foreign-mark", "the mark belongs to another session");
+          const filterHash = hashCursorFilter({ mark: input.mark });
+          const offset =
+            input.cursor === undefined
+              ? 0
+              : decodeCursor(input.cursor, {
+                  action: "session.open-questions",
+                  filterHash,
+                  keySchema: OffsetCursorKeySchema,
+                }).key.offset;
+          const limit = input.limit ?? DEFAULT_OPEN_QUESTIONS_LIMIT;
           const session = sessionOfMark(input.mark);
           if (session === undefined) return { questions: [] };
-          return { questions: pendingAsks.openFor(session) };
+          const all = pendingAsks.openFor(session);
+          const page = all.slice(offset, offset + limit);
+          const hasMore = offset + limit < all.length;
+          const nextCursor = hasMore
+            ? encodeCursor({ a: "session.open-questions", f: filterHash, k: { offset: offset + limit } })
+            : undefined;
+          return {
+            questions: page,
+            ...(hasMore ? { hasMore: true as const } : {}),
+            ...(nextCursor === undefined ? {} : { nextCursor }),
+          };
         },
       }),
     );
@@ -4277,7 +4770,7 @@ ${message}`,
         },
       }),
     );
-  }, { version: "1" });
+  }, { version: "1", summary: "Start, control, read, and search agent sessions" });
 
   return Object.assign(made, { bind, events, pool: poolView });
 }
@@ -4376,6 +4869,52 @@ function controlFor(bindings: readonly HarnessBinding[], harness: string, abilit
  * A side without a reading side, or without the ability to list, is not asked and not blamed.
  * A side that fails is reported: the list is what is known, not proof that there is nothing more.
  */
+async function listFromStorageGroups(
+  groups: ReturnType<typeof groupReadableBindings>,
+  cwd: string | undefined,
+  limit?: number,
+): Promise<{
+  groups: Array<{ group: ReturnType<typeof groupReadableBindings>[number]; items: SessionInfo[] }>;
+  unreadable: { harness: string; reason: string }[];
+}> {
+  const filter =
+    cwd === undefined && limit === undefined
+      ? undefined
+      : ({
+          ...(cwd === undefined ? {} : { cwd }),
+          ...(limit === undefined ? {} : { limit }),
+        } as SessionFilter);
+  const scanned = await Promise.all(
+    groups.map(async (group) => {
+      const items: SessionInfo[] = [];
+      try {
+        for await (const info of group.reader.reading!.list(filter)) {
+          items.push(info);
+          if (limit !== undefined && items.length >= limit) break;
+        }
+        return { group, items, error: undefined };
+      } catch (error) {
+        return {
+          group,
+          items,
+          error: {
+            harness: group.reader.instance.id,
+            reason: error instanceof Error ? error.message : String(error),
+          },
+        };
+      }
+    }),
+  );
+  const unreadable: { harness: string; reason: string }[] = [];
+  for (const result of scanned) {
+    if (result.error !== undefined) unreadable.push(result.error);
+  }
+  return {
+    groups: scanned.map(({ group, items }) => ({ group, items })),
+    unreadable,
+  };
+}
+
 async function listFromSides(
   bindings: readonly HarnessBinding[],
   harness: string | undefined,

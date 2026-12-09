@@ -38,13 +38,13 @@ const SessionEntry = z.object({
 /** The answer of "session.list". */
 const SessionList = z.object({
   sessions: z.array(SessionEntry),
-  unreadable: z.array(z.unknown()),
+  unreadable: z.array(z.unknown()).optional(),
 });
 
 /** The answer of "session.running". */
 const SessionRunning = z.object({
   running: z.array(z.string()),
-  unknown: z.array(z.string()),
+  unknown: z.array(z.string()).optional(),
 });
 
 /** The answer of "session.start". */

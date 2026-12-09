@@ -3,8 +3,8 @@
 
 export { describeCoverage, isEmpty } from "./coverage.ts";
 export { matchText, recordText, searchRecords, searchTranscript } from "./search.ts";
-export { listSessions, readTranscript, searchSession } from "./read.ts";
-export type { ReadAnswer, ReadQuery, ReadingBinding } from "./read.ts";
+export { groupReadableBindings, listSessions, readTranscript, searchSession } from "./read.ts";
+export type { PublishedSessionRecord, ReadAnswer, ReadQuery, ReadingBinding, StorageBindingGroup } from "./read.ts";
 export type { SearchMatch, SearchQuery, SessionListing } from "./records.ts";
 export { history } from "./plugin.ts";
 export type { HistoryOptions } from "./plugin.ts";

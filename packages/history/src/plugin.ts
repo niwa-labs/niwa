@@ -343,11 +343,13 @@ export function history(options: HistoryOptions): Plugin {
       description: "Records an automatically watched session atomically.",
       input: HistorySessionSeen.schema,
       output: z.object({}),
+      internal: true,
     });
     const recordAutoEndedRef = actionRef("history.internal.session.ended", {
       description: "Records a watched session end atomically.",
       input: HistorySessionEnded.schema,
       output: z.object({}),
+      internal: true,
     });
     api.action(
       action(recordAutoSeenRef, {
@@ -433,5 +435,5 @@ export function history(options: HistoryOptions): Plugin {
         watches.clear();
       };
     });
-  }, { version: "1" });
+  }, { version: "1", summary: "Unmanaged harness session transcripts, search, and watches" });
 }

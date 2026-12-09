@@ -26,6 +26,7 @@ import {
   LocatorSchema,
   NOT_SCANNED,
   NativeSessionIdSchema,
+  canonicalStorageRoot,
   failedCoverage,
   openReadonlySqlite,
   unavailableCoverage,
@@ -412,6 +413,10 @@ export class ZcodeReading implements SessionReading {
   }
 
   readonly rawSchema = RawRecordSchema;
+
+  storageGroup() {
+    return { root: canonicalStorageRoot(this.#path), format: "zcode" };
+  }
 
   /** The sessions of the database, last changed first. */
   async *list(filter?: SessionFilter): AsyncIterable<SessionInfo> {

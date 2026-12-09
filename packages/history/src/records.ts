@@ -5,18 +5,18 @@
 
 import { z } from "zod";
 
-import { actionRef, queryOf, record } from "@niwa-labs/core";
+import { FieldChunkSchema, actionRef, queryOf, record } from "@niwa-labs/core";
 import type { TypeQuery } from "@niwa-labs/core";
-import { BriefSchema, DigestEntrySchema, DigestModeSchema, FileIndexSchema } from "@niwa-labs/digest";
+import { BriefSchema, DigestEntrySchema, DigestModeSchema, FileIndexSchema, ReadFieldSchema, ReadFullHintSchema } from "@niwa-labs/digest";
 import {
   AssistantRecordSchema,
   ChecklistRecordSchema,
   CompactionRecordSchema,
   HarnessIdSchema,
   LocatorSchema,
-  SessionIdSchema,
   NestedRecordSchema,
   PermissionRecordSchema,
+  SessionIdSchema,
   ThinkingRecordSchema,
   ToolCallRecordSchema,
   ToolResultRecordSchema,
@@ -26,19 +26,39 @@ import {
 import type { SessionId } from "@niwa-labs/harness";
 
 /** How many matches a search answers with when it is not told. */
-export const DEFAULT_SEARCH_LIMIT = 20;
+export const DEFAULT_SEARCH_LIMIT = 10;
 
 /** How many matches a search answers with at most. */
 export const MAX_SEARCH_LIMIT = 200;
 
+/** Max snippet characters emitted for one search match. */
+export const MAX_SEARCH_SNIPPET_CHARS = 240;
+
+/** All transcript record kinds recognized by search and read filters. */
+export const SessionRecordKindSchema = z.enum([
+  "user",
+  "assistant",
+  "thinking",
+  "tool-call",
+  "tool-result",
+  "checklist",
+  "permission",
+  "compaction",
+  "nested",
+  "unknown",
+]);
+export type PublishedRecordKind = z.output<typeof SessionRecordKindSchema>;
+
 /** What a search is given, beside what it searches in. */
 export const SearchQuerySchema = z.object({
-  /** The text looked for: every word of it must be in a record, case aside. */
-  query: z.string().trim().min(1),
-  /** How many matches to answer with. Default: 20. */
-  limit: z.number().int().positive().max(MAX_SEARCH_LIMIT).optional(),
-  /** How many matches to skip first. Default: 0. */
-  offset: z.number().int().nonnegative().optional(),
+  query: z.string().trim().min(1).describe("Space-separated words (all must match, case-insensitive)"),
+  kind: z
+    .union([SessionRecordKindSchema, z.array(SessionRecordKindSchema).min(1)])
+    .optional()
+    .describe("Filter matches by transcript record kind"),
+  limit: z.number().int().positive().max(MAX_SEARCH_LIMIT).optional().describe("Max matches returned (default 10, max 200)"),
+  offset: z.number().int().nonnegative().optional().describe("Skip first N matches (conflicts with cursor)"),
+  cursor: z.string().min(1).optional().describe("Pagination cursor from previous nextCursor"),
 });
 export type SearchQuery = z.infer<typeof SearchQuerySchema>;
 
@@ -52,6 +72,8 @@ export const SearchMatchSchema = z.object({
   locator: z.string().min(1),
   /** A short piece of the record around the first word that matched. */
   snippet: z.string(),
+  /** Present when the snippet was shortened from the full matching text. */
+  truncated: z.literal(true).optional(),
 });
 export type SearchMatch = z.infer<typeof SearchMatchSchema>;
 
@@ -63,26 +85,33 @@ export const CoverageSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("unavailable"), reason: z.string() }),
 ]);
 
+const PublishedFields = {
+  locator: LocatorSchema.optional(),
+  incomplete: z.boolean().optional(),
+  truncated: z.literal(true).optional(),
+  groupIndex: z.number().int().nonnegative().optional(),
+  totalBytes: z.number().int().nonnegative().optional(),
+  readFull: ReadFullHintSchema.optional(),
+};
+
 /**
  * The record of a session, as the actions report it.
  *
- * The same kinds the reading side speaks (the harness reading contract), each with its own fields: the
- * text of a message, the name and the input of a tool call, the summary of a compaction, the id
- * of a nested session. `raw` stays out: the harness's own record whole is asked for separately,
- * on demand.
+ * `locator` is optional because `locators: "edges"` (default) keeps locators only on page edges
+ * and truncated records; `incomplete: false` and empty `inserted: []` are omitted.
  */
 export const SessionRecordSchema = z.discriminatedUnion("kind", [
-  UserRecordSchema,
-  AssistantRecordSchema,
-  ThinkingRecordSchema,
-  ToolCallRecordSchema,
-  ToolResultRecordSchema,
-  ChecklistRecordSchema,
-  PermissionRecordSchema,
-  CompactionRecordSchema,
-  NestedRecordSchema,
+  UserRecordSchema.extend(PublishedFields),
+  AssistantRecordSchema.extend(PublishedFields),
+  ThinkingRecordSchema.extend(PublishedFields),
+  ToolCallRecordSchema.extend(PublishedFields),
+  ToolResultRecordSchema.extend(PublishedFields),
+  ChecklistRecordSchema.extend(PublishedFields),
+  PermissionRecordSchema.extend(PublishedFields),
+  CompactionRecordSchema.extend(PublishedFields),
+  NestedRecordSchema.extend(PublishedFields),
   // The raw data of an unfamiliar record is kept by the reading side, not published here.
-  UnknownRecordSchema.omit({ raw: true }),
+  UnknownRecordSchema.omit({ raw: true }).extend(PublishedFields),
 ]);
 
 export { FileIndexSchema };
@@ -90,8 +119,21 @@ export { FileIndexSchema };
 /** How much of a session a read keeps: every record (`full`), a digest, or a brief. */
 export const ReadModeSchema = DigestModeSchema;
 
-/** How many tokens a window of a compressed read holds when it is not told. */
-export const DEFAULT_READ_BUDGET = 40_000;
+/** How locators are attached in `mode: "full"`. */
+export const ReadLocatorsSchema = z.enum(["edges", "all", "none"]);
+export type ReadLocators = z.output<typeof ReadLocatorsSchema>;
+
+/** Default and bounds for digest/brief budget in tokens (1 token = 4 UTF-8 bytes). */
+export const MIN_READ_BUDGET = 256;
+export const DEFAULT_READ_BUDGET = 4_000;
+export const MAX_READ_BUDGET = 40_000;
+
+/** Default and bounds for `mode: "full"` record count and byte cap. */
+export const DEFAULT_FULL_LIMIT = 20;
+export const MAX_FULL_LIMIT = 250;
+export const MIN_READ_MAX_BYTES = 1_024;
+export const DEFAULT_READ_MAX_BYTES = 16_384;
+export const MAX_READ_MAX_BYTES = 65_536;
 
 /** A window of a compressed read: what it holds, where the next starts, and the file index to give it. */
 export const DigestReadSchema = z.object({
@@ -103,8 +145,10 @@ export const DigestReadSchema = z.object({
   next: LocatorSchema.nullable(),
   /** The last record the window holds: where a session that still grows is read on from later. */
   upto: LocatorSchema.nullable(),
-  /** The file index after this window: what the next read is given as `files`. */
-  files: FileIndexSchema,
+  /** The file index after this window: omitted when empty in brief mode. */
+  files: FileIndexSchema.optional(),
+  /** Set when the carried-in file dictionary had to reset at this window boundary to fit the budget. */
+  filesReset: z.literal(true).optional(),
   /** How many records left nothing in the window. */
   omitted: z.number().int().nonnegative(),
   /**
@@ -115,33 +159,42 @@ export const DigestReadSchema = z.object({
 });
 
 /**
- * What a read of a transcript is given beside the session: where to go on from, or the window of
- * records before a locator; and how much of the records to keep, with the budget and the file index
- * of the window before.
+ * What a read of a transcript is given beside the session.
  */
 const readFields = {
-  /** Continue from this position, as the last record carried. */
-  from: z.string().min(1).optional(),
+  mode: ReadModeSchema.optional().describe("View mode (\"digest\" default, \"brief\", or \"full\")"),
+  from: z.string().min(1).optional().describe("Continue forward after this locator (conflicts with window)"),
   window: z
     .object({
-      limit: z.number().int().positive().max(250),
+      limit: z.number().int().positive().max(MAX_FULL_LIMIT),
       before: z.string().min(1).optional(),
     })
-    .describe(
-      "Return limit records immediately before the given locator, or from the end of the transcript, widened to take in every record of the locator the page starts in: a page never splits one, so more than limit may come back. Cannot be combined with from.",
-    )
+    .describe("Backward slice ({ limit, before? }; conflicts with from/digest)")
     .optional(),
-  /**
-   * How much to keep: `full` (every record, the default), `digest` (messages whole, each tool call
-   * on one line with its result cut in the middle) or `brief` (what was asked and answered, the
-   * files changed, the calls made, the checklist and the outcome). A digest or a brief is read in
-   * windows: go on from its `next`, giving its `files`.
-   */
-  mode: ReadModeSchema.optional(),
-  /** About how many tokens a window of a digest or a brief holds. Default: 40000. */
-  budget: z.number().int().positive().optional(),
-  /** The file index the window before gave, so its references keep their meaning. */
-  files: FileIndexSchema.optional(),
+  limit: z.number().int().positive().max(MAX_FULL_LIMIT).optional().describe("Max records in full forward mode (default 20, max 250)"),
+  budget: z
+    .number()
+    .int()
+    .min(MIN_READ_BUDGET)
+    .max(MAX_READ_BUDGET)
+    .optional()
+    .describe("Response budget in tokens for digest/brief (default 4000, max 40000)"),
+  locators: ReadLocatorsSchema.optional().describe("Locators in full mode (\"edges\" default, \"all\", or \"none\")"),
+  sources: z.boolean().optional().describe("Include per-entry source locators in digest/brief (default false)"),
+  includeThinking: z.boolean().optional().describe("Include reasoning blocks in digest/brief (default false)"),
+  includeUnknown: z.boolean().optional().describe("Include unrecognized raw harness records (default false)"),
+  files: FileIndexSchema.optional().describe("File dictionary carried across incremental digest pages"),
+  atLocator: z.string().min(1).optional().describe("Exact record locator for chunked large-field read"),
+  groupIndex: z.number().int().nonnegative().optional().describe("0-based record index within atLocator group"),
+  field: ReadFieldSchema.optional().describe("Field to chunk (\"text\", \"input\", \"output\", \"summary\", \"raw\")"),
+  offsetBytes: z.number().int().nonnegative().optional().describe("UTF-8 byte offset for chunked field read"),
+  maxBytes: z
+    .number()
+    .int()
+    .min(MIN_READ_MAX_BYTES)
+    .max(MAX_READ_MAX_BYTES)
+    .optional()
+    .describe("Max UTF-8 page or chunk bytes (default 16384, max 65536)"),
 } as const;
 
 /** The input of a read of a transcript: the session, as the caller names it, beside `readFields`, with the rules that bind them. */
@@ -149,24 +202,43 @@ export function readInput<Session extends z.ZodType>(session: Session) {
   return z
     .object({ session, ...readFields })
     .refine((input) => input.from === undefined || input.window === undefined, "from and window cannot be combined")
-    .refine((input) => input.window === undefined || input.mode === undefined || input.mode === "full", "window reads records: it takes no digest or brief");
+    .refine(
+      (input) => input.window === undefined || input.mode === undefined || input.mode === "full",
+      "window reads records: it takes no digest or brief",
+    )
+    .refine(
+      (input) => input.atLocator === undefined || (input.from === undefined && input.window === undefined),
+      "atLocator cannot be combined with from or window",
+    )
+    .refine(
+      (input) =>
+        input.atLocator !== undefined ||
+        (input.field === undefined && input.offsetBytes === undefined && input.groupIndex === undefined),
+      "field, offsetBytes, and groupIndex require atLocator",
+    );
 }
 
 /** What a read of a transcript answers with. */
 export const ReadAnswerSchema = z.object({
-  /** The records the harness holds, in its own order; none for a digest or a brief. */
-  records: z.array(SessionRecordSchema),
-  /** How much of the session was actually read. */
-  coverage: CoverageSchema,
-  /** Present for a window request. */
+  /** Records returned in `mode: "full"`; omitted in `digest`, `brief`, and chunk reads. */
+  records: z.array(SessionRecordSchema).optional(),
+  /** Present when coverage is empty, failed, or unavailable; omitted for normal `not-scanned` reads. */
+  coverage: CoverageSchema.optional(),
+  /** Pagination metadata for `mode: "full"` reads. */
   page: z
     .object({
-      /** Whether additional earlier records were observed. */
       hasEarlier: z.boolean(),
+      before: z.string().min(1).optional(),
+      hasLater: z.boolean().optional(),
+      nextLocator: z.string().min(1).optional(),
     })
     .optional(),
+  /** Count of unrecognized records skipped when `includeUnknown` is false. */
+  omittedUnknown: z.number().int().positive().optional(),
   /** The window of a digest or a brief. */
   digest: DigestReadSchema.optional(),
+  /** UTF-8 field chunk returned for `atLocator` chunked reads. */
+  chunk: FieldChunkSchema.optional(),
 });
 
 /** A watch of a session began: the session, its harness, the directory it works in when the harness says, and its process when known. */
@@ -188,13 +260,7 @@ export const HistorySessionPaused = record(
 );
 
 /**
- * What told a watch that its session is over:
- *
- * - `session-ended` — niwa ran the session, and its control side closed it;
- * - `end-hook` — the harness said so itself, through the insert inside it;
- * - `idle` — the transcript grew no record for longer than the watch waits;
- * - `process-gone` — the process of the harness the session ran in is gone;
- * - `new-binding` — another session of the same harness took its place in the same directory.
+ * What told a watch that its session is over.
  */
 export const EndSignalSchema = z.enum(["session-ended", "end-hook", "idle", "process-gone", "new-binding"]);
 export type EndSignal = z.output<typeof EndSignalSchema>;
@@ -224,8 +290,6 @@ export const HistorySessionUnwatched = record("history.session.unwatched", z.obj
 
 /**
  * How far the agent's checklist is, written when it changes; the checklist itself is read on demand.
- * `at` is where the checklist was read in the transcript: a watch that goes on after a restart
- * starts from there, so the progress and the position it resumes from come from one record.
  */
 export const SessionProgress = record(
   "session.progress",
@@ -236,27 +300,33 @@ export const SessionProgress = record(
 export const HISTORY_TYPES = [HistorySessionSeen, HistorySessionPaused, HistorySessionEnded, HistorySessionUnwatched, SessionProgress] as const;
 
 export const historyWatch = actionRef("history.watch", {
-  description:
-    "Follows a session of any harness while it grows: writes how far its checklist is when that changes, when it pauses, and when it ends (a guess for a session niwa did not start). Given the process of the harness the session runs in, its exit is taken for a sign of the end. Watching a session already watched changes nothing. A session niwa starts is watched by itself.",
-  input: z.object({ session: SessionIdSchema, pid: z.number().int().positive().optional() }),
+  description: "Follow a local harness session for checklist changes, pauses, and exit signals.",
+  input: z.object({
+    session: SessionIdSchema.describe("Native session ref ({ harness, native })"),
+    pid: z.number().int().positive().optional().describe("Harness OS PID whose exit signals session end"),
+  }),
   output: z.object({ watching: z.boolean() }),
 });
 
 export const historySignal = actionRef("history.signal", {
-  description:
-    "Tells the watch of a session a sign of its end: `end-hook` (the harness said so) ends it exactly, `process-gone` and `new-binding` as a guess. A session nobody watches is left as it is, and so is a session niwa started: only its own end ends it.",
-  input: z.object({ session: SessionIdSchema, signal: z.enum(["end-hook", "process-gone", "new-binding"]) }),
+  description: "Report an external termination signal for a watched unmanaged session.",
+  input: z.object({
+    session: SessionIdSchema.describe("Native session ref ({ harness, native })"),
+    signal: z.enum(["end-hook", "process-gone", "new-binding"]).describe("Termination signal kind (hook or process/binding heuristic)"),
+  }),
   output: z.object({ ended: z.boolean() }),
 });
 
 export const historyUnwatch = actionRef("history.unwatch", {
-  description: "Stops following a session.",
-  input: z.object({ session: SessionIdSchema }),
+  description: "Stop following a watched local harness session.",
+  input: z.object({
+    session: SessionIdSchema.describe("Native session ref ({ harness, native })"),
+  }),
   output: z.object({ stopped: z.boolean() }),
 });
 
 /** How many sessions a list answers with when it is not told, and at most. */
-export const DEFAULT_LIST_LIMIT = 50;
+export const DEFAULT_LIST_LIMIT = 20;
 export const MAX_LIST_LIMIT = 200;
 
 /** One session a reading side lists, as the side knows it; an unknown field is absent. */
@@ -271,41 +341,39 @@ export type SessionListing = z.output<typeof SessionListingSchema>;
 
 export const historyList = actionRef("history.list", {
   description:
-    "Lists the sessions the reading sides of the harnesses hold, whether niwa started them or not, the most recently changed first. A harness that cannot be asked is named in `unreadable`: the list is what is known, not proof that there is nothing more. When `more` is true the list was cut at `limit`; narrow it with `harness` or `cwd`.",
+    "List local harness sessions discovered on disk (managed and unmanaged), most recent first. Deduplicates shared homes (default limit 20).",
   input: z.object({
-    /** Only the sessions of this harness. */
-    harness: HarnessIdSchema.optional(),
-    /** Only the sessions that work in this directory. */
-    cwd: z.string().min(1).optional(),
-    /** How many sessions to answer with. Default: 50. */
-    limit: z.number().int().positive().max(MAX_LIST_LIMIT).optional(),
+    harness: HarnessIdSchema.optional().describe("Filter to one harness installation id"),
+    cwd: z.string().min(1).optional().describe("Filter by canonical working directory path"),
+    since: z.number().int().nonnegative().optional().describe("Only sessions updated at or after epoch ms"),
+    limit: z.number().int().positive().max(MAX_LIST_LIMIT).optional().describe("Max sessions per page (default 20, max 200)"),
+    cursor: z.string().min(1).optional().describe("Pagination cursor from previous nextCursor"),
   }),
   output: z.object({
     sessions: z.array(SessionListingSchema),
-    /** True when there are more sessions than were answered with. */
-    more: z.boolean(),
-    /** The harnesses that could not be asked, and why. */
-    unreadable: z.array(z.object({ harness: HarnessIdSchema, reason: z.string() })),
+    hasMore: z.literal(true).optional(),
+    nextCursor: z.string().min(1).optional(),
+    unreadable: z.array(z.object({ harness: HarnessIdSchema, reason: z.string() })).optional(),
   }),
 });
 
 export const historySearch = actionRef("history.search", {
   description:
-    "Searches the transcript of a session of any harness through the harness's reading side: the records that hold every word of the query, case aside, each with its index and a short snippet. A search that could not look says so in the coverage; it is not \"no matches\".",
-  input: SearchQuerySchema.extend({ session: SessionIdSchema }),
+    "Search a local harness session transcript for case-insensitive keyword matches with snippets and locators (default limit 10, max 200).",
+  input: SearchQuerySchema.extend({
+    session: SessionIdSchema.describe("Native session ref ({ harness, native })"),
+  }).refine((input) => input.offset === undefined || input.cursor === undefined, "offset and cursor cannot be combined"),
   output: z.object({
-    /** The records that matched, in the harness's order. */
     matches: z.array(SearchMatchSchema),
-    /** True when there are more matches after these. */
-    more: z.boolean(),
-    /** How much of the session was actually read. */
-    coverage: CoverageSchema,
+    hasMore: z.literal(true).optional(),
+    nextCursor: z.string().min(1).optional(),
+    coverage: CoverageSchema.optional(),
   }),
 });
 
 export const historyRead = actionRef("history.read", {
   description:
-    "Reads the transcript of a session of any harness through the harness's reading side, whole or compressed: `mode` `digest` or `brief` reads a window of about `budget` tokens, and the next window goes on from its `next`. The transcript is never written into niwa's journal.",
-  input: readInput(SessionIdSchema),
+    "Read a local harness session transcript by native ref without journal storage. Defaults to digest (4000-token budget); pass mode=\"full\", window, from, or atLocator for raw text.",
+  input: readInput(SessionIdSchema.describe("Native session ref ({ harness, native })")),
   output: ReadAnswerSchema,
 });

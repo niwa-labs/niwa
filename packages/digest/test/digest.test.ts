@@ -124,18 +124,18 @@ test("windows fit the budget, never split records that share a locator, and carr
     shared,
     result(4, "b", "z".repeat(400)),
   ];
-  const first = await readWindow(stream(records), { mode: "digest", budget: 150 });
+  const first = await readWindow(stream(records), { mode: "digest", budget: 180 });
   expect(first.next).toBe(at(2));
   expect(entriesOf(first.view).map((entry) => entry.kind)).toEqual(["tool"]);
 
   const rest = records.slice(2);
-  const second = await readWindow(stream(rest), { mode: "digest", budget: 20, files: first.files });
-  // The call and the checklist share a locator: they are taken together, over the budget.
+  const second = await readWindow(stream(rest), { mode: "digest", budget: 110, files: first.files });
+  // The call and the checklist share a locator: they are taken together.
   expect(entriesOf(second.view).map((entry) => entry.kind)).toEqual(["tool", "checklist"]);
   expect(entriesOf(second.view)[0]).toMatchObject({ target: "[F1]" });
   expect(second.next).toBe(at(3));
 
-  const last = await readWindow(stream(records.slice(4)), { mode: "digest", budget: 40, files: second.files });
+  const last = await readWindow(stream(records.slice(4)), { mode: "digest", budget: 200, files: second.files });
   expect(last.next).toBeNull();
   expect(last.upto).toBe(at(4));
 });
@@ -172,14 +172,14 @@ test("a brief window is charged for the paths and counters it grows, and keeps n
     records.push(call(2 * n + 1, `c${String(n)}`, "edit", `/repo/src/file-${String(n)}.ts`, { file_path: `/repo/src/file-${String(n)}.ts` }));
     records.push(result(2 * n + 2, `c${String(n)}`, "x".repeat(5_000)));
   }
-  const window = await readWindow(stream(records), { mode: "brief", budget: 20 });
+  const window = await readWindow(stream(records), { mode: "brief", budget: 100 });
   expect(window.next).not.toBeNull();
   const brief = briefOf(window.view)!;
   expect(brief.changed.length).toBeGreaterThan(0);
   expect(brief.changed.length).toBeLessThan(100);
   // Paths already named cost nothing more.
   const again = records.map((record, index) => (record.kind === "tool-call" ? call(index + 1, record.callId, "edit", "/repo/same.ts", {}) : record));
-  const same = await readWindow(stream(again), { mode: "brief", budget: 20 });
+  const same = await readWindow(stream(again), { mode: "brief", budget: 100 });
   expect(same.next).toBeNull();
   expect(briefOf(same.view)!.changed).toEqual(["/repo/same.ts"]);
 });
@@ -252,11 +252,11 @@ test("only the changes that were not refused are in a brief", () => {
 });
 
 test("a window that ends inside a turn gives its last message as one the turn may still replace", async () => {
-  const records = [user(1, "go"), assistant(2, "checking"), call(3, "c", "shell", "ls", {}), result(4, "c", "x"), assistant(5, "fixed")];
+  const records = [user(1, "go"), assistant(2, "checking"), call(3, "c", "shell", "ls", {}), result(4, "c", "x"), assistant(5, "fixed ".repeat(30))];
   const whole = briefOf((await readWindow(stream(records), { mode: "brief", budget: 10_000 })).view)!;
-  expect(whole.answered.map((said) => said.text)).toEqual(["fixed"]);
+  expect(whole.answered.map((said) => said.text)).toEqual(["fixed ".repeat(30)]);
   expect(whole.tentative).toBeUndefined();
-  const first = await readWindow(stream(records), { mode: "brief", budget: 34 });
+  const first = await readWindow(stream(records), { mode: "brief", budget: 70 });
   expect(first.next).not.toBeNull();
   const brief = briefOf(first.view)!;
   expect(brief.answered).toEqual([]);
@@ -345,4 +345,101 @@ test("a window says its reading started over when the first record says so, and 
     expect((await read([assistant(2, "more")], mode)).restarted).toBe(false);
   }
   expect(compress([first], "digest").restarted).toBe(true);
+});
+
+test("readWindow enforces honest UTF-8 byte budget, compacts oversized first group with readFull, and advances without looping", async () => {
+  const huge = user(1, "A".repeat(20_000));
+  const next = assistant(2, "done");
+  const budget = 256; // 1024 bytes max
+  const single = await readWindow(stream([huge, next]), { mode: "digest", budget });
+  expect(Buffer.byteLength(JSON.stringify(single), "utf8")).toBeLessThanOrEqual(budget * 4);
+  expect(entriesOf(single.view)[0]).toMatchObject({
+    kind: "user",
+    truncated: true,
+    locator: at(1),
+    totalBytes: 20_000,
+    readFull: { atLocator: at(1), field: "text", offsetBytes: 0 },
+  });
+  expect(entriesOf(single.view)[0]!.source).toBeUndefined();
+
+  // An oversized first locator group (multiple large records sharing L1) still fits within budget*4
+  // via first-group compaction and advances next/upto past L1 without looping.
+  const hugeGroup: SessionRecord[] = Array.from({ length: 8 }, (_, idx) => ({
+    kind: "assistant",
+    text: `block-${String(idx)}-` + "B".repeat(2_000),
+    ...base(1),
+  }));
+  const first = await readWindow(stream([...hugeGroup, next]), { mode: "digest", budget });
+  expect(Buffer.byteLength(JSON.stringify(first), "utf8")).toBeLessThanOrEqual(budget * 4);
+  expect(first.upto).toBe(at(1));
+  expect(first.next).toBe(at(1));
+  const firstEntries = entriesOf(first.view);
+  expect(firstEntries.length).toBeGreaterThan(0);
+  expect(firstEntries[0]).toMatchObject({
+    kind: "assistant",
+    truncated: true,
+    locator: at(1),
+    readFull: { atLocator: at(1), field: "text", offsetBytes: 0 },
+  });
+
+  // Advancing past first.next delivers the second record and terminates.
+  const second = await readWindow(stream([next]), { mode: "digest", budget });
+  expect(second.next).toBeNull();
+  expect(second.upto).toBe(at(2));
+  expect(entriesOf(second.view)).toMatchObject([{ kind: "assistant", text: "done" }]);
+});
+
+test("readWindow hides sources and thinking by default and respects sources/includeThinking flags", async () => {
+  const records: SessionRecord[] = [
+    user(1, "hi"),
+    { kind: "thinking", text: "T".repeat(1_000), redacted: false, ...base(2) },
+    assistant(3, "hello"),
+  ];
+  const compact = await readWindow(stream(records), { mode: "digest", budget: 4_000 });
+  const compactEntries = entriesOf(compact.view);
+  expect(compactEntries.map((e) => e.kind)).toEqual(["user", "assistant"]);
+  expect(compactEntries.every((e) => e.source === undefined)).toBe(true);
+
+  const detailed = await readWindow(stream(records), {
+    mode: "digest",
+    budget: 4_000,
+    sources: true,
+    includeThinking: true,
+  });
+  const detailedEntries = entriesOf(detailed.view);
+  expect(detailedEntries.map((e) => e.kind)).toEqual(["user", "thinking", "assistant"]);
+  expect(detailedEntries[0]!.source).toBeDefined();
+  expect(detailedEntries[1]).toMatchObject({ kind: "thinking", truncated: true, locator: at(2) });
+  expect((detailedEntries[1] as Extract<DigestEntry, { kind: "thinking" }>).text.length).toBeLessThanOrEqual(500);
+});
+
+test("readWindow resets a huge carried-in file index cleanly with filesReset instead of overflowing or leaving dangling refs", async () => {
+  const hugeFiles = {
+    files: Array.from({ length: 40 }, (_, i) => ({
+      id: i + 1,
+      path: `/very/long/path/number/${String(i).padStart(3, "0")}/module/component.ts`,
+      changed: false,
+    })),
+  };
+  const window = await readWindow(stream([call(1, "c1", "read", "/fresh/file.ts", {})]), {
+    mode: "digest",
+    budget: 256,
+    files: hugeFiles,
+  });
+  expect(window.filesReset).toBe(true);
+  expect(Buffer.byteLength(JSON.stringify(window), "utf8")).toBeLessThanOrEqual(256 * 4);
+  expect(window.files.files).toEqual([{ id: 1, path: "/fresh/file.ts", changed: false }]);
+});
+
+test("readWindow groups records with equivalent locators via samePosition", async () => {
+  const a: SessionRecord = { kind: "user", text: "one", locator: LocatorSchema.parse("pos:short:1"), incomplete: false };
+  const b: SessionRecord = { kind: "assistant", text: "two", locator: LocatorSchema.parse("pos:long:1"), incomplete: false };
+  const c: SessionRecord = { kind: "assistant", text: "three", locator: LocatorSchema.parse("pos:short:2"), incomplete: false };
+  const window = await readWindow(stream([a, b, c]), {
+    mode: "digest",
+    budget: 256,
+    samePosition: (x, y) => x.split(":").at(-1) === y.split(":").at(-1),
+  });
+  expect(entriesOf(window.view).map((e) => e.kind)).toEqual(["user", "assistant", "assistant"]);
+  expect(window.next).toBeNull();
 });

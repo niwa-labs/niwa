@@ -182,7 +182,7 @@ test("a kind no package of niwa ships has a block of its own, checked by its sch
   // A key that is no field of the start and holds no object is neither a field nor a block.
   await expect(call(niwa, "session.start", { harness: HARNESS, prompt: "go", modle: "x" })).rejects.toThrow(/no field "modle"/);
   expect(control.starts).toHaveLength(1);
-  const listed = await call<{ items: Array<{ name: string; kind: string; capabilities: unknown; block?: string; options?: unknown }> }>(niwa, "harness.list", {});
+  const listed = await call<{ items: Array<{ name: string; kind: string; capabilities: unknown; block?: string; options?: unknown }> }>(niwa, "harness.list", { detail: "full" });
   expect(listed.items).toEqual([
     expect.objectContaining({
       name: HARNESS,

@@ -53,9 +53,15 @@ afterEach(() => {
 });
 
 test("a window of a digest is read as a named step, and the next window goes on from where it ended", async () => {
-  script({ instance, reading: readingOf(records) });
-  const first = await readSession("read-1", { session: ID, mode: "digest", budget: 20 });
-  expect(calls).toMatchObject([{ name: "history.read", label: "read-1", input: { mode: "digest", budget: 20 } }]);
+  const padded: SessionRecord[] = [
+    { kind: "user", text: "fix it " + "x".repeat(300), ...base(1) },
+    { kind: "assistant", text: "one " + "y".repeat(300), ...base(2) },
+    { kind: "user", text: "and again " + "z".repeat(300), ...base(3) },
+    { kind: "assistant", text: "two", ...base(4) },
+  ];
+  script({ instance, reading: readingOf(padded) });
+  const first = await readSession("read-1", { session: ID, mode: "digest", budget: 256 });
+  expect(calls).toMatchObject([{ name: "history.read", label: "read-1", input: { mode: "digest", budget: 256 } }]);
   expect(first.mode).toBe("digest");
   expect(first.entries.length).toBeGreaterThan(0);
   expect(first.entries.length).toBeLessThan(4);
@@ -64,7 +70,9 @@ test("a window of a digest is read as a named step, and the next window goes on 
 
   const second = await readSession("read-2", { session: ID, mode: "digest", budget: 10_000, from: first.next!, files: first.files });
   expect(second.next).toBeNull();
-  expect([...first.entries, ...second.entries].map((entry) => (entry.kind === "user" || entry.kind === "assistant" ? entry.text : entry.kind))).toEqual(["fix it", "one", "and again", "two"]);
+  expect([...first.entries, ...second.entries].map((entry) => (entry.kind === "user" || entry.kind === "assistant" ? entry.text : entry.kind))).toEqual(
+    padded.map((r) => (r.kind === "user" || r.kind === "assistant" ? r.text : r.kind)),
+  );
 });
 
 test("a read that names no mode is a digest, a brief carries its brief, and a full read gives the records", async () => {

@@ -64,7 +64,7 @@ async function served(rules: RuleSpec[]) {
   const watcher = await connect({ home: home.path, id: "s1-second", token: secret });
   cleanups.push(() => watcher.close());
 
-  const open = async () => requestOpen.output.parse(await owner.call(REQUEST_OPEN, {})).requests;
+  const open = async () => requestOpen.output.parse(await owner.call(REQUEST_OPEN, { includeInput: true })).requests;
   const waitForAsk = async (otherId?: string) => {
     const next = async () => (await open()).find((entry) => "id" in entry && entry.id !== otherId);
     await eventually(async () => (await next()) !== undefined);

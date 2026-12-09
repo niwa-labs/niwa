@@ -120,7 +120,7 @@ interface OpenRequest {
 }
 
 async function openRequests(niwa: Host): Promise<OpenRequest[]> {
-  const { requests: all } = await call<{ requests: OpenRequest[] }>(niwa, "request.open", {});
+  const { requests: all } = await call<{ requests: OpenRequest[] }>(niwa, "request.open", { includeInput: true });
   return all.filter((entry) => entry.question === "session.reverse");
 }
 

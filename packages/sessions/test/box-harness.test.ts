@@ -207,6 +207,12 @@ describe("box: 'harness' and per-harness box defaults", () => {
         inner: "os-always",
         supportsHarnessBox: true,
         scope: "shell-only",
+      });
+      const fullList = await niwa.call(harnessList, { detail: "full" });
+      expect(fullList.items.find((i) => i.name === "codex")?.sandbox).toEqual({
+        inner: "os-always",
+        supportsHarnessBox: true,
+        scope: "shell-only",
         note: "Confines shell commands with OS sandbox.",
       });
       expect(list.items.find((i) => i.name === "pi")?.sandbox).toEqual({

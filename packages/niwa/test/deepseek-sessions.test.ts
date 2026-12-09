@@ -313,12 +313,12 @@ test("the MCP context of a session reaches the agent, and an unknown id is refus
 test("a lost ACP process leaves the active turn unknown and resumes without resending it", async () => {
   await freshStore();
   const { api } = await hostWithDeepseek();
-  const started = await call<{ session: string; ref: string; operation: string }>(api, "session.start", {
+  const started = await call<{ session: string; ref: string; operation?: string; handle?: { operation: string } }>(api, "session.start", {
     harness: HARNESS, cwd: store, prompt: "Reply with ok.", visible: { actions: ["call:session.list"] },
   });
   const native = nativeOf(started.ref);
   const first = await call(api, "session.turn-wait", {
-    session: started.session, operation: started.operation, timeoutMs: WAIT_MS,
+    session: started.session, operation: started.handle?.operation ?? started.operation, timeoutMs: WAIT_MS,
   });
   expect(first).toEqual({ status: "completed", value: "answered:Reply with ok." });
   const input = {

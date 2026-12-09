@@ -2,7 +2,8 @@
 // found, each of them turned into a check that fails without the fix.
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { appendFileSync, mkdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { appendFileSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { harnessId, sessionId } from "@niwa-labs/harness";
@@ -609,4 +610,36 @@ test("a picture in the result of a tool is a mark among its blocks, not an encod
   expect(second).toMatchObject({ kind: "tool-result", images: [{ at: 0, mime: "image/jpeg" }] });
   expect(second && "output" in second ? second.output : undefined).toBeUndefined();
   expect(JSON.stringify([first, second])).not.toContain("BBBB");
+});
+
+test("pi emits short pi:v3 locators, decodes prior pi:v2 locators, reports samePosition and storageGroup", async () => {
+  const path = sessionFile("compact-loc");
+  const headLine = header("compact-loc");
+  const u1 = user("first");
+  const a1 = assistant("second");
+  writeFileSync(path, headLine + u1 + a1);
+
+  const side = reading();
+  const records = await all(side.read(idOf("compact-loc")));
+  expect(records).toHaveLength(2);
+  const firstLoc = String(records[0]!.locator);
+  expect(firstLoc.startsWith("pi:v3:")).toBe(true);
+  expect(firstLoc.length).toBeLessThanOrEqual(48);
+
+  // Build an equivalent prior pi:v2 locator for the first message record and verify dual-decode + samePosition.
+  const rawBytes = readFileSync(path);
+  const lineStart = Buffer.byteLength(headLine, "utf8");
+  const lineEnd = lineStart + Buffer.byteLength(u1, "utf8");
+  const prefixBytes = Math.min(lineEnd, 4096);
+  const prefixHash = createHash("sha256").update(rawBytes.subarray(0, prefixBytes)).digest("hex");
+  const priorV2 = `pi:v2:${encodeURIComponent(path)}:${String(prefixBytes)}:${prefixHash}:${String(lineStart)}:1`;
+
+  expect(side.samePosition?.(priorV2 as never, records[0]!.locator)).toBe(true);
+  expect(side.samePosition?.(records[0]!.locator, priorV2 as never)).toBe(true);
+  expect(side.samePosition?.(priorV2 as never, records[1]!.locator)).toBe(false);
+
+  const resumed = await all(side.read(idOf("compact-loc"), priorV2 as never));
+  expect(resumed).toHaveLength(1);
+  expect(resumed[0]).toMatchObject({ kind: "assistant", text: "second" });
+  expect(side.storageGroup?.()).toEqual({ root: expect.any(String), format: "pi" });
 });

@@ -1058,8 +1058,8 @@ test("the start returns with the receipt of its first turn, and the signs of tha
   control.firstTurn = true;
   const { niwa, records } = await serve(control, installation());
   // The start does not wait for the first turn: it returns while that turn runs, and says so.
-  const started = await call<{ session: string; ref: string; receipt?: unknown; operation: string }>(niwa, "session.start", { harness: HARNESS, prompt: "go" });
-  expect(started).toEqual({ session: expect.stringMatching(/^s-/), ref: SESSION, receipt: { status: "started", turn: 1 }, operation: expect.any(String), handle: { session: SESSION, turn: 1, operation: started.operation }, sandbox: "srt" });
+  const started = await call<{ session: string; ref: string; receipt?: unknown; handle: { session: string; turn: number; operation: string }; sandbox: string }>(niwa, "session.start", { harness: HARNESS, prompt: "go" });
+  expect(started).toEqual({ session: expect.stringMatching(/^s-/), ref: SESSION, receipt: { status: "started", turn: 1 }, handle: { session: SESSION, turn: 1, operation: expect.any(String) }, sandbox: "srt" });
 
   // The turn began before the stream of life was opened, and its end comes after: both are
   // written, after the record that the session started.
@@ -1372,7 +1372,8 @@ test("ans-1: the niwa MCP server of a session shows submit_answer with the exact
   // No question is open: the tool is as the action declares it.
   const plain = await submitAnswer();
   expect(plain.properties.question.enum).toBeUndefined();
-  expect(plain.properties.value).toEqual({});
+  expect(plain.properties.value.type).toBeUndefined();
+  expect(plain.properties.value.anyOf).toBeUndefined();
 
   // One question: its question id is the only `question`, and `value` is its answer schema.
   await niwa.emit(Ask, {});
@@ -1396,7 +1397,8 @@ test("ans-1: the niwa MCP server of a session shows submit_answer with the exact
   }
   const after = await submitAnswer();
   expect(after.properties.question.enum).toBeUndefined();
-  expect(after.properties.value).toEqual({});
+  expect(after.properties.value.type).toBeUndefined();
+  expect(after.properties.value.anyOf).toBeUndefined();
 
   // A server whose mark names no session shows the plain tool.
   const stranger = await mcpPair(home, ["session.send", SUBMIT_ANSWER_ACTION], "not-a-mark");

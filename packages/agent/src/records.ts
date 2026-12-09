@@ -40,23 +40,38 @@ export type AgentProject = z.output<typeof AgentProject>;
  */
 export const AgentDefinition = z
   .object({
-    name: AgentName,
-    harness: z.string().min(1).optional(),
-    role: z.string().min(1).optional(),
+    name: AgentName.describe("Unique agent identifier"),
+    harness: z.string().min(1).optional().describe("Pinned harness installation id"),
+    role: z.string().min(1).optional().describe("Role name resolving harness/model seat"),
     /** Optional model override for sessions started for this agent. */
-    model: z.string().min(1).optional(),
+    model: z.string().min(1).optional().describe("Model id override"),
     /** Optional reasoning effort level for sessions started for this agent. */
-    effort: z.string().min(1).optional(),
-    prompt: z.string().min(1),
-    character: z.string().min(1).optional(),
-    hands: z.array(z.string().min(1)).default([]),
-    tools: AgentTools.default("all"),
-    project: AgentProject.optional(),
+    effort: z.string().min(1).optional().describe("Reasoning effort level"),
+    prompt: z.string().min(1).describe("Core instructions prompt"),
+    character: z.string().min(1).optional().describe("Optional persona and communication style"),
+    hands: z.array(z.string().min(1)).default([]).describe("Niwa action names visible to the agent (default [])"),
+    tools: AgentTools.default("all").describe("Harness tool policy (\"all\" default, \"niwa-only\", or { allow })"),
+    project: AgentProject.optional().describe("Project binding ({ cwd, direction? })"),
   })
   .strict()
   .refine((definition) => (definition.harness === undefined) !== (definition.role === undefined), "an agent runs on a harness or on a role, exactly one of them");
 export type AgentDefinition = z.output<typeof AgentDefinition>;
 export type AgentDefinitionInput = z.input<typeof AgentDefinition>;
+
+/** Compact projection of an agent's definition (preserves `project` for downstream plugins like memory). */
+export const AgentDefinitionSummary = z.object({
+  name: AgentName,
+  harness: z.string().min(1).optional(),
+  role: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
+  effort: z.string().min(1).optional(),
+  tools: AgentTools,
+  project: AgentProject.optional(),
+  handsCount: z.number().int().nonnegative(),
+  hasPrompt: z.boolean(),
+  hasCharacter: z.boolean(),
+});
+export type AgentDefinitionSummary = z.output<typeof AgentDefinitionSummary>;
 
 /** The parts of a definition that are versioned apart: a session started from it says the version of each. */
 export const DEFINITION_PARTS = ["model", "effort", "prompt", "character", "hands", "tools", "project"] as const;
@@ -287,96 +302,159 @@ const AgentItem = z.object({
 
 export const agentCreate = actionRef("agent.create", {
   description:
-    "Makes an agent while the host runs: its name, the harness or role it runs on, its prompt and character, its hands (the niwa actions its sessions see), its tools and its project. A name that is taken is refused. The agent sleeps until something is said to it.",
+    "Create a persistent named agent with harness/role, system prompt, allowed Niwa hands, tool policy, and project.",
   input: AgentDefinition,
   output: z.object({ agent: AgentName, address: z.object({ kind: z.literal("agent"), id: AgentName }) }),
 });
 
 export const agentList = actionRef("agent.list", {
-  description: "Lists the agents: the ones of the composition and the ones made with agent.create, with where each stands and its main session.",
-  input: z.object({}),
-  output: z.object({ items: z.array(AgentItem) }),
+  description: "List configured and runtime-created agents with status and main session (default limit 20).",
+  input: z.object({
+    status: AgentStatus.optional().describe("Filter by agent status"),
+    limit: z.number().int().min(1).max(100).optional().describe("Max agents per page (default 20, max 100)"),
+    cursor: z.string().min(1).max(2048).optional().describe("Pagination cursor from previous nextCursor"),
+  }),
+  output: z.object({
+    items: z.array(AgentItem),
+    total: z.number().int().nonnegative(),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });
 
 export const agentGet = actionRef("agent.get", {
-  description: "Gets one agent: its definition, where it stands, its main session, the turns waiting in its inbox and the native sessions attached to it.",
-  input: z.object({ agent: AgentName }),
+  description:
+    "Read an agent's status, main session, inbox queue count, project cwd, and attached sessions. Pass includeDefinition for full prompt, character, and hands.",
+  input: z.object({
+    agent: AgentName.describe("Agent name from agent.list"),
+    includeDefinition: z.boolean().optional().describe("Include full prompt, character, hands, and tools"),
+    section: z.enum(["definition", "hands", "attached"]).optional().describe("Paginate \"hands\" or \"attached\" separately"),
+    limit: z.number().int().min(1).max(100).optional().describe("Max section items per page (default 20, max 100)"),
+    cursor: z.string().min(1).max(2048).optional().describe("Pagination cursor from previous nextCursor"),
+  }),
   output: AgentItem.extend({
-    definition: AgentDefinition,
-    queued: z.number().int().nonnegative(),
-    attached: z.array(z.object({ session: SessionRefText, cwd: z.string() })),
+    definition: z.union([AgentDefinition, AgentDefinitionSummary]),
+    queued: z.number().int().nonnegative().optional(),
+    attached: z.array(z.object({ session: SessionRefText, cwd: z.string() })).optional(),
+    attachedCount: z.number().int().nonnegative().optional(),
+    hands: z.array(z.string().min(1)).optional(),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
   }),
 });
 
 export const agentReply = actionRef("agent.reply", {
-  description: "Reply once to the owner in the conversation of a turn delivered to this session. Use the turn ID in the incoming message.",
-  input: z.strictObject({ turn: TurnId, text: z.string().min(1) }),
+  description: "Reply once to the sender of an agent inbox turn delivered to this session.",
+  input: z.strictObject({
+    turn: TurnId.describe("Turn id (msg-...) from the delivered inbox prompt"),
+    text: z.string().min(1).describe("Reply text sent back to the turn's replyTo route"),
+  }),
   output: z.object({ turn: TurnId }),
 });
 
 export const agentTell = actionRef("agent.tell", {
   description:
-    "Says something to an agent: a message to its address, from the address the caller speaks as. It becomes a turn of the agent's main session, which wakes for it; the answer is not waited for.",
-  input: z.object({ agent: AgentName, text: z.string().min(1), replyTo: ReplyRoute.optional() }),
+    "Send a message to an agent's inbox, waking its main session asynchronously without waiting for a reply.",
+  input: z.object({
+    agent: AgentName.describe("Target agent name"),
+    text: z.string().min(1).describe("Message text queued as an inbox turn"),
+    replyTo: ReplyRoute.optional().describe("Optional reply route (conversation or Telegram chat)"),
+  }),
   output: z.object({ message: z.string().min(1) }),
 });
 
 export const agentNotify = actionRef("agent.notify", {
   description:
-    "Tells an agent a fact: a turn of its main session that says what happened, from whoever states it. A fact carries no right of its author: it is never the owner's decision.",
-  input: z.object({ agent: AgentName, text: z.string().min(1), source: z.object({ kind: z.literal("task"), task: z.string().min(1) }).optional() }),
+    "Deliver an informational fact turn to an agent's inbox without conveying owner authority.",
+  input: z.object({
+    agent: AgentName.describe("Target agent name"),
+    text: z.string().min(1).describe("Fact statement queued for the agent"),
+    source: z
+      .object({ kind: z.literal("task"), task: z.string().min(1) })
+      .optional()
+      .describe("Optional fact provenance ({ kind, task })"),
+  }),
   output: z.object({ turn: TurnId }),
 });
 
 export const agentAttach = actionRef("agent.attach", {
   description:
-    "Attaches a native session to an agent (the default agent when none is named) and answers the agent's briefing. The session is named by its harness installation or its kind and its native id; a session is attached to one agent, and a new attachment replaces the one before. The session is watched from now on, and what it does reaches the agent as digests at its pauses.",
+    "Attach a local native harness session to an agent for pause-time digest tracking. Pass includeBriefing for full briefing text.",
   input: z
     .object({
-      agent: AgentName.optional(),
+      agent: AgentName.optional().describe("Target agent name (defaults to host default agent)"),
       /** The harness installation the session belongs to. */
-      harness: z.string().min(1).optional(),
+      harness: z.string().min(1).optional().describe("Harness installation id (or pass kind)"),
       /** The kind of harness, when the caller knows only that: the installation of that kind is found. */
-      kind: z.string().min(1).optional(),
-      native: z.string().min(1),
-      cwd: z.string().min(1),
+      kind: z.string().min(1).optional().describe("Harness kind when installation id is unknown"),
+      native: z.string().min(1).describe("Harness-native session id"),
+      cwd: z.string().min(1).describe("Working directory of the native session"),
       /** The process of the harness the session runs in, when the caller knows it: its exit is a sign of the session's end. */
-      pid: z.number().int().positive().optional(),
+      pid: z.number().int().positive().optional().describe("Optional OS PID of the harness process"),
+      includeBriefing: z.boolean().optional().describe("Include agent briefing text in response"),
     })
     .refine((input) => input.harness !== undefined || input.kind !== undefined, "the session needs its harness or its kind"),
-  output: z.object({ agent: AgentName, session: SessionRefText, replaced: AgentName.optional(), watching: z.boolean(), pending: z.literal(true).optional(), briefing: z.string() }),
+  output: z.object({
+    agent: AgentName,
+    session: SessionRefText,
+    replaced: AgentName.optional(),
+    watching: z.boolean(),
+    pending: z.literal(true).optional(),
+    briefing: z.string().optional(),
+    hint: z.string().optional(),
+  }),
 });
 
 export const agentDetach = actionRef("agent.detach", {
-  description: "Lets go of a native session attached to an agent: it is no longer watched for the agent.",
-  input: z.object({ session: SessionRefText }),
+  description: "Detach a native session from its agent and stop digest tracking.",
+  input: z.object({ session: SessionRefText.describe("Session key as \"<harness> <native>\" or session id") }),
   output: z.object({ agent: AgentName.optional() }),
 });
 
 export const agentAttachment = actionRef("agent.attachment", {
-  description: "The agent a native session is attached to, and the locator its last digest was read up to (or the one it was attached at).",
-  input: z.object({ session: SessionRefText }),
+  description: "Read which agent a native session is attached to and its last digested transcript locator.",
+  input: z.object({ session: SessionRefText.describe("Session key as \"<harness> <native>\" or session id") }),
   output: z.object({ agent: AgentName.optional(), attachment: z.string().optional(), pending: z.literal(true).optional(), upto: z.string().min(1).optional() }),
 });
 
 /** Read and publish the next bounded part of the current attachment's transcript. */
 export const agentDigestRead = actionRef("agent.digest.read", {
-  description: "Reads a part of an attached session and commits its digest if its attachment and starting position still match.",
-  input: z.object({ session: SessionRefText, attachment: z.string(), from: z.string().optional(), pending: z.boolean().optional(), ended: z.boolean() }),
+  description: "Read incremental transcript activity from an attached session and advance its agent digest cursor.",
+  input: z.object({
+    session: SessionRefText.describe("Attached session key"),
+    attachment: z.string().describe("Attachment id guard from agent.attachment"),
+    from: z.string().optional().describe("Expected starting transcript locator"),
+    pending: z.boolean().optional().describe("Whether a digest pass is already marked pending"),
+    ended: z.boolean().describe("Whether the attached session has ended"),
+  }),
   output: z.object({ more: z.boolean(), stale: z.literal(true).optional(), upto: z.string().optional() }),
 });
 
 export const agentBriefing = actionRef("agent.briefing", {
   description:
-    "The briefing of an agent: where its work stands, what waits in its inbox, the tasks it asked for that are open, its questions to the owner that wait, the latest facts it was told, and the sections other plugins add.",
-  input: z.object({ agent: AgentName }),
-  output: z.object({ text: z.string() }),
+    "Build an agent's current briefing across inbox turns, open tasks, pending questions, and plugin sections (default budget 2000 tokens).",
+  input: z.object({
+    agent: AgentName.describe("Agent name"),
+    budget: z
+      .number()
+      .int()
+      .min(256)
+      .max(8_000)
+      .optional()
+      .describe("Max briefing budget in tokens (default 2000, max 8000)"),
+    cursor: z.string().min(1).max(2048).optional().describe("Continuation cursor when briefing exceeds budget"),
+  }),
+  output: z.object({
+    text: z.string(),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });
 
 export const agentBounds = actionRef("agent.bounds", {
   description:
-    "What an agent may reach: its hands (the niwa actions its sessions see), the tools of the harness, its project, and the rules its main session holds. A turn never widens them, whoever wrote it.",
-  input: z.object({ agent: AgentName }),
+    "Read an agent's permission bounds: allowed Niwa actions (hands), harness tool policy, project, and active grant rules.",
+  input: z.object({ agent: AgentName.describe("Agent name") }),
   output: z.object({
     agent: AgentName,
     hands: z.array(z.string()),

@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { checklistProgress } from "@niwa-labs/harness";
 import type { ImageMark, InsertedRange, SessionRecord, ToolCategory } from "@niwa-labs/harness";
 
-import type { Brief, CallStatus, DigestEntry, DigestMode, DigestView, Source } from "./entries.ts";
+import type { Brief, CallStatus, DigestEntry, DigestMode, DigestView, ReadField, ReadFullHint, Source } from "./entries.ts";
 import { FileIndexer } from "./files.ts";
 import type { FileIndex } from "./files.ts";
 import { cutEnd, cutMiddle } from "./truncate.ts";
@@ -31,6 +31,18 @@ export interface CompressOptions {
    * gives the agent's last message as `tentative`, not as the answer of the turn.
    */
   readonly more?: boolean;
+  /** Include per-entry `source`/`resultSource` metadata (default `true` in `compress`, `false` in `readWindow`). */
+  readonly sources?: boolean;
+  /** Include `thinking` entries in `digest` (default `true` in `compress`, `false` in `readWindow`). */
+  readonly includeThinking?: boolean;
+  /** Max characters kept for `user`/`assistant` text in `digest` (`undefined` keeps full text). */
+  readonly textChars?: number;
+  /** Max characters kept for `thinking` text in `digest` (`undefined` keeps full text). */
+  readonly thinkingChars?: number;
+  /** Max characters kept for `asked`/`answered`/`tentative` text in `brief` (`undefined` keeps full text). */
+  readonly briefTextChars?: number;
+  /** Canonical locator position comparison for tracking `groupIndex` within a locator group. */
+  readonly samePosition?: (a: SessionRecord["locator"], b: SessionRecord["locator"]) => boolean;
 }
 
 /** A compressed reading, and the file index as it stands after it. */
@@ -198,44 +210,124 @@ function statusOf(ok: boolean | undefined): CallStatus {
   return ok === false ? "failed" : "done";
 }
 
+function readFullHint(locator: SessionRecord["locator"], groupIndex: number, field: ReadField): ReadFullHint {
+  return {
+    atLocator: locator,
+    ...(groupIndex > 0 ? { groupIndex } : {}),
+    field,
+    offsetBytes: 0,
+  };
+}
+
+function cutWithMeta(
+  text: string,
+  maxChars: number | undefined,
+  locator: SessionRecord["locator"],
+  groupIndex: number,
+  field: ReadField,
+): {
+  readonly text: string;
+  readonly truncated?: true;
+  readonly locator?: SessionRecord["locator"];
+  readonly totalBytes?: number;
+  readonly readFull?: ReadFullHint;
+} {
+  if (maxChars === undefined || text.length <= maxChars) return { text };
+  const cut = cutMiddle(text, { keep: maxChars, source: locator });
+  if (cut === text) return { text };
+  return {
+    text: cut,
+    truncated: true,
+    locator,
+    totalBytes: Buffer.byteLength(text, "utf8"),
+    readFull: readFullHint(locator, groupIndex, field),
+  };
+}
+
 /** Compress records read in the harness's order. */
 export function compress(records: readonly SessionRecord[], mode: DigestMode, options: CompressOptions = {}): Compressed {
   const files = new FileIndexer(options.files);
   const restarted = records.some((record) => record.reanchored === true);
+  const sources = options.sources ?? true;
+  const includeThinking = options.includeThinking ?? true;
+  const samePos = options.samePosition ?? ((a: SessionRecord["locator"], b: SessionRecord["locator"]) => a === b);
   switch (mode) {
     case "full":
       return { view: { mode, records: [...records] }, files: files.index(), omitted: 0, restarted };
     case "digest": {
-      const { entries, omitted } = digestOf(records, files, options.resultChars ?? RESULT_CHARS);
+      const { entries, omitted } = digestOf(records, files, {
+        resultChars: options.resultChars ?? RESULT_CHARS,
+        sources,
+        includeThinking,
+        textChars: options.textChars,
+        thinkingChars: options.thinkingChars,
+        samePos,
+      });
       return { view: { mode, entries }, files: files.index(), omitted, restarted };
     }
     case "brief": {
-      const { brief, omitted } = briefOf(records, options.more ?? false);
+      const { brief, omitted } = briefOf(records, {
+        more: options.more ?? false,
+        sources,
+        briefTextChars: options.briefTextChars,
+        samePos,
+      });
       return { view: { mode, brief }, files: files.index(), omitted, restarted };
     }
   }
 }
 
-function digestOf(records: readonly SessionRecord[], files: FileIndexer, resultChars: number): { entries: DigestEntry[]; omitted: number } {
+function digestOf(
+  records: readonly SessionRecord[],
+  files: FileIndexer,
+  opts: {
+    readonly resultChars: number;
+    readonly sources: boolean;
+    readonly includeThinking: boolean;
+    readonly textChars?: number;
+    readonly thinkingChars?: number;
+    readonly samePos: (a: SessionRecord["locator"], b: SessionRecord["locator"]) => boolean;
+  },
+): { entries: DigestEntry[]; omitted: number } {
   const entries: DigestEntry[] = [];
   /** The tool entries whose result has not been read yet, by call id. */
   const open = new Map<string, Extract<DigestEntry, { kind: "tool" }>>();
   let omitted = 0;
+  let lastLocator: SessionRecord["locator"] | undefined;
+  let groupIndex = 0;
   for (const record of records) {
-    const source = sourceOf(record);
+    if (lastLocator !== undefined && opts.samePos(lastLocator, record.locator)) {
+      groupIndex += 1;
+    } else {
+      lastLocator = record.locator;
+      groupIndex = 0;
+    }
+    const sourceField = opts.sources ? { source: sourceOf(record) } : {};
     switch (record.kind) {
       case "user": {
         const text = saidOf(record);
-        if (text === undefined) omitted += 1;
-        else entries.push({ kind: "user", text, source });
+        if (text === undefined) {
+          omitted += 1;
+        } else {
+          const cut = cutWithMeta(text, opts.textChars, record.locator, groupIndex, "text");
+          entries.push({ kind: "user", ...cut, ...sourceField });
+        }
         break;
       }
-      case "assistant":
-        entries.push({ kind: "assistant", text: record.text, source });
+      case "assistant": {
+        const cut = cutWithMeta(record.text, opts.textChars, record.locator, groupIndex, "text");
+        entries.push({ kind: "assistant", ...cut, ...sourceField });
         break;
-      case "thinking":
-        entries.push({ kind: "thinking", text: record.text, redacted: record.redacted, source });
+      }
+      case "thinking": {
+        if (!opts.includeThinking) {
+          omitted += 1;
+          break;
+        }
+        const cut = cutWithMeta(record.text, opts.thinkingChars, record.locator, groupIndex, "text");
+        entries.push({ kind: "thinking", ...cut, redacted: record.redacted, ...sourceField });
         break;
+      }
       case "tool-call": {
         const changed = record.category === "edit";
         const paths = editedPaths(record);
@@ -246,7 +338,9 @@ function digestOf(records: readonly SessionRecord[], files: FileIndexer, resultC
             : record.target === undefined
               ? undefined
               : namedTarget(record.category, record.target, changed, files);
-        const args = record.input === undefined ? undefined : cutEnd(files.refer(textOf(record.input)), ARGS_CHARS);
+        const rawArgs = record.input === undefined ? undefined : files.refer(textOf(record.input));
+        const args = rawArgs === undefined ? undefined : cutEnd(rawArgs, ARGS_CHARS);
+        const argsCut = rawArgs !== undefined && args !== rawArgs;
         const entry: Extract<DigestEntry, { kind: "tool" }> = {
           kind: "tool",
           callId: record.callId,
@@ -255,7 +349,15 @@ function digestOf(records: readonly SessionRecord[], files: FileIndexer, resultC
           ...(target === undefined ? {} : { target }),
           ...(args === undefined ? {} : { args }),
           status: "pending",
-          source,
+          ...sourceField,
+          ...(argsCut
+            ? {
+                truncated: true as const,
+                locator: record.locator,
+                totalBytes: Buffer.byteLength(textOf(record.input), "utf8"),
+                readFull: readFullHint(record.locator, groupIndex, "input"),
+              }
+            : {}),
         };
         entries.push(entry);
         open.set(record.callId, entry);
@@ -263,28 +365,58 @@ function digestOf(records: readonly SessionRecord[], files: FileIndexer, resultC
       }
       case "tool-result": {
         const output = textOf(withImages(record.output, record.images));
-        const result = output.length === 0 ? undefined : cutMiddle(files.refer(output), { keep: resultChars, source: record.locator });
+        const referred = output.length === 0 ? "" : files.refer(output);
+        const result = referred.length === 0 ? undefined : cutMiddle(referred, { keep: opts.resultChars, source: record.locator });
+        const resultCut = result !== undefined && result !== referred;
+        const truncMeta = resultCut
+          ? {
+              truncated: true as const,
+              locator: record.locator,
+              totalBytes: Buffer.byteLength(output, "utf8"),
+              readFull: readFullHint(record.locator, groupIndex, "output"),
+            }
+          : {};
         const call = open.get(record.callId);
         if (call !== undefined) {
           open.delete(record.callId);
           const index = entries.indexOf(call);
-          entries[index] = { ...call, status: statusOf(record.ok), ...(result === undefined ? {} : { result }), resultSource: source };
+          entries[index] = {
+            ...call,
+            status: statusOf(record.ok),
+            ...(result === undefined ? {} : { result }),
+            ...(opts.sources ? { resultSource: sourceOf(record) } : {}),
+            ...truncMeta,
+          };
         } else {
-          entries.push({ kind: "result", callId: record.callId, status: statusOf(record.ok), ...(result === undefined ? {} : { result }), source });
+          entries.push({
+            kind: "result",
+            callId: record.callId,
+            status: statusOf(record.ok),
+            ...(result === undefined ? {} : { result }),
+            ...sourceField,
+            ...truncMeta,
+          });
         }
         break;
       }
-      case "compaction":
-        entries.push({ kind: "compaction", summary: cutMiddle(record.summary, { keep: resultChars, source: record.locator }), source });
+      case "compaction": {
+        const cut = cutWithMeta(record.summary, opts.resultChars, record.locator, groupIndex, "summary");
+        entries.push({
+          kind: "compaction",
+          summary: cut.text,
+          ...sourceField,
+          ...(cut.truncated ? { truncated: cut.truncated, locator: cut.locator, totalBytes: cut.totalBytes, readFull: cut.readFull } : {}),
+        });
         break;
+      }
       case "checklist":
-        entries.push({ kind: "checklist", ...checklistProgress(record), items: record.items, source });
+        entries.push({ kind: "checklist", ...checklistProgress(record), items: record.items, ...sourceField });
         break;
       case "permission":
-        entries.push({ kind: "permission", ...(record.tool === undefined ? {} : { tool: record.tool }), outcome: record.outcome, source });
+        entries.push({ kind: "permission", ...(record.tool === undefined ? {} : { tool: record.tool }), outcome: record.outcome, ...sourceField });
         break;
       case "nested":
-        entries.push({ kind: "nested", child: record.child, source });
+        entries.push({ kind: "nested", child: record.child, ...sourceField });
         break;
       case "unknown":
         omitted += 1;
@@ -300,7 +432,15 @@ function namedTarget(category: ToolCategory, target: string, changed: boolean, f
   return isPath ? files.name(target, changed) : files.refer(target);
 }
 
-function briefOf(records: readonly SessionRecord[], more: boolean): { brief: Brief; omitted: number } {
+function briefOf(
+  records: readonly SessionRecord[],
+  opts: {
+    readonly more: boolean;
+    readonly sources: boolean;
+    readonly briefTextChars?: number;
+    readonly samePos: (a: SessionRecord["locator"], b: SessionRecord["locator"]) => boolean;
+  },
+): { brief: Brief; omitted: number } {
   const asked: Brief["asked"] = [];
   const answered: Brief["answered"] = [];
   /** The edit calls, in order, with the path each named. */
@@ -315,7 +455,16 @@ function briefOf(records: readonly SessionRecord[], more: boolean): { brief: Bri
   let answer: Brief["answered"][number] | undefined;
   /** What spoke last: the agent, or something that waits for it. */
   let last: "answered" | "working" | "empty" = "empty";
+  let lastLocator: SessionRecord["locator"] | undefined;
+  let groupIndex = 0;
   for (const record of records) {
+    if (lastLocator !== undefined && opts.samePos(lastLocator, record.locator)) {
+      groupIndex += 1;
+    } else {
+      lastLocator = record.locator;
+      groupIndex = 0;
+    }
+    const sourceField = opts.sources ? { source: sourceOf(record) } : {};
     switch (record.kind) {
       case "user": {
         const text = saidOf(record);
@@ -325,14 +474,17 @@ function briefOf(records: readonly SessionRecord[], more: boolean): { brief: Bri
         }
         if (answer !== undefined) answered.push(answer);
         answer = undefined;
-        asked.push({ text, source: sourceOf(record) });
+        const cut = cutWithMeta(text, opts.briefTextChars, record.locator, groupIndex, "text");
+        asked.push({ ...cut, ...sourceField });
         last = "working";
         break;
       }
-      case "assistant":
-        answer = { text: record.text, source: sourceOf(record) };
+      case "assistant": {
+        const cut = cutWithMeta(record.text, opts.briefTextChars, record.locator, groupIndex, "text");
+        answer = { ...cut, ...sourceField };
         last = "answered";
         break;
+      }
       case "tool-call":
         calls[record.category] = (calls[record.category] ?? 0) + 1;
         if (record.category === "edit") for (const path of editedPaths(record)) edits.push({ callId: record.callId, path });
@@ -359,8 +511,8 @@ function briefOf(records: readonly SessionRecord[], more: boolean): { brief: Bri
     }
   }
   // A turn the reading goes on into is not over: its last message may be followed by more.
-  const tentative = more ? answer : undefined;
-  if (answer !== undefined && !more) answered.push(answer);
+  const tentative = opts.more ? answer : undefined;
+  if (answer !== undefined && !opts.more) answered.push(answer);
   // What a call that was refused did not change; a call whose result is not read yet may have.
   const changed = [...new Set(edits.filter((edit) => !refused.has(edit.callId)).map((edit) => edit.path))];
   return {

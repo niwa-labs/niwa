@@ -3,13 +3,10 @@
 
 import { afterEach, expect, test } from "bun:test";
 
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
-
 import type { ActionName } from "@niwa-labs/core";
 import { LocatorSchema } from "@niwa-labs/harness";
 import type { SessionRecord } from "@niwa-labs/harness";
-import { connectAsOwner, workflow } from "@niwa-labs/testing";
+import { connectAsOwner, eventually, workflow } from "@niwa-labs/testing";
 
 import { HARNESS, agentHost, dataOf, transcripts, until } from "./fixtures/agent-host.ts";
 import type { AgentHost } from "./fixtures/agent-host.ts";
@@ -78,12 +75,13 @@ test("one digest holds a bounded part of a long stretch, and the next pause goes
   const transcript: SessionRecord[] = [];
   const host = await attachedHost(transcript);
   const long = "x".repeat(20_000);
-  for (let n = 1; n <= 30; n += 1) transcript.push(said(n, n % 2 === 1 ? "user" : "assistant", `${String(n)} ${long}`));
+  for (let n = 1; n <= 120; n += 1) transcript.push(said(n, n % 2 === 1 ? "user" : "assistant", `${String(n)} ${long}`));
   const [first] = await digestsOf(host, 1);
   expect(first?.text).toContain("It did more after this");
+  expect(first?.text).toContain("read full via session.read");
   expect(first?.text.length).toBeLessThan(250_000);
-  expect(first?.source?.upto).not.toBe("L30");
-  transcript.push(said(31, "user", "and the last one"));
+  expect(first?.source?.upto).not.toBe("L120");
+  transcript.push(said(121, "user", "and the last one"));
   const digests = await digestsOf(host, 2);
   expect(digests[1]?.source?.from).toBe(first?.source?.upto);
 }, 90_000);
@@ -165,22 +163,34 @@ test("a rewritten transcript longer than six windows reanchors at its tail", asy
   expect(reset?.text).toContain("started over");
 }, 15000);
 
-test("a final digest fits multibyte text into separate facts and keeps a large excerpt as an artifact", async () => {
+test("a final digest fits multibyte text into separate facts and points to chunked session.read for large excerpts", async () => {
   const transcript: SessionRecord[] = [];
   const host = await attachedHost(transcript);
   const long = "я".repeat(30000);
-  for (let n = 1; n <= 6; n++) transcript.push(said(n, "user", long));
+  for (let n = 1; n <= 40; n++) transcript.push(said(n, "user", long));
   const large = "文".repeat(100000);
-  transcript.push(said(7, "user", large));
+  transcript.push(said(41, "user", large));
+  const session = `${HARNESS} ext-1`;
   await host.host.call("history.signal" as ActionName, { session: { harness: HARNESS, native: "ext-1" }, signal: "end-hook" });
-  const rows = await until(host.records, "agent.turn.queued", 4, 6000);
-  const facts = dataOf(rows, "agent.turn.queued") as Turn[];
-  expect(facts.map((fact) => fact.source?.upto)).toEqual(["L2", "L4", "L6", "L7"]);
+  const rows = await until(host.records, "agent.turn.queued", 2, 10000);
+  await eventually(
+    async () => (await host.host.call("agent.attachment" as ActionName, { session }) as { upto?: string }).upto === "L41",
+    10000,
+    "digest did not reach L41",
+  );
+  const facts = dataOf(await host.records(), "agent.turn.queued") as Turn[];
+  expect(facts.length).toBeGreaterThanOrEqual(2);
+  expect(facts.at(-1)?.source?.upto).toBe("L41");
   for (const fact of facts) expect(Buffer.byteLength(JSON.stringify(fact))).toBeLessThan(256 * 1024);
-  const digest = facts[3]!.text.match(/sha256:[0-9a-f]{64}/)?.[0];
-  expect(digest).toBeDefined();
-  expect(await readFile(join(host.home, "artifacts", digest!.slice("sha256:".length)), "utf8")).toContain(large);
-}, 15000);
+  expect(facts.at(-1)?.text).toContain('atLocator: "L41"');
+  expect(facts.at(-1)?.text).toContain('field: "text"');
+  const firstChunk = await host.host.call("session.read" as ActionName, { session, atLocator: "L41", field: "text", offsetBytes: 0 }) as {
+    chunk?: { text: string; totalBytes: number; truncated?: true };
+  };
+  expect(firstChunk.chunk?.text).toContain("文".repeat(100));
+  expect(firstChunk.chunk?.totalBytes).toBe(Buffer.byteLength(large, "utf8"));
+  expect(rows.length).toBeGreaterThan(0);
+}, 20000);
 
 test("an unknown tail establishes a boundary after reading recovers", async () => {
   const transcript = [said(1, "user", "before attachment")];
