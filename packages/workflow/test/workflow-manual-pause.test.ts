@@ -39,15 +39,15 @@ test("manual pause drains admitted parallel operations and survives restart with
       seen.filter((row) => row.type === "workflow.step.settled" && (row.data as { key: string }).key === key).length;
     const startedCount = (key: string) =>
       seen.filter((row) => row.type === "workflow.step.started" && (row.data as { key: string }).key.startsWith(key)).length;
-    await eventually(() => settledCount("p1.1.niwa.stub.hold#2") === 1, 10_000, "run reaches the boundary");
+    await eventually(() => settledCount("p1.1.call-1") === 1, 10_000, "run reaches the boundary");
     await Bun.sleep(100);
     expect((await owner.call(workflowInspect, { run })).status.manualPause?.state).toBe("requested");
-    expect(startedCount("p1.1.random#1")).toBe(0);
+    expect(startedCount("p1.1.call-2")).toBe(0);
 
     gate(home.path, "w1.hold.a").open();
     expect((await owner.call(workflowWait, { run, timeoutMs: 5_000 })).manualPause).toEqual({ id: pause!, state: "paused" });
-    expect(startedCount("p1.0.now#1")).toBe(0);
-    expect(startedCount("p1.1.random#1")).toBe(0);
+    expect(startedCount("p1.0.call-2")).toBe(0);
+    expect(startedCount("p1.1.call-2")).toBe(0);
 
     await host.kill();
     await owner.close().catch(() => {});
@@ -61,8 +61,8 @@ test("manual pause drains admitted parallel operations and survives restart with
 
     expect((await again.call(workflowWait, { run, timeoutMs: 10_000 })).outcome?.status).toBe("done");
     expect(["a", "b"].map((name) => counter(home.path, `w1.hold.${name}`).count())).toEqual([1, 1]);
-    expect(startedCount("p1.0.now#1")).toBe(1);
-    expect(startedCount("p1.1.random#1")).toBe(1);
+    expect(startedCount("p1.0.call-2")).toBe(1);
+    expect(startedCount("p1.1.call-2")).toBe(1);
   } finally {
     await observed?.stop();
     await client?.close().catch(() => {});
@@ -100,7 +100,7 @@ test("an answered question stays recorded while its workflow is manually paused"
     await eventually(
       () => seen.some((row) => row.type === "workflow.step.settled" &&
         (row.data as { run?: string; key?: string }).run === run &&
-        (row.data as { key: string }).key.startsWith("ask.confirm#")),
+        (row.data as { key: string }).key === "call-1"),
       10_000,
       "the answer should wake the run, which should stop at the pause boundary",
     );

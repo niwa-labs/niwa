@@ -55,7 +55,7 @@ test("the typing gives phase() the union of the declared titles, never with none
   const declared = scriptTyping([], [], [], [], new Map(), ["Ревью", "Фикс"]).declarations;
   expect(declared).toContain('type NiwaPhase = ("Ревью") | ("Фикс");');
   expect(declared).toContain("declare function phase(title: NiwaPhase): void;");
-  expect(declared).toContain("type NiwaCallOptions = { label?: string; reason?: string };");
+  expect(declared).toContain("type NiwaCallOptions = { key?: string; label?: string; reason?: string };");
   expect(declared).not.toMatch(/phase\?:/);
   expect(scriptTyping([], []).declarations).toContain("type NiwaPhase = never;");
 });

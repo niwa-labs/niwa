@@ -126,7 +126,7 @@ import { guideFor } from "./guide.ts";
 import { inspectRun } from "./inspect.ts";
 import { packageRoots } from "./installation.ts";
 import { SCRIPT_TYPES, WorkflowPhases, agentActionName } from "./language.ts";
-import { hashScriptClosure } from "./lowering.ts";
+import { hashScriptClosure } from "./closure.ts";
 import {
   Builtin,
   BuiltinPromoted,

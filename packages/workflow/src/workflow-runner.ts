@@ -14,7 +14,6 @@
 import { createHash } from "node:crypto";
 
 import {
-  CORE_TYPES,
   CatchableError,
   DeniedError,
   NOW_ACTION,
@@ -56,7 +55,6 @@ import type {
   StoredRecord,
   Verb,
 } from "@niwa-labs/core";
-import { tryKvService } from "@niwa-labs/kv/records";
 import type { PluginApi, ServiceContext } from "@niwa-labs/plugin";
 import { QuestionName, RequestAnswered, RequestCancelledRecord, RequestExpiredRecord, requestAsk, requestCancel, requestCreate } from "@niwa-labs/requests/records";
 import {
@@ -79,7 +77,7 @@ import { WorkflowDb } from "./db.ts";
 import type { DescribeResult, Described } from "./describe.ts";
 import { contractOf } from "./describe.ts";
 import type { ScriptRequest } from "./language.ts";
-import { hashScriptClosure } from "./lowering.ts";
+import { hashScriptClosure } from "./closure.ts";
 import {
   PhaseEntered,
   PhaseLeft,
@@ -114,7 +112,6 @@ import type { StoredVersion } from "./store.ts";
 
 const RECORDS_READ = actionName("niwa.records.read");
 const SCRIPT_QUESTION = QuestionName.parse("workflow.ask");
-const StateChange = z.object({ name: z.string(), value: z.unknown() });
 const StartedSessionOut = z.object({ session: z.string().min(1), ref: z.string().min(1) });
 
 const ASK_ENDINGS: ReadonlyMap<string, string> = new Map([
@@ -462,7 +459,7 @@ export class WorkflowRunner {
   }): boolean {
     const { action, effect, sessionRef, turn, childRun, isAgent } = opts;
     if (PROC_MUTATING_ACTIONS.has(action)) return true;
-    if (PURE_CACHEABLE_ACTIONS.has(action) || action === "workflow.read.state" || action === String(RECORDS_READ) || action.startsWith("wf.")) {
+    if (PURE_CACHEABLE_ACTIONS.has(action) || action === String(RECORDS_READ) || action.startsWith("wf.")) {
       return false;
     }
     if (action.startsWith("flow.")) {
@@ -3624,52 +3621,6 @@ export class WorkflowRunner {
           });
           await this.emitStepSettled(run, key, attempt, { status: "completed", value: null });
           return null;
-        }
-
-        case "read-state": {
-          const inputJson = jsonOf({ plugin: request.plugin });
-          const cached = await resolveCachedOrAmend(req, { key, action: "workflow.read.state", input: inputJson });
-          if (cached.hit) return cached.promise;
-
-          if (!(await awaitManualBoundary(markWaiting))) return null;
-          try {
-            await authorizeStep(key, "call", RECORDS_READ, { read: true });
-          } catch (error) {
-            if (error instanceof DeniedError) {
-              lastDeniedStep = { key, attempt: cached.attempt };
-              throw pausesRun(error);
-            }
-            throw error;
-          }
-
-          const attempt = cached.attempt;
-          const operationId = stepOpId(run, key, attempt);
-          await this.emitStepStarted({
-            run,
-            key,
-            attempt,
-            action: "workflow.read.state",
-            input: inputJson,
-            inputHash: stepInputHash("workflow.read.state", inputJson),
-            operationId,
-            effect: "read",
-            recovery: "repeat",
-            ...(phase === undefined ? {} : { phase }),
-            ...(branch === undefined ? {} : { branch }),
-          });
-          const values: Record<string, unknown> = {};
-          const kvStore = tryKvService(this.deps.api);
-          if (kvStore !== undefined) {
-            for (const entry of kvStore.list(request.plugin)) {
-              values[entry.key] = entry.value;
-            }
-          }
-          for (const row of this.journal().find({ type: CORE_TYPES.stateChanged, field: "plugin", equals: request.plugin })) {
-            const change = StateChange.safeParse(row.data);
-            if (change.success) values[change.data.name] = change.data.value;
-          }
-          await this.emitStepSettled(run, key, attempt, outcomeToRecord(values, this.deps.api.artifacts));
-          return values;
         }
 
         case "read-records": {

@@ -105,12 +105,12 @@ test("W1c calls that arrive in another order on a replay keep their results", as
     // The second branch answers first, and reads a random number. The first is still in flight.
     gate(home.path, "w1.hold.b").open();
     await eventually(
-      () => ofType(seen, "workflow.step.settled").some((record) => (record.data as { key: string }).key === "p1.1.random#1"),
+      () => ofType(seen, "workflow.step.settled").some((record) => (record.data as { key: string }).key === "p1.1.call-2"),
       20_000,
       "the second branch should have read its random number",
     );
     const recorded = ofType(seen, "workflow.step.settled").find(
-      (record) => (record.data as { key: string }).key === "p1.1.random#1",
+      (record) => (record.data as { key: string }).key === "p1.1.call-2",
     );
     const dice = (recorded?.data as { outcome: { value: number } }).outcome.value;
 
@@ -132,8 +132,8 @@ test("W1c calls that arrive in another order on a replay keep their results", as
     expect(counter(home.path, "w1.hold.a").count()).toBe(2);
     // The clock and the random number were read once each.
     const keys = ofType(seen, "workflow.step.started").map((record) => (record.data as { key: string }).key);
-    expect(keys.filter((key) => key === "p1.1.random#1")).toHaveLength(1);
-    expect(keys.filter((key) => key === "p1.0.now#1")).toHaveLength(1);
+    expect(keys.filter((key) => key === "p1.1.call-2")).toHaveLength(1);
+    expect(keys.filter((key) => key === "p1.0.call-2")).toHaveLength(1);
   } finally {
     await observed?.stop();
     await first?.kill().catch(() => {});

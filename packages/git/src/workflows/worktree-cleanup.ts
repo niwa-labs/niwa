@@ -7,7 +7,6 @@
 
 import type { ScriptApi } from "@niwa-labs/script";
 
-declare const niwa: ScriptApi["niwa"];
 declare const workflow: ScriptApi["workflow"];
 declare const z: ScriptApi["z"];
 
@@ -26,9 +25,9 @@ export default workflow(
     uses: ["git.cleanup.config", "git.worktree.list", "git.worktree.remove"],
     output: z.array(z.string()),
   },
-  async () => {
-    const { days } = await niwa.git.cleanup.config({}, { label: "config" });
-    const { items } = (await niwa.git.worktree.list({}, { label: "list" })) as { items: Listed[] };
+  async (_trigger, niwa) => {
+    const { days } = await niwa.git.cleanup.config({}, { key: "config" });
+    const { items } = (await niwa.git.worktree.list({}, { key: "list" })) as { items: Listed[] };
     const old = items.filter(
       (item) =>
         item.state === "ok" &&
@@ -40,7 +39,7 @@ export default workflow(
     for (const item of old) {
       // Removed without force: one that changed since the list is refused, and kept.
       try {
-        await niwa.git.worktree.remove({ id: item.id }, { label: `remove-${item.id}` });
+        await niwa.git.worktree.remove({ id: item.id }, { key: `remove-${item.id}` });
         removed.push(item.id);
       } catch (error) {
         // A refusal keeps it: it is not clean any more. Anything else is a failure.

@@ -81,7 +81,7 @@ test("W1b sleep records its wake-up moment on the first pass; a restart does not
   expect(await finishedOf(second)).toBe("up");
   const records = await recordsOf(second);
   expect(ofType(records, "workflow.step.started").filter((row) => (row.data as { wait?: { kind?: string } }).wait?.kind === "timer")).toHaveLength(1);
-  expect(ofType(records, "workflow.step.settled").filter((row) => (row.data as { key?: string }).key === "sleep#1")).toHaveLength(1);
+  expect(ofType(records, "workflow.step.settled").filter((row) => (row.data as { key?: string }).key === "call-1")).toHaveLength(1);
 }, 30_000);
 
 test("wait gives the data and the position of the record, or {timedOut: true} at the end of the timeout", async () => {
@@ -120,7 +120,7 @@ test("the wake of another sleep does not end a wait; the record does", async () 
   await eventually(() => armed(niwa, 2), 10_000, "both wakes should be armed");
   await clock.advance(MINUTE);
   await eventually(
-    async () => ofType(await recordsOf(niwa), "workflow.step.settled").some((row) => (row.data as { key?: string }).key === "p1.1.sleep#1"),
+    async () => ofType(await recordsOf(niwa), "workflow.step.settled").some((row) => (row.data as { key?: string }).key === "p1.1.call-1"),
     10_000,
     "the sleep should wake",
   );
@@ -193,21 +193,19 @@ test("call, emit, read, now and random", async () => {
     home.path,
     `
      const Note = record("note", z.object({ text: z.string() }));
-     export default workflow({ name: "demo", emits: [Note], output: z.json() }, async () => {
-       const group = typeof (await niwa.stub);
-       const made = await call("stub.create", { name: "x" });
-       await niwa.stub.finish({ id: made.id });
-       await emit(Note, { text: "hello" });
-       const state = await read.state("stub");
-       const { records } = await read.records({ types: ["stub.finished"] });
-       return { group, made, state, finished: records.map((r) => r.data), at: await now(), dice: await random() };
+     export default workflow({ name: "demo", emits: [Note], output: z.json() }, async (_input, client) => {
+       const group = typeof (await client.stub);
+       const made = await client.call("stub.create", { name: "x" }, { key: "create" });
+       await client.stub.finish({ id: made.id }, { key: "finish" });
+       await client.emit(Note, { text: "hello" }, { key: "emit-note" });
+       const { records } = await client.read.records({ types: ["stub.finished"] }, { key: "read" });
+       return { group, made, finished: records.map((r) => r.data), at: await client.now({ key: "now" }), dice: await client.random({ key: "rand" }) };
      });`,
   );
   await eventually(() => hasFinished(niwa), 10_000, "the run should finish");
   const result = (await finishedOf(niwa)) as Record<string, unknown>;
   expect(result.group).toBe("function");
   expect(result.made).toEqual({ id: "t-x" });
-  expect(result.state).toEqual({ count: 1 });
   expect(result.finished).toEqual([{ id: "t-x" }]);
   expect(result.at).toBe(START);
   expect(typeof result.dice).toBe("number");

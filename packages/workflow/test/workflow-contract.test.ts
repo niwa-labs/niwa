@@ -272,8 +272,8 @@ test("the typing rejects a wrong field of the input, a wrong result, a result wi
   ])).toEqual([{ line: 1, code: "TS2345" }]);
 
   expect(await rejected("noinput.ts", [
-    "export default workflow({ output: z.number() }, async (input) => {",
-    "  return 1;",
+    "export default workflow({ output: z.number() }, async (input: { repo: string }) => {",
+    "  return input.repo.length;",
     "});",
   ])).toEqual([{ line: 1, code: "TS2345" }]);
 

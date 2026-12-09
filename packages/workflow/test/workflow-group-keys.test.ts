@@ -32,11 +32,13 @@ test("two groups of branches in one script have keys of their own", async () => 
     await Bun.write(
       script,
       [
-        'export default workflow({ uses: ["revision.agent"], output: z.json() }, async () => {',
-        '  const one = await parallel([() => ask({}, "a1"), () => ask({}, "a2")]);',
-        '  const two = await parallel([() => ask({}, "b1"), () => ask({}, "b2")]);',
-        '  const three = await pipeline([() => ask({}, "c1"), (previous) => ask({}, "c2 " + previous.answer)]);',
-        '  const four = await pipeline([() => ask({}, "d1"), () => ask({}, "d2")]);',
+        'export default workflow({ uses: ["revision.agent"], output: z.json() }, async (_input, niwa) => {',
+        '  const one = await niwa.parallel([() => niwa.ask({}, "a1"), () => niwa.ask({}, "a2")]);',
+        '  const two = await niwa.parallel([() => niwa.ask({}, "b1"), () => niwa.ask({}, "b2")]);',
+        '  const c1 = await niwa.ask({ key: "c1" }, "c1");',
+        '  const c2 = await niwa.ask({ key: "c2" }, "c2 " + c1.answer);',
+        '  const three = [c1, c2];',
+        '  const four = await niwa.parallel([() => niwa.ask({}, "d1"), () => niwa.ask({}, "d2")]);',
         "  return { one, two, three, four };",
         '});',
         "",

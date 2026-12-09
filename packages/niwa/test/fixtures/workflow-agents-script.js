@@ -9,26 +9,25 @@
 
 const HARNESS = "mcode-test";
 
-export default workflow({ phases: [{ title: "Work" }], uses: ["session.start.mcode-test"], output: z.json() }, async () => {
-  phase("Work");
-  const both = await parallel([
+export default workflow({ phases: [{ title: "Work" }], uses: ["session.start.mcode-test"], output: z.json() }, async (_input, niwa) => {
+  niwa.phase("Work");
+  const both = await niwa.parallel([
     () =>
-      ask({
+      niwa.ask({
         harness: HARNESS,
-        label: "work:alpha",
+        key: "work:alpha",
       }, 'Answer with exactly this JSON: {"answer":"alpha"}'),
     () =>
-      ask({
+      niwa.ask({
         harness: HARNESS,
-        label: "work:bravo",
+        key: "work:bravo",
       }, 'Answer with exactly this JSON: {"answer":"bravo"}'),
   ]);
-  const chained = await pipeline([
-    (previous) =>
-      ask({
-        harness: HARNESS,
-        label: "work:charlie",
-      }, `Answer with exactly this JSON: {"answer":"charlie"}`),
-  ]);
+  const chained = [
+    await niwa.ask({
+      harness: HARNESS,
+      key: "work:charlie",
+    }, 'Answer with exactly this JSON: {"answer":"charlie"}'),
+  ];
   return { both, chained };
 });

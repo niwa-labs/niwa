@@ -40,10 +40,9 @@ test("a wait, a state read and a records read under a rule that asks are denied 
   clients.push(starter);
   const file = join(home.path, "reads.js");
   await writeFile(file, [
-    'export default workflow({ uses: ["niwa.records.read"], output: z.json() }, async () => ({',
-    `  state: await ${attempt('read.state("workflow")')},`,
-    `  records: await ${attempt("read.records({ types: [\"workflow.run.requested\"] })")},`,
-    `  wait: await ${attempt('wait("workflow.run.finished", { timeout: "1s" })')},`,
+    'export default workflow({ uses: ["niwa.records.read"], output: z.json() }, async (_input, niwa) => ({',
+    `  records: await ${attempt('niwa.read.records({ types: ["workflow.run.requested"] }, { key: "r1" })')},`,
+    `  wait: await ${attempt('niwa.wait("w1", "workflow.run.finished", { timeout: "1s" })')},`,
     "}));",
   ].join("\n"));
   const done = (await starter.call(actionName("workflow.start"), { file, wait: true, timeoutMs: 20_000 })) as {

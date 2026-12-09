@@ -18,9 +18,6 @@
 //        bun child.ts describe <script url>
 
 import { AsyncLocalStorage } from "node:async_hooks";
-import { readFileSync, realpathSync } from "node:fs";
-import { dirname, relative } from "node:path";
-import { fileURLToPath } from "node:url";
 
 import { z } from "zod";
 
@@ -32,17 +29,15 @@ import type { OptionBlocks } from "@niwa-labs/harness";
 import type { CallOptions, Duration, ScriptRetryEffect, ScriptSession, SessionPrompt } from "@niwa-labs/script";
 import { sessionTurnSend, sessionTurnWait, sessionTurnWaitMany } from "@niwa-labs/sessions/records";
 
-import { choiceQuestion, confirmQuestion, formQuestion, multiQuestion, textQuestion } from "./ask.ts";
+import { choiceQuestion, confirmQuestion, textQuestion } from "./ask.ts";
 import type { AskOption } from "./ask.ts";
 import { AGENT_REQUEST_FIELDS, PROTOCOL_PREFIX, WorkflowPhases, durationMs } from "./language.ts";
 import type { AgentOptions, ScriptRequest } from "./language.ts";
-import { currentWorkflowSite, formatStepKey, installWorkflowSiteHelpers, transformWorkflowSource, withWorkflowSite } from "./lowering.ts";
-import { closureOf, isCode } from "./registry.ts";
 
 const [mode, scriptUrl, argsJson] = process.argv.slice(2);
 
 let calls = 0;
-const siteCounts = new Map<string, number>();
+let outsideOrdinal = 0;
 const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; branch?: Branch | undefined; parked?: boolean; clock?: boolean }>();
 
 /**
@@ -130,7 +125,7 @@ function inBranch<T>(group: string, name: string, body: () => T | Promise<T>): P
   return BRANCH.run(branch, async () => {
     if (phase !== undefined) say({ kind: "phase", branch: path, ordinal: 0, phase });
     try {
-      return await withWorkflowSite(undefined, () => body());
+      return await body();
     } finally {
       // A stage that ran a call leaves the stages after it after a change.
       if (branch.diverged) diverge(parent);
@@ -153,32 +148,44 @@ function nextGroup(kind: "p" | "s"): string {
   return `${kind}${String(branch.groups)}`;
 }
 
-/** The labels the script has used: one label names one call of the run. */
-const labels = new Set<string>();
+/** The explicit step keys used in this run: duplicate keys in the same branch or run throw clearly. */
+const usedKeys = new Set<string>();
+
+/** Read the explicit step key from `{ key }` or `{ label }`. */
+function optKey(opts: { key?: string; label?: string } | undefined): string | undefined {
+  if (opts === undefined) return undefined;
+  if (opts.key !== undefined && opts.label !== undefined && opts.key !== opts.label) {
+    throw new TypeError(`step options specify both key "${opts.key}" and label "${opts.label}" with different values`);
+  }
+  return opts.key ?? opts.label;
+}
 
 /**
  * The key of a call.
  *
- * A labeled call is keyed by its label, under `label:` so that no label can be the name of a record
- * the run writes itself (`finished`, `started`) or an unlabeled key. The label is the name the
- * author gave the call, and it says what the call is however the script is arranged, so a label
- * is used once in a run: a second call under it would be answered with the first one's answer.
- * `~` is the mark of the steps a call needs besides its own, so a label does not hold one.
- *
- * An unlabeled call is keyed by the branch it is in and by its number within that branch: the
- * key of a call of a branch does not depend on the calls of the other branches, so a branch
- * that answers before another one does not take its place.
+ * Explicit `{ key }` / `{ label }` (or first-arg `key` on `wait.any`, `sleep`, `wait`) produces a
+ * stable explicit step key (`label:<key>`, or `<scopePath>.label:<key>` inside a named scope) with a
+ * clear duplicate-key error if reused in the same branch/run. Unkeyed calls use a simple per-branch
+ * ordinal counter (no AST rewriting).
  */
-function keyOf(label: string | undefined): string {
+function keyOf(explicitKey: string | undefined): string {
   const branch = BRANCH.getStore();
-  if (label !== undefined) {
-    if (label.includes("~")) throw new Error(`the label "${label}" holds "~", which is kept for the steps of a call`);
-    if (labels.has(label)) throw new Error(`the label "${label}" is used twice in this run: a label names one call`);
-    labels.add(label);
-    // In a scope the key of a labeled call starts with the path of its branch, so a cancel of the branch holds it.
-    return branch !== undefined && branch.path.includes("@") ? `${branch.path}.label:${label}` : `label:${label}`;
+  if (explicitKey !== undefined) {
+    if (explicitKey.trim() === "") throw new Error("step key must be a non-empty string");
+    if (explicitKey.includes("~")) throw new Error(`the label "${explicitKey}" holds "~", which is kept for the steps of a call`);
+    const full = branch !== undefined && branch.path.includes("@") ? `${branch.path}.label:${explicitKey}` : `label:${explicitKey}`;
+    if (usedKeys.has(full)) {
+      throw new Error(`the label "${explicitKey}" is used twice in this ${branch !== undefined && branch.path.includes("@") ? `branch "${branch.path}"` : "run"}: a label names one call`);
+    }
+    usedKeys.add(full);
+    return full;
   }
-  return formatStepKey(branch?.path, undefined, currentWorkflowSite(), siteCounts);
+  if (branch === undefined) {
+    outsideOrdinal += 1;
+    return `call-${String(outsideOrdinal)}`;
+  }
+  branch.ordinal += 1;
+  return `${branch.path}.call-${String(branch.ordinal)}`;
 }
 
 const globals = globalThis as Record<string, unknown>;
@@ -262,18 +269,19 @@ function launch(opts: AgentOptions, prompt?: SessionPrompt): Promise<unknown> {
     if (prompt !== undefined && opts.effects !== undefined) throw new TypeError("ask does not accept session effects; use session().send()");
     stuckAfter = opts.stuckAfter === undefined ? undefined : durationMs(opts.stuckAfter);
     schema = opts.schema === undefined ? undefined : answerSchema(opts.schema);
-    blocks = blocksOf(opts, AGENT_REQUEST_FIELDS);
+    blocks = blocksOf(opts, [...AGENT_REQUEST_FIELDS, "key"]);
     worktree = opts.worktree === undefined ? undefined : WorktreeOption.parse(opts.worktree);
   } catch (error) {
     return Promise.reject(error);
   }
+  const explicit = optKey(opts);
   const answer = request(
     {
       op: "agent",
       input: {
         ...(prompt === undefined ? {} : { prompt }),
         ...(opts.harness === undefined ? {} : { harness: opts.harness }),
-        ...(opts.label === undefined ? {} : { label: opts.label }),
+        ...(explicit === undefined ? {} : { label: explicit }),
         ...(opts.tools === undefined ? {} : { tools: opts.tools }),
         ...(opts.effects === undefined ? {} : { effects: [...opts.effects] }),
         ...(opts.visible === undefined ? {} : { visible: opts.visible }),
@@ -288,7 +296,7 @@ function launch(opts: AgentOptions, prompt?: SessionPrompt): Promise<unknown> {
         ...(schema === undefined ? {} : { schema }),
       },
     },
-    opts.label,
+    explicit,
   );
   const wanted = opts.schema;
   if (wanted === undefined) return answer;
@@ -322,72 +330,70 @@ async function openSession(options: AgentOptions): Promise<ScriptSession> {
     previous = next;
     return next;
   };
-  const askTurn = (prompt: SessionPrompt, opts: { schema?: z.ZodType; label?: string } = {}) => {
-    const turnSite = currentWorkflowSite();
+  const askTurn = (prompt: SessionPrompt, opts: { schema?: z.ZodType; key?: string; label?: string } = {}) =>
     // A harness has one conversation. Order concurrent calls into it.
-    return order(() =>
-      withWorkflowSite(turnSite, async () => {
-        const schema = opts.schema ?? z.object({ answer: z.string() });
-        const content = typeof prompt === "string" ? promptFromText(prompt) : prompt;
-        const output = await callOf("session.ask", { session: id, prompt: content, schema: answerSchema(schema) }, opts) as { value: unknown };
-        return schema.parseAsync(output.value);
-      }),
-    );
-  };
-  const sendTurn = (prompt: SessionPrompt, opts: CallOptions & { schema?: z.ZodType; effects?: readonly ScriptRetryEffect[] } = {}) => {
-    const turnSite = currentWorkflowSite();
-    return order(() =>
-      withWorkflowSite(turnSite, async () => {
-        const schema = opts.schema;
-        const message = typeof prompt === "string" ? prompt : prompt.sections.map((part) => part.text).join("\n\n");
-        const { handle } = sessionTurnSend.output.parse(await callOf(sessionTurnSend.name, {
-          session: id,
-          message,
-          ...(opts.effects === undefined ? {} : { effects: opts.effects }),
-          ...(schema === undefined ? {} : { schema: answerSchema(schema) }),
-        }, opts));
-        const answer = {
-          ...handle,
-          async wait(options: CallOptions & { timeout?: Duration } = {}) {
-            const result = sessionTurnWait.output.parse(await callOf(sessionTurnWait.name, {
-              ...handle,
-              ...(options.timeout === undefined ? {} : { timeoutMs: durationMs(options.timeout) }),
-            }, options));
-            if (result.status === "completed") return (schema ?? z.string()).parseAsync(result.value);
-            const turn = handle.turn === undefined ? "session message" : `session turn ${handle.turn}`;
-            if (result.status === "timed-out") {
-              const error = new Error(`waiting for ${turn} timed out`);
-              error.name = "SessionTurnTimedOut";
-              throw error;
-            }
-            if (result.status === "ended") {
-              const diagnostic = result.diagnostic === undefined ? "" : ` (${result.diagnostic})`;
-              throw new Error(`${turn}: ${result.how}${diagnostic}`);
-            }
-            throw new Error(`${turn}: ${result.status}`);
+    order(async () => {
+      const schema = opts.schema ?? z.object({ answer: z.string() });
+      const content = typeof prompt === "string" ? promptFromText(prompt) : prompt;
+      const output = (await callOf("session.ask", { session: id, prompt: content, schema: answerSchema(schema) }, opts)) as { value: unknown };
+      return schema.parseAsync(output.value);
+    });
+  const sendTurn = (prompt: SessionPrompt, opts: CallOptions & { schema?: z.ZodType; effects?: readonly ScriptRetryEffect[] } = {}) =>
+    order(async () => {
+      const schema = opts.schema;
+      const message = typeof prompt === "string" ? prompt : prompt.sections.map((part) => part.text).join("\n\n");
+      const { handle } = sessionTurnSend.output.parse(
+        await callOf(
+          sessionTurnSend.name,
+          {
+            session: id,
+            message,
+            ...(opts.effects === undefined ? {} : { effects: opts.effects }),
+            ...(schema === undefined ? {} : { schema: answerSchema(schema) }),
           },
-        };
-        // The schema of the answer is what `wait` and a group wait parse the value with: it stays off the wire.
-        turnSchemas.set(answer, schema ?? z.string());
-        return answer;
-      }),
-    );
-  };
+          opts,
+        ),
+      );
+      const answer = {
+        ...handle,
+        async wait(options: CallOptions & { timeout?: Duration } = {}) {
+          const result = sessionTurnWait.output.parse(
+            await callOf(
+              sessionTurnWait.name,
+              {
+                ...handle,
+                ...(options.timeout === undefined ? {} : { timeoutMs: durationMs(options.timeout) }),
+              },
+              options,
+            ),
+          );
+          if (result.status === "completed") return (schema ?? z.string()).parseAsync(result.value);
+          const turn = handle.turn === undefined ? "session message" : `session turn ${handle.turn}`;
+          if (result.status === "timed-out") {
+            const error = new Error(`waiting for ${turn} timed out`);
+            error.name = "SessionTurnTimedOut";
+            throw error;
+          }
+          if (result.status === "ended") {
+            const diagnostic = result.diagnostic === undefined ? "" : ` (${result.diagnostic})`;
+            throw new Error(`${turn}: ${result.how}${diagnostic}`);
+          }
+          throw new Error(`${turn}: ${result.status}`);
+        },
+      };
+      // The schema of the answer is what `wait` and a group wait parse the value with: it stays off the wire.
+      turnSchemas.set(answer, schema ?? z.string());
+      return answer;
+    });
   const endSession = (opts?: CallOptions): Promise<void> => {
-    const endSite = currentWorkflowSite();
-    const close = () =>
-      withWorkflowSite(endSite, async () => {
-        await callOf("session.end", { session: id, reason: "workflow session ended" }, opts);
-      });
+    const close = async () => {
+      await callOf("session.end", { session: id, reason: "workflow session ended" }, opts);
+    };
     return (ending ??= previous.then(close, close));
   };
-  const interruptTurn = (opts?: CallOptions): Promise<{ interrupted: boolean }> => {
-    const intSite = currentWorkflowSite();
-    return withWorkflowSite(
-      intSite,
-      () => callOf("session.interrupt", { session: id }, opts) as Promise<{ interrupted: boolean }>,
-    );
-  };
+  const interruptTurn = (opts?: CallOptions): Promise<{ interrupted: boolean }> =>
+    callOf("session.interrupt", { session: id }, opts) as Promise<{ interrupted: boolean }>;
+  const openKey = optKey(options);
   return {
     id,
     ref: started.ref,
@@ -404,7 +410,7 @@ async function openSession(options: AgentOptions): Promise<ScriptSession> {
         await ending;
         return;
       }
-      await endSession({ label: `${options.label ?? id}:end` });
+      await endSession({ key: `${openKey ?? id}:end` });
     },
   };
 }
@@ -414,31 +420,25 @@ globals.sessions = {
 };
 
 globals.session = (options: AgentOptions) => {
-  const sessionSite = currentWorkflowSite();
   let opened: Promise<ScriptSession> | undefined;
   let ended = false;
   const open = () => {
     if (ended) throw new Error("this workflow session has ended");
-    return opened ??= withWorkflowSite(sessionSite, () => openSession(options));
+    return (opened ??= openSession(options));
   };
-  const askOrTurn = async (prompt: SessionPrompt, opts?: { label?: string; schema?: z.ZodType }) => {
-    const turnSite = currentWorkflowSite();
+  const askOrTurn = async (prompt: SessionPrompt, opts?: { key?: string; label?: string; schema?: z.ZodType }) => {
     const session = await open();
-    return withWorkflowSite(turnSite, () =>
-      opts?.schema === undefined ? session.ask(prompt, opts) : session.ask(prompt, { ...opts, schema: opts.schema }),
-    );
+    return opts?.schema === undefined ? session.ask(prompt, opts) : session.ask(prompt, { ...opts, schema: opts.schema });
   };
   const sendOrStartTurn = async (prompt: SessionPrompt, opts?: CallOptions & { schema?: z.ZodType; effects?: readonly ScriptRetryEffect[] }) => {
-    const turnSite = currentWorkflowSite();
     const session = await open();
-    return withWorkflowSite(turnSite, () => (opts === undefined ? session.send(prompt) : session.send(prompt, opts)));
+    return opts === undefined ? session.send(prompt) : session.send(prompt, opts);
   };
   const endLazy = async (opts?: CallOptions) => {
-    const endSite = currentWorkflowSite();
     ended = true;
     if (opened !== undefined) {
       const session = await opened;
-      await withWorkflowSite(endSite, () => session.end(opts));
+      await session.end(opts);
     }
   };
   return {
@@ -450,9 +450,8 @@ globals.session = (options: AgentOptions) => {
     send: sendOrStartTurn,
     startTurn: sendOrStartTurn,
     interrupt: async (opts?: CallOptions) => {
-      const intSite = currentWorkflowSite();
       const session = await open();
-      return withWorkflowSite(intSite, () => session.interrupt(opts));
+      return session.interrupt(opts);
     },
     end: endLazy,
     async [Symbol.asyncDispose]() {
@@ -531,12 +530,14 @@ const reasonOf = (opts: CallOptions | undefined): { reason?: string } =>
 /** The call of an action: an input that has no JSON form is a rejection, as any other failure of a call is. */
 function callOf(action: string, input: unknown, opts: CallOptions | undefined): Promise<unknown> {
   let body: ScriptRequest;
+  let explicit: string | undefined;
   try {
+    explicit = optKey(opts);
     body = { op: "call", action, input: jsonOf(input), ...reasonOf(opts) };
   } catch (error) {
     return Promise.reject(error);
   }
-  return request(body, opts?.label);
+  return request(body, explicit);
 }
 
 globals.call = (name: string, input: unknown, opts: CallOptions = {}): Promise<unknown> => callOf(name, input, opts);
@@ -556,7 +557,54 @@ function group(path: readonly string[]): unknown {
     get: (_target, name) => (typeof name === "symbol" || name === "then" || name === "toJSON" ? undefined : group([...path, name])),
   });
 }
-globals.niwa = group([]);
+
+const WORKFLOW_CLIENT_KEYS = new Set([
+  "call",
+  "ask",
+  "sessions",
+  "requests",
+  "turns",
+  "wait",
+  "sleep",
+  "continueAsNew",
+  "emit",
+  "read",
+  "scope",
+  "parallel",
+  "stream",
+  "race",
+  "moveOnAfter",
+  "failAfter",
+  "phase",
+  "log",
+  "now",
+  "random",
+]);
+
+function makeWorkflowClient(): unknown {
+  const rootGroup = group([]) as object;
+  return new Proxy(rootGroup, {
+    get: (_target, name, receiver) => {
+      if (typeof name === "symbol" || name === "then" || name === "toJSON") return undefined;
+      if (WORKFLOW_CLIENT_KEYS.has(name)) {
+        const helper = globals[name];
+        const actionGroup = Reflect.get(rootGroup, name, receiver);
+        if (typeof helper === "function" || (typeof helper === "object" && helper !== null)) {
+          return new Proxy(helper as object, {
+            get(target, prop, recv) {
+              if (prop in target) return Reflect.get(target, prop, recv);
+              if (typeof prop === "symbol" || prop === "then" || prop === "toJSON") return undefined;
+              return Reflect.get(actionGroup as object, prop);
+            },
+          });
+        }
+        return helper;
+      }
+      return Reflect.get(rootGroup, name, receiver);
+    },
+  });
+}
+globals.niwa = makeWorkflowClient();
 
 /** A record type a plugin declares, as a script imports it from the plugin's records entry: its name and version. */
 interface RecordRef {
@@ -590,6 +638,7 @@ interface WaitOptions {
   filter?: Record<string, unknown>;
   from?: number;
   timeout?: Duration;
+  key?: string;
   label?: string;
 }
 
@@ -609,10 +658,18 @@ function waitOf(first: unknown, opts: WaitOptions): { named: { name: string; ver
   return { named: typeNamed(query.types[0], "wait(query)"), ...(filter === undefined ? {} : { filter }), ...(from === undefined ? {} : { from }) };
 }
 
-const waitSingle = (type: unknown, opts: WaitOptions = {}): Promise<unknown> => {
+const isWaitTarget = (value: unknown): boolean =>
+  typeof value === "string" || isRecordRef(value) || (typeof value === "object" && value !== null && "types" in value);
+
+const waitSingle = (first: unknown, second?: unknown, third?: WaitOptions): Promise<unknown> => {
+  const keyed = typeof first === "string" && second !== undefined && isWaitTarget(second);
+  const target = keyed ? second : first;
+  const opts = ((keyed ? third : second) ?? {}) as WaitOptions;
   let wanted: ReturnType<typeof waitOf>;
+  let explicit: string | undefined;
   try {
-    wanted = waitOf(type, opts);
+    wanted = waitOf(target, opts);
+    explicit = optKey(opts) ?? (keyed ? first : undefined);
   } catch (error) {
     return Promise.reject(error);
   }
@@ -625,7 +682,7 @@ const waitSingle = (type: unknown, opts: WaitOptions = {}): Promise<unknown> => 
       ...(wanted.from === undefined ? {} : { from: wanted.from }),
       ...(opts.timeout === undefined ? {} : { timeoutMs: durationMs(opts.timeout) }),
     },
-    opts.label,
+    explicit,
   );
 };
 
@@ -712,7 +769,7 @@ async function waitAny(key: string, sources: readonly unknown[], opts: CallOptio
         throw new TypeError(`wait.any("${key}"): unknown source kind "${String(src.kind)}"`);
     }
   }
-  const settled = (await request({ op: "wait-any", sources: encoded }, opts.label ?? key)) as {
+  const settled = (await request({ op: "wait-any", sources: encoded }, optKey(opts) ?? key)) as {
     kind: string;
     index: number;
     tag?: string;
@@ -748,20 +805,25 @@ globals.continueAsNew = async (nextInput: unknown, opts?: { label?: string }): P
   return new Promise<never>(() => undefined);
 };
 
-globals.sleep = (duration: Duration, opts: CallOptions = {}): Promise<unknown> =>
-  request({ op: "sleep", ms: durationMs(duration) }, opts.label);
+globals.sleep = (first: string | Duration, second?: Duration | CallOptions, third?: CallOptions): Promise<unknown> => {
+  if (typeof first === "string" && (typeof second === "number" || typeof second === "string")) {
+    return request({ op: "sleep", ms: durationMs(second) }, optKey(third) ?? first);
+  }
+  return request({ op: "sleep", ms: durationMs(first as Duration) }, optKey(second as CallOptions | undefined));
+};
 
 /** What an `ask.<kind>` call may carry. */
 interface AskOptions {
   timeout?: Duration;
+  key?: string;
   label?: string;
 }
 
-/** Put a question to the owner. The host gives the typed value back: the id, the ids, a boolean, a text, the form. */
+/** Put a question to the owner. The host gives the typed value back: the id, a boolean, or a text. */
 function askOwner(question: Question, opts: AskOptions): Promise<unknown> {
   return request(
     { op: "ask", question, ...(opts.timeout === undefined ? {} : { timeoutMs: durationMs(opts.timeout) }) },
-    opts.label,
+    optKey(opts),
   );
 }
 
@@ -794,7 +856,7 @@ globals.requests = {
         question: toQuestion(question),
         ...(opts.timeout === undefined ? {} : { timeoutMs: durationMs(opts.timeout) }),
       },
-      opts.label,
+      optKey(opts),
     ),
   wait: (id: string, opts: AskOptions = {}): Promise<unknown> => {
     if (typeof id !== "string" || id.trim() === "") {
@@ -806,7 +868,7 @@ globals.requests = {
         id,
         ...(opts.timeout === undefined ? {} : { timeoutMs: durationMs(opts.timeout) }),
       },
-      opts.label,
+      optKey(opts),
     );
   },
   cancel: (id: string, opts: CallOptions & { reason?: string } = {}): Promise<unknown> => {
@@ -825,13 +887,8 @@ globals.ask = Object.assign((options: AgentOptions, prompt: SessionPrompt) => {
 }, {
   choice: (text: string, options: readonly AskOption[], opts: AskOptions = {}): Promise<unknown> =>
     askOwner(choiceQuestion(text, options), opts),
-  multi: (text: string, options: readonly AskOption[], opts: AskOptions = {}): Promise<unknown> =>
-    askOwner(multiQuestion(text, options), opts),
   confirm: (text: string, opts: AskOptions = {}): Promise<unknown> => askOwner(confirmQuestion(text), opts),
   text: (text: string, opts: AskOptions = {}): Promise<unknown> => askOwner(textQuestion(text), opts),
-  /** The value passes the schema the owner was shown, and again the zod schema of the script, here. */
-  form: async (text: string, schema: z.ZodType, opts: AskOptions = {}): Promise<unknown> =>
-    schema.parseAsync(await askOwner(formQuestion(text, answerSchema(schema)), opts)),
 });
 
 /** What `record(name, schema)` gives: a record type a script declares in `emits` and writes with `emit`. */
@@ -861,7 +918,7 @@ globals.emit = async (declared: unknown, data: unknown, opts: CallOptions = {}):
     throw new TypeError("emit(record, data): the record is one the script lists in workflow({ emits })");
   }
   const parsed = await declared.schema.parseAsync(data);
-  return request({ op: "emit", record: declared.name, data: parsed ?? null }, opts.label);
+  return request({ op: "emit", record: declared.name, data: parsed ?? null }, optKey(opts));
 };
 
 /**
@@ -881,7 +938,6 @@ function readQuery(first: unknown, second: unknown): { query: Record<string, unk
 }
 
 globals.read = {
-  state: (plugin: string, opts: CallOptions = {}): Promise<unknown> => request({ op: "read-state", plugin }, opts.label),
   records: (first: unknown, second?: unknown, third?: CallOptions): Promise<unknown> => {
     const opts = (isRecordRef(first) ? third : (second as CallOptions | undefined)) ?? {};
     let read: ReturnType<typeof readQuery>;
@@ -891,12 +947,12 @@ globals.read = {
       return Promise.reject(error);
     }
     const versions = Object.keys(read.versions).length === 0 ? {} : { versions: read.versions };
-    return request({ op: "read-records", query: read.query, ...versions }, opts.label);
+    return request({ op: "read-records", query: read.query, ...versions }, optKey(opts));
   },
 };
 
-globals.now = (opts: CallOptions = {}): Promise<unknown> => request({ op: "now" }, opts.label);
-globals.random = (opts: CallOptions = {}): Promise<unknown> => request({ op: "random" }, opts.label);
+globals.now = (opts: CallOptions = {}): Promise<unknown> => request({ op: "now" }, optKey(opts));
+globals.random = (opts: CallOptions = {}): Promise<unknown> => request({ op: "random" }, optKey(opts));
 
 // --- groups of branches ------------------------------------------------------------------
 //
@@ -1075,7 +1131,7 @@ function inGroup<T>(group: Group, path: string, member: Member | undefined, body
   return BRANCH.run(branch, async () => {
     if (own && phase !== undefined) say({ kind: "phase", branch: path, ordinal: 0, phase });
     try {
-      return await withWorkflowSite(undefined, () => body());
+      return await body();
     } finally {
       await closeStreams(branch.streams);
       if (branch.diverged) group.diverged = true;
@@ -1508,17 +1564,6 @@ globals.race = async (name: string, branches: Record<string, () => unknown>): Pr
   return won;
 };
 
-globals.pipeline = async (thunks: Array<(previous: unknown) => unknown>): Promise<unknown[]> => {
-  const group = nextGroup("s");
-  const results: unknown[] = [];
-  let previous: unknown;
-  for (const [index, thunk] of thunks.entries()) {
-    previous = await inBranch(group, String(index), () => thunk(previous));
-    results.push(previous);
-  }
-  return results;
-};
-
 /**
  * Enter a declared phase. The script itself enters it for the steps after; a branch enters it for itself only.
  * A title the script does not declare is an error of the script, here, where it is named.
@@ -1566,58 +1611,10 @@ globals.workflow = (declaration: Declared["declaration"], run: Declared["run"]):
 const isDeclared = (value: unknown): value is Declared =>
   typeof value === "object" && value !== null && (value as { niwaWorkflow?: unknown }).niwaWorkflow === true;
 
-function loaderFor(filename: string): "ts" | "tsx" | "js" | "jsx" {
-  if (/\.tsx$/i.test(filename)) return "tsx";
-  if (/\.jsx$/i.test(filename)) return "jsx";
-  if (/\.[cm]?js$/i.test(filename)) return "js";
-  return "ts";
-}
-
-function installLoweringPlugin(entryUrl: string): void {
-  installWorkflowSiteHelpers(globals);
-  let entryPath: string;
-  try {
-    entryPath = fileURLToPath(entryUrl);
-  } catch {
-    return;
-  }
-  const closure = closureOf(entryPath);
-  if (closure === undefined) return;
-  const entryDir = dirname(closure.entry);
-  const targets = new Map<string, { prefix?: string; loader: "ts" | "tsx" | "js" | "jsx" }>();
-  for (const file of closure.files.keys()) {
-    if (!isCode(file)) continue;
-    const prefix = file === closure.entry ? undefined : relative(entryDir, file);
-    const meta = { ...(prefix === undefined ? {} : { prefix }), loader: loaderFor(file) };
-    targets.set(file, meta);
-    try {
-      const real = realpathSync(file);
-      if (real !== file) targets.set(real, meta);
-    } catch {
-      // keep logical path
-    }
-  }
-  if (targets.size === 0) return;
-  const escapeRe = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const filter = new RegExp(`^(?:${[...targets.keys()].map(escapeRe).join("|")})$`);
-  Bun.plugin({
-    name: "niwa-workflow-lowering",
-    setup(build) {
-      build.onLoad({ filter }, (args) => {
-        const meta = targets.get(args.path);
-        const source = readFileSync(args.path, "utf8");
-        const transformed = transformWorkflowSource(source, args.path, meta?.prefix === undefined ? {} : { prefix: meta.prefix });
-        return { contents: transformed.code, loader: meta?.loader ?? loaderFor(args.path) };
-      });
-    },
-  });
-}
-
 /** The module of the script, and what it exports as its default: it must be what `workflow()` gave. */
 async function loadScript(): Promise<Declared> {
-  if (mode === "run" && scriptUrl !== undefined) installLoweringPlugin(scriptUrl);
   const loaded = (await import(scriptUrl as string)) as { default?: unknown };
-  if (!isDeclared(loaded.default)) throw new Error("the script must export default workflow({ ... }, async (input) => { ... })");
+  if (!isDeclared(loaded.default)) throw new Error("the script must export default workflow({ ... }, async (input, niwa) => { ... })");
   const { emits, phases } = loaded.default.declaration;
   declaredEmits = Array.isArray(emits) ? emits : [];
   const parsed = WorkflowPhases.safeParse(phases ?? []);
@@ -1705,7 +1702,7 @@ if (mode === "describe") {
   const unavailable = (name: string): (() => never) => () => {
     throw new Error(`${name} is not available while the module is read for its schemas: call it inside the function of the script`);
   };
-  for (const name of ["agent", "session", "call", "sleep", "continueAsNew", "emit", "now", "random", "scope", "parallel", "stream", "race", "moveOnAfter", "failAfter", "pipeline", "phase", "log"]) {
+  for (const name of ["agent", "session", "call", "sleep", "continueAsNew", "emit", "now", "random", "scope", "parallel", "stream", "race", "moveOnAfter", "failAfter", "phase", "log"]) {
     globals[name] = unavailable(name);
   }
   const stub = (name: string): unknown => new Proxy(unavailable(name), { get: (_target, key) => (typeof key === "symbol" || key === "then" ? undefined : stub(`${name}.${key}`)) });
@@ -1759,9 +1756,10 @@ if (mode === "describe") {
     try {
       const declared = await loadScript();
       const args: unknown = JSON.parse(argsJson ?? "null");
-      // A script that starts on records is given the record; any other is given its input, parsed and with the defaults put in.
+      // A script that starts on records is given (trigger, niwa); any other is given (parsedInput, niwa) (with undefined input when omitted).
       const input = isZod(declared.declaration.input) ? await declared.declaration.input.parseAsync(args) : args;
-      const result = await (declared.declaration.input === undefined && declared.declaration.on === undefined ? declared.run() : declared.run(input));
+      const firstArg = declared.declaration.input === undefined && declared.declaration.on === undefined ? undefined : input;
+      const result = await declared.run(firstArg, globals.niwa);
       // A stream the script left open is closed: nothing it started outlives it.
       await closeStreams(rootStreams);
       say({ kind: "done", result: result ?? null }, () => exitWith(0));

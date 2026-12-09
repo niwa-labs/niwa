@@ -183,13 +183,11 @@ async function scriptIn(home: string, name: string, lines: readonly string[]): P
 test("each ask.<kind> of a script puts its own question and gives a typed value", async () => {
   const { host, home } = await served();
   const file = await scriptIn(home, "asks.js", [
-    "export default workflow({ output: z.json() }, async () => {",
-    '  const choice = await ask.choice("Pick one", ["a", { id: "b", label: "Bee" }]);',
-    '  const multi = await ask.multi("Pick some", ["x", "y", "z"]);',
-    '  const confirm = await ask.confirm("Sure?");',
-    '  const text = await ask.text("Say something");',
-    '  const form = await ask.form("Fill it", z.object({ n: z.number(), tag: z.string().default("none") }));',
-    "  return { choice, multi, confirm, text, form };",
+    "export default workflow({ output: z.json() }, async (_input, niwa) => {",
+    '  const choice = await niwa.ask.choice("Pick one", ["a", { id: "b", label: "Bee" }], { key: "c" });',
+    '  const confirm = await niwa.ask.confirm("Sure?", { key: "ok" });',
+    '  const text = await niwa.ask.text("Say something", { key: "say" });',
+    "  return { choice, confirm, text };",
     "});",
   ]);
   const client = await connectAsOwner(home);
@@ -205,37 +203,23 @@ test("each ask.<kind> of a script puts its own question and gives a typed value"
 
     const choice = await next(1);
     expect(choice.input).toMatchObject({ kind: "choice", title: "Pick one", options: [{ id: "a", label: "a" }, { id: "b", label: "Bee" }] });
+    await expect(client.call(REQUEST_ANSWER, { id: choice.id, answer: pick("nope") })).rejects.toThrow("not valid");
     await client.call(REQUEST_ANSWER, { id: choice.id, answer: pick("b") });
 
-    const multi = await next(2);
-    expect(multi.input.kind).toBe("multi");
-    // An id the question does not have is refused, and the ask stays open.
-    await expect(client.call(REQUEST_ANSWER, { id: multi.id, answer: pick("x", "nope") })).rejects.toThrow("not valid");
-    await client.call(REQUEST_ANSWER, { id: multi.id, answer: pick("x", "z") });
-
-    const confirm = await next(3);
+    const confirm = await next(2);
     expect(confirm.input).toMatchObject({ kind: "confirm", options: [{ id: "yes" }, { id: "no" }] });
     await client.call(REQUEST_ANSWER, { id: confirm.id, answer: pick("yes") });
 
-    const text = await next(4);
+    const text = await next(3);
     expect(text.input.kind).toBe("text");
     await client.call(REQUEST_ANSWER, { id: text.id, answer: { text: "hello" } });
 
-    const form = await next(5);
-    // The form carries the JSON Schema of what the script wants, so a surface can draw it.
-    expect(form.input).toMatchObject({ kind: "form", schema: { type: "object", required: ["n"] } });
-    await expect(client.call(REQUEST_ANSWER, { id: form.id, answer: { form: { n: "seven" } } })).rejects.toThrow("not valid");
-    await client.call(REQUEST_ANSWER, { id: form.id, answer: { form: { n: 7 } } });
-
     await eventually(async () => (await recordsOf(host, "workflow.run.finished")).length === 1, 20_000, "the run should finish");
     const finished = z.object({ outcome: z.object({ status: z.literal("done"), result: z.unknown() }) }).parse((await recordsOf(host, "workflow.run.finished"))[0]?.data);
-    // The value is the id, the ids, a boolean, a string and what the zod schema parsed (its default included).
     expect(finished.outcome.result).toEqual({
       choice: "b",
-      multi: ["x", "z"],
       confirm: true,
       text: "hello",
-      form: { n: 7, tag: "none" },
     });
     expect(started.run).toBeDefined();
   } finally {
@@ -246,15 +230,12 @@ test("each ask.<kind> of a script puts its own question and gives a typed value"
 test("the type checker holds a script to the types of ask.<kind>", async () => {
   const { host, home } = await served();
   const typed = await scriptIn(home, "typed.ts", [
-    'const Form = z.object({ n: z.number() });',
-    "export default workflow({ output: z.json() }, async () => {",
-    '  const choice: "a" | "b" = await ask.choice("Pick", ["a", "b"]);',
-    '  const named: "x" | "y" = await ask.choice("Pick", [{ id: "x", label: "X" }, "y"]);',
-    '  const multi: Array<"a" | "b"> = await ask.multi("Pick", ["a", "b"]);',
-    '  const confirm: boolean = await ask.confirm("Sure?", { timeout: "1m", label: "sure" });',
-    '  const text: string = await ask.text("Say");',
-    '  const form: { n: number } = await ask.form("Fill", Form);',
-    "  return { choice, named, multi, confirm, text, form };",
+    "export default workflow({ output: z.json() }, async (_input, niwa) => {",
+    '  const choice: "a" | "b" = await niwa.ask.choice("Pick", ["a", "b"], { key: "c1" });',
+    '  const named: "x" | "y" = await niwa.ask.choice("Pick", [{ id: "x", label: "X" }, "y"], { key: "c2" });',
+    '  const confirm: boolean = await niwa.ask.confirm("Sure?", { timeout: "1m", key: "sure" });',
+    '  const text: string = await niwa.ask.text("Say", { key: "say" });',
+    "  return { choice, named, confirm, text };",
     "});",
   ]);
   expect(await host.call(workflowCheck, { file: typed })).toMatchObject({ ok: true, errors: [] });

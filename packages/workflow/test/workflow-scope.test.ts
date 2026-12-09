@@ -177,7 +177,7 @@ test("a scope gives the outcomes of its branches in the order the host committed
   expect(ofType(all, "workflow.scope.closed").map((row) => row.data)).toEqual([{ run, scope: "@probe", outcome: "done" }]);
   // Each branch joined the group before its first step: the record is written before the step of its call.
   const joined = all.findIndex((row) => row.type === "workflow.scope.branched" && (row.data as { key: string }).key === "slow");
-  const called = all.findIndex((row) => row.type === "workflow.step.started" && (row.data as { key: string }).key === "@probe.slow.niwa.scope.work#1");
+  const called = all.findIndex((row) => row.type === "workflow.step.started" && (row.data as { key: string }).key === "@probe.slow.call-1");
   expect(joined).toBeGreaterThanOrEqual(0);
   expect(joined).toBeLessThan(called);
 }, 30_000);
@@ -197,7 +197,7 @@ test("leaving a scope with onExit cancel cancels the branches left: their steps 
   expect(outcome.result).toEqual({ first: "quick", hung: { ok: false, error: { name: "Cancelled", message: "the scope was left" } } });
   expect(t.seen.aborted).toEqual(["hung"]);
   const all = await t.records();
-  const hungOutcome = ofType(all, "workflow.step.settled").find((row) => (row.data as { key: string }).key === "@first.hung.niwa.scope.hang#1");
+  const hungOutcome = ofType(all, "workflow.step.settled").find((row) => (row.data as { key: string }).key === "@first.hung.call-1");
   expect((hungOutcome?.data as { outcome: unknown }).outcome).toEqual({ status: "cancelled", reason: "the scope was left" });
   expect(ofType(all, "workflow.scope.settled").find((row) => (row.data as { key: string }).key === "hung")?.data).toMatchObject({ outcome: "cancelled" });
 }, 30_000);
@@ -420,9 +420,9 @@ test("workflow.inspect lists the steps of scopes and of keyed parallel branches,
   expect((await t.ended(run)).status).toBe("done");
   const inspected = (await t.niwa.call("workflow.inspect" as ActionName, { run } as never)) as { steps: Array<{ key: string; branch?: string }> };
   expect(inspected.steps.map((step) => [step.key, step.branch]).sort()).toEqual([
-    ["@probe.niwa.scope.work#2", "@probe"],
-    ["@probe.slow.niwa.scope.work#1", "@probe.slow"],
-    ["p1.left.niwa.scope.work#3", "p1.left"],
+    ["@probe.call-1", "@probe"],
+    ["@probe.slow.call-1", "@probe.slow"],
+    ["p1.left.call-1", "p1.left"],
   ]);
 }, 30_000);
 

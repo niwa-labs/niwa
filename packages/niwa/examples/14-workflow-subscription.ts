@@ -18,7 +18,6 @@
 
 import type { ScriptApi } from "@niwa-labs/script";
 
-declare const niwa: ScriptApi["niwa"];
 declare const workflow: ScriptApi["workflow"];
 declare const z: ScriptApi["z"];
 
@@ -35,11 +34,11 @@ export default workflow(
     uses: ["message.send"],
     output: z.string(),
   },
-  async (trigger: Failed) => {
+  async (trigger: Failed, niwa) => {
     const { task, outcome } = trigger.data;
     await niwa.message.send(
       { to: { kind: "owner" }, body: { type: "update", text: `Task ${task} failed: ${outcome.reason}` } },
-      { label: "notify" },
+      { key: "notify" },
     );
     return task;
   },

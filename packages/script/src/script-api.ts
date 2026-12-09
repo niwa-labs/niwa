@@ -7,10 +7,11 @@
 export type Duration = number | string;
 
 /**
- * What every call of a script may carry: the label is the key of the call; the reason is why an
+ * What every call of a script may carry: `key` (or `label`) is the explicit step key; `reason` is why an
  * action is called, shown to the owner when a rule of the script's grant asks.
  */
 export interface CallOptions {
+  key?: string;
   label?: string;
   reason?: string;
 }
@@ -67,11 +68,11 @@ export interface ScriptSession {
   readonly ref: string;
   readonly address: { kind: "session"; harness: string; id: string };
   readonly worktree?: Omit<AskWorktree, "changed">;
-  ask<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: { schema: S; label?: string }): Promise<import("zod").z.output<S>>;
-  ask(prompt: SessionPrompt, options?: { label?: string }): Promise<{ answer: string }>;
+  ask<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: { schema: S; key?: string; label?: string }): Promise<import("zod").z.output<S>>;
+  ask(prompt: SessionPrompt, options?: { key?: string; label?: string }): Promise<{ answer: string }>;
   /** Send one prompt and wait for its answer (step-by-step alias of `ask`). */
-  turn<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: { schema: S; label?: string }): Promise<import("zod").z.output<S>>;
-  turn(prompt: SessionPrompt, options?: { label?: string }): Promise<{ answer: string }>;
+  turn<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: { schema: S; key?: string; label?: string }): Promise<import("zod").z.output<S>>;
+  turn(prompt: SessionPrompt, options?: { key?: string; label?: string }): Promise<{ answer: string }>;
   send<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; schema: S }): Promise<ScriptTurn<import("zod").z.output<S>>>;
   send(prompt: SessionPrompt, options?: CallOptions & { effects?: readonly ScriptRetryEffect[]; schema?: undefined }): Promise<ScriptTurn<string>>;
   send<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; schema?: S }): Promise<ScriptTurn<string | import("zod").z.output<S>>>;
@@ -115,6 +116,7 @@ export type BoxItem = string | { read: string } | { write: string } | { net: str
  */
 export interface SessionOptions {
   harness?: string;
+  key?: string;
   label?: string;
   visible?: string[];
   tools?: "all" | "niwa-only" | { allow: readonly string[] };
@@ -147,15 +149,16 @@ export interface TrackedSessionOptions extends SessionOptions {
 
 type AskSessionOptions = SessionOptions & { effects?: never };
 
-/** An option of `ask.choice` and `ask.multi`: the id alone, or the id with how it is shown. */
+/** An option of `ask.choice`: the id alone, or the id with how it is shown. */
 export type AskOption = string | { id: string; label?: string; description?: string };
 
 /** The id of an option: what the script gets back. */
 export type AskOptionId<T> = T extends string ? T : T extends { id: infer I extends string } ? I : never;
 
-/** What an `ask.<kind>` call may carry. */
+/** What an `ask.<kind>` or `requests.*` call may carry. */
 export interface AskCallOptions {
   timeout?: Duration;
+  key?: string;
   label?: string;
 }
 
@@ -319,23 +322,23 @@ export interface ScriptApi {
   /** zod, a global of the script: `z.object({ ... })` for `input`, `output` and the schema of `agent`. */
   z: typeof import("zod").z;
   /**
-   * The script: `export default workflow({ description, input, output, uses }, async (input) => { ... })`. The function
-   * is given `input` parsed (a script with no `input` is given nothing) and returns what `output` says (a script with
-   * no `output` returns nothing).
+   * The script: `export default workflow({ description, input, output, uses }, async (input, niwa) => { ... })`.
+   * The function receives parsed `input` (or `undefined` when no `input` is declared) and the explicit `niwa`
+   * workflow client, and returns what `output` says (or nothing when `output` is omitted).
    */
   workflow<I extends import("zod").z.ZodObject = never, O extends import("zod").z.ZodType = never>(
     declaration: WorkflowDeclaration & { input?: I; output?: O; on?: undefined },
-    run: (...input: [I] extends [never] ? [] : [import("zod").z.output<I>]) => Promise<WorkflowResult<O>>,
+    run: (...args: [I] extends [never] ? [input: undefined, niwa: ScriptClient] : [input: import("zod").z.output<I>, niwa: ScriptClient]) => Promise<WorkflowResult<O>>,
   ): WorkflowScript;
-  /** A script that niwa starts on records: `on` lists them, and the function is given the record, of the type the script writes. */
+  /** A script that niwa starts on records: `on` lists them, and the function receives `(trigger, niwa)`. */
   workflow<Trigger, O extends import("zod").z.ZodType = never>(
     declaration: WorkflowDeclaration & { on: Array<string | { type: string; filter?: Record<string, unknown> }>; input?: undefined; output?: O },
-    run: (trigger: Trigger) => Promise<WorkflowResult<O>>,
+    run: (trigger: Trigger, niwa: ScriptClient) => Promise<WorkflowResult<O>>,
   ): WorkflowScript;
   /** Call any action by name. A finished call is not repeated on a replay. */
   call(name: string, input: unknown, opts?: CallOptions): Promise<any>;
-  /** `niwa.task.create(input, { label })` is `call("task.create", input, { label })`; the wrappers are generated. */
-  niwa: ActionGroup;
+  /** `niwa.task.create(input, { key })` is `call("task.create", input, { key })`; also carries workflow helpers. */
+  niwa: ScriptClient;
   session(options: TrackedSessionOptions): Pick<ScriptSession, "ask" | "turn" | "send" | "startTurn" | "interrupt" | "end" | typeof Symbol.asyncDispose> & PromiseLike<ScriptSession>;
   /** Step-by-step session handle supporting `await using s = await sessions.open(...)`. */
   sessions: {
@@ -366,20 +369,34 @@ export interface ScriptApi {
    */
   wait: {
     <R extends ScriptRecordRef<any>>(
+      key: string,
       type: R,
-      opts?: { filter?: ScriptFilter<ScriptRecordData<R>>; from?: number; label?: string; timeout?: undefined },
+      opts?: { filter?: ScriptFilter<ScriptRecordData<R>>; from?: number; key?: string; label?: string; timeout?: undefined },
+    ): Promise<ScriptWaited<ScriptRecordData<R>>>;
+    <R extends ScriptRecordRef<any>>(
+      key: string,
+      type: R,
+      opts: { filter?: ScriptFilter<ScriptRecordData<R>>; from?: number; key?: string; label?: string; timeout?: Duration },
+    ): Promise<ScriptWaited<ScriptRecordData<R>> | TimedOut>;
+    <R extends ScriptRecordRef<any>>(key: string, query: ScriptTypeQuery<R>, opts?: { from?: number; key?: string; label?: string; timeout?: undefined }): Promise<ScriptWaited<ScriptRecordData<R>>>;
+    <R extends ScriptRecordRef<any>>(key: string, query: ScriptTypeQuery<R>, opts: { from?: number; key?: string; label?: string; timeout?: Duration }): Promise<ScriptWaited<ScriptRecordData<R>> | TimedOut>;
+    (key: string, type: string, opts?: { filter?: Record<string, unknown>; from?: number; key?: string; label?: string; timeout?: undefined }): Promise<ScriptWaited>;
+    (key: string, type: string, opts: { filter?: Record<string, unknown>; from?: number; key?: string; label?: string; timeout?: Duration }): Promise<ScriptWaited | TimedOut>;
+    <R extends ScriptRecordRef<any>>(
+      type: R,
+      opts?: { filter?: ScriptFilter<ScriptRecordData<R>>; from?: number; key?: string; label?: string; timeout?: undefined },
     ): Promise<ScriptWaited<ScriptRecordData<R>>>;
     /** The same, or `{ timedOut: true }` at the end of the timeout: options that may hold a `timeout` give both. */
     <R extends ScriptRecordRef<any>>(
       type: R,
-      opts: { filter?: ScriptFilter<ScriptRecordData<R>>; from?: number; label?: string; timeout?: Duration },
+      opts: { filter?: ScriptFilter<ScriptRecordData<R>>; from?: number; key?: string; label?: string; timeout?: Duration },
     ): Promise<ScriptWaited<ScriptRecordData<R>> | TimedOut>;
     /** The first record that answers a query of one referenced type, as a plugin's query builder gives it: after `from` (the option, else the query's). */
-    <R extends ScriptRecordRef<any>>(query: ScriptTypeQuery<R>, opts?: { from?: number; label?: string; timeout?: undefined }): Promise<ScriptWaited<ScriptRecordData<R>>>;
-    <R extends ScriptRecordRef<any>>(query: ScriptTypeQuery<R>, opts: { from?: number; label?: string; timeout?: Duration }): Promise<ScriptWaited<ScriptRecordData<R>> | TimedOut>;
+    <R extends ScriptRecordRef<any>>(query: ScriptTypeQuery<R>, opts?: { from?: number; key?: string; label?: string; timeout?: undefined }): Promise<ScriptWaited<ScriptRecordData<R>>>;
+    <R extends ScriptRecordRef<any>>(query: ScriptTypeQuery<R>, opts: { from?: number; key?: string; label?: string; timeout?: Duration }): Promise<ScriptWaited<ScriptRecordData<R>> | TimedOut>;
     /** A type named as text: the data is of any shape. */
-    (type: string, opts?: { filter?: Record<string, unknown>; from?: number; label?: string; timeout?: undefined }): Promise<ScriptWaited>;
-    (type: string, opts: { filter?: Record<string, unknown>; from?: number; label?: string; timeout?: Duration }): Promise<ScriptWaited | TimedOut>;
+    (type: string, opts?: { filter?: Record<string, unknown>; from?: number; key?: string; label?: string; timeout?: undefined }): Promise<ScriptWaited>;
+    (type: string, opts: { filter?: Record<string, unknown>; from?: number; key?: string; label?: string; timeout?: Duration }): Promise<ScriptWaited | TimedOut>;
     /**
      * Multi-channel durable wait: wake on the first source to settle (timer, event, message, request, child run, or session turn).
      * Stores grouped rows in `workflow_waits`, cancels sibling waits atomically on first settlement, and caches the winner under `key`.
@@ -393,11 +410,13 @@ export interface ScriptApi {
    */
   continueAsNew(nextInput: unknown, opts?: { label?: string }): Promise<never>;
   /** Sleep. The wake-up moment is recorded on the first pass: a replay does not sleep from the start. */
-  sleep(duration: Duration, opts?: CallOptions): Promise<void>;
+  sleep: {
+    (key: string, duration: Duration, opts?: CallOptions): Promise<void>;
+    (duration: Duration, opts?: CallOptions): Promise<void>;
+  };
   /**
-   * Ask a model with ask(options, prompt), or the owner with a named method. Each owner question gives a typed value: `choice` the id picked, `multi` the ids, `confirm` a boolean,
-   * `text` a string, `form` what the zod schema parses. A cancel, or no answer within the timeout, throws
-   * `AskCancelled` or `AskExpired`, which the script may catch.
+   * Ask a model with ask(options, prompt), or the owner with a named method (`choice`, `confirm`, `text`).
+   * A cancel, or no answer within the timeout, throws `AskCancelled` or `AskExpired`, which the script may catch.
    */
   ask: {
     <S extends import("zod").z.ZodObject | import("zod").z.ZodRecord>(options: AskSessionOptions & { schema: S; worktree: NonNullable<SessionOptions["worktree"]> }, prompt: SessionPrompt): Promise<import("zod").z.output<S> & { worktree?: AskWorktree }>;
@@ -405,18 +424,14 @@ export interface ScriptApi {
     <S extends import("zod").z.ZodType>(options: AskSessionOptions & { schema: S; worktree?: undefined }, prompt: SessionPrompt): Promise<import("zod").z.output<S>>;
     (options: AskSessionOptions & { schema?: undefined; worktree?: undefined }, prompt: SessionPrompt): Promise<{ answer: string }>;
     choice<const O extends readonly AskOption[]>(text: string, options: O, opts?: AskCallOptions): Promise<AskOptionId<O[number]>>;
-    multi<const O extends readonly AskOption[]>(text: string, options: O, opts?: AskCallOptions): Promise<AskOptionId<O[number]>[]>;
     confirm(text: string, opts?: AskCallOptions): Promise<boolean>;
     text(text: string, opts?: AskCallOptions): Promise<string>;
-    form<S extends import("zod").z.ZodType>(text: string, schema: S, opts?: AskCallOptions): Promise<import("zod").z.output<S>>;
   };
   /** Declare a record the script writes: its name, under the script's own `wf.<name>.`, and the zod schema of its data. */
   record<S extends import("zod").z.ZodType>(name: string, schema: S): RecordDeclaration<S>;
   /** Write a record the script lists in `workflow({ emits })`: the data is held to the record's schema. */
   emit<S extends import("zod").z.ZodType>(record: RecordDeclaration<S>, data: import("zod").z.input<S>, opts?: CallOptions): Promise<void>;
   read: {
-    /** The state of a plugin, as it was when the script read it. */
-    state(plugin: string, opts?: CallOptions): Promise<any>;
     /**
      * The records of a referenced type that answer a query, and the position to read on from:
      * `{ records, next }`. A wait from `next` misses nothing written after the read.
@@ -453,12 +468,6 @@ export interface ScriptApi {
   moveOnAfter<T>(name: string, duration: Duration, fn: () => Promise<T>): Promise<T | undefined>;
   /** The block for at most the duration: past it, `DeadlineExceeded` is thrown. */
   failAfter<T>(name: string, duration: Duration, fn: () => Promise<T>): Promise<T>;
-  /** Stages one after another; each is given what the one before gave, awaited, and the call gives all of them. From two to four stages. */
-  pipeline<A, B>(stages: [() => A, (previous: Awaited<A>) => B]): Promise<[Awaited<A>, Awaited<B>]>;
-  pipeline<A, B, C>(stages: [() => A, (previous: Awaited<A>) => B, (previous: Awaited<B>) => C]): Promise<[Awaited<A>, Awaited<B>, Awaited<C>]>;
-  pipeline<A, B, C, D>(
-    stages: [() => A, (previous: Awaited<A>) => B, (previous: Awaited<B>) => C, (previous: Awaited<C>) => D],
-  ): Promise<[Awaited<A>, Awaited<B>, Awaited<C>, Awaited<D>]>;
   /** Enter a phase the script declares in `workflow({ phases })`: the steps after it belong to it. */
   phase(title: string): void;
   /** A line of the run's output. */
@@ -532,3 +541,29 @@ export interface ActionGroup {
   (input?: unknown, opts?: CallOptions): Promise<any>;
   [name: string]: any;
 }
+
+/** Explicit `niwa` client passed to `workflow(decl, async (input, niwa) => ...)`: action groups plus workflow helpers. */
+export type ScriptClient = Pick<
+  ScriptApi,
+  | "call"
+  | "ask"
+  | "sessions"
+  | "requests"
+  | "turns"
+  | "wait"
+  | "sleep"
+  | "continueAsNew"
+  | "emit"
+  | "read"
+  | "scope"
+  | "parallel"
+  | "stream"
+  | "race"
+  | "moveOnAfter"
+  | "failAfter"
+  | "phase"
+  | "log"
+  | "now"
+  | "random"
+> &
+  ActionGroup;

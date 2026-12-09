@@ -148,35 +148,15 @@ test("a registered workflow is called as niwa.flow[id], typed by its literal id"
   expect(input[0]).toMatchObject({ line: 2, code: "TS2322" });
 });
 
-test("a pipeline hands each stage the typed value of the one before", async () => {
+test("explicit niwa parameter carries both typed actions and workflow helpers", async () => {
   expect(
     await errorsOf([
-      '  const [first, second, third] = await pipeline([',
-      '    () => ask({}, "one"),',
-      '    (previous) => ask({}, "two " + previous.answer),',
-      "    async (previous) => ({ words: previous.answer.split(\" \").length }),",
-      "  ]);",
-      "  const a: string = first.answer;",
-      "  const b: string = second.answer;",
-      "  const c: number = third.words;",
-      "  void a; void b; void c;",
-      "  const [x, y, z4, w] = await pipeline([() => 1, (n) => n + 1, (n) => String(n), (s) => s.length]);",
-      "  const sum: number = x + y + w;",
-      "  const s: string = z4;",
-      "  void sum; void s;",
+      '  const done = await niwa.ask({ key: "step1" }, "one");',
+      "  const a: string = done.answer;",
+      '  await niwa.sleep("nap", "1s");',
+      "  void a;",
     ]),
   ).toEqual([]);
-});
-
-test("a stage that misuses the value before it is an error, and so is a pipeline of one or five stages", async () => {
-  const misuse = await errorsOf(['  await pipeline([() => ask({}, "one"), (previous) => previous.nothing]);']);
-  expect(misuse).toHaveLength(1);
-  expect(misuse[0]).toMatchObject({ line: 2, code: "TS2339" });
-  const wrongType = await errorsOf(["  await pipeline([() => 1, (n) => n.toUpperCase()]);"]);
-  expect(wrongType).toHaveLength(1);
-  expect(wrongType[0]).toMatchObject({ line: 2, code: "TS2339" });
-  expect((await errorsOf(["  await pipeline([() => 1]);"])).length).toBeGreaterThan(0);
-  expect((await errorsOf(["  await pipeline([() => 1, (n) => n, (n) => n, (n) => n, (n) => n]);"])).length).toBeGreaterThan(0);
 });
 
 test("workflow.check on a live host holds a script to the harnesses and the lists of the plugin", async () => {

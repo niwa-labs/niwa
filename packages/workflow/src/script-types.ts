@@ -22,7 +22,7 @@ export interface HarnessBlock {
 
 /** The names of a script that do not depend on the host: the language, and the call by name. */
 const LANGUAGE = `type NiwaDuration = number | string;
-type NiwaCallOptions = { label?: string; reason?: string };
+type NiwaCallOptions = { key?: string; label?: string; reason?: string };
 
 /** zod, with no import: z.object({ ... }) as a value, z.infer<typeof Schema> as a type. */
 declare const z: typeof import("zod").z;
@@ -45,10 +45,10 @@ interface NiwaSession {
   readonly ref: string;
   readonly address: { kind: "session"; harness: string; id: string };
   readonly worktree?: Omit<NiwaSessionWorktree, "changed">;
-  ask<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: { schema: S; label?: string }): Promise<import("zod").z.output<S>>;
-  ask(prompt: NiwaPrompt, options?: { label?: string }): Promise<{ answer: string }>;
-  turn<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: { schema: S; label?: string }): Promise<import("zod").z.output<S>>;
-  turn(prompt: NiwaPrompt, options?: { label?: string }): Promise<{ answer: string }>;
+  ask<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: { schema: S; key?: string; label?: string }): Promise<import("zod").z.output<S>>;
+  ask(prompt: NiwaPrompt, options?: { key?: string; label?: string }): Promise<{ answer: string }>;
+  turn<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: { schema: S; key?: string; label?: string }): Promise<import("zod").z.output<S>>;
+  turn(prompt: NiwaPrompt, options?: { key?: string; label?: string }): Promise<{ answer: string }>;
   send<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; schema: S }): Promise<NiwaTurn<import("zod").z.output<S>>>;
   send(prompt: NiwaPrompt, options?: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; schema?: undefined }): Promise<NiwaTurn<string>>;
   send<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; schema?: S }): Promise<NiwaTurn<string | import("zod").z.output<S>>>;
@@ -111,21 +111,22 @@ declare function agent(name: "agent.tell" extends keyof NiwaActions ? string : n
 /** Reset a long-running loop cleanly: settle this run as continued and start a fresh successor with nextInput and empty step cache. */
 declare function continueAsNew(nextInput: unknown, opts?: { label?: string }): Promise<never>;
 /** Sleep; a replay does not sleep from the start. */
-declare function sleep(duration: NiwaDuration, opts?: NiwaCallOptions): Promise<void>;
+declare const sleep: {
+  (key: string, duration: NiwaDuration, opts?: NiwaCallOptions): Promise<void>;
+  (duration: NiwaDuration, opts?: NiwaCallOptions): Promise<void>;
+};
 type NiwaAskOption = string | { id: string; label?: string; description?: string };
 type NiwaAskId<T> = T extends string ? T : T extends { id: infer I extends string } ? I : never;
-type NiwaAskOptions = { timeout?: NiwaDuration; label?: string };
-/** Ask a model with ask(options, prompt), or the owner with a named method. Each owner question gives a typed value. A cancel or no answer within the timeout throws AskCancelled or AskExpired, which the script may catch; uncaught, the run waits for a revision or a cancel. */
+type NiwaAskOptions = { timeout?: NiwaDuration; key?: string; label?: string };
+/** Ask a model with ask(options, prompt), or the owner with a named method (choice, confirm, text). A cancel or no answer within the timeout throws AskCancelled or AskExpired, which the script may catch; uncaught, the run waits for a revision or a cancel. */
 declare const ask: {
   <S extends import("zod").z.ZodObject | import("zod").z.ZodRecord>(options: NiwaAskSessionOptions & { schema: S; worktree: NonNullable<NiwaSessionOptions["worktree"]> }, prompt: NiwaPrompt): Promise<import("zod").z.output<S> & { worktree?: NiwaSessionWorktree }>;
   (options: NiwaAskSessionOptions & { schema?: undefined; worktree: NonNullable<NiwaSessionOptions["worktree"]> }, prompt: NiwaPrompt): Promise<{ answer: string; worktree?: NiwaSessionWorktree }>;
   <S extends import("zod").z.ZodType>(options: NiwaAskSessionOptions & { schema: S; worktree?: undefined }, prompt: NiwaPrompt): Promise<import("zod").z.output<S>>;
   (options: NiwaAskSessionOptions & { schema?: undefined; worktree?: undefined }, prompt: NiwaPrompt): Promise<{ answer: string }>;
   choice<const O extends readonly NiwaAskOption[]>(text: string, options: O, opts?: NiwaAskOptions): Promise<NiwaAskId<O[number]>>;
-  multi<const O extends readonly NiwaAskOption[]>(text: string, options: O, opts?: NiwaAskOptions): Promise<NiwaAskId<O[number]>[]>;
   confirm(text: string, opts?: NiwaAskOptions): Promise<boolean>;
   text(text: string, opts?: NiwaAskOptions): Promise<string>;
-  form<S extends import("zod").z.ZodType>(text: string, schema: S, opts?: NiwaAskOptions): Promise<import("zod").z.output<S>>;
 };
 /** A record a script declares with record(name, schema), lists in workflow({ emits }) and writes with emit. */
 interface NiwaRecordType<S extends import("zod").z.ZodType = import("zod").z.ZodType> { readonly niwaRecord: true; readonly name: string; readonly schema: S }
@@ -192,11 +193,7 @@ interface NiwaStream<K extends string, T> extends AsyncIterable<{ key: K; result
 declare function stream<K extends string, T>(name: string, branches: Record<K, () => T | Promise<T>>, opts?: { concurrency?: number }): NiwaStream<K, Awaited<T>>;
 /** The first branch to succeed, with its key; the others are cancelled. When every branch fails, the first error is thrown. */
 declare function race<K extends string, T>(name: string, branches: Record<K, () => T | Promise<T>>): Promise<{ key: K; value: Awaited<T> }>;
-/** Stages run one after another; each is given what the one before gave, awaited, and the call gives all of them. From two to four stages. */
-declare function pipeline<A, B>(stages: [() => A, (previous: Awaited<A>) => B]): Promise<[Awaited<A>, Awaited<B>]>;
-declare function pipeline<A, B, C>(stages: [() => A, (previous: Awaited<A>) => B, (previous: Awaited<B>) => C]): Promise<[Awaited<A>, Awaited<B>, Awaited<C>]>;
-declare function pipeline<A, B, C, D>(stages: [() => A, (previous: Awaited<A>) => B, (previous: Awaited<B>) => C, (previous: Awaited<C>) => D]): Promise<[Awaited<A>, Awaited<B>, Awaited<C>, Awaited<D>]>;
-/** Enter a phase the script declares in workflow({ phases }): the steps after it belong to it. In a branch of parallel or pipeline it changes that branch only; a branch starts in the phase of the one that made it. */
+/** Enter a phase the script declares in workflow({ phases }): the steps after it belong to it. In a branch of parallel it changes that branch only; a branch starts in the phase of the one that made it. */
 declare function phase(title: NiwaPhase): void;
 declare function log(text: string): void;
 /** The record a script with \`on\` is given, as a name or a name with a filter written as a literal. */
@@ -207,17 +204,16 @@ type NiwaDeclaration = { name?: string; description?: string; uses?: string[]; e
 interface NiwaWorkflow { readonly niwaWorkflow: true }
 /** The result a function of a script returns: what its \`output\` says, or nothing when it has none. */
 type NiwaResult<O extends import("zod").z.ZodType> = [O] extends [never] ? void : import("zod").z.output<O>;
-/** What the function of a script is given: the record for a script with \`on\`, else its parsed \`input\`, else nothing. */
-type NiwaInput<I extends import("zod").z.ZodObject, On> = [On] extends [undefined] ? ([I] extends [never] ? [] : [import("zod").z.output<I>]) : [NiwaTrigger];
+/** What the function of a script is given: (trigger, niwa) for on, else (input, niwa) (with input undefined when omitted). */
+type NiwaInput<I extends import("zod").z.ZodObject, On> = [On] extends [undefined] ? ([I] extends [never] ? [input: undefined, niwa: NiwaClient] : [input: import("zod").z.output<I>, niwa: NiwaClient]) : [trigger: NiwaTrigger, niwa: NiwaClient];
 /**
- * The script: \`export default workflow({ description, input, output, uses, on }, async (input) => { ... })\`.
- * The function is given \`input\` parsed (a script with no \`input\` is given nothing, a script with \`on\` is given the
- * record, typed by what \`on\` lists) and returns what \`output\` says (a script with no \`output\` returns nothing).
- * \`input\` is a \`z.object\`, and a script has an \`input\` or an \`on\`, not both.
+ * The script: \`export default workflow({ description, input, output, uses, on }, async (input, niwa) => { ... })\`.
+ * The function receives parsed \`input\` (or \`undefined\` when omitted, or the trigger record for \`on\`) and the explicit
+ * \`niwa\` client, and returns what \`output\` says (nothing when \`output\` is omitted).
  */
 declare function workflow<I extends import("zod").z.ZodObject = never, O extends import("zod").z.ZodType = never, On extends NiwaOn[] | undefined = undefined>(
   declaration: NiwaDeclaration & { input?: I; output?: O; on?: On },
-  run: (...input: NiwaInput<I, On>) => Promise<NiwaResult<O>>,
+  run: (...args: NiwaInput<I, On>) => Promise<NiwaResult<O>>,
 ): NiwaWorkflow;`;
 
 /** The prefix of the action that starts a session of a harness and asks it: what an `session({ harness })` goes to. */
@@ -257,7 +253,7 @@ function blocksTyping(names: readonly OptionsBlock[], own: OptionsBlock | undefi
  */
 function agentTyping(description: readonly ActionDescription[], callable: ReadonlySet<string>, blocks: ReadonlyMap<string, HarnessBlock>): string {
   const names = blockNames(blocks);
-  const common = `{ label?: string; visible?: string[]; tools?: "all" | "niwa-only" | { allow: readonly string[] }; mode?: "ask" | "auto" | "full"; cwd?: string; worktree?: NiwaWorktreeOption; stuckAfter?: NiwaDuration; box?: NiwaSessionBox; effects?: readonly NiwaRetryEffect[] }`;
+  const common = `{ key?: string; label?: string; visible?: string[]; tools?: "all" | "niwa-only" | { allow: readonly string[] }; mode?: "ask" | "auto" | "full"; cwd?: string; worktree?: NiwaWorktreeOption; stuckAfter?: NiwaDuration; box?: NiwaSessionBox; effects?: readonly NiwaRetryEffect[] }`;
   const hosted = description.filter((action) => harnessOfAction(action.name) !== undefined);
   const served = hosted.filter((action) => callable.has(action.name));
   const variants =
@@ -418,19 +414,26 @@ type NiwaRecordRef<D = unknown> = { readonly kind: "record"; readonly name: stri
 /** The data of the records of a referenced type. */
 type NiwaDataOf<R> = R extends { readonly schema: { readonly _zod: { readonly output: infer D } } } ? D : unknown;
 /** The first record of the type whose data holds every field of the filter, written after \`from\` or after the wait began: its data and its position. Without a timeout it waits for ever. */
-declare function wait<T extends keyof NiwaRecords>(type: T, opts?: { filter?: NiwaFilter<NiwaRecords[T]>; from?: number; label?: string; timeout?: undefined }): Promise<{ data: NiwaRecords[T]; at: number }>;
+declare function wait<T extends keyof NiwaRecords>(type: T, opts?: { filter?: NiwaFilter<NiwaRecords[T]>; from?: number; key?: string; label?: string; timeout?: undefined }): Promise<{ data: NiwaRecords[T]; at: number }>;
 /** The same, or { timedOut: true } at the end of the timeout: options that may hold a timeout give both. */
-declare function wait<T extends keyof NiwaRecords>(type: T, opts: { filter?: NiwaFilter<NiwaRecords[T]>; from?: number; label?: string; timeout?: NiwaDuration }): Promise<{ data: NiwaRecords[T]; at: number } | { timedOut: true }>;
+declare function wait<T extends keyof NiwaRecords>(type: T, opts: { filter?: NiwaFilter<NiwaRecords[T]>; from?: number; key?: string; label?: string; timeout?: NiwaDuration }): Promise<{ data: NiwaRecords[T]; at: number } | { timedOut: true }>;
 /** The first record of the referenced type whose data holds every field of the filter, written after \`from\` or after the wait began: its data, typed by the type, and its position. */
-declare function wait<R extends NiwaRecordRef<any>>(type: R, opts?: { filter?: NiwaFilter<NiwaDataOf<R>>; from?: number; label?: string; timeout?: undefined }): Promise<{ data: NiwaDataOf<R>; at: number }>;
+declare function wait<R extends NiwaRecordRef<any>>(type: R, opts?: { filter?: NiwaFilter<NiwaDataOf<R>>; from?: number; key?: string; label?: string; timeout?: undefined }): Promise<{ data: NiwaDataOf<R>; at: number }>;
 /** The same, or { timedOut: true } at the end of the timeout. */
-declare function wait<R extends NiwaRecordRef<any>>(type: R, opts: { filter?: NiwaFilter<NiwaDataOf<R>>; from?: number; label?: string; timeout?: NiwaDuration }): Promise<{ data: NiwaDataOf<R>; at: number } | { timedOut: true }>;
+declare function wait<R extends NiwaRecordRef<any>>(type: R, opts: { filter?: NiwaFilter<NiwaDataOf<R>>; from?: number; key?: string; label?: string; timeout?: NiwaDuration }): Promise<{ data: NiwaDataOf<R>; at: number } | { timedOut: true }>;
 /** A query of one referenced type and a filter on its data, as a plugin's query builder gives it (\`taskDone(task)\`). A wait looks at every stream: a query that names one is for a read. */
 type NiwaTypeQuery<R> = { readonly types: readonly [R]; readonly filter?: NiwaFilter<NiwaDataOf<R>>; readonly from?: number; readonly stream?: undefined };
 /** The first record that answers the query, written after \`from\` (the option, else the query's) or after the wait began: its data, typed by the type, and its position. */
-declare function wait<R extends NiwaRecordRef<any>>(query: NiwaTypeQuery<R>, opts?: { from?: number; label?: string; timeout?: undefined }): Promise<{ data: NiwaDataOf<R>; at: number }>;
+declare function wait<R extends NiwaRecordRef<any>>(query: NiwaTypeQuery<R>, opts?: { from?: number; key?: string; label?: string; timeout?: undefined }): Promise<{ data: NiwaDataOf<R>; at: number }>;
 /** The same, or { timedOut: true } at the end of the timeout. */
-declare function wait<R extends NiwaRecordRef<any>>(query: NiwaTypeQuery<R>, opts: { from?: number; label?: string; timeout?: NiwaDuration }): Promise<{ data: NiwaDataOf<R>; at: number } | { timedOut: true }>;
+declare function wait<R extends NiwaRecordRef<any>>(query: NiwaTypeQuery<R>, opts: { from?: number; key?: string; label?: string; timeout?: NiwaDuration }): Promise<{ data: NiwaDataOf<R>; at: number } | { timedOut: true }>;
+/** Keyed overloads: pass an explicit step key as the first argument. */
+declare function wait<T extends keyof NiwaRecords>(key: string, type: T, opts?: { filter?: NiwaFilter<NiwaRecords[T]>; from?: number; key?: string; label?: string; timeout?: undefined }): Promise<{ data: NiwaRecords[T]; at: number }>;
+declare function wait<T extends keyof NiwaRecords>(key: string, type: T, opts: { filter?: NiwaFilter<NiwaRecords[T]>; from?: number; key?: string; label?: string; timeout?: NiwaDuration }): Promise<{ data: NiwaRecords[T]; at: number } | { timedOut: true }>;
+declare function wait<R extends NiwaRecordRef<any>>(key: string, type: R, opts?: { filter?: NiwaFilter<NiwaDataOf<R>>; from?: number; key?: string; label?: string; timeout?: undefined }): Promise<{ data: NiwaDataOf<R>; at: number }>;
+declare function wait<R extends NiwaRecordRef<any>>(key: string, type: R, opts: { filter?: NiwaFilter<NiwaDataOf<R>>; from?: number; key?: string; label?: string; timeout?: NiwaDuration }): Promise<{ data: NiwaDataOf<R>; at: number } | { timedOut: true }>;
+declare function wait<R extends NiwaRecordRef<any>>(key: string, query: NiwaTypeQuery<R>, opts?: { from?: number; key?: string; label?: string; timeout?: undefined }): Promise<{ data: NiwaDataOf<R>; at: number }>;
+declare function wait<R extends NiwaRecordRef<any>>(key: string, query: NiwaTypeQuery<R>, opts: { from?: number; key?: string; label?: string; timeout?: NiwaDuration }): Promise<{ data: NiwaDataOf<R>; at: number } | { timedOut: true }>;
 /** One channel source for wait.any(key, sources, opts?). */
 type NiwaWaitAnySource =
   | { readonly kind: "timer"; readonly after?: NiwaDuration; readonly at?: number; readonly tag?: string }
@@ -472,7 +475,6 @@ type NiwaRecordOf<S> = S extends keyof NiwaRecords & string ? NiwaStoredRecord<S
 /** The records a read of a list of types answers with: typed when every type is known, else of data of unknown shape. */
 type NiwaTypesRecords<T extends readonly unknown[]> = NiwaKnownOnly<T> extends true ? NiwaRecordOf<T[number]> : NiwaStoredRecord<string, unknown>;
 declare const read: {
-  state(plugin: string, opts?: NiwaCallOptions): Promise<any>;
   /** The records of a referenced type whose data holds the filter, with their data typed by the type. */
   records<R extends NiwaRecordRef<any>>(type: R, query?: NiwaReadQuery & { filter?: NiwaFilter<NiwaDataOf<R>> }, opts?: NiwaCallOptions): Promise<NiwaRead<NiwaStoredRecord<string, NiwaDataOf<R>>>>;
   /**
@@ -619,8 +621,31 @@ export function scriptTyping(
     `interface NiwaActions {\n${byName.join("")}}`,
     "/** Call an action by name. */",
     'declare function call<Name extends keyof NiwaActions>(name: Name, input: NiwaActions[Name]["input"], opts?: NiwaCallOptions): Promise<NiwaActions[Name]["output"]>;',
-    `/** The actions as functions: niwa.task.create(input, { label }) is call("task.create", input, { label }). */`,
-    `declare const niwa: ${renderNode(root, "")};`,
+    `/** The actions as functions: niwa.task.create(input, { key }) is call("task.create", input, { key }), plus workflow helpers. */`,
+    `type NiwaActionTree = ${renderNode(root, "")};`,
+    `type NiwaClient = NiwaActionTree & {`,
+    `  readonly call: typeof call;`,
+    `  readonly ask: typeof ask;`,
+    `  readonly sessions: typeof sessions;`,
+    `  readonly requests: typeof requests;`,
+    `  readonly turns: typeof turns;`,
+    `  readonly wait: typeof wait;`,
+    `  readonly sleep: typeof sleep;`,
+    `  readonly continueAsNew: typeof continueAsNew;`,
+    `  readonly emit: typeof emit;`,
+    `  readonly read: typeof read;`,
+    `  readonly scope: typeof scope;`,
+    `  readonly parallel: typeof parallel;`,
+    `  readonly stream: typeof stream;`,
+    `  readonly race: typeof race;`,
+    `  readonly moveOnAfter: typeof moveOnAfter;`,
+    `  readonly failAfter: typeof failAfter;`,
+    `  readonly phase: typeof phase;`,
+    `  readonly log: typeof log;`,
+    `  readonly now: typeof now;`,
+    `  readonly random: typeof random;`,
+    `};`,
+    `declare const niwa: NiwaClient;`,
     "",
   ].join("\n");
   return { declarations, inputs };

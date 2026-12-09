@@ -18,7 +18,7 @@ import type { Host } from "@niwa-labs/testing";
 import { workflow, workflowCheck, workflowGuide, workflowResume, workflowStart } from "../src/index.ts";
 
 import { scriptChecker } from "../src/check.ts";
-import { hashScriptClosure } from "../src/lowering.ts";
+import { hashScriptClosure } from "../src/closure.ts";
 import { scriptTyping } from "../src/script-types.ts";
 
 const homes: Array<{ cleanup(): Promise<void> }> = [];
@@ -86,7 +86,7 @@ test("W2b: a call outside uses is an error with its place, and the script functi
   expect(report.note).toBe("described, the script was not run");
   expect(report.ok).toBe(false);
   expect(report.errors.map((error) => [error.file, error.line, error.column, error.code])).toEqual([
-    [file, 3, 14, "TS2339"],
+    [file, 3, 14, "TS2551"],
     [file, 4, 14, "TS2345"],
   ]);
   expect(existsSync(marker)).toBe(false);

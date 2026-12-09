@@ -43,6 +43,8 @@ export const PROTOCOL_PREFIX = "@niwa ";
 export interface AgentOptions {
   /** The harness the session runs in. */
   harness?: string;
+  /** Explicit short step key (preferred over `label`). */
+  key?: string;
   /** The key of the call, so reordering a list does not rerun the work. */
   label?: string;
   /** The actions (names or masks) the session sees besides the one that answers; within the run's grant. */
@@ -204,7 +206,6 @@ export const ScriptRequest = z.discriminatedUnion("op", [
   }),
   /** `emit()`: a record the script declares in `emits`, by its short name; the host writes it under `wf.<name>.`. */
   z.object({ op: z.literal("emit"), record: z.string().min(1), data: z.unknown() }),
-  z.object({ op: z.literal("read-state"), plugin: z.string().min(1) }),
   /** `read.records()`: the query, and the version each type named by reference holds, so the host refuses one it does not write. */
   z.object({ op: z.literal("read-records"), query: z.record(z.string(), z.unknown()), versions: z.record(z.string(), z.number().int().positive()).optional() }),
   z.object({ op: z.literal("now") }),

@@ -200,11 +200,11 @@ test("a change in one branch of a scope leaves the other branches taken, and wha
 
   await t.write(source("x1, changed"));
   const resumed = await t.resume(run);
-  expect(resumed.revision?.reused.map((one) => one.key).sort()).toEqual(["@s.y.niwa.rev.read#2", "@s.y.niwa.rev.read#3"]);
+  expect(resumed.revision?.reused.map((one) => one.key).sort()).toEqual(["@s.y.call-1", "@s.y.call-2"]);
   expect(Object.fromEntries((resumed.revision?.rerun ?? []).map((one) => [one.key, one.reason]))).toEqual({
-    "@s.x.ask#1": "changed",
-    "@s.x.niwa.rev.read#1": "after a change",
-    "niwa.rev.read#4": "after a change",
+    "@s.x.call-1": "changed",
+    "@s.x.call-2": "after a change",
+    "call-1": "after a change",
   });
   await t.ended(resumed.run);
   expect(t.calls.slice(before).sort()).toEqual(["agent:x1, changed", "read:after", "read:x2"]);

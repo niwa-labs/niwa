@@ -134,10 +134,11 @@ Scripts niwa starts by itself:
   the runs that live keep the grant they were born with.
 
 Time and the outside:
-- wait(type, { filter, from, timeout }) gives { data, at }: the first record of that type written after from (a
+- wait(key?, type, { filter, from, timeout }) gives { data, at }: the first record of that type written after from (a
   position an earlier wait or read gave) or after the wait began, whose data holds every field of the filter (a
-  field, or a dotted path), and its position; or { timedOut: true }. A wait from at misses nothing written after
-  the record. There is no waitAny.
+  field, or a dotted path), and its position; or { timedOut: true }. wait.any(key, sources) waits on multiple
+  heterogeneous sources (timer, event, message, request, child, turn) and returns the first winner cached under key.
+  continueAsNew(nextInput) resets a long-running loop onto a fresh successor run with an empty step cache.
 - A type is its name as text, or the type itself imported from the records entry of the plugin that declares it:
   import { TaskDone } from "@niwa-labs/tasks/records"; then wait(TaskDone, { filter: { task: task.id }, from }) and
   read.records(TaskDone, { filter, from, limit }) give data typed by its schema, and read.records({ types: [TaskDone,
@@ -150,23 +151,23 @@ Time and the outside:
   type and the filter of the end of one task. wait(taskDone(task.id), { from, timeout }) and
   read.records(taskDone(task.id)) take it as they take a type, and the check follows it to its type. The flow entry of a plugin gives helpers that wait
   as a step of the script: untilSessionEnded("end", { session, timeout }) from "@niwa-labs/history/flow".
-- sleep(ms | "5m") records its wake-up moment: a replay does not sleep from the start.
-- ask.choice(text, options, opts), ask.multi, ask.confirm(text, opts), ask.text(text, opts) and ask.form(text, zodObject, opts) ask the owner and give a typed value (the id picked, the ids, a boolean, a string, what the schema parses); opts is { timeout, label }. A cancel or no answer in time throws an error named AskCancelled or AskExpired, which the script may catch (it is never a false answer); uncaught, the run waits for a revision or a cancel, since a retry would get the same error.
+- sleep(key?, ms | "5m") records its wake-up moment: a replay does not sleep from the start.
+- ask.choice(text, options, opts), ask.confirm(text, opts), and ask.text(text, opts) ask the owner and give a typed value (the id picked, a boolean, a string); opts is { timeout, key, label }. For composable non-blocking questions, use requests.create(question, opts), requests.wait(id, opts), requests.cancel(id, opts), or wait.any({ kind: "request", id }). A cancel or no answer in time throws AskCancelled or AskExpired, which the script may catch; uncaught, the run waits for a revision or a cancel.
 - const Blocked = record("blocked", z.object({ pr: z.number() })) declares a record; workflow({ name, emits: [Blocked] }) lists it,
   and emit(Blocked, { pr }) writes wf.<name>.blocked, the data held to the schema (a script emits nothing it does not list);
-  wait(type) and read.records({ types }) give data typed by the type; read.state(plugin), read.records(query), now() and random()
+  wait(type) and read.records({ types }) give data typed by the type; read.records(query), now() and random()
   are recorded reads. read.records({ from, types, filter, stream, limit, tail }) gives { records, next }: types are exact
   names or families written prefix.*, and next is the position to read or wait on from.
-- What the script does is held to the grant of the run: wait, read.state and read.records need niwa.records.read,
-  a call needs its action. ask, emit (emit:wf.*, which every run has), sleep, now and random need nothing in
+- What the script does is held to the grant of the run: wait and read.records need niwa.records.read,
+  a call needs its action. ask, requests, emit (emit:wf.*, which every run has), sleep, now and random need nothing in
   uses.
 
 Steps and replay:
-- Every call is a step under its label, or under its place among the calls of its branch. Give a label to any
-  call that must keep its result when the script is reordered. A finished step is never repeated.
-- parallel([() => ...]) or parallel({ a: () => ..., b: () => ... }, { concurrency }) and pipeline([() => ..., (previous) => ...])
-  (two to four stages, each given the value before it, typed) group calls; phase(title) says where the script is (below);
+- Pass explicit short step keys ({ key } or { label }, or first-arg key on wait.any/sleep/wait) for every durable step;
+  duplicate keys within a branch/run fail clearly. A finished step is never repeated.
+- parallel([() => ...]) or parallel({ a: () => ..., b: () => ... }, { concurrency }) group calls; phase(title) says where the script is (below);
   log(text) writes a line to the log of the run.
+- Handler receives (input, niwa) (or (trigger, niwa) for on-triggered scripts): niwa exposes both action namespaces (niwa.git.worktree.list) and workflow helpers (niwa.ask, niwa.sessions.open, niwa.requests, niwa.wait.any, niwa.sleep, niwa.continueAsNew).
 
 Scopes:
 - scope(name, { concurrency, onExit, deadline, onDeadline, shield }, async (s) => { s.start(key, fn); await s.next(); }) is a

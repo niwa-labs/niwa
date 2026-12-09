@@ -14,31 +14,28 @@ import type { ScriptApi } from "@niwa-labs/script";
 // `z` and the rest are declared for you and need no import.
 declare const workflow: ScriptApi["workflow"];
 declare const z: ScriptApi["z"];
-declare const ask: ScriptApi["ask"];
-declare function parallel<T>(thunks: Array<() => Promise<T>>): Promise<T[]>;
-declare function phase(name: string): void;
 
 // The script declares what it takes (`input`) and what it returns (`output`) as zod schemas: the
 // host holds the arguments of a start to `input` before a run exists, and the result to `output`
-// when the run ends. The function is given `input`, parsed, and its return is checked by the type
-// checker against `output`.
+// when the run ends. The function receives parsed `input` and the explicit `niwa` client, and its
+// return is checked by the type checker against `output`.
 export default workflow(
   {
     name: "research-and-merge",
     description: "Study several repositories in parallel and merge the findings.",
     input: z.object({ repos: z.array(z.string()) }),
     output: z.string(),
-    // The plan of the script: phase(title) enters one, and a run shows which are done, current and ahead.
+    // The plan of the script: niwa.phase(title) enters one, and a run shows which are done, current and ahead.
     phases: [{ title: "Study" }, { title: "Merge", detail: "one report from all of them" }],
   },
-  async ({ repos }) => {
-    phase("Study");
-    const studied = await parallel(
+  async ({ repos }, niwa) => {
+    niwa.phase("Study");
+    const studied = await niwa.parallel(
       repos.map((repo) => () =>
-        ask(
+        niwa.ask(
           {
             harness: "mcode-work",
-            label: `study:${repo}`, // an explicit key, so reordering the list does not rerun work
+            key: `study:${repo}`, // explicit step key so reordering does not rerun work
           },
           `Study how ${repo} is built. Answer with a short report.`,
         ),
@@ -46,8 +43,11 @@ export default workflow(
     );
     const reports = studied.map((one) => one.answer);
 
-    phase("Merge");
-    const merged = await ask({ harness: "claude-personal" }, `Merge these reports into one:\n${JSON.stringify(reports)}`);
+    niwa.phase("Merge");
+    const merged = await niwa.ask(
+      { harness: "claude-personal", key: "merge" },
+      `Merge these reports into one:\n${JSON.stringify(reports)}`,
+    );
     return merged.answer;
   },
 );

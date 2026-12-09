@@ -131,7 +131,7 @@ test("the check types an agent call with a worktree as one that answers an objec
 }, 60_000);
 
 test("the globals of the check and the types of the script package are one language where they name the same function", async () => {
-  const same = ["scope", "moveOnAfter", "failAfter", "parallel", "stream", "race", "pipeline", "sleep", "now", "random", "record", "emit", "log"];
+  const same = ["scope", "moveOnAfter", "failAfter", "parallel", "stream", "race", "continueAsNew", "sleep", "now", "random", "record", "emit", "log"];
   const found = await refusedLines(
     [
       // Each pair is one type, not types that take each other: a parameter that is looser on one side is a drift.

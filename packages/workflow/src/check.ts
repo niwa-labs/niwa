@@ -123,11 +123,48 @@ function nameOf(ts: typeof Ts, source: Ts.SourceFile): string | undefined {
   return text !== undefined && (ts.isStringLiteral(text) || ts.isNoSubstitutionTemplateLiteral(text)) ? text.text : undefined;
 }
 
-/** The calls of a function of the language in the script, by its name: `emit(...)`, `wait(...)`. */
+/** The calls of a function of the language in the script, by its name: `emit(...)`, `niwa.emit(...)`, `wait(...)`, `niwa.wait(...)`. */
 function callsOf(ts: typeof Ts, source: Ts.SourceFile, name: string): Ts.CallExpression[] {
   const found: Ts.CallExpression[] = [];
   const visit = (node: Ts.Node): void => {
-    if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === name) found.push(node);
+    if (ts.isCallExpression(node)) {
+      if (ts.isIdentifier(node.expression) && node.expression.text === name) {
+        found.push(node);
+      } else if (
+        ts.isPropertyAccessExpression(node.expression) &&
+        ts.isIdentifier(node.expression.expression) &&
+        node.expression.expression.text === "niwa" &&
+        node.expression.name.text === name
+      ) {
+        found.push(node);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return found;
+}
+
+/** The calls of `sessions.open(...)` or `niwa.sessions.open(...)`. */
+function sessionsOpenCallsOf(ts: typeof Ts, source: Ts.SourceFile): Ts.CallExpression[] {
+  const found: Ts.CallExpression[] = [];
+  const visit = (node: Ts.Node): void => {
+    if (
+      ts.isCallExpression(node) &&
+      ts.isPropertyAccessExpression(node.expression) &&
+      node.expression.name.text === "open"
+    ) {
+      const target = node.expression.expression;
+      if (
+        (ts.isIdentifier(target) && target.text === "sessions") ||
+        (ts.isPropertyAccessExpression(target) &&
+          ts.isIdentifier(target.expression) &&
+          target.expression.text === "niwa" &&
+          target.name.text === "sessions")
+      ) {
+        found.push(node);
+      }
+    }
     ts.forEachChild(node, visit);
   };
   visit(source);
@@ -282,7 +319,7 @@ function harnessUses(ts: typeof Ts, program: Ts.Program, source: ScriptSource, h
   if (parsed === undefined || harnesses.hosted.size === 0) return found;
   const checker = program.getTypeChecker();
   const uncovered = [...harnesses.hosted].filter((name) => !harnesses.allowed.has(name));
-  for (const call of [...callsOf(ts, parsed, "ask"), ...callsOf(ts, parsed, "session")]) {
+  for (const call of [...callsOf(ts, parsed, "ask"), ...callsOf(ts, parsed, "session"), ...sessionsOpenCallsOf(ts, parsed)]) {
     const options = call.arguments[0] === undefined ? undefined : bare(ts, call.arguments[0]);
     if (options === undefined) continue;
     const written = ts.isObjectLiteralExpression(options)
