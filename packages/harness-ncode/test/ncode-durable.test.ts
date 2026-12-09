@@ -268,24 +268,159 @@ test("Ncode lists a database-only session by its stored native identity", async 
   expect((await Array.fromAsync(reader.list())).map((item) => item.id.native)).toEqual([native]);
 });
 
-test("a matching Ncode fold checkpoint supplies the compacted view and later appends", async () => {
+const compactionStart = (native: string, compactionId: string, baseGeneration = 0, coveredUpToSeq = 1): Entry => ({
+  id: `${native}|compaction|${compactionId}|start`,
+  kind: "history.v2.compaction.start",
+  payload: { kind: "history.v2.compaction.start", sessionId: native, compactionId, baseGeneration, coveredUpToSeq },
+});
+const compactionSummary = (native: string, compactionId: string, text: string): Entry => ({
+  id: `${native}|compaction|${compactionId}|summary`,
+  kind: "history.v2.compaction.summary",
+  payload: { kind: "history.v2.compaction.summary", sessionId: native, compactionId, text },
+});
+const compactionReplace = (native: string, compactionId: string, inserted: object[], generation = 1): Entry => ({
+  id: `${native}|compaction|${compactionId}|replace`,
+  kind: "history.v2.compaction.replace",
+  payload: { kind: "history.v2.compaction.replace", sessionId: native, compactionId, inserted, generation },
+});
+const compactionEnd = (native: string, compactionId: string, outcome: string): Entry => ({
+  id: `${native}|compaction|${compactionId}|end`,
+  kind: "history.v2.compaction.end",
+  payload: { kind: "history.v2.compaction.end", sessionId: native, compactionId, outcome },
+});
+
+test("Ncode replays history.v2.compaction.* natively, preserves pre-compaction turns even with fold-cache, and keeps logical offload addressing", async () => {
   const native = "mvs_compacted";
   const storage = join(home, "durable-history");
   const directory = join(storage, "sessions", native);
   const cache = join(storage, "fold-cache");
   mkdirSync(directory, { recursive: true });
   mkdirSync(cache);
-  const anchor = native + "|compact";
-  putBatch([full(native, "seed", [envelope("old", user("superseded"))])]);
-  putBatch([{ id: anchor, kind: "history.v2.compaction.replace", payload: { sessionId: native } }]);
+
+  const summaryEnvelope = envelope("summary-1", { role: "compactionSummary", summary: "first summary", timestamp: 4000 });
+  const sysEnvelope = envelope("sys-1", { role: "system", content: "" });
+  const abortedEnvelope = envelope("aborted-summary", { role: "compactionSummary", summary: "should not appear", timestamp: 5000 });
+  const preTool = envelope("pre-result", { ...toolResult("call-pre", "original pre"), content: "original pre" });
+  const postTool = envelope("post-result", { ...toolResult("call-post", "original post"), content: "original post" });
+
+  // logicalSeq map:
+  // 1: full(seed) [u1]
+  // 2: append [preTool]
+  // 3: compaction.start (ctx_1)
+  // 4: compaction.summary (ctx_1)
+  // 5: compaction.replace (ctx_1) [summaryEnvelope, sysEnvelope]
+  // 6: compaction.end (ctx_1, committed)
+  // 7: compaction.start (ctx_2)
+  // 8: compaction.replace (ctx_2) [abortedEnvelope]
+  // 9: compaction.end (ctx_2, aborted)
+  // 10: append [postTool, reply]
+  // 11: offload targeting seq=2 (pre-compaction)
+  // 12: offload targeting seq=10 (post-compaction)
+  const endEntry = compactionEnd(native, "ctx_1", "committed");
+  putBatch([full(native, "seed", [envelope("old", user("before compaction"))])]);
+  putBatch([append(native, [preTool])]);
+  putBatch([
+    compactionStart(native, "ctx_1", 0, 2),
+    compactionSummary(native, "ctx_1", "first summary"),
+    compactionReplace(native, "ctx_1", [summaryEnvelope, sysEnvelope], 1),
+    endEntry,
+  ]);
+  putBatch([
+    compactionStart(native, "ctx_2", 1, 6),
+    compactionReplace(native, "ctx_2", [abortedEnvelope], 2),
+    compactionEnd(native, "ctx_2", "aborted"),
+  ]);
+  putBatch([append(native, [postTool, envelope("reply", assistant("after compaction"))])]);
+  putBatch([
+    offload(native, { seq: 2, blockIdx: 0, replacement: "offloaded pre" }),
+    offload(native, { seq: 10, blockIdx: 0, replacement: "offloaded post" }),
+  ]);
+  db.run("vacuum into ?", [join(directory, "sessions.g1.db")]);
+
+  const reader = new NcodeReading({ harness: harnessId("ncode-test"), home });
+  const target = sessionId(harnessId("ncode-test"), native);
+
+  const checkFullHistory = async () => {
+    const records = await Array.fromAsync(reader.read(target));
+    expect(records.map((r) => (r.kind === "unknown" && r.metadata ? "metadata" : r.kind))).toEqual([
+      "user",
+      "tool-result",
+      "compaction",
+      "metadata",
+      "tool-result",
+      "assistant",
+    ]);
+    expect(records[0]).toMatchObject({ kind: "user", text: "before compaction" });
+    expect(records[1]).toMatchObject({ kind: "tool-result", output: "offloaded pre" });
+    expect(records[2]).toMatchObject({ kind: "compaction", summary: "first summary" });
+    expect(records[4]).toMatchObject({ kind: "tool-result", output: "offloaded post" });
+    expect(records[5]).toMatchObject({ kind: "assistant", text: "after compaction" });
+    // read(id, from), raw(id, locator), coverage(id, from) all work across the compaction boundary.
+    expect(texts(await Array.fromAsync(reader.read(target, records[0]!.locator)))).toEqual([
+      "tool-result",
+      "compaction",
+      "unknown",
+      "tool-result",
+      "after compaction",
+    ]);
+    expect(texts(await Array.fromAsync(reader.read(target, records[2]!.locator)))).toEqual([
+      "unknown",
+      "tool-result",
+      "after compaction",
+    ]);
+    expect(await reader.raw(target, records[2]!.locator)).toMatchObject({ message_id: "summary-1" });
+    expect(await reader.coverage(target, records[2]!.locator)).toEqual({ status: "not-scanned" });
+    expect(await reader.coverage(target, records[5]!.locator)).toEqual({ status: "empty" });
+  };
+
+  // Without fold-cache: full chronological history works natively.
+  await checkFullHistory();
+
+  // With a matching compacted fold-cache (generation: 1): still replays full history instead of truncating.
+  const checkpoint = {
+    schema: 1,
+    sessionId: native,
+    backendDirectory: directory,
+    backendGeneration: 1,
+    backendSeq: 6,
+    fold: {
+      headSeq: 6,
+      generation: 1,
+      segmentCounts: [2],
+      segmentSeqs: [5],
+      lastEntryId: endEntry.id,
+      envelopes: [summaryEnvelope, sysEnvelope],
+    },
+  };
+  writeFileSync(join(cache, native + ".json"), JSON.stringify(checkpoint));
+  await checkFullHistory();
+
+  // Even if generation is omitted from fold-cache, the DB compaction entry still prevents truncation.
+  writeFileSync(
+    join(cache, native + ".json"),
+    JSON.stringify({ ...checkpoint, fold: { ...checkpoint.fold, generation: undefined } }),
+  );
+  await checkFullHistory();
+});
+
+test("mismatched fold checkpoints fall back to DB replay and fail only when the DB itself cannot materialize", async () => {
+  const native = "mvs_bad_checkpoint";
+  const storage = join(home, "durable-history");
+  const directory = join(storage, "sessions", native);
+  const cache = join(storage, "fold-cache");
+  mkdirSync(directory, { recursive: true });
+  mkdirSync(cache);
+  const anchor = native + "|future";
+  putBatch([full(native, "seed", [envelope("old", user("seed"))])]);
+  putBatch([{ id: anchor, kind: "history.v3.unknown", payload: { sessionId: native } }]);
   putBatch([append(native, [envelope("reply", assistant("next"))])]);
   db.run("vacuum into ?", [join(directory, "sessions.g1.db")]);
   const reader = new NcodeReading({ harness: harnessId("ncode-test"), home });
   const target = sessionId(harnessId("ncode-test"), native);
   const checkpoint = {
     schema: 1, sessionId: native, backendDirectory: directory, backendGeneration: 1, backendSeq: 2,
-    fold: { headSeq: 2, generation: 1, segmentCounts: [1], segmentSeqs: [2], lastEntryId: anchor,
-      envelopes: [envelope("summary", user("current summary"))] },
+    fold: { headSeq: 2, segmentCounts: [1], segmentSeqs: [2], lastEntryId: anchor,
+      envelopes: [envelope("summary", user("checkpoint view"))] },
   };
   const path = join(cache, native + ".json");
   for (const fields of [{ sessionId: "foreign" }, { backendGeneration: 2 }, { backendDirectory: storage },
@@ -296,9 +431,7 @@ test("a matching Ncode fold checkpoint supplies the compacted view and later app
   }
   writeFileSync(path, JSON.stringify(checkpoint));
   const records = await Array.fromAsync(reader.read(target));
-  expect(texts(records)).toEqual(["current summary", "next"]);
-  expect(texts(await Array.fromAsync(reader.read(target, records[0]!.locator)))).toEqual(["next"]);
-  expect(await reader.raw(target, records[0]!.locator)).toMatchObject({ message_id: "summary" });
+  expect(texts(records)).toEqual(["checkpoint view", "next"]);
 });
 
 test("Ncode refuses a foreign envelope or symlink in the per-session store", async () => {

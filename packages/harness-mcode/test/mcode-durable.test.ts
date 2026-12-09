@@ -653,3 +653,41 @@ test("cleanly closed WAL-mode shared durable database reads without -wal/-shm si
   expect(await sharedReader.raw(sharedId, records[0]!.locator)).toMatchObject({ message_id: "m1" });
   expect(readdirSync(storage)).toEqual(["sessions.g1.db"]);
 });
+
+test("durable compaction entries keep pre-compaction turns and insert committed compaction summaries", async () => {
+  sessionDir("mvs_comp", "");
+  putBatch([
+    full("mvs_comp", "seed", [envelope("m1", user("before"))]),
+    {
+      id: "mvs_comp|compaction|ctx_1|start",
+      kind: "history.v2.compaction.start",
+      payload: { kind: "history.v2.compaction.start", sessionId: "mvs_comp", compactionId: "ctx_1" },
+    },
+    {
+      id: "mvs_comp|compaction|ctx_1|summary",
+      kind: "history.v2.compaction.summary",
+      payload: { kind: "history.v2.compaction.summary", sessionId: "mvs_comp", compactionId: "ctx_1", text: "condensed" },
+    },
+    {
+      id: "mvs_comp|compaction|ctx_1|replace",
+      kind: "history.v2.compaction.replace",
+      payload: {
+        kind: "history.v2.compaction.replace",
+        sessionId: "mvs_comp",
+        compactionId: "ctx_1",
+        inserted: [envelope("c1", { role: "compactionSummary", summary: "condensed", timestamp: 2500 })],
+      },
+    },
+    {
+      id: "mvs_comp|compaction|ctx_1|end",
+      kind: "history.v2.compaction.end",
+      payload: { kind: "history.v2.compaction.end", sessionId: "mvs_comp", compactionId: "ctx_1", outcome: "committed" },
+    },
+    append("mvs_comp", [envelope("m2", assistant("after"))]),
+  ]);
+  const records = await all("mvs_comp");
+  expect(records.map((r) => r.kind)).toEqual(["user", "compaction", "assistant"]);
+  expect(records[0]).toMatchObject({ kind: "user", text: "before" });
+  expect(records[1]).toMatchObject({ kind: "compaction", summary: "condensed" });
+  expect(records[2]).toMatchObject({ kind: "assistant", text: "after" });
+});

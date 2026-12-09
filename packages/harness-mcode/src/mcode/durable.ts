@@ -39,6 +39,10 @@ const CODEC_GZIP = 2;
 const FULL = "history.v1.full";
 const APPEND = "history.v1.append";
 const OFFLOAD = "history.v2.offload";
+const COMPACTION_START = "history.v2.compaction.start";
+const COMPACTION_SUMMARY = "history.v2.compaction.summary";
+const COMPACTION_REPLACE = "history.v2.compaction.replace";
+const COMPACTION_END = "history.v2.compaction.end";
 
 export const DURABLE_DIR = "durable-history";
 export const DURABLE_NAME = "sessions.g1.db";
@@ -272,16 +276,56 @@ const offloadSchema = z.object({
   replacement: z.string().regex(/\S/u).optional(),
 });
 
+const compactionMetaSchema = z.object({
+  compactionId: z.string().min(1),
+});
+
+const compactionReplaceSchema = z.object({
+  compactionId: z.string().min(1),
+  inserted: z.array(z.unknown()),
+});
+
+const compactionEndSchema = z.object({
+  compactionId: z.string().min(1),
+  outcome: z.string().min(1),
+});
+
 interface LocatedOffload {
   readonly kind: typeof OFFLOAD;
   readonly event: z.output<typeof offloadSchema>;
 }
 
+interface LocatedCompactionMeta {
+  readonly kind: typeof COMPACTION_START | typeof COMPACTION_SUMMARY;
+  readonly compactionId: string;
+}
+
+interface LocatedCompactionReplace {
+  readonly seq: number;
+  readonly ordinal: number;
+  readonly kind: typeof COMPACTION_REPLACE;
+  readonly compactionId: string;
+  readonly inserted: unknown[];
+}
+
+interface LocatedCompactionEnd {
+  readonly kind: typeof COMPACTION_END;
+  readonly compactionId: string;
+  readonly outcome: string;
+}
+
+type HistoryEntry =
+  | Located
+  | LocatedOffload
+  | LocatedCompactionMeta
+  | LocatedCompactionReplace
+  | LocatedCompactionEnd;
+
 /**
  * The history entries of a session in the order they were written, one batch decoded at a time
  * and only as far as the caller goes. Runs in one read transaction: a snapshot.
  */
-function* entriesOf(db: Database, native: string, sessionFile = false, afterSeq = -1): Generator<Located | LocatedOffload> {
+function* entriesOf(db: Database, native: string, sessionFile = false, afterSeq = -1): Generator<HistoryEntry> {
   const [low, high] = rangeOf(native);
   const rows = db
     .query(
@@ -321,6 +365,33 @@ function* entriesOf(db: Database, native: string, sessionFile = false, afterSeq 
       const parsed = offloadSchema.safeParse(body);
       if (!parsed.success) throw new Error("ncode: invalid history.v2.offload payload");
       yield { kind, event: parsed.data };
+    } else if (kind === COMPACTION_START || kind === COMPACTION_SUMMARY) {
+      const parsed = compactionMetaSchema.safeParse(body);
+      if (!parsed.success) {
+        if (sessionFile) throw new Error(`ncode: invalid ${kind} payload`);
+        continue;
+      }
+      yield { kind, compactionId: parsed.data.compactionId };
+    } else if (kind === COMPACTION_REPLACE) {
+      const parsed = compactionReplaceSchema.safeParse(body);
+      if (!parsed.success) {
+        if (sessionFile) throw new Error("ncode: invalid history.v2.compaction.replace payload");
+        continue;
+      }
+      yield {
+        seq: row.seq,
+        ordinal: row.ordinal,
+        kind: COMPACTION_REPLACE,
+        compactionId: parsed.data.compactionId,
+        inserted: parsed.data.inserted,
+      };
+    } else if (kind === COMPACTION_END) {
+      const parsed = compactionEndSchema.safeParse(body);
+      if (!parsed.success) {
+        if (sessionFile) throw new Error("ncode: invalid history.v2.compaction.end payload");
+        continue;
+      }
+      yield { kind: COMPACTION_END, compactionId: parsed.data.compactionId, outcome: parsed.data.outcome };
     } else if (sessionFile && kind === "history.v2.tombstone") {
       yield { seq: row.seq, ordinal: row.ordinal, kind: FULL, envelopes: [] };
     } else if (sessionFile && kind === "history.v2.replace" && Array.isArray(envelopes)) {
@@ -342,6 +413,7 @@ const checkpointSchema = z.object({
   backendSeq: z.int().nonnegative(),
   fold: z.object({
     headSeq: z.int().nonnegative(),
+    generation: z.int().nonnegative().optional(),
     lastEntryId: z.string(),
     segmentCounts: z.array(z.int().nonnegative()),
     segmentSeqs: z.array(z.int().nonnegative()),
@@ -362,12 +434,23 @@ function checkpointOf(db: Database, path: string, native: string): z.output<type
     if (!parsed.success) return undefined;
     const { sessionId, backendDirectory, backendGeneration, backendSeq, fold } = parsed.data;
     if (sessionId !== native || backendDirectory !== carrier || basename(path) !== `sessions.g${backendGeneration}.db`) return undefined;
+    // A compacted fold-cache holds only the post-compaction model window; replay the DB instead so
+    // the full chronological transcript (including pre-compaction turns and every compaction) stays intact.
+    if ((fold.generation ?? 0) > 0) return undefined;
     if (fold.segmentCounts.length !== fold.segmentSeqs.length ||
       fold.segmentCounts.reduce((sum, count) => sum + count, 0) !== fold.envelopes.length ||
       new Set(fold.segmentSeqs).size !== fold.segmentSeqs.length ||
       fold.segmentSeqs.some((seq) => seq > fold.headSeq) ||
       !fold.lastEntryId.startsWith(native + "|")) return undefined;
     if (db.query("select 1 from entries where seq >= ? limit 1").get(backendSeq) === null) return undefined;
+    const [compLow, compHigh] = [`${native}|compaction|`, `${native}|compaction}`];
+    if (
+      db
+        .query("select 1 from entries where entry_id >= ? and entry_id < ? and seq <= ? limit 1")
+        .get(compLow, compHigh, backendSeq) !== null
+    ) {
+      return undefined;
+    }
     const [low, high] = rangeOf(native);
     const anchor = db.query(
       "select entry_id from entries where entry_id >= ? and entry_id < ? and seq <= ? order by seq desc, ordinal desc limit 1",
@@ -390,6 +473,7 @@ interface Segment {
 function activeSegments(db: Database, path: string, native: string, sessionFile: boolean): Iterable<Segment> {
   const checkpoint = sessionFile ? checkpointOf(db, path, native) : undefined;
   const segments = new Map<number, Segment>();
+  const pendingCompactions = new Map<string, number>();
   let logicalSeq = 0;
   if (checkpoint !== undefined) {
     const { backendSeq, fold } = checkpoint;
@@ -404,13 +488,45 @@ function activeSegments(db: Database, path: string, native: string, sessionFile:
   }
   for (const entry of entriesOf(db, native, sessionFile, checkpoint?.backendSeq)) {
     logicalSeq++;
-    if (entry.kind === OFFLOAD) {
-      applyOffload(segments, entry.event);
-      continue;
+    switch (entry.kind) {
+      case OFFLOAD:
+        applyOffload(segments, entry.event);
+        break;
+      case COMPACTION_START:
+      case COMPACTION_SUMMARY:
+        break;
+      case COMPACTION_REPLACE: {
+        const previous = pendingCompactions.get(entry.compactionId);
+        if (previous !== undefined) segments.delete(previous);
+        pendingCompactions.set(entry.compactionId, logicalSeq);
+        segments.set(logicalSeq, {
+          seq: entry.seq,
+          ordinal: entry.ordinal,
+          indexOffset: 0,
+          envelopes: [...entry.inserted],
+        });
+        break;
+      }
+      case COMPACTION_END: {
+        const staged = pendingCompactions.get(entry.compactionId);
+        if (staged !== undefined) {
+          pendingCompactions.delete(entry.compactionId);
+          if (entry.outcome !== "committed") segments.delete(staged);
+        }
+        break;
+      }
+      case FULL:
+        segments.clear();
+        pendingCompactions.clear();
+        segments.set(logicalSeq, { seq: entry.seq, ordinal: entry.ordinal, indexOffset: 0, envelopes: [...entry.envelopes] });
+        break;
+      case APPEND:
+        segments.set(logicalSeq, { seq: entry.seq, ordinal: entry.ordinal, indexOffset: 0, envelopes: [...entry.envelopes] });
+        break;
     }
-    if (entry.kind === FULL) segments.clear();
-    segments.set(logicalSeq, { seq: entry.seq, ordinal: entry.ordinal, indexOffset: 0, envelopes: entry.envelopes });
   }
+  // Drop any compaction whose replace was written without a committed end marker.
+  for (const staged of pendingCompactions.values()) segments.delete(staged);
   return segments.values();
 }
 
@@ -483,7 +599,7 @@ export function durableFirst<T>(
     try {
       db.run("begin");
       for (const entry of entriesOf(db, native)) {
-        if (entry.kind === OFFLOAD) continue;
+        if (entry.kind !== FULL && entry.kind !== APPEND) continue;
         for (const [index, raw] of entry.envelopes.entries()) {
           const taken = pick({
             seq: entry.seq,
