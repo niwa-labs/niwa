@@ -203,8 +203,8 @@ test("a session given niwa's server is started with the extension that registers
   expect(args[at + 1]!.endsWith("/src/mcp/extension.ts")).toBe(true);
   expect(args.slice(args.indexOf("--no-builtin-tools"))).toEqual(expect.arrayContaining(["--no-builtin-tools", "--tools", "mcp__niwa__*"]));
   expect(args).not.toContain("--no-mcp");
-  // The servers reach the extension through the environment, as the server spec says them.
-  expect(decodeServers(spawn!.servers!)).toEqual([NIWA]);
+  // The servers reach the extension through the environment, with `--catalog direct` for niwa.
+  expect(decodeServers(spawn!.servers!)).toEqual([{ ...NIWA, args: [...NIWA.args, "--catalog", "direct"] }]);
 });
 
 test("a session given no server is not given the extension, nor the servers", async () => {
@@ -224,7 +224,7 @@ test("a session resumed from its file is given the extension and the servers aga
   expect(spawn!.args).toContain("--session");
   expect(spawn!.args).toContain("--extension");
   expect(spawn!.args).toEqual(expect.arrayContaining(["--tools", "read,mcp__niwa__*"]));
-  expect(decodeServers(spawn!.servers!)).toEqual([NIWA]);
+  expect(decodeServers(spawn!.servers!)).toEqual([{ ...NIWA, args: [...NIWA.args, "--catalog", "direct"] }]);
 });
 
 test("a process that is held cannot be given servers by a resume: they are fixed when it starts", async () => {

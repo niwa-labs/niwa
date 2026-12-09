@@ -60,7 +60,7 @@ async function connectPair() {
     }
     throw new HostError("plain error", "Error");
   });
-  const mcp = createMcpServer({ home: "/fake", connect: host.connect });
+  const mcp = createMcpServer({ home: "/fake", connect: host.connect, catalog: "direct" });
   const client = new Client({ name: "test", version: "0.1.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([mcp.connect(serverTransport), client.connect(clientTransport)]);

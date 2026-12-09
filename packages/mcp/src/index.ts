@@ -2,7 +2,7 @@
  * index.ts — the MCP server: a thin client of the core.
  *
  * It keeps no hardcoded list of actions: tools are built from `describe()`, cached in memory across
- * calls, and refreshed on `tools/list`, watched catalog changes, and cache misses.
+ * calls, and refreshed on `initialize`, `tools/list`, watched catalog changes, and cache misses.
  * The caller is the MCP session: one core client per session, opened with the session's id and
  * closed when the session ends. A tool argument that names somebody else is only an argument.
  */
@@ -14,7 +14,10 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
   CallToolRequestSchema,
+  InitializeRequestSchema,
+  LATEST_PROTOCOL_VERSION,
   ListToolsRequestSchema,
+  SUPPORTED_PROTOCOL_VERSIONS,
   type CallToolResult,
 } from "@modelcontextprotocol/sdk/types.js";
 import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
@@ -22,33 +25,81 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { z } from "zod";
 
 import { actionName, JsonSchemaValue, recordTypeName, seq } from "@niwa-labs/core";
-import type { ActionName, Description, JsonSchema } from "@niwa-labs/core";
+import type { ActionDescription, Description, JsonSchema, PluginDescription } from "@niwa-labs/core";
 import { HostError, RECORDS_READ_ACTION, RecordsOutput, withWorkingDirectory } from "@niwa-labs/client";
 import type { TokenSource } from "@niwa-labs/client";
 import { bind, type Binding, type Connector, type SessionId } from "./bind.ts";
+import {
+  TOOL_CALL,
+  TOOL_SEARCH,
+  ToolCallInput,
+  ToolSearchInput,
+  buildToolCallTool,
+  buildToolSearchTool,
+  searchCatalog,
+  visibleDomainPlugins,
+} from "./search.ts";
 import {
   OPEN_QUESTIONS,
   SUBMIT_ANSWER,
   TASK_ASSIGNED,
   TASK_FINISH,
   WRAPPED_INPUT,
+  catalogEntriesOf,
   catalogOf,
   withAssignedTasks,
   withOpenQuestions,
 } from "./tools.ts";
-import type { AssignedTask, Catalog, OpenQuestion, Tool } from "./tools.ts";
+import type { AssignedTask, Catalog, CatalogEntry, OpenQuestion, Tool } from "./tools.ts";
 
 export { catalogOf } from "./tools.ts";
 export type { Catalog, Tool } from "./tools.ts";
+export { TOOL_CALL, TOOL_SEARCH } from "./search.ts";
+export type { ToolSearchItem, ToolSearchResult } from "./search.ts";
+
+/** How the MCP server exposes actions in `tools/list`. */
+export type McpCatalogMode = "auto" | "search" | "direct";
+
+/** Maximum direct public actions in an explicitly narrowed `visible` list before `auto` switches to `search`. */
+export const DIRECT_CATALOG_THRESHOLD = 20;
+
+const SERVER_INFO = { name: "niwa", version: "0.1.0" } as const;
+const SERVER_CAPABILITIES = { tools: { listChanged: true } } as const;
+
+/** Maximum pages read when probing assigned tasks or open questions. */
+const MAX_PROBE_PAGES = 50;
 
 /**
- * What the server tells an agent that connects: where the skill is, since the tools say what they
- * do and not how niwa is used. The harness shows it with the tools.
+ * Fallback instructions when the host cannot be queried during `initialize`: where the skill is,
+ * since the tools say what they do and not how niwa is used.
  */
 export const INSTRUCTIONS = [
   "niwa is the owner's local agent host. How to use it: run `niwa skill` (prints the skill).",
   "To install the skill for yourself: `niwa skill install --harness <your harness kind>`.",
 ].join("\n");
+
+/**
+ * Build dynamic MCP `instructions` from active visible plugin summaries (never truncated).
+ */
+export function buildInstructions(
+  domains: readonly PluginDescription[],
+  effectiveMode: "direct" | "search",
+): string {
+  const lines: string[] = [
+    "Niwa local agent host. Run `niwa skill` for usage (`niwa skill install --harness <your harness kind>` to install).",
+  ];
+  if (effectiveMode === "search") {
+    lines.push("Use tool_search to discover actions and schemas, then invoke via tool_call.");
+  }
+  const listed = domains.filter((plugin) => typeof plugin.summary === "string" && plugin.summary.trim().length > 0);
+  if (listed.length > 0) {
+    lines.push("Domains:");
+    for (const plugin of listed) {
+      lines.push(`- ${plugin.name}: ${plugin.summary!.trim()}`);
+    }
+  }
+  return lines.join("\n");
+}
 
 /** The MCP surface of one home, serving one transport. */
 export interface McpServer {
@@ -61,8 +112,10 @@ export interface McpServer {
 /** What the MCP server of one home is given. */
 export interface McpServerOptions {
   readonly home: string;
-  /** The actions the session may see; without it, every action. */
+  /** The actions the session may see; without it, every public action. */
   readonly visible?: readonly string[];
+  /** Catalog exposure mode: `auto` (default), `search`, or `direct`. */
+  readonly catalog?: McpCatalogMode;
   /**
    * The mark the server was given (`NIWA_SESSION_MARK`): it names the session the server serves,
    * so the tool that answers a question can carry the exact schema of its open questions.
@@ -78,15 +131,16 @@ export interface McpServerOptions {
 
 /** Build the MCP server of one home. */
 export function createMcpServer(opts: McpServerOptions): McpServer {
+  const catalogMode: McpCatalogMode = opts.catalog ?? "auto";
   // A server serves one transport, so one connection: its fallback session id is its own.
   const connectionId = randomUUID();
   const bindings = new Map<SessionId, Promise<Binding>>();
   // Ended with the session: what waits between two looks at the tools stops waiting.
   const stopped = new AbortController();
-  const server = new Server(
-    { name: "niwa", version: "0.1.0" },
-    { capabilities: { tools: { listChanged: true } }, instructions: INSTRUCTIONS },
-  );
+  const server = new Server(SERVER_INFO, {
+    capabilities: SERVER_CAPABILITIES,
+    instructions: INSTRUCTIONS,
+  });
 
   const bindingOf = (sessionId: SessionId | undefined): Promise<Binding> => {
     const id = sessionId ?? connectionId;
@@ -128,19 +182,72 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
   // Remember actions this connection was denied so polling does not spam `niwa.access.decided`.
   const deniedProbes = { assignedTasks: false, openQuestions: false };
 
-  // Cached catalog for `callTool()`: populated on `tools/list`, refreshed by `watch`, or loaded on demand/miss.
+  // Cached catalog for `callTool()`: populated on `initialize`, `tools/list`, refreshed by `watch`, or loaded on demand/miss.
   let cachedCatalog: CachedCatalog | undefined;
   const loadCatalog = async (api: Binding["api"]): Promise<CachedCatalog> => {
-    const loaded = buildCachedCatalog(await api.describe(), opts.visible);
+    const loaded = buildCachedCatalog(await api.describe(), opts.visible, catalogMode);
     cachedCatalog = loaded;
     return loaded;
   };
 
+  server.setRequestHandler(InitializeRequestSchema, async (request, extra) => {
+    const requestedVersion = request.params.protocolVersion;
+    const protocolVersion = SUPPORTED_PROTOCOL_VERSIONS.includes(requestedVersion)
+      ? requestedVersion
+      : LATEST_PROTOCOL_VERSION;
+    let instructions = INSTRUCTIONS;
+    try {
+      const { api } = await bindingOf(extra.sessionId);
+      const loaded = await loadCatalog(api);
+      instructions = buildInstructions(loaded.domains, loaded.effectiveMode);
+    } catch {
+      // Host unavailable during initialize: fall back to static instructions.
+    }
+    return {
+      protocolVersion,
+      capabilities: SERVER_CAPABILITIES,
+      serverInfo: SERVER_INFO,
+      instructions,
+    };
+  });
+
   // The tools as the session sees them now, and the fingerprint of the last list the server
   // gave out or looked at: the harness caches `tools[]`, so it is told only when this changes.
-  const shownTools = async (api: Binding["api"]) => {
-    const { tools, actions } = (await loadCatalog(api)).catalog;
-    return exactFinishTool(api, await exactAnswerTool(api, tools, actions, opts.mark, deniedProbes), actions, deniedProbes);
+  const shownTools = async (api: Binding["api"]): Promise<Tool[]> => {
+    const loaded = await loadCatalog(api);
+    if (loaded.searchableEntries.length === 0) return [];
+    if (loaded.effectiveMode === "direct") {
+      const withQuestions = await exactAnswerTool(
+        api,
+        loaded.direct.tools,
+        loaded.direct.actions,
+        loaded.openQuestionsAction,
+        opts.mark,
+        deniedProbes,
+      );
+      return exactFinishTool(
+        api,
+        withQuestions,
+        loaded.direct.actions,
+        loaded.canProbeAssignedTasks,
+        loaded.taskAssignedAction,
+        deniedProbes,
+      );
+    }
+    const tools: Tool[] = [buildToolSearchTool(loaded.domains), buildToolCallTool()];
+    if (loaded.submitAnswerEntry !== undefined && opts.mark !== undefined) {
+      const questions = await probeOpenQuestions(api, opts.mark, loaded.openQuestionsAction, deniedProbes);
+      if (questions !== undefined && questions.length > 0) {
+        tools.push(withOpenQuestions(loaded.submitAnswerEntry.tool, questions));
+      }
+    }
+    if (loaded.taskFinishEntry !== undefined && loaded.canProbeAssignedTasks) {
+      const tasks = await probeAssignedTasks(api, loaded.taskAssignedAction, deniedProbes);
+      if (tasks !== undefined && tasks.length > 0) {
+        tools.push(withAssignedTasks(loaded.taskFinishEntry.tool, tasks));
+      }
+    }
+    return tools;
   };
   let lastShown: string | undefined;
 
@@ -235,7 +342,7 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
         await callTool(
           binding,
           request.params.name,
-          request.params.arguments ?? {},
+          (request.params.arguments ?? {}) as Record<string, unknown>,
           () => cachedCatalog,
           loadCatalog,
           () => {
@@ -262,6 +369,74 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
   };
 }
 
+/** Whether a JSON Schema object declares a named top-level property. */
+function acceptsProperty(schema: JsonSchema | undefined, property: string): boolean {
+  const props = schema?.properties;
+  return typeof props === "object" && props !== null && !Array.isArray(props) && Object.hasOwn(props, property);
+}
+
+/** Collect all open questions for `mark`, following pagination cursors when present. */
+async function probeOpenQuestions(
+  api: Binding["api"],
+  mark: string,
+  openQuestionsAction: ActionDescription | undefined,
+  denied: { openQuestions: boolean },
+): Promise<OpenQuestion[] | undefined> {
+  if (denied.openQuestions) return undefined;
+  const acceptsLimit = acceptsProperty(openQuestionsAction?.input, "limit");
+  const all: OpenQuestion[] = [];
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+  try {
+    for (let page = 0; page < MAX_PROBE_PAGES; page += 1) {
+      const params: Record<string, unknown> = {
+        mark,
+        ...(acceptsLimit ? { limit: 100 } : {}),
+        ...(cursor === undefined ? {} : { cursor }),
+      };
+      const listed = OpenQuestionsOutput.parse(await api.call(actionName(OPEN_QUESTIONS), params));
+      all.push(...listed.questions);
+      if (listed.hasMore !== true || listed.nextCursor === undefined || seenCursors.has(listed.nextCursor)) break;
+      seenCursors.add(listed.nextCursor);
+      cursor = listed.nextCursor;
+    }
+  } catch (error) {
+    if (error instanceof HostError && error.denied !== undefined) denied.openQuestions = true;
+    return undefined;
+  }
+  return all;
+}
+
+/** Collect all assigned open tasks for the caller, following pagination cursors when present. */
+async function probeAssignedTasks(
+  api: Binding["api"],
+  taskAssignedAction: ActionDescription | undefined,
+  denied: { assignedTasks: boolean },
+): Promise<AssignedTask[] | undefined> {
+  if (denied.assignedTasks) return undefined;
+  const acceptsLimit = acceptsProperty(taskAssignedAction?.input, "limit");
+  const all: AssignedTask[] = [];
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+  try {
+    for (let page = 0; page < MAX_PROBE_PAGES; page += 1) {
+      const params: Record<string, unknown> = {
+        ...(acceptsLimit ? { limit: 100 } : {}),
+        ...(cursor === undefined ? {} : { cursor }),
+      };
+      const listed = AssignedTasksOutput.parse(await api.call(actionName(TASK_ASSIGNED), params));
+      all.push(...listed.tasks);
+      if (listed.hasMore !== true || listed.nextCursor === undefined || seenCursors.has(listed.nextCursor)) break;
+      seenCursors.add(listed.nextCursor);
+      cursor = listed.nextCursor;
+    }
+  } catch (error) {
+    if (error instanceof HostError && error.denied !== undefined) denied.assignedTasks = true;
+    return undefined;
+  }
+  return all;
+}
+
 /**
  * The tools, with the one that answers a question carrying the exact schema of the open
  * questions of the session the server serves.
@@ -273,19 +448,14 @@ async function exactAnswerTool(
   api: Binding["api"],
   tools: readonly Tool[],
   actions: ReadonlyMap<string, string>,
+  openQuestionsAction: ActionDescription | undefined,
   mark: string | undefined,
   denied: { openQuestions: boolean },
 ): Promise<Tool[]> {
   const index = tools.findIndex((tool) => actions.get(tool.name) === SUBMIT_ANSWER);
   if (mark === undefined || index === -1 || denied.openQuestions) return [...tools];
-  let questions: OpenQuestion[];
-  try {
-    const listed = OpenQuestionsOutput.parse(await api.call(actionName(OPEN_QUESTIONS), { mark }));
-    questions = listed.questions;
-  } catch (error) {
-    if (error instanceof HostError && error.denied !== undefined) denied.openQuestions = true;
-    return [...tools];
-  }
+  const questions = await probeOpenQuestions(api, mark, openQuestionsAction, denied);
+  if (questions === undefined) return [...tools];
   return tools.map((tool, at) => (at === index ? withOpenQuestions(tool, questions) : tool));
 }
 
@@ -330,25 +500,21 @@ function fingerprintOf(tools: unknown): string {
  * The tools, with the one that finishes a task carrying the exact result schema of the open tasks
  * the caller is responsible for.
  *
- * A caller that is not shown `task.finish` or `task.assigned`, a caller that owes no result, and a host
- * that cannot say (no tasks module) all get the tool as the action declares it.
+ * A caller that is not shown `task.finish` or may not probe `task.assigned`, a caller that owes
+ * no result, and a host that cannot say (no tasks module) all get the tool as the action declares it.
  */
 async function exactFinishTool(
   api: Binding["api"],
   tools: readonly Tool[],
   actions: ReadonlyMap<string, string>,
+  canProbeAssignedTasks: boolean,
+  taskAssignedAction: ActionDescription | undefined,
   denied: { assignedTasks: boolean },
 ): Promise<Tool[]> {
   const index = tools.findIndex((tool) => actions.get(tool.name) === TASK_FINISH);
-  // The caller asks only what it may see: a session that was not shown `task.assigned` is not made to be denied it.
-  if (index === -1 || denied.assignedTasks || ![...actions.values()].includes(TASK_ASSIGNED)) return [...tools];
-  let tasks: AssignedTask[];
-  try {
-    tasks = AssignedTasksOutput.parse(await api.call(actionName(TASK_ASSIGNED), {})).tasks;
-  } catch (error) {
-    if (error instanceof HostError && error.denied !== undefined) denied.assignedTasks = true;
-    return [...tools];
-  }
+  if (index === -1 || denied.assignedTasks || !canProbeAssignedTasks) return [...tools];
+  const tasks = await probeAssignedTasks(api, taskAssignedAction, denied);
+  if (tasks === undefined) return [...tools];
   return tools.map((tool, at) => (at === index ? withAssignedTasks(tool, tasks) : tool));
 }
 
@@ -357,11 +523,15 @@ const AssignedTasksOutput = z.object({
   tasks: z.array(
     z.object({ task: z.string().min(1), description: z.string(), result: JsonSchemaValue.optional() }),
   ),
+  hasMore: z.boolean().optional(),
+  nextCursor: z.string().optional(),
 });
 
 /** What `session.open-questions` answers, as this surface reads it. */
 const OpenQuestionsOutput = z.object({
   questions: z.array(z.object({ request: z.string().min(1), schema: JsonSchemaValue })),
+  hasMore: z.boolean().optional(),
+  nextCursor: z.string().optional(),
 });
 
 function errorText(error: unknown): string {
@@ -380,36 +550,104 @@ function errorText(error: unknown): string {
 }
 
 function answer(value: unknown): CallToolResult {
-  return { content: [{ type: "text", text: JSON.stringify(value ?? null, null, 2) }] };
-}
-
-interface CachedTool {
-  readonly action: ActionName;
-  readonly wrapped: boolean;
-  readonly inputSchema: JsonSchema;
-  readonly fillCwd: boolean;
+  return { content: [{ type: "text", text: JSON.stringify(value ?? null) }] };
 }
 
 interface CachedCatalog {
-  readonly catalog: Catalog;
-  readonly byName: ReadonlyMap<string, CachedTool>;
+  readonly description: Description;
+  readonly direct: Catalog;
+  readonly directEntries: readonly CatalogEntry[];
+  readonly searchableEntries: readonly CatalogEntry[];
+  readonly domains: readonly PluginDescription[];
+  readonly effectiveMode: "direct" | "search";
+  readonly callableByTool: ReadonlyMap<string, CatalogEntry>;
+  readonly callableByAction: ReadonlyMap<string, CatalogEntry>;
+  readonly canProbeAssignedTasks: boolean;
+  readonly taskAssignedAction: ActionDescription | undefined;
+  readonly openQuestionsAction: ActionDescription | undefined;
+  readonly submitAnswerEntry: CatalogEntry | undefined;
+  readonly taskFinishEntry: CatalogEntry | undefined;
 }
 
-function buildCachedCatalog(description: Description, visible: readonly string[] | undefined): CachedCatalog {
-  const catalog = catalogOf(description, visible);
-  const effects = new Map(description.actions.map((entry) => [entry.name, entry.effect]));
-  const byName = new Map<string, CachedTool>();
-  for (const tool of catalog.tools) {
-    const action = catalog.actions.get(tool.name);
-    if (action === undefined) continue;
-    byName.set(tool.name, {
-      action,
-      wrapped: catalog.wrapped.has(tool.name),
-      inputSchema: tool.inputSchema,
-      fillCwd: effects.get(action) !== "read",
-    });
+function resolveEffectiveMode(
+  mode: McpCatalogMode,
+  visible: readonly string[] | undefined,
+  directCount: number,
+): "direct" | "search" {
+  if (mode === "direct") return "direct";
+  if (mode === "auto" && visible !== undefined && directCount <= DIRECT_CATALOG_THRESHOLD) return "direct";
+  return "search";
+}
+
+function buildCachedCatalog(
+  description: Description,
+  visible: readonly string[] | undefined,
+  catalogMode: McpCatalogMode,
+): CachedCatalog {
+  const directEntries = catalogEntriesOf(description, visible, { includeFlows: false });
+  const searchableEntries = catalogEntriesOf(description, visible, { includeFlows: true });
+  const direct: Catalog = {
+    tools: directEntries.map((entry) => entry.tool),
+    actions: new Map(directEntries.map((entry) => [entry.tool.name, entry.action.name])),
+    wrapped: new Set(directEntries.filter((entry) => entry.wrapped).map((entry) => entry.tool.name)),
+  };
+  const effectiveMode = resolveEffectiveMode(catalogMode, visible, directEntries.length);
+  const domains = visibleDomainPlugins(description, searchableEntries);
+  const callableByTool = new Map<string, CatalogEntry>();
+  const callableByAction = new Map<string, CatalogEntry>();
+  for (const entry of searchableEntries) {
+    callableByTool.set(entry.tool.name, entry);
+    callableByAction.set(String(entry.action.name), entry);
   }
-  return { catalog, byName };
+  const taskAssignedAction = description.actions.find((entry) => entry.name === TASK_ASSIGNED);
+  const openQuestionsAction = description.actions.find((entry) => entry.name === OPEN_QUESTIONS);
+  const canProbeAssignedTasks =
+    taskAssignedAction !== undefined && (visible === undefined || visible.includes(TASK_ASSIGNED));
+  const submitAnswerEntry = searchableEntries.find((entry) => entry.action.name === SUBMIT_ANSWER);
+  const taskFinishEntry = searchableEntries.find((entry) => entry.action.name === TASK_FINISH);
+
+  return {
+    description,
+    direct,
+    directEntries,
+    searchableEntries,
+    domains,
+    effectiveMode,
+    callableByTool,
+    callableByAction,
+    canProbeAssignedTasks,
+    taskAssignedAction,
+    openQuestionsAction,
+    submitAnswerEntry,
+    taskFinishEntry,
+  };
+}
+
+function formatValidationError(tool: string, error: z.ZodError): Error {
+  const summary = error.issues
+    .map((issue) => (issue.path.length > 0 ? `${issue.path.join(".")}: ${issue.message}` : issue.message))
+    .join("; ");
+  return new Error(`invalid ${tool} arguments: ${summary}`);
+}
+
+async function dispatchEntry(
+  api: Binding["api"],
+  entry: CatalogEntry,
+  args: Record<string, unknown>,
+  invalidateCatalog: () => void,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  const opts = signal === undefined ? undefined : { signal };
+  // An action that takes no object has its input in `input`; otherwise fill `directory` always and `cwd` for non-read actions.
+  const input = entry.wrapped
+    ? args[WRAPPED_INPUT]
+    : withWorkingDirectory(entry.tool.inputSchema, args, undefined, { fillCwd: entry.fillCwd });
+  try {
+    return await api.call(entry.action.name, input, opts);
+  } catch (error) {
+    if (error instanceof HostError && error.code === "UnknownAction") invalidateCatalog();
+    throw error;
+  }
 }
 
 /** Run one tool for the session of `binding`; throws when the call fails. */
@@ -429,27 +667,44 @@ async function callTool(
     cached = await refreshCatalog(api);
     refreshed = true;
   }
-  let entry = cached.byName.get(name);
+
+  if (name === TOOL_SEARCH) {
+    if (cached.searchableEntries.length === 0 || cached.effectiveMode !== "search") {
+      throw new Error(`there is no tool "${TOOL_SEARCH}"`);
+    }
+    const parsed = ToolSearchInput.safeParse(args);
+    if (!parsed.success) throw formatValidationError(TOOL_SEARCH, parsed.error);
+    return searchCatalog(cached.searchableEntries, parsed.data);
+  }
+
+  if (name === TOOL_CALL) {
+    if (cached.searchableEntries.length === 0 || cached.effectiveMode !== "search") {
+      throw new Error(`there is no tool "${TOOL_CALL}"`);
+    }
+    const parsed = ToolCallInput.safeParse(args);
+    if (!parsed.success) throw formatValidationError(TOOL_CALL, parsed.error);
+    const target = parsed.data.name;
+    let entry = cached.callableByAction.get(target) ?? cached.callableByTool.get(target);
+    if (entry === undefined && !refreshed) {
+      cached = await refreshCatalog(api);
+      entry = cached.callableByAction.get(target) ?? cached.callableByTool.get(target);
+    }
+    if (entry === undefined) {
+      throw new Error(`action "${target}" is not available. Use ${TOOL_SEARCH} to find available actions.`);
+    }
+    return dispatchEntry(api, entry, parsed.data.arguments ?? {}, invalidateCatalog, signal);
+  }
+
+  let entry = cached.callableByTool.get(name);
   if (entry === undefined && !refreshed) {
     cached = await refreshCatalog(api);
-    entry = cached.byName.get(name);
+    entry = cached.callableByTool.get(name);
   }
   // A tool the session may not see is not a tool at all: the call is refused by name.
   if (entry === undefined) {
     throw new Error(`there is no tool "${name}"`);
   }
-  // The caller's cancellation of the request is carried into the call, when it has one.
-  const opts = signal === undefined ? undefined : { signal };
-  // An action that takes no object has its input in `input`; otherwise fill `directory` always and `cwd` for non-read actions.
-  const input = entry.wrapped
-    ? args[WRAPPED_INPUT]
-    : withWorkingDirectory(entry.inputSchema, args, undefined, { fillCwd: entry.fillCwd });
-  try {
-    return await api.call(entry.action, input, opts);
-  } catch (error) {
-    if (error instanceof HostError && error.code === "UnknownAction") invalidateCatalog();
-    throw error;
-  }
+  return dispatchEntry(api, entry, args, invalidateCatalog, signal);
 }
 
 /** The streams of a stdio server: the process's own unless a caller gives others. */

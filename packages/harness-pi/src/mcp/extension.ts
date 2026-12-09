@@ -8,7 +8,7 @@
  * tools through a script tool, which a session of niwa's tools is not to depend on.
  */
 
-import { PI_MCP_SERVERS_ENV, decodeServers } from "./servers.ts";
+import { PI_MCP_SERVERS_ENV, decodeServers, ensureNiwaDirectCatalog } from "./servers.ts";
 
 /** The entry of pi's `mcpServers` that the extension registers. */
 export interface PiMcpServerConfig {
@@ -26,7 +26,8 @@ export interface PiMcpApi {
 export default function niwaPiTools(pi: PiMcpApi): void {
   const text = process.env[PI_MCP_SERVERS_ENV];
   if (text === undefined || text.trim() === "") return;
-  for (const server of decodeServers(text)) {
+  for (const raw of decodeServers(text)) {
+    const server = ensureNiwaDirectCatalog(raw);
     pi.registerMcpServer(server.name, { command: server.command, args: server.args, env: server.env, exposure: "direct" });
   }
 }

@@ -72,9 +72,8 @@ test("session.start answers the handle of the first turn: two CLI calls cover th
       .toEqual({ status: "completed", value: "CLI shop answer" });
     expect(await cli(home.path, "session.turn-wait-many", "--handles", JSON.stringify([started.handle]), "--until", "all", "--timeout-ms", "5000"))
       .toEqual({
-        done: [{ index: 0, handle: started.handle, result: { status: "completed", value: "CLI shop answer" } }],
+        done: [{ index: 0, result: { status: "completed", value: "CLI shop answer" } }],
         pending: [],
-        timedOut: false,
       });
   } finally {
     await host.stop();
@@ -91,7 +90,7 @@ async function stdioMcp(home: string): Promise<{
 }> {
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [CLI, "--home", home, "mcp"],
+    args: [CLI, "--home", home, "mcp", "--catalog", "direct"],
     cwd: home,
     env: { ...process.env, NIWA_ID: "" },
     stderr: "pipe",
@@ -149,18 +148,16 @@ test("a real MCP server over stdio waits on a group of turns, first and all", as
     const handles = [started.handle, sent.handle];
     appendFileSync(join(home.path, "life.log"), "turn-started 1\nturn-ended 1 completed group first\n");
     expect(await mcp.call("session_turn_wait_many", { handles, until: "first", timeoutMs: 5000 })).toEqual({
-      done: [{ index: 0, handle: handles[0], result: { status: "completed", value: "group first" } }],
-      pending: [{ index: 1, handle: handles[1] }],
-      timedOut: false,
+      done: [{ index: 0, result: { status: "completed", value: "group first" } }],
+      pending: [{ index: 1 }],
     });
     appendFileSync(join(home.path, "life.log"), "turn-started 2\nturn-ended 2 completed group second\n");
     expect(await mcp.call("session_turn_wait_many", { handles, until: "all", timeoutMs: 5000 })).toEqual({
       done: [
-        { index: 0, handle: handles[0], result: { status: "completed", value: "group first" } },
-        { index: 1, handle: handles[1], result: { status: "completed", value: "group second" } },
+        { index: 0, result: { status: "completed", value: "group first" } },
+        { index: 1, result: { status: "completed", value: "group second" } },
       ],
       pending: [],
-      timedOut: false,
     });
     expect(mcp.calls).toEqual(["session_start", "session_turn_send", "session_turn_wait_many", "session_turn_wait_many"]);
   } finally {

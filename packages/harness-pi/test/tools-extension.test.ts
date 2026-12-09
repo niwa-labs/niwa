@@ -21,11 +21,12 @@ function load(): Array<{ name: string; config: PiMcpServerConfig }> {
 }
 
 const niwa = { name: "niwa", command: "/usr/bin/bun", args: ["/opt/niwa/bin/niwa.ts", "--home", "/h", "mcp"], env: { NIWA_ID: "tok", NIWA_VISIBLE: "task.create,session.send" } };
+const niwaDirect = { ...niwa, args: [...niwa.args, "--catalog", "direct"] };
 
 test("a server the process was given is registered with pi under its own name, callable directly", () => {
   process.env[PI_MCP_SERVERS_ENV] = encodeServers([niwa]);
   expect(load()).toEqual([
-    { name: "niwa", config: { command: niwa.command, args: niwa.args, env: niwa.env, exposure: "direct" } },
+    { name: "niwa", config: { command: niwaDirect.command, args: niwaDirect.args, env: niwaDirect.env, exposure: "direct" } },
   ]);
 });
 
@@ -44,7 +45,7 @@ test("servers that do not read back are an error of the extension, not a session
 });
 
 test("the servers go through the environment and come back as they went", () => {
-  expect(decodeServers(encodeServers([niwa]))).toEqual([niwa]);
+  expect(decodeServers(encodeServers([niwa]))).toEqual([niwaDirect]);
 });
 
 test("pi names the tools of a server mcp__<server>__<tool>, with every other character of the server a `_`", () => {

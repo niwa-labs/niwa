@@ -18,7 +18,7 @@ test("a cancelled tools/call passes its signal into the host call, and the sessi
     signal?.addEventListener("abort", () => reject(new Error("the call was cancelled")), { once: true });
   }));
   host.answers.set("a.one", () => ({ fine: true }));
-  const mcp = createMcpServer({ home: "home", connect: host.connect });
+  const mcp = createMcpServer({ home: "home", connect: host.connect, catalog: "direct" });
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "check", version: "0" });
   await Promise.all([mcp.connect(serverSide), client.connect(clientSide)]);

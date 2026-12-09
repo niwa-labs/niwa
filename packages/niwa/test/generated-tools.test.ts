@@ -16,6 +16,24 @@ const HOST_SCRIPT = new URL("./fixtures/surface-host.ts", import.meta.url).pathn
 
 interface Described {
   actions: Array<{ name: string; input: Record<string, unknown> }>;
+  nextCursor?: string;
+}
+
+async function describeAll(client: Awaited<ReturnType<typeof mcpPair>>["client"]): Promise<Described["actions"]> {
+  const all: Described["actions"] = [];
+  let cursor: string | undefined;
+  for (;;) {
+    const page = jsonOf(
+      await client.callTool({
+        name: "niwa_describe",
+        arguments: { limit: 100, schemas: "input", ...(cursor === undefined ? {} : { cursor }) },
+      }),
+    ) as Described;
+    all.push(...page.actions);
+    if (page.nextCursor === undefined) break;
+    cursor = page.nextCursor;
+  }
+  return all;
 }
 
 test("generated surfaces: the tools are the list of actions, and a new action is a tool without any change to the surface", async () => {
@@ -28,16 +46,16 @@ test("generated surfaces: the tools are the list of actions, and a new action is
     pair = await mcpPair(home.path);
     const client = pair.client;
 
-    // The tools are exactly the described actions, with the described input schemas.
-    const described = jsonOf(await client.callTool({ name: "niwa_describe", arguments: {} })) as Described;
+    // The tools are exactly the described public actions, with the compacted input schemas.
+    const describedActions = await describeAll(client);
     const before = (await client.listTools()).tools;
     expect(before.map((tool) => tool.name).sort()).toEqual(
-      described.actions.map((action) => action.name.replace(/[.-]/g, "_")).sort(),
+      describedActions.map((action) => action.name.replace(/[.-]/g, "_")).sort(),
     );
-    for (const action of described.actions) {
+    for (const action of describedActions) {
       const tool = before.find((candidate) => candidate.name === action.name.replace(/[.-]/g, "_"));
       expect(tool?.inputSchema).toEqual({ ...action.input, type: "object" });
-      expect(tool?.description).toContain(action.name);
+      expect(tool?.description?.length).toBeGreaterThan(0);
     }
     const names = before.map((tool) => tool.name);
     expect(names).toContain("surface_greet");
@@ -66,7 +84,7 @@ test("generated surfaces: the tools are the list of actions, and a new action is
     );
     expect((since as { records: Array<{ id: string }> }).records.map((entry) => entry.id)).toEqual([written.id]);
     const traced = jsonOf(await client.callTool({ name: "niwa_trace", arguments: { id: written.id } }));
-    expect((traced as Array<{ id: string }>)[0]?.id).toBe(written.id);
+    expect((traced as { nodes: Array<{ id: string }> }).nodes[0]?.id).toBe(written.id);
 
     // A plugin declares a new action in the running host.
     expect(jsonOf(await client.callTool({ name: "surface_add_action", arguments: {} }))).toEqual({ ok: true });
@@ -75,9 +93,9 @@ test("generated surfaces: the tools are the list of actions, and a new action is
     const after = (await client.listTools()).tools;
     const extra = after.find((tool) => tool.name === "surface_extra_ping");
     expect(extra).toBeDefined();
-    const describedAfter = jsonOf(await client.callTool({ name: "niwa_describe", arguments: {} })) as Described;
+    const describedAfter = await describeAll(client);
     expect(extra?.inputSchema).toEqual({
-      ...describedAfter.actions.find((action) => action.name === "surface.extra-ping")?.input,
+      ...describedAfter.find((action) => action.name === "surface.extra-ping")?.input,
       type: "object",
     });
     for (const tool of before) expect(after.map((candidate) => candidate.name)).toContain(tool.name);

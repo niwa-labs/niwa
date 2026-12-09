@@ -19,7 +19,7 @@ afterEach(async () => {
 });
 
 async function started(host: FakeHost, options: Partial<McpServerOptions> = {}) {
-  const mcp = createMcpServer({ home: "home", connect: host.connect, refreshMs: 40, ...options });
+  const mcp = createMcpServer({ home: "home", connect: host.connect, refreshMs: 40, catalog: "direct", ...options });
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "check", version: "0" });
   let changed = 0;
@@ -40,7 +40,10 @@ const settle = (ms = 150): Promise<void> => new Promise((resolve) => setTimeout(
 test("a connection with no mark is told of a workflow registered after it connected", async () => {
   const host = new FakeHost();
   host.actions = [declared("a.one")];
-  const { names, changed } = await started(host, { refreshMs: 600_000 });
+  const { names, changed } = await started(host, {
+    refreshMs: 600_000,
+    visible: ["a.one", "flow.wf-abc123", "niwa.records.read"],
+  });
   expect(await names()).toEqual(["a_one"]);
   await until(() => host.subscriptions.length === 1, "the watch to start");
 
@@ -116,7 +119,7 @@ test("a change that lands after the first list and before the watch is not lost"
   const { client, changed } = await started(host, { refreshMs: 600_000 });
   await client.listTools();
   // Registered, and recorded, before the watch reads where the journal ends: the feed starts after it.
-  host.actions = [declared("a.one"), declared("flow.wf-late")];
+  host.actions = [declared("a.one"), declared("a.late")];
   host.commit("workflow.registered");
   release();
   await until(() => changed() === 1, "the notification");
@@ -133,9 +136,9 @@ test("a session that may not read the journal is told of a change by looking aga
   // Looking again alone tells nothing while nothing changed.
   expect(changed()).toBe(0);
 
-  host.actions = [declared("a.one"), declared("flow.wf-abc123")];
+  host.actions = [declared("a.one"), declared("a.two")];
   await until(() => changed() === 1, "the notification");
-  expect(await names()).toEqual(["a_one", "flow_wf_abc123"]);
+  expect(await names()).toEqual(["a_one", "a_two"]);
   await settle();
   expect(changed()).toBe(1);
 });

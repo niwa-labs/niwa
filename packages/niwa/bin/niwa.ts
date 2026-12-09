@@ -17,7 +17,7 @@ import { homedir } from "node:os";
 import { homeOf, run, runInsert, runSkill, usageAt } from "@niwa-labs/cli";
 import { tokenOf } from "@niwa-labs/client";
 
-import { runMcp } from "../src/mcp.ts";
+import { MCP_USAGE, catalogModeOf, runMcp } from "../src/mcp.ts";
 import { serveComposition, serveDetached } from "../src/serve.ts";
 import { KINDS_WITH_SKILLS } from "../src/skills.ts";
 import { portOf, runWeb } from "../src/web.ts";
@@ -79,7 +79,12 @@ if (command === "skill") {
   if (result.output !== "") (result.code === 0 ? console.log : console.error)(result.output);
   process.exit(result.code);
 } else if (command === "mcp") {
-  await runMcp(homeOf(flags, process.env), process.env);
+  const catalog = catalogModeOf(rest.slice(1), process.env);
+  if (catalog === undefined) {
+    console.error(MCP_USAGE);
+    process.exit(2);
+  }
+  await runMcp(homeOf(flags, process.env), process.env, catalog);
 } else if (command === "web") {
   const port = portOf(rest.slice(1));
   if (port === undefined) {

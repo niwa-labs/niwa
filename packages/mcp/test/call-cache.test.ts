@@ -15,7 +15,7 @@ afterEach(async () => {
 });
 
 async function connectMcp(host: FakeHost) {
-  const mcp = createMcpServer({ home: "/fake", connect: host.connect, refreshMs: 600_000 });
+  const mcp = createMcpServer({ home: "/fake", connect: host.connect, refreshMs: 600_000, catalog: "direct" });
   const client = new Client({ name: "cache-test", version: "0.1.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   await Promise.all([mcp.connect(serverTransport), client.connect(clientTransport)]);

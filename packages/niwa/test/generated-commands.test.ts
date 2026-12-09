@@ -57,8 +57,8 @@ test("generated surfaces: a new action is a CLI command, with no change to the C
     host = spawnHost(HOST_SCRIPT, homePath);
     await host.ready();
 
-    // 1. The description lists the actions of the host.
-    const described = await cli(homePath, ["niwa.describe"]);
+    // 1. The description lists the actions of the host (with schemas when naming specific actions).
+    const described = await cli(homePath, ["niwa.describe", "--names", '["surface.greet"]']);
     expect(described.code).toBe(0);
     expect(described.out).toContain("surface.greet");
     expect(described.out).toContain("text: string");

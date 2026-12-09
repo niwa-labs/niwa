@@ -19,7 +19,8 @@ import { requests } from "@niwa-labs/requests";
 import { eventually, tempHome } from "@niwa-labs/testing";
 import { timers } from "@niwa-labs/timer";
 import { workflow, workflowRegister } from "@niwa-labs/workflow";
-import { createMcpServer } from "@niwa-labs/mcp";
+import { createMcpServer, TOOL_CALL, TOOL_SEARCH } from "@niwa-labs/mcp";
+import type { McpCatalogMode, ToolSearchResult } from "@niwa-labs/mcp";
 import { z } from "zod";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -66,8 +67,8 @@ async function served(): Promise<{ host: Host; home: string }> {
   return { host, home: home.path };
 }
 
-async function listening(home: string, token: Token | undefined, refreshMs: number) {
-  const mcp = createMcpServer({ home, refreshMs, ...(token === undefined ? {} : { token }) });
+async function listening(home: string, token: Token | undefined, refreshMs: number, catalog: McpCatalogMode = "direct") {
+  const mcp = createMcpServer({ home, refreshMs, catalog, ...(token === undefined ? {} : { token }) });
   const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "check", version: "0" });
   let changed = 0;
@@ -80,23 +81,32 @@ async function listening(home: string, token: Token | undefined, refreshMs: numb
     await mcp.close();
   });
   const names = async (): Promise<string[]> => (await client.listTools()).tools.map((tool) => tool.name).sort();
-  return { names, changed: () => changed };
+  return { client, names, changed: () => changed };
 }
 
-test("the owner on an ordinary connection is told of a workflow registered after it connected", async () => {
+test("the owner on an ordinary connection discovers a workflow registered after it connected", async () => {
   const { host, home } = await served();
-  // A long interval: only the journal can tell it.
-  const { names, changed } = await listening(home, readOwnerToken(home), 600_000);
-  const before = await names();
+  // A long interval: only the journal can refresh the catalog.
+  const { client, names } = await listening(home, readOwnerToken(home), 600_000, "auto");
+  expect(await names()).toEqual([TOOL_CALL, TOOL_SEARCH]);
 
   await mkdir(home, { recursive: true });
   const file = join(home, "double.ts");
   await writeFile(file, 'export default workflow({ description: "Double", input: z.object({ n: z.number() }), output: z.number() }, async ({ n }) => n * 2);');
   const { id } = await host.call(workflowRegister, { file });
+  const flowName = `flow.${id}`;
 
-  await eventually(() => changed() === 1, 10_000, "no list_changed for the registered workflow");
-  const after = await names();
-  expect(after.filter((name) => !before.includes(name))).toEqual([`flow_${id.replace("-", "_")}`]);
+  await eventually(async () => {
+    const res = await client.callTool({ name: TOOL_SEARCH, arguments: { query: flowName } });
+    const text = (res.content as Array<{ type: string; text?: string }>).find((p) => p.type === "text")?.text ?? "{}";
+    const parsed = JSON.parse(text) as ToolSearchResult;
+    return parsed.tools.some((tool) => tool.action === flowName);
+  }, 10_000, "registered workflow not searchable after workflow.registered");
+
+  const called = await client.callTool({ name: TOOL_CALL, arguments: { name: flowName, arguments: { n: 4 } } });
+  expect(called.isError).toBeFalsy();
+  const text = (called.content as Array<{ type: string; text?: string }>).find((p) => p.type === "text")?.text ?? "";
+  expect(JSON.parse(text)).toBe(8);
 }, 60_000);
 
 test("a session that may not read the journal is told of a tool declared after it connected", async () => {

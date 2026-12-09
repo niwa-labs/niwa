@@ -142,10 +142,10 @@ test("niwa serve runs a host from a composition file", async () => {
       },
     );
     // The host serves: the CLI of the same home sees it.
-    let described = await cli(homePath, ["niwa.describe"]);
+    let described = await cli(homePath, ["niwa.describe", "--section", "types", "--prefix", "composition."]);
     for (let attempt = 0; described.code !== 0 && attempt < 200; attempt += 1) {
       await Bun.sleep(50);
-      described = await cli(homePath, ["niwa.describe"]);
+      described = await cli(homePath, ["niwa.describe", "--section", "types", "--prefix", "composition."]);
     }
     expect(described.code).toBe(0);
     expect(described.out).toContain("composition.ping");
@@ -589,7 +589,10 @@ test("niwa mcp is an MCP server over stdio: it initializes and lists the tools o
       }),
     );
     const tools = await client.listTools();
-    expect(tools.tools.map((tool) => tool.name)).toContain("niwa_describe");
+    expect(tools.tools.map((tool) => tool.name)).toEqual(["tool_search", "tool_call"]);
+    const searched = await client.callTool({ name: "tool_search", arguments: { query: "niwa.describe" } });
+    const searchText = (searched.content as Array<{ type: string; text?: string }>).find((p) => p.type === "text")?.text ?? "{}";
+    expect((JSON.parse(searchText) as { tools: Array<{ action: string }> }).tools[0]?.action).toBe("niwa.describe");
   } finally {
     await client?.close();
     await cli(home.path, ["stop"]);

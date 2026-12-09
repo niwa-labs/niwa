@@ -6,6 +6,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { readOwnerToken } from "@niwa-labs/client";
 import type { Token } from "@niwa-labs/core";
 import { createMcpServer } from "@niwa-labs/mcp";
+import type { McpCatalogMode } from "@niwa-labs/mcp";
 
 export interface McpPair {
   client: Client;
@@ -18,9 +19,11 @@ export async function mcpPair(
   visible?: readonly string[],
   mark?: string,
   token: Token | undefined = readOwnerToken(home),
+  catalog: McpCatalogMode = "direct",
 ): Promise<McpPair> {
   const mcp = createMcpServer({
     home,
+    catalog,
     ...(visible === undefined ? {} : { visible }),
     ...(mark === undefined ? {} : { mark }),
     ...(token === undefined ? {} : { token }),

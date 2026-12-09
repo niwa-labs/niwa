@@ -7,8 +7,8 @@
  * A tool never carries the caller: the caller is the MCP session.
  */
 
-import { toolNameOf } from "@niwa-labs/core";
-import type { JsonValue, ActionDescription, ActionName, Description, JsonSchema } from "@niwa-labs/core";
+import { compactJsonSchema, toolNameOf } from "@niwa-labs/core";
+import type { ActionDescription, ActionName, Description, JsonSchema, JsonValue } from "@niwa-labs/core";
 
 /** What a tool tells its client about its effect: only what the action declares. */
 export interface ToolHints {
@@ -42,6 +42,37 @@ export function hintsOf(action: ActionDescription): ToolHints {
   };
 }
 
+/** Whether an action is internal/service-only and must never be exposed or invoked over MCP. */
+export function isInternalAction(action: Pick<ActionDescription, "name" | "internal">): boolean {
+  if (action.internal === true) return true;
+  const name = String(action.name);
+  return name.startsWith("box.") || name.includes(".internal.") || name.endsWith("._record");
+}
+
+/** Whether an action belongs to the generated `flow.<id>` family. */
+export function isFlowAction(name: string): boolean {
+  return name.startsWith("flow.");
+}
+
+/** Whether an action belongs to the generated `session.start.<harness>` family. */
+export function isHarnessStartAction(name: string): boolean {
+  return name.startsWith("session.start.");
+}
+
+/** One resolved action entry in an MCP catalog. */
+export interface CatalogEntry {
+  readonly tool: Tool;
+  readonly action: ActionDescription;
+  readonly wrapped: boolean;
+  readonly fillCwd: boolean;
+}
+
+/** Options controlling which generated action families are included in a catalog. */
+export interface CatalogOptions {
+  /** Include generated `flow.*` actions even when `visible` is omitted (used for the search pool). */
+  readonly includeFlows?: boolean;
+}
+
 /** The action tools, each with the action it calls. */
 export interface Catalog {
   tools: Tool[];
@@ -59,57 +90,107 @@ export const WRAPPED_INPUT = "input";
  * `input`, which holds it; the call unwraps it again, so the schema the tool shows is the one it runs.
  */
 function toolInputOf(schema: JsonSchema): { schema: JsonSchema; wrapped: boolean } {
-  if (schema.type === undefined || schema.type === "object") return { schema: { ...schema, type: "object" }, wrapped: false };
+  if (schema.type === undefined || schema.type === "object") {
+    return { schema: compactJsonSchema({ ...schema, type: "object" }), wrapped: false };
+  }
   const defs: Record<string, JsonValue> = {};
   const placed = placeSchema(schema, `#/properties/${WRAPPED_INPUT}`, "", defs);
   return {
-    schema: {
+    schema: compactJsonSchema({
       type: "object",
       properties: { [WRAPPED_INPUT]: placed },
       required: [WRAPPED_INPUT],
       ...(Object.keys(defs).length === 0 ? {} : { $defs: defs }),
-    },
+    }),
     wrapped: true,
   };
 }
 
 /**
- * One tool per declared action, with the action's input schema exactly as `describe()` says.
+ * Build the concise MCP tool description from an action's description.
  *
- * Without a visible list the catalog holds every action tool. With one it holds only what the
- * list names: the actions by their action name ("session.send"). A session that was given
- * nothing sees nothing.
+ * Keeps the hand-crafted action description clean without appending redundant metadata tails;
+ * adds only a brief recovery caution when non-repeatable and the wrapped-input note when needed.
+ */
+export function formatToolDescription(action: Pick<ActionDescription, "description" | "recovery">, wrapped: boolean): string {
+  const parts: string[] = [action.description.trim()];
+  if (action.recovery === "repeat-with-key" && !/repeat-with-key/i.test(action.description)) {
+    parts.push("Retry: repeat-with-key.");
+  } else if (
+    action.recovery === "do-not-repeat" &&
+    !/blind-retry|do-not-repeat|not safe to.*retry/i.test(action.description)
+  ) {
+    parts.push("Not safe to blind-retry if cut off.");
+  }
+  if (wrapped) {
+    parts.push(`Pass scalar/array input under "${WRAPPED_INPUT}".`);
+  }
+  return parts.filter((part) => part.length > 0).join(" ");
+}
+
+/**
+ * Build the filtered list of MCP catalog entries from a host description.
+ *
+ * - Internal actions (`internal: true`, `box.*`, `*.internal.*`, `*._record`) are always excluded.
+ * - With `visible`, only explicitly named non-internal actions are kept (including explicitly named
+ *   `flow.*` or `session.start.*` actions). An empty `visible: []` yields no entries.
+ * - Without `visible`, generated `session.start.*` actions are excluded; generated `flow.*`
+ *   actions are excluded unless `options.includeFlows` is true.
  *
  * @throws when two of the actions the session sees get the same tool name.
  */
-export function catalogOf(description: Description, visible?: readonly string[]): Catalog {
-  // Only what the session may see takes a name: an action it cannot see never collides with one it can.
+export function catalogEntriesOf(
+  description: Description,
+  visible?: readonly string[],
+  options?: CatalogOptions,
+): CatalogEntry[] {
   const allowed = visible === undefined ? undefined : new Set(visible);
+  const includeFlows = options?.includeFlows === true;
   const taken = new Set<string>();
-  const declared: Array<{ tool: Tool; action: ActionName; wrapped: boolean }> = [];
+  const entries: CatalogEntry[] = [];
   for (const action of description.actions) {
-    if (allowed !== undefined && !allowed.has(action.name)) continue;
+    if (isInternalAction(action)) continue;
+    if (allowed !== undefined) {
+      if (!allowed.has(action.name)) continue;
+    } else {
+      if (isHarnessStartAction(action.name)) continue;
+      if (isFlowAction(action.name) && !includeFlows) continue;
+    }
     const name = toolNameOf(action.name);
     if (taken.has(name)) {
       throw new Error(`the action "${action.name}" would make the tool "${name}", which is already taken`);
     }
     taken.add(name);
     const input = toolInputOf(action.input);
-    const note = input.wrapped ? `\n\nThe input of the action is not an object: give it as the argument "${WRAPPED_INPUT}".` : "";
-    declared.push({
+    entries.push({
       tool: {
         name,
-        description: `${action.description}\n\nThe action is "${action.name}"; effect: ${action.effect}; recovery: ${action.recovery}.${note}`,
+        description: formatToolDescription(action, input.wrapped),
         inputSchema: input.schema,
         annotations: hintsOf(action),
       },
-      action: action.name,
+      action,
       wrapped: input.wrapped,
+      fillCwd: action.effect !== "read",
     });
   }
+  return entries;
+}
+
+/**
+ * One tool per declared public action, with its compacted input schema.
+ *
+ * Without a visible list the catalog holds every non-internal, non-generated action tool.
+ * With one it holds only what the list names by action name ("session.send"), never internal actions.
+ * A session that was given nothing sees nothing.
+ *
+ * @throws when two of the actions the session sees get the same tool name.
+ */
+export function catalogOf(description: Description, visible?: readonly string[], options?: CatalogOptions): Catalog {
+  const declared = catalogEntriesOf(description, visible, options);
   return {
     tools: declared.map((entry) => entry.tool),
-    actions: new Map(declared.map((entry) => [entry.tool.name, entry.action])),
+    actions: new Map(declared.map((entry) => [entry.tool.name, entry.action.name])),
     wrapped: new Set(declared.filter((entry) => entry.wrapped).map((entry) => entry.tool.name)),
   };
 }
@@ -135,7 +216,7 @@ export interface OpenQuestion {
 export function withOpenQuestions(tool: Tool, questions: readonly OpenQuestion[]): Tool {
   return withChoices(
     tool,
-    questions.map((question) => ({ id: question.request, schema: question.schema })),
+    questions.map((question) => ({ id: question.request, schema: compactJsonSchema(question.schema) })),
     {
       key: "question",
       keyDescription: "The id of the request the question is, as it was given with the question.",
@@ -166,7 +247,7 @@ export interface AssignedTask {
 export function withAssignedTasks(tool: Tool, tasks: readonly AssignedTask[]): Tool {
   const shown = withChoices(
     tool,
-    tasks.map((task) => ({ id: task.task, schema: task.result ?? {} })),
+    tasks.map((task) => ({ id: task.task, schema: task.result === undefined ? {} : compactJsonSchema(task.result) })),
     {
       key: "task",
       keyDescription: "The id of the task you finish, as it was given with the assignment.",
@@ -272,7 +353,7 @@ function placeSchema(schema: JsonSchema, at: string, prefix: string, defs: Recor
   const place = { at, prefix };
   for (const [name, definition] of Object.entries(objectOf($defs))) defs[`${prefix}${name}`] = rebase(definition, place);
   for (const [name, definition] of Object.entries(objectOf(definitions))) {
-    defs[`${prefix}${LEGACY_DEFS}${name}`] = rebase(definition, place);
+    defs[`${prefix}${DRAFT7_DEFS}${name}`] = rebase(definition, place);
   }
   return rebase(rest, place);
 }
@@ -284,9 +365,9 @@ interface Placement {
 }
 
 const DEFS = "#/$defs/";
-const LEGACY_DEFS_POINTER = "#/definitions/";
+const DRAFT7_DEFS_POINTER = "#/definitions/";
 /** The name `definitions` take among the moved ones, so they never meet a `$defs` of the same name. */
-const LEGACY_DEFS = "definitions.";
+const DRAFT7_DEFS = "definitions.";
 
 /** The keywords whose members are named schemas, not keywords: a property called `default` is a property. */
 const SCHEMA_MAPS = new Set(["properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies"]);
@@ -298,8 +379,8 @@ const DATA_KEYWORDS = new Set(["enum", "const", "default", "examples", "example"
 function relocate(ref: string, place: Placement): string {
   if (ref === "#") return place.at;
   if (ref.startsWith(DEFS)) return `${DEFS}${place.prefix}${ref.slice(DEFS.length)}`;
-  if (ref.startsWith(LEGACY_DEFS_POINTER)) {
-    return `${DEFS}${place.prefix}${LEGACY_DEFS}${ref.slice(LEGACY_DEFS_POINTER.length)}`;
+  if (ref.startsWith(DRAFT7_DEFS_POINTER)) {
+    return `${DEFS}${place.prefix}${DRAFT7_DEFS}${ref.slice(DRAFT7_DEFS_POINTER.length)}`;
   }
   // A pointer into the schema itself: the schema is at `at` now. Anything else (an anchor, another document) is left alone.
   return ref.startsWith("#/") ? `${place.at}${ref.slice(1)}` : ref;

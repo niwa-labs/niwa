@@ -22,9 +22,32 @@ export const PiMcpServerSchema = z.object({
 });
 export type PiMcpServer = z.output<typeof PiMcpServerSchema>;
 
+function hasCatalogFlag(args: readonly string[]): boolean {
+  return args.some((arg) => arg === "--catalog" || arg.startsWith("--catalog="));
+}
+
+function hasCatalogEnv(env: Readonly<Record<string, string>>): boolean {
+  const value = env["NIWA_MCP_CATALOG"];
+  return typeof value === "string" && value.trim() !== "";
+}
+
+/**
+ * Ensure the `niwa` MCP server exposes direct tools for pi's built-in tool indexing,
+ * unless the caller explicitly configured `--catalog` or `NIWA_MCP_CATALOG`.
+ */
+export function ensureNiwaDirectCatalog(server: PiMcpServer): PiMcpServer {
+  if (server.name !== "niwa") return server;
+  if (hasCatalogFlag(server.args) || hasCatalogEnv(server.env)) return server;
+  return { ...server, args: [...server.args, "--catalog", "direct"] };
+}
+
 /** The servers as text for the environment. */
 export function encodeServers(servers: readonly McpServerSpec[]): string {
-  return JSON.stringify(servers.map(({ name, command, args, env }) => ({ name, command, args, env })));
+  return JSON.stringify(
+    servers.map(({ name, command, args, env }) =>
+      ensureNiwaDirectCatalog({ name, command, args: [...args], env: { ...env } }),
+    ),
+  );
 }
 
 /** The servers the environment carries; text that is not servers is an error. */

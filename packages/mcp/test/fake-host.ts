@@ -6,8 +6,20 @@ import { HostError } from "@niwa-labs/client";
 import type { NiwaApi } from "@niwa-labs/client";
 
 /** One action the fake host declares. */
-export function declared(name: string, input: Record<string, unknown> = { type: "object", properties: {} }): Description["actions"][number] {
-  return { name: actionName(name), description: `The action ${name}.`, recovery: "repeat", effect: "read", input, output: { type: "object" } };
+export function declared(
+  name: string,
+  input: Record<string, unknown> = { type: "object", properties: {} },
+  extra: Partial<Description["actions"][number]> = {},
+): Description["actions"][number] {
+  return {
+    name: actionName(name),
+    description: `The action ${name}.`,
+    recovery: "repeat",
+    effect: "read",
+    input,
+    output: { type: "object" },
+    ...extra,
+  };
 }
 
 /** What a read of the journal does on the fake host. */
@@ -16,6 +28,7 @@ export type ReadMode = "allowed" | "denied";
 /** A host the tests drive: what it declares and what its journal holds are theirs to change. */
 export class FakeHost {
   actions: Description["actions"] = [];
+  plugins: Description["plugins"] = undefined;
   /** The answers of the actions that are called, by action name, told the signal of the call when it has one. */
   readonly answers = new Map<string, (input: unknown, signal?: AbortSignal) => unknown>();
   readMode: ReadMode = "allowed";
@@ -60,7 +73,7 @@ export class FakeHost {
     const api = {
       describe: async (): Promise<Description> => {
         this.described += 1;
-        return { actions: this.actions, types: [] };
+        return { actions: this.actions, types: [], ...(this.plugins === undefined ? {} : { plugins: this.plugins }) };
       },
       call: async (action: ActionName | string, input: unknown, opts?: { signal?: AbortSignal }): Promise<unknown> => {
         const name = String(action);
