@@ -74,16 +74,23 @@ export function sameCall(recorded: { action: string; input: JsonValue }, current
 export const hasEffect = (call: RecordedCall): boolean => (call.recovery ?? "repeat") !== "repeat";
 
 /**
- * Decide one call: taken from the earlier start that made it, or run.
+ * Decide one call: taken from the earlier start that made it, or run live.
  *
- * `after` says a call before it in its branch ran, so it lies after a change; `recompute` says the
- * owner asked for it to run again.
+ * Uses the persisted per-branch `mutated` latch (Decision §5):
+ * - Matching is by `key + inputHash` (for agent calls: prompt + harness).
+ * - While the branch's `mutated` latch is `false`, any unchanged finished step is reused.
+ * - Once the branch's `mutated` latch is `true`, subsequent world/tool steps run live even with
+ *   identical constant prompts/inputs; pure/no-tool steps (`pure: true`) may still reuse cache.
  */
-export function decide(before: RecordedCall | undefined, current: CurrentCall, opts: { after: boolean; recompute: boolean }): Taken {
+export function decide(
+  before: RecordedCall | undefined,
+  current: CurrentCall,
+  opts: { after: boolean; recompute: boolean; pure?: boolean },
+): Taken {
   if (opts.recompute) return { taken: false, reason: "recomputed" };
   if (before === undefined) return { taken: false, reason: "new" };
   if (!sameCall(before, current)) return { taken: false, reason: "changed" };
   if (!before.finished) return { taken: false, reason: "unfinished" };
-  if (opts.after && !hasEffect(before)) return { taken: false, reason: "after a change" };
+  if (opts.after && opts.pure !== true) return { taken: false, reason: "after a change" };
   return { taken: true, outcome: before.outcome ?? null };
 }

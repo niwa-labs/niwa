@@ -45,10 +45,15 @@ test("selecting a send with an unknown outcome warns about repeating its effect"
   const confirmation = describeRecompute(phases, target);
   expect(confirmation).toContain("unknown outcome");
   expect(confirmation).toContain("Previously sent messages or other external changes may be repeated.");
-  for (const [one, after, expected] of [[send, false, false], [later, true, true], [sibling, false, true]] as const) {
+  for (const [one, after, pure, expected] of [
+    [send, false, false, false],
+    [later, true, false, false],
+    [later, true, true, true],
+    [sibling, false, false, true],
+  ] as const) {
     const call = { key: one.key, action: one.action, input: {} };
-    const previous = { ...call, finished: one.status === "completed", recovery: one.effect ? "do-not-repeat" as const : "repeat" as const, invocation: "previous" };
-    expect(decide(previous, call, { after, recompute: resume.from === one.key }).taken).toBe(expected);
+    const previous = { ...call, finished: one.status === "completed", recovery: one.effect ? "do-not-repeat" as const : "repeat" as const, run: "previous" };
+    expect(decide(previous, call, { after, recompute: resume.from === one.key, pure }).taken).toBe(expected);
   }
 });
 

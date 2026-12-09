@@ -73,11 +73,12 @@ import type {
   Seq,
   StoredRecord,
 } from "@niwa-labs/core";
-import { BUILTIN_WORKFLOW, COCKPIT_MODULE, PENDING_EXTERNAL, PendingExternalAnswerSchema, SCRIPT_PACKAGE, plugin } from "@niwa-labs/plugin";
+import { BUILTIN_WORKFLOW, COCKPIT_MODULE, PENDING_EXTERNAL, PendingExternalAnswerSchema, SCRIPT_PACKAGE, SIGNAL_HANDLER, plugin } from "@niwa-labs/plugin";
 import type { ServiceContext, Subscriber } from "@niwa-labs/plugin";
 import { requireBox } from "@niwa-labs/sandbox";
 import type { BoxSandboxName } from "@niwa-labs/sandbox";
 import { scriptOn } from "@niwa-labs/script";
+import { SessionEventObserved } from "@niwa-labs/sessions/records";
 
 import {
   workflowBuiltinPromote,
@@ -108,6 +109,16 @@ import type { HarnessLaunch } from "./agent.ts";
 import { catalogueFor, catalogueWith } from "./catalogue.ts";
 import { isUse, scriptChecker, scriptPhases, scriptReads, scriptUses, useName, withDeclaration } from "./check.ts";
 import type { CheckError, CheckReport } from "./check.ts";
+import {
+  WORKFLOW_MIGRATIONS,
+  WorkflowDb,
+  workflowBranchesTable,
+  workflowInstallationsTable,
+  workflowRunsTable,
+  workflowStepsTable,
+  workflowVersionsTable,
+  workflowWaitsTable,
+} from "./db.ts";
 import { describer } from "./describe-cache.ts";
 import { emittedTypesOf } from "./describe.ts";
 import type { Described } from "./describe.ts";
@@ -280,6 +291,30 @@ export function workflow(opts: WorkflowOptions = {}) {
       let hostClock: ServiceContext | undefined;
       const clockNow = (): number => hostClock?.now() ?? Date.now();
       const store = new RunStore();
+      api.db.migrate(WORKFLOW_MIGRATIONS);
+      const wfDb = new WorkflowDb(api.db);
+
+      const registeredWorkflows = (): RegisteredWorkflow[] => {
+        if (!wfDb.open) return workflowsOf(journal());
+        const rows = wfDb.listRegisteredWorkflows();
+        if (rows.length > 0) return rows;
+        const fromJournal = workflowsOf(journal());
+        return fromJournal;
+      };
+
+      const allInstallations = (): Installation[] => {
+        if (!wfDb.open) return installationsOf(journal());
+        const rows = wfDb.listInstallations();
+        if (rows.length > 0) return rows;
+        return installationsOf(journal());
+      };
+
+      const standingInstallations = (): Installation[] => {
+        if (!wfDb.open) return standing(journal());
+        const rows = wfDb.listStandingInstallations();
+        if (rows.length > 0) return rows;
+        return standing(journal());
+      };
 
       api.offer(COCKPIT_MODULE, { id: "workflow", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
       api.declare(...WORKFLOW_TYPES, ...emits.values());
@@ -330,7 +365,7 @@ export function workflow(opts: WorkflowOptions = {}) {
       const triggersNow = (): Array<{ name: string; schema: JsonSchema }> => {
         const known = new Map<string, { name: string; schema: JsonSchema }>(triggerSchemas.map((entry) => [entry.name, entry]));
         if (api.journal?.() === undefined) return [...known.values()];
-        for (const registered of workflowsOf(journal())) {
+        for (const registered of registeredWorkflows()) {
           for (const declared of registered.latest.emits ?? []) {
             if (!known.has(declared.type)) known.set(declared.type, { name: declared.type, schema: declared.schema });
           }
@@ -363,7 +398,10 @@ export function workflow(opts: WorkflowOptions = {}) {
       };
 
       const describe = describer({
-        known: (version, boxed) => (boxed === (opts.box ?? false) && api.journal?.() !== undefined ? declaredBy(journal(), version) : undefined),
+        known: (version, boxed) =>
+          boxed === (opts.box ?? false) && api.journal?.() !== undefined
+            ? (wfDb.declaredByVersion(version) ?? declaredBy(journal(), version))
+            : undefined,
       });
 
       const emitTypesOf = (described: Described | undefined): Map<string, RecordType<unknown>> =>
@@ -461,7 +499,7 @@ export function workflow(opts: WorkflowOptions = {}) {
 
       const workflowOf = (text: string): RegisteredWorkflow => {
         const id = workflowIndex.require(text);
-        const found = workflowsOf(journal()).find((one) => one.id === id);
+        const found = registeredWorkflows().find((one) => one.id === id);
         if (found === undefined) throw new RunRefusal("unknown-workflow", `no workflow "${text}"`);
         return found;
       };
@@ -589,12 +627,30 @@ export function workflow(opts: WorkflowOptions = {}) {
       };
 
       /** Cancel a run and its entire descendant tree. */
-      async function cancelTree(run: RunId, emitCtx?: Pick<ActionContext, "emit">): Promise<void> {
+      async function cancelTree(run: RunId, emitCtx?: Pick<ActionContext, "emit" | "db">): Promise<void> {
         const folded = syncedStore();
         const latest = folded.followSuperseded(run);
         const emit = emitCtx !== undefined
-          ? <T>(type: RecordType<T>, data: T) => emitCtx.emit(type, data)
-          : <T>(type: RecordType<T>, data: T) => api.emit(type, data);
+          ? <T>(type: RecordType<T>, data: T) =>
+              wfDb.open
+                ? Promise.resolve(
+                    emitCtx.db.transaction((tx) => {
+                      const rec = tx.emit(type, data);
+                      wfDb.syncRecord(tx.client, rec);
+                      return rec;
+                    }),
+                  )
+                : emitCtx.emit(type, data)
+          : <T>(type: RecordType<T>, data: T) =>
+              wfDb.open
+                ? Promise.resolve(
+                    api.db.transaction((tx) => {
+                      const rec = tx.emit(type, data);
+                      wfDb.syncRecord(tx.client, rec);
+                      return rec;
+                    }),
+                  )
+                : api.emit(type, data);
 
         if (statusOf(journal(), latest, syncedStore()).state !== "finished") {
           await changeControl(latest, async () => {
@@ -677,6 +733,7 @@ export function workflow(opts: WorkflowOptions = {}) {
 
       const runner = new WorkflowRunner({
         api,
+        db: wfDb,
         store,
         parkAfterMs: opts.parkAfterMs ?? DEFAULT_PARK_AFTER_MS,
         boxFor,
@@ -714,10 +771,26 @@ export function workflow(opts: WorkflowOptions = {}) {
         },
       });
 
+      api.offer(SIGNAL_HANDLER, {
+        signal: SessionEventObserved,
+        run: (payload) => {
+          runner.observeSessionEvent(payload);
+        },
+      });
+
       const actionRequestCtx = (ctx: ActionContext): RunRequestCtx => ({
         caller: ctx.caller,
         operationId: ctx.operationId,
-        emit: (type, data) => ctx.emit(type, data),
+        emit: async (type, data) => {
+          if (wfDb.open) {
+            return ctx.db.transaction((tx) => {
+              const rec = tx.emit(type, data);
+              wfDb.syncRecord(tx.client, rec);
+              return rec;
+            });
+          }
+          return ctx.emit(type, data);
+        },
         stepCall: (target, input) => ctx.step(target, input),
       });
 
@@ -822,8 +895,7 @@ export function workflow(opts: WorkflowOptions = {}) {
           const effectiveDeadline = deadlineOf(journal(), oldRun);
           const existingHold = activeHold(journal(), oldRun);
 
-          await ctx.emit(RunSuperseded, { run: oldRun, by: newRun, reason: "revised" });
-          await ctx.emit(RunRequested, {
+          const requestedPayload = {
             run: newRun,
             file: target.file,
             args: facts.args ?? null,
@@ -843,9 +915,24 @@ export function workflow(opts: WorkflowOptions = {}) {
             ...(facts.limits === undefined ? {} : { limits: facts.limits }),
             ...(effectiveDeadline === undefined ? {} : { deadline: effectiveDeadline }),
             ...(policy === undefined ? {} : { allow: policy }),
-          });
-          if (existingHold !== undefined) {
-            await ctx.emit(RunHoldRequested, { run: newRun, tree: existingHold.tree, effects: "deny" });
+          };
+          if (wfDb.open) {
+            ctx.db.transaction((tx) => {
+              const supRec = tx.emit(RunSuperseded, { run: oldRun, by: newRun, reason: "revised" });
+              wfDb.markRunSuperseded(tx.client, oldRun, newRun, { at: Number(supRec.at), seq: supRec.seq, recordId: supRec.id });
+              const reqRec = tx.emit(RunRequested, requestedPayload);
+              wfDb.upsertRunRequested(tx.client, requestedPayload, { at: Number(reqRec.at), seq: reqRec.seq, recordId: reqRec.id });
+              if (existingHold !== undefined) {
+                const holdRec = tx.emit(RunHoldRequested, { run: newRun, tree: existingHold.tree, effects: "deny" });
+                wfDb.syncRecord(tx.client, holdRec);
+              }
+            });
+          } else {
+            await ctx.emit(RunSuperseded, { run: oldRun, by: newRun, reason: "revised" });
+            await ctx.emit(RunRequested, requestedPayload);
+            if (existingHold !== undefined) {
+              await ctx.emit(RunHoldRequested, { run: newRun, tree: existingHold.tree, effects: "deny" });
+            }
           }
           watchDeadline(newRun);
           return { newRun, amendReady };
@@ -931,7 +1018,9 @@ export function workflow(opts: WorkflowOptions = {}) {
           run: (input, ctx) => {
             const reader = journal();
             const folded = syncedStore();
-            const runs = runIds(reader)
+            const ids = wfDb.open ? wfDb.listRunIds() : runIds(reader);
+            const allIds = ids.length > 0 ? ids : runIds(reader);
+            const runs = allIds
               .filter((run) => isOwnerOrStarter(ctx.caller, ownerOfRun(reader, run)))
               .filter((run) => input.state === undefined || statusOf(reader, run, folded).state === input.state);
             const shown = runs.slice(-(input.limit ?? runs.length));
@@ -1377,7 +1466,7 @@ export function workflow(opts: WorkflowOptions = {}) {
         const subscriptions = on.subscriptions.map(({ type, filter }) => ({ type, ...(filter === undefined ? {} : { filter }) }));
         const id = installationIndex.issue(ctx.operationId);
         setProfile(id, [...specsOf(narrowed.rules), emitRule], ctx.caller);
-        await ctx.emit(SubscriptionInstalled, {
+        const installedData = {
           installation: id,
           description: input.description,
           ...(registered === undefined ? {} : { workflow: registered.id, version: registered.latest.version }),
@@ -1392,7 +1481,15 @@ export function workflow(opts: WorkflowOptions = {}) {
           ...(asker.kind === "client" && asker.principal !== undefined ? { installer: asker.principal } : {}),
           ...(boxed ? { box: true } : {}),
           ...(input.builtin === undefined ? {} : { builtin: input.builtin }),
-        });
+        };
+        if (wfDb.open) {
+          ctx.db.transaction((tx) => {
+            const rec = tx.emit(SubscriptionInstalled, installedData);
+            wfDb.insertInstallation(tx.client, installedData, { recordId: rec.id, seq: rec.seq });
+          });
+        } else {
+          await ctx.emit(SubscriptionInstalled, installedData);
+        }
         return { id, profile: profileOf(id), on: subscriptions };
       };
 
@@ -1415,7 +1512,14 @@ export function workflow(opts: WorkflowOptions = {}) {
       );
 
       const uninstallOne = async (ctx: ActionContext, id: InstallationId, reason: string): Promise<void> => {
-        await ctx.emit(SubscriptionUninstalled, { installation: id, reason });
+        if (wfDb.open) {
+          ctx.db.transaction((tx) => {
+            const rec = tx.emit(SubscriptionUninstalled, { installation: id, reason });
+            wfDb.markInstallationRemoved(tx.client, id, rec.seq);
+          });
+        } else {
+          await ctx.emit(SubscriptionUninstalled, { installation: id, reason });
+        }
         setProfile(id, [], ctx.caller);
       };
 
@@ -1425,7 +1529,7 @@ export function workflow(opts: WorkflowOptions = {}) {
           effect: "record",
           world: "niwa",
           run: async (input, ctx) => {
-            const stands = standing(journal());
+            const stands = standingInstallations();
             const id = installationIndex.require(input.id, (one) => stands.some((here) => here.id === one));
             const installed = stands.find((one) => one.id === id);
             mayAct(ctx.caller, installed?.installer, `uninstall ${id}`);
@@ -1445,7 +1549,7 @@ export function workflow(opts: WorkflowOptions = {}) {
         const broken =
           one.workflow === undefined
             ? undefined
-            : workflowsOf(journal()).find((wf) => wf.id === one.workflow)?.versions.find((v) => v.version === one.version)?.broken;
+            : registeredWorkflows().find((wf) => wf.id === one.workflow)?.versions.find((v) => v.version === one.version)?.broken;
         return {
           id: one.id,
           description: one.description,
@@ -1469,7 +1573,7 @@ export function workflow(opts: WorkflowOptions = {}) {
           effect: "read",
           world: "niwa",
           run: () => ({
-            items: standing(journal()).map((one) => ({
+            items: standingInstallations().map((one) => ({
               id: one.id,
               description: one.description,
               ...(one.workflow === undefined ? {} : { workflow: one.workflow }),
@@ -1488,7 +1592,7 @@ export function workflow(opts: WorkflowOptions = {}) {
           effect: "read",
           world: "niwa",
           run: (input) => {
-            const all = installationsOf(journal());
+            const all = allInstallations();
             const id = installationIndex.require(input.id);
             const found = all.filter((one) => one.id === id).at(-1);
             if (found === undefined) throw new RunRefusal("unknown-installation", `no workflow installation "${input.id}"`);
@@ -1522,7 +1626,15 @@ export function workflow(opts: WorkflowOptions = {}) {
             workflow: call.workflow,
             contract: now.find((one) => one.id === call.workflow)?.latest.contract ?? call.contract,
           }));
-          await ctx.emit(WorkflowRechecked, { workflow: dependent.id, version: latest.version, because: changed, ok, errors, calls });
+          const recheckPayload = { workflow: dependent.id, version: latest.version, because: changed, ok, errors, calls };
+          if (wfDb.open) {
+            ctx.db.transaction((tx) => {
+              tx.emit(WorkflowRechecked, recheckPayload);
+              wfDb.markVersionRechecked(tx.client, recheckPayload);
+            });
+          } else {
+            await ctx.emit(WorkflowRechecked, recheckPayload);
+          }
           rechecked.push({ id: dependent.id, version: latest.version, ok });
         }
         return rechecked;
@@ -1571,7 +1683,7 @@ export function workflow(opts: WorkflowOptions = {}) {
           const called = workflows.find((one) => flowActionName(one.id) === useName(mask));
           return called === undefined ? [] : [{ workflow: called.id, contract: called.latest.contract }];
         });
-        await ctx.emit(WorkflowRegistered, {
+        const regPayload = {
           workflow: id,
           version,
           file,
@@ -1587,8 +1699,16 @@ export function workflow(opts: WorkflowOptions = {}) {
           ...(subscriptions.length === 0 ? {} : { on: subscriptions }),
           ...(report.phases === undefined ? {} : { phases: report.phases }),
           ...(builtin === undefined ? {} : { builtin: builtin.builtin }),
-          ...(builtin?.candidate === true ? { candidate: true } : {}),
-        });
+          ...(builtin?.candidate === true ? { candidate: true as const } : {}),
+        };
+        if (wfDb.open) {
+          ctx.db.transaction((tx) => {
+            const rec = tx.emit(WorkflowRegistered, regPayload);
+            wfDb.upsertVersion(tx.client, regPayload, { recordId: rec.id, seq: rec.seq });
+          });
+        } else {
+          await ctx.emit(WorkflowRegistered, regPayload);
+        }
         if (builtin?.candidate === true) return { id, version, description, added: true, rechecked: [] };
         const before = existing?.latest;
         const typesOf = (emitted: readonly EmittedRecord[] | undefined): string[] => (emitted ?? []).map((one) => one.type);
@@ -1628,7 +1748,7 @@ export function workflow(opts: WorkflowOptions = {}) {
       };
 
       const installationsOfWorkflow = (id: WorkflowId): InstallationId[] =>
-        standing(journal()).flatMap((one) => (one.workflow === id ? [one.id] : []));
+        standingInstallations().flatMap((one) => (one.workflow === id ? [one.id] : []));
 
       api.action(
         action(workflowList, {
@@ -1636,7 +1756,7 @@ export function workflow(opts: WorkflowOptions = {}) {
           effect: "read",
           world: "niwa",
           run: () => ({
-            items: workflowsOf(journal()).map((one) => ({
+            items: registeredWorkflows().map((one) => ({
               id: one.id,
               description: one.latest.description,
               version: one.latest.version,
@@ -1938,7 +2058,7 @@ export function workflow(opts: WorkflowOptions = {}) {
         flows.set(key, flow);
         return flow;
       };
-      api.catalog(() => (api.journal?.() === undefined ? [] : workflowsOf(journal()).map(flowOf)));
+      api.catalog(() => (api.journal?.() === undefined ? [] : registeredWorkflows().map(flowOf)));
     },
     { version: "1" },
   );
@@ -2221,3 +2341,24 @@ export type { UsageTotals } from "./stats.ts";
 export type { CheckError, CheckReport } from "./check.ts";
 export { RunStore, runStoreOf } from "./run-store.ts";
 export type { RunRecordState, StepAttemptState } from "./run-store.ts";
+export {
+  WORKFLOW_MIGRATIONS,
+  WorkflowDb,
+  parentBranchOf,
+  waitRowId,
+  workflowBranchesTable,
+  workflowInstallationsTable,
+  workflowRunsTable,
+  workflowStepsTable,
+  workflowVersionsTable,
+  workflowWaitsTable,
+} from "./db.ts";
+export type {
+  WorkflowBranchRow,
+  WorkflowInstallationRow,
+  WorkflowRunRow,
+  WorkflowRunStatusValue,
+  WorkflowStepRow,
+  WorkflowVersionRow,
+  WorkflowWaitRow,
+} from "./db.ts";

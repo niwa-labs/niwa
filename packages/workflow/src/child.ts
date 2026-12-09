@@ -234,10 +234,11 @@ const inflightLabels = new Map<string, string>();
 /** Ask the parent something about a group, under a key the group gives it: it takes no number from the calls. */
 function requestAt(body: ScriptRequest, key: string): Promise<unknown> {
   const ordinal = ++calls;
+  const branch = BRANCH.getStore();
   return new Promise((resolve, reject) => {
     pending.set(ordinal, { resolve, reject, ...(body.op === "scope-deadline" ? { clock: true } : {}) });
     holdWhileNeeded();
-    say({ kind: "call", ordinal, key, request: body });
+    say({ kind: "call", ordinal, key, ...(branch === undefined ? {} : { branch: branch.path }), request: body });
   });
 }
 
@@ -1277,22 +1278,24 @@ globals.stream = (name: string, branches: Record<string, () => unknown>, opts: {
 const rootStreams = new Set<StreamHandle>();
 
 /** The first branch to succeed: its key and value. The others are cancelled; when every branch fails, the first error is thrown. */
-globals.race = (name: string, branches: Record<string, () => unknown>): Promise<unknown> => {
-  try {
-    const { path, segments } = namedPath(name);
-    return runGroup(path, segments, { onExit: "cancel" }, async (s) => {
-      const group = groupOf(s);
-      for (const [key, fn] of Object.entries(branches)) startMember(group, key, fn);
-      let first: unknown;
-      for (let got = await s.next(); got !== null; got = await s.next()) {
-        if (got.result.ok) return { key: got.key, value: got.result.value };
-        first ??= group.members.get(got.key)?.error ?? new Error(got.result.error.message);
-      }
-      throw first ?? new Error(`race "${name}": no branch to run`);
-    });
-  } catch (error) {
-    return Promise.reject(error);
-  }
+globals.race = async (name: string, branches: Record<string, () => unknown>): Promise<unknown> => {
+  const { path, segments } = namedPath(name);
+  const cached = (await requestAt({ op: "race-read", scope: path }, `${path}~winner`)) as
+    | { hit: true; winner: { key: string; value: unknown } }
+    | { hit: false };
+  if (cached.hit) return cached.winner;
+  const won = (await runGroup(path, segments, { onExit: "cancel" }, async (s) => {
+    const group = groupOf(s);
+    for (const [key, fn] of Object.entries(branches)) startMember(group, key, fn);
+    let first: unknown;
+    for (let got = await s.next(); got !== null; got = await s.next()) {
+      if (got.result.ok) return { key: got.key, value: got.result.value };
+      first ??= group.members.get(got.key)?.error ?? new Error(got.result.error.message);
+    }
+    throw first ?? new Error(`race "${name}": no branch to run`);
+  })) as { key: string; value: unknown };
+  await requestAt({ op: "race-winner", scope: path, winner: won }, `${path}~winner`);
+  return won;
 };
 
 globals.pipeline = async (thunks: Array<(previous: unknown) => unknown>): Promise<unknown[]> => {

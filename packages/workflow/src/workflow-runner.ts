@@ -68,12 +68,14 @@ import {
   sessionTurnWait,
   sessionTurnWaitMany,
 } from "@niwa-labs/sessions/records";
+import type { SessionEventObservedPayload } from "@niwa-labs/sessions/records";
 import { scriptOn } from "@niwa-labs/script";
 import { z } from "zod";
 
 import { valueOf } from "./ask.ts";
 import { AskCancelled, AskExpired, SLEEP_NAME, WAIT_NAME, ofVersions, pausesRun, visibleOf } from "./bridge.ts";
 import type { ScopeOpenAnswer } from "./bridge.ts";
+import { WorkflowDb } from "./db.ts";
 import type { DescribeResult, Described } from "./describe.ts";
 import { contractOf } from "./describe.ts";
 import type { ScriptRequest } from "./language.ts";
@@ -129,6 +131,7 @@ export interface RunnerRefusalFactory {
 /** What `WorkflowRunner` needs from the workflow plugin shell. */
 export interface WorkflowRunnerDeps {
   readonly api: PluginApi;
+  readonly db: WorkflowDb;
   readonly store: RunStore;
   readonly parkAfterMs?: number;
   readonly boxFor: (boxed: boolean | undefined) => ScriptBox | undefined;
@@ -280,10 +283,60 @@ function makeNamedError(message: string, name: string | undefined): Error {
   return err;
 }
 
+const READ_ONLY_TOOL_CATEGORIES = new Set(["read", "search", "web", "plan"]);
+const SUBMIT_ANSWER_TOOL_RE = /(?:^|__|:|\/)submit[-_]answer$/i;
+const PURE_CACHEABLE_OPS = new Set(["now", "random", "sleep", "wait", "ask", "emit"]);
+const PURE_CACHEABLE_ACTIONS = new Set([
+  NOW_ACTION,
+  RANDOM_ACTION,
+  SLEEP_NAME,
+  WAIT_NAME,
+  "workflow.wait.any",
+  "workflow.scope.snapshot",
+  "workflow.race",
+  requestAsk.name,
+]);
+const PROC_MUTATING_ACTIONS = new Set(["proc.run", "proc.exec"]);
+const SESSION_TURN_ACTIONS = new Set([
+  "session.start",
+  "session.ask",
+  "session.turn",
+  "session.turn-wait",
+  "session.turn-wait-many",
+  "session.ask-and-wait",
+]);
+
+function isMutatingToolCallEvent(event: SessionEventObservedPayload["event"]): boolean {
+  if (event.kind !== "tool-call") return false;
+  if (READ_ONLY_TOOL_CATEGORIES.has(event.category)) return false;
+  if (event.category === "mcp" && SUBMIT_ANSWER_TOOL_RE.test(event.name)) return false;
+  return true;
+}
+
+function isSessionTurnAction(action: string): boolean {
+  return SESSION_TURN_ACTIONS.has(action) || action.startsWith("session.start.");
+}
+
+function isPureCacheableStep(op: ScriptRequest["op"], action: string): boolean {
+  return PURE_CACHEABLE_OPS.has(op) || PURE_CACHEABLE_ACTIONS.has(action) || action.startsWith("wf.");
+}
+
+interface SessionMutationStats {
+  sawEvents: boolean;
+  sawMutatingTool: boolean;
+}
+
+const MAX_SESSION_STATS = 2000;
+
 export class WorkflowRunner {
   private ctx: ServiceContext | undefined;
   private unsubCommit: (() => void) | undefined;
   private closed = false;
+
+  /** Live `SessionEvent` mutation observations keyed by `sessionRef`. */
+  private readonly sessionEvents = new Map<string, SessionMutationStats>();
+  /** Per-turn `SessionEvent` mutation observations keyed by `${sessionRef}\0${turn}`. */
+  private readonly sessionTurnEvents = new Map<string, SessionMutationStats>();
 
   /** Currently executing run promises (at most one `executeRun` active per `run`). */
   private readonly activeRuns = new Map<string, Promise<void>>();
@@ -311,8 +364,72 @@ export class WorkflowRunner {
   private readonly amends = new Map<string, AmendSession>();
   /** Runs whose terminal cleanup has already been triggered. */
   private readonly cleanedUp = new Set<string>();
+  /** Record ids already projected atomically to Drizzle inside our own transaction. */
+  private readonly syncedRecordIds = new Set<string>();
 
   constructor(private readonly deps: WorkflowRunnerDeps) {}
+
+  /** Observe live `SessionEvent`s from `SessionEventObserved` to classify agent turns as read-only vs mutating. */
+  observeSessionEvent(payload: SessionEventObservedPayload): void {
+    const mutating = isMutatingToolCallEvent(payload.event);
+    const update = (map: Map<string, SessionMutationStats>, key: string): void => {
+      let entry = map.get(key);
+      if (entry === undefined) {
+        if (map.size >= MAX_SESSION_STATS) {
+          const oldest = map.keys().next().value;
+          if (oldest !== undefined) map.delete(oldest);
+        }
+        entry = { sawEvents: false, sawMutatingTool: false };
+        map.set(key, entry);
+      }
+      entry.sawEvents = true;
+      if (mutating) entry.sawMutatingTool = true;
+    };
+    update(this.sessionEvents, payload.session);
+    if (payload.turn !== undefined) {
+      update(this.sessionTurnEvents, `${payload.session}\0${String(payload.turn)}`);
+    }
+  }
+
+  private resetSessionObservation(sessionRef: string): void {
+    this.sessionEvents.set(sessionRef, { sawEvents: false, sawMutatingTool: false });
+  }
+
+  /**
+   * Determine whether a live settled step mutated external/workspace state (Decision §5).
+   * Zero Git coupling: relies solely on action effect metadata, `proc.*`, child run mutation,
+   * and live `SessionEvent` tool categories.
+   */
+  private isStepMutating(opts: {
+    action: string;
+    effect?: Effect;
+    sessionRef?: string;
+    turn?: number;
+    childRun?: RunId;
+    isAgent?: boolean;
+  }): boolean {
+    const { action, effect, sessionRef, turn, childRun, isAgent } = opts;
+    if (PROC_MUTATING_ACTIONS.has(action)) return true;
+    if (PURE_CACHEABLE_ACTIONS.has(action) || action === "workflow.read.state" || action === String(RECORDS_READ) || action.startsWith("wf.")) {
+      return false;
+    }
+    if (action.startsWith("flow.")) {
+      return childRun !== undefined && this.deps.db.isBranchMutated(childRun);
+    }
+    if (isAgent === true || isSessionTurnAction(action)) {
+      const turnStats =
+        sessionRef !== undefined && turn !== undefined
+          ? this.sessionTurnEvents.get(`${sessionRef}\0${String(turn)}`)
+          : undefined;
+      const stats = turnStats ?? (sessionRef !== undefined ? this.sessionEvents.get(sessionRef) : undefined);
+      if (stats !== undefined && stats.sawEvents) {
+        return stats.sawMutatingTool;
+      }
+      // Harness didn't report tool categories (or stub action): fall back to declared effect.
+      return effect === "write" || effect === "irreversible";
+    }
+    return effect === "write" || effect === "irreversible";
+  }
 
   private slotKey(run: string, key: string): string {
     return `${run}\0${key}`;
@@ -375,6 +492,14 @@ export class WorkflowRunner {
     this.ctx = serviceCtx;
     const reader = this.journal();
     this.deps.store.catchUp(reader);
+    if (this.deps.db.open && this.deps.db.listRuns().length === 0) {
+      const existing = reader.since(seq(0), undefined, 100_000);
+      if (existing.length > 0) {
+        this.deps.api.db.transaction((tx) => {
+          for (const row of existing) this.deps.db.syncRecord(tx.client, row);
+        });
+      }
+    }
     this.unsubCommit = this.deps.api.onCommit((records) => this.handleCommit(records));
 
     // Re-arm all non-finished runs on startup with 0 child spawns for waiting/paused runs.
@@ -610,6 +735,15 @@ export class WorkflowRunner {
   private handleCommit(records: readonly StoredRecord[]): void {
     if (this.closed) return;
     const reactions: Array<() => void> = [];
+
+    if (this.deps.db.open) {
+      const wfRecords = records.filter((r) => r.type.startsWith("workflow.") && !this.syncedRecordIds.delete(String(r.id)));
+      if (wfRecords.length > 0) {
+        this.deps.api.db.transaction((tx) => {
+          for (const row of wfRecords) this.deps.db.syncRecord(tx.client, row);
+        });
+      }
+    }
 
     for (const row of records) {
       const prevSeq = this.deps.store.lastSeq;
@@ -979,8 +1113,9 @@ export class WorkflowRunner {
 
     if (child.finished !== undefined) {
       const outcome = child.finished.outcome;
+      const childMutated = this.deps.db.isBranchMutated(target);
       if (outcome.status === "done") {
-        await this.settleWait(run, key, attempt, outcomeToRecord(outcome.result, this.deps.api.artifacts), { kind: "child_run", id: target });
+        await this.settleWait(run, key, attempt, outcomeToRecord(outcome.result, this.deps.api.artifacts), { kind: "child_run", id: target }, childMutated);
         return;
       }
       if (outcome.status === "failed") {
@@ -990,6 +1125,7 @@ export class WorkflowRunner {
           attempt,
           { status: "failed", error: `the run ${target} failed: ${outcome.error.message}`, errorName: "RunRefusal", effectPossible: true },
           { kind: "child_run", id: target },
+          childMutated,
         );
         return;
       }
@@ -1000,6 +1136,7 @@ export class WorkflowRunner {
           attempt,
           { status: "failed", error: `the run ${target} was cancelled`, errorName: "RunRefusal", effectPossible: true },
           { kind: "child_run", id: target },
+          childMutated,
         );
         return;
       }
@@ -1032,6 +1169,7 @@ export class WorkflowRunner {
     attempt: number,
     outcome: StepOutcome,
     resource?: StepResource,
+    mutated?: boolean,
   ): Promise<void> {
     if (this.closed) return;
     const state = this.deps.store.get(run);
@@ -1039,7 +1177,29 @@ export class WorkflowRunner {
     const step = state.steps.get(key);
     if (step === undefined || step.attempt !== attempt || step.outcome !== undefined || step.cancelledByStop !== undefined) return;
 
-    await this.emitStepSettled(run, key, attempt, outcome, resource);
+    let stepMutated = mutated;
+    if (stepMutated === undefined && step.wait !== undefined) {
+      if (step.wait.kind === "session_turn") {
+        stepMutated = this.isStepMutating({
+          action: step.action,
+          effect: "write",
+          sessionRef: step.wait.session,
+          ...(step.wait.turn === undefined ? {} : { turn: step.wait.turn }),
+        });
+      } else if (step.wait.kind === "session_turns") {
+        stepMutated = step.wait.handles.some((h) => {
+          const ref = this.deps.store.sessionByRefOrId(h.session)?.ref ?? h.session;
+          return this.isStepMutating({
+            action: step.action,
+            effect: "write",
+            sessionRef: ref,
+            ...(h.turn === undefined ? {} : { turn: h.turn }),
+          });
+        });
+      }
+    }
+
+    await this.emitStepSettled(run, key, attempt, outcome, resource, undefined, stepMutated);
 
     const refreshed = this.deps.store.get(run);
     if (refreshed === undefined || refreshed.finished !== undefined) return;
@@ -1198,12 +1358,25 @@ export class WorkflowRunner {
 
   /** Cancel a prefix of steps inside a running/waiting run (`workflow.stop` or `scope-cancel`). */
   async stopSteps(run: RunId, prefixes: readonly string[], except: readonly string[], reason: string): Promise<void> {
-    await this.deps.api.emit(StepsStopped, {
+    const payload = {
       run,
       prefixes: [...prefixes],
       ...(except.length === 0 ? {} : { except: [...except] }),
       reason,
-    });
+    };
+    if (this.deps.db.open) {
+      this.deps.api.db.transaction((tx) => {
+        const rec = tx.emit(StepsStopped, payload);
+        this.syncedRecordIds.add(String(rec.id));
+        this.deps.db.markStepsStopped(tx.client, run, prefixes, except, reason, {
+          at: Number(rec.at),
+          seq: rec.seq,
+          recordId: rec.id,
+        });
+      });
+    } else {
+      await this.deps.api.emit(StepsStopped, payload);
+    }
     await this.applyStepsStopped(run, prefixes, except, reason);
   }
 
@@ -1312,8 +1485,20 @@ export class WorkflowRunner {
       );
     }
 
+    const emitStepResolved = async (payload: z.output<typeof StepResolved.schema>): Promise<void> => {
+      if (this.deps.db.open) {
+        this.deps.api.db.transaction((tx) => {
+          const rec = tx.emit(StepResolved, payload);
+          this.syncedRecordIds.add(String(rec.id));
+          this.deps.db.resolveStep(tx.client, payload, { at: Number(rec.at), seq: rec.seq, recordId: rec.id });
+        });
+      } else {
+        await this.deps.api.emit(StepResolved, payload);
+      }
+    };
+
     if (choice === "cancel") {
-      await this.deps.api.emit(StepResolved, {
+      await emitStepResolved({
         run,
         ...(pause.key === undefined ? {} : { key: pause.key }),
         attempt: pause.attempt,
@@ -1334,14 +1519,14 @@ export class WorkflowRunner {
       if (pause.key === undefined) {
         throw this.deps.errors.refusal("choice-not-offered", `the pause of the run "${run}" has no step to skip`);
       }
-      await this.deps.api.emit(StepResolved, { run, key: pause.key, attempt: pause.attempt, choice: "skip" });
+      await emitStepResolved({ run, key: pause.key, attempt: pause.attempt, choice: "skip" });
       await this.emitStepSettled(run, pause.key, pause.attempt, { status: "skipped" }, undefined, "skipped");
       this.wakeRun(run);
       return { finished: false };
     }
 
     // choice === "retry"
-    await this.deps.api.emit(StepResolved, {
+    await emitStepResolved({
       run,
       ...(pause.key === undefined ? {} : { key: pause.key }),
       attempt: pause.attempt,
@@ -1405,6 +1590,14 @@ export class WorkflowRunner {
 
   private async emitStepStarted(data: z.output<typeof StepStarted.schema>): Promise<void> {
     const id = recordId(`${data.run}/step/${data.key}#${String(data.attempt)}/started`);
+    if (this.deps.db.open) {
+      this.deps.api.db.transaction((tx) => {
+        const rec = tx.emit(StepStarted, data, { id });
+        this.syncedRecordIds.add(String(rec.id));
+        this.deps.db.insertStepStarted(tx.client, data, { at: Number(rec.at), seq: rec.seq, recordId: rec.id });
+      });
+      return;
+    }
     await this.deps.api.emit(StepStarted, data, { id });
   }
 
@@ -1415,22 +1608,33 @@ export class WorkflowRunner {
     outcome: StepOutcome,
     resource?: StepResource,
     suffix?: string,
+    mutated?: boolean,
   ): Promise<void> {
     const state = this.deps.store.get(run);
     const settledSeq = (state?.nextSettledSeq ?? 0) + 1;
     const id = recordId(`${run}/step/${key}#${String(attempt)}/settled${suffix === undefined ? "" : `/${suffix}`}`);
-    await this.deps.api.emit(
-      StepSettled,
-      {
-        run,
-        key,
-        attempt,
-        settledSeq,
-        outcome,
-        ...(resource === undefined ? {} : { resource }),
-      },
-      { id },
-    );
+    const payload = {
+      run,
+      key,
+      attempt,
+      settledSeq,
+      outcome,
+      ...(resource === undefined ? {} : { resource }),
+    };
+    if (this.deps.db.open) {
+      this.deps.api.db.transaction((tx) => {
+        const rec = tx.emit(StepSettled, payload, { id });
+        this.syncedRecordIds.add(String(rec.id));
+        this.deps.db.settleStep(tx.client, payload, {
+          at: Number(rec.at),
+          seq: rec.seq,
+          recordId: rec.id,
+          ...(mutated === true ? { mutated: true } : {}),
+        });
+      });
+      return;
+    }
+    await this.deps.api.emit(StepSettled, payload, { id });
   }
 
   private async emitPaused(
@@ -1442,13 +1646,30 @@ export class WorkflowRunner {
   ): Promise<void> {
     const state = this.deps.store.get(run);
     if (state === undefined || state.finished !== undefined) return;
-    await this.deps.api.emit(RunPaused, {
+    const payload = {
       run,
       reason,
       ...(key === undefined ? {} : { key }),
       attempt,
       choices,
-    });
+    };
+    if (this.deps.db.open) {
+      this.deps.api.db.transaction((tx) => {
+        const rec = tx.emit(RunPaused, payload);
+        this.syncedRecordIds.add(String(rec.id));
+        this.deps.db.setRunPaused(tx.client, run, {
+          reason,
+          ...(key === undefined ? {} : { key }),
+          attempt,
+          choices,
+          at: Number(rec.at),
+          seq: rec.seq,
+          recordId: rec.id,
+        });
+      });
+      return;
+    }
+    await this.deps.api.emit(RunPaused, payload);
   }
 
   private isAskRule(caller: Caller, action: string): boolean {
@@ -1499,32 +1720,38 @@ export class WorkflowRunner {
 
     // Emit RunStarted once for this run.
     if (state.started === undefined) {
-      await this.deps.api.emit(
-        RunStarted,
-        {
-          run,
-          file,
-          args,
-          ...(state.requested.label === undefined ? {} : { label: state.requested.label }),
-          ...(state.requested.hash ?? closure?.hash ? { hash: state.requested.hash ?? closure?.hash } : {}),
-          ...((changed.length > 0 ? state.requested.contract : contract) === undefined
-            ? {}
-            : { contract: changed.length > 0 ? state.requested.contract : contract }),
-          ...(state.requested.box === true ? { box: true } : {}),
-          ...(phases === undefined ? {} : { phases }),
-          ...(state.requested.resumedFrom === undefined ? {} : { resumedFrom: state.requested.resumedFrom }),
-          ...(state.requested.workflow === undefined ? {} : { workflow: state.requested.workflow }),
-          ...(state.requested.version === undefined ? {} : { version: state.requested.version }),
-          ...(state.requested.installation === undefined ? {} : { installation: state.requested.installation }),
-          ...(state.requested.directory === undefined ? {} : { directory: state.requested.directory }),
-          ...(state.requested.parent === undefined ? {} : { parent: state.requested.parent }),
-          ...(state.requested.concurrency === undefined ? {} : { concurrency: state.requested.concurrency }),
-          ...(state.requested.limits === undefined ? {} : { limits: state.requested.limits }),
-          ...(state.requested.deadline === undefined ? {} : { deadline: state.requested.deadline }),
-          ...(state.requested.allow === undefined ? {} : { allow: state.requested.allow }),
-        },
-        { id: recordId(`${run}/started`) },
-      );
+      const startedPayload = {
+        run,
+        file,
+        args,
+        ...(state.requested.label === undefined ? {} : { label: state.requested.label }),
+        ...(state.requested.hash ?? closure?.hash ? { hash: state.requested.hash ?? closure?.hash } : {}),
+        ...((changed.length > 0 ? state.requested.contract : contract) === undefined
+          ? {}
+          : { contract: changed.length > 0 ? state.requested.contract : contract }),
+        ...(state.requested.box === true ? { box: true } : {}),
+        ...(phases === undefined ? {} : { phases }),
+        ...(state.requested.resumedFrom === undefined ? {} : { resumedFrom: state.requested.resumedFrom }),
+        ...(state.requested.workflow === undefined ? {} : { workflow: state.requested.workflow }),
+        ...(state.requested.version === undefined ? {} : { version: state.requested.version }),
+        ...(state.requested.installation === undefined ? {} : { installation: state.requested.installation }),
+        ...(state.requested.directory === undefined ? {} : { directory: state.requested.directory }),
+        ...(state.requested.parent === undefined ? {} : { parent: state.requested.parent }),
+        ...(state.requested.concurrency === undefined ? {} : { concurrency: state.requested.concurrency }),
+        ...(state.requested.limits === undefined ? {} : { limits: state.requested.limits }),
+        ...(state.requested.deadline === undefined ? {} : { deadline: state.requested.deadline }),
+        ...(state.requested.allow === undefined ? {} : { allow: state.requested.allow }),
+      };
+      const startedId = recordId(`${run}/started`);
+      if (this.deps.db.open) {
+        this.deps.api.db.transaction((tx) => {
+          const rec = tx.emit(RunStarted, startedPayload, { id: startedId });
+          this.syncedRecordIds.add(String(rec.id));
+          this.deps.db.markRunStarted(tx.client, startedPayload, { at: Number(rec.at), seq: rec.seq, recordId: rec.id });
+        });
+      } else {
+        await this.deps.api.emit(RunStarted, startedPayload, { id: startedId });
+      }
     }
 
     const stoppedReason =
@@ -1755,14 +1982,26 @@ export class WorkflowRunner {
         return { hit: false, attempt: existing.attempt, prior: existing, recompute: false };
       }
 
-      // 3. Amend imported cache from superseded `oldRun`.
+      // 3. Amend imported cache from superseded `oldRun` (in-memory during active Amend, or SQLite `workflow_steps` after cold park/restart).
+      const branchId = branch ?? "";
+      const branchMutated = this.deps.db.isBranchMutated(run, branchId);
+      const pure = isPureCacheableStep(req.request.op, current.action);
       const recompute =
         state.requested.from !== undefined &&
         (keyUnder(key, state.requested.from) || (phase !== undefined && phase === state.requested.from));
-      if (amend !== undefined) {
-        const before = amend.imported.get(key);
-        // Live adoption for unfinished `ask` / `flow.<id>` waits in `oldRun`.
-        if (before !== undefined && before.outcome === undefined && before.wait !== undefined && before.cancelledByStop === undefined && !recompute) {
+      const oldRun = amend?.oldRun ?? state.resumedFrom;
+      if (oldRun !== undefined) {
+        const before = amend !== undefined ? amend.imported.get(key) : this.deps.db.getLatestStep(oldRun, key);
+        // Live adoption for unfinished `ask` / `flow.<id>` waits in `oldRun` during active Amend.
+        if (
+          amend !== undefined &&
+          before !== undefined &&
+          before.outcome === undefined &&
+          before.wait !== undefined &&
+          before.cancelledByStop === undefined &&
+          !recompute &&
+          !branchMutated
+        ) {
           const same = decide({ ...toRecordedCall(before, this.deps.api.artifacts), finished: true, outcome: null }, current, { after: false, recompute: false }).taken;
           if (same && before.wait.kind === "request") {
             const reqState = this.deps.store.request(before.wait.requestId);
@@ -1792,35 +2031,42 @@ export class WorkflowRunner {
           !recompute &&
           decide({ ...toRecordedCall(before, this.deps.api.artifacts), finished: true, outcome: null }, current, { after: false, recompute: false }).taken
         ) {
-          await this.emitStepReused(run, amend.oldRun, key, before, phase, branch);
+          await this.emitStepReused(run, oldRun, key, before, phase, branch);
           return { hit: true, promise: replayOutcome(key, before.outcome, before.action) };
         }
 
-        const decided = decide(recorded, current, { after: after === true, recompute });
+        const decided = decide(recorded, current, { after: branchMutated, recompute, pure });
         if (decided.taken && before !== undefined && before.outcome !== undefined) {
           // If reusing a live session open step, hand ownership from oldRun -> newRun!
+          let canReuse = true;
           if (before.resource?.kind === "session") {
             const sess = this.deps.store.sessionByRefOrId(before.resource.ref);
-            if (sess === undefined || !sess.ended) {
-              await this.deps.api.call(sessionHandoff, {
-                session: before.resource.ref,
-                fromRun: amend.oldRun,
-                toRun: run,
-              });
-              amend.adoptedSessions.add(before.resource.ref);
+            if (amend !== undefined) {
+              if (sess === undefined || !sess.ended) {
+                await this.deps.api.call(sessionHandoff, {
+                  session: before.resource.ref,
+                  fromRun: amend.oldRun,
+                  toRun: run,
+                });
+                amend.adoptedSessions.add(before.resource.ref);
+              }
+            } else if (sess !== undefined && sess.ended && sess.ownerRun !== run) {
+              canReuse = false;
             }
           }
-          await this.emitStepReused(run, amend.oldRun, key, before, phase, branch);
-          if (opts.reportInRevision === true) {
-            amend.report.reused.push({ key, action: current.action, input: current.input, outcome: decided.outcome });
+          if (canReuse) {
+            await this.emitStepReused(run, oldRun, key, before, phase, branch);
+            if (amend !== undefined && opts.reportInRevision === true) {
+              amend.report.reused.push({ key, action: current.action, input: current.input, outcome: decided.outcome });
+            }
+            return { hit: true, promise: replayOutcome(key, before.outcome, before.action) };
           }
-          return { hit: true, promise: replayOutcome(key, before.outcome, before.action) };
         }
 
-        // Not reused: mark fresh so downstream steps in this branch see `after: true`.
+        // Not reused: record in revision report if active Amend.
         fresh.add(key);
-        amend.fresh.add(key);
-        if (opts.reportInRevision === true) {
+        amend?.fresh.add(key);
+        if (amend !== undefined && opts.reportInRevision === true) {
           amend.report.rerun.push({ key, action: current.action, input: current.input, reason: decided.taken ? "unfinished" : decided.reason });
         }
       }
@@ -1947,6 +2193,22 @@ export class WorkflowRunner {
         });
       }
 
+      // Reset per-session live event observation before starting a live turn on an existing session.
+      let targetSessionRef: string | undefined;
+      if (isSessionTurnAction(name) && input !== null && typeof input === "object" && "session" in input) {
+        const rawSess = (input as { session?: unknown }).session;
+        const resolved =
+          typeof rawSess === "string"
+            ? (this.deps.store.sessionByRefOrId(rawSess)?.ref ?? rawSess)
+            : typeof rawSess === "object" && rawSess !== null && "harness" in rawSess && "native" in rawSess
+              ? `${String((rawSess as { harness: unknown }).harness)} ${String((rawSess as { native: unknown }).native)}`
+              : undefined;
+        if (resolved !== undefined) {
+          targetSessionRef = resolved;
+          this.resetSessionObservation(resolved);
+        }
+      }
+
       const controller = new AbortController();
       abortMap.set(key, controller);
       try {
@@ -1985,7 +2247,17 @@ export class WorkflowRunner {
           }
         }
         if (this.closed) throw new Error("host closing");
-        await this.emitStepSettled(run, key, attempt, outcomeToRecord(value, this.deps.api.artifacts), resource);
+        const observedSessionRef =
+          resource?.kind === "session"
+            ? resource.ref
+            : targetSessionRef ?? this.deps.store.sessionByOperation(operationId, true)?.ref;
+        const mutated = this.isStepMutating({
+          action: name,
+          ...(effect === undefined ? {} : { effect }),
+          ...(observedSessionRef === undefined ? {} : { sessionRef: observedSessionRef }),
+          isAgent: opts.agent === true,
+        });
+        await this.emitStepSettled(run, key, attempt, outcomeToRecord(value, this.deps.api.artifacts), resource, undefined, mutated);
         return value;
       } catch (error) {
         if (this.closed) throw error;
@@ -2667,19 +2939,25 @@ export class WorkflowRunner {
               ? undefined
               : endOf(await clockStep(`scope-now:${request.scope}`, { after: false, recompute: false }), request.deadlineMs);
           if (request.shield === true) shields.add(request.scope);
-          await this.deps.api.emit(
-            ScopeOpened,
-            {
-              run,
-              scope: request.scope,
-              onExit: request.onExit,
-              ...(deadline === undefined ? {} : { deadline }),
-              ...(request.onDeadline === undefined ? {} : { onDeadline: request.onDeadline }),
-              ...(request.shield === true ? { shield: true } : {}),
-              ...(request.concurrency === undefined ? {} : { concurrency: request.concurrency }),
-            },
-            { id: recordId(`${run}/scope-open/${request.scope}`) },
-          );
+          const openPayload = {
+            run,
+            scope: request.scope,
+            onExit: request.onExit,
+            ...(deadline === undefined ? {} : { deadline }),
+            ...(request.onDeadline === undefined ? {} : { onDeadline: request.onDeadline }),
+            ...(request.shield === true ? { shield: true } : {}),
+            ...(request.concurrency === undefined ? {} : { concurrency: request.concurrency }),
+          };
+          const openId = recordId(`${run}/scope-open/${request.scope}`);
+          if (this.deps.db.open) {
+            this.deps.api.db.transaction((tx) => {
+              const rec = tx.emit(ScopeOpened, openPayload, { id: openId });
+              this.syncedRecordIds.add(String(rec.id));
+              this.deps.db.ensureBranch(tx.client, run, request.scope);
+            });
+          } else {
+            await this.deps.api.emit(ScopeOpened, openPayload, { id: openId });
+          }
           if (deadline !== undefined) this.armScopeDeadline(run, request.scope, deadline);
           const cur = this.deps.store.get(run);
           const known = new Map<string, ScopeOpenAnswer["known"][number]>();
@@ -2763,11 +3041,17 @@ export class WorkflowRunner {
         case "scope-close": {
           shields.delete(request.scope);
           this.clearTimer(`${run}\0scope-deadline\0${request.scope}`);
-          await this.deps.api.emit(
-            ScopeClosed,
-            { run, scope: request.scope, outcome: request.outcome },
-            { id: recordId(`${run}/scope-closed/${request.scope}`) },
-          );
+          const closePayload = { run, scope: request.scope, outcome: request.outcome };
+          const closeId = recordId(`${run}/scope-closed/${request.scope}`);
+          if (this.deps.db.open) {
+            this.deps.api.db.transaction((tx) => {
+              const rec = tx.emit(ScopeClosed, closePayload, { id: closeId });
+              this.syncedRecordIds.add(String(rec.id));
+              this.deps.db.propagateScopeMutation(tx.client, run, request.scope);
+            });
+          } else {
+            await this.deps.api.emit(ScopeClosed, closePayload, { id: closeId });
+          }
           const held = this.deps.store.heldResourcesUnder(run, [request.scope], []);
           for (const session of held.sessions) {
             await this.deps.api.call(sessionEnd, { session, reason: "the workflow scope ended", workflowCleanup: true }).catch(() => undefined);
@@ -2786,6 +3070,51 @@ export class WorkflowRunner {
           for (const child of held.children) {
             await this.deps.cancelTree(child).catch(() => undefined);
           }
+          return null;
+        }
+
+        case "race-read": {
+          const raceKey = `${request.scope}~winner`;
+          const existing = this.deps.store.get(run)?.steps.get(raceKey) ?? this.deps.db.getLatestStep(run, raceKey);
+          if (existing?.outcome?.status === "completed") {
+            return { hit: true, winner: storedStepValue(existing.outcome, this.deps.api.artifacts) };
+          }
+          const branchId = branch ?? "";
+          const branchMutated = this.deps.db.isBranchMutated(run, branchId);
+          const fromMatches =
+            state.requested.from !== undefined &&
+            (keyUnder(request.scope, state.requested.from) || keyUnder(state.requested.from, request.scope));
+          const oldRun = amend?.oldRun ?? state.resumedFrom;
+          if (!branchMutated && !fromMatches && oldRun !== undefined) {
+            const before = amend !== undefined ? amend.imported.get(raceKey) : this.deps.db.getLatestStep(oldRun, raceKey);
+            if (before?.outcome?.status === "completed") {
+              await this.emitStepReused(run, oldRun, raceKey, before, phase, branch);
+              return { hit: true, winner: storedStepValue(before.outcome, this.deps.api.artifacts) };
+            }
+          }
+          return { hit: false };
+        }
+
+        case "race-winner": {
+          const raceKey = `${request.scope}~winner`;
+          const existing = this.deps.store.get(run)?.steps.get(raceKey) ?? this.deps.db.getLatestStep(run, raceKey);
+          if (existing?.outcome?.status === "completed") return null;
+          const attempt = (existing?.attempt ?? 0) + 1;
+          const inputJson = jsonOf({ scope: request.scope });
+          await this.emitStepStarted({
+            run,
+            key: raceKey,
+            attempt,
+            action: "workflow.race",
+            input: inputJson,
+            inputHash: stepInputHash("workflow.race", inputJson),
+            operationId: stepOpId(run, raceKey, attempt),
+            effect: "read",
+            recovery: "repeat",
+            ...(phase === undefined ? {} : { phase }),
+            ...(branch === undefined ? {} : { branch }),
+          });
+          await this.emitStepSettled(run, raceKey, attempt, outcomeToRecord(request.winner, this.deps.api.artifacts));
           return null;
         }
       }
@@ -2889,7 +3218,16 @@ export class WorkflowRunner {
         return;
       }
       const outcome = this.deps.outcomeOf(described?.output, ended.result);
-      await this.deps.api.emit(RunFinished, { run, outcome }, { id: recordId(`${run}/finished`) });
+      const finishedId = recordId(`${run}/finished`);
+      if (this.deps.db.open) {
+        this.deps.api.db.transaction((tx) => {
+          const rec = tx.emit(RunFinished, { run, outcome }, { id: finishedId });
+          this.syncedRecordIds.add(String(rec.id));
+          this.deps.db.markRunFinished(tx.client, run, outcome, { at: Number(rec.at), seq: rec.seq, recordId: rec.id });
+        });
+      } else {
+        await this.deps.api.emit(RunFinished, { run, outcome }, { id: finishedId });
+      }
       await this.finalizeAmend(run, true);
       return;
     }
@@ -2928,25 +3266,31 @@ export class WorkflowRunner {
     if (before.outcome === undefined) return;
     const state = this.deps.store.get(run);
     const settledSeq = (state?.nextSettledSeq ?? 0) + 1;
-    await this.deps.api.emit(
-      StepReused,
-      {
-        run,
-        key,
-        from,
-        action: before.action,
-        input: before.input,
-        inputHash: before.inputHash,
-        ...(before.effect === undefined ? {} : { effect: before.effect }),
-        ...(before.recovery === undefined ? {} : { recovery: before.recovery }),
-        ...(phase ?? before.phase ? { phase: phase ?? before.phase } : {}),
-        ...(branch ?? before.branch ? { branch: branch ?? before.branch } : {}),
-        settledSeq,
-        outcome: before.outcome,
-        ...(before.resource === undefined ? {} : { resource: before.resource }),
-      },
-      { id: recordId(`${run}/step/${key}/reused`) },
-    );
+    const payload = {
+      run,
+      key,
+      from,
+      action: before.action,
+      input: before.input,
+      inputHash: before.inputHash,
+      ...(before.effect === undefined ? {} : { effect: before.effect }),
+      ...(before.recovery === undefined ? {} : { recovery: before.recovery }),
+      ...(phase ?? before.phase ? { phase: phase ?? before.phase } : {}),
+      ...(branch ?? before.branch ? { branch: branch ?? before.branch } : {}),
+      settledSeq,
+      outcome: before.outcome,
+      ...(before.resource === undefined ? {} : { resource: before.resource }),
+    };
+    const id = recordId(`${run}/step/${key}/reused`);
+    if (this.deps.db.open) {
+      this.deps.api.db.transaction((tx) => {
+        const rec = tx.emit(StepReused, payload, { id });
+        this.syncedRecordIds.add(String(rec.id));
+        this.deps.db.insertStepReused(tx.client, payload, { at: Number(rec.at), seq: rec.seq, recordId: rec.id });
+      });
+      return;
+    }
+    await this.deps.api.emit(StepReused, payload, { id });
   }
 
   private hasAcceptedTrackedSend(sessionRef: string, operation: string, expectedTurn: number | undefined): boolean {

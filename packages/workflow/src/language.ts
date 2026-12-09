@@ -193,6 +193,10 @@ export const ScriptRequest = z.discriminatedUnion("op", [
   z.object({ op: z.literal("scope-deadline"), scope: z.string().min(1), at: z.number() }),
   /** A group closed: how it ended. */
   z.object({ op: z.literal("scope-close"), scope: z.string().min(1), outcome: ScopeClosing }),
+  /** Read a cached `race()` winner step row so cold park & restart replay the exact winner deterministically. */
+  z.object({ op: z.literal("race-read"), scope: z.string().min(1) }),
+  /** Persist a `race()` winner as a normal cached step row. */
+  z.object({ op: z.literal("race-winner"), scope: z.string().min(1), winner: z.object({ key: z.string().min(1), value: z.unknown() }) }),
 ]);
 
 export type ScriptRequest = z.infer<typeof ScriptRequest>;

@@ -109,7 +109,7 @@ const script = (second: string) => `export default workflow({ uses: ["rev.*"], o
   return [a.answer, r1.name, b.answer, r2.name, w.name];
 });`;
 
-test("a changed call and what comes after it run; the unchanged prefix and an effect made before are taken", async () => {
+test("a changed mutating call flips the branch latch so subsequent world steps run live while unchanged prefix stays cached", async () => {
   const t = await setup();
   await t.write(script("second"));
   const run = await t.start();
@@ -119,21 +119,22 @@ test("a changed call and what comes after it run; the unchanged prefix and an ef
   await t.write(script("second, changed"));
   const resumed = await t.resume(run);
   expect(resumed.superseded).toBe(run);
-  expect(resumed.revision?.reused.map((one) => one.key)).toEqual(["label:a", "label:r1", "label:w"]);
+  expect(resumed.revision?.reused.map((one) => one.key)).toEqual(["label:a", "label:r1"]);
   expect(resumed.revision?.rerun.map((one) => [one.key, one.reason])).toEqual([
     ["label:b", "changed"],
     ["label:r2", "after a change"],
+    ["label:w", "after a change"],
   ]);
   expect(await t.ended(resumed.run)).toEqual(["first", "read:one", "second, changed", "read:two", "write:once"]);
-  // The changed call and the read after it ran; the write after it was made before, and is not made twice.
-  expect(t.calls.slice(5)).toEqual(["agent:second, changed", "read:two"]);
-  expect(await t.reusedKeys(resumed.run)).toEqual(["label:a", "label:r1", "label:w"]);
+  // The changed mutating call flipped the branch latch, so both downstream world steps ran live.
+  expect(t.calls.slice(5)).toEqual(["agent:second, changed", "read:two", "write:once"]);
+  expect(await t.reusedKeys(resumed.run)).toEqual(["label:a", "label:r1"]);
 
   // workflow.inspect says which steps the revised run took, and which have an effect.
   const steps = (await t.inspect(resumed.run)).steps;
   const first = steps.filter((step) => step.key === "label:a");
   expect(first.map((step) => step.reused === true)).toEqual([true]);
-  expect(steps.find((step) => step.key === "label:w")).toMatchObject({ reused: true, effect: true });
+  expect(steps.find((step) => step.key === "label:w")).toMatchObject({ effect: true });
   expect(steps.find((step) => step.key === "label:r1")?.effect).toBeUndefined();
 }, 30_000);
 
@@ -152,7 +153,7 @@ test("an agent call is its prompt and its harness: another effort takes the reco
   expect(t.calls).toEqual(["agent:same prompt"]);
 }, 30_000);
 
-test("the owner asks for the steps from one on to run again: the effects before it and after it are not made twice", async () => {
+test("the owner asks for the steps from one on to run again: prefix stays cached and mutating recompute runs downstream live", async () => {
   const t = await setup();
   await t.write(script("second"));
   const run = await t.start();
@@ -160,8 +161,8 @@ test("the owner asks for the steps from one on to run again: the effects before 
   const resumed = await t.resume(run, "label:b");
   expect(resumed.revision).toBeUndefined();
   expect(await t.ended(resumed.run)).toEqual(["first", "read:one", "second", "read:two", "write:once"]);
-  expect(t.calls.slice(5)).toEqual(["agent:second", "read:two"]);
-  expect(await t.reusedKeys(resumed.run)).toEqual(["label:a", "label:r1", "label:w"]);
+  expect(t.calls.slice(5)).toEqual(["agent:second", "read:two", "write:once"]);
+  expect(await t.reusedKeys(resumed.run)).toEqual(["label:a", "label:r1"]);
 }, 30_000);
 
 test("the owner asks for a phase to run again: its steps run, and the steps before it are taken", async () => {
