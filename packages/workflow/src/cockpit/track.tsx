@@ -14,8 +14,9 @@ import {
 } from "@niwa-labs/ui-kit";
 import { timerList, type TimerEntity } from "@niwa-labs/timer/records";
 import { workflowInspect, type RunEntry, type WorkflowInspection as Inspection, type WorkflowStep as Step } from "../actions.ts";
+import type { InspectedSession, RunStatusCore } from "../contracts.ts";
 import { catalogueEvents } from "./catalogue-actions.ts";
-import { phaseState, stepState } from "./plan.ts";
+import { partitionInspectionSteps, phaseState, stepState } from "./plan.ts";
 import { workflowStepLabel, workflowTimeline, type Moment } from "./timeline.ts";
 
 function kindOf(s: Step): ExecutionStep["kind"] {
@@ -25,10 +26,11 @@ function kindOf(s: Step): ExecutionStep["kind"] {
   if (s.waitEvent || ["niwa.wait", "workflow.script.wait"].includes(s.action)) return "wait";
   return "action";
 }
-function runActivity(status: Inspection["status"], open: Step[]): Activity | undefined {
+
+function runActivity(status: RunStatusCore, open: Step[]): Activity | undefined {
   if (status.state === "finished") return undefined;
   if (status.manualPause) return "paused";
-  if (status.requests.length) return "human";
+  if ((status.requests?.length ?? 0) > 0) return "human";
   if (status.state === "paused") return "paused";
   if (open.length && open.every((s) => ["wait", "timer"].includes(kindOf(s)))) return "timer";
   return open.length ? "working" : "starting";
@@ -44,27 +46,49 @@ function useRunTimers(open: readonly Step[]): Timers {
   );
   return schedules.data?.timers ?? [];
 }
-function executionStep(s: Step, status: Inspection["status"], timers: Timers, answerStep: Step | undefined, sessions: Inspection["sessions"], moment?: Moment): ExecutionStep {
+
+function executionStep(
+  s: Step,
+  status: RunStatusCore,
+  timers: Timers,
+  answerStep: Step | undefined,
+  sessions: readonly InspectedSession[],
+  moment?: Moment,
+): ExecutionStep {
   const kind = kindOf(s);
   const live =
     status.state === "running" && !status.manualPause && s.status === "running" && !s.historical && !s.endedAt;
   const activity = live
     ? ({ agent: "working", action: "working", timer: "timer", question: "human", wait: undefined } as const)[kind]
     : undefined;
-  const label = moment ? moment.boundary === "start" ? "Сессия открыта" : workflowStepLabel(s, moment.topic, moment.boundary === "end")
-    : s.label === s.action && kind === "question" ? "Ответ владельца" : s.label || s.action;
-  let title = <span title={moment && [s.action, s.key, s.id].join(" · ")}>
-    <PageLink to={"/journal?record=" + encodeURIComponent(s.id)}>
-      {label}
-      {moment?.session && <span className="sr-only"> · {moment.topic ?? moment.session.id}</span>}
-    </PageLink>
-    {moment && s.historical && <small>Предыдущая попытка</small>}
-    {moment && !moment.session && s.session && <> · <EntityLink entity={{ kind: "session", id: s.session }} short /></>}
-  </span>;
+  const label = moment
+    ? moment.boundary === "start"
+      ? "Сессия открыта"
+      : workflowStepLabel(s, moment.topic, moment.boundary === "end")
+    : s.label === s.action && kind === "question"
+      ? "Ответ владельца"
+      : s.label || s.action;
+  let title = (
+    <span title={moment && [s.action, s.key, s.id].join(" · ")}>
+      <PageLink to={"/journal?record=" + encodeURIComponent(s.id)}>
+        {label}
+        {moment?.session && <span className="sr-only"> · {moment.topic ?? moment.session.id}</span>}
+      </PageLink>
+      {moment && s.historical && <small>Предыдущая попытка</small>}
+      {moment && !moment.session && s.session && (
+        <>
+          {" "}
+          · <EntityLink entity={{ kind: "session", id: s.session }} short />
+        </>
+      )}
+    </span>
+  );
   const session = s.session && !moment ? sessions.find((row) => row.id === s.session) : undefined;
   if (s.session && !moment) title = <EntityLink entity={{ kind: "session", id: s.session }} label={label} />;
-  if (s.id === answerStep?.id)
-    title = <PageLink to={"/requests/" + encodeURIComponent(status.requests[0]!)}>Ответить · {label}</PageLink>;
+  const openRequests = status.requests ?? [];
+  if (s.id === answerStep?.id && openRequests[0] !== undefined) {
+    title = <PageLink to={"/requests/" + encodeURIComponent(openRequests[0])}>Ответить · {label}</PageLink>;
+  }
   const scheduled =
     !live || s.timerName === undefined
       ? []
@@ -86,21 +110,27 @@ function executionStep(s: Step, status: Inspection["status"], timers: Timers, an
 }
 
 function WorkflowAgentLink({ session, topic }: { session: NonNullable<Moment["session"]>; topic?: string | undefined }) {
-  return <PageLink to={"/sessions/" + encodeURIComponent(session.id)}>
-    {topic ?? "Сессия"} · {session.ref.split(" ", 1)[0]}
-  </PageLink>;
+  return (
+    <PageLink to={"/sessions/" + encodeURIComponent(session.id)}>
+      {topic ?? "Сессия"} · {session.ref.split(" ", 1)[0]}
+    </PageLink>
+  );
 }
 
 function SessionHeading({ moment }: { moment: Moment & { session: NonNullable<Moment["session"]> } }) {
   const { session, topic, boundary } = moment;
-  return <div className="nw-session-heading">
-    <WorkflowAgentMarker boxed={session.boxed} />
-    <h4><WorkflowAgentLink session={session} topic={topic} /></h4>
-    {boundary === "start" && !moment.step && <span className="nw-session-event">Сессия открыта</span>}
-  </div>;
+  return (
+    <div className="nw-session-heading">
+      <WorkflowAgentMarker boxed={session.boxed} />
+      <h4>
+        <WorkflowAgentLink session={session} topic={topic} />
+      </h4>
+      {boundary === "start" && !moment.step && <span className="nw-session-event">Сессия открыта</span>}
+    </div>
+  );
 }
 
-function describeRun(status: Inspection["status"], activity: Activity | undefined, open: Step[]) {
+function describeRun(status: RunStatusCore, activity: Activity | undefined, open: Step[]) {
   if (status.outcome?.status === "failed") return status.outcome.error.message;
   if (status.outcome?.status === "cancelled") return "Остановлен";
   if (status.outcome?.status === "superseded") return "Заменён ревизией · " + status.outcome.by;
@@ -122,11 +152,7 @@ function OrientationToggle({
   return (
     <div className="nw-track-toolbar">
       <div className="nw-orientation-switch" role="group" aria-label="Вид графа фаз">
-        <button
-          type="button"
-          aria-pressed={value === "horizontal"}
-          onClick={() => onChange("horizontal")}
-        >
+        <button type="button" aria-pressed={value === "horizontal"} onClick={() => onChange("horizontal")}>
           <svg aria-hidden="true" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
             <circle cx="3" cy="8" r="1.75" />
             <circle cx="8" cy="8" r="1.75" />
@@ -135,11 +161,7 @@ function OrientationToggle({
           </svg>
           Горизонтально
         </button>
-        <button
-          type="button"
-          aria-pressed={value === "vertical"}
-          onClick={() => onChange("vertical")}
-        >
+        <button type="button" aria-pressed={value === "vertical"} onClick={() => onChange("vertical")}>
           <svg aria-hidden="true" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round">
             <circle cx="5" cy="3" r="1.75" />
             <circle cx="5" cy="8" r="1.75" />
@@ -167,28 +189,40 @@ export function InspectedTrack({
   const [orientation, setOrientation] = useState<ExecutionTrackOrientation>(
     () => defaultOrientation ?? (chronological ? "vertical" : "horizontal"),
   );
-  const { status } = inspection;
-  const all = [...inspection.steps, ...inspection.phases.flatMap((p) => p.steps)];
+  const status: RunStatusCore = inspection.status ?? { state: "running" };
+  const sessions = inspection.sessions ?? [];
+  const { phases: groupedPhases, looseSteps: rawLooseSteps } = partitionInspectionSteps(inspection);
+  const all = inspection.steps ?? [];
   const open = all.filter((s) => !s.historical && !s.endedAt && s.status === "running");
   const timers = useRunTimers(open);
   const activity = runActivity(status, open);
-  const questions = open.filter(step => kindOf(step) === "question");
-  const answerStep = status.state === "running" && !status.manualPause && status.requests.length === 1 && questions.length === 1
-    ? questions[0] : undefined;
+  const questions = open.filter((step) => kindOf(step) === "question");
+  const openRequests = status.requests ?? [];
+  const answerStep =
+    status.state === "running" && !status.manualPause && openRequests.length === 1 && questions.length === 1
+      ? questions[0]
+      : undefined;
   const timeline = chronological ? workflowTimeline(inspection) : undefined;
-  const timelines = timeline?.map(moments => moments.map((moment): ExecutionMoment => {
-    const { boundary, session, step } = moment;
-    return {
-      id: step?.id ?? session?.id + "/" + boundary,
-      at: moment.at,
-      session: session && { id: session.id, boundary },
-      step: step && executionStep(step, status, timers, answerStep, inspection.sessions, moment),
-      heading: session && boundary && (boundary !== "end"
-        ? <SessionHeading moment={{ ...moment, session }} />
-        : !step && <PageLink to={"/journal?record=" + encodeURIComponent(session.end!.record)}>Сессия закрыта</PageLink>),
-    };
-  }));
-  const phases: ExecutionPhase[] = inspection.phases.map((p, index) => {
+  const timelines = timeline?.map((moments) =>
+    moments.map((moment): ExecutionMoment => {
+      const { boundary, session, step } = moment;
+      return {
+        id: step?.id ?? session?.id + "/" + boundary,
+        at: moment.at,
+        session: session && { id: session.id, boundary },
+        step: step && executionStep(step, status, timers, answerStep, sessions, moment),
+        heading:
+          session &&
+          boundary &&
+          (boundary !== "end" ? (
+            <SessionHeading moment={{ ...moment, session }} />
+          ) : (
+            !step && <PageLink to={"/journal?record=" + encodeURIComponent(session.end!.record)}>Сессия закрыта</PageLink>
+          )),
+      };
+    }),
+  );
+  const phases: ExecutionPhase[] = groupedPhases.map(({ phase: p, steps: phaseSteps }, index) => {
     const active = open.filter((s) => s.phase === p.title);
     return {
       id: p.title,
@@ -196,13 +230,13 @@ export function InspectedTrack({
       detail: p.detail,
       state: phaseState(p, status),
       activity: p.state === "current" ? runActivity(status, active) : undefined,
-      steps: p.steps.map((s) => executionStep(s, status, timers, answerStep, inspection.sessions)),
+      steps: phaseSteps.map((s) => executionStep(s, status, timers, answerStep, sessions)),
       timeline: timelines?.[index],
     };
   });
-  const looseSteps = inspection.steps.map(s => executionStep(s, status, timers, answerStep, inspection.sessions));
+  const looseSteps = rawLooseSteps.map((s) => executionStep(s, status, timers, answerStep, sessions));
   const pause = status.state === "paused" && !status.manualPause ? stepPause(status.reason) : undefined;
-  const pausedStep = pause ? all.findLast(s => !s.historical && s.key === pause.key) : undefined;
+  const pausedStep = pause ? all.findLast((s) => !s.historical && s.key === pause.key) : undefined;
   const pausedMoment = pausedStep && timeline?.flat().find(({ step }) => step === pausedStep);
   const pauseLabel = pausedStep && (chronological ? workflowStepLabel(pausedStep, pausedMoment?.topic) : pausedStep.label);
   const why = describeRun(status, activity, open);
@@ -221,23 +255,39 @@ export function InspectedTrack({
       ) : (
         <p>{status.state === "finished" ? "Фазы не записаны" : "Ожидает первого шага"}</p>
       )}
-      {!answerStep && <p className="nw-run-status">
-        {status.requests.length ? <PageLink to={status.requests.length === 1 ? "/requests/"+encodeURIComponent(status.requests[0]!) : "/requests"}>Ждут ответа · {status.requests.length}</PageLink> : pause ? <StepPauseLabel pause={pause} label={pauseLabel ?? pause.label} /> : <ActivityLabel activity={activity}>{why}</ActivityLabel>}
-      </p>}
-      {!detail && status.outcome?.status === "done" && status.outcome.result != null &&
-        <details className="nw-run-result"><summary>Результат запуска</summary><DataValue value={status.outcome.result} /></details>}
+      {!answerStep && (
+        <p className="nw-run-status">
+          {openRequests.length ? (
+            <PageLink to={openRequests.length === 1 ? "/requests/" + encodeURIComponent(openRequests[0]!) : "/requests"}>
+              Ждут ответа · {openRequests.length}
+            </PageLink>
+          ) : pause ? (
+            <StepPauseLabel pause={pause} label={pauseLabel ?? pause.label} />
+          ) : (
+            <ActivityLabel activity={activity}>{why}</ActivityLabel>
+          )}
+        </p>
+      )}
+      {!detail && status.outcome?.status === "done" && status.outcome.result != null && (
+        <details className="nw-run-result">
+          <summary>Результат запуска</summary>
+          <DataValue value={status.outcome.result} />
+        </details>
+      )}
     </>
   );
 }
 
 function previewSteps(moments: readonly Moment[], data: Inspection, timers: Timers): ExecutionStep[] {
+  const status: RunStatusCore = data.status ?? { state: "running" };
+  const sessions = data.sessions ?? [];
   const agents = new Map<string, ExecutionStep>();
   const actions: ExecutionStep[] = [];
   for (const moment of moments) {
     const { session, step, topic } = moment;
     if (session) {
       if (!step && agents.has(session.id)) continue;
-      const item = step && executionStep(step, data.status, timers, undefined, data.sessions, moment);
+      const item = step && executionStep(step, status, timers, undefined, sessions, moment);
       if (agents.get(session.id)?.activity && !item?.activity) continue;
       agents.set(session.id, {
         id: session.id,
@@ -249,7 +299,7 @@ function previewSteps(moments: readonly Moment[], data: Inspection, timers: Time
         start: Date.parse(session.startedAt),
       });
     } else if (step && !step.historical) {
-      actions.push(executionStep(step, data.status, timers, undefined, data.sessions, moment));
+      actions.push(executionStep(step, status, timers, undefined, sessions, moment));
     }
   }
   return [...agents.values(), ...actions].sort((a, b) => a.start - b.start);
@@ -257,44 +307,73 @@ function previewSteps(moments: readonly Moment[], data: Inspection, timers: Time
 
 export function RunTrack({ entry, waiting }: { entry: RunEntry; waiting: boolean }) {
   const viewer = useViewer();
+  const finished = entry.state === "finished";
+  // Avoid N+1 `workflow.inspect` calls on finished runs: `RunEntry` already carries phases and summary.
   const inspection = useCall(
     workflowInspect,
     { run: entry.run },
-    { enabled: viewer.can(workflowInspect), refreshOn: catalogueEvents },
+    { enabled: !finished && viewer.can(workflowInspect), refreshOn: catalogueEvents },
   );
-  const finished = entry.state === "finished";
-  // The list and the inspection refresh independently. A finished row must not
-  // render the cached active track while its final inspection is in flight.
   const inspected = inspection.data as unknown as Inspection | undefined;
-  const data = finished && inspected?.status.state !== "finished" ? undefined : inspected;
-  const open = data ? [...data.steps, ...data.phases.flatMap(p => p.steps)]
-    .filter(s => !s.historical && !s.endedAt && s.status === "running") : [];
+  const data = finished ? undefined : inspected;
+  const status = data?.status;
+  const open = data ? (data.steps ?? []).filter((s) => !s.historical && !s.endedAt && s.status === "running") : [];
   const timers = useRunTimers(open);
-  const activity = finished ? undefined : data ? runActivity(data.status, open)
-    : entry.requests ? "human" : entry.state === "paused" ? "paused" : waiting ? "timer" : entry.state === "running" ? "starting" : undefined;
+  const requests = entry.requests ?? 0;
+  const activity = finished
+    ? undefined
+    : status
+      ? runActivity(status, open)
+      : requests > 0
+        ? "human"
+        : entry.state === "paused"
+          ? "paused"
+          : waiting
+            ? "timer"
+            : entry.state === "running"
+              ? "starting"
+              : undefined;
   const byPhase = new Map<string, ExecutionStep[]>();
   const timelines = data && workflowTimeline(data);
-  if (data && timelines) data.phases.forEach((phase, index) => {
-    byPhase.set(phase.title, previewSteps(timelines[index] ?? [], data, timers));
-  });
-  const phases: ExecutionPhase[] = (entry.phases ?? data?.phases ?? []).map(phase => ({
+  if (data && timelines) {
+    (data.phases ?? []).forEach((phase, index) => {
+      byPhase.set(phase.title, previewSteps(timelines[index] ?? [], data, timers));
+    });
+  }
+  const sourcePhases = entry.phases ?? data?.phases ?? [];
+  const phases: ExecutionPhase[] = sourcePhases.map((phase) => ({
     id: phase.title,
     title: phase.title,
-    detail: phase.detail,
-    state: phase.state === "done" ? "done" : phase.state === "ahead" ? "pending" : entry.state === "running" ? "running" : entry.state === "paused" ? "waiting" : "stopped",
+    detail: "detail" in phase && typeof phase.detail === "string" ? phase.detail : undefined,
+    state:
+      phase.state === "done"
+        ? "done"
+        : phase.state === "ahead"
+          ? "pending"
+          : entry.state === "running"
+            ? "running"
+            : entry.state === "paused"
+              ? "waiting"
+              : "stopped",
     activity: phase.state === "current" ? activity : undefined,
     steps: byPhase.get(phase.title) ?? [],
   }));
   const loose = data && timelines ? previewSteps(timelines.at(-1) ?? [], data, timers) : [];
   if (loose.length) phases.push({ id: "", title: phases.length ? "Шаги вне фаз" : "Шаги", state: "unknown", steps: loose });
-  const request = data?.status.requests;
+  const request = status?.requests;
   const requestAddress = request?.length === 1 ? "/requests/" + encodeURIComponent(request[0]!) : "/requests";
-  return <>
-    {phases.length > 0 && <HorizontalPhaseTrack phases={phases} />}
-    <div className="desk-tools">
-      <ActivityLabel activity={activity}>
-        {!finished && entry.requests ? <PageLink to={requestAddress}>Ждут ответа · {entry.requests}</PageLink> : runSummary(entry)}
-      </ActivityLabel>
-    </div>
-  </>;
+  return (
+    <>
+      {phases.length > 0 && <HorizontalPhaseTrack phases={phases} />}
+      <div className="desk-tools">
+        <ActivityLabel activity={activity}>
+          {!finished && requests > 0 ? (
+            <PageLink to={requestAddress}>Ждут ответа · {requests}</PageLink>
+          ) : (
+            runSummary(entry)
+          )}
+        </ActivityLabel>
+      </div>
+    </>
+  );
 }

@@ -1,6 +1,7 @@
 /** The runs of the host, in blocks by the directory they were started for. */
 
-import { useCall, useViewer, PageLink } from "@niwa-labs/cockpit-sdk";
+import { useState } from "react";
+import { useCall, useHost, useViewer, PageLink } from "@niwa-labs/cockpit-sdk";
 import { Badge, IdChip, MiniPhaseTrack, StateRing, cn, formatAgo, type WorkState } from "@niwa-labs/ui-kit";
 
 import { workflowRuns, type RunEntry } from "../actions.ts";
@@ -14,6 +15,7 @@ export function ringOf(state: RunEntry["state"]): WorkState {
 }
 
 function RunRow({ entry, showCode }: { entry: RunEntry; showCode: boolean }) {
+  const requests = entry.requests ?? 0;
   return (
     <li data-slot="run-row" data-state={entry.state} className="flex min-w-0 flex-col gap-1 py-2">
       <div className="flex min-w-0 items-center gap-2">
@@ -27,10 +29,10 @@ function RunRow({ entry, showCode }: { entry: RunEntry; showCode: boolean }) {
           </PageLink>
         )}
       </div>
-      {!!entry.phases?.length && <MiniPhaseTrack phases={entry.phases}/>}
+      {!!entry.phases?.length && <MiniPhaseTrack phases={entry.phases} />}
       <div className="flex min-w-0 flex-wrap items-center gap-2 pl-4 text-xs text-muted-foreground">
         <IdChip id={entry.run} short />
-        {entry.requests > 0 && <Badge variant="secondary">Ожидают ответа: {entry.requests}</Badge>}
+        {requests > 0 && <Badge variant="secondary">Ожидают ответа: {requests}</Badge>}
         <time className="tabular-nums" dateTime={entry.requestedAt}>
           {formatAgo(entry.requestedAt)}
         </time>
@@ -64,18 +66,56 @@ export function RunBlock({ group, showCode = false }: { group: RunGroup; showCod
 }
 
 /** The runs grouped by directory. Reads again when a record of a workflow run arrives. */
-export function Runs({ limit = 200, className }: { limit?: number; className?: string }) {
+export function Runs({ limit = 50, className }: { limit?: number; className?: string }) {
   const viewer = useViewer();
+  const host = useHost();
   const runs = useCall(workflowRuns, { limit }, { refreshOn: { types: ["workflow.run.*", "workflow.phase.*", "workflow.step.resolved"] } });
+  const [extra, setExtra] = useState<RunEntry[]>([]);
+  const [extraCursor, setExtraCursor] = useState<string | undefined>(undefined);
+  const [hasLoadedMore, setHasLoadedMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadMoreError, setLoadMoreError] = useState<string | undefined>(undefined);
+
   if (runs.isPending) return <p className="text-sm text-muted-foreground">Loading runs…</p>;
   if (runs.isError) return <p role="alert" className="text-sm text-destructive">The runs could not be read: {runs.error.message}</p>;
-  const groups = groupByDirectory(runs.data.entries);
+
+  const seen = new Set(runs.data.entries.map((entry) => entry.run));
+  const combined = [...runs.data.entries, ...extra.filter((entry) => !seen.has(entry.run))];
+  const nextCursor = hasLoadedMore ? extraCursor : runs.data.nextCursor;
+  const groups = groupByDirectory(combined);
   if (groups.length === 0) return <p className="text-sm text-muted-foreground">No runs yet.</p>;
+
+  const loadMore = async () => {
+    if (!nextCursor || loadingMore) return;
+    setLoadingMore(true);
+    setLoadMoreError(undefined);
+    try {
+      const page = await host.call(workflowRuns, { limit, cursor: nextCursor });
+      setExtra((prev) => [...prev, ...page.entries]);
+      setExtraCursor(page.nextCursor);
+      setHasLoadedMore(true);
+    } catch (error) {
+      setLoadMoreError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
   return (
     <div data-slot="runs" className={cn("flex min-w-0 flex-col gap-3", className)}>
       {groups.map((group) => (
         <RunBlock key={group.directory ?? ""} group={group} showCode={viewer.owner} />
       ))}
+      {loadMoreError && (
+        <p role="alert" className="text-sm text-destructive">
+          {loadMoreError}
+        </p>
+      )}
+      {nextCursor && (
+        <button type="button" className="desk-disclose self-start" disabled={loadingMore} onClick={() => void loadMore()}>
+          {loadingMore ? "Загружаю…" : "Показать ещё"}
+        </button>
+      )}
     </div>
   );
 }

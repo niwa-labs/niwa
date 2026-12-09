@@ -152,7 +152,7 @@ test("W3a: a matching record starts a run under wf:<sub-id>; records before the 
   expect(installed.id).toMatch(/^sub-[0-9a-f]{6,8}$/);
   expect(installed.profile).toBe(`wf:${installed.id}`);
   expect(await profileRules(owner, installed.profile)).toEqual(["call:stub.create", "emit:wf.*"]);
-  expect((await installer.call(workflowInstallationList, {})).items).toMatchObject([{ id: installed.id, description: "made", file, on: [{ type: "stub.finished", filter: { id: "a" } }] }]);
+  expect((await installer.call(workflowInstallationList, { detail: "full" })).items).toMatchObject([{ id: installed.id, description: "made", file, on: [{ type: "stub.finished", filter: { id: "a" } }] }]);
 
   await author.call(stubFinish, { id: "b" });
   await author.call(stubFinish, { id: "a" });
@@ -427,7 +427,8 @@ test("examples/14-workflow-subscription.ts: a failed task tells the owner; a tas
   clients.push(builder);
 
   const check = await ownerClient.call(workflowCheck, { file: EXAMPLE });
-  expect(check.errors).toEqual([]);
+  expect(check.ok).toBe(true);
+  expect(check.errors).toBeUndefined();
   const { profile } = await ownerClient.call(workflowInstall, { file: EXAMPLE, description: "notify-failed" });
   expect(await profileRules(ownerClient, profile)).toEqual(["call:message.send", "emit:wf.*"]);
 

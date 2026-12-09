@@ -190,7 +190,7 @@ describe("Pillar D — Native WorkflowRunner, Hybrid Parking & Live Amend", () =
       const s1 = await host.call(workflowWait, { run: sleepRun, timeoutMs: 20 });
       const s2 = await host.call(workflowWait, { run: waitRun, timeoutMs: 20 });
       const s3 = await host.call(workflowWait, { run: askRun, timeoutMs: 20 });
-      return Boolean(s1.waiting?.includes("sleep")) && Boolean(s2.waiting?.includes("v2.wake")) && s3.requests.length === 1;
+      return Boolean(s1.waiting?.includes("sleep")) && Boolean(s2.waiting?.includes("v2.wake")) && (s3.requests?.length ?? 0) === 1;
     }, 10_000, "all three runs should enter waits");
 
     // Advance 4 minutes before host shutdown (6 minutes remaining on 10m sleep).
@@ -333,11 +333,11 @@ describe("Pillar D — Native WorkflowRunner, Hybrid Parking & Live Amend", () =
     let childRun1 = "";
     await eventually(async () => {
       const st = await host.call(workflowWait, { run: oldRun, timeoutMs: 20 });
-      if (st.requests.length !== 1) return false;
+      if ((st.requests?.length ?? 0) !== 1) return false;
       const recs = await host.records.read();
       const childReq = ofType(recs, RunRequested.name).find((r) => (r.data as { parent?: { run: string } }).parent?.run === oldRun);
       if (childReq === undefined) return false;
-      openReqId = st.requests[0]!;
+      openReqId = st.requests![0]!;
       childRun1 = (childReq.data as { run: string }).run;
       const childSt = await host.call(workflowWait, { run: childRun1, timeoutMs: 20 });
       return childSt.waiting?.includes("sleep") === true;
@@ -524,7 +524,7 @@ describe("Pillar D — Native WorkflowRunner, Hybrid Parking & Live Amend", () =
     });
     expect(blockCalls).toBe(2);
 
-    const inspected = await host.call(workflowInspect, { run });
+    const inspected = await host.call(workflowInspect, { run, historical: true });
     const paySteps = inspected.steps.filter((s) => s.key === "label:pay");
     expect(paySteps.map((s) => s.status)).toEqual(["unknown", "completed"]);
     const recs = await host.records.read();

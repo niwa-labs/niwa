@@ -25,7 +25,7 @@ export function LaunchPage({ search }: PageProps) {
   const navigate = useNavigate();
   const [id, setId] = useState(search.id ?? "");
   const [error, setError] = useState("");
-  const list = useCall(catalogue.list, {}, { enabled: viewer.can(catalogue.list), refreshOn: catalogueEvents });
+  const list = useCall(catalogue.list, { limit: 100 }, { enabled: viewer.can(catalogue.list), refreshOn: catalogueEvents });
   const entity = useCall(
     catalogue.get,
     { id },
@@ -39,7 +39,7 @@ export function LaunchPage({ search }: PageProps) {
   const fields = latest?.input as FormSchema | undefined;
   const original = useCall(
     catalogueRunArgs,
-    { run: search.run ?? "" },
+    { run: search.run ?? "", section: "origin", includeArgs: true },
     { enabled: !!search.run && viewer.can(catalogueRunArgs) },
   );
   const previous = (original.data as unknown as WorkflowInspection | undefined)?.origin;
@@ -90,7 +90,7 @@ export function LaunchPage({ search }: PageProps) {
             >
               <option value="">Локальный файл TypeScript</option>
               {list.data?.items.map((item) => (
-                <option key={item.id} value={item.id} disabled={item.broken}>
+                <option key={item.id} value={item.id} disabled={Boolean(item.broken)}>
                   {item.description} · {item.id}
                 </option>
               ))}

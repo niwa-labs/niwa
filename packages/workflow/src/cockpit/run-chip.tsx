@@ -13,12 +13,13 @@ import { runSummary } from "./run-summary.ts";
 
 /** Overall WorkState of a RunEntry, distinguishing done, failed, stopped, waiting and running. */
 export function runEntryWorkState(entry: RunEntry): WorkState {
+  const about = entry.about ?? "";
   if (entry.state === "finished") {
-    if (entry.about.startsWith("failed:")) return "failed";
-    if (entry.about === "cancelled" || /^superseded\b/.test(entry.about)) return "stopped";
+    if (about.startsWith("failed:")) return "failed";
+    if (about === "cancelled" || /^superseded\b/.test(about)) return "stopped";
     return "done";
   }
-  if (entry.requests > 0 || entry.manualPause || entry.state === "paused") return "waiting";
+  if ((entry.requests ?? 0) > 0 || entry.manualPause || entry.state === "paused") return "waiting";
   if (/^(sleep |wait )/.test(entry.waiting ?? "")) return "waiting";
   return "running";
 }
@@ -37,7 +38,6 @@ export function runEntryRailStations(entry: RunEntry): WorkflowRailStation[] {
     return {
       title: phase.title,
       state,
-      ...(phase.detail === undefined ? {} : { detail: phase.detail }),
       ...(phase.state === "current" && currentCount > 1 ? { parallel: true } : {}),
     };
   });

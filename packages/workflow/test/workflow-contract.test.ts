@@ -70,7 +70,8 @@ test("check shows the description, the schemas as JSON Schema and a contract has
   const { host, home } = await served();
   const file = await scriptIn(home, "repo.ts", Repo);
   const report = await host.call(workflowCheck, { file });
-  expect(report).toMatchObject({ ok: true, errors: [], note: "described, the script was not run", description: "Count the findings of a repository" });
+  expect(report).toMatchObject({ ok: true, note: "described, the script was not run", description: "Count the findings of a repository" });
+  expect(report.errors).toBeUndefined();
   expect(report.input).toMatchObject({ type: "object", properties: { repo: { type: "string" }, depth: { type: "integer", default: 2 } }, required: ["repo"] });
   expect(report.output).toMatchObject({ type: "object", required: ["repo", "findings"] });
   expect(report.contract).toMatch(/^[0-9a-f]{64}$/);
@@ -87,7 +88,11 @@ test("check shows the description, the schemas as JSON Schema and a contract has
   const { id } = await host.call(workflowInstall, { file: on, description: "pinged" });
   const { items } = await host.call(workflowInstallationList, {});
   expect(items).toEqual([expect.objectContaining({ id, description: "pinged" })]);
-  const installed = await host.call(workflowInstallationGet, { id });
+  const compactInstalled = await host.call(workflowInstallationGet, { id });
+  expect(compactInstalled).toMatchObject({ id, description: "pinged" });
+  expect(compactInstalled.output).toBeUndefined();
+  expect(compactInstalled.contract).toBeUndefined();
+  const installed = await host.call(workflowInstallationGet, { id, detail: "full", includeSchemas: true });
   expect(installed).toMatchObject({ id, description: "pinged", output: { type: "string" } });
   expect(installed.input).toBeUndefined();
   expect(installed.contract).toMatch(/^[0-9a-f]{64}$/);

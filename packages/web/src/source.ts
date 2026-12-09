@@ -127,7 +127,10 @@ export async function runSource(api: NiwaApi, position: number): Promise<string 
 export async function workflowSource(api: NiwaApi, id: string, version?: string): Promise<string | undefined> {
   let raw: unknown;
   try {
-    raw = await api.call(actionName("workflow.get"), { id });
+    raw = await api.call(
+      actionName("workflow.get"),
+      version !== undefined ? { id, version, includeSchemas: false } : { id, includeSchemas: false },
+    );
   } catch {
     return undefined;
   }

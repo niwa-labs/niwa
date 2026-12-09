@@ -41,7 +41,7 @@ async function scriptIn(home: string, name: string, lines: readonly string[]): P
 }
 
 async function errorsOf(host: Host, file: string): Promise<Array<{ line: number; code: string; message: string }>> {
-  return (await host.call(workflowCheck, { file })).errors.map(({ line, code, message }) => ({ line, code, message }));
+  return ((await host.call(workflowCheck, { file })).errors ?? []).map(({ line, code, message }) => ({ line, code, message }));
 }
 
 async function resultOf(host: Host, run: string): Promise<unknown> {

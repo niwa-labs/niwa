@@ -565,6 +565,28 @@ export interface ScriptTyping {
   inputs: ReadonlyMap<ActionName, string>;
 }
 
+export interface ScriptTypingOptions {
+  /** Derive `NiwaActionTree` by mapped reference from `NiwaActions` instead of expanding a second full tree (for `workflow.guide`). */
+  readonly compactTree?: boolean;
+  /** Include the base `LANGUAGE`, `NiwaRecords`, and trigger prelude (default `true`). */
+  readonly includePrelude?: boolean;
+}
+
+const COMPACT_ACTION_TREE = `type NiwaUnionToIntersection<U> = (U extends unknown ? (x: U) => void : never) extends (x: infer I) => void ? I : never;
+type NiwaActionNode<Path extends string, Fn> = Path extends \`\${infer Head}.\${infer Rest}\`
+  ? { [K in Head]: NiwaActionNode<Rest, Fn> }
+  : { [K in Path]: Fn };
+type NiwaActionTree = [keyof NiwaActions] extends [never]
+  ? {}
+  : NiwaUnionToIntersection<
+      {
+        [K in keyof NiwaActions & string]: NiwaActionNode<
+          K,
+          (input: NiwaActions[K]["input"], opts?: NiwaCallOptions) => Promise<NiwaActions[K]["output"]>
+        >;
+      }[keyof NiwaActions & string]
+    >;`;
+
 /**
  * The typing of a script: the language, the actions by name for `call`, and the wrappers
  * `niwa.<group>.<action>`.
@@ -580,6 +602,7 @@ export function scriptTyping(
   records: ReadonlyArray<{ name: string; schema: JsonSchema }> = [],
   blocks: ReadonlyMap<string, HarnessBlock> = new Map(),
   phases: readonly string[] = [],
+  options: ScriptTypingOptions = {},
 ): ScriptTyping {
   const wanted = new Set<string>(callable);
   const taken = new Set<string>();
@@ -598,9 +621,24 @@ export function scriptTyping(
     taken.add(own);
     const input = aliases(action.input, `${own}Input`);
     types.push(input.text, aliases(action.output, `${own}Output`).text);
-    inputs.set(action.name, input.type);
+    inputs.set(action.name, `${own}Input`);
     byName.push(`  ${literal(action.name)}: { input: ${own}Input; output: ${own}Output };\n`);
-    addAction(root, action.name, { input: `${own}Input`, output: `${own}Output` });
+    if (options.compactTree !== true) {
+      addAction(root, action.name, { input: `${own}Input`, output: `${own}Output` });
+    }
+  }
+  const actionTree = options.compactTree === true ? COMPACT_ACTION_TREE : `type NiwaActionTree = ${renderNode(root, "")};`;
+  if (options.includePrelude === false) {
+    const declarations = [
+      "// Generated action declarations. Do not edit.",
+      "type NiwaCallOptions = { key?: string; label?: string; reason?: string };",
+      types.join(""),
+      `interface NiwaActions {\n${byName.join("")}}`,
+      'declare function call<Name extends keyof NiwaActions>(name: Name, input: NiwaActions[Name]["input"], opts?: NiwaCallOptions): Promise<NiwaActions[Name]["output"]>;',
+      actionTree,
+      "",
+    ].join("\n");
+    return { declarations, inputs };
   }
   // The record a script that starts on records is given: what the default export takes.
   const triggerTypes = triggers.map((trigger, index) => aliases(trigger.schema, `NiwaTrigger${String(index)}Data`));
@@ -622,7 +660,7 @@ export function scriptTyping(
     "/** Call an action by name. */",
     'declare function call<Name extends keyof NiwaActions>(name: Name, input: NiwaActions[Name]["input"], opts?: NiwaCallOptions): Promise<NiwaActions[Name]["output"]>;',
     `/** The actions as functions: niwa.task.create(input, { key }) is call("task.create", input, { key }), plus workflow helpers. */`,
-    `type NiwaActionTree = ${renderNode(root, "")};`,
+    actionTree,
     `type NiwaClient = NiwaActionTree & {`,
     `  readonly call: typeof call;`,
     `  readonly ask: typeof ask;`,

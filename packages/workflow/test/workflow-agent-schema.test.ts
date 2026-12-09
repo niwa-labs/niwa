@@ -258,7 +258,7 @@ test("the type checker takes a typed script, and refuses a field the schema does
     "  return { verdict: review.verdict, tag: review.tag, first, text: answer.answer };",
     "});",
   ]);
-  expect(await host.call(workflowCheck, { file: typed })).toMatchObject({ ok: true, errors: [] });
+  expect(await host.call(workflowCheck, { file: typed })).toMatchObject({ ok: true });
 
   const wrong = await scriptIn(home, "wrong.ts", [
     ...REVIEW,
@@ -515,7 +515,7 @@ test("session.send infers the type of its turn wait and parses the exact answer 
     '  return { text, count: parsed.answer, firstTurn: first.turn ?? null, secondTurn: second.turn ?? null };',
     '});',
   ]);
-  expect(await host.call(workflowCheck, { file })).toMatchObject({ ok: true, errors: [] });
+  expect(await host.call(workflowCheck, { file })).toMatchObject({ ok: true });
   const { run } = await host.call(START, { file, wait: true, timeoutMs: 20_000 }) as { run: string };
   const result = { text: "plain", count: 6, firstTurn: 1, secondTurn: 2 };
   expect((await statusOf(host, run)).outcome).toMatchObject({ status: "done", result });
@@ -541,7 +541,7 @@ test("the workflow type checker requires narrowing an answer from a conditional 
     '  return typeof result === "string" ? result.toUpperCase() : result.toFixed();',
     '});',
   ]);
-  expect(await host.call(workflowCheck, { file: good })).toMatchObject({ ok: true, errors: [] });
+  expect(await host.call(workflowCheck, { file: good })).toMatchObject({ ok: true });
   const bad = await scriptIn(home, "conditional-schema-wrong.ts", [
     ...source,
     '  return result.toUpperCase();',

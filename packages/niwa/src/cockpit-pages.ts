@@ -45,7 +45,11 @@ async function withRecordedOn(entity: unknown): Promise<unknown> {
       try {
         if (versionOf(file) !== one.version) return one;
         const on = await scriptOn({ file, text: await Bun.file(file).text() });
-        return on === undefined || "bad" in on ? one : { ...one, on: on.subscriptions.map(({ type, filter }) => ({ type, ...(filter === undefined ? {} : { filter }) })) };
+        if (on === undefined || "bad" in on || on.subscriptions.length === 0) return one;
+        return {
+          ...one,
+          on: on.subscriptions.map(({ type, filter }) => ({ type, ...(filter === undefined ? {} : { filter }) })),
+        };
       } catch {
         return one;
       }

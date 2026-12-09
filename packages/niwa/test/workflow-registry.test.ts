@@ -77,7 +77,8 @@ test("register issues wf-…, a new version under the id, the same version again
   const file = await scriptIn(home, "double.ts", Double("z.object({ n: z.number() })", "return { n: n * factor };"));
 
   const first = await host.call(workflowRegister, { file });
-  expect(first).toMatchObject({ description: "Double a number", added: true, rechecked: [] });
+  expect(first).toMatchObject({ description: "Double a number", added: true });
+  expect(first.rechecked).toBeUndefined();
   expect(first.id).toMatch(/^wf-[0-9a-z]{6,8}$/);
   expect(first.version).toMatch(/^[0-9a-f]{64}$/);
 
@@ -95,11 +96,15 @@ test("register issues wf-…, a new version under the id, the same version again
 
   const { items } = await host.call(workflowList, {});
   expect(items).toEqual([
-    expect.objectContaining({ id: first.id, description: "Double a number", version: second.version, versions: 2, broken: false, installations: [] }),
-    expect.objectContaining({ id: other.id, versions: 1 }),
+    expect.objectContaining({ id: first.id, description: "Double a number", version: second.version, versionsCount: 2 }),
+    expect.objectContaining({ id: other.id }),
   ]);
-  const got = await host.call(workflowGet, { id: first.id.slice(-4) });
+  expect(items[0]?.broken).toBeUndefined();
+  expect(items[0]?.installationsCount).toBeUndefined();
+  expect(items[1]?.versionsCount).toBeUndefined();
+  const got = await host.call(workflowGet, { id: first.id.slice(-4), allVersions: true });
   expect(got.id).toBe(first.id);
+  expect(got.totalVersions).toBe(2);
   expect(got.versions.map((one) => one.version)).toEqual([first.version, second.version]);
   expect(got.versions[1]).toMatchObject({ input: { type: "object", required: ["n"] }, output: { type: "object" } });
 }, 60_000);
@@ -142,7 +147,7 @@ test("a registered workflow is the action flow.<id>: described with its schemas,
   if (described === undefined) throw new Error("flow is not described");
   // The command line reads its flags from the schema, and MCP lists it as a tool with the same input.
   expect(inputOf(described, ["--n", "3"])).toEqual({ n: 3 });
-  const tool = catalogOf(await host.describe()).tools.find((one) => one.name === `flow_${id.replace("-", "_")}`);
+  const tool = catalogOf(await host.describe(), [flow]).tools.find((one) => one.name === `flow_${id.replace("-", "_")}`);
   expect(tool?.inputSchema).toMatchObject({ type: "object", required: ["n"] });
 
   expect(await host.call(flow, { n: 5 })).toEqual({ n: 10 });
@@ -232,7 +237,7 @@ test("a change in the records a workflow writes checks the scripts that wait for
   const other = await host.call(workflowRegister, { file: unrelated });
 
   // The same records again: nothing is checked.
-  expect((await host.call(workflowRegister, { file: sweep, id: writer.id })).rechecked).toEqual([]);
+  expect((await host.call(workflowRegister, { file: sweep, id: writer.id })).rechecked).toBeUndefined();
 
   // The data of the record loses its number: the waiter reads `pr` as a number and is broken, the reader and the one that
   // waits for something else pass; none of the three is the workflow that changed.
@@ -245,16 +250,16 @@ test("a change in the records a workflow writes checks the scripts that wait for
     ]),
   );
   expect(changed.rechecked).toHaveLength(2);
-  expect(changed.rechecked.map((one) => one.id)).not.toContain(other.id);
+  expect(changed.rechecked?.map((one) => one.id)).not.toContain(other.id);
   expect((await host.call(workflowList, {})).items.find((one) => one.id === waiting.id)).toMatchObject({ broken: true });
-  expect((await host.call(workflowList, {})).items.find((one) => one.id === reading.id)).toMatchObject({ broken: false });
+  expect((await host.call(workflowList, {})).items.find((one) => one.id === reading.id)?.broken).toBeUndefined();
   await expect(host.call(workflowStart, { id: waiting.id })).rejects.toThrow(/broken/);
 
   // The record goes back to the shape the waiter reads: it starts again.
   await writeFile(sweep, Sweep("z.number()").join("\n"));
   const mended = await host.call(workflowRegister, { file: sweep, id: writer.id });
   expect(mended.rechecked).toContainEqual({ id: waiting.id, version: waiting.version, ok: true });
-  expect((await host.call(workflowList, {})).items.find((one) => one.id === waiting.id)).toMatchObject({ broken: false });
+  expect((await host.call(workflowList, {})).items.find((one) => one.id === waiting.id)?.broken).toBeUndefined();
 }, 180_000);
 
 test("a workflow registered after the script that waits for its records checks that script too", async () => {
@@ -314,7 +319,7 @@ test("an installation issues sub-…, its runs name it at their start, and unins
   expect((await host.call(workflowGet, { id })).installations).toEqual([installed.id]);
 
   expect(await host.call(workflowUninstall, { id: installed.id })).toEqual({ id: installed.id });
-  expect((await host.call(workflowGet, { id })).installations).toEqual([]);
+  expect((await host.call(workflowGet, { id })).installations).toBeUndefined();
 }, 60_000);
 
 test("an installation by id pins the whole version: it runs the stored copy, an edited helper changes nothing", async () => {

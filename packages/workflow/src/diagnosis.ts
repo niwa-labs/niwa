@@ -127,8 +127,8 @@ export function diagnoseWorkflow(
       ...(step === undefined ? {} : { step }),
     });
   }
-  if (status.requests.length > 0) {
-    return report("waiting-for-owner", status.requests[0]!, observed, { ...(status.waiting === undefined ? {} : { reason: status.waiting }) });
+  if ((status.requests?.length ?? 0) > 0) {
+    return report("waiting-for-owner", status.requests![0]!, observed, { ...(status.waiting === undefined ? {} : { reason: status.waiting }) });
   }
   if (status.waiting !== undefined || state.openWaits.size > 0) {
     return report("waiting", evidenceRecord, observed, { ...(status.waiting === undefined ? {} : { reason: status.waiting }) });

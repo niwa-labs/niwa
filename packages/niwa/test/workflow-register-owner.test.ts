@@ -55,5 +55,7 @@ test("only the maker of a workflow and the owner register its new versions", asy
   const owner = await connectAsOwner(home.path);
   clients.push(owner);
   expect((await owner.call(workflowRegister, { file: file(4), id: made.id })).added).toBe(true);
-  expect((await maker.call(workflowGet, { id: made.id })).versions).toHaveLength(3);
+  const got = await maker.call(workflowGet, { id: made.id, allVersions: true });
+  expect(got.totalVersions).toBe(3);
+  expect(got.versions).toHaveLength(3);
 }, 60_000);

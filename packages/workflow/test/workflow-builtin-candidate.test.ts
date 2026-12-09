@@ -202,8 +202,12 @@ test("trial descendants use the pinned candidate and a late suite cannot roll it
   const v2 = versionOf(file)!;
   const prior = BuiltinsWanted.schema.parse((await ofType(host, BuiltinsWanted.name)).at(-1)?.data);
   await host.emit(BuiltinsWanted, { items: prior.items.map((item) => item.name === "entry" ? { ...item, version: v2 } : item) });
-  await eventually(async () => (await host.call(workflowGet, { id: entry.id })).versions.length === 2, 20_000);
-  const before = (await host.call(workflowGet, { id: entry.id })).versions;
+  await eventually(async () => (await host.call(workflowGet, { id: entry.id })).totalVersions === 2, 20_000);
+  const compactAfter = await host.call(workflowGet, { id: entry.id });
+  expect(compactAfter.versions.map(({ version, candidate, superseded }) => ({ version, candidate, superseded }))).toEqual([
+    { version: v2, candidate: true, superseded: undefined },
+  ]);
+  const before = (await host.call(workflowGet, { id: entry.id, allVersions: true })).versions;
   expect(before.map(({ version, candidate, superseded }) => ({ version, candidate, superseded }))).toEqual([
     { version: v1, candidate: undefined, superseded: true },
     { version: v2, candidate: true, superseded: undefined },

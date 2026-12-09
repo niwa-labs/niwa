@@ -150,7 +150,7 @@ test("the type checker types a group wait by the handles and refuses a field no 
   const good = await scriptIn(home, "turns-good.ts", lines(
     'raced.done.map((e) => e.result.status === "completed" ? ("sum" in e.result.value ? e.result.value.sum : e.result.value.name.length) : 0)',
   ));
-  expect(await host.call(workflowCheck, { file: good })).toMatchObject({ ok: true, errors: [] });
+  expect(await host.call(workflowCheck, { file: good })).toMatchObject({ ok: true });
 
   const bad = await scriptIn(home, "turns-bad.ts", lines(
     'raced.done[0]!.result.status === "completed" && "sum" in raced.done[0]!.result.value ? raced.done[0]!.result.value.missing : 0',
@@ -181,7 +181,7 @@ test("turns.first wakes on the first settlement and turns.all waits for every on
     '  return { first, all: [rest.timedOut, rest.pending.map((e) => e.index), values], failed: failed.done[0]!.result.status };',
     "});",
   ]);
-  expect(await host.call(workflowCheck, { file })).toMatchObject({ ok: true, errors: [] });
+  expect(await host.call(workflowCheck, { file })).toMatchObject({ ok: true });
   const { run } = await host.call(START, { file }) as { run: string };
   // The turns are open: the group waits are out, and the turns settle under them.
   await eventually(async () => (await host.records.read()).filter((row) => row.type === "session.turn-started").length === 3, 20_000);
@@ -241,7 +241,7 @@ test("a local refinement that rejects one answer marks that handle invalid and k
     '  return { first, all: [rest.timedOut, rest.pending.map((e) => e.index), values] };',
     "});",
   ]);
-  expect(await host.call(workflowCheck, { file })).toMatchObject({ ok: true, errors: [] });
+  expect(await host.call(workflowCheck, { file })).toMatchObject({ ok: true });
   const { run } = await host.call(START, { file }) as { run: string };
   await eventually(async () => (await host.records.read()).filter((row) => row.type === "session.turn-started").length === 3, 20_000);
 

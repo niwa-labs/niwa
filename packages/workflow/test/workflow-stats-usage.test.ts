@@ -219,6 +219,9 @@ describe("workflow.stats and workflow.inspect TurnUsage aggregation", () => {
     fold.catchUp(journal);
     const out = fold.answer({ id: wf });
     expect(out.scope).toBe("workflow");
+    expect(out.caveats).toBeUndefined();
+    expect(out.versions).toBeUndefined();
+    expect(out.version).toBe(v1);
 
     expect(out.total.usage).toEqual({
       turns: 4,
@@ -230,20 +233,8 @@ describe("workflow.stats and workflow.inspect TurnUsage aggregation", () => {
       total: 3500,
       costUsd: 0.045,
     });
-    expect(out.total.runUsage).toEqual([
-      {
-        run: run1,
-        usage: {
-          turns: 2,
-          input: 1500,
-          output: 300,
-          cachedRead: 600,
-          cachedWrite: 100,
-          thought: 50,
-          total: 2550,
-          costUsd: 0.02,
-        },
-      },
+    const usagePage = fold.answer({ id: wf, section: "runUsage" });
+    expect(usagePage.runUsage).toEqual([
       {
         run: run2,
         usage: {
@@ -257,6 +248,19 @@ describe("workflow.stats and workflow.inspect TurnUsage aggregation", () => {
           costUsd: 0.025,
         },
       },
+      {
+        run: run1,
+        usage: {
+          turns: 2,
+          input: 1500,
+          output: 300,
+          cachedRead: 600,
+          cachedWrite: 100,
+          thought: 50,
+          total: 2550,
+          costUsd: 0.02,
+        },
+      },
     ]);
 
     expect(out.total.agentCalls).toEqual([
@@ -264,7 +268,6 @@ describe("workflow.stats and workflow.inspect TurnUsage aggregation", () => {
         harness: "claude",
         model: "claude-sonnet-4-6",
         calls: 1,
-        failed: 0,
         ms: 50,
         usage: {
           turns: 2,
@@ -281,8 +284,6 @@ describe("workflow.stats and workflow.inspect TurnUsage aggregation", () => {
         harness: "codex",
         model: "gpt-5.4",
         calls: 0,
-        failed: 0,
-        ms: 0,
         usage: {
           turns: 2,
           input: 700,
@@ -297,12 +298,12 @@ describe("workflow.stats and workflow.inspect TurnUsage aggregation", () => {
     ]);
 
     const inspected1 = inspectRun(journal, run1);
-    expect(inspected1?.usage).toEqual(out.total.runUsage?.[0]?.usage);
-    expect(inspected1?.sessions[0]?.usage).toEqual(out.total.runUsage?.[0]?.usage);
+    expect(inspected1?.usage).toEqual(usagePage.runUsage?.[1]?.usage);
+    expect(inspected1?.sessions?.[0]?.usage).toEqual(usagePage.runUsage?.[1]?.usage);
 
     const inspected2 = inspectRun(journal, run2);
-    expect(inspected2?.usage).toEqual(out.total.runUsage?.[1]?.usage);
-    expect(inspected2?.sessions[0]?.usage).toEqual(out.total.runUsage?.[1]?.usage);
+    expect(inspected2?.usage).toEqual(usagePage.runUsage?.[0]?.usage);
+    expect(inspected2?.sessions?.[0]?.usage).toEqual(usagePage.runUsage?.[0]?.usage);
   });
 
   test("omits usage and runUsage when no SessionTurnEnded reported usage", () => {
@@ -322,7 +323,7 @@ describe("workflow.stats and workflow.inspect TurnUsage aggregation", () => {
     fold.catchUp(journal);
     const out = fold.answer({});
     expect(out.total.usage).toBeUndefined();
-    expect(out.total.runUsage).toBeUndefined();
+    expect(fold.answer({ section: "runUsage" }).runUsage).toEqual([]);
     expect(inspectRun(journal, run1)?.usage).toBeUndefined();
   });
 

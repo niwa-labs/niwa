@@ -43,7 +43,7 @@ test("a stored script imports the query builders and helpers of tasks and histor
   await symlink(realpathSync(join(import.meta.dir, "..", "node_modules")), join(src, "node_modules"), "dir");
   const file = join(src, "ends.ts");
   await writeFile(file, SCRIPT);
-  expect((await host.call(workflowCheck, { file })).errors).toEqual([]);
+  expect((await host.call(workflowCheck, { file })).errors ?? []).toEqual([]);
   const { id } = await host.call(workflowRegister, { file });
   const { run } = await host.call(workflowStart, { id });
   const outcome = (await host.call(workflowWait, { run, timeoutMs: 30_000 })).outcome;

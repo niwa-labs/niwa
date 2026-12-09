@@ -5,7 +5,14 @@
  * each answer, so a restart folds it again.
  */
 
-import { WAIT_ACTION, seq } from "@niwa-labs/core";
+import {
+  ValidationError,
+  WAIT_ACTION,
+  decodeCursor,
+  encodeCursor,
+  hashCursorFilter,
+  seq,
+} from "@niwa-labs/core";
 import type { JournalReader, RecordTypeName, Seq, StoredRecord } from "@niwa-labs/core";
 import { UsageAccumulator, UsageTotalsSchema } from "@niwa-labs/harness";
 import type { UsageTotals } from "@niwa-labs/harness";
@@ -15,7 +22,20 @@ import { z } from "zod";
 
 import { workflowStats } from "./actions.ts";
 import { SLEEP_NAME } from "./bridge.ts";
-import { Measures, Spread, StatsInput, StatsOutput, StatsSubject, VersionStats } from "./contracts.ts";
+import {
+  AgentCallStat,
+  CompactOutcomes,
+  CompactTime,
+  FailureStat,
+  Measures,
+  RunUsageStat,
+  Spread,
+  StatsInput,
+  StatsOutput,
+  StatsSection,
+  StatsSubject,
+  VersionStats,
+} from "./contracts.ts";
 import {
   PhaseEntered,
   RunFinished,
@@ -63,6 +83,8 @@ const FOLDED: readonly RecordTypeName[] = [
 ];
 
 const CHUNK = 5000;
+const DEFAULT_STATS_LIMIT = 10;
+const IndexCursorKey = z.number().int().nonnegative();
 
 const StartedSession = z.object({ ref: z.string() });
 const SessionStartedFold = z.object({ session: z.string(), run: z.string().optional() });
@@ -98,6 +120,44 @@ interface RunFact {
   calls: Map<string, AgentCall>;
   usage: UsageAccumulator;
   turnsBySession: Map<string, { harness: string; turns: Array<{ model?: string; delta: UsageTotals }> }>;
+}
+
+interface MeasuredBundle {
+  readonly measures: Measures;
+  readonly runUsage: RunUsageStat[];
+  readonly agentCalls: AgentCallStat[];
+  readonly failures: FailureStat[];
+}
+
+function paginateSlice<T>(
+  items: readonly T[],
+  opts: {
+    readonly action: string;
+    readonly filterHash: string;
+    readonly limit: number;
+    readonly cursor?: string;
+  },
+): { readonly page: T[]; readonly total: number; readonly nextCursor?: string; readonly hasMore?: true } {
+  const start =
+    opts.cursor === undefined
+      ? 0
+      : decodeCursor(opts.cursor, {
+          action: opts.action,
+          filterHash: opts.filterHash,
+          keySchema: IndexCursorKey,
+        }).key + 1;
+  const remaining = items.slice(start);
+  const hasMore = remaining.length > opts.limit;
+  const page = hasMore ? remaining.slice(0, opts.limit) : remaining;
+  const nextCursor =
+    hasMore && page.length > 0
+      ? encodeCursor({ a: opts.action, f: opts.filterHash, k: start + page.length - 1 })
+      : undefined;
+  return {
+    page,
+    total: items.length,
+    ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+  };
 }
 
 /** The fold over the journal: run facts by run, and what links steps and sessions to them. */
@@ -311,47 +371,242 @@ export class StatsFold {
     return [...new Set([...this.runs.values()].flatMap((fact) => (fact.workflow === id && fact.version !== undefined ? [fact.version] : [])))];
   }
 
-  answer(input: { id?: WorkflowId; compare?: readonly [WorkflowVersion, WorkflowVersion]; since?: number }): StatsOutput {
+  answer(input: {
+    id?: WorkflowId;
+    compare?: readonly [WorkflowVersion, WorkflowVersion];
+    since?: number;
+    subjectKind?: "all" | "workflow" | "script";
+    section?: StatsSection;
+    includeCaveats?: boolean;
+    limit?: number;
+    cursor?: string;
+  }): StatsOutput {
+    const limit = input.limit ?? DEFAULT_STATS_LIMIT;
+    const caveats = input.includeCaveats === true ? { caveats: [...CAVEATS] } : {};
     const facts = this.factsSince(input.since);
+
     if (input.id === undefined) {
-      const groups = new Map<string, { subject: StatsSubject; facts: RunFact[] }>();
-      for (const fact of facts) {
-        const subject: StatsSubject = fact.workflow === undefined ? { kind: "script", file: fact.file } : { kind: "workflow", id: fact.workflow };
-        const key = subject.kind === "workflow" ? subject.id : `file ${subject.file}`;
-        const group = groups.get(key) ?? { subject, facts: [] };
+      const section: StatsSection = input.section ?? "workflows";
+      if (section === "versions") {
+        throw new ValidationError('section="versions" requires a registered workflow id');
+      }
+      const subjectKind = input.subjectKind ?? "all";
+      const filteredFacts = facts.filter((fact) =>
+        subjectKind === "all"
+          ? true
+          : subjectKind === "workflow"
+            ? fact.workflow !== undefined
+            : fact.workflow === undefined,
+      );
+      const totalBundle = this.measure(filteredFacts);
+      const filterHash = hashCursorFilter({
+        scope: "all",
+        section,
+        subjectKind,
+        since: input.since ?? null,
+      });
+
+      if (section === "runUsage") {
+        const paged = paginateSlice(totalBundle.runUsage, {
+          action: "workflow.stats",
+          filterHash,
+          limit,
+          cursor: input.cursor,
+        });
+        return {
+          scope: "all",
+          section,
+          total: totalBundle.measures,
+          runUsage: paged.page,
+          totalItems: paged.total,
+          ...(paged.nextCursor === undefined ? {} : { nextCursor: paged.nextCursor, hasMore: true as const }),
+          ...caveats,
+        };
+      }
+      if (section === "agentCalls") {
+        const paged = paginateSlice(totalBundle.agentCalls, {
+          action: "workflow.stats",
+          filterHash,
+          limit,
+          cursor: input.cursor,
+        });
+        return {
+          scope: "all",
+          section,
+          total: totalBundle.measures,
+          agentCalls: paged.page,
+          totalItems: paged.total,
+          ...(paged.nextCursor === undefined ? {} : { nextCursor: paged.nextCursor, hasMore: true as const }),
+          ...caveats,
+        };
+      }
+      if (section === "failures") {
+        const paged = paginateSlice(totalBundle.failures, {
+          action: "workflow.stats",
+          filterHash,
+          limit,
+          cursor: input.cursor,
+        });
+        return {
+          scope: "all",
+          section,
+          total: totalBundle.measures,
+          failures: paged.page,
+          totalItems: paged.total,
+          ...(paged.nextCursor === undefined ? {} : { nextCursor: paged.nextCursor, hasMore: true as const }),
+          ...caveats,
+        };
+      }
+
+      const groups = new Map<string, { key: string; subject: StatsSubject; facts: RunFact[] }>();
+      for (const fact of filteredFacts) {
+        const subject: StatsSubject =
+          fact.workflow === undefined ? { kind: "script", file: fact.file } : { kind: "workflow", id: fact.workflow };
+        const key = subject.kind === "workflow" ? `w:${subject.id}` : `s:${subject.file}`;
+        const group = groups.get(key) ?? { key, subject, facts: [] };
         group.facts.push(fact);
         groups.set(key, group);
       }
+      const rows = [...groups.values()]
+        .map((group) => ({ key: group.key, subject: group.subject, measures: this.measure(group.facts).measures }))
+        .sort((a, b) => b.measures.runs - a.measures.runs || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+        .map(({ subject, measures }) => ({ subject, measures }));
+
+      const paged = paginateSlice(rows, {
+        action: "workflow.stats",
+        filterHash,
+        limit,
+        cursor: input.cursor,
+      });
+
       return {
         scope: "all",
-        total: this.measure(facts),
-        workflows: [...groups.values()].map((group) => ({ subject: group.subject, measures: this.measure(group.facts) })),
-        caveats: [...CAVEATS],
+        section: "workflows",
+        total: totalBundle.measures,
+        workflows: paged.page,
+        totalItems: paged.total,
+        ...(paged.nextCursor === undefined ? {} : { nextCursor: paged.nextCursor, hasMore: true as const }),
+        ...caveats,
       };
     }
+
     const id = input.id;
+    const section: StatsSection = input.section ?? "versions";
+    if (section === "workflows") {
+      throw new ValidationError('section="workflows" cannot be combined with a single workflow id');
+    }
     const mine = facts.filter((fact) => fact.workflow === id);
-    const versions = input.compare ?? this.versionsOf(id).filter((version) => mine.some((fact) => fact.version === version));
+    const totalBundle = this.measure(mine);
+    const filterHash = hashCursorFilter({
+      scope: "workflow",
+      id,
+      section,
+      compare: input.compare ?? null,
+      since: input.since ?? null,
+    });
+
+    if (section === "runUsage") {
+      const paged = paginateSlice(totalBundle.runUsage, {
+        action: "workflow.stats",
+        filterHash,
+        limit,
+        cursor: input.cursor,
+      });
+      return {
+        scope: "workflow",
+        id,
+        section,
+        total: totalBundle.measures,
+        runUsage: paged.page,
+        totalItems: paged.total,
+        ...(paged.nextCursor === undefined ? {} : { nextCursor: paged.nextCursor, hasMore: true as const }),
+        ...caveats,
+      };
+    }
+    if (section === "agentCalls") {
+      const paged = paginateSlice(totalBundle.agentCalls, {
+        action: "workflow.stats",
+        filterHash,
+        limit,
+        cursor: input.cursor,
+      });
+      return {
+        scope: "workflow",
+        id,
+        section,
+        total: totalBundle.measures,
+        agentCalls: paged.page,
+        totalItems: paged.total,
+        ...(paged.nextCursor === undefined ? {} : { nextCursor: paged.nextCursor, hasMore: true as const }),
+        ...caveats,
+      };
+    }
+    if (section === "failures") {
+      const paged = paginateSlice(totalBundle.failures, {
+        action: "workflow.stats",
+        filterHash,
+        limit,
+        cursor: input.cursor,
+      });
+      return {
+        scope: "workflow",
+        id,
+        section,
+        total: totalBundle.measures,
+        failures: paged.page,
+        totalItems: paged.total,
+        ...(paged.nextCursor === undefined ? {} : { nextCursor: paged.nextCursor, hasMore: true as const }),
+        ...caveats,
+      };
+    }
+
+    const versionIds = input.compare ?? this.versionsOf(id).filter((version) => mine.some((fact) => fact.version === version));
+    // Omit a redundant single-element `versions` array on default overview when it would duplicate `total`.
+    if (input.compare === undefined && input.section === undefined && versionIds.length === 1) {
+      return {
+        scope: "workflow",
+        id,
+        section: "versions",
+        total: totalBundle.measures,
+        version: versionIds[0]!,
+        totalVersions: 1,
+        ...caveats,
+      };
+    }
+
+    const allVersions: VersionStats[] = versionIds.map((version) => {
+      const of = mine.filter((fact) => fact.version === version);
+      const first = of[0];
+      const last = of.at(-1);
+      return {
+        version,
+        ...(first === undefined ? {} : { firstRunAt: first.requestedAt }),
+        ...(last === undefined ? {} : { lastRunAt: last.requestedAt }),
+        measures: this.measure(of).measures,
+      };
+    });
+
+    const paged = paginateSlice(allVersions, {
+      action: "workflow.stats",
+      filterHash,
+      limit,
+      cursor: input.cursor,
+    });
+
     return {
       scope: "workflow",
       id,
-      total: this.measure(mine),
-      versions: versions.map((version) => {
-        const of = mine.filter((fact) => fact.version === version);
-        const first = of[0];
-        const last = of.at(-1);
-        return {
-          version,
-          ...(first === undefined ? {} : { firstRunAt: first.requestedAt }),
-          ...(last === undefined ? {} : { lastRunAt: last.requestedAt }),
-          measures: this.measure(of),
-        };
-      }),
-      caveats: [...CAVEATS],
+      section: "versions",
+      total: totalBundle.measures,
+      totalVersions: allVersions.length,
+      versions: paged.page,
+      totalItems: paged.total,
+      ...(paged.nextCursor === undefined ? {} : { nextCursor: paged.nextCursor, hasMore: true as const }),
+      ...caveats,
     };
   }
 
-  private measure(facts: readonly RunFact[]): Measures {
+  private measure(facts: readonly RunFact[]): MeasuredBundle {
     const outcomes = { done: 0, failed: 0, cancelled: 0, paused: 0, running: 0 };
     const time = { agentMs: 0, humanMs: 0, askMs: 0, reverseMs: 0, timerMs: 0, otherMs: 0 };
     const durations: number[] = [];
@@ -359,8 +614,9 @@ export class StatsFold {
     const calls = new Map<string, { harness: string; model: string | null; calls: number; failed: number; ms: number; usage?: UsageTotals }>();
     const usageByKey = new Map<string, { harness: string; model: string | null; usage: UsageAccumulator }>();
     const totalUsage = new UsageAccumulator();
-    const runUsage: Array<{ run: RunId; usage: UsageTotals }> = [];
+    const runUsageRaw: Array<{ run: RunId; requestedAt: number; usage: UsageTotals }> = [];
     let clean = 0;
+
     for (const fact of facts) {
       const bucketKey = fact.outcome === "superseded" ? "cancelled" : (fact.outcome ?? "running");
       outcomes[bucketKey] += 1;
@@ -368,7 +624,7 @@ export class StatsFold {
       const factUsage = fact.usage.snapshot();
       if (factUsage !== undefined) {
         totalUsage.addTotals(factUsage);
-        runUsage.push({ run: fact.run, usage: factUsage });
+        runUsageRaw.push({ run: fact.run, requestedAt: fact.requestedAt, usage: factUsage });
       }
       for (const [session, bucket] of fact.turnsBySession) {
         for (const turn of bucket.turns) {
@@ -402,36 +658,76 @@ export class StatsFold {
       time.timerMs += fact.time.timer;
       time.otherMs += Math.max(0, wall - agent - human - fact.time.timer);
     }
+
     const consumedUsage = new Set<string>();
-    const agentCalls = [...calls.entries()].map(([key, row]) => {
+    const agentCalls: AgentCallStat[] = [...calls.entries()].map(([key, row]) => {
       const grouped = usageByKey.get(key)?.usage.snapshot();
-      if (grouped !== undefined) {
-        consumedUsage.add(key);
-        return { ...row, usage: grouped };
-      }
-      return row;
+      if (grouped !== undefined) consumedUsage.add(key);
+      return {
+        harness: row.harness,
+        model: row.model,
+        calls: row.calls,
+        ...(row.failed > 0 ? { failed: row.failed } : {}),
+        ...(row.ms > 0 ? { ms: row.ms } : {}),
+        ...(grouped === undefined ? {} : { usage: grouped }),
+      };
     });
     for (const [key, entry] of usageByKey) {
       if (consumedUsage.has(key)) continue;
       const grouped = entry.usage.snapshot();
       if (grouped !== undefined) {
-        agentCalls.push({ harness: entry.harness, model: entry.model, calls: 0, failed: 0, ms: 0, usage: grouped });
+        agentCalls.push({ harness: entry.harness, model: entry.model, calls: 0, usage: grouped });
       }
     }
+    agentCalls.sort(
+      (a, b) =>
+        b.calls - a.calls ||
+        (b.ms ?? 0) - (a.ms ?? 0) ||
+        a.harness.localeCompare(b.harness) ||
+        (a.model ?? "").localeCompare(b.model ?? ""),
+    );
+
+    const failureList: FailureStat[] = [...failures]
+      .map(([phase, count]) => ({ phase, count }))
+      .sort((a, b) => b.count - a.count || (a.phase ?? "").localeCompare(b.phase ?? ""));
+
+    const runUsage: RunUsageStat[] = runUsageRaw
+      .sort((a, b) => b.requestedAt - a.requestedAt || (b.run < a.run ? -1 : b.run > a.run ? 1 : 0))
+      .map(({ run, usage }) => ({ run, usage }));
+
+    const compactOutcomes: CompactOutcomes = {
+      ...(outcomes.done > 0 ? { done: outcomes.done } : {}),
+      ...(outcomes.failed > 0 ? { failed: outcomes.failed } : {}),
+      ...(outcomes.cancelled > 0 ? { cancelled: outcomes.cancelled } : {}),
+      ...(outcomes.paused > 0 ? { paused: outcomes.paused } : {}),
+      ...(outcomes.running > 0 ? { running: outcomes.running } : {}),
+    };
+
+    const compactTime: CompactTime = {
+      ...(time.agentMs > 0 ? { agentMs: time.agentMs } : {}),
+      ...(time.humanMs > 0 ? { humanMs: time.humanMs } : {}),
+      ...(time.askMs > 0 ? { askMs: time.askMs } : {}),
+      ...(time.reverseMs > 0 ? { reverseMs: time.reverseMs } : {}),
+      ...(time.timerMs > 0 ? { timerMs: time.timerMs } : {}),
+      ...(time.otherMs > 0 ? { otherMs: time.otherMs } : {}),
+    };
+
     const ended = outcomes.done + outcomes.failed + outcomes.cancelled;
     const aggregatedUsage = totalUsage.snapshot();
-    return {
+
+    const measures: Measures = {
       runs: facts.length,
-      outcomes,
+      outcomes: compactOutcomes,
       clean,
       cleanRate: ended === 0 ? null : clean / ended,
       ...(durations.length === 0 ? {} : { duration: spreadOf(durations) }),
-      time,
-      failures: [...failures].map(([phase, count]) => ({ phase, count })),
-      agentCalls,
+      ...(Object.keys(compactTime).length === 0 ? {} : { time: compactTime }),
+      ...(failureList.length === 0 ? {} : { failures: failureList }),
+      ...(agentCalls.length === 0 ? {} : { agentCalls }),
       ...(aggregatedUsage === undefined ? {} : { usage: aggregatedUsage }),
-      ...(runUsage.length === 0 ? {} : { runUsage }),
     };
+
+    return { measures, runUsage, agentCalls, failures: failureList };
   }
 }
 

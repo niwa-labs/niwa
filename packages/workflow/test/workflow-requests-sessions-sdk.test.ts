@@ -157,10 +157,11 @@ test("requests.create composes with wait.any, requests.wait, and requests.cancel
   let openIds: string[] = [];
   await eventually(async () => {
     const res = (await host.call(actionName("request.open") as ActionName, {})) as {
-      requests: Array<{ id?: string; input?: { title?: string } }>;
+      requests: Array<{ id?: string; title?: string; input?: { title?: string } }>;
     };
-    const a = res.requests.find((r) => r.input?.title === "Deploy now?");
-    const b = res.requests.find((r) => r.input?.title === "Alternative note?");
+    const titleOf = (r: { title?: string; input?: { title?: string } }) => r.title ?? r.input?.title;
+    const a = res.requests.find((r) => titleOf(r) === "Deploy now?");
+    const b = res.requests.find((r) => titleOf(r) === "Alternative note?");
     if (a?.id !== undefined && b?.id !== undefined) {
       openIds = [a.id, b.id];
       return true;

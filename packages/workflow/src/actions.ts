@@ -8,10 +8,13 @@
 
 import { z } from "zod";
 
-import { EntityDescription, IdText, JsonValueSchema, actionRef, getRef, listRef } from "@niwa-labs/core";
+import { EntityDescription, FieldChunkSchema, IdText, actionRef } from "@niwa-labs/core";
 
 import {
+  CompactPhaseProgress,
+  InspectSection,
   Measures,
+  RevisionSummary,
   RunEntry,
   RunState,
   RunStatus,
@@ -40,7 +43,10 @@ import {
 } from "./records.ts";
 
 export {
+  CompactPhaseProgress,
+  InspectSection,
   Measures,
+  RevisionSummary,
   RunEntry,
   RunState,
   RunStatus,
@@ -56,64 +62,56 @@ export type { UsageTotals };
 /** An absolute path: a POSIX root, or a drive letter and a separator. */
 const ABSOLUTE_PATH = /^(\/|[A-Za-z]:[\\/])/;
 
+const CursorField = z.string().min(1).max(2048).optional().describe("Pagination cursor from previous nextCursor");
+
 export const StartInput = z.object({
-  /** The registered workflow to run, at its latest version: its id or any text that names it. */
-  id: IdText.optional(),
-  /**
-   * With `id`: run this version of it instead of the latest. A candidate version of a gated built-in is started only by a
-   * run in the trusted suite's pinned trial.
-   */
-  version: WorkflowVersion.optional(),
-  /** A script file to run once, unregistered. A start names `id` or `file`, not both. */
-  file: z.string().optional(),
-  args: z.unknown().optional(),
-  label: z.string().optional(),
-  /** Run the script process in an empty box. Default: the module's own choice, which is no box. */
-  box: z.boolean().optional(),
-  /**
-   * The directory the run is for, an absolute path: the project it belongs to, which the cockpit groups runs by. The CLI and
-   * the MCP server fill it with their working directory when the caller names none; a start with none has no directory.
-   */
-  directory: z.string().regex(ABSOLUTE_PATH, "a directory is an absolute path").optional(),
-  /** The most branches each scope of the run runs at once; a scope's own lower limit holds. Default: no limit from outside. */
-  concurrency: z.number().int().positive().optional(),
-  /**
-   * The limits of the run: `depth`, how many runs deep its tree may go, the run itself being one; `deadline`, how long the
-   * whole script may take, in milliseconds. A run that reaches its deadline pauses until it is extended or cancelled. Its
-   * child runs take them, and never end later than it.
-   */
-  limits: z.object({ depth: z.number().int().positive().optional(), deadline: z.number().int().positive().optional() }).optional(),
-  /**
-   * Rules that narrow the run below what `uses` and the caller give it, never wider: a call of the run is decided on its
-   * final input against them. A rule the run would not have refuses the start.
-   */
-  allow: z.array(z.string().min(1)).optional(),
-  /** Answer when the run finishes or pauses, or when `timeoutMs` has passed, as `workflow.wait` does. Default: answer at once. */
-  wait: z.boolean().optional(),
-  /** With `wait`: how long to wait, in milliseconds. Default: a minute. */
-  timeoutMs: z.number().int().positive().optional(),
+  id: IdText.optional().describe("Registered workflow id (wf-...; mutually exclusive with file)"),
+  version: WorkflowVersion.optional().describe("Specific 64-hex version hash (with id; defaults to latest)"),
+  file: z.string().optional().describe("Unregistered workflow script path (mutually exclusive with id)"),
+  args: z.unknown().optional().describe("Input arguments validated against workflow input schema"),
+  label: z.string().optional().describe("Human-readable run label"),
+  box: z.boolean().optional().describe("Run the workflow script runner process in an empty sandbox"),
+  directory: z
+    .string()
+    .regex(ABSOLUTE_PATH, "a directory is an absolute path")
+    .optional()
+    .describe("Absolute project directory path for Cockpit grouping"),
+  concurrency: z.number().int().positive().optional().describe("Max concurrent branches per parallel scope"),
+  limits: z
+    .object({ depth: z.number().int().positive().optional(), deadline: z.number().int().positive().optional() })
+    .optional()
+    .describe("Run tree bounds ({depth?, deadline?} in ms)"),
+  allow: z.array(z.string().min(1)).optional().describe("Grant rules narrowing the run below its declared uses"),
+  wait: z.boolean().optional().describe("Wait for run to finish or pause (default false)"),
+  timeoutMs: z.number().int().positive().optional().describe("Max wait duration in ms with wait=true (default 60000)"),
+  includeResult: z.boolean().optional().describe("Include full outcome result payload when settled"),
 });
-export const RunInput = z.object({ run: z.string() });
-/** What a resume may say: which run, and with `choice` how to answer its pause. */
+
+export const RunInput = z.object({
+  run: z.string().describe("Workflow run id (run-...)"),
+});
+
 /** Run again the steps from one on: a step key, the key prefix of a branch or a scope, or the title of a phase. */
 const From = z.string().min(1);
-export const ResumeInput = RunInput.extend({
-  /**
-   * Answer the pause of the run: retry the step it paused on, skip it, cancel the run, or recheck
-   * how the step ended when it was cut off. A recheck completes the step only from evidence its
-   * actions read now, and calls nothing again. Without it the run is started again from the top.
-   */
-  choice: z.enum(["retry", "skip", "cancel", "recheck"]).optional(),
-  /** Started again from the top, run the steps from this one on instead of taking them from the earlier start. */
-  from: From.optional(),
+
+export const ResumeInput = z.object({
+  run: z.string().describe("Workflow run id (run-...)"),
+  choice: z
+    .enum(["retry", "skip", "cancel", "recheck"])
+    .optional()
+    .describe('Pause resolution ("retry", "skip", "cancel", or "recheck")'),
+  from: From.optional().describe("Step key, branch/scope prefix, or phase title to recompute from"),
+  detail: z.enum(["summary", "full"]).optional().describe("Include per-step reused/rerun revision breakdown"),
 });
+
 export const ReviseInput = z.object({
-  run: z.string(),
-  file: z.string().optional(),
-  id: IdText.optional(),
-  version: WorkflowVersion.optional(),
-  latest: z.boolean().optional(),
-  from: From.optional(),
+  run: z.string().describe("Workflow run id (run-...) to supersede"),
+  file: z.string().optional().describe("Edited script path"),
+  id: IdText.optional().describe("Registered workflow id (wf-...)"),
+  version: WorkflowVersion.optional().describe("Target registered version hash"),
+  latest: z.boolean().optional().describe("Use latest registered version of the run's workflow"),
+  from: From.optional().describe("Step key, branch/scope prefix, or phase title to recompute from"),
+  detail: z.enum(["summary", "full"]).optional().describe("Include per-step reused/rerun revision breakdown"),
 });
 
 export const RunOutput = z.object({ run: RunId, finished: z.boolean() });
@@ -122,34 +120,52 @@ export const RunOutput = z.object({ run: RunId, finished: z.boolean() });
 export const StartOutput = RunOutput.merge(RunStatus.partial().omit({ run: true }));
 
 export const WaitInput = z.object({
-  run: z.string(),
-  /** How long to wait, in milliseconds. Default: a minute. */
-  timeoutMs: z.number().int().positive().optional(),
+  run: z.string().describe("Workflow run id (run-...) from workflow.start or workflow.runs"),
+  timeoutMs: z.number().int().positive().optional().describe("Max wait duration in ms (default 60000)"),
+  includeResult: z.boolean().optional().describe("Include full outcome result payload when finished"),
+});
+
+export const InspectInput = z.object({
+  run: z.string().describe("Workflow run id (run-...) from workflow.runs"),
+  section: InspectSection.optional().describe('Paginate "steps", "phases", "sessions", "origin", "diagnosis", or "revision"'),
+  step: z.string().min(1).optional().describe("Inspect one exact step attempt by step id or key"),
+  historical: z.boolean().optional().describe("Include superseded prior step attempts (default false)"),
+  includePrompt: z.boolean().optional().describe("Include unclipped agent step prompts"),
+  includeArgs: z.boolean().optional().describe("Include full workflow origin args"),
+  includeResult: z.boolean().optional().describe("Include full outcome and step session results"),
+  field: z.enum(["prompt", "args", "result"]).optional().describe('Step field ("prompt", "args", "result") for chunked read'),
+  offsetBytes: z.number().int().nonnegative().optional().describe("UTF-8 byte offset for chunked step field read"),
+  maxBytes: z.number().int().min(1024).max(65536).optional().describe("Max UTF-8 bytes per chunk (1024-65536)"),
+  limit: z.number().int().min(1).max(100).optional().describe("Max items in selected section (default 10, max 100)"),
+  cursor: CursorField,
 });
 
 export const RunsInput = z.object({
-  /** Only the runs in this state. */
-  state: RunState.optional(),
-  /** Only the latest this many runs. */
-  limit: z.number().int().positive().optional(),
+  state: RunState.optional().describe('Filter by state ("running", "paused", or "finished")'),
+  workflow: z.string().min(1).optional().describe("Filter by registered workflow id (wf-...)"),
+  directory: z.string().min(1).optional().describe("Filter by project directory path"),
+  since: z.number().int().nonnegative().optional().describe("Only runs requested at or after epoch ms"),
+  limit: z.number().int().min(1).max(200).optional().describe("Max runs per page (default 20, max 200)"),
+  cursor: CursorField,
 });
 
-/** What a revision found: the calls taken from the earlier starts of the run, and the ones that run again. */
-export const Revision = z.object({
-  reused: z.array(z.object({ key: z.string(), action: z.string(), input: JsonValueSchema, outcome: JsonValueSchema })),
-  rerun: z.array(
-    z.object({
-      key: z.string(),
-      action: z.string(),
-      input: JsonValueSchema,
-      reason: z.enum(["new", "changed", "unfinished", "after a change", "recomputed"]),
-    }),
-  ),
-  /** Why the edited script could not be read to its end, when it could not. */
-  unresolved: z.string().optional(),
+export const RunsOutput = z.object({
+  entries: z.array(RunEntry),
+  total: z.number().int().nonnegative(),
+  nextCursor: z.string().min(1).optional(),
+  hasMore: z.literal(true).optional(),
 });
 
-export const CheckInput = z.object({ file: z.string() });
+/** What a revision found: summary by default, full per-step breakdown with `detail: "full"`. */
+export const Revision = RevisionSummary;
+
+export const CheckInput = z.object({
+  file: z.string().describe("Path to workflow TypeScript file"),
+  includeSchemas: z.boolean().optional().describe("Include extracted input, output, and emits JSON Schemas"),
+  section: z.enum(["errors", "warnings", "emits"]).optional().describe('Paginate "errors", "warnings", or "emits"'),
+  limit: z.number().int().min(1).max(100).optional().describe("Max diagnostics per page (default 10, max 100)"),
+  cursor: CursorField,
+});
 
 /** One error of a check, with its place in the file. */
 export const CheckError = CheckProblem;
@@ -168,23 +184,55 @@ export const ScriptContract = z.object({
 export const CheckOutput = ScriptContract.partial().extend({
   /** The records the script emits: the name it gives each, its type `wf.<name>.<record>`, and the JSON Schema of its data. */
   emits: z.array(EmittedRecord).optional(),
+  emitsTotal: z.number().int().nonnegative().optional(),
   /** The phases the script declares, in order. */
   phases: WorkflowPhases.optional(),
   file: z.string(),
   ok: z.boolean(),
-  errors: z.array(CheckError),
+  errors: z.array(CheckError).optional(),
+  errorsTotal: z.number().int().nonnegative().optional(),
   /** What the check could not settle, such as an `ask()` call whose harness is known only when the script runs; absent when there is none. */
   warnings: z.array(CheckError).optional(),
+  warningsTotal: z.number().int().nonnegative().optional(),
+  nextCursor: z.string().min(1).optional(),
+  hasMore: z.literal(true).optional(),
   note: z.literal("described, the script was not run"),
 });
 
+export const GuideInput = z.object({
+  section: z
+    .enum(["overview", "guide", "actions", "declarations"])
+    .optional()
+    .describe('Guide slice ("overview", "guide", "actions", or "declarations")'),
+  prefix: z.string().min(1).optional().describe('Filter actions/declarations by name prefix (e.g. "forge.")'),
+  names: z
+    .array(z.string().min(1))
+    .max(40)
+    .optional()
+    .describe("Exact action names to generate TypeScript declarations for"),
+  includeGenerated: z.boolean().optional().describe("Include dynamic flow.* and session.start.* actions"),
+  offsetBytes: z.number().int().nonnegative().optional().describe("UTF-8 byte offset for oversized single declaration"),
+  maxBytes: z.number().int().min(1024).max(65536).optional().describe("Max UTF-8 bytes per declaration chunk (default 16384)"),
+  limit: z.number().int().min(1).max(40).optional().describe("Max actions/chapters per page (default 10, max 40)"),
+  cursor: CursorField,
+});
+
 export const GuideOutput = z.object({
-  /** How to write a script. */
-  guide: z.string(),
-  /** The typing of a script, generated from the actions the caller may call. */
-  declarations: z.string(),
-  /** The actions the caller may call, with the type of their input as the declarations name it. */
-  actions: z.array(z.object({ name: z.string(), description: z.string(), input: z.string() })),
+  section: z.enum(["overview", "guide", "actions", "declarations"]),
+  overview: z.string().optional(),
+  guideSections: z.array(z.object({ id: z.string(), title: z.string() })).optional(),
+  groups: z.array(z.object({ prefix: z.string(), count: z.number().int().positive() })).optional(),
+  generatedFamilies: z.array(z.object({ prefix: z.enum(["flow.", "session.start."]), count: z.number().int().positive() })).optional(),
+  triggers: z.array(z.string()).optional(),
+  nextStep: z.string().optional(),
+  chapters: z.array(z.object({ id: z.string(), title: z.string(), content: z.string() })).optional(),
+  actions: z.array(z.object({ name: z.string(), description: z.string(), input: z.string() })).optional(),
+  declarations: z.string().optional(),
+  chunk: FieldChunkSchema.optional(),
+  truncated: z.literal(true).optional(),
+  total: z.number().int().nonnegative().optional(),
+  nextCursor: z.string().min(1).optional(),
+  hasMore: z.literal(true).optional(),
 });
 
 export const ReviseOutput = RunOutput.extend({ superseded: RunId, revision: Revision });
@@ -193,145 +241,180 @@ export const ResumeOutput = RunOutput.extend({ superseded: RunId.optional(), rev
 
 export const workflowStart = actionRef("workflow.start", {
   description:
-    "Run a script now: a registered workflow by its id (its latest version), or a script file run once, and the arguments it gets. It starts one run and subscribes to nothing (workflow.install does that). Answers the id of the run (run-…). A broken workflow does not start.",
+    "Start a one-off workflow run from a registered workflow id or script file. Use workflow.install for event triggers; pass wait=true to await settlement.",
   input: StartInput,
   output: StartOutput,
 });
 
 export const workflowResume = actionRef("workflow.resume", {
-  description: "Run a workflow again from the top: the calls along the longest unchanged prefix of the earlier start are taken from it (each marked as taken), and the first new or changed call and everything after it run; a call with an effect that was made before is never made twice. from names a step, a branch or a phase to run again from. A script that was edited is a revision, and the answer says what is taken and what runs. With choice (retry, skip or cancel) it answers the pause of the run instead. For whoever started the run, and the owner.",
+  description:
+    "Answer a paused workflow run (choice: retry/skip/cancel/recheck) or replay from a step/branch/phase key while reusing prior side-effect outcomes.",
   input: ResumeInput,
   output: ResumeOutput,
 });
 
 /** What a pause may say: which run, and with `effects: "deny"` a hold instead of a pause at a boundary. */
-export const PauseInput = RunInput.extend({
-  /**
-   * `"deny"`: hold the run instead of pausing it. A new call of an action that writes or cannot be undone is refused;
-   * reads and niwa's own records go on, and operations already going are left to end.
-   */
-  effects: z.literal("deny").optional(),
-  /** With `effects: "deny"`: hold the runs this run started too, at any depth. A pause at a boundary goes down the tree by itself. */
-  tree: z.boolean().optional(),
+export const PauseInput = z.object({
+  run: z.string().describe("Workflow run id (run-...)"),
+  effects: z.literal("deny").optional().describe('Pass "deny" to block writes/irreversible steps without full pause'),
+  tree: z.boolean().optional().describe('With effects="deny", also hold descendant child runs'),
 });
 
 export const workflowPause = actionRef("workflow.pause", {
   description:
-    'Request a durable pause at a workflow boundary. Operations already admitted can complete. Answers the current state and the pause identifier. With effects: "deny" the run is held instead: new writes and irreversible calls are refused while reads and records of niwa\'s own go on; the hold is holding while operations it began are still going (listed in hold.inFlight) and held once they ended; tree: true holds the runs it started too. workflow.continue with the hold\'s id releases it. For whoever started the run, and the owner.',
+    'Pause a workflow run at the next step boundary, or pass effects="deny" to hold writes while letting reads continue.',
   input: PauseInput,
   output: RunStatus,
 });
 
+export const BuiltinTrialInput = z.strictObject({
+  limit: z.number().int().min(1).max(100).optional().describe("Max pinned entries returned per page (default 10, max 100)"),
+  cursor: z.string().min(1).max(2048).optional().describe("Pagination cursor for stored trial receipt"),
+});
+
 export const workflowBuiltinTrial = actionRef("workflow.builtin.trial", {
-  description: "Pin the offered versions for an approved built-in suite run and its descendants. Only the plugin's designated suite may open a trial.",
-  input: z.strictObject({}),
-  output: z.object({ entries: z.array(TrialVersion) }),
+  description: "Pin candidate built-in workflow versions for an approved suite trial run and its child runs.",
+  input: BuiltinTrialInput,
+  output: z.object({
+    entries: z.array(TrialVersion),
+    total: z.number().int().nonnegative(),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
+});
+
+export const BuiltinPromoteInput = z.strictObject({
+  limit: z.number().int().min(1).max(100).optional().describe("Max promoted versions returned per page (default 10, max 100)"),
+  cursor: z.string().min(1).max(2048).optional().describe("Pagination cursor for stored promotion receipt"),
 });
 
 export const workflowBuiltinPromote = actionRef("workflow.builtin.promote", {
-  description: "Accept all candidates pinned by this suite run. If the proposal or the accepted set has changed, accept none and return stale.",
-  input: z.strictObject({}),
+  description: "Promote all candidate built-in workflow versions pinned by the current suite run if proposals are unchanged.",
+  input: BuiltinPromoteInput,
   output: z.object({
     status: z.enum(["promoted", "stale"]),
     run: RunId,
     versions: z.array(z.object({ workflow: WorkflowId, version: WorkflowVersion })),
+    total: z.number().int().nonnegative(),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
   }),
 });
 
 export const workflowContinue = actionRef("workflow.continue", {
-  description: "Release the specified manual pause and let the same workflow invocation continue. An outstanding question or failed step keeps its own state. For whoever started the run, and the owner.",
-  input: RunInput.extend({ pause: z.string().min(1) }),
+  description: "Release a manual pause or write-hold on a workflow run by its pause id.",
+  input: z.object({
+    run: z.string().describe("Workflow run id (run-...)"),
+    pause: z.string().min(1).describe("Manual pause or hold id from RunStatus"),
+  }),
   output: RunStatus,
 });
 
 export const workflowRevise = actionRef("workflow.revise", {
-  description: "Resume a run on an edited script: the calls along the longest unchanged prefix of the earlier start are taken from it, and the first new or changed call and everything after it run; a call with an effect that was made before is never made twice. from names a step, a branch or a phase to run again from.",
+  description:
+    "Replay a workflow run against an edited script or target version, reusing unchanged prefix steps without repeating side effects.",
   input: ReviseInput,
   output: ReviseOutput,
 });
 
 /** What a stop names: the run, and a branch, scope or step of it by its key prefix; with none, the whole run. */
-export const StopInput = RunInput.extend({
-  /** The key prefix of what is stopped: a scope (`@review`), a branch of it (`@review.a`), or a step. Absent: the whole run. */
-  at: z.string().min(1).optional(),
-  /** Stop through the shields under it as well: their blocks are not waited for. */
-  force: z.boolean().optional(),
-  /** Why it is stopped, which the cancelled steps keep. Default: stopped by the owner. */
-  reason: z.string().min(1).optional(),
+export const StopInput = z.object({
+  run: z.string().describe("Workflow run id (run-...)"),
+  at: z.string().min(1).optional().describe("Step key or branch/scope prefix (omit for whole run)"),
+  force: z.boolean().optional().describe("Also stop shielded cleanup scopes under prefix"),
+  reason: z.string().min(1).optional().describe("Audit reason recorded for stopped steps"),
 });
 
 export const workflowStop = actionRef("workflow.stop", {
   description:
-    "Stop a branch, a scope or a step of a run by its key prefix: its steps end as cancelled, its sessions are interrupted and its child runs cancelled, and the rest of the run goes on. A shielded scope under it is spared unless force is set. Without at it stops the whole run with its child runs. For whoever started the run, and the owner.",
+    "Cancel a specific step, branch, or scope prefix within a run (or the whole run when at is omitted). Spares shielded scopes unless force=true.",
   input: StopInput,
   output: RunOutput,
 });
 
 export const workflowExtend = actionRef("workflow.extend", {
-  description:
-    "Move the deadline of a run later by `by` milliseconds, from the deadline or from now when it has passed. A run paused at its deadline goes on. For whoever started the run, and the owner.",
-  input: RunInput.extend({ by: z.number().int().positive() }),
+  description: "Extend a workflow run's deadline by milliseconds, resuming it if paused at its deadline.",
+  input: z.object({
+    run: z.string().describe("Workflow run id (run-...)"),
+    by: z.number().int().positive().describe("Milliseconds to add to the run's deadline (or from now)"),
+  }),
   output: RunStatus,
 });
 
 export const workflowCancel = actionRef("workflow.cancel", {
-  description: "End a workflow run and interrupt the sessions it started. For whoever started the run, and the owner.",
-  input: RunInput,
+  description: "Cancel a workflow run and interrupt all sessions it started.",
+  input: z.object({
+    run: z.string().describe("Workflow run id (run-...) to cancel"),
+  }),
   output: RunOutput,
 });
 
 export const workflowWait = actionRef("workflow.wait", {
-  description: "Wait for a run to finish or pause: the state (finished, paused or running), the result or the reason and the choices, and the questions the run asked that are still open. The end of the timeout is not an error: the state is then running.",
+  description: "Wait for a workflow run to finish or pause (timeout returns current running state without error).",
   input: WaitInput,
   output: RunStatus,
 });
 
 export const workflowInspect = actionRef("workflow.inspect", {
-  description: "Read a run's current state and the phases and script steps recorded in the journal.",
-  input: RunInput,
+  description:
+    "Inspect a workflow run's status, diagnosis, usage, and active steps. Omits historical attempts and full prompts/args by default; pass section, historical, or includePrompt/includeArgs.",
+  input: InspectInput,
   output: WorkflowInspection,
 });
 
 export const workflowRuns = actionRef("workflow.runs", {
-  description: "The runs, one line each: the id, the name, the state, a few words of what it is up to or how it ended, the questions it asked, and for a paused run the command that answers it. `entries` has the same runs as fields, with the directory each was started for.",
+  description:
+    "List workflow runs with state, phase progress, and pause/request info, newest first (default limit 20; filter by state, workflow, or directory).",
   input: RunsInput,
-  output: z.object({ runs: z.array(z.string()), entries: z.array(RunEntry) }),
+  output: RunsOutput,
 });
 
 export const workflowCheck = actionRef("workflow.check", {
-  description: "Type-check a workflow script against the actions the caller may call, and the uses of the script, and read what it declares (description, input and output as JSON Schema, the contract hash). The module is loaded in a disposable process to read its schemas; the script function is not run. Returns the errors with file, line and column.",
+  description:
+    "Type-check a workflow script file against caller grants without executing it, returning errors and warnings. Pass includeSchemas for full input/output JSON Schemas.",
   input: CheckInput,
   output: CheckOutput,
 });
 
 export const workflowGuide = actionRef("workflow.guide", {
-  description: "How to write a workflow script: a short guide, the generated TypeScript declarations of everything a script may call, and the catalogue of those actions.",
-  input: z.object({}),
+  description:
+    "Read workflow authoring docs and TypeScript action declarations. Returns compact overview by default; pass section, prefix, or names for declarations.",
+  input: GuideInput,
   output: GuideOutput,
 });
 
 export const InstallInput = z.object({
-  /** The registered workflow to install, at its latest version: its id or any text that names it. */
-  id: IdText.optional(),
-  /** A script file to install, unregistered. An installation names `id` or `file`, not both. */
-  file: z.string().optional(),
-  /** What the installation is for, in a few words. */
-  description: EntityDescription,
-  /** Run the scripts of the installation in an empty box. Default: the module's own choice, which is no box. */
-  box: z.boolean().optional(),
+  id: IdText.optional().describe("Registered workflow id (wf-...; mutually exclusive with file)"),
+  file: z.string().optional().describe("Workflow script path (mutually exclusive with id)"),
+  description: EntityDescription.describe("One-line installation summary (3-60 chars)"),
+  box: z.boolean().optional().describe("Run triggered workflow script processes in an empty sandbox"),
+  limit: z.number().int().min(1).max(100).optional().describe("Max trigger filters returned per page (default 10, max 100)"),
+  cursor: CursorField,
 });
-export const UninstallInput = z.object({ id: IdText });
+
+export const UninstallInput = z.object({
+  id: IdText.describe("Installation id (sub-...) from workflow.installation.list"),
+});
 
 /** An installation as `workflow.installation.get` shows it. */
-export const Installation = ScriptContract.omit({ description: true }).extend({
+export const Installation = z.object({
   id: InstallationId,
   description: EntityDescription,
   workflow: WorkflowId.optional(),
   version: WorkflowVersion.optional(),
-  file: z.string(),
-  hash: z.string(),
   on: z.array(Subscription),
-  uses: z.array(z.string()),
+  totalOn: z.number().int().nonnegative().optional(),
+  nextCursor: z.string().min(1).optional(),
+  hasMore: z.literal(true).optional(),
+  /** Present when `detail: "full"`. */
+  file: z.string().optional(),
+  hash: z.string().optional(),
+  contract: ContractHash.optional(),
+  /** Present when `detail: "full"` or `includeSchemas: true`. */
+  uses: z.array(z.string()).optional(),
+  /** Present when `includeSchemas: true`. */
+  input: JsonSchemaValue.optional(),
+  output: JsonSchemaValue.optional(),
   /** Why its runs do not start: the workflow it installed is broken. */
   broken: z.string().optional(),
   /** The built-in it is, and the plugin that ships it: it is not uninstalled by hand. */
@@ -340,39 +423,82 @@ export const Installation = ScriptContract.omit({ description: true }).extend({
 
 export const workflowInstall = actionRef("workflow.install", {
   description:
-    "Subscribe a workflow: niwa starts it by itself, one run per record that matches its `on`; nothing runs now (workflow.start runs a script once). A registered workflow by its id, or a script file. Answers the id of the installation (sub-…). The runs are held to the profile wf:<sub-…> (the id of the installation), which is narrow(the caller's grant, uses). Records from before the installation start nothing.",
+    "Subscribe a registered workflow id or script file to start runs automatically on matching journal trigger events.",
   input: InstallInput,
-  output: z.object({ id: InstallationId, profile: z.string(), on: z.array(Subscription) }),
+  output: z.object({
+    id: InstallationId,
+    profile: z.string(),
+    on: z.array(Subscription),
+    totalOn: z.number().int().nonnegative().optional(),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });
 
 export const workflowUninstall = actionRef("workflow.uninstall", {
-  description: "Remove an installation: nothing starts from it any more, and its profile is emptied. Runs that live are left to end. For whoever installed it, and the owner. A built-in is refused: it is turned off by the option of its plugin.",
+  description: "Remove a user workflow event subscription and empty its access profile without stopping active runs.",
   input: UninstallInput,
   output: z.object({ id: InstallationId }),
 });
 
-export const workflowInstallationList = listRef("workflow.installation.list", {
-  kind: "subscription",
-  noun: "workflow installation",
-  detail: "Only the installations that stand.",
-  item: { workflow: WorkflowId.optional(), file: z.string(), hash: z.string(), on: z.array(Subscription), builtin: Builtin.optional() },
+export const InstallationListInput = z.object({
+  workflow: WorkflowId.optional().describe("Filter by target workflow id (wf-...)"),
+  plugin: z.string().min(1).optional().describe("Filter built-in installations by owning plugin"),
+  detail: z.enum(["summary", "full"]).optional().describe('Pass "full" to include file paths and hashes'),
+  limit: z.number().int().min(1).max(100).optional().describe("Max installations per page (default 10, max 100)"),
+  cursor: CursorField,
 });
 
-export const workflowInstallationGet = getRef("workflow.installation.get", {
-  kind: "subscription",
-  noun: "workflow installation",
-  entity: Installation,
+export const InstallationListItem = z.object({
+  id: InstallationId,
+  description: EntityDescription,
+  workflow: WorkflowId.optional(),
+  version: WorkflowVersion.optional(),
+  builtin: Builtin.optional(),
+  broken: z.literal(true).optional(),
+  /** Present when `detail: "full"`. */
+  file: z.string().optional(),
+  hash: z.string().optional(),
+  on: z.array(Subscription).optional(),
+});
+
+export const workflowInstallationList = actionRef("workflow.installation.list", {
+  description:
+    "List active event-triggered workflow installations (default limit 10; use workflow.installation.get for trigger filters).",
+  input: InstallationListInput,
+  output: z.object({
+    items: z.array(InstallationListItem),
+    total: z.number().int().nonnegative(),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
+});
+
+export const InstallationGetInput = z.object({
+  id: IdText.describe("Installation id (sub-...) or unique fragment"),
+  detail: z.enum(["summary", "full"]).optional().describe("Include file path, 64-hex hashes, and uses rules"),
+  includeSchemas: z.boolean().optional().describe("Include input and output JSON Schemas"),
+  limit: z.number().int().min(1).max(100).optional().describe("Max trigger filters per page (default 10, max 100)"),
+  cursor: CursorField,
+});
+
+export const workflowInstallationGet = actionRef("workflow.installation.get", {
+  description:
+    "Read a workflow installation's trigger filters and target workflow by id or fragment. Pass detail or includeSchemas for hashes and contracts.",
+  input: InstallationGetInput,
+  output: Installation,
 });
 
 export const RegisterInput = z.object({
-  file: z.string(),
-  /** Register the script as a new version of this workflow. Without it, the script is a new workflow. */
-  id: IdText.optional(),
+  file: z.string().describe("Path to workflow TypeScript file"),
+  id: IdText.optional().describe("Existing user workflow id (wf-...) to append a version to"),
+  limit: z.number().int().min(1).max(100).optional().describe("Max rechecked dependents per page (default 10, max 100)"),
+  cursor: CursorField,
 });
 
 export const workflowRegister = actionRef("workflow.register", {
   description:
-    "Register a workflow script: it becomes the action flow.<id>, with its input and output as its schemas. Without id a new workflow is made and its id (wf-…) is answered; with id the script is a new version of that workflow, which only whoever made it and the owner may register; a built-in (one a plugin ships) is refused, its versions come with the plugin. The version is the hash of the script and the local files it imports. A changed contract checks the workflows that call it again, and the ones that no longer pass are marked broken.",
+    "Register a workflow script file (or add a version to an existing user workflow id) and expose it as flow.<id>.",
   input: RegisterInput,
   output: z.object({
     id: WorkflowId,
@@ -380,8 +506,11 @@ export const workflowRegister = actionRef("workflow.register", {
     description: EntityDescription,
     /** Whether this version is new: registering the same version again changes nothing. */
     added: z.boolean(),
-    /** The workflows that call this one and were checked again, and whether each passed. */
-    rechecked: z.array(z.object({ id: WorkflowId, version: WorkflowVersion, ok: z.boolean() })),
+    /** Dependent workflows rechecked after a contract change; omitted when none. */
+    rechecked: z.array(z.object({ id: WorkflowId, version: WorkflowVersion, ok: z.boolean() })).optional(),
+    recheckedTotal: z.number().int().nonnegative().optional(),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
   }),
 });
 
@@ -392,17 +521,17 @@ export const WorkflowVersionEntry = z.object({
   file: z.string(),
   /** The copy of its code niwa keeps in its home: what the version runs from. Absent when niwa holds no copy of it. */
   stored: z.string().optional(),
-  description: EntityDescription,
+  /** Present only when different from the top-level workflow description. */
+  description: EntityDescription.optional(),
   input: JsonSchemaValue.optional(),
   output: JsonSchemaValue.optional(),
-  contract: ContractHash,
-  uses: z.array(z.string()),
-  calls: z.array(FlowCall),
-  /** The record types it declares in `emits`. */
+  uses: z.array(z.string()).optional(),
+  calls: z.array(FlowCall).optional(),
+  /** The record types it declares in `emits`; omitted when empty. */
   emits: z.array(EmittedRecord).optional(),
-  /** The records that start it once it is installed: a workflow without them can be started, not installed. */
+  /** The records that start it once it is installed; omitted when empty. */
   on: z.array(Subscription).optional(),
-  /** The phases it declares, in order: the plan a run of it is shown against. */
+  /** The phases it declares, in order; omitted when empty. */
   phases: WorkflowPhases.optional(),
   /** Why it does not start, when it is broken. */
   broken: z.string().optional(),
@@ -412,40 +541,74 @@ export const WorkflowVersionEntry = z.object({
   superseded: z.literal(true).optional(),
 });
 
-export const workflowList = listRef("workflow.list", {
-  kind: "workflow",
-  noun: "workflow",
-  detail: "Each is the action flow.<id>.",
-  item: {
-    version: WorkflowVersion,
-    versions: z.number().int(),
-    candidate: z.literal(true).optional(),
-    broken: z.boolean(),
-    installations: z.array(InstallationId),
-    /** The phases its latest version declares, in order. */
-    phases: WorkflowPhases.optional(),
-    /** The built-in it is, and the plugin that ships it. */
-    builtin: Builtin.optional(),
-  },
+export const WorkflowListInput = z.object({
+  prefix: z.string().min(1).optional().describe("Filter by workflow id or built-in name prefix"),
+  plugin: z.string().min(1).optional().describe("Filter built-in workflows by owning plugin name"),
+  broken: z.boolean().optional().describe("Filter to broken (true) or healthy (false) workflows"),
+  detail: z.enum(["summary", "full"]).optional().describe('Pass "full" to include phase titles and installations'),
+  limit: z.number().int().min(1).max(100).optional().describe("Max workflows per page (default 10, max 100)"),
+  cursor: CursorField,
 });
 
-export const workflowGet = getRef("workflow.get", {
-  kind: "workflow",
-  noun: "workflow",
-  detail: "Its versions, the latest last, with their schemas and whether they are broken, and its installations.",
-  entity: z.object({
+export const WorkflowListItem = z.object({
+  id: WorkflowId,
+  description: EntityDescription,
+  version: WorkflowVersion,
+  builtin: Builtin.optional(),
+  /** Count of registered versions when greater than 1. */
+  versionsCount: z.number().int().min(2).optional(),
+  /** Count of active installations when greater than 0. */
+  installationsCount: z.number().int().positive().optional(),
+  candidate: z.literal(true).optional(),
+  broken: z.literal(true).optional(),
+  /** Phase titles without detail prose (present when `detail: "full"`). */
+  phases: z.array(z.object({ title: z.string().min(1) })).optional(),
+  /** Active installation ids (present when `detail: "full"` and non-empty). */
+  installations: z.array(InstallationId).optional(),
+});
+
+export const workflowList = actionRef("workflow.list", {
+  description:
+    "List registered workflows with latest version and built-in owner (default limit 10). Use workflow.get for version schemas and triggers.",
+  input: WorkflowListInput,
+  output: z.object({
+    items: z.array(WorkflowListItem),
+    total: z.number().int().nonnegative(),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
+});
+
+export const WorkflowGetInput = z.object({
+  id: IdText.describe("Workflow id (wf-...) or unique fragment"),
+  version: WorkflowVersion.optional().describe("Read one exact 64-hex version hash"),
+  allVersions: z.boolean().optional().describe("Paginate historical superseded versions (default false)"),
+  includeSchemas: z.boolean().optional().describe("Include input, output, and emits JSON Schemas"),
+  section: z.enum(["overview", "versions", "installations"]).optional().describe('Paginate "versions" or "installations"'),
+  limit: z.number().int().min(1).max(50).optional().describe("Max items when paginating history (default 10, max 50)"),
+  cursor: CursorField,
+});
+
+export const workflowGet = actionRef("workflow.get", {
+  description:
+    "Read a registered workflow's latest accepted and candidate versions. Pass version, allVersions, or includeSchemas for history and full contracts.",
+  input: WorkflowGetInput,
+  output: z.object({
     id: WorkflowId,
     description: EntityDescription,
+    totalVersions: z.number().int().nonnegative(),
     versions: z.array(WorkflowVersionEntry),
-    installations: z.array(InstallationId),
-    /** The built-in it is, and the plugin that ships it. */
+    installations: z.array(InstallationId).optional(),
+    totalInstallations: z.number().int().nonnegative().optional(),
     builtin: Builtin.optional(),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
   }),
 });
 
 export const workflowStats = actionRef("workflow.stats", {
   description:
-    "How the workflows did, from the journal: runs, outcomes (done, failed, cancelled, paused, running), durations, the time split between agents, humans (questions, permissions), timers and the rest, failures by phase, agent calls by harness and model, and the clean rate (done with no human input). Without id every workflow; with id one workflow version by version (a version is the hash of its code), or the two versions `compare` names. `since` keeps the runs asked for from then on.",
+    "Read aggregate workflow run outcomes, durations, token usage, and failure breakdowns. Omits per-run series and caveats by default; pass id, section, or includeCaveats.",
   input: StatsInput,
   output: StatsOutput,
 });

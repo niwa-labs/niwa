@@ -10,11 +10,11 @@ const percent = (rate: number | null) => (rate === null ? "—" : Math.round(rat
 const duration = (ms?: number) => (ms === undefined ? "—" : formatDuration(ms));
 const metrics: [string, (m: Measures) => string | number][] = [
   ["Запуски", (m) => m.runs],
-  ["Выполнены", (m) => m.outcomes.done],
-  ["Ошибки", (m) => m.outcomes.failed],
-  ["Остановлены", (m) => m.outcomes.cancelled],
-  ["На паузе", (m) => m.outcomes.paused],
-  ["В работе", (m) => m.outcomes.running],
+  ["Выполнены", (m) => m.outcomes.done ?? 0],
+  ["Ошибки", (m) => m.outcomes.failed ?? 0],
+  ["Остановлены", (m) => m.outcomes.cancelled ?? 0],
+  ["На паузе", (m) => m.outcomes.paused ?? 0],
+  ["В работе", (m) => m.outcomes.running ?? 0],
   ["Без участия человека", (m) => percent(m.cleanRate)],
   ["Медиана", (m) => duration(m.duration?.p50)],
   ["90% запусков до", (m) => duration(m.duration?.p90)],
@@ -24,21 +24,37 @@ export function Statistics({ id, versions = [] }: { id?: string; versions?: stri
   const [a, setA] = useState("");
   const [b, setB] = useState("");
   const [compare, setCompare] = useState<[string, string]>();
-  const result = useCall(catalogue.stats, id ? { id } : {}, { refreshOn: catalogueEvents });
+  const result = useCall(
+    catalogue.stats,
+    id ? { id, section: "versions", limit: 100 } : { limit: 100 },
+    { refreshOn: catalogueEvents },
+  );
+  const scriptRuns = useCall(
+    catalogue.stats,
+    { subjectKind: "script", limit: 100 },
+    { enabled: !id, refreshOn: catalogueEvents },
+  );
   const compared = useCall(
     catalogue.stats,
-    { id: id ?? "", ...(compare ? { compare } : {}) },
-    { enabled: !!compare, refreshOn: catalogueEvents },
+    { id: id ?? "", section: "versions", ...(compare ? { compare } : {}) },
+    { enabled: !!compare && !!id, refreshOn: catalogueEvents },
   );
   const stats = result.data;
   if (!stats) return <p role="status">{result.error?.message ?? "Загружаю статистику…"}</p>;
   const m = stats.total;
+  const failures = m.failures ?? [];
+  const agentCalls = m.agentCalls ?? [];
+  const caveats = stats.caveats ?? [];
+  const scriptWorkflows =
+    scriptRuns.data?.scope === "all" ? (scriptRuns.data.workflows ?? []) : [];
   const times = [
-    { label: "Агенты", value: m.time.agentMs, color: "var(--state-running)" },
-    { label: "Ответы человека", value: m.time.humanMs, color: "var(--state-waiting)" },
-    { label: "Таймеры", value: m.time.timerMs, color: "var(--state-done)" },
-    { label: "Прочее", value: m.time.otherMs, color: "var(--muted-foreground)" },
+    { label: "Агенты", value: m.time?.agentMs ?? 0, color: "var(--state-running)" },
+    { label: "Ответы человека", value: m.time?.humanMs ?? 0, color: "var(--state-waiting)" },
+    { label: "Таймеры", value: m.time?.timerMs ?? 0, color: "var(--state-done)" },
+    { label: "Прочее", value: m.time?.otherMs ?? 0, color: "var(--muted-foreground)" },
   ];
+  const statVersions = stats.scope === "workflow" ? (stats.versions ?? []) : [];
+  const comparedVersions = compared.data?.scope === "workflow" ? (compared.data.versions ?? []) : [];
   return (
     <PageSection title="Как идут сценарии">
       <dl className="desk-metrics">
@@ -78,16 +94,16 @@ export function Statistics({ id, versions = [] }: { id?: string; versions?: stri
               </li>
             ))}
           </ul>
-          {!!m.failures.length && <h3>Где ломаются</h3>}
-          {m.failures.map((f) => (
+          {failures.length > 0 && <h3>Где ломаются</h3>}
+          {failures.map((f) => (
             <p key={f.phase ?? ""}>
               {f.phase ?? "Вне фаз"} · ошибок {f.count}
             </p>
           ))}
-          {!!m.agentCalls.length && (
+          {agentCalls.length > 0 && (
             <section className="nw-stat-group">
               <h3>Работа агентов</h3>
-              {m.agentCalls.map((c) => (
+              {agentCalls.map((c) => (
                 <div className="nw-stat-row" key={c.harness + "/" + c.model}>
                   <div>
                     <strong>{c.harness}</strong>{" "}
@@ -96,7 +112,7 @@ export function Statistics({ id, versions = [] }: { id?: string; versions?: stri
                     )}
                   </div>
                   <small>
-                    Вызовы · {c.calls}　Ошибки · {c.failed}
+                    Вызовы · {c.calls}　Ошибки · {c.failed ?? 0}
                     {c.usage && (
                       <span data-slot="agent-call-usage" title={formatUsageDetail(c.usage)}>
                         {"　"}
@@ -104,17 +120,17 @@ export function Statistics({ id, versions = [] }: { id?: string; versions?: stri
                       </span>
                     )}
                   </small>
-                  <b>{duration(c.ms)}</b>
+                  <b>{duration(c.ms ?? 0)}</b>
                 </div>
               ))}
             </section>
           )}
         </div>
       )}
-      {stats.scope === "all" && stats.workflows.some((w) => w.subject.kind === "script") && (
+      {!id && scriptWorkflows.length > 0 && (
         <section className="nw-stat-group">
           <h3>Запуски по файлам</h3>
-          {stats.workflows.map(
+          {scriptWorkflows.map(
             (w) =>
               w.subject.kind === "script" && (
                 <div className="nw-stat-row" key={w.subject.file}>
@@ -126,7 +142,7 @@ export function Statistics({ id, versions = [] }: { id?: string; versions?: stri
         </section>
       )}
       {stats.scope === "workflow" &&
-        stats.versions.map((v) => (
+        statVersions.map((v) => (
           <p key={v.version}>
             <code>{v.version.slice(0, 8)}</code> · запусков {v.measures.runs} · без участия человека{" "}
             {percent(v.measures.cleanRate)}
@@ -159,12 +175,12 @@ export function Statistics({ id, versions = [] }: { id?: string; versions?: stri
             <button disabled={(a || versions.at(-2)) === (b || versions.at(-1))}>Сравнить</button>
           </div>
           {compare && compared.error && <p role="alert">{compared.error.message}</p>}
-          {compare && compared.data?.scope === "workflow" && (
+          {compare && comparedVersions.length > 0 && (
             <table>
               <thead>
                 <tr>
                   <th>Метрика</th>
-                  {compared.data.versions.map((v) => (
+                  {comparedVersions.map((v) => (
                     <th key={v.version}>{v.version.slice(0, 8)}</th>
                   ))}
                 </tr>
@@ -173,8 +189,9 @@ export function Statistics({ id, versions = [] }: { id?: string; versions?: stri
                 {metrics.map(([label, read]) => (
                   <tr key={label}>
                     <th>{label}</th>
-                    {compared.data?.scope === "workflow" &&
-                      compared.data.versions.map((v) => <td key={v.version}>{read(v.measures)}</td>)}
+                    {comparedVersions.map((v) => (
+                      <td key={v.version}>{read(v.measures)}</td>
+                    ))}
                   </tr>
                 ))}
               </tbody>
@@ -182,10 +199,10 @@ export function Statistics({ id, versions = [] }: { id?: string; versions?: stri
           )}
         </form>
       )}
-      {stats.caveats.length > 0 && (
+      {caveats.length > 0 && (
         <details>
           <summary>Как считается статистика</summary>
-          {stats.caveats.map((note) => (
+          {caveats.map((note) => (
             <p key={note}>{note}</p>
           ))}
         </details>

@@ -880,6 +880,14 @@ async function check(source: ScriptSource, catalogue: Catalogue): Promise<TextCh
     const narrowed = narrow(rights, fixed, isOwnerGrant(rights) ? {} : { irreversible: irreversibleIn(catalogue.actions) });
     if ("refused" in narrowed) for (const refused of narrowed.refused) wider.add(refused);
   }
+  const boxGrantRules = new Set(
+    catalogue.actions
+      .filter((a) => {
+        const key = String(a.name);
+        return key === "box.use" || key === "box.read" || key === "box.write" || key === "box.net";
+      })
+      .map((a) => String(a.name)),
+  );
   for (const use of masks ?? []) {
     const place = { file: source.file, line: use.line, column: use.column, code: "uses" };
     const name = useName(use.mask);
@@ -887,7 +895,12 @@ async function check(source: ScriptSource, catalogue: Catalogue): Promise<TextCh
       errors.push({ ...place, message: `uses "${use.mask}" is not an action name, a rule or a target template` });
     } else if (!isRuleTemplate(use.mask) && wider.has(ruleText(rule(use.mask)))) {
       errors.push({ ...place, message: `uses "${use.mask}" is wider than the caller's rights` });
-    } else if (use.mask !== PLAIN_CHILD_RULE && use.mask !== HARNESS_BOX_RULE && !catalogue.callable.some((callable) => matches(name, callable))) {
+    } else if (
+      use.mask !== PLAIN_CHILD_RULE &&
+      use.mask !== HARNESS_BOX_RULE &&
+      !catalogue.callable.some((callable) => matches(name, callable)) &&
+      ![...boxGrantRules].some((ruleName) => matches(name, ruleName))
+    ) {
       errors.push({ ...place, message: `uses "${use.mask}" names no action the caller may call` });
     }
   }

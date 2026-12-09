@@ -107,7 +107,7 @@ function tower() {
   wait(primitives).finish({ status: "completed", value: { checked: true } });
   close(primitives);
   add(RunFinished.name, { run, outcome: { status: "done", result: null } });
-  return workflowInspect.output.parse(inspectRun(journal, run));
+  return workflowInspect.output.parse(inspectRun(journal, run, undefined, { limit: 100 }));
 }
 
 test("Tower phases order lifecycle and receipt events across overlaps and preserve general actions", () => {
@@ -131,7 +131,7 @@ test("Tower phases order lifecycle and receipt events across overlaps and preser
     ["s-03a28c", "Ответ получен"],
     ["s-03a28c", "end"],
   ]);
-  const waited = inspected.phases[0]!.steps.find(step => step.label === "missions-wait")!;
+  const waited = (inspected.steps ?? []).find(step => step.label === "missions-wait")!;
   expect(workflowStepLabel({ ...waited, sessionResult: undefined }, "missions")).toBe("Результат ожидания не подтверждён");
   expect(workflowStepLabel({ ...waited, status: "unknown", historical: true }, "missions")).toBe("Ожидание ответа · исход неизвестен");
   expect(workflowStepLabel({ ...waited, status: "cancelled" }, "missions")).toBe("Ожидание ответа · отменено");

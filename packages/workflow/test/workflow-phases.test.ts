@@ -70,7 +70,7 @@ test("check: a declared phase passes at the top and in a branch; an undeclared o
     "});",
   ]);
   const report = await host.call(workflowCheck, { file: good });
-  expect(report.errors).toEqual([]);
+  expect(report.errors ?? []).toEqual([]);
   expect(report.phases).toEqual([{ title: "Ревью" }, { title: "Фикс", detail: "чиним подтверждённое" }]);
 
   const undeclared = await scriptIn(home, "undeclared.ts", [`export default workflow({ ${PHASES} }, async () => {`, '  phase("Деплой");', "});"]);
@@ -132,18 +132,19 @@ test("the requested plan is all ahead before a start and stays authoritative aft
   expect(statusOf(journal, run).phases).toEqual([{ title: "Old plan", state: "ahead" }]);
 
   const plan = [{ title: "Read" }, { title: "Review", detail: "revised plan" }];
-  const ahead = plan.map((phase) => ({ ...phase, state: "ahead" }));
+  const ahead = plan.map((phase) => ({ ...phase, state: "ahead" as const }));
+  const compactAhead = plan.map(({ title }) => ({ title, state: "ahead" as const }));
   write(RunSuperseded.name, { run, by: revisedRun });
   write(RunRequested.name, { ...origin, run: revisedRun, resumedFrom: run, phases: plan });
-  expect(statusOf(journal, revisedRun)).toMatchObject({ phases: ahead, currentPhases: [] });
+  expect(statusOf(journal, revisedRun)).toMatchObject({ phases: compactAhead });
   const inspection = inspectRun(journal, revisedRun);
-  expect(inspection?.origin.startedAt).toBeUndefined();
-  expect(inspection?.phases).toEqual(ahead.map((phase) => ({ ...phase, steps: [] })));
-  expect(runEntry(journal, revisedRun).phases).toEqual(ahead);
+  expect(inspection?.origin?.startedAt).toBeUndefined();
+  expect(inspection?.phases).toEqual(ahead);
+  expect(runEntry(journal, revisedRun).phases).toEqual(compactAhead);
 
   // The file might no longer be readable or might have changed since the request.
   write(RunStarted.name, { ...origin, run: revisedRun, phases: [{ title: "Changed on disk" }] });
-  expect(statusOf(journal, revisedRun).phases).toEqual(ahead);
+  expect(statusOf(journal, revisedRun).phases).toEqual(compactAhead);
 });
 
 test("nested action internals stay with their script step, while direct dotted labels can be outside phases", () => {
@@ -175,8 +176,9 @@ test("nested action internals stay with their script step, while direct dotted l
   step("label:before-phase");
 
   const inspection = inspectRun(journal, run);
-  expect(inspection?.phases[0]?.steps.map((s) => s.key)).toEqual([key]);
-  expect(inspection?.steps.map((s) => s.key)).toEqual(["label:before-phase"]);
+  expect(inspection?.phases?.[0]?.stepKeys).toEqual([key]);
+  expect((inspection?.steps ?? []).filter((s) => s.phase === phase).map((s) => s.key)).toEqual([key]);
+  expect((inspection?.steps ?? []).filter((s) => s.phase === undefined).map((s) => s.key)).toEqual(["label:before-phase"]);
 });
 
 test("phases at the top go one after another: each entry is a record of its own, and each step is in the phase it began in", async () => {
@@ -197,8 +199,8 @@ test("phases at the top go one after another: each entry is a record of its own,
   ]);
   // Entering a phase precedes the first step in it. Wait until that step is visible in the plan.
   await eventually(async () => {
-    const { phases } = await host.call(workflowInspect, { run });
-    return phases.some(phase => phase.steps.some(step => step.key === "label:nap"));
+    const { steps } = await host.call(workflowInspect, { run });
+    return (steps ?? []).some((step) => step.key === "label:nap");
   }, 15_000, "the plan should show the nap step");
 
   const entered = await recordsOf(host, PhaseEntered.name);
@@ -213,21 +215,15 @@ test("phases at the top go one after another: each entry is a record of its own,
   ]);
 
   const inspected = await host.call(workflowInspect, { run });
-  expect(inspected.status.currentPhases).toEqual(["Фикс"]);
-  expect(inspected.status.phases).toEqual([
-    { title: "Ревью", state: "done" },
-    { title: "Фикс", detail: "чиним", state: "current" },
+  expect(inspected.phases).toEqual([
+    { title: "Ревью", state: "done", stepKeys: ["label:a"] },
+    { title: "Фикс", detail: "чиним", state: "current", stepKeys: ["label:nap"] },
     { title: "Отчёт", state: "ahead" },
   ]);
-  expect(inspected.steps.map((step) => step.label)).toEqual(["start"]);
-  expect(inspected.phases.map((phase) => [phase.title, phase.state, phase.steps.map((step) => step.label)])).toEqual([
-    ["Ревью", "done", ["a"]],
-    ["Фикс", "current", ["nap"]],
-    ["Отчёт", "ahead", []],
-  ]);
-  expect(inspected.phases[1]?.steps[0]).toMatchObject({ key: "label:nap", phase: "Фикс" });
-  const line = (await host.call(workflowRuns, {})).runs.find((item) => item.includes(run.slice(0, 8)));
-  expect(line).toContain("Фикс (2/3)");
+  expect((inspected.steps ?? []).filter((step) => step.phase === undefined).map((step) => step.label)).toEqual(["start"]);
+  expect((inspected.steps ?? []).find((step) => step.key === "label:nap")).toMatchObject({ key: "label:nap", phase: "Фикс" });
+  const entry = (await host.call(workflowRuns, {})).entries.find((item) => item.run === run);
+  expect(entry?.about).toContain("Фикс (2/3)");
 }, 30_000);
 
 test("branches of a parallel inherit the phase they were made in and change only their own: the run is in two phases at once", async () => {
@@ -242,12 +238,16 @@ test("branches of a parallel inherit the phase they were made in and change only
     "});",
   ]);
   const { run } = await host.call(workflowStart, { file });
-  await eventually(async () => (await host.call(workflowInspect, { run })).phases.flatMap((phase) => phase.steps).length === 2, 15_000);
+  await eventually(async () => ((await host.call(workflowInspect, { run })).steps ?? []).length === 2, 15_000);
 
   const inspected = await host.call(workflowInspect, { run });
-  expect(inspected.status.currentPhases).toEqual(["Ревью", "Фикс"]);
-  expect(inspected.status.phases?.map((phase) => phase.state)).toEqual(["current", "current", "ahead"]);
-  expect(inspected.phases.map((phase) => phase.steps.map((step) => step.label))).toEqual([["reviewing"], ["fixing"], []]);
+  expect((inspected.phases ?? []).filter((phase) => phase.state === "current").map((phase) => phase.title)).toEqual(["Ревью", "Фикс"]);
+  expect((inspected.phases ?? []).map((phase) => phase.state)).toEqual(["current", "current", "ahead"]);
+  expect(
+    (inspected.phases ?? []).map((phase) =>
+      (inspected.steps ?? []).filter((step) => step.phase === phase.title).map((step) => step.label),
+    ),
+  ).toEqual([["reviewing"], ["fixing"], []]);
   // The branch that changed its phase wrote it under its own path; the one that did not is in the phase it was made in.
   expect((await recordsOf(host, PhaseEntered.name)).map((row) => [String(row.id), (row.data as { phase: string }).phase])).toEqual(
     expect.arrayContaining([
@@ -257,8 +257,8 @@ test("branches of a parallel inherit the phase they were made in and change only
       [`${run}/phase-entered/p1.1/0`, "Ревью"],
     ]),
   );
-  const line = (await host.call(workflowRuns, {})).runs.find((item) => item.includes(run.slice(0, 8)));
-  expect(line).toContain("Ревью (1/3), Фикс (2/3)");
+  const entry = (await host.call(workflowRuns, {})).entries.find((item) => item.run === run);
+  expect(entry?.about).toContain("Ревью (1/3), Фикс (2/3)");
 }, 30_000);
 
 test("a phase a branch entered and ended is ahead while another branch has not reached it; after the join the script's phases go on", async () => {
@@ -278,17 +278,20 @@ test("a phase a branch entered and ended is ahead while another branch has not r
   ]);
   const { run } = await host.call(workflowStart, { file });
   await eventually(async () => (await recordsOf(host, PhaseLeft.name)).length === 1, 15_000);
-  let status: RunStatus = (await host.call(workflowInspect, { run })).status;
-  expect(status.currentPhases).toEqual(["Ревью"]);
-  expect(status.phases?.map((phase) => phase.state)).toEqual(["current", "ahead", "ahead"]);
+  let inspected = await host.call(workflowInspect, { run });
+  expect((inspected.phases ?? []).filter((phase) => phase.state === "current").map((phase) => phase.title)).toEqual(["Ревью"]);
+  expect((inspected.phases ?? []).map((phase) => phase.state)).toEqual(["current", "ahead", "ahead"]);
 
   // The other branch can leave before the waiter installs its intent. Send the live event only once it is listening.
-  await eventually(async () => (await host.call(workflowInspect, { run })).phases.some(p => p.steps.some(s => s.waitEvent === "test.go")), 15_000);
+  await eventually(async () => ((await host.call(workflowInspect, { run })).steps ?? []).some((s) => s.waitEvent === "test.go"), 15_000);
   await host.emit(Go, {});
-  await eventually(async () => (await host.call(workflowInspect, { run })).status.currentPhases?.[0] === "Отчёт", 15_000);
-  status = (await host.call(workflowInspect, { run })).status;
-  expect(status.currentPhases).toEqual(["Отчёт"]);
-  expect(status.phases?.map((phase) => phase.state)).toEqual(["done", "done", "current"]);
+  await eventually(
+    async () => ((await host.call(workflowInspect, { run })).phases ?? []).some((p) => p.title === "Отчёт" && p.state === "current"),
+    15_000,
+  );
+  inspected = await host.call(workflowInspect, { run });
+  expect((inspected.phases ?? []).filter((phase) => phase.state === "current").map((phase) => phase.title)).toEqual(["Отчёт"]);
+  expect((inspected.phases ?? []).map((phase) => phase.state)).toEqual(["done", "done", "current"]);
   expect((await recordsOf(host, PhaseLeft.name)).map((row) => (row.data as { branch: string }).branch).sort()).toEqual(["p1.0", "p1.1"]);
 }, 30_000);
 
@@ -299,9 +302,8 @@ test("a run whose script declares no phases has no plan, and phase() in it is an
   const status = await host.call(workflowWait, { run, timeoutMs: 15_000 });
   expect(status.state).toBe("finished");
   expect(status.phases).toBeUndefined();
-  expect(status.currentPhases).toBeUndefined();
   const inspected = await host.call(workflowInspect, { run });
-  expect(inspected.phases).toEqual([]);
+  expect(inspected.phases).toBeUndefined();
   expect(inspected.steps).toHaveLength(1);
 
   const named = await scriptIn(home, "named.js", ["export default workflow({}, async () => {", '  phase("Ревью");', "});"]);
@@ -327,9 +329,9 @@ test("phase() with an undeclared title fails where it is named, and the run stop
   expect(status.reason).toEndWith('phase("Деплой"): the script does not declare it: it declares "Ревью", "Фикс"');
   expect(status.phases).toEqual([
     { title: "Ревью", state: "current" },
-    { title: "Фикс", detail: "чиним подтверждённое", state: "ahead" },
+    { title: "Фикс", state: "ahead" },
   ]);
-  const steps = (await host.call(workflowInspect, { run })).phases.flatMap((phase) => phase.steps);
+  const steps = (await host.call(workflowInspect, { run })).steps ?? [];
   expect(steps.map((step) => step.label)).toEqual(["first"]);
 }, 30_000);
 
@@ -345,7 +347,6 @@ test("a finished run has done every phase it entered; a phase it never entered s
   const { run } = await host.call(workflowStart, { file });
   const status = await host.call(workflowWait, { run, timeoutMs: 15_000 });
   expect(status.state).toBe("finished");
-  expect(status.currentPhases).toEqual([]);
   expect(status.phases?.map((phase) => phase.state)).toEqual(["done", "done", "ahead"]);
 }, 30_000);
 
@@ -360,7 +361,11 @@ test("the declared phases are on the registered version: workflow.get and workfl
   const { id } = await host.call(workflowRegister, { file });
   const phases = [{ title: "Ревью" }, { title: "Фикс", detail: "чиним подтверждённое" }];
   expect((await host.call(workflowGet, { id })).versions[0]?.phases).toEqual(phases);
-  expect((await host.call(workflowList, {})).items.find((item) => item.id === id)?.phases).toEqual(phases);
+  expect((await host.call(workflowList, {})).items.find((item) => item.id === id)?.phases).toBeUndefined();
+  expect((await host.call(workflowList, { detail: "full" })).items.find((item) => item.id === id)?.phases).toEqual([
+    { title: "Ревью" },
+    { title: "Фикс" },
+  ]);
   // A run of the registered workflow shows the same plan.
   const { run } = await host.call(workflowStart, { id });
   const status = await host.call(workflowWait, { run, timeoutMs: 15_000 });
@@ -448,7 +453,10 @@ test("the phases of branches survive a kill of the host: the replay writes no du
     gate(home.path, "branches.gate.c1").open();
     // b1 and c2 are in flight: one branch in Фикс, the other still in Ревью.
     await eventually(() => calls.count() === 3, 20_000);
-    await eventually(async () => (await statusOf()).currentPhases?.join() === "Ревью,Фикс", 20_000);
+    await eventually(
+      async () => (await statusOf()).phases?.filter((p) => p.state === "current").map((p) => p.title).join() === "Ревью,Фикс",
+      20_000,
+    );
 
     await first.kill();
     first = undefined;
@@ -459,7 +467,10 @@ test("the phases of branches survive a kill of the host: the replay writes no du
     const statusAgain = async (): Promise<RunStatus> => (await again.call("workflow.wait" as ActionName, { run, timeoutMs: 100 } as never)) as RunStatus;
     // The replay ran: b1 and c2 were in flight at the kill, so they are made again; c1 is answered from the journal.
     await eventually(() => calls.count() === 5, 20_000);
-    await eventually(async () => (await statusAgain()).currentPhases?.join() === "Ревью,Фикс", 20_000);
+    await eventually(
+      async () => (await statusAgain()).phases?.filter((p) => p.state === "current").map((p) => p.title).join() === "Ревью,Фикс",
+      20_000,
+    );
 
     gate(home.path, "branches.gate.b1").open();
     gate(home.path, "branches.gate.c2").open();

@@ -91,7 +91,6 @@ export function DashboardRuns({ project, reportProjects }: HomeTileProps) {
               {title} · {entries.length}
             </h3>
             {entries
-              .toSorted((a, b) => b.requestedAt.localeCompare(a.requestedAt))
               .filter((r) => key !== "finished" || r.name !== "session-digest" || runSummary(r) !== "Выполнен")
               .slice(0, key === "finished" ? 3 : entries.length)
               .map((r) => (

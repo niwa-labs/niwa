@@ -2,10 +2,16 @@
  * What a run is now, projected deterministically from the journal via `RunStore`.
  */
 
-import { shortRun } from "@niwa-labs/core";
+import {
+  PREVIEW_MAX_CHARS,
+  SUMMARY_DEFAULT_MAX_BYTES,
+  previewText,
+  shortRun,
+} from "@niwa-labs/core";
 import type { JournalReader, RecordId } from "@niwa-labs/core";
 
 import {
+  CompactPhaseProgress,
   InFlight,
   PendingOperations,
   PhaseProgress,
@@ -15,12 +21,15 @@ import {
   RunOutcome,
   RunState,
   RunStatus,
+  RunStatusCore,
+  StatusOutcome,
 } from "./contracts.ts";
 import { runStoreOf } from "./run-store.ts";
 import type { HoldState, ManualPauseState, RunRecordState, RunStore } from "./run-store.ts";
 import { waitingFor } from "./waiting.ts";
 
 export {
+  CompactPhaseProgress,
   InFlight,
   PendingOperations,
   PhaseProgress,
@@ -30,7 +39,11 @@ export {
   RunOutcome,
   RunState,
   RunStatus,
+  RunStatusCore,
+  StatusOutcome,
 } from "./contracts.ts";
+
+const DEFAULT_STATUS_PHASE_LIMIT = 10;
 
 /** Was the run ever asked for? */
 export function runExists(journal: JournalReader, run: string): boolean {
@@ -103,16 +116,54 @@ function holdStatusOf(store: RunStore, run: string): RunHold | undefined {
   return { id: String(hold.id), state: inFlight.length === 0 ? "held" : "holding", tree: hold.tree, inFlight };
 }
 
+/** Project a journal `RunOutcome` into a byte-bounded `StatusOutcome` with explicit read pointer on truncation. */
+export function projectStatusOutcome(
+  run: string,
+  outcome: RunOutcome,
+  opts: { readonly includeResult?: boolean; readonly maxBytes?: number } = {},
+): StatusOutcome {
+  if (outcome.status !== "done") return outcome;
+  if (outcome.result === null || outcome.result === undefined) return { status: "done", result: null };
+  const raw = JSON.stringify(outcome.result);
+  const totalBytes = Buffer.byteLength(raw, "utf8");
+  const maxBytes = opts.maxBytes ?? SUMMARY_DEFAULT_MAX_BYTES;
+  const includeResult = opts.includeResult ?? true;
+  if (includeResult && totalBytes <= maxBytes) {
+    return { status: "done", result: outcome.result };
+  }
+  const preview = previewText(raw, PREVIEW_MAX_CHARS);
+  const hint =
+    totalBytes > SUMMARY_DEFAULT_MAX_BYTES
+      ? `workflow.inspect({ run: "${run}", field: "result", offsetBytes: 0 })`
+      : `workflow.inspect({ run: "${run}", section: "status", includeResult: true })`;
+  return {
+    status: "done",
+    resultPreview: preview.text,
+    truncated: true,
+    totalBytes,
+    readHint: hint,
+  };
+}
+
 /** A run paused at its deadline: only more time or a cancel answers it. */
 function atDeadline(
   run: string,
   reached: number,
   manualPause: NonNullable<RunStatus["manualPause"]>,
   requests: string[],
-  lineage: Pick<RunStatus, "resumedFrom" | "supersededBy">,
+  lineage: Pick<RunStatus, "resumedFrom" | "supersededBy" | "continuedFrom" | "continuedTo">,
 ): RunStatus {
   const reason = `the run reached its deadline at ${new Date(reached).toISOString()}`;
-  return { run, state: "paused", reason, choices: ["extend", "cancel"], manualPause, requests, revisable: true, ...lineage };
+  return {
+    run,
+    state: "paused",
+    reason,
+    choices: ["extend", "cancel"],
+    manualPause,
+    ...(requests.length === 0 ? {} : { requests }),
+    revisable: true,
+    ...lineage,
+  };
 }
 
 /** Is `branch` inside `outer`: a branch made (at any depth) by a group `outer` started? `""` is the script itself. */
@@ -145,20 +196,43 @@ export function phasesOf(journal: JournalReader, run: string, status: Pick<RunSt
   }));
 }
 
-/** Project the current status of a run from `RunStore` (or `journal`). */
-export function statusOf(journal: JournalReader, run: string, store?: RunStore): RunStatus {
+/** Strip duplicated `run` and `phases` fields when embedding status inside `WorkflowInspection`. */
+export function statusCoreOf(status: RunStatus): RunStatusCore {
+  const { run: _run, phases: _phases, phasesTotal: _phasesTotal, phasesTruncated: _phasesTruncated, ...core } = status;
+  return core;
+}
+
+/** Project the current compact status of a run from `RunStore` (or `journal`). */
+export function statusOf(
+  journal: JournalReader,
+  run: string,
+  store?: RunStore,
+  opts: { readonly includeResult?: boolean; readonly maxResultBytes?: number } = {},
+): RunStatus {
   const folded = store ?? runStoreOf(journal);
-  const own = stateOf(folded, run);
+  const own = stateOf(folded, run, opts);
   const hold = holdStatusOf(folded, run);
   const status = hold === undefined ? own : { ...own, hold };
   const phases = phasesOf(journal, run, status, folded);
-  const plan = phases === undefined ? {} : { currentPhases: phases.filter((phase) => phase.state === "current").map((phase) => phase.title), phases };
+  const compactPhases: CompactPhaseProgress[] | undefined =
+    phases === undefined || phases.length === 0
+      ? undefined
+      : phases.slice(0, DEFAULT_STATUS_PHASE_LIMIT).map(({ title, state }) => ({ title, state }));
+  const plan =
+    compactPhases === undefined
+      ? {}
+      : {
+          phases: compactPhases,
+          ...(phases !== undefined && phases.length > DEFAULT_STATUS_PHASE_LIMIT
+            ? { phasesTotal: phases.length, phasesTruncated: true as const }
+            : {}),
+        };
   if (status.state !== "running") return { ...status, ...plan };
-  const waiting = waitingFor(journal, run, status.requests, folded);
+  const waiting = waitingFor(journal, run, status.requests ?? [], folded);
   return {
     ...status,
     ...plan,
-    ...(waiting === undefined ? {} : { waiting }),
+    ...(waiting === undefined || waiting === "" ? {} : { waiting }),
   };
 }
 
@@ -175,10 +249,15 @@ function manualPauseView(store: RunStore, state: RunRecordState): NonNullable<Ru
   };
 }
 
-function stateOf(store: RunStore, run: string): RunStatus {
+function stateOf(
+  store: RunStore,
+  run: string,
+  opts: { readonly includeResult?: boolean; readonly maxResultBytes?: number } = {},
+): RunStatus {
   const state = store.get(run);
   const requests = store.openRequestsOf(run);
-  if (state === undefined) return { run, state: "running", requests, revisable: true };
+  const reqField = requests.length === 0 ? {} : { requests };
+  if (state === undefined) return { run, state: "running", ...reqField, revisable: true };
   const lineage: Pick<RunStatus, "resumedFrom" | "supersededBy" | "continuedFrom" | "continuedTo"> = {
     ...(state.resumedFrom === undefined ? {} : { resumedFrom: state.resumedFrom }),
     ...(state.supersededBy === undefined ? {} : { supersededBy: state.supersededBy }),
@@ -187,21 +266,26 @@ function stateOf(store: RunStore, run: string): RunStatus {
   };
 
   if (state.finished !== undefined) {
-    const outcome = state.finished.outcome;
-    const revisable = state.supersededBy === undefined && outcome.status !== "cancelled" && outcome.status !== "superseded";
-    return { run, state: "finished", outcome, requests, revisable, ...lineage };
+    const rawOutcome = state.finished.outcome;
+    const outcome = projectStatusOutcome(run, rawOutcome, {
+      includeResult: opts.includeResult,
+      maxBytes: opts.maxResultBytes,
+    });
+    const revisable = state.supersededBy === undefined && rawOutcome.status !== "cancelled" && rawOutcome.status !== "superseded";
+    return { run, state: "finished", outcome, ...reqField, revisable, ...lineage };
   }
 
   const manualPause = manualPauseView(store, state);
   const control = manualPause === undefined ? {} : { manualPause };
 
   if (state.paused !== undefined) {
+    const choices = state.paused.choices;
     return {
       run,
       state: "paused",
       reason: state.paused.reason,
-      ...(state.paused.choices === undefined ? {} : { choices: state.paused.choices }),
-      requests,
+      ...(choices === undefined || choices.length === 0 ? {} : { choices }),
+      ...reqField,
       revisable: true,
       ...control,
       ...lineage,
@@ -214,12 +298,12 @@ function stateOf(store: RunStore, run: string): RunStatus {
       return atDeadline(run, reached, manualPause, requests, lineage);
     }
     if (manualPause.state === "paused") {
-      return { run, state: "paused", reason: "manually paused", manualPause, requests, revisable: true, ...lineage };
+      return { run, state: "paused", reason: "manually paused", manualPause, ...reqField, revisable: true, ...lineage };
     }
-    return { run, state: "running", manualPause, requests, revisable: true, ...lineage };
+    return { run, state: "running", manualPause, ...reqField, revisable: true, ...lineage };
   }
 
-  return { run, state: "running", requests, revisable: true, ...lineage };
+  return { run, state: "running", ...reqField, revisable: true, ...lineage };
 }
 
 const cut = (text: string, width: number): string => {
@@ -236,18 +320,19 @@ export function nameOfRun(journal: JournalReader, run: string, store?: RunStore)
 }
 
 /** What a list of runs says of the phases a run is in: `Review (1/3), Fix (2/3)`. */
-function phaseLine(status: RunStatus): string {
-  const phases = status.phases ?? [];
-  return phases
-    .flatMap((phase, index) => (phase.state === "current" ? [`${phase.title} (${String(index + 1)}/${String(phases.length)})`] : []))
+function phaseLine(phases: readonly CompactPhaseProgress[] | undefined): string {
+  const list = phases ?? [];
+  return list
+    .flatMap((phase, index) => (phase.state === "current" ? [`${phase.title} (${String(index + 1)}/${String(list.length)})`] : []))
     .join(", ");
 }
 
 /** What a list of runs says of how a run ended: the result, the error, cancelled, or superseded. */
-function outcomeLine(outcome: RunOutcome): string {
+function outcomeLine(outcome: StatusOutcome): string {
   switch (outcome.status) {
     case "done":
-      return outcome.result === null ? "" : JSON.stringify(outcome.result);
+      if (outcome.resultPreview !== undefined) return outcome.resultPreview;
+      return outcome.result === null || outcome.result === undefined ? "" : JSON.stringify(outcome.result);
     case "failed":
       return `failed: ${outcome.error.message}`;
     case "cancelled":
@@ -259,29 +344,40 @@ function outcomeLine(outcome: RunOutcome): string {
 
 /** A few words of what a run is up to or how it ended. */
 function aboutRun(status: RunStatus): string {
-  return status.state === "paused" ? (status.reason ?? "") : status.outcome !== undefined ? outcomeLine(status.outcome) : phaseLine(status);
+  return status.state === "paused"
+    ? (status.reason ?? "")
+    : status.outcome !== undefined
+      ? outcomeLine(status.outcome)
+      : phaseLine(status.phases);
 }
 
-/** One run of the list, as fields. */
+/** One run of the list, as compact fields (omitting default noise). */
 export function runEntry(journal: JournalReader, run: string, store?: RunStore): RunEntry {
   const folded = store ?? runStoreOf(journal);
   const status = statusOf(journal, run, folded);
   const state = folded.get(run);
   const data = state?.requested;
+  const fullPhases = phasesOf(journal, run, status, folded);
+  const compactPhases =
+    fullPhases === undefined || fullPhases.length === 0
+      ? undefined
+      : fullPhases.map(({ title, state: phaseState }) => ({ title, state: phaseState }));
+  const about = cut(aboutRun(status), 120);
+  const requestCount = status.requests?.length ?? 0;
   return {
     run,
     name: nameOfRun(journal, run, folded),
-    ...(data && { boxed: data.box === true }),
-    ...(data?.workflow && { workflow: data.workflow }),
+    ...(data?.box === true ? { boxed: true as const } : {}),
+    ...(data?.workflow === undefined ? {} : { workflow: data.workflow }),
     ...(state?.startedSeq === undefined ? {} : { sourceSeq: state.startedSeq }),
-    ...(status.phases && { phases: status.phases }),
-    ...(status.waiting && { waiting: status.waiting }),
-    ...(status.manualPause && { manualPause: true }),
+    ...(compactPhases === undefined ? {} : { phases: compactPhases }),
+    ...(status.waiting === undefined || status.waiting === "" ? {} : { waiting: status.waiting }),
+    ...(status.manualPause === undefined ? {} : { manualPause: true as const }),
     state: status.state,
     ...(data?.directory === undefined ? {} : { directory: data.directory }),
     requestedAt: new Date(state?.requestedAt ?? 0).toISOString(),
-    about: cut(aboutRun(status), 120),
-    requests: status.requests.length,
+    ...(about === "" ? {} : { about }),
+    ...(requestCount > 0 ? { requests: requestCount } : {}),
   };
 }
 
@@ -306,7 +402,8 @@ export function runLine(journal: JournalReader, run: string, store?: RunStore): 
             ? `resolve: niwa workflow.revise --run ${short} --file F | niwa workflow.cancel --run ${short}`
             : `resolve: niwa workflow.resume --run ${short} --choice ${choices.join("|")}`;
   // A run that is going shows its question in what it waits for.
-  const open = status.requests.length === 0 || status.state === "running" ? "" : `asks: ${status.requests.join(",")}`;
+  const requests = status.requests ?? [];
+  const open = requests.length === 0 || status.state === "running" ? "" : `asks: ${requests.join(",")}`;
   return [short, nameOfRun(journal, run, folded), status.state, cut(about, 60), status.waiting ?? "", open, resolve]
     .filter((part) => part !== "")
     .join("  ");

@@ -141,23 +141,25 @@ test("the stats of a workflow by versions, and of every workflow", async () => {
   const broken = await host.call(workflowStart, { id: first.id });
   await settled(host, broken.run, "paused");
 
-  const byVersion = await host.call(workflowStats, { id: first.id });
+  const byVersion = await host.call(workflowStats, { id: first.id, includeCaveats: true });
   if (byVersion.scope !== "workflow") throw new Error("a workflow view was expected");
   expect(byVersion.versions.map((one) => one.version)).toEqual([first.version, second.version]);
   const [v1, v2] = byVersion.versions;
-  expect(v1?.measures).toMatchObject({ runs: 2, clean: 2, cleanRate: 1, outcomes: { done: 2, paused: 0 }, failures: [] });
+  expect(v1?.measures).toMatchObject({ runs: 2, clean: 2, cleanRate: 1, outcomes: { done: 2 } });
+  expect(v1?.measures.outcomes.paused).toBeUndefined();
+  expect(v1?.measures.failures).toBeUndefined();
   expect(v1?.measures.duration?.n).toBe(2);
-  expect(v1?.measures.agentCalls).toEqual([{ harness: "fake-harness", model: "fake-model-1", calls: 2, failed: 0, ms: expect.any(Number) }]);
+  expect(v1?.measures.agentCalls).toEqual([{ harness: "fake-harness", model: "fake-model-1", calls: 2 }]);
   expect(v2?.measures).toMatchObject({ runs: 1, clean: 0, cleanRate: null, outcomes: { paused: 1 }, failures: [{ phase: "boom", count: 1 }] });
   expect(byVersion.total.runs).toBe(3);
-  expect(byVersion.caveats.length).toBeGreaterThan(0);
+  expect(byVersion.caveats?.length).toBeGreaterThan(0);
 
   const compared = await host.call(workflowStats, { id: first.id, compare: [second.version.slice(0, 8), first.version.slice(0, 8)] });
   if (compared.scope !== "workflow") throw new Error("a workflow view was expected");
   expect(compared.versions.map((one) => one.version)).toEqual([second.version, first.version] satisfies WorkflowVersion[]);
 
   // A second answer with nothing new in the journal is the same answer: no record is folded twice.
-  expect(await host.call(workflowStats, { id: first.id })).toEqual(byVersion);
+  expect(await host.call(workflowStats, { id: first.id, includeCaveats: true })).toEqual(byVersion);
 
   const recent = await host.call(workflowStats, { id: first.id, since: START + 30_000 });
   expect(recent.total.runs).toBe(1);
@@ -235,7 +237,7 @@ test("the fold over a journal of many runs, timed", async () => {
     const all = fold.answer({});
     expect(all.total.runs).toBe(RUNS);
     expect(all.total.outcomes.done).toBe(RUNS);
-    expect(all.total.agentCalls).toEqual([{ harness: "fake-harness", model: "fake-model-1", calls: RUNS, failed: 0, ms: expect.any(Number) }]);
+    expect(all.total.agentCalls).toEqual([{ harness: "fake-harness", model: "fake-model-1", calls: RUNS, ms: expect.any(Number) }]);
   } finally {
     journal.close();
   }

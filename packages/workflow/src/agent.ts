@@ -48,29 +48,20 @@ function oneOf(listed: readonly string[] | undefined): z.ZodType<string, string>
  */
 const agentFields = (launch: HarnessLaunch) =>
   z.object({
-    prompt: z.union([z.string(), PromptSchema]).optional(),
-    harness: z.string().optional(),
-    label: z.string().optional(),
-    /** The actions (names or masks) the session sees besides the one that answers. */
-    visible: z.array(z.string()).optional(),
-    tools: ToolsModeSchema.optional(),
-    /** The model of the session, for its whole life. */
-    model: oneOf(launch.models).optional(),
-    /** The effort of the session, for its whole life. */
-    effort: oneOf(launch.efforts).optional(),
-    /** The working mode of the session, for its whole life. */
-    mode: SessionModeSchema.optional(),
-    /** The directory the session starts in. */
-    cwd: z.string().min(1).optional(),
-    /** Run the session in a new git worktree; removed when the call ends with it clean and no new commit. */
-    worktree: WorktreeOption.optional(),
-    /** The JSON Schema the answer must pass. Absent: the answer is text. */
-    schema: JsonSchemaValue.optional(),
-    effects: TurnEffectsSchema.optional(),
-    /** How long, in milliseconds, a turn of the session may go with no progress before it counts as stuck. */
-    stuckAfter: z.number().int().positive().optional(),
-    /** The session's box access, or a request for a plain session. */
-    box: SessionBoxSchema.optional(),
+    prompt: z.union([z.string(), PromptSchema]).optional().describe("Prompt text or sections (omit to start idle)"),
+    harness: z.string().optional().describe("Harness override matching this kind"),
+    label: z.string().optional().describe("Step label for logs and worktree naming"),
+    visible: z.array(z.string()).optional().describe("Allowed Niwa MCP action names"),
+    tools: ToolsModeSchema.optional().describe('Harness tool policy ("all", "niwa-only", or { allow })'),
+    model: oneOf(launch.models).optional().describe("Model id override"),
+    effort: oneOf(launch.efforts).optional().describe("Reasoning effort level"),
+    mode: SessionModeSchema.optional().describe('Permission mode ("ask", "auto", or "full")'),
+    cwd: z.string().min(1).optional().describe("Working directory path"),
+    worktree: WorktreeOption.optional().describe("Create an isolated worktree (true or { repo, base })"),
+    schema: JsonSchemaValue.optional().describe("JSON Schema for structured answer (requires object with worktree)"),
+    effects: TurnEffectsSchema.optional().describe("Retry effects (only when prompt is omitted)"),
+    stuckAfter: z.number().int().positive().optional().describe("Inactivity threshold in ms before marking stuck"),
+    box: SessionBoxSchema.optional().describe('Sandbox policy ({allow}, {only}, "harness", or false)'),
   });
 
 /** Every key of an agent call that is not one of its fields is an options block, an object named after the kind. */
@@ -159,7 +150,7 @@ const ANSWER_SCHEMA: JsonSchemaValue = {
  */
 export function sessionAgent(harness: string, launch: HarnessLaunch = {}): Action<AgentInput, unknown, AgentInputGiven> {
   return action(String(agentActionName(harness)), {
-    description: `Starts a session of the harness "${harness}" and, when given a prompt, asks it and closes it.`,
+    description: `Start a ${harness} session; with prompt, run one structured turn and close.`,
     input: agentInput(harness, launch),
     output: AgentOutput,
     // A session is started and asked: a call that was cut off may have done both.

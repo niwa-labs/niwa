@@ -23,7 +23,7 @@ function Contract({ title, value }: { title: string; value: unknown }) {
 export function WorkflowCatalogue({ search }: PageProps<"/workflows">) {
   const viewer = useViewer();
   const client = useQueryClient();
-  const list = useCall(catalogue.list, {}, { enabled: viewer.can(catalogue.list), refreshOn: catalogueEvents });
+  const list = useCall(catalogue.list, { limit: 100, detail: "full" }, { enabled: viewer.can(catalogue.list), refreshOn: catalogueEvents });
   const check = useAction(catalogue.check);
   const register = useAction(catalogue.register);
   const [query, setQuery] = useState("");
@@ -107,10 +107,10 @@ export function WorkflowCatalogue({ search }: PageProps<"/workflows">) {
                   )}{" "}
                   <CopyValue value={w.id} />
                   <small>
-                    Версия {w.version.slice(0, 8)} · версий {w.versions} · установок {w.installations.length}
+                    Версия {w.version.slice(0, 8)} · версий {w.versionsCount ?? 1} · установок {w.installationsCount ?? w.installations?.length ?? 0}
                   </small>
                   {!!w.phases?.length && <p>{w.phases.map((p) => p.title).join(" → ")}</p>}
-                  {w.broken && <p role="alert">Сценарий требует исправления</p>}
+                  {Boolean(w.broken) && <p role="alert">Сценарий требует исправления</p>}
                 </article>
               ))}
               {!matches?.length && <p>Совпадений нет.</p>}
@@ -186,7 +186,7 @@ export function WorkflowCatalogue({ search }: PageProps<"/workflows">) {
             <div role="status">
               <strong>{checked.ok ? "Проверка пройдена" : "Ошибка проверки"}</strong> ·{" "}
               <FileRef path={checked.file} />
-              {[...checked.errors, ...(checked.warnings ?? [])].map((e, i) => (
+              {[...(checked.errors ?? []), ...(checked.warnings ?? [])].map((e, i) => (
                 <p key={i}>
                   <FileRef path={e.file} /> · строка {e.line}, столбец {e.column} · {e.message}
                 </p>
@@ -202,7 +202,7 @@ export function WorkflowCatalogue({ search }: PageProps<"/workflows">) {
               {register.data.added ? "Зарегистрирована версия" : "Уже зарегистрирована"}{" "}
               {register.data.version.slice(0, 8)} ·{" "}
               <PageLink to={workflowPath(register.data.id)}>{register.data.description}</PageLink>
-              {register.data.rechecked.map((r) => (
+              {(register.data.rechecked ?? []).map((r) => (
                 <span key={r.id}>
                   {" "}
                   · {r.id} {r.ok ? "✓" : "сломан"}
@@ -251,8 +251,16 @@ function Installation({ id, builtin }: { id: string; builtin: boolean }) {
 export function WorkflowDetails({ params }: PageProps<"/workflows/$workflowId">) {
   const id = params.workflowId;
   const viewer = useViewer();
-  const got = useCall(catalogue.get, { id }, { enabled: viewer.can(catalogue.get), refreshOn: catalogueEvents });
-  const history = useCall(workflowRuns, {}, { enabled: viewer.can(workflowRuns), refreshOn: catalogueEvents });
+  const got = useCall(
+    catalogue.get,
+    { id, section: "versions", allVersions: true, limit: 20 },
+    { enabled: viewer.can(catalogue.get), refreshOn: catalogueEvents },
+  );
+  const history = useCall(
+    workflowRuns,
+    { workflow: id, limit: 20 },
+    { enabled: viewer.can(workflowRuns), refreshOn: catalogueEvents },
+  );
   const install = useAction(catalogue.install);
   const client = useQueryClient();
   const entity = got.data as unknown as z.infer<typeof catalogue.get.output> | undefined;
@@ -266,7 +274,8 @@ export function WorkflowDetails({ params }: PageProps<"/workflows/$workflowId">)
       </article>
     );
   const latest = entity.versions.filter((v) => !v.candidate && !v.superseded).at(-1);
-  const runs = history.data?.entries.filter((r) => r.workflow === id);
+  const installations = entity.installations ?? [];
+  const runs = history.data?.entries;
   return (
     <article className="desk-page" data-slot="workflow-detail">
       <PageLink className="nw-parent" to="/workflows">
@@ -291,7 +300,7 @@ export function WorkflowDetails({ params }: PageProps<"/workflows/$workflowId">)
       </header>
       <section className="desk-section">
         <h2>
-          Версии <small>{entity.versions.length}</small>
+          Версии <small>{entity.totalVersions}</small>
         </h2>
         {entity.versions.toReversed().map((v) => (
           <details
@@ -309,7 +318,7 @@ export function WorkflowDetails({ params }: PageProps<"/workflows/$workflowId">)
                   ? "Кандидат"
                   : v.version === latest?.version
                     ? "Текущая версия"
-                    : v.description}
+                    : (v.description ?? entity.description)}
             </summary>
             <div className="nw-file-row">
               <FileRef path={v.file} />
@@ -343,13 +352,13 @@ export function WorkflowDetails({ params }: PageProps<"/workflows/$workflowId">)
       </section>
       <section className="desk-section">
         <h2>
-          Установки <small>{entity.installations.length}</small>
+          Установки <small>{installations.length}</small>
         </h2>
-        {!entity.installations.length && (
+        {!installations.length && (
           <p>{latest?.on?.length ? "Подписок пока нет." : "У этой версии нет подписок."}</p>
         )}
         <ul>
-          {entity.installations.map((sub) => (
+          {installations.map((sub) => (
             <Installation key={sub} id={sub} builtin={!!entity.builtin} />
           ))}
         </ul>

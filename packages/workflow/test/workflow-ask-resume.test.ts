@@ -125,8 +125,10 @@ test("an ask cancelled and not caught waits for a revision or a cancel: a retry 
     await expect(niwa.call(workflowResume, { run, choice: "retry" })).rejects.toThrow();
     // The cancel ends it, and nothing is left waiting.
     await niwa.call(workflowCancel, { run });
-    await eventually(async () => (await niwa.call(workflowInspect, { run })).status.state === "finished", 10_000, "the run should end");
-    expect((await niwa.call(workflowInspect, { run })).status).toMatchObject({ state: "finished", outcome: { status: "cancelled" }, requests: [] });
+    await eventually(async () => (await niwa.call(workflowInspect, { run })).status?.state === "finished", 10_000, "the run should end");
+    const cancelled = (await niwa.call(workflowInspect, { run })).status;
+    expect(cancelled).toMatchObject({ state: "finished", outcome: { status: "cancelled" } });
+    expect(cancelled?.requests).toBeUndefined();
   } finally {
     await owner.close().catch(() => {});
   }

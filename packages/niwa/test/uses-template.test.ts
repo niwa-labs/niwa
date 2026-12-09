@@ -99,7 +99,9 @@ test("a filled rule wider than the starter's grant refuses the start whole", asy
 
 test("the check accepts a template and refuses one whose placeholder is not a whole segment", async () => {
   const { home, file, starter } = await served();
-  expect(await starter.call(CHECK, { file })).toMatchObject({ ok: true, errors: [] });
+  const good = (await starter.call(CHECK, { file })) as { ok: boolean; errors?: unknown };
+  expect(good.ok).toBe(true);
+  expect(good.errors).toBeUndefined();
   const bad = join(home, "bad.js");
   await writeFile(bad, SCRIPT.replace("{repo.host}/{repo.path}", "{repo.host}x/{repo.path}"));
   const report = (await starter.call(CHECK, { file: bad })) as { ok: boolean; errors: { message: string }[] };

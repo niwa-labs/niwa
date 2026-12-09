@@ -57,7 +57,7 @@ test("the typing generated from the live host has no error of its own", async ()
   const { host, home } = await served();
   const file = await scriptIn(home, "empty.ts", ["export default workflow({ output: z.number() }, async () => {", "  return 1;", "});"]);
   const report = await host.call(workflowCheck, { file });
-  expect(report).toEqual({ file, ok: true, errors: [], note: "described, the script was not run", output: { type: "number" }, contract: expect.any(String) });
+  expect(report).toEqual({ file, ok: true, note: "described, the script was not run", output: { type: "number" }, contract: expect.any(String) });
 }, 30_000);
 
 test("a wrapper is typed by the schema of its action", async () => {
@@ -100,7 +100,7 @@ test("a call inside uses passes, by name and as a wrapper", async () => {
     '  await call("request.open", {});',
     '});',
   ]);
-  expect((await host.call(workflowCheck, { file })).errors).toEqual([]);
+  expect((await host.call(workflowCheck, { file })).errors ?? []).toEqual([]);
 }, 30_000);
 
 test("a mask that names no action is an error at its place", async () => {
@@ -187,16 +187,40 @@ const declared = (declarations: string): string[] =>
 
 test("W2c: the guide lists the actions the caller may call, and the declarations match the list", async () => {
   const { host, home } = await served();
-  const everything = await host.call(workflowGuide, {});
-  const names = everything.actions.map((entry) => entry.name);
+  const overview = await host.call(workflowGuide, {});
+  expect(overview.section).toBe("overview");
+  expect(overview.overview).toContain("uses");
+  expect(Buffer.byteLength(JSON.stringify(overview), "utf8")).toBeLessThanOrEqual(16_384);
+  expect(overview.groups?.some((g) => g.prefix === "task.")).toBe(true);
+  expect(overview.generatedFamilies?.some((g) => g.prefix === "session.start.")).toBe(true);
+
+  const allActions: Array<{ name: string; input: string; description: string }> = [];
+  let cursor: string | undefined;
+  for (;;) {
+    const actionsPage = await host.call(workflowGuide, {
+      section: "actions",
+      limit: 40,
+      ...(cursor === undefined ? {} : { cursor }),
+    });
+    allActions.push(...(actionsPage.actions ?? []));
+    if (actionsPage.nextCursor === undefined) break;
+    cursor = actionsPage.nextCursor;
+  }
+  const names = allActions.map((entry) => entry.name);
   expect(names).toContain("task.create");
   expect(names).toContain("workflow.guide");
-  expect(declared(everything.declarations).sort()).toEqual([...names].sort());
-  expect(everything.guide).toContain("uses");
-  expect(everything.guide).not.toContain('on: ["task.done"');
-  expect(everything.guide).toContain("wf.*");
-  expect(everything.guide).toContain("Host-configured on: triggers");
-  expect(everything.actions.find((entry) => entry.name === "task.create")?.description.length).toBeGreaterThan(0);
+  // Internal actions and generated families are hidden by default.
+  expect(names).not.toContain("workflow.builtin.sync");
+  expect(names).not.toContain("workflow.builtin.retire");
+  expect(names.some((n) => n.startsWith("session.start."))).toBe(false);
+  // Input field is the declared TS type name, not an expanded multiline body.
+  const taskCreateEntry = allActions.find((entry) => entry.name === "task.create");
+  expect(taskCreateEntry?.input).toBe("TaskCreateInput");
+  expect(taskCreateEntry?.description.length).toBeGreaterThan(0);
+
+  const decls = await host.call(workflowGuide, { names: ["task.create", "workflow.guide"] });
+  expect(decls.section).toBe("declarations");
+  expect(declared(decls.declarations ?? "").sort()).toEqual(["task.create", "workflow.guide"]);
 
   const session = await connect({
     home,
@@ -206,16 +230,17 @@ test("W2c: the guide lists the actions the caller may call, and the declarations
     }),
   });
   try {
-    const narrow = await session.call(actionName("workflow.guide"), {});
-    const seen = (narrow as { actions: Array<{ name: string }>; declarations: string }).actions.map((entry) => entry.name);
+    const narrowActions = await session.call(actionName("workflow.guide"), { section: "actions" });
+    const seen = ((narrowActions as { actions?: Array<{ name: string }> }).actions ?? []).map((entry) => entry.name);
     expect(seen.sort()).toEqual(["task.create", "workflow.check", "workflow.guide"]);
-    expect(declared((narrow as { declarations: string }).declarations).sort()).toEqual(seen);
+    const narrowDecls = await session.call(actionName("workflow.guide"), { section: "declarations" });
+    expect(declared((narrowDecls as { declarations?: string }).declarations ?? "").sort()).toEqual(seen);
 
     // A call of an action the caller may not call is a type error for it, even with no uses.
     const file = await scriptIn(home, "narrow.ts", ["export default workflow({}, async () => {", '  await niwa.request.open({});', "});"]);
-    const report = (await session.call(actionName("workflow.check"), { file })) as { ok: boolean; errors: Array<{ line: number }> };
+    const report = (await session.call(actionName("workflow.check"), { file })) as { ok: boolean; errors?: Array<{ line: number }> };
     expect(report.ok).toBe(false);
-    expect(report.errors[0]?.line).toBe(2);
+    expect(report.errors?.[0]?.line).toBe(2);
   } finally {
     await session.close();
   }
@@ -290,10 +315,11 @@ test("the packages the checker reads are parsed once, and the files of a script'
 
 test("workflow.guide aligns on: trigger docs with check.ts and reports configured triggers", async () => {
   const { host, home } = await served();
-  const guide = await host.call(workflowGuide, {});
-  expect(guide.guide).not.toContain('on: ["task.done"');
-  expect(guide.guide).not.toContain('"message.sent"');
-  expect(guide.guide).toContain("wf.build.done");
+  const guide = await host.call(workflowGuide, { section: "guide", names: ["triggers"] });
+  const text = (guide.chapters ?? []).map((c) => c.content).join("\n");
+  expect(text).not.toContain('on: ["task.done"');
+  expect(text).not.toContain('"message.sent"');
+  expect(text).toContain("wf.build.done");
 
   // The wf.* example documented in workflow.guide passes workflow.check even without host-configured triggers.
   const okFile = await scriptIn(home, "wf-trigger-ok.ts", [

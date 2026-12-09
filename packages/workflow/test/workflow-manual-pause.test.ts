@@ -106,7 +106,7 @@ test("an answered question stays recorded while its workflow is manually paused"
     );
     await Bun.sleep(100);
     expect(seen.some((row) => row.type === "workflow.run.finished")).toBe(false);
-    expect((await owner.call(workflowInspect, { run })).status.requests).toEqual([]);
+    expect((await owner.call(workflowInspect, { run })).status.requests ?? []).toEqual([]);
 
     await owner.call(workflowContinue, { run, pause: status.manualPause!.id });
     expect((await owner.call(workflowWait, { run, timeoutMs: 10_000 })).outcome).toEqual({

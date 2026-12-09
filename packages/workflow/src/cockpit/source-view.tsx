@@ -129,7 +129,11 @@ export function SourceCodeDetails({
 export function RunCodePage({ params }: PageProps<"/runs/$runId/code">) {
   const run = params.runId;
   const viewer = useViewer();
-  const inspection = useCall(workflowInspect, { run }, { enabled: viewer.can(workflowInspect), refreshOn: catalogueEvents });
+  const inspection = useCall(
+    workflowInspect,
+    { run, section: "origin" },
+    { enabled: viewer.can(workflowInspect), refreshOn: catalogueEvents },
+  );
 
   if (!viewer.owner) {
     return (
@@ -150,7 +154,14 @@ export function RunCodePage({ params }: PageProps<"/runs/$runId/code">) {
   }
 
   const data = inspection.data as unknown as WorkflowInspection;
-  const { origin } = data;
+  const origin = data.origin;
+  if (!origin) {
+    return (
+      <article className="desk-page p-4">
+        <p className="text-sm text-muted-foreground">Исходный файл для этого запуска недоступен.</p>
+      </article>
+    );
+  }
   const title = origin.label ?? origin.file.split(/[\\/]/).at(-1) ?? run;
   const url = sourceUrlOf({
     ...(origin.sourceSeq === undefined ? {} : { seq: origin.sourceSeq }),
@@ -184,7 +195,11 @@ export function RunCodePage({ params }: PageProps<"/runs/$runId/code">) {
 export function WorkflowCodePage({ params }: PageProps<"/workflows/$workflowId/code">) {
   const id = params.workflowId;
   const viewer = useViewer();
-  const got = useCall(catalogue.get, { id }, { enabled: viewer.can(catalogue.get), refreshOn: catalogueEvents });
+  const got = useCall(
+    catalogue.get,
+    { id, section: "versions", allVersions: true, limit: 50, includeSchemas: false },
+    { enabled: viewer.can(catalogue.get), refreshOn: catalogueEvents },
+  );
   const entity = got.data as unknown as z.infer<typeof catalogue.get.output> | undefined;
   const [selectedVersion, setSelectedVersion] = useState<string>("");
 

@@ -40,13 +40,13 @@ function Commands({ run, state, workflow }: Props) {
   const canRevise =
     (status?.revisable ?? (stopped || waiting || status?.outcome?.status === "failed")) &&
     viewer.can(catalogue.revise);
-  const originId = inspection?.origin.workflow ?? workflow;
+  const originId = inspection?.origin?.workflow ?? workflow;
   const launch = new URLSearchParams({ run, ...(originId ? { id: originId } : {}) });
   return (
     <div className="desk-controls">
       <div className="desk-tools">
         {originId && <PageLink to={workflowPath(originId)}>Сценарий</PageLink>}
-        {viewer.owner && (inspection?.origin.sourceSeq !== undefined || originId !== undefined) && (
+        {viewer.owner && (inspection?.origin?.sourceSeq !== undefined || originId !== undefined) && (
           <PageLink to={runCodePath(run)}>Код</PageLink>
         )}
         {finished && viewer.can(catalogue.start) && (
@@ -126,7 +126,7 @@ function Commands({ run, state, workflow }: Props) {
             {!useLatest && (
               <label>
                 Исправленный файл
-                <input name="file" defaultValue={inspection?.origin.file} />
+                <input name="file" defaultValue={inspection?.origin?.file} />
               </label>
             )}
             <label>

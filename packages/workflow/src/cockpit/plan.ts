@@ -1,9 +1,9 @@
 /** The plan of a run as the kit's plan component takes it, from what `workflow.inspect` answers. */
 
-import type { PhasePlanPhase, PhasePlanStep, WorkState } from "@niwa-labs/ui-kit";
+import type { PhasePlanPhase, PhasePlanStep, PlanTarget, WorkState } from "@niwa-labs/ui-kit";
 
 import type { WorkflowInspection as Inspection, WorkflowStep as Step } from "../actions.ts";
-import type { PlanTarget } from "@niwa-labs/ui-kit";
+import type { InspectedPhase, RunStatusCore } from "../contracts.ts";
 
 const STEP_STATE: Readonly<Record<Step["status"], WorkState>> = {
   running: "running",
@@ -27,20 +27,40 @@ export function stepDuration(step: Step): number | undefined {
   return Number.isFinite(took) && took >= 0 ? took : undefined;
 }
 
+/** Group flat `inspection.steps` into each declared phase plus loose steps outside declared phases. */
+export function partitionInspectionSteps(inspection: Inspection): {
+  readonly phases: Array<{ readonly phase: InspectedPhase; readonly steps: Step[] }>;
+  readonly looseSteps: Step[];
+} {
+  const declared = inspection.phases ?? [];
+  const byTitle = new Map<string, Step[]>();
+  for (const phase of declared) byTitle.set(phase.title, []);
+  const looseSteps: Step[] = [];
+  for (const step of inspection.steps ?? []) {
+    const bucket = step.phase === undefined ? undefined : byTitle.get(step.phase);
+    if (bucket !== undefined) bucket.push(step);
+    else looseSteps.push(step);
+  }
+  return {
+    phases: declared.map((phase) => ({ phase, steps: byTitle.get(phase.title) ?? [] })),
+    looseSteps,
+  };
+}
+
 /** The state of a declared phase: a current phase takes on how the run ended or why it waits. */
-export function phaseState(phase: Inspection["phases"][number], status: Inspection["status"]): WorkState {
+export function phaseState(phase: InspectedPhase, status: RunStatusCore | undefined): WorkState {
   if (phase.state === "done") return "done";
   if (phase.state === "ahead") return "pending";
-  if (status.state === "paused") return "waiting";
-  if (status.outcome?.status === "failed") return "failed";
-  if (status.outcome?.status === "cancelled" || status.outcome?.status === "superseded") return "stopped";
-  return status.state === "finished" ? "done" : "running";
+  if (status?.state === "paused") return "waiting";
+  if (status?.outcome?.status === "failed") return "failed";
+  if (status?.outcome?.status === "cancelled" || status?.outcome?.status === "superseded") return "stopped";
+  return status?.state === "finished" ? "done" : "running";
 }
 
 /** The state of the run's own phase, for a script that declares none. */
-function runState(status: Inspection["status"]): WorkState {
-  if (status.state === "paused") return "waiting";
-  if (status.state === "running") return "running";
+function runState(status: RunStatusCore | undefined): WorkState {
+  if (status?.state === "paused") return "waiting";
+  if (status === undefined || status.state === "running") return "running";
   return status.outcome?.status === "failed"
     ? "failed"
     : status.outcome?.status === "cancelled" || status.outcome?.status === "superseded"
@@ -55,20 +75,21 @@ export const STEPS_PHASE = "Steps";
  * phase alone, so the run still has a row to hold its controls.
  */
 export function planOf(inspection: Inspection, toStep: (step: Step) => PhasePlanStep): PhasePlanPhase[] {
-  const phases = inspection.phases.map(
-    (phase, index): PhasePlanPhase => ({
+  const { phases: grouped, looseSteps } = partitionInspectionSteps(inspection);
+  const phases = grouped.map(
+    ({ phase, steps }, index): PhasePlanPhase => ({
       id: `phase-${String(index)}`,
       title: phase.title,
       state: phaseState(phase, inspection.status),
-      steps: phase.steps.map(toStep),
+      steps: steps.map(toStep),
     }),
   );
-  if (inspection.steps.length > 0 || phases.length === 0) {
+  if (looseSteps.length > 0 || phases.length === 0) {
     phases.push({
       id: "steps",
       title: phases.length === 0 ? "Run" : STEPS_PHASE,
-      state: phases.length === 0 ? runState(inspection.status) : inspection.steps.some((step) => step.status === "running") ? "running" : "done",
-      steps: inspection.steps.map(toStep),
+      state: phases.length === 0 ? runState(inspection.status) : looseSteps.some((step) => step.status === "running") ? "running" : "done",
+      steps: looseSteps.map(toStep),
     });
   }
   return phases;
@@ -76,9 +97,10 @@ export function planOf(inspection: Inspection, toStep: (step: Step) => PhasePlan
 
 /** The phases of a run as `planOf` names them, each with the steps of its row and the title a resume names it by. */
 function rowsOf(inspection: Inspection): Array<{ id: string; title: string | undefined; steps: readonly Step[] }> {
+  const { phases: grouped, looseSteps } = partitionInspectionSteps(inspection);
   return [
-    ...inspection.phases.map((phase, index) => ({ id: `phase-${String(index)}`, title: phase.title, steps: phase.steps })),
-    { id: "steps", title: undefined, steps: inspection.steps },
+    ...grouped.map(({ phase, steps }, index) => ({ id: `phase-${String(index)}`, title: phase.title, steps })),
+    { id: "steps", title: undefined, steps: looseSteps },
   ];
 }
 

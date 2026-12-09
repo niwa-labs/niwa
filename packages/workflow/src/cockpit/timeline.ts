@@ -1,6 +1,8 @@
 import type { WorkflowInspection as Inspection, WorkflowStep as Step } from "../actions.ts";
+import type { InspectedSession } from "../contracts.ts";
+import { partitionInspectionSteps } from "./plan.ts";
 
-type Session = Inspection["sessions"][number];
+type Session = InspectedSession;
 type Boundary = "start" | "end" | "continuation" | "reference";
 export type Moment = {
   at: string;
@@ -79,9 +81,10 @@ function byTime(a: Pick<Moment, "at" | "sequence">, b: Pick<Moment, "at" | "sequ
 
 /** One chronological stream per phase. Assign every boundary once, even when a session spans phases. */
 export function workflowTimeline(inspection: Inspection): Moment[][] {
-  const steps = [...inspection.phases.map(phase => phase.steps), inspection.steps];
+  const { phases, looseSteps } = partitionInspectionSteps(inspection);
+  const steps = [...phases.map((entry) => entry.steps), looseSteps];
   const timelines: Moment[][] = steps.map(() => []);
-  const sessions = new Map<string, Inspection["sessions"][number]>(inspection.sessions.map(session => [session.id, session]));
+  const sessions = new Map<string, Session>((inspection.sessions ?? []).map((session) => [session.id, session]));
   const bySession = new Map<string, Array<{ step: Step; section: number }>>();
   steps.forEach((sectionSteps, section) => {
     for (const step of sectionSteps) {

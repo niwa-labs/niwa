@@ -54,11 +54,12 @@ test("a run waiting for an agent shows its harness, session and turn", async () 
   await writeFile(file, 'export default workflow({ output: z.json() }, async () => { return await ask({ harness: "fake" }, "hello"); });');
   await host.call(actionName("workflow.start"), { file });
   const started = Date.now();
-  let line = "";
-  while (!line.includes("turn 1") && Date.now() - started < 20_000) {
-    line = ((await host.call(actionName("workflow.runs"), {})) as { runs: string[] }).runs[0] ?? "";
+  let waiting = "";
+  while (!waiting.includes("turn 1") && Date.now() - started < 20_000) {
+    const entry = ((await host.call(actionName("workflow.runs"), {})) as { entries: Array<{ state: string; waiting?: string }> }).entries[0];
+    waiting = entry?.waiting ?? "";
     await Bun.sleep(100);
   }
-  expect(line).toContain("running  session fake s-0a1b2c turn 1");
+  expect(waiting).toContain("session fake s-0a1b2c turn 1");
   gate(home.path, "agent-held").open();
 }, 30_000);

@@ -145,28 +145,35 @@ test("retry keeps both session attempts and waits for the active step", () => {
   const current = startAgent(2, "s-d550d1");
   const event = intent(parallel, WAIT_NAME, { type: "test.release" }, 1, { kind: "record", type: "test.release", since: 0 });
 
-  const inspect = () => WorkflowInspection.parse(inspectRun(journal, run));
-  const active = inspect();
-  expect(active.status.waiting).toBe("session codex-sol s-d550d1");
-  expect(statusOf(journal, run).waiting).toBe(active.status.waiting);
-  expect(runEntry(journal, run).waiting).toBe(active.status.waiting);
-  expect(workflowInspect.output.parse(active).phases[0]?.steps.map((step) => step.historical)).toEqual([true, undefined]);
-  expect(active.sessions.map((session) => session.id)).toEqual(["s-a795ed", "s-d550d1"]);
-  expect(active.phases[0]?.steps).toMatchObject([
+  const inspect = (historical = true) => WorkflowInspection.parse(inspectRun(journal, run, undefined, { historical }));
+  const active = inspect(true);
+  expect(active.status?.waiting).toBe("session codex-sol s-d550d1");
+  expect(statusOf(journal, run).waiting).toBe(active.status?.waiting);
+  expect(runEntry(journal, run).waiting).toBe(active.status?.waiting);
+  const activePhase0Steps = (active.steps ?? []).filter((step) => step.phase === active.phases?.[0]?.title);
+  const activePhase1Steps = (active.steps ?? []).filter((step) => step.phase === active.phases?.[1]?.title);
+  expect(activePhase0Steps.map((step) => step.historical)).toEqual([true, undefined]);
+  expect((active.sessions ?? []).map((session) => session.id)).toEqual(["s-a795ed", "s-d550d1"]);
+  expect(activePhase0Steps).toMatchObject([
     { status: "unknown", historical: true, session: "s-a795ed", branch: "p1.0", endedAt: expect.any(String) },
     { status: "running", session: "s-d550d1", branch: "p1.0" },
   ]);
-  expect(active.phases[0]?.steps[0]?.id).not.toBe(active.phases[0]?.steps[1]?.id);
-  expect(active.phases[1]?.steps).toMatchObject([{ status: "running", waitEvent: "test.release", branch: "p1.1" }]);
+  expect(activePhase0Steps[0]?.id).not.toBe(activePhase0Steps[1]?.id);
+  expect(activePhase1Steps).toMatchObject([{ status: "running", waitEvent: "test.release", branch: "p1.1" }]);
+
+  // Default (historical: false) omits superseded attempts and reports historicalOmitted.
+  const defaultCompact = inspect(false);
+  expect(defaultCompact.historicalOmitted).toBe(1);
+  expect((defaultCompact.steps ?? []).every((step) => step.historical !== true)).toBe(true);
 
   current.end("completed", {}, { kind: "session", id: "s-d550d1", ref: "codex-sol native-s-d550d1" });
-  expect(inspect().status.waiting).toBe("wait test.release");
+  expect(inspect().status?.waiting).toBe("wait test.release");
   event.end("completed");
   add(RunFinished.name, { run, outcome: { status: "done", result: null } });
   const finished = inspect();
-  expect(finished.status.waiting).toBeUndefined();
-  expect(finished.status.state).toBe("finished");
-  expect(finished.phases.flatMap((phase) => phase.steps).map((step) => step.status)).toEqual(["unknown", "completed", "completed"]);
+  expect(finished.status?.waiting).toBeUndefined();
+  expect(finished.status?.state).toBe("finished");
+  expect((finished.steps ?? []).map((step) => step.status)).toEqual(["unknown", "completed", "completed"]);
 });
 
 test("retry resolution clears the pause and cancellation affects the subsequent attempt", () => {
@@ -174,16 +181,16 @@ test("retry resolution clears the pause and cancellation affects the subsequent 
   const first = startAgent(1, "s-a795ed");
   first.end("unknown");
   add(StepResolved.name, { run, key: agent, attempt: 1, choice: "retry" });
-  expect(inspectRun(journal, run)?.phases[0]?.steps).toMatchObject([
+  expect(inspectRun(journal, run)?.steps).toMatchObject([
     { status: "unknown", session: "s-a795ed" },
   ]);
   expect(statusOf(journal, run).waiting).toBeUndefined();
 
   startAgent(2, "s-d550d1");
   add(RunFinished.name, { run, outcome: { status: "cancelled" } });
-  const inspected = inspectRun(journal, run);
-  expect(inspected?.status.waiting).toBeUndefined();
-  expect(inspected?.phases[0]?.steps).toMatchObject([
+  const inspected = inspectRun(journal, run, undefined, { historical: true });
+  expect(inspected?.status?.waiting).toBeUndefined();
+  expect(inspected?.steps).toMatchObject([
     { status: "unknown", historical: true, session: "s-a795ed" },
     { status: "cancelled", endedAt: expect.any(String), session: "s-d550d1" },
   ]);
@@ -195,11 +202,11 @@ test("revising a run records a superseded predecessor and waits for the new run"
   const nextRun = revise();
   startAgent(1, "s-d550d1");
   const prevInspected = inspectRun(journal, run);
-  expect(prevInspected?.status.supersededBy).toBe(nextRun);
+  expect(prevInspected?.status?.supersededBy).toBe(nextRun);
   const nextInspected = inspectRun(journal, nextRun);
-  expect(nextInspected?.status.resumedFrom).toBe(run);
-  expect(nextInspected?.status.waiting).toBe("session codex-sol s-d550d1");
-  expect(nextInspected?.phases[0]?.steps).toMatchObject([
+  expect(nextInspected?.status?.resumedFrom).toBe(run);
+  expect(nextInspected?.status?.waiting).toBe("session codex-sol s-d550d1");
+  expect(nextInspected?.steps).toMatchObject([
     { status: "running", session: "s-d550d1" },
   ]);
 });
@@ -209,10 +216,10 @@ test("the end of an old owner question remains with that attempt after a new one
   const first = intent(agent, requestAsk.name, {});
   first.end("failed", "expired");
   intent(agent, requestAsk.name, {}, 2);
-  const inspected = inspectRun(journal, run);
-  expect(inspected?.phases[0]?.steps).toMatchObject([
+  const inspected = inspectRun(journal, run, undefined, { historical: true });
+  expect(inspected?.steps).toMatchObject([
     { status: "failed", historical: true, endedAt: expect.any(String) },
     { status: "running" },
   ]);
-  expect(inspected?.status.waiting).toBe("call request.ask");
+  expect(inspected?.status?.waiting).toBe("call request.ask");
 });

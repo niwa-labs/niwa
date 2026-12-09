@@ -120,8 +120,9 @@ test("a run is named by a unique start of its id and its pause is answered by th
   expect(paused.state).toBe("paused");
 
   await expect(owner.call(WAIT, { run: "run-" })).rejects.toThrow(/names 2 runs/);
-  const lines = ((await owner.call(RUNS, {})) as { runs: string[] }).runs;
-  expect(lines[0]).toContain(`resolve: niwa workflow.resume --run ${runBoom1} --choice retry|cancel`);
+  const { entries } = (await owner.call(RUNS, {})) as { entries: Array<{ run: string; state: string }> };
+  expect(entries.map((entry) => entry.run)).toEqual([runBoom2, runBoom1]);
+  expect(entries.every((entry) => entry.state === "paused")).toBe(true);
 
   await owner.call(RESUME, { choice: "cancel", run: runBoom1 });
   await eventually(async () => (await stateOf(owner, runBoom1)).state === "finished", 20_000);

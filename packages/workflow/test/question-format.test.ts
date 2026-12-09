@@ -238,7 +238,9 @@ test("the type checker holds a script to the types of ask.<kind>", async () => {
     "  return { choice, named, confirm, text };",
     "});",
   ]);
-  expect(await host.call(workflowCheck, { file: typed })).toMatchObject({ ok: true, errors: [] });
+  const checkedTyped = await host.call(workflowCheck, { file: typed });
+  expect(checkedTyped.ok).toBe(true);
+  expect(checkedTyped.errors).toBeUndefined();
 
   const wrong = await scriptIn(home, "wrong.ts", [
     "export default workflow({ output: z.json() }, async () => {",
@@ -249,7 +251,7 @@ test("the type checker holds a script to the types of ask.<kind>", async () => {
   ]);
   const report = await host.call(workflowCheck, { file: wrong });
   expect(report.ok).toBe(false);
-  expect(report.errors.map((error) => error.line)).toEqual([2, 3]);
+  expect((report.errors ?? []).map((error) => error.line)).toEqual([2, 3]);
 
   // A question with a JSON Schema written by hand is not accepted.
   const old = await scriptIn(home, "old.ts", [

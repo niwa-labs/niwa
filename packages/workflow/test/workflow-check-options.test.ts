@@ -131,9 +131,12 @@ test("the sessions module serves each harness as an entity: harness.list names t
   host.use(sessions({ harnesses: BOUND.map(([id, options]) => ({ instance: installed(id), ...(options === undefined ? {} : { options }) })) }));
   await host.serve();
   hosts.push(host);
-  const { items } = await host.call(harnessList, {});
-  expect(items.map((item): [string, string | undefined] => [item.name, item.block])).toEqual(BOUND.map(([id, options]) => [id, options?.block]));
-  expect(items[0]?.options).toMatchObject({ type: "object", properties: { advisor: { type: "boolean" } } });
+  const { items } = await host.call(harnessList, { includeOptions: true });
+  const expected = [...BOUND]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([id, options]): [string, string | undefined] => [id, options?.block]);
+  expect(items.map((item): [string, string | undefined] => [item.name, item.block])).toEqual(expected);
+  expect(items.find((item) => item.name === "claude-sonnet")?.options).toMatchObject({ type: "object", properties: { advisor: { type: "boolean" } } });
   const claude = await host.call(harnessGet, { name: "claude-sonnet" });
   expect(claude).toMatchObject({ name: "claude-sonnet", kind: "test", block: "claude", machine: "machine-1" });
   expect(claude.options).toMatchObject({ type: "object", properties: { advisor: { type: "boolean" } } });

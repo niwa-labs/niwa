@@ -112,7 +112,12 @@ test("two versions are kept side by side, and a start runs the latest one", asyn
   const second = await host.call(workflowRegister, { file: await labelled(src, "two"), id: first.id });
   expect(second.version).not.toBe(first.version);
 
-  const stored = (await host.call(workflowGet, { id: first.id })).versions.map((one) => one.stored);
+  const latestOnly = await host.call(workflowGet, { id: first.id });
+  expect(latestOnly.totalVersions).toBe(2);
+  expect(latestOnly.versions).toHaveLength(1);
+  expect(latestOnly.versions[0]?.version).toBe(second.version);
+
+  const stored = (await host.call(workflowGet, { id: first.id, allVersions: true })).versions.map((one) => one.stored);
   expect(stored).toEqual([join(home, "workflows", first.id, first.version, "flows", "label.ts"), join(home, "workflows", first.id, second.version, "flows", "label.ts")]);
   for (const entry of stored) expect(existsSync(entry ?? "")).toBe(true);
   expect(readFileSync(join(home, "workflows", first.id, first.version, "lib", "label.ts"), "utf8")).toContain('"one"');

@@ -117,7 +117,7 @@ test("a restart finds the same ids and writes nothing; a changed file is a new v
   await settled(changed, 1);
   const [newWf] = (await changed.call(workflowList, {})).items;
   expect(newWf?.id).toBe(wf?.id);
-  expect(newWf?.versions).toBe(2);
+  expect(newWf?.versionsCount).toBe(2);
   expect(newWf?.version).not.toBe(wf?.version);
   const [newSub] = (await changed.call(workflowInstallationList, {})).items;
   expect(newSub?.id).not.toBe(sub?.id);
@@ -189,9 +189,11 @@ test("a plugin offers the timers it needs; the timers schedule them beside the l
   );
   await host.serve();
   hosts.push(host);
-  const listed = (await host.call(timerList, {})).timers.map((one) => [String(one.name), String(one.description)]);
+  const listed = ((await host.call(timerList, {})).timers ?? [])
+    .map((one): [string, string | undefined] => [String(one.name), one.description])
+    .sort(([a], [b]) => a.localeCompare(b));
   expect(listed).toEqual([
-    ["listed", "daily 21:00"],
+    ["listed", undefined],
     ["offered", "Offered by a plugin"],
   ]);
 }, 30_000);

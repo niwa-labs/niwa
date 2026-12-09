@@ -425,6 +425,7 @@ export class WorkflowRunner {
   private readonly anyTurnWaiters = new Map<string, Set<WaitAnyTurnListener>>();
   /** Active Amend sessions keyed by `newRun`. */
   private readonly amends = new Map<string, AmendSession>();
+  private readonly revisions = new Map<string, RevisionReport>();
   /** Runs whose terminal cleanup has already been triggered. */
   private readonly cleanedUp = new Set<string>();
   /** Record ids already projected atomically to Drizzle inside our own transaction. */
@@ -1990,7 +1991,13 @@ export class WorkflowRunner {
       .call(actionName("access.grant.close"), { principal: principalOf("run", oldRun), reason })
       .catch(() => undefined);
 
+    this.revisions.set(newRun, amend.report);
     amend.resolveReady({ revision: amend.report, finished });
+  }
+
+  /** Return the cached revision report for a run created via `workflow.revise` / `workflow.resume`, if known. */
+  revisionOf(run: RunId): RevisionReport | undefined {
+    return this.revisions.get(run) ?? this.amends.get(run)?.report;
   }
 
   /** Stop a run's live child process, abort any in-flight steps, and wait until quiesced. */
@@ -2739,7 +2746,7 @@ export class WorkflowRunner {
       target: Action<any, any> | ReturnType<typeof actionName>,
       name: string,
       input: unknown,
-      opts: { reason?: string; agent?: boolean; read?: boolean },
+      opts: { reason?: string; agent?: boolean; read?: boolean; readRecords?: boolean },
     ): Promise<unknown> => {
       const { key, phase, branch, markWaiting } = req;
       const jsonInput = jsonOf(input ?? null);
@@ -2870,12 +2877,55 @@ export class WorkflowRunner {
       const controller = new AbortController();
       abortMap.set(key, controller);
       try {
-        const runningCall = this.deps.api.call(target, input ?? {}, {
-          as: principal,
-          operationId,
-          ...(opts.reason === undefined ? {} : { reason: opts.reason }),
-          signal: controller.signal,
-        });
+        const callApi = async (): Promise<unknown> => {
+          if (opts.readRecords === true) {
+            const rawQuery = (input ?? {}) as Record<string, unknown>;
+            const hasLimit = rawQuery["limit"] !== undefined;
+            const hasTail = rawQuery["tail"] !== undefined;
+            const hasCursor = rawQuery["cursor"] !== undefined;
+            const hasId = rawQuery["id"] !== undefined;
+            if (!hasLimit && !hasTail && !hasCursor && !hasId) {
+              const allRecords: unknown[] = [];
+              let from = typeof rawQuery["from"] === "number" ? rawQuery["from"] : 0;
+              let lastNext = from;
+              for (;;) {
+                const page = (await this.deps.api.call(
+                  target,
+                  { ...rawQuery, from, limit: 200, detail: "record" },
+                  {
+                    as: principal,
+                    operationId,
+                    ...(opts.reason === undefined ? {} : { reason: opts.reason }),
+                    signal: controller.signal,
+                  },
+                )) as { records: unknown[]; next: number; hasMore?: boolean };
+                allRecords.push(...page.records);
+                lastNext = page.next;
+                if (page.hasMore !== true) break;
+                from = page.next;
+              }
+              return { records: allRecords, next: lastNext };
+            }
+            const nextQuery = {
+              ...rawQuery,
+              ...(!hasTail && !hasCursor && !hasId && rawQuery["from"] === undefined ? { from: 0 } : {}),
+              detail: "record",
+            };
+            return this.deps.api.call(target, nextQuery, {
+              as: principal,
+              operationId,
+              ...(opts.reason === undefined ? {} : { reason: opts.reason }),
+              signal: controller.signal,
+            });
+          }
+          return this.deps.api.call(target, input ?? {}, {
+            as: principal,
+            operationId,
+            ...(opts.reason === undefined ? {} : { reason: opts.reason }),
+            signal: controller.signal,
+          });
+        };
+        const runningCall = callApi();
         let onAbort: (() => void) | undefined;
         const abortPromise = new Promise<never>((_, reject) => {
           if (controller.signal.aborted) {
@@ -3720,7 +3770,10 @@ export class WorkflowRunner {
         case "read-records": {
           const versions = request.versions ?? {};
           for (const [name, version] of Object.entries(versions)) referenced(name, version);
-          const read = await executeActionCall(req, RECORDS_READ, String(RECORDS_READ), request.query, { read: true });
+          const read = await executeActionCall(req, RECORDS_READ, String(RECORDS_READ), request.query, {
+            read: true,
+            readRecords: true,
+          });
           return Object.keys(versions).length === 0 ? read : ofVersions(read, versions);
         }
 

@@ -123,7 +123,7 @@ test("the host holds the data of an emit to the declared schema, whatever the sc
 
 /** The errors of a check, with the line and the code. */
 async function errorsOf(host: Host, file: string): Promise<Array<{ line: number; code: string; message: string }>> {
-  return (await host.call(workflowCheck, { file })).errors.map(({ line, code, message }) => ({ line, code, message }));
+  return ((await host.call(workflowCheck, { file })).errors ?? []).map(({ line, code, message }) => ({ line, code, message }));
 }
 
 test("emit takes data of the record's schema, and wait and read.records give data typed by the type", async () => {

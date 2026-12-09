@@ -136,7 +136,7 @@ test("a worktree is made from the current branch, on a branch named like its id,
   gitIn(repo, "commit", "-q", "-m", "feature");
   const { host, home } = await served();
 
-  const made = await host.call(gitWorktreeCreate, { repo: join(repo, "src"), description: "try the feature" });
+  const made = await host.call(gitWorktreeCreate, { repo: join(repo, "src"), description: "try the feature", includeSandbox: true });
 
   expect(made.id).toMatch(/^wt-[0-9a-f]{6,8}$/);
   expect(made.branch).toBe(made.id);
@@ -152,7 +152,7 @@ test("a worktree is made from the current branch, on a branch named like its id,
   expect(existsSync(join(made.path, "secret.local"))).toBe(false);
   expect(existsSync(join(made.path, "plain.txt"))).toBe(false);
 
-  const now = await host.call(gitWorktreeGet, { id: made.id.slice(0, 5) });
+  const now = await host.call(gitWorktreeGet, { id: made.id.slice(0, 5), includeSandbox: true });
   expect(now).toMatchObject({ id: made.id, dirty: false, aheadOfBase: 0 });
   const { sandbox: grants, ...record } = made;
   expect(grants).toEqual({
@@ -407,11 +407,11 @@ test("a head that moved in a worktree is recorded once, for the session whose tu
     { worktree: made.id, repo, path: made.path, branch: made.branch, head: first, previous: gitIn(repo, "rev-parse", "main"), session: started.ref },
   ]);
   // Looked at again, a head that stayed is not written again.
-  expect(await host.call(gitHeadObserve, {})).toEqual({ moved: [] });
+  expect(await host.call(gitHeadObserve, {})).toEqual({ moved: [], movedCount: 0 });
 
   // A caller that looks itself is who the record is of: no session is named.
   const second = commit("two.txt");
-  expect(await host.call(gitHeadObserve, { worktree: made.id })).toEqual({ moved: [{ worktree: made.id, head: second }] });
+  expect(await host.call(gitHeadObserve, { worktree: made.id })).toEqual({ moved: [{ worktree: made.id, head: second }], movedCount: 1 });
   const rows = await ofType(host, "git.head.moved");
   expect(rows.map((row) => row.data)).toEqual([
     expect.objectContaining({ head: first, session: started.ref }),

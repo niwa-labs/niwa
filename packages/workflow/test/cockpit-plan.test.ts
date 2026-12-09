@@ -78,12 +78,16 @@ test("declared phases keep their order, and the steps outside every phase follow
   const plan = planOf(
     inspection({
       phases: [
-        { title: "Plan", state: "done", steps: [step("p1", "completed")] },
-        { title: "Build", state: "current", steps: [step("b1", "paused")] },
-        { title: "Ship", state: "ahead", steps: [] },
+        { title: "Plan", state: "done", stepKeys: ["p1"] },
+        { title: "Build", state: "current", stepKeys: ["b1"] },
+        { title: "Ship", state: "ahead" },
       ],
-      steps: [step("loose", "running")],
-      status: { run: "run-1", state: "paused", requests: ["req-1"], reason: "asks" },
+      steps: [
+        step("p1", "completed", { phase: "Plan" }),
+        step("b1", "paused", { phase: "Build" }),
+        step("loose", "running"),
+      ],
+      status: { state: "paused", requests: ["req-1"], reason: "asks" },
     }),
     plain,
   );
@@ -96,10 +100,10 @@ test("declared phases keep their order, and the steps outside every phase follow
 });
 
 test("the current phase takes on how the run ended", () => {
-  const phases = [{ title: "Build", state: "current" as const, steps: [] }];
-  expect(planOf(inspection({ phases, status: { run: "r", state: "finished", requests: [], outcome: { status: "failed", error: { message: "boom" } } } }), plain)[0]?.state).toBe("failed");
-  expect(planOf(inspection({ phases, status: { run: "r", state: "finished", requests: [], outcome: { status: "cancelled" } } }), plain)[0]?.state).toBe("stopped");
-  expect(planOf(inspection({ phases, status: { run: "r", state: "finished", requests: [], outcome: { status: "superseded", by: "run-2" } } }), plain)[0]?.state).toBe("stopped");
+  const phases = [{ title: "Build", state: "current" as const }];
+  expect(planOf(inspection({ phases, status: { state: "finished", outcome: { status: "failed", error: { code: "output-invalid", message: "boom", issues: [] } } } }), plain)[0]?.state).toBe("failed");
+  expect(planOf(inspection({ phases, status: { state: "finished", outcome: { status: "cancelled" } } }), plain)[0]?.state).toBe("stopped");
+  expect(planOf(inspection({ phases, status: { state: "finished", outcome: { status: "superseded", by: "run-2" as never } } }), plain)[0]?.state).toBe("stopped");
 });
 
 test("a step a later start took is shown as reused, and a step with an effect says so to the plan", () => {
@@ -109,8 +113,8 @@ test("a step a later start took is shown as reused, and a step with an effect sa
 
 test("recomputing a step runs again from its key, a phase from its title, and the row of loose steps from the top", () => {
   const run = inspection({
-    phases: [{ title: "Review", state: "done", steps: [step("r1", "completed", { key: "label:review" })] }],
-    steps: [step("s1", "completed", { key: "call-3" })],
+    phases: [{ title: "Review", state: "done", stepKeys: ["label:review"] }],
+    steps: [step("r1", "completed", { key: "label:review", phase: "Review" }), step("s1", "completed", { key: "call-3" })],
   });
   expect(recomputeOf(run, { phase: "phase-0", step: "r1" })).toEqual({ run: "run-1", from: "label:review" });
   expect(recomputeOf(run, { phase: "phase-0" })).toEqual({ run: "run-1", from: "Review" });

@@ -53,10 +53,10 @@ test("a run records the directory it was started for and keeps it through a resu
   );
   await niwa.call(workflowWait, { run: resumed.run, timeoutMs: 10_000 });
   expect((await niwa.call(workflowRuns, {})).entries).toMatchObject([
-    { run, directory: "/work/project-a" },
     { run: resumed.run, directory: "/work/project-a" },
+    { run, directory: "/work/project-a" },
   ]);
-  expect((await niwa.call(workflowInspect, { run: resumed.run })).origin.directory).toBe("/work/project-a");
+  expect((await niwa.call(workflowInspect, { run: resumed.run })).origin?.directory).toBe("/work/project-a");
 }, 30_000);
 
 test("a start that names no directory has none, and a relative one is refused", async () => {
@@ -68,10 +68,10 @@ test("a start that names no directory has none, and a relative one is refused", 
   const second = await niwa.call(workflowStart, { file });
   await niwa.call(workflowWait, { run: second.run, timeoutMs: 10_000 });
 
-  const { entries, runs } = await niwa.call(workflowRuns, {});
-  expect(entries.map((entry) => entry.run)).toEqual([first.run, second.run]);
-  expect(runs).toHaveLength(2);
-  expect(entries[0]?.directory).toBe("/work/a");
-  expect(entries[1]?.directory).toBeUndefined();
-  expect((await niwa.call(workflowInspect, { run: second.run })).origin.directory).toBeUndefined();
+  const { entries, total } = await niwa.call(workflowRuns, {});
+  expect(entries.map((entry) => entry.run)).toEqual([second.run, first.run]);
+  expect(total).toBe(2);
+  expect(entries[0]?.directory).toBeUndefined();
+  expect(entries[1]?.directory).toBe("/work/a");
+  expect((await niwa.call(workflowInspect, { run: second.run })).origin?.directory).toBeUndefined();
 }, 30_000);

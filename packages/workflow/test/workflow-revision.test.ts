@@ -29,8 +29,12 @@ afterEach(async () => {
 });
 
 const Revision = z.object({
-  reused: z.array(z.object({ key: z.string() })),
-  rerun: z.array(z.object({ key: z.string(), reason: z.string() })),
+  reusedCount: z.number().int().nonnegative(),
+  rerunCount: z.number().int().nonnegative(),
+  reusedKeys: z.array(z.string()).optional(),
+  rerunKeys: z.array(z.string()).optional(),
+  reused: z.array(z.object({ key: z.string() })).optional(),
+  rerun: z.array(z.object({ key: z.string(), reason: z.string() })).optional(),
 });
 const Resumed = z.object({ run: z.string(), superseded: z.string().optional(), revision: Revision.optional() });
 
@@ -85,9 +89,9 @@ async function setup() {
     records,
     write: (source: string) => writeFile(file, source),
     start: async (): Promise<string> => (await call<{ run: string }>("workflow.start", { file })).run,
-    resume: async (run: string, from?: string) =>
-      Resumed.parse(await call("workflow.resume", { run, ...(from === undefined ? {} : { from }) })),
-    inspect: (run: string) => call<WorkflowInspection>("workflow.inspect", { run }),
+    resume: async (run: string, from?: string, detail?: "summary" | "full") =>
+      Resumed.parse(await call("workflow.resume", { run, ...(from === undefined ? {} : { from }), ...(detail === undefined ? {} : { detail }) })),
+    inspect: (run: string, opts?: Record<string, unknown>) => call<WorkflowInspection>("workflow.inspect", { run, ...opts }),
     /** Wait for the run to finish and return its result. */
     ended: async (run: string): Promise<unknown> => {
       await eventually(async () => (await finished(run)).length >= 1, 15_000, `the run ${run} should end`);
@@ -119,19 +123,27 @@ test("a changed mutating call flips the branch latch so subsequent world steps r
   await t.write(script("second, changed"));
   const resumed = await t.resume(run);
   expect(resumed.superseded).toBe(run);
-  expect(resumed.revision?.reused.map((one) => one.key)).toEqual(["label:a", "label:r1"]);
-  expect(resumed.revision?.rerun.map((one) => [one.key, one.reason])).toEqual([
+  // Default revision response is compact summary without heavy payloads.
+  expect(resumed.revision?.reusedCount).toBe(2);
+  expect(resumed.revision?.rerunCount).toBe(3);
+  expect(resumed.revision?.reusedKeys).toEqual(["label:a", "label:r1"]);
+  expect(resumed.revision?.rerunKeys).toEqual(["label:b", "label:r2", "label:w"]);
+  expect(resumed.revision?.reused).toBeUndefined();
+  expect(await t.ended(resumed.run)).toEqual(["first", "read:one", "second, changed", "read:two", "write:once"]);
+  // Full revision details are readable via workflow.inspect({ section: "revision" }).
+  const inspectedRev = await t.inspect(resumed.run, { section: "revision" });
+  expect(inspectedRev.revision?.reused?.map((one) => one.key)).toEqual(["label:a", "label:r1"]);
+  expect(inspectedRev.revision?.rerun?.map((one) => [one.key, one.reason])).toEqual([
     ["label:b", "changed"],
     ["label:r2", "after a change"],
     ["label:w", "after a change"],
   ]);
-  expect(await t.ended(resumed.run)).toEqual(["first", "read:one", "second, changed", "read:two", "write:once"]);
   // The changed mutating call flipped the branch latch, so both downstream world steps ran live.
   expect(t.calls.slice(5)).toEqual(["agent:second, changed", "read:two", "write:once"]);
   expect(await t.reusedKeys(resumed.run)).toEqual(["label:a", "label:r1"]);
 
   // workflow.inspect says which steps the revised run took, and which have an effect.
-  const steps = (await t.inspect(resumed.run)).steps;
+  const steps = (await t.inspect(resumed.run)).steps ?? [];
   const first = steps.filter((step) => step.key === "label:a");
   expect(first.map((step) => step.reused === true)).toEqual([true]);
   expect(steps.find((step) => step.key === "label:w")).toMatchObject({ effect: true });
@@ -148,7 +160,7 @@ test("an agent call is its prompt and its harness: another effort takes the reco
   expect(await t.ended(run)).toBe("same prompt");
   await t.write(source("high"));
   const resumed = await t.resume(run);
-  expect(resumed.revision?.reused.map((one) => one.key)).toEqual(["label:only"]);
+  expect(resumed.revision?.reusedKeys).toEqual(["label:only"]);
   expect(await t.ended(resumed.run)).toBe("same prompt");
   expect(t.calls).toEqual(["agent:same prompt"]);
 }, 30_000);
@@ -250,8 +262,8 @@ test("a change in one branch of a scope leaves the other branches taken, and wha
   const before = t.calls.length;
 
   await t.write(source("x1, changed"));
-  const resumed = await t.resume(run);
-  expect(resumed.revision?.reused.map((one) => one.key).sort()).toEqual(["@s.y.call-1", "@s.y.call-2"]);
+  const resumed = await t.resume(run, undefined, "full");
+  expect((resumed.revision?.reused ?? []).map((one) => one.key).sort()).toEqual(["@s.y.call-1", "@s.y.call-2"]);
   expect(Object.fromEntries((resumed.revision?.rerun ?? []).map((one) => [one.key, one.reason]))).toEqual({
     "@s.x.call-1": "changed",
     "@s.x.call-2": "after a change",

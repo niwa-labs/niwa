@@ -79,7 +79,7 @@ async function registerAndRun(host: Host, file: string): Promise<{ id: string; v
 test("a stored script imports a package a plugin offers to scripts, and its manifest names it with its version", async () => {
   const { root, script } = await outside();
   const { host, home } = await served([shelf(root)]);
-  expect((await host.call(workflowCheck, { file: script })).errors).toEqual([]);
+  expect((await host.call(workflowCheck, { file: script })).errors ?? []).toEqual([]);
   const { id, version, outcome } = await registerAndRun(host, script);
   expect(outcome).toEqual({ status: "done", result: "shelf 3" });
   const manifest = JSON.parse(readFileSync(join(home, "workflows", id, `${version}.json`), "utf8")) as { imports: Record<string, string | null> };

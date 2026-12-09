@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { CopyValue, DataValue, FileRef, IdChip } from "@niwa-labs/ui-kit";
 /** One run: where it stands, and its plan of phases and steps with the controls to run it again or stop it. */
 
@@ -6,6 +7,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { PhasePlan, StateRing, formatAgo, formatDuration, type PhasePlanStep, type PlanTarget } from "@niwa-labs/ui-kit";
 
 import { workflowInspect, workflowResume, workflowStop, type WorkflowInspection as Inspection, type WorkflowStep as Step } from "../actions.ts";
+import type { InspectedSession } from "../contracts.ts";
 import { planOf, recomputeOf, stepDuration, stepState, stopOf } from "./plan.ts";
 import { InspectedTrack } from "./track.tsx";
 import { catalogueEvents } from "./catalogue-actions.ts";
@@ -23,7 +25,14 @@ function toStep(step: Step): PhasePlanStep {
     ...(step.effect === true ? { effect: true } : {}),
     ...(took === undefined && step.reused !== true
       ? {}
-      : { meta: [step.reused === true ? "из предыдущего запуска" : undefined, took === undefined ? undefined : formatDuration(took)].filter(Boolean).join(" · ") }),
+      : {
+          meta: [
+            step.reused === true ? "из предыдущего запуска" : undefined,
+            took === undefined ? undefined : formatDuration(took),
+          ]
+            .filter(Boolean)
+            .join(" · "),
+        }),
     ...(step.session === undefined && step.prompt === undefined
       ? {}
       : {
@@ -37,7 +46,7 @@ function toStep(step: Step): PhasePlanStep {
   };
 }
 
-function RunSessions({ sessions }: { sessions: Inspection["sessions"] }) {
+function RunSessions({ sessions }: { sessions: readonly InspectedSession[] }) {
   if (sessions.length === 0) return null;
   const ids = new Map(sessions.map(({ id, ref }) => [ref, id]));
   return (
@@ -49,12 +58,14 @@ function RunSessions({ sessions }: { sessions: Inspection["sessions"] }) {
           return (
             <li key={id} className="flex min-w-0 flex-wrap items-center gap-2 py-2">
               <EntityLink entity={{ kind: "session", id }} />
-              <CopyValue value={ref}/>
+              <CopyValue value={ref} />
               {parentSession === undefined ? null : (
                 <span className="flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
                   <span className="shrink-0">Запустил</span>
                   {parent === undefined ? (
-                    <span className="truncate" title={parentSession}>{parentSession}</span>
+                    <span className="truncate" title={parentSession}>
+                      {parentSession}
+                    </span>
                   ) : (
                     <EntityLink entity={{ kind: "session", id: parent }} />
                   )}
@@ -99,18 +110,29 @@ const CAUSES: Record<string, string> = {
 
 function RunDiagnosis({ diagnosis }: { diagnosis: Inspection["diagnosis"] }) {
   if (diagnosis === undefined) return null;
+  const uncertain = diagnosis.uncertainEffects ?? [];
   return (
     <section aria-label="Диагностика запуска" className="rounded-lg border p-3 text-sm">
       <h3 className="font-semibold">{CAUSES[diagnosis.cause] ?? diagnosis.cause}</h3>
       {diagnosis.reason && <p>{diagnosis.reason}</p>}
-      {diagnosis.step && <p>{diagnosis.step.action} · {diagnosis.step.key} {diagnosis.step.error}</p>}
+      {diagnosis.step && (
+        <p>
+          {diagnosis.step.action} · {diagnosis.step.key} {diagnosis.step.error}
+        </p>
+      )}
       <PageLink to={"/journal?record=" + encodeURIComponent(diagnosis.record)}>Запись в журнале</PageLink>
-      {diagnosis.uncertainEffects.length > 0 && (
+      {uncertain.length > 0 && (
         <details>
-          <summary>Действия с неопределённым эффектом ({diagnosis.uncertainEffects.length})</summary>
-          <ul>{diagnosis.uncertainEffects.map(({ key, action, record }) =>
-            <li key={record}><PageLink to={"/journal?record=" + encodeURIComponent(record)}>{action} · {key}</PageLink></li>
-          )}</ul>
+          <summary>Действия с неопределённым эффектом ({uncertain.length})</summary>
+          <ul>
+            {uncertain.map(({ key, action, record }) => (
+              <li key={record}>
+                <PageLink to={"/journal?record=" + encodeURIComponent(record)}>
+                  {action} · {key}
+                </PageLink>
+              </li>
+            ))}
+          </ul>
         </details>
       )}
     </section>
@@ -121,7 +143,12 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
   const run = params.runId;
   const viewer = useViewer();
   const queryClient = useQueryClient();
-  const inspection = useCall(workflowInspect, { run }, { refreshOn: catalogueEvents });
+  const [showHistorical, setShowHistorical] = useState(false);
+  const inspection = useCall(
+    workflowInspect,
+    showHistorical ? { run, historical: true, limit: 100 } : { run },
+    { refreshOn: catalogueEvents },
+  );
   const resume = useAction(workflowResume);
   const stop = useAction(workflowStop);
 
@@ -129,14 +156,19 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
   if (inspection.isError) {
     return (
       <div className="flex flex-col gap-2 p-4">
-        <p role="alert" className="text-sm text-destructive">Не удалось открыть запуск · {inspection.error.message}</p>
-        <PageLink to="/runs" className="text-sm underline-offset-2 hover:underline">Все запуски</PageLink>
+        <p role="alert" className="text-sm text-destructive">
+          Не удалось открыть запуск · {inspection.error.message}
+        </p>
+        <PageLink to="/runs" className="text-sm underline-offset-2 hover:underline">
+          Все запуски
+        </PageLink>
       </div>
     );
   }
 
   const data = inspection.data as unknown as Inspection;
-  const { status, origin } = data;
+  const status = data.status ?? { state: "running" as const };
+  const origin = data.origin;
   const supersededBy = status.outcome?.status === "superseded" ? status.outcome.by : status.supersededBy;
   const ringState =
     status.outcome?.status === "failed"
@@ -148,8 +180,6 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
   const current = phases.find((phase) => phase.state === "running" || phase.state === "waiting")?.id;
   const reread = (): void => void queryClient.invalidateQueries({ queryKey: ["niwa", "call"] });
 
-  // A step or a phase runs again from where it is, the steps before it taken from the run as it was; a step stops on its
-  // own and the run goes on, a phase row stops the whole run.
   const recompute = (target: PlanTarget): void => resume.mutate(recomputeOf(data, target), { onSettled: reread });
   const halt = (target: PlanTarget): void => stop.mutate(stopOf(data, target), { onSettled: reread });
   const failure = resume.error ?? stop.error;
@@ -159,7 +189,7 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
       <header className="flex min-w-0 flex-col gap-1">
         <div className="flex min-w-0 items-center gap-2">
           <StateRing state={ringState} label={status.state} />
-          <h2 className="min-w-0 text-lg font-semibold">{origin.label ?? origin.file.split("/").at(-1) ?? run}</h2>
+          <h2 className="min-w-0 text-lg font-semibold">{origin?.label ?? origin?.file.split("/").at(-1) ?? run}</h2>
           <IdChip id={run} />
           {data.usage !== undefined && (
             <span
@@ -172,7 +202,7 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
           )}
         </div>
         <p className="min-w-0 truncate text-xs text-muted-foreground" data-slot="run-directory">
-          {origin.directory ? <FileRef path={origin.directory}/> : "Без рабочего каталога"}
+          {origin?.directory ? <FileRef path={origin.directory} /> : "Без рабочего каталога"}
         </p>
         {status.resumedFrom && (
           <p className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground" data-slot="run-resumed-from">
@@ -191,8 +221,8 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
           </p>
         )}
       </header>
-      <RunCommands run={run} state={status.state} workflow={origin.workflow} />
-      {viewer.owner && (origin.sourceSeq !== undefined || origin.workflow !== undefined) && (
+      <RunCommands run={run} state={status.state} workflow={origin?.workflow} />
+      {viewer.owner && origin && (origin.sourceSeq !== undefined || origin.workflow !== undefined) && (
         <SourceCodeDetails
           url={sourceUrlOf({
             ...(origin.sourceSeq === undefined ? {} : { seq: origin.sourceSeq }),
@@ -209,29 +239,47 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
         chronological={inHomePanel}
         defaultOrientation={inHomePanel ? "vertical" : "horizontal"}
       />
-      {status.outcome?.status === "done" && status.outcome.result !== undefined && <details open><summary>Результат</summary><DataValue value={status.outcome.result}/></details>}
+      {(data.historicalOmitted ?? 0) > 0 || showHistorical ? (
+        <button type="button" className="desk-disclose self-start" onClick={() => setShowHistorical((prev) => !prev)}>
+          {showHistorical ? "Скрыть предыдущие попытки" : `Показать предыдущие попытки (${data.historicalOmitted})`}
+        </button>
+      ) : null}
+      {status.outcome?.status === "done" && status.outcome.result !== undefined && (
+        <details open>
+          <summary>Результат</summary>
+          <DataValue value={status.outcome.result} />
+        </details>
+      )}
       <RunDiagnosis diagnosis={data.diagnosis} />
-      <details className="nw-plan-controls"><summary>Управление фазами и шагами</summary>
-      <PhasePlan
-        phases={phases}
-        onRecompute={viewer.can(workflowResume) ? recompute : undefined}
-        onStop={viewer.can(workflowStop) ? halt : undefined}
-        canRecompute={() => status.state !== "running" && (status.revisable ?? (status.outcome?.status !== "cancelled" && status.outcome?.status !== "superseded"))}
-        canStop={(target: PlanTarget) => status.state !== "finished" && (target.step !== undefined || target.phase === current)}
-        explainRecompute={(target: PlanTarget) =>
-          recomputeOf(data, target).from === undefined
-            ? "Restart the run from the top. The workflow reuses recorded results where it can. Calls that run again may repeat a message or another external change."
-            : undefined
-        }
-        explainStop={(target: PlanTarget) =>
-          target.step === undefined
-            ? "Ends the whole run and interrupts the sessions it started."
-            : "Stops this step: it ends as cancelled, its sessions are interrupted, and the rest of the run goes on."
-        }
-      />
+      <details className="nw-plan-controls">
+        <summary>Управление фазами и шагами</summary>
+        <PhasePlan
+          phases={phases}
+          onRecompute={viewer.can(workflowResume) ? recompute : undefined}
+          onStop={viewer.can(workflowStop) ? halt : undefined}
+          canRecompute={() =>
+            status.state !== "running" &&
+            (status.revisable ?? (status.outcome?.status !== "cancelled" && status.outcome?.status !== "superseded"))
+          }
+          canStop={(target: PlanTarget) => status.state !== "finished" && (target.step !== undefined || target.phase === current)}
+          explainRecompute={(target: PlanTarget) =>
+            recomputeOf(data, target).from === undefined
+              ? "Restart the run from the top. The workflow reuses recorded results where it can. Calls that run again may repeat a message or another external change."
+              : undefined
+          }
+          explainStop={(target: PlanTarget) =>
+            target.step === undefined
+              ? "Ends the whole run and interrupts the sessions it started."
+              : "Stops this step: it ends as cancelled, its sessions are interrupted, and the rest of the run goes on."
+          }
+        />
       </details>
-      <RunSessions sessions={data.sessions} />
-      {failure === null ? null : <p role="alert" className="text-sm text-destructive">{failure.message}</p>}
+      <RunSessions sessions={data.sessions ?? []} />
+      {failure === null ? null : (
+        <p role="alert" className="text-sm text-destructive">
+          {failure.message}
+        </p>
+      )}
     </article>
   );
 }

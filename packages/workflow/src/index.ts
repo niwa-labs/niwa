@@ -37,11 +37,15 @@ import {
   IdIndex,
   OWNER_TOKEN_FILE,
   RecordRefused,
+  ValidationError,
   action,
   actionName,
   callerOf,
+  decodeCursor,
+  encodeCursor,
   fillRule,
   grant,
+  hashCursorFilter,
   isRuleTemplate,
   keyUnder,
   narrow,
@@ -123,7 +127,7 @@ import { describer } from "./describe-cache.ts";
 import { emittedTypesOf } from "./describe.ts";
 import type { Described } from "./describe.ts";
 import { guideFor } from "./guide.ts";
-import { inspectRun } from "./inspect.ts";
+import { formatRevisionReport, inspectRun } from "./inspect.ts";
 import { packageRoots } from "./installation.ts";
 import { SCRIPT_TYPES, WorkflowPhases, agentActionName } from "./language.ts";
 import { hashScriptClosure } from "./closure.ts";
@@ -163,6 +167,7 @@ import {
   Subscription,
   SubscriptionInstalled,
   SubscriptionUninstalled,
+  TrialVersion,
   WORKFLOW_TYPES,
   WantedBuiltin,
   WorkflowId,
@@ -420,9 +425,10 @@ export function workflow(opts: WorkflowOptions = {}) {
         caller: Caller,
         source: { file: string; text: string },
         boxed: boolean,
+        options: { includeInternal?: boolean } = {},
       ): Promise<CheckReport> => {
         const text = await checkScript(source, {
-          ...(await catalogueWith(callFn, api.rights(caller))),
+          ...(await catalogueWith(callFn, api.rights(caller), options)),
           triggers: triggersNow(),
           records: recordSchema,
           versions: recordVersion,
@@ -430,8 +436,12 @@ export function workflow(opts: WorkflowOptions = {}) {
         return withDeclaration(text, describe, boxFor(boxed));
       };
 
-      const checked = (ctx: ActionContext, source: { file: string; text: string }, boxed: boolean): Promise<CheckReport> =>
-        checkedWith((target, input) => ctx.step(target, input), ctx.caller, source, boxed);
+      const checked = (
+        ctx: ActionContext,
+        source: { file: string; text: string },
+        boxed: boolean,
+        options: { includeInternal?: boolean } = {},
+      ): Promise<CheckReport> => checkedWith((target, input) => ctx.step(target, input), ctx.caller, source, boxed, options);
 
       const journal = (): JournalReader => {
         const reader = api.journal?.();
@@ -460,10 +470,15 @@ export function workflow(opts: WorkflowOptions = {}) {
             (status.choices !== undefined && !status.choices.includes("extend"))));
 
       /** The run as it is once it finishes or pauses, or as it is when the time is over. */
-      const settle = async (run: string, timeoutMs: number = DEFAULT_WAIT_MS, includeManual = true): Promise<RunStatus> => {
+      const settle = async (
+        run: string,
+        timeoutMs: number = DEFAULT_WAIT_MS,
+        includeManual = true,
+        includeResult = true,
+      ): Promise<RunStatus> => {
         const deadline = Date.now() + timeoutMs;
         for (;;) {
-          const status = statusOf(journal(), run, syncedStore());
+          const status = statusOf(journal(), run, syncedStore(), { includeResult });
           const left = deadline - Date.now();
           if (settled(status, includeManual) || left <= 0) return status;
           await api.untilCommit(left);
@@ -700,7 +715,11 @@ export function workflow(opts: WorkflowOptions = {}) {
         let contract: ContractHash | undefined;
         let phases: CheckReport["phases"];
         if (script !== undefined) {
-          const report = await checkedWith(rctx.stepCall, rctx.caller, { file, text: script.text }, boxed);
+          const isBuiltinWorkflow =
+            input.workflow !== undefined && workflowsOf(journal()).find((one) => one.id === input.workflow)?.builtin !== undefined;
+          const report = await checkedWith(rctx.stepCall, rctx.caller, { file, text: script.text }, boxed, {
+            includeInternal: isBuiltinWorkflow,
+          });
           if (!report.ok) throw new ScriptCheckFailed(report.errors);
           const on = await scriptOn({ file, text: script.text });
           const records = on !== undefined && "subscriptions" in on;
@@ -929,7 +948,11 @@ export function workflow(opts: WorkflowOptions = {}) {
           throw new RunRefusal("script-unreadable", `the script "${target.file}" cannot be read`);
         }
         const boxed = await boxOf(facts.box);
-        const report = await checked(ctx, { file: target.file, text: closure.text }, boxed);
+        const isBuiltinWorkflow =
+          facts.workflow !== undefined && workflowsOf(journal()).find((one) => one.id === facts.workflow)?.builtin !== undefined;
+        const report = await checked(ctx, { file: target.file, text: closure.text }, boxed, {
+          includeInternal: isBuiltinWorkflow,
+        });
         if (!report.ok) throw new ScriptCheckFailed(report.errors);
         const on = await scriptOn({ file: target.file, text: closure.text });
         const records = on !== undefined && "subscriptions" in on;
@@ -1058,7 +1081,7 @@ export function workflow(opts: WorkflowOptions = {}) {
                 : { allow: { rules: input.allow, version: createHash("sha256").update(JSON.stringify(input.allow)).digest("hex") } }),
             });
             if (input.wait !== true) return { run, finished: false };
-            const status = await settle(run, input.timeoutMs);
+            const status = await settle(run, input.timeoutMs, true, input.includeResult ?? true);
             return { ...status, finished: status.state === "finished" };
           },
         }),
@@ -1073,7 +1096,7 @@ export function workflow(opts: WorkflowOptions = {}) {
             const run = runOf(input.run, ctx.caller);
             if (!runExists(journal(), run)) throw new RunRefusal("unknown-run", `unknown run "${run}"`);
             mayAct(ctx.caller, ownerOfRun(journal(), run), `wait for the run "${run}"`);
-            return showing(await settle(run, input.timeoutMs), ctx);
+            return showing(await settle(run, input.timeoutMs, true, input.includeResult ?? true), ctx);
           },
         }),
       );
@@ -1090,12 +1113,35 @@ export function workflow(opts: WorkflowOptions = {}) {
             const run =
               runIndex.resolve(input.run, (id) => isOwnerOrStarter(ctx.caller, ownerOfRun(reader, id))) ??
               runIndex.require(input.run);
-            const inspection = inspectRun(reader, run, api.artifacts);
+            const inspection = inspectRun(reader, run, api.artifacts, {
+              ...(input.section === undefined ? {} : { section: input.section }),
+              ...(input.step === undefined ? {} : { step: input.step }),
+              ...(input.historical === undefined ? {} : { historical: input.historical }),
+              ...(input.includePrompt === undefined ? {} : { includePrompt: input.includePrompt }),
+              ...(input.includeArgs === undefined ? {} : { includeArgs: input.includeArgs }),
+              ...(input.includeResult === undefined ? {} : { includeResult: input.includeResult }),
+              ...(input.field === undefined ? {} : { field: input.field }),
+              ...(input.offsetBytes === undefined ? {} : { offsetBytes: input.offsetBytes }),
+              ...(input.maxBytes === undefined ? {} : { maxBytes: input.maxBytes }),
+              ...(input.limit === undefined ? {} : { limit: input.limit }),
+              ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+              ...(runner.revisionOf(run) === undefined ? {} : { revision: runner.revisionOf(run) }),
+            });
             if (inspection === undefined) throw new RunRefusal("unknown-run", `unknown run "${run}"`);
             return inspection;
           },
         }),
       );
+
+      const RunsCursorKey = z.tuple([z.number().int().nonnegative(), z.string().min(1)]);
+      const IndexCursorKey = z.number().int().nonnegative();
+      const StringCursorKey = z.string().min(1);
+      const InstallCursorKey = z.tuple([InstallationId, z.number().int().nonnegative()]);
+      const RegisterCursorKey = z.tuple([WorkflowId, WorkflowVersion, z.number().int().nonnegative()]);
+      const registerReceipts = new Map<
+        string,
+        { id: WorkflowId; version: WorkflowVersion; description: EntityDescription; added: boolean; rechecked: Array<{ id: WorkflowId; version: WorkflowVersion; ok: boolean }> }
+      >();
 
       api.action(
         action(workflowRuns, {
@@ -1107,11 +1153,60 @@ export function workflow(opts: WorkflowOptions = {}) {
             const folded = syncedStore();
             const ids = wfDb.open ? wfDb.listRunIds() : runIds(reader);
             const allIds = ids.length > 0 ? ids : runIds(reader);
-            const runs = allIds
+            const limit = input.limit ?? 20;
+            const filterHash = hashCursorFilter({
+              state: input.state ?? null,
+              workflow: input.workflow ?? null,
+              directory: input.directory ?? null,
+              since: input.since ?? null,
+            });
+            const after =
+              input.cursor === undefined
+                ? undefined
+                : decodeCursor(input.cursor, {
+                    action: "workflow.runs",
+                    filterHash,
+                    keySchema: RunsCursorKey,
+                  }).key;
+
+            const matching = allIds
               .filter((run) => isOwnerOrStarter(ctx.caller, ownerOfRun(reader, run)))
-              .filter((run) => input.state === undefined || statusOf(reader, run, folded).state === input.state);
-            const shown = runs.slice(-(input.limit ?? runs.length));
-            return { runs: shown.map((run) => runLine(reader, run, folded)), entries: shown.map((run) => runEntry(reader, run, folded)) };
+              .map((run) => {
+                const state = folded.get(run);
+                return {
+                  run,
+                  requestedAt: state?.requestedAt ?? 0,
+                  workflow: state?.requested.workflow,
+                  directory: state?.requested.directory,
+                };
+              })
+              .filter((item) => input.workflow === undefined || item.workflow === input.workflow)
+              .filter((item) => input.directory === undefined || item.directory === input.directory)
+              .filter((item) => input.since === undefined || item.requestedAt >= input.since)
+              .filter((item) => input.state === undefined || statusOf(reader, item.run, folded).state === input.state)
+              .sort((a, b) => b.requestedAt - a.requestedAt || (b.run < a.run ? -1 : b.run > a.run ? 1 : 0));
+
+            const total = matching.length;
+            const afterCursor =
+              after === undefined
+                ? matching
+                : matching.filter(
+                    (item) =>
+                      item.requestedAt < after[0] || (item.requestedAt === after[0] && item.run < after[1]),
+                  );
+            const hasMore = afterCursor.length > limit;
+            const page = hasMore ? afterCursor.slice(0, limit) : afterCursor;
+            const last = page.at(-1);
+            const nextCursor =
+              hasMore && last !== undefined
+                ? encodeCursor({ a: "workflow.runs", f: filterHash, k: [last.requestedAt, last.run] as const })
+                : undefined;
+
+            return {
+              entries: page.map((item) => runEntry(reader, item.run, folded)),
+              total,
+              ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+            };
           },
         }),
       );
@@ -1125,9 +1220,17 @@ export function workflow(opts: WorkflowOptions = {}) {
           world: "niwa",
           run: (input) => {
             stats.catchUp(journal());
+            const common = {
+              ...(input.since === undefined ? {} : { since: input.since }),
+              ...(input.subjectKind === undefined ? {} : { subjectKind: input.subjectKind }),
+              ...(input.section === undefined ? {} : { section: input.section }),
+              ...(input.includeCaveats === undefined ? {} : { includeCaveats: input.includeCaveats }),
+              ...(input.limit === undefined ? {} : { limit: input.limit }),
+              ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+            };
             if (input.id === undefined) {
               if (input.compare !== undefined) throw new RunRefusal("compare-what", "a comparison is of two versions of one workflow: name its id");
-              return stats.answer({ ...(input.since === undefined ? {} : { since: input.since }) });
+              return stats.answer(common);
             }
             const id = workflowOf(input.id).id;
             const versionNamed = (text: string): WorkflowVersion => {
@@ -1141,9 +1244,9 @@ export function workflow(opts: WorkflowOptions = {}) {
               return only;
             };
             return stats.answer({
+              ...common,
               id,
               ...(input.compare === undefined ? {} : { compare: [versionNamed(input.compare[0]), versionNamed(input.compare[1])] as const }),
-              ...(input.since === undefined ? {} : { since: input.since }),
             });
           },
         }),
@@ -1158,7 +1261,63 @@ export function workflow(opts: WorkflowOptions = {}) {
             const file = resolveFile(opts.root, input.file);
             const script = hashScriptClosure(file);
             if (script === undefined) throw new RunRefusal("script-unreadable", `the script "${file}" cannot be read`);
-            return checked(ctx, { file, text: script.text }, opts.box ?? false);
+            const report = await checked(ctx, { file, text: script.text }, opts.box ?? false);
+            const includeSchemas = input.includeSchemas ?? true;
+            const limit = input.limit ?? 10;
+            const section = input.section ?? "errors";
+            const filterHash = hashCursorFilter({ file, section, includeSchemas });
+            const start =
+              input.cursor === undefined
+                ? 0
+                : decodeCursor(input.cursor, {
+                    action: "workflow.check",
+                    filterHash,
+                    keySchema: IndexCursorKey,
+                  }).key + 1;
+
+            const allErrors = report.errors;
+            const allWarnings = report.warnings ?? [];
+            const allEmits = includeSchemas ? (report.emits ?? []) : [];
+
+            const paginate = <T>(items: readonly T[]) => {
+              const remaining = items.slice(start);
+              const hasMore = remaining.length > limit;
+              const page = hasMore ? remaining.slice(0, limit) : remaining;
+              const nextCursor =
+                hasMore && page.length > 0
+                  ? encodeCursor({ a: "workflow.check", f: filterHash, k: start + page.length - 1 })
+                  : undefined;
+              return { page, total: items.length, nextCursor };
+            };
+
+            const errorsPage = section === "errors" ? paginate(allErrors) : { page: allErrors.slice(0, limit), total: allErrors.length, nextCursor: undefined };
+            const warningsPage = section === "warnings" ? paginate(allWarnings) : { page: allWarnings.slice(0, limit), total: allWarnings.length, nextCursor: undefined };
+            const emitsPage = section === "emits" ? paginate(allEmits) : { page: allEmits.slice(0, limit), total: allEmits.length, nextCursor: undefined };
+
+            const activeCursor =
+              section === "warnings"
+                ? warningsPage.nextCursor
+                : section === "emits"
+                  ? emitsPage.nextCursor
+                  : errorsPage.nextCursor;
+
+            return {
+              file: report.file,
+              ok: report.ok,
+              note: report.note,
+              ...(report.description === undefined ? {} : { description: report.description }),
+              ...(report.contract === undefined ? {} : { contract: report.contract }),
+              ...(includeSchemas && report.input !== undefined ? { input: report.input } : {}),
+              ...(includeSchemas && report.output !== undefined ? { output: report.output } : {}),
+              ...(report.phases === undefined || report.phases.length === 0 ? {} : { phases: report.phases }),
+              ...(errorsPage.page.length === 0 ? {} : { errors: errorsPage.page }),
+              ...(errorsPage.total > errorsPage.page.length ? { errorsTotal: errorsPage.total } : {}),
+              ...(warningsPage.page.length === 0 ? {} : { warnings: warningsPage.page }),
+              ...(warningsPage.total > warningsPage.page.length ? { warningsTotal: warningsPage.total } : {}),
+              ...(emitsPage.page.length === 0 ? {} : { emits: emitsPage.page }),
+              ...(emitsPage.total > emitsPage.page.length ? { emitsTotal: emitsPage.total } : {}),
+              ...(activeCursor === undefined ? {} : { nextCursor: activeCursor, hasMore: true as const }),
+            };
           },
         }),
       );
@@ -1168,9 +1327,18 @@ export function workflow(opts: WorkflowOptions = {}) {
           recovery: "repeat",
           effect: "read",
           world: "niwa",
-          run: async (_input, ctx) => {
+          run: async (input, ctx) => {
             const { actions, callable, blocks } = await catalogueFor(ctx, api.rights(ctx.caller));
-            return guideFor(actions, callable, triggersNow(), blocks);
+            return guideFor(actions, callable, triggersNow(), blocks, {
+              ...(input.section === undefined ? {} : { section: input.section }),
+              ...(input.prefix === undefined ? {} : { prefix: input.prefix }),
+              ...(input.names === undefined ? {} : { names: input.names }),
+              ...(input.includeGenerated === undefined ? {} : { includeGenerated: input.includeGenerated }),
+              ...(input.limit === undefined ? {} : { limit: input.limit }),
+              ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+              ...(input.offsetBytes === undefined ? {} : { offsetBytes: input.offsetBytes }),
+              ...(input.maxBytes === undefined ? {} : { maxBytes: input.maxBytes }),
+            });
           },
         }),
       );
@@ -1340,7 +1508,7 @@ export function workflow(opts: WorkflowOptions = {}) {
                 run: amended.run,
                 superseded: amended.superseded,
                 finished: amended.finished,
-                ...(edited ? { revision: amended.revision } : {}),
+                ...(edited ? { revision: formatRevisionReport(amended.revision, amended.run, input.detail ?? "summary") } : {}),
               };
             }
 
@@ -1364,13 +1532,19 @@ export function workflow(opts: WorkflowOptions = {}) {
             const run = runOf(input.run, ctx.caller);
             known(run);
             mayAct(ctx.caller, ownerOfRun(journal(), run), `revise the run "${run}"`);
-            return amendRun(ctx, run, {
+            const amended = await amendRun(ctx, run, {
               ...(input.file === undefined ? {} : { file: input.file }),
               ...(input.id === undefined ? {} : { id: input.id }),
               ...(input.version === undefined ? {} : { version: input.version }),
               ...(input.latest === undefined ? {} : { latest: input.latest }),
               ...(input.from === undefined ? {} : { from: input.from }),
             });
+            return {
+              run: amended.run,
+              superseded: amended.superseded,
+              finished: amended.finished,
+              revision: formatRevisionReport(amended.revision, amended.run, input.detail ?? "summary"),
+            };
           },
         }),
       );
@@ -1552,7 +1726,9 @@ export function workflow(opts: WorkflowOptions = {}) {
         const script = hashScriptClosure(file);
         if (script === undefined) throw new RunRefusal("script-unreadable", `the script "${file}" cannot be read`);
         const boxed = await boxOf(input.box);
-        const report = await checked(ctx, { file, text: script.text }, boxed);
+        const report = await checked(ctx, { file, text: script.text }, boxed, {
+          includeInternal: input.builtin !== undefined || registered?.builtin !== undefined,
+        });
         if (!report.ok || report.contract === undefined) throw new ScriptCheckFailed(report.errors);
         const contract = report.contract;
         const on = await scriptOn({ file, text: script.text });
@@ -1601,14 +1777,51 @@ export function workflow(opts: WorkflowOptions = {}) {
           effect: "record",
           world: "niwa",
           run: async (input, ctx) => {
+            const limit = input.limit ?? 10;
+            if (input.cursor !== undefined) {
+              const { key: [instId, lastIndex] } = decodeCursor(input.cursor, {
+                action: "workflow.install",
+                keySchema: InstallCursorKey,
+              });
+              const found = allInstallations().filter((one) => one.id === instId).at(-1);
+              if (found === undefined) throw new RunRefusal("unknown-installation", `no workflow installation "${instId}"`);
+              const start = lastIndex + 1;
+              const remaining = found.on.slice(start);
+              const hasMore = remaining.length > limit;
+              const page = hasMore ? remaining.slice(0, limit) : remaining;
+              const nextCursor =
+                hasMore && page.length > 0
+                  ? encodeCursor({ a: "workflow.install", k: [instId, start + page.length - 1] as const })
+                  : undefined;
+              return {
+                id: instId,
+                profile: profileOf(instId),
+                on: page,
+                ...(found.on.length > page.length ? { totalOn: found.on.length } : {}),
+                ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+              };
+            }
             if ((input.id === undefined) === (input.file === undefined)) {
               throw new RunRefusal("install-what", "an installation names the workflow to install: its id, or a script file, one of the two");
             }
-            return installScript(ctx, {
+            const installed = await installScript(ctx, {
               ...(input.id === undefined ? { file: input.file ?? "" } : { registered: workflowOf(input.id) }),
               description: input.description,
               ...(input.box === undefined ? {} : { box: input.box }),
             });
+            const hasMore = installed.on.length > limit;
+            const page = hasMore ? installed.on.slice(0, limit) : installed.on;
+            const nextCursor =
+              hasMore && page.length > 0
+                ? encodeCursor({ a: "workflow.install", k: [installed.id, page.length - 1] as const })
+                : undefined;
+            return {
+              id: installed.id,
+              profile: installed.profile,
+              on: page,
+              ...(installed.on.length > page.length ? { totalOn: installed.on.length } : {}),
+              ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+            };
           },
         }),
       );
@@ -1648,44 +1861,71 @@ export function workflow(opts: WorkflowOptions = {}) {
         }),
       );
 
-      const installationEntry = (one: Installation) => {
-        const broken =
-          one.workflow === undefined
-            ? undefined
-            : registeredWorkflows().find((wf) => wf.id === one.workflow)?.versions.find((v) => v.version === one.version)?.broken;
-        return {
-          id: one.id,
-          description: one.description,
-          ...(one.workflow === undefined ? {} : { workflow: one.workflow }),
-          ...(one.version === undefined ? {} : { version: one.version }),
-          file: one.file,
-          hash: one.hash,
-          on: one.on,
-          uses: one.uses,
-          ...(one.input === undefined ? {} : { input: one.input }),
-          ...(one.output === undefined ? {} : { output: one.output }),
-          contract: one.contract,
-          ...(broken === undefined ? {} : { broken }),
-          ...(one.builtin === undefined ? {} : { builtin: one.builtin }),
-        };
-      };
+      const installationBroken = (one: Installation): string | undefined =>
+        one.workflow === undefined
+          ? undefined
+          : registeredWorkflows().find((wf) => wf.id === one.workflow)?.versions.find((v) => v.version === one.version)?.broken;
 
       api.action(
         action(workflowInstallationList, {
           recovery: "repeat",
           effect: "read",
           world: "niwa",
-          run: () => ({
-            items: standingInstallations().map((one) => ({
-              id: one.id,
-              description: one.description,
-              ...(one.workflow === undefined ? {} : { workflow: one.workflow }),
-              file: one.file,
-              hash: one.hash,
-              on: one.on,
-              ...(one.builtin === undefined ? {} : { builtin: one.builtin }),
-            })),
-          }),
+          run: (input) => {
+            const limit = input.limit ?? 10;
+            const detail = input.detail ?? "summary";
+            const filterHash = hashCursorFilter({
+              workflow: input.workflow ?? null,
+              plugin: input.plugin ?? null,
+              detail,
+            });
+            const afterId =
+              input.cursor === undefined
+                ? undefined
+                : decodeCursor(input.cursor, {
+                    action: "workflow.installation.list",
+                    filterHash,
+                    keySchema: StringCursorKey,
+                  }).key;
+
+            const matching = standingInstallations()
+              .filter((one) => input.workflow === undefined || one.workflow === input.workflow)
+              .filter((one) => input.plugin === undefined || one.builtin?.plugin === input.plugin)
+              .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+            const total = matching.length;
+            const afterCursor = afterId === undefined ? matching : matching.filter((one) => one.id > afterId);
+            const hasMore = afterCursor.length > limit;
+            const page = hasMore ? afterCursor.slice(0, limit) : afterCursor;
+            const last = page.at(-1);
+            const nextCursor =
+              hasMore && last !== undefined
+                ? encodeCursor({ a: "workflow.installation.list", f: filterHash, k: String(last.id) })
+                : undefined;
+
+            return {
+              items: page.map((one) => {
+                const broken = installationBroken(one);
+                return {
+                  id: one.id,
+                  description: one.description,
+                  ...(one.workflow === undefined ? {} : { workflow: one.workflow }),
+                  ...(one.builtin === undefined ? {} : { builtin: one.builtin }),
+                  ...(broken === undefined ? {} : { broken: true as const }),
+                  ...(detail === "full"
+                    ? {
+                        ...(one.version === undefined ? {} : { version: one.version }),
+                        file: one.file,
+                        hash: one.hash,
+                        on: one.on,
+                      }
+                    : {}),
+                };
+              }),
+              total,
+              ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+            };
+          },
         }),
       );
 
@@ -1699,7 +1939,52 @@ export function workflow(opts: WorkflowOptions = {}) {
             const id = installationIndex.require(input.id);
             const found = all.filter((one) => one.id === id).at(-1);
             if (found === undefined) throw new RunRefusal("unknown-installation", `no workflow installation "${input.id}"`);
-            return installationEntry(found);
+            const limit = input.limit ?? 10;
+            const detail = input.detail ?? "summary";
+            const includeSchemas = input.includeSchemas === true;
+            const filterHash = hashCursorFilter({ id: found.id, detail, includeSchemas });
+            const start =
+              input.cursor === undefined
+                ? 0
+                : decodeCursor(input.cursor, {
+                    action: "workflow.installation.get",
+                    filterHash,
+                    keySchema: IndexCursorKey,
+                  }).key + 1;
+            const remaining = found.on.slice(start);
+            const hasMore = remaining.length > limit;
+            const onPage = hasMore ? remaining.slice(0, limit) : remaining;
+            const nextCursor =
+              hasMore && onPage.length > 0
+                ? encodeCursor({ a: "workflow.installation.get", f: filterHash, k: start + onPage.length - 1 })
+                : undefined;
+            const broken = installationBroken(found);
+            return {
+              id: found.id,
+              description: found.description,
+              ...(found.workflow === undefined ? {} : { workflow: found.workflow }),
+              ...(found.version === undefined ? {} : { version: found.version }),
+              on: onPage,
+              ...(found.on.length > onPage.length ? { totalOn: found.on.length } : {}),
+              ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+              ...(broken === undefined ? {} : { broken }),
+              ...(found.builtin === undefined ? {} : { builtin: found.builtin }),
+              ...(detail === "full"
+                ? {
+                    file: found.file,
+                    hash: found.hash,
+                    contract: found.contract,
+                    uses: found.uses,
+                  }
+                : {}),
+              ...(includeSchemas
+                ? {
+                    ...(found.input === undefined ? {} : { input: found.input }),
+                    ...(found.output === undefined ? {} : { output: found.output }),
+                    ...(detail === "full" ? {} : { uses: found.uses }),
+                  }
+                : {}),
+            };
           },
         }),
       );
@@ -1715,7 +2000,9 @@ export function workflow(opts: WorkflowOptions = {}) {
           dependents.map((dependent) => {
             const file = storedEntry(api.home(), dependent.id, dependent.latest.version);
             const script = file === undefined ? undefined : hashScriptClosure(file);
-            return file === undefined || script === undefined ? undefined : checked(ctx, { file, text: script.text }, opts.box ?? false);
+            return file === undefined || script === undefined
+              ? undefined
+              : checked(ctx, { file, text: script.text }, opts.box ?? false, { includeInternal: dependent.builtin !== undefined });
           }),
         );
         const rechecked: Array<{ id: WorkflowId; version: WorkflowVersion; ok: boolean }> = [];
@@ -1753,7 +2040,9 @@ export function workflow(opts: WorkflowOptions = {}) {
         const script = hashScriptClosure(file);
         const version = versionOf(file);
         if (script === undefined || version === undefined) throw new RunRefusal("script-unreadable", `the script "${file}" cannot be read`);
-        const report = await checked(ctx, { file, text: script.text }, opts.box ?? false);
+        const report = await checked(ctx, { file, text: script.text }, opts.box ?? false, {
+          includeInternal: builtin !== undefined,
+        });
         if (!report.ok || report.contract === undefined) throw new ScriptCheckFailed(report.errors);
         const described = EntityDescription.safeParse(builtin?.description ?? report.description);
         if (!described.success) {
@@ -1839,6 +2128,34 @@ export function workflow(opts: WorkflowOptions = {}) {
           effect: "record",
           world: "niwa",
           run: async (input, ctx) => {
+            const limit = input.limit ?? 10;
+            if (input.cursor !== undefined) {
+              const { key: [wfId, wfVer, lastIndex] } = decodeCursor(input.cursor, {
+                action: "workflow.register",
+                keySchema: RegisterCursorKey,
+              });
+              const receipt = registerReceipts.get(`${wfId}@${wfVer}`);
+              if (receipt === undefined) {
+                throw new ValidationError("registration cursor expired or unknown: re-run workflow.register");
+              }
+              const start = lastIndex + 1;
+              const remaining = receipt.rechecked.slice(start);
+              const hasMore = remaining.length > limit;
+              const page = hasMore ? remaining.slice(0, limit) : remaining;
+              const nextCursor =
+                hasMore && page.length > 0
+                  ? encodeCursor({ a: "workflow.register", k: [wfId, wfVer, start + page.length - 1] as const })
+                  : undefined;
+              return {
+                id: receipt.id,
+                version: receipt.version,
+                description: receipt.description,
+                added: receipt.added,
+                ...(page.length === 0 ? {} : { rechecked: page }),
+                ...(receipt.rechecked.length > page.length ? { recheckedTotal: receipt.rechecked.length } : {}),
+                ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+              };
+            }
             const existing = input.id === undefined ? undefined : workflowOf(input.id);
             if (existing?.builtin !== undefined) {
               throw new RunRefusal(
@@ -1847,7 +2164,23 @@ export function workflow(opts: WorkflowOptions = {}) {
               );
             }
             if (existing !== undefined) mayAct(ctx.caller, makerOf(existing), `register a version of the workflow ${existing.id}`);
-            return registerScript(ctx, resolveFile(opts.root, input.file), existing);
+            const result = await registerScript(ctx, resolveFile(opts.root, input.file), existing);
+            registerReceipts.set(`${result.id}@${result.version}`, result);
+            const hasMore = result.rechecked.length > limit;
+            const page = hasMore ? result.rechecked.slice(0, limit) : result.rechecked;
+            const nextCursor =
+              hasMore && page.length > 0
+                ? encodeCursor({ a: "workflow.register", k: [result.id, result.version, page.length - 1] as const })
+                : undefined;
+            return {
+              id: result.id,
+              version: result.version,
+              description: result.description,
+              added: result.added,
+              ...(page.length === 0 ? {} : { rechecked: page }),
+              ...(result.rechecked.length > page.length ? { recheckedTotal: result.rechecked.length } : {}),
+              ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+            };
           },
         }),
       );
@@ -1865,19 +2198,69 @@ export function workflow(opts: WorkflowOptions = {}) {
           recovery: "repeat",
           effect: "read",
           world: "niwa",
-          run: () => ({
-            items: registeredWorkflows().map((one) => ({
-              id: one.id,
-              description: one.latest.description,
-              version: one.latest.version,
-              versions: one.versions.length,
-              ...(one.latest.candidate ? { candidate: true as const } : {}),
-              broken: one.latest.broken !== undefined,
-              installations: installationsOfWorkflow(one.id),
-              ...(one.latest.phases === undefined ? {} : { phases: one.latest.phases }),
-              ...(one.builtin === undefined ? {} : { builtin: one.builtin }),
-            })),
-          }),
+          run: (input) => {
+            const limit = input.limit ?? 10;
+            const detail = input.detail ?? "summary";
+            const filterHash = hashCursorFilter({
+              prefix: input.prefix ?? null,
+              plugin: input.plugin ?? null,
+              broken: input.broken ?? null,
+              detail,
+            });
+            const afterId =
+              input.cursor === undefined
+                ? undefined
+                : decodeCursor(input.cursor, {
+                    action: "workflow.list",
+                    filterHash,
+                    keySchema: StringCursorKey,
+                  }).key;
+
+            const matching = registeredWorkflows()
+              .filter(
+                (one) =>
+                  input.prefix === undefined ||
+                  one.id.startsWith(input.prefix) ||
+                  one.builtin?.name.startsWith(input.prefix) === true,
+              )
+              .filter((one) => input.plugin === undefined || one.builtin?.plugin === input.plugin)
+              .filter((one) => input.broken === undefined || (one.latest.broken !== undefined) === input.broken)
+              .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+            const total = matching.length;
+            const afterCursor = afterId === undefined ? matching : matching.filter((one) => one.id > afterId);
+            const hasMore = afterCursor.length > limit;
+            const page = hasMore ? afterCursor.slice(0, limit) : afterCursor;
+            const last = page.at(-1);
+            const nextCursor =
+              hasMore && last !== undefined
+                ? encodeCursor({ a: "workflow.list", f: filterHash, k: String(last.id) })
+                : undefined;
+
+            return {
+              items: page.map((one) => {
+                const installations = installationsOfWorkflow(one.id);
+                const phases =
+                  detail === "full" && one.latest.phases !== undefined && one.latest.phases.length > 0
+                    ? one.latest.phases.map(({ title }) => ({ title }))
+                    : undefined;
+                return {
+                  id: one.id,
+                  description: one.latest.description,
+                  version: one.latest.version,
+                  ...(one.builtin === undefined ? {} : { builtin: one.builtin }),
+                  ...(one.versions.length > 1 ? { versionsCount: one.versions.length } : {}),
+                  ...(installations.length > 0 ? { installationsCount: installations.length } : {}),
+                  ...(one.latest.candidate ? { candidate: true as const } : {}),
+                  ...(one.latest.broken !== undefined ? { broken: true as const } : {}),
+                  ...(phases === undefined ? {} : { phases }),
+                  ...(detail === "full" && installations.length > 0 ? { installations } : {}),
+                };
+              }),
+              total,
+              ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+            };
+          },
         }),
       );
 
@@ -1888,15 +2271,120 @@ export function workflow(opts: WorkflowOptions = {}) {
           world: "niwa",
           run: (input) => {
             const found = workflowOf(input.id);
-            const versions = found.versions.map((one) => {
+            const includeSchemas = input.includeSchemas ?? true;
+            const limit = input.limit ?? 10;
+            const allInstalls = installationsOfWorkflow(found.id);
+            const section = input.section ?? (input.allVersions === true ? "versions" : "overview");
+
+            const formatVersion = (one: RegisteredWorkflow["versions"][number]) => {
               const stored = storedEntry(api.home(), found.id, one.version);
-              return stored === undefined ? one : { ...one, stored };
-            });
+              return {
+                version: one.version,
+                file: one.file,
+                ...(stored === undefined ? {} : { stored }),
+                ...(one.description === found.latest.description ? {} : { description: one.description }),
+                ...(includeSchemas && one.input !== undefined ? { input: one.input } : {}),
+                ...(includeSchemas && one.output !== undefined ? { output: one.output } : {}),
+                ...(one.uses.length === 0 ? {} : { uses: one.uses }),
+                ...(one.calls.length === 0 ? {} : { calls: one.calls }),
+                ...(includeSchemas && one.emits !== undefined && one.emits.length > 0 ? { emits: one.emits } : {}),
+                ...(one.on !== undefined && one.on.length > 0 ? { on: one.on } : {}),
+                ...(one.phases !== undefined && one.phases.length > 0 ? { phases: one.phases } : {}),
+                ...(one.broken === undefined ? {} : { broken: one.broken }),
+                ...(one.candidate === true ? { candidate: true as const } : {}),
+                ...(one.superseded === true ? { superseded: true as const } : {}),
+              };
+            };
+
+            const defaultVersions = (): RegisteredWorkflow["versions"] => {
+              const accepted = found.versions.filter((v) => v.candidate !== true && v.superseded !== true).at(-1);
+              const candidate = found.versions.filter((v) => v.candidate === true && v.superseded !== true).at(-1);
+              const picked: RegisteredWorkflow["versions"] = [];
+              if (accepted !== undefined) picked.push(accepted);
+              if (candidate !== undefined && candidate.version !== accepted?.version) picked.push(candidate);
+              if (picked.length === 0 && found.versions.length > 0) picked.push(found.versions.at(-1)!);
+              return picked;
+            };
+
+            if (input.version !== undefined) {
+              const exact = found.versions.find((v) => v.version === input.version);
+              if (exact === undefined) {
+                throw new RunRefusal("unknown-version", `the workflow ${found.id} has no version ${input.version}`);
+              }
+              return {
+                id: found.id,
+                description: found.latest.description,
+                totalVersions: found.versions.length,
+                versions: [formatVersion(exact)],
+                ...(allInstalls.length === 0 ? {} : { installations: allInstalls }),
+                ...(found.builtin === undefined ? {} : { builtin: found.builtin }),
+              };
+            }
+
+            if (section === "installations") {
+              const filterHash = hashCursorFilter({ id: found.id, section: "installations" });
+              const start =
+                input.cursor === undefined
+                  ? 0
+                  : decodeCursor(input.cursor, {
+                      action: "workflow.get",
+                      filterHash,
+                      keySchema: IndexCursorKey,
+                    }).key + 1;
+              const remaining = allInstalls.slice(start);
+              const hasMore = remaining.length > limit;
+              const page = hasMore ? remaining.slice(0, limit) : remaining;
+              const nextCursor =
+                hasMore && page.length > 0
+                  ? encodeCursor({ a: "workflow.get", f: filterHash, k: start + page.length - 1 })
+                  : undefined;
+              return {
+                id: found.id,
+                description: found.latest.description,
+                totalVersions: found.versions.length,
+                versions: defaultVersions().map(formatVersion),
+                ...(page.length === 0 ? {} : { installations: page }),
+                totalInstallations: allInstalls.length,
+                ...(found.builtin === undefined ? {} : { builtin: found.builtin }),
+                ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+              };
+            }
+
+            if (section === "versions") {
+              const filterHash = hashCursorFilter({ id: found.id, section: "versions", includeSchemas });
+              const start =
+                input.cursor === undefined
+                  ? 0
+                  : decodeCursor(input.cursor, {
+                      action: "workflow.get",
+                      filterHash,
+                      keySchema: IndexCursorKey,
+                    }).key + 1;
+              const remaining = found.versions.slice(start);
+              const hasMore = remaining.length > limit;
+              const page = hasMore ? remaining.slice(0, limit) : remaining;
+              const nextCursor =
+                hasMore && page.length > 0
+                  ? encodeCursor({ a: "workflow.get", f: filterHash, k: start + page.length - 1 })
+                  : undefined;
+              return {
+                id: found.id,
+                description: found.latest.description,
+                totalVersions: found.versions.length,
+                versions: page.map(formatVersion),
+                ...(allInstalls.length === 0 ? {} : { installations: allInstalls }),
+                ...(found.builtin === undefined ? {} : { builtin: found.builtin }),
+                ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+              };
+            }
+
+            // Default `"overview"`: only latest accepted + active candidate (1-2 entries), never hashing superseded versions on disk.
             return {
               id: found.id,
               description: found.latest.description,
-              versions,
-              installations: installationsOfWorkflow(found.id),
+              totalVersions: found.versions.length,
+              versions: defaultVersions().map(formatVersion),
+              ...(allInstalls.length === 0 ? {} : { installations: allInstalls }),
               ...(found.builtin === undefined ? {} : { builtin: found.builtin }),
             };
           },
@@ -2006,6 +2494,7 @@ export function workflow(opts: WorkflowOptions = {}) {
         recovery: "repeat",
         effect: "record",
         world: "niwa",
+        internal: true,
         run: async (item, ctx) => {
           const caller = ctx.caller;
           if (caller.kind !== "handler" || String(caller.handler) !== `workflow/${BUILTINS_HANDLER}`) {
@@ -2029,6 +2518,7 @@ export function workflow(opts: WorkflowOptions = {}) {
         recovery: "repeat",
         effect: "record",
         world: "niwa",
+        internal: true,
         run: async ({ keep }, ctx) => {
           const caller = ctx.caller;
           if (caller.kind !== "handler" || String(caller.handler) !== `workflow/${BUILTINS_HANDLER}`) {
@@ -2046,10 +2536,39 @@ export function workflow(opts: WorkflowOptions = {}) {
           recovery: "repeat",
           effect: "record",
           world: "niwa",
-          async run(_, ctx) {
+          async run(input, ctx) {
             const { run, plugin: pluginName } = trialRun(ctx.caller);
+            const limit = input.limit ?? 10;
+            const filterHash = hashCursorFilter({ run });
+            const start =
+              input.cursor === undefined
+                ? 0
+                : decodeCursor(input.cursor, {
+                    action: "workflow.builtin.trial",
+                    filterHash,
+                    keySchema: IndexCursorKey,
+                  }).key + 1;
+
+            const paginateTrial = (allEntries: readonly z.output<typeof TrialVersion>[]) => {
+              const remaining = allEntries.slice(start);
+              const hasMore = remaining.length > limit;
+              const page = hasMore ? remaining.slice(0, limit) : remaining;
+              const nextCursor =
+                hasMore && page.length > 0
+                  ? encodeCursor({ a: "workflow.builtin.trial", f: filterHash, k: start + page.length - 1 })
+                  : undefined;
+              return {
+                entries: page,
+                total: allEntries.length,
+                ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+              };
+            };
+
             const existing = trialOf(run);
-            if (existing !== undefined) return { entries: existing.entries };
+            if (existing !== undefined) return paginateTrial(existing.entries);
+            if (input.cursor !== undefined) {
+              throw new ValidationError("no stored built-in trial receipt exists for this cursor");
+            }
             const reader = journal();
             const offer = builtinOfferOf(reader);
             if (offer === undefined) throw new RunRefusal("no-builtin-offer", "the built-in offer is not recorded yet");
@@ -2076,10 +2595,10 @@ export function workflow(opts: WorkflowOptions = {}) {
               });
             try {
               await ctx.emit(BuiltinTrial, { run, plugin: pluginName, offer: offer.id, entries });
-              return { entries };
+              return paginateTrial(entries);
             } catch (error) {
               if (!(error instanceof RecordRefused) || error.code !== "builtin-trial-exists") throw error;
-              return { entries: trialOf(run)!.entries };
+              return paginateTrial(trialOf(run)!.entries);
             }
           },
         }),
@@ -2090,17 +2609,53 @@ export function workflow(opts: WorkflowOptions = {}) {
           recovery: "repeat",
           effect: "record",
           world: "niwa",
-          async run(_, ctx) {
+          async run(input, ctx) {
             const { run, plugin: pluginName } = trialRun(ctx.caller);
+            const limit = input.limit ?? 10;
+            const filterHash = hashCursorFilter({ run });
+            const start =
+              input.cursor === undefined
+                ? 0
+                : decodeCursor(input.cursor, {
+                    action: "workflow.builtin.promote",
+                    filterHash,
+                    keySchema: IndexCursorKey,
+                  }).key + 1;
+
+            const paginatePromote = (
+              status: "promoted" | "stale",
+              allVersions: readonly { workflow: WorkflowId; version: WorkflowVersion }[],
+            ) => {
+              const remaining = allVersions.slice(start);
+              const hasMore = remaining.length > limit;
+              const page = hasMore ? remaining.slice(0, limit) : remaining;
+              const nextCursor =
+                hasMore && page.length > 0
+                  ? encodeCursor({ a: "workflow.builtin.promote", f: filterHash, k: start + page.length - 1 })
+                  : undefined;
+              return {
+                status,
+                run,
+                versions: page,
+                total: allVersions.length,
+                ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
+              };
+            };
+
             const reader = journal();
             const previous = reader.find({ type: BuiltinPromoted.name, field: "run", equals: run }).at(-1);
-            if (previous !== undefined) return { status: "promoted", run, versions: BuiltinPromoted.schema.parse(previous.data).versions };
+            if (previous !== undefined) {
+              return paginatePromote("promoted", BuiltinPromoted.schema.parse(previous.data).versions);
+            }
+            if (input.cursor !== undefined) {
+              throw new ValidationError("no stored built-in promotion receipt exists for this cursor");
+            }
             const trial = trialOf(run);
             if (trial === undefined || trial.plugin !== pluginName) throw new RunRefusal("no-builtin-trial", "the suite has not pinned an offered set");
             const versions = trial.entries.filter((entry) => entry.candidate === true).map(({ workflow: wf, version }) => ({ workflow: wf, version }));
-            if (versions.length === 0) return { status: "promoted", run, versions };
+            if (versions.length === 0) return paginatePromote("promoted", versions);
             const offer = builtinOfferOf(reader);
-            if (offer?.id !== trial.offer) return { status: "stale", run, versions: [] };
+            if (offer?.id !== trial.offer) return paginatePromote("stale", []);
             try {
               await ctx.emitAll([
                 { type: BuiltinPromoted, data: { ...trial, versions } },
@@ -2109,10 +2664,12 @@ export function workflow(opts: WorkflowOptions = {}) {
             } catch (error) {
               if (!(error instanceof RecordRefused) || error.code !== "stale-builtin-trial") throw error;
               const completed = journal().find({ type: BuiltinPromoted.name, field: "run", equals: run }).at(-1);
-              if (completed !== undefined) return { status: "promoted", run, versions: BuiltinPromoted.schema.parse(completed.data).versions };
-              return { status: "stale", run, versions: [] };
+              if (completed !== undefined) {
+                return paginatePromote("promoted", BuiltinPromoted.schema.parse(completed.data).versions);
+              }
+              return paginatePromote("stale", []);
             }
-            return { status: "promoted", run, versions };
+            return paginatePromote("promoted", versions);
           },
         }),
       );
@@ -2131,7 +2688,7 @@ export function workflow(opts: WorkflowOptions = {}) {
         if (made !== undefined) return made;
         const latest = registered.latest;
         const flow = action(flowActionName(registered.id), {
-          description: `${latest.description}. Runs the workflow ${registered.id} to its end and answers what it returns.${latest.broken === undefined ? "" : ` Broken, it does not start: ${latest.broken}`}`,
+          description: `Run workflow ${registered.id} to completion: ${latest.description}.${latest.broken === undefined ? "" : ` Broken: ${latest.broken}.`}`,
           input: latest.input === undefined ? z.object({}) : schemaOf(latest.input),
           output: latest.output === undefined ? z.null() : schemaOf(latest.output),
           recovery: "do-not-repeat",
@@ -2172,7 +2729,7 @@ export function workflow(opts: WorkflowOptions = {}) {
       };
       api.catalog(() => (api.journal?.() === undefined ? [] : registeredWorkflows().map(flowOf)));
     },
-    { version: "1" },
+    { version: "1", summary: "Run, inspect, check, and manage durable workflows" },
   );
 }
 
@@ -2431,6 +2988,7 @@ export {
   Subscription,
   SubscriptionInstalled,
   SubscriptionUninstalled,
+  TrialVersion,
   WORKFLOW_TYPES,
   WorkflowId,
   WorkflowRechecked,
