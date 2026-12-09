@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -84,4 +84,53 @@ test("workflowSource returns stored code for latest or explicit version", async 
   expect(await workflowSource(api, "wf-abc123")).toBe("export const v = 2;\n");
   expect(await workflowSource(api, "wf-abc123", "a".repeat(64))).toBe("export const v = 1;\n");
   expect(await workflowSource(api, "wf-abc123", "c".repeat(64))).toBeUndefined();
+});
+
+test("runSource verifies single-file closure hashes and stored multi-file workflow closures", async () => {
+  const single = tempScript("solo.ts", "export default workflow({}, async () => 1);\n");
+  const singleClosureHash = createHash("sha256")
+    .update("solo.ts\0")
+    .update("export default workflow({}, async () => 1);\n")
+    .update("\0")
+    .digest("hex");
+  const singleApi = fakeApi({
+    seq: 11 as StoredRecord["seq"],
+    type: "workflow.run.started" as StoredRecord["type"],
+    actor: { kind: "host" },
+    data: { file: single.path, hash: singleClosureHash },
+  });
+  expect(await runSource(singleApi, 11)).toBe("export default workflow({}, async () => 1);\n");
+
+  // Multi-file stored closure with sibling `<hash>.json` manifest
+  const root = mkdtempSync(join(tmpdir(), "niwa-web-closure-"));
+  dirs.push(root);
+  const entryText = "import { helper } from './lib/h.ts';\nexport default helper;\n";
+  const helperText = "export const helper = 42;\n";
+  const closureHash = createHash("sha256")
+    .update("entry.ts\0").update(entryText).update("\0")
+    .update("lib/h.ts\0").update(helperText).update("\0")
+    .digest("hex");
+  const versionDir = join(root, closureHash);
+  mkdirSync(join(versionDir, "lib"), { recursive: true });
+  const entryFile = join(versionDir, "entry.ts");
+  writeFileSync(entryFile, entryText, "utf8");
+  writeFileSync(join(versionDir, "lib", "h.ts"), helperText, "utf8");
+  writeFileSync(
+    `${versionDir}.json`,
+    JSON.stringify({
+      entry: "entry.ts",
+      files: {
+        "entry.ts": createHash("sha256").update(entryText).digest("hex"),
+        "lib/h.ts": createHash("sha256").update(helperText).digest("hex"),
+      },
+    }),
+    "utf8",
+  );
+  const multiApi = fakeApi({
+    seq: 12 as StoredRecord["seq"],
+    type: "workflow.run.started" as StoredRecord["type"],
+    actor: { kind: "host" },
+    data: { file: entryFile, hash: closureHash },
+  });
+  expect(await runSource(multiApi, 12)).toBe(entryText);
 });
