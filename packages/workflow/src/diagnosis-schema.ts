@@ -3,7 +3,7 @@ import { z } from "zod";
 export const WorkflowCause = z.enum([
   "queued", "running", "waiting", "waiting-for-owner", "held", "manual-pause", "deadline",
   "handler-version-unavailable", "replay-mismatch", "step-failed", "step-denied", "step-outcome-unknown",
-  "workflow-paused", "handler-paused", "completed", "failed", "cancelled",
+  "workflow-paused", "handler-paused", "completed", "failed", "cancelled", "superseded",
 ]);
 
 const UncertainEffect = z.object({

@@ -201,8 +201,13 @@ test("polling stops probing task.assigned and session.open-questions after a gra
   });
   const { names } = await started(host, { mark: "mark-1", refreshMs: 20 });
   expect(await names()).toEqual(["session_open_questions", "submit_answer", "task_assigned", "task_finish"]);
+  const describedAfterList = host.described;
+  const assignedAfterList = host.calls.filter((call) => call.action === "task.assigned").length;
+  const questionsAfterList = host.calls.filter((call) => call.action === "session.open-questions").length;
+  expect(assignedAfterList).toBeGreaterThanOrEqual(1);
+  expect(questionsAfterList).toBeGreaterThanOrEqual(1);
   await settle(250);
-  expect(host.described).toBeGreaterThanOrEqual(4);
-  expect(host.calls.filter((call) => call.action === "task.assigned")).toHaveLength(1);
-  expect(host.calls.filter((call) => call.action === "session.open-questions")).toHaveLength(1);
+  expect(host.described).toBeGreaterThanOrEqual(describedAfterList + 3);
+  expect(host.calls.filter((call) => call.action === "task.assigned")).toHaveLength(assignedAfterList);
+  expect(host.calls.filter((call) => call.action === "session.open-questions")).toHaveLength(questionsAfterList);
 });

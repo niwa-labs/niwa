@@ -49,13 +49,22 @@ test("ready is refused when the subscription ends before the host answered", asy
   await expect(frames.ready).rejects.toThrow();
 });
 
-test("a plain client's subscription is ready and hears a frame another client sent", async () => {
+test("an authenticated client's subscription is ready and hears a frame another client sent", async () => {
   const { home, client } = await served();
-  const other = await connect({ home });
+  const other = await connectAsOwner(home);
   clients.push(other);
   const frames = other.live.subscribe("quiet");
   await frames.ready;
   await client.live.send("quiet", { channel: "quiet", data: 1 });
   expect((await frames.next()).value).toEqual({ channel: "quiet", data: 1 });
   await frames.return();
+});
+
+test("an unauthenticated client is refused live.send and live.subscribe", async () => {
+  const { home } = await served();
+  const bare = await connect({ home });
+  clients.push(bare);
+  await expect(bare.live.send("quiet", { channel: "quiet", data: 1 })).rejects.toThrow("not in the grant");
+  const frames = bare.live.subscribe("quiet");
+  await expect(frames.ready).rejects.toThrow("not in the grant");
 });

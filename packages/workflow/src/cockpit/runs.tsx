@@ -66,7 +66,7 @@ export function RunBlock({ group, showCode = false }: { group: RunGroup; showCod
 /** The runs grouped by directory. Reads again when a record of a workflow run arrives. */
 export function Runs({ limit = 200, className }: { limit?: number; className?: string }) {
   const viewer = useViewer();
-  const runs = useCall(workflowRuns, { limit }, { refreshOn: { types: ["workflow.run.*", "workflow.phase.*"] } });
+  const runs = useCall(workflowRuns, { limit }, { refreshOn: { types: ["workflow.run.*", "workflow.phase.*", "workflow.step.resolved"] } });
   if (runs.isPending) return <p className="text-sm text-muted-foreground">Loading runs…</p>;
   if (runs.isError) return <p role="alert" className="text-sm text-destructive">The runs could not be read: {runs.error.message}</p>;
   const groups = groupByDirectory(runs.data.entries);

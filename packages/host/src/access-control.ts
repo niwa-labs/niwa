@@ -69,9 +69,14 @@ type ProfileDefault = () => readonly RuleSpec[];
  */
 const DEFAULT_PROFILE: readonly RuleSpec[] = ["insert.report"];
 
+/** Suppress duplicate identical non-step denial records per principal/grant/action within this window. */
+const DENIAL_LOG_COOLDOWN_MS = 10 * 60_000;
+const MAX_RECENT_DENIALS = 2_048;
+
 /** The grants and the profiles of one host. */
 export class AccessControl {
   private readonly defaults = new Map<string, ProfileDefault>([["default", () => DEFAULT_PROFILE]]);
+  private readonly recentDenials = new Map<string, { at: number; id: RecordId }>();
 
   constructor(private readonly host: AccessHost) {}
 
@@ -288,6 +293,15 @@ export class AccessControl {
     if (answer.allowed) return undefined;
     if (caller.kind !== "client" || caller.principal === undefined) return undefined;
     if (standing.kind === "unlimited" || (standing.kind === "limited" && standing.id === OWNER_GRANT_ID)) return undefined;
+    const dedupeKey =
+      at?.step !== undefined
+        ? undefined
+        : `${caller.principal.kind}:${caller.principal.id}\0${answer.grant ?? ""}\0${verb}\0${name}\0${answer.missing ?? ""}\0${answer.reason}`;
+    const now = Date.now();
+    if (dedupeKey !== undefined) {
+      const prior = this.recentDenials.get(dedupeKey);
+      if (prior !== undefined && now - prior.at < DENIAL_LOG_COOLDOWN_MS) return prior.id;
+    }
     const data = {
       principal: caller.principal,
       verb,
@@ -301,6 +315,13 @@ export class AccessControl {
       ...(at?.policy === undefined ? {} : { policy: at.policy }),
     };
     const [stored] = this.host.commit([this.record(CORE_TYPES.accessDecided, caller, data)]);
+    if (dedupeKey !== undefined && stored !== undefined) {
+      if (this.recentDenials.size >= MAX_RECENT_DENIALS) {
+        const oldest = this.recentDenials.keys().next().value;
+        if (oldest !== undefined) this.recentDenials.delete(oldest);
+      }
+      this.recentDenials.set(dedupeKey, { at: now, id: stored.id });
+    }
     return stored?.id;
   }
 

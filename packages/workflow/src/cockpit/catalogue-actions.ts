@@ -35,6 +35,8 @@ export const catalogueEvents = {
   types: [
     "workflow.*",
     "request.*",
+    "session.turn-started",
+    "session.turn-ended",
     "session.turn.*",
     "session.started",
     "session.detached",

@@ -1628,7 +1628,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         world: "niwa",
         run: async (input) => {
           const ref = refOf(input.id);
-          const { catalog } = await survey(sessionOf(ref).harness, undefined);
+          const { catalog } = await survey(sessionOf(ref).harness, undefined, true);
           const entry = catalog.get(ref);
           if (entry?.id === undefined) throw new UnknownId(input.id, "session");
           const belongings = api.db.open ? dbBelongingsFor(api.db.client, new Set([ref])) : [];
@@ -1830,7 +1830,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         effect: "read",
         world: "niwa",
         run: async (input) => {
-          const { entries, unreadable, own } = await survey(input.harness, undefined);
+          const { entries, unreadable, own } = await survey(input.harness, undefined, input.all !== true);
           const limit = input.limit ?? DEFAULT_RUNNING_LIMIT;
           const shown = entries.filter((entry) => input.all === true || own.has(entry.ref));
           const latestFirst = (state: SessionEntry["state"]): SessionEntry[] =>
@@ -4313,17 +4313,32 @@ async function listFromSides(
 ): Promise<{ listed: SessionInfo[]; unreadable: { harness: string; reason: string }[] }> {
   const listed: SessionInfo[] = [];
   const unreadable: { harness: string; reason: string }[] = [];
-  for (const binding of bindings) {
-    if (harness !== undefined && binding.instance.id !== harness) continue;
-    if (binding.reading === undefined || !supports(binding.instance, "reading", "list")) continue;
-    try {
-      for await (const info of binding.reading.list(cwd === undefined ? undefined : { cwd })) listed.push(info);
-    } catch (error) {
-      unreadable.push({
-        harness: binding.instance.id,
-        reason: error instanceof Error ? error.message : String(error),
-      });
-    }
+  const selected = bindings.filter(
+    (binding) =>
+      (harness === undefined || binding.instance.id === harness) &&
+      binding.reading !== undefined &&
+      supports(binding.instance, "reading", "list"),
+  );
+  const results = await Promise.all(
+    selected.map(async (binding) => {
+      const items: SessionInfo[] = [];
+      try {
+        for await (const info of binding.reading!.list(cwd === undefined ? undefined : { cwd })) items.push(info);
+        return { items, error: undefined };
+      } catch (error) {
+        return {
+          items,
+          error: {
+            harness: binding.instance.id,
+            reason: error instanceof Error ? error.message : String(error),
+          },
+        };
+      }
+    }),
+  );
+  for (const result of results) {
+    listed.push(...result.items);
+    if (result.error !== undefined) unreadable.push(result.error);
   }
   return { listed, unreadable };
 }

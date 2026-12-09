@@ -3984,12 +3984,19 @@ class Niwa implements Host {
       case "live.send": {
         const { channel, data } = message;
         return reply(connection, message.id, async () => {
+          await this.authorize(caller, "call", actionName("niwa.live.send"));
           this.liveBus.send(channel, { channel, data });
           return null;
         });
       }
       case "live.subscribe": {
         const { id, channel } = message;
+        try {
+          await this.authorize(caller, "call", actionName("niwa.live.subscribe"));
+        } catch (error) {
+          refuse(connection, id, error);
+          return;
+        }
         // Registered before the answer goes out: a frame sent right after it is not lost.
         const feed = this.liveBus.subscribe(channel);
         connection.liveFeeds.add(feed);

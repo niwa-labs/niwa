@@ -157,7 +157,8 @@ export async function serveWeb(options: WebOptions): Promise<WebServer> {
   if (options.speaksFor !== undefined && token === undefined) {
     throw new Error(`the host of ${options.home} has not made the owner's token, so the web surface cannot speak for the owner`);
   }
-  const api = await connect({ home: options.home, id: WEB_CLIENT_ID, ...(token === undefined ? {} : { token }) });
+  const tokenSource = options.speaksFor === undefined ? undefined : () => readOwnerToken(options.home);
+  const api = await connect({ home: options.home, id: WEB_CLIENT_ID, ...(tokenSource === undefined ? {} : { token: tokenSource }) });
   const context: Context = {
     api,
     login: new WebLogin(),

@@ -136,6 +136,8 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
 
   server.setRequestHandler(ListToolsRequestSchema, async (_request, extra) => {
     const { api } = await bindingOf(extra.sessionId);
+    deniedProbes.assignedTasks = false;
+    deniedProbes.openQuestions = false;
     const tools = await shownTools(api);
     lastShown = fingerprintOf(tools);
     return { tools };

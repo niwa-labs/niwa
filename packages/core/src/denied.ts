@@ -16,14 +16,24 @@ export interface DeniedDetails {
   readonly record?: RecordId;
 }
 
+const DENIED_ERROR_MARK = Symbol.for("@niwa-labs/core/DeniedError");
+
 /** The refusal of a call that was made outside an invocation: the code of the error is "Denied". */
 export class DeniedError extends Error {
+  readonly [DENIED_ERROR_MARK] = true;
   override name = "Denied";
   readonly code = "Denied";
   /** Why the call was refused. */
   readonly reason: string;
   /** Set when a grant refused it. */
   readonly denied: DeniedDetails | undefined;
+
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return (
+      Function.prototype[Symbol.hasInstance].call(this, value) ||
+      (typeof value === "object" && value !== null && (value as Record<symbol, unknown>)[DENIED_ERROR_MARK] === true)
+    );
+  }
 
   constructor(reason: string, denied?: DeniedDetails) {
     super(reason);

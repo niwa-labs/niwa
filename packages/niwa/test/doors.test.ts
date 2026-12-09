@@ -293,3 +293,20 @@ test("an unauthenticated connection stands on the tightened default profile (onl
     await home.cleanup();
   }
 });
+
+test("repeated identical denials from the same client coalesce in the journal while still refusing every call", async () => {
+  const { host, home } = await served();
+  const bare = await connect({ home: home.path, id: "noisy-client" });
+  try {
+    for (let i = 0; i < 5; i += 1) {
+      await expect(bare.call(actionName("doors.ping"), {})).rejects.toThrow("not in the grant");
+    }
+    const decided = await host.records.read({ types: [CORE_TYPES.accessDecided] });
+    const matching = decided.filter((record) => (record.data as { name?: string }).name === "doors.ping");
+    expect(matching).toHaveLength(1);
+  } finally {
+    await bare.close();
+    await host.close();
+    await home.cleanup();
+  }
+});

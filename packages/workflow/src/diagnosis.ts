@@ -94,7 +94,14 @@ export function diagnoseWorkflow(
 
   if (status.state === "finished") {
     const outcome = status.outcome;
-    const cause = outcome?.status === "done" ? "completed" : outcome?.status === "failed" ? "failed" : "cancelled";
+    const cause =
+      outcome?.status === "done"
+        ? "completed"
+        : outcome?.status === "failed"
+          ? "failed"
+          : outcome?.status === "superseded"
+            ? "superseded"
+            : "cancelled";
     return report(
       cause,
       String(state.finished?.recordId ?? evidenceRecord),
