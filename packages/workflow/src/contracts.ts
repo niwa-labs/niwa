@@ -169,6 +169,10 @@ export const RunStatus = z.object({
   resumedFrom: RunId.optional(),
   /** The newer run that superseded this run via Amend / revision. */
   supersededBy: RunId.optional(),
+  /** The earlier run that reset into this run via `continueAsNew`. */
+  continuedFrom: RunId.optional(),
+  /** The successor run this run reset into via `continueAsNew`. */
+  continuedTo: RunId.optional(),
 });
 export type RunStatus = z.infer<typeof RunStatus>;
 

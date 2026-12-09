@@ -179,9 +179,11 @@ function stateOf(store: RunStore, run: string): RunStatus {
   const state = store.get(run);
   const requests = store.openRequestsOf(run);
   if (state === undefined) return { run, state: "running", requests, revisable: true };
-  const lineage: Pick<RunStatus, "resumedFrom" | "supersededBy"> = {
+  const lineage: Pick<RunStatus, "resumedFrom" | "supersededBy" | "continuedFrom" | "continuedTo"> = {
     ...(state.resumedFrom === undefined ? {} : { resumedFrom: state.resumedFrom }),
     ...(state.supersededBy === undefined ? {} : { supersededBy: state.supersededBy }),
+    ...(state.continuedFrom === undefined ? {} : { continuedFrom: state.continuedFrom }),
+    ...(state.continuedTo === undefined ? {} : { continuedTo: state.continuedTo }),
   };
 
   if (state.finished !== undefined) {

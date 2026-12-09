@@ -123,6 +123,8 @@ export interface RunRecordState {
   startedRecordId?: RecordId;
   resumedFrom?: RunId;
   supersededBy?: RunId;
+  continuedFrom?: RunId;
+  continuedTo?: RunId;
   supersededAt?: number;
   supersededSeq?: Seq;
   supersededRecordId?: RecordId;
@@ -276,6 +278,7 @@ export class RunStore {
             requestedSeq: row.seq,
             requestedRecordId: row.id,
             ...(data.resumedFrom === undefined ? {} : { resumedFrom: data.resumedFrom }),
+            ...(data.continuedFrom === undefined ? {} : { continuedFrom: data.continuedFrom }),
             ...(data.deadline === undefined ? {} : { deadline: data.deadline }),
             ...(data.phases === undefined ? {} : { declaredPhases: data.phases }),
             branchPhases: new Map(),
@@ -330,6 +333,7 @@ export class RunStore {
         this.supersededBy.set(data.run, data.by);
         if (state === undefined) return;
         state.supersededBy = data.by;
+        if (data.reason === "continued-as-new") state.continuedTo = data.by;
         state.supersededAt = at;
         state.supersededSeq = row.seq;
         state.supersededRecordId = row.id;

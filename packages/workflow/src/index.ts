@@ -760,6 +760,81 @@ export function workflow(opts: WorkflowOptions = {}) {
             },
           );
         },
+        continueAsNewRun: async ({ oldRun, nextInput, label }) => {
+          const facts = known(oldRun);
+          const oldState = syncedStore().get(oldRun);
+          clearDeadlineTimer(oldRun);
+          const nextRun = runIndex.issue(`${oldRun}/continue` as OperationId);
+
+          // Inherit the grant and authority parent from `oldRun`.
+          const currentRights = api.rights(callerOf(principalOf("run", oldRun)));
+          if (currentRights !== "unlimited") {
+            const initialGrant = initialRunGrantOf(journal(), oldRun);
+            const rawParent = initialGrant?.parent?.principal;
+            const parsedParentRun = rawParent?.kind === "run" ? RunId.safeParse(rawParent.id) : undefined;
+            const effectiveParent =
+              parsedParentRun?.success
+                ? principalOf("run", syncedStore().followSuperseded(parsedParentRun.data))
+                : rawParent;
+            const parent = effectiveParent === undefined ? ({ kind: "host" } as const) : callerOf(effectiveParent);
+            api.issueToken("run", nextRun, { grant: currentRights, parent });
+          }
+
+          const effectiveDeadline = deadlineOf(journal(), oldRun);
+          const existingHold = activeHold(journal(), oldRun);
+          const nextLabel = label ?? facts.label;
+          const requestedPayload = {
+            run: nextRun,
+            file: facts.file,
+            args: nextInput ?? null,
+            ...(facts.hash === undefined ? {} : { hash: facts.hash }),
+            ...(facts.contract === undefined ? {} : { contract: facts.contract }),
+            ...(oldState?.requested.phases === undefined ? {} : { phases: oldState.requested.phases }),
+            ...(nextLabel === undefined ? {} : { label: nextLabel }),
+            ...(facts.box === true ? { box: true } : {}),
+            continuedFrom: oldRun,
+            ...(facts.workflow === undefined ? {} : { workflow: facts.workflow }),
+            ...(facts.version === undefined ? {} : { version: facts.version }),
+            ...(facts.installation === undefined ? {} : { installation: facts.installation }),
+            ...(facts.directory === undefined ? {} : { directory: facts.directory }),
+            ...(facts.parent === undefined ? {} : { parent: facts.parent }),
+            ...(facts.concurrency === undefined ? {} : { concurrency: facts.concurrency }),
+            ...(facts.limits === undefined ? {} : { limits: facts.limits }),
+            ...(effectiveDeadline === undefined ? {} : { deadline: effectiveDeadline }),
+            ...(facts.allow === undefined ? {} : { allow: facts.allow }),
+          };
+
+          if (wfDb.open) {
+            api.db.transaction((tx) => {
+              const supRec = tx.emit(RunSuperseded, { run: oldRun, by: nextRun, reason: "continued-as-new" });
+              wfDb.markRunSuperseded(tx.client, oldRun, nextRun, {
+                at: Number(supRec.at),
+                seq: supRec.seq,
+                recordId: supRec.id,
+                continued: true,
+              });
+              const reqRec = tx.emit(RunRequested, requestedPayload);
+              wfDb.upsertRunRequested(tx.client, requestedPayload, {
+                at: Number(reqRec.at),
+                seq: reqRec.seq,
+                recordId: reqRec.id,
+                continuedFrom: oldRun,
+              });
+              if (existingHold !== undefined) {
+                const holdRec = tx.emit(RunHoldRequested, { run: nextRun, tree: existingHold.tree, effects: "deny" });
+                wfDb.syncRecord(tx.client, holdRec);
+              }
+            });
+          } else {
+            await api.emit(RunSuperseded, { run: oldRun, by: nextRun, reason: "continued-as-new" });
+            await api.emit(RunRequested, requestedPayload);
+            if (existingHold !== undefined) {
+              await api.emit(RunHoldRequested, { run: nextRun, tree: existingHold.tree, effects: "deny" });
+            }
+          }
+          watchDeadline(nextRun);
+          return nextRun;
+        },
         cancelTree: (run) => cancelTree(run),
         watchDeadline,
         inputIssues,

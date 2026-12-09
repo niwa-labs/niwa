@@ -523,6 +523,53 @@ function waitColumnsFromSpec(wait: StepWaitSpec): {
         sinceSeq: null,
         targetId: wait.handles[0]?.session ?? null,
       };
+    case "any":
+      return {
+        kind: "any",
+        wakeAt: null,
+        eventType: null,
+        filterJson: null,
+        sinceSeq: null,
+        targetId: null,
+      };
+  }
+}
+
+function waitAnySourceColumns(source: Extract<StepWaitSpec, { kind: "any" }>["sources"][number]): {
+  kind: string;
+  wakeAt: number | null;
+  eventType: string | null;
+  filterJson: string | null;
+  sinceSeq: number | null;
+  targetId: string | null;
+} {
+  switch (source.kind) {
+    case "timer":
+      return { kind: "timer", wakeAt: source.wakeAt, eventType: null, filterJson: null, sinceSeq: null, targetId: null };
+    case "event":
+      return {
+        kind: "event",
+        wakeAt: null,
+        eventType: source.type,
+        filterJson: source.filter === undefined ? null : encodeJson(source.filter),
+        sinceSeq: source.since,
+        targetId: null,
+      };
+    case "message":
+      return {
+        kind: "message",
+        wakeAt: null,
+        eventType: source.direction === "sent" ? "message.sent" : source.direction === "received" ? "message.received" : "message.*",
+        filterJson: source.filter === undefined ? null : encodeJson(source.filter),
+        sinceSeq: source.since,
+        targetId: null,
+      };
+    case "request":
+      return { kind: "request", wakeAt: null, eventType: null, filterJson: null, sinceSeq: null, targetId: source.requestId };
+    case "child":
+      return { kind: "child", wakeAt: null, eventType: null, filterJson: null, sinceSeq: null, targetId: source.childRun };
+    case "turn":
+      return { kind: "turn", wakeAt: null, eventType: null, filterJson: null, sinceSeq: null, targetId: source.session };
   }
 }
 
@@ -780,7 +827,7 @@ export class WorkflowDb {
         phasesJson: data.phases === undefined ? null : encodeJson(data.phases),
         resumedFrom: data.resumedFrom ?? null,
         supersededBy: null,
-        continuedFrom: meta.continuedFrom ?? null,
+        continuedFrom: meta.continuedFrom ?? data.continuedFrom ?? null,
         continuedTo: null,
         fromSelector: data.from ?? null,
         status: "requested",
@@ -817,6 +864,7 @@ export class WorkflowDb {
           allowJson: data.allow === undefined ? null : encodeJson(data.allow),
           phasesJson: data.phases === undefined ? null : encodeJson(data.phases),
           resumedFrom: data.resumedFrom ?? null,
+          continuedFrom: meta.continuedFrom ?? data.continuedFrom ?? null,
           fromSelector: data.from ?? null,
           requestedAt: meta.at,
           requestedSeq: Number(meta.seq),
@@ -846,6 +894,7 @@ export class WorkflowDb {
         status: nextStatus,
         ...(data.phases !== undefined && existing?.phasesJson === null ? { phasesJson: encodeJson(data.phases) } : {}),
         ...(data.resumedFrom !== undefined ? { resumedFrom: data.resumedFrom } : {}),
+        ...(data.continuedFrom !== undefined ? { continuedFrom: data.continuedFrom } : {}),
       })
       .where(eq(workflowRunsTable.runId, data.run))
       .run();
@@ -1097,15 +1146,42 @@ export class WorkflowDb {
       .onConflictDoNothing()
       .run();
 
-    // Sync `workflow_waits` row atomically with StepStarted.
+    // Sync `workflow_waits` row(s) atomically with StepStarted.
     if (data.wait !== undefined) {
-      this.upsertWait(client, {
-        runId: data.run,
-        key: data.key,
-        attempt: data.attempt,
-        wait: data.wait,
-        createdAt: meta.at,
-      });
+      if (data.wait.kind === "any") {
+        this.deleteWait(client, data.run, data.key);
+        const groupId = data.wait.groupId;
+        this.upsertWaitGroup(
+          client,
+          data.wait.sources.map((src, index) => {
+            const cols = waitAnySourceColumns(src);
+            return {
+              id: waitRowId(data.run, data.key, String(index)),
+              runId: data.run,
+              key: data.key,
+              attempt: data.attempt,
+              groupId,
+              sourceKey: src.tag ?? String(index),
+              kind: cols.kind,
+              wakeAt: cols.wakeAt,
+              eventType: cols.eventType,
+              filterJson: cols.filterJson,
+              sinceSeq: cols.sinceSeq,
+              targetId: cols.targetId,
+              specJson: encodeJson(src),
+              createdAt: meta.at,
+            };
+          }),
+        );
+      } else {
+        this.upsertWait(client, {
+          runId: data.run,
+          key: data.key,
+          attempt: data.attempt,
+          wait: data.wait,
+          createdAt: meta.at,
+        });
+      }
       this.updateRunStatus(client, data.run, "waiting");
     } else {
       this.deleteWait(client, data.run, data.key);
@@ -1749,7 +1825,12 @@ export class WorkflowDb {
       }
       case RunSuperseded.name: {
         const data = RunSuperseded.schema.parse(row.data);
-        this.markRunSuperseded(client, data.run, data.by, { at, seq: row.seq, recordId: row.id });
+        this.markRunSuperseded(client, data.run, data.by, {
+          at,
+          seq: row.seq,
+          recordId: row.id,
+          ...(data.reason === "continued-as-new" ? { continued: true } : {}),
+        });
         return;
       }
       case RunFinished.name: {

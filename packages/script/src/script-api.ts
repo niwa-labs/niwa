@@ -165,6 +165,24 @@ export interface ScriptWaited<D = any> {
   at: number;
 }
 
+/** One channel source passed to `wait.any(key, sources, opts?)`. */
+export type WaitAnySource =
+  | { readonly kind: "timer"; readonly after?: Duration; readonly at?: number; readonly tag?: string }
+  | { readonly kind: "event"; readonly type: string | ScriptRecordRef<any>; readonly filter?: Record<string, unknown>; readonly after?: number; readonly tag?: string }
+  | { readonly kind: "message"; readonly filter?: Record<string, unknown>; readonly after?: number; readonly direction?: "received" | "sent" | "any"; readonly tag?: string }
+  | { readonly kind: "request"; readonly id: string; readonly tag?: string }
+  | { readonly kind: "child"; readonly run: string; readonly tag?: string }
+  | { readonly kind: "turn"; readonly turn: ScriptTurn<any> | { readonly session: string; readonly operation: string; readonly turn?: number }; readonly tag?: string };
+
+/** Winner returned by `wait.any(key, sources, opts?)`, cached durably under `key`. */
+export interface WaitAnyResult {
+  readonly kind: "timer" | "event" | "message" | "request" | "child" | "turn";
+  readonly index: number;
+  readonly tag?: string;
+  readonly seq?: number;
+  readonly data: unknown;
+}
+
 /**
  * A record type a plugin declares, as a script imports it from the plugin's records entry
  * (`import { TaskDone } from "@niwa-labs/tasks/records"`): a wait or a read that names it gives the
@@ -306,21 +324,34 @@ export interface ScriptApi {
    * position an earlier wait or read answered — or after the wait began: its data and its position.
    * Without a `timeout` it waits for ever; the wait survives a restart of the host.
    */
-  wait<R extends ScriptRecordRef<any>>(
-    type: R,
-    opts?: { filter?: ScriptFilter<ScriptRecordData<R>>; from?: number; label?: string; timeout?: undefined },
-  ): Promise<ScriptWaited<ScriptRecordData<R>>>;
-  /** The same, or `{ timedOut: true }` at the end of the timeout: options that may hold a `timeout` give both. */
-  wait<R extends ScriptRecordRef<any>>(
-    type: R,
-    opts: { filter?: ScriptFilter<ScriptRecordData<R>>; from?: number; label?: string; timeout?: Duration },
-  ): Promise<ScriptWaited<ScriptRecordData<R>> | TimedOut>;
-  /** The first record that answers a query of one referenced type, as a plugin's query builder gives it: after `from` (the option, else the query's). */
-  wait<R extends ScriptRecordRef<any>>(query: ScriptTypeQuery<R>, opts?: { from?: number; label?: string; timeout?: undefined }): Promise<ScriptWaited<ScriptRecordData<R>>>;
-  wait<R extends ScriptRecordRef<any>>(query: ScriptTypeQuery<R>, opts: { from?: number; label?: string; timeout?: Duration }): Promise<ScriptWaited<ScriptRecordData<R>> | TimedOut>;
-  /** A type named as text: the data is of any shape. */
-  wait(type: string, opts?: { filter?: Record<string, unknown>; from?: number; label?: string; timeout?: undefined }): Promise<ScriptWaited>;
-  wait(type: string, opts: { filter?: Record<string, unknown>; from?: number; label?: string; timeout?: Duration }): Promise<ScriptWaited | TimedOut>;
+  wait: {
+    <R extends ScriptRecordRef<any>>(
+      type: R,
+      opts?: { filter?: ScriptFilter<ScriptRecordData<R>>; from?: number; label?: string; timeout?: undefined },
+    ): Promise<ScriptWaited<ScriptRecordData<R>>>;
+    /** The same, or `{ timedOut: true }` at the end of the timeout: options that may hold a `timeout` give both. */
+    <R extends ScriptRecordRef<any>>(
+      type: R,
+      opts: { filter?: ScriptFilter<ScriptRecordData<R>>; from?: number; label?: string; timeout?: Duration },
+    ): Promise<ScriptWaited<ScriptRecordData<R>> | TimedOut>;
+    /** The first record that answers a query of one referenced type, as a plugin's query builder gives it: after `from` (the option, else the query's). */
+    <R extends ScriptRecordRef<any>>(query: ScriptTypeQuery<R>, opts?: { from?: number; label?: string; timeout?: undefined }): Promise<ScriptWaited<ScriptRecordData<R>>>;
+    <R extends ScriptRecordRef<any>>(query: ScriptTypeQuery<R>, opts: { from?: number; label?: string; timeout?: Duration }): Promise<ScriptWaited<ScriptRecordData<R>> | TimedOut>;
+    /** A type named as text: the data is of any shape. */
+    (type: string, opts?: { filter?: Record<string, unknown>; from?: number; label?: string; timeout?: undefined }): Promise<ScriptWaited>;
+    (type: string, opts: { filter?: Record<string, unknown>; from?: number; label?: string; timeout?: Duration }): Promise<ScriptWaited | TimedOut>;
+    /**
+     * Multi-channel durable wait: wake on the first source to settle (timer, event, message, request, child run, or session turn).
+     * Stores grouped rows in `workflow_waits`, cancels sibling waits atomically on first settlement, and caches the winner under `key`.
+     */
+    any(key: string, sources: readonly WaitAnySource[], opts?: CallOptions): Promise<WaitAnyResult>;
+  };
+  /**
+   * Reset a long-running workflow loop cleanly: settle this run as `"continued"` and start a fresh
+   * successor run with compact `nextInput` (for example carrying an event cursor), an empty step
+   * cache, and inherited grants and parent linkage.
+   */
+  continueAsNew(nextInput: unknown, opts?: { label?: string }): Promise<never>;
   /** Sleep. The wake-up moment is recorded on the first pass: a replay does not sleep from the start. */
   sleep(duration: Duration, opts?: CallOptions): Promise<void>;
   /**

@@ -152,6 +152,41 @@ export const ScriptRequest = z.discriminatedUnion("op", [
     timeoutMs: z.number().optional(),
   }),
   z.object({ op: z.literal("sleep"), ms: z.number() }),
+  /** `wait.any()`: multi-channel durable wait across timers, events, messages, requests, child runs, and session turns. */
+  z.object({
+    op: z.literal("wait-any"),
+    sources: z
+      .array(
+        z.discriminatedUnion("kind", [
+          z.object({ kind: z.literal("timer"), afterMs: z.number().nonnegative().optional(), at: z.number().int().optional(), tag: z.string().optional() }),
+          z.object({
+            kind: z.literal("event"),
+            type: z.string().min(1),
+            version: z.number().int().positive().optional(),
+            filter: z.record(z.string(), z.unknown()).optional(),
+            after: z.number().int().nonnegative().optional(),
+            tag: z.string().optional(),
+          }),
+          z.object({
+            kind: z.literal("message"),
+            direction: z.enum(["received", "sent", "any"]).optional(),
+            filter: z.record(z.string(), z.unknown()).optional(),
+            after: z.number().int().nonnegative().optional(),
+            tag: z.string().optional(),
+          }),
+          z.object({ kind: z.literal("request"), id: z.string().min(1), tag: z.string().optional() }),
+          z.object({ kind: z.literal("child"), run: z.string().min(1), tag: z.string().optional() }),
+          z.object({
+            kind: z.literal("turn"),
+            session: z.string().min(1),
+            operation: z.string().min(1),
+            turn: z.number().int().positive().optional(),
+            tag: z.string().optional(),
+          }),
+        ]),
+      )
+      .min(1),
+  }),
   z.object({
     op: z.literal("ask"),
     question: QuestionSchema,

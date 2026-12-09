@@ -87,6 +87,8 @@ type NiwaSessionBox = false | { allow: NiwaBoxItem[] } | { only: NiwaBoxItem[] }
 type NiwaAskSessionOptions = NiwaSessionOptions & { effects?: never };
 declare function session(options: NiwaSessionOptions): Pick<NiwaSession, "ask" | "send" | "end"> & PromiseLike<NiwaSession>;
 declare function agent(name: "agent.tell" extends keyof NiwaActions ? string : never): { tell(text: string, options?: NiwaCallOptions): Promise<{ message: string }> };
+/** Reset a long-running loop cleanly: settle this run as continued and start a fresh successor with nextInput and empty step cache. */
+declare function continueAsNew(nextInput: unknown, opts?: { label?: string }): Promise<never>;
 /** Sleep; a replay does not sleep from the start. */
 declare function sleep(duration: NiwaDuration, opts?: NiwaCallOptions): Promise<void>;
 type NiwaAskOption = string | { id: string; label?: string; description?: string };
@@ -408,6 +410,26 @@ type NiwaTypeQuery<R> = { readonly types: readonly [R]; readonly filter?: NiwaFi
 declare function wait<R extends NiwaRecordRef<any>>(query: NiwaTypeQuery<R>, opts?: { from?: number; label?: string; timeout?: undefined }): Promise<{ data: NiwaDataOf<R>; at: number }>;
 /** The same, or { timedOut: true } at the end of the timeout. */
 declare function wait<R extends NiwaRecordRef<any>>(query: NiwaTypeQuery<R>, opts: { from?: number; label?: string; timeout?: NiwaDuration }): Promise<{ data: NiwaDataOf<R>; at: number } | { timedOut: true }>;
+/** One channel source for wait.any(key, sources, opts?). */
+type NiwaWaitAnySource =
+  | { readonly kind: "timer"; readonly after?: NiwaDuration; readonly at?: number; readonly tag?: string }
+  | { readonly kind: "event"; readonly type: string | NiwaRecordRef<any>; readonly filter?: Record<string, unknown>; readonly after?: number; readonly tag?: string }
+  | { readonly kind: "message"; readonly filter?: Record<string, unknown>; readonly after?: number; readonly direction?: "received" | "sent" | "any"; readonly tag?: string }
+  | { readonly kind: "request"; readonly id: string; readonly tag?: string }
+  | { readonly kind: "child"; readonly run: string; readonly tag?: string }
+  | { readonly kind: "turn"; readonly turn: NiwaTurn<any> | { readonly session: string; readonly operation: string; readonly turn?: number }; readonly tag?: string };
+/** Winner returned by wait.any(key, sources, opts?). */
+interface NiwaWaitAnyResult {
+  readonly kind: "timer" | "event" | "message" | "request" | "child" | "turn";
+  readonly index: number;
+  readonly tag?: string;
+  readonly seq?: number;
+  readonly data: unknown;
+}
+declare namespace wait {
+  /** Multi-channel durable wait: wake on the first source to settle (timer, event, message, request, child, or turn). */
+  function any(key: string, sources: readonly NiwaWaitAnySource[], opts?: NiwaCallOptions): Promise<NiwaWaitAnyResult>;
+}
 /** A record as the journal keeps it. */
 type NiwaStoredRecord<T extends string, D> = { id: string; seq: number; stream: string; type: T; schema: number; data: D; cause: string | null; root: string; at: number; actor: { kind: string } };
 /** Where a read of the journal starts, what stream it reads, and how much. */

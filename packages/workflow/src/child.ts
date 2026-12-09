@@ -570,7 +570,7 @@ function waitOf(first: unknown, opts: WaitOptions): { named: { name: string; ver
   return { named: typeNamed(query.types[0], "wait(query)"), ...(filter === undefined ? {} : { filter }), ...(from === undefined ? {} : { from }) };
 }
 
-globals.wait = (type: unknown, opts: WaitOptions = {}): Promise<unknown> => {
+const waitSingle = (type: unknown, opts: WaitOptions = {}): Promise<unknown> => {
   let wanted: ReturnType<typeof waitOf>;
   try {
     wanted = waitOf(type, opts);
@@ -588,6 +588,125 @@ globals.wait = (type: unknown, opts: WaitOptions = {}): Promise<unknown> => {
     },
     opts.label,
   );
+};
+
+async function waitAny(key: string, sources: readonly unknown[], opts: CallOptions = {}): Promise<unknown> {
+  if (typeof key !== "string" || key.trim() === "") {
+    throw new TypeError("wait.any(key, sources): key must be a non-empty string");
+  }
+  if (!Array.isArray(sources) || sources.length === 0) {
+    throw new TypeError("wait.any(key, sources): give at least one source");
+  }
+  const encoded: Extract<ScriptRequest, { op: "wait-any" }>["sources"] = [];
+  const turnSchemaByIndex = new Map<number, z.ZodType>();
+  for (let i = 0; i < sources.length; i += 1) {
+    const raw = sources[i];
+    if (raw === null || typeof raw !== "object" || typeof (raw as { kind?: unknown }).kind !== "string") {
+      throw new TypeError(`wait.any("${key}"): source[${String(i)}] must be an object with a kind`);
+    }
+    const src = raw as Record<string, unknown>;
+    const tag = typeof src.tag === "string" && src.tag.length > 0 ? { tag: src.tag } : {};
+    switch (src.kind) {
+      case "timer": {
+        const afterMs = src.after === undefined ? undefined : durationMs(src.after as Duration);
+        const at = typeof src.at === "number" ? Math.round(src.at) : undefined;
+        if (afterMs === undefined && at === undefined) {
+          throw new TypeError(`wait.any("${key}"): timer source[${String(i)}] requires \`after\` or \`at\``);
+        }
+        encoded.push({ kind: "timer", ...(afterMs === undefined ? {} : { afterMs }), ...(at === undefined ? {} : { at }), ...tag });
+        break;
+      }
+      case "event": {
+        const named = typeNamed(src.type, `wait.any("${key}")`);
+        encoded.push({
+          kind: "event",
+          type: named.name,
+          ...(named.version === undefined ? {} : { version: named.version }),
+          ...(src.filter === undefined ? {} : { filter: src.filter as Record<string, unknown> }),
+          ...(typeof src.after === "number" ? { after: src.after } : {}),
+          ...tag,
+        });
+        break;
+      }
+      case "message": {
+        const direction = src.direction === "received" || src.direction === "sent" || src.direction === "any" ? src.direction : undefined;
+        encoded.push({
+          kind: "message",
+          ...(direction === undefined ? {} : { direction }),
+          ...(src.filter === undefined ? {} : { filter: src.filter as Record<string, unknown> }),
+          ...(typeof src.after === "number" ? { after: src.after } : {}),
+          ...tag,
+        });
+        break;
+      }
+      case "request": {
+        if (typeof src.id !== "string" || src.id.length === 0) {
+          throw new TypeError(`wait.any("${key}"): request source[${String(i)}] requires a non-empty id`);
+        }
+        encoded.push({ kind: "request", id: src.id, ...tag });
+        break;
+      }
+      case "child": {
+        if (typeof src.run !== "string" || src.run.length === 0) {
+          throw new TypeError(`wait.any("${key}"): child source[${String(i)}] requires a non-empty run id`);
+        }
+        encoded.push({ kind: "child", run: src.run, ...tag });
+        break;
+      }
+      case "turn": {
+        const handle = src.turn as { session?: unknown; operation?: unknown; turn?: unknown } | undefined;
+        if (handle === null || typeof handle !== "object" || typeof handle.session !== "string" || typeof handle.operation !== "string") {
+          throw new TypeError(`wait.any("${key}"): turn source[${String(i)}] requires a turn handle with session and operation`);
+        }
+        const schema = turnSchemas.get(handle);
+        if (schema !== undefined) turnSchemaByIndex.set(i, schema);
+        encoded.push({
+          kind: "turn",
+          session: handle.session,
+          operation: handle.operation,
+          ...(typeof handle.turn === "number" ? { turn: handle.turn } : {}),
+          ...tag,
+        });
+        break;
+      }
+      default:
+        throw new TypeError(`wait.any("${key}"): unknown source kind "${String(src.kind)}"`);
+    }
+  }
+  const settled = (await request({ op: "wait-any", sources: encoded }, opts.label ?? key)) as {
+    kind: string;
+    index: number;
+    tag?: string;
+    seq?: number;
+    data: unknown;
+  };
+  if (settled.kind === "turn") {
+    const schema = turnSchemaByIndex.get(settled.index);
+    const turnData = settled.data as { status?: unknown; value?: unknown } | null;
+    if (schema !== undefined && turnData !== null && typeof turnData === "object" && turnData.status === "completed") {
+      const parsed = await schema.safeParseAsync(turnData.value);
+      return {
+        ...settled,
+        data: parsed.success ? { ...turnData, value: parsed.data } : { status: "invalid-answer" },
+      };
+    }
+  }
+  return settled;
+}
+
+globals.wait = Object.assign(waitSingle, { any: waitAny });
+
+globals.continueAsNew = async (nextInput: unknown, opts?: { label?: string }): Promise<never> => {
+  await closeStreams(rootStreams);
+  say(
+    {
+      kind: "continue-as-new",
+      nextInput: nextInput ?? null,
+      ...(opts?.label === undefined ? {} : { label: opts.label }),
+    },
+    () => exitWith(0),
+  );
+  return new Promise<never>(() => undefined);
 };
 
 globals.sleep = (duration: Duration, opts: CallOptions = {}): Promise<unknown> =>
@@ -1495,10 +1614,11 @@ if (mode === "describe") {
   const unavailable = (name: string): (() => never) => () => {
     throw new Error(`${name} is not available while the module is read for its schemas: call it inside the function of the script`);
   };
-  for (const name of ["agent", "session", "call", "wait", "sleep", "emit", "now", "random", "scope", "parallel", "stream", "race", "moveOnAfter", "failAfter", "pipeline", "phase", "log"]) {
+  for (const name of ["agent", "session", "call", "sleep", "continueAsNew", "emit", "now", "random", "scope", "parallel", "stream", "race", "moveOnAfter", "failAfter", "pipeline", "phase", "log"]) {
     globals[name] = unavailable(name);
   }
   const stub = (name: string): unknown => new Proxy(unavailable(name), { get: (_target, key) => (typeof key === "symbol" || key === "then" ? undefined : stub(`${name}.${key}`)) });
+  globals.wait = stub("wait");
   globals.niwa = stub("niwa");
   globals.ask = stub("ask");
   globals.read = stub("read");

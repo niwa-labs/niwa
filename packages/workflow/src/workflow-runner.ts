@@ -73,7 +73,7 @@ import { scriptOn } from "@niwa-labs/script";
 import { z } from "zod";
 
 import { valueOf } from "./ask.ts";
-import { AskCancelled, AskExpired, SLEEP_NAME, WAIT_NAME, ofVersions, pausesRun, visibleOf } from "./bridge.ts";
+import { AskCancelled, AskExpired, SLEEP_NAME, WAIT_ANY_NAME, WAIT_NAME, ofVersions, pausesRun, visibleOf } from "./bridge.ts";
 import type { ScopeOpenAnswer } from "./bridge.ts";
 import { WorkflowDb } from "./db.ts";
 import type { DescribeResult, Described } from "./describe.ts";
@@ -102,7 +102,7 @@ import {
   StepStarted,
   StepsStopped,
 } from "./records.ts";
-import type { Issue, JsonSchemaValue, RunOutcome, StepOutcome, StepResource, StepWaitSpec, WorkflowId, WorkflowVersion } from "./records.ts";
+import type { Issue, JsonSchemaValue, RunOutcome, StepOutcome, StepResource, StepWaitSpec, WaitAnySourceSpec, WorkflowId, WorkflowVersion } from "./records.ts";
 import { ReplaySettleOrder } from "./replay-order.ts";
 import { decide } from "./revise.ts";
 import type { CurrentCall, RecordedCall, RevisionReport } from "./revise.ts";
@@ -146,6 +146,11 @@ export interface WorkflowRunnerDeps {
     callerRun: RunId;
     stepKey: string;
     operationId: OperationId;
+  }) => Promise<RunId>;
+  readonly continueAsNewRun: (args: {
+    oldRun: RunId;
+    nextInput: unknown;
+    label?: string;
   }) => Promise<RunId>;
   readonly cancelTree: (run: RunId) => Promise<void>;
   readonly watchDeadline: (run: string) => void;
@@ -199,6 +204,43 @@ interface TurnsWaitEntry {
   readonly attempt: number;
   readonly handles: ReadonlyArray<{ session: string; ref: string; operation: string; turn?: number }>;
   readonly until: "first" | "all";
+}
+
+interface WaitAnyGroupEntry {
+  readonly run: RunId;
+  readonly key: string;
+  readonly attempt: number;
+  readonly groupId: string;
+  readonly sources: readonly WaitAnySourceSpec[];
+  settled: boolean;
+  readonly cleanups: Array<() => void>;
+}
+
+interface WaitAnyRecordListener {
+  readonly group: WaitAnyGroupEntry;
+  readonly index: number;
+  readonly source: Extract<WaitAnySourceSpec, { kind: "event" | "message" }>;
+}
+
+interface WaitAnyRequestListener {
+  readonly group: WaitAnyGroupEntry;
+  readonly index: number;
+  readonly source: Extract<WaitAnySourceSpec, { kind: "request" }>;
+}
+
+interface WaitAnyChildListener {
+  readonly group: WaitAnyGroupEntry;
+  readonly index: number;
+  childRun: RunId;
+  readonly source: Extract<WaitAnySourceSpec, { kind: "child" }>;
+}
+
+interface WaitAnyTurnListener {
+  readonly group: WaitAnyGroupEntry;
+  readonly index: number;
+  readonly sessionRef: string;
+  readonly operation: string;
+  readonly source: Extract<WaitAnySourceSpec, { kind: "turn" }>;
 }
 
 interface AmendSession {
@@ -360,6 +402,16 @@ export class WorkflowRunner {
   private readonly turnWaiters = new Map<string, Set<TurnWaitEntry>>();
   /** Indexed group session-turn waits: `${sessionRef}\0${operation}` -> Set<TurnsWaitEntry>. */
   private readonly turnsWaiters = new Map<string, Set<TurnsWaitEntry>>();
+  /** Active multi-channel `wait.any` groups keyed by `${run}\0${key}`. */
+  private readonly waitAnyGroups = new Map<string, WaitAnyGroupEntry>();
+  /** Indexed `wait.any` event/message listeners keyed by record type name. */
+  private readonly anyRecordWaiters = new Map<string, Set<WaitAnyRecordListener>>();
+  /** Indexed `wait.any` request listeners keyed by requestId. */
+  private readonly anyRequestWaiters = new Map<string, Set<WaitAnyRequestListener>>();
+  /** Indexed `wait.any` child-run listeners keyed by childRun. */
+  private readonly anyChildWaiters = new Map<string, Set<WaitAnyChildListener>>();
+  /** Indexed `wait.any` session-turn listeners keyed by `${sessionRef}\0${operation}`. */
+  private readonly anyTurnWaiters = new Map<string, Set<WaitAnyTurnListener>>();
   /** Active Amend sessions keyed by `newRun`. */
   private readonly amends = new Map<string, AmendSession>();
   /** Runs whose terminal cleanup has already been triggered. */
@@ -591,6 +643,14 @@ export class WorkflowRunner {
       this.childRunWaiters.clear();
       this.turnWaiters.clear();
       this.turnsWaiters.clear();
+      for (const group of this.waitAnyGroups.values()) {
+        for (const fn of group.cleanups) fn();
+      }
+      this.waitAnyGroups.clear();
+      this.anyRecordWaiters.clear();
+      this.anyRequestWaiters.clear();
+      this.anyChildWaiters.clear();
+      this.anyTurnWaiters.clear();
       this.pendingWakes.clear();
       this.ctx = undefined;
     };
@@ -705,6 +765,33 @@ export class WorkflowRunner {
         this.registerTurnsWait({ run, key, attempt, handles, until: wait.until }, wait.wakeAt);
         return false;
       }
+      case "any": {
+        const immediate = this.evaluateWaitAnyImmediate(wait.sources);
+        if (immediate !== undefined) {
+          queueMicrotask(
+            () =>
+              void this.settleWait(
+                run,
+                key,
+                attempt,
+                outcomeToRecord(immediate.result, this.deps.api.artifacts),
+                undefined,
+                immediate.mutated,
+              ),
+          );
+          return true;
+        }
+        this.registerWaitAnyGroup({
+          run,
+          key,
+          attempt,
+          groupId: wait.groupId,
+          sources: wait.sources,
+          settled: false,
+          cleanups: [],
+        });
+        return false;
+      }
     }
   }
 
@@ -772,6 +859,37 @@ export class WorkflowRunner {
         }
       }
 
+      // 1b. Check indexed `wait.any` event/message listeners.
+      const anyByType = this.anyRecordWaiters.get(row.type);
+      if (anyByType !== undefined && anyByType.size > 0) {
+        const knownType = this.deps.recordType(row.type);
+        const versionOk = knownType === undefined || row.schema === knownType.version;
+        if (versionOk) {
+          for (const listener of [...anyByType]) {
+            if (listener.group.settled) continue;
+            if (row.seq <= listener.source.since) continue;
+            if (!holds(row.data, listener.source.filter)) continue;
+            listener.group.settled = true;
+            this.unregisterWaitAnyGroup(listener.group.run, listener.group.key);
+            const winner = {
+              kind: listener.source.kind,
+              index: listener.index,
+              ...(listener.source.tag === undefined ? {} : { tag: listener.source.tag }),
+              seq: row.seq,
+              data: row.data,
+            };
+            reactions.push(() => {
+              void this.settleWait(
+                listener.group.run,
+                listener.group.key,
+                listener.group.attempt,
+                outcomeToRecord(winner, this.deps.api.artifacts),
+              );
+            });
+          }
+        }
+      }
+
       // 2. React to workflow, request, and session lifecycle records.
       switch (row.type) {
         case RunRequested.name: {
@@ -826,6 +944,26 @@ export class WorkflowRunner {
                 reactions.push(() => void this.settleChildRunWait(entry.run, entry.key, entry.attempt, data.run));
               }
             }
+            const anyChild = this.anyChildWaiters.get(data.run);
+            if (anyChild !== undefined && anyChild.size > 0) {
+              for (const listener of [...anyChild]) {
+                if (listener.group.settled) continue;
+                const built = this.buildWaitAnyChildResult(listener.source, listener.index, data.run);
+                if (built === undefined) continue;
+                listener.group.settled = true;
+                this.unregisterWaitAnyGroup(listener.group.run, listener.group.key);
+                reactions.push(() => {
+                  void this.settleWait(
+                    listener.group.run,
+                    listener.group.key,
+                    listener.group.attempt,
+                    outcomeToRecord(built.result, this.deps.api.artifacts),
+                    undefined,
+                    built.mutated,
+                  );
+                });
+              }
+            }
             const reason =
               data.outcome.status === "cancelled"
                 ? `the run ${data.run} that started it was cancelled`
@@ -843,6 +981,26 @@ export class WorkflowRunner {
               reactions.push(() => void this.settleChildRunWait(entry.run, entry.key, entry.attempt, data.run));
             }
           }
+          const anyChild = this.anyChildWaiters.get(data.run);
+          if (anyChild !== undefined && anyChild.size > 0) {
+            for (const listener of [...anyChild]) {
+              if (listener.group.settled) continue;
+              const built = this.buildWaitAnyChildResult(listener.source, listener.index, data.run);
+              if (built === undefined) continue;
+              listener.group.settled = true;
+              this.unregisterWaitAnyGroup(listener.group.run, listener.group.key);
+              reactions.push(() => {
+                void this.settleWait(
+                  listener.group.run,
+                  listener.group.key,
+                  listener.group.attempt,
+                  outcomeToRecord(built.result, this.deps.api.artifacts),
+                  undefined,
+                  built.mutated,
+                );
+              });
+            }
+          }
           break;
         }
         case RequestAnswered.name:
@@ -855,6 +1013,24 @@ export class WorkflowRunner {
               this.requestWaiters.delete(id);
               for (const entry of waiters) {
                 reactions.push(() => void this.settleRequestWait(entry.run, entry.key, entry.attempt, id));
+              }
+            }
+            const anyReq = this.anyRequestWaiters.get(id);
+            if (anyReq !== undefined && anyReq.size > 0) {
+              for (const listener of [...anyReq]) {
+                if (listener.group.settled) continue;
+                const built = this.buildWaitAnyRequestResult(listener.source, listener.index);
+                if (built === undefined) continue;
+                listener.group.settled = true;
+                this.unregisterWaitAnyGroup(listener.group.run, listener.group.key);
+                reactions.push(() => {
+                  void this.settleWait(
+                    listener.group.run,
+                    listener.group.key,
+                    listener.group.attempt,
+                    outcomeToRecord(built.result, this.deps.api.artifacts),
+                  );
+                });
               }
             }
           }
@@ -882,6 +1058,26 @@ export class WorkflowRunner {
                   this.clearTimer(this.slotKey(entry.run, entry.key));
                   reactions.push(() => void this.settleWait(entry.run, entry.key, entry.attempt, outcomeToRecord(evaluated, this.deps.api.artifacts)));
                 }
+              }
+            }
+            const anyTurn = this.anyTurnWaiters.get(tKey);
+            if (anyTurn !== undefined && anyTurn.size > 0) {
+              for (const listener of [...anyTurn]) {
+                if (listener.group.settled) continue;
+                const built = this.buildWaitAnyTurnResult(listener.source, listener.index);
+                if (built === undefined) continue;
+                listener.group.settled = true;
+                this.unregisterWaitAnyGroup(listener.group.run, listener.group.key);
+                reactions.push(() => {
+                  void this.settleWait(
+                    listener.group.run,
+                    listener.group.key,
+                    listener.group.attempt,
+                    outcomeToRecord(built.result, this.deps.api.artifacts),
+                    undefined,
+                    built.mutated,
+                  );
+                });
               }
             }
           }
@@ -946,16 +1142,30 @@ export class WorkflowRunner {
 
   private retargetChildRunWaiters(oldChild: RunId, newChild: RunId): void {
     const waiters = this.childRunWaiters.get(oldChild);
-    if (waiters === undefined || waiters.size === 0) return;
-    this.childRunWaiters.delete(oldChild);
-    let targetSet = this.childRunWaiters.get(newChild);
-    if (targetSet === undefined) {
-      targetSet = new Set();
-      this.childRunWaiters.set(newChild, targetSet);
+    if (waiters !== undefined && waiters.size > 0) {
+      this.childRunWaiters.delete(oldChild);
+      let targetSet = this.childRunWaiters.get(newChild);
+      if (targetSet === undefined) {
+        targetSet = new Set();
+        this.childRunWaiters.set(newChild, targetSet);
+      }
+      for (const entry of waiters) {
+        entry.childRun = newChild;
+        targetSet.add(entry);
+      }
     }
-    for (const entry of waiters) {
-      entry.childRun = newChild;
-      targetSet.add(entry);
+    const anyWaiters = this.anyChildWaiters.get(oldChild);
+    if (anyWaiters !== undefined && anyWaiters.size > 0) {
+      this.anyChildWaiters.delete(oldChild);
+      let targetAny = this.anyChildWaiters.get(newChild);
+      if (targetAny === undefined) {
+        targetAny = new Set();
+        this.anyChildWaiters.set(newChild, targetAny);
+      }
+      for (const listener of anyWaiters) {
+        listener.childRun = newChild;
+        targetAny.add(listener);
+      }
     }
   }
 
@@ -1072,6 +1282,339 @@ export class WorkflowRunner {
       return candidate;
     }
     return undefined;
+  }
+
+  private messageRecordTypes(direction: "received" | "sent" | "any" | undefined): readonly string[] {
+    if (direction === "received") return ["message.received"];
+    if (direction === "sent") return ["message.sent"];
+    return ["message.received", "message.sent"];
+  }
+
+  private findMatchingMessage(
+    direction: "received" | "sent" | "any" | undefined,
+    filter: Record<string, unknown> | undefined,
+    since: number,
+  ): StoredRecord | undefined {
+    const types = this.messageRecordTypes(direction);
+    for (const candidate of this.journal().query({
+      types: types.map((t) => recordTypeName(t)),
+      ...(filter === undefined ? {} : { filter }),
+      from: seq(since),
+    })) {
+      const knownType = this.deps.recordType(candidate.type);
+      if (knownType !== undefined && candidate.schema !== knownType.version) continue;
+      return candidate;
+    }
+    return undefined;
+  }
+
+  private buildWaitAnyRequestResult(
+    source: Extract<WaitAnySourceSpec, { kind: "request" }>,
+    index: number,
+  ): { result: { kind: "request"; index: number; tag?: string; data: unknown }; mutated?: boolean } | undefined {
+    const req = this.deps.store.request(source.requestId);
+    if (req === undefined || req.status === "open") return undefined;
+    return {
+      result: {
+        kind: "request",
+        index,
+        ...(source.tag === undefined ? {} : { tag: source.tag }),
+        data: {
+          id: req.id,
+          status: req.status,
+          ...(req.answer === undefined ? {} : { answer: req.answer }),
+        },
+      },
+    };
+  }
+
+  private buildWaitAnyChildResult(
+    source: Extract<WaitAnySourceSpec, { kind: "child" }>,
+    index: number,
+    targetRun?: RunId,
+  ): { result: { kind: "child"; index: number; tag?: string; data: unknown }; mutated?: boolean } | undefined {
+    const target = this.deps.store.followSuperseded(targetRun ?? source.childRun);
+    const child = this.deps.store.get(target);
+    if (child === undefined) return undefined;
+    if (child.finished !== undefined) {
+      if (child.finished.outcome.status === "superseded") return undefined;
+      const mutated = this.deps.db.isBranchMutated(target);
+      return {
+        result: {
+          kind: "child",
+          index,
+          ...(source.tag === undefined ? {} : { tag: source.tag }),
+          data: { run: target, outcome: child.finished.outcome },
+        },
+        mutated,
+      };
+    }
+    if (child.paused !== undefined) {
+      return {
+        result: {
+          kind: "child",
+          index,
+          ...(source.tag === undefined ? {} : { tag: source.tag }),
+          data: { run: target, status: "paused", reason: child.paused.reason },
+        },
+      };
+    }
+    return undefined;
+  }
+
+  private buildWaitAnyTurnResult(
+    source: Extract<WaitAnySourceSpec, { kind: "turn" }>,
+    index: number,
+  ): { result: { kind: "turn"; index: number; tag?: string; data: unknown }; mutated?: boolean } | undefined {
+    const ref = this.deps.store.sessionByRefOrId(source.session)?.ref ?? source.session;
+    const settled = this.deps.store.settledTurn(ref, source.operation);
+    if (settled === undefined) return undefined;
+    const mutated = this.isStepMutating({
+      action: sessionTurnWait.name,
+      effect: "write",
+      sessionRef: ref,
+      ...(source.turn === undefined ? {} : { turn: source.turn }),
+    });
+    return {
+      result: {
+        kind: "turn",
+        index,
+        ...(source.tag === undefined ? {} : { tag: source.tag }),
+        data: settled,
+      },
+      mutated,
+    };
+  }
+
+  private evaluateWaitAnyImmediate(
+    sources: readonly WaitAnySourceSpec[],
+  ): { result: { kind: WaitAnySourceSpec["kind"]; index: number; tag?: string; seq?: number; data: unknown }; mutated?: boolean } | undefined {
+    // 1. Prefer the earliest missed/already-present journal record (event or message) by seq.
+    let earliestRecord: {
+      seq: number;
+      result: { kind: "event" | "message"; index: number; tag?: string; seq: number; data: unknown };
+    } | undefined;
+    for (let i = 0; i < sources.length; i += 1) {
+      const source = sources[i];
+      if (source === undefined) continue;
+      if (source.kind === "event") {
+        const found = this.findMatchingRecord(source.type, source.filter, source.since);
+        if (found !== undefined && (earliestRecord === undefined || found.seq < earliestRecord.seq)) {
+          earliestRecord = {
+            seq: found.seq,
+            result: {
+              kind: "event",
+              index: i,
+              ...(source.tag === undefined ? {} : { tag: source.tag }),
+              seq: found.seq,
+              data: found.data,
+            },
+          };
+        }
+      } else if (source.kind === "message") {
+        const found = this.findMatchingMessage(source.direction, source.filter, source.since);
+        if (found !== undefined && (earliestRecord === undefined || found.seq < earliestRecord.seq)) {
+          earliestRecord = {
+            seq: found.seq,
+            result: {
+              kind: "message",
+              index: i,
+              ...(source.tag === undefined ? {} : { tag: source.tag }),
+              seq: found.seq,
+              data: found.data,
+            },
+          };
+        }
+      }
+    }
+    if (earliestRecord !== undefined) return { result: earliestRecord.result };
+
+    // 2. Check request, child, and turn sources already settled.
+    for (let i = 0; i < sources.length; i += 1) {
+      const source = sources[i];
+      if (source === undefined) continue;
+      if (source.kind === "request") {
+        const built = this.buildWaitAnyRequestResult(source, i);
+        if (built !== undefined) return built;
+      } else if (source.kind === "child") {
+        const built = this.buildWaitAnyChildResult(source, i);
+        if (built !== undefined) return built;
+      } else if (source.kind === "turn") {
+        const built = this.buildWaitAnyTurnResult(source, i);
+        if (built !== undefined) return built;
+      }
+    }
+
+    // 3. Check timer sources already due (earliest wakeAt first).
+    const now = this.clockNow();
+    let earliestTimer: { wakeAt: number; index: number; tag?: string } | undefined;
+    for (let i = 0; i < sources.length; i += 1) {
+      const source = sources[i];
+      if (source?.kind === "timer" && source.wakeAt <= now) {
+        if (earliestTimer === undefined || source.wakeAt < earliestTimer.wakeAt) {
+          earliestTimer = { wakeAt: source.wakeAt, index: i, ...(source.tag === undefined ? {} : { tag: source.tag }) };
+        }
+      }
+    }
+    if (earliestTimer !== undefined) {
+      return {
+        result: {
+          kind: "timer",
+          index: earliestTimer.index,
+          ...(earliestTimer.tag === undefined ? {} : { tag: earliestTimer.tag }),
+          data: { wakeAt: earliestTimer.wakeAt },
+        },
+      };
+    }
+
+    return undefined;
+  }
+
+  private registerWaitAnyGroup(group: WaitAnyGroupEntry): void {
+    const sKey = this.slotKey(group.run, group.key);
+    this.unregisterWaitAnyGroup(group.run, group.key);
+    this.waitAnyGroups.set(sKey, group);
+
+    for (let i = 0; i < group.sources.length; i += 1) {
+      const source = group.sources[i];
+      if (source === undefined) continue;
+      switch (source.kind) {
+        case "timer": {
+          const timerId = `${group.run}\0any\0${group.key}\0${String(i)}`;
+          this.armTimer(timerId, source.wakeAt, () => {
+            this.settleWaitAnyWinner(group, {
+              kind: "timer",
+              index: i,
+              ...(source.tag === undefined ? {} : { tag: source.tag }),
+              data: { wakeAt: source.wakeAt },
+            });
+          });
+          group.cleanups.push(() => this.clearTimer(timerId));
+          break;
+        }
+        case "event": {
+          const listener: WaitAnyRecordListener = { group, index: i, source };
+          let set = this.anyRecordWaiters.get(source.type);
+          if (set === undefined) {
+            set = new Set();
+            this.anyRecordWaiters.set(source.type, set);
+          }
+          set.add(listener);
+          group.cleanups.push(() => {
+            const cur = this.anyRecordWaiters.get(source.type);
+            if (cur !== undefined) {
+              cur.delete(listener);
+              if (cur.size === 0) this.anyRecordWaiters.delete(source.type);
+            }
+          });
+          break;
+        }
+        case "message": {
+          const listener: WaitAnyRecordListener = { group, index: i, source };
+          const types = this.messageRecordTypes(source.direction);
+          for (const type of types) {
+            let set = this.anyRecordWaiters.get(type);
+            if (set === undefined) {
+              set = new Set();
+              this.anyRecordWaiters.set(type, set);
+            }
+            set.add(listener);
+          }
+          group.cleanups.push(() => {
+            for (const type of types) {
+              const cur = this.anyRecordWaiters.get(type);
+              if (cur !== undefined) {
+                cur.delete(listener);
+                if (cur.size === 0) this.anyRecordWaiters.delete(type);
+              }
+            }
+          });
+          break;
+        }
+        case "request": {
+          const listener: WaitAnyRequestListener = { group, index: i, source };
+          let set = this.anyRequestWaiters.get(source.requestId);
+          if (set === undefined) {
+            set = new Set();
+            this.anyRequestWaiters.set(source.requestId, set);
+          }
+          set.add(listener);
+          group.cleanups.push(() => {
+            const cur = this.anyRequestWaiters.get(source.requestId);
+            if (cur !== undefined) {
+              cur.delete(listener);
+              if (cur.size === 0) this.anyRequestWaiters.delete(source.requestId);
+            }
+          });
+          break;
+        }
+        case "child": {
+          const target = this.deps.store.followSuperseded(source.childRun);
+          const listener: WaitAnyChildListener = { group, index: i, childRun: target, source };
+          let set = this.anyChildWaiters.get(target);
+          if (set === undefined) {
+            set = new Set();
+            this.anyChildWaiters.set(target, set);
+          }
+          set.add(listener);
+          group.cleanups.push(() => {
+            const cur = this.anyChildWaiters.get(listener.childRun);
+            if (cur !== undefined) {
+              cur.delete(listener);
+              if (cur.size === 0) this.anyChildWaiters.delete(listener.childRun);
+            }
+          });
+          break;
+        }
+        case "turn": {
+          const ref = this.deps.store.sessionByRefOrId(source.session)?.ref ?? source.session;
+          const tKey = this.turnIndexKey(ref, source.operation);
+          const listener: WaitAnyTurnListener = { group, index: i, sessionRef: ref, operation: source.operation, source };
+          let set = this.anyTurnWaiters.get(tKey);
+          if (set === undefined) {
+            set = new Set();
+            this.anyTurnWaiters.set(tKey, set);
+          }
+          set.add(listener);
+          group.cleanups.push(() => {
+            const cur = this.anyTurnWaiters.get(tKey);
+            if (cur !== undefined) {
+              cur.delete(listener);
+              if (cur.size === 0) this.anyTurnWaiters.delete(tKey);
+            }
+          });
+          break;
+        }
+      }
+    }
+  }
+
+  private unregisterWaitAnyGroup(run: string, key: string): void {
+    const sKey = this.slotKey(run, key);
+    const group = this.waitAnyGroups.get(sKey);
+    if (group === undefined) return;
+    this.waitAnyGroups.delete(sKey);
+    group.settled = true;
+    for (const cleanup of group.cleanups) cleanup();
+    group.cleanups.length = 0;
+  }
+
+  private settleWaitAnyWinner(
+    group: WaitAnyGroupEntry,
+    result: { kind: WaitAnySourceSpec["kind"]; index: number; tag?: string; seq?: number; data: unknown },
+    mutated?: boolean,
+  ): void {
+    if (group.settled) return;
+    group.settled = true;
+    this.unregisterWaitAnyGroup(group.run, group.key);
+    void this.settleWait(
+      group.run,
+      group.key,
+      group.attempt,
+      outcomeToRecord(result, this.deps.api.artifacts),
+      undefined,
+      mutated,
+    );
   }
 
   private async settleRequestWait(run: RunId, key: string, attempt: number, requestId: string): Promise<void> {
@@ -1467,6 +2010,7 @@ export class WorkflowRunner {
       }
       if (set.size === 0) this.turnsWaiters.delete(tKey);
     }
+    this.unregisterWaitAnyGroup(run, key);
   }
 
   /** Answer a paused run (`workflow.resume({ run, choice })`). */
@@ -1732,6 +2276,7 @@ export class WorkflowRunner {
         ...(state.requested.box === true ? { box: true } : {}),
         ...(phases === undefined ? {} : { phases }),
         ...(state.requested.resumedFrom === undefined ? {} : { resumedFrom: state.requested.resumedFrom }),
+        ...(state.requested.continuedFrom === undefined ? {} : { continuedFrom: state.requested.continuedFrom }),
         ...(state.requested.workflow === undefined ? {} : { workflow: state.requested.workflow }),
         ...(state.requested.version === undefined ? {} : { version: state.requested.version }),
         ...(state.requested.installation === undefined ? {} : { installation: state.requested.installation }),
@@ -2723,6 +3268,129 @@ export class WorkflowRunner {
           return waitPromise;
         }
 
+        case "wait-any": {
+          const needsRecordRead = request.sources.some((s) => s.kind === "event" || s.kind === "message");
+          for (const src of request.sources) {
+            if (src.kind === "event") referenced(src.type, src.version);
+          }
+          const asked = jsonOf({ sources: request.sources });
+          const cached = await resolveCachedOrAmend(req, { key, action: WAIT_ANY_NAME, input: asked });
+          if (cached.hit) return cached.promise;
+
+          if (!(await awaitManualBoundary(markWaiting))) return null;
+          if (needsRecordRead) {
+            try {
+              await authorizeStep(key, "call", RECORDS_READ, { read: true });
+            } catch (error) {
+              if (error instanceof DeniedError) {
+                lastDeniedStep = { key, attempt: cached.attempt };
+                throw pausesRun(error);
+              }
+              throw error;
+            }
+          }
+
+          const attempt = cached.attempt;
+          const operationId = stepOpId(run, key, attempt);
+          const hasRelativeTimer = request.sources.some((s) => s.kind === "timer" && s.at === undefined);
+          const baseNow = hasRelativeTimer
+            ? await clockStep(`${key}~now`, { after: req.after === true, recompute: cached.recompute })
+            : undefined;
+          const defaultSince = this.journal().last();
+
+          const resolvedSources: WaitAnySourceSpec[] = request.sources.map((src) => {
+            const tag = src.tag === undefined ? {} : { tag: src.tag };
+            switch (src.kind) {
+              case "timer": {
+                const wakeAt = src.at !== undefined ? src.at : endOf(baseNow ?? this.clockNow(), src.afterMs ?? 0);
+                return { kind: "timer", wakeAt, ...tag };
+              }
+              case "event":
+                return {
+                  kind: "event",
+                  type: src.type,
+                  ...(src.version === undefined ? {} : { version: src.version }),
+                  ...(src.filter === undefined ? {} : { filter: src.filter }),
+                  since: src.after ?? defaultSince,
+                  ...tag,
+                };
+              case "message":
+                return {
+                  kind: "message",
+                  ...(src.direction === undefined ? {} : { direction: src.direction }),
+                  ...(src.filter === undefined ? {} : { filter: src.filter }),
+                  since: src.after ?? defaultSince,
+                  ...tag,
+                };
+              case "request":
+                return { kind: "request", requestId: src.id, ...tag };
+              case "child":
+                return { kind: "child", childRun: RunId.parse(src.run), ...tag };
+              case "turn": {
+                const ref = this.deps.store.sessionByRefOrId(src.session)?.ref ?? src.session;
+                return {
+                  kind: "turn",
+                  session: ref,
+                  operation: src.operation,
+                  ...(src.turn === undefined ? {} : { turn: src.turn }),
+                  ...tag,
+                };
+              }
+            }
+          });
+
+          const groupId = `${run}:${key}:${String(attempt)}`;
+          const waitSpec: StepWaitSpec = { kind: "any", groupId, sources: resolvedSources };
+
+          await this.emitStepStarted({
+            run,
+            key,
+            attempt,
+            action: WAIT_ANY_NAME,
+            input: asked,
+            inputHash: stepInputHash(WAIT_ANY_NAME, asked),
+            operationId,
+            effect: "read",
+            recovery: "repeat",
+            ...(phase === undefined ? {} : { phase }),
+            ...(branch === undefined ? {} : { branch }),
+            wait: waitSpec,
+          });
+
+          const immediate = this.evaluateWaitAnyImmediate(resolvedSources);
+          if (immediate !== undefined) {
+            await this.emitStepSettled(
+              run,
+              key,
+              attempt,
+              outcomeToRecord(immediate.result, this.deps.api.artifacts),
+              undefined,
+              undefined,
+              immediate.mutated,
+            );
+            return immediate.result;
+          }
+
+          const waitPromise = registerWarmWait(key, markWaiting);
+          const group: WaitAnyGroupEntry = {
+            run,
+            key,
+            attempt,
+            groupId,
+            sources: resolvedSources,
+            settled: false,
+            cleanups: [],
+          };
+          this.registerWaitAnyGroup(group);
+
+          // Re-check once after registering in case a record/settlement arrived between StepStarted and register.
+          const raceWinner = this.evaluateWaitAnyImmediate(resolvedSources);
+          if (raceWinner !== undefined) {
+            this.settleWaitAnyWinner(group, raceWinner.result, raceWinner.mutated);
+          }
+          return waitPromise;
+        }
+
         case "ask": {
           const askedInput = jsonOf({ input: request.question });
           const cached = await resolveCachedOrAmend(req, { key, action: requestAsk.name, input: askedInput });
@@ -3207,6 +3875,28 @@ export class WorkflowRunner {
 
     const latestState = this.deps.store.get(run);
     if (ended.cancelled === true || latestState === undefined || latestState.finished !== undefined) {
+      await this.finalizeAmend(run, true);
+      return;
+    }
+
+    if (ended.continued !== undefined) {
+      if (latestState.manualPause !== undefined) {
+        await this.finalizeAmend(run, false);
+        return;
+      }
+      const nextIssues = this.deps.inputIssues(described?.input, records, ended.continued.nextInput);
+      if (nextIssues.length > 0) {
+        const reason = `continueAsNew: invalid nextInput (${nextIssues.map((i) => `${i.path === "" ? "input" : i.path}: ${i.message}`).join("; ")})`;
+        await this.emitPaused(run, reason, undefined, 0, ["cancel"]);
+        await this.finalizeAmend(run, false);
+        return;
+      }
+      const nextRun = await this.deps.continueAsNewRun({
+        oldRun: run,
+        nextInput: ended.continued.nextInput,
+        ...(ended.continued.label === undefined ? {} : { label: ended.continued.label }),
+      });
+      await this.closeRunResources(run, `continued as ${nextRun}`);
       await this.finalizeAmend(run, true);
       return;
     }

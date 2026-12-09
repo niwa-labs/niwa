@@ -53,6 +53,8 @@ export function waitingFor(journal: JournalReader, run: string, requests: readon
         const first = wait.handles[0];
         return first === undefined ? "session turn" : `session ${first.session}`;
       }
+      case "any":
+        return `wait.any ${labelOf(key)} (${wait.sources.map((s) => s.kind).join("|")})`;
     }
   }
 

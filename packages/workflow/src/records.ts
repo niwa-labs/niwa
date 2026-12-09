@@ -93,6 +93,8 @@ export const RunStarted = record(
     phases: WorkflowPhases.optional(),
     /** The earlier run this run superseded and imported state from, when born from an Amend / revision. */
     resumedFrom: RunId.optional(),
+    /** The earlier run that reset into this run via `continueAsNew`. */
+    continuedFrom: RunId.optional(),
     ...RunOrigin,
   }),
 );
@@ -246,10 +248,42 @@ export const RunRequested = record("workflow.run.requested", z.object({
   phases: WorkflowPhases.optional(),
   /** The earlier run this run superseded and imported state from, when born from an Amend / revision. */
   resumedFrom: RunId.optional(),
+  /** The earlier run that reset into this run via `continueAsNew`. */
+  continuedFrom: RunId.optional(),
   /** Run again the steps from this one on: a step key, a key prefix of a branch or scope, or the title of a phase. */
   from: z.string().min(1).optional(),
   ...RunOrigin,
 }), { providerOnly: "workflow" });
+
+/** One resolved source inside a multi-channel `wait.any` step. */
+export const WaitAnySourceSpec = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("timer"), wakeAt: z.number().int(), tag: z.string().optional() }),
+  z.object({
+    kind: z.literal("event"),
+    type: z.string().min(1),
+    version: z.number().int().positive().optional(),
+    filter: z.record(z.string(), z.unknown()).optional(),
+    since: z.number().int().nonnegative(),
+    tag: z.string().optional(),
+  }),
+  z.object({
+    kind: z.literal("message"),
+    direction: z.enum(["received", "sent", "any"]).optional(),
+    filter: z.record(z.string(), z.unknown()).optional(),
+    since: z.number().int().nonnegative(),
+    tag: z.string().optional(),
+  }),
+  z.object({ kind: z.literal("request"), requestId: z.string().min(1), tag: z.string().optional() }),
+  z.object({ kind: z.literal("child"), childRun: RunId, tag: z.string().optional() }),
+  z.object({
+    kind: z.literal("turn"),
+    session: z.string().min(1),
+    operation: z.string().min(1),
+    turn: z.number().int().positive().optional(),
+    tag: z.string().optional(),
+  }),
+]);
+export type WaitAnySourceSpec = z.infer<typeof WaitAnySourceSpec>;
 
 /** What a parked step is waiting for so the host can wake it without keeping a child process alive. */
 export const StepWaitSpec = z.discriminatedUnion("kind", [
@@ -279,6 +313,11 @@ export const StepWaitSpec = z.discriminatedUnion("kind", [
     })).min(1),
     until: z.enum(["first", "all"]),
     wakeAt: z.number().int().optional(),
+  }),
+  z.object({
+    kind: z.literal("any"),
+    groupId: z.string().min(1),
+    sources: z.array(WaitAnySourceSpec).min(1),
   }),
 ]);
 export type StepWaitSpec = z.infer<typeof StepWaitSpec>;

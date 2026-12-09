@@ -103,6 +103,8 @@ export interface RunnerResult {
   cancelled?: boolean;
   /** The child exited cleanly after hybrid parking while waiting on durable waits. */
   parked?: boolean;
+  /** The script requested a loop reset via `continueAsNew(nextInput, opts?)`. */
+  continued?: { nextInput: unknown; label?: string };
 }
 
 interface Running {
@@ -175,6 +177,7 @@ const Message = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("branched"), scope: z.string(), key: z.string() }),
   z.object({ kind: z.literal("log"), text: z.string() }),
   z.object({ kind: z.literal("done"), result: z.unknown() }),
+  z.object({ kind: z.literal("continue-as-new"), nextInput: z.unknown(), label: z.string().optional() }),
   z.object({ kind: z.literal("failed"), error: z.string(), name: z.string().optional() }),
 ]);
 
@@ -397,6 +400,12 @@ export async function runScript(
         return;
       case "done":
         ended = { ok: true, result: message.result };
+        return;
+      case "continue-as-new":
+        ended = {
+          ok: true,
+          continued: { nextInput: message.nextInput, ...(message.label === undefined ? {} : { label: message.label }) },
+        };
         return;
       case "failed":
         ended = { ok: false, error: message.error, ...(message.name === undefined ? {} : { errorName: message.name }) };
