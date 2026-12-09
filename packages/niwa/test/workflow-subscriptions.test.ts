@@ -209,9 +209,9 @@ test("uninstall ends it: nothing starts any more and the profile is empty", asyn
   expect(await profileRules(owner, gone.profile)).toEqual([]);
   await owner.call(stubFinish, { id: "a" });
   await expect(owner.call(workflowUninstall, { id: gone.id })).rejects.toThrow("no subscription");
-  // The installation's subscription ended with it: the record is not even admitted.
+  // The installation's subscription ended with it: no new run is requested.
   await Bun.sleep(300);
-  expect(ofType(await recordsOf(host), "niwa.invocation.admitted").filter((row) => String((row.data as { handler: string }).handler).includes("workflow.on:"))).toHaveLength(1);
+  expect(ofType(await recordsOf(host), "niwa.handler.failed")).toHaveLength(0);
   expect(await requested(host)).toBe(1);
 }, 30_000);
 
@@ -273,7 +273,7 @@ test("W3b: closing the installer stops the installation from starting runs; the 
   const installer = await holding(host, home, "doomed", ["workflow.install", "stub.create", "niwa.records.read"]);
   const owner = await ownerOf(home);
   const file = await scriptIn(home, "creating.js", creating);
-  await installer.call(workflowInstall, { file, description: "creating" });
+  const { id: subId } = await installer.call(workflowInstall, { file, description: "creating" });
   await owner.call(stubFinish, { id: "first" });
   await eventually(async () => (await waitingCount(host)) === 1, 20_000);
 
@@ -281,10 +281,13 @@ test("W3b: closing the installer stops the installation from starting runs; the 
   expect(await closedRuns(host)).toEqual([]);
 
   await owner.call(stubFinish, { id: "second" });
-  await eventually(
-    async () => ofType(await recordsOf(host), "niwa.invocation.admitted").filter((row) => String((row.data as { handler: string }).handler).includes("workflow.on:")).length === 2,
-    20_000,
-  );
+  const secondSeq = ofType(await recordsOf(host), "stub.finished").at(-1)?.seq ?? 0;
+  await eventually(() => {
+    const row = host.db.sqlite
+      .query<{ seq: number }, [string]>("SELECT seq FROM subscription_cursors WHERE id = ?")
+      .get(`workflow/workflow.on:${subId}`);
+    return (row?.seq ?? 0) >= secondSeq;
+  }, 20_000);
   expect(await requested(host)).toBe(1);
 
   await owner.call(stubFinish, { id: "release" });
@@ -292,7 +295,7 @@ test("W3b: closing the installer stops the installation from starting runs; the 
   expect((await finished(host))[0]?.data).toMatchObject({ outcome: { result: { id: "t-x" } } });
 }, 30_000);
 
-test("a script that is not the bytes that were installed starts nothing and pauses for the owner", async () => {
+test("a script that is not the bytes that were installed starts nothing and records a handler failure", async () => {
   const { host, home } = await served();
   const owner = await ownerOf(home);
   const file = await scriptIn(home, "pinned.js", [`export default workflow({ ${onId("a")} uses: [], output: z.number() }, async () => { return 1; });`]);
@@ -300,9 +303,14 @@ test("a script that is not the bytes that were installed starts nothing and paus
   await writeFile(file, `export default workflow({ ${onId("a")} uses: [], output: z.number() }, async () => { return 2; });\n`);
   await owner.call(stubFinish, { id: "a" });
   await eventually(
-    async () => ofType(await recordsOf(host), "niwa.invocation.state").some((row) => (row.data as { state: string }).state === "paused"),
+    async () =>
+      ofType(await recordsOf(host), "niwa.handler.failed").some(
+        (row) =>
+          String((row.data as { handler?: string }).handler).includes("workflow.on:") &&
+          String((row.data as { error?: string }).error).includes("install it again"),
+      ),
     20_000,
-    "the changed script should pause the handler",
+    "the changed script should fail the handler",
   );
   expect(await requested(host)).toBe(0);
   expect(await runGrants(host)).toHaveLength(0);

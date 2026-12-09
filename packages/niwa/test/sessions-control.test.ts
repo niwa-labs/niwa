@@ -226,13 +226,13 @@ const SESSION_ASK: ActionName = actionName("session.ask");
 function asker(session: string): Plugin {
   return plugin("session-asker", (api) => {
     api.declare(Ask, Answered, Other);
-    api.on(Ask, { concurrency: Number.POSITIVE_INFINITY }, async (_data, step) => {
-      const answer = await step<unknown, { value: unknown }>(SESSION_ASK, {
+    api.on(Ask, { concurrency: Number.POSITIVE_INFINITY }, async (_data, ctx) => {
+      const answer = await ctx.call<unknown, { value: unknown }>(SESSION_ASK, {
         session,
         prompt: "good?",
         schema: SCHEMA,
       });
-      await step.emit(Answered, { answer: answer.value });
+      await ctx.emit(Answered, { answer: answer.value });
     });
   });
 }
@@ -603,12 +603,12 @@ test("submit-answer inside an invocation accepts an answer read as JSON text", a
   const Submitted = record("session-ask.submitted", z.object({ accepted: z.boolean() }));
   const submitter = plugin("session-submitter", (api) => {
     api.declare(Submit, Submitted);
-    api.on(Submit, async (data, step) => {
-      const result = await step<unknown, { accepted: boolean }>(actionName(SUBMIT_ANSWER_ACTION), {
+    api.on(Submit, async (data, ctx) => {
+      const result = await ctx.call<unknown, { accepted: boolean }>(actionName(SUBMIT_ANSWER_ACTION), {
         question: data.question,
         value: data.value,
       });
-      await step.emit(Submitted, { accepted: result.accepted });
+      await ctx.emit(Submitted, { accepted: result.accepted });
     });
   });
   const { niwa, records } = await serve(control, installation({ structuredOutput: false }), {
@@ -1286,12 +1286,12 @@ test("a start cut off after the harness named the session is not made again by t
   });
   const starter = plugin("session-starter", (api) => {
     api.declare(Begin, Began);
-    api.on(Begin, async (_data, step) => {
-      const started = await step<unknown, { session: string }>(actionName("session.start"), {
+    api.on(Begin, async (_data, ctx) => {
+      const started = await ctx.call<unknown, { session: string }>(actionName("session.start"), {
         harness: HARNESS,
         prompt: "go",
       });
-      await step.emit(Began, { session: started.session });
+      await ctx.emit(Began, { session: started.session });
     });
   });
   const first = await serve(control, installation(), { with: starter });
@@ -1309,11 +1309,11 @@ test("a start cut off after the harness named the session is not made again by t
     () =>
       second.records.some(
         (record) =>
-          record.type === "niwa.invocation.state" &&
-          (record.data as { state?: string }).state === "paused",
+          record.type === "niwa.handler.failed" &&
+          (record.data as { handler?: string }).handler === "session-starter/session-start.begin",
       ),
     10_000,
-    "the cut-off start was not paused",
+    "the cut-off start was not refused",
   );
   await new Promise((resolve) => setTimeout(resolve, 300));
   // The start may have made a session nothing knows of: it is not made a second time.

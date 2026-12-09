@@ -4,7 +4,7 @@
 
 import { afterEach, expect, test } from "bun:test";
 
-import { actionName, issueId, record, seq, owner } from "@niwa-labs/core";
+import { actionName, issueId, record, owner } from "@niwa-labs/core";
 import { createNiwa } from "@niwa-labs/host";
 import { plugin } from "@niwa-labs/plugin";
 import type { Host } from "@niwa-labs/host";
@@ -14,8 +14,8 @@ import {
   REQUEST_ANSWER,
   REQUEST_ASK,
   REQUEST_CANCEL,
+  RequestAnswered,
   RequestCreated,
-  answeredBy,
   requestAsk,
   requests,
 } from "@niwa-labs/requests";
@@ -90,9 +90,14 @@ test("a step that asks is told the id of its request together with the answer", 
   host.use(
     plugin("ids-asker", (api) => {
       api.declare(Ask, Told);
-      api.on(Ask, { concurrency: Number.POSITIVE_INFINITY }, async (_data, step) => {
-        const { id, answer } = answeredBy(await step(requestAsk, { to: owner, ...ReleaseBranch }));
-        await step.emit(Told, { id, answer });
+      const askedIds = new Set<string>();
+      api.on(Ask, { concurrency: Number.POSITIVE_INFINITY }, async (_data, ctx) => {
+        const { id } = await ctx.call(requestAsk, { to: owner, ...ReleaseBranch });
+        askedIds.add(id);
+      });
+      api.on(RequestAnswered, { concurrency: Number.POSITIVE_INFINITY }, async (event, ctx) => {
+        if (!askedIds.delete(event.id)) return;
+        await ctx.emit(Told, { id: event.id, answer: event.answer });
       });
     }),
   );

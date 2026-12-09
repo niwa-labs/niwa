@@ -35,9 +35,6 @@ import {
   eventually,
   spawnHost,
   tempHome,
-  STATE_TYPE,
-  invocationOf,
-  lastState,
   pick,
   watch,
   connectAsOwner,
@@ -48,7 +45,6 @@ import {
   Answered,
   Ended,
   OWNER_CLIENT,
-  Proceed,
   ReleaseBranch,
   Start,
   bind,
@@ -99,15 +95,16 @@ test("the executor asks, the work sleeps through a kill, and an answer after the
     clients.push(asker);
     await asker.emit(Start, { release: "1.0" });
 
-    // The question is in the journal, and the executor is waiting, not failed.
+    // The question is in the journal, and the request is open.
     observer = await watch(home.path);
     const seen = observer.seen;
     await eventually(
-      () => of(seen, RequestCreated).length === 1 && lastState(seen)?.state === "waiting",
+      () => of(seen, RequestCreated).length === 1,
       10_000,
-      "the request was not created, or the executor did not wait",
+      "the request was not created",
     );
     const id = requestIdOf(seen);
+    await eventually(async () => (await openIds(asker)).includes(id), 10_000, "the request is not open");
     expect(of(seen, RequestAnswered)).toHaveLength(0);
 
     // The host dies without a clean shutdown while the executor waits.
@@ -136,18 +133,12 @@ test("the executor asks, the work sleeps through a kill, and an answer after the
     );
     expect(of(after, RequestAnswered)).toHaveLength(0);
 
-    // The owner answers: the work continues in the invocation that waited before the kill.
+    // The owner answers: the work continues on the executor after the kill.
     await ownerClient.call(REQUEST_ANSWER, { id, answer: pick("main") });
     await eventually(() => of(after, Answered).length === 1, 10_000, "the work did not continue");
     expect(of(after, Answered)[0]?.data).toEqual({ release: "1.0", branch: "main" });
     expect(of(after, RequestCreated)).toHaveLength(1);
-    // The state of the invocation follows the record its handler wrote, so the test waits for it.
-    await eventually(
-      () => lastState(after, invocationOf(after))?.state === "done",
-      10_000,
-      "the invocation did not end as done",
-    );
-    expect(await openIds(ownerClient)).not.toContain(id);
+    await eventually(async () => !(await openIds(ownerClient)).includes(id), 10_000, "the request did not close");
 
     // The same answer again changes nothing; another answer is refused; the first stands.
     await ownerClient.call(REQUEST_ANSWER, { id, answer: pick("main") });
@@ -279,12 +270,12 @@ test("requests: a handler asks as the address it says, and cancels its own reque
   host.use(
     plugin("requests-planner", (api) => {
       api.declare(AskAsMe, WithdrawMine);
-      api.on(AskAsMe, { concurrency: Number.POSITIVE_INFINITY }, async (_data, step) => {
-        await step.outcome(requestAsk, { to: owner, ...ReleaseBranch, from: ME });
+      api.on(AskAsMe, { concurrency: Number.POSITIVE_INFINITY }, async (_data, ctx) => {
+        await ctx.outcome(requestAsk, { to: owner, ...ReleaseBranch, from: ME });
       });
-      api.on(WithdrawMine, { concurrency: Number.POSITIVE_INFINITY }, async (data, step) => {
+      api.on(WithdrawMine, { concurrency: Number.POSITIVE_INFINITY }, async (data, ctx) => {
         try {
-          await step(REQUEST_CANCEL, { id: data.id, reason: "not needed", by: ME });
+          await ctx.call(REQUEST_CANCEL, { id: data.id, reason: "not needed", by: ME });
         } catch (error) {
           refused.push(String(error));
         }
@@ -330,8 +321,8 @@ test("requests: a handler may say who cancels; a client that says it in the payl
   host.use(
     plugin("requests-canceller", (api) => {
       api.declare(CancelIt);
-      api.on(CancelIt, { concurrency: Number.POSITIVE_INFINITY }, async (data, step) => {
-        await step(REQUEST_CANCEL, { id: data.id, reason: "the handler decided", by: owner });
+      api.on(CancelIt, { concurrency: Number.POSITIVE_INFINITY }, async (data, ctx) => {
+        await ctx.call(REQUEST_CANCEL, { id: data.id, reason: "the handler decided", by: owner });
       });
     }),
   );
@@ -489,40 +480,6 @@ test("requests: a resolver that says no leaves the request to the owner", async 
   }
 });
 
-test("requests: the list of open requests holds an invocation that is paused", async () => {
-  const home = await tempHome();
-  const host = createNiwa({ home: home.path });
-  const Boom = record("requests.boom", z.object({}));
-  host.use(requests({ bind }));
-  host.use(
-    plugin("requests-boom", (api) => {
-      api.declare(Boom);
-      api.on(Boom, { concurrency: Number.POSITIVE_INFINITY }, async () => {
-        throw new Error("the handler cannot do it");
-      });
-    }),
-  );
-  await host.serve();
-  const observed = await watch(home.path);
-  const client = await connectAsOwner(home.path, OWNER_CLIENT);
-
-  try {
-    await host.emit(Boom, {});
-    await eventually(() => of(observed.seen, { name: STATE_TYPE }).length > 0 && lastState(observed.seen)?.state === "paused");
-
-    const listed = Listed.parse(await client.call(REQUEST_OPEN, {}));
-    const paused = listed.requests.filter((entry) => entry.kind === "paused");
-    expect(paused).toHaveLength(1);
-    expect(paused[0]?.invocation).toBe(invocationOf(observed.seen));
-    expect(paused[0]?.choices).toEqual(expect.arrayContaining(["retry", "cancel"]));
-  } finally {
-    await observed.stop();
-    await client.close();
-    await host.close();
-    await home.cleanup();
-  }
-});
-
 test("rq-1: a request cancelled while the asker waits ends the ask with RequestCancelled", async () => {
   const world = await serve();
   try {
@@ -613,55 +570,6 @@ test("rq-1: a host that starts after the deadline expires the request once, not 
   }
 });
 
-test("rq-1: after a restart the ask that ended in a cancel throws RequestCancelled again, with no new effects", async () => {
-  const home = await tempHome();
-  const first = spawnHost(SCRIPT, home.path);
-  let second: ReturnType<typeof spawnHost> | undefined;
-  const clients: NiwaApi[] = [];
-  let observer: Awaited<ReturnType<typeof watch>> | undefined;
-
-  try {
-    await first.ready();
-    const asker = await connectAsOwner(home.path);
-    const ownerClient = await connectAsOwner(home.path, OWNER_CLIENT);
-    clients.push(asker, ownerClient);
-    observer = await watch(home.path);
-    const seen = observer.seen;
-
-    // The handler holds after the request ended, so the ask is over and the handler is not.
-    await asker.emit(Start, { release: "8.0", gate: true });
-    await eventually(() => of(seen, RequestCreated).length === 1, 10_000, "no request");
-    const id = requestIdOf(seen);
-    await eventually(async () => (await openIds(ownerClient)).includes(id), 10_000, "the request is not open");
-    await ownerClient.call(REQUEST_CANCEL, { id, reason: "not now" });
-    await eventually(() => of(seen, RequestCancelledRecord).length === 1, 10_000, "no cancellation");
-    await new Promise((resolve) => setTimeout(resolve, 1000));
-    expect(of(seen, Ended)).toHaveLength(0);
-
-    await first.kill();
-    await observer.stop();
-    second = spawnHost(SCRIPT, home.path);
-    await second.ready();
-    observer = await watch(home.path);
-    const after = observer.seen;
-    await asker.emit(Proceed, { release: "8.0" });
-    await eventually(() => of(after, Ended).length === 1, 10_000, "the handler did not go on");
-
-    // The replayed ask threw RequestCancelled from the recorded wait: nothing was asked again.
-    expect(of(after, Ended)[0]?.data).toEqual({ release: "8.0", ended: "cancelled" });
-    expect(of(after, RequestCreated)).toHaveLength(1);
-    expect(of(after, RequestCancelledRecord)).toHaveLength(1);
-    expect(of(after, RequestExpiredRecord)).toHaveLength(0);
-    expect(of(after, RequestAnswered)).toHaveLength(0);
-  } finally {
-    await observer?.stop();
-    for (const client of clients) await client.close().catch(() => {});
-    await first.stop();
-    await second?.stop();
-    await home.cleanup();
-  }
-});
-
 test("rq-5: an answer to a cancelled request does nothing, and the answerer is told why", async () => {
   const world = await serve();
   try {
@@ -736,34 +644,27 @@ test("rq-5: an answer that does not pass the schema of the question is refused, 
   }
 });
 
-test("requests: one answer among twenty open requests writes nothing for the nineteen that still wait", async () => {
+test("requests: one answer among twenty open requests settles only that request and leaves nineteen open", async () => {
   const world = await serve();
   try {
     const releases = Array.from({ length: 20 }, (_, n) => `bulk-${String(n)}`);
     for (const release of releases) await world.host.emit(Start, { release });
     await eventually(() => of(world.seen, RequestCreated).length === 20, 20_000, "not all asked");
-    await eventually(
-      () => world.seen.filter((r) => r.type === STATE_TYPE && (r.data as { state: string }).state === "waiting").length === 20,
-      20_000,
-      "not all waiting",
-    );
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await eventually(async () => (await openIds(world.ownerClient)).length === 20, 20_000, "not all open");
 
-    const before = world.seen.length;
-    const waitingStreams = new Set(world.seen.filter((r) => r.stream.startsWith("invocation:")).map((r) => r.stream));
     const asked = of(world.seen, RequestCreated).find(
       (r) => (r.data as { input: { detail: string } }).input.detail === "bulk-7",
     );
     const id = (asked?.data as { id: string }).id;
     await world.ownerClient.call(REQUEST_ANSWER, { id, answer: pick("main") });
     await eventually(() => of(world.seen, Answered).length === 1, 10_000, "the asker did not go on");
-    await new Promise((resolve) => setTimeout(resolve, 500));
+    await new Promise((resolve) => setTimeout(resolve, 200));
 
-    const answeredStream = of(world.seen, Answered)[0]?.stream;
-    const touched = world.seen
-      .slice(before)
-      .filter((r) => waitingStreams.has(r.stream) && r.stream !== answeredStream);
-    expect(touched.map((r) => `${r.stream} ${r.type}`)).toEqual([]);
+    expect(of(world.seen, Answered).map((r) => r.data)).toEqual([{ release: "bulk-7", branch: "main" }]);
+    expect(of(world.seen, RequestAnswered)).toHaveLength(1);
+    const remaining = await openIds(world.ownerClient);
+    expect(remaining).toHaveLength(19);
+    expect(remaining).not.toContain(id);
   } finally {
     await world.close();
   }
@@ -783,11 +684,11 @@ function probeQuestion(shape: "number" | "text" | "even") {
 function prober() {
   return plugin("requests-probe", (api) => {
     api.declare(Probe);
-    api.on(Probe, { concurrency: Number.POSITIVE_INFINITY }, async (data, step) => {
+    api.on(Probe, { concurrency: Number.POSITIVE_INFINITY }, async (data, ctx) => {
       const asked = probeQuestion(data.shape);
       // While the ask waits, the zod schema of the value checks it whole: JSON Schema cannot say "even".
       const check = data.shape === "even" ? z.number().refine((n) => n % 2 === 0, "an even number") : undefined;
-      await step(requestAsk, { to: owner, ...asked, ...(check === undefined ? {} : { check }) });
+      await ctx.call(requestAsk, { to: owner, ...asked, ...(check === undefined ? {} : { check }) });
     });
   });
 }

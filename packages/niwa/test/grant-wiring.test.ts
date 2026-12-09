@@ -508,7 +508,7 @@ test("Codex resumed after a restart keeps its unrestricted tools, box manifest a
   const kept = (row: (typeof rows)[number] | undefined) => ({ ...row, mark: "", paths: row?.paths.filter((need) => need.from !== "temp") });
   expect(kept(rows[1])).toEqual(kept(rows[0]));
   expect(rows[1]?.request.items).toContainEqual({ item: { net: "registry.npmjs.org" }, from: "call" });
-  expect(rows[1]?.mark).not.toBe(rows[0]?.mark);
+  expect(rows[1]?.mark).toBe(rows[0]?.mark);
 });
 
 

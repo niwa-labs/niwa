@@ -119,20 +119,20 @@ test("a run started by a record fills the template from the record, and one that
     "  return await niwa.forge.pr.merge({ repo: data.repo.path, pr: data.pr });",
     "});",
   ].join("\n"));
-  await starter.call(INSTALL, { file, description: "merge what opens" });
+  const installed = (await starter.call(INSTALL, { file, description: "merge what opens" })) as { id: string };
   await starter.call(OPEN, { repo: { host: "git.example.com", path: "acme/billing" }, pr: 3 });
   await starter.call(OPEN, { repo: { host: "git.example.com", path: "other/x" }, pr: 4 });
   await starter.call(OPEN, { repo: { host: "git.example.com", path: "acme/*" }, pr: 5 });
   await eventually(async () => (await ofType(host, "workflow.run.finished")).length === 1, 20_000, "the record inside the installer's grant should start a run");
-  type Birth = { run?: string; refused?: string };
-  const births = async (): Promise<Birth[]> =>
-    (await ofType(host, CORE_TYPES.stepOutcome))
-      .map((row) => row.data as { outcome?: { value?: Birth } })
-      .flatMap((data) => (data.outcome?.value === undefined ? [] : [data.outcome.value]));
-  await eventually(async () => (await births()).filter((birth) => birth.refused !== undefined).length === 2, 20_000, "the other two should be refused");
-  const refused = (await births()).flatMap((birth) => (birth.refused === undefined ? [] : [birth.refused]));
-  expect(refused.some((why) => why.includes("forge.pr.merge@git.example.com/other/x/pr/*"))).toBe(true);
-  expect(refused.some((why) => why.includes("{data.repo.path} is not one or more segments"))).toBe(true);
-  const [run] = (await births()).flatMap((birth) => (birth.run === undefined ? [] : [birth.run]));
-  expect(await runRules(host, run ?? "")).toEqual(["call:forge.pr.merge@git.example.com/acme/billing/pr/*", "emit:wf.*"]);
+  const lastOpenedSeq = (await ofType(host, "forge.pr.opened")).at(-1)?.seq ?? 0;
+  await eventually(() => {
+    const row = host.db.sqlite
+      .query<{ seq: number }, [string]>("SELECT seq FROM subscription_cursors WHERE id = ?")
+      .get(`workflow/workflow.on:${installed.id}`);
+    return (row?.seq ?? 0) >= lastOpenedSeq;
+  }, 20_000, "all three records should be processed by the subscription");
+  const requested = await ofType(host, "workflow.run.requested");
+  expect(requested).toHaveLength(1);
+  const run = (requested[0]?.data as { run?: string } | undefined)?.run ?? "";
+  expect(await runRules(host, run)).toEqual(["call:forge.pr.merge@git.example.com/acme/billing/pr/*", "emit:wf.*"]);
 }, 30_000);

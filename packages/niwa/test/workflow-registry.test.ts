@@ -370,12 +370,12 @@ test("a broken workflow keeps its installation, starts no run from it, and runs 
   expect((await host.call(workflowGet, { id: registered.id })).installations).toEqual([installed.id]);
 
   // The ping is committed and handled, and no run was born from the installation of the broken workflow.
-  await host.emit(Ping, { id: "while-broken" });
-  await eventually(async () => {
-    const rows = await host.records.read();
-    const admitted = rows.filter((row) => row.type === "niwa.invocation.admitted" && String((row.data as { handler: string }).handler).endsWith(`workflow.on:${installed.id}`));
-    const done = new Set(rows.filter((row) => row.type === "niwa.invocation.state" && (row.data as { state: string }).state === "done").map((row) => (row.data as { invocation: string }).invocation));
-    return admitted.length === 1 && admitted.every((row) => done.has((row.data as { invocation: string }).invocation));
+  const ping = await host.emit(Ping, { id: "while-broken" });
+  await eventually(() => {
+    const row = host.db.sqlite
+      .query<{ seq: number }, [string]>("SELECT seq FROM subscription_cursors WHERE id = ?")
+      .get(`workflow/workflow.on:${installed.id}`);
+    return (row?.seq ?? 0) >= ping.seq;
   }, 20_000);
   expect(await startedFor()).toEqual([]);
 

@@ -11,9 +11,10 @@ import { record, owner } from "@niwa-labs/core";
 import type { CallerBinding } from "@niwa-labs/plugin";
 import {
   Deadline,
-  RequestCancelled,
-  RequestExpired,
-  answeredBy,
+  RequestAnswered,
+  RequestCancelledRecord,
+  RequestCreated,
+  RequestExpiredRecord,
   requestAsk,
   question,
   requests,
@@ -25,12 +26,9 @@ import { opt } from "@niwa-labs/testing";
 /** Wakes the handler. */
 export const Start = record(
   "requests.start",
-  z.object({ release: z.string(), deadline: Deadline.optional(), gate: z.boolean().optional(), ownerOnly: z.boolean().optional() }),
+  z.object({ release: z.string(), deadline: Deadline.optional(), ownerOnly: z.boolean().optional() }),
   { open: true },
 );
-
-/** Lets a handler that was told to hold go on, once the request has ended. */
-export const Proceed = record("requests.proceed", z.object({ release: z.string() }), { open: true });
 
 /** The work that continues once the answer has arrived. */
 export const Answered = record(
@@ -60,46 +58,50 @@ export const bind: CallerBinding = (caller) => {
 };
 
 /**
- * The executor: asks which branch to release on, and waits.
+ * The executor: asks which branch to release on, and reacts when the request settles.
  *
- * A request with a deadline ends when the time runs out; the error the ask throws is caught
- * here, and what happened is written down, so the test can see it.
+ * A request created on `Start` carries the `Start` record as its cause, so settlement events
+ * (`RequestAnswered`, `RequestCancelledRecord`, `RequestExpiredRecord`) look up the originating
+ * `Start` record from the journal even across host restarts.
  */
 export function executor() {
   return plugin("requests-check", (api) => {
-    api.declare(Start, Answered, Ended, Proceed);
-    api.on(Start, { concurrency: Number.POSITIVE_INFINITY }, async (data, step) => {
+    api.declare(Start, Answered, Ended);
+    api.on(Start, { concurrency: Number.POSITIVE_INFINITY }, async (data, ctx) => {
       const deadline = data.deadline;
-      try {
-        const { answer: raw } = answeredBy(
-          await step(requestAsk, {
-            to: owner,
-            ...(data.ownerOnly ? { answerPolicy: "owner-only" as const } : {}),
-            ...ReleaseBranch,
-            input: { ...ReleaseBranch.input, detail: data.release },
-            ...(deadline === undefined ? {} : { deadline }),
-          }),
-        );
-        await step.emit(Answered, { release: data.release, branch: "ids" in raw && raw.ids[0] === "next" ? "next" : "main" });
-      } catch (error) {
-        // A held handler waits after the request ended, so the test can restart the host between
-        // the end of the request and the end of the handler: the ask is then replayed.
-        const hold = async (): Promise<void> => {
-          if (data.gate === true) await step.wait(Proceed, { filter: { release: data.release } });
-        };
-        if (error instanceof RequestCancelled) {
-          await hold();
-          await step.emit(Ended, { release: data.release, ended: "cancelled" });
-          return;
-        }
-        if (error instanceof RequestExpired) {
-          await hold();
-          await step.emit(Ended, { release: data.release, ended: "expired" });
-          return;
-        }
-        throw error;
-      }
+      await ctx.call(requestAsk, {
+        to: owner,
+        ...(data.ownerOnly ? { answerPolicy: "owner-only" as const } : {}),
+        ...ReleaseBranch,
+        input: { ...ReleaseBranch.input, detail: data.release },
+        ...(deadline === undefined ? {} : { deadline }),
+      });
     });
+    api.on(
+      [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord],
+      { id: "settled", concurrency: Number.POSITIVE_INFINITY },
+      async (event, ctx) => {
+        const journal = api.journal?.();
+        if (journal === undefined) return;
+        const created = journal.find({ type: RequestCreated.name, field: "id", equals: event.data.id }).at(-1);
+        if (created?.cause === undefined || created.cause === null) return;
+        const start = journal.get(created.cause);
+        if (start?.type !== Start.name) return;
+        const { release } = Start.schema.parse(start.data);
+        if (event.type === RequestAnswered.name) {
+          const raw = event.data.answer as { ids?: string[] };
+          await ctx.emit(Answered, {
+            release,
+            branch: Array.isArray(raw?.ids) && raw.ids[0] === "next" ? "next" : "main",
+          });
+          return;
+        }
+        await ctx.emit(Ended, {
+          release,
+          ended: event.type === RequestCancelledRecord.name ? "cancelled" : "expired",
+        });
+      },
+    );
   });
 }
 

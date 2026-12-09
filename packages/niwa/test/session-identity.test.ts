@@ -149,12 +149,12 @@ const Began = record("h4.began", z.object({ session: z.string() }));
 /** A starter: its handler starts a session as a step, so there is a step in progress. */
 const starter = plugin("h4-starter", (api) => {
   api.declare(Begin, Began);
-  api.on(Begin, async (data, step) => {
-    const started = await step<unknown, { session: string }>(actionName("session.start"), {
+  api.on(Begin, async (data, ctx) => {
+    const started = await ctx.call<unknown, { session: string }>(actionName("session.start"), {
       harness: data.harness,
       prompt: "hello",
     });
-    await step.emit(Began, { session: started.session });
+    await ctx.emit(Began, { session: started.session });
   });
 });
 
@@ -265,9 +265,9 @@ for (const scenario of CASES) {
       "the harness asked to name a session",
     );
     await Bun.sleep(300);
-    // The journal holds the intent of the step and nothing that names a session.
-    const intents = records.filter((record) => record.type === "niwa.step.intent");
-    expect(intents.map((record) => (record.data as { action: string }).action)).toEqual(["session.start"]);
+    // The journal holds the start reservation and nothing that names a session.
+    const reserved = records.filter((record) => record.type === "session.start.reserved");
+    expect(reserved).toHaveLength(1);
     expect(records.some((record) => record.type === "session.started")).toBe(false);
     expect(records.some((record) => record.type === "h4.began")).toBe(false);
     expect(JSON.stringify(records.map((record) => record.data))).not.toContain(NATIVE);
