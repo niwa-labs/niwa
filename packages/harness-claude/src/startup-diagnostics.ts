@@ -12,6 +12,7 @@ const signals = [
   ["invalid configuration", /failed to (?:load|parse) settings|invalid (?:settings|configuration)/i],
   ["network failure", /\b(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT)\b|unable to connect|connection error|certificate verify failed/i],
   ["model selection failed", /unknown model|invalid model|reading ['"]value['"]/i],
+  ["session not found", /no conversation found with session id/i],
 ] as const;
 
 const adapterStages = ["settings", "query", "initializationResult", "model discovery"] as const;

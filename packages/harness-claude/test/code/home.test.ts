@@ -1,13 +1,13 @@
 /** An instance bound to a Claude Code installation: its processes write where its reading side looks. */
 
 import { expect, test } from "bun:test";
-import { chmod, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 import { harnessId, promptFromText } from "@niwa-labs/harness";
-import { onSpawn, resolveProfile } from "@niwa-labs/sandbox";
-import { fakeSdkQuery, tempDir } from "@niwa-labs/testing";
+import { admit, nono, onSpawn, resolveProfile, sandbox } from "@niwa-labs/sandbox";
+import { fakeSdkQuery, live, tempDir } from "@niwa-labs/testing";
 
 import { claudeCodeControl } from "../../src/code/control.ts";
 import { claudeCodeKind } from "../../src/code/index.ts";
@@ -41,7 +41,7 @@ test("an installation's profile grants only the claude binary on read, its home 
       const custom = resolved(kind, OTHER);
       const def = resolved(kind);
       expect(custom.write).toEqual([OTHER]);
-      expect(def.write).toEqual([DEFAULT, join(homedir(), ".claude.json")]);
+      expect(def.write.slice(0, 2)).toEqual([DEFAULT, join(homedir(), ".claude.json")]);
       // Only the claude binary itself is needed inside the box: no Bun runtime or node_modules tree.
       expect(def.read).toContain(bin);
       expect(def.read).not.toContain(process.execPath);
@@ -118,4 +118,98 @@ test("only boxed Claude launches use the assigned session temporary directory", 
   expect(claudeTempEnv(true, env)).toEqual({ CLAUDE_CODE_TMPDIR: "/session/temp" });
   expect(claudeTempEnv(false, env)).toEqual({});
   expect(claudeTempEnv(true, {})).toEqual({});
+});
+
+test("claudeProfile resolves top-level symlinks outside home to write targets while ignoring internal, broken, and ancestor links", async () => {
+  const root = await realpath(await tempDir("claude-profile-symlinks"));
+  const userHome = join(root, "user");
+  const claudeHome = join(userHome, ".claude");
+  const shared = join(userHome, ".claude-my");
+  const projectsTarget = join(shared, "projects");
+  const settingsTarget = join(shared, "settings.json");
+  const internalTarget = join(claudeHome, "nested");
+  const bin = join(root, "fake-claude");
+
+  await mkdir(claudeHome, { recursive: true });
+  await mkdir(projectsTarget, { recursive: true });
+  await mkdir(internalTarget, { recursive: true });
+  await writeFile(settingsTarget, "{}");
+  await writeFile(bin, "#!/bin/sh\nexit 0\n");
+  await chmod(bin, 0o755);
+
+  await symlink(projectsTarget, join(claudeHome, "projects"));
+  await symlink(settingsTarget, join(claudeHome, "settings.json"));
+  // Duplicate target through a second link should be deduplicated.
+  await symlink(projectsTarget, join(claudeHome, "projects-alias"));
+  // Internal symlink stays covered by `claudeHome`.
+  await symlink(internalTarget, join(claudeHome, "internal-link"));
+  // Broken symlink must not crash resolution.
+  await symlink(join(shared, "missing-target"), join(claudeHome, "broken-link"));
+  // Dangerous ancestor/root symlinks must never widen write access.
+  await symlink(userHome, join(claudeHome, "home-link"));
+  await symlink(claudeHome, join(claudeHome, "self-link"));
+  await symlink("/", join(claudeHome, "root-link"));
+
+  try {
+    for (const kind of [claudeCodeKind, claudeSdkKind]) {
+      const binding =
+        kind === claudeCodeKind
+          ? claudeCodeKind.bind({ id: "claude-links", home: claudeHome, control: { executable: bin } })
+          : claudeSdkKind.bind({ id: "claude-links", home: claudeHome, executable: bin });
+      const resolved = resolveProfile(binding.profile ?? {}, "claude-links", { home: userHome, env: { PATH: "/nowhere" } });
+      expect(resolved.write).toEqual([claudeHome, projectsTarget, settingsTarget]);
+      expect(resolved.write).not.toContain(userHome);
+      expect(resolved.write).not.toContain("/");
+      expect(resolved.write).not.toContain(internalTarget);
+    }
+
+    // Verify nono manifest grants write access to both the symlinked projects directory and settings file.
+    const binding = claudeSdkKind.bind({ id: "claude-links", home: claudeHome, executable: bin });
+    const adapter = nono();
+    const host = sandbox({ adapter });
+    host.install("claude-links", binding.profile!);
+    const plan = host.plan({ owner: "claude-links", cwd: root, defaults: { allow: ["project"] }, network: false });
+    const { manifest } = admit(plan, adapter, () => undefined);
+    expect(manifest.policy?.write).toEqual(expect.arrayContaining([claudeHome, projectsTarget, settingsTarget]));
+    expect(manifest.flags).toEqual(
+      expect.arrayContaining(["--allow", claudeHome, "--allow", projectsTarget, "--allow-file", settingsTarget]),
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+const liveNono = live && process.platform === "darwin" && (await nono().available());
+
+test.skipIf(!liveNono)("live nono allows writes through a symlinked ~/.claude/projects directory", async () => {
+  const root = await realpath(await tempDir("claude-nono-symlink-write"));
+  const claudeHome = join(root, ".claude");
+  const projectsTarget = join(root, ".claude-my", "projects");
+  const work = join(root, "work");
+  const bin = join(root, "fake-claude");
+  await mkdir(claudeHome);
+  await mkdir(projectsTarget, { recursive: true });
+  await mkdir(work);
+  await symlink(projectsTarget, join(claudeHome, "projects"));
+  await writeFile(bin, "#!/bin/sh\nexit 0\n");
+  await chmod(bin, 0o755);
+
+  try {
+    const binding = claudeSdkKind.bind({ id: "claude-live-links", home: claudeHome, executable: bin });
+    const adapter = nono();
+    const host = sandbox({ adapter });
+    host.install("claude-live-links", binding.profile!);
+    const plan = host.plan({ owner: "claude-live-links", cwd: work, defaults: { allow: ["project"] }, network: false });
+    const { spec } = admit(plan, adapter, () => undefined, { env: { PATH: "/usr/bin:/bin" } });
+    const box = await adapter.launch(spec, [
+      "/bin/sh",
+      "-c",
+      `mkdir -p '${join(claudeHome, "projects", "proj-a")}' && echo persisted > '${join(claudeHome, "projects", "proj-a", "session.jsonl")}'`,
+    ]);
+    const [stderr, code] = await Promise.all([new Response(box.stderr).text(), box.exited]);
+    expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+    expect(await Bun.file(join(projectsTarget, "proj-a", "session.jsonl")).text()).toBe("persisted\n");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });

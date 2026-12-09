@@ -893,9 +893,13 @@ export class ClaudeSdkControl implements SessionControl {
     if (this.#disposed) throw this.#unavailable("start", "the control side is disposed");
     const input = new MessageStream();
     const abort = new AbortController();
-    // `full` lets every tool run and asks nothing, but a session with a place for its reverse
-    // requests still takes the questions of its agent (`AskUserQuestion`).
-    const gated = options.permissionMode !== "bypassPermissions" || reverse !== undefined;
+    // `full` lets every tool run and asks nothing, so `canUseTool` is only needed when the session
+    // can actually invoke `AskUserQuestion` through a reverse handler.
+    const canAskUser =
+      reverse !== undefined &&
+      !options.disallowedTools?.includes(ASK_USER_QUESTION) &&
+      (!Array.isArray(options.tools) || options.tools.includes(ASK_USER_QUESTION));
+    const gated = options.permissionMode !== "bypassPermissions" || canAskUser;
     const spawn = options.spawnClaudeCodeProcess;
     let spawnedChild: AgentProcess | undefined;
     let childClosed: Promise<void> | undefined;
@@ -1041,7 +1045,9 @@ export class ClaudeSdkControl implements SessionControl {
       ...(settings === undefined ? {} : { settings }),
       // The servers of the session. Isolated/project workers and tool-restricted sessions receive only
       // the servers niwa passes so ambient user MCP servers do not leak.
-      ...(Object.keys(servers).length === 0 ? {} : { mcpServers: servers }),
+      // Owner-installed Claude Code may predate SDK-bundled `--await-initialize` mcpServers support,
+      // so pin `argv` delivery explicitly rather than relying on the deprecated implicit default.
+      ...(Object.keys(servers).length === 0 ? {} : { mcpServers: servers, mcpServersDelivery: "argv" as const }),
       ...(strictMcp ? { strictMcpConfig: true } : {}),
       // Second line of defense: PreToolUse hook blocks built-ins outside allow-list and ungranted MCP servers.
       ...(guardHooks.length === 0 ? {} : { hooks: { PreToolUse: [{ hooks: guardHooks, onFailure: "block" }] } }),
