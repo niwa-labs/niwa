@@ -193,6 +193,9 @@ test("W2c: the guide lists the actions the caller may call, and the declarations
   expect(names).toContain("workflow.guide");
   expect(declared(everything.declarations).sort()).toEqual([...names].sort());
   expect(everything.guide).toContain("uses");
+  expect(everything.guide).not.toContain('on: ["task.done"');
+  expect(everything.guide).toContain("wf.*");
+  expect(everything.guide).toContain("Host-configured on: triggers");
   expect(everything.actions.find((entry) => entry.name === "task.create")?.description.length).toBeGreaterThan(0);
 
   const session = await connect({
@@ -283,4 +286,31 @@ test("the packages the checker reads are parsed once, and the files of a script'
   await writeFile(join(dir, "value.ts"), 'export const value: string = "one";');
   const again = await scriptChecker()({ file, text }, { actions: [], callable: [] });
   expect(again.ok).toBe(false);
+}, 30_000);
+
+test("workflow.guide aligns on: trigger docs with check.ts and reports configured triggers", async () => {
+  const { host, home } = await served();
+  const guide = await host.call(workflowGuide, {});
+  expect(guide.guide).not.toContain('on: ["task.done"');
+  expect(guide.guide).not.toContain('"message.sent"');
+  expect(guide.guide).toContain("wf.build.done");
+
+  // The wf.* example documented in workflow.guide passes workflow.check even without host-configured triggers.
+  const okFile = await scriptIn(home, "wf-trigger-ok.ts", [
+    'export default workflow({ on: ["wf.build.done", { type: "wf.review.requested", filter: { repo: "app" } }] }, async (trigger) => {',
+    "  log(trigger.type);",
+    "});",
+  ]);
+  const okReport = await host.call(workflowCheck, { file: okFile });
+  expect(okReport.ok).toBe(true);
+
+  // Unconfigured non-wf.* record types are refused by workflow.check as documented.
+  const badFile = await scriptIn(home, "non-trigger-bad.ts", [
+    'export default workflow({ on: ["task.done"] }, async (trigger) => {',
+    "  log(trigger.type);",
+    "});",
+  ]);
+  const badReport = await host.call(workflowCheck, { file: badFile });
+  expect(badReport.ok).toBe(false);
+  expect(badReport.errors.some((e) => e.message.includes("does not start scripts on this record type"))).toBe(true);
 }, 30_000);

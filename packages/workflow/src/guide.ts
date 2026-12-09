@@ -121,8 +121,11 @@ Registered workflows:
 
 Scripts niwa starts by itself:
 - on lists the records that start the script: a type, or a type with a filter written as a literal,
-  on: ["task.done", { type: "message.sent", filter: { "to.id": "owner" } }]. The header is read as text, so a
-  type is named there as text, never by an imported reference; references are for wait and read.records. The filter is equality on fields of
+  on: ["wf.build.done", { type: "wf.review.requested", filter: { repo: "app" } }]. Only workflow-emitted
+  wf.* record types and the trigger types configured on this host (see NiwaTrigger in declarations below)
+  are accepted in on; workflow.check refuses other record types (use wait or read.records for arbitrary
+  journal types). The header is read as text, so a type is named there as text, never by an imported
+  reference; references are for wait and read.records. The filter is equality on fields of
   the data of the record (a dotted path goes into nested data), as the filter of wait is; the check refuses a path
   no record of the type holds, and a literal its field cannot hold. The function gets the record as its argument,
   typed as NiwaTrigger: { id, type, data }, narrowed to the types on lists. A script with on has no input. The record gives its author no rights.
@@ -219,8 +222,13 @@ export function guideFor(
 ): Guide {
   const typing = scriptTyping(description, callable, triggers, [], blocks);
   const wanted = new Set<string>(callable);
+  const triggerNames = triggers.map((trigger) => trigger.name);
+  const triggerNote =
+    triggerNames.length === 0
+      ? "\n\nHost-configured on: triggers: none (any wf.* script-emitted record type is accepted)."
+      : `\n\nHost-configured on: triggers (in addition to any wf.* script-emitted record type): ${triggerNames.join(", ")}.`;
   return {
-    guide: HOW_TO_WRITE,
+    guide: `${HOW_TO_WRITE}${triggerNote}`,
     declarations: typing.declarations,
     actions: description
       .filter((action) => wanted.has(action.name))
