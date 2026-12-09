@@ -6,7 +6,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { and, asc, eq, gte, inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, lt } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 import {
@@ -17,14 +17,16 @@ import {
   issueId,
   recordId,
   resolveId,
+  seq,
   stableJson,
 } from "@niwa-labs/core";
 import type { Address, IssuedId, JournalReader, RecordId, Seq, StoredRecord } from "@niwa-labs/core";
+import { shortIdCondition } from "@niwa-labs/plugin";
 import type { DrizzleDb, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 import { MessageSent } from "@niwa-labs/messages/records";
 
 import type { TaskState } from "./owner.ts";
-import { TaskCreated, TaskDone, TaskId, TaskUpdated } from "./records.ts";
+import { TaskCreated, TaskId, TaskUpdated } from "./records.ts";
 import type { TaskContract, TaskOutcome } from "./records.ts";
 
 /** Drizzle table holding every task's contract, current status, and outcome. */
@@ -112,19 +114,6 @@ CREATE INDEX IF NOT EXISTS idx_task_updates_task_delivered_seq ON task_updates(t
 
 type TaskRow = typeof tasksTable.$inferSelect;
 
-function prefixUpperBound(prefix: string): string | undefined {
-  const points = Array.from(prefix);
-  for (let i = points.length - 1; i >= 0; i -= 1) {
-    const cp = points[i]!.codePointAt(0)!;
-    if (cp >= 0xd800 && cp <= 0xdfff) return undefined;
-    if (cp < 0x10ffff) {
-      const next = cp === 0xd7ff ? 0xe000 : cp + 1;
-      return points.slice(0, i).join("") + String.fromCodePoint(next);
-    }
-  }
-  return undefined;
-}
-
 function decodeState(row: TaskRow): TaskState {
   const contract: TaskContract = {
     id: TaskId.parse(row.id),
@@ -185,30 +174,12 @@ export class TaskStore {
     const exact = this.db.client.select({ id: tasksTable.id }).from(tasksTable).where(eq(tasksTable.id, text)).get();
     if (exact !== undefined) return TaskId.parse(exact.id);
 
-    const bare = text.replace(/^…/, "");
-    const ids =
-      bare.length === 0
-        ? this.db.client
-            .select({ id: tasksTable.id })
-            .from(tasksTable)
-            .orderBy(asc(tasksTable.createdSeq), asc(tasksTable.id))
-            .all()
-            .map((row) => row.id)
-        : (() => {
-            const upper = prefixUpperBound(bare);
-            const prefixCond =
-              upper !== undefined
-                ? and(gte(tasksTable.id, bare), lt(tasksTable.id, upper))
-                : sql`substr(${tasksTable.id}, 1, ${bare.length}) = ${bare}`;
-            const suffixCond = sql`length(${tasksTable.id}) >= ${bare.length} AND substr(${tasksTable.id}, -${bare.length}) = ${bare}`;
-            return this.db.client
-              .select({ id: tasksTable.id })
-              .from(tasksTable)
-              .where(or(prefixCond, suffixCond))
-              .orderBy(asc(tasksTable.createdSeq), asc(tasksTable.id))
-              .all()
-              .map((row) => row.id);
-          })();
+    const cond = shortIdCondition(tasksTable.id, text);
+    const base = this.db.client.select({ id: tasksTable.id }).from(tasksTable);
+    const ids = (cond === undefined ? base : base.where(cond))
+      .orderBy(asc(tasksTable.createdSeq), asc(tasksTable.id))
+      .all()
+      .map((row) => row.id);
     const matched = resolveId(text, ids, "task");
     if (matched === undefined) throw new UnknownId(text, "task");
     return TaskId.parse(matched);
@@ -264,15 +235,35 @@ export class TaskStore {
     return row === undefined ? undefined : (row.createdSeq as Seq);
   }
 
-  /** The record id of the task's authentic Assignment message (caused by creation). */
-  assignmentRecordId(task: string): string | undefined {
+  /** The creation record id (`seed_record_id`) of a task, for authenticating its Assignment cause. */
+  seedRecordId(task: string): string | undefined {
     if (!this.db.open) return undefined;
     const row = this.db.client
-      .select({ assignmentRecordId: tasksTable.assignmentRecordId })
+      .select({ seedRecordId: tasksTable.seedRecordId })
       .from(tasksTable)
       .where(eq(tasksTable.id, task))
       .get();
-    return row?.assignmentRecordId ?? undefined;
+    return row?.seedRecordId;
+  }
+
+  /** Mark one task update record as delivered as a message. */
+  markUpdateDelivered(updateRecordId: string): void {
+    if (!this.db.open) return;
+    this.db.client
+      .update(taskUpdatesTable)
+      .set({ delivered: 1 })
+      .where(eq(taskUpdatesTable.recordId, updateRecordId))
+      .run();
+  }
+
+  /** Mark the update whose delivery `MessageSent` landed at `atSeq` as delivered (O(1) seq lookup). */
+  markDeliveredAt(atSeq: Seq): void {
+    const reader = this.reader();
+    if (reader === undefined || !this.db.open || atSeq <= 0) return;
+    const row = reader.since(seq(atSeq - 1), [MessageSent.name]).find((stored) => stored.seq === atSeq);
+    if (row !== undefined && row.cause !== null) {
+      this.markUpdateDelivered(row.cause);
+    }
   }
 
   /** Whether any update written before `endSeq` has not yet been delivered as a message. */
@@ -341,97 +332,5 @@ export class TaskStore {
       .returning({ id: tasksTable.id })
       .all();
     return updated.length > 0;
-  }
-
-  /** Synchronize committed external message records and handler-emitted TaskDone records. */
-  applyExternalRecords(records: readonly StoredRecord[]): void {
-    if (!this.db.open) return;
-    const relevant = records.filter(
-      (record) =>
-        (record.type === MessageSent.name && record.cause !== null) ||
-        (record.type === TaskDone.name && record.actor.kind === "handler"),
-    );
-    if (relevant.length === 0) return;
-
-    this.db.transaction((tx) => {
-      for (const record of relevant) {
-        if (record.type === TaskDone.name) {
-          const parsed = TaskDone.schema.safeParse(record.data);
-          if (parsed.success) this.markDone(tx.client, parsed.data.task, parsed.data.outcome);
-        } else if (record.type === MessageSent.name && record.cause !== null) {
-          const parsed = MessageSent.schema.safeParse(record.data);
-          if (!parsed.success) continue;
-          if (parsed.data.body.type === "assignment" && parsed.data.task !== undefined) {
-            tx.client
-              .update(tasksTable)
-              .set({ assignmentRecordId: record.id })
-              .where(
-                and(
-                  eq(tasksTable.id, parsed.data.task),
-                  eq(tasksTable.seedRecordId, record.cause),
-                  isNull(tasksTable.assignmentRecordId),
-                ),
-              )
-              .run();
-          } else if (parsed.data.body.type === "update") {
-            tx.client
-              .update(taskUpdatesTable)
-              .set({ delivered: 1 })
-              .where(eq(taskUpdatesTable.recordId, record.cause))
-              .run();
-          }
-        }
-      }
-    });
-  }
-
-  /** Apply a batch of task and message records directly (used by unit tests). */
-  applyRecords(records: readonly StoredRecord[]): void {
-    if (!this.db.open) return;
-    const relevant = records.filter(
-      (record) =>
-        record.type === TaskCreated.name ||
-        record.type === TaskUpdated.name ||
-        record.type === TaskDone.name ||
-        record.type === MessageSent.name,
-    );
-    if (relevant.length === 0) return;
-
-    this.db.transaction((tx) => {
-      for (const record of relevant) {
-        if (record.type === TaskCreated.name) {
-          const parsed = TaskCreated.schema.safeParse(record.data);
-          if (parsed.success) this.insertCreated(tx.client, parsed.data, record);
-        } else if (record.type === TaskUpdated.name) {
-          const parsed = TaskUpdated.schema.safeParse(record.data);
-          if (parsed.success) this.insertUpdate(tx.client, parsed.data, record);
-        } else if (record.type === TaskDone.name) {
-          const parsed = TaskDone.schema.safeParse(record.data);
-          if (parsed.success) this.markDone(tx.client, parsed.data.task, parsed.data.outcome);
-        } else if (record.type === MessageSent.name && record.cause !== null) {
-          const parsed = MessageSent.schema.safeParse(record.data);
-          if (!parsed.success) continue;
-          if (parsed.data.body.type === "assignment" && parsed.data.task !== undefined) {
-            tx.client
-              .update(tasksTable)
-              .set({ assignmentRecordId: record.id })
-              .where(
-                and(
-                  eq(tasksTable.id, parsed.data.task),
-                  eq(tasksTable.seedRecordId, record.cause),
-                  isNull(tasksTable.assignmentRecordId),
-                ),
-              )
-              .run();
-          } else if (parsed.data.body.type === "update") {
-            tx.client
-              .update(taskUpdatesTable)
-              .set({ delivered: 1 })
-              .where(eq(taskUpdatesTable.recordId, record.cause))
-              .run();
-          }
-        }
-      }
-    });
   }
 }

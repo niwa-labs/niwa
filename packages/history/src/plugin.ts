@@ -9,11 +9,12 @@
  * end. The plugin reads those records by their names, so it imports nothing of the sessions module.
  */
 
-import { action, recordTypeName } from "@niwa-labs/core";
+import { action, actionRef, recordTypeName } from "@niwa-labs/core";
 import { plugin } from "@niwa-labs/plugin";
 import type { Plugin, PluginApi, Subscriber } from "@niwa-labs/plugin";
 import { HarnessInstanceRegistry, harnessId, requireAbility, sessionId } from "@niwa-labs/harness";
 import type { SessionId } from "@niwa-labs/harness";
+import { z } from "zod";
 
 import { listSessions, readTranscript, searchSession } from "./read.ts";
 import type { ReadingBinding } from "./read.ts";
@@ -91,7 +92,6 @@ export function history(options: HistoryOptions): Plugin {
     api.declare(...HISTORY_TYPES);
     api.db.migrate(HISTORY_MIGRATIONS);
     const store = new HistoryStore(api.db);
-    api.onCommit((records) => store.applyExternalRecords(records));
     const bindings = bindingsOf(options);
     /** The watches that are on: the signal that stops one, and the task that settles when it has stopped writing. */
     const watches = new Map<string, { readonly controller: AbortController; finished: Promise<void> }>();
@@ -338,6 +338,52 @@ export function history(options: HistoryOptions): Plugin {
       }),
     );
 
+    // Handler-guarded internal actions so subscriber transitions commit Drizzle rows and records together.
+    const recordAutoSeenRef = actionRef("history.internal.session.seen", {
+      description: "Records an automatically watched session atomically.",
+      input: HistorySessionSeen.schema,
+      output: z.object({}),
+    });
+    const recordAutoEndedRef = actionRef("history.internal.session.ended", {
+      description: "Records a watched session end atomically.",
+      input: HistorySessionEnded.schema,
+      output: z.object({}),
+    });
+    api.action(
+      action(recordAutoSeenRef, {
+        recovery: "repeat",
+        effect: "record",
+        world: "niwa",
+        run: async (payload, ctx) => {
+          if (ctx.caller.kind !== "handler" || !String(ctx.caller.handler).startsWith("history/")) {
+            throw new Error("only history handlers perform internal watch transitions");
+          }
+          ctx.db.transaction((tx) => {
+            tx.emit(HistorySessionSeen, payload);
+            store.recordSeen(tx.client, payload.session, payload.pid);
+          });
+          return {};
+        },
+      }),
+    );
+    api.action(
+      action(recordAutoEndedRef, {
+        recovery: "repeat",
+        effect: "record",
+        world: "niwa",
+        run: async (payload, ctx) => {
+          if (ctx.caller.kind !== "handler" || !String(ctx.caller.handler).startsWith("history/")) {
+            throw new Error("only history handlers perform internal watch transitions");
+          }
+          ctx.db.transaction((tx) => {
+            tx.emit(HistorySessionEnded, payload);
+            store.recordStopped(tx.client, payload.session);
+          });
+          return {};
+        },
+      }),
+    );
+
     // The sessions niwa starts, and the ends niwa and the inserts say: read by their names, from the
     // moment the plugin first serves, so the sessions of an older journal are not watched again.
     let firstServed: number | undefined;
@@ -355,10 +401,11 @@ export function history(options: HistoryOptions): Plugin {
           if (stored.type === SESSION_STARTED) {
             const id = sessionOfRef(session);
             if (id === undefined) return;
+            store.recordOwned(api.db.client, id);
             // A session of an installation with no reading side has no transcript to follow.
             if (bindings.find((candidate) => candidate.instance.id === id.harness)?.reading === undefined) return;
             await begin(id, async () => {
-              await step.emit(HistorySessionSeen, { session: id, harness: id.harness, ...(typeof cwd === "string" ? { cwd } : {}) });
+              await step(recordAutoSeenRef, { session: id, harness: id.harness, ...(typeof cwd === "string" ? { cwd } : {}) }, { key: "seen" });
               follow(id, {});
             });
             return;
@@ -366,7 +413,7 @@ export function history(options: HistoryOptions): Plugin {
           const id = stored.type === SESSION_ENDED ? sessionOfRef(session) : sessionOfPair(session);
           if (id === undefined) return;
           const why: EndSignal = stored.type === SESSION_ENDED ? "session-ended" : "end-hook";
-          await finish(id, () => step.emit(HistorySessionEnded, { session: id, certainty: certaintyOf(why), why }));
+          await finish(id, () => step(recordAutoEndedRef, { session: id, certainty: certaintyOf(why), why }, { key: "ended" }));
         },
       };
       return [sessions];

@@ -53,7 +53,7 @@ import {
 } from "./actions.ts";
 import type { TaskEntity } from "./actions.ts";
 import { TaskContract, TaskCreated, TaskDone, TaskId, TaskOutcome, TaskUpdated } from "./records.ts";
-import { ExecutorAssignment, executorHandler } from "./executor.ts";
+import { ExecutorAssignment, executorHandler, taskInternalEndAction } from "./executor.ts";
 
 /** The actions that write facts about a task. */
 export interface TaskActions {
@@ -84,7 +84,6 @@ export function tasks(opts: TasksOptions = {}): Plugin {
     const journal = () => api.journal?.();
     api.db.migrate(TASKS_MIGRATIONS);
     const store = new TaskStore(api.db, journal);
-    api.onCommit((records) => store.applyExternalRecords(records));
     const written = taskActions(store, bind);
     const result = taskResultAction(store, waiters);
     const reads = taskReads(store, bind);
@@ -99,6 +98,7 @@ export function tasks(opts: TasksOptions = {}): Plugin {
     api.action(reads.list);
     api.action(reads.get);
     api.action(reads.assigned);
+    api.action(taskInternalEndAction(store));
 
     // Hand the work over: the Assignment goes to the responsible address, on behalf of the asker.
     // It carries the result schema the task declared, so whoever does the work is shown it.
@@ -156,7 +156,16 @@ export function tasks(opts: TasksOptions = {}): Plugin {
       },
     );
 
-    // Wake the callers waiting for the result: they read it from the journal.
+    // Mark delivered task updates durably as their update messages commit.
+    api.on(
+      MessageSent,
+      { id: "task.update.delivered", from: "start", filter: { "body.type": "update" } },
+      (_data, _step, record) => {
+        if (record.cause !== null) store.markUpdateDelivered(record.cause);
+      },
+    );
+
+    // Wake the callers waiting for the result: they read it from the store.
     api.on(
       TaskDone,
       { id: "task.done.wake" },
@@ -179,6 +188,7 @@ async function updatesDelivered(store: TaskStore, step: Step, task: TaskId, end:
   let from = end;
   for (let round = 1; store.hasPendingUpdatesBefore(task, end); round += 1) {
     const arrived = await step.wait(MessageSent, { key: `updates-${String(round)}`, from, filter: { task, "body.type": "update" } });
+    store.markDeliveredAt(arrived.at);
     from = arrived.at;
   }
 }

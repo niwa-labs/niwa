@@ -454,7 +454,7 @@ export function requests(opts: RequestsOptions = {}): Plugin {
     api.declare(...REQUEST_TYPES);
     api.db.migrate(REQUESTS_MIGRATIONS);
     const store = new RequestStore(api.db, () => api.journal?.(), bind);
-    api.onCommit((records) => store.applyExternalRecords(records));
+    api.onCommit((records) => store.syncPausedInvocations(records));
     // The clock of the host, known once the service runs: an answer is held to the deadline by it.
     let clock: (() => Timestamp) | undefined;
     const expiry: Expiry = {

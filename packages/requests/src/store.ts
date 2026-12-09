@@ -7,7 +7,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { and, asc, count, eq, gte, inArray, isNotNull, lt, lte, min, or, sql } from "drizzle-orm";
+import { and, asc, count, eq, inArray, isNotNull, lte, min } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 
@@ -18,21 +18,15 @@ import {
   ID_PREFIXES,
   UnknownId,
   issueId,
-  providerWrote,
   resolveId,
   stableJson,
 } from "@niwa-labs/core";
 import type { Address, Answer, IssuedId, JournalReader, RecordId, StoredRecord } from "@niwa-labs/core";
+import { prefixCondition, shortIdCondition } from "@niwa-labs/plugin";
 import type { CallerBinding, DrizzleDb, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 
-import {
-  RequestAnswered,
-  RequestCancelledRecord,
-  RequestCreated,
-  RequestExpiredRecord,
-  RequestId,
-} from "./records.ts";
-import { RequestRefusal, operatorAnswered } from "./state.ts";
+import { RequestId } from "./records.ts";
+import { RequestRefusal } from "./state.ts";
 import type { Created, Paused, RequestState } from "./state.ts";
 
 /** Drizzle table holding every request's current materialized state. */
@@ -121,20 +115,6 @@ const InvocationStateData = z.object({
   choices: z.array(z.string()).optional(),
 });
 
-/** Exclusive upper bound for a non-empty prefix in SQLite UTF-8 BINARY order. */
-function prefixUpperBound(prefix: string): string | undefined {
-  const points = Array.from(prefix);
-  for (let i = points.length - 1; i >= 0; i -= 1) {
-    const cp = points[i]!.codePointAt(0)!;
-    if (cp >= 0xd800 && cp <= 0xdfff) return undefined;
-    if (cp < 0x10ffff) {
-      const next = cp === 0xd7ff ? 0xe000 : cp + 1;
-      return points.slice(0, i).join("") + String.fromCodePoint(next);
-    }
-  }
-  return undefined;
-}
-
 function decodeCreated(row: RequestRow): Created {
   const to = JSON.parse(row.toJson) as Address;
   const input = JSON.parse(row.inputJson) as Created["input"];
@@ -178,10 +158,12 @@ function candidateRequestIds(seed: RecordId): string[] {
 
 /** Indexed Drizzle-backed store for requests and paused invocations. */
 export class RequestStore {
+  private pausedIds: Set<string> | undefined;
+
   constructor(
     private readonly db: PluginDb,
     private readonly reader: () => JournalReader | undefined,
-    private readonly bind?: CallerBinding,
+    private readonly _bind?: CallerBinding,
   ) {}
 
   /** A record of the journal by its id (O(1) primary-key lookup), when the host is serving. */
@@ -240,15 +222,11 @@ export class RequestStore {
 
     const run = input.run ?? "";
     const prefix = `run:${run}`;
-    const upper = prefixUpperBound(prefix);
-    const cond =
-      upper !== undefined
-        ? and(eq(requestsTable.status, "open"), gte(requestsTable.fromClientId, prefix), lt(requestsTable.fromClientId, upper))
-        : and(
-            eq(requestsTable.status, "open"),
-            isNotNull(requestsTable.fromClientId),
-            sql`substr(${requestsTable.fromClientId}, 1, ${prefix.length}) = ${prefix}`,
-          );
+    const cond = and(
+      eq(requestsTable.status, "open"),
+      isNotNull(requestsTable.fromClientId),
+      prefixCondition(requestsTable.fromClientId, prefix),
+    );
     const rows = this.db.open
       ? this.db.client.select().from(requestsTable).where(cond).orderBy(asc(requestsTable.createdSeq), asc(requestsTable.id)).all()
       : [];
@@ -471,140 +449,62 @@ export class RequestStore {
   }
 
   /**
-   * Synchronize committed invocation-state records (and direct `host.emit` RequestCreated seeds
-   * not already written via `ctx.db.transaction` / `api.asker`).
+   * Synchronize paused invocation records into `request_paused_invocations`.
+   *
+   * Uses an in-memory set of currently paused invocation IDs (hydrated on first open) so running
+   * or finished transitions for unpaused invocations never open a SQLite write transaction.
    */
-  applyExternalRecords(records: readonly StoredRecord[]): void {
+  syncPausedInvocations(records: readonly StoredRecord[]): void {
     if (!this.db.open) return;
-    const relevant: StoredRecord[] = [];
+    const changes: Array<z.infer<typeof InvocationStateData>> = [];
     for (const record of records) {
-      if (record.type === CORE_TYPES.invocationState) {
-        relevant.push(record);
-      } else if (
-        record.type === RequestCreated.name &&
-        record.actor.kind === "host" &&
-        record.actor.issuedBy === undefined
-      ) {
-        const parsed = RequestCreated.schema.safeParse(record.data);
-        if (parsed.success && !this.exists(parsed.data.id)) relevant.push(record);
+      if (record.type !== CORE_TYPES.invocationState) continue;
+      const parsed = InvocationStateData.safeParse(record.data);
+      if (!parsed.success) continue;
+      const paused = this.ensurePausedIds();
+      if (parsed.data.state === "paused" || paused.has(parsed.data.invocation)) {
+        changes.push(parsed.data);
       }
     }
-    if (relevant.length === 0) return;
+    if (changes.length === 0) return;
 
+    const paused = this.ensurePausedIds();
     this.db.transaction((tx) => {
-      for (const record of relevant) {
-        if (record.type === CORE_TYPES.invocationState) {
-          const parsed = InvocationStateData.safeParse(record.data);
-          if (!parsed.success) continue;
-          const data = parsed.data;
-          if (data.state === "paused") {
-            tx.client
-              .insert(requestPausedTable)
-              .values({
-                invocation: data.invocation,
+      for (const data of changes) {
+        if (data.state === "paused") {
+          tx.client
+            .insert(requestPausedTable)
+            .values({
+              invocation: data.invocation,
+              key: data.key ?? null,
+              reason: data.reason ?? null,
+              choicesJson: JSON.stringify(data.choices ?? []),
+            })
+            .onConflictDoUpdate({
+              target: requestPausedTable.invocation,
+              set: {
                 key: data.key ?? null,
                 reason: data.reason ?? null,
                 choicesJson: JSON.stringify(data.choices ?? []),
-              })
-              .onConflictDoUpdate({
-                target: requestPausedTable.invocation,
-                set: {
-                  key: data.key ?? null,
-                  reason: data.reason ?? null,
-                  choicesJson: JSON.stringify(data.choices ?? []),
-                },
-              })
-              .run();
-          } else {
-            tx.client.delete(requestPausedTable).where(eq(requestPausedTable.invocation, data.invocation)).run();
-          }
-        } else if (record.type === RequestCreated.name) {
-          const parsed = RequestCreated.schema.safeParse(record.data);
-          if (parsed.success) {
-            this.insertCreated(tx.client, parsed.data, {
-              seedRecordId: record.id,
-              cause: record.cause,
-              seq: record.seq,
-            });
-          }
+              },
+            })
+            .run();
+        } else {
+          tx.client.delete(requestPausedTable).where(eq(requestPausedTable.invocation, data.invocation)).run();
         }
       }
     });
+    for (const data of changes) {
+      if (data.state === "paused") paused.add(data.invocation);
+      else paused.delete(data.invocation);
+    }
   }
 
-  /** Apply a batch of request/invocation records directly (used by unit tests). */
-  applyRecords(records: readonly StoredRecord[]): void {
-    if (!this.db.open) return;
-    const relevant = records.filter(
-      (record) =>
-        record.type === CORE_TYPES.invocationState ||
-        record.type === RequestCreated.name ||
-        record.type === RequestAnswered.name ||
-        record.type === RequestCancelledRecord.name ||
-        record.type === RequestExpiredRecord.name,
-    );
-    if (relevant.length === 0) return;
-
-    this.db.transaction((tx) => {
-      for (const record of relevant) {
-        if (record.type === CORE_TYPES.invocationState) {
-          const parsed = InvocationStateData.safeParse(record.data);
-          if (!parsed.success) continue;
-          const data = parsed.data;
-          if (data.state === "paused") {
-            tx.client
-              .insert(requestPausedTable)
-              .values({
-                invocation: data.invocation,
-                key: data.key ?? null,
-                reason: data.reason ?? null,
-                choicesJson: JSON.stringify(data.choices ?? []),
-              })
-              .onConflictDoUpdate({
-                target: requestPausedTable.invocation,
-                set: {
-                  key: data.key ?? null,
-                  reason: data.reason ?? null,
-                  choicesJson: JSON.stringify(data.choices ?? []),
-                },
-              })
-              .run();
-          } else {
-            tx.client.delete(requestPausedTable).where(eq(requestPausedTable.invocation, data.invocation)).run();
-          }
-          continue;
-        }
-
-        if (!providerWrote(record, "requests")) continue;
-        if (record.type === RequestCreated.name) {
-          const parsed = RequestCreated.schema.safeParse(record.data);
-          if (!parsed.success) continue;
-          this.insertCreated(tx.client, parsed.data, {
-            seedRecordId: record.id,
-            cause: record.cause,
-            seq: record.seq,
-          });
-        } else if (record.type === RequestAnswered.name) {
-          const parsed = RequestAnswered.schema.safeParse(record.data);
-          if (!parsed.success) continue;
-          this.markAnswered(
-            tx.client,
-            parsed.data.id,
-            parsed.data.answer,
-            parsed.data.by,
-            operatorAnswered(record, this.bind),
-          );
-        } else if (record.type === RequestCancelledRecord.name) {
-          const parsed = RequestCancelledRecord.schema.safeParse(record.data);
-          if (!parsed.success) continue;
-          this.markCancelled(tx.client, parsed.data.id, parsed.data.by);
-        } else if (record.type === RequestExpiredRecord.name) {
-          const parsed = RequestExpiredRecord.schema.safeParse(record.data);
-          if (!parsed.success) continue;
-          this.markExpired(tx.client, parsed.data.id);
-        }
-      }
-    });
+  private ensurePausedIds(): Set<string> {
+    if (this.pausedIds !== undefined) return this.pausedIds;
+    const rows = this.db.client.select({ invocation: requestPausedTable.invocation }).from(requestPausedTable).all();
+    this.pausedIds = new Set(rows.map((row) => row.invocation));
+    return this.pausedIds;
   }
 
   private exists(id: RequestId): boolean {
@@ -617,21 +517,9 @@ export class RequestStore {
 
   private matchingRows(text: string): RequestRow[] {
     if (!this.db.open) return [];
-    const bare = text.replace(/^…/, "");
-    if (bare.length === 0) {
-      return this.db.client.select().from(requestsTable).orderBy(asc(requestsTable.createdSeq), asc(requestsTable.id)).all();
-    }
-    const upper = prefixUpperBound(bare);
-    const prefixCond =
-      upper !== undefined
-        ? and(gte(requestsTable.id, bare), lt(requestsTable.id, upper))
-        : sql`substr(${requestsTable.id}, 1, ${bare.length}) = ${bare}`;
-    const suffixCond = sql`length(${requestsTable.id}) >= ${bare.length} AND substr(${requestsTable.id}, -${bare.length}) = ${bare}`;
-    return this.db.client
-      .select()
-      .from(requestsTable)
-      .where(or(prefixCond, suffixCond))
-      .orderBy(asc(requestsTable.createdSeq), asc(requestsTable.id))
-      .all();
+    const cond = shortIdCondition(requestsTable.id, text);
+    const query = this.db.client.select().from(requestsTable);
+    const filtered = cond === undefined ? query : query.where(cond);
+    return filtered.orderBy(asc(requestsTable.createdSeq), asc(requestsTable.id)).all();
   }
 }

@@ -310,7 +310,6 @@ export function git(options: GitOptions = {}): Plugin {
     const journal = () => api.journal?.();
     api.db.migrate(GIT_MIGRATIONS);
     const worktrees = new GitStore(api.db);
-    api.onCommit((records) => worktrees.applySessionRecords(records));
     const store = () => join(api.home(), "worktrees");
 
     api.declare(CheckoutVerified, WorktreeReserved, WorktreeCreated, WorktreeRemovalClaimed, WorktreeRemoved, HeadMoved, RemoteUpdated);
@@ -490,8 +489,8 @@ export function git(options: GitOptions = {}): Plugin {
       }),
     );
 
-    // The end of a session's turn is when its commits are seen: the worktrees it was started in are looked at, and a
-    // head that moved is recorded for it. The sessions module is read by name, from when the module first serves.
+    // Track session working directories and observe moved worktree heads in one ordered durable
+    // subscriber so `session.started` always lands before any `session.turn-ended` for that session.
     let firstServed: number | undefined;
     api.subscribers(() => {
       const reader = journal();
@@ -499,11 +498,20 @@ export function git(options: GitOptions = {}): Plugin {
       firstServed ??= reader.last();
       const turns: Subscriber = {
         id: "head-on-turn-end",
-        queries: [{ types: ["session.turn-ended"] }],
+        queries: [{ types: ["session.started", "session.ended", "session.turn-ended"] }],
         from: firstServed,
-        handler: async (data, step) => {
-          const session = (data as { session?: unknown }).session;
+        handler: async (data, step, stored) => {
+          const payload = data as { session?: unknown; cwd?: unknown };
+          const session = payload.session;
           if (typeof session !== "string") return;
+          if (stored.type === ("session.started" as typeof stored.type)) {
+            if (typeof payload.cwd === "string") worktrees.recordSessionStarted(session, payload.cwd);
+            return;
+          }
+          if (stored.type === ("session.ended" as typeof stored.type)) {
+            worktrees.recordSessionEnded(session);
+            return;
+          }
           const cwd = worktrees.sessionCwd(session);
           if (cwd === undefined) return;
           const at = real(cwd);

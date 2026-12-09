@@ -8,30 +8,23 @@
 import { and, asc, desc, eq, gte, isNull, lt, or } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
-import { CORE_TYPES, providerWrote } from "@niwa-labs/core";
-import type { StoredRecord } from "@niwa-labs/core";
+import { CORE_TYPES } from "@niwa-labs/core";
+import type { JournalReader } from "@niwa-labs/core";
 import type { DrizzleDb, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 import {
-  SessionCompacted,
-  SessionDetached,
-  SessionEnded,
   SessionMarked,
-  SessionTurnEnded,
   SessionTurnStarted,
 } from "@niwa-labs/sessions/records";
 import type { DeliveryReceipt } from "@niwa-labs/sessions/records";
 
 import {
   AgentAttached,
-  AgentCreated,
   AgentDefinition,
-  AgentDetached,
   AgentDigestAdvanced,
   AgentSessionStarted,
   AgentTurnDelivered,
   AgentTurnFailed,
   AgentTurnQueued,
-  AgentTurnReplied,
   AgentTurnRouted,
 } from "./records.ts";
 import type { TurnAuthor, TurnSource } from "./records.ts";
@@ -142,11 +135,10 @@ export const agentSessionStateTable = sqliteTable("agent_session_state", {
   compactionSummary: text("compaction_summary"),
 });
 
-/** Session principal marks mapped to their session ref and latest grant rules. */
+/** Session principal marks mapped to their session ref. */
 export const agentSessionMarksTable = sqliteTable("agent_session_marks", {
   mark: text("mark").primaryKey(),
-  session: text("session"),
-  grantRulesJson: text("grant_rules_json"),
+  session: text("session").notNull(),
 });
 
 /** Additive migrations owned by `@niwa-labs/agent`. */
@@ -238,9 +230,8 @@ CREATE TABLE IF NOT EXISTS agent_session_state (
 );
 
 CREATE TABLE IF NOT EXISTS agent_session_marks (
-  mark             TEXT PRIMARY KEY,
-  session          TEXT,
-  grant_rules_json TEXT
+  mark    TEXT PRIMARY KEY,
+  session TEXT NOT NULL
 );
 `,
   },
@@ -570,22 +561,26 @@ export class AgentStore {
     return row?.session ?? undefined;
   }
 
-  /** Latest grant rules of a session (via its latest mark). */
-  grantOf(session: string): string[] | undefined {
-    if (!this.db.open) return undefined;
+  /** Latest grant rules of a session (via its latest mark, read bounded from the journal tail). */
+  grantOf(session: string, journal?: JournalReader): string[] | undefined {
+    if (!this.db.open || journal === undefined) return undefined;
     const state = this.db.client
       .select({ mark: agentSessionStateTable.lastMark })
       .from(agentSessionStateTable)
       .where(eq(agentSessionStateTable.session, session))
       .get();
     if (state?.mark === null || state?.mark === undefined) return undefined;
-    const row = this.db.client
-      .select({ rules: agentSessionMarksTable.grantRulesJson })
-      .from(agentSessionMarksTable)
-      .where(eq(agentSessionMarksTable.mark, state.mark))
-      .get();
-    if (row?.rules === null || row?.rules === undefined) return undefined;
-    return JSON.parse(row.rules) as string[];
+    const record = journal.tail(
+      {
+        types: [CORE_TYPES.accessGranted],
+        filter: { "principal.kind": "session", "principal.id": state.mark },
+      },
+      1,
+    )[0];
+    if (record === undefined) return undefined;
+    const data = record.data as { rules?: unknown };
+    if (!Array.isArray(data.rules)) return undefined;
+    return data.rules.map((rule) => (typeof rule === "string" ? rule : JSON.stringify(rule)));
   }
 
   /** Direct write helpers for atomic action transactions. */
@@ -705,380 +700,163 @@ export class AgentStore {
       .run();
   }
 
-  /**
-   * Synchronize committed external session/access records, handler-emitted (`step.emit`) agent
-   * records, and direct `host.emit` test seeds not already written inside `ctx.db.transaction`.
-   */
-  applyRecords(records: readonly StoredRecord[]): void {
-    if (!this.db.open || records.length === 0) return;
-    const relevant: StoredRecord[] = [];
-    for (const record of records) {
-      if (EXTERNAL_TYPES.has(record.type)) {
-        relevant.push(record);
-      } else if (HANDLER_AGENT_TYPES.has(record.type)) {
-        if (record.actor.kind === "handler") {
-          relevant.push(record);
-        } else if (record.actor.kind === "host" && record.actor.issuedBy === undefined) {
-          if (record.type === AgentTurnQueued.name) {
-            const parsed = AgentTurnQueued.schema.safeParse(record.data);
-            if (parsed.success && this.turnById(parsed.data.turn) === undefined) relevant.push(record);
-          } else {
-            relevant.push(record);
-          }
-        }
-      }
-    }
-    if (relevant.length === 0) return;
-
-    this.db.transaction((tx) => {
-      for (const record of relevant) {
-        this.applyOne(tx.client, record);
-      }
-    });
+  recordSessionStarted(
+    client: DrizzleDb,
+    d: ReturnType<typeof AgentSessionStarted.schema.parse>,
+    recordId: string,
+    seq: number,
+  ): void {
+    client
+      .insert(agentSessionsTable)
+      .values({
+        recordId,
+        seq,
+        agent: d.agent,
+        session: d.session,
+        sessionId: d.id,
+        harness: d.harness,
+        role: d.role ?? null,
+        firstTurn: d.firstTurn?.turn ?? null,
+        firstTurnReceiptJson: d.firstTurn?.receipt === undefined ? null : JSON.stringify(d.firstTurn.receipt),
+        partsJson: JSON.stringify(d.parts),
+        originJson: JSON.stringify(d.origin),
+      })
+      .onConflictDoNothing({ target: agentSessionsTable.recordId })
+      .run();
   }
 
-  /** Apply any agent/session record unconditionally (used by replay tests). */
-  applyAllRecords(records: readonly StoredRecord[]): void {
-    if (!this.db.open || records.length === 0) return;
-    const relevant = records.filter((record) => RELEVANT_TYPES.has(record.type));
-    if (relevant.length === 0) return;
-
-    this.db.transaction((tx) => {
-      for (const record of relevant) {
-        this.applyOne(tx.client, record);
-      }
-    });
+  recordTurnRouted(client: DrizzleDb, d: ReturnType<typeof AgentTurnRouted.schema.parse>): void {
+    client
+      .update(agentTurnsTable)
+      .set({
+        routedSession: d.session ?? null,
+        routedHeld: d.held ? 1 : 0,
+      })
+      .where(eq(agentTurnsTable.turn, d.turn))
+      .run();
   }
 
-  private applyOne(client: DrizzleDb, record: StoredRecord): void {
-    switch (record.type) {
-      case AgentCreated.name: {
-        const parsed = AgentCreated.schema.safeParse(record.data);
-        if (!parsed.success) return;
-        client
-          .insert(agentsTable)
-          .values({
-            name: parsed.data.agent,
-            definitionJson: JSON.stringify(parsed.data.definition),
-            createdSeq: record.seq,
-          })
-          .onConflictDoNothing({ target: agentsTable.name })
-          .run();
-        return;
-      }
-      case AgentSessionStarted.name: {
-        const parsed = AgentSessionStarted.schema.safeParse(record.data);
-        if (!parsed.success) return;
-        const d = parsed.data;
-        client
-          .insert(agentSessionsTable)
-          .values({
-            recordId: record.id,
-            seq: record.seq,
-            agent: d.agent,
-            session: d.session,
-            sessionId: d.id,
-            harness: d.harness,
-            role: d.role ?? null,
-            firstTurn: d.firstTurn?.turn ?? null,
-            firstTurnReceiptJson: d.firstTurn?.receipt === undefined ? null : JSON.stringify(d.firstTurn.receipt),
-            partsJson: JSON.stringify(d.parts),
-            originJson: JSON.stringify(d.origin),
-          })
-          .onConflictDoNothing({ target: agentSessionsTable.recordId })
-          .run();
-        return;
-      }
-      case AgentTurnQueued.name: {
-        if (!providerWrote(record, "agents")) return;
-        const parsed = AgentTurnQueued.schema.safeParse(record.data);
-        if (!parsed.success) return;
-        const d = parsed.data;
-        client
-          .insert(agentTurnsTable)
-          .values({
-            turn: d.turn,
-            agent: d.agent,
-            seq: record.seq,
-            kind: d.kind,
-            status: "queued",
-            authorJson: JSON.stringify(d.author),
-            replyToJson: d.replyTo === undefined ? null : JSON.stringify(d.replyTo),
-            text: d.text,
-            sourceJson: d.source === undefined ? null : JSON.stringify(d.source),
-            attachment: d.attachment ?? null,
-            more: d.more === undefined ? null : d.more ? 1 : 0,
-            routedSession: null,
-            routedHeld: null,
-            deliveredSession: null,
-            deliveredReceiptJson: null,
-            failedStatus: null,
-            failedReason: null,
-            repliedText: null,
-          })
-          .onConflictDoNothing({ target: agentTurnsTable.turn })
-          .run();
-        if (d.attachment !== undefined) {
-          const upto = d.source?.kind === "session-digest" ? d.source.upto : null;
-          client
-            .update(agentAttachmentsTable)
-            .set({ pending: 0, upto })
-            .where(eq(agentAttachmentsTable.id, d.attachment))
-            .run();
-        }
-        return;
-      }
-      case AgentTurnRouted.name: {
-        if (!providerWrote(record, "agents")) return;
-        const parsed = AgentTurnRouted.schema.safeParse(record.data);
-        if (!parsed.success) return;
-        client
-          .update(agentTurnsTable)
-          .set({
-            routedSession: parsed.data.session ?? null,
-            routedHeld: parsed.data.held ? 1 : 0,
-          })
-          .where(eq(agentTurnsTable.turn, parsed.data.turn))
-          .run();
-        return;
-      }
-      case AgentTurnDelivered.name: {
-        if (!providerWrote(record, "agents")) return;
-        const parsed = AgentTurnDelivered.schema.safeParse(record.data);
-        if (!parsed.success) return;
-        client
-          .update(agentTurnsTable)
-          .set({
-            status: "delivered",
-            deliveredSession: parsed.data.session,
-            deliveredReceiptJson: JSON.stringify(parsed.data.receipt),
-          })
-          .where(eq(agentTurnsTable.turn, parsed.data.turn))
-          .run();
-        return;
-      }
-      case AgentTurnFailed.name: {
-        if (!providerWrote(record, "agents")) return;
-        const parsed = AgentTurnFailed.schema.safeParse(record.data);
-        if (!parsed.success) return;
-        client
-          .update(agentTurnsTable)
-          .set({
-            status: "failed",
-            failedStatus: parsed.data.status,
-            failedReason: parsed.data.reason,
-          })
-          .where(eq(agentTurnsTable.turn, parsed.data.turn))
-          .run();
-        return;
-      }
-      case AgentTurnReplied.name: {
-        if (!providerWrote(record, "agents")) return;
-        const parsed = AgentTurnReplied.schema.safeParse(record.data);
-        if (!parsed.success) return;
-        client
-          .update(agentTurnsTable)
-          .set({ repliedText: parsed.data.text })
-          .where(eq(agentTurnsTable.turn, parsed.data.turn))
-          .run();
-        return;
-      }
-      case AgentAttached.name: {
-        const parsed = AgentAttached.schema.safeParse(record.data);
-        if (!parsed.success) return;
-        this.recordAttached(client, parsed.data, String(record.id), record.seq);
-        return;
-      }
-      case AgentDetached.name: {
-        const parsed = AgentDetached.schema.safeParse(record.data);
-        if (!parsed.success) return;
-        this.recordDetached(client, parsed.data.session, record.seq);
-        return;
-      }
-      case AgentDigestAdvanced.name: {
-        const parsed = AgentDigestAdvanced.schema.safeParse(record.data);
-        if (!parsed.success) return;
-        const d = parsed.data;
-        client
-          .insert(agentDigestAdvancesTable)
-          .values({
-            operation: d.operation,
-            session: d.session,
-            attachment: d.attachment,
-            upto: d.upto ?? null,
-            more: d.more ? 1 : 0,
-            seq: record.seq,
-          })
-          .onConflictDoNothing({ target: agentDigestAdvancesTable.operation })
-          .run();
-        client
-          .update(agentAttachmentsTable)
-          .set({ pending: 0, upto: d.upto ?? null })
-          .where(eq(agentAttachmentsTable.id, d.attachment))
-          .run();
-        return;
-      }
-      case SessionMarked.name: {
-        const data = record.data as { session?: unknown; mark?: unknown };
-        if (typeof data.session !== "string") return;
-        const mark = typeof data.mark === "string" ? data.mark : null;
-        client
-          .insert(agentSessionStateTable)
-          .values({
-            session: data.session,
-            lastLifeType: SessionMarked.name,
-            lastLifeAt: record.at,
-            lastTurnType: SessionMarked.name,
-            lastTurnAt: record.at,
-            lastMark: mark,
-            compactionSummary: null,
-          })
-          .onConflictDoUpdate({
-            target: agentSessionStateTable.session,
-            set: {
-              lastLifeType: SessionMarked.name,
-              lastLifeAt: record.at,
-              lastTurnType: SessionMarked.name,
-              lastTurnAt: record.at,
-              ...(mark === null ? {} : { lastMark: mark }),
-            },
-          })
-          .run();
-        if (mark !== null) {
-          client
-            .insert(agentSessionMarksTable)
-            .values({ mark, session: data.session, grantRulesJson: null })
-            .onConflictDoUpdate({
-              target: agentSessionMarksTable.mark,
-              set: { session: data.session },
-            })
-            .run();
-        }
-        return;
-      }
-      case SessionDetached.name:
-      case SessionEnded.name: {
-        const data = record.data as { session?: unknown };
-        if (typeof data.session !== "string") return;
-        client
-          .insert(agentSessionStateTable)
-          .values({
-            session: data.session,
-            lastLifeType: record.type,
-            lastLifeAt: record.at,
-            lastTurnType: record.type,
-            lastTurnAt: record.at,
-            lastMark: null,
-            compactionSummary: null,
-          })
-          .onConflictDoUpdate({
-            target: agentSessionStateTable.session,
-            set: {
-              lastLifeType: record.type,
-              lastLifeAt: record.at,
-              lastTurnType: record.type,
-              lastTurnAt: record.at,
-            },
-          })
-          .run();
-        return;
-      }
-      case SessionTurnStarted.name:
-      case SessionTurnEnded.name: {
-        const data = record.data as { session?: unknown };
-        if (typeof data.session !== "string") return;
-        client
-          .insert(agentSessionStateTable)
-          .values({
-            session: data.session,
-            lastLifeType: null,
-            lastLifeAt: null,
-            lastTurnType: record.type,
-            lastTurnAt: record.at,
-            lastMark: null,
-            compactionSummary: null,
-          })
-          .onConflictDoUpdate({
-            target: agentSessionStateTable.session,
-            set: {
-              lastTurnType: record.type,
-              lastTurnAt: record.at,
-            },
-          })
-          .run();
-        return;
-      }
-      case SessionCompacted.name: {
-        const parsed = SessionCompacted.schema.safeParse(record.data);
-        if (!parsed.success) return;
-        const summary = parsed.data.summary;
-        if (typeof summary !== "string" || summary.trim().length === 0) return;
-        client
-          .insert(agentSessionStateTable)
-          .values({
-            session: parsed.data.session,
-            lastLifeType: null,
-            lastLifeAt: null,
-            lastTurnType: null,
-            lastTurnAt: null,
-            lastMark: null,
-            compactionSummary: summary,
-          })
-          .onConflictDoUpdate({
-            target: agentSessionStateTable.session,
-            set: { compactionSummary: summary },
-          })
-          .run();
-        return;
-      }
-      case CORE_TYPES.accessGranted: {
-        const data = record.data as { principal?: { kind?: unknown; id?: unknown }; rules?: unknown };
-        if (data.principal?.kind !== "session" || typeof data.principal.id !== "string" || !Array.isArray(data.rules)) {
-          return;
-        }
-        const rules = data.rules.map((rule) => (typeof rule === "string" ? rule : JSON.stringify(rule)));
-        client
-          .insert(agentSessionMarksTable)
-          .values({
-            mark: data.principal.id,
-            session: null,
-            grantRulesJson: JSON.stringify(rules),
-          })
-          .onConflictDoUpdate({
-            target: agentSessionMarksTable.mark,
-            set: { grantRulesJson: JSON.stringify(rules) },
-          })
-          .run();
-        return;
-      }
+  recordTurnDelivered(client: DrizzleDb, d: ReturnType<typeof AgentTurnDelivered.schema.parse>): void {
+    client
+      .update(agentTurnsTable)
+      .set({
+        status: "delivered",
+        deliveredSession: d.session,
+        deliveredReceiptJson: JSON.stringify(d.receipt),
+      })
+      .where(eq(agentTurnsTable.turn, d.turn))
+      .run();
+  }
+
+  recordTurnFailed(client: DrizzleDb, d: ReturnType<typeof AgentTurnFailed.schema.parse>): void {
+    client
+      .update(agentTurnsTable)
+      .set({
+        status: "failed",
+        failedStatus: d.status,
+        failedReason: d.reason,
+      })
+      .where(eq(agentTurnsTable.turn, d.turn))
+      .run();
+  }
+
+  recordSessionMarked(client: DrizzleDb, session: string, mark: string | null, at: number): void {
+    client
+      .insert(agentSessionStateTable)
+      .values({
+        session,
+        lastLifeType: SessionMarked.name,
+        lastLifeAt: at,
+        lastTurnType: SessionMarked.name,
+        lastTurnAt: at,
+        lastMark: mark,
+        compactionSummary: null,
+      })
+      .onConflictDoUpdate({
+        target: agentSessionStateTable.session,
+        set: {
+          lastLifeType: SessionMarked.name,
+          lastLifeAt: at,
+          lastTurnType: SessionMarked.name,
+          lastTurnAt: at,
+          ...(mark === null ? {} : { lastMark: mark }),
+        },
+      })
+      .run();
+    if (mark !== null) {
+      client
+        .insert(agentSessionMarksTable)
+        .values({ mark, session })
+        .onConflictDoUpdate({
+          target: agentSessionMarksTable.mark,
+          set: { session },
+        })
+        .run();
     }
+  }
+
+  recordSessionLifeEnded(client: DrizzleDb, session: string, type: string, at: number): void {
+    client
+      .insert(agentSessionStateTable)
+      .values({
+        session,
+        lastLifeType: type,
+        lastLifeAt: at,
+        lastTurnType: type,
+        lastTurnAt: at,
+        lastMark: null,
+        compactionSummary: null,
+      })
+      .onConflictDoUpdate({
+        target: agentSessionStateTable.session,
+        set: {
+          lastLifeType: type,
+          lastLifeAt: at,
+          lastTurnType: type,
+          lastTurnAt: at,
+        },
+      })
+      .run();
+  }
+
+  recordSessionTurn(client: DrizzleDb, session: string, type: string, at: number): void {
+    client
+      .insert(agentSessionStateTable)
+      .values({
+        session,
+        lastLifeType: null,
+        lastLifeAt: null,
+        lastTurnType: type,
+        lastTurnAt: at,
+        lastMark: null,
+        compactionSummary: null,
+      })
+      .onConflictDoUpdate({
+        target: agentSessionStateTable.session,
+        set: {
+          lastTurnType: type,
+          lastTurnAt: at,
+        },
+      })
+      .run();
+  }
+
+  recordSessionCompacted(client: DrizzleDb, session: string, summary: string): void {
+    client
+      .insert(agentSessionStateTable)
+      .values({
+        session,
+        lastLifeType: null,
+        lastLifeAt: null,
+        lastTurnType: null,
+        lastTurnAt: null,
+        lastMark: null,
+        compactionSummary: summary,
+      })
+      .onConflictDoUpdate({
+        target: agentSessionStateTable.session,
+        set: { compactionSummary: summary },
+      })
+      .run();
   }
 }
-
-const EXTERNAL_TYPES = new Set<string>([
-  SessionMarked.name,
-  SessionDetached.name,
-  SessionEnded.name,
-  SessionTurnStarted.name,
-  SessionTurnEnded.name,
-  SessionCompacted.name,
-  CORE_TYPES.accessGranted,
-]);
-
-const HANDLER_AGENT_TYPES = new Set<string>([
-  AgentSessionStarted.name,
-  AgentTurnQueued.name,
-  AgentTurnRouted.name,
-  AgentTurnDelivered.name,
-  AgentTurnFailed.name,
-]);
-
-const RELEVANT_TYPES = new Set<string>([
-  AgentCreated.name,
-  AgentTurnReplied.name,
-  AgentAttached.name,
-  AgentDetached.name,
-  AgentDigestAdvanced.name,
-  ...HANDLER_AGENT_TYPES,
-  ...EXTERNAL_TYPES,
-]);

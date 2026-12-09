@@ -14,7 +14,7 @@
  * imports no sessions module and names no harness kind.
  */
 
-import { action, actionName, jsonOf } from "@niwa-labs/core";
+import { action, actionName, actionRef, jsonOf } from "@niwa-labs/core";
 import type { Address, Step, StoredRecord } from "@niwa-labs/core";
 import { z } from "zod";
 
@@ -25,7 +25,7 @@ import type { Message } from "@niwa-labs/messages/records";
 
 import type { TaskStore } from "./store.ts";
 import { TaskRefusal, decide, fitsRecord } from "./owner.ts";
-import { TaskCreated, TaskDone } from "./records.ts";
+import { TaskCreated, TaskDone, TaskId, TaskOutcome as TaskOutcomeSchema } from "./records.ts";
 import type { TaskOutcome } from "./records.ts";
 
 /** The prefix of the address of an executor: "executor:<harness>". */
@@ -78,6 +78,32 @@ export function forExecutor(message: Message): boolean {
  * the task: the task ends as failed, with the reason, and its addressee is told. A call that was
  * cut off is another matter: nobody knows what came of it, so the invocation waits for the owner.
  */
+/** Internal action ref for committing executor task completion atomically with its row. */
+const taskInternalEndRef = actionRef("task.internal.end", {
+  description: "Records the outcome of an executor task atomically with its task row.",
+  input: z.object({ task: TaskId, outcome: TaskOutcomeSchema }),
+  output: z.object({}),
+});
+
+/** Build the handler-guarded internal action that commits `TaskDone` and updates `tasks`. */
+export function taskInternalEndAction(store: TaskStore) {
+  return action(taskInternalEndRef, {
+    recovery: "repeat",
+    effect: "record",
+    world: "niwa",
+    run: async ({ task, outcome }, ctx) => {
+      if (ctx.caller.kind !== "handler" || !String(ctx.caller.handler).startsWith("tasks/")) {
+        throw new TaskRefusal("not-an-executor", "only tasks handlers perform internal task completion");
+      }
+      ctx.db.transaction((tx) => {
+        tx.emit(TaskDone, { task, outcome });
+        store.markDone(tx.client, task, outcome);
+      });
+      return {};
+    },
+  });
+}
+
 export function executorHandler(
   store: TaskStore,
   authorize: PluginApi["authorize"],
@@ -107,7 +133,7 @@ export function executorHandler(
     if (before?.status === "done") return;
     decide(before, { kind: "finish", task, by: address });
     if (before === undefined) return;
-    if (store.assignmentRecordId(task) !== record.id) {
+    if (record.cause !== store.seedRecordId(task)) {
       throw new TaskRefusal("not-the-assignment", `the message is not the assignment of the task "${task}"`);
     }
     const creation = store.created(task);
@@ -126,7 +152,7 @@ export function executorHandler(
       if (state?.status === "done") return;
       const kept: TaskOutcome = fitsRecord(task, outcome) ? outcome : { status: "failure", reason: "the result is too large to be kept with the task" };
       decide(state, { kind: "finish", task, by: address, outcome: kept });
-      await step.emit(TaskDone, { task, outcome: kept });
+      await step(taskInternalEndRef, { task, outcome: kept }, { key: "done" });
     };
 
     // Each authorization is its own durable step. Replaying a completed

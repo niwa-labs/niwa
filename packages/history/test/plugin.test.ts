@@ -143,7 +143,13 @@ function host(options: HistoryOptions, preset: ReadonlyArray<{ type: RecordType<
   for (const { type, data } of preset) {
     const stored = { id: `p${String(journal.length)}`, seq: seq(journal.length + 1), type: recordTypeName(type.name), data, actor: { kind: "host" } } as unknown as StoredRecord;
     journal.push(stored);
-    store.applyRecords([stored]);
+    if (type.name === HistorySessionSeen.name) {
+      const parsed = HistorySessionSeen.schema.parse(data);
+      store.recordSeen(client, parsed.session, parsed.pid);
+    } else if (type.name === SessionProgress.name) {
+      const parsed = SessionProgress.schema.parse(data);
+      store.recordProgress(client, parsed.session, parsed.done, parsed.total, parsed.at);
+    }
   }
   stopService = startService?.();
   return {

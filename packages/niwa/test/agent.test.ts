@@ -8,7 +8,7 @@ import { action, actionRef, agent as agentAddress, grant, principalOf } from "@n
 import { connect } from "@niwa-labs/client";
 import type { ActionName, StoredRecord } from "@niwa-labs/core";
 import { connectAsOwner } from "@niwa-labs/testing";
-import { AGENT_PROMPT_SECTION, PromptSectionInput, PromptSectionOutput, partVersions, AgentDefinition, AgentSessionStarted, AgentTurnQueued, turnText } from "@niwa-labs/agent";
+import { AGENT_PROMPT_SECTION, AgentStore, PromptSectionInput, PromptSectionOutput, partVersions, AgentDefinition, AgentTurnQueued, turnText } from "@niwa-labs/agent";
 import { plugin } from "@niwa-labs/plugin";
 
 import { SessionEnded, SessionTurnStarted } from "@niwa-labs/sessions/records";
@@ -283,13 +283,41 @@ test("the owner can select harness tools and delegated hands preserve approval",
 });
 
 test("an interrupted turn resumes from its start receipt after a new session was recorded", async () => {
-  const host = await served({ agents: [RIN] });
   const session = `${HARNESS} recorded`;
   const turn = "msg-d00d00";
-  await host.host.emit(AgentSessionStarted, {
-    agent: "rin", session, id: "s-recorded", harness: HARNESS, parts: {}, origin: { kind: "first" },
-    firstTurn: { turn, receipt: { status: "started", turn: 1 } },
-  });
+  let seed!: () => void;
+  const host = await served(
+    { agents: [RIN] },
+    {
+      after: [
+        plugin("seed-interrupted", (api) => {
+          const store = new AgentStore(api.db);
+          seed = () => {
+            store.recordSessionStarted(
+              api.db.client,
+              {
+                agent: "rin",
+                session,
+                id: "s-recorded",
+                harness: HARNESS,
+                parts: {},
+                origin: { kind: "first" },
+                firstTurn: { turn, receipt: { status: "started", turn: 1 } },
+              },
+              "seed-session-1",
+              1,
+            );
+            store.recordTurnQueued(
+              api.db.client,
+              { agent: "rin", turn, kind: "message", text: "same turn", author: { kind: "owner" } },
+              2,
+            );
+          };
+        }),
+      ],
+    },
+  );
+  seed();
   await host.host.emit(AgentTurnQueued, { agent: "rin", turn, kind: "message", text: "same turn", author: { kind: "owner" } });
   const rows = await until(host.records, "agent.turn.delivered");
   expect(host.control.sends).toHaveLength(0);
@@ -302,10 +330,18 @@ test("an unfinished turn stops working when its session ends", async () => {
   await asOwner(host, "agent.tell", { agent: "rin", text: "work" });
   const records = await until(host.records, "agent.turn.delivered");
   const { session } = dataOf(records, "agent.session.started")[0] as { session: string };
+  const waitStatus = async (expected: string) => {
+    for (let waited = 0; waited < 2000; waited += 10) {
+      const got = await call<{ status: string }>(host, "agent.get", { agent: "rin" });
+      if (got.status === expected) return got;
+      await Bun.sleep(10);
+    }
+    return await call<{ status: string }>(host, "agent.get", { agent: "rin" });
+  };
   await host.host.emit(SessionTurnStarted, { session: session as never, turn: 2 });
-  expect(await call(host, "agent.get", { agent: "rin" })).toMatchObject({ status: "working" });
+  expect(await waitStatus("working")).toMatchObject({ status: "working" });
   await host.host.emit(SessionEnded, { session: session as never });
-  expect(await call(host, "agent.get", { agent: "rin" })).toMatchObject({ status: "asleep" });
+  expect(await waitStatus("asleep")).toMatchObject({ status: "asleep" });
 });
 
 test("one agent waiting for a start does not hold another agent's mailbox", async () => {

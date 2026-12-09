@@ -9,7 +9,7 @@ import { stableJson } from "@niwa-labs/core";
 import type { Action, ActionContext, JournalReader, RecordType, StoredRecord } from "@niwa-labs/core";
 import type { DrizzleDb, PluginApi, PluginDb, PluginDbTransaction, PluginMigration } from "@niwa-labs/plugin";
 
-import { GitStore, git } from "../src/index.ts";
+import { GitStore, HeadMoved, RemoteUpdated, WorktreeCreated, WorktreeRemoved, WorktreeReserved, git } from "../src/index.ts";
 
 /** The records written so far, as the module reads and the host keeps them. */
 export class MemoryJournal {
@@ -27,10 +27,23 @@ export class MemoryJournal {
   /** Replace the recorded journal rows and resync the in-memory Drizzle tables. */
   replace(next: readonly StoredRecord[]): void {
     this.records.splice(0, this.records.length, ...next);
-    if (this.sqlite !== undefined && this.db !== undefined) {
+    if (this.sqlite !== undefined && this.db !== undefined && this.client !== undefined) {
       this.sqlite.exec("DELETE FROM git_worktrees; DELETE FROM git_session_cwds;");
-      if (this.records.length > 0) {
-        new GitStore(this.db).applyRecords(this.records);
+      const store = new GitStore(this.db);
+      for (const row of this.records) {
+        if (row.type === WorktreeReserved.name) {
+          store.recordReserved(this.client, WorktreeReserved.schema.parse(row.data), row);
+        } else if (row.type === WorktreeCreated.name) {
+          store.recordCreated(this.client, WorktreeCreated.schema.parse(row.data), row);
+        } else if (row.type === WorktreeRemoved.name) {
+          store.recordRemoved(this.client, WorktreeRemoved.schema.parse(row.data).id);
+        } else if (row.type === HeadMoved.name) {
+          const d = HeadMoved.schema.parse(row.data);
+          store.recordHead(this.client, d.worktree, d.head);
+        } else if (row.type === RemoteUpdated.name) {
+          const d = RemoteUpdated.schema.parse(row.data);
+          store.recordRemote(this.client, d.worktree, d.remote);
+        }
       }
     }
   }

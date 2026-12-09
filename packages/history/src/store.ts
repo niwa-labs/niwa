@@ -8,22 +8,11 @@
 import { and, eq } from "drizzle-orm";
 import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
-import { recordTypeName } from "@niwa-labs/core";
-import type { StoredRecord } from "@niwa-labs/core";
 import { LocatorSchema, harnessId, sessionId } from "@niwa-labs/harness";
 import type { Locator, SessionId } from "@niwa-labs/harness";
 import type { DrizzleDb, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 
-import {
-  HistorySessionEnded,
-  HistorySessionPaused,
-  HistorySessionSeen,
-  HistorySessionUnwatched,
-  SessionProgress,
-} from "./records.ts";
 import type { Progress } from "./watch.ts";
-
-const SESSION_STARTED = recordTypeName("session.started");
 
 /** Drizzle table persisting each watched session's standing, cursor, progress, and pid. */
 export const historyWatchesTable = sqliteTable(
@@ -105,13 +94,6 @@ function decodeRow(row: WatchRow): WatchStanding {
     paused: row.paused !== 0,
     ...(row.pid === null ? {} : { pid: row.pid }),
   };
-}
-
-function sessionOfRef(ref: unknown): SessionId | undefined {
-  if (typeof ref !== "string") return undefined;
-  const space = ref.indexOf(" ");
-  if (space <= 0 || space === ref.length - 1) return undefined;
-  return sessionId(harnessId(ref.slice(0, space)), ref.slice(space + 1));
 }
 
 /** Indexed Drizzle-backed store for session watch standings and cursors. */
@@ -248,59 +230,4 @@ export class HistoryStore {
       .onConflictDoNothing()
       .run();
   }
-
-  /**
-   * Synchronize committed `session.started` and handler-emitted (`step.emit`) watch records into
-   * Drizzle tables. Action-emitted and `follow()` records are written atomically in transactions.
-   */
-  applyExternalRecords(records: readonly StoredRecord[]): void {
-    if (!this.db.open || records.length === 0) return;
-    const relevant = records.filter(
-      (record) =>
-        record.type === SESSION_STARTED ||
-        ((record.type === HistorySessionSeen.name || record.type === HistorySessionEnded.name) &&
-          record.actor?.kind === "handler"),
-    );
-    if (relevant.length === 0) return;
-    this.applyRecords(relevant);
-  }
-
-  /** Apply a batch of history and session-start records directly (used by unit tests). */
-  applyRecords(records: readonly StoredRecord[]): void {
-    if (!this.db.open || records.length === 0) return;
-    const relevant = records.filter((record) => RELEVANT_TYPES.has(record.type));
-    if (relevant.length === 0) return;
-
-    this.db.transaction((tx) => {
-      for (const record of relevant) {
-        if (record.type === SESSION_STARTED) {
-          const id = sessionOfRef((record.data as { session?: unknown }).session);
-          if (id !== undefined) this.recordOwned(tx.client, id);
-        } else if (record.type === HistorySessionSeen.name) {
-          const parsed = HistorySessionSeen.schema.safeParse(record.data);
-          if (parsed.success) this.recordSeen(tx.client, parsed.data.session, parsed.data.pid);
-        } else if (record.type === HistorySessionEnded.name || record.type === HistorySessionUnwatched.name) {
-          const session = (record.data as { session?: SessionId }).session;
-          if (session !== undefined) this.recordStopped(tx.client, session);
-        } else if (record.type === HistorySessionPaused.name) {
-          const parsed = HistorySessionPaused.schema.safeParse(record.data);
-          if (parsed.success) this.recordPaused(tx.client, parsed.data.session, parsed.data.upto);
-        } else if (record.type === SessionProgress.name) {
-          const parsed = SessionProgress.schema.safeParse(record.data);
-          if (parsed.success) {
-            this.recordProgress(tx.client, parsed.data.session, parsed.data.done, parsed.data.total, parsed.data.at);
-          }
-        }
-      }
-    });
-  }
 }
-
-const RELEVANT_TYPES = new Set<string>([
-  HistorySessionSeen.name,
-  HistorySessionPaused.name,
-  HistorySessionEnded.name,
-  HistorySessionUnwatched.name,
-  SessionProgress.name,
-  SESSION_STARTED,
-]);

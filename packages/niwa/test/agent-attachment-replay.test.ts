@@ -102,7 +102,7 @@ test("replaying attach and detach completes the original watch operation", async
       // Another attachment won while this operation was stopped. An old operation cannot change its watch.
       const replacement = { id: `replacement-${action}`, seq: rows.length + 1, type: "agent.attached", data: { agent: "rin", cwd: "/replacement", session: "fake ext" }, actor: { kind: "host" } } as StoredRecord;
       rows.push(replacement);
-      store.applyAllRecords([replacement]);
+      store.recordAttached(backing.drizzle, { agent: "rin", cwd: "/replacement", session: "fake ext" }, String(replacement.id), replacement.seq);
       await attempt(false);
       expect(calls.at(-1)).not.toContain(action === "agent.attach" ? "history.watch" : "history.unwatch");
     }

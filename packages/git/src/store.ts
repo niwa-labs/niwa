@@ -6,7 +6,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { and, asc, eq, gte, inArray, lt, ne, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, ne } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 import {
@@ -18,16 +18,10 @@ import {
   resolveId,
 } from "@niwa-labs/core";
 import type { IssuedId, RecordId, StoredRecord } from "@niwa-labs/core";
+import { shortIdCondition } from "@niwa-labs/plugin";
 import type { DrizzleDb, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 
-import {
-  HeadMoved,
-  RemoteUpdated,
-  WorktreeCreated,
-  WorktreeId,
-  WorktreeRemoved,
-  WorktreeReserved,
-} from "./record-types.ts";
+import { WorktreeId, WorktreeReserved } from "./record-types.ts";
 import type { Worktree, WorktreeRemote } from "./record-types.ts";
 
 /** Drizzle table holding managed git worktrees, their last observed head, and verified remote. */
@@ -105,19 +99,6 @@ export interface WorktreeEntry {
   readonly lastRemote?: WorktreeRemote;
 }
 
-function prefixUpperBound(prefix: string): string | undefined {
-  const points = Array.from(prefix);
-  for (let i = points.length - 1; i >= 0; i -= 1) {
-    const cp = points[i]!.codePointAt(0)!;
-    if (cp >= 0xd800 && cp <= 0xdfff) return undefined;
-    if (cp < 0x10ffff) {
-      const next = cp === 0xd7ff ? 0xe000 : cp + 1;
-      return points.slice(0, i).join("") + String.fromCodePoint(next);
-    }
-  }
-  return undefined;
-}
-
 function candidateWorktreeIds(seed: RecordId): string[] {
   const hash = createHash("sha256").update(`worktree\0${seed}`).digest("hex");
   const out: string[] = [];
@@ -181,30 +162,12 @@ export class GitStore {
       .get();
     if (exact !== undefined) return WorktreeId.parse(exact.id);
 
-    const bare = text.replace(/^…/, "");
-    const ids =
-      bare.length === 0
-        ? this.db.client
-            .select({ id: gitWorktreesTable.id })
-            .from(gitWorktreesTable)
-            .orderBy(asc(gitWorktreesTable.createdSeq), asc(gitWorktreesTable.id))
-            .all()
-            .map((row) => row.id)
-        : (() => {
-            const upper = prefixUpperBound(bare);
-            const prefixCond =
-              upper !== undefined
-                ? and(gte(gitWorktreesTable.id, bare), lt(gitWorktreesTable.id, upper))
-                : sql`substr(${gitWorktreesTable.id}, 1, ${bare.length}) = ${bare}`;
-            const suffixCond = sql`length(${gitWorktreesTable.id}) >= ${bare.length} AND substr(${gitWorktreesTable.id}, -${bare.length}) = ${bare}`;
-            return this.db.client
-              .select({ id: gitWorktreesTable.id })
-              .from(gitWorktreesTable)
-              .where(or(prefixCond, suffixCond))
-              .orderBy(asc(gitWorktreesTable.createdSeq), asc(gitWorktreesTable.id))
-              .all()
-              .map((row) => row.id);
-          })();
+    const cond = shortIdCondition(gitWorktreesTable.id, text);
+    const base = this.db.client.select({ id: gitWorktreesTable.id }).from(gitWorktreesTable);
+    const ids = (cond === undefined ? base : base.where(cond))
+      .orderBy(asc(gitWorktreesTable.createdSeq), asc(gitWorktreesTable.id))
+      .all()
+      .map((row) => row.id);
     const matched = resolveId(text, ids, "worktree");
     return matched === undefined ? undefined : WorktreeId.parse(matched);
   }
@@ -332,161 +295,19 @@ export class GitStore {
       .run();
   }
 
-  /** Synchronize committed external session lifecycle records into `git_session_cwds`. */
-  applySessionRecords(records: readonly StoredRecord[]): void {
+  /** Record a session's working directory from a durable `session.started` event. */
+  recordSessionStarted(session: string, cwd: string): void {
     if (!this.db.open) return;
-    const relevant = records.filter(
-      (record) =>
-        record.type === ("session.started" as StoredRecord["type"]) ||
-        record.type === ("session.ended" as StoredRecord["type"]),
-    );
-    if (relevant.length === 0) return;
-
-    this.db.transaction((tx) => {
-      for (const record of relevant) {
-        this.applyOne(tx.client, record);
-      }
-    });
+    this.db.client
+      .insert(gitSessionCwdsTable)
+      .values({ session, cwd })
+      .onConflictDoUpdate({ target: gitSessionCwdsTable.session, set: { cwd } })
+      .run();
   }
 
-  /** Apply a batch of git and session records directly (used by replay tests). */
-  applyRecords(records: readonly StoredRecord[]): void {
+  /** Remove a session's working directory on a durable `session.ended` event. */
+  recordSessionEnded(session: string): void {
     if (!this.db.open) return;
-    const relevant = records.filter(
-      (record) =>
-        record.type === WorktreeReserved.name ||
-        record.type === WorktreeCreated.name ||
-        record.type === WorktreeRemoved.name ||
-        record.type === HeadMoved.name ||
-        record.type === RemoteUpdated.name ||
-        record.type === ("session.started" as StoredRecord["type"]) ||
-        record.type === ("session.ended" as StoredRecord["type"]),
-    );
-    if (relevant.length === 0) return;
-
-    this.db.transaction((tx) => {
-      for (const record of relevant) {
-        this.applyOne(tx.client, record);
-      }
-    });
-  }
-
-  private applyOne(client: DrizzleDb, record: StoredRecord): void {
-    if (record.type === WorktreeReserved.name) {
-      const parsed = WorktreeReserved.schema.safeParse(record.data);
-      if (!parsed.success) return;
-      const d = parsed.data;
-      client
-        .insert(gitWorktreesTable)
-        .values({
-          id: d.id,
-          seedRecordId: record.id,
-          status: "reserved",
-          description: d.description,
-          repo: d.repo,
-          path: d.path,
-          branch: d.branch,
-          base: d.base,
-          baseSha: d.baseSha,
-          createdAt: record.at,
-          createdSeq: record.seq,
-          lastHead: null,
-          lastRemoteJson: null,
-        })
-        .onConflictDoNothing({ target: gitWorktreesTable.id })
-        .run();
-      return;
-    }
-
-    if (record.type === WorktreeCreated.name) {
-      const parsed = WorktreeCreated.schema.safeParse(record.data);
-      if (!parsed.success) return;
-      const d = parsed.data;
-      client
-        .insert(gitWorktreesTable)
-        .values({
-          id: d.id,
-          seedRecordId: record.id,
-          status: "active",
-          description: d.description,
-          repo: d.repo,
-          path: d.path,
-          branch: d.branch,
-          base: d.base,
-          baseSha: d.baseSha,
-          createdAt: record.at,
-          createdSeq: record.seq,
-          lastHead: null,
-          lastRemoteJson: null,
-        })
-        .onConflictDoUpdate({
-          target: gitWorktreesTable.id,
-          set: {
-            status: "active",
-            description: d.description,
-            repo: d.repo,
-            path: d.path,
-            branch: d.branch,
-            base: d.base,
-            baseSha: d.baseSha,
-            createdAt: record.at,
-            createdSeq: record.seq,
-          },
-        })
-        .run();
-      return;
-    }
-
-    if (record.type === WorktreeRemoved.name) {
-      const parsed = WorktreeRemoved.schema.safeParse(record.data);
-      if (!parsed.success) return;
-      client
-        .update(gitWorktreesTable)
-        .set({ status: "removed" })
-        .where(and(eq(gitWorktreesTable.id, parsed.data.id), ne(gitWorktreesTable.status, "reserved")))
-        .run();
-      return;
-    }
-
-    if (record.type === HeadMoved.name) {
-      const parsed = HeadMoved.schema.safeParse(record.data);
-      if (!parsed.success) return;
-      client
-        .update(gitWorktreesTable)
-        .set({ lastHead: parsed.data.head })
-        .where(eq(gitWorktreesTable.id, parsed.data.worktree))
-        .run();
-      return;
-    }
-
-    if (record.type === RemoteUpdated.name) {
-      const parsed = RemoteUpdated.schema.safeParse(record.data);
-      if (!parsed.success) return;
-      client
-        .update(gitWorktreesTable)
-        .set({ lastRemoteJson: parsed.data.remote === undefined ? null : JSON.stringify(parsed.data.remote) })
-        .where(eq(gitWorktreesTable.id, parsed.data.worktree))
-        .run();
-      return;
-    }
-
-    if (record.type === ("session.started" as StoredRecord["type"])) {
-      const data = record.data as { session?: unknown; cwd?: unknown };
-      if (typeof data.session === "string" && typeof data.cwd === "string") {
-        client
-          .insert(gitSessionCwdsTable)
-          .values({ session: data.session, cwd: data.cwd })
-          .onConflictDoUpdate({ target: gitSessionCwdsTable.session, set: { cwd: data.cwd } })
-          .run();
-      }
-      return;
-    }
-
-    if (record.type === ("session.ended" as StoredRecord["type"])) {
-      const data = record.data as { session?: unknown };
-      if (typeof data.session === "string") {
-        client.delete(gitSessionCwdsTable).where(eq(gitSessionCwdsTable.session, data.session)).run();
-      }
-    }
+    this.db.client.delete(gitSessionCwdsTable).where(eq(gitSessionCwdsTable.session, session)).run();
   }
 }

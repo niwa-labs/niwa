@@ -94,19 +94,18 @@ test("the briefing holds the inbox, the open tasks and questions of the agent, i
     responsible: { kind: "owner" },
     reportTo: agentAddress("rin"),
   });
-  await host.host.emit(RequestCreated, {
-    id: "req-a1b2c3" as never,
+  const asked = (await host.host.call("request.ask" as ActionName, {
     to: { kind: "owner" },
-    question: "pick" as never,
-    input: { title: "Which release goes first?", kind: "text" } as never,
+    question: "pick",
+    input: { title: "Which release goes first?", kind: "text" },
     from: agentAddress("rin"),
-  });
+  })) as { id: string };
   await asOwner(host, "agent.notify", { agent: "rin", text: "CI is red on main" });
   await until(host.records, "agent.turn.delivered");
   const { text } = await host.host.call("agent.briefing" as ActionName, { agent: "rin" }) as { text: string };
   expect(text).toContain("Tasks it asked for that are open:\n- task-");
   expect(text).toContain("review the change (the owner)");
-  expect(text).toContain("Its questions to the owner that wait:\n- req-a1b2c3: Which release goes first?");
+  expect(text).toContain(`Its questions to the owner that wait:\n- ${asked.id}: Which release goes first?`);
   expect(text).toContain("The latest facts it was told:\n- from the owner: CI is red on main");
   expect(text).toContain("What it remembers:\nthe top notes of rin");
 });

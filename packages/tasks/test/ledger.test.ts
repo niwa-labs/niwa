@@ -6,7 +6,7 @@ import { expect, test } from "bun:test";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 
 import { recordId, seq } from "@niwa-labs/core";
-import type { Address, Caller, OperationId, RecordTypeName, StoredRecord } from "@niwa-labs/core";
+import type { Address, Caller, OperationId, StoredRecord } from "@niwa-labs/core";
 import { plugin } from "@niwa-labs/plugin";
 import type { CallerBinding, PluginDb, PluginDbTransaction } from "@niwa-labs/plugin";
 import { connectAsOwner, createNiwa, messages, tempHome } from "@niwa-labs/testing";
@@ -39,21 +39,6 @@ const CONTRACT: TaskContract = {
   reportTo: ASKER,
 };
 
-function stored(position: number, type: RecordTypeName, data: unknown): StoredRecord {
-  return {
-    id: recordId(`r-${String(position)}`),
-    seq: seq(position),
-    stream: "s" as never,
-    type,
-    schema: 1,
-    data,
-    actor: { kind: "host" } as Caller,
-    cause: null,
-    root: recordId(`r-${String(position)}`),
-    at: 0 as never,
-  };
-}
-
 test("the state of one task, and of every task, is read from indexed tables without scanning the journal", () => {
   const sqlite = new Database(":memory:");
   for (const m of TASKS_MIGRATIONS) {
@@ -71,12 +56,11 @@ test("the state of one task, and of every task, is read from indexed tables with
       fn(Object.assign(Object.create(client), { client, sqlite }) as PluginDbTransaction),
   };
   const store = new TaskStore(db, () => undefined);
-  const records: StoredRecord[] = [stored(1, TaskCreated.name, CONTRACT)];
+  store.insertCreated(client, CONTRACT, { id: recordId("r-1"), seq: seq(1) });
   for (let index = 0; index < 300; index += 1) {
-    records.push(stored(2 + index, TaskUpdated.name, { task: CONTRACT.id, text: `step ${String(index)}` }));
+    store.insertUpdate(client, { task: CONTRACT.id, text: `step ${String(index)}` }, { id: recordId(`r-${String(2 + index)}`), seq: seq(2 + index) });
   }
-  records.push(stored(400, TaskDone.name, { task: CONTRACT.id, outcome: { status: "result", result: 1 } }));
-  store.applyRecords(records);
+  store.markDone(client, CONTRACT.id, { status: "result", result: 1 });
 
   expect(store.state(CONTRACT.id)?.status).toBe("done");
   expect(store.list().map((s) => [s.task, s.status])).toEqual([[CONTRACT.id, "done"]]);
@@ -97,7 +81,6 @@ async function served(
     plugin("tasks", (api) => {
       api.db.migrate(TASKS_MIGRATIONS);
       const store = new TaskStore(api.db, () => api.journal?.());
-      api.onCommit((records) => store.applyRecords(records));
       const acts = taskActions(store, bind);
       api.declare(TaskCreated, TaskUpdated, TaskDone);
       api.action(acts.create);

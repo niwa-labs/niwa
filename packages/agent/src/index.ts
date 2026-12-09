@@ -20,8 +20,9 @@
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
-import { RecordRefused, UnknownId, action, actionName, agent as agentAddress, addressText, isOwnerGrant, owner as ownerAddress, providerWrote } from "@niwa-labs/core";
+import { RecordRefused, UnknownId, action, actionName, actionRef, agent as agentAddress, addressText, isOwnerGrant, owner as ownerAddress, providerWrote } from "@niwa-labs/core";
 import type { ActionContext, Address, Caller, Step, StoredRecord } from "@niwa-labs/core";
+import { z } from "zod";
 import { AGENT, BUILTIN_WORKFLOW, bindingOf, plugin, trigger } from "@niwa-labs/plugin";
 import type { AgentOffer, CallerBinding, MessagesOptions, Plugin, PluginApi } from "@niwa-labs/plugin";
 import { HistorySessionEnded, HistorySessionPaused, historySignal, historyWatch, historyUnwatch } from "@niwa-labs/history/records";
@@ -29,6 +30,12 @@ import { MessageReceived, MessageSent, contentText, messageSendRef } from "@niwa
 import type { Message } from "@niwa-labs/messages/records";
 import { requestOpen } from "@niwa-labs/requests/records";
 import {
+  SessionCompacted,
+  SessionDetached,
+  SessionEnded,
+  SessionMarked,
+  SessionTurnEnded,
+  SessionTurnStarted,
   harnessList,
   sessionBelong,
   sessionRead,
@@ -201,7 +208,6 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
     api.declare(...AGENT_TYPES);
     api.db.migrate(AGENT_MIGRATIONS);
     const store = new AgentStore(api.db);
-    api.onCommit((records) => store.applyRecords(records));
     if (options.digests !== false) {
       api.offer(BUILTIN_WORKFLOW, {
         name: "session-digest",
@@ -262,6 +268,114 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
       return bindAs(caller) ?? { kind: "niwa", by: String(caller.id) };
     };
 
+    const requireAgentHandler = (caller: Caller): void => {
+      if (caller.kind !== "handler" || !String(caller.handler).startsWith("agents/")) {
+        throw new Error("only agents handlers perform internal agent transitions");
+      }
+    };
+
+    const agentInternalTurnQueue = actionRef("agent.internal.turn.queue", {
+      description: "Queues an agent turn atomically with its row.",
+      input: AgentTurnQueued.schema,
+      output: z.object({}),
+    });
+    const agentInternalTurnRoute = actionRef("agent.internal.turn.route", {
+      description: "Records turn routing atomically with its row.",
+      input: AgentTurnRouted.schema,
+      output: z.object({}),
+    });
+    const agentInternalSessionStart = actionRef("agent.internal.session.start", {
+      description: "Records an agent main session start atomically with its row.",
+      input: AgentSessionStarted.schema,
+      output: z.object({}),
+    });
+    const agentInternalTurnDeliver = actionRef("agent.internal.turn.deliver", {
+      description: "Records turn delivery atomically with its row.",
+      input: AgentTurnDelivered.schema,
+      output: z.object({}),
+    });
+    const agentInternalTurnFail = actionRef("agent.internal.turn.fail", {
+      description: "Records turn delivery failure atomically with its row.",
+      input: AgentTurnFailed.schema,
+      output: z.object({}),
+    });
+
+    api.action(
+      action(agentInternalTurnQueue, {
+        recovery: "repeat",
+        effect: "record",
+        world: "niwa",
+        run: async (payload, ctx) => {
+          requireAgentHandler(ctx.caller);
+          ctx.db.transaction((tx) => {
+            const record = tx.emit(AgentTurnQueued, payload);
+            store.recordTurnQueued(tx.client, payload, record.seq);
+          });
+          return {};
+        },
+      }),
+    );
+    api.action(
+      action(agentInternalTurnRoute, {
+        recovery: "repeat",
+        effect: "record",
+        world: "niwa",
+        run: async (payload, ctx) => {
+          requireAgentHandler(ctx.caller);
+          ctx.db.transaction((tx) => {
+            tx.emit(AgentTurnRouted, payload);
+            store.recordTurnRouted(tx.client, payload);
+          });
+          return {};
+        },
+      }),
+    );
+    api.action(
+      action(agentInternalSessionStart, {
+        recovery: "repeat",
+        effect: "record",
+        world: "niwa",
+        run: async (payload, ctx) => {
+          requireAgentHandler(ctx.caller);
+          ctx.db.transaction((tx) => {
+            const record = tx.emit(AgentSessionStarted, payload);
+            store.recordSessionStarted(tx.client, payload, String(record.id), record.seq);
+          });
+          return {};
+        },
+      }),
+    );
+    api.action(
+      action(agentInternalTurnDeliver, {
+        recovery: "repeat",
+        effect: "record",
+        world: "niwa",
+        run: async (payload, ctx) => {
+          requireAgentHandler(ctx.caller);
+          ctx.db.transaction((tx) => {
+            tx.emit(AgentTurnDelivered, payload);
+            store.recordTurnDelivered(tx.client, payload);
+          });
+          return {};
+        },
+      }),
+    );
+    api.action(
+      action(agentInternalTurnFail, {
+        recovery: "repeat",
+        effect: "record",
+        world: "niwa",
+        run: async (payload, ctx) => {
+          requireAgentHandler(ctx.caller);
+          ctx.db.transaction((tx) => {
+            tx.emit(AgentTurnFailed, payload);
+            store.recordTurnFailed(tx.client, payload);
+          });
+          return {};
+        },
+      }),
+    );
+
     // A message to an agent's address waits in its inbox as a turn, with its sender as the author. The
     // outcome and the updates of a task are facts about the task.
     for (const source of [SentToAgent, ReceivedForAgent]) {
@@ -269,7 +383,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         if (!providerWrote(record, "messages")) return;
         if (message.to.kind !== "agent" || !defined().has(message.to.id)) return;
         const task = message.task !== undefined && ["update", "result", "failure"].includes(message.body.type) ? message.task : undefined;
-        await step.emit(AgentTurnQueued, {
+        await step(agentInternalTurnQueue, {
           agent: message.to.id,
           turn: message.id,
           kind: task === undefined ? "message" : "fact",
@@ -300,7 +414,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
      */
     const deliver = async (turn: ReturnType<typeof AgentTurnQueued.schema.parse>, step: Step) => {
       const found = defined().get(turn.agent);
-      const failed = (status: "unsent" | "possibly-sent", reason: string) => step.emit(AgentTurnFailed, { agent: turn.agent, turn: turn.turn, status, reason }, { key: "failed" });
+      const failed = (status: "unsent" | "possibly-sent", reason: string) => step(agentInternalTurnFail, { agent: turn.agent, turn: turn.turn, status, reason }, { key: "failed" });
       if (found === undefined) return void (await failed("unsent", `there is no agent "${turn.agent}"`));
       const { definition } = found;
       if (turn.replyTo !== undefined && !definition.hands.includes(agentReply.name)) {
@@ -310,11 +424,11 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
       const startedForTurn = store.sessionForFirstTurn(turn.agent, turn.turn);
       const finishStart = async (session: string, receipt?: DeliveryReceipt) => {
         if (receipt !== undefined) {
-          await step.emit(AgentTurnDelivered, { agent: turn.agent, turn: turn.turn, session, receipt }, { key: "delivered" });
+          await step(agentInternalTurnDeliver, { agent: turn.agent, turn: turn.turn, session, receipt }, { key: "delivered" });
           return;
         }
         const sent = await step.outcome(sessionSend, { session, message: text, operation: turn.turn }, { key: "send-first" });
-        if (sent.status === "completed") await step.emit(AgentTurnDelivered, { agent: turn.agent, turn: turn.turn, session, receipt: sent.value.receipt }, { key: "delivered" });
+        if (sent.status === "completed") await step(agentInternalTurnDeliver, { agent: turn.agent, turn: turn.turn, session, receipt: sent.value.receipt }, { key: "delivered" });
         else await failed(sent.status === "failed" && !sent.effectPossible ? "unsent" : "possibly-sent", sent.status === "failed" ? sent.error : sent.status);
       };
       if (startedForTurn !== undefined) return finishStart(startedForTurn.session, startedForTurn.firstTurn?.receipt);
@@ -332,7 +446,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
       if (route === undefined) {
         const session = mainOf(turn.agent)?.session;
         route = { agent: turn.agent, turn: turn.turn, ...(session === undefined ? {} : { session }), held: session !== undefined && store.heldNow(session, servedAt) };
-        await step.emit(AgentTurnRouted, route, { key: "route" });
+        await step(agentInternalTurnRoute, route, { key: "route" });
       }
       const main = route.session === undefined ? undefined : { session: route.session };
 
@@ -343,7 +457,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         const sendInto = async (key: string): Promise<boolean> => {
           const sent = await step.outcome(sessionSend, { session: main.session, message: text, operation: turn.turn }, { key });
           if (sent.status === "completed") {
-            await step.emit(AgentTurnDelivered, { agent: turn.agent, turn: turn.turn, session: main.session, receipt: sent.value.receipt }, { key: "delivered" });
+            await step(agentInternalTurnDeliver, { agent: turn.agent, turn: turn.turn, session: main.session, receipt: sent.value.receipt }, { key: "delivered" });
             return true;
           }
           // A send that failed saying nothing went is tried again; any other failure may have delivered the turn.
@@ -397,17 +511,17 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         return void (await failed(started.status === "failed" && !started.effectPossible ? "unsent" : "possibly-sent", started.status === "failed" ? started.error : started.status));
       }
       await step.outcome(sessionBelong, { session: started.value.ref, to: agentAddress(turn.agent), source: "explicit" }, { key: "belong" });
-      await step.emit(
-        AgentSessionStarted,
+      await step(
+        agentInternalSessionStart,
         {
-        agent: turn.agent,
-        session: started.value.ref,
-        id: started.value.session,
-        harness,
-        ...(definition.role === undefined ? {} : { role: definition.role }),
-        firstTurn: { turn: turn.turn, ...(started.value.receipt === undefined ? {} : { receipt: started.value.receipt }) },
-        parts: partVersions(definition),
-        origin: main === undefined || seed === undefined ? { kind: "first" } : { kind: "seeded", from: main.session, seed: seed.kind },
+          agent: turn.agent,
+          session: started.value.ref,
+          id: started.value.session,
+          harness,
+          ...(definition.role === undefined ? {} : { role: definition.role }),
+          firstTurn: { turn: turn.turn, ...(started.value.receipt === undefined ? {} : { receipt: started.value.receipt }) },
+          parts: partVersions(definition),
+          origin: main === undefined || seed === undefined ? { kind: "first" } : { kind: "seeded", from: main.session, seed: seed.kind },
         },
         { key: "session" },
       );
@@ -415,23 +529,75 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
     };
 
     const delivering = new Map<string, Promise<void>>();
-    api.subscribers(() => [...defined().keys()].map((name) => ({
-      id: `mailbox:${name}`,
-      from: 0,
-      queries: [{ types: [AgentTurnQueued.name], filter: { agent: name } }],
-      handler: async (data, step, record) => {
-        if (!providerWrote(record, "agents")) return;
-        const turn = AgentTurnQueued.schema.parse(data);
-        if (!store.isWaiting(name, turn.turn)) return;
-        const delivered = deliver(turn, step);
-        delivering.set(turn.turn, delivered);
-        try {
-          await delivered;
-        } finally {
-          delivering.delete(turn.turn);
-        }
+    api.subscribers(() => [
+      {
+        id: "session-state",
+        from: 0,
+        queries: [
+          {
+            types: [
+              SessionMarked.name,
+              SessionDetached.name,
+              SessionEnded.name,
+              SessionTurnStarted.name,
+              SessionTurnEnded.name,
+              SessionCompacted.name,
+            ],
+          },
+        ],
+        handler: async (data, _step, record) => {
+          switch (record.type) {
+            case SessionMarked.name: {
+              const d = data as { session?: unknown; mark?: unknown };
+              if (typeof d.session === "string") {
+                store.recordSessionMarked(api.db.client, d.session, typeof d.mark === "string" ? d.mark : null, record.at);
+              }
+              return;
+            }
+            case SessionDetached.name:
+            case SessionEnded.name: {
+              const d = data as { session?: unknown };
+              if (typeof d.session === "string") {
+                store.recordSessionLifeEnded(api.db.client, d.session, record.type, record.at);
+              }
+              return;
+            }
+            case SessionTurnStarted.name:
+            case SessionTurnEnded.name: {
+              const d = data as { session?: unknown };
+              if (typeof d.session === "string") {
+                store.recordSessionTurn(api.db.client, d.session, record.type, record.at);
+              }
+              return;
+            }
+            case SessionCompacted.name: {
+              const parsed = SessionCompacted.schema.safeParse(data);
+              if (parsed.success && typeof parsed.data.summary === "string" && parsed.data.summary.trim().length > 0) {
+                store.recordSessionCompacted(api.db.client, parsed.data.session, parsed.data.summary);
+              }
+              return;
+            }
+          }
+        },
       },
-    })));
+      ...[...defined().keys()].map((name) => ({
+        id: `mailbox:${name}`,
+        from: 0,
+        queries: [{ types: [AgentTurnQueued.name], filter: { agent: name } }],
+        handler: async (data: unknown, step: Step, record: StoredRecord) => {
+          if (!providerWrote(record, "agents")) return;
+          const turn = AgentTurnQueued.schema.parse(data);
+          if (!store.isWaiting(name, turn.turn)) return;
+          const delivered = deliver(turn, step);
+          delivering.set(turn.turn, delivered);
+          try {
+            await delivered;
+          } finally {
+            delivering.delete(turn.turn);
+          }
+        },
+      })),
+    ]);
 
     /**
      * The sections plugins offer for the prompt of a new session of an agent, as their actions write them now: each a
@@ -622,7 +788,12 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         if (queued?.replyTo === undefined) throw new Error("The turn has no reply route");
         // The harness can already be running its turn while the mailbox commits its receipt.
         await delivering.get(turn);
-        const session = store.sessionByMark(principal.id);
+        let session = store.sessionByMark(principal.id);
+        if (session === undefined) {
+          const marked = api.journal?.()?.tail({ types: [SessionMarked.name], filter: { mark: principal.id } }, 1)[0];
+          const s = (marked?.data as { session?: unknown } | undefined)?.session;
+          if (typeof s === "string") session = s;
+        }
         const refreshed = store.turnById(turn);
         if (session === undefined || refreshed?.deliveredSession !== session || refreshed.agent !== queued.agent) {
           throw new Error("The turn has no delivery receipt for this session");
@@ -861,7 +1032,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         run: async (input) => {
           const { definition } = require(input.agent);
           const main = mainOf(input.agent);
-          const grant = main === undefined ? undefined : store.grantOf(main.session);
+          const grant = main === undefined ? undefined : store.grantOf(main.session, api.journal?.());
           return {
             agent: definition.name,
             hands: definition.hands,

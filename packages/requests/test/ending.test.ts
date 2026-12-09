@@ -61,6 +61,8 @@ class Memory {
 
 interface World {
   readonly memory: Memory;
+  readonly store: RequestStore;
+  readonly client: PluginDb["client"];
   readonly time: { now: Timestamp | undefined };
   readonly actions: ReturnType<typeof requestActions>;
   /** The context of one call: its operation, and what it writes as the record of that operation. */
@@ -86,18 +88,21 @@ function world(resolver?: Resolver, asSurface?: (caller: Caller) => Address | un
   };
   const bind = (caller: Caller): Address | undefined => (caller.kind === "client" ? (caller.id === "owner" ? owner : { kind: "client", id: caller.id }) : asSurface?.(caller));
   const store = new RequestStore(db, () => memory.reader, bind);
-  memory.onAppend = (row) => store.applyRecords([row]);
   const resolvers = new ResolverRegistry();
   if (resolver !== undefined) resolvers.register(text, resolver);
   const time: { now: Timestamp | undefined } = { now: undefined };
   const expiry: Expiry = {
     now: () => time.now,
     expire: async (id) => {
-      memory.append(RequestExpiredRecord, { id }, String(expiryId(id)));
+      if (store.markExpired(client, id)) {
+        memory.append(RequestExpiredRecord, { id }, String(expiryId(id)));
+      }
     },
   };
   return {
     memory,
+    store,
+    client,
     time,
     actions: requestActions(store, bind, resolvers, expiry),
     context: (operation, caller = { kind: "client", id: "owner", principal: { kind: "owner", id: "owner" } } as Caller) => {
@@ -121,13 +126,15 @@ function world(resolver?: Resolver, asSurface?: (caller: Caller) => Address | un
 }
 
 const ID = RequestId.parse("req-aaaaaa");
-const born = (memory: Memory, over: Partial<z.input<typeof RequestCreated.schema>> = {}): void => {
-  memory.append(RequestCreated, RequestCreated.schema.parse({ id: ID, to: owner, question: text.question, input: text.input, from: asker, ...over }));
+const born = (w: World, over: Partial<z.input<typeof RequestCreated.schema>> = {}): void => {
+  const data = RequestCreated.schema.parse({ id: ID, to: owner, question: text.question, input: text.input, from: asker, ...over });
+  const row = w.memory.append(RequestCreated, data);
+  w.store.insertCreated(w.client, data, { seedRecordId: row.id, cause: row.cause, seq: row.seq });
 };
 
 test("an answer by run that was written before the cut-off is found again, not refused as having no open ask", async () => {
   const w = world();
-  born(w.memory);
+  born(w);
   const first = await w.actions.answer.run({ run: "abc" as never, answer: { text: "yes" } }, w.context("op-1"));
   expect(first).toEqual({ id: ID, accepted: true });
   // The host stopped before it saved the result: the same operation is made again.
@@ -138,7 +145,7 @@ test("an answer by run that was written before the cut-off is found again, not r
 
 test("a cancel by run that was written before the cut-off is found again", async () => {
   const w = world();
-  born(w.memory);
+  born(w);
   await w.actions.cancel.run({ run: "abc" as never }, w.context("op-1"));
   expect(await w.actions.cancel.run({ run: "abc" as never }, w.context("op-1"))).toEqual({ id: ID });
   expect(w.memory.typesOf()).toEqual([RequestCreated.name, RequestCancelledRecord.name]);
@@ -146,7 +153,7 @@ test("a cancel by run that was written before the cut-off is found again", async
 
 test("a resolve that answered before the cut-off says so when it is made again", async () => {
   const w = world(() => ({ answered: true, answer: { text: "from the resolver" } }));
-  born(w.memory, { from: undefined });
+  born(w, { from: undefined });
   const resolver = w.context("op-1", { kind: "host" });
   expect(await w.actions.resolve.run({ id: ID }, resolver)).toEqual({ answered: true });
   expect(await w.actions.resolve.run({ id: ID }, resolver)).toEqual({ answered: true });
@@ -162,7 +169,7 @@ test("a request cancelled while its resolver works is not answered afterwards", 
     await held;
     return { answered: true, answer: { text: "too late" } };
   });
-  born(w.memory);
+  born(w);
   const pending = w.actions.resolve.run({ id: ID }, w.context("op-1", { kind: "host" }));
   await w.actions.cancel.run({ id: ID }, w.context("op-2"));
   release();
@@ -172,7 +179,7 @@ test("a request cancelled while its resolver works is not answered afterwards", 
 
 test("an answer of a resolver that does not fit the question is not written, and the request stays open", async () => {
   const w = world(() => ({ answered: true, answer: { ids: [] } }));
-  born(w.memory);
+  born(w);
   const quiet = console.error;
   console.error = () => undefined;
   try {
@@ -185,7 +192,7 @@ test("an answer of a resolver that does not fit the question is not written, and
 
 test("an answer after the deadline ends the request as expired and is not taken, before the timer runs", async () => {
   const w = world();
-  born(w.memory, { deadline: 1_000 as Timestamp });
+  born(w, { deadline: 1_000 as Timestamp });
   w.time.now = 1_000 as Timestamp;
   const result = await w.actions.answer.run({ id: ID, answer: { text: "late" } }, w.context("op-1"));
   expect(result).toEqual({ id: ID, accepted: false, reason: "expired" });
@@ -199,7 +206,7 @@ test("a resolver that answers after the deadline passed is not taken either", as
     w.time.now = 1_001 as Timestamp;
     return { answered: true, answer: { text: "late" } };
   });
-  born(w.memory, { deadline: 1_000 as Timestamp });
+  born(w, { deadline: 1_000 as Timestamp });
   w.time.now = 999 as Timestamp;
   expect(await w.actions.resolve.run({ id: ID }, w.context("op-1", { kind: "host" }))).toEqual({ answered: false });
   expect(w.memory.typesOf()).toEqual([RequestCreated.name, RequestExpiredRecord.name]);
@@ -207,15 +214,16 @@ test("a resolver that answers after the deadline passed is not taken either", as
 
 test("a resolve names the request by its whole id: one that does not exist is not taken for a longer id", async () => {
   const w = world(() => ({ answered: true, answer: { text: "for whom?" } }));
-  born(w.memory, { id: RequestId.parse("req-1234567") });
+  born(w, { id: RequestId.parse("req-1234567") });
   expect(await w.actions.resolve.run({ id: RequestId.parse("req-123456") }, w.context("op-1", { kind: "host" }))).toEqual({ answered: false });
   expect(w.memory.typesOf()).toEqual([RequestCreated.name]);
 });
 
 test("a try made again after an answer that landed behind a cancel says it did not stand", async () => {
   const w = world();
-  born(w.memory);
+  born(w);
   w.memory.append(RequestCancelledRecord, { id: ID });
+  w.store.markCancelled(w.client, ID);
   // The answer of an earlier try of this operation was written after the cancel: the cancel is the end.
   w.memory.append(RequestAnswered, { id: ID, answer: { text: "behind" }, by: owner }, "op-1/emit/1");
   expect(await w.actions.answer.run({ id: ID, answer: { text: "behind" } }, w.context("op-1"))).toEqual({ id: ID, accepted: false, reason: "cancelled" });
@@ -228,7 +236,7 @@ test("an owner-only decision can be answered only through the addressee action",
     calls++;
     return { answered: true, answer: { text: "automatic" } };
   });
-  born(w.memory, { answerPolicy: "owner-only" });
+  born(w, { answerPolicy: "owner-only" });
   expect(await w.actions.resolve.run({ id: ID }, w.context("automatic"))).toEqual({ answered: false });
   expect(await w.actions.resolve.run({ id: ID, answer: { text: "forwarded" } }, w.context("forwarded", { kind: "host" }))).toEqual({ answered: false });
   expect(calls).toBe(0);
@@ -241,7 +249,7 @@ test("only the configured owner handler is credited for a direct ordinary resolu
   const ordinary = { kind: "handler", handler: "surface/worker", invocation: "inv-work" } as Caller;
   for (const [caller, forwarded, expected] of [[trusted, false, owner], [ordinary, false, undefined], [trusted, true, undefined]] as const) {
     const w = world(undefined, (who) => who.kind === "handler" && who.handler === "surface/input" ? owner : undefined);
-    born(w.memory, { to: { kind: "agent", id: "judge" } });
+    born(w, { to: { kind: "agent", id: "judge" } });
     const result = await w.actions.resolve.run({
       id: ID, answer: { text: "chosen" }, ...(forwarded ? { info: { how: "forwarded" } } : {}),
     }, w.context("op", caller));
@@ -249,7 +257,7 @@ test("only the configured owner handler is credited for a direct ordinary resolu
     expect(RequestAnswered.schema.parse(w.memory.rows.at(-1)?.data).by).toEqual(expected);
   }
   const w = world(undefined, () => owner);
-  born(w.memory, { answerPolicy: "owner-only" });
+  born(w, { answerPolicy: "owner-only" });
   expect(await w.actions.resolve.run({ id: ID, answer: { text: "chosen" } }, w.context("op", trusted))).toEqual({ answered: false });
   expect(w.memory.typesOf()).toEqual([RequestCreated.name]);
 });
