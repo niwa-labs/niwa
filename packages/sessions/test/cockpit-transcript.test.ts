@@ -81,18 +81,20 @@ test("a call with no result is running, and a result whose call lies before the 
   ]);
 });
 
-test("notes name the nested session and keep a sealed thought sealed", () => {
+test("notes name the nested session, keep a sealed thought sealed, and make non-empty compactions collapsible", () => {
   const items = itemsOf([
     rec({ kind: "thinking", text: "secret", redacted: true }),
     rec({ kind: "compaction", summary: "so far" }),
+    rec({ kind: "compaction", summary: "" }),
     rec({ kind: "nested", child: { harness: "claude", native: "abc" } }),
     rec({ kind: "unknown" }),
   ]);
-  expect(items.map((item) => (item.kind === "note" ? [item.label, item.text] : item.kind))).toEqual([
-    ["Thinking", "Kept sealed by the harness."],
-    ["Compacted", "so far"],
-    ["Nested session", "claude/abc"],
-    ["Unrecognised record", ""],
+  expect(items.map((item) => (item.kind === "note" ? [item.label, item.text, item.collapsible] : item.kind))).toEqual([
+    ["Thinking", "Kept sealed by the harness.", false],
+    ["Compacted", "so far", true],
+    ["Compacted", "", false],
+    ["Nested session", "claude/abc", undefined],
+    ["Unrecognised record", "", undefined],
   ]);
 });
 

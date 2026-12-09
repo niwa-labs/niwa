@@ -88,7 +88,7 @@ export function itemsOf(records: readonly SessionRecord[]): TranscriptItem[] {
         items.push({ kind: "note", key, label: "Permission", text: `${record.tool ?? "a tool"}: ${record.outcome}` });
         return;
       case "compaction":
-        items.push({ kind: "note", key, label: "Compacted", text: record.summary });
+        items.push({ kind: "note", key, label: "Compacted", collapsible: record.summary.trim() !== "", text: record.summary });
         return;
       case "nested":
         items.push({ kind: "note", key, label: "Nested session", text: `${record.child.harness}/${record.child.native}` });
