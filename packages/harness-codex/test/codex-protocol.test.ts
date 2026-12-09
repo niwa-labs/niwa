@@ -431,3 +431,52 @@ test("incomingOf and incomingOfDrifted preserve codexErrorInfo failure metadata 
     },
   });
 });
+
+test("completed webSearch and imageView items omit unverified ok field", () => {
+  const webDone = readFrame(line({
+    method: "item/completed",
+    params: {
+      threadId: "t1",
+      turnId: "turn-1",
+      completedAtMs: 2000,
+      item: {
+        type: "webSearch",
+        id: "ws-1",
+        query: "niwa docs",
+        action: null,
+      },
+    },
+  }));
+  const webIncoming = incomingOf(notificationOf(webDone));
+  expect(webIncoming).toEqual({
+    kind: "tool-result",
+    detail: "item/completed webSearch",
+    callId: "ws-1",
+    name: "web_search",
+    category: "web",
+  });
+  expect("ok" in (webIncoming as Record<string, unknown>)).toBe(false);
+
+  const imgDone = readFrame(line({
+    method: "item/completed",
+    params: {
+      threadId: "t1",
+      turnId: "turn-1",
+      completedAtMs: 2000,
+      item: {
+        type: "imageView",
+        id: "iv-1",
+        path: "/tmp/shot.png",
+      },
+    },
+  }));
+  const imgIncoming = incomingOf(notificationOf(imgDone));
+  expect(imgIncoming).toEqual({
+    kind: "tool-result",
+    detail: "item/completed imageView",
+    callId: "iv-1",
+    name: "view_image",
+    category: "read",
+  });
+  expect("ok" in (imgIncoming as Record<string, unknown>)).toBe(false);
+});

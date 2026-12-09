@@ -606,6 +606,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     const signalBus = createSignalBus();
     let hasEventSignalHandlers = false;
     api.service(() => {
+      events.reopen();
       const offered = api.offers(SIGNAL_HANDLER);
       hasEventSignalHandlers = offered.some((entry) => entry.value.signal === SessionEventObserved);
       const unbind = bindSignalOffers(signalBus, offered);
@@ -1259,7 +1260,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                     ? (trackedForCancel.lineage?.logicalTurn ?? turn)
                     : undefined;
                 const emitCancel = logicalCancel !== undefined && !retryCancelled(ref, logicalCancel);
-                pendingAsks.bindNextTurn(ref, turn);
+                pendingAsks.noteTurnStarted(ref, turn);
                 api.db.transaction((tx) => {
                   if (emitCancel && logicalCancel !== undefined) {
                     markSynced(tx.emit(SessionRetryCancelled, { session: ref, logicalTurn: logicalCancel }));
@@ -4482,8 +4483,8 @@ export { DEFAULT_IDLE_TIMEOUT_MS, SessionProcessPool } from "./pool.ts";
 export type { PoolEntrySnapshot, PoolRegisterInput, SessionPoolDeps, SessionPoolOptions, SessionProcessPoolView } from "./pool.ts";
 export { SessionHandle, attachSession, openSession } from "./handle.ts";
 export type { OpenedSessionHandle, SessionCaller, SessionHandleInfo, SessionTurnOptions } from "./handle.ts";
-export { SessionEventBus } from "./events.ts";
-export type { LiveSessionEvent, SessionEventFilter, SessionEventListener, SessionEventStreamOptions } from "./events.ts";
+export { DEFAULT_STREAM_HIGH_WATER_MARK, SessionEventBus } from "./events.ts";
+export type { LiveSessionEvent, SessionEventFilter, SessionEventListener, SessionEventStream, SessionEventStreamOptions } from "./events.ts";
 export {
   SessionBeforeResume,
   SessionBeforeStart,

@@ -136,4 +136,5 @@ export type { SessionEventObservedPayload, SignalCaller } from "./signals.ts";
 export { SessionHandle, attachSession, openSession } from "./handle.ts";
 export type { OpenedSessionHandle, SessionCaller, SessionHandleInfo, SessionTurnOptions } from "./handle.ts";
 export type { PoolEntrySnapshot, SessionPoolOptions, SessionProcessPoolView } from "./pool.ts";
-export type { LiveSessionEvent, SessionEventFilter, SessionEventListener, SessionEventStreamOptions } from "./events.ts";
+export { DEFAULT_STREAM_HIGH_WATER_MARK } from "./events.ts";
+export type { LiveSessionEvent, SessionEventFilter, SessionEventListener, SessionEventStream, SessionEventStreamOptions } from "./events.ts";

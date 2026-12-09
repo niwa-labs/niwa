@@ -73,6 +73,7 @@ interface PendingSlot {
   readonly schema: z.ZodType<unknown>;
   readonly jsonSchema: JsonSchemaValue;
   readonly registeredSeq: number;
+  readonly registeredTurnSnapshot: number;
   turn?: number;
   steeredIntoRunningTurn: boolean;
   delivered: boolean;
@@ -126,6 +127,7 @@ function abortError(reason: unknown, id: string): Error {
 export class PendingTurnAsks {
   private readonly active = new Map<string, PendingSlot>();
   private readonly settled = new Map<string, { readonly session: SessionRef; readonly status: "answered" | "closed" }>();
+  private readonly lastStartedTurn = new Map<SessionRef, number>();
   private nextSeq = 0;
 
   /** Number of currently active pending slots (for diagnostics and tests). */
@@ -179,6 +181,7 @@ export class PendingTurnAsks {
       schema: args.schema,
       jsonSchema: args.jsonSchema,
       registeredSeq: ++this.nextSeq,
+      registeredTurnSnapshot: this.lastStartedTurn.get(args.session) ?? 0,
       steeredIntoRunningTurn: false,
       delivered: false,
       settled: false,
@@ -211,6 +214,22 @@ export class PendingTurnAsks {
         slot.turn = receipt.turn;
       } else if (receipt?.status === "delivered") {
         slot.steeredIntoRunningTurn = true;
+      } else {
+        const latest = this.lastStartedTurn.get(slot.session) ?? 0;
+        if (latest > slot.registeredTurnSnapshot) {
+          const claimed = new Set<number>();
+          for (const other of this.active.values()) {
+            if (other !== slot && other.session === slot.session && other.turn !== undefined) {
+              claimed.add(other.turn);
+            }
+          }
+          for (let candidate = slot.registeredTurnSnapshot + 1; candidate <= latest; candidate += 1) {
+            if (!claimed.has(candidate)) {
+              slot.turn = candidate;
+              break;
+            }
+          }
+        }
       }
       slot.deliveryDone.resolve();
     };
@@ -276,8 +295,19 @@ export class PendingTurnAsks {
     if (pending.length > 0) await Promise.all(pending);
   }
 
+  /**
+   * Record that `turn` started on `session` and bind the oldest delivered unnumbered slot to it.
+   * Also advances the session's turn watermark so an in-flight `send()` whose unnumbered `queued`
+   * receipt returns after `turn-started` binds immediately to `snapshot + 1`.
+   */
+  noteTurnStarted(session: SessionRef, turn: number): void {
+    this.lastStartedTurn.set(session, Math.max(this.lastStartedTurn.get(session) ?? 0, turn));
+    this.bindNextTurn(session, turn);
+  }
+
   /** Bind the oldest delivered slot of `session` with no turn number yet (e.g. unnumbered `queued`) to `turn`. */
   bindNextTurn(session: SessionRef, turn: number): void {
+    this.lastStartedTurn.set(session, Math.max(this.lastStartedTurn.get(session) ?? 0, turn));
     for (const slot of this.active.values()) {
       if (slot.session !== session || !slot.delivered || slot.turn !== undefined || slot.steeredIntoRunningTurn) {
         continue;
@@ -314,6 +344,7 @@ export class PendingTurnAsks {
     for (const slot of [...this.active.values()]) {
       this.closeSlot(slot, new Error(reason));
     }
+    this.lastStartedTurn.clear();
   }
 
   private closeSlot(slot: PendingSlot, error: Error): void {

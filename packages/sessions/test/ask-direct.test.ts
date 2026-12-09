@@ -577,3 +577,29 @@ test("scoped failSession only rejects slots registered before the stream cutoff"
   expect(await freshSlot.promise).toEqual({ answer: "still alive" });
   expect(pending.size).toBe(0);
 });
+
+test("turn-started firing before send() returns an unnumbered queued receipt binds immediately to snapshot + 1", async () => {
+  const pending = new PendingTurnAsks();
+  const ref = `${HARNESS} session-race` as never;
+  const schema = z.object({ answer: z.string() });
+
+  // Turn 1 already started earlier in this session.
+  pending.noteTurnStarted(ref, 1);
+
+  // Register slot while snapshot is 1 (send() is now in flight).
+  const slot = pending.register({ session: ref, schema, jsonSchema: SCHEMA });
+  void slot.promise.catch(() => {});
+
+  // Harness emits turn-started(2) BEFORE send() returns its unnumbered { status: "queued" } receipt!
+  pending.noteTurnStarted(ref, 2);
+  slot.markDelivered({ status: "queued" });
+
+  // Turn 1 ending must NOT fail the slot bound to turn 2.
+  pending.failTurn(ref, 1, "completed");
+  expect(pending.size).toBe(1);
+
+  // Turn 2 ending unanswered MUST reject the slot cleanly (proving it bound to snapshot + 1 = 2).
+  pending.failTurn(ref, 2, "completed");
+  await expect(slot.promise).rejects.toThrow(/turn 2.*ended.*without submitting a valid answer/);
+  expect(pending.size).toBe(0);
+});

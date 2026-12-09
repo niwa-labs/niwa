@@ -389,7 +389,6 @@ function incomingOfItem(method: "item/started" | "item/completed", item: ThreadI
         ...(callId === undefined ? {} : { callId }),
         name: "web_search",
         category: "web",
-        ok: true,
       };
     }
     case "imageView": {
@@ -410,7 +409,6 @@ function incomingOfItem(method: "item/started" | "item/completed", item: ThreadI
         ...(callId === undefined ? {} : { callId }),
         name: "view_image",
         category: "read",
-        ok: true,
       };
     }
     case "collabAgentToolCall": {

@@ -154,6 +154,61 @@ describe("SessionEventBus", () => {
     expect(bus.closed).toBe(true);
     expect(bus.size).toBe(0);
   });
+
+  test("bounds stream() queue with drop-oldest + dropped counter and reopens cleanly after close()", async () => {
+    const bus = new SessionEventBus();
+    const id = sessionId(harnessId(HARNESS), "bounded");
+    const ref = sessionRef(id);
+
+    const dropCounts: number[] = [];
+    const controller = new AbortController();
+    const stream = bus.stream({ session: ref }, { signal: controller.signal, highWaterMark: 2, onDrop: (n) => dropCounts.push(n) });
+    const iter = stream[Symbol.asyncIterator]();
+
+    // Start consuming (primes subscription) then publish a synchronous burst of 4 events before draining.
+    const firstPromise = iter.next();
+    for (let i = 1; i <= 4; i += 1) {
+      bus.publish({
+        session: ref,
+        id,
+        turn: 1,
+        event: { kind: "tool-call", at: i, callId: `c${i}`, name: "Read", category: "read", target: `f${i}.ts` },
+      });
+    }
+    // Events 1..4 arrived synchronously before the consumer resumed: highWaterMark=2 drops 1 & 2, keeps 3 & 4!
+    expect(stream.dropped).toBe(2);
+    expect(dropCounts).toEqual([1, 2]);
+
+    const first = await firstPromise;
+    const second = await iter.next();
+    controller.abort();
+    const done = await iter.next();
+
+    expect(first.done).toBe(false);
+    expect(second.done).toBe(false);
+    expect(done.done).toBe(true);
+    const targets = [first.value, second.value].map((entry) =>
+      entry?.event.kind === "tool-call" ? entry.event.target : undefined,
+    );
+    expect(targets).toEqual(["f3.ts", "f4.ts"]);
+
+    // Close then reopen: new subscribers receive events again cleanly.
+    bus.close();
+    expect(bus.closed).toBe(true);
+    bus.reopen();
+    expect(bus.closed).toBe(false);
+    const afterReopen: LiveSessionEvent[] = [];
+    const off = bus.subscribe((entry) => afterReopen.push(entry), { session: ref });
+    bus.publish({
+      session: ref,
+      id,
+      turn: 2,
+      event: { kind: "activity", at: 10 },
+    });
+    off();
+    expect(afterReopen).toHaveLength(1);
+    expect(afterReopen[0]?.turn).toBe(2);
+  });
 });
 
 describe("sessions live ephemeral event stream", () => {
