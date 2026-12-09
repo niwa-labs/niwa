@@ -11,7 +11,7 @@
  * Nothing here talks to a process.
  */
 
-import type { z } from "zod";
+import { z } from "zod";
 
 import { ProtocolNameSchema, VariantNameSchema } from "@niwa-labs/harness";
 import type { ProtocolName, VariantName } from "@niwa-labs/harness";
@@ -36,10 +36,18 @@ export type Notification = {
   [M in NotificationMethod]: { readonly method: M; readonly params: z.output<(typeof NOTIFICATION_SCHEMAS)[M]> };
 }[NotificationMethod];
 
+/** Params for ZCode's `session/readReplyLanguage` request (introduced in ZCode 0.17.3+ / 0.18.3). */
+const ReadReplyLanguageParamsSchema = z.object({ sessionId: z.string().min(1).optional() }).passthrough();
+
 /** A request of ZCode to the client. The params are `undefined` when they do not fit the snapshot. */
-export type ServerRequest = {
-  [M in RequestMethod]: { readonly method: M; readonly params: z.output<(typeof REQUEST_SCHEMAS)[M]> | undefined };
-}[RequestMethod];
+export type ServerRequest =
+  | {
+      [M in RequestMethod]: { readonly method: M; readonly params: z.output<(typeof REQUEST_SCHEMAS)[M]> | undefined };
+    }[RequestMethod]
+  | {
+      readonly method: "session/readReplyLanguage";
+      readonly params: z.output<typeof ReadReplyLanguageParamsSchema> | undefined;
+    };
 
 /** The answer ZCode takes to a request, as the snapshot has it. */
 export type RequestAnswer<M extends RequestMethod> = z.input<(typeof ANSWER_SCHEMAS)[M]>;
@@ -204,6 +212,13 @@ export function readNotification(method: string, params: unknown): NotificationR
 /** Reads a request of ZCode to the client (a message with a method and an id). */
 export function readRequest(id: number | string, method: string, params: unknown): RequestRead {
   const raw = { id, method, params };
+  if (method === "session/readReplyLanguage") {
+    const parsed = ReadReplyLanguageParamsSchema.safeParse(params);
+    return {
+      request: { method, params: parsed.success ? parsed.data : undefined },
+      unknown: undefined,
+    };
+  }
   if (!isRequestMethod(method)) {
     return { request: undefined, unknown: { protocol: "zcode", discriminator: "method", value: method, why: "not in the snapshot", raw } };
   }

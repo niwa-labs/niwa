@@ -490,15 +490,22 @@ test("a notification of a known method with params that do not fit is an unknown
   });
 });
 
-test("a request the snapshot does not know is read with no request, so that the control side answers it empty", () => {
+test("session/readReplyLanguage is handled explicitly without emitting an unknown variant", () => {
   const read = readRequest("server-9", "session/readReplyLanguage", { sessionId: "sess_a" });
+  expect(read.unknown).toBeUndefined();
+  expect(read.request).toEqual({ method: "session/readReplyLanguage", params: { sessionId: "sess_a" } });
+  expect(requestAction(read.request, { asksQuestions: true })).toEqual({ do: "answer", result: {} });
+});
+
+test("a request the snapshot does not know is read with no request, so that the control side answers it empty", () => {
+  const read = readRequest("server-9", "session/hypotheticalFutureRequest", { sessionId: "sess_a" });
   expect(read.request).toBeUndefined();
   expect(read.unknown).toEqual({
     protocol: "zcode",
     discriminator: "method",
-    value: "session/readReplyLanguage",
+    value: "session/hypotheticalFutureRequest",
     why: "not in the snapshot",
-    raw: { id: "server-9", method: "session/readReplyLanguage", params: { sessionId: "sess_a" } },
+    raw: { id: "server-9", method: "session/hypotheticalFutureRequest", params: { sessionId: "sess_a" } },
   });
   expect(requestAction(read.request, { asksQuestions: true })).toEqual({ do: "answer", result: {} });
 });
@@ -517,7 +524,7 @@ const captured = readFileSync(join(FIXTURES, "captured-0.17.3.ndjson"), "utf8")
   .split("\n")
   .map((line) => JSON.parse(line) as { id?: string; method: string; params: unknown });
 
-test("the real frames of a ZCode newer than the snapshot are all read, but for the one request the snapshot predates", () => {
+test("the real frames of a ZCode newer than the snapshot are all read without unknown variants", () => {
   const unknown: string[] = [];
   for (const frame of captured) {
     const read = frame.id === undefined ? readNotification(frame.method, frame.params) : undefined;
@@ -528,7 +535,7 @@ test("the real frames of a ZCode newer than the snapshot are all read, but for t
     const request = readRequest(frame.id ?? "", frame.method, frame.params);
     if (request.unknown !== undefined) unknown.push(frame.method);
   }
-  expect(unknown).toEqual(["session/readReplyLanguage"]);
+  expect(unknown).toEqual([]);
   // The fixtures hold at least a request, an event of each family the driver acts on and a v4 message.
   const methods = new Set(captured.map((frame) => frame.method));
   for (const method of ["session/requestRuntimePreferences", "interaction/requestUserInput", "session/event", "v4/telemetry/event"]) {

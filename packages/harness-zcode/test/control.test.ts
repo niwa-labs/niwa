@@ -127,7 +127,7 @@ test("every request of the server is answered, whenever it comes, and unknown on
   expect(answerTo("server-2")).toMatchObject({ memoryEnabled: false });
   // The official MCP identity headers are asked for; niwa holds none and says so in the words of that answer.
   expect(answerTo("server-3")).toEqual({ ok: false, reason: "official_auth_unavailable" });
-  // A request the snapshot does not know is answered with an empty answer, as the real server's `session/readReplyLanguage` takes it.
+  // `session/readReplyLanguage` is answered explicitly with an empty object.
   expect(answerTo("server-4")).toEqual({});
 });
 
@@ -544,25 +544,25 @@ async function signsOf(c: ZcodeSessionControl, content: string): Promise<LifeEve
 const detailsOf = (events: readonly LifeEvent[]): string[] =>
   events.flatMap((event) => (event.kind === "activity" && event.detail !== undefined ? [event.detail] : []));
 
-test("what the snapshot does not know is told in the log, with its raw message, and does not end or break the turn", async () => {
+test("what the snapshot does not know is told in the log without flagging session/readReplyLanguage as unknown", async () => {
   await writeFile(join(dir, "script.json"), JSON.stringify([{ event: { type: "turn.hypothetical", payload: { x: 1 } } }]));
   const events = await signsOf(control(), "script");
   const details = detailsOf(events);
-  // An event type that is new, and the request of the real server that the snapshot predates.
+  // An event type that is new is still reported, while handled `session/readReplyLanguage` emits no unknown variant.
   expect(details.some((detail) => detail.startsWith('unknown zcode event type "turn.hypothetical" (not in the snapshot):') && detail.includes('"x":1'))).toBe(true);
-  expect(details.some((detail) => detail.startsWith('unknown zcode method "session/readReplyLanguage" (not in the snapshot):'))).toBe(true);
-  // The same two are the typed unknown the sessions plugin records: the protocol, the discriminator's value, the raw message.
+  expect(details.some((detail) => detail.includes("session/readReplyLanguage"))).toBe(false);
+  // Only the genuinely unknown event type reaches the typed unknown stream.
   const unknown = events.flatMap((event) => (event.kind === "unknown" ? [event] : []));
-  expect(unknown.map((event) => [event.protocol, event.variant])).toEqual(
-    expect.arrayContaining([
-      ["zcode app-server", "session/event turn.hypothetical"],
-      ["zcode app-server", "session/readReplyLanguage"],
-    ]),
-  );
+  expect(unknown.map((event) => [event.protocol, event.variant])).toEqual([
+    ["zcode app-server", "session/event turn.hypothetical"],
+  ]);
   expect(unknown.find((event) => event.variant === "session/event turn.hypothetical")?.raw).toMatchObject({
     method: "session/event",
     params: { type: "turn.hypothetical", payload: { x: 1 } },
   });
+  // `session/readReplyLanguage` was still answered with `{}`.
+  const answers = await logOf("answers.log");
+  expect(answers.find((frame) => frame["id"] === "server-4")?.["result"]).toEqual({});
   // The turn still ended by the event that ends it.
   expect(events.filter((event) => event.kind === "turn-ended")).toHaveLength(1);
 });

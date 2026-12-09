@@ -566,13 +566,16 @@ const PERMISSION_UNREADABLE = { decision: "deny", reason: "niwa could not read t
 /** What a user input request the client could not read is answered with: declined. */
 const INPUT_UNREADABLE = { action: "decline", reason: "niwa could not read this question" } satisfies RequestAnswer<"interaction/requestUserInput">;
 
-/** What a request the snapshot does not know is answered with: an empty answer, which ZCode takes (the language of the reply, say). */
+/** What a request with no value to configure (or an unknown method) is answered with: an empty object. */
 const EMPTY: Answered = {};
 
 /** What a request of ZCode comes to; `undefined` stands for a method the snapshot does not know. */
 export function requestAction(request: ServerRequest | undefined, context: RequestContext): RequestAction {
   if (request === undefined) return { do: "answer", result: EMPTY };
   switch (request.method) {
+    case "session/readReplyLanguage":
+      // ZCode asks the host for a preferred reply language; niwa leaves the default unset.
+      return { do: "answer", result: EMPTY };
     case "session/requestRuntimePreferences":
       return {
         do: "answer",
