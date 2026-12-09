@@ -14,6 +14,7 @@
     "@niwa-labs/messages": "workspace:*",
     "@niwa-labs/plugin": "workspace:*",
     "@niwa-labs/ui-kit": "workspace:*",
+    "drizzle-orm": "^0.45.4",
     "zod": "^4.6.7"
   },
   "devDependencies": {

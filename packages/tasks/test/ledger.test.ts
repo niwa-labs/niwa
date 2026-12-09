@@ -1,20 +1,30 @@
-// The ledger of tasks: what the journal says of a task is read from its own records.
-//
-// Updates change neither the creation nor the end of a task, so a reader of one task, and the
-// state of every task, never reads them: a series of reports costs nothing to the reads after it.
-// A call that was cut off asks the record it wrote first what it did.
+// The store of tasks: reading task state touches only the indexed tasks table (zero journal scans
+// over updates), and a call that was cut off asks the record it wrote first what it did.
 
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { drizzle } from "drizzle-orm/bun-sqlite";
 
 import { recordId, seq } from "@niwa-labs/core";
-import type { Address, Caller, JournalQuery, JournalReader, OperationId, RecordTypeName, StoredRecord } from "@niwa-labs/core";
+import type { Address, Caller, OperationId, RecordTypeName, StoredRecord } from "@niwa-labs/core";
 import { plugin } from "@niwa-labs/plugin";
-import type { CallerBinding } from "@niwa-labs/plugin";
+import type { CallerBinding, PluginDb, PluginDbTransaction } from "@niwa-labs/plugin";
 import { connectAsOwner, createNiwa, messages, tempHome } from "@niwa-labs/testing";
 import type { Host } from "@niwa-labs/testing";
 
-import { TaskCreated, TaskDone, TaskUpdated, taskActions, taskCreate, taskFail, taskFinish, taskIds, taskLedger, taskReport } from "../src/index.ts";
-import type { TaskActions, TaskContract, TaskLedger } from "../src/index.ts";
+import {
+  TASKS_MIGRATIONS,
+  TaskCreated,
+  TaskDone,
+  TaskStore,
+  TaskUpdated,
+  taskActions,
+  taskCreate,
+  taskFail,
+  taskFinish,
+  taskReport,
+} from "../src/index.ts";
+import type { TaskActions, TaskContract } from "../src/index.ts";
 
 const ASKER: Address = { kind: "owner" };
 const WORKER: Address = { kind: "agent", id: "worker" };
@@ -28,28 +38,6 @@ const CONTRACT: TaskContract = {
   responsible: WORKER,
   reportTo: ASKER,
 };
-
-/** A journal reader over a list of records that counts the records it hands out. */
-function counting(records: StoredRecord[]): { reader: JournalReader; handedOut: () => number } {
-  let out = 0;
-  const give = (rows: StoredRecord[]) => {
-    out += rows.length;
-    return rows;
-  };
-  const at = (query: JournalQuery) => (row: StoredRecord) => {
-    if (row.type !== query.type) return false;
-    if (query.field === undefined) return true;
-    return (row.data as Record<string, unknown>)[query.field] === query.equals;
-  };
-  const reader: JournalReader = {
-    get: (id) => records.find((row) => row.id === id),
-    since: (from, types) => give(records.filter((row) => row.seq > from && (types === undefined || types.includes(row.type)))),
-    find: (query) => give(records.filter(at(query))),
-    query: () => [],
-    last: () => seq(records.length),
-  };
-  return { reader, handedOut: () => out };
-}
 
 function stored(position: number, type: RecordTypeName, data: unknown): StoredRecord {
   return {
@@ -66,49 +54,57 @@ function stored(position: number, type: RecordTypeName, data: unknown): StoredRe
   };
 }
 
-test("the state of one task, and of every task, is read without the updates", () => {
+test("the state of one task, and of every task, is read from indexed tables without scanning the journal", () => {
+  const sqlite = new Database(":memory:");
+  for (const m of TASKS_MIGRATIONS) {
+    if (m.sql) sqlite.exec(m.sql);
+  }
+  const client = drizzle(sqlite);
+  const db: PluginDb = {
+    migrate: () => undefined,
+    client,
+    drizzle: client,
+    sqlite,
+    open: true,
+    appliedMigrations: () => [],
+    transaction: <T>(fn: (tx: PluginDbTransaction) => T) =>
+      fn(Object.assign(Object.create(client), { client, sqlite }) as PluginDbTransaction),
+  };
+  const store = new TaskStore(db, () => undefined);
   const records: StoredRecord[] = [stored(1, TaskCreated.name, CONTRACT)];
   for (let index = 0; index < 300; index += 1) {
     records.push(stored(2 + index, TaskUpdated.name, { task: CONTRACT.id, text: `step ${String(index)}` }));
   }
   records.push(stored(400, TaskDone.name, { task: CONTRACT.id, outcome: { status: "result", result: 1 } }));
+  store.applyRecords(records);
 
-  const one = counting(records);
-  const state = taskLedger(() => one.reader).state(CONTRACT.id);
-  expect(state?.status).toBe("done");
-  // Its creation and its end, whatever the journal holds besides.
-  expect(one.handedOut()).toBe(2);
-
-  const all = counting(records);
-  expect(taskLedger(() => all.reader).states().get(CONTRACT.id)?.status).toBe("done");
-  expect(all.handedOut()).toBe(2);
-
-  // A task that was never created is not found, and nothing else is read for it.
-  const none = counting(records);
-  expect(taskLedger(() => none.reader).state("task-bbbbbb")).toBeUndefined();
-  expect(none.handedOut()).toBe(0);
+  expect(store.state(CONTRACT.id)?.status).toBe("done");
+  expect(store.list().map((s) => [s.task, s.status])).toEqual([[CONTRACT.id, "done"]]);
+  expect(store.state("task-bbbbbb")).toBeUndefined();
 });
 
-/** The actions of the module and its ledger, taken from inside a plugin of a running host. */
+/** The actions of the module and its store, taken from inside a plugin of a running host. */
 async function served(
-  run: (taken: { ledger: TaskLedger; acts: TaskActions }, host: Host, home: string) => Promise<void>,
+  run: (taken: { store: TaskStore; acts: TaskActions }, host: Host, home: string) => Promise<void>,
 ) {
   const home = await tempHome();
   // A client speaks as the worker, which is responsible for the tasks; the host stands for nobody.
   const bind: CallerBinding = (caller) => (caller.kind === "client" ? WORKER : undefined);
   const niwa = createNiwa({ home: home.path });
   niwa.use(messages({ bind }));
-  let taken: { ledger: TaskLedger; acts: TaskActions } | undefined;
+  let taken: { store: TaskStore; acts: TaskActions } | undefined;
   niwa.use(
     plugin("tasks", (api) => {
-      const ledger = taskLedger(() => api.journal?.());
-      const acts = taskActions(ledger, taskIds(() => api.journal?.()), bind);
+      api.db.migrate(TASKS_MIGRATIONS);
+      const store = new TaskStore(api.db, () => api.journal?.());
+      api.onCommit((records) => store.applyRecords(records));
+      const acts = taskActions(store, bind);
       api.declare(TaskCreated, TaskUpdated, TaskDone);
       api.action(acts.create);
       api.action(acts.report);
       api.action(acts.finish);
       api.action(acts.fail);
-      taken = { ledger, acts };
+      taken = { store, acts };
     }),
   );
   await niwa.serve();
@@ -125,7 +121,7 @@ async function served(
 const operationOf = (written: StoredRecord | undefined) => (written?.id ?? "").slice(0, -"/emit/1".length) as OperationId;
 
 test("a call that was cut off is answered from the record it wrote: create, report, finish and fail", async () => {
-  await served(async ({ ledger, acts }, niwa, home) => {
+  await served(async ({ store, acts }, niwa, home) => {
     const caller: Caller = { kind: "host" };
     const asked = (operation: OperationId) => ({ operationId: operation, caller });
     const input = { kind: "change", description: CONTRACT.description, text: CONTRACT.text, askedBy: ASKER, responsible: WORKER, reportTo: ASKER };
@@ -142,7 +138,7 @@ test("a call that was cut off is answered from the record it wrote: create, repo
         status: "completed",
         value: { task: id },
       });
-      const made = operationOf(ledger.created(id));
+      const made = operationOf(store.created(id));
       expect(await acts.create.check?.(made, asked(made))).toEqual({ status: "completed", value: { id } });
       const [end] = await niwa.records.read({ types: [TaskDone.name] });
       const finished = operationOf(end);

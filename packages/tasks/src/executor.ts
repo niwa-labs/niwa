@@ -23,7 +23,7 @@ import type { PluginApi, Trigger } from "@niwa-labs/plugin";
 import { MessageSent, render } from "@niwa-labs/messages/records";
 import type { Message } from "@niwa-labs/messages/records";
 
-import type { TaskLedger } from "./ledger.ts";
+import type { TaskStore } from "./store.ts";
 import { TaskRefusal, decide, fitsRecord } from "./owner.ts";
 import { TaskCreated, TaskDone } from "./records.ts";
 import type { TaskOutcome } from "./records.ts";
@@ -79,7 +79,7 @@ export function forExecutor(message: Message): boolean {
  * cut off is another matter: nobody knows what came of it, so the invocation waits for the owner.
  */
 export function executorHandler(
-  ledger: TaskLedger,
+  store: TaskStore,
   authorize: PluginApi["authorize"],
 ): (message: Message, step: Step, record: StoredRecord) => Promise<void> {
   const check = action("task.executor.authorize", {
@@ -103,14 +103,14 @@ export function executorHandler(
     const address = { kind: "agent" as const, id: `${EXECUTOR_PREFIX}${harness}` };
 
     // A task that cannot be ended by this executor is refused before any work is done.
-    const before = ledger.state(task);
+    const before = store.state(task);
     if (before?.status === "done") return;
     decide(before, { kind: "finish", task, by: address });
     if (before === undefined) return;
-    if (ledger.assignment(task)?.id !== record.id) {
+    if (store.assignmentRecordId(task) !== record.id) {
       throw new TaskRefusal("not-the-assignment", `the message is not the assignment of the task "${task}"`);
     }
-    const creation = ledger.created(task);
+    const creation = store.created(task);
     const creator = creation?.actor;
     if (creator === undefined) throw new TaskRefusal("unknown", "the task has no creation record");
     const initiator = creator.kind === "client" ? creator.principal : TaskCreated.schema.parse(creation?.data).initiator;
@@ -122,7 +122,7 @@ export function executorHandler(
 
     /** End the task with an outcome, unless it already has an end: the same fact, written once. */
     const end = async (outcome: TaskOutcome) => {
-      const state = ledger.state(task);
+      const state = store.state(task);
       if (state?.status === "done") return;
       const kept: TaskOutcome = fitsRecord(task, outcome) ? outcome : { status: "failure", reason: "the result is too large to be kept with the task" };
       decide(state, { kind: "finish", task, by: address, outcome: kept });

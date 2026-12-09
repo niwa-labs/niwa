@@ -25,12 +25,11 @@ import {
   TaskCreated,
   TaskDone,
   TaskId,
+  TaskStore,
   taskActions,
   taskCreate,
   taskFail,
   taskFinish,
-  taskIds,
-  taskLedger,
   taskReport,
   taskResult,
   tasks,
@@ -94,10 +93,10 @@ const bind: CallerBinding = (caller: Caller) =>
 function strategyPlugin(fake: Strategy) {
   return plugin("fake-strategy", (api) => {
     api.declare(Work);
-    const ledger = taskLedger(() => api.journal?.());
-    const acts = taskActions(ledger, taskIds(() => api.journal?.()), bind);
+    const store = new TaskStore(api.db, () => api.journal?.());
+    const acts = taskActions(store, bind);
     api.on(Work, async (work, step) => {
-      const contract = ledger.state(work.task)?.contract;
+      const contract = store.state(work.task)?.contract;
       if (contract === undefined || !(await fake.accept(contract))) return;
       const answer = await fake.answer(contract);
       if (answer.status === "result") await step(acts.finish, { task: work.task, result: answer.result });

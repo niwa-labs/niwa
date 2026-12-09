@@ -25,16 +25,15 @@
 
 import { z } from "zod";
 
-import { ARTIFACT_THRESHOLD, IdIndex, RECORD_DATA_LIMIT, action } from "@niwa-labs/core";
-import type { Action, ActionContext, Address, ArtifactStore, Caller, CheckResult, JournalReader, Seq, Step, StoredRecord } from "@niwa-labs/core";
+import { ARTIFACT_THRESHOLD, action } from "@niwa-labs/core";
+import type { Action, ActionContext, Address, ArtifactStore, Caller, CheckResult, Seq, Step, StoredRecord } from "@niwa-labs/core";
 import { bindingOf, COCKPIT_MODULE, plugin } from "@niwa-labs/plugin";
 import { fileURLToPath } from "node:url";
 import type { CallerBinding, MessagesOptions, Plugin } from "@niwa-labs/plugin";
-import { MessageSent, birthOf, issuedIds, messageSendRef } from "@niwa-labs/messages/records";
+import { MessageSent, birthOf, messageSendRef } from "@niwa-labs/messages/records";
 import type { MessageBody } from "@niwa-labs/messages/records";
 
-import { taskLedger } from "./ledger.ts";
-import type { TaskLedger } from "./ledger.ts";
+import { TASKS_MIGRATIONS, TaskStore, taskUpdatesTable, tasksTable } from "./store.ts";
 import { TaskRefusal, decide, sameAddress } from "./owner.ts";
 import type { TaskState } from "./owner.ts";
 import {
@@ -55,11 +54,6 @@ import {
 import type { TaskEntity } from "./actions.ts";
 import { TaskContract, TaskCreated, TaskDone, TaskId, TaskOutcome, TaskUpdated } from "./records.ts";
 import { ExecutorAssignment, executorHandler } from "./executor.ts";
-
-/** The ids of tasks: a task is born in the record that creates it. */
-export function taskIds(journal: () => JournalReader | undefined): IdIndex<"task"> {
-  return new IdIndex("task", () => issuedIds(journal(), [TaskCreated], (contract) => contract.id));
-}
 
 /** The actions that write facts about a task. */
 export interface TaskActions {
@@ -88,11 +82,12 @@ export function tasks(opts: TasksOptions = {}): Plugin {
     // The page of this plugin in the cockpit: a client module, offered by the path of its source.
     api.offer(COCKPIT_MODULE, { id: "tasks", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
     const journal = () => api.journal?.();
-    const ledger = taskLedger(journal);
-    const ids = taskIds(journal);
-    const written = taskActions(ledger, ids, bind);
-    const result = taskResultAction(ledger, waiters);
-    const reads = taskReads(ledger, ids, bind);
+    api.db.migrate(TASKS_MIGRATIONS);
+    const store = new TaskStore(api.db, journal);
+    api.onCommit((records) => store.applyExternalRecords(records));
+    const written = taskActions(store, bind);
+    const result = taskResultAction(store, waiters);
+    const reads = taskReads(store, bind);
 
     api.declare(TaskCreated, TaskUpdated, TaskDone);
 
@@ -124,11 +119,11 @@ export function tasks(opts: TasksOptions = {}): Plugin {
     // An assignment for an executor is work to do: the executor starts a session, asks it for
     // the result and ends the task with what the session said.
     // Each task is worked on by its own session, for as long as it takes.
-    api.on(ExecutorAssignment, { concurrency: Number.POSITIVE_INFINITY }, executorHandler(ledger, api.authorize));
+    api.on(ExecutorAssignment, { concurrency: Number.POSITIVE_INFINITY }, executorHandler(store, api.authorize));
 
     // The updates go where the task says to report: from the responsible party to that address.
     api.on(TaskUpdated, async (data, step) => {
-      const contract = ledger.state(data.task)?.contract;
+      const contract = store.state(data.task)?.contract;
       if (contract === undefined) return;
       await step(messageSendRef, {
         from: contract.responsible,
@@ -149,9 +144,9 @@ export function tasks(opts: TasksOptions = {}): Plugin {
       TaskDone,
       { id: "task.done.report", concurrency: Number.POSITIVE_INFINITY, requires: [MessageSent] },
       async (data, step, record) => {
-        const contract = ledger.state(data.task)?.contract;
+        const contract = store.state(data.task)?.contract;
         if (contract === undefined) return;
-        await updatesDelivered(ledger, step, data.task, record.seq);
+        await updatesDelivered(store, step, data.task, record.seq);
         await step(messageSendRef, {
           from: contract.responsible,
           to: contract.reportTo,
@@ -180,13 +175,9 @@ export function tasks(opts: TasksOptions = {}): Plugin {
  * after the end was written, so the wait starts at the end: a message sent while this looks is not
  * missed, and each message that arrives takes the wait one step on.
  */
-async function updatesDelivered(ledger: TaskLedger, step: Step, task: TaskId, end: Seq): Promise<void> {
-  const pending = () => {
-    const delivered = ledger.deliveredUpdates(task);
-    return ledger.updates(task).some((update) => update.seq < end && !delivered.has(update.id));
-  };
+async function updatesDelivered(store: TaskStore, step: Step, task: TaskId, end: Seq): Promise<void> {
   let from = end;
-  for (let round = 1; pending(); round += 1) {
+  for (let round = 1; store.hasPendingUpdatesBefore(task, end); round += 1) {
     const arrived = await step.wait(MessageSent, { key: `updates-${String(round)}`, from, filter: { task, "body.type": "update" } });
     from = arrived.at;
   }
@@ -225,8 +216,8 @@ export class TaskWaiters {
   }
 }
 
-/** The actions that write facts, made from the ledger and the binding of callers to addresses. */
-export function taskActions(ledger: TaskLedger, ids: IdIndex<"task">, bind: CallerBinding): TaskActions {
+/** The actions that write facts, made from the store and the binding of callers to addresses. */
+export function taskActions(store: TaskStore, bind: CallerBinding): TaskActions {
   /** The address the caller speaks as; a caller that is bound to none speaks for nobody. */
   const speaksAs = (caller: Caller): Address => {
     const address = bind(caller);
@@ -257,7 +248,7 @@ export function taskActions(ledger: TaskLedger, ids: IdIndex<"task">, bind: Call
 
   /** What a call that was cut off did, read from the record it wrote first. */
   const recorded = <T>(operation: string, read: (stored: StoredRecord) => T | undefined): CheckResult<T> => {
-    const stored = ledger.written(operation);
+    const stored = store.written(operation);
     const value = stored === undefined ? undefined : read(stored);
     return value === undefined ? { status: "unknown" } : { status: "completed", value };
   };
@@ -270,9 +261,13 @@ export function taskActions(ledger: TaskLedger, ids: IdIndex<"task">, bind: Call
     effect: "record",
     world: "niwa",
     async run(input, ctx) {
-      const contract: TaskContract = { ...input, askedBy: askedBy(ctx.caller, input.askedBy), id: ids.issue(birthOf(ctx)) };
-      decide(ledger.state(contract.id), { kind: "create", contract });
-      await ctx.emit(TaskCreated, { ...contract, ...(ctx.caller.kind === "client" ? { initiator: ctx.caller.principal } : {}) });
+      const contract: TaskContract = { ...input, askedBy: askedBy(ctx.caller, input.askedBy), id: store.issueId(birthOf(ctx)) };
+      decide(store.state(contract.id), { kind: "create", contract });
+      const data = { ...contract, ...(ctx.caller.kind === "client" ? { initiator: ctx.caller.principal } : {}) };
+      ctx.db.transaction((tx) => {
+        const record = tx.emit(TaskCreated, data);
+        store.insertCreated(tx.client, data, record);
+      });
       return { id: contract.id };
     },
     async check(operation) {
@@ -290,12 +285,15 @@ export function taskActions(ledger: TaskLedger, ids: IdIndex<"task">, bind: Call
     effect: "record",
     world: "niwa",
     async run(input, ctx) {
-      decide(ledger.state(input.task), {
+      decide(store.state(input.task), {
         kind: "report",
         task: input.task,
         by: speaksAs(ctx.caller),
       });
-      await ctx.emit(TaskUpdated, input);
+      ctx.db.transaction((tx) => {
+        const record = tx.emit(TaskUpdated, input);
+        store.insertUpdate(tx.client, input, record);
+      });
       return { task: input.task };
     },
     async check(operation) {
@@ -312,8 +310,11 @@ export function taskActions(ledger: TaskLedger, ids: IdIndex<"task">, bind: Call
     task: TaskId,
     outcome: TaskOutcome,
   ): Promise<z.infer<typeof OutcomeOutput>> => {
-    decide(ledger.state(task), { kind: "finish", task, by: speaksAs(ctx.caller), outcome });
-    await ctx.emit(TaskDone, { task, outcome });
+    decide(store.state(task), { kind: "finish", task, by: speaksAs(ctx.caller), outcome });
+    ctx.db.transaction((tx) => {
+      tx.emit(TaskDone, { task, outcome });
+      store.markDone(tx.client, task, outcome);
+    });
     return { task, outcome };
   };
 
@@ -352,22 +353,20 @@ function entityOf(state: TaskState): TaskEntity {
 }
 
 /** The actions that read tasks: the list, one task, and the open tasks of the caller. */
-function taskReads(ledger: TaskLedger, ids: IdIndex<"task">, bind: CallerBinding) {
+function taskReads(store: TaskStore, bind: CallerBinding) {
   const list = action(taskList, {
     recovery: "repeat",
     effect: "read",
     world: "niwa",
     run: async (input) => ({
-      items: [...ledger.states().values()]
-        .filter((state) => input.status === undefined || state.status === input.status)
-        .map((state) => ({
-          id: state.contract.id,
-          description: state.contract.description,
-          status: state.status,
-          kind: state.contract.kind,
-          responsible: state.contract.responsible,
-          askedBy: state.contract.askedBy,
-        })),
+      items: store.list(input.status).map((state) => ({
+        id: state.contract.id,
+        description: state.contract.description,
+        status: state.status,
+        kind: state.contract.kind,
+        responsible: state.contract.responsible,
+        askedBy: state.contract.askedBy,
+      })),
     }),
   });
 
@@ -376,8 +375,8 @@ function taskReads(ledger: TaskLedger, ids: IdIndex<"task">, bind: CallerBinding
     effect: "read",
     world: "niwa",
     run: async (input) => {
-      const id = ids.require(input.id);
-      const state = ledger.state(id);
+      const id = store.requireId(input.id);
+      const state = store.state(id);
       if (state === undefined) throw new TaskRefusal("unknown", `the task "${id}" does not exist`);
       return entityOf(state);
     },
@@ -391,17 +390,11 @@ function taskReads(ledger: TaskLedger, ids: IdIndex<"task">, bind: CallerBinding
       const me = bind(ctx.caller);
       if (me === undefined) return { tasks: [] };
       return {
-        tasks: [...ledger.states().values()].flatMap((state) =>
-          state.status === "open" && sameAddress(state.contract.responsible, me)
-            ? [
-                {
-                  task: state.contract.id,
-                  description: state.contract.description,
-                  ...(state.contract.result === undefined ? {} : { result: state.contract.result }),
-                },
-              ]
-            : [],
-        ),
+        tasks: store.assignedTo(me).map((contract) => ({
+          task: contract.id,
+          description: contract.description,
+          ...(contract.result === undefined ? {} : { result: contract.result }),
+        })),
       };
     },
   });
@@ -417,9 +410,9 @@ function taskReads(ledger: TaskLedger, ids: IdIndex<"task">, bind: CallerBinding
  * end written between the read and the wait is not missed. A direct call has no invocation to
  * suspend: it blocks in this process until the end is written.
  */
-export function taskResultAction(ledger: TaskLedger, waiters: TaskWaiters) {
+export function taskResultAction(store: TaskStore, waiters: TaskWaiters) {
   return action(taskResultRef, {
-    // The result is read from the journal: it may be asked again.
+    // The result is read from the store: it may be asked again.
     recovery: "repeat",
     effect: "read",
     world: "niwa",
@@ -427,14 +420,14 @@ export function taskResultAction(ledger: TaskLedger, waiters: TaskWaiters) {
       for (;;) {
         const watch = ctx.invocation === undefined ? waiters.watch(input.task) : undefined;
         try {
-          const state = ledger.state(input.task);
+          const state = store.state(input.task);
           if (state === undefined) {
             throw new TaskRefusal("unknown", `the task "${input.task}" does not exist`);
           }
           if (state.status === "done") return { task: input.task, outcome: state.outcome };
           if (watch === undefined) {
-            const created = ledger.created(input.task);
-            await ctx.wait(TaskDone, { filter: { task: input.task }, ...(created === undefined ? {} : { from: created.seq }) });
+            const from = store.createdSeq(input.task);
+            await ctx.wait(TaskDone, { filter: { task: input.task }, ...(from === undefined ? {} : { from }) });
           } else {
             await watch.woken;
           }
@@ -511,7 +504,6 @@ export { TaskCreated, TaskDone, TaskId, TaskUpdated, TASK_TYPES } from "./record
 export type { TaskContract, TaskKind, TaskOutcome } from "./records.ts";
 export { TaskRefusal, decide, fitsRecord, fold, sameAddress, stateOf } from "./owner.ts";
 export type { Command, TaskRefusalCode, TaskState } from "./owner.ts";
-export { taskLedger } from "./ledger.ts";
-export type { TaskLedger } from "./ledger.ts";
+export { TASKS_MIGRATIONS, TaskStore, taskUpdatesTable, tasksTable } from "./store.ts";
 export { ExecutorAssignment, executor, executorHandler } from "./executor.ts";
 export type { Strategy, TaskAnswer } from "./strategy.ts";
