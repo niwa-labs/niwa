@@ -469,6 +469,7 @@ export interface MinimaxAcpDialect {
     session: MinimaxAcpSession,
     outcome: Extract<RpcOutcome, { readonly ok: false }>,
   ) => boolean;
+  readonly formatPromptError?: (outcome: Extract<RpcOutcome, { readonly ok: false }>) => string | undefined;
   readonly classifyRpcError?: (data: unknown) => TurnFailure | undefined;
   readonly isSteerNotTaken?: (code: number | undefined, data: unknown) => boolean;
 }
@@ -506,6 +507,84 @@ export const STOP_TURN = "end_turn";
 /** Whether a value is a JSON object. */
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+const MAX_RPC_DETAIL_CHARS = 512;
+
+/** Redact obvious bearer/API credentials, collapse whitespace, and cap length for journal diagnostics. */
+function sanitizeRpcDetail(raw: string, maxChars = MAX_RPC_DETAIL_CHARS): string {
+  const redacted = raw
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/gi, "Bearer [redacted]")
+    .replace(/\b(sk-[A-Za-z0-9_-]{8,})\b/g, "[redacted]")
+    .replace(
+      /\b(api[_-]?key|access[_-]?token|auth[_-]?token|secret|authorization)\s*([:=])\s*["']?([^\s"',;}]+)/gi,
+      "$1$2[redacted]",
+    );
+  const compact = redacted.replace(/[\r\n\t\x00-\x1f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (compact.length <= maxChars) return compact;
+  return `${compact.slice(0, maxChars - 1)}…`;
+}
+
+/** Extract a safe, bounded human summary from an ACP JSON-RPC error `data` field. */
+function formatRpcData(data: unknown): string | undefined {
+  if (data === undefined || data === null) return undefined;
+  if (typeof data === "string") {
+    const clean = sanitizeRpcDetail(data);
+    return clean.length > 0 ? clean : undefined;
+  }
+  if (isRecord(data)) {
+    const codeRaw = data["code"];
+    const code =
+      typeof codeRaw === "string" || typeof codeRaw === "number" ? sanitizeRpcDetail(String(codeRaw), 120) : undefined;
+    const nestedError = isRecord(data["error"]) ? data["error"] : undefined;
+    const messageCandidate =
+      typeof data["message"] === "string"
+        ? data["message"]
+        : typeof data["reason"] === "string"
+          ? data["reason"]
+          : typeof data["detail"] === "string"
+            ? data["detail"]
+            : typeof data["details"] === "string"
+              ? data["details"]
+              : typeof data["error"] === "string"
+                ? data["error"]
+                : typeof nestedError?.["message"] === "string"
+                  ? nestedError["message"]
+                  : undefined;
+    const message = messageCandidate === undefined ? undefined : sanitizeRpcDetail(messageCandidate);
+    if (code && message && !message.includes(code)) return sanitizeRpcDetail(`${code}: ${message}`);
+    if (message) return message;
+    if (code) return code;
+    try {
+      const json = sanitizeRpcDetail(JSON.stringify(data));
+      return json.length > 0 && json !== "{}" ? json : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  const clean = sanitizeRpcDetail(String(data));
+  return clean.length > 0 ? clean : undefined;
+}
+
+/** Build a safe diagnostic for an upstream ACP prompt rejection preserving sanitized message and data. */
+function formatPromptErrorDiagnostic(outcome: Extract<RpcOutcome, { readonly ok: false }>): string {
+  const base = `ACP rejected the prompt (RPC code ${outcome.code})`;
+  const msg = sanitizeRpcDetail(outcome.error);
+  const data = formatRpcData(outcome.data);
+  if (msg && data) {
+    if (msg === data || msg.includes(data)) return `${base}: ${msg}`;
+    if (data.includes(msg)) return `${base}: ${data}`;
+    return `${base}: ${msg} (${data})`;
+  }
+  const detail = msg || data;
+  return detail ? `${base}: ${detail}` : base;
+}
+
+/** Build a safe diagnostic appending sanitized structured `outcome.data` when present. */
+function formatSafeRpcDataDiagnostic(outcome: Extract<RpcOutcome, { readonly ok: false }>): string {
+  const base = `ACP rejected the prompt (RPC code ${outcome.code})`;
+  const data = formatRpcData(outcome.data);
+  return data ? `${base}: ${data}` : base;
 }
 
 // ---------------------------------------------------------------------------
@@ -976,14 +1055,21 @@ export class MinimaxAcpSession {
     if (turn !== this.current || !this.running) return;
     if (!outcome.ok) {
       if (this.dialect.handlePromptError?.(this, outcome) === true) return;
-      // Generic RPC error text can include provider payloads. Keep only the protocol code in the journal.
+      const dataDetail = formatRpcData(outcome.data);
+      const safeError = sanitizeRpcDetail(outcome.error);
+      const reasonMessage =
+        dataDetail !== undefined && !safeError.includes(dataDetail)
+          ? safeError.length > 0
+            ? `${safeError} (${dataDetail})`
+            : dataDetail
+          : safeError || outcome.error;
       const reason =
         outcome.code === undefined
           ? new Error(outcome.error)
-          : new AgentRefusal(outcome.error, outcome.code, outcome.dispatch, outcome.data);
+          : new AgentRefusal(reasonMessage, outcome.code, outcome.dispatch, outcome.data);
       const diagnostic =
         outcome.code !== undefined
-          ? `ACP rejected the prompt (RPC code ${outcome.code})`
+          ? (this.dialect.formatPromptError?.(outcome) ?? formatSafeRpcDataDiagnostic(outcome))
           : outcome.timedOut
             ? "ACP did not answer the prompt in time"
             : "ACP could not deliver the prompt";
@@ -2295,6 +2381,7 @@ const UPSTREAM_DIALECT: MinimaxAcpDialect = {
           }),
     };
   },
+  formatPromptError: formatPromptErrorDiagnostic,
 };
 
 export function mcodeControl(options: McodeControlOptions): McodeSessionControl {

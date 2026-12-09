@@ -1338,3 +1338,78 @@ test("falls back to session/set_config_option(model) when an older mcode returns
     { sessionId: "fake-1", configId: "model", value: "minimax/MiniMax-M3.1-Flash" },
   ]);
 });
+
+test("preserves sanitized ACP JSON-RPC error message and data in turn-ended diagnostic and ask refusal", async () => {
+  control = await fakeControl();
+  const { session } = await control.start({ prompt: promptFromText(""), cwd: dir });
+
+  // Case 1: message + structured data preserved cleanly.
+  await writeFile(
+    join(dir, "structured-scenario"),
+    JSON.stringify({
+      updates: [],
+      error: {
+        code: -32603,
+        message: "Internal error",
+        data: { code: "quota_exceeded", message: "Monthly token cap reached" },
+      },
+    }),
+  );
+  const firstEnd = new Promise<Extract<LifeEvent, { kind: "turn-ended" }>>((resolve) => {
+    void (async () => {
+      for await (const event of control!.life(session)) {
+        if (event.kind === "turn-ended") {
+          resolve(event);
+          return;
+        }
+      }
+    })();
+  });
+  await control.send(session, "trigger-rpc-error");
+  const ended = await firstEnd;
+  expect(ended.outcome).toBe("failed");
+  expect(ended.diagnostic).toBe(
+    "ACP rejected the prompt (RPC code -32603): Internal error (quota_exceeded: Monthly token cap reached)",
+  );
+
+  // Case 2: secrets are redacted and long multi-line details are bounded on both diagnostic and ask refusal.
+  await writeFile(
+    join(dir, "structured-scenario"),
+    JSON.stringify({
+      updates: [],
+      error: {
+        code: -32603,
+        message: "Auth failed with Bearer supersecrettoken12345 and sk-live_secret_987654321",
+        data: { detail: `line1\nline2 api_key=topsecretvalue ${"z".repeat(700)}` },
+      },
+    }),
+  );
+  const secondEnd = new Promise<Extract<LifeEvent, { kind: "turn-ended" }>>((resolve) => {
+    void (async () => {
+      for await (const event of control!.life(session)) {
+        if (event.kind === "turn-ended") {
+          resolve(event);
+          return;
+        }
+      }
+    })();
+  });
+  let askErr: Error | undefined;
+  try {
+    await control.ask(session, { prompt: promptFromText("ask"), schema: z.object({ ok: z.boolean() }) });
+  } catch (err) {
+    askErr = err as Error;
+  }
+  const ended2 = await secondEnd;
+  expect(ended2.diagnostic).toContain("RPC code -32603");
+  expect(ended2.diagnostic).toContain("Bearer [redacted]");
+  expect(ended2.diagnostic).toContain("[redacted]");
+  expect(ended2.diagnostic).not.toContain("supersecrettoken12345");
+  expect(ended2.diagnostic).not.toContain("sk-live_secret_987654321");
+  expect(ended2.diagnostic).not.toContain("topsecretvalue");
+  expect(ended2.diagnostic).not.toContain("\n");
+  expect(ended2.diagnostic!.length).toBeLessThan(1200);
+  expect(askErr?.message).toContain("Bearer [redacted]");
+  expect(askErr?.message).not.toContain("supersecrettoken12345");
+  expect(askErr?.message).not.toContain("topsecretvalue");
+});
