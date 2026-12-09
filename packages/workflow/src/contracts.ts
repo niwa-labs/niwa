@@ -185,6 +185,8 @@ export const RunEntry = z.object({
   /** The directory the run was started for; absent for a run started with none. */
   directory: z.string().optional(),
   workflow: z.string().optional(),
+  /** Journal sequence of the run's `workflow.run.started` record (for verified source lookup). */
+  sourceSeq: z.number().int().positive().optional(),
   phases: z.array(PhaseProgress).optional(),
   waiting: z.string().optional(),
   manualPause: z.boolean().optional(),

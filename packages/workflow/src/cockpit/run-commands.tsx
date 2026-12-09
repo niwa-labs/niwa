@@ -4,6 +4,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { workflowCancel, workflowInspect, type RunEntry, type WorkflowInspection } from "../actions.ts";
 import { catalogue, catalogueEvents, workflowPath } from "./catalogue-actions.ts";
+import { runCodePath } from "./source-view.tsx";
 
 type Props = { run: string; state: RunEntry["state"]; workflow?: string | undefined; compact?: boolean };
 export function RunCommands(props: Props) {
@@ -45,6 +46,9 @@ function Commands({ run, state, workflow }: Props) {
     <div className="desk-controls">
       <div className="desk-tools">
         {originId && <PageLink to={workflowPath(originId)}>Сценарий</PageLink>}
+        {viewer.owner && (inspection?.origin.sourceSeq !== undefined || originId !== undefined) && (
+          <PageLink to={runCodePath(run)}>Код</PageLink>
+        )}
         {finished && viewer.can(catalogue.start) && (
           <PageLink to={"/workflows/launch?" + launch}>↻ Запустить снова</PageLink>
         )}

@@ -56,7 +56,7 @@ import { followFeed, readFeed } from "./feed.ts";
 import { isDenied } from "./denial.ts";
 import { viewerOf } from "./viewer.ts";
 import { LOGIN_PATH, WebLogin } from "./login.ts";
-import { runSource } from "./source.ts";
+import { runSource, workflowSource } from "./source.ts";
 import { chainOf } from "./trace.ts";
 import type { Chain } from "./trace.ts";
 
@@ -282,6 +282,13 @@ async function route(context: Context, request: Request): Promise<Response> {
       return cockpitInfo(api, url.searchParams.get("action"));
     case "/api/source": {
       if (!speaksForOwner) return text(403, "The source is available to the owner only");
+      const workflowId = url.searchParams.get("workflow")?.trim();
+      if (workflowId) {
+        const version = url.searchParams.get("version")?.trim() || undefined;
+        if (version !== undefined && !/^[a-f0-9]{64}$/.test(version)) return text(400, "invalid workflow version");
+        const source = await workflowSource(api, workflowId, version);
+        return source === undefined ? text(404, "The file for this version is unavailable") : text(200, source);
+      }
       const at = position(url.searchParams.get("seq") ?? "");
       if (at === undefined || at < 1) return text(400, "invalid position");
       const source = await runSource(api, at);

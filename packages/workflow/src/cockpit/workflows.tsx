@@ -5,6 +5,7 @@ import { PageLink, useAction, useCall, useViewer, type PageProps } from "@niwa-l
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { catalogue, catalogueEvents, workflowPath } from "./catalogue-actions.ts";
+import { SourceCodeDetails, sourceUrlOf, workflowCodePath } from "./source-view.tsx";
 import { Statistics } from "./statistics.tsx";
 import type { z } from "zod";
 import { workflowRuns } from "../actions.ts";
@@ -88,6 +89,14 @@ export function WorkflowCatalogue({ search }: PageProps<"/workflows">) {
               {matches?.map((w) => (
                 <article key={w.id} className="desk-card">
                   <PageLink to={workflowPath(w.id)}>{w.description}</PageLink>
+                  {viewer.owner && (
+                    <>
+                      {" "}
+                      <PageLink className="desk-disclose" to={workflowCodePath(w.id)}>
+                        Код
+                      </PageLink>
+                    </>
+                  )}
                   {w.candidate && (
                     <span className="nw-tag" data-tone="amber">
                       Кандидат
@@ -303,6 +312,9 @@ export function WorkflowDetails({ params }: PageProps<"/workflows/$workflowId">)
               <FileRef path={v.file} />
               <CopyValue value={v.version} label="Хеш версии" />
             </div>
+            {viewer.owner && (
+              <SourceCodeDetails url={sourceUrlOf({ workflow: id, version: v.version })} file={v.file} />
+            )}
             {v.candidate && (
               <p className="nw-candidate">До принятия эта версия доступна только для проверочного запуска комплекта.</p>
             )}

@@ -8,6 +8,7 @@ import { WorkflowCatalogue, WorkflowDetails } from "./workflows.tsx";
 import { DashboardRuns, RunSummary } from "./dashboard.tsx";
 import { RunEntityChip } from "./run-chip.tsx";
 import { Runs } from "./runs.tsx";
+import { RunCodePage, WorkflowCodePage } from "./source-view.tsx";
 
 function RunsPage() {
   const viewer = useViewer();
@@ -34,9 +35,11 @@ export default definePlugin({
   setup(ctx) {
     ctx.pages.add({ path: "/runs", title: "Запуски", nav: { order: 10 }, component: RunsPage });
     ctx.pages.add({ path: "/runs/$runId", panel: true, homePanel: "scroll", title: "Запуск", component: RunPage });
+    ctx.pages.add({ path: "/runs/$runId/code", panel: true, homePanel: "scroll", title: "Код сценария", component: RunCodePage });
     ctx.pages.add({ path: "/workflows", title: "Сценарии", nav: { order: 9 }, component: WorkflowCatalogue });
     ctx.pages.add({ path: "/workflows/launch", panel: true, title: "Запустить workflow", component: LaunchPage });
-    ctx.pages.add({ path: "/workflows/$workflowId", panel: true, title: "Сценарий", component: WorkflowDetails });
+    ctx.pages.add({ path: "/workflows/$workflowId", panel: true, homePanel: "scroll", title: "Сценарий", component: WorkflowDetails });
+    ctx.pages.add({ path: "/workflows/$workflowId/code", panel: true, homePanel: "scroll", title: "Код сценария", component: WorkflowCodePage });
     if (ctx.viewer.can("workflow.runs")) {
       ctx.slots.register("home.summary", { key: "states", component: RunSummary });
       ctx.slots.register("home.main", { key: "runs", order: 0, component: DashboardRuns });

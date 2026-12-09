@@ -273,6 +273,7 @@ export function runEntry(journal: JournalReader, run: string, store?: RunStore):
     name: nameOfRun(journal, run, folded),
     ...(data && { boxed: data.box === true }),
     ...(data?.workflow && { workflow: data.workflow }),
+    ...(state?.startedSeq === undefined ? {} : { sourceSeq: state.startedSeq }),
     ...(status.phases && { phases: status.phases }),
     ...(status.waiting && { waiting: status.waiting }),
     ...(status.manualPause && { manualPause: true }),

@@ -7,6 +7,7 @@ import { CopyValue } from "@niwa-labs/ui-kit";
 import { IsolationMark } from "./isolation-mark.tsx";
 import { RunTrack } from "./track.tsx";
 import { RunCommands } from "./run-commands.tsx";
+import { runCodePath } from "./source-view.tsx";
 
 const groups = [
   ["decision", "Ожидают решения"],
@@ -108,6 +109,11 @@ export function DashboardRuns({ project, reportProjects }: HomeTileProps) {
                       {new Date(r.requestedAt).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" })}
                     </small>
                     <CopyValue value={r.run}/>
+                    {viewer.owner && (r.sourceSeq !== undefined || r.workflow !== undefined) && (
+                      <PageLink className="desk-disclose" to={runCodePath(r.run)}>
+                        Код
+                      </PageLink>
+                    )}
                     <RunCommands run={r.run} state={r.state} workflow={r.workflow} compact />
                   </div>
                   <RunTrack entry={r} waiting={key === "waiting"} />

@@ -11,6 +11,7 @@ import { InspectedTrack } from "./track.tsx";
 import { catalogueEvents } from "./catalogue-actions.ts";
 import { RunCommands } from "./run-commands.tsx";
 import { ringOf } from "./runs.tsx";
+import { SourceCodeDetails, sourceUrlOf } from "./source-view.tsx";
 import { formatUsageCompact, formatUsageDetail } from "./usage.ts";
 
 function toStep(step: Step): PhasePlanStep {
@@ -191,6 +192,16 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
         )}
       </header>
       <RunCommands run={run} state={status.state} workflow={origin.workflow} />
+      {viewer.owner && (origin.sourceSeq !== undefined || origin.workflow !== undefined) && (
+        <SourceCodeDetails
+          url={sourceUrlOf({
+            ...(origin.sourceSeq === undefined ? {} : { seq: origin.sourceSeq }),
+            ...(origin.workflow === undefined ? {} : { workflow: origin.workflow }),
+            ...(origin.version === undefined ? {} : { version: origin.version }),
+          })}
+          file={origin.file}
+        />
+      )}
       <InspectedTrack
         key={run}
         inspection={data}
@@ -199,7 +210,6 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
         defaultOrientation={inHomePanel ? "vertical" : "horizontal"}
       />
       {status.outcome?.status === "done" && status.outcome.result !== undefined && <details open><summary>Результат</summary><DataValue value={status.outcome.result}/></details>}
-      {viewer.owner && origin.sourceSeq && <a className="text-sm underline" target="_blank" rel="noreferrer" href={"/api/source?seq=" + origin.sourceSeq}>Открыть исходник этого запуска ↗</a>}
       <RunDiagnosis diagnosis={data.diagnosis} />
       <details className="nw-plan-controls"><summary>Управление фазами и шагами</summary>
       <PhasePlan
