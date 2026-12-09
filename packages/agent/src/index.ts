@@ -20,21 +20,15 @@
 import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
-import { RecordRefused, UnknownId, action, actionName, agent as agentAddress, addressText, isOwnerGrant, providerWrote, seq } from "@niwa-labs/core";
-import type { ActionContext, Address, Caller, JournalReader, RecordType, Step, StoredRecord } from "@niwa-labs/core";
+import { RecordRefused, UnknownId, action, actionName, agent as agentAddress, addressText, isOwnerGrant, owner as ownerAddress, providerWrote } from "@niwa-labs/core";
+import type { ActionContext, Address, Caller, Step, StoredRecord } from "@niwa-labs/core";
 import { AGENT, BUILTIN_WORKFLOW, bindingOf, plugin, trigger } from "@niwa-labs/plugin";
 import type { AgentOffer, CallerBinding, MessagesOptions, Plugin, PluginApi } from "@niwa-labs/plugin";
 import { HistorySessionEnded, HistorySessionPaused, historySignal, historyWatch, historyUnwatch } from "@niwa-labs/history/records";
 import { MessageReceived, MessageSent, contentText, messageSendRef } from "@niwa-labs/messages/records";
 import type { Message } from "@niwa-labs/messages/records";
-import { REQUEST_TYPES, fold as foldRequests } from "@niwa-labs/requests/records";
+import { requestOpen } from "@niwa-labs/requests/records";
 import {
-  SessionCompacted,
-  SessionDetached,
-  SessionEnded,
-  SessionMarked,
-  SessionTurnEnded,
-  SessionTurnStarted,
   harnessList,
   sessionBelong,
   sessionRead,
@@ -43,7 +37,7 @@ import {
   sessionStart,
 } from "@niwa-labs/sessions/records";
 import type { DeliveryReceipt } from "@niwa-labs/sessions/records";
-import { TASK_TYPES, fold as foldTasks } from "@niwa-labs/tasks/records";
+import { taskList } from "@niwa-labs/tasks/records";
 
 import {
   AGENT_BRIEFING,
@@ -81,8 +75,30 @@ import {
 import type { AgentDefinitionInput, AgentStatus, TurnAuthor, TurnSource } from "./records.ts";
 
 import { readDigest } from "./digest.ts";
+import {
+  AGENT_MIGRATIONS,
+  AgentStore,
+  agentAttachmentsTable,
+  agentDigestAdvancesTable,
+  agentSessionMarksTable,
+  agentSessionStateTable,
+  agentSessionsTable,
+  agentTurnsTable,
+  agentsTable,
+} from "./store.ts";
 
 export * from "./records.ts";
+export {
+  AGENT_MIGRATIONS,
+  AgentStore,
+  agentAttachmentsTable,
+  agentDigestAdvancesTable,
+  agentSessionMarksTable,
+  agentSessionStateTable,
+  agentSessionsTable,
+  agentTurnsTable,
+  agentsTable,
+} from "./store.ts";
 
 /** A role binding in `AgentOptions.roles`: a harness id or a harness id with optional model and effort defaults. */
 export type AgentRoleTarget =
@@ -170,20 +186,6 @@ function factId(operation: string): string {
   return `fact-${createHash("sha256").update(operation).digest("hex").slice(0, 10)}`;
 }
 
-/** The records of these types, in the order they were written. */
-function recordsOf(journal: JournalReader | undefined, names: readonly string[]): StoredRecord[] {
-  return journal?.since(seq(0), names as never) ?? [];
-}
-
-/** The data of the records of a type that parse, in the order they were written. */
-function dataOf<T>(journal: JournalReader | undefined, type: { name: string; providerOnly?: string; schema: { safeParse(value: unknown): { success: true; data: T } | { success: false } } }): T[] {
-  return recordsOf(journal, [type.name]).flatMap((stored) => {
-    if (type.providerOnly !== undefined && !providerWrote(stored, type.providerOnly)) return [];
-    const parsed = type.schema.safeParse(stored.data);
-    return parsed.success ? [parsed.data] : [];
-  });
-}
-
 export function agents(options: AgentOptions = {}): AgentPlugin {
   const configured = (options.agents ?? []).map((given) => AgentDefinition.parse(given));
   const names = new Set<string>();
@@ -197,6 +199,9 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
 
   const made = plugin("agents", (api: PluginApi) => {
     api.declare(...AGENT_TYPES);
+    api.db.migrate(AGENT_MIGRATIONS);
+    const store = new AgentStore(api.db);
+    api.onCommit((records) => store.applyRecords(records));
     if (options.digests !== false) {
       api.offer(BUILTIN_WORKFLOW, {
         name: "session-digest",
@@ -204,13 +209,6 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         description: "Tell agents what their attached sessions did",
         triggers: [AgentDigestDue],
       });
-    }
-    const journal = () => api.journal?.();
-
-    function latestFor<T>(type: RecordType<T>, field: string, value: string): T | undefined {
-      const row = journal()?.find({ type: type.name, field, equals: value }).findLast((stored) =>
-        type.providerOnly === undefined || providerWrote(stored, type.providerOnly));
-      return type.schema.safeParse(row?.data).data;
     }
 
     /** The agents a plugin offers, read once the plugins are installed. */
@@ -220,8 +218,8 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
     const defined = (): Map<string, Defined> => {
       const all = new Map<string, Defined>();
       for (const definition of [...configured, ...offered()]) if (!all.has(definition.name)) all.set(definition.name, { definition, source: "config" });
-      for (const created of dataOf(journal(), AgentCreated)) {
-        if (!all.has(created.agent)) all.set(created.agent, { definition: created.definition, source: "runtime" });
+      for (const created of store.runtimeAgents()) {
+        if (!all.has(created.name)) all.set(created.name, { definition: created.definition, source: "runtime" });
       }
       return all;
     };
@@ -232,72 +230,28 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
       return found;
     };
 
-    /** The main sessions an agent was given, in order: the last is the one it is on. */
-    const mainSessionsOf = (name: string) => dataOf(journal(), AgentSessionStarted).filter((started) => started.agent === name);
-    const mainOf = (name: string) => mainSessionsOf(name).at(-1);
+    const mainOf = (name: string) => store.mainOf(name);
 
-    agentOfSession = (session) => dataOf(journal(), AgentSessionStarted).find((started) => started.session === session)?.agent;
+    agentOfSession = (session) => store.agentOfSession(session);
 
     /** The turns of an agent that wait: queued and neither delivered nor failed. */
-    const waitingOf = (name: string) => {
-      const settled = new Set([
-        ...dataOf(journal(), AgentTurnDelivered).filter((one) => one.agent === name).map((one) => one.turn),
-        ...dataOf(journal(), AgentTurnFailed).filter((one) => one.agent === name).map((one) => one.turn),
-      ]);
-      return dataOf(journal(), AgentTurnQueued).filter((one) => one.agent === name && !settled.has(one.turn));
-    };
-
-    /**
-     * Does this host hold the session's process? It was started or taken on again since the host began
-     * serving (the record of its mark says when), and it has not ended since. A process of a host
-     * before this one is gone with that host.
-     */
-    const heldNow = (session: string): boolean => {
-      const life = recordsOf(journal(), ["session.marked", SessionDetached.name, SessionEnded.name]).filter((stored) => (stored.data as { session?: unknown }).session === session);
-      const last = life.at(-1);
-      return last?.type === "session.marked" && last.at >= servedAt;
-    };
-
-    /** Is the main session in a turn now? Its last turn began and has not ended. */
-    const inTurn = (session: string): boolean => {
-      const turns = recordsOf(journal(), ["session.marked", SessionDetached.name, SessionEnded.name, SessionTurnStarted.name, SessionTurnEnded.name]).filter((stored) => (stored.data as { session?: unknown }).session === session);
-      const last = turns.at(-1);
-      return last?.type === SessionTurnStarted.name && last.at >= servedAt;
-    };
+    const waitingOf = (name: string) => store.waitingOf(name);
 
     const statusOf = (name: string): AgentStatus => {
       const main = mainOf(name);
       if (main === undefined) return waitingOf(name).length > 0 ? "working" : "new";
-      return waitingOf(name).length > 0 || inTurn(main.session) ? "working" : "asleep";
-    };
-
-    /** The native sessions attached to agents now: by session, the agent and the directory. */
-    const attachments = (before = Infinity) => {
-      const now = new Map<string, ReturnType<typeof AgentAttached.schema.parse> & { id: string }>();
-      for (const stored of recordsOf(journal(), [AgentAttached.name, AgentDetached.name])) {
-        if (stored.seq >= before) break;
-        if (stored.type === AgentAttached.name) {
-          const attached = AgentAttached.schema.parse(stored.data);
-          now.set(attached.session, { ...attached, id: String(stored.id) });
-        } else {
-          now.delete(AgentDetached.schema.parse(stored.data).session);
-        }
-      }
-      return now;
+      return waitingOf(name).length > 0 || store.inTurn(main.session, servedAt) ? "working" : "asleep";
     };
 
     const attachmentOf = (session: string) => {
-      const attached = attachments().get(session);
+      const attached = store.currentAttachment(session);
       if (attached === undefined) return undefined;
-      let upto = attached.from;
-      let pending = attached.pending === true;
-      for (const row of recordsOf(journal(), [AgentTurnQueued.name, AgentDigestAdvanced.name])) {
-        const data = row.data as { attachment?: string; upto?: string; source?: TurnSource };
-        if (data.attachment !== attached.id) continue;
-        pending = false;
-        upto = data.source?.kind === "session-digest" ? data.source.upto : data.upto;
-      }
-      return { agent: attached.agent, attachment: attached.id, ...(pending ? { pending: true as const } : {}), ...(upto === undefined ? {} : { upto }) };
+      return {
+        agent: attached.agent,
+        attachment: attached.id,
+        ...(attached.pending ? { pending: true as const } : {}),
+        ...(attached.upto === undefined ? {} : { upto: attached.upto }),
+      };
     };
 
     /** The address a caller states a fact as: the binding's, or niwa's own for a handler, the host or a run. */
@@ -332,7 +286,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
     // A pause or the end of a session attached to an agent makes a digest due; any other session's is no business of the agents.
     const due = async (id: { harness: string; native: string }, ended: boolean, step: Step, record: StoredRecord): Promise<void> => {
       const session = `${id.harness} ${id.native}`;
-      const attached = attachments(record.seq).get(session);
+      const attached = store.attachmentAt(session, record.seq);
       if (attached !== undefined) await step.emit(AgentDigestDue, { agent: attached.agent, session, ended, attachment: attached.id });
     };
     api.on(HistorySessionPaused, { id: "digest-on-pause", concurrency: Number.POSITIVE_INFINITY }, (data, step, record) => due(data.session, false, step, record));
@@ -353,7 +307,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         return void (await failed("unsent", `Agent "${turn.agent}" needs agent.reply in its hands to answer this turn`));
       }
       const text = turnText(turn);
-      const startedForTurn = mainSessionsOf(turn.agent).find((session) => session.firstTurn?.turn === turn.turn);
+      const startedForTurn = store.sessionForFirstTurn(turn.agent, turn.turn);
       const finishStart = async (session: string, receipt?: DeliveryReceipt) => {
         if (receipt !== undefined) {
           await step.emit(AgentTurnDelivered, { agent: turn.agent, turn: turn.turn, session, receipt }, { key: "delivered" });
@@ -365,10 +319,19 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
       };
       if (startedForTurn !== undefined) return finishStart(startedForTurn.session, startedForTurn.firstTurn?.receipt);
 
-      let route = dataOf(journal(), AgentTurnRouted).find((one) => one.agent === turn.agent && one.turn === turn.turn);
+      const storedTurn = store.turnById(turn.turn);
+      let route: { readonly agent: string; readonly turn: string; readonly session?: string; readonly held: boolean } | undefined =
+        storedTurn?.routedHeld === undefined
+          ? undefined
+          : {
+              agent: storedTurn.agent,
+              turn: storedTurn.turn,
+              ...(storedTurn.routedSession === undefined ? {} : { session: storedTurn.routedSession }),
+              held: storedTurn.routedHeld,
+            };
       if (route === undefined) {
         const session = mainOf(turn.agent)?.session;
-        route = { agent: turn.agent, turn: turn.turn, ...(session === undefined ? {} : { session }), held: session !== undefined && heldNow(session) };
+        route = { agent: turn.agent, turn: turn.turn, ...(session === undefined ? {} : { session }), held: session !== undefined && store.heldNow(session, servedAt) };
         await step.emit(AgentTurnRouted, route, { key: "route" });
       }
       const main = route.session === undefined ? undefined : { session: route.session };
@@ -459,7 +422,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
       handler: async (data, step, record) => {
         if (!providerWrote(record, "agents")) return;
         const turn = AgentTurnQueued.schema.parse(data);
-        if (!waitingOf(name).some((queued) => queued.turn === turn.turn)) return;
+        if (!store.isWaiting(name, turn.turn)) return;
         const delivered = deliver(turn, step);
         delivering.set(turn.turn, delivered);
         try {
@@ -503,7 +466,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
      */
     const seedOf = async (step: Step, old: string): Promise<{ kind: "compaction" | "transcript"; text: string }> => {
       const pointer = `Your previous session was ${old}. What this summary leaves out, read there with session.read or session.search.`;
-      const compaction = compactionSeedOf(dataOf(journal(), SessionCompacted), old);
+      const compaction = store.compactionSummary(old);
       if (compaction !== undefined) return { kind: "compaction", text: `${compaction}\n\n${pointer}` };
       const read = await step.outcome(sessionRead, { session: old, mode: "brief" }, { key: "seed" });
       const brief = read.status === "completed" && read.value.digest?.view.mode === "brief" ? read.value.digest.view.brief : undefined;
@@ -533,24 +496,34 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
       if (waiting.length > 0) {
         sections.push(["Waiting in its inbox:", ...waiting.map((turn) => `- ${turn.turn} from ${authorText(turn.author)}: ${firstLine(turn.text)}`)].join("\n"));
       }
-      const tasks = [...foldTasks(recordsOf(journal(), TASK_TYPES.map((type) => type.name)).map((stored) => stored.data)).values()].filter(
-        (task) => task.status === "open" && task.contract.askedBy.kind === "agent" && task.contract.askedBy.id === name,
-      );
-      if (tasks.length > 0) {
-        sections.push(["Tasks it asked for that are open:", ...tasks.map((task) => `- ${task.task}: ${task.contract.description} (${addressText(task.contract.responsible)})`)].join("\n"));
+      if (api.actionMeta(taskList.name) !== undefined) {
+        const listed = await ctx.step.outcome(taskList, { status: "open" });
+        if (listed.status === "completed") {
+          const openTasks = listed.value.items.filter(
+            (task) => task.askedBy !== undefined && task.askedBy.kind === "agent" && task.askedBy.id === name,
+          );
+          if (openTasks.length > 0) {
+            sections.push(["Tasks it asked for that are open:", ...openTasks.map((task) => `- ${task.id}: ${task.description} (${addressText(task.responsible)})`)].join("\n"));
+          }
+        }
       }
-      const own = new Set(mainSessionsOf(name).map((started) => started.session));
-      const asks = [...foldRequests(recordsOf(journal(), REQUEST_TYPES.map((type) => type.name))).values()].filter((request) => {
-        if (request.status !== "open" || request.created.to.kind !== "owner") return false;
-        const from: Address | undefined = request.created.from;
-        if (from === undefined) return false;
-        if (from.kind === "agent") return from.id === address.id;
-        return from.kind === "session" && own.has(`${from.harness} ${from.id}`);
-      });
-      if (asks.length > 0) {
-        sections.push(["Its questions to the owner that wait:", ...asks.map((request) => `- ${request.created.id}: ${firstLine(request.created.input.title)}`)].join("\n"));
+      if (api.actionMeta(requestOpen.name) !== undefined) {
+        const own = new Set(store.mainSessionRefs(name));
+        const opened = await ctx.step.outcome(requestOpen, { to: ownerAddress });
+        if (opened.status === "completed") {
+          const asks = opened.value.requests.filter((request) => {
+            if ("kind" in request) return false;
+            const from: Address | undefined = request.from;
+            if (from === undefined) return false;
+            if (from.kind === "agent") return from.id === address.id;
+            return from.kind === "session" && own.has(`${from.harness} ${from.id}`);
+          });
+          if (asks.length > 0) {
+            sections.push(["Its questions to the owner that wait:", ...asks.map((request) => `- ${"kind" in request ? "" : request.id}: ${"kind" in request ? "" : firstLine(request.input.title)}`)].join("\n"));
+          }
+        }
       }
-      const facts = dataOf(journal(), AgentTurnQueued).filter((turn) => turn.agent === name && turn.kind === "fact").slice(-BRIEFING_FACTS);
+      const facts = store.latestFacts(name, BRIEFING_FACTS);
       if (facts.length > 0) {
         sections.push(["The latest facts it was told:", ...facts.map((turn) => `- from ${authorText(turn.author)}: ${firstLine(turn.text)}`)].join("\n"));
       }
@@ -585,7 +558,10 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
               throw new AgentRefusal("wider-than-caller", 'a caller held to a grant makes only agents whose tools are "niwa-only": the harness\'s own tools reach past any grant');
             }
           }
-          await ctx.emit(AgentCreated, { agent: definition.name, definition });
+          ctx.db.transaction((tx) => {
+            const record = tx.emit(AgentCreated, { agent: definition.name, definition });
+            store.recordCreated(tx.client, definition.name, definition, record.seq);
+          });
           return { agent: definition.name, address: { kind: "agent" as const, id: definition.name } };
         },
       }),
@@ -627,7 +603,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
             ...(main === undefined ? {} : { session: main.session }),
             definition,
             queued: waitingOf(definition.name).length,
-            attached: [...attachments()].filter(([, one]) => one.agent === definition.name).map(([session, one]) => ({ session, cwd: one.cwd })),
+            attached: store.activeAttachmentsForAgent(definition.name).map((one) => ({ session: one.session, cwd: one.cwd })),
           };
         },
       }),
@@ -642,21 +618,24 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         if (principal?.kind !== "session") {
           throw new Error("Only the session that received a turn may reply to it");
         }
-        const queued = latestFor(AgentTurnQueued, "turn", turn);
+        const queued = store.turnById(turn);
         if (queued?.replyTo === undefined) throw new Error("The turn has no reply route");
         // The harness can already be running its turn while the mailbox commits its receipt.
         await delivering.get(turn);
-        const session = latestFor(SessionMarked, "mark", principal.id)?.session;
-        const delivered = latestFor(AgentTurnDelivered, "turn", turn);
-        if (session === undefined || delivered?.session !== session || delivered.agent !== queued.agent) {
+        const session = store.sessionByMark(principal.id);
+        const refreshed = store.turnById(turn);
+        if (session === undefined || refreshed?.deliveredSession !== session || refreshed.agent !== queued.agent) {
           throw new Error("The turn has no delivery receipt for this session");
         }
-        const previous = () => latestFor(AgentTurnReplied, "turn", turn);
-        if (previous()?.text === text) return { turn };
+        const previous = () => store.turnById(turn)?.repliedText;
+        if (previous() === text) return { turn };
         try {
-          await ctx.emit(AgentTurnReplied, { agent: queued.agent, turn, text, replyTo: queued.replyTo });
+          ctx.db.transaction((tx) => {
+            tx.emit(AgentTurnReplied, { agent: queued.agent, turn, text, replyTo: queued.replyTo! });
+            store.recordReplied(tx.client, turn, text);
+          });
         } catch (error) {
-          if (!(error instanceof RecordRefused) || error.code !== "already-answered" || previous()?.text !== text) throw error;
+          if (!(error instanceof RecordRefused) || error.code !== "already-answered" || previous() !== text) throw error;
         }
         return { turn };
       },
@@ -691,13 +670,17 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         run: async (input, ctx) => {
           require(input.agent);
           const turn = factId(String(ctx.operationId));
-          await ctx.emit(AgentTurnQueued, {
+          const payload = {
             agent: input.agent,
             turn,
-            kind: "fact",
+            kind: "fact" as const,
             author: authorOf(ctx.caller),
             text: input.text,
             ...(input.source === undefined ? {} : { source: input.source }),
+          };
+          ctx.db.transaction((tx) => {
+            const record = tx.emit(AgentTurnQueued, payload);
+            store.recordTurnQueued(tx.client, payload, record.seq);
           });
           return { turn };
         },
@@ -733,7 +716,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
           const harness = input.harness ?? (await installationOf(input.kind!, ctx));
           const session = `${harness} ${input.native}`;
           const changing = await ctx.emit(AgentAttachmentChanging, { session });
-          const now = attachments(changing.seq);
+          const now = store.attachmentsAt(changing.seq);
           const before = now.get(session);
           // A new session of the same harness in the same directory takes the place of the ones before it.
           for (const [other, one] of now) {
@@ -741,17 +724,22 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
             await ctx.step.outcome(historySignal, { session: { harness, native: other.slice(harness.length + 1) }, signal: "new-binding" });
           }
           let attachment = before?.id;
-          let pending = before?.pending;
+          let pending: true | undefined = before?.pending ? true : undefined;
           if (before?.agent !== name || before.cwd !== input.cwd) {
             // Where the transcript stands now: the agent learns what the session does from here on.
             const tail = await ctx.step.outcome(sessionRead, { session, window: { limit: 1 } });
             const from = tail.status === "completed" ? tail.value.records.at(-1)?.locator : undefined;
             pending = tail.status !== "completed" || tail.value.coverage.status === "failed" || tail.value.coverage.status === "unavailable"
               || (from === undefined && tail.value.coverage.status !== "empty") ? true : undefined;
-            const bound = await ctx.emit(AgentAttached, { agent: name, session, cwd: input.cwd, ...(pending ? { pending } : from === undefined ? {} : { from }) });
+            const payload = { agent: name, session, cwd: input.cwd, ...(pending ? { pending } : from === undefined ? {} : { from }) };
+            const bound = ctx.db.transaction((tx) => {
+              const record = tx.emit(AgentAttached, payload);
+              store.recordAttached(tx.client, payload, String(record.id), record.seq);
+              return record;
+            });
             attachment = String(bound.id);
           }
-          if (attachments().get(session)?.id !== attachment) {
+          if (store.currentAttachment(session)?.id !== attachment) {
             return { agent: name, session, watching: false, briefing: "This attachment was replaced or detached before its watch completed." };
           }
           const watched = await ctx.step.outcome(historyWatch, {
@@ -777,10 +765,13 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         world: "niwa",
         run: async (input, ctx) => {
           const changing = await ctx.emit(AgentAttachmentChanging, { session: input.session });
-          const attached = attachments(changing.seq).get(input.session);
+          const attached = store.attachmentAt(input.session, changing.seq);
           if (attached === undefined) return {};
-          await ctx.emit(AgentDetached, { agent: attached.agent, session: input.session });
-          if (attachments().has(input.session)) return { agent: attached.agent };
+          ctx.db.transaction((tx) => {
+            const record = tx.emit(AgentDetached, { agent: attached.agent, session: input.session });
+            store.recordDetached(tx.client, input.session, record.seq);
+          });
+          if (store.currentAttachment(input.session) !== undefined) return { agent: attached.agent };
           const space = input.session.indexOf(" ");
           await ctx.step.outcome(historyUnwatch, { session: { harness: input.session.slice(0, space), native: input.session.slice(space + 1) } });
           return { agent: attached.agent };
@@ -803,10 +794,12 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
       world: "local",
       run: async (input, ctx) => {
         const turn = factId(String(ctx.operationId));
-        const delivered = dataOf(journal(), AgentTurnQueued).find((row) => row.turn === turn && row.attachment === input.attachment);
-        if (delivered?.source?.kind === "session-digest") return { more: delivered.more === true, upto: delivered.source.upto };
-        const advanced = dataOf(journal(), AgentDigestAdvanced).find((row) => row.operation === String(ctx.operationId));
-        if (advanced !== undefined) return { more: advanced.more, ...(advanced.upto === undefined ? {} : { upto: advanced.upto }) };
+        const delivered = store.turnById(turn);
+        if (delivered?.attachment === input.attachment && delivered.source?.kind === "session-digest") {
+          return { more: delivered.more === true, upto: delivered.source.upto };
+        }
+        const advanced = store.digestAdvance(String(ctx.operationId));
+        if (advanced !== undefined) return advanced;
 
         const current = () => {
           const bound = attachmentOf(input.session);
@@ -820,14 +813,31 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         if (part === undefined) return { more: false };
         const more = part.more && (input.ended || part.text === undefined);
         if (part.text !== undefined && part.upto !== undefined) {
-          await ctx.emit(AgentTurnQueued, {
-            agent: bound.agent, turn, kind: "fact", author: authorOf(ctx.caller), text: part.text, attachment: input.attachment, more,
-            source: { kind: "session-digest", session: input.session, ...(input.from === undefined ? {} : { from: input.from }), upto: part.upto },
+          const payload = {
+            agent: bound.agent,
+            turn,
+            kind: "fact" as const,
+            author: authorOf(ctx.caller),
+            text: part.text,
+            attachment: input.attachment,
+            more,
+            source: { kind: "session-digest" as const, session: input.session, ...(input.from === undefined ? {} : { from: input.from }), upto: part.upto },
+          };
+          ctx.db.transaction((tx) => {
+            const record = tx.emit(AgentTurnQueued, payload);
+            store.recordTurnQueued(tx.client, payload, record.seq);
           });
         } else {
-          await ctx.emit(AgentDigestAdvanced, {
-            session: input.session, attachment: input.attachment, operation: String(ctx.operationId), more,
+          const payload = {
+            session: input.session,
+            attachment: input.attachment,
+            operation: String(ctx.operationId),
+            more,
             ...(part.upto === undefined ? {} : { upto: part.upto }),
+          };
+          ctx.db.transaction((tx) => {
+            const record = tx.emit(AgentDigestAdvanced, payload);
+            store.recordDigestAdvanced(tx.client, payload, record.seq);
           });
         }
         return { more, ...(part.upto === undefined ? {} : { upto: part.upto }) };
@@ -851,7 +861,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         run: async (input) => {
           const { definition } = require(input.agent);
           const main = mainOf(input.agent);
-          const grant = main === undefined ? undefined : grantOf(journal(), main.session);
+          const grant = main === undefined ? undefined : store.grantOf(main.session);
           return {
             agent: definition.name,
             hands: definition.hands,
@@ -888,20 +898,6 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
     return owner === undefined ? address : agentAddress(owner);
   };
   return made;
-}
-
-/** The rules the latest grant of a session holds, read from the journal: its mark, then the grant of the mark. */
-function grantOf(journal: JournalReader | undefined, session: string): string[] | undefined {
-  const mark = recordsOf(journal, ["session.marked"])
-    .map((stored) => stored.data as { session?: unknown; mark?: unknown })
-    .filter((data) => data.session === session && typeof data.mark === "string")
-    .at(-1)?.mark;
-  if (mark === undefined) return undefined;
-  const granted = recordsOf(journal, ["niwa.access.granted"])
-    .map((stored) => stored.data as { principal?: { kind?: unknown; id?: unknown }; rules?: unknown })
-    .filter((data) => data.principal?.kind === "session" && data.principal.id === mark)
-    .at(-1);
-  return Array.isArray(granted?.rules) ? granted.rules.map((rule) => (typeof rule === "string" ? rule : JSON.stringify(rule))) : undefined;
 }
 
 /**
