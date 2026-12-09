@@ -187,7 +187,7 @@ test("maps user text and its image attachments, thoughts, texts, calls and resul
   });
   expect(records[5]).toMatchObject({ kind: "tool-call", name: "read", category: "read", target: "/nope", incomplete: false });
   expect(records[6]).toMatchObject({ kind: "tool-result", callId: "call_2", ok: false, output: [] });
-  expect(records[7]).toMatchObject({ kind: "unknown", raw: { type: "system", text: "a warning" } });
+  expect(records[7]).toMatchObject({ kind: "unknown", metadata: true, raw: { type: "system", text: "a warning" } });
 });
 
 test("only the tail of a running session is incomplete; a call left running in an older message is whole", async () => {

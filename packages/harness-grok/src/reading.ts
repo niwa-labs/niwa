@@ -77,7 +77,35 @@ const METADATA_UPDATES = new Set([
   "memory_flush_completed",
   "memory_capture_activity",
   "usage_update",
+  "background_tasks",
+  "task_backgrounded",
+  "task_completed",
+  "session_recap",
+  "image_dropped",
+  "compaction_checkpoint",
 ]);
+
+const PLAN_STATES: Readonly<Record<string, "pending" | "active" | "done">> = {
+  pending: "pending",
+  in_progress: "active",
+  completed: "done",
+};
+
+function checklistItemsOfPlan(entries: unknown): Array<{ text: string; state: "pending" | "active" | "done" }> | undefined {
+  if (!Array.isArray(entries)) return undefined;
+  const items: Array<{ text: string; state: "pending" | "active" | "done" }> = [];
+  for (const entry of entries) {
+    if (!isRecord(entry)) return undefined;
+    const content = entry["content"];
+    const status = entry["status"];
+    if (typeof content !== "string" || typeof status !== "string") return undefined;
+    if (status === "cancelled") continue;
+    const state = PLAN_STATES[status];
+    if (state === undefined) return undefined;
+    items.push({ text: content, state });
+  }
+  return items;
+}
 
 interface ParsedLocator {
   readonly prefixBytes: number;
@@ -364,6 +392,16 @@ function mapLine(
         };
       }
       return { kind: "unknown", raw, metadata: true, ...base };
+    }
+
+    if (kind === "plan") {
+      const items = checklistItemsOfPlan(update["entries"]);
+      if (items !== undefined) {
+        return items.length > 0
+          ? { kind: "checklist", items, ...base }
+          : { kind: "unknown", raw, metadata: true, ...base };
+      }
+      return { kind: "unknown", raw, ...base };
     }
   }
 

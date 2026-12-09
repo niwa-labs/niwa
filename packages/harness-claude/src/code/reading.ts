@@ -488,10 +488,39 @@ export class ClaudeCodeReading implements SessionReading {
     if (record.type === "assistant") {
       return assistantRecords(record, parsed, base, state, children, this.#harness);
     }
+    if (METADATA_RECORD_TYPES.has(record.type)) {
+      return [metadataRecord(parsed, base)];
+    }
     // A record of a kind niwa does not speak about: it is kept whole.
-    return [unknownRecord(parsed, { incomplete })];
+    return [unknownRecord(parsed, base)];
   }
 }
+
+/** Top-level Claude Code JSONL record types that carry harness bookkeeping or wire telemetry, not conversation turns. */
+const METADATA_RECORD_TYPES: ReadonlySet<string> = new Set([
+  "agent-name",
+  "ai-title",
+  "api-request",
+  "api-request-blob",
+  "api-request-shape",
+  "atis-latch",
+  "attachment",
+  "cost-state",
+  "custom-title",
+  "file-history-delta",
+  "file-history-snapshot",
+  "isolation-latch",
+  "last-prompt",
+  "mode",
+  "permission-mode",
+  "pr-link",
+  "progress",
+  "queue-operation",
+  "session-owner",
+  "summary",
+  "system",
+  "tools-used",
+]);
 
 /** The id of the call that started a subagent, as the description of the subagent writes it. */
 async function toolUseIdOf(path: string): Promise<string | undefined> {
@@ -641,7 +670,7 @@ function blockRecords(
     case "container_upload":
     case "fallback":
     case "mcp_tool_listing":
-      return [unknownRecord(block, base)];
+      return [metadataRecord(block, base)];
     case "unparsed":
       return [unknownRecord(block.raw, base)];
     default:
@@ -680,6 +709,10 @@ function resultRecord(callId: string, output: unknown, ok: boolean, base: Record
 
 function unknownRecord(raw: unknown, base: RecordBase): Unlocated {
   return { kind: "unknown", raw, ...base };
+}
+
+function metadataRecord(raw: unknown, base: RecordBase): Unlocated {
+  return { kind: "unknown", metadata: true, raw, ...base };
 }
 
 /** When the file was last written, in milliseconds; `undefined` when it cannot be told. */

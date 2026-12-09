@@ -196,16 +196,34 @@ test("a todowrite call leaves its checklist without the cancelled items; an unkn
   expect(records[1]).toMatchObject({ callId: "t1", items: [{ text: "a", state: "done" }, { text: "c", state: "active" }] });
 });
 
-test("compaction is its own kind; an unfamiliar role is unknown with raw kept", async () => {
+test("compaction is its own kind; internal harness envelopes are metadata and unfamiliar roles stay visible unknown", async () => {
   const path = journalOf("mvs_run1");
   writeFileSync(
     path,
-    line({ role: "compactionSummary", summary: "S" }) + line({ role: "weird", extra: 1 }),
+    line({ role: "compactionSummary", summary: "S" }) +
+      line({ role: "system", content: "" }) +
+      line({ role: "custom", customType: "execution_budget_reminder", display: false, content: "<system-reminder>budget</system-reminder>" }) +
+      line({ role: "custom", customType: "session_identity_reminder", content: "<system-reminder>id</system-reminder>" }) +
+      line({ role: "user", content: "<background-task-finished>done</background-task-finished>" }) +
+      line({ role: "user", content: "<system-reminder>internal</system-reminder>" }) +
+      line({ role: "assistant", content: [] }) +
+      line({ role: "custom", customType: "unfamiliar_visible", display: true, content: "shown" }) +
+      line({ role: "weird", extra: 1 }),
   );
-  const [a, b] = await all(reading().read(ID));
-  expect(a).toMatchObject({ kind: "compaction", summary: "S" });
-  expect(b?.kind).toBe("unknown");
-  expect(b).toMatchObject({ raw: { message: { role: "weird", extra: 1 } } });
+  const records = await all(reading().read(ID));
+  expect(records.map((r) => (r.kind === "unknown" && r.metadata ? "metadata" : r.kind))).toEqual([
+    "compaction",
+    "metadata",
+    "metadata",
+    "metadata",
+    "metadata",
+    "metadata",
+    "metadata",
+    "unknown",
+    "unknown",
+  ]);
+  expect(records[0]).toMatchObject({ kind: "compaction", summary: "S" });
+  expect(records[8]).toMatchObject({ raw: { message: { role: "weird", extra: 1 } } });
 });
 
 test("a broken line is unknown with its text, not an error; blank lines are skipped", async () => {

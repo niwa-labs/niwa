@@ -122,4 +122,70 @@ describe("GrokReading", () => {
       await rm(home, { recursive: true, force: true });
     }
   });
+
+  test("maps plan updates to checklists, marks Grok bookkeeping updates as metadata, and keeps unfamiliar updates visible", async () => {
+    const home = await tempDir("grok-reading-meta");
+    const harness = harnessId("grok-read");
+    try {
+      const cwd = join(home, "proj");
+      const dir = join(home, "sessions", encodeURIComponent(cwd), "sess-meta");
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "summary.json"), JSON.stringify({ info: { id: "sess-meta", cwd } }));
+      const lines = [
+        {
+          timestamp: 1794443700,
+          method: "session/update",
+          params: {
+            sessionId: "sess-meta",
+            update: {
+              sessionUpdate: "plan",
+              entries: [
+                { content: "Inspect", status: "completed" },
+                { content: "Implement", status: "in_progress" },
+                { content: "Verify", status: "pending" },
+                { content: "Skip", status: "cancelled" },
+              ],
+            },
+          },
+        },
+        ...["background_tasks", "task_backgrounded", "task_completed", "session_recap", "image_dropped", "compaction_checkpoint"].map(
+          (sessionUpdate, idx) => ({
+            timestamp: 1794443701 + idx,
+            method: "_x.ai/session/update",
+            params: { sessionId: "sess-meta", update: { sessionUpdate } },
+          }),
+        ),
+        {
+          timestamp: 1794443710,
+          method: "_x.ai/session/update",
+          params: { sessionId: "sess-meta", update: { sessionUpdate: "brand_new_unfamiliar_event" } },
+        },
+      ];
+      await writeFile(join(dir, "updates.jsonl"), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+
+      const reading = new GrokReading(harness, { home });
+      const records = [];
+      for await (const rec of reading.read({ harness, native: "sess-meta" as never })) records.push(rec);
+      expect(records.map((r) => (r.kind === "unknown" && r.metadata ? "metadata" : r.kind))).toEqual([
+        "checklist",
+        "metadata",
+        "metadata",
+        "metadata",
+        "metadata",
+        "metadata",
+        "metadata",
+        "unknown",
+      ]);
+      expect(records[0]).toMatchObject({
+        kind: "checklist",
+        items: [
+          { text: "Inspect", state: "done" },
+          { text: "Implement", state: "active" },
+          { text: "Verify", state: "pending" },
+        ],
+      });
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  });
 });

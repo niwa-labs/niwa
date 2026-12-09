@@ -256,13 +256,27 @@ test("a block of a type niwa does not know, or one that breaks its type's schema
 });
 
 test("a record of a kind niwa does not speak about is unknown with its raw data", async () => {
-  writeFileSync(logPath(), user("hi") + record({ type: "mode", mode: "plan" }));
+  writeFileSync(
+    logPath(),
+    user("hi") +
+      record({ type: "mode", mode: "plan" }) +
+      record({ type: "api-request", id: "req-1" }) +
+      record({ type: "queue-operation", operation: "enqueue" }) +
+      record({ type: "system", subtype: "turn_duration", durationMs: 1200 }) +
+      record({ type: "future_alien_kind", value: 42 }),
+  );
   const records = await all(reading().read(ID));
-  expect(records.map((r) => r.kind)).toEqual(["user", "unknown"]);
-  expect(records[1]).toMatchObject({ raw: { type: "mode", mode: "plan" } });
+  expect(records.map((r) => r.kind)).toEqual(["user", "unknown", "unknown", "unknown", "unknown", "unknown"]);
+  expect(records[1]).toMatchObject({ raw: { type: "mode", mode: "plan" }, metadata: true });
+  expect(records[2]).toMatchObject({ raw: { type: "api-request", id: "req-1" }, metadata: true });
+  expect(records[3]).toMatchObject({ raw: { type: "queue-operation", operation: "enqueue" }, metadata: true });
+  expect(records[4]).toMatchObject({ raw: { type: "system", subtype: "turn_duration" }, metadata: true });
+  // Truly unfamiliar top-level record types stay visible unknowns without metadata.
+  expect(records[5]).toMatchObject({ raw: { type: "future_alien_kind", value: 42 } });
+  expect(records[5]?.kind === "unknown" ? records[5].metadata : undefined).toBeUndefined();
 });
 
-test("a compaction is the summary record; the boundary beside it is kept as unknown", async () => {
+test("a compaction is the summary record; the boundary beside it is kept as metadata", async () => {
   writeFileSync(
     logPath(),
     user("hi") +
@@ -285,7 +299,7 @@ test("a compaction is the summary record; the boundary beside it is kept as unkn
   );
   const records = await all(reading().read(ID));
   expect(records.map((r) => r.kind)).toEqual(["user", "unknown", "compaction"]);
-  expect(records[1]).toMatchObject({ raw: { subtype: "compact_boundary" } });
+  expect(records[1]).toMatchObject({ raw: { subtype: "compact_boundary" }, metadata: true });
   expect(records[2]).toMatchObject({ kind: "compaction", summary: "what happened so far" });
 });
 

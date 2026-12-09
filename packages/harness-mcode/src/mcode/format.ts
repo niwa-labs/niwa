@@ -29,6 +29,8 @@ export const MessageSchema = z.object({
   toolName: z.string().optional(),
   isError: z.boolean().optional(),
   summary: z.string().optional(),
+  customType: z.string().optional(),
+  display: z.boolean().optional(),
 });
 
 /** The envelope of a journal record. */

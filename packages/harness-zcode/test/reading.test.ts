@@ -301,8 +301,8 @@ test("every part type ZCode writes has a deliberate mapping: a record, none, or 
     writeSession(db, `sess_${type}`, [{ id: `m_${type}`, data: { role: "assistant", time: { created: 1, completed: 1 } }, parts: [part] }]);
     const records = await all(reading().read(id(`sess_${type}`)));
     expect(records.map((record) => record.kind), type).toEqual(kinds);
-    // A part kept whole keeps what it was.
-    if (kinds[0] === "unknown") expect(records[0], type).toMatchObject({ raw: part });
+    // Known non-conversation parts keep what they were and are marked as metadata.
+    if (kinds[0] === "unknown") expect(records[0], type).toMatchObject({ raw: part, metadata: true });
   }
 });
 

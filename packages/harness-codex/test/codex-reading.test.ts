@@ -558,3 +558,41 @@ test("Codex exec custom tool calls and newer subagent tools map to shell and sub
     { kind: "tool-call", callId: "c3", name: "resume_agent", category: "subagent" },
   ]);
 });
+
+test("Codex configuration updates and ambient context tool outputs are metadata, while standalone delegated outputs stay tool results", async () => {
+  const ambientLine = `${JSON.stringify({
+    timestamp: "2026-01-01T00:00:01.000Z",
+    ordinal: 1,
+    type: "response_item",
+    payload: { type: "function_call_output", id: "fco_ambient", name: "browser_tabs", output: "<in-app-browser-context/>" },
+    metadata: { additional_context_tool_output: true },
+  })}\n`;
+  const delegatedLine = `${JSON.stringify({
+    timestamp: "2026-01-01T00:00:02.000Z",
+    ordinal: 2,
+    type: "response_item",
+    payload: { type: "function_call_output", id: "fco_delegated", name: "send_message_to_thread", output: "delegated reply" },
+    metadata: { client_authored: false },
+  })}\n`;
+  rollout(
+    NATIVE,
+    meta(NATIVE) +
+      record(1, "response_item", { type: "configuration_update", reasoning: { effort: "xhigh" } }) +
+      ambientLine +
+      delegatedLine +
+      record(3, "response_item", { type: "function_call_output", output: "broken without id" }),
+  );
+  const records = await all(reading().read(ID));
+  expect(records.map((r) => (r.kind === "unknown" && r.metadata ? "metadata" : r.kind))).toEqual([
+    "metadata",
+    "metadata",
+    "tool-result",
+    "unknown",
+  ]);
+  expect(records[2]).toMatchObject({
+    kind: "tool-result",
+    callId: "fco_delegated",
+    name: "send_message_to_thread",
+    output: "delegated reply",
+  });
+});

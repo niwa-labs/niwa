@@ -824,7 +824,9 @@ export class CodexReading implements SessionReading {
       if (role === "developer" || role === "system") return [metadataRecord(raw, base)];
       return [unknownRecord(raw, base)];
     }
-    if (kind === "additional_tools" || kind === "agent_message") return [metadataRecord(raw, base)];
+    if (kind === "additional_tools" || kind === "agent_message" || kind === "configuration_update") {
+      return [metadataRecord(raw, base)];
+    }
     if (kind === "function_call" || kind === "custom_tool_call") {
       const callId = payload["call_id"];
       const name = payload["name"];
@@ -846,11 +848,26 @@ export class CodexReading implements SessionReading {
       ];
     }
     if (kind === "function_call_output" || kind === "custom_tool_call_output") {
-      const callId = payload["call_id"];
-      if (typeof callId !== "string" || callId.length === 0) return [unknownRecord(raw, base)];
+      const rawMeta =
+        typeof raw === "object" && raw !== null && !Array.isArray(raw)
+          ? (raw as { metadata?: unknown }).metadata
+          : undefined;
+      const isAmbientContext =
+        typeof rawMeta === "object" &&
+        rawMeta !== null &&
+        !Array.isArray(rawMeta) &&
+        (rawMeta as { additional_context_tool_output?: unknown }).additional_context_tool_output === true;
+      const rawCallId = payload["call_id"];
+      const fallbackId = payload["id"];
+      if (typeof rawCallId !== "string" || rawCallId.length === 0) {
+        if (isAmbientContext) return [metadataRecord(raw, base)];
+        if (typeof fallbackId !== "string" || fallbackId.length === 0) return [unknownRecord(raw, base)];
+      }
+      const callId = typeof rawCallId === "string" && rawCallId.length > 0 ? rawCallId : (fallbackId as string);
       const { output, images } = outputOf(payload["output"]);
       const outcome = outcomeOf(output, payload["status"]);
-      const name = state.toolNames.get(callId);
+      const payloadName = payload["name"];
+      const name = state.toolNames.get(callId) ?? (typeof payloadName === "string" && payloadName.length > 0 ? payloadName : undefined);
       return [
         {
           kind: "tool-result",

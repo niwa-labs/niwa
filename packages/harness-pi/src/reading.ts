@@ -150,7 +150,7 @@ type Draft =
   | { readonly kind: "thinking"; readonly text: string; readonly redacted: boolean; readonly at?: number }
   | { readonly kind: "compaction"; readonly summary: string; readonly at?: number }
   | { readonly kind: "nested"; readonly child: SessionId; readonly at?: number }
-  | { readonly kind: "unknown"; readonly raw: unknown; readonly at?: number };
+  | { readonly kind: "unknown"; readonly raw: unknown; readonly metadata?: true; readonly at?: number };
 
 /* ---------------------------------------------------------------- helpers */
 
@@ -506,7 +506,7 @@ function draftsOfValue(value: unknown, at: number | undefined): Draft[] {
     case "context_edit":
     case "label":
     case "session_info":
-      return [{ kind: "unknown", raw: value, at }];
+      return [{ kind: "unknown", metadata: true, raw: value, at }];
     default:
       return assertNever(entry, "pi session entry");
   }
@@ -519,8 +519,8 @@ function draftsOfMessage(message: KnownMessage, entry: unknown, at: number | und
   switch (message.role) {
     case "user": {
       const { text, images } = wordsOf(message.content);
-      // A message with neither words nor an image holds nothing to say: it is kept whole.
-      if (text.length === 0 && images.length === 0) return [{ kind: "unknown", raw: entry, at: when }];
+      // A message with neither words nor an image holds nothing to say: it is kept whole as metadata.
+      if (text.length === 0 && images.length === 0) return [{ kind: "unknown", metadata: true, raw: entry, at: when }];
       return [{ kind: "user", text, ...(images.length > 0 ? { images } : {}), at: when }];
     }
     case "assistant": {
@@ -528,8 +528,8 @@ function draftsOfMessage(message: KnownMessage, entry: unknown, at: number | und
       const blocks: readonly AssistantBlock[] =
         typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
       for (const block of blocks) drafts.push(draftOfBlock(block, message.model, when));
-      // A message with nothing in it is still an entry of the session.
-      return drafts.length === 0 ? [{ kind: "unknown", raw: entry, at: when }] : drafts;
+      // An aborted or empty turn holds no conversation content: keep it whole as metadata.
+      return drafts.length === 0 ? [{ kind: "unknown", metadata: true, raw: entry, at: when }] : drafts;
     }
     case "toolResult": {
       if (message.toolCallId.length === 0) {
@@ -562,7 +562,7 @@ function draftsOfMessage(message: KnownMessage, entry: unknown, at: number | und
     case "custom":
     case "branchSummary":
     case "compactionSummary":
-      return [{ kind: "unknown", raw: entry, at: when }];
+      return [{ kind: "unknown", metadata: true, raw: entry, at: when }];
     default:
       return assertNever(message, "pi message role");
   }
@@ -572,8 +572,10 @@ function draftsOfMessage(message: KnownMessage, entry: unknown, at: number | und
 function draftOfBlock(block: AssistantBlock, model: string | undefined, at: number | undefined): Draft {
   switch (block.type) {
     case "text":
-      // An empty text says nothing; it is kept whole.
-      return block.text.length > 0 ? { kind: "assistant", text: block.text, model, at } : { kind: "unknown", raw: block, at };
+      // An empty text says nothing; it is kept whole as metadata.
+      return block.text.length > 0
+        ? { kind: "assistant", text: block.text, model, at }
+        : { kind: "unknown", metadata: true, raw: block, at };
     case "toolCall":
       return block.id.length > 0 && block.name.length > 0
         ? { kind: "tool-call", callId: block.id, name: block.name, input: block.arguments, at }
@@ -656,7 +658,7 @@ function recordsOfLine(drafts: Draft[], incomplete: boolean): Unlocated[] {
       case "nested":
         return { kind: "nested", child: draft.child, ...atField(draft.at), ...base };
       case "unknown":
-        return { kind: "unknown", raw: draft.raw, ...atField(draft.at), ...base };
+        return { kind: "unknown", ...(draft.metadata ? { metadata: true } : {}), raw: draft.raw, ...atField(draft.at), ...base };
     }
   });
 }

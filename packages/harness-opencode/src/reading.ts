@@ -168,6 +168,7 @@ function isImage(value: { readonly mime?: string }): boolean {
  */
 export function recordsOfMessage(message: WireMessage, isLast: boolean): Unlocated[] {
   const running = isLast && message.type === "assistant" && message.time.completed === undefined;
+  const created = message.time.created;
   switch (message.type) {
     case "user": {
       // The text is what the person typed; the images are the attachments of an image kind, where
@@ -236,19 +237,29 @@ export function recordsOfMessage(message: WireMessage, isLast: boolean): Unlocat
       return records;
     }
     case "compaction": {
-      // A compaction that failed wrote no summary: the message is kept whole as it stands.
-      if (message.status === "failed") break;
+      // A compaction that failed wrote no summary: the message is kept whole as metadata.
+      if (message.status === "failed") {
+        return [{ kind: "unknown", metadata: true, raw: message, at: message.time.created, incomplete: false }];
+      }
       return [{ kind: "compaction", summary: message.summary, at: message.time.created, incomplete: message.status === "running" }];
     }
     case "idle":
       // The harness's own note that a turn ended: bookkeeping, not conversation.
       return [];
+    case "system":
+    case "synthetic":
+    case "skill":
+    case "shell":
+    case "agent-switched":
+    case "model-switched":
+    case "location-switched":
+      // Known OpenCode non-conversation message types: kept whole as metadata.
+      return [{ kind: "unknown", metadata: true, raw: message, at: message.time.created, incomplete: false }];
     default:
-      // A message type the common model has no kind for, or one this client does not know: kept
-      // whole, which is what an unknown record is.
+      // A message type this client does not know: kept whole as an unrecognised record.
       break;
   }
-  return [{ kind: "unknown", raw: message, at: message.time.created, incomplete: false }];
+  return [{ kind: "unknown", raw: message, at: created, incomplete: false }];
 }
 
 /** Where the sessions spawned inside a session sit: after the last message that existed when each was created. */

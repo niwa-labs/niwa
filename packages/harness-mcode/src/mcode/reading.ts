@@ -991,6 +991,24 @@ export class McodeReading implements SessionReading {
   }
 }
 
+/** Known internal `role: "custom"` types injected by MiniMax Code / Ncode. */
+const CUSTOM_METADATA_TYPES: ReadonlySet<string> = new Set([
+  "background_task_cadence_reminder",
+  "background_task_read_settlement",
+  "bunny_state_delta",
+  "context_rewrite",
+  "context_stage_plan",
+  "execution_budget_reminder",
+  "mcode.compaction-continuation",
+  "session_identity_reminder",
+  "todo_cadence_reminder",
+  "todo_reminder",
+]);
+
+function isMetadataCustomMessage(message: McodeMessage): boolean {
+  return message.display === false || (message.customType !== undefined && CUSTOM_METADATA_TYPES.has(message.customType));
+}
+
 /** The records of one envelope of the journal, or of the durable history: the same mapping. */
 function recordsOfEnvelope(
   record: McodeRecord | null,
@@ -1012,6 +1030,10 @@ function recordsOfEnvelope(
       return toolResultRecords(message, base, parsed, harness);
     case "compactionSummary":
       return [{ kind: "compaction", summary: message.summary ?? "", ...base }];
+    case "system":
+      return [metadataRecord(parsed, base)];
+    case "custom":
+      return [isMetadataCustomMessage(message) ? metadataRecord(parsed, base) : unknownRecord(parsed, base)];
     default:
       return [unknownRecord(parsed, base)];
   }
@@ -1077,15 +1099,19 @@ function ledgerRecordsOf(turn: LedgerTurn, harness: HarnessId): Unlocated[] {
       return toolResultRecords(message, withTime, turn.raw, harness);
     case "compactionSummary":
       return [{ kind: "compaction", summary: message.summary ?? "", ...withTime }];
+    case "system":
+      return [metadataRecord(turn.raw, withTime)];
+    case "custom":
+      return [isMetadataCustomMessage(message) ? metadataRecord(turn.raw, withTime) : unknownRecord(turn.raw, withTime)];
     default:
       return [unknownRecord(turn.raw, withTime)];
   }
 }
 
-/** What the human said, with the machine preamble cut out; nothing left means the line is kept whole. */
+/** What the human said, with the machine preamble cut out; harness-only injections are kept as metadata. */
 function userRecords(record: McodeRecord, raw: unknown, base: RecordBase): Unlocated[] {
   const text = stripHarnessNoise(textOf(record.message.content));
-  if (text.length === 0 || isWrappedNoise(text)) return [unknownRecord(raw, base)];
+  if (text.length === 0 || isWrappedNoise(text)) return [metadataRecord(raw, base)];
   // The reader cut what the harness inserted out of the text itself, so what is left was typed.
   return [{ kind: "user", text, inserted: [], ...base }];
 }
@@ -1120,7 +1146,7 @@ function assistantRecords(message: McodeMessage, base: RecordBase, raw: unknown)
       records.push(unknownRecord(block, base));
     }
   }
-  return records.length === 0 ? [unknownRecord(raw, base)] : records;
+  return records.length === 0 ? [metadataRecord(raw, base)] : records;
 }
 
 /** The answer of a tool; the answer of `task` also names the session it spawned. */
@@ -1156,6 +1182,10 @@ function toolResultRecords(
 
 function unknownRecord(raw: unknown, base: RecordBase): Unlocated {
   return { kind: "unknown", raw, ...base };
+}
+
+function metadataRecord(raw: unknown, base: RecordBase): Unlocated {
+  return { kind: "unknown", metadata: true, raw, ...base };
 }
 
 function toTimestamp(value: number | undefined): Timestamp | undefined {

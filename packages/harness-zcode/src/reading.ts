@@ -170,8 +170,8 @@ function recordsOf(
   open: boolean,
 ): Array<{ sub: number; record: Unlocated }> {
   const read = readPart(row.pdata);
-  const unknown = (raw: unknown): Array<{ sub: number; record: Unlocated }> => [
-    { sub: 0, record: { kind: "unknown", raw, at: millisOf(row.ptime), incomplete: false } },
+  const unknown = (raw: unknown, metadata = false): Array<{ sub: number; record: Unlocated }> => [
+    { sub: 0, record: { kind: "unknown", ...(metadata ? { metadata: true } : {}), raw, at: millisOf(row.ptime), incomplete: false } },
   ];
   // A part of a type ZCode has added since, or one that is not JSON: kept whole.
   if (read.kind === "unknown") return unknown(read.raw);
@@ -194,7 +194,7 @@ function recordsOf(
     case "retry": // a request of the model that was tried again
     case "snapshot": // the hash of a snapshot of the files
     case "patch": // the files a step changed
-      return unknown(part);
+      return unknown(part, true);
     case "text": {
       if (message === undefined) return unknown(part);
       if (part.synthetic === true) return [];

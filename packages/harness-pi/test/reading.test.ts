@@ -489,8 +489,23 @@ test("every entry type and every message role of pi's file is mapped on purpose:
   writeFileSync(sessionFile("real"), header("real") + `${REAL_MESSAGE_LINES.assistantThinkingText}\n`);
   expect((await all(reading().read(idOf("real")))).map((record) => record.kind)).toEqual(["thinking", "assistant"]);
 
-  // A line that is none of pi's entries stays whole under unknown, as before.
+  // A line that is none of pi's entries stays whole under unknown without metadata.
   expect(await kindsOf("alien", entry({ type: "hologram", id: "z" }))).toEqual(["unknown"]);
+  const alien = await all(reading().read(idOf("alien")));
+  expect(alien[0]?.kind === "unknown" ? alien[0].metadata : undefined).toBeUndefined();
+
+  // Known non-conversation entries and system/empty messages carry metadata: true.
+  writeFileSync(
+    sessionFile("meta-entries"),
+    header("meta-entries") +
+      entry(ENTRY_FIXTURES.model_change!) +
+      entry(ENTRY_FIXTURES.thinking_level_change!) +
+      entry(ENTRY_FIXTURES.context_edit!) +
+      entry(withRole("system")) +
+      entry({ ...ENTRY_FIXTURES.message, message: { ...MESSAGE_FIXTURES.assistant, content: [] } }),
+  );
+  const metaRecords = await all(reading().read(idOf("meta-entries")));
+  expect(metaRecords.every((record) => record.kind === "unknown" && record.metadata === true)).toBe(true);
 });
 
 test("a locator taken from a half-written line yields the line's records once it is whole", async () => {
