@@ -84,7 +84,7 @@ test("a filter narrows by type pattern, actor, subject and text, and the filters
     expect(types(await h.search({ filter: { types: ["filter.*", "!filter.noise", "!filter.pong", "!filter.bare"] } }))).toEqual(["filter.ping", "filter.ping"]);
 
     // A subject is found by the field of the data that names it, and an id may be a prefix.
-    expect((await h.search({ filter: { run: "run_bbbb" } })).records.map((row) => (row.data as { n: number }).n)).toEqual([2]);
+    expect((await h.search({ filter: { run: "run_bbbb" }, includeData: true })).records.map((row) => (row.data as { n: number }).n)).toEqual([2]);
     expect(types(await h.search({ filter: { grep: "hello world" } }))).toEqual(["filter.pong"]);
     expect(types(await h.search({ filter: { actor: "host" } })).length).toBeGreaterThan(0);
     expect((await h.search({ filter: { actor: "nobody" } })).records).toEqual([]);
@@ -100,12 +100,12 @@ test("until, a span of time and a tail pick records from the end or the middle",
     const rows: StoredRecord[] = [];
     for (let n = 1; n <= 5; n += 1) rows.push(await h.niwa.emit(Ping, { n }));
     const numbers = (found: Read) => found.records.map((row) => (row.data as { n: number }).n);
-    expect(numbers(await h.search({ tail: 2, filter: { types: ["filter.*"] } }))).toEqual([4, 5]);
-    expect(numbers(await h.search({ filter: { types: ["filter.*"], until: rows[2]?.seq } }))).toEqual([1, 2, 3]);
+    expect(numbers(await h.search({ tail: 2, includeData: true, filter: { types: ["filter.*"] } }))).toEqual([4, 5]);
+    expect(numbers(await h.search({ includeData: true, filter: { types: ["filter.*"], until: rows[2]?.seq } }))).toEqual([1, 2, 3]);
     const until = await h.search({ filter: { types: ["filter.*"], until: rows[2]?.seq } });
     expect(until.next).toBe(rows[2]?.seq ?? -1);
-    expect(numbers(await h.search({ filter: { types: ["filter.*"], after: (rows[4]?.at ?? 0) + 1 } }))).toEqual([]);
-    expect(numbers(await h.search({ filter: { types: ["filter.*"], before: (rows[0]?.at ?? 0) + 3_600_000 } }))).toEqual([1, 2, 3, 4, 5]);
+    expect(numbers(await h.search({ includeData: true, filter: { types: ["filter.*"], after: (rows[4]?.at ?? 0) + 1 } }))).toEqual([]);
+    expect(numbers(await h.search({ includeData: true, filter: { types: ["filter.*"], before: (rows[0]?.at ?? 0) + 3_600_000 } }))).toEqual([1, 2, 3, 4, 5]);
   } finally {
     await h.close();
   }

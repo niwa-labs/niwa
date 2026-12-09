@@ -42,9 +42,9 @@ test("the read action takes a family and equality on a path, and refuses a patte
     await h.client.emit(Pong, { n: 2, to: { kind: "agent" } });
     await h.client.emit(Other, { n: 3, to: { kind: "session" } });
     await h.client.emit(Pong, { n: 4, to: { kind: "session" } });
-    const family = (await h.client.call(READ, { types: ["query.*"] })) as { records: StoredRecord[] };
+    const family = (await h.client.call(READ, { types: ["query.*"], includeData: true })) as { records: StoredRecord[] };
     expect(numbers(family.records)).toEqual([1, 2, 4]);
-    const filtered = (await h.client.call(READ, { types: ["query.*"], filter: { "to.kind": "session" } })) as { records: StoredRecord[] };
+    const filtered = (await h.client.call(READ, { types: ["query.*"], filter: { "to.kind": "session" }, includeData: true })) as { records: StoredRecord[] };
     expect(numbers(filtered.records)).toEqual([1, 4]);
     await expect(h.client.call(READ, { types: ["!query.*"] })).rejects.toThrow();
     await expect(h.client.call(READ, { types: ["query.p*"] })).rejects.toThrow();

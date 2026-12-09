@@ -191,11 +191,16 @@ export class AccessControl {
     return [...new Set([...this.defaults.keys(), ...this.host.doors().profileNames()])].sort();
   }
 
+  /** The owner sets a profile and returns both the grant and the committed record seq. */
+  setProfileRecorded(by: Caller, name: string, rules: readonly RuleSpec[]): { readonly grant: Grant; readonly seq: number } {
+    const checked = grant(rules);
+    const [committed] = this.host.commit([this.record(CORE_TYPES.accessProfile, by, { name, rules: specsOf(checked) })]);
+    return { grant: checked, seq: committed?.seq ?? 0 };
+  }
+
   /** The owner sets a profile. */
   setProfile(by: Caller, name: string, rules: readonly RuleSpec[]): Grant {
-    const checked = grant(rules);
-    this.host.commit([this.record(CORE_TYPES.accessProfile, by, { name, rules: specsOf(checked) })]);
-    return checked;
+    return this.setProfileRecorded(by, name, rules).grant;
   }
 
   /**

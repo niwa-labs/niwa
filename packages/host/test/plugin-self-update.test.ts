@@ -188,7 +188,7 @@ test("live upgrade failure in setup() or missing provider keeps prior release ac
     const failedRecords = await host.records.read({ types: [CORE_TYPES.pluginTrialFailed] });
     expect(failedRecords).toHaveLength(2);
 
-    const { releases } = ReleasesResult.parse(await owner.call(PLUGIN_RELEASES, { plugin: "rin/worker" }));
+    const { releases } = ReleasesResult.parse(await owner.call(PLUGIN_RELEASES, { plugin: "rin/worker", detail: "full" }));
     expect(releases.map((r) => [r.version, r.status])).toEqual([
       ["3.0.0", "failed"],
       ["2.0.0", "failed"],
@@ -320,7 +320,7 @@ test("fresh live install that fails in service.start() aborts cleanly without le
     );
     expect(host.installed(pluginName("rin/fresh"))).toBeUndefined();
     expect(await host.records.read({ types: [CORE_TYPES.pluginInstalled] })).toHaveLength(0);
-    const { releases } = ReleasesResult.parse(await owner.call(PLUGIN_RELEASES, { plugin: "rin/fresh" }));
+    const { releases } = ReleasesResult.parse(await owner.call(PLUGIN_RELEASES, { plugin: "rin/fresh", detail: "full" }));
     expect(releases).toHaveLength(1);
     expect(releases[0]?.status).toBe("failed");
     expect(releases[0]?.error).toContain("fresh service crash");
@@ -521,7 +521,7 @@ test("fresh dynamic plugin broken on next host restart is disabled without brick
       disabled: true,
     });
 
-    const { releases } = ReleasesResult.parse(await owner.call(PLUGIN_RELEASES, { plugin: "rin/solo" }));
+    const { releases } = ReleasesResult.parse(await owner.call(PLUGIN_RELEASES, { plugin: "rin/solo", detail: "full" }));
     expect(releases).toHaveLength(1);
     expect(releases[0]?.status).toBe("failed");
     expect(releases[0]?.error).toContain("boot service crash");

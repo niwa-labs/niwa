@@ -36,7 +36,7 @@ export type PluginReleaseStatus = (typeof PLUGIN_RELEASE_STATUSES)[number];
 
 export const PluginReleaseStatusSchema = z.enum(PLUGIN_RELEASE_STATUSES);
 
-/** Public schema of one release row as returned by `plugin.releases`. */
+/** Public schema of one full release row as returned by `plugin.releases` with `detail: "full"` or `id`. */
 export const PluginReleaseSchema = z.object({
   id: z.string(),
   plugin: z.string(),
@@ -52,6 +52,25 @@ export const PluginReleaseSchema = z.object({
 });
 
 export type PluginRelease = z.infer<typeof PluginReleaseSchema>;
+
+/** Summary or full release row returned by `plugin.releases`. */
+export const PluginReleaseItemSchema = z.object({
+  id: z.string(),
+  plugin: z.string(),
+  version: z.string(),
+  status: PluginReleaseStatusSchema,
+  createdAt: z.number().int(),
+  hasError: z.literal(true).optional(),
+  errorPreview: z.string().optional(),
+  module: z.string().optional(),
+  snapshotPath: z.string().optional(),
+  hash: z.string().optional(),
+  previousId: z.string().nullable().optional(),
+  error: z.string().nullable().optional(),
+  updatedAt: z.number().int().optional(),
+});
+
+export type PluginReleaseItem = z.infer<typeof PluginReleaseItemSchema>;
 
 /** Drizzle schema for `plugin_releases` in `<home>/journal.db`. */
 export const pluginReleases = sqliteTable(
@@ -231,20 +250,20 @@ export class PluginReleaseStore {
     return row === null ? undefined : fromRawRow(row);
   }
 
-  /** All releases newest-first, optionally narrowed to one plugin. */
+  /** All releases newest-first (`created_at DESC, id DESC`), optionally narrowed to one plugin. */
   list(plugin?: string): PluginRelease[] {
     const rows =
       plugin === undefined
         ? this.sqlite
             .query<RawReleaseRow, []>(
               "SELECT id, plugin, version, module, snapshot_path, hash, status, previous_id, error, created_at, updated_at " +
-                "FROM plugin_releases ORDER BY created_at DESC, rowid DESC",
+                "FROM plugin_releases ORDER BY created_at DESC, id DESC",
             )
             .all()
         : this.sqlite
             .query<RawReleaseRow, [string]>(
               "SELECT id, plugin, version, module, snapshot_path, hash, status, previous_id, error, created_at, updated_at " +
-                "FROM plugin_releases WHERE plugin = ? ORDER BY created_at DESC, rowid DESC",
+                "FROM plugin_releases WHERE plugin = ? ORDER BY created_at DESC, id DESC",
             )
             .all(plugin);
     return rows.map(fromRawRow);

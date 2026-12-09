@@ -18,7 +18,16 @@ import {
   RecordRefused,
   action,
   actionName,
+  compactJsonSchema,
+  decodeCursor,
+  DEFAULT_PAGE_LIMIT,
+  encodeCursor,
+  hashCursorFilter,
+  packPageWithinBytes,
   realClock,
+  SUMMARY_DEFAULT_MAX_BYTES,
+  SUMMARY_HARD_MAX_BYTES,
+  toJsonSchema,
   PluginInstallFailed,
   CatchableError,
   effectPossibleAfter,
@@ -45,7 +54,6 @@ import {
   seq,
   streamId,
   timestamp,
-  readFiltered,
   targetName,
   matchesQuery,
   stableJson,
@@ -59,7 +67,6 @@ import type {
   SecretStore,
   Clock,
   DeniedDetails,
-  Found,
   ActionRef,
   ActionTarget,
   Action,
@@ -88,6 +95,7 @@ import type {
   NewRecord,
   OperationId,
   Outcome,
+  PluginDescription,
   PluginName,
   PluginVersion,
   Principal,
@@ -130,23 +138,35 @@ import {
   requestIdOf,
   socketPath,
   CAUSES_ACTION,
+  CausesOutput,
   DESCRIBE_ACTION,
+  DescribeInput,
   RECORDS_READ_ACTION,
   CATALOG_ACTION,
   CatalogOutput,
   RECORDS_SEARCH_ACTION,
   STATUS_ACTION,
+  StatusInput,
   STOP_ACTION,
   StatusOutput,
   TRACE_ACTION,
   DescriptionOutput,
   RecordWalkInput,
-  RecordList,
   RecordsOutput,
   RecordsReadInput,
   RecordsSearchInput,
   TracedRecordsOutput,
 } from "@niwa-labs/client";
+import {
+  canCallAction,
+  causesJournalRecords,
+  HOST_PLUGIN_NAME,
+  HOST_PLUGIN_SUMMARY,
+  readJournalRecords,
+  searchJournalRecords,
+  traceJournalRecords,
+} from "./observation-helpers.ts";
+import type { RecordsPageResult } from "./observation-helpers.ts";
 import { AccessControl } from "./access-control.ts";
 import { CallOperations } from "./call-operations.ts";
 import { accessActions } from "./access-actions.ts";
@@ -630,13 +650,15 @@ class Niwa implements Host {
   private readonly accessActionList = accessActions(this.access, () => this.requireDoors());
   /** The types each action may write: the ones its own plugin declares. */
   private readonly typesOf = new Map<ActionName, Set<RecordTypeName>>();
+  /** The plugin (or `"host"`) that owns each declared action. */
+  private readonly actionOwners = new Map<ActionName, PluginName>();
   private readonly actions = new Map<ActionName, AnyAction>();
   /** Cached self-description for statically registered actions and record types. */
   private describedBase: { readonly actions: readonly ActionDescription[]; readonly types: readonly RecordDescription[] } | undefined;
   /** Cached full `describe()` answer, valid while dynamic catalog action references stay unchanged. */
   private describedFull: { readonly catalog: readonly AnyAction[]; readonly description: Description } | undefined;
   /** Per-action description cache so adding/removing one dynamic action avoids re-rendering the rest. */
-  private readonly describedActions = new WeakMap<AnyAction, ActionDescription>();
+  private readonly describedActions = new WeakMap<AnyAction, { readonly owner: PluginName | undefined; readonly description: ActionDescription }>();
   private readonly handlers = new Map<HandlerId, Served>();
   /** Everything that watches the journal: the host's own subscriptions and the clients'. */
   private readonly feeds = new Set<Feed>();
@@ -689,6 +711,7 @@ class Niwa implements Host {
   });
   private readonly releaseLister = pluginReleasesAction({
     list: (plugin) => this.requireReleases().list(plugin),
+    get: (id) => this.requireReleases().get(id),
   });
 
   private checkModuleName(name: PluginName): void {
@@ -2107,7 +2130,7 @@ class Niwa implements Host {
   private recordsReadAction(): AnyAction {
     return action(RECORDS_READ_ACTION, {
       description:
-        "The records of the journal after a position that answer a record query: types as exact names or prefix.* families, equality on paths of the data, a stream. In commit order, up to the ones committed now.",
+        "Read committed journal records by stream, type pattern, or field filter. Defaults to latest 20 summaries; pass from to read forward or includeData for full payloads.",
       input: RecordsReadInput,
       output: RecordsOutput,
       // A read writes nothing: it may be made again.
@@ -2115,7 +2138,7 @@ class Niwa implements Host {
       effect: "read",
       world: "niwa",
       run: async (input: z.infer<typeof RecordsReadInput>) =>
-        this.untilFound(input.waitMs, () => this.readQuery(input)),
+        this.untilFound(input.waitMs, () => readJournalRecords(this.requireJournal(), input)),
     });
   }
 
@@ -2127,25 +2150,19 @@ class Niwa implements Host {
   private recordsSearchAction(): AnyAction {
     return action(RECORDS_SEARCH_ACTION, {
       description:
-        "Search the records of the journal after a position: type patterns, an actor, a run, session, request or task, a text in the data, a span of time or of positions.",
+        "Search journal records by type, actor, run/session/task id, text, or span. Defaults to latest 20 non-noise summaries; pass includeData or includeNoise for full records.",
       input: RecordsSearchInput,
       output: RecordsOutput,
       recovery: "repeat",
       effect: "read",
       world: "niwa",
       run: async (input: z.infer<typeof RecordsSearchInput>) =>
-        this.untilFound(input.waitMs, () =>
-          readFiltered(this.requireJournal(), seq(input.from ?? 0), input.filter ?? {}, {
-            ...(input.limit === undefined ? {} : { limit: input.limit }),
-            ...(input.tail === undefined ? {} : { tail: input.tail }),
-            ...(input.stream === undefined ? {} : { stream: streamId(input.stream) }),
-          }),
-        ),
+        this.untilFound(input.waitMs, () => searchJournalRecords(this.requireJournal(), input)),
     });
   }
 
   /** Read until something is found or the time is over: a read with nothing waits for a commit and looks again. */
-  private async untilFound(waitMs: number | undefined, read: () => Found): Promise<Found> {
+  private async untilFound(waitMs: number | undefined, read: () => RecordsPageResult): Promise<RecordsPageResult> {
     const deadline = Date.now() + (waitMs ?? 0);
     for (;;) {
       const found = read();
@@ -2154,25 +2171,6 @@ class Niwa implements Host {
       // The wait is registered in the step that looked, so a record committed in between is not missed.
       await this.untilCommit(left);
     }
-  }
-
-  /** What a read asks for, answered: the records that answer its query now, and where the next read goes on. */
-  private readQuery(input: z.infer<typeof RecordsReadInput>): Found {
-    const journal = this.requireJournal();
-    const from = seq(input.from ?? 0);
-    const query = resolveQuery({
-      from,
-      ...(input.types === undefined ? {} : { types: input.types }),
-      ...(input.filter === undefined ? {} : { filter: input.filter }),
-      ...(input.stream === undefined ? {} : { stream: input.stream }),
-    });
-    const end = journal.last();
-    if (input.tail !== undefined) {
-      return { records: journal.tail(query, input.tail), next: seq(Math.max(end, from)) };
-    }
-    const records = journal.query(query, input.limit);
-    const full = input.limit !== undefined && records.length === input.limit;
-    return { records, next: full ? seq(records[records.length - 1]?.seq ?? from) : seq(Math.max(end, from)) };
   }
 
   /**
@@ -2199,12 +2197,12 @@ class Niwa implements Host {
   /**
    * The action the host registers for itself: everything that grew from a record.
    *
-   * The walk goes down, through causes and links, depth-first, each record once.
+   * The walk goes down, through causes and links, depth-bounded and deterministically paginated.
    */
   private traceAction(): AnyAction {
     return action(TRACE_ACTION, {
       description:
-        "Everything that grew from a record, depth-first, each record once, with its depth.",
+        "Trace downstream journal records caused by a record id. Defaults to 20 summaries (maxDepth 8); pass cursor, maxDepth, or includeData for deeper payloads.",
       input: RecordWalkInput,
       output: TracedRecordsOutput,
       // A walk reads the records and writes nothing: it may be made again.
@@ -2212,69 +2210,312 @@ class Niwa implements Host {
       effect: "read",
       world: "niwa",
       run: async (input: z.infer<typeof RecordWalkInput>) =>
-        trace(this.requireJournal(), recordId(input.id)),
+        traceJournalRecords(this.requireJournal(), input),
     });
   }
 
   /**
    * The action the host registers for itself: what a record depends on.
    *
-   * The walk goes up, through the cause and the links of the record.
+   * The walk goes up, through the cause and the links of the record, depth-bounded and paginated.
    */
   private causesAction(): AnyAction {
     return action(CAUSES_ACTION, {
-      description: "What a record depends on: up through its cause and its links.",
+      description:
+        "Trace upstream causal ancestors and linked records for a record id. Defaults to 20 summaries; pass cursor or includeData for full payloads.",
       input: RecordWalkInput,
-      output: RecordList,
+      output: CausesOutput,
       // A walk reads the records and writes nothing: it may be made again.
       recovery: "repeat",
       effect: "read",
       world: "niwa",
       run: async (input: z.infer<typeof RecordWalkInput>) =>
-        causes(this.requireJournal(), recordId(input.id)),
+        causesJournalRecords(this.requireJournal(), input),
     });
   }
 
   /**
    * The action the host registers for itself: say what niwa is.
    *
-   * The description is the list of the actions and the record types, with their schemas. It is
-   * an action like any other, so a surface that lists what it may do reads it from here.
+   * Filters before rendering/compacting JSON Schemas so bare `{}` stays compact (< 4 KiB).
    */
   private describeAction(): AnyAction {
     return action(DESCRIBE_ACTION, {
-      description: "What niwa is: its actions and its record types, with their schemas.",
-      input: z.object({}),
+      description:
+        'Inspect registered host actions and journal record types. Defaults to action summaries (limit 20); pass names, schemas, or section="types" for full contracts.',
+      input: DescribeInput,
       output: DescriptionOutput,
       // A description reads the registrations and writes nothing: it may be made again.
       recovery: "repeat",
       effect: "read",
       world: "niwa",
-      run: async () => this.describe(),
+      run: async (input: z.infer<typeof DescribeInput>, ctx) => this.runDescribeAction(input, ctx.caller),
     });
+  }
+
+  /** Paginated, grant-filtered `niwa.describe` implementation with compact schemas on demand. */
+  private runDescribeAction(
+    input: z.infer<typeof DescribeInput>,
+    caller: Caller,
+  ): z.output<typeof DescriptionOutput> {
+    const section = input.section ?? "actions";
+    const limit = input.limit ?? DEFAULT_PAGE_LIMIT;
+    const explicitNames = input.names === undefined ? undefined : new Set(input.names);
+    const schemasMode =
+      input.schemas ??
+      (input.names !== undefined && input.names.length >= 1 && input.names.length <= 5 ? "both" : "none");
+    const filterHash = hashCursorFilter({
+      section,
+      names: input.names ?? null,
+      prefix: input.prefix ?? null,
+      schemas: schemasMode,
+      includeInternal: input.includeInternal ?? false,
+      includeGenerated: input.includeGenerated ?? false,
+    });
+    const afterName =
+      input.cursor === undefined
+        ? undefined
+        : decodeCursor(input.cursor, {
+            action: DESCRIBE_ACTION,
+            filterHash,
+            keySchema: z.string().min(1),
+          }).key;
+
+    const maxBytes = input.names !== undefined ? SUMMARY_HARD_MAX_BYTES : SUMMARY_DEFAULT_MAX_BYTES;
+
+    if (section === "types") {
+      let typeEntries = [...this.types.values()];
+      if (explicitNames !== undefined) {
+        typeEntries = typeEntries.filter((t) => explicitNames.has(t.name));
+      }
+      if (input.prefix !== undefined) {
+        typeEntries = typeEntries.filter((t) => t.name.startsWith(input.prefix!));
+      }
+      typeEntries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      const total = typeEntries.length;
+      if (afterName !== undefined) {
+        typeEntries = typeEntries.filter((t) => t.name > afterName);
+      }
+      const hasMoreByLimit = typeEntries.length > limit;
+      const candidates = hasMoreByLimit ? typeEntries.slice(0, limit) : typeEntries;
+      const includeSchema = schemasMode !== "none";
+      const formatted = candidates.map((entry) => ({
+        name: String(entry.name),
+        version: entry.version,
+        ...(entry.provider === undefined ? {} : { provider: entry.provider }),
+        ...(includeSchema ? { schema: compactJsonSchema(toJsonSchema(entry.schema, "input")) } : {}),
+      }));
+      const packed = packPageWithinBytes(
+        formatted,
+        maxBytes,
+        (items, more) => ({
+          types: items,
+          total,
+          ...(more ? { hasMore: true, nextCursor: "x".repeat(64) } : {}),
+        }),
+        hasMoreByLimit,
+      );
+      const hasMore = hasMoreByLimit || packed.stoppedByBytes;
+      const last = packed.items.at(-1);
+      return {
+        types: packed.items,
+        total,
+        ...(hasMore && last !== undefined
+          ? {
+              hasMore: true as const,
+              nextCursor: encodeCursor({ a: DESCRIBE_ACTION, f: filterHash, k: last.name }),
+            }
+          : {}),
+      };
+    }
+
+    const rights = this.doors === undefined ? "unlimited" : this.access.rightsOf(caller);
+    const catalogEntries = this.catalogued().filter((entry) => !this.actions.has(entry.action.name));
+    const allOwned: Array<{ readonly action: AnyAction; readonly plugin: PluginName }> = [
+      ...[...this.actions.values()].map((entry) => ({
+        action: entry,
+        plugin: this.actionOwners.get(entry.name) ?? HOST_PLUGIN_NAME,
+      })),
+      ...catalogEntries.map((entry) => ({
+        action: entry.action,
+        plugin: entry.installed.source.name,
+      })),
+    ];
+
+    // Filter by caller permissions first.
+    const permitted = allOwned.filter(({ action: entry }) => canCallAction(rights, entry));
+
+    // Hide internal actions unless `includeInternal: true` or explicitly requested by name.
+    const visibleInternal = permitted.filter(
+      ({ action: entry }) =>
+        entry.internal !== true || input.includeInternal === true || explicitNames?.has(entry.name) === true,
+    );
+
+    // Hide generated families (`flow.*`, `session.start.*`) by default while reporting their counts.
+    const showGenerated =
+      input.includeGenerated === true ||
+      explicitNames !== undefined ||
+      input.prefix?.startsWith("flow.") === true ||
+      input.prefix?.startsWith("session.start.") === true;
+
+    const generatedCounts = { "flow.": 0, "session.start.": 0 };
+    const afterGenerated = visibleInternal.filter(({ action: entry }) => {
+      if (showGenerated) return true;
+      if (entry.name.startsWith("flow.")) {
+        generatedCounts["flow."] += 1;
+        return false;
+      }
+      if (entry.name.startsWith("session.start.")) {
+        generatedCounts["session.start."] += 1;
+        return false;
+      }
+      return true;
+    });
+
+    const generatedFamilies: Array<{ prefix: "flow." | "session.start."; count: number }> = [];
+    if (generatedCounts["flow."] > 0) generatedFamilies.push({ prefix: "flow.", count: generatedCounts["flow."] });
+    if (generatedCounts["session.start."] > 0) {
+      generatedFamilies.push({ prefix: "session.start.", count: generatedCounts["session.start."] });
+    }
+
+    let filtered = afterGenerated;
+    if (explicitNames !== undefined) {
+      filtered = filtered.filter(({ action: entry }) => explicitNames.has(entry.name));
+    }
+    if (input.prefix !== undefined) {
+      filtered = filtered.filter(({ action: entry }) => entry.name.startsWith(input.prefix!));
+    }
+    filtered.sort((a, b) => (a.action.name < b.action.name ? -1 : a.action.name > b.action.name ? 1 : 0));
+    const total = filtered.length;
+
+    const afterCursor = afterName === undefined ? filtered : filtered.filter(({ action: entry }) => entry.name > afterName);
+    const hasMoreByLimit = afterCursor.length > limit;
+    const candidates = hasMoreByLimit ? afterCursor.slice(0, limit) : afterCursor;
+
+    const formatted = candidates.map(({ action: entry, plugin }) => ({
+      name: String(entry.name),
+      description: entry.description,
+      recovery: entry.recovery,
+      effect: entry.effect,
+      plugin: String(plugin),
+      ...(entry.world === undefined ? {} : { world: entry.world }),
+      ...(entry.idempotent === undefined ? {} : { idempotent: entry.idempotent }),
+      ...(entry.destructive === undefined ? {} : { destructive: entry.destructive }),
+      ...(entry.internal === true ? { internal: true } : {}),
+      ...(schemasMode === "input" || schemasMode === "both"
+        ? { input: compactJsonSchema(toJsonSchema(entry.input, "input")) }
+        : {}),
+      ...(schemasMode === "output" || schemasMode === "both"
+        ? { output: compactJsonSchema(toJsonSchema(entry.output, "output")) }
+        : {}),
+    }));
+
+    const plugins =
+      input.cursor === undefined && input.prefix === undefined && explicitNames === undefined
+        ? this.visiblePlugins(caller, permitted.map(({ action: entry, plugin }) => ({
+            name: entry.name,
+            effect: entry.effect,
+            internal: entry.internal,
+            plugin,
+          })))
+        : undefined;
+
+    const packed = packPageWithinBytes(
+      formatted,
+      maxBytes,
+      (items, more) => ({
+        actions: items,
+        ...(generatedFamilies.length === 0 ? {} : { generatedFamilies }),
+        ...(plugins === undefined || plugins.length === 0 ? {} : { plugins }),
+        total,
+        ...(more ? { hasMore: true, nextCursor: "x".repeat(64) } : {}),
+      }),
+      hasMoreByLimit,
+    );
+
+    const hasMore = hasMoreByLimit || packed.stoppedByBytes;
+    const last = packed.items.at(-1);
+    return {
+      actions: packed.items,
+      ...(generatedFamilies.length === 0 ? {} : { generatedFamilies }),
+      ...(plugins === undefined || plugins.length === 0 ? {} : { plugins }),
+      total,
+      ...(hasMore && last !== undefined
+        ? {
+            hasMore: true as const,
+            nextCursor: encodeCursor({ a: DESCRIBE_ACTION, f: filterHash, k: last.name }),
+          }
+        : {}),
+    };
   }
 
   /** The action that says whether the host is up and what it holds. */
   private statusAction(): AnyAction {
     return action(STATUS_ACTION, {
-      description: "Whether the host is up: its process, its home, the position of its journal, and what each plugin holds (runs by state, open requests, live sessions).",
-      input: z.object({}),
+      description:
+        "Read running host PID, home directory, journal sequence, and loaded plugins. Pass plugin or detail for per-plugin counts.",
+      input: StatusInput,
       output: StatusOutput,
       // It reads and writes nothing: it may be made again.
       recovery: "repeat",
       effect: "read",
       world: "niwa",
-      run: (_input, ctx) => {
+      run: (input: z.infer<typeof StatusInput>, ctx) => {
         requireOwner(ctx.caller, "sees the status of the host");
+        const limit = input.limit ?? DEFAULT_PAGE_LIMIT;
+        const fullDetail = input.detail === "full" || input.plugin !== undefined;
+        const filterHash = hashCursorFilter({
+          plugin: input.plugin ?? null,
+          detail: fullDetail ? "full" : "summary",
+        });
+        const afterName =
+          input.cursor === undefined
+            ? undefined
+            : decodeCursor(input.cursor, {
+                action: STATUS_ACTION,
+                filterHash,
+                keySchema: z.string().min(1),
+              }).key;
+
+        let entries = [...this.plugins.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+        if (input.plugin !== undefined) {
+          entries = entries.filter(([name]) => name === input.plugin);
+        }
+        if (afterName !== undefined) {
+          entries = entries.filter(([name]) => name > afterName);
+        }
+        const slice = entries.slice(0, limit + 1);
+        const hasMore = slice.length > limit;
+        const page = hasMore ? slice.slice(0, limit) : slice;
+        const plugins = page.map(([name, installed]) => {
+          const counts = installed.summary?.();
+          const hasCounts = counts !== undefined && Object.keys(counts).length > 0;
+          if (fullDetail) {
+            return {
+              name,
+              version: installed.version,
+              ...(counts === undefined ? {} : { summary: counts }),
+            };
+          }
+          return {
+            name,
+            ...(installed.version === "1" ? {} : { version: installed.version }),
+            ...(hasCounts ? { summary: counts } : {}),
+          };
+        });
+        const last = page.at(-1);
         return {
           pid: process.pid,
           home: this.home,
           seq: this.requireJournal().last(),
-          plugins: [...this.plugins].map(([name, installed]) => ({
-            name,
-            version: installed.version,
-            ...(installed.summary === undefined ? {} : { summary: installed.summary() }),
-          })),
+          pluginCount: this.plugins.size,
+          plugins,
+          ...(hasMore && last !== undefined
+            ? {
+                hasMore: true as const,
+                nextCursor: encodeCursor({ a: STATUS_ACTION, f: filterHash, k: String(last[0]) }),
+              }
+            : {}),
         };
       },
     });
@@ -2283,13 +2524,15 @@ class Niwa implements Host {
   /** The action that lists the cockpit modules the plugins offer, with the hash of each one's code. */
   private catalogAction(): AnyAction {
     return action(CATALOG_ACTION, {
-      description: "The client modules the installed plugins offer to the cockpit: the id, the plugin and its version, the entry file and the hash of the module's code.",
+      description:
+        "The client modules the installed plugins offer to the cockpit: the id, the plugin and its version, the entry file and the hash of the module's code.",
       input: z.object({}),
       output: CatalogOutput,
       // It reads files and writes nothing: it may be made again.
       recovery: "repeat",
       effect: "read",
       world: "niwa",
+      internal: true,
       run: () => catalogOf(this.offersAt(COCKPIT_MODULE, undefined), (plugin) => this.plugins.get(pluginName(plugin))?.version ?? ""),
     });
   }
@@ -2297,13 +2540,15 @@ class Niwa implements Host {
   /** The action that stops the host: it answers first, and the host closes after. */
   private stopAction(): AnyAction {
     return action(STOP_ACTION, {
-      description: "Stop the host gracefully: the work in flight stays in the journal and goes on when the host is served again.",
+      description:
+        "Stop the host gracefully: the work in flight stays in the journal and goes on when the host is served again.",
       input: z.object({}),
       output: z.object({ stopping: z.literal(true) }),
       // A stop that was cut off is not made again: it would stop the host that took its place.
       recovery: "do-not-repeat",
       effect: "write",
       world: "local",
+      internal: true,
       run: (_input, ctx) => {
         requireOwner(ctx.caller, "stops the host");
         setTimeout(this.onStop, STOP_DELAY_MS);
@@ -2331,11 +2576,11 @@ class Niwa implements Host {
     }
   }
 
-  /** Dynamic catalog actions not shadowed by a declared action. */
-  private catalogActions(): AnyAction[] {
+  /** Dynamic catalog actions not shadowed by a declared action, with owning plugin. */
+  private catalogActionEntries(): Array<{ readonly action: AnyAction; readonly plugin: PluginName }> {
     return this.catalogued()
-      .map((entry) => entry.action)
-      .filter((entry) => !this.actions.has(entry.name));
+      .filter((entry) => !this.actions.has(entry.action.name))
+      .map((entry) => ({ action: entry.action, plugin: entry.installed.source.name }));
   }
 
   /** Clear cached self-description after registrations or journal availability change. */
@@ -2344,12 +2589,35 @@ class Niwa implements Host {
     this.describedFull = undefined;
   }
 
-  private describeOneAction(entry: AnyAction): ActionDescription {
+  private describeOneAction(entry: AnyAction, owner?: PluginName): ActionDescription {
     const cached = this.describedActions.get(entry);
-    if (cached !== undefined) return cached;
-    const built = describeAction(entry);
-    this.describedActions.set(entry, built);
+    if (cached !== undefined && cached.owner === owner) return cached.description;
+    const built = describeAction(entry, owner);
+    this.describedActions.set(entry, { owner, description: built });
     return built;
+  }
+
+  /** Plugins visible to `caller`: non-empty summary and at least one permitted public action. */
+  private visiblePlugins(
+    caller: Caller | undefined,
+    actions: readonly Pick<ActionDescription, "name" | "effect" | "internal" | "plugin">[],
+  ): PluginDescription[] {
+    const rights = caller === undefined || this.doors === undefined ? "unlimited" : this.access.rightsOf(caller);
+    const activePlugins = new Set<PluginName>();
+    for (const entry of actions) {
+      if (entry.internal === true || entry.plugin === undefined) continue;
+      if (canCallAction(rights, entry)) activePlugins.add(entry.plugin);
+    }
+    const out: PluginDescription[] = [];
+    if (activePlugins.has(HOST_PLUGIN_NAME)) {
+      out.push({ name: HOST_PLUGIN_NAME, summary: HOST_PLUGIN_SUMMARY });
+    }
+    for (const [name, installed] of this.plugins) {
+      const summary = installed.source.summary;
+      if (summary === undefined || summary.length === 0) continue;
+      if (activePlugins.has(name)) out.push({ name, summary });
+    }
+    return out;
   }
 
   /** The record types an action may write: the ones of the plugin that declares or catalogs it. */
@@ -2372,6 +2640,7 @@ class Niwa implements Host {
   private rebuild(): void {
     this.types.clear();
     this.actions.clear();
+    this.actionOwners.clear();
     this.typesOf.clear();
     this.typeOwners.clear();
     this.families.length = 0;
@@ -2385,6 +2654,7 @@ class Niwa implements Host {
       }
       for (const declared of installed.actions) {
         this.actions.set(declared.name, declared);
+        this.actionOwners.set(declared.name, name);
         this.typesOf.set(declared.name, new Set(installed.types.map((type) => type.name)));
       }
       for (const entry of installed.handlers) {
@@ -2405,14 +2675,20 @@ class Niwa implements Host {
       }
     }
     // Dynamic plugin lifecycle actions: install, uninstall, rollback, and releases.
-    this.actions.set(this.installer.name, this.installer);
-    this.actions.set(this.uninstaller.name, this.uninstaller);
-    this.actions.set(this.rollbacker.name, this.rollbacker);
-    this.actions.set(this.releaseLister.name, this.releaseLister);
+    for (const entry of [this.installer, this.uninstaller, this.rollbacker, this.releaseLister]) {
+      this.actions.set(entry.name, entry);
+      this.actionOwners.set(entry.name, HOST_PLUGIN_NAME);
+    }
     // Observation actions: reading what happened is an action.
-    for (const reader of this.readers) this.actions.set(reader.name, reader);
+    for (const reader of this.readers) {
+      this.actions.set(reader.name, reader);
+      this.actionOwners.set(reader.name, HOST_PLUGIN_NAME);
+    }
     // Access actions: profiles, a grant changed or closed, the switch, and the explanation.
-    for (const entry of this.accessActionList) this.actions.set(entry.name, entry);
+    for (const entry of this.accessActionList) {
+      this.actions.set(entry.name, entry);
+      this.actionOwners.set(entry.name, HOST_PLUGIN_NAME);
+    }
     this.invalidateDescription();
     // A subscription installed while the host serves starts where the journal is now, not where
     // it is when the host next looks for work.
@@ -3554,7 +3830,8 @@ class Niwa implements Host {
 
   /** What niwa is: the actions and record types the loaded plugins declared. */
   async describe(): Promise<Description> {
-    const catalog = this.catalogActions();
+    const catalogEntries = this.catalogActionEntries();
+    const catalog = catalogEntries.map((entry) => entry.action);
     const cached = this.describedFull;
     if (cached !== undefined && sameReferences(cached.catalog, catalog)) {
       return cached.description;
@@ -3562,20 +3839,37 @@ class Niwa implements Host {
     let base = this.describedBase;
     if (base === undefined) {
       base = {
-        actions: [...this.actions.values()].map((entry) => this.describeOneAction(entry)),
+        actions: [...this.actions.values()].map((entry) =>
+          this.describeOneAction(entry, this.actionOwners.get(entry.name) ?? HOST_PLUGIN_NAME),
+        ),
         types: [...this.types.values()].map(describeRecordType),
       };
       this.describedBase = base;
     }
+    const actions =
+      catalogEntries.length === 0
+        ? [...base.actions]
+        : [...base.actions, ...catalogEntries.map((entry) => this.describeOneAction(entry.action, entry.plugin))];
+    const plugins = this.visiblePlugins(undefined, actions);
     const description: Description = {
-      actions:
-        catalog.length === 0
-          ? [...base.actions]
-          : [...base.actions, ...catalog.map((entry) => this.describeOneAction(entry))],
+      actions,
       types: [...base.types],
+      plugins,
     };
     this.describedFull = { catalog, description };
     return description;
+  }
+
+  /** Lightweight caller-scoped wire `describe` sharing cached action/type schemas. */
+  private async describeFor(caller: Caller): Promise<Description> {
+    const full = await this.describe();
+    const rights = this.doors === undefined ? "unlimited" : this.access.rightsOf(caller);
+    if (rights === "unlimited") return full;
+    return {
+      actions: full.actions,
+      types: full.types,
+      plugins: this.visiblePlugins(caller, full.actions),
+    };
   }
 
   readonly live = {
@@ -4026,7 +4320,7 @@ class Niwa implements Host {
           return this.causes(message.record);
         });
       case "describe":
-        return reply(connection, message.id, () => this.describe());
+        return reply(connection, message.id, () => this.describeFor(caller));
       case "live.send": {
         const { channel, data } = message;
         return reply(connection, message.id, async () => {

@@ -11,6 +11,7 @@ import type {
   Action,
   ActionDescription,
   Description,
+  PluginName,
   RecordDescription,
   RecordType,
 } from "@niwa-labs/core";
@@ -23,7 +24,7 @@ export interface Describable {
 }
 
 /** One action, as the description shows it. */
-export function describeAction(action: Action<any, any>): ActionDescription {
+export function describeAction(action: Action<any, any>, plugin?: PluginName): ActionDescription {
   return {
     name: action.name,
     description: action.description,
@@ -32,6 +33,8 @@ export function describeAction(action: Action<any, any>): ActionDescription {
     ...(action.world === undefined ? {} : { world: action.world }),
     ...(action.idempotent === undefined ? {} : { idempotent: action.idempotent }),
     ...(action.destructive === undefined ? {} : { destructive: action.destructive }),
+    ...(action.internal === true ? { internal: true } : {}),
+    ...(plugin === undefined ? {} : { plugin }),
     input: toJsonSchema(action.input, "input"),
     output: toJsonSchema(action.output, "output"),
   };
@@ -49,7 +52,7 @@ export function describeRecordType(type: RecordType<any>): RecordDescription {
 /** The actions and the record types, in the order they were declared. */
 export function describe(source: Describable): Description {
   return {
-    actions: [...source.actions].map(describeAction),
+    actions: [...source.actions].map((entry) => describeAction(entry)),
     types: [...source.types].map(describeRecordType),
   };
 }

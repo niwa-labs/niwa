@@ -13,14 +13,25 @@ import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 
 import { z } from "zod";
 
-import { action, CORE_TYPES, DeniedError, NotSent, recordId, seq } from "@niwa-labs/core";
+import {
+  action,
+  CORE_TYPES,
+  decodeCursor,
+  DeniedError,
+  encodeCursor,
+  hashCursorFilter,
+  NotSent,
+  previewText,
+  recordId,
+  seq,
+} from "@niwa-labs/core";
 import { PLUGIN_INSTALL, PLUGIN_RELEASES, PLUGIN_ROLLBACK, PLUGIN_UNINSTALL, pluginName } from "@niwa-labs/plugin";
 import type { Action, Caller, JournalReader } from "@niwa-labs/core";
 import type { Plugin } from "@niwa-labs/plugin";
 
 import { pinHostModules } from "./module-pin.ts";
-import { PluginReleaseSchema } from "./plugin-releases.ts";
-import type { PluginRelease } from "./plugin-releases.ts";
+import { PluginReleaseItemSchema, PluginReleaseStatusSchema } from "./plugin-releases.ts";
+import type { PluginRelease, PluginReleaseItem } from "./plugin-releases.ts";
 
 /** What was written down when a plugin was installed from a file. */
 export const PluginInstalledData = z.object({
@@ -235,12 +246,9 @@ export interface PluginInstallDeps {
 }
 
 const Input = z.object({
-  /** The plugin the file is expected to export: the `@target` of the call. */
-  plugin: z.string().min(1),
-  /** The file that exports it. */
-  module: z.string().min(1),
-  /** The hash the file is expected to have: a file that changed since is refused. */
-  hash: z.string().min(1).optional(),
+  plugin: z.string().min(1).describe("Expected exported plugin name"),
+  module: z.string().min(1).describe("Absolute path to plugin entry module"),
+  hash: z.string().min(1).optional().describe("Expected SHA-256 file hash guard"),
 });
 
 const Output = z.object({ plugin: z.string(), version: z.string(), hash: z.string() });
@@ -249,7 +257,7 @@ const Output = z.object({ plugin: z.string(), version: z.string(), hash: z.strin
 export function pluginInstallAction(deps: PluginInstallDeps): Action<z.infer<typeof Input>, z.infer<typeof Output>> {
   return action(PLUGIN_INSTALL, {
     description:
-      "Installs a plugin from a module file, or upgrades the installed plugin of that name through candidate -> trial -> active with automatic rollback on failure. The target is the plugin's name; the module has to export exactly that plugin, and, when a hash is given, to be the file with that hash.",
+      "Install or hot-upgrade a dynamic plugin module with trial verification and automatic rollback on failure.",
     input: Input,
     output: Output,
     recovery: "repeat",
@@ -278,7 +286,10 @@ export function pluginInstallAction(deps: PluginInstallDeps): Action<z.infer<typ
   });
 }
 
-const UninstallInput = z.object({ plugin: z.string().min(1), hash: z.string().regex(/^[a-f0-9]{64}$/) });
+const UninstallInput = z.object({
+  plugin: z.string().min(1).describe("Installed dynamic plugin name"),
+  hash: z.string().regex(/^[a-f0-9]{64}$/).describe("Active 64-hex SHA-256 snapshot hash"),
+});
 
 export interface PluginUninstallDeps {
   journal(): JournalReader;
@@ -288,7 +299,7 @@ export interface PluginUninstallDeps {
 
 export function pluginUninstallAction(deps: PluginUninstallDeps) {
   return action(PLUGIN_UNINSTALL, {
-    description: "Uninstalls a module-installed plugin at its current hash. Only the owner can uninstall.",
+    description: "Uninstall a dynamically loaded plugin matching its active content hash (owner only).",
     input: UninstallInput,
     output: UninstallInput,
     recovery: "repeat",
@@ -313,8 +324,8 @@ export function pluginUninstallAction(deps: PluginUninstallDeps) {
 }
 
 const RollbackInput = z.object({
-  plugin: z.string().min(1),
-  reason: z.string().min(1).optional(),
+  plugin: z.string().min(1).describe("Installed dynamic plugin name"),
+  reason: z.string().min(1).optional().describe("Audit reason for rollback"),
 });
 
 const RollbackOutput = z.object({
@@ -345,7 +356,7 @@ export function pluginRollbackAction(
 ): Action<z.infer<typeof RollbackInput>, PluginRollbackResult> {
   return action(PLUGIN_ROLLBACK, {
     description:
-      "Rolls back a dynamically installed plugin to its previous working snapshot. Only the owner can roll back a plugin.",
+      "Roll back a dynamic plugin to its previous working release snapshot (owner only).",
     input: RollbackInput,
     output: RollbackOutput,
     recovery: "repeat",
@@ -365,16 +376,49 @@ export function pluginRollbackAction(
   });
 }
 
+const RELEASES_DEFAULT_LIMIT = 10;
+const RELEASES_MAX_LIMIT = 100;
+const ReleaseCursorKey = z.tuple([z.number().int(), z.string().min(1)]);
+
 const ReleasesInput = z.object({
-  plugin: z.string().min(1).optional(),
+  plugin: z.string().min(1).optional().describe("Filter by plugin name"),
+  status: PluginReleaseStatusSchema.optional().describe("Filter by release lifecycle status"),
+  id: z.string().min(1).optional().describe("Read one release generation by id"),
+  detail: z
+    .enum(["summary", "full"])
+    .optional()
+    .describe("Include module path, snapshotPath, full hash, and error"),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(RELEASES_MAX_LIMIT)
+    .optional()
+    .describe("Max releases per page (default 10, max 100)"),
+  cursor: z.string().min(1).max(2048).optional().describe("Pagination cursor from previous nextCursor"),
 });
 
 const ReleasesOutput = z.object({
-  releases: z.array(PluginReleaseSchema),
+  releases: z.array(PluginReleaseItemSchema),
+  nextCursor: z.string().min(1).optional(),
+  hasMore: z.literal(true).optional(),
 });
 
 export interface PluginReleasesDeps {
   list(plugin?: string): PluginRelease[];
+  get?(id: string): PluginRelease | undefined;
+}
+
+function summarizeRelease(release: PluginRelease): PluginReleaseItem {
+  const err = release.error;
+  return {
+    id: release.id,
+    plugin: release.plugin,
+    version: release.version,
+    status: release.status,
+    createdAt: release.createdAt,
+    ...(err !== null && err.length > 0 ? { hasError: true as const, errorPreview: previewText(err).text } : {}),
+  };
 }
 
 /** The action `plugin.releases`: inspects dynamic plugin release generations and lifecycle states. */
@@ -382,7 +426,8 @@ export function pluginReleasesAction(
   deps: PluginReleasesDeps,
 ): Action<z.infer<typeof ReleasesInput>, z.infer<typeof ReleasesOutput>> {
   return action(PLUGIN_RELEASES, {
-    description: "Lists release generations and lifecycle statuses for dynamically installed plugins.",
+    description:
+      "List dynamic plugin release generations and lifecycle statuses. Defaults to latest 10 summaries; pass id or detail for paths and hashes.",
     input: ReleasesInput,
     output: ReleasesOutput,
     recovery: "repeat",
@@ -392,8 +437,62 @@ export function pluginReleasesAction(
       if (ctx.caller.kind !== "host" && !(ctx.caller.kind === "client" && ctx.caller.principal?.kind === "owner")) {
         throw new DeniedError("only the owner sees plugin releases");
       }
-      const filter = input.plugin === undefined ? undefined : pluginName(input.plugin);
-      return { releases: deps.list(filter) };
+      const pluginFilter = input.plugin === undefined ? undefined : pluginName(input.plugin);
+      if (input.id !== undefined) {
+        const found = deps.get !== undefined
+          ? deps.get(input.id)
+          : deps.list(pluginFilter).find((entry) => entry.id === input.id);
+        if (
+          found === undefined ||
+          (pluginFilter !== undefined && found.plugin !== pluginFilter) ||
+          (input.status !== undefined && found.status !== input.status)
+        ) {
+          return { releases: [] };
+        }
+        return { releases: [found] };
+      }
+
+      const limit = input.limit ?? RELEASES_DEFAULT_LIMIT;
+      const full = input.detail === "full";
+      const filterHash = hashCursorFilter({
+        plugin: pluginFilter ?? null,
+        status: input.status ?? null,
+        detail: full ? "full" : "summary",
+      });
+      const after =
+        input.cursor === undefined
+          ? undefined
+          : decodeCursor(input.cursor, {
+              action: PLUGIN_RELEASES,
+              filterHash,
+              keySchema: ReleaseCursorKey,
+            }).key;
+
+      let rows = deps.list(pluginFilter);
+      if (input.status !== undefined) {
+        rows = rows.filter((entry) => entry.status === input.status);
+      }
+      // Enforce deterministic `createdAt DESC, id DESC` ordering.
+      rows.sort((a, b) => b.createdAt - a.createdAt || (b.id < a.id ? -1 : b.id > a.id ? 1 : 0));
+      if (after !== undefined) {
+        const [afterAt, afterId] = after;
+        rows = rows.filter((entry) => entry.createdAt < afterAt || (entry.createdAt === afterAt && entry.id < afterId));
+      }
+
+      const slice = rows.slice(0, limit + 1);
+      const hasMore = slice.length > limit;
+      const page = hasMore ? slice.slice(0, limit) : slice;
+      const releases = full ? page : page.map(summarizeRelease);
+      const last = page[page.length - 1];
+      return {
+        releases,
+        ...(hasMore && last !== undefined
+          ? {
+              hasMore: true as const,
+              nextCursor: encodeCursor({ a: PLUGIN_RELEASES, f: filterHash, k: [last.createdAt, last.id] }),
+            }
+          : {}),
+      };
     },
   });
 }

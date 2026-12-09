@@ -163,7 +163,7 @@ test("Host.describe invalidates on dynamic plugin install, upgrade, rollback, an
     expect(afterRollback.actions.some((a) => a.name === "dyn.v1")).toBe(true);
     expect(afterRollback.actions.some((a) => a.name === "dyn.v2")).toBe(false);
 
-    const v1Hash = ((await owner.call(actionName("plugin.releases"), { plugin: "dyn/cache" })) as {
+    const v1Hash = ((await owner.call(actionName("plugin.releases"), { plugin: "dyn/cache", detail: "full" })) as {
       releases: Array<{ status: string; hash: string }>;
     }).releases.find((r) => r.status === "active")?.hash;
     expect(v1Hash).toBeDefined();

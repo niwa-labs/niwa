@@ -26,7 +26,7 @@ import {
 } from "@niwa-labs/core";
 import { token } from "./token.ts";
 import { channelName } from "./live.ts";
-import type { ClientId, HandlerId } from "@niwa-labs/core";
+import type { ClientId, HandlerId, PluginName } from "@niwa-labs/core";
 
 /** The largest pending line the decoder accepts, in characters: a UTF-8 char takes up to 4 bytes. */
 const DEFAULT_MAX_LINE_LENGTH = 8 * 1024 * 1024;
@@ -72,6 +72,7 @@ const streamIdSchema = identifier(z.string(), streamId);
 const seqSchema = identifier(z.number(), seq);
 const timestampSchema = identifier(z.number(), timestamp);
 const handlerIdSchema = nameSchema<HandlerId>("handler id");
+const pluginNameSchema = nameSchema<PluginName>("plugin name");
 const channelSchema = identifier(z.string(), channelName);
 const tokenSchema = identifier(z.string(), token);
 
@@ -128,6 +129,8 @@ export const descriptionSchema = z.strictObject({
       world: z.enum(["niwa", "local", "external"]).optional(),
       idempotent: z.boolean().optional(),
       destructive: z.boolean().optional(),
+      internal: z.boolean().optional(),
+      plugin: pluginNameSchema.optional(),
       input: JsonSchemaValue,
       output: JsonSchemaValue,
     }),
@@ -139,6 +142,14 @@ export const descriptionSchema = z.strictObject({
       schema: JsonSchemaValue,
     }),
   ),
+  plugins: z
+    .array(
+      z.strictObject({
+        name: pluginNameSchema,
+        summary: z.string().optional(),
+      }),
+    )
+    .optional(),
 });
 
 const emitFields = {
