@@ -131,7 +131,7 @@ test("unknown writes retain their uncertain effect diagnosis across revisions", 
   });
   revise();
   expect(inspectRun(journal, run)?.diagnosis).toMatchObject({
-    cause: "cancelled",
+    cause: "superseded",
     uncertainEffects: [{ action: "test.write", key: "publish", reason: "unknown" }],
   });
 });
