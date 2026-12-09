@@ -1,7 +1,9 @@
 // The sessions module against a fake reading side and a fake journal reader: list, read, running.
 // No host is started; the plugin's own setup is driven with a minimal PluginApi.
 
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { drizzle } from "drizzle-orm/bun-sqlite";
 
 import { principalOf, seq } from "@niwa-labs/core";
 import type { Action, ActionName, JournalReader, StoredRecord, Timestamp } from "@niwa-labs/core";
@@ -22,6 +24,16 @@ import type { Coverage, Harness, SessionInfo, SessionReading, SessionRecord } fr
 import type { PluginApi } from "@niwa-labs/plugin";
 import { connect, createNiwa, tempHome } from "@niwa-labs/testing";
 
+import {
+  dbInsertSession,
+  dbRecordActivity,
+  dbRecordBelonging,
+  dbRecordDetached,
+  dbRecordEnded,
+  dbRecordTurnEnded,
+  dbRecordTurnStarted,
+  dbUpdateModel,
+} from "../src/db.ts";
 import {
   lifeOf,
   SessionActivity,
@@ -122,8 +134,27 @@ function install(
   options: Parameters<typeof sessions>[0],
   journal: JournalReader | undefined,
 ): Record<string, (input: unknown) => Promise<any>> {
+  const sqlite = new Database(":memory:");
+  const client = drizzle(sqlite);
   const found: Record<string, (input: unknown) => Promise<any>> = {};
+  const db: PluginApi["db"] = {
+    open: true,
+    client,
+    drizzle: client,
+    sqlite,
+    migrate(migrations) {
+      for (const m of migrations) {
+        if (m.sql !== undefined) sqlite.exec(m.sql);
+        if (m.up !== undefined) m.up({ client, sqlite });
+      }
+    },
+    transaction(fn) {
+      return fn({ client, sqlite } as never);
+    },
+    appliedMigrations: () => [],
+  };
   const api: Partial<PluginApi> = {
+    db,
     declare: () => {},
     action: (a: Action<any, any>) => {
       found[a.name] = async (input) => a.output.parse(await a.run(a.input.parse(input), undefined as never));
@@ -138,6 +169,44 @@ function install(
     journal: () => journal,
   };
   sessions(options).setup(api as PluginApi);
+  for (const row of journal?.since(seq(0)) ?? []) {
+    if (row.type === SessionStarted.name) {
+      const d = SessionStarted.schema.safeParse(row.data);
+      if (d.success) {
+        dbInsertSession(client, {
+          ref: d.data.session,
+          id: d.data.id,
+          seed: row.id.replace(/\/emit\/\d+$/, ""),
+          ...(d.data.cwd === undefined ? {} : { cwd: d.data.cwd }),
+          ...(d.data.effort === undefined ? {} : { effort: d.data.effort }),
+          ...(d.data.mode === undefined ? {} : { mode: d.data.mode }),
+          ...(d.data.context === undefined ? {} : { context: d.data.context }),
+          startedAt: row.at,
+        });
+      }
+    } else if (row.type === SessionModel.name) {
+      const d = SessionModel.schema.safeParse(row.data);
+      if (d.success) dbUpdateModel(client, d.data.session, d.data.model);
+    } else if (row.type === SessionTurnStarted.name) {
+      const d = SessionTurnStarted.schema.safeParse(row.data);
+      if (d.success) dbRecordTurnStarted(client, d.data.session, d.data.turn, row.at);
+    } else if (row.type === SessionTurnEnded.name) {
+      const d = SessionTurnEnded.schema.safeParse(row.data);
+      if (d.success) dbRecordTurnEnded(client, { ref: d.data.session, turn: d.data.turn, how: d.data.how, at: row.at });
+    } else if (row.type === SessionActivity.name) {
+      const d = SessionActivity.schema.safeParse(row.data);
+      if (d.success) dbRecordActivity(client, d.data.session, row.at);
+    } else if (row.type === SessionDetached.name) {
+      const d = SessionDetached.schema.safeParse(row.data);
+      if (d.success) dbRecordDetached(client, d.data.session, row.at);
+    } else if (row.type === SessionEnded.name) {
+      const d = SessionEnded.schema.safeParse(row.data);
+      if (d.success) dbRecordEnded(client, d.data.session, d.data.reason, row.at);
+    } else if (row.type === SessionBelongs.name) {
+      const d = SessionBelongs.schema.safeParse(row.data);
+      if (d.success) dbRecordBelonging(client, d.data.session, d.data.to, d.data.source, row.at);
+    }
+  }
   return found;
 }
 

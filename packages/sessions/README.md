@@ -17,20 +17,6 @@ rules; a refused box says every reason, and nothing is started. `session.box.man
 process starts: the request with where each item came from, the paths and their origins, what was closed and left
 out, the rules taken, the policy the sandbox applies and the names of the environment.
 
-## Continue a workflow dialogue independently
-
-Use `workflow.inspect` to locate the session and determine which operations need external verification. If the workflow is paused with its original grant still open, explicitly cancel the run and wait for session and grant cleanup. Recovery itself never runs the workflow or cancels it.
-
-1. Read `session.recovery-inspect --session s-…`. It returns the source run and execution, the current version, blockers, and record IDs for ambiguous inputs and unfinished or unsuccessful turns.
-2. Check the previous effects against receipts or the external system. Use references to those checks as `evidence` in `session.recover`. Use an operation key of your choice and retain the request for retry.
-3. On `accepted`, pass the returned handle fields to `session.turn-wait`. The receipt confirms delivery. The turn result and the external effect have independent lifetimes.
-
-The new process uses the original native session and working directory, the current host's box policy and the new caller's grant. Only the owner may recover. Explicitly choose any Niwa-visible actions or sandbox additions the continuation needs. The old grant tree must be closed first. The original execution can no longer direct or end the new lifetime. The original tool mode and disabled tools are carried forward where the adapter supports them.
-
-The current adapters for recovery are Ncode with a working native turn-status endpoint and Codex with an explicit idle status from the resumed thread. A foreign active turn or an unconfirmed idle state blocks delivery. This coordinates through one Niwa journal writer. Writers outside that host are outside its ownership guarantee.
-
-Replay with the identical operation and request returns a known receipt or an uncertain outcome. A confirmed unsent message can be dispatched again with that key. An uncommitted handoff or possibly sent message requires investigation and is never redispatched automatically. The current implementation records one recovery claim per harness and native ID pair. Administrative claim reset is outside this contract. Recovery requires closed journaled grants, a known working directory, and a boxed launch. Legacy runs that have no recorded execution grant are ineligible.
-
 ## Describe the launch environment to the agent
 
 Enable the feature with `environmentContext: {}` in the sessions plugin or default composition. Agent-plugin launches use the same path as direct session launches. The first real turn carries a revisioned snapshot with the working directory, private temp directory, sandbox policy and launch tool configuration. Private filesystem paths, sockets and Keychain services are represented by counts where applicable. The snapshot includes only approved environment variable names. Process environment values, credentials and server configurations stay out of context. Tool declarations in the snapshot describe launch configuration. Sandbox, grants and the adapter enforce access.

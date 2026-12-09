@@ -44,7 +44,6 @@ import {
   sessionTurnSend,
   sessions,
 } from "../src/index.ts";
-import { sessionRecover, sessionRecoveryInspect } from "../src/recovery.ts";
 
 const RICH = harnessId("rich-harness");
 const PLAIN = harnessId("plain-harness");
@@ -322,21 +321,9 @@ describe("Core review security and correctness regressions", () => {
 
     // 1. Omitted `delegation` capability must fail closed EVEN IF `control.delegation` is defined!
     const undeclaredControl = new ReviewControl(sessionId(PLAIN, "u-deleg"), { delegation });
-    // 2. Declared `delegation: true` control with `attachIdle` paused to verify checkActiveControl during recovery.
-    let releaseAttach!: () => void;
-    let attachStarted!: () => void;
-    const attachReady = new Promise<void>((resolve) => {
-      attachStarted = resolve;
-    });
-    const attachGate = new Promise<void>((resolve) => {
-      releaseAttach = resolve;
-    });
+    // 2. Declared `delegation: true` control to verify delegation write refusals on ended sessions.
     const activeControl = new ReviewControl(sessionId(RICH, "r-deleg"), {
       delegation,
-      attachIdle: async () => {
-        attachStarted();
-        await attachGate;
-      },
       close: async () => {},
     });
 
@@ -375,53 +362,20 @@ describe("Core review security and correctness regressions", () => {
       ).rejects.toThrow(/does not support control\.delegation/);
       expect(calls).toEqual([]);
 
-      // Start a run-owned session, close the run grant and end its process/stream so recovery can run.
+      // End a session: delegation write actions must be refused on ended sessions.
       const owned = await runClient.call(sessionStart, {
         harness: RICH,
         prompt: "work",
         cwd: home.path,
         visible: { actions: [] },
       });
-      activeControl.hub.close();
-      activeControl.currentState = "unknown";
-      await host.call(actionName("access.grant.close"), {
-        principal: principalOf("run", "run-1"),
-        reason: "run finished",
-      });
-      await eventually(async () => {
-        const diag = await host.call(sessionRecoveryInspect, { session: owned.session });
-        return diag.blockers.length === 0;
-      });
-      const diag = await host.call(sessionRecoveryInspect, { session: owned.session });
-
-      const recovering = host.call(sessionRecover, {
-        session: owned.session,
-        version: diag.version,
-        operation: "rec-1",
-        evidence: "process exited",
-        message: "continue after recovery",
-      });
-      await attachReady;
-
-      // While recovery is in progress, delegation write actions must be refused by checkActiveControl!
-      await expect(host.call(sessionDelegationStop, { session: owned.session })).rejects.toThrow(
-        /recovery is changing the session's authority/,
-      );
-      await expect(
-        host.call(sessionDelegationMessage, { session: owned.session, targetSessionId: "c1", text: "steer" }),
-      ).rejects.toThrow(/recovery is changing the session's authority/);
-
-      releaseAttach();
-      await recovering;
-
-      // End the recovered session: checkActiveControl must refuse delegation writes on ended recovered session too.
       await host.call(sessionEnd, { session: owned.session, reason: "done" });
       await expect(host.call(sessionDelegationStop, { session: owned.session })).rejects.toThrow(
-        /no longer has a live grant/,
+        /the session has ended/,
       );
       await expect(
         host.call(sessionDelegationMessage, { session: owned.session, targetSessionId: "c1", text: "steer" }),
-      ).rejects.toThrow(/no longer has a live grant/);
+      ).rejects.toThrow(/the session has ended/);
       expect(calls).toEqual([]);
     } finally {
       await runClient.close();

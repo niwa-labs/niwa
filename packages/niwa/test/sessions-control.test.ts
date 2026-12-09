@@ -737,7 +737,6 @@ test("signs of life become session records, once per session, saying only that t
     "session.started",
     "session.marked",
     "session.input.sending",
-    "session.marked",
     "session.turn-started",
     "session.activity",
     "session.turn-ended",

@@ -529,6 +529,7 @@
         "@niwa-labs/sandbox": "workspace:*",
         "@niwa-labs/signal": "workspace:*",
         "@niwa-labs/ui-kit": "workspace:*",
+        "drizzle-orm": "^0.45.4",
         "zod": "^4.6.7",
       },
       "devDependencies": {

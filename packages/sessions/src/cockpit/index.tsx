@@ -22,8 +22,6 @@ export default definePlugin({
       commands: ({ params }) => [
         { action: "session.send", label: "Отправить сообщение", preset: { session: params.sessionId } },
         { action: "session.resume", label: "Продолжить сессию", preset: { session: params.sessionId } },
-        { action: "session.recovery-inspect", label: "Проверить возможность восстановления", preset: { session: params.sessionId } },
-        { action: "session.recover", label: "Восстановить диалог с новыми правами", preset: { session: params.sessionId } },
         { action: "session.interrupt", label: "Прервать ход", preset: { session: params.sessionId } },
       ],
       component: SessionPage,

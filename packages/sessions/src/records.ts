@@ -14,6 +14,7 @@ import { actionName, record, stableJson, Address, ArtifactRefSchema, JsonSchemaV
 import type { ActionName } from "@niwa-labs/core";
 import {
   CompactionTriggerSchema,
+  ContextModeSchema,
   DeliveryReceiptSchema,
   InputOutcomeSchema,
   McpServerStateSchema,
@@ -96,6 +97,8 @@ export const SessionStarted = record(
     effort: z.string().optional(),
     /** The working mode the session was given: the one asked for, or the instance's, or the default. */
     mode: SessionModeSchema.optional(),
+    /** Ambient workspace/user context isolation mode persisted for cold resume (`"isolated" | "project" | "owner"`). */
+    context: ContextModeSchema.optional(),
     /** The options block of its kind the session was started with, so a resume starts it again with them; absent when it had none. */
     options: OptionBlocksSchema.optional(),
     /** The tools the session was started with, so a resume launches it with the same; absent for the harness's own. */
@@ -499,6 +502,7 @@ export const SessionStartReserved = record(
     ...LaunchContext,
     mark: z.string().optional(),
     tools: ToolsModeSchema.optional(),
+    context: ContextModeSchema.optional(),
     operation: z.string().min(1),
     /** The SHA-256 of the starting identity and input, so another caller or request cannot replay it. */
     digest: z.string().min(1),

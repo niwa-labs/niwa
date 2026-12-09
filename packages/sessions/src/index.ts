@@ -23,7 +23,7 @@
  * The signs of life the control side reports are written as `session.*` records.
  */
 
-import type { PluginApi } from "@niwa-labs/plugin";
+import type { PluginApi, DrizzleDb } from "@niwa-labs/plugin";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -66,10 +66,11 @@ import { CORE_TYPES } from "@niwa-labs/core";
 import { COCKPIT_MODULE, SIGNAL_HANDLER, plugin, bindingOf } from "@niwa-labs/plugin";
 import { bindSignalOffers, createSignalBus } from "@niwa-labs/signal";
 import { fileURLToPath } from "node:url";
-import type { ActionContext, ArtifactRef, Caller, Grant, JournalReader, JsonValue, Timestamp, Token } from "@niwa-labs/core";
+import type { ActionContext, ArtifactRef, Caller, Grant, JournalReader, JsonValue, StoredRecord, Timestamp, Token } from "@niwa-labs/core";
 import type { Plugin, CallerBinding } from "@niwa-labs/plugin";
 import {
   AskAnswerValidationError,
+  DEFAULT_CONTEXT_MODE,
   DEFAULT_MAX_ATTACHMENT_BYTES,
   DeliveryReceiptSchema,
   HarnessInstanceRegistry,
@@ -94,6 +95,7 @@ import { WorktreeCreated, gitWorktreeCreate } from "@niwa-labs/git/records";
 import { readTranscript, searchSession } from "@niwa-labs/history";
 import type { Worktree, WorktreeOption } from "@niwa-labs/git/records";
 import type {
+  ContextMode,
   DeliveryReceipt,
   Harness,
   HarnessBinding,
@@ -125,11 +127,42 @@ import { plainWorkflow } from "./plain-child.ts";
 import { SessionRefusal } from "./refusal.ts";
 import { REVERSE_TYPES, installReverse } from "./reverse.ts";
 import { PendingTurnAsks, askNonNative, submitAnswerAction, SUBMIT_ANSWER_ACTION } from "./ask.ts";
-import { SessionRecoveryClaimed, recoveryFacts, sessionRecover, sessionRecoveryInspect } from "./recovery.ts";
 import { hasTurn, launchContext, SessionEnvironmentInput, SessionEnvironmentPrepared, SessionEnvironmentReady, withTurnContext } from "./environment.ts";
 import type { EnvironmentContextOptions, PreparedContext } from "./environment.ts";
 import { SessionCatalog } from "./catalog.ts";
 import type { SessionEntry } from "./catalog.ts";
+import {
+  SESSIONS_MIGRATIONS,
+  sessionsTable,
+  sessionTurnsTable,
+  sessionMarksTable,
+  sessionBelongingsTable,
+  dbBelongingsFor,
+  dbCountRunning,
+  dbDeactivateMarks,
+  dbGetSession,
+  dbGetSessionById,
+  dbHasBelonging,
+  dbHasTurn,
+  dbInsertSession,
+  dbIsSessionRunning,
+  dbListSessionIds,
+  dbListSessions,
+  dbMarksOfSession,
+  dbRecordActivity,
+  dbRecordBelonging,
+  dbRecordDetached,
+  dbRecordEnded,
+  dbRecordMark,
+  dbRecordMcpStatus,
+  dbRecordTransferred,
+  dbRecordTurnEnded,
+  dbRecordTurnStarted,
+  dbSessionOfMark,
+  dbTouchLife,
+  dbUpdateContext,
+  dbUpdateModel,
+} from "./db.ts";
 import { SESSION_RETRY, SessionRetryCancelled, SessionRetryScheduled, SessionRetryStopped, sessionRetryContinue } from "./retry.ts";
 import { SessionRefSchema, sessionOf, sessionRef } from "./identity.ts";
 import type { NiwaSessionId, SessionRef } from "./identity.ts";
@@ -208,8 +241,6 @@ import { SessionEventBus } from "./events.ts";
 import type { LiveSessionEvent } from "./events.ts";
 import { SessionBeforeResume, SessionBeforeStart, SessionEventObserved, SessionLaunchObserved, signalCallerOf } from "./signals.ts";
 import type { SessionLaunchObservedPayload } from "./signals.ts";
-
-const SESSION_TYPE_NAMES = SESSION_TYPES.map((type) => type.name);
 
 /** The plugin name. */
 const PLUGIN_NAME = "sessions";
@@ -354,19 +385,6 @@ const NIWA_MCP_NAME = "niwa";
  * receipt yet.
  */
 type GoingTurns = { turns: Set<number>; inputs: Set<string> };
-
-/**
- * The ids niwa gave the sessions it started, each with the pointer it names, from the journal.
- *
- * The seed of an id is the operation of the starting call, which is the start of the record's own id.
- */
-function sessionIdsOf(journal: JournalReader | undefined): { id: NiwaSessionId; ref: SessionRef; seed: string }[] {
-  if (journal === undefined) return [];
-  return journal.find({ type: SessionStarted.name }).flatMap((stored) => {
-    const parsed = SessionStarted.schema.safeParse(stored.data);
-    return parsed.success && parsed.data.recovered === undefined ? [{ id: parsed.data.id, ref: parsed.data.session, seed: stored.id.replace(/\/emit\/\d+$/, "") }] : [];
-  });
-}
 
 /** How long stopping a control side waits for the records its streams of life leave. */
 const FOLLOWER_WAIT_MS = 1_000;
@@ -537,7 +555,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
   const made = plugin(PLUGIN_NAME, (api) => {
     // The page of this plugin in the cockpit: a client module, offered by the path of its source.
     api.offer(COCKPIT_MODULE, { id: "sessions", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
-    api.declare(...SESSION_TYPES, ...REVERSE_TYPES, SessionRecoveryClaimed, SessionEnvironmentPrepared, SessionEnvironmentReady, SessionEnvironmentInput);
+    api.declare(...SESSION_TYPES, ...REVERSE_TYPES, SessionEnvironmentPrepared, SessionEnvironmentReady, SessionEnvironmentInput);
+    api.db.migrate(SESSIONS_MIGRATIONS);
     const launchEnvironment = launchContext(api, options.environmentContext);
     // A harness's stderr can be long: the journal keeps it as an artifact, and the record points at it.
     const keptStderr = (failure: unknown): { stderr?: ArtifactRef } => {
@@ -618,13 +637,141 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       if (wire === undefined || !(error instanceof Error) || !Object.isExtensible(error)) return;
       (error as Error & { hints?: typeof wire }).hints = wire;
     };
-    const sessionIds = new IdIndex("session", () => sessionIdsOf(api.journal?.()));
+    const syncedRecordIds = new Set<string>();
+    const markSynced = <T extends { readonly id: string }>(record: T): T => {
+      syncedRecordIds.add(record.id);
+      return record;
+    };
+    const turnVersions = new Map<SessionRef, number>();
+    const bumpTurnVersion = (ref: SessionRef): void => {
+      turnVersions.set(ref, (turnVersions.get(ref) ?? 0) + 1);
+      caps.notify();
+    };
+    const mirrorExternalRecords = (client: DrizzleDb, rows: readonly StoredRecord[]): void => {
+      for (const row of rows) {
+        switch (row.type) {
+          case SessionStarted.name: {
+            const parsed = SessionStarted.schema.safeParse(row.data);
+            if (!parsed.success) break;
+            const d = parsed.data;
+            dbInsertSession(client, {
+              ref: d.session,
+              id: d.id,
+              seed: row.id.replace(/\/emit\/\d+$/, ""),
+              ...(d.run === undefined ? {} : { run: d.run }),
+              ...(d.parentSession === undefined ? {} : { parentSession: d.parentSession }),
+              ...(d.cwd === undefined ? {} : { cwd: d.cwd }),
+              ...(d.effort === undefined ? {} : { effort: d.effort }),
+              ...(d.mode === undefined ? {} : { mode: d.mode }),
+              ...(d.context === undefined ? {} : { context: d.context }),
+              ...(d.options === undefined ? {} : { options: d.options }),
+              ...(d.tools === undefined ? {} : { tools: d.tools }),
+              ...(d.box === undefined ? {} : { box: d.box }),
+              ...(d.boxAccess === undefined ? {} : { boxAccess: d.boxAccess }),
+              ...(d.disabledTools === undefined ? {} : { disabledTools: d.disabledTools }),
+              ...(d.retry === undefined ? {} : { retry: d.retry }),
+              ...(d.stuckAfter === undefined ? {} : { stuckAfter: d.stuckAfter }),
+              startedAt: row.at,
+            });
+            break;
+          }
+          case SessionMarked.name: {
+            const parsed = SessionMarked.schema.safeParse(row.data);
+            if (parsed.success) dbRecordMark(client, parsed.data.session, parsed.data.mark, row.at);
+            break;
+          }
+          case SessionModel.name: {
+            const parsed = SessionModel.schema.safeParse(row.data);
+            if (parsed.success) dbUpdateModel(client, parsed.data.session, parsed.data.model);
+            break;
+          }
+          case SessionTurnStarted.name: {
+            const parsed = SessionTurnStarted.schema.safeParse(row.data);
+            if (parsed.success) {
+              dbRecordTurnStarted(client, parsed.data.session, parsed.data.turn, row.at);
+              bumpTurnVersion(parsed.data.session);
+            }
+            break;
+          }
+          case SessionTurnEnded.name: {
+            const parsed = SessionTurnEnded.schema.safeParse(row.data);
+            if (parsed.success) {
+              dbRecordTurnEnded(client, {
+                ref: parsed.data.session,
+                turn: parsed.data.turn,
+                how: parsed.data.how,
+                at: row.at,
+                diagnostic: parsed.data.diagnostic,
+                failure: parsed.data.failure,
+                usage: parsed.data.usage,
+              });
+              bumpTurnVersion(parsed.data.session);
+            }
+            break;
+          }
+          case SessionActivity.name: {
+            const parsed = SessionActivity.schema.safeParse(row.data);
+            if (parsed.success) dbRecordActivity(client, parsed.data.session, row.at);
+            break;
+          }
+          case SessionAdvisor.name:
+          case SessionUnknownVariant.name: {
+            const parsed = SessionRefSchema.safeParse((row.data as { session?: unknown }).session);
+            if (parsed.success) dbTouchLife(client, parsed.data, row.at);
+            break;
+          }
+          case SessionMcpStatus.name: {
+            const parsed = SessionMcpStatus.schema.safeParse(row.data);
+            if (parsed.success) {
+              dbRecordMcpStatus(client, parsed.data.session, {
+                server: parsed.data.server,
+                status: parsed.data.status,
+                ...(parsed.data.error === undefined ? {} : { error: parsed.data.error }),
+                ...(parsed.data.reason === undefined ? {} : { reason: parsed.data.reason }),
+                ...(parsed.data.toolCount === undefined ? {} : { toolCount: parsed.data.toolCount }),
+                ...(parsed.data.source === undefined ? {} : { source: parsed.data.source }),
+              });
+            }
+            break;
+          }
+          case SessionDetached.name: {
+            const parsed = SessionDetached.schema.safeParse(row.data);
+            if (parsed.success) {
+              dbRecordDetached(client, parsed.data.session, row.at);
+              bumpTurnVersion(parsed.data.session);
+            }
+            break;
+          }
+          case SessionEnded.name: {
+            const parsed = SessionEnded.schema.safeParse(row.data);
+            if (parsed.success) {
+              dbRecordEnded(client, parsed.data.session, parsed.data.reason, row.at);
+              bumpTurnVersion(parsed.data.session);
+            }
+            break;
+          }
+          case SessionTransferred.name: {
+            const parsed = SessionTransferred.schema.safeParse(row.data);
+            if (parsed.success) dbRecordTransferred(client, parsed.data.session, parsed.data.toRun);
+            break;
+          }
+          case SessionBelongs.name: {
+            const parsed = SessionBelongs.schema.safeParse(row.data);
+            if (parsed.success) dbRecordBelonging(client, parsed.data.session, parsed.data.to, parsed.data.source, row.at);
+            break;
+          }
+          default:
+            break;
+        }
+      }
+    };
+    const sessionIds = new IdIndex("session", () => (api.db.open ? dbListSessionIds(api.db.client) : []));
     const caps = new HarnessCaps(options.caps ?? {}, {
-      journal: () => api.journal?.(),
       untilCommit: (ms) => api.untilCommit(ms),
       followed: () => followed,
       harnessOf: (ref) => sessionOf(ref).harness,
-      servedAfter: () => servedAfter,
+      isRunning: (ref) => (api.db.open ? dbIsSessionRunning(api.db.client, ref, bootedAt) : false),
+      turnVersion: (ref) => turnVersions.get(ref) ?? 0,
     });
     // The last record before this host served: turns that began by then ran in processes of another host.
     let servedAfter = seq(0);
@@ -637,7 +784,6 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       // A refused interrupt leaves the turn free to settle normally.
       await interruptsRunning.get(ref)?.catch(() => undefined);
     };
-    const recovering = new Set<SessionRef>();
     const attaching = new Set<SessionRef>();
     const launchingContext = new Set<SessionRef>();
     const resuming = new Map<SessionRef, number>();
@@ -732,8 +878,14 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         if (openTracked.size > 0) void settleTrackedFor(openTracked.keys());
       }
       const stopCommit = api.onCommit((records) => {
+        const external: StoredRecord[] = [];
         const toCheck = new Set<SessionRef>();
         for (const row of records) {
+          if (syncedRecordIds.delete(row.id)) {
+            // Already persisted atomically inside the same SQLite transaction — zero extra writes.
+          } else if (row.type.startsWith("session.")) {
+            external.push(row);
+          }
           if (row.type === SessionInputSettled.name) {
             const parsed = SessionInputSettled.schema.safeParse(row.data);
             if (
@@ -765,6 +917,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             if (session.success && openTracked.has(session.data)) toCheck.add(session.data);
           }
         }
+        if (external.length > 0 && api.db.open) {
+          api.db.transaction((tx) => {
+            mirrorExternalRecords(tx.client, external);
+          });
+        }
         if (toCheck.size > 0) {
           queueMicrotask(() => {
             void settleTrackedFor(toCheck);
@@ -784,7 +941,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       if (typeof input !== "string") return SessionRefSchema.parse(`${input.harness} ${input.native}`);
       if (input.includes(" ")) return SessionRefSchema.parse(input);
       const id = sessionIds.require(input);
-      const found = sessionIdsOf(api.journal?.()).find((entry) => entry.id === id);
+      const found = api.db.open ? dbGetSessionById(api.db.client, id, bootedAt) : undefined;
       if (found === undefined) throw new UnknownId(input, "session");
       return found.ref;
     };
@@ -839,35 +996,15 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       return async () => stop();
     });
 
-    /** The run that currently owns a session: the latest transfer target, else its starting run (none once recovered). */
-    const ownerRunOf = (ref: SessionRef): string | undefined => {
-      const journal = api.journal?.();
-      if (journal === undefined) return undefined;
-      const startedRow = journal.find({ type: SessionStarted.name, field: "session", equals: ref }).at(-1);
-      if (startedRow === undefined) return undefined;
-      const started = SessionStarted.schema.safeParse(startedRow.data);
-      if (!started.success || started.data.recovered !== undefined) return undefined;
-      const transferredRow = journal
-        .find({ type: SessionTransferred.name, field: "session", equals: ref, after: startedRow.seq })
-        .at(-1);
-      if (transferredRow !== undefined) {
-        const parsed = SessionTransferred.schema.safeParse(transferredRow.data);
-        if (parsed.success) return parsed.data.toRun;
-      }
-      return started.data.run;
-    };
+    /** The run that currently owns a session: indexed lookup from the `sessions` table. */
+    const ownerRunOf = (ref: SessionRef): string | undefined =>
+      api.db.open ? dbGetSession(api.db.client, ref, bootedAt)?.run : undefined;
 
     // Control of another session lets a caller speak through its grant and box.
     // A run can direct its own sessions; a helper can direct itself and its descendants.
     const authorizeControl = (ref: SessionRef, caller: Caller): void => {
-      if (caller.kind === "handler" && startedOf(ref)?.recovered !== undefined) {
-        throw new SessionRefusal("independent-session", "this session was recovered independently of its workflow");
-      }
       if (caller.kind !== "client" || caller.principal?.kind === "owner") return;
       const principal = caller.principal;
-      if (startedOf(ref)?.recovered !== undefined && (principal?.kind !== "session" || lastLaunchOf(ref)?.mark !== principal.id)) {
-        throw new SessionRefusal("independent-session", "only the current session and the owner can direct this recovered session");
-      }
       const own = principal?.kind === "session" ? sessionOfMark(principal.id) : undefined;
       const run = principal?.kind === "run" ? runIdOfPrincipal(principal.id) : own === undefined ? undefined : ownerRunOf(own);
       const targetRun = ownerRunOf(ref);
@@ -1016,7 +1153,10 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               case "model":
                 if (event.model !== named) {
                   named = event.model;
-                  await api.emit(SessionModel, { session: ref, model: event.model });
+                  api.db.transaction((tx) => {
+                    dbUpdateModel(tx.client, ref, event.model);
+                    markSynced(tx.emit(SessionModel, { session: ref, model: event.model }));
+                  });
                 }
                 break;
               case "turn-started": {
@@ -1030,13 +1170,24 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 // confirmed while this turn was going ends it, even when the start of the turn is what
                 // reaches the host after the confirmation.
                 const going = interrupting.get(ref);
-                if (going !== undefined && wasGoing(ref, going, turn)) {
-                  // The turn the interrupt ended is named by its start: the retry of it is cancelled before
-                  // the harness reports the end.
-                  await cancelRetry(ref, trackedTurn(ref, turn), turn, (data) => api.emit(SessionRetryCancelled, data));
-                } else interrupting.delete(ref);
+                const shouldCancelRetry = going !== undefined && wasGoing(ref, going, turn);
+                if (!shouldCancelRetry) interrupting.delete(ref);
+                const ownerOp = turnOwner(ref, turn)?.operation;
+                const trackedForCancel = shouldCancelRetry ? trackedTurn(ref, turn) : undefined;
+                const logicalCancel =
+                  trackedForCancel?.retry !== undefined
+                    ? (trackedForCancel.lineage?.logicalTurn ?? turn)
+                    : undefined;
+                const emitCancel = logicalCancel !== undefined && !retryCancelled(ref, logicalCancel);
                 pendingAsks.bindNextTurn(ref, turn);
-                await api.emit(SessionTurnStarted, { session: ref, turn });
+                api.db.transaction((tx) => {
+                  if (emitCancel && logicalCancel !== undefined) {
+                    markSynced(tx.emit(SessionRetryCancelled, { session: ref, logicalTurn: logicalCancel }));
+                  }
+                  const rec = markSynced(tx.emit(SessionTurnStarted, { session: ref, turn }));
+                  dbRecordTurnStarted(tx.client, ref, turn, rec.at, ownerOp);
+                });
+                bumpTurnVersion(ref);
                 observeEvent(ref, id, event, turn);
                 break;
               }
@@ -1051,7 +1202,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                   pendingAsks.waitForDeliveries(ref),
                 ]);
                 await waitForInterrupt(ref);
-                const tracked = trackedTurn(ref, turn);
+                const owner = turnOwner(ref, turn);
+                const tracked = owner?.track;
                 if (tracked?.retry !== undefined && api.journal?.()?.find({ type: SessionTurnResult.name, field: "session", equals: ref })
                   .some((row) => SessionTurnResult.schema.parse(row.data).turn === turn)) break;
                 const logicalTurn = tracked?.lineage?.logicalTurn ?? turn;
@@ -1081,27 +1233,53 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                   ...stderr,
                   ...explained,
                 } as const;
-                if (tracked !== undefined) {
-                  let answer: string | undefined;
-                  if (event.kind === "turn-ended" && how === "completed") {
-                    answer = event.answer;
-                    if (!answer?.trim() && event.readAnswer !== undefined) {
-                      answer = await event.readAnswer().catch(() => undefined);
-                    }
+                let answer: string | undefined;
+                if (tracked !== undefined && event.kind === "turn-ended" && how === "completed") {
+                  answer = event.answer;
+                  if (!answer?.trim() && event.readAnswer !== undefined) {
+                    answer = await event.readAnswer().catch(() => undefined);
                   }
-                  const result = { ...data, ...(answer === undefined ? {} : { answer }) };
-                  if (discarded) await api.emit(SessionTurnResult, result);
-                  else {
-                    const retry = failure === undefined ? undefined : planRetry(ref, turn, tracked, failure);
-                    const records = [{ type: SessionTurnEnded, data }, { type: SessionTurnResult, data: result }] as const;
-                    if (retry !== undefined) await api.emitAll([...records, { type: SessionRetryScheduled, data: retry }]);
-                    else if (interrupted && tracked.retry !== undefined && !cancelled) {
-                      await api.emitAll([...records, { type: SessionRetryCancelled, data: { session: ref, logicalTurn } }]);
-                    } else await api.emitAll(records);
-                  }
-                } else if (!discarded) {
-                  await api.emit(SessionTurnEnded, data);
                 }
+                const retry = tracked !== undefined && !discarded && failure !== undefined ? planRetry(ref, turn, tracked, failure) : undefined;
+                api.db.transaction((tx) => {
+                  let at: number;
+                  if (tracked !== undefined) {
+                    const result = { ...data, ...(answer === undefined ? {} : { answer }) };
+                    if (discarded) {
+                      const rec = markSynced(tx.emit(SessionTurnResult, result));
+                      at = rec.at;
+                    } else {
+                      const records = [{ type: SessionTurnEnded, data }, { type: SessionTurnResult, data: result }] as const;
+                      const emitted =
+                        retry !== undefined
+                          ? tx.emitAll([...records, { type: SessionRetryScheduled, data: retry }])
+                          : interrupted && tracked.retry !== undefined && !cancelled
+                            ? tx.emitAll([...records, { type: SessionRetryCancelled, data: { session: ref, logicalTurn } }])
+                            : tx.emitAll(records);
+                      for (const rec of emitted) markSynced(rec);
+                      at = emitted[0]!.at;
+                    }
+                  } else if (!discarded) {
+                    const rec = markSynced(tx.emit(SessionTurnEnded, data));
+                    at = rec.at;
+                  } else {
+                    at = Date.now();
+                  }
+                  if (!discarded) {
+                    dbRecordTurnEnded(tx.client, {
+                      ref,
+                      turn,
+                      how,
+                      at,
+                      diagnostic,
+                      failure,
+                      usage,
+                      answer,
+                      operation: owner?.operation,
+                    });
+                  }
+                });
+                if (!discarded) bumpTurnVersion(ref);
                 pendingAsks.failTurn(ref, turn, how);
                 observeEvent(ref, id, event, turn);
                 if (activeTurn === turn) activeTurn = undefined;
@@ -1135,10 +1313,15 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                   const tool = pendingTool;
                   pending = undefined;
                   pendingTool = undefined;
-                  await api.emit(SessionActivity, {
-                    session: ref,
-                    ...(permission === undefined ? {} : { permission }),
-                    ...(tool === undefined ? {} : { tool }),
+                  api.db.transaction((tx) => {
+                    const rec = markSynced(
+                      tx.emit(SessionActivity, {
+                        session: ref,
+                        ...(permission === undefined ? {} : { permission }),
+                        ...(tool === undefined ? {} : { tool }),
+                      }),
+                    );
+                    dbRecordActivity(tx.client, ref, rec.at);
                   });
                 }
                 break;
@@ -1146,7 +1329,10 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               // Rare and meaningful: each is written, not throttled.
               case "advisor": {
                 const { kind: _kind, at: _at, ...advisor } = event;
-                await api.emit(SessionAdvisor, { session: ref, ...advisor });
+                api.db.transaction((tx) => {
+                  const rec = markSynced(tx.emit(SessionAdvisor, { session: ref, ...advisor }));
+                  dbTouchLife(tx.client, ref, rec.at);
+                });
                 break;
               }
               case "unknown": {
@@ -1155,11 +1341,16 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 const kind = `${event.protocol} ${event.variant}`;
                 if (!unknown.has(kind)) {
                   unknown.add(kind);
-                  await api.emit(SessionUnknownVariant, {
-                    session: ref,
-                    protocol: event.protocol,
-                    variant: event.variant,
-                    raw: keptRaw(rawJson(event.raw)),
+                  api.db.transaction((tx) => {
+                    const rec = markSynced(
+                      tx.emit(SessionUnknownVariant, {
+                        session: ref,
+                        protocol: event.protocol!,
+                        variant: event.variant!,
+                        raw: keptRaw(rawJson(event.raw)),
+                      }),
+                    );
+                    dbTouchLife(tx.client, ref, rec.at);
                   });
                 }
                 break;
@@ -1197,7 +1388,17 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                       return diagnosis(boxed?.mark, boxed?.view, undefined, mcp.error ?? mcp.reason);
                     })()
                   : {};
-                await api.emit(SessionMcpStatus, { session: ref, ...mcp, ...explained });
+                api.db.transaction((tx) => {
+                  markSynced(tx.emit(SessionMcpStatus, { session: ref, ...mcp, ...explained }));
+                  dbRecordMcpStatus(tx.client, ref, {
+                    server: mcp.server,
+                    status: mcp.status,
+                    ...(mcp.error === undefined ? {} : { error: mcp.error }),
+                    ...(mcp.reason === undefined ? {} : { reason: mcp.reason }),
+                    ...(mcp.toolCount === undefined ? {} : { toolCount: mcp.toolCount }),
+                    ...(mcp.source === undefined ? {} : { source: mcp.source }),
+                  });
+                });
                 break;
               }
               default:
@@ -1206,13 +1407,19 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           }
           // The control side closes the stream when the process attachment ends; the conversation itself stays alive.
           failDetached();
-          if (!ending.has(ref) && !ended(ref)) {
+          if (!ending.has(ref) && !ended(ref) && api.db.open) {
             const currentMark = lastLaunchOf(ref)?.mark;
-            await api.emit(SessionDetached, {
-              session: ref,
-              ...(currentMark === undefined ? {} : { mark: currentMark }),
-              reason: "the control side closed the session",
+            api.db.transaction((tx) => {
+              const rec = markSynced(
+                tx.emit(SessionDetached, {
+                  session: ref,
+                  ...(currentMark === undefined ? {} : { mark: currentMark }),
+                  reason: "the control side closed the session",
+                }),
+              );
+              dbRecordDetached(tx.client, ref, rec.at);
             });
+            bumpTurnVersion(ref);
           }
         } catch {
           // The stream stopped, or the host closed. What was written stays; the state of the
@@ -1235,13 +1442,10 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
      * must not read as "there are none".
      */
     const survey = async (harness: string | undefined, cwd: string | undefined, managedOnly = false) => {
-      const journal = api.journal?.();
-      const catalog = SessionCatalog.fromRecords(
-        journal === undefined ? [] : journal.since(seq(0), SESSION_TYPE_NAMES),
-        bootedAt,
-      );
-      // The sessions niwa runs are the ones its own records name; the others are found on the machine.
-      const managed = catalog.all();
+      const catalog = new SessionCatalog();
+      const managed = api.db.open ? dbListSessions(api.db.client, bootedAt, { harness, cwd }) : [];
+      for (const entry of managed) catalog.remember(entry);
+      // The sessions niwa runs are the ones its indexed Drizzle table holds; the others are found on the machine.
       const own = new Set(managed.map((entry) => entry.ref));
       const { listed, unreadable } = managedOnly
         ? { listed: [], unreadable: [] }
@@ -1263,29 +1467,18 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     };
 
     // The sessions niwa runs that work now, for `niwa.host.status`.
-    api.summarize(() => {
-      const journal = api.journal?.();
-      const catalog = SessionCatalog.fromRecords(journal === undefined ? [] : journal.since(seq(0), SESSION_TYPE_NAMES), bootedAt);
-      return { running: catalog.all().filter((entry) => entry.state === "running").length };
-    });
+    api.summarize(() => ({
+      running: api.db.open ? dbCountRunning(api.db.client, bootedAt) : 0,
+    }));
 
     /**
-     * Does the journal already hold this belonging?
+     * Does the indexed belongings table already hold this belonging?
      *
      * The record is one fact of the pair: the same session and the same address are one
      * belonging, however many times they are said.
      */
-    const belongs = (ref: SessionRef, to: Address): boolean => {
-      const journal = api.journal?.();
-      if (journal === undefined) return false;
-      return journal
-        .find({ type: SessionBelongs.name, field: "session", equals: ref })
-        .some((stored) => {
-          const parsed = SessionBelongs.schema.safeParse(stored.data);
-          if (!parsed.success) return false;
-          return parsed.data.session === ref && sameAddress(parsed.data.to, to);
-        });
-    };
+    const belongs = (ref: SessionRef, to: Address): boolean =>
+      api.db.open ? dbHasBelonging(api.db.client, ref, to) : false;
 
     api.action(
       action(sessionList, {
@@ -1294,15 +1487,16 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         effect: "read",
         world: "niwa",
         run: async (input) => {
-          const { catalog, entries, unreadable } = await survey(input.harness, input.cwd, input.managedOnly);
+          const { entries, unreadable } = await survey(input.harness, input.cwd, input.managedOnly);
           const { page, nextCursor } = pageOf(entries, input.limit ?? SESSION_LIST_DEFAULT, input.cursor);
+          const belongings = api.db.open ? dbBelongingsFor(api.db.client, new Set(page.map((entry) => entry.ref))) : [];
           return {
             sessions: page,
             total: entries.length,
             ...(nextCursor === undefined
               ? {}
               : { nextCursor, hint: `${page.length} of ${entries.length} sessions shown: pass nextCursor as cursor for the next page, or narrow by harness or cwd.` }),
-            belongings: catalog.belongings(new Set(page.map((entry) => entry.ref))),
+            belongings,
             unreadable,
           };
         },
@@ -1320,7 +1514,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           const { catalog } = await survey(sessionOf(ref).harness, undefined);
           const entry = catalog.get(ref);
           if (entry?.id === undefined) throw new UnknownId(input.id, "session");
-          return { ...entry, id: entry.id, belongings: catalog.belongings(new Set([ref])) };
+          const belongings = api.db.open ? dbBelongingsFor(api.db.client, new Set([ref])) : [];
+          return { ...entry, id: entry.id, belongings };
         },
       }),
     );
@@ -1335,12 +1530,15 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         run: async (input, ctx) => {
           const ref = refOf(input.session);
           const to = input.to;
-          // The write is skipped when the journal already holds this belonging: saying it twice
+          // The write is skipped when the belonging is already recorded: saying it twice
           // is one fact, not two.
           if (belongs(ref, to)) {
             return { session: ref, to, source: input.source, known: true };
           }
-          await ctx.emit(SessionBelongs, { session: ref, to, source: input.source });
+          ctx.db.transaction((tx) => {
+            const rec = markSynced(tx.emit(SessionBelongs, { session: ref, to, source: input.source }));
+            dbRecordBelonging(tx.client, ref, to, input.source, rec.at);
+          });
           return { session: ref, to, source: input.source, known: false };
         },
       }),
@@ -1467,6 +1665,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         run: async (input, ctx) => {
           const { ref, id, delegation } = delegationOf(input.session, ctx.caller);
           checkActiveControl(ref, ctx.caller);
+          if (ended(ref)) throw new SessionRefusal("ended-session", "the session has ended");
           return await delegation.stop(
             id,
             input.targetSessionId === undefined ? undefined : { targetSessionId: input.targetSessionId },
@@ -1482,6 +1681,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         run: async (input, ctx) => {
           const { ref, id, delegation } = delegationOf(input.session, ctx.caller);
           checkActiveControl(ref, ctx.caller);
+          if (ended(ref)) throw new SessionRefusal("ended-session", "the session has ended");
           return await delegation.message(id, {
             targetSessionId: input.targetSessionId,
             text: input.text,
@@ -1738,28 +1938,16 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       return grant([...specsOf(narrowed.rules), ...own]);
     };
 
-    /** The session a mark names: the mark is what the pairing recorded when the session was started. */
-    const sessionOfMark = (mark: string): SessionRef | undefined => {
-      let session: SessionRef | undefined;
-      for (const record of api.journal?.()?.since(seq(0), [SessionMarked.name]) ?? []) {
-        const marked = SessionMarked.schema.safeParse(record.data);
-        if (marked.success && marked.data.mark === mark) session = marked.data.session;
-      }
-      return session;
-    };
+    /** The session a mark names: O(1) primary-key lookup in `session_marks`. */
+    const sessionOfMark = (mark: string): SessionRef | undefined =>
+      api.db.open ? dbSessionOfMark(api.db.client, mark) : undefined;
 
     sessionOfClientMark = sessionOfMark;
-    const ended = (ref: SessionRef): boolean => {
-      const journal = api.journal?.();
-      if (journal === undefined) return false;
-      const start = journal.find({ type: SessionStarted.name, field: "session", equals: ref }).at(-1);
-      const after = start !== undefined && SessionStarted.schema.parse(start.data).recovered !== undefined ? start.seq : undefined;
-      return journal.find({ type: SessionEnded.name, field: "session", equals: ref, after }).length > 0;
-    };
+    const ended = (ref: SessionRef): boolean =>
+      api.db.open ? dbGetSession(api.db.client, ref, bootedAt)?.state === "ended" : false;
 
-
-    const ROTATE_GRANT_REASON = "session reattached with a new mark";
     const HANDOFF_GRANT_REASON = "session handed off to another run";
+    const FAILED_LAUNCH_GRANT_REASON = "cold launch failed before attach";
 
     const lastMarkRowOf = (ref: SessionRef) =>
       api.journal?.()?.find({ type: SessionMarked.name, field: "session", equals: ref }).at(-1);
@@ -1775,24 +1963,32 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     const sessionGrantClosed = (mark: string): boolean => sessionGrantCloseRows(mark).length > 0;
 
     const sessionGrantClosedInternally = (mark: string): boolean =>
-      sessionGrantCloseRows(mark).some((data) => data.reason === ROTATE_GRANT_REASON || data.reason === HANDOFF_GRANT_REASON);
+      sessionGrantCloseRows(mark).some(
+        (data) => data.reason === HANDOFF_GRANT_REASON || data.reason === FAILED_LAUNCH_GRANT_REASON,
+      );
 
     const runGrantClosed = (runId: string): boolean => (api.journal?.()?.find({
       type: AccessClosed.name, field: "principal.id", equals: runId,
     }) ?? []).some((row) => AccessClosed.schema.parse(row.data).principal.kind === "run");
 
     const closeOpenSessionGrants = async (ref: SessionRef, reason: string, exceptMark?: string): Promise<void> => {
-      const journal = api.journal?.();
-      if (journal === undefined) return;
-      for (const row of journal.find({ type: SessionMarked.name, field: "session", equals: ref })) {
-        const parsed = SessionMarked.schema.safeParse(row.data);
-        if (!parsed.success) continue;
-        const mark = parsed.data.mark;
+      const marks = api.db.open
+        ? dbMarksOfSession(api.db.client, ref).map((entry) => entry.mark)
+        : (api.journal?.()?.find({ type: SessionMarked.name, field: "session", equals: ref }) ?? []).flatMap((row) => {
+            const parsed = SessionMarked.schema.safeParse(row.data);
+            return parsed.success ? [parsed.data.mark] : [];
+          });
+      for (const mark of new Set(marks)) {
         if (mark === exceptMark || sessionGrantClosed(mark)) continue;
         await api.call(actionName("access.grant.close"), {
           principal: principalOf("session", mark),
           reason,
         }).catch(() => undefined);
+      }
+      if (api.db.open) {
+        api.db.transaction((tx) => {
+          dbDeactivateMarks(tx.client, ref, exceptMark);
+        });
       }
     };
 
@@ -1833,27 +2029,12 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       await api.emit(SessionCompacted, { session: ref, summary });
     });
 
-    /** The latest `session.started` of a session, from the journal. */
-    const startedOf = (ref: SessionRef): z.output<typeof SessionStarted.schema> | undefined =>
-      api.journal?.()
-        ?.find({ type: SessionStarted.name, field: "session", equals: ref })
-        .flatMap((stored) => {
-          const parsed = SessionStarted.schema.safeParse(stored.data);
-          return parsed.success ? [parsed.data] : [];
-        })
-        .at(-1);
+    /** The persisted metadata of a session from the indexed `sessions` table. */
+    const startedOf = (ref: SessionRef) =>
+      api.db.open ? dbGetSession(api.db.client, ref, bootedAt) : undefined;
 
-    const checkActiveControl = (ref: SessionRef, caller: Caller, recoveryDelivery = false): void => {
+    const checkActiveControl = (ref: SessionRef, caller: Caller): void => {
       authorizeControl(ref, caller);
-      if (recovering.has(ref) && !recoveryDelivery) {
-        throw new SessionRefusal("recovery-in-progress", "recovery is changing the session's authority");
-      }
-      if (startedOf(ref)?.recovered !== undefined) {
-        const mark = lastLaunchOf(ref)?.mark;
-        if (ended(ref) || mark === undefined || sessionGrantClosed(mark)) {
-          throw new SessionRefusal("ended-session", "the session no longer has a live grant");
-        }
-      }
     };
 
     /**
@@ -1999,7 +2180,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
      * The start whose prompt was an input under an operation, from the journal: the digest of the input, and what
      * the start answered. A send under the operation is an input too, with another digest.
      */
-    const startUnder = (operation: string): { digest: string; answer?: z.output<typeof sessionStart.output> } | undefined => {
+    const startUnder = (operation: string, requestedContext?: ContextMode): { digest: string; answer?: z.output<typeof sessionStart.output> } | undefined => {
       const journal = api.journal?.();
       if (journal === undefined) return undefined;
       const sent = journal
@@ -2010,20 +2191,19 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         })
         .at(0);
       if (sent === undefined) return undefined;
-      const issued = sessionIdsOf(journal).find((entry) => entry.ref === sent.session);
+      const started = startedOf(sent.session);
       const settled = inputOf(sent.session, operation);
       const outcome = settled?.outcome;
       // An input under the operation that is not the prompt of a start niwa made answers nothing but its conflict.
-      if (issued === undefined) return { digest: sent.digest };
-      const started = startedOf(sent.session);
-      const cwd = started?.cwd;
-      const mode = started?.mode;
+      if (started === undefined) return { digest: sent.digest };
+      const cwd = started.cwd;
+      const mode = started.mode;
       const mark = lastLaunchOf(sent.session)?.mark;
       const manifestRow = mark === undefined ? undefined : journal.find({ type: SessionBoxManifest.name, field: "mark", equals: mark }).at(-1);
       const manifestParsed = manifestRow === undefined ? undefined : SessionBoxManifest.schema.safeParse(manifestRow.data);
-      const sandboxName = started?.box === false
+      const sandboxName = started.box === false
         ? "unboxed"
-        : started?.box === "harness"
+        : started.box === "harness"
           ? "harness"
           : manifestParsed?.success
             ? manifestParsed.data.sandbox
@@ -2038,7 +2218,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       return {
         digest: sent.digest,
         answer: {
-          session: issued.id,
+          session: started.id,
           ref: sent.session,
           ...(outcome?.status === "accepted" ? { receipt: outcome.receipt } : {}),
           ...(settled?.track !== undefined && outcome?.status === "accepted" ? {
@@ -2052,6 +2232,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           operation,
           ...(cwd === undefined ? {} : { cwd }),
           ...(mode === undefined ? {} : { mode }),
+          ...(requestedContext === undefined ? {} : { context: started.context ?? requestedContext }),
           sandbox: sandboxName,
           ...(environmentRevision === undefined ? {} : { environmentRevision }),
         },
@@ -2086,17 +2267,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       };
     };
 
-    /** The number of the last turn the journal holds for a session. */
+    /** The number of the last turn persisted for a session in `sessions`. */
     const lastTurnOf = (ref: SessionRef): number =>
-      Math.max(
-        0,
-        ...(api.journal?.()?.find({ type: SessionTurnStarted.name, field: "session", equals: ref }) ?? []).flatMap((stored) => {
-          const parsed = SessionTurnStarted.schema.safeParse(stored.data);
-          return parsed.success ? [parsed.data.turn] : [];
-        }),
-      );
+      api.db.open ? (dbGetSession(api.db.client, ref, bootedAt)?.lastTurn ?? 0) : 0;
 
-    /** The turn counting of a session, started from the journal the first time it is needed. */
+    /** The turn counting of a session, started from the DB row the first time it is needed. */
     const countOf = (ref: SessionRef): { last: number; offset: number } => {
       const known = turnCounts.get(ref);
       if (known !== undefined) return known;
@@ -2128,32 +2303,23 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         recorded = count.last + 1;
       }
       // A provider can start a steer as a new turn ahead of already numbered queue entries.
-      if (recorded <= count.offset || (recorded <= count.last &&
-        api.journal?.()?.find({ type: SessionTurnStarted.name, field: "session", equals: ref })
-          .some((stored) => SessionTurnStarted.schema.safeParse(stored.data).data?.turn === recorded))) return undefined;
+      if (recorded <= count.offset || (recorded <= count.last && api.db.open && dbHasTurn(api.db.client, ref, recorded))) {
+        return undefined;
+      }
       count.last = Math.max(count.last, recorded);
       return recorded;
     };
 
-    /** The model the harness last named for a session, from the journal: `undefined` until it names one. */
+    /** The model the harness last named for a session: `undefined` until it names one. */
     const modelOf = (ref: SessionRef): ModelName | undefined =>
-      api.journal?.()
-        ?.find({ type: SessionModel.name, field: "session", equals: ref })
-        .flatMap((stored) => {
-          const parsed = SessionModel.schema.safeParse(stored.data);
-          return parsed.success ? [parsed.data.model] : [];
-        })
-        .at(-1);
+      api.db.open ? dbGetSession(api.db.client, ref, bootedAt)?.model : undefined;
 
     /** The box a session was last launched in: its mark and what its manifest says of the box. */
     const boxOfSession = (ref: SessionRef): { mark: string; view: BoxView } | undefined => {
       try {
         const journal = api.journal?.();
         if (journal === undefined) return undefined;
-        const mark = journal.find({ type: SessionMarked.name, field: "session", equals: ref }).flatMap((stored) => {
-          const parsed = SessionMarked.schema.safeParse(stored.data);
-          return parsed.success ? [parsed.data.mark] : [];
-        }).at(-1);
+        const mark = startedOf(ref)?.grantMark ?? (api.db.open ? dbMarksOfSession(api.db.client, ref)[0]?.mark : undefined);
         if (mark === undefined) return undefined;
         const view = journal.find({ type: SessionBoxManifest.name, field: "mark", equals: mark }).flatMap((stored) => {
           const parsed = SessionBoxManifest.schema.safeParse(stored.data);
@@ -2166,20 +2332,14 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     };
 
     /**
-     * What a session was last launched with, from the journal: the request its grant answered
-     * and the cwd its box was made for (the box's own, else the one it started in). Nothing is recorded for a session niwa did not launch.
-     *
-     * The grant is the record of the last mark the session was given. The rules the module adds
-     * to every session are left out of the request, as they are added again.
+     * What a session was last launched with: the request its grant answered and the cwd its box
+     * was made for (the box's own, else the one it started in). Nothing is recorded for a session niwa did not launch.
      */
     const lastLaunchOf = (ref: SessionRef): { request: VisibleActionsInput; cwd: string | undefined; rules: Grant; mark: string; parent?: Caller } | undefined => {
       const journal = api.journal?.();
       if (journal === undefined) return undefined;
-      const marks = journal.find({ type: SessionMarked.name, field: "session", equals: ref });
-      const mark = marks.flatMap((stored) => {
-        const parsed = SessionMarked.schema.safeParse(stored.data);
-        return parsed.success ? [parsed.data.mark] : [];
-      }).at(-1);
+      const started = startedOf(ref);
+      const mark = started?.grantMark ?? (api.db.open ? dbMarksOfSession(api.db.client, ref)[0]?.mark : undefined);
       if (mark === undefined) return undefined;
       const granted = journal
         .find({ type: AccessGranted.name, field: "principal.id", equals: mark })
@@ -2202,19 +2362,24 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         })
         .at(-1);
       // The directory as the session was started in it, as its harness knows it; the box's own when there is none.
-      const started = startedOf(ref)?.cwd;
-      return { request: { actions, disabledTools: startedOf(ref)?.disabledTools }, rules: grant(granted.rules), mark,
-        ...(granted.parent === undefined ? {} : { parent: callerOf(granted.parent.principal) }), cwd: started === undefined ? boxed : String(started) };
+      const startedCwd = started?.cwd;
+      return {
+        request: { actions, disabledTools: started?.disabledTools },
+        rules: grant(granted.rules),
+        mark,
+        ...(granted.parent === undefined ? {} : { parent: callerOf(granted.parent.principal) }),
+        cwd: startedCwd === undefined ? boxed : String(startedCwd),
+      };
     };
 
     /**
      * A session whose active grant was closed externally is stopped: the turn it runs is interrupted
-     * through the action that does it, and its end is written. Internal grant closures for mark
-     * rotation or run handoff only detach the old attachment and leave the conversation alive.
+     * through the action that does it, and its end is written. Internal grant closures for run
+     * handoff or failed cold launch leave the conversation alive.
      */
     api.on(AccessClosed, { id: "session-grant-closed", concurrency: Number.POSITIVE_INFINITY }, async (data, step) => {
       if (data.principal.kind !== "session") return;
-      if (data.reason === ROTATE_GRANT_REASON || data.reason === HANDOFF_GRANT_REASON) return;
+      if (data.reason === HANDOFF_GRANT_REASON || data.reason === FAILED_LAUNCH_GRANT_REASON) return;
       const session = sessionOfMark(data.principal.id);
       if (session === undefined) return;
       // A harness that cannot interrupt, or a session with no turn, is not a reason to keep it.
@@ -2233,7 +2398,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         run: async (input, ctx) => {
           // The prompt is an input under an operation: a retry with it answers the session it made.
           const operation = input.operation ?? ctx.operationId;
-          if (operation.startsWith("session-retry:") || operation.startsWith("session-recovery:")) {
+          if (operation.startsWith("session-retry:")) {
             throw new SessionRefusal("operation-conflict", "this operation prefix is reserved for sessions");
           }
           const digest = createHash("sha256").update(stableJson([ctx.caller.kind === "client" ? ctx.caller.principal ?? ctx.caller.id : ctx.caller.kind, input])).digest("hex");
@@ -2244,7 +2409,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             if (running.digest !== digest) throw conflict();
             return await running.answer;
           }
-          const before = startUnder(operation);
+          const before = startUnder(operation, input.context);
           if (before !== undefined) {
             if (before.digest !== digest || before.answer === undefined) throw conflict();
             return before.answer;
@@ -2258,23 +2423,52 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               throw new InputPossiblySent(instanceOf(bindings, input.harness).id, "start", "a start under this operation was cut off after it asked the harness for a session");
             }
             const ref = reserved.named;
-            await ctx.emit(SessionStarted, {
-              session: ref,
-              id: sessionIds.issue(ctx.operationId),
-              cwd: reserved.cwd,
-              run: reserved.run,
-              parentSession: reserved.parentSession,
-              ...(reserved.retry === undefined ? {} : { retry: reserved.retry }),
-              boxAccess: reserved.boxAccess,
-              disabledTools: reserved.disabledTools,
-              effort: input.effort,
-              mode: input.mode,
-              tools: reserved.tools,
-              ...(input.box === undefined ? {} : { box: input.box }),
-              ...(input.stuckAfter === undefined ? {} : { stuckAfter: input.stuckAfter }),
+            const issued = sessionIds.issue(ctx.operationId);
+            const effectiveContext: ContextMode = reserved.context ?? input.context ?? DEFAULT_CONTEXT_MODE;
+            ctx.db.transaction((tx) => {
+              const startedRec = markSynced(
+                tx.emit(SessionStarted, {
+                  session: ref,
+                  id: issued,
+                  cwd: reserved.cwd,
+                  run: reserved.run,
+                  parentSession: reserved.parentSession,
+                  ...(reserved.retry === undefined ? {} : { retry: reserved.retry }),
+                  boxAccess: reserved.boxAccess,
+                  disabledTools: reserved.disabledTools,
+                  effort: input.effort,
+                  mode: input.mode,
+                  context: effectiveContext,
+                  tools: reserved.tools,
+                  ...(input.box === undefined ? {} : { box: input.box }),
+                  ...(input.stuckAfter === undefined ? {} : { stuckAfter: input.stuckAfter }),
+                }),
+              );
+              dbInsertSession(tx.client, {
+                ref,
+                id: issued,
+                seed: ctx.operationId,
+                ...(reserved.run === undefined ? {} : { run: reserved.run }),
+                ...(reserved.parentSession === undefined ? {} : { parentSession: reserved.parentSession }),
+                ...(reserved.cwd === undefined ? {} : { cwd: reserved.cwd }),
+                ...(input.effort === undefined ? {} : { effort: input.effort }),
+                ...(input.mode === undefined ? {} : { mode: input.mode }),
+                context: effectiveContext,
+                ...(reserved.tools === undefined ? {} : { tools: reserved.tools }),
+                ...(input.box === undefined ? {} : { box: input.box }),
+                ...(reserved.boxAccess === undefined ? {} : { boxAccess: reserved.boxAccess }),
+                ...(reserved.disabledTools === undefined ? {} : { disabledTools: reserved.disabledTools }),
+                ...(reserved.retry === undefined ? {} : { retry: reserved.retry }),
+                ...(input.stuckAfter === undefined ? {} : { stuckAfter: input.stuckAfter }),
+                ...(reserved.mark === undefined ? {} : { grantMark: reserved.mark }),
+                startedAt: startedRec.at,
+              });
+              if (reserved.mark !== undefined) {
+                const markedRec = markSynced(tx.emit(SessionMarked, { session: ref, mark: reserved.mark }));
+                dbRecordMark(tx.client, ref, reserved.mark, markedRec.at);
+              }
             });
             if (reserved.mark !== undefined) {
-              await ctx.emit(SessionMarked, { session: ref, mark: reserved.mark });
               const row = api.journal?.()?.find({ type: SessionEnvironmentPrepared.name, field: "mark", equals: reserved.mark }).at(-1);
               if (row !== undefined) {
                 await launchEnvironment.ready(ctx, ref, SessionEnvironmentPrepared.schema.parse(row.data));
@@ -2283,7 +2477,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             await ctx.emit(SessionInputSending, { session: ref, operation, digest });
             const reason = "the start was cut off after its harness named the session, while its prompt was going";
             await ctx.emit(SessionInputSettled, { session: ref, operation, outcome: { status: "possibly-sent", reason } });
-            const answer = startUnder(operation)?.answer;
+            const answer = startUnder(operation, input.context)?.answer;
             if (answer === undefined) throw new Error(`the start under operation "${operation}" was written and cannot be read back`);
             return answer;
           }
@@ -2467,10 +2661,12 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         }
         const boxed = launch.boxed;
         const boxAccess = boxed === undefined ? undefined : { only: boxed.plan.request.items.map(({ item }) => item) };
-        const context = {
+        const effectiveContext: ContextMode = input.context ?? DEFAULT_CONTEXT_MODE;
+        const launchMeta = {
           run, parentSession, ...(retry === undefined ? {} : { retry }),
           disabledTools: [...visible.disabledTools], boxAccess,
           tools: run === undefined && parent === undefined ? input.tools : tools,
+          context: effectiveContext,
         };
         // A harness at its ceiling takes the start once one of its turns ends.
         const slot = await caps.admit(instance.id);
@@ -2493,7 +2689,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           if (boxed !== undefined) rmSync(boxed.temp, { recursive: true, force: true });
           throw error;
         }
-        await ctx.emit(SessionStartReserved, { operation, digest, mark, ...context, ...(cwd === undefined ? {} : { cwd }) }).catch((error: unknown) => {
+        await ctx.emit(SessionStartReserved, { operation, digest, mark, ...launchMeta, ...(cwd === undefined ? {} : { cwd }) }).catch((error: unknown) => {
           slot.release();
           throw error;
         });
@@ -2505,6 +2701,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             model: input.model,
             effort: effectiveEffort,
             mode: input.mode,
+            context: effectiveContext,
             cwd,
             ...(Object.keys(blocks).length === 0 ? {} : { blocks }),
             visible,
@@ -2551,18 +2748,44 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         const issued = sessionIds.issue(ctx.operationId);
         const effectiveMode = mode ?? input.mode;
         const environmentRevision = contextPlan?.revision;
-        await ctx.emit(SessionStarted, {
-          session: ref,
-          id: issued,
-          ...context,
-          cwd,
-          effort: effectiveEffort,
-          mode: effectiveMode,
-          options: Object.keys(blocks).length === 0 ? undefined : blocks,
-          ...(recordedBox === undefined ? {} : { box: recordedBox }),
-          ...(input.stuckAfter === undefined ? {} : { stuckAfter: input.stuckAfter }),
+        const blockOptions = Object.keys(blocks).length === 0 ? undefined : blocks;
+        ctx.db.transaction((tx) => {
+          const startedRec = markSynced(
+            tx.emit(SessionStarted, {
+              session: ref,
+              id: issued,
+              ...launchMeta,
+              cwd,
+              effort: effectiveEffort,
+              mode: effectiveMode,
+              options: blockOptions,
+              ...(recordedBox === undefined ? {} : { box: recordedBox }),
+              ...(input.stuckAfter === undefined ? {} : { stuckAfter: input.stuckAfter }),
+            }),
+          );
+          dbInsertSession(tx.client, {
+            ref,
+            id: issued,
+            seed: ctx.operationId,
+            ...(launchMeta.run === undefined ? {} : { run: launchMeta.run }),
+            ...(launchMeta.parentSession === undefined ? {} : { parentSession: launchMeta.parentSession }),
+            ...(cwd === undefined ? {} : { cwd }),
+            ...(effectiveEffort === undefined ? {} : { effort: effectiveEffort }),
+            ...(effectiveMode === undefined ? {} : { mode: effectiveMode }),
+            context: effectiveContext,
+            ...(blockOptions === undefined ? {} : { options: blockOptions }),
+            ...(launchMeta.tools === undefined ? {} : { tools: launchMeta.tools }),
+            ...(recordedBox === undefined ? {} : { box: recordedBox }),
+            ...(launchMeta.boxAccess === undefined ? {} : { boxAccess: launchMeta.boxAccess }),
+            disabledTools: launchMeta.disabledTools,
+            ...(launchMeta.retry === undefined ? {} : { retry: launchMeta.retry }),
+            ...(input.stuckAfter === undefined ? {} : { stuckAfter: input.stuckAfter }),
+            grantMark: mark,
+            startedAt: startedRec.at,
+          });
+          const markedRec = markSynced(tx.emit(SessionMarked, { session: ref, mark }));
+          dbRecordMark(tx.client, ref, mark, markedRec.at);
         });
-        await ctx.emit(SessionMarked, { session: ref, mark });
         await launchEnvironment.ready(ctx, ref, contextPlan);
         // The session has a name only now, so the input of its prompt is written once the harness took it; a start
         // without a prompt is written too, so a retry of it finds the session it made. A prompt the harness took
@@ -2572,6 +2795,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           ...(cwd === undefined ? {} : { cwd }),
           ...(effectiveEffort === undefined ? {} : { effort: effectiveEffort }),
           ...(effectiveMode === undefined ? {} : { mode: effectiveMode }),
+          ...(input.context === undefined ? {} : { context: effectiveContext }),
           sandbox: sandboxName,
           ...(environmentRevision === undefined ? {} : { environmentRevision }),
         };
@@ -2743,12 +2967,12 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       prompt?: Prompt;
       rawPrompt?: Prompt;
       effort?: string;
+      context?: ContextMode;
       visible?: VisibleActionsInput;
       check?: () => void;
-      recoveryDelivery?: boolean;
       admitSlot?: boolean;
     }): Promise<z.output<typeof sessionResume.output>> => {
-      const { ref, id, control, caller, ctx, prompt, rawPrompt, effort: requestedEffort, visible: explicitVisible, check, recoveryDelivery = false, admitSlot = false } = params;
+      const { ref, id, control, caller, ctx, prompt, rawPrompt, effort: requestedEffort, context: requestedContext, visible: explicitVisible, check, admitSlot = false } = params;
       if (ended(ref)) {
         throw new SessionRefusal("ended-session", "the session has ended");
       }
@@ -2765,7 +2989,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       try {
         slot = admitSlot && prompt !== undefined ? await caps.admit(id.harness, ref) : undefined;
         check?.();
-        checkActiveControl(ref, caller, recoveryDelivery);
+        checkActiveControl(ref, caller);
         if (ended(ref)) {
           throw new SessionRefusal("ended-session", "the session has ended");
         }
@@ -2781,9 +3005,6 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         const priorState = await control.state(id);
         const markClosed = restored !== undefined && sessionGrantClosed(restored.mark);
         const gone = priorState === "unknown" || markClosed;
-        if (owned?.recovered !== undefined && gone && prompt !== undefined) {
-          throw new SessionRefusal("recovery-needs-attach", "attach the recovered session without a prompt before sending");
-        }
         if (gone && (options.environmentContext !== undefined || launchEnvironment.current(ref) !== undefined)) {
           if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "another cold launch is preparing its context");
           launchingContext.add(ref);
@@ -2802,9 +3023,10 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         let launch = launches ? await launchFor(rules, startedIn, id.harness, request, issuer, inheritedBox, owned?.mode, visible.actions) : undefined;
         resumeSandbox = launch === undefined ? undefined : launchSandboxName(launch);
         const tools = launch === undefined ? undefined : toolsOfSession(owned?.tools, launch.tools);
-        // Cold launches always mint a fresh mark and close any older open session grants
-        // so at most one open session:<mark> grant exists per conversation.
-        const mark = gone || restored === undefined ? randomUUID() : restored.mark;
+        // Bind one stable session:<mark> grant per logical session for its lifetime until logical
+        // session.end (or an explicit run handoff that closed the previous run's grant).
+        const reuseMark = restored !== undefined && !markClosed;
+        const mark = reuseMark ? restored.mark : randomUUID();
         const realPrompt = prompt !== undefined && hasTurn(prompt);
         // Let host signal handlers veto resume before mutating turn counters, preparing environment artifacts, or launching the harness.
         try {
@@ -2856,29 +3078,34 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         }) : undefined;
         launch = withPreparedBox(launch, contextPlan);
         check?.();
-        checkActiveControl(ref, caller, recoveryDelivery);
-        if (gone) {
-          await closeOpenSessionGrants(ref, ROTATE_GRANT_REASON);
-        }
+        checkActiveControl(ref, caller);
         const token = tokenFor(mark, rules, issuer);
-        if (gone || restored === undefined) issuedFreshMark = mark;
+        if (!reuseMark) issuedFreshMark = mark;
         const servers = launches ? serversOf(visible.actions, mark, token) : undefined;
-        // The session is named already: the pairing is written before the harness takes it
-        // on, so the server it is given finds the session from its first list of tools.
-        await ctx.emit(SessionMarked, { session: ref, mark });
+        // Record newly minted mark before the harness takes it on so its MCP server finds the session.
+        if (!reuseMark) {
+          ctx.db.transaction((tx) => {
+            const markedRec = markSynced(tx.emit(SessionMarked, { session: ref, mark }));
+            dbRecordMark(tx.client, ref, mark, markedRec.at);
+          });
+        }
         const started = startedOf(ref);
         const mode = started?.mode;
         const effort = requestedEffort ?? started?.effort;
+        const effectiveContext: ContextMode | undefined =
+          requestedContext ?? (started !== undefined ? (started.context ?? DEFAULT_CONTEXT_MODE) : undefined);
+        const passContext = requestedContext !== undefined || (gone && effectiveContext !== undefined);
         resumeMode = mode;
         const model = modelOf(ref);
         const resumeWith = (text?: string) => recording(mark, id.harness, launch, ctx, () => {
           check?.();
-          checkActiveControl(ref, caller, recoveryDelivery);
+          checkActiveControl(ref, caller);
           const resumeOpts = {
             ...(contextPlan === undefined ? {} : { systemAppend: contextPlan.systemAppend }),
             ...(mode === undefined ? {} : { mode }),
             ...(effort === undefined ? {} : { effort }),
             ...(model === undefined ? {} : { model }),
+            ...(passContext && effectiveContext !== undefined ? { context: effectiveContext } : {}),
             ...blocksOfSession(started),
             ...(prompt === undefined ? {} : { prompt: withTurnContext(prompt, text) }),
             ...(launches && startedIn !== undefined ? { cwd: startedIn } : {}),
@@ -2889,11 +3116,6 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             ...launchOptions(launch, mark),
             ...(tools === undefined ? {} : { tools }),
           };
-          // Recovery never makes a new process writable without checking native idle state.
-          if (recoveryDelivery || (owned?.recovered !== undefined && gone)) {
-            if (control.attachIdle === undefined) throw new SessionRefusal("cold-attach-unsupported", "the installation cannot confirm idle attachment");
-            return control.attachIdle(id, resumeOpts);
-          }
           return control.resume(id, resumeOpts);
         });
         const trackedTurnNumber = realPrompt && (gone || priorState === "idle")
@@ -2922,6 +3144,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             await launchEnvironment.first(ctx, contextPlan, ctx.operationId, realPrompt, resumeWith);
           } else {
             await launchEnvironment.input(ctx, ref, ctx.operationId, realPrompt, resumeWith);
+          }
+          if (gone && requestedContext !== undefined && started !== undefined && requestedContext !== started.context) {
+            ctx.db.transaction((tx) => {
+              dbUpdateContext(tx.client, ref, requestedContext);
+            });
           }
           if (trackedTurnNumber !== undefined && operation !== undefined) {
             const digest = createHash("sha256").update(stableJson([ref, rawPrompt])).digest("hex");
@@ -2962,6 +3189,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           ...(startedIn === undefined ? {} : { cwd: startedIn }),
           ...(effort === undefined ? {} : { effort }),
           ...(mode === undefined ? {} : { mode }),
+          ...(effectiveContext === undefined ? {} : { context: effectiveContext }),
           coldLaunch: gone,
           ...(operation === undefined ? {} : { operation }),
           ...(receipt === undefined ? {} : { receipt }),
@@ -2972,7 +3200,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         if (issuedFreshMark !== undefined && !sessionGrantClosed(issuedFreshMark)) {
           await api.call(actionName("access.grant.close"), {
             principal: principalOf("session", issuedFreshMark),
-            reason: ROTATE_GRANT_REASON,
+            reason: FAILED_LAUNCH_GRANT_REASON,
           }).catch(() => undefined);
         }
         let hints: DenialHint[] | undefined;
@@ -3016,7 +3244,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       ref: SessionRef,
       caller: Caller,
       ctx: ActionContext,
-      opts?: { check?: () => void; recoveryDelivery?: boolean },
+      opts?: { check?: () => void; context?: ContextMode },
     ): Promise<void> => {
       if (ended(ref)) {
         throw new SessionRefusal("ended-session", "the session has ended");
@@ -3030,7 +3258,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           throw new SessionRefusal("ended-session", "the session has ended");
         }
         opts?.check?.();
-        checkActiveControl(ref, caller, opts?.recoveryDelivery);
+        checkActiveControl(ref, caller);
         const priorState = await control.state(id);
         const restored = lastLaunchOf(ref);
         const markClosed = restored !== undefined && sessionGrantClosed(restored.mark);
@@ -3043,13 +3271,13 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           control,
           caller,
           ctx,
+          context: opts?.context,
           check: opts?.check,
-          recoveryDelivery: opts?.recoveryDelivery,
         });
       });
     };
 
-    const resumeAction = (check?: () => void, recoveryDelivery = false) => action(sessionResume, {
+    const resumeAction = (check?: () => void) => action(sessionResume, {
       // A resume that was cut off may have happened, so it is not made again.
       recovery: "do-not-repeat",
       effect: "write",
@@ -3067,7 +3295,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           rawPrompt === undefined || resolvedResumeAttachments === undefined
             ? rawPrompt
             : { ...rawPrompt, attachments: resolvedResumeAttachments };
-        checkActiveControl(ref, ctx.caller, recoveryDelivery);
+        checkActiveControl(ref, ctx.caller);
         return await withSessionLock(ref, () =>
           attachLocked({
             ref,
@@ -3078,9 +3306,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             prompt,
             rawPrompt,
             effort: input.effort,
+            context: input.context,
             visible: input.visible,
             check,
-            recoveryDelivery,
             admitSlot: true,
           }),
         );
@@ -3091,7 +3319,6 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     const send = async (
       input: z.output<typeof sessionSend.input>, ctx: ActionContext,
       retrying?: { track: TrackedSend; check(): void },
-      recoveryDelivery = false,
     ): Promise<SendOutput> => {
       const { ref, id, control } = controlOf(input.session, "send", ctx.caller);
       requireAttachments(id.harness, "send", instanceOf(bindings, id.harness).sides.control?.attachments, input.attachments);
@@ -3101,8 +3328,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       if (retrying === undefined && retry !== undefined && (api.offers(SESSION_RETRY).length !== 1 || input.into !== undefined)) {
         throw new SessionRefusal("retry-unavailable", "retry requires one installed retry provider and a new tracked turn");
       }
-      if ((retrying === undefined && input.operation?.startsWith("session-retry:")) ||
-          (!recoveryDelivery && input.operation?.startsWith("session-recovery:"))) {
+      if (retrying === undefined && input.operation?.startsWith("session-retry:")) {
         throw new SessionRefusal("operation-conflict", "this operation prefix is reserved for sessions");
       }
       const track: TrackedSend | undefined = retrying?.track ?? (retry !== undefined || input.schema !== undefined || input.track ? {
@@ -3124,7 +3350,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         try {
           if (retrying !== undefined) await waitForInterrupt(ref);
           retrying?.check();
-          checkActiveControl(ref, ctx.caller, recoveryDelivery);
+          checkActiveControl(ref, ctx.caller);
           if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
           const hasAttachments = resolvedAttachments !== undefined && resolvedAttachments.length > 0;
           const sendOptions: SendOptions | undefined =
@@ -3137,7 +3363,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           const receipt = await launchEnvironment.input(ctx, ref, operation ?? ctx.operationId,
             input.message.trim() !== "" || hasAttachments, text => {
               retrying?.check();
-              checkActiveControl(ref, ctx.caller, recoveryDelivery);
+              checkActiveControl(ref, ctx.caller);
               if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
               return control.send(id, text === undefined ? message : `${text}
 
@@ -3152,8 +3378,8 @@ ${message}`,
         }
       };
       if (operation === undefined) {
-        checkActiveControl(ref, ctx.caller, recoveryDelivery);
-        await ensureAttached(ref, ctx.caller, ctx, { check: retrying?.check, recoveryDelivery });
+        checkActiveControl(ref, ctx.caller);
+        await ensureAttached(ref, ctx.caller, ctx, { check: retrying?.check });
         return answerOf(await deliver(await caps.admit(id.harness, ref)));
       }
 
@@ -3183,14 +3409,14 @@ ${message}`,
       const run = async (): Promise<SendOutput> => {
         if (retrying !== undefined) await waitForInterrupt(ref);
         retrying?.check();
-        checkActiveControl(ref, ctx.caller, recoveryDelivery);
-        await ensureAttached(ref, ctx.caller, ctx, { check: retrying?.check, recoveryDelivery });
+        checkActiveControl(ref, ctx.caller);
+        await ensureAttached(ref, ctx.caller, ctx, { check: retrying?.check });
         // Wait for capacity before writing an intent that would otherwise mean possibly sent.
         const slot = await caps.admit(id.harness, ref);
         try {
           if (retrying !== undefined) await waitForInterrupt(ref);
           retrying?.check();
-          checkActiveControl(ref, ctx.caller, recoveryDelivery);
+          checkActiveControl(ref, ctx.caller);
           await ctx.emit(SessionInputSending, { session: ref, operation, digest });
         } catch (error) {
           slot.release();
@@ -3259,7 +3485,7 @@ ${message}`,
         };
         const ownerRun = ownerRunOf(ref);
         const closed = () => {
-          if (ending.has(ref) || ended(ref) || startedOf(ref)?.recovered !== undefined) return true;
+          if (ending.has(ref) || ended(ref)) return true;
           if (ownerRun !== undefined) return runGrantClosed(ownerRun);
           const currentMark = lastLaunchOf(ref)?.mark;
           return currentMark !== undefined && sessionGrantClosed(currentMark) && !sessionGrantClosedInternally(currentMark);
@@ -3451,172 +3677,6 @@ ${message}`,
       run: sendTracked,
     }));
 
-    const recoveryOwner = (caller: Caller): void => {
-      if (caller.kind !== "host" && (caller.kind !== "client" || caller.principal?.kind !== "owner")) {
-        throw new DeniedError("only the owner can recover an independent session");
-      }
-    };
-    const recoverySnapshot = (ref: SessionRef) => {
-      const journal = api.journal?.();
-      if (journal === undefined) throw new SessionRefusal("journal-unavailable", "session recovery requires its journal");
-      return recoveryFacts(journal, ref);
-    };
-    const attachControl = (ref: SessionRef) => {
-      const binding = bindings.find(({ instance }) => instance.id === sessionOf(ref).harness);
-      if (!binding?.instance.sides.control?.resume || !binding.instance.sides.control.send ||
-          binding.control?.attachIdle === undefined || binding.control.close === undefined) return undefined;
-      return binding.control;
-    };
-    const processOwned = (ref: SessionRef): boolean =>
-      closing.has(ref) || followed.has(ref) || resuming.has(ref) || interruptsRunning.has(ref) || pendingTracked.has(ref);
-
-    api.action(action(sessionRecoveryInspect, {
-      recovery: "repeat", effect: "read", world: "niwa",
-      run: async (input, ctx) => {
-        recoveryOwner(ctx.caller);
-        const ref = refOf(input.session);
-        const { diagnosis } = recoverySnapshot(ref);
-        const control = attachControl(ref);
-        if (control === undefined) diagnosis.blockers.push("cold-attach-unsupported");
-        if (recovering.has(ref) || processOwned(ref) || (control !== undefined && await control.state(sessionOf(ref)) !== "unknown")) {
-          diagnosis.blockers.push("process-still-owned");
-        }
-        return diagnosis;
-      },
-    }));
-
-    api.action(action(sessionRecover, {
-      recovery: "repeat-with-key", effect: "write", world: "local",
-      run: async (input, ctx): Promise<z.output<typeof sessionRecover.output>> => {
-        recoveryOwner(ctx.caller);
-        const ref = refOf(input.session);
-        if (recovering.has(ref)) throw new SessionRefusal("recovery-in-progress", "another caller is recovering this session");
-        recovering.add(ref);
-        try {
-          const { session: _session, ...body } = input;
-          const digest = createHash("sha256").update(stableJson(body)).digest("hex");
-          const operation = `session-recovery:${input.operation}`;
-          const id = sessionOf(ref);
-          const { source, claim, latest, diagnosis } = recoverySnapshot(ref);
-          const attached = latest !== undefined && SessionStarted.schema.parse(latest.data).recovered?.operation === operation;
-          if (claim !== undefined && (claim.operation !== operation || claim.digest !== digest)) {
-            throw new SessionRefusal("operation-conflict", "a different recovery already claimed this session");
-          }
-          if (claim !== undefined && !attached) {
-            return { ref, status: "attachment-uncertain", reason: "a previous attachment was reserved without a committed handoff" };
-          }
-          const prior = inputOf(ref, operation);
-          if (prior?.outcome?.status === "accepted") {
-            const { receipt } = prior.outcome;
-            return { ref, status: "accepted", receipt, handle: { session: ref, operation, turn: receipt.turn } };
-          }
-          if (prior !== undefined && prior.outcome?.status !== "unsent") {
-            return { ref, status: "possibly-sent", reason: prior.outcome?.reason ?? "the recovery message has no recorded receipt" };
-          }
-          const control = attachControl(ref);
-          const attach = control?.attachIdle?.bind(control);
-          if (control === undefined || attach === undefined) {
-            throw new SessionRefusal("cold-attach-unsupported", "the installation cannot confirm that the same native session is idle");
-          }
-          if (!attached) {
-            const attachResult = await withSessionLock(ref, async (): Promise<z.output<typeof sessionRecover.output> | undefined> => {
-              if (diagnosis.version !== input.version) throw new SessionRefusal("stale-recovery", "the session changed since recovery-inspect");
-              if (diagnosis.blockers.length > 0 || diagnosis.run === undefined || source === undefined || source.cwd === undefined) {
-                throw new SessionRefusal("recovery-blocked", diagnosis.blockers.join(", "));
-              }
-              if (processOwned(ref) || await control.state(id) !== "unknown") {
-                throw new SessionRefusal("process-still-owned", "the prior control process has not released this session");
-              }
-
-              const cwd = source.cwd;
-              const requested = {
-                actions: input.visible?.actions ?? [],
-                disabledTools: [...new Set([...(source.disabledTools ?? []), ...(input.visible?.disabledTools ?? [])])],
-              };
-              const visible = visibleFor(id.harness, callsOf(requested));
-              const rules = grantOfSession(ctx.caller, requested, visible);
-              let launch = await launchFor(rules, cwd, id.harness, input.box, ctx.caller, undefined, source.mode, visible.actions);
-              const mark = randomUUID();
-              const tools = toolsOfSession(source.tools, launch.tools);
-              let contextPlan: PreparedContext | undefined;
-              try {
-                contextPlan = await launchEnvironment.prepare(ctx, {
-                  mark, harness: id.harness, stage: "coldResume", control, cwd, temp: launch.boxed?.temp, request: launch.boxed?.box,
-                  model: modelOf(ref), mode: source.mode, tools, disabled: visible.disabledTools, previous: launchEnvironment.current(ref), reviewed: true,
-                });
-                launch = withPreparedBox(launch, contextPlan) ?? launch;
-                requireTools(id.harness, instanceOf(bindings, id.harness).sides.control?.tools, tools);
-                if (recoverySnapshot(ref).diagnosis.version !== input.version || processOwned(ref) || ctx.signal?.aborted) {
-                  throw new SessionRefusal("stale-recovery", "the session changed or the recovery was cancelled before attachment");
-                }
-                await ctx.emit(SessionRecoveryClaimed, {
-                  session: ref, run: diagnosis.run, version: input.version,
-                  operation, digest, evidence: input.evidence, mark,
-                });
-              } catch (error) {
-                if (launch.boxed !== undefined) rmSync(launch.boxed.temp, { recursive: true, force: true });
-                throw error;
-              }
-              let attachedHere = false;
-              try {
-                const token = tokenFor(mark, rules, ctx.caller);
-                const servers = serversOf(visible.actions, mark, token);
-                await recording(mark, id.harness, launch, ctx, () => attach(id, {
-                  cwd, visible, servers, model: modelOf(ref), mode: source.mode, tools,
-                  ...(source.effort === undefined ? {} : { effort: source.effort }),
-                  ...(contextPlan?.systemAppend === undefined ? {} : { systemAppend: contextPlan.systemAppend }),
-                  ...blocksOfSession(source),
-                  env: { [TOKEN_ENV]: token, ...launchEnv(launch) },
-                  reverse: reverse.handlerFor(rules, owner, ownToolPrefix(visible.actions)),
-                  ...launchOptions(launch, mark),
-                }));
-                attachedHere = true;
-                await ctx.emitAll([
-                  { type: SessionStarted, data: {
-                    session: ref, id: source.id, cwd, mode: source.mode, options: source.options, tools,
-                    ...(source.effort === undefined ? {} : { effort: source.effort }),
-                    box: input.box, disabledTools: [...visible.disabledTools],
-                    boxAccess: launch.boxed === undefined ? undefined : { only: launch.boxed.plan.request.items.map(({ item }) => item) },
-                    recovered: { operation, evidence: input.evidence, run: diagnosis.run },
-                  } },
-                  { type: SessionMarked, data: { session: ref, mark } },
-                  ...(contextPlan === undefined ? [] : [{ type: SessionEnvironmentReady, data: { session: ref, revision: contextPlan.revision } }] as const),
-                ]);
-              } catch (error) {
-                if (attachedHere) await control.close?.(id).catch(() => undefined);
-                await ctx.step.outcome(actionName("access.grant.close"), { principal: principalOf("session", mark), reason: "recovery attachment failed" });
-                if (launch.boxed !== undefined) rmSync(launch.boxed.temp, { recursive: true, force: true });
-                return { ref, status: "attachment-uncertain", reason: error instanceof Error ? error.message : String(error) };
-              }
-              ending.delete(ref);
-              interrupting.delete(ref);
-              restart(ref);
-              follow(control, ref, id);
-              return undefined;
-            });
-            if (attachResult !== undefined) return attachResult;
-          } else if (await control.state(id) === "unknown") {
-            // A crash after handoff and before dispatch leaves a continuation to attach again
-            // with its committed authority. An uncertain input never reaches here.
-            await ensureAttached(ref, ctx.caller, ctx, { recoveryDelivery: true });
-          }
-          if (ctx.signal?.aborted) return { ref, status: "unsent", reason: "the recovery was cancelled before sending" };
-          try {
-            const { receipt, handle } = await send({ session: ref, message: input.message, track: true, operation }, ctx, undefined, true);
-            if (handle === undefined) throw new Error("a tracked recovery message returned no handle");
-            return { ref, status: "accepted", receipt, handle };
-          } catch (error) {
-            return {
-              ref, status: effectPossibleAfter(error) ? "possibly-sent" : "unsent",
-              reason: error instanceof Error ? error.message : String(error),
-            };
-          }
-        } finally {
-          recovering.delete(ref);
-        }
-      },
-    }));
-
     api.action(action(sessionTurnWait, {
       recovery: "repeat",
       effect: "read",
@@ -3651,7 +3711,6 @@ ${message}`,
         run: async (input, ctx) => {
           // Refused before anything is attempted: niwa does not emulate an interrupt.
           const ref = refOf(input.session);
-          if (input.workflowCleanup && startedOf(ref)?.recovered !== undefined) return { interrupted: false };
           checkActiveControl(ref, ctx.caller);
           const running = interruptsRunning.get(ref);
           if (running !== undefined) return running;
@@ -3694,11 +3753,9 @@ ${message}`,
         world: "local",
         run: async (input, ctx) => {
           const ref = refOf(input.session);
-          if ((input.mark !== undefined && input.mark !== lastLaunchOf(ref)?.mark) ||
-              (input.workflowCleanup && startedOf(ref)?.recovered !== undefined)) return { ended: false };
+          if (input.mark !== undefined && input.mark !== lastLaunchOf(ref)?.mark) return { ended: false };
           if (input.mark === undefined) authorizeControl(ref, ctx.caller);
           else if (ctx.caller.kind === "client" && ctx.caller.principal?.kind !== "owner") authorizeControl(ref, ctx.caller);
-          if (recovering.has(ref)) throw new SessionRefusal("recovery-in-progress", "recovery is changing the session's authority");
           const pending = closing.get(ref);
           if (pending !== undefined) {
             await pending;
@@ -3720,7 +3777,11 @@ ${message}`,
                 }
                 await control?.close?.(id);
                 pendingAsks.failSession(ref, `session "${ref}" ended before submitting an answer`);
-                await ctx.emit(SessionEnded, { session: ref, reason: input.reason });
+                ctx.db.transaction((tx) => {
+                  const rec = markSynced(tx.emit(SessionEnded, { session: ref, reason: input.reason }));
+                  dbRecordEnded(tx.client, ref, input.reason, rec.at);
+                });
+                bumpTurnVersion(ref);
                 endedHere = true;
               } finally {
                 if (!ended(ref)) ending.delete(ref);
@@ -3755,9 +3816,6 @@ ${message}`,
           if (!allowed) {
             throw new SessionRefusal("foreign-session", "only the host, owner, or receiving run can hand off a session");
           }
-          if (recovering.has(ref)) {
-            throw new SessionRefusal("recovery-in-progress", "recovery is changing the session's authority");
-          }
           return await withSessionLock(ref, async () => {
             if (ended(ref)) {
               throw new SessionRefusal("ended-session", "an ended session cannot be handed off");
@@ -3791,8 +3849,11 @@ ${message}`,
               await control.close?.(id);
             }
             pendingAsks.failSession(ref, `session "${ref}" was handed off before submitting an answer`);
-            // Emit transfer before closing the previous run's grant so AccessClosed leaves the conversation alive.
-            await ctx.emit(SessionTransferred, { session: ref, fromRun: input.fromRun, toRun: input.toRun });
+            // Emit transfer and update owner run atomically before closing the previous run's grant.
+            ctx.db.transaction((tx) => {
+              markSynced(tx.emit(SessionTransferred, { session: ref, fromRun: input.fromRun, toRun: input.toRun }));
+              dbRecordTransferred(tx.client, ref, input.toRun);
+            });
             await closeOpenSessionGrants(ref, HANDOFF_GRANT_REASON);
             return { transferred: true };
           });
@@ -3834,7 +3895,7 @@ ${message}`,
               ? input.prompt
               : { ...input.prompt, attachments: resolvedAskAttachments };
           const schema = z.fromJSONSchema(input.schema);
-          await ensureAttached(ref, ctx.caller, ctx);
+          await ensureAttached(ref, ctx.caller, ctx, { context: input.context });
           if (supports(instance, "control", "structuredOutput")) {
             await ctx.emit(SessionAskStarted, { session: ref, operation: ctx.operationId, schema: input.schema });
             const maxRetries = ASK_RETRIES;
@@ -4081,6 +4142,13 @@ async function listFromSides(
 }
 
 export { SessionCatalog } from "./catalog.ts";
+export {
+  sessionsTable,
+  sessionTurnsTable,
+  sessionMarksTable,
+  sessionBelongingsTable,
+  SESSIONS_MIGRATIONS,
+} from "./db.ts";
 export { SessionRefusal } from "./refusal.ts";
 export { REVERSE_QUESTION, REVERSE_TYPES, ReverseIdSchema, SessionReverseAnswered, SessionReverseAsked, SessionReverseCancelled } from "./reverse.ts";
 export type { ReverseId } from "./reverse.ts";

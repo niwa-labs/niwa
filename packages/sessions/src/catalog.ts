@@ -11,7 +11,7 @@ import type { z } from "zod";
 import { Address } from "@niwa-labs/core";
 import type { StoredRecord, Timestamp } from "@niwa-labs/core";
 import { UsageAccumulator } from "@niwa-labs/harness";
-import type { McpServerStatus, UsageTotals } from "@niwa-labs/harness";
+import type { ContextMode, McpServerStatus, UsageTotals } from "@niwa-labs/harness";
 
 import { SessionRefSchema } from "./identity.ts";
 import type { NiwaSessionId, SessionRef } from "./identity.ts";
@@ -33,6 +33,8 @@ export interface SessionEntry {
   readonly model?: string;
   /** The reasoning effort chosen for the session, when set. */
   readonly effort?: string;
+  /** Ambient workspace/user context isolation mode persisted for this session. */
+  readonly context?: ContextMode;
   readonly startedAt?: number;
   /** The last sign of life, when one is known. */
   readonly lastActivityAt?: number;
@@ -70,6 +72,11 @@ export class SessionCatalog {
     return this.attachments.filter((belonging) => refs.has(belonging.session));
   }
 
+  /** Attach a belonging directly (used when hydrating the catalog from indexed Drizzle tables). */
+  addBelonging(belonging: Belonging): void {
+    this.attachments.push(belonging);
+  }
+
   /** Put a session in. What is already known is kept: an absent fact never replaces a known one. */
   remember(entry: SessionEntry): void {
     const known = this.entries.get(entry.ref);
@@ -85,6 +92,7 @@ export class SessionCatalog {
       cwd: known.cwd ?? entry.cwd,
       model: known.model ?? entry.model,
       ...(known.effort ?? entry.effort ? { effort: known.effort ?? entry.effort } : {}),
+      ...(known.context ?? entry.context ? { context: known.context ?? entry.context } : {}),
       startedAt: known.startedAt ?? entry.startedAt,
       lastActivityAt: known.lastActivityAt ?? entry.lastActivityAt,
       ...(known.usage ?? entry.usage ? { usage: known.usage ?? entry.usage } : {}),
@@ -169,6 +177,7 @@ export class SessionCatalog {
         cwd: start.cwd,
         model: models.get(ref),
         ...(start.effort === undefined ? {} : { effort: start.effort }),
+        ...(start.context === undefined ? {} : { context: start.context }),
         startedAt: start.at,
         lastActivityAt: activity.get(ref),
         ...(totals === undefined ? {} : { usage: totals }),

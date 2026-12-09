@@ -14,6 +14,7 @@ import {
   AssistantRecordSchema,
   CompactionRecordSchema,
   ContextChannelsSchema,
+  ContextModeSchema,
   DelegationGetResultSchema,
   DelegationMessageResultSchema,
   DelegationStopResultSchema,
@@ -73,6 +74,8 @@ export const SessionEntrySchema = z.object({
   model: z.string().optional(),
   /** The reasoning effort chosen for this session, when set. */
   effort: z.string().optional(),
+  /** Ambient workspace/user context isolation mode persisted for this session. */
+  context: ContextModeSchema.optional(),
   startedAt: z.number().int().nonnegative().optional(),
   lastActivityAt: z.number().int().nonnegative().optional(),
   /** Aggregated token, cache and USD spend totals across turns of this session that reported usage. */
@@ -282,6 +285,8 @@ const SessionStartFields = z.object({
   effort: z.string().min(1).optional().describe("Reasoning effort level supported by the harness kind (check harness.get capabilities)."),
   /** The working mode of the session, for its whole life; the instance's own, else `auto`, when absent. */
   mode: SessionModeSchema.optional().describe("Working mode for the session's lifetime: 'ask', 'auto', or 'full'."),
+  /** Ambient workspace/user configuration mode; defaults to `"isolated"` where supported. */
+  context: ContextModeSchema.optional().describe("Context isolation mode persisted across cold resumes: 'isolated' (default), 'project', or 'owner'."),
   cwd: z.string().min(1).optional().describe("Working directory for the session; CLI and MCP auto-fill the caller's cwd when omitted."),
   /**
    * Run the session in a new git worktree (the git module's `git.worktree.create`): `true`, or the repository,
@@ -349,6 +354,8 @@ export const sessionStart = actionRef("session.start", {
     effort: z.string().min(1).optional(),
     /** The effective working mode of the session, when known. */
     mode: SessionModeSchema.optional(),
+    /** The effective context isolation mode persisted for this session. */
+    context: ContextModeSchema.optional(),
     /** The sandbox adapter name (`nono`, `srt`, ...) or `"unboxed"`. */
     sandbox: z.string().min(1).optional(),
     /** The launch environment context revision prepared for this start, when enabled. */
@@ -363,6 +370,8 @@ export const sessionResume = actionRef("session.resume", {
     prompt: PromptInputSchema.optional().describe("Optional follow-up prompt to deliver on resume; when non-empty on an idle/cold session, returns a tracked `handle` for `session.turn-wait`."),
     /** Reasoning effort level to apply when resuming; validated against the harness kind's declared levels. */
     effort: z.string().min(1).optional().describe("Reasoning effort level supported by the harness kind (check harness.get capabilities)."),
+    /** Optional context isolation mode override for cold resume (defaults to the session's persisted context mode). */
+    context: ContextModeSchema.optional().describe("Context isolation mode on cold resume: 'isolated', 'project', or 'owner' (defaults to persisted session mode)."),
     /** Which niwa actions the session sees, and which harness tools are off. */
     visible: VisibleActionsInputSchema.optional().describe("Optional Niwa MCP actions and disabled harness tools (cannot widen a managed session's original grant)."),
   }),
@@ -378,6 +387,8 @@ export const sessionResume = actionRef("session.resume", {
     effort: z.string().min(1).optional(),
     /** The working mode of the resumed session, when known. */
     mode: SessionModeSchema.optional(),
+    /** The effective context isolation mode of the resumed session. */
+    context: ContextModeSchema.optional(),
     /** True when the session process was gone and cold-launched on resume. */
     coldLaunch: z.boolean().optional(),
     /** The operation under which a resumed prompt was recorded, when a prompt was sent. */
@@ -518,6 +529,8 @@ export const sessionAsk = actionRef("session.ask", {
     prompt: PromptInputSchema,
     /** The schema the answer must pass, as a JSON schema. */
     schema: JsonSchemaValue,
+    /** Optional context isolation mode to apply if this ask cold-resumes the session. */
+    context: ContextModeSchema.optional(),
   }),
   output: z.object({ value: z.unknown() }),
 });
