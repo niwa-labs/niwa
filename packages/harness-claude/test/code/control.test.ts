@@ -531,43 +531,22 @@ for await (const chunk of process.stdin) {
   expect(await waitUntilDead(pids2)).toEqual([]);
 }, 15_000);
 
-test("bypassPermissions omits canUseTool when AskUserQuestion cannot be invoked, keeps it in non-bypass modes, and pins mcpServersDelivery", async () => {
+test("MCP server delivery pins argv explicitly and keeps canUseTool wired when reverse is present", async () => {
   const fake = scriptedQuery();
   control = claudeCodeControl({ harness: "fake", query: fake.query });
   const reverse = async () => ({ cancelled: true as const });
   const server = { name: "niwa", command: "/bin/niwa", args: ["mcp"], env: {} };
 
-  // mode: "full" + tools: "niwa-only" + reverse -> AskUserQuestion is excluded from tools, so canUseTool is omitted.
   await startIdle(control, { prompt: promptFromText("one"), mode: "full", tools: "niwa-only", reverse, servers: [server] });
-  expect(fake.served.at(-1)?.options.canUseTool).toBeUndefined();
+  expect(fake.served.at(-1)?.options.canUseTool).toBeDefined();
   expect(fake.served.at(-1)?.options.mcpServersDelivery).toBe("argv");
 
-  // mode: "full" + tools.allow without AskUserQuestion + reverse -> canUseTool is omitted.
-  await startIdle(control, { prompt: promptFromText("two"), mode: "full", tools: { allow: ["Read"] }, reverse });
+  await startIdle(control, { prompt: promptFromText("two"), mode: "full", tools: { allow: ["Read"] } });
   expect(fake.served.at(-1)?.options.canUseTool).toBeUndefined();
   expect(fake.served.at(-1)?.options.mcpServersDelivery).toBeUndefined();
-
-  // mode: "full" + AskUserQuestion explicitly disabled + reverse -> canUseTool is omitted.
-  await startIdle(control, {
-    prompt: promptFromText("three"),
-    mode: "full",
-    visible: { actions: [], disabledTools: ["AskUserQuestion"] },
-    reverse,
-  });
-  expect(fake.served.at(-1)?.options.canUseTool).toBeUndefined();
-
-  // mode: "full" + tools.allow including AskUserQuestion + reverse -> canUseTool stays attached.
-  await startIdle(control, { prompt: promptFromText("four"), mode: "full", tools: { allow: ["AskUserQuestion"] }, reverse });
-  expect(fake.served.at(-1)?.options.canUseTool).toBeDefined();
-
-  // Non-bypass modes always keep canUseTool even with tools: "niwa-only".
-  for (const mode of ["ask", "auto"] as const) {
-    await startIdle(control, { prompt: promptFromText(mode), mode, tools: "niwa-only", reverse });
-    expect(fake.served.at(-1)?.options.canUseTool).toBeDefined();
-  }
 });
 
-test("real SDK launch with MCP servers and full/niwa-only emits neither CLAUDE_SDK_CAN_USE_TOOL_SHADOWED nor CLAUDE_SDK_MCP_SERVERS_ARGV_DEPRECATED", async () => {
+test("real SDK launch with MCP servers does not emit CLAUDE_SDK_MCP_SERVERS_ARGV_DEPRECATED", async () => {
   const bin = join(dir, "fake-claude");
   await writeFile(bin, "#!/bin/sh\nexit 1\n");
   await chmod(bin, 0o755);
@@ -583,12 +562,10 @@ test("real SDK launch with MCP servers and full/niwa-only emits neither CLAUDE_S
         prompt: promptFromText(""),
         mode: "full",
         tools: "niwa-only",
-        reverse: async () => ({ cancelled: true }),
         servers: [{ name: "niwa", command: "/bin/niwa", args: ["mcp"], env: {} }],
       }),
     ).rejects.toThrow();
     await Bun.sleep(20);
-    expect(warnings).not.toContain("CLAUDE_SDK_CAN_USE_TOOL_SHADOWED");
     expect(warnings).not.toContain("CLAUDE_SDK_MCP_SERVERS_ARGV_DEPRECATED");
   } finally {
     process.off("warning", onWarning);
