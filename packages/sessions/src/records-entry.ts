@@ -117,5 +117,13 @@ export { SessionRecoveryClaimed, SessionRecoveryDiagnosis, sessionRecover, sessi
 export { EnvironmentSnapshot, SESSION_ENVIRONMENT_CONTEXT, SessionEnvironmentInput, SessionEnvironmentPrepared, SessionEnvironmentReady } from "./environment.ts";
 export type { EnvironmentContextOptions, EnvironmentContextProvider, EnvironmentSection } from "./environment.ts";
 
-export { SessionBeforeResume, SessionBeforeStart, SessionLaunchObserved, SignalCallerSchema } from "./signals.ts";
-export type { SignalCaller } from "./signals.ts";
+export {
+  SessionBeforeResume,
+  SessionBeforeStart,
+  SessionEventObserved,
+  SessionEventObservedPayloadSchema,
+  SessionLaunchObserved,
+  SignalCallerSchema,
+} from "./signals.ts";
+export type { SessionEventObservedPayload, SignalCaller } from "./signals.ts";
+export type { LiveSessionEvent, SessionEventFilter, SessionEventListener, SessionEventStreamOptions } from "./events.ts";

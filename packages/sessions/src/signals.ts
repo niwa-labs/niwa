@@ -6,7 +6,7 @@
  */
 
 import type { Caller } from "@niwa-labs/core";
-import { SessionModeSchema } from "@niwa-labs/harness";
+import { SessionEventSchema, SessionIdSchema, SessionModeSchema } from "@niwa-labs/harness";
 import { DenialHintSchema, SessionBoxSchema } from "@niwa-labs/sandbox";
 import { ephemeralSignal } from "@niwa-labs/signal";
 import { z } from "zod";
@@ -111,4 +111,24 @@ export const SessionLaunchObserved = ephemeralSignal({
   mode: "observe",
   onError: "drop-with-telemetry",
   payload: SessionLaunchObservedPayloadSchema,
+});
+
+/** Payload schema for `SessionEventObserved`. */
+export const SessionEventObservedPayloadSchema = z.object({
+  session: SessionRefSchema,
+  id: SessionIdSchema,
+  turn: z.number().int().positive().optional(),
+  event: SessionEventSchema,
+});
+export type SessionEventObservedPayload = z.output<typeof SessionEventObservedPayloadSchema>;
+
+/**
+ * Ephemeral observe signal fired for every live unified `SessionEvent` emitted by a followed
+ * harness session, without persisting per-event chunks into `journal.db`.
+ */
+export const SessionEventObserved = ephemeralSignal({
+  name: "session.event-observed",
+  mode: "observe",
+  onError: "drop-with-telemetry",
+  payload: SessionEventObservedPayloadSchema,
 });

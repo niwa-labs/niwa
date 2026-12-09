@@ -109,6 +109,7 @@ import type {
   PromptAttachment,
   SendOptions,
   SessionControl,
+  SessionEvent,
   SessionId,
   AskReceipt,
   SessionInfo,
@@ -204,7 +205,9 @@ import { VisibleActionsInputSchema, visibleActionsOf } from "./visible.ts";
 import type { VisibleActionsInput } from "./visible.ts";
 import { TurnSettledResult } from "./actions.ts";
 import { Compacted } from "./insert-plugin.ts";
-import { SessionBeforeResume, SessionBeforeStart, SessionLaunchObserved, signalCallerOf } from "./signals.ts";
+import { SessionEventBus } from "./events.ts";
+import type { LiveSessionEvent } from "./events.ts";
+import { SessionBeforeResume, SessionBeforeStart, SessionEventObserved, SessionLaunchObserved, signalCallerOf } from "./signals.ts";
 import type { SessionLaunchObservedPayload } from "./signals.ts";
 
 const SESSION_TYPE_NAMES = SESSION_TYPES.map((type) => type.name);
@@ -399,6 +402,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
   const bootedAt = Date.now() as Timestamp;
   // The sessions whose signs of life are being followed: one loop per session.
   const followed = new Set<SessionRef>();
+  // Ephemeral in-memory bus fanning out live unified SessionEvents without writing to journal.db.
+  const events = new SessionEventBus();
   /** The sessions `session.end` ended: their end is written once, by it, not again when their stream closes. */
   const ending = new Set<SessionRef>();
   const closing = new Map<SessionRef, Promise<void>>();
@@ -561,9 +566,14 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     };
     const reverse = installReverse(api);
     const signalBus = createSignalBus();
+    let hasEventSignalHandlers = false;
     api.service(() => {
-      const unbind = bindSignalOffers(signalBus, api.offers(SIGNAL_HANDLER));
+      const offered = api.offers(SIGNAL_HANDLER);
+      hasEventSignalHandlers = offered.some((entry) => entry.value.signal === SessionEventObserved);
+      const unbind = bindSignalOffers(signalBus, offered);
       return async () => {
+        hasEventSignalHandlers = false;
+        events.close();
         await unbind();
         await signalBus.dispose();
       };
@@ -571,6 +581,25 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     const observeLaunch = (payload: SessionLaunchObservedPayload): void => {
       if (signalBus.state !== "active") return;
       signalBus.observe(SessionLaunchObserved, payload);
+    };
+    const observeEvent = (ref: SessionRef, id: SessionId, event: SessionEvent, turn: number | undefined): void => {
+      const cleanEvent: SessionEvent =
+        event.kind === "turn-ended" && event.readAnswer !== undefined
+          ? (() => {
+              const { readAnswer: _readAnswer, ...rest } = event;
+              return rest;
+            })()
+          : event;
+      const entry: LiveSessionEvent = {
+        session: ref,
+        id,
+        ...(turn === undefined ? {} : { turn }),
+        event: cleanEvent,
+      };
+      events.publish(entry);
+      if (hasEventSignalHandlers && signalBus.state === "active") {
+        signalBus.observe(SessionEventObserved, entry);
+      }
     };
     const defaultAdapterName = (): string =>
       typeof boxes.adapter === "string" ? boxes.adapter : boxes.adapter?.name ?? "srt";
@@ -971,6 +1000,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const unknown = new Set<string>();
       // Latest MCP status snapshot per server: skip identical consecutive updates to avoid journal spam.
       const lastMcp = new Map<string, string>();
+      let activeTurn: number | undefined;
       let streamCutoff: number | undefined;
       const failDetached = (): void => {
         if (followGenerations.get(ref) !== generation) return;
@@ -980,6 +1010,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const loop = (async () => {
         try {
           for await (const event of control.life(id)) {
+            if (event.kind !== "turn-started" && event.kind !== "turn-ended" && event.kind !== "turn-discarded") {
+              observeEvent(ref, id, event, activeTurn);
+            }
             switch (event.kind) {
               case "model":
                 if (event.model !== named) {
@@ -990,6 +1023,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               case "turn-started": {
                 const turn = beginning(ref, event.turn);
                 if (turn === undefined) break;
+                activeTurn = turn;
                 activeAt = -Infinity;
                 pending = undefined;
                 pendingTool = undefined;
@@ -1004,6 +1038,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 } else interrupting.delete(ref);
                 pendingAsks.bindNextTurn(ref, turn);
                 await api.emit(SessionTurnStarted, { session: ref, turn });
+                observeEvent(ref, id, event, turn);
                 break;
               }
               case "turn-ended":
@@ -1069,6 +1104,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                   await api.emit(SessionTurnEnded, data);
                 }
                 pendingAsks.failTurn(ref, turn, how);
+                observeEvent(ref, id, event, turn);
+                if (activeTurn === turn) activeTurn = undefined;
                 break;
               }
               case "activity":
@@ -3902,7 +3939,7 @@ ${message}`,
     );
   }, { version: "1" });
 
-  return Object.assign(made, { bind });
+  return Object.assign(made, { bind, events });
 }
 
 /** How many times a question whose answer did not pass its schema is asked again. */
@@ -3913,8 +3950,12 @@ function askReceiptKey(operation: string, retry: number): string {
   return `${operation}#ask-${retry}`;
 }
 
-/** The sessions plugin: a plugin that also says what address a session's own client speaks as. */
-export type SessionsPlugin = Plugin & { bind(fallback?: CallerBinding): CallerBinding };
+/** The sessions plugin: a plugin that also exposes caller binding and the ephemeral live event bus. */
+export type SessionsPlugin = Plugin & {
+  bind(fallback?: CallerBinding): CallerBinding;
+  /** Ephemeral in-memory live event subscription bus across all followed sessions (never persisted to `journal.db`). */
+  readonly events: SessionEventBus;
+};
 
 /** What the sandbox reports of a box, as the funnel hears it before the process starts. */
 type SandboxManifestOf = Parameters<Parameters<typeof onBoxManifest>[0]>[0]["manifest"];
@@ -4151,5 +4192,14 @@ export type { PermissionId } from "./insert-routing.ts";
 export { EnvironmentSnapshot, SESSION_ENVIRONMENT_CONTEXT, SessionEnvironmentInput, SessionEnvironmentPrepared, SessionEnvironmentReady } from "./environment.ts";
 export type { EnvironmentContextOptions, EnvironmentContextProvider, EnvironmentSection } from "./environment.ts";
 
-export { SessionBeforeResume, SessionBeforeStart, SessionLaunchObserved, SignalCallerSchema } from "./signals.ts";
-export type { SignalCaller, SessionLaunchObservedPayload } from "./signals.ts";
+export { SessionEventBus } from "./events.ts";
+export type { LiveSessionEvent, SessionEventFilter, SessionEventListener, SessionEventStreamOptions } from "./events.ts";
+export {
+  SessionBeforeResume,
+  SessionBeforeStart,
+  SessionEventObserved,
+  SessionEventObservedPayloadSchema,
+  SessionLaunchObserved,
+  SignalCallerSchema,
+} from "./signals.ts";
+export type { SessionEventObservedPayload, SignalCaller, SessionLaunchObservedPayload } from "./signals.ts";
