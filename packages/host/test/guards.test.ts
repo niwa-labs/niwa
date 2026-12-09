@@ -6,7 +6,6 @@ import { action, record, seq } from "@niwa-labs/core";
 import { createNiwa } from "@niwa-labs/host";
 import { plugin } from "@niwa-labs/plugin";
 import type { ActionContext, NewRecord, StoredRecord } from "@niwa-labs/core";
-import type { StateHandle } from "@niwa-labs/plugin";
 import { eventually, tempHome, connectAsOwner } from "@niwa-labs/testing";
 import { z } from "zod";
 
@@ -231,48 +230,37 @@ function waitingAsk(entered: { count: number }, again: (ctx: ActionContext) => v
   });
 }
 
-for (const op of ["get", "set", "update", "take", "emit"] as const) {
-  test(`a woken run that first writes with a state ${op} says running before that write, once`, async () => {
-    const Reply = record("guards.reply", z.object({ ok: z.boolean() }));
-    const entered = { count: 0 };
-    let box: StateHandle<number> | undefined;
-    const ask = waitingAsk(
-      entered,
-      async (ctx) => {
-        if (box === undefined) throw new Error("the plugin is not set up");
-        if (op === "get") box.get();
-        if (op === "set") box.set(1);
-        if (op === "update") box.update((n) => n + 1);
-        if (op === "take") box.take();
-        if (op === "emit") await ctx.emit(Note, {});
-      },
-      Reply,
-    );
-    const h = await hosted((api) => {
-      api.declare(Start, Reply, Note);
-      api.action(ask);
-      box = api.state("box", z.number(), 0);
-      api.on(Start, async (_data, step) => {
-        await step(ask, { text: "requested" });
-      });
+test("a woken run that first writes with an emit says running before that write, once", async () => {
+  const Reply = record("guards.reply", z.object({ ok: z.boolean() }));
+  const entered = { count: 0 };
+  const ask = waitingAsk(
+    entered,
+    async (ctx) => {
+      await ctx.emit(Note, {});
+    },
+    Reply,
+  );
+  const h = await hosted((api) => {
+    api.declare(Start, Reply, Note);
+    api.action(ask);
+    api.on(Start, async (_data, step) => {
+      await step(ask, { text: "requested" });
     });
-    try {
-      await h.niwa.emit(Start, {});
-      await eventually(() => h.states().at(-1)?.state === "waiting", 10_000, "the call waits");
-      await h.niwa.emit(Reply, { ok: false });
-      await eventually(() => h.states().map((s) => s.state).join() === "running,waiting,running,waiting", 10_000, "the wake");
-      const written = (await h.niwa.records.read()).filter((r) =>
-        [STATE_TYPE, CORE_TYPES.stateRead, CORE_TYPES.stateChanged, Note.name].includes(r.type),
-      );
-      const first = written.findIndex((r) => r.type !== STATE_TYPE && r.seq > written[1]!.seq);
-      expect(first).toBeGreaterThan(-1);
-      expect((written[first - 1]!.data as StateData).state).toBe("running");
-      expect(written.slice(first - 1).filter((r) => r.type === STATE_TYPE).map((r) => (r.data as StateData).state)).toEqual(["running", "waiting"]);
-    } finally {
-      await h.close();
-    }
   });
-}
+  try {
+    await h.niwa.emit(Start, {});
+    await eventually(() => h.states().at(-1)?.state === "waiting", 10_000, "the call waits");
+    await h.niwa.emit(Reply, { ok: false });
+    await eventually(() => h.states().map((s) => s.state).join() === "running,waiting,running,waiting", 10_000, "the wake");
+    const written = (await h.niwa.records.read()).filter((r) => [STATE_TYPE, Note.name].includes(r.type));
+    const first = written.findIndex((r) => r.type !== STATE_TYPE && r.seq > written[1]!.seq);
+    expect(first).toBeGreaterThan(-1);
+    expect((written[first - 1]!.data as StateData).state).toBe("running");
+    expect(written.slice(first - 1).filter((r) => r.type === STATE_TYPE).map((r) => (r.data as StateData).state)).toEqual(["running", "waiting"]);
+  } finally {
+    await h.close();
+  }
+});
 
 test("a plain wake of a call that emitted before finds its record and writes nothing", async () => {
   const Reply = record("guards.reply", z.object({ ok: z.boolean() }));

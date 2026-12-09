@@ -4,6 +4,7 @@
 // and the reference of `history.read` that a stub of it is held to.
 
 import { action, issueId, record, recordId } from "@niwa-labs/core";
+import { tryKvService } from "@niwa-labs/kv/records";
 import { plugin } from "@niwa-labs/plugin";
 import type { Plugin } from "@niwa-labs/plugin";
 import type { RequestId } from "@niwa-labs/requests/records";
@@ -30,7 +31,13 @@ export const WfNote = record("wf.demo.note", z.object({ text: z.string() }));
 export function stub(home: string): Plugin {
   return plugin("stub", (api) => {
     api.declare(StubFinished);
-    const bumped = api.state("count", z.number(), 0);
+    api.db.migrate([
+      {
+        version: 1,
+        name: "create_stub_counters",
+        sql: "CREATE TABLE IF NOT EXISTS stub_counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL);",
+      },
+    ]);
     api.action(
       action("stub.bump", {
         description: "Counts up the state of the plugin.",
@@ -39,7 +46,26 @@ export function stub(home: string): Plugin {
         recovery: "repeat",
         effect: "record",
         world: "niwa",
-        run: () => ({ count: bumped.update((count) => count + 1) }),
+        run: () => {
+          const kvStore = tryKvService(api);
+          return api.db.transaction((tx) => {
+            if (kvStore !== undefined) {
+              const prev = kvStore.get("stub", "count", tx);
+              const next = (typeof prev?.value === "number" ? prev.value : 0) + 1;
+              kvStore.set("stub", "count", next, { expectedVersion: prev?.version ?? 0, tx });
+              return { count: next };
+            }
+            const row = tx.sqlite
+              .query<{ value: number }, [string]>("SELECT value FROM stub_counters WHERE name = ?")
+              .get("count");
+            const next = (row?.value ?? 0) + 1;
+            tx.sqlite.run(
+              "INSERT INTO stub_counters (name, value) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+              ["count", next],
+            );
+            return { count: next };
+          });
+        },
       }),
     );
     api.action(

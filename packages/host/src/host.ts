@@ -176,14 +176,13 @@ import { accessActions } from "./access-actions.ts";
 import { PluginInstalledData, currentInstallations, installationOf, pluginInstallAction, pluginUninstallAction, removeCopyIfStale, removeStaleCopies, restorePlugin } from "./plugin-install.ts";
 import { COCKPIT_MODULE, handlerSource, pluginVersion, pluginName, sealVersion } from "@niwa-labs/plugin";
 import { catalogOf } from "./cockpit-catalog.ts";
-import { StateStore } from "./state.ts";
 import { artifactStore, secretStore } from "./stores.ts";
 import { AdmittedData, InvocationIndex, MovedData, RunQueue, StateData } from "./invocation-index.ts";
 import type { RunSpec } from "./invocation-index.ts";
 import type { HostMessage, LiveSubscription, RecordFeed } from "@niwa-labs/client";
 import { isTrigger } from "@niwa-labs/plugin";
 import type { Trigger } from "@niwa-labs/plugin";
-import type { AppliedMigration, DrizzleDb, OfferKey, Offered, HandlerOptions, Plugin, PluginDb, PluginDbTransaction, PluginMigration, PluginNeeds, Service, ServiceContext, StateHandle, Subscribable, Subscriber, SubscriptionConcurrency, SubscriptionKey, SubscriptionStart, SyncResult } from "@niwa-labs/plugin";
+import type { AppliedMigration, DrizzleDb, OfferKey, Offered, HandlerOptions, Plugin, PluginDb, PluginDbTransaction, PluginMigration, PluginNeeds, Service, ServiceContext, Subscribable, Subscriber, SubscriptionConcurrency, SubscriptionKey, SubscriptionStart, SyncResult } from "@niwa-labs/plugin";
 import type { Host, HostDb, HostDbTransaction, HostOptions } from "./host-types.ts";
 
 /** The reader of an offer point that the host itself reads. */
@@ -663,8 +662,6 @@ class Niwa implements Host {
   private readonly kept = new Map<HandlerId, Seq>();
   /** The subscribers read from the journal at the last look: they are read again at the next. */
   private readonly dynamic = new Set<HandlerId>();
-  /** The state of the plugins: values by key, projected from the journal. */
-  private readonly states = new StateStore();
   /** The functions that stop the running services, by the plugin that declared them. */
   private readonly stoppers = new Map<PluginName, Array<() => void | Promise<void>>>();
   /** What the services are still releasing: the host waits for it before it is gone. */
@@ -834,13 +831,12 @@ class Niwa implements Host {
    * Install a plugin, or replace the one of its name.
    *
    * The plugin is staged first: its setup runs against a copy of what it may change in the host
-   * besides its own registrations (the profiles and the keys of state it declares). Only a setup
-   * that ran to its end is swapped in. Any other outcome puts the shared things back and leaves the
-   * installed plugin as it was.
+   * besides its own registrations (the profiles it declares). Only a setup that ran to its end is
+   * swapped in. Any other outcome puts the shared things back and leaves the installed plugin as
+   * it was.
    */
   private install(plugin: Plugin, options: { restoringVersion?: string; commit?: () => void } = {}): void {
     const profiles = this.access.declaredProfiles();
-    const keys = this.states.declared();
     // Set when the install is refused: the api of the plugin then changes nothing in the host.
     let refused = false;
     const live = (): void => {
@@ -851,7 +847,6 @@ class Niwa implements Host {
     } catch (error) {
       refused = true;
       this.access.restoreProfiles(profiles);
-      this.states.restore(keys);
       throw error;
     }
   }
@@ -1022,10 +1017,6 @@ class Niwa implements Host {
       emitAll: async entries => {
         if (this.plugins.get(plugin.name) !== installed) throw new Error(`plugin "${plugin.name}" is not installed`);
         return this.writeOwned(installed.types, entries);
-      },
-      state: <T>(name: string, schema: z.ZodType<T>, initial: T): StateHandle<T> => {
-        live();
-        return this.states.define(plugin.name, name, schema, initial);
       },
       // A plugin starts sessions and runs; the owner and the plugins are the host's to make.
       issueToken: (kind, id, opts) => {
@@ -1892,8 +1883,6 @@ class Niwa implements Host {
         if (installed.migrations.length > 0) journal.migratePlugin(name, installed.migrations);
       }
       journal.setGuards([...this.types.values()]);
-      // The state is a projection of the journal: folded from it here, so a restart sees it.
-      this.states.bind({ journal, append: (recs) => this.append(recs) });
       this.openDoors(journal);
       // Before anything loads a plugin file again: the copies of files no installation is made from are taken away.
       await removeStaleCopies(journal);

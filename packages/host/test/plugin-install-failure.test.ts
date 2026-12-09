@@ -6,7 +6,7 @@ import { expect, test } from "bun:test";
 import { actionName, record } from "@niwa-labs/core";
 import { createNiwa } from "@niwa-labs/host";
 import { plugin, pluginName } from "@niwa-labs/plugin";
-import type { PluginApi, StateHandle } from "@niwa-labs/plugin";
+import type { PluginApi } from "@niwa-labs/plugin";
 import { tempHome, connectAsOwner } from "@niwa-labs/testing";
 import { z } from "zod";
 
@@ -34,22 +34,25 @@ async function hosted(first: (api: PluginApi) => void) {
 const profileRules = async (owner: Awaited<ReturnType<typeof connectAsOwner>>): Promise<unknown> =>
   ((await owner.call(PROFILE_GET, { name: "mine" })) as { rules: unknown }).rules;
 
-test("a replacement whose setup throws leaves the profile and the state of the installed plugin as they were", async () => {
-  let count: StateHandle<number> | undefined;
+test("a replacement whose setup throws leaves the profile and staged migrations of the installed plugin as they were", async () => {
   const h = await hosted((api) => {
     api.declare(Ping);
     api.profile("mine", () => ["task.*"]);
-    count = api.state("count", z.number(), 0);
+    api.db.migrate([{ version: 1, name: "init", sql: "CREATE TABLE IF NOT EXISTS p_items (id TEXT PRIMARY KEY);" }]);
   });
   try {
     const installed = h.niwa.installed(pluginName("p"));
     expect(await profileRules(h.owner)).toEqual(["call:task.*"]);
+    expect(h.niwa.db.appliedMigrations("p").map((m) => m.version)).toEqual([1]);
 
     const failing = plugin(
       "p",
       (api) => {
         api.profile("mine", () => ["*"]);
-        api.state("count", z.string(), "text");
+        api.db.migrate([
+          { version: 1, name: "init", sql: "CREATE TABLE IF NOT EXISTS p_items (id TEXT PRIMARY KEY);" },
+          { version: 2, name: "never_applied", sql: "CREATE TABLE p_should_not_exist (id TEXT PRIMARY KEY);" },
+        ]);
         throw new Error("the second version does not start");
       },
       { version: "v2" },
@@ -58,9 +61,12 @@ test("a replacement whose setup throws leaves the profile and the state of the i
 
     expect(h.niwa.installed(pluginName("p"))).toBe(installed);
     expect(await profileRules(h.owner)).toEqual(["call:task.*"]);
-    // The state still holds what the installed plugin declared: a number.
-    expect(count?.set(5)).toBe(5);
-    expect(count?.get()).toBe(5);
+    // The failed setup's staged v2 migration was never executed.
+    expect(h.niwa.db.appliedMigrations("p").map((m) => m.version)).toEqual([1]);
+    const table = h.niwa.db.sqlite
+      .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'p_should_not_exist'")
+      .get();
+    expect(table).toBeNull();
   } finally {
     await h.close();
   }

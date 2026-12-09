@@ -56,6 +56,7 @@ import type {
   StoredRecord,
   Verb,
 } from "@niwa-labs/core";
+import { tryKvService } from "@niwa-labs/kv/records";
 import type { PluginApi, ServiceContext } from "@niwa-labs/plugin";
 import { QuestionName, RequestAnswered, RequestCancelledRecord, RequestExpiredRecord, requestAsk, requestCancel } from "@niwa-labs/requests/records";
 import {
@@ -2673,6 +2674,12 @@ export class WorkflowRunner {
             ...(branch === undefined ? {} : { branch }),
           });
           const values: Record<string, unknown> = {};
+          const kvStore = tryKvService(this.deps.api);
+          if (kvStore !== undefined) {
+            for (const entry of kvStore.list(request.plugin)) {
+              values[entry.key] = entry.value;
+            }
+          }
           for (const row of this.journal().find({ type: CORE_TYPES.stateChanged, field: "plugin", equals: request.plugin })) {
             const change = StateChange.safeParse(row.data);
             if (change.success) values[change.data.name] = change.data.value;

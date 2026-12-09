@@ -630,6 +630,7 @@
         "@niwa-labs/core": "workspace:*",
         "@niwa-labs/plugin": "workspace:*",
         "@niwa-labs/ui-kit": "workspace:*",
+        "drizzle-orm": "^0.45.4",
         "zod": "^4.6.7",
       },
       "devDependencies": {
@@ -706,6 +707,7 @@
         "@niwa-labs/git": "workspace:*",
         "@niwa-labs/harness": "workspace:*",
         "@niwa-labs/history": "workspace:*",
+        "@niwa-labs/kv": "workspace:*",
         "@niwa-labs/plugin": "workspace:*",
         "@niwa-labs/requests": "workspace:*",
         "@niwa-labs/sandbox": "workspace:*",

@@ -70,8 +70,9 @@ import type {
   Timestamp,
 } from "@niwa-labs/core";
 import { fileURLToPath } from "node:url";
+import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { COCKPIT_MODULE, TIMER_OFFER, plugin, trigger } from "@niwa-labs/plugin";
-import type { MissedRule, Plugin, ServiceContext, StateHandle, TimerDef, TimerOffer, Trigger } from "@niwa-labs/plugin";
+import type { MissedRule, Plugin, PluginDb, PluginMigration, ServiceContext, TimerDef, TimerOffer, Trigger } from "@niwa-labs/plugin";
 import { z } from "zod";
 
 import { SleepRequested, TimerFired, TimerId, TimerSlept, clockOf, readSleepKey, sleepKey, timerFiredQuery, timerId, timerSleepRequest } from "./records.ts";
@@ -332,15 +333,39 @@ interface ScheduleEntry {
   readonly schedule: string;
 }
 
-/**
- * The schedule of every timer of the plugin: a list, not an object keyed by the id, because every
- * valid id is a name an object treats specially (`constructor`, `__proto__`).
- */
-type Schedule = ScheduleEntry[];
+/** Drizzle table persisting each timer's remembered schedule across restarts. */
+export const timerSchedules = sqliteTable("timer_schedules", {
+  id: text("id").primaryKey(),
+  due: integer("due").notNull(),
+  done: integer("done").notNull(),
+  schedule: text("schedule").notNull(),
+});
+
+const TIMER_MIGRATIONS: readonly PluginMigration[] = [
+  {
+    version: 1,
+    name: "create_timer_schedules",
+    sql: `
+CREATE TABLE IF NOT EXISTS timer_schedules (
+  id       TEXT    PRIMARY KEY,
+  due      INTEGER NOT NULL,
+  done     INTEGER NOT NULL,
+  schedule TEXT    NOT NULL
+);
+`,
+  },
+];
 
 /** The remembered schedule by the id of the timer. */
-function savedBy(memory: StateHandle<Schedule>): Map<string, ScheduleEntry> {
-  return new Map(memory.get().map((entry) => [entry.id, entry]));
+function savedBy(db: PluginDb): Map<string, ScheduleEntry> {
+  if (!db.open) return new Map();
+  const rows = db.client.select().from(timerSchedules).all();
+  return new Map(
+    rows.map((row) => [
+      row.id,
+      { id: row.id, due: row.due, done: row.done !== 0, schedule: row.schedule },
+    ]),
+  );
 }
 
 /** The schedule of a definition as text, to tell whether a remembered due still belongs to it. */
@@ -403,7 +428,7 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
       known = all;
       return all;
     };
-    const memory = api.state<Schedule>("schedule", ScheduleSchema, []);
+    api.db.migrate(TIMER_MIGRATIONS);
     /** The ids of the firings the journal holds, so a firing asked for again gets the id it has. */
     const ledger = new FiringLedger(() => api.journal?.());
     const firingIds = new IdIndex("firing", () => ledger.issued());
@@ -417,7 +442,7 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
     api.service((ctx) => {
       const journal = api.journal?.();
       let stopped = false;
-      const saved = savedBy(memory);
+      const saved = savedBy(api.db);
       const running: Scheduled[] = scheduleOfHost().map((entry) => {
         const kept = saved.get(entry.id);
         const state =
@@ -570,7 +595,7 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
             // would not read it back as the number it was.
             entry.done = following === undefined;
             entry.retryAt = 0;
-            remember(memory, [entry]);
+            remember(api.db, [entry]);
           };
           // The rule of the timer decides about the dues that passed while the host was down; a
           // due that is the moment of the start has not passed.
@@ -600,7 +625,7 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
         arm();
         return Promise.all(written).then(() => undefined);
       };
-      remember(memory, running);
+      remember(api.db, running);
       // The first tick happens at once: a timer that was due while the host was down must not
       // wait for the first wake to come.
       void tick().catch((error: unknown) => {
@@ -630,7 +655,7 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
     api.summarize(() => ({ sleeps: pendingSleeps().length }));
     /** A timer as its owner sees it: what it is, when it is next due, the last firing of it. */
     const entityOf = (entry: Scheduled): TimerEntity => {
-      const saved = savedBy(memory).get(entry.id);
+      const saved = savedBy(api.db).get(entry.id);
       const last = ledger.latestOf(entry.id);
       return {
         name: entry.id,
@@ -803,11 +828,6 @@ function parseTimeOfDay(time: string): string {
   return time;
 }
 
-/** The schema of what the plugin remembers about its timers. */
-const ScheduleSchema: z.ZodType<Schedule> = z.array(
-  z.object({ id: z.string(), due: z.number(), done: z.boolean(), schedule: z.string() }),
-);
-
 /** The first moment a timer is due, when the plugin does not know one yet. */
 function firstDue(entry: Scheduled, now: Timestamp): Timestamp {
   const { def } = entry;
@@ -875,13 +895,24 @@ function nextTimeOfDay(time: string, from: Timestamp): Timestamp {
 }
 
 /** What the plugin remembers about its timers. */
-function remember(memory: StateHandle<Schedule>, running: readonly Scheduled[]): void {
-  memory.update((current) => {
-    const next = new Map(current.map((entry) => [entry.id, entry]));
+function remember(db: PluginDb, running: readonly Scheduled[]): void {
+  if (running.length === 0) return;
+  db.transaction((tx) => {
     for (const entry of running) {
-      next.set(entry.id, { id: entry.id, due: entry.due, done: entry.done, schedule: scheduleKey(entry.def) });
+      const row = {
+        id: entry.id,
+        due: entry.due,
+        done: entry.done ? 1 : 0,
+        schedule: scheduleKey(entry.def),
+      };
+      tx.insert(timerSchedules)
+        .values(row)
+        .onConflictDoUpdate({
+          target: timerSchedules.id,
+          set: { due: row.due, done: row.done, schedule: row.schedule },
+        })
+        .run();
     }
-    return [...next.values()];
   });
 }
 

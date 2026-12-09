@@ -8,7 +8,7 @@ import { join } from "node:path";
 
 import { seq } from "@niwa-labs/core";
 import type { ActionName, StoredRecord } from "@niwa-labs/core";
-import { connect, createNiwa, requests, timers, eventually, tempHome, testClock, ownerTokenOf, WfNote, stub } from "@niwa-labs/testing";
+import { connect, createNiwa, kv, requests, timers, eventually, tempHome, testClock, ownerTokenOf, WfNote, stub } from "@niwa-labs/testing";
 import type { Host, TestClock } from "@niwa-labs/testing";
 import { workflow } from "../src/index.ts";
 
@@ -27,6 +27,7 @@ afterEach(async () => {
 /** A host on a home, with the modules a script uses and a clock of the test's. */
 async function hostOn(path: string, clock: TestClock): Promise<Host> {
   const niwa = createNiwa({ home: path, clock });
+  niwa.use(kv());
   niwa.use(requests());
   niwa.use(timers([]));
   niwa.use(stub(path));

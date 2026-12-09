@@ -1,7 +1,6 @@
 // The contracts of a plugin: what a plugin is given and what it hands over.
 import type { Database } from "bun:sqlite";
 import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
-import type { z } from "zod";
 import type { SEAL_VERSION } from "./plugin.ts";
 import type { Subscribable } from "./trigger.ts";
 
@@ -125,37 +124,6 @@ export interface Subscriber {
   /** How many records run at once, or one at a time per selected key. Default 1. */
   readonly concurrency?: SubscriptionConcurrency<unknown>;
   readonly handler: Handler<unknown>;
-}
-
-/**
- * The state of one plugin: values by key, owned by that plugin.
- *
- * A change is one named operation, not a read followed later by a write, so two handlers cannot
- * lose each other's updates. Inside an invocation a read is recorded: on a replay it returns
- * what was read the first time, so code never sees today's state while it is continuing
- * yesterday's computation.
- */
-export interface StateHandle<T> {
-  /** The name of this key inside its plugin. */
-  readonly name: string;
-  /** The current value. Inside an invocation this is a recorded read. */
-  get(): T;
-  /** Replace the value. This is one committed change. */
-  set(value: T): T;
-  /**
-   * Change the value with a function of the current one.
-   *
-   * The function runs against the value as it is at this moment and the change is committed in
-   * the same turn, so a concurrent update cannot be lost between the two.
-   */
-  update(fn: (current: T) => T): T;
-  /**
-   * Return the current value and reset it to the initial one, in one committed change.
-   *
-   * A task that finishes while the batch is taken lands in the next batch, not in a hole. After a
-   * crash and a restart the same invocation takes the same batch again.
-   */
-  take(): T;
 }
 
 /**
@@ -369,13 +337,6 @@ export interface PluginApi {
    * work, each served like a handler of this plugin under its own id. An installed workflow is one.
    */
   subscribers(read: () => readonly Subscriber[]): void;
-  /**
-   * Declare a value of this plugin's state.
-   *
-   * The value belongs to the plugin and only the plugin writes it. Every change is a record, so
-   * who changed a value and why is visible without a separate history feature.
-   */
-  state<T>(name: string, schema: z.ZodType<T>, initial: T): StateHandle<T>;
   /**
    * A few counts of what this plugin holds now (runs by state, open requests), which
    * `niwa.host.status` shows. Read when asked, from the journal or the state the plugin keeps.

@@ -17,6 +17,7 @@
     "@niwa-labs/git": "workspace:*",
     "@niwa-labs/harness": "workspace:*",
     "@niwa-labs/history": "workspace:*",
+    "@niwa-labs/kv": "workspace:*",
     "@niwa-labs/plugin": "workspace:*",
     "@niwa-labs/requests": "workspace:*",
     "@niwa-labs/sandbox": "workspace:*",
