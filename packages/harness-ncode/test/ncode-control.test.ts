@@ -355,10 +355,21 @@ for await (const chunk of Bun.stdin.stream()) {
       if (existsSync(${JSON.stringify(join(dir, "deaf"))})) continue;
       const cut = active;
       if (cut !== undefined) setTimeout(() => { if (active === cut) { active = undefined; send({ jsonrpc: "2.0", id: cut, result: { stopReason: "cancelled" } }); } }, 300);
+    } else if (message.method === "session/set_model") {
+      appendFileSync(${JSON.stringify(join(dir, "config.log"))}, JSON.stringify({ method: "session/set_model", ...message.params }) + "\\n");
+      model = message.params.modelId;
+      const reportedModel = model ?? "minimax/MiniMax-M3.1-Flash";
+      const options = existsSync(${JSON.stringify(join(dir, "reports-model"))})
+        ? {
+            models: { currentModelId: reportedModel, availableModels: [{ modelId: reportedModel, name: reportedModel }] },
+            configOptions: [{ id: "model", currentValue: reportedModel }],
+          }
+        : {};
+      send({ jsonrpc: "2.0", id: message.id, result: options });
     } else if (message.method === "session/set_config_option") {
       appendFileSync(${JSON.stringify(join(dir, "config.log"))}, JSON.stringify(message.params) + "\\n");
       if (message.params.configId === "model") model = message.params.value;
-      const options = existsSync(${JSON.stringify(join(dir, "reports-model"))}) ? { configOptions: [{ id: "model", currentValue: model ?? "m:minimax:MiniMax-M3.1-Flash:u" }] } : {};
+      const options = existsSync(${JSON.stringify(join(dir, "reports-model"))}) ? { configOptions: [{ id: "model", currentValue: model ?? "minimax/MiniMax-M3.1-Flash" }] } : {};
       send({ jsonrpc: "2.0", id: message.id, result: options });
     } else if (message.id !== undefined) send({ jsonrpc: "2.0", id: message.id, result: {} });
   }
@@ -1376,5 +1387,6 @@ test("a published mcode binary is refused in the ncode handshake before a sessio
 test("servesSteer and ncodeModelOptionValue work as expected", () => {
   expect(servesSteer({ _meta: { "minimax-code/extensions": { version: 1, methods: ["mcode/session/steer"], notifications: [] } } })).toBe(true);
   expect(servesSteer({})).toBe(false);
-  expect(ncodeModelOptionValue("minimax/MiniMax-M3.1-Flash")).toBe("m:minimax:MiniMax-M3.1-Flash:u");
+  expect(ncodeModelOptionValue("minimax/MiniMax-M3.1-Flash")).toBe("minimax/MiniMax-M3.1-Flash");
+  expect(ncodeModelOptionValue("m:minimax:MiniMax-M3.1-Flash:u")).toBe("minimax/MiniMax-M3.1-Flash");
 });

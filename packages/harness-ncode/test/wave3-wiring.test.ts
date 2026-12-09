@@ -109,8 +109,12 @@ for await (const chunk of Bun.stdin.stream()) {
         id: msg.id,
         result: {
           sessionId: SESSION_ID,
+          models: {
+            currentModelId: "minimax/MiniMax-M3.1-Flash",
+            availableModels: [{ modelId: "minimax/MiniMax-M3.1-Flash", name: "MiniMax-M3.1-Flash" }],
+          },
           configOptions: [
-            { id: "model", currentValue: "m:minimax:MiniMax-M3.1-Flash:v:thinking", options: [] },
+            { id: "model", currentValue: "minimax/MiniMax-M3.1-Flash", options: [] },
             { id: "thinkingEffort", currentValue: "default", options: [] },
           ],
         },
@@ -303,13 +307,13 @@ describe("Wave 3B ncode wiring", () => {
       ncodeTurnUsage(
         { totalTokens: 50, inputTokens: 30, outputTokens: 20 },
         undefined,
-        "m:minimax:fallback:u" as never,
+        "minimax/fallback" as never,
       ),
     ).toEqual({
       input: 30,
       output: 20,
       total: 50,
-      model: "m:minimax:fallback:u" as never,
+      model: "minimax/fallback" as never,
       scope: "turn",
     });
   });

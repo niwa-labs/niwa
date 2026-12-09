@@ -86,7 +86,7 @@ for await (const chunk of process.stdin) {
 `;
 
 const MCODE_OPTIONS =
-  '{ sessionId: "' + NATIVE + '", configOptions: [{ id: "model", options: [{ value: "m:x:y:u", name: "y" }] }] }';
+  '{ sessionId: "' + NATIVE + '", models: { currentModelId: "x/y", availableModels: [{ modelId: "x/y", name: "y" }] }, configOptions: [{ id: "model", currentValue: "x/y", options: [{ value: "x/y", name: "y" }] }] }';
 const CLAUDE_NEW = `{ sessionId: "${NATIVE}", modes: { currentModeId: "default", availableModes: [] }, models: { currentModelId: "default", availableModels: [] }, configOptions: [] }`;
 
 interface Fake {

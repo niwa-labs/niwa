@@ -105,8 +105,12 @@ for await (const chunk of Bun.stdin.stream()) {
         id: msg.id,
         result: {
           sessionId: SESSION_ID,
+          models: {
+            currentModelId: "minimax/MiniMax-M2.7#thinking",
+            availableModels: [{ modelId: "minimax/MiniMax-M2.7#thinking", name: "MiniMax-M2.7 · thinking" }],
+          },
           configOptions: [
-            { id: "model", currentValue: "m:minimax:MiniMax-M2.7:v:thinking", options: [] },
+            { id: "model", currentValue: "minimax/MiniMax-M2.7#thinking", options: [] },
             { id: "thinkingEffort", currentValue: "default", options: [] },
           ],
         },

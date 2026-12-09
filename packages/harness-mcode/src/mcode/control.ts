@@ -100,24 +100,39 @@ import {
   DelegationTranscriptResult as DelegationTranscriptResultSchema,
   EXTENSIONS_META,
   MCODE_ACP_PROTOCOL,
+  MODEL_META,
   McodeAgentNotification,
   McodeAgentRequest,
   McodeInitializeMeta,
+  McodeSetModelResponse as McodeSetModelResponseSchema,
+  SESSION_SET_MODEL,
+  SetSessionModelParams,
+  THINKING_EFFORT_CONFIG_ID,
   delegationGetParams,
   delegationMessageParams,
   delegationStopParams,
   delegationTranscriptParams,
   informationalMetaOf,
+  isThinkingEffortSuppressed,
   mcodeTurnUsage,
   parseMcodePromptResponse,
+  parseModelSelector,
+  parseSessionModelCatalog,
+  parseSessionModels,
+  resolveModelSelection,
+  shouldPreserveBufferedEffort,
 } from "./protocol.ts";
 import type {
+  AdvertisedModelOption,
   DelegationGetResult,
   DelegationMessageResult,
   DelegationStopResult,
   DelegationTranscriptResult,
+  McodeModelMeta,
   McodePermissionMode,
   McodePromptUsage,
+  McodeSessionModels,
+  McodeSetModelResponse,
   McodeTurnMeta,
 } from "./protocol.ts";
 
@@ -222,6 +237,12 @@ export interface McodeSessionControl extends SessionControl {
     options: { readonly targetSessionId: string; readonly limit?: number; readonly before?: string },
   ): Promise<DelegationTranscriptResult>;
 
+  /** Switch the session's active model via `session/set_model` (works on lazy and materialized sessions). */
+  setModel(id: SessionId, modelId: string): Promise<McodeSetModelResponse>;
+
+  /** Latest `models` state advertised by the session (`currentModelId` and `availableModels`). */
+  modelsOf(id: SessionId): McodeSessionModels | undefined;
+
   /** Stops a session and the process it owns. */
   stop(id: SessionId): Promise<void>;
   /** Stops every process this control side started, including a start still in progress. */
@@ -287,68 +308,28 @@ export function servesSteer(reply: Record<string, unknown>): boolean {
   return servesExtensionMethod(reply, "mcode/session/steer");
 }
 
-/** The shape of an ACP model option value: `m:<provider>:<model>:<variant>`. */
-const OPTION_VALUE = /^m:[^:]*:[^:]+:(?:u|v:.*)$/;
-
 /**
- * The ACP model option value.
- *
- * A model id is `provider/model` or `provider/model#variant`, and it travels as a compact
- * record: `m:<provider>:<model>:<variant>`. The variant is `u` for "none selected" and
- * `v:<variant>` when one is named.
- *
- * The agent refuses a value it does not advertise: the options it offers are read from the
- * session, and a value outside them is "Model selection is not advertised". So the value is
- * matched against what the session advertised, and the advertised one that fits the id wins.
- *
- * A value that is already an option value is the agent's own naming of a model (the model a
- * session ran): it is taken as it is.
+ * Resolve a model selector to the ACP model ID sent in `session/set_model` / `configOptions`:
+ * - Canonical format (`ncode 0.4.2` / `mcode 0.8.3`): `<providerId>/<modelId>` (or
+ *   `<providerId>/<modelId>#<variant>` when a variant is specified or multiple variants exist).
+ * - Legacy `m:<provider>:<model>:u|v:<variant>` inputs are decoded and matched against advertised
+ *   options (or normalized to canonical format when no catalog is supplied).
+ * - Short `<modelId>[#<variant>]` resolves when unambiguous and throws on multi-provider ambiguity.
  */
 export function mcodeModelOptionValue(
   modelId: string,
-  advertised?: readonly { value: string; name?: string }[],
+  advertised?: readonly AdvertisedModelOption[],
 ): string {
-  if (OPTION_VALUE.test(modelId)) return modelId;
-  const [modelPart = modelId, variant] = modelId.split("#", 2);
-  const separator = modelPart.indexOf("/");
-  const provider = separator === -1 ? "" : modelPart.slice(0, separator);
-  const model = separator === -1 ? modelPart : modelPart.slice(separator + 1);
-  const suffix =
-    variant === undefined || variant === "" ? "u" : `v:${encodeURIComponent(variant)}`;
-  const wanted = `m:${encodeURIComponent(provider)}:${encodeURIComponent(model)}:${suffix}`;
-
-  if (advertised !== undefined && advertised.length > 0) {
-    const exact = advertised.find((option) => option.value === wanted);
-    if (exact !== undefined) return exact.value;
-    // A variant that was named is the variant that is asked for: another one is another model's
-    // behaviour, so it is left to the agent to refuse.
-    if (suffix !== "u") return wanted;
-    // The agent offers the same model, of the provider that was named, with other variants. A
-    // variant that is empty (`v:`) means "no thinking", and some models — MiniMax-M3.1-Flash
-    // among them — refuse it with an internal error, so a named variant is preferred over an
-    // empty one.
-    const sameModel = advertised.filter((option) => {
-      const parts = option.value.split(":");
-      return (
-        parts.length >= 3 &&
-        parts[2] === encodeURIComponent(model) &&
-        (provider === "" || parts[1] === encodeURIComponent(provider))
-      );
-    });
-    const named = sameModel.find((option) => {
-      const parts = option.value.split(":");
-      const v = parts.slice(3).join(":");
-      return v.startsWith("v:") && v.length > "v:".length;
-    });
-    if (named !== undefined) return named.value;
-    if (sameModel.length > 0) return sameModel[0]?.value ?? wanted;
+  const resolved = resolveModelSelection(modelId, advertised);
+  if (!resolved.ok) {
+    throw new Error(resolved.error);
   }
-  return wanted;
+  return resolved.modelId;
 }
 
 /**
- * The model an agent says a session runs: the current value of its `model` config option, as the
- * agent names it. It is an option value, so asking for it again takes it as it is.
+ * The model an agent says a session runs: prefers `models.currentModelId`, falling back to the
+ * current value of the `model` config option.
  */
 function currentModelOf(configOptions: unknown): ModelName | undefined {
   if (!Array.isArray(configOptions)) return undefined;
@@ -359,6 +340,22 @@ function currentModelOf(configOptions: unknown): ModelName | undefined {
     }
   }
   return undefined;
+}
+
+function currentModelOfResponse(response: Record<string, unknown>): ModelName | undefined {
+  const models = parseSessionModels(response);
+  if (models !== undefined) return modelName(models.currentModelId);
+  return currentModelOf(response["configOptions"]);
+}
+
+function modelMetaFromId(id: string): McodeModelMeta | undefined {
+  const parsed = parseModelSelector(id);
+  if (!parsed.ok || parsed.selector.providerId === "") return undefined;
+  return {
+    providerId: parsed.selector.providerId,
+    modelId: parsed.selector.modelId,
+    ...(parsed.selector.variant === undefined ? {} : { variant: parsed.selector.variant }),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -538,6 +535,16 @@ export class MinimaxAcpSession {
   subscriptionExhausted = false;
   subscriptionRetryAfterMs: number | undefined;
   private lastModel: ModelName | undefined;
+  /** Latest `models` snapshot advertised by the session (`session/new`, `load`, `resume`, `fork`, `set_model`). */
+  models: McodeSessionModels | undefined;
+  /** Latest non-empty `configOptions` snapshot advertised by the session. */
+  configOptions: readonly Record<string, unknown>[] = [];
+  /** Whether a prompt has been sent (or session was loaded from disk); `false` for lazy pending sessions. */
+  materialized = false;
+  /** Whether the initial handshake (including model/effort config) has finished. */
+  handshakeDone = false;
+  /** Buffered `thinkingEffort` on a lazy (pending) session before its first prompt. */
+  bufferedEffort: string | undefined;
   private readonly toolNames = new Map<string, string>();
   recoverDetached: ((turn: number, nativeTurnId: string) => void) | undefined;
   /** Whether the child is gone. */
@@ -687,6 +694,52 @@ export class MinimaxAcpSession {
     if (model === undefined || model === this.lastModel) return;
     this.lastModel = model;
     this.emit({ kind: "model", model });
+  }
+
+  /** Apply `{ models, configOptions }` from a session lifecycle or `session/set_model` response. */
+  applySessionState(response: Record<string, unknown>, emitModel = true): void {
+    const models = parseSessionModels(response);
+    if (models !== undefined) this.models = models;
+    this.applyConfigOptions(response["configOptions"], false);
+    if (emitModel) this.reportModel(currentModelOfResponse(response));
+  }
+
+  /** Apply `configOptions` from a response or `config_option_update` notification. */
+  applyConfigOptions(rawConfigOptions: unknown, emitModel = true): void {
+    if (Array.isArray(rawConfigOptions) && rawConfigOptions.length > 0) {
+      this.configOptions = rawConfigOptions.filter(isRecord);
+    }
+    if (emitModel) this.reportModel(currentModelOf(rawConfigOptions));
+  }
+
+  /** Current model name derived from the latest `models` or `configOptions` snapshot. */
+  currentModelName(): ModelName | undefined {
+    if (this.models !== undefined) return modelName(this.models.currentModelId);
+    return currentModelOf(this.configOptions);
+  }
+
+  /** Current advertised model catalog merged from `models` and `configOptions`. */
+  modelCatalog(): AdvertisedModelOption[] {
+    return parseSessionModelCatalog({
+      ...(this.models === undefined ? {} : { models: this.models }),
+      configOptions: this.configOptions,
+    });
+  }
+
+  /** Structured metadata for the session's current model, along with whether it has multiple variants. */
+  currentModelInfo(): { readonly meta?: McodeModelMeta; readonly multiVariant: boolean } {
+    const currentId = this.models?.currentModelId ?? currentModelOf(this.configOptions) ?? this.lastModel;
+    if (currentId === undefined) return { multiVariant: false };
+    const catalog = this.modelCatalog();
+    const matched = catalog.find((entry) => entry.value === currentId);
+    const meta = matched?.meta ?? modelMetaFromId(currentId);
+    const multiVariant =
+      meta !== undefined &&
+      catalog.filter((entry) => {
+        const entryMeta = entry.meta ?? modelMetaFromId(entry.value);
+        return entryMeta?.providerId === meta.providerId && entryMeta?.modelId === meta.modelId;
+      }).length > 1;
+    return { ...(meta === undefined ? {} : { meta }), multiVariant };
   }
 
   /** Remember a tool call's name for subsequent `tool_call_update` activity events. */
@@ -888,6 +941,7 @@ export class MinimaxAcpSession {
     text: string,
     attachments?: readonly Record<string, unknown>[],
   ): { readonly dispatch: Dispatch; readonly error: string } | undefined {
+    this.materialized = true;
     const turn = this.current;
     let failed: { readonly dispatch: Dispatch; readonly error: string } | undefined;
     const turnIdMetaKey = this.dialect.turnIdMetaKey;
@@ -1191,7 +1245,7 @@ export function createMinimaxAcpControl(
         session.emit({ kind: "activity", at, detail: update.sessionUpdate });
         return;
       case "config_option_update":
-        session.reportModel(currentModelOf(update.configOptions));
+        session.applyConfigOptions(update.configOptions, session.handshakeDone);
         session.emit({ kind: "activity", at, detail: update.sessionUpdate });
         return;
       case "user_message_chunk":
@@ -1417,16 +1471,46 @@ export function createMinimaxAcpControl(
     sleep,
   };
 
+  /**
+   * Switch a session's model via `session/set_model`, falling back to `session/set_config_option`
+   * when talking to an older pre-0.4.2 / pre-0.8.3 agent that returns JSON-RPC `-32601`.
+   */
+  async function applyModelSelection(
+    session: MinimaxAcpSession,
+    resolvedModelId: string,
+    emitModel = true,
+  ): Promise<Record<string, unknown>> {
+    const params = SetSessionModelParams.parse({ sessionId: session.nativeId, modelId: resolvedModelId });
+    try {
+      const reply = await request(session, SESSION_SET_MODEL, params, SESSION_SET_MODEL);
+      session.applySessionState(reply, emitModel);
+      return reply;
+    } catch (error) {
+      if (error instanceof AgentRefusal && error.code === -32601) {
+        const reply = await request(
+          session,
+          "session/set_config_option",
+          { sessionId: session.nativeId, configId: "model", value: resolvedModelId },
+          "session/set_config_option",
+        );
+        session.applySessionState(reply, emitModel);
+        return reply;
+      }
+      throw error;
+    }
+  }
+
   async function handshake(
     session: MinimaxAcpSession,
     model: string | undefined,
     effort: string | undefined,
+    effortExplicit: boolean,
     mode: SessionMode,
     existing: string | undefined,
     servers: readonly McpServerSpec[] | undefined,
     tools?: ToolsMode,
     requireIdle = false,
-  ): Promise<string> {
+  ): Promise<{ readonly nativeId: string; readonly appliedEffort: string | undefined }> {
     const ability = existing === undefined ? "start" : "resume";
     const initialized = await request(
       session,
@@ -1464,35 +1548,48 @@ export function createMinimaxAcpControl(
       throw new Error("the agent named another session than the one that was resumed");
     }
     session.named(reported);
+    session.materialized = existing !== undefined;
+    session.applySessionState(result, false);
     await dialect.afterSessionNamed?.(harnessId, session, initialized, existing, tools, requireIdle, dialectHelpers);
 
-    const settings: Array<{ configId: string; value: unknown }> = [];
-    settings.push({ configId: "permissionMode", value: permissionMode });
+    const permissionApplied = await request(
+      session,
+      "session/set_config_option",
+      { sessionId: reported, configId: "permissionMode", value: permissionMode },
+      "session/set_config_option",
+    );
+    session.applySessionState(permissionApplied, false);
+
     if (model !== undefined) {
-      const advertised = (
-        (result["configOptions"] as Array<Record<string, unknown>> | undefined) ?? []
-      )
-        .filter((option) => option["id"] === "model" || option["configId"] === "model")
-        .flatMap((option) => (option["options"] as Array<Record<string, unknown>> | undefined) ?? [])
-        .map((option) => ({
-          value: String(option["value"] ?? ""),
-          name: typeof option["name"] === "string" ? option["name"] : undefined,
-        }));
-      settings.push({ configId: "model", value: mcodeModelOptionValue(model, advertised) });
+      const catalog = session.modelCatalog();
+      const resolved = resolveModelSelection(model, catalog);
+      if (!resolved.ok) {
+        throw unavailable(ability, resolved.error);
+      }
+      await applyModelSelection(session, resolved.modelId, false);
     }
-    if (effort !== undefined && effort !== "") settings.push({ configId: "thinkingEffort", value: effort });
-    let listed: unknown = result["configOptions"];
-    for (const setting of settings) {
-      const applied = await request(
-        session,
-        "session/set_config_option",
-        { sessionId: reported, configId: setting.configId, value: setting.value },
-        "session/set_config_option",
-      );
-      listed = applied["configOptions"] ?? listed;
+
+    let appliedEffort: string | undefined;
+    if (effort !== undefined && effort !== "") {
+      const { meta, multiVariant } = session.currentModelInfo();
+      const suppressed = isThinkingEffortSuppressed(session.configOptions, meta, multiVariant);
+      if (suppressed && !effortExplicit) {
+        session.bufferedEffort = undefined;
+      } else {
+        const effortApplied = await request(
+          session,
+          "session/set_config_option",
+          { sessionId: reported, configId: THINKING_EFFORT_CONFIG_ID, value: effort },
+          "session/set_config_option",
+        );
+        session.applySessionState(effortApplied, false);
+        appliedEffort = effort;
+        if (!session.materialized) session.bufferedEffort = effort;
+      }
     }
-    session.reportModel(currentModelOf(listed));
-    return reported;
+    session.handshakeDone = true;
+    session.reportModel(session.currentModelName());
+    return { nativeId: reported, appliedEffort };
   }
 
   function promptText(prompt: Prompt): string {
@@ -1684,6 +1781,7 @@ export function createMinimaxAcpControl(
     requireIdle = false,
   ): Promise<void> {
     const mode = modeOf(resumeOptions?.mode, options.mode, MCODE_LAUNCH);
+    const effortExplicit = resumeOptions?.effort !== undefined;
     const effort = resumeOptions?.effort ?? rememberedEffort.get(id.native) ?? defaultEffort;
     requireLaunch(harnessId, MCODE_LAUNCH, { mode, effort });
     const tools = dialect.resolveColdResumeTools
@@ -1698,10 +1796,11 @@ export function createMinimaxAcpControl(
     const fresh = await startProcess("resume", resumeOptions?.cwd ?? lastCwd ?? process.cwd(), plan, id.native);
     fresh.reverse = resumeOptions?.reverse;
     try {
-      const nativeId = await handshake(
+      const { nativeId, appliedEffort } = await handshake(
         fresh,
         resumeOptions?.model ?? defaultModel,
         effort,
+        effortExplicit,
         mode,
         id.native,
         resumeOptions?.servers,
@@ -1718,7 +1817,7 @@ export function createMinimaxAcpControl(
         dialectHelpers,
       );
       systemAppends.remember(nativeId, systemAppend);
-      if (effort !== undefined && effort !== "") rememberedEffort.set(nativeId, effort);
+      if (appliedEffort !== undefined && appliedEffort !== "") rememberedEffort.set(nativeId, appliedEffort);
       else rememberedEffort.delete(nativeId);
       dialect.rememberStart?.(nativeId, fresh);
       sessions.set(nativeId, fresh);
@@ -1860,6 +1959,7 @@ export function createMinimaxAcpControl(
       dialect.checkTools(harnessId, "start", startOptions.visible, startOptions.tools);
       const attachments = await resolveImageAttachments("start", startOptions.prompt.attachments);
       const model = startOptions.model ?? defaultModel;
+      const effortExplicit = startOptions.effort !== undefined;
       const effort = startOptions.effort ?? defaultEffort;
       const mode = modeOf(startOptions.mode, options.mode, MCODE_LAUNCH);
       requireLaunch(harnessId, MCODE_LAUNCH, { model, effort, mode });
@@ -1867,16 +1967,20 @@ export function createMinimaxAcpControl(
       const session = await startProcess("start", cwd, startOptions);
       session.reverse = startOptions.reverse;
       let nativeId: string;
+      let appliedEffort: string | undefined;
       try {
-        nativeId = await handshake(
+        const handshaken = await handshake(
           session,
           model,
           effort,
+          effortExplicit,
           mode,
           undefined,
           startOptions.servers,
           startOptions.tools,
         );
+        nativeId = handshaken.nativeId;
+        appliedEffort = handshaken.appliedEffort;
         await dialect.afterHandshake?.(
           harnessId,
           "start",
@@ -1892,8 +1996,8 @@ export function createMinimaxAcpControl(
       }
       sessions.set(nativeId, session);
       systemAppends.remember(nativeId, startOptions.systemAppend);
-      if (effort !== undefined && effort !== "") {
-        rememberedEffort.set(nativeId, effort);
+      if (appliedEffort !== undefined && appliedEffort !== "") {
+        rememberedEffort.set(nativeId, appliedEffort);
       } else {
         rememberedEffort.delete(nativeId);
       }
@@ -2005,6 +2109,44 @@ export function createMinimaxAcpControl(
     delegationStop,
     delegationMessage,
     delegationTranscript,
+
+    async setModel(id: SessionId, modelId: string): Promise<McodeSetModelResponse> {
+      const session = sessionOf(id, "setModel");
+      const catalog = session.modelCatalog();
+      const resolved = resolveModelSelection(modelId, catalog);
+      if (!resolved.ok) {
+        throw unavailable("setModel", resolved.error);
+      }
+      const prevMeta = session.currentModelInfo().meta;
+      let reply: Record<string, unknown>;
+      try {
+        reply = await applyModelSelection(session, resolved.modelId);
+      } catch (error) {
+        throw refusal("setModel", error);
+      }
+      const { meta: nextMeta, multiVariant } = session.currentModelInfo();
+      if (!session.materialized && session.bufferedEffort !== undefined) {
+        if (!shouldPreserveBufferedEffort(prevMeta, nextMeta, session.bufferedEffort)) {
+          session.bufferedEffort = undefined;
+          rememberedEffort.delete(session.nativeId);
+        }
+      } else if (isThinkingEffortSuppressed(session.configOptions, nextMeta, multiVariant)) {
+        rememberedEffort.delete(session.nativeId);
+      }
+      const parsed = McodeSetModelResponseSchema.safeParse(reply);
+      if (parsed.success) return parsed.data;
+      const models = parseSessionModels(reply);
+      return {
+        ...(models === undefined ? {} : { models }),
+        ...(Array.isArray(reply["configOptions"]) ? { configOptions: reply["configOptions"] as Acp.SessionConfigOption[] } : {}),
+      };
+    },
+
+    modelsOf(id: SessionId): McodeSessionModels | undefined {
+      const session = sessions.get(id.native);
+      if (session === undefined || session.ended || session.stopping) return undefined;
+      return session.models;
+    },
 
     async close(id: SessionId): Promise<void> {
       const session = sessions.get(id.native);

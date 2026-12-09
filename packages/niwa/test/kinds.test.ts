@@ -659,12 +659,8 @@ for (const [name, make, sides] of [
       const frames = await framesOf(fake.log);
       // The model of the options is the model the harness was asked for.
       expect(
-        frames.find(
-          (frame) =>
-            frame.method === "session/set_config_option" &&
-            (frame.params as Record<string, unknown> | undefined)?.["configId"] === "model",
-        )?.params,
-      ).toMatchObject({ value: "m:minimax:MiniMax-M3.1-Flash:u" });
+        frames.find((frame) => frame.method === "session/set_model")?.params,
+      ).toMatchObject({ modelId: "minimax/MiniMax-M3.1-Flash" });
       // The permission policy of the options is the policy that answered the request.
       expect(
         frames.find((frame) => frame.id === "perm-1" && frame.method === undefined)?.result,
@@ -1045,13 +1041,22 @@ for await (const chunk of process.stdin) {
       // The fork serves the turn status and the history; the published build does not.
       out({ id: frame.id, result: { protocolVersion: 1, agentCapabilities: {}, authMethods: [], _meta: { "minimax-code/extensions": { version: 1, methods: @METHODS@, notifications: [] } } } });
     } else if (frame.method === "session/new") {
-      out({ id: frame.id, result: { sessionId: "fake-session", configOptions: [
-        { id: "model", options: [{ value: "m:minimax:MiniMax-M3.1-Flash:u", name: "M3.1-Flash" }] },
-      ] } });
+      out({ id: frame.id, result: {
+        sessionId: "fake-session",
+        models: { currentModelId: "minimax/MiniMax-M3.1-Flash", availableModels: [{ modelId: "minimax/MiniMax-M3.1-Flash", name: "M3.1-Flash" }] },
+        configOptions: [{ id: "model", options: [{ value: "minimax/MiniMax-M3.1-Flash", name: "M3.1-Flash" }] }],
+      } });
     } else if (frame.method === "session/load") {
-      out({ id: frame.id, result: { sessionId: frame.params.sessionId, configOptions: [
-        { id: "model", options: [{ value: "m:minimax:MiniMax-M3.1-Flash:u", name: "M3.1-Flash" }] },
-      ] } });
+      out({ id: frame.id, result: {
+        sessionId: frame.params.sessionId,
+        models: { currentModelId: "minimax/MiniMax-M3.1-Flash", availableModels: [{ modelId: "minimax/MiniMax-M3.1-Flash", name: "M3.1-Flash" }] },
+        configOptions: [{ id: "model", options: [{ value: "minimax/MiniMax-M3.1-Flash", name: "M3.1-Flash" }] }],
+      } });
+    } else if (frame.method === "session/set_model") {
+      out({ id: frame.id, result: {
+        models: { currentModelId: frame.params.modelId, availableModels: [{ modelId: frame.params.modelId, name: "M3.1-Flash" }] },
+        configOptions: [{ id: "model", currentValue: frame.params.modelId, options: [{ value: frame.params.modelId, name: "M3.1-Flash" }] }],
+      } });
     } else if (frame.method === "session/set_config_option") {
       out({ id: frame.id, result: {} });
     } else if (frame.method === "session/prompt") {

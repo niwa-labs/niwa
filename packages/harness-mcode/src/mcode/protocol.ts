@@ -1,10 +1,12 @@
 /**
- * The ACP dialect of the published MiniMax Code (`@minimax-ai/code` 0.7.1–0.8.0, `mcode acp`),
+ * The ACP dialect of MiniMax Code (`@minimax-ai/code` 0.7.1–0.8.3, `mcode acp`) and Ncode 0.4.2,
  * over the official ACP snapshot it serves (`@agentclientprotocol/sdk` 1.3.0, generated).
  *
  * Hand-written, since MiniMax Code publishes no schema for its extensions, from its bundle
  * (`chunks/run-acp-command-*.js`): the extension advertisement in the `initialize` reply, the
- * extension methods and notifications, informational service chunks, and the delegation methods.
+ * extension methods and notifications, canonical model discovery (`models`, `_meta["minimax-code/model"]`,
+ * `session/set_model`), `thinkingEffort` aliases/suppression, informational service chunks, and
+ * the delegation methods.
  */
 
 import { z } from "zod";
@@ -334,3 +336,472 @@ export const DelegationTranscriptResult = z.object({
   nextCursor: z.string().min(1).optional(),
 });
 export type DelegationTranscriptResult = z.output<typeof DelegationTranscriptResult>;
+
+// ---------------------------------------------------------------------------
+// Model discovery, canonical IDs, session/set_model, and thinkingEffort
+// (MiniMax Code 0.8.3 / Ncode 0.4.2 contract)
+// ---------------------------------------------------------------------------
+
+/** Dedicated JSON-RPC method for switching a session's model (`mcode 0.8.3` / `ncode 0.4.2`). */
+export const SESSION_SET_MODEL = "session/set_model";
+
+/** Structured model metadata key on `models.availableModels[]` and `configOptions[id="model"].options[]`. */
+export const MODEL_META = "minimax-code/model";
+
+/** Existing context metadata key preserved alongside `minimax-code/model` on model config options. */
+export const MODEL_CONTEXT_META = "minimax-code/context";
+
+/** Canonical config option id for reasoning effort, plus aliases accepted by `session/set_config_option`. */
+export const THINKING_EFFORT_CONFIG_ID = "thinkingEffort";
+export const THINKING_EFFORT_CONFIG_ALIASES = ["thinkingEffort", "effort", "thought_level"] as const;
+export type ThinkingEffortConfigId = (typeof THINKING_EFFORT_CONFIG_ALIASES)[number];
+
+/** Canonical variant suffix used for non-thinking (`""`) when a model advertises multiple variants. */
+export const NONE_THINKING_VARIANT = "none-thinking";
+
+/** Whether a config option id names the thinking-effort option (canonical or alias). */
+export function isThinkingEffortConfigId(id: unknown): id is ThinkingEffortConfigId {
+  return (
+    id === "thinkingEffort" ||
+    id === "effort" ||
+    id === "thought_level"
+  );
+}
+
+/** Thinking configuration advertised under `_meta["minimax-code/model"].thinking`. */
+export const McodeModelThinking = z.object({
+  mode: z.string().optional(),
+  defaultEffort: z.string().optional(),
+  effortOptions: z.array(z.string()).optional(),
+});
+export type McodeModelThinking = z.output<typeof McodeModelThinking>;
+
+/** Structured model metadata under `_meta["minimax-code/model"]`. */
+export const McodeModelMeta = z.object({
+  providerId: z.string().min(1),
+  modelId: z.string().min(1),
+  providerName: z.string().optional(),
+  variant: z.string().optional(),
+  contextLimit: z.number().int().positive().optional(),
+  thinking: McodeModelThinking.optional().catch(undefined),
+});
+export type McodeModelMeta = z.output<typeof McodeModelMeta>;
+
+/** One entry in `models.availableModels`. */
+export const McodeAvailableModel = z.object({
+  modelId: z.string().min(1),
+  name: z.string(),
+  description: z.string().nullish().catch(undefined),
+  _meta: z
+    .object({
+      [MODEL_META]: McodeModelMeta.optional().catch(undefined),
+    })
+    .nullish()
+    .catch(undefined),
+});
+export type McodeAvailableModel = z.output<typeof McodeAvailableModel>;
+
+/** The `models` state returned by `session/new`, `load`, `resume`, `fork`, and `set_model`. */
+export const McodeSessionModels = z.object({
+  currentModelId: z.string().min(1),
+  availableModels: z.array(McodeAvailableModel),
+});
+export type McodeSessionModels = z.output<typeof McodeSessionModels>;
+
+/** Canonical request params for `session/set_model`. */
+export const SetSessionModelParams = z
+  .object({
+    sessionId: z.string().trim().min(1),
+    modelId: z.string().trim().min(1),
+  })
+  .strict();
+export type SetSessionModelParams = z.output<typeof SetSessionModelParams>;
+
+/** Response of `session/set_model`: carries optional `models` and updated `configOptions`. */
+export const McodeSetModelResponse = z.object({
+  models: McodeSessionModels.nullish().catch(undefined),
+  configOptions: z.array(Acp.SessionConfigOption).nullish().catch(undefined),
+});
+export type McodeSetModelResponse = z.output<typeof McodeSetModelResponse>;
+
+/** Normalize a variant string (`""` and `"none-thinking"` both normalize to `""`). */
+export function normalizeModelVariant(variant: string | undefined): string | undefined {
+  if (variant === undefined) return undefined;
+  const trimmed = variant.trim();
+  return trimmed === "" || trimmed === NONE_THINKING_VARIANT ? "" : trimmed;
+}
+
+/** Format a canonical model ID: `<providerId>/<modelId>` or `<providerId>/<modelId>#<variant>` when multi-variant. */
+export function formatCanonicalModelId(
+  providerId: string,
+  modelId: string,
+  variant?: string,
+  multiVariant = false,
+): string {
+  const base = providerId !== "" ? `${providerId}/${modelId}` : modelId;
+  if (!multiVariant || variant === undefined) return base;
+  const normalized = normalizeModelVariant(variant);
+  return normalized === "" ? `${base}#${NONE_THINKING_VARIANT}` : `${base}#${normalized}`;
+}
+
+/** Parsed components of a model selector (`m:...`, `<provider>/<model>[#<variant>]`, or `<model>[#<variant>]`). */
+export interface ParsedModelSelector {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly variant: string | undefined;
+  readonly legacy: boolean;
+  readonly canonical: string;
+}
+
+/** Parse any accepted model selector input, returning an error string if malformed. */
+export function parseModelSelector(
+  input: string,
+): { readonly ok: true; readonly selector: ParsedModelSelector } | { readonly ok: false; readonly error: string } {
+  const trimmed = input.trim();
+  if (trimmed === "") {
+    return { ok: false, error: "Model selection must not be empty." };
+  }
+
+  if (trimmed.startsWith("m:")) {
+    const rest = trimmed.slice(2);
+    const first = rest.indexOf(":");
+    const second = first === -1 ? -1 : rest.indexOf(":", first + 1);
+    if (first === -1 || second === -1) {
+      return { ok: false, error: `Invalid legacy model selection '${trimmed}'.` };
+    }
+    const rawProvider = rest.slice(0, first);
+    const rawModel = rest.slice(first + 1, second);
+    const tail = rest.slice(second + 1);
+    let variant: string | undefined;
+    if (tail === "u") {
+      variant = undefined;
+    } else if (tail.startsWith("v:")) {
+      let decodedVariant: string;
+      try {
+        decodedVariant = decodeURIComponent(tail.slice(2));
+      } catch {
+        return { ok: false, error: `Invalid legacy model selection '${trimmed}'.` };
+      }
+      variant = normalizeModelVariant(decodedVariant);
+    } else {
+      return { ok: false, error: `Invalid legacy model selection '${trimmed}'.` };
+    }
+    let providerId: string;
+    let modelId: string;
+    try {
+      providerId = decodeURIComponent(rawProvider).trim();
+      modelId = decodeURIComponent(rawModel).trim();
+    } catch {
+      return { ok: false, error: `Invalid legacy model selection '${trimmed}'.` };
+    }
+    if (modelId === "") {
+      return { ok: false, error: `Invalid legacy model selection '${trimmed}'.` };
+    }
+    const canonical = formatCanonicalModelId(providerId, modelId, variant, variant !== undefined);
+    return {
+      ok: true,
+      selector: { providerId, modelId, variant, legacy: true, canonical },
+    };
+  }
+
+  const hash = trimmed.indexOf("#");
+  let base = trimmed;
+  let variant: string | undefined;
+  if (hash !== -1) {
+    base = trimmed.slice(0, hash);
+    const rawVariant = trimmed.slice(hash + 1);
+    if (rawVariant === "") {
+      return { ok: false, error: `Invalid model selection '${trimmed}': empty variant after '#'.` };
+    }
+    variant = normalizeModelVariant(rawVariant);
+  }
+
+  if (base === "" || base.startsWith("/") || base.endsWith("/")) {
+    return { ok: false, error: `Invalid model selection '${trimmed}'.` };
+  }
+
+  const slash = base.indexOf("/");
+  const providerId = slash === -1 ? "" : base.slice(0, slash);
+  const modelId = slash === -1 ? base : base.slice(slash + 1);
+  if (modelId === "" || (slash !== -1 && providerId === "")) {
+    return { ok: false, error: `Invalid model selection '${trimmed}'.` };
+  }
+
+  const canonical = formatCanonicalModelId(providerId, modelId, variant, variant !== undefined);
+  return {
+    ok: true,
+    selector: { providerId, modelId, variant, legacy: false, canonical },
+  };
+}
+
+/** One advertised model option extracted from `models.availableModels` or `configOptions[id="model"]`. */
+export interface AdvertisedModelOption {
+  readonly value: string;
+  readonly name?: string;
+  readonly description?: string;
+  readonly meta?: McodeModelMeta;
+  readonly contextMeta?: Record<string, unknown>;
+}
+
+/** Extract `McodeSessionModels` from any session lifecycle or `session/set_model` reply. */
+export function parseSessionModels(raw: unknown): McodeSessionModels | undefined {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
+  const models = (raw as Record<string, unknown>)["models"];
+  if (models === undefined || models === null) return undefined;
+  const parsed = McodeSessionModels.safeParse(models);
+  return parsed.success ? parsed.data : undefined;
+}
+
+/** Flatten flat or grouped `SessionConfigSelectOptions` entries from a `configOptions` item. */
+function selectOptionsOf(rawOptions: unknown): Array<Record<string, unknown>> {
+  if (!Array.isArray(rawOptions)) return [];
+  const flat: Array<Record<string, unknown>> = [];
+  for (const item of rawOptions) {
+    if (typeof item !== "object" || item === null || Array.isArray(item)) continue;
+    const record = item as Record<string, unknown>;
+    if (Array.isArray(record["options"])) {
+      for (const nested of record["options"]) {
+        if (typeof nested === "object" && nested !== null && !Array.isArray(nested)) {
+          flat.push(nested as Record<string, unknown>);
+        }
+      }
+    } else {
+      flat.push(record);
+    }
+  }
+  return flat;
+}
+
+/**
+ * Extract the advertised model catalog from a session response (`session/new`, `load`, `resume`,
+ * `fork`, `set_model`, or `config_option_update`), combining `models.availableModels` and
+ * `configOptions[id="model"].options` with `_meta["minimax-code/model"]` and `_meta["minimax-code/context"]`.
+ */
+export function parseSessionModelCatalog(raw: unknown): AdvertisedModelOption[] {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return [];
+  const record = raw as Record<string, unknown>;
+  const byValue = new Map<string, AdvertisedModelOption>();
+
+  const models = parseSessionModels(record);
+  if (models !== undefined) {
+    for (const entry of models.availableModels) {
+      const meta = entry._meta?.[MODEL_META];
+      byValue.set(entry.modelId, {
+        value: entry.modelId,
+        name: entry.name,
+        ...(entry.description === undefined || entry.description === null ? {} : { description: entry.description }),
+        ...(meta === undefined ? {} : { meta }),
+      });
+    }
+  }
+
+  const configOptions = record["configOptions"];
+  if (Array.isArray(configOptions)) {
+    for (const option of configOptions) {
+      if (typeof option !== "object" || option === null || Array.isArray(option)) continue;
+      const opt = option as Record<string, unknown>;
+      if (opt["id"] !== "model" && opt["configId"] !== "model") continue;
+      for (const choice of selectOptionsOf(opt["options"])) {
+        const value = typeof choice["value"] === "string" ? choice["value"] : "";
+        if (value === "") continue;
+        const metaObj =
+          typeof choice["_meta"] === "object" && choice["_meta"] !== null && !Array.isArray(choice["_meta"])
+            ? (choice["_meta"] as Record<string, unknown>)
+            : undefined;
+        const parsedMeta = metaObj !== undefined ? McodeModelMeta.safeParse(metaObj[MODEL_META]) : undefined;
+        const modelMeta = parsedMeta?.success ? parsedMeta.data : undefined;
+        const rawContext = metaObj?.[MODEL_CONTEXT_META];
+        const contextMeta =
+          typeof rawContext === "object" && rawContext !== null && !Array.isArray(rawContext)
+            ? (rawContext as Record<string, unknown>)
+            : undefined;
+        const existing = byValue.get(value);
+        const name = typeof choice["name"] === "string" ? choice["name"] : existing?.name;
+        const description = typeof choice["description"] === "string" ? choice["description"] : existing?.description;
+        byValue.set(value, {
+          value,
+          ...(name === undefined ? {} : { name }),
+          ...(description === undefined ? {} : { description }),
+          ...(existing?.meta !== undefined ? { meta: existing.meta } : modelMeta !== undefined ? { meta: modelMeta } : {}),
+          ...(contextMeta === undefined ? {} : { contextMeta }),
+        });
+      }
+    }
+  }
+
+  return [...byValue.values()];
+}
+
+export type ModelSelectionResolution =
+  | { readonly ok: true; readonly modelId: string; readonly matched?: AdvertisedModelOption }
+  | { readonly ok: false; readonly error: string; readonly ambiguous?: true };
+
+function candidateIdentity(option: AdvertisedModelOption): {
+  readonly providerId: string;
+  readonly modelId: string;
+  readonly variant: string | undefined;
+  readonly hasExplicitVariantSuffix: boolean;
+} | undefined {
+  const parsed = parseModelSelector(option.value);
+  if (option.meta !== undefined) {
+    return {
+      providerId: option.meta.providerId,
+      modelId: option.meta.modelId,
+      variant: normalizeModelVariant(option.meta.variant),
+      hasExplicitVariantSuffix: parsed.ok && parsed.selector.variant !== undefined,
+    };
+  }
+  if (!parsed.ok) return undefined;
+  return {
+    providerId: parsed.selector.providerId,
+    modelId: parsed.selector.modelId,
+    variant: parsed.selector.variant,
+    hasExplicitVariantSuffix: parsed.selector.variant !== undefined,
+  };
+}
+
+/**
+ * Resolve a caller's model selector against the session's advertised model catalog following the
+ * Ncode 0.4.2 / MiniMax Code 0.8.3 contract:
+ * 1. Accepts legacy `m:<provider>:<model>:u|v:<variant>`, canonical `<provider>/<model>[#<variant>]`,
+ *    and short `<model>[#<variant>]`.
+ * 2. Matches exact advertised IDs first, then structured/parsed `(providerId, modelId, variant)`.
+ * 3. Rejects ambiguous short `<modelId>` selectors that match multiple providers with a clear error.
+ * 4. Produces canonical `<providerId>/<modelId>[#<variant>]` output (never emitting `m:` unless
+ *    matching an older server's `m:` advertised option).
+ */
+export function resolveModelSelection(
+  input: string,
+  advertised?: readonly AdvertisedModelOption[],
+): ModelSelectionResolution {
+  const parsed = parseModelSelector(input);
+  if (!parsed.ok) return parsed;
+  const { selector } = parsed;
+  const trimmed = input.trim();
+
+  if (advertised !== undefined && advertised.length > 0) {
+    const exact = advertised.find((option) => option.value === trimmed || option.value === selector.canonical);
+    if (exact !== undefined) {
+      return { ok: true, modelId: exact.value, matched: exact };
+    }
+
+    const candidates = advertised
+      .map((option) => ({ option, id: candidateIdentity(option) }))
+      .filter(
+        (entry): entry is { readonly option: AdvertisedModelOption; readonly id: NonNullable<ReturnType<typeof candidateIdentity>> } =>
+          entry.id !== undefined &&
+          entry.id.modelId === selector.modelId &&
+          (selector.providerId === "" || entry.id.providerId === selector.providerId),
+      );
+
+    if (selector.providerId === "" && candidates.length > 0) {
+      const providers = [...new Set(candidates.map((c) => c.id.providerId).filter((p) => p !== ""))];
+      if (providers.length > 1) {
+        const qualified = providers.map((provider) => `${provider}/${selector.modelId}`).join(", ");
+        return {
+          ok: false,
+          ambiguous: true,
+          error: `Ambiguous model selection '${selector.modelId}'; specify a provider (${qualified}).`,
+        };
+      }
+    }
+
+    if (selector.variant !== undefined) {
+      const exactVariant = candidates.find((c) => c.id.variant === selector.variant);
+      if (exactVariant !== undefined) {
+        return { ok: true, modelId: exactVariant.option.value, matched: exactVariant.option };
+      }
+      // Named variant not advertised: preserve the requested variant for the agent to refuse.
+      return { ok: true, modelId: selector.canonical };
+    }
+
+    if (candidates.length > 0) {
+      // Single-variant folded canonical option (no `#variant` suffix) wins immediately.
+      const singleFolded = candidates.find((c) => !c.id.hasExplicitVariantSuffix);
+      if (singleFolded !== undefined) {
+        return { ok: true, modelId: singleFolded.option.value, matched: singleFolded.option };
+      }
+      // Single matching candidate with an explicit suffix has no ambiguity to resolve.
+      if (candidates.length === 1) {
+        const only = candidates[0]!;
+        return { ok: true, modelId: only.option.value, matched: only.option };
+      }
+      // For canonical 0.4.2 / 0.8.3 multi-variant catalogs, send the bare selector so the
+      // server chooses the model's configured default variant (spec §4.3) rather than forcing
+      // `#thinking` locally. Keep legacy `m:` fallback only for pre-0.4.2 `m:` catalogs.
+      const allLegacy = candidates.every((c) => c.option.value.startsWith("m:"));
+      if (!allLegacy) {
+        return { ok: true, modelId: selector.canonical };
+      }
+      const thinking = candidates.find((c) => c.id.variant === "thinking");
+      if (thinking !== undefined) {
+        return { ok: true, modelId: thinking.option.value, matched: thinking.option };
+      }
+      const nonEmpty = candidates.find((c) => c.id.variant !== undefined && c.id.variant !== "");
+      if (nonEmpty !== undefined) {
+        return { ok: true, modelId: nonEmpty.option.value, matched: nonEmpty.option };
+      }
+      const first = candidates[0]!;
+      return { ok: true, modelId: first.option.value, matched: first.option };
+    }
+  }
+
+  return { ok: true, modelId: selector.canonical };
+}
+
+/**
+ * Whether `thinkingEffort` is suppressed (hidden) for the active session/model per Ncode 0.4.2 /
+ * MiniMax Code 0.8.3 rules:
+ * - `thinking.mode === "forced_off"` or empty `thinking.effortOptions`
+ * - non-thinking variant (`""` / `#none-thinking`) on a `switchable` or multi-variant model
+ * - non-empty `configOptions` that omit `thinkingEffort` (and its aliases `effort` / `thought_level`)
+ */
+export function isThinkingEffortSuppressed(
+  configOptions: unknown,
+  modelMeta?: McodeModelMeta,
+  multiVariant = false,
+): boolean {
+  if (modelMeta !== undefined) {
+    const mode = modelMeta.thinking?.mode;
+    const effortOptions = modelMeta.thinking?.effortOptions;
+    const variant = normalizeModelVariant(modelMeta.variant);
+    if (mode === "forced_off") return true;
+    if (effortOptions !== undefined && effortOptions.length === 0) return true;
+    if (variant === "" && (mode === "switchable" || multiVariant)) return true;
+  }
+  if (Array.isArray(configOptions) && configOptions.length > 0) {
+    const hasEffort = configOptions.some((option) => {
+      if (typeof option !== "object" || option === null || Array.isArray(option)) return false;
+      const opt = option as Record<string, unknown>;
+      return isThinkingEffortConfigId(opt["id"]) || isThinkingEffortConfigId(opt["configId"]);
+    });
+    if (!hasEffort) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether a buffered `thinkingEffort` on a lazy (pending) session survives switching from `prev`
+ * to `next` per Ncode 0.4.2 Section 5:
+ * - same `(providerId, modelId)` pair,
+ * - new variant is thinking (not `""` / `none-thinking`), and
+ * - `bufferedEffort` is permitted by the new variant's `thinking.effortOptions` (when advertised).
+ */
+export function shouldPreserveBufferedEffort(
+  prev: McodeModelMeta | undefined,
+  next: McodeModelMeta | undefined,
+  bufferedEffort: string | undefined,
+): boolean {
+  if (bufferedEffort === undefined || bufferedEffort === "") return false;
+  if (prev === undefined || next === undefined) return false;
+  if (prev.providerId !== next.providerId || prev.modelId !== next.modelId) return false;
+  const nextVariant = normalizeModelVariant(next.variant);
+  if (nextVariant === "") return false;
+  if (next.thinking?.mode === "forced_off") return false;
+  const allowed = next.thinking?.effortOptions;
+  if (allowed !== undefined) {
+    if (allowed.length === 0) return false;
+    return allowed.includes(bufferedEffort);
+  }
+  return true;
+}

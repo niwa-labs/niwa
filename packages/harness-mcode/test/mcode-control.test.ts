@@ -170,23 +170,51 @@ test("the control side refuses a session it does not have", async () => {
   expect((refused as Error).message).toContain("no-such-session");
 });
 
-test("the model option is the one the session advertises", () => {
-  const advertised = [
+test("the model option resolves canonical 0.4.2/0.8.3 IDs and stays compatible with legacy m: values", () => {
+  const canonicalAdvertised = [
+    { value: "minimax/MiniMax-M3.1-Flash#none-thinking", name: "M3.1-Flash" },
+    { value: "minimax/MiniMax-M3.1-Flash#thinking", name: "M3.1-Flash · thinking" },
+  ];
+  // Bare IDs against a canonical multi-variant catalog stay bare so the server picks its default variant
+  expect(mcodeModelOptionValue("minimax/MiniMax-M3.1-Flash", canonicalAdvertised)).toBe(
+    "minimax/MiniMax-M3.1-Flash",
+  );
+  expect(mcodeModelOptionValue("minimax/MiniMax-M3.1-Flash#thinking", canonicalAdvertised)).toBe(
+    "minimax/MiniMax-M3.1-Flash#thinking",
+  );
+  expect(mcodeModelOptionValue("minimax/MiniMax-M3.1-Flash#none-thinking", canonicalAdvertised)).toBe(
+    "minimax/MiniMax-M3.1-Flash#none-thinking",
+  );
+  expect(mcodeModelOptionValue("MiniMax-M3.1-Flash", canonicalAdvertised)).toBe(
+    "MiniMax-M3.1-Flash",
+  );
+  expect(mcodeModelOptionValue("minimax/MiniMax-M3.1-Flash")).toBe(
+    "minimax/MiniMax-M3.1-Flash",
+  );
+  // Legacy m:... inputs normalize to canonical IDs when unadvertised or match canonical catalogs
+  expect(mcodeModelOptionValue("m:minimax:MiniMax-M3.1-Flash:v:", canonicalAdvertised)).toBe(
+    "minimax/MiniMax-M3.1-Flash#none-thinking",
+  );
+  expect(mcodeModelOptionValue("m:minimax:MiniMax-M3.1-Flash:v:thinking", canonicalAdvertised)).toBe(
+    "minimax/MiniMax-M3.1-Flash#thinking",
+  );
+  expect(mcodeModelOptionValue("m:minimax:MiniMax-M3.1-Flash:v:thinking")).toBe(
+    "minimax/MiniMax-M3.1-Flash#thinking",
+  );
+  expect(mcodeModelOptionValue("m:minimax:MiniMax-M3.1-Flash:u")).toBe(
+    "minimax/MiniMax-M3.1-Flash",
+  );
+  // Older pre-0.8.3 servers advertising m:... still match cleanly
+  const legacyAdvertised = [
     { value: "m:minimax:MiniMax-M3.1-Flash:v:", name: "M3.1-Flash" },
     { value: "m:minimax:MiniMax-M3.1-Flash:v:thinking", name: "M3.1-Flash · thinking" },
   ];
-  expect(mcodeModelOptionValue("minimax/MiniMax-M3.1-Flash", advertised)).toBe(
+  expect(mcodeModelOptionValue("minimax/MiniMax-M3.1-Flash", legacyAdvertised)).toBe(
     "m:minimax:MiniMax-M3.1-Flash:v:thinking",
   );
-  expect(mcodeModelOptionValue("minimax/MiniMax-M3.1-Flash#thinking", advertised)).toBe(
-    "m:minimax:MiniMax-M3.1-Flash:v:thinking",
+  expect(mcodeModelOptionValue("m:minimax:MiniMax-M3.1-Flash:v:", legacyAdvertised)).toBe(
+    "m:minimax:MiniMax-M3.1-Flash:v:",
   );
-  expect(mcodeModelOptionValue("minimax/MiniMax-M3.1-Flash")).toBe(
-    "m:minimax:MiniMax-M3.1-Flash:u",
-  );
-  expect(mcodeModelOptionValue("m:minimax:MiniMax-M3.1-Flash:v:", advertised)).toBe("m:minimax:MiniMax-M3.1-Flash:v:");
-  expect(mcodeModelOptionValue("m:minimax:MiniMax-M3.1-Flash:v:thinking")).toBe("m:minimax:MiniMax-M3.1-Flash:v:thinking");
-  expect(mcodeModelOptionValue("m:minimax:MiniMax-M3.1-Flash:u")).toBe("m:minimax:MiniMax-M3.1-Flash:u");
 });
 
 const FAKE_AGENT = `#!/usr/bin/env bun
@@ -321,6 +349,21 @@ for await (const chunk of Bun.stdin.stream()) {
       if (existsSync(${JSON.stringify(join(dir, "deaf"))})) continue;
       const cut = active;
       if (cut !== undefined) setTimeout(() => { if (active === cut) { active = undefined; send({ jsonrpc: "2.0", id: cut, result: { stopReason: "cancelled" } }); } }, 300);
+    } else if (message.method === "session/set_model") {
+      appendFileSync(${JSON.stringify(join(dir, "config.log"))}, JSON.stringify({ method: "session/set_model", ...message.params }) + "\\n");
+      if (existsSync(${JSON.stringify(join(dir, "legacy-no-set-model"))})) {
+        send({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } });
+        continue;
+      }
+      model = message.params.modelId;
+      const reportedModel = model ?? "minimax/MiniMax-M3.1-Flash";
+      const options = existsSync(${JSON.stringify(join(dir, "reports-model"))})
+        ? {
+            models: { currentModelId: reportedModel, availableModels: [{ modelId: reportedModel, name: reportedModel }] },
+            configOptions: [{ id: "model", currentValue: reportedModel }],
+          }
+        : {};
+      send({ jsonrpc: "2.0", id: message.id, result: options });
     } else if (message.method === "session/set_config_option") {
       appendFileSync(${JSON.stringify(join(dir, "config.log"))}, JSON.stringify(message.params) + "\\n");
       if (message.params.configId === "thinkingEffort" && existsSync(${JSON.stringify(join(dir, "refuse-effort"))})) {
@@ -328,7 +371,7 @@ for await (const chunk of Bun.stdin.stream()) {
         continue;
       }
       if (message.params.configId === "model") model = message.params.value;
-      const options = existsSync(${JSON.stringify(join(dir, "reports-model"))}) ? { configOptions: [{ id: "model", currentValue: model ?? "m:minimax:MiniMax-M3.1-Flash:u" }] } : {};
+      const options = existsSync(${JSON.stringify(join(dir, "reports-model"))}) ? { configOptions: [{ id: "model", currentValue: model ?? "minimax/MiniMax-M3.1-Flash" }] } : {};
       send({ jsonrpc: "2.0", id: message.id, result: options });
     } else if (message.id !== undefined) send({ jsonrpc: "2.0", id: message.id, result: {} });
   }
@@ -756,7 +799,7 @@ test("an effort is the thinkingEffort option of that session, set after the mode
 
   expect(await configCallsOf()).toEqual([
     { sessionId: "fake-1", configId: "permissionMode", value: "bypassPermissions" },
-    { sessionId: "fake-1", configId: "model", value: "m:minimax:MiniMax-M3.1-Flash:u" },
+    { method: "session/set_model", sessionId: "fake-1", modelId: "minimax/MiniMax-M3.1-Flash" },
     { sessionId: "fake-1", configId: "thinkingEffort", value: "xhigh" },
   ]);
   expect((await readFile(join(dir, "argv.log"), "utf8")).trim()).toBe(JSON.stringify(["acp"]));
@@ -773,7 +816,7 @@ test("the model the agent lists as current after the options are applied is a si
   control = await fakeControl({ files: ["reports-model"] });
   const { session: id } = await control.start({ prompt: promptFromText(""), cwd: dir, model: "minimax/MiniMax-M3.1-Flash#thinking" });
   const named = await firstModel(control, id);
-  expect(named).toBe(modelName("m:minimax:MiniMax-M3.1-Flash:v:thinking"));
+  expect(named).toBe(modelName("minimax/MiniMax-M3.1-Flash#thinking"));
 
   await control.send(id, "die");
   for (let i = 0; i < 100 && (await control.state(id)) !== "unknown"; i += 1) await Bun.sleep(50);
@@ -784,9 +827,9 @@ test("the model the agent lists as current after the options are applied is a si
   } finally {
     process.chdir(here);
   }
-  expect((await configCallsOf()).filter((call) => call["configId"] === "model").map((call) => call["value"])).toEqual([
-    "m:minimax:MiniMax-M3.1-Flash:v:thinking",
-    "m:minimax:MiniMax-M3.1-Flash:v:thinking",
+  expect((await configCallsOf()).filter((call) => call["method"] === "session/set_model").map((call) => call["modelId"])).toEqual([
+    "minimax/MiniMax-M3.1-Flash#thinking",
+    "minimax/MiniMax-M3.1-Flash#thinking",
   ]);
   expect(await firstModel(control, id)).toBe(named);
 });
@@ -966,17 +1009,20 @@ test("an agent that dies on its own takes the MCP servers it was given with it",
   }
 });
 
-test("a model that is not advertised is never replaced by another provider's or another variant", () => {
+test("a model that is not advertised is never replaced by another provider's or another variant, and ambiguous short IDs throw", () => {
   const advertised = [
-    { value: "m:providerA:model:v:fast" },
-    { value: "m:providerA:model:v:deep" },
-    { value: "m:providerB:model:v:fast" },
+    { value: "providerA/model#fast" },
+    { value: "providerA/model#deep" },
+    { value: "providerB/model#fast" },
   ];
-  expect(mcodeModelOptionValue("providerB/model#deep", advertised)).toBe("m:providerB:model:v:deep");
-  expect(mcodeModelOptionValue("providerA/model#slow", advertised)).toBe("m:providerA:model:v:slow");
-  expect(mcodeModelOptionValue("providerC/model", [{ value: "m:providerA:model:v:fast" }])).toBe("m:providerC:model:u");
-  expect(mcodeModelOptionValue("providerB/model", advertised)).toBe("m:providerB:model:v:fast");
-  expect(mcodeModelOptionValue("model", advertised)).toBe("m:providerA:model:v:fast");
+  expect(mcodeModelOptionValue("providerB/model#deep", advertised)).toBe("providerB/model#deep");
+  expect(mcodeModelOptionValue("providerA/model#slow", advertised)).toBe("providerA/model#slow");
+  expect(mcodeModelOptionValue("providerC/model", [{ value: "providerA/model#fast" }])).toBe("providerC/model");
+  expect(mcodeModelOptionValue("providerB/model", advertised)).toBe("providerB/model#fast");
+  expect(() => mcodeModelOptionValue("model", advertised)).toThrow(
+    "Ambiguous model selection 'model'; specify a provider (providerA/model, providerB/model).",
+  );
+  expect(mcodeModelOptionValue("model", [{ value: "providerA/model#fast" }])).toBe("providerA/model#fast");
 });
 
 test("a question for the person that arrives as a permission request is never answered by a policy", async () => {
@@ -1231,8 +1277,8 @@ test("config_option_update emits a deduped model event when the session model ch
       type: "select",
       currentValue,
       options: [
-        { value: "m:minimax:MiniMax-M3.1-Flash:u", name: "MiniMax-M3.1-Flash" },
-        { value: "m:minimax:MiniMax-M2.5:u", name: "MiniMax-M2.5" },
+        { value: "minimax/MiniMax-M3.1-Flash", name: "MiniMax-M3.1-Flash" },
+        { value: "minimax/MiniMax-M2.5", name: "MiniMax-M2.5" },
       ],
     },
   ];
@@ -1240,9 +1286,9 @@ test("config_option_update emits a deduped model event when the session model ch
     join(dir, "structured-scenario"),
     JSON.stringify({
       updates: [
-        [modelOption("m:minimax:MiniMax-M3.1-Flash:u"), null, "config_option_update", "fake-1"],
-        [modelOption("m:minimax:MiniMax-M2.5:u"), null, "config_option_update", "fake-1"],
-        [modelOption("m:minimax:MiniMax-M2.5:u"), null, "config_option_update", "fake-1"],
+        [modelOption("minimax/MiniMax-M3.1-Flash"), null, "config_option_update", "fake-1"],
+        [modelOption("minimax/MiniMax-M2.5"), null, "config_option_update", "fake-1"],
+        [modelOption("minimax/MiniMax-M2.5"), null, "config_option_update", "fake-1"],
         ["Switched", "m1", "agent_message_chunk", "fake-1"],
       ],
     }),
@@ -1257,7 +1303,7 @@ test("config_option_update emits a deduped model event when the session model ch
     if (event.kind === "model") models.push(event.model);
     if (event.kind === "turn-ended") break;
   }
-  expect(models).toEqual(["m:minimax:MiniMax-M3.1-Flash:u", "m:minimax:MiniMax-M2.5:u"]);
+  expect(models).toEqual(["minimax/MiniMax-M3.1-Flash", "minimax/MiniMax-M2.5"]);
 });
 
 test("cold resume remembers the per-session effort from start", async () => {
@@ -1275,4 +1321,19 @@ test("cold resume remembers the per-session effort from start", async () => {
     .map((line) => JSON.parse(line) as { configId: string; value: unknown })
     .filter((entry) => entry.configId === "thinkingEffort");
   expect(configs.map((entry) => entry.value)).toEqual(["ultra", "ultra"]);
+});
+
+test("falls back to session/set_config_option(model) when an older mcode returns -32601 for session/set_model", async () => {
+  control = await fakeControl({ files: ["legacy-no-set-model", "reports-model"] });
+  const { session } = await control.start({
+    prompt: promptFromText(""),
+    cwd: dir,
+    model: "minimax/MiniMax-M3.1-Flash",
+  });
+  expect(await firstModel(control, session)).toBe(modelName("minimax/MiniMax-M3.1-Flash"));
+  expect(await configCallsOf()).toEqual([
+    { sessionId: "fake-1", configId: "permissionMode", value: "bypassPermissions" },
+    { method: "session/set_model", sessionId: "fake-1", modelId: "minimax/MiniMax-M3.1-Flash" },
+    { sessionId: "fake-1", configId: "model", value: "minimax/MiniMax-M3.1-Flash" },
+  ]);
 });
