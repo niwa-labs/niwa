@@ -800,9 +800,17 @@ test("session/update notifications surface tool activity details and config_opti
   expect(activities).toEqual(
     expect.arrayContaining([
       expect.objectContaining({ kind: "activity", detail: "DeepSeek reasoning" }),
-      expect.objectContaining({ kind: "activity", detail: "DeepSeek tool call: read_file", tool: "read_file" }),
-      expect.objectContaining({ kind: "activity", detail: "DeepSeek tool call completed", tool: "read_file" }),
       expect.objectContaining({ kind: "activity", detail: "DeepSeek usage update" }),
+    ]),
+  );
+  expect(seen.filter((event) => event.kind === "tool-call")).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ kind: "tool-call", name: "read_file", category: "read", detail: "DeepSeek tool call: read_file" }),
+    ]),
+  );
+  expect(seen.filter((event) => event.kind === "tool-result")).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ kind: "tool-result", name: "read_file", category: "read", ok: true, detail: "DeepSeek tool call completed" }),
     ]),
   );
   const models = seen.filter((event) => event.kind === "model").map((event) => event.model);

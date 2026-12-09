@@ -10,12 +10,13 @@
 
 import type { SDKAssistantMessage, SDKMessage, SDKPartialAssistantMessage } from "@anthropic-ai/claude-agent-sdk";
 
-import { assertNever } from "@niwa-labs/core";
+import { assertNever, optionalJsonOf } from "@niwa-labs/core";
 import { ProtocolNameSchema, VariantNameSchema, unknownVariantSigns } from "@niwa-labs/harness";
-import type { LifeEvent } from "@niwa-labs/harness";
+import type { SessionEvent } from "@niwa-labs/harness";
 
-import { readBlocks, typeOf } from "../code/format.ts";
+import { isServerError, readBlocks, typeOf } from "../code/format.ts";
 import type { AdvisorContent, Block } from "../code/format.ts";
+import { claudeToolShape } from "../code/tools.ts";
 
 /** The protocol an unknown variant is said to come from. */
 const PROTOCOL = ProtocolNameSchema.parse("claude-agent-sdk");
@@ -98,11 +99,11 @@ function unknownVariantOf(message: SDKMessage): string | undefined {
 }
 
 /** The signs of a message or block the snapshot does not have. */
-function unknownVariant(at: number, variant: string, raw: unknown): LifeEvent[] {
+function unknownVariant(at: number, variant: string, raw: unknown): SessionEvent[] {
   return unknownVariantSigns(at, PROTOCOL, VariantNameSchema.parse(variant), raw);
 }
 
-function activity(at: number, detail: string, tool?: string): LifeEvent {
+function activity(at: number, detail: string, tool?: string): SessionEvent {
   return { kind: "activity", at, detail, ...(tool === undefined ? {} : { tool }) };
 }
 
@@ -112,7 +113,7 @@ function activity(at: number, detail: string, tool?: string): LifeEvent {
  * The end of a turn (`result`) and the session's name (`system/init`) are read by the control side
  * itself; here they are a sign of life like any other.
  */
-export function signsOf(message: SDKMessage, at: number): LifeEvent[] {
+export function signsOf(message: SDKMessage, at: number): SessionEvent[] {
   const unknown = unknownVariantOf(message);
   if (unknown !== undefined) return unknownVariant(at, unknown, message);
   switch (message.type) {
@@ -154,7 +155,7 @@ function nonNegInt(value: unknown): number | undefined {
 }
 
 /** A `system` message: compaction, subagent lifecycle, and tool denials carry typed signs; the rest are signs of life. */
-function systemSigns(message: SystemMessage, at: number): LifeEvent[] {
+function systemSigns(message: SystemMessage, at: number): SessionEvent[] {
   const act = activity(at, `system:${message.subtype}`);
   switch (message.subtype) {
     case "permission_denied":
@@ -173,7 +174,7 @@ function systemSigns(message: SystemMessage, at: number): LifeEvent[] {
       const tokensAfter = nonNegInt(meta?.post_tokens);
       return [
         {
-          kind: "compacted",
+          kind: "compaction",
           at,
           ...(trigger === undefined ? {} : { trigger }),
           ...(tokensBefore === undefined ? {} : { tokensBefore }),
@@ -265,7 +266,7 @@ function systemSigns(message: SystemMessage, at: number): LifeEvent[] {
  * A streaming event (only with partial messages on): a sign of life. The blocks it streams arrive
  * again whole in an `assistant` message, so the advisor is read there, once.
  */
-function streamSign(event: SDKPartialAssistantMessage["event"], at: number): LifeEvent {
+function streamSign(event: SDKPartialAssistantMessage["event"], at: number): SessionEvent {
   switch (event.type) {
     case "message_start":
     case "message_delta":
@@ -302,18 +303,42 @@ function advisorResult(content: AdvisorContent): { result: "text" | "redacted" |
 }
 
 /** One content block: the advisor has its own sign, a block the snapshot lacks is an unknown variant. */
-function blockSigns(block: Block, at: number, advisorModel?: string): LifeEvent[] {
+function blockSigns(block: Block, at: number, advisorModel?: string): SessionEvent[] {
   if (block.type === "unparsed") return unknownVariant(at, `content_block:${typeOf(block.raw)}`, block.raw);
   return [blockSign(block, at, advisorModel)];
 }
 
+/** Build a unified `tool-call` event from a Claude tool block using `claudeToolShape`. */
+function toolCallSign(
+  at: number,
+  detail: string,
+  callId: string,
+  name: string,
+  rawInput: unknown,
+  forceCategory?: "mcp",
+): SessionEvent {
+  const shape = forceCategory === "mcp" ? { category: "mcp" as const } : claudeToolShape(name, rawInput);
+  const input = optionalJsonOf(rawInput);
+  return {
+    kind: "tool-call",
+    at,
+    callId,
+    name,
+    category: shape.category,
+    ...(shape.target === undefined ? {} : { target: shape.target }),
+    ...(shape.paths === undefined ? {} : { paths: shape.paths }),
+    ...(input === undefined ? {} : { input }),
+    detail,
+  };
+}
+
 /** The sign of one content block the snapshot has. */
-function blockSign(block: Exclude<Block, { type: "unparsed" }>, at: number, advisorModel?: string): LifeEvent {
+function blockSign(block: Exclude<Block, { type: "unparsed" }>, at: number, advisorModel?: string): SessionEvent {
   switch (block.type) {
     case "server_tool_use":
       return block.name === ADVISOR
         ? { kind: "advisor", at, phase: "started", callId: block.id }
-        : activity(at, `server_tool_use:${block.name}`, block.name);
+        : toolCallSign(at, `server_tool_use:${block.name}`, block.id, block.name, block.input);
     case "advisor_tool_result":
       return {
         kind: "advisor",
@@ -324,19 +349,41 @@ function blockSign(block: Exclude<Block, { type: "unparsed" }>, at: number, advi
         ...advisorResult(block.content),
       };
     case "tool_use":
+      return toolCallSign(at, `tool_use:${block.name}`, block.id, block.name, block.input);
     case "mcp_tool_use":
-      return activity(at, `${block.type}:${block.name}`, block.name);
-    case "text":
-    case "thinking":
-    case "redacted_thinking":
+      return toolCallSign(at, `mcp_tool_use:${block.name}`, block.id, block.name, block.input, "mcp");
     case "tool_result":
-    case "mcp_tool_result":
+    case "mcp_tool_result": {
+      const output = optionalJsonOf(block.content);
+      return {
+        kind: "tool-result",
+        at,
+        callId: block.tool_use_id,
+        ...(block.type === "mcp_tool_result" ? { category: "mcp" as const } : {}),
+        ok: block.is_error !== true,
+        ...(output === undefined ? {} : { output }),
+        detail: block.type,
+      };
+    }
     case "web_search_tool_result":
     case "web_fetch_tool_result":
     case "code_execution_tool_result":
     case "bash_code_execution_tool_result":
     case "text_editor_code_execution_tool_result":
-    case "tool_search_tool_result":
+    case "tool_search_tool_result": {
+      const output = optionalJsonOf(block.content);
+      return {
+        kind: "tool-result",
+        at,
+        callId: block.tool_use_id,
+        ok: !isServerError(block.content),
+        ...(output === undefined ? {} : { output }),
+        detail: block.type,
+      };
+    }
+    case "text":
+    case "thinking":
+    case "redacted_thinking":
     case "image":
     case "document":
     case "search_result":

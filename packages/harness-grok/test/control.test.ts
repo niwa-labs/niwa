@@ -372,7 +372,7 @@ describe("grokControl", () => {
       const compactEvents = await collectUntilTurnEnd(iter);
       expect(compactEvents).toContainEqual(
         expect.objectContaining({
-          kind: "compacted",
+          kind: "compaction",
           trigger: "auto",
           tokensBefore: 180000,
           tokensAfter: 22000,

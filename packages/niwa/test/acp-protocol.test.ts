@@ -237,7 +237,7 @@ test("fork: service speech never enters the answer, and the decision rides the s
   const events = await replayedTurn(side);
   expect(signsOf(events)).toEqual(["informational", "tool_call", "text"]);
   const { reason: _reason, ...withoutReason } = FORK_MARK;
-  expect(events.flatMap((event) => (event.kind === "activity" && event.permission !== undefined ? [event.permission] : []))).toEqual([withoutReason]);
+  expect(events.flatMap((event) => (event.kind === "tool-call" && event.permission !== undefined ? [event.permission] : []))).toEqual([withoutReason]);
 });
 
 test("fork: the captured refusal of a daemon too old for the mode of a session is recognized; upstream's errors are not", async () => {
@@ -271,7 +271,7 @@ for (const lineage of ["upstream", "fork"] as const) {
     control = side;
     const events = await replayedTurn(side);
     expect(signsOf(events)).toEqual(["unknown:mcode/session/brand_new", "mcode/session/brand_new", "text"]);
-    const unknown = events.find((event) => event.kind === "unknown-variant");
+    const unknown = events.find((event) => event.kind === "unknown");
     expect(unknown).toMatchObject({ protocol: lineage === "fork" ? "acp-1.3.0/ncode" : "acp-1.3.0/mcode", raw: replayed[0] });
   });
 }

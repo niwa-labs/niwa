@@ -13,7 +13,7 @@ import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 
-import { assertNever, NotSent, timestamp } from "@niwa-labs/core";
+import { assertNever, NotSent, optionalJsonOf, timestamp } from "@niwa-labs/core";
 import type { Answer, Question } from "@niwa-labs/core";
 import {
   AskAnswerValidationError,
@@ -73,6 +73,7 @@ import {
   ACP_AUTH_REQUIRED,
   acpRpcFailure,
   acpStopFailure,
+  acpToolCategory,
   acpVariant,
   attachStdioAcp,
   readVariant,
@@ -88,6 +89,7 @@ import type {
 } from "@niwa-labs/acp";
 
 import { formFields, formSteps, isQuestionnaire, permissionAsk } from "./reverse.ts";
+import { mcodeToolShape } from "./tools.ts";
 import {
   Acp,
   DELEGATION_GET,
@@ -1190,6 +1192,19 @@ export function createMinimaxAcpControl(
     }
   }
 
+  function classifyMinimaxTool(name: string, input: unknown, acpKind?: string | null) {
+    let shape = mcodeToolShape(name, input);
+    if (shape.category === "other") {
+      const lowered = mcodeToolShape(name.toLowerCase(), input);
+      if (lowered.category !== "other") shape = lowered;
+    }
+    if (shape.category === "other") {
+      const fallback = acpToolCategory(acpKind);
+      if (fallback !== undefined) shape = { ...shape, category: fallback };
+    }
+    return shape;
+  }
+
   function handleUpdate(
     session: MinimaxAcpSession,
     update: Acp.SessionUpdate,
@@ -1212,7 +1227,7 @@ export function createMinimaxAcpControl(
       case "agent_message_chunk":
         if (marks.informational) {
           if (marks.compactionStage === "installed") {
-            session.emit({ kind: "compacted", at });
+            session.emit({ kind: "compaction", at });
           }
           session.emit({ kind: "activity", at, detail: "informational" });
           return;
@@ -1228,12 +1243,51 @@ export function createMinimaxAcpControl(
           session.awaitAnswerAfterTool();
         }
         const terminal = update.status === "completed" || update.status === "failed";
-        const tool = session.noteToolCall(update.toolCallId, update.title, terminal);
+        const declaredName =
+          typeof update.name === "string" && update.name.trim() !== ""
+            ? update.name.trim()
+            : update.title;
+        const tool = session.noteToolCall(update.toolCallId, declaredName, terminal);
+        const callId = update.toolCallId !== "" ? update.toolCallId : undefined;
+        const shape = tool === undefined ? undefined : classifyMinimaxTool(tool, update.rawInput, update.kind);
+        const category = shape?.category ?? acpToolCategory(update.kind);
+        if (update.sessionUpdate === "tool_call" && tool !== undefined) {
+          const input = optionalJsonOf(update.rawInput);
+          session.emit({
+            kind: "tool-call",
+            at,
+            ...(callId === undefined ? {} : { callId }),
+            name: tool,
+            category: category ?? "other",
+            ...(shape?.target === undefined ? {} : { target: shape.target }),
+            ...(shape?.paths === undefined ? {} : { paths: shape.paths }),
+            ...(input === undefined ? {} : { input }),
+            detail: update.sessionUpdate,
+            ...(marks.permission === undefined ? {} : { permission: marks.permission }),
+          });
+          return;
+        }
+        if (terminal) {
+          const output = optionalJsonOf(update.rawOutput);
+          session.emit({
+            kind: "tool-result",
+            at,
+            ...(callId === undefined ? {} : { callId }),
+            ...(tool === undefined ? {} : { name: tool }),
+            ...(category === undefined ? {} : { category }),
+            ok: update.status === "completed",
+            ...(output === undefined ? {} : { output }),
+            detail: update.sessionUpdate,
+            ...(marks.permission === undefined ? {} : { permission: marks.permission }),
+          });
+          return;
+        }
         session.emit({
           kind: "activity",
           at,
           detail: update.sessionUpdate,
           ...(tool === undefined ? {} : { tool }),
+          ...(category === undefined ? {} : { category }),
           ...(marks.permission === undefined ? {} : { permission: marks.permission }),
         });
         return;

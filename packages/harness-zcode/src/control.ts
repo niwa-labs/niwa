@@ -73,6 +73,7 @@ import {
   extractZcodeCompaction,
   extractZcodeStepUsage,
   extractZcodeSubagent,
+  extractZcodeTool,
   notificationAction,
   requestAction,
   zcodeTurnFailure,
@@ -469,8 +470,12 @@ class LiveSession {
   contextWindow: number | undefined;
   /** Per-step token/cost usage for the active turn, keyed by `partId`. */
   readonly stepUsage = new Map<string, ZcodeStepUsage>();
-  /** Compaction keys already emitted as `LifeEvent("compacted")`. */
+  /** Compaction keys already emitted as `SessionEvent("compaction")`. */
   readonly emittedCompactions = new Set<string>();
+  /** Tool call ids already emitted as `SessionEvent("tool-call")`. */
+  readonly emittedToolCalls = new Set<string>();
+  /** Tool call ids already emitted as `SessionEvent("tool-result")`. */
+  readonly emittedToolResults = new Set<string>();
   /** Subagent child ids already announced as started. */
   readonly startedSubagents = new Set<string>();
   /** Subagent child ids already announced as finished. */
@@ -969,13 +974,51 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
           if (compacted !== undefined && !session.emittedCompactions.has(compacted.key)) {
             session.emittedCompactions.add(compacted.key);
             session.emit({
-              kind: "compacted",
+              kind: "compaction",
               at,
               trigger: compacted.trigger,
               ...(compacted.summary === undefined ? {} : { summary: compacted.summary }),
               ...(compacted.tokensBefore === undefined ? {} : { tokensBefore: compacted.tokensBefore }),
               ...(compacted.tokensAfter === undefined ? {} : { tokensAfter: compacted.tokensAfter }),
             });
+          }
+          const toolNotice = extractZcodeTool(event);
+          if (toolNotice !== undefined) {
+            const hasInput =
+              toolNotice.input !== undefined &&
+              (typeof toolNotice.input !== "object" || toolNotice.input === null || Array.isArray(toolNotice.input) || Object.keys(toolNotice.input).length > 0);
+            const shouldEmitCall =
+              !session.emittedToolCalls.has(toolNotice.callId) &&
+              (toolNotice.phase !== "pending" || hasInput);
+            if (shouldEmitCall) {
+              session.emittedToolCalls.add(toolNotice.callId);
+              session.emit({
+                kind: "tool-call",
+                at,
+                callId: toolNotice.callId,
+                name: toolNotice.name,
+                category: toolNotice.category,
+                ...(toolNotice.target === undefined ? {} : { target: toolNotice.target }),
+                ...(toolNotice.paths === undefined ? {} : { paths: [...toolNotice.paths] }),
+                ...(toolNotice.input === undefined ? {} : { input: toolNotice.input }),
+                detail: toolNotice.detail,
+              });
+            }
+            if ((toolNotice.phase === "completed" || toolNotice.phase === "error") && !session.emittedToolResults.has(toolNotice.callId)) {
+              session.emittedToolResults.add(toolNotice.callId);
+              session.emit({
+                kind: "tool-result",
+                at,
+                callId: toolNotice.callId,
+                name: toolNotice.name,
+                category: toolNotice.category,
+                ok: toolNotice.phase === "completed",
+                ...(toolNotice.output === undefined ? {} : { output: toolNotice.output }),
+                detail: toolNotice.detail,
+              });
+              return;
+            }
+            if (shouldEmitCall) return;
           }
           const subagent = extractZcodeSubagent(event);
           if (subagent !== undefined) {

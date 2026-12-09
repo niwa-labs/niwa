@@ -295,7 +295,7 @@ describe("Wave 2 SDK P0 contracts", () => {
 
       // 1. Control life event with summary + metadata emits SessionCompacted.
       control.pushLife({
-        kind: "compacted",
+        kind: "compaction",
         at: 1000,
         summary: "Summary from control",
         trigger: "auto",
@@ -304,7 +304,7 @@ describe("Wave 2 SDK P0 contracts", () => {
       });
       // 2. Boundary-only control life event (no summary) emits SessionCompacted cleanly.
       control.pushLife({
-        kind: "compacted",
+        kind: "compaction",
         at: 2000,
         trigger: "overflow",
       });
@@ -335,7 +335,7 @@ describe("Wave 2 SDK P0 contracts", () => {
 
       // 6. Control life event echoing the exact same summary with no extra metadata is skipped.
       control.pushLife({
-        kind: "compacted",
+        kind: "compaction",
         at: 3000,
         summary: "Summary from insert hook",
       });

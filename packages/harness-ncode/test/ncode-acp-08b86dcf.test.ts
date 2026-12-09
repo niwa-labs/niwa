@@ -967,12 +967,19 @@ describe("5. session/update informational chunks & parallel anonymous tool calls
     const ended = collectTurnEvents(control.life(session));
     await control.send(session, "parallel-tools");
     const events = await ended;
-    const permissions = events.flatMap((e) => (e.kind === "activity" && e.permission !== undefined ? [e.permission] : []));
+    const permissions = events.flatMap((e) => (e.kind === "tool-call" && e.permission !== undefined ? [e.permission] : []));
     expect(permissions).toEqual([
       { decision: "allow", decidedBy: "rule", ruleKind: "builtin", mode: "auto" },
       { decision: "deny", decidedBy: "classifier", ruleKind: null, mode: "auto" },
     ]);
-    expect(events.filter((e) => e.kind === "activity" && e.detail === "tool_call_update")).toHaveLength(2);
+    expect(events.filter((e) => e.kind === "tool-call")).toEqual([
+      expect.objectContaining({ kind: "tool-call", callId: "minimax-code-tool-1", name: "bash", category: "shell" }),
+      expect.objectContaining({ kind: "tool-call", callId: "minimax-code-tool-2", name: "bash", category: "shell" }),
+    ]);
+    expect(events.filter((e) => e.kind === "tool-result" && e.detail === "tool_call_update")).toEqual([
+      expect.objectContaining({ kind: "tool-result", callId: "minimax-code-tool-1", name: "bash", category: "shell", ok: true }),
+      expect.objectContaining({ kind: "tool-result", callId: "minimax-code-tool-2", name: "bash", category: "shell", ok: false }),
+    ]);
   });
 });
 
@@ -1201,7 +1208,7 @@ describe("7. advisory startup stderr & preserved per-session contracts", () => {
     const ended = collectTurnEvents(control.life(session));
     await control.send(session, "hello");
     const events = await ended;
-    expect(events.some((e) => e.kind === "unknown-variant")).toBe(false);
+    expect(events.some((e) => e.kind === "unknown")).toBe(false);
     expect(events.at(-1)).toMatchObject({
       kind: "turn-ended",
       outcome: "completed",

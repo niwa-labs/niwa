@@ -1044,8 +1044,8 @@ test("a message of the harness that niwa's protocol snapshot does not know is a 
   const raw = { jsonrpc: "2.0", method: "session/update", params: { update: { sessionUpdate: "brand_new" } } };
   const protocol = ProtocolNameSchema.parse("acp-1.3.0/mcode");
   const variant = VariantNameSchema.parse("session/update brand_new");
-  control.pushLife({ kind: "unknown-variant", at: 1, protocol, variant, raw });
-  control.pushLife({ kind: "unknown-variant", at: 2, protocol, variant, raw });
+  control.pushLife({ kind: "unknown", at: 1, protocol, variant, raw });
+  control.pushLife({ kind: "unknown", at: 2, protocol, variant, raw });
   control.pushLife({ kind: "turn-ended", turn: 1 });
   await eventually(() => typesOf(records).includes("session.turn-ended"));
 

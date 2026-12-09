@@ -56,18 +56,17 @@ export async function untilTurnEnds(stream: AsyncIterable<LifeEvent>, turn: numb
   return events;
 }
 
-/** What the signs of life say: `detail` of an activity, `unknown:<variant>` of an unknown. */
+/** What the signs of life say: `detail` of an activity/tool event, `unknown:<variant>` of an unknown. */
 export function signsOf(events: readonly LifeEvent[]): string[] {
   return events.flatMap((event) => {
     switch (event.kind) {
       case "activity":
+      case "tool-call":
+      case "tool-result":
         return [event.detail ?? ""];
-      case "unknown-variant":
-        return [`unknown:${event.variant}`];
-      case "turn-started":
-      case "turn-ended":
-      case "model":
-      case "advisor":
+      case "unknown":
+        return event.variant === undefined ? [] : [`unknown:${event.variant}`];
+      default:
         return [];
     }
   });

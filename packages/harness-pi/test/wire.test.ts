@@ -76,7 +76,11 @@ async function watched(pi: PiControl): Promise<{ send: () => Promise<unknown>; e
 }
 
 const details = (events: readonly LifeEvent[]): string[] =>
-  events.flatMap((event) => (event.kind === "activity" && event.detail !== undefined ? [event.detail] : []));
+  events.flatMap((event) =>
+    (event.kind === "activity" || event.kind === "tool-call" || event.kind === "tool-result") && event.detail !== undefined
+      ? [event.detail]
+      : [],
+  );
 
 const replies = async (): Promise<Array<Record<string, unknown>>> =>
   (await readFile(join(dir, "replies.log"), "utf8").catch(() => ""))
@@ -305,7 +309,7 @@ test("an event pi grew is an activity that carries it, and the run goes on to it
     expect(said[0]).toContain('"flux":3');
     expect(said[1]).toBe("turn_start");
     // The same line is the typed unknown the sessions plugin records.
-    expect(run.events.filter((event) => event.kind === "unknown-variant")).toEqual([
+    expect(run.events.filter((event) => event.kind === "unknown")).toEqual([
       expect.objectContaining({ protocol: "pi rpc", variant: "turn_quantum", raw: { type: "turn_quantum", flux: 3 } }),
     ]);
   } finally {
@@ -475,11 +479,14 @@ test("tool execution events carry tool names and entry_appended model_change emi
     const run = await watched(side);
     await run.send();
     await run.ended();
-    const toolEvents = run.events.filter((event) => event.kind === "activity" && event.tool !== undefined);
-    expect(toolEvents.map((event) => event.kind === "activity" ? [event.detail, event.tool] : [])).toEqual([
-      ["tool_execution_start", "bash"],
-      ["tool_execution_update", "bash"],
-      ["tool_execution_end", "bash"],
+    expect(run.events.filter((event) => event.kind === "tool-call")).toEqual([
+      expect.objectContaining({ kind: "tool-call", callId: "t1", name: "bash", category: "shell", target: "ls", detail: "tool_execution_start" }),
+    ]);
+    expect(run.events.filter((event) => event.kind === "activity" && event.tool !== undefined)).toEqual([
+      expect.objectContaining({ kind: "activity", detail: "tool_execution_update", tool: "bash", category: "shell" }),
+    ]);
+    expect(run.events.filter((event) => event.kind === "tool-result")).toEqual([
+      expect.objectContaining({ kind: "tool-result", callId: "t1", name: "bash", category: "shell", ok: true, output: "ok", detail: "tool_execution_end" }),
     ]);
     expect(run.events.filter((event) => event.kind === "model")).toEqual([
       { kind: "model", model: modelName("anthropic/claude-sonnet-4") },

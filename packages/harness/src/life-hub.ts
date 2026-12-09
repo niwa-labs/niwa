@@ -7,13 +7,13 @@
  * first watcher. After a watcher has attached, no further early buffering happens.
  */
 
-import type { LifeEvent } from "./control.ts";
+import type { SessionEvent } from "./events.ts";
 
 /** Default maximum number of pre-watch events retained before the oldest is dropped. */
 export const DEFAULT_LIFE_BUFFER_LIMIT = 64;
 
-/** Callback invoked with each `LifeEvent`, or `undefined` when the hub closes. */
-export type LifeEventWatcher = (event: LifeEvent | undefined) => void;
+/** Callback invoked with each `SessionEvent`, or `undefined` when the hub closes. */
+export type LifeEventWatcher = (event: SessionEvent | undefined) => void;
 
 export interface LifeEventHubOptions {
   /** Maximum pre-watch events retained. Default: `DEFAULT_LIFE_BUFFER_LIMIT` (64). */
@@ -27,7 +27,7 @@ export class LifeEventHub {
   readonly #bufferLimit: number;
   readonly #bufferActivity: boolean;
   readonly #watchers = new Set<LifeEventWatcher>();
-  #unwatched: LifeEvent[] | undefined = [];
+  #unwatched: SessionEvent[] | undefined = [];
   #closed = false;
 
   constructor(options: LifeEventHubOptions = {}) {
@@ -58,7 +58,7 @@ export class LifeEventHub {
    * Emit a sign of life to all current watchers, or buffer it if no watcher has attached yet.
    * Calls after `close()` are ignored.
    */
-  emit(event: LifeEvent): void {
+  emit(event: SessionEvent): void {
     if (this.#closed) return;
     if (this.#unwatched !== undefined && (this.#bufferActivity || event.kind !== "activity")) {
       if (this.#bufferLimit > 0) {
@@ -114,11 +114,11 @@ export class LifeEventHub {
    * Yields buffered pre-watch events (if this is the first consumer), followed by live events in
    * FIFO order until `close()` is called and queued events are drained.
    */
-  stream(): AsyncIterable<LifeEvent> {
+  stream(): AsyncIterable<SessionEvent> {
     const hub = this;
     return {
-      async *[Symbol.asyncIterator](): AsyncGenerator<LifeEvent> {
-        const queue: LifeEvent[] = [];
+      async *[Symbol.asyncIterator](): AsyncGenerator<SessionEvent> {
+        const queue: SessionEvent[] = [];
         let finished = false;
         let wake: (() => void) | undefined;
         const unsubscribe = hub.attach((event) => {

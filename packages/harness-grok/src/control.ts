@@ -15,9 +15,9 @@ import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 
-import { AcpPermissionBridge } from "@niwa-labs/acp";
+import { AcpPermissionBridge, acpToolCategory } from "@niwa-labs/acp";
 import type { AcpToolCallInfo, AgentNotification, AgentRequest } from "@niwa-labs/acp";
-import { timestamp } from "@niwa-labs/core";
+import { optionalJsonOf, timestamp } from "@niwa-labs/core";
 import {
   AskAnswerValidationError,
   DEFAULT_TURN_TIMEOUT_MS,
@@ -68,6 +68,7 @@ import {
   unwrapNotificationParams,
 } from "./protocol.ts";
 import type { GrokConnection, GrokTurnOutcome } from "./protocol.ts";
+import { grokToolShape } from "./tools.ts";
 import {
   CANCEL_GRACE_MS,
   PROMPT_WRITE_CONFIRM_MS,
@@ -482,7 +483,7 @@ export function grokControl(
         const tokensBefore = nonNegativeInt(update["tokens_before"]);
         const tokensAfter = nonNegativeInt(update["tokens_after"]);
         session.emit({
-          kind: "compacted",
+          kind: "compaction",
           at: Date.now(),
           trigger: "auto",
           ...(summary === undefined ? {} : { summary }),
@@ -528,7 +529,11 @@ export function grokControl(
         });
       }
       if (session.active) {
-        const tool = title ?? (callId !== undefined ? session.toolCalls.get(callId)?.title : undefined);
+        const at = Date.now();
+        const rememberedCall = callId !== undefined ? session.toolCalls.get(callId) : undefined;
+        const tool = title ?? rememberedCall?.title;
+        const effectiveKind = toolKind ?? rememberedCall?.kind;
+        const rawInput = Object.hasOwn(update, "rawInput") ? update["rawInput"] : rememberedCall?.rawInput;
         const status = typeof update["status"] === "string" ? update["status"] : undefined;
         const detail =
           kind === "tool_call"
@@ -538,7 +543,48 @@ export function grokControl(
             : status
               ? `Grok tool call ${status}`
               : "Grok tool update";
-        session.emit({ kind: "activity", at: Date.now(), detail, ...(tool !== undefined ? { tool } : {}) });
+        let shape = tool === undefined ? undefined : grokToolShape(tool, rawInput);
+        if (shape !== undefined && shape.category === "other" && tool !== undefined) {
+          const lowered = grokToolShape(tool.toLowerCase(), rawInput);
+          if (lowered.category !== "other") shape = lowered;
+        }
+        const category = shape?.category !== undefined && shape.category !== "other"
+          ? shape.category
+          : acpToolCategory(effectiveKind) ?? shape?.category;
+        if (kind === "tool_call" && tool !== undefined) {
+          const input = optionalJsonOf(rawInput);
+          session.emit({
+            kind: "tool-call",
+            at,
+            ...(callId === undefined ? {} : { callId }),
+            name: tool,
+            category: category ?? "other",
+            ...(shape?.target === undefined ? {} : { target: shape.target }),
+            ...(shape?.paths === undefined ? {} : { paths: shape.paths }),
+            ...(input === undefined ? {} : { input }),
+            detail,
+          });
+        } else if (kind === "tool_call_update" && (status === "completed" || status === "failed")) {
+          const output = Object.hasOwn(update, "rawOutput") ? optionalJsonOf(update["rawOutput"]) : undefined;
+          session.emit({
+            kind: "tool-result",
+            at,
+            ...(callId === undefined ? {} : { callId }),
+            ...(tool === undefined ? {} : { name: tool }),
+            ...(category === undefined ? {} : { category }),
+            ok: status === "completed",
+            ...(output === undefined ? {} : { output }),
+            detail,
+          });
+        } else {
+          session.emit({
+            kind: "activity",
+            at,
+            detail,
+            ...(tool !== undefined ? { tool } : {}),
+            ...(category !== undefined ? { category } : {}),
+          });
+        }
       }
       return;
     }

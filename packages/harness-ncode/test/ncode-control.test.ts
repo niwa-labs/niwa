@@ -1327,7 +1327,9 @@ async function activityOfTurn() {
   const { session: id } = await control.start({ prompt: promptFromText(""), cwd: dir });
   const seen = firstTurnEnded(control.life(id));
   await control.send(id, "go");
-  return (await seen).flatMap((event) => (event.kind === "activity" ? [event] : []));
+  return (await seen).flatMap((event) =>
+    event.kind === "activity" || event.kind === "tool-call" || event.kind === "tool-result" ? [event] : [],
+  );
 }
 
 test("ncode's permission mark on a tool call is a sign of life with the decision, without its free-text reason", async () => {
@@ -1354,15 +1356,16 @@ test("tool_call and tool_call_update activity events carry the tool name across 
     if (event.kind === "turn-ended") break;
   }
   const toolEvents = events.filter(
-    (event): event is Extract<LifeEvent, { kind: "activity" }> =>
-      event.kind === "activity" && (event.detail === "tool_call" || event.detail === "tool_call_update"),
+    (event): event is Extract<LifeEvent, { kind: "tool-call" | "tool-result" | "activity" }> =>
+      (event.kind === "tool-call" || event.kind === "tool-result" || event.kind === "activity") &&
+      (event.detail === "tool_call" || event.detail === "tool_call_update"),
   );
-  expect(toolEvents.map((e) => [e.detail, e.tool])).toEqual([
-    ["tool_call", "Read"],
-    ["tool_call_update", "Read"],
-    ["tool_call", "Read"],
-    ["tool_call", "Read"],
-    ["tool_call", "Read"],
+  expect(toolEvents.map((e) => [e.kind, e.detail, e.kind === "activity" ? e.tool : e.name, e.category])).toEqual([
+    ["tool-call", "tool_call", "Read", "read"],
+    ["tool-result", "tool_call_update", "Read", "read"],
+    ["tool-call", "tool_call", "Read", "read"],
+    ["tool-call", "tool_call", "Read", "read"],
+    ["tool-call", "tool_call", "Read", "read"],
   ]);
 });
 

@@ -39,12 +39,12 @@ test("TurnUsageSchema validates token counts, context window, cost, model, and s
   ).toBe(true);
 });
 
-test("LifeEventSchema accepts compacted events with optional summary, trigger, and token counts", () => {
-  expect(LifeEventSchema.safeParse({ kind: "compacted", at: 1000 }).success).toBe(true);
+test("LifeEventSchema accepts compaction events with optional summary, trigger, and token counts", () => {
+  expect(LifeEventSchema.safeParse({ kind: "compaction", at: 1000 }).success).toBe(true);
   for (const trigger of ["auto", "manual", "overflow"] as const) {
     expect(
       LifeEventSchema.safeParse({
-        kind: "compacted",
+        kind: "compaction",
         at: 1000,
         summary: "Condensed earlier work.",
         trigger,
@@ -53,8 +53,8 @@ test("LifeEventSchema accepts compacted events with optional summary, trigger, a
       }).success,
     ).toBe(true);
   }
-  expect(LifeEventSchema.safeParse({ kind: "compacted", at: 1000, trigger: "unknown" }).success).toBe(false);
-  expect(LifeEventSchema.safeParse({ kind: "compacted", at: 1000, tokensBefore: -5 }).success).toBe(false);
+  expect(LifeEventSchema.safeParse({ kind: "compaction", at: 1000, trigger: "unknown" }).success).toBe(false);
+  expect(LifeEventSchema.safeParse({ kind: "compaction", at: 1000, tokensBefore: -5 }).success).toBe(false);
 });
 
 test("ContextChannelsSchema validates turnContext, emptyStart, and optional systemAppend", () => {

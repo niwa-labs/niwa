@@ -292,10 +292,10 @@ test("zcode emits TurnUsage from step-finish and turn.completed.usage, plus comp
   const { session } = await c.start({ prompt: promptFromText("step-usage-and-events"), cwd: dir });
   const first = await collectUntilTurnEnd(c, session);
 
-  const compactions = first.filter((e) => e.kind === "compacted");
+  const compactions = first.filter((e) => e.kind === "compaction");
   expect(compactions).toHaveLength(1);
   expect(compactions[0]).toMatchObject({
-    kind: "compacted",
+    kind: "compaction",
     trigger: "auto",
     tokensBefore: 50000,
     tokensAfter: 12000,

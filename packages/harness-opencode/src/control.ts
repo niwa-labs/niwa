@@ -692,7 +692,7 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
     }
     if (ours && ev.type === "session.compaction.ended") {
       session.emit({
-        kind: "compacted",
+        kind: "compaction",
         at: Date.now(),
         trigger: ev.data.reason,
         ...(ev.data.text !== "" ? { summary: ev.data.text } : {}),
@@ -732,10 +732,36 @@ export function opencodeControl(options: OpenCodeControlOptions): OpenCodeSessio
           at: Date.now(),
           detail: action.detail,
           ...(action.tool === undefined ? {} : { tool: action.tool }),
+          ...(action.category === undefined ? {} : { category: action.category }),
         });
         if (action.model !== undefined) reportModel(session, action.model);
         return;
       }
+      case "tool-call":
+        session.emit({
+          kind: "tool-call",
+          at: Date.now(),
+          callId: action.callId,
+          name: action.name,
+          category: action.category,
+          ...(action.target === undefined ? {} : { target: action.target }),
+          ...(action.paths === undefined ? {} : { paths: [...action.paths] }),
+          ...(action.input === undefined ? {} : { input: action.input }),
+          detail: action.detail,
+        });
+        return;
+      case "tool-result":
+        session.emit({
+          kind: "tool-result",
+          at: Date.now(),
+          callId: action.callId,
+          ...(action.name === undefined ? {} : { name: action.name }),
+          ...(action.category === undefined ? {} : { category: action.category }),
+          ok: action.ok,
+          ...(action.output === undefined ? {} : { output: action.output }),
+          detail: action.detail,
+        });
+        return;
       case "mcp-status":
         void pollMcpStatus(session, action.server);
         return;

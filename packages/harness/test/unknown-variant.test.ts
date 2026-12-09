@@ -11,7 +11,7 @@ const VARIANT = VariantNameSchema.parse("novel/thing");
 test("an unknown message is the typed unknown and an activity, both valid signs of life", () => {
   const signs = unknownVariantSigns(5, PROTOCOL, VARIANT, { method: "novel/thing", n: 1 });
   expect(signs).toEqual([
-    { kind: "unknown-variant", at: 5, protocol: PROTOCOL, variant: VARIANT, raw: { method: "novel/thing", n: 1 } },
+    { kind: "unknown", at: 5, protocol: PROTOCOL, variant: VARIANT, raw: { method: "novel/thing", n: 1 } },
     { kind: "activity", at: 5, detail: "novel/thing" },
   ]);
   for (const sign of signs) expect(LifeEventSchema.safeParse(sign).success).toBe(true);

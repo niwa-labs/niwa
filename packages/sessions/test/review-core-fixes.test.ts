@@ -517,9 +517,9 @@ describe("Core review security and correctness regressions", () => {
       });
       await eventually(async () => (await host.records.read({ types: [SessionCompacted] })).length === 1);
 
-      // 2. Control LifeEvent arrives later with the SAME summary PLUS metadata -> must be deduplicated!
+      // 2. Control SessionEvent arrives later with the SAME summary PLUS metadata -> must be deduplicated!
       control.hub.emit({
-        kind: "compacted",
+        kind: "compaction",
         at: 2000,
         summary: "Pi compaction summary",
         trigger: "auto",
@@ -530,7 +530,7 @@ describe("Core review security and correctness regressions", () => {
 
       // 3. A different compaction summary still emits a new record.
       control.hub.emit({
-        kind: "compacted",
+        kind: "compaction",
         at: 3000,
         summary: "Second distinct compaction",
         trigger: "manual",

@@ -82,6 +82,7 @@ import {
   mcpBoxProfiles,
   modeOf,
   outcomeOf,
+  rawJson,
   requireAbility,
   requireAttachments,
   requireLaunch,
@@ -1071,9 +1072,25 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 break;
               }
               case "activity":
-                if (event.permission !== undefined) pending = event.permission;
-                if (event.tool !== undefined) {
-                  const tool = ActivityToolSchema.safeParse(event.tool);
+              case "tool-call":
+              case "tool-result":
+              case "user":
+              case "assistant":
+              case "thinking":
+              case "checklist":
+              case "permission":
+              case "nested": {
+                if ((event.kind === "activity" || event.kind === "tool-call" || event.kind === "tool-result") && event.permission !== undefined) {
+                  pending = event.permission;
+                }
+                const toolName =
+                  event.kind === "activity" || event.kind === "permission"
+                    ? event.tool
+                    : event.kind === "tool-call" || event.kind === "tool-result"
+                      ? event.name
+                      : undefined;
+                if (toolName !== undefined) {
+                  const tool = ActivityToolSchema.safeParse(toolName);
                   if (tool.success) pendingTool = tool.data;
                 }
                 if (Date.now() - activeAt >= ACTIVITY_EVERY_MS) {
@@ -1089,14 +1106,16 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                   });
                 }
                 break;
+              }
               // Rare and meaningful: each is written, not throttled.
               case "advisor": {
                 const { kind: _kind, at: _at, ...advisor } = event;
                 await api.emit(SessionAdvisor, { session: ref, ...advisor });
                 break;
               }
-              case "unknown-variant": {
-                // One record for each variant: the first message of it is the one worth reading.
+              case "unknown": {
+                // One record for each unknown wire variant: the first message of it is the one worth reading.
+                if (event.protocol === undefined || event.variant === undefined) break;
                 const kind = `${event.protocol} ${event.variant}`;
                 if (!unknown.has(kind)) {
                   unknown.add(kind);
@@ -1104,12 +1123,12 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                     session: ref,
                     protocol: event.protocol,
                     variant: event.variant,
-                    raw: keptRaw(event.raw),
+                    raw: keptRaw(rawJson(event.raw)),
                   });
                 }
                 break;
               }
-              case "compacted": {
+              case "compaction": {
                 const summary = event.summary !== undefined && event.summary.trim().length > 0 ? event.summary : undefined;
                 if (summary !== undefined) {
                   const existing = api.journal?.()?.find({ type: SessionCompacted.name, field: "session", equals: ref }) ?? [];

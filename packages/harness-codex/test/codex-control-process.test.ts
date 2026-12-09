@@ -409,15 +409,15 @@ test("a notification that is not in the snapshot is a typed sign of life that ca
   await release(1);
   expect(await sending).toMatchObject({ status: "started", turn: 1 });
   const signs = await watching;
-  const unknown = signs.filter((sign) => sign.kind === "unknown-variant");
+  const unknown = signs.filter((sign) => sign.kind === "unknown");
   expect(unknown).toHaveLength(1);
   expect(unknown[0]).toMatchObject({
-    kind: "unknown-variant",
+    kind: "unknown",
     protocol: "codex app-server",
     variant: "novel/thing",
     raw: { method: "novel/thing", params: { n: 1 } },
   });
-  expect(signs.map((sign) => sign.kind).filter((kind) => kind !== "activity")).toEqual(["turn-started", "unknown-variant", "turn-ended"]);
+  expect(signs.map((sign) => sign.kind).filter((kind) => kind !== "activity")).toEqual(["turn-started", "unknown", "turn-ended"]);
   expect(await codex.state(id)).toBe("idle");
 });
 
@@ -426,7 +426,7 @@ test("a request that is not in the snapshot is answered with an error, so the tu
   const codex = control();
   const { session: id } = await codex.start({ prompt: promptFromText("go") });
   const signs = await signsOfFirstTurn(codex, id);
-  expect(signs.find((sign) => sign.kind === "unknown-variant")).toMatchObject({ variant: "novel/ask", raw: { id: "srv2", method: "novel/ask" } });
+  expect(signs.find((sign) => sign.kind === "unknown")).toMatchObject({ variant: "novel/ask", raw: { id: "srv2", method: "novel/ask" } });
   const reply = JSON.parse(await readFile(join(dir, "reply.json"), "utf8"));
   expect(reply).toMatchObject({ id: "srv2", error: { code: -32601 } });
 });
@@ -452,8 +452,8 @@ test("the answer of a turn is still read when its message carries a field the sn
   })();
   const answer = await codex.ask(id, { schema: z.object({ v: z.number() }), prompt: promptFromText("question") });
   expect(answer.value).toEqual({ v: 7 });
-  await eventually(() => signs.some((sign) => sign.kind === "unknown-variant"), 10_000, "the unknown-variant sign");
-  expect(signs.find((sign) => sign.kind === "unknown-variant")).toMatchObject({ variant: "item/completed" });
+  await eventually(() => signs.some((sign) => sign.kind === "unknown"), 10_000, "the unknown sign");
+  expect(signs.find((sign) => sign.kind === "unknown")).toMatchObject({ variant: "item/completed" });
 });
 
 test("a child that dies with the first prompt unanswered leaves a named session without a receipt and no orphan", async () => {
@@ -1631,7 +1631,7 @@ test("Codex emits TurnUsage on turn-ended, compacted, and subagent life events",
     if (event.kind === "turn-ended") break;
   }
 
-  expect(seen.some((e) => e.kind === "compacted")).toBe(true);
+  expect(seen.some((e) => e.kind === "compaction")).toBe(true);
   const subagents = seen.filter((e) => e.kind === "subagent");
   expect(subagents.map((e) => ({ phase: e.phase, childId: e.childId, parentCallId: e.parentCallId, role: e.role, status: e.status }))).toEqual([
     { phase: "started", childId: "child-thread-1", parentCallId: "collab-1", role: "spawnAgent", status: "running" },

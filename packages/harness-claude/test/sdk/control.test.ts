@@ -981,8 +981,8 @@ test("SDK emits TurnUsage (with per-turn cost delta), compacted, and subagent li
     await control.send(id, "two");
     const events = await lifePromise;
 
-    expect(events.find((e) => e.kind === "compacted")).toMatchObject({
-      kind: "compacted",
+    expect(events.find((e) => e.kind === "compaction")).toMatchObject({
+      kind: "compaction",
       trigger: "auto",
       tokensBefore: 80_000,
       tokensAfter: 15_000,

@@ -111,7 +111,7 @@ test("a start spawns one process, pings it, names the session and begins its fir
   // The first turn began inside the start: its signs are kept for the first stream.
   // No model was asked for, so the model the session runs is the one the server names, and it is the first sign.
   const signs = await turnsEnded(c, started.session);
-  expect(signs.map((event) => event.kind).filter((kind) => kind !== "activity" && kind !== "unknown-variant")).toEqual(["model", "turn-started", "turn-ended"]);
+  expect(signs.map((event) => event.kind).filter((kind) => kind !== "activity" && kind !== "unknown")).toEqual(["model", "turn-started", "turn-ended"]);
   expect(signs[0]).toEqual({ kind: "model", model: modelName("fake/default-model") });
   expect(await c.state(started.session)).toBe("idle");
 });
@@ -552,7 +552,7 @@ test("what the snapshot does not know is told in the log, with its raw message, 
   expect(details.some((detail) => detail.startsWith('unknown zcode event type "turn.hypothetical" (not in the snapshot):') && detail.includes('"x":1'))).toBe(true);
   expect(details.some((detail) => detail.startsWith('unknown zcode method "session/readReplyLanguage" (not in the snapshot):'))).toBe(true);
   // The same two are the typed unknown the sessions plugin records: the protocol, the discriminator's value, the raw message.
-  const unknown = events.flatMap((event) => (event.kind === "unknown-variant" ? [event] : []));
+  const unknown = events.flatMap((event) => (event.kind === "unknown" ? [event] : []));
   expect(unknown.map((event) => [event.protocol, event.variant])).toEqual(
     expect.arrayContaining([
       ["zcode app-server", "session/event turn.hypothetical"],
@@ -1219,8 +1219,9 @@ test("subagent events keep parent alive with subagent detail and tool name; comp
     ]),
   );
   const events = await signsOf(control(), "script");
+  const toolCalls = events.flatMap((event) => (event.kind === "tool-call" ? [event] : []));
+  expect(toolCalls.some((call) => call.detail === "tool.updated" && call.name === "Grep" && call.category === "search")).toBe(true);
   const activities = events.flatMap((event) => (event.kind === "activity" ? [event] : []));
-  expect(activities.some((a) => a.detail === "tool.updated" && a.tool === "Grep")).toBe(true);
   expect(activities.some((a) => a.detail === "compaction")).toBe(true);
 
   // Verify subagent event emitted on a separate sessionId does not complete the parent turn and carries tool.

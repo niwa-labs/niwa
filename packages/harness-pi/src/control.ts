@@ -49,7 +49,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { assertNever, OptionIdSchema, pickedOptions } from "@niwa-labs/core";
+import { assertNever, OptionIdSchema, optionalJsonOf, pickedOptions } from "@niwa-labs/core";
 import type { Answer, Question, QuestionOption } from "@niwa-labs/core";
 import {
   DEFAULT_TURN_TIMEOUT_MS,
@@ -106,6 +106,7 @@ import { LIVE_PROCESS_REFUSAL, spawnAgent, stopProcessGroup } from "@niwa-labs/s
 import type { AgentProcess } from "@niwa-labs/sandbox";
 import { z } from "zod";
 import { PI_INSTANCE_ENV } from "./insert/insert.ts";
+import { piToolShape } from "./tools.ts";
 import { PI_MCP_SERVERS_ENV, encodeServers, piToolPattern } from "./mcp/servers.ts";
 import { AssistantMessageSchema, ImageContentSchema } from "./protocol/messages.ts";
 import { PI_PROTOCOL, PiCommandSchema, RequestIdSchema, describeUnknown, parseLine, unknownVariantName } from "./protocol/index.ts";
@@ -1703,7 +1704,7 @@ export class PiControl implements PiSessionControl {
               ? Math.round(event.result.estimatedTokensAfter)
               : undefined;
           session.emit({
-            kind: "compacted",
+            kind: "compaction",
             at,
             trigger: compactionTriggerOf(event.reason),
             ...(event.result?.summary === undefined ? {} : { summary: event.result.summary }),
@@ -1737,14 +1738,50 @@ export class PiControl implements PiSessionControl {
         session.emit({ kind: "activity", at: Date.now(), detail: event.type });
         return;
       }
-      case "tool_execution_start":
-      case "tool_execution_update":
-      case "tool_execution_end": {
+      case "tool_execution_start": {
+        const at = Date.now();
+        if (event.toolName === "") {
+          session.emit({ kind: "activity", at, detail: event.type });
+          return;
+        }
+        const shape = piToolShape(event.toolName, event.args);
+        const input = optionalJsonOf(event.args);
+        session.emit({
+          kind: "tool-call",
+          at,
+          ...(event.toolCallId === "" ? {} : { callId: event.toolCallId }),
+          name: event.toolName,
+          category: shape.category,
+          ...(shape.target === undefined ? {} : { target: shape.target }),
+          ...(shape.paths === undefined ? {} : { paths: shape.paths }),
+          ...(input === undefined ? {} : { input }),
+          detail: event.type,
+        });
+        return;
+      }
+      case "tool_execution_update": {
+        const category = event.toolName === "" ? undefined : piToolShape(event.toolName, undefined).category;
         session.emit({
           kind: "activity",
           at: Date.now(),
           detail: event.type,
           ...(event.toolName === "" ? {} : { tool: event.toolName }),
+          ...(category === undefined ? {} : { category }),
+        });
+        return;
+      }
+      case "tool_execution_end": {
+        const category = event.toolName === "" ? undefined : piToolShape(event.toolName, undefined).category;
+        const output = optionalJsonOf(event.result);
+        session.emit({
+          kind: "tool-result",
+          at: Date.now(),
+          ...(event.toolCallId === "" ? {} : { callId: event.toolCallId }),
+          ...(event.toolName === "" ? {} : { name: event.toolName }),
+          ...(category === undefined ? {} : { category }),
+          ok: !event.isError,
+          ...(output === undefined ? {} : { output }),
+          detail: event.type,
         });
         return;
       }

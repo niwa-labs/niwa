@@ -8,12 +8,42 @@ import { z } from "zod";
 import { ArtifactRefSchema } from "@niwa-labs/core";
 import type { Timestamp } from "@niwa-labs/core";
 
-import type { SessionMode } from "./capabilities.ts";
+import { ToolsModeSchema, describeToolsMode } from "./capabilities.ts";
+import type { SessionMode, ToolAllowance, ToolsMode } from "./capabilities.ts";
 import type { Posture } from "./confinement.ts";
 import type { BoxProfile, BoxRequest } from "@niwa-labs/sandbox";
 import type { OptionBlocks } from "./options.ts";
-import type { SessionId } from "./reading.ts";
 import type { ReverseHandler } from "./reverse.ts";
+import {
+  CompactionTriggerSchema,
+  McpServerStateSchema,
+  McpServerStatusSchema,
+  ModelNameSchema,
+  PermissionMarkSchema,
+  ProtocolNameSchema,
+  SessionEventSchema,
+  SubagentPhaseSchema,
+  TurnOutcomeSchema,
+  TurnUsageSchema,
+  VariantNameSchema,
+  modelName,
+  rawJson,
+  unknownVariantSigns,
+} from "./events.ts";
+import type {
+  CompactionTrigger,
+  McpServerState,
+  McpServerStatus,
+  ModelName,
+  PermissionMark,
+  ProtocolName,
+  SessionEvent,
+  SessionId,
+  SubagentPhase,
+  TurnOutcome,
+  TurnUsage,
+  VariantName,
+} from "./events.ts";
 
 /** How often a prompt section changes, so plugins can contribute without breaking each other's cache. */
 export const PromptTierSchema = z.enum(["constant", "stable", "volatile"]);
@@ -66,11 +96,6 @@ export interface VisibleActions {
   readonly disabledTools: readonly string[];
 }
 
-/** An allow-list of the harness's own tools: the names are the harness's own. */
-export interface ToolAllowance {
-  readonly allow: readonly string[];
-}
-
 /**
  * How much ambient workspace and user configuration a session reads at launch:
  *
@@ -85,28 +110,8 @@ export type ContextMode = z.output<typeof ContextModeSchema>;
 /** The context mode a worker session uses when nothing says otherwise. */
 export const DEFAULT_CONTEXT_MODE: ContextMode = "isolated";
 
-/**
- * The tools a session may use, for its whole life:
- *
- * - `all`: the harness's own tools, as the harness has them;
- * - `niwa-only`: none of the harness's own tools, only those of the MCP servers niwa gives it;
- * - `{ allow }`: exactly the harness's own tools named, and those of the servers niwa gives it.
- *
- * A kind that cannot hold a session to the mode refuses it with `Unsupported` before the first
- * prompt; a tool left on silently would be a promise broken.
- */
-export type ToolsMode = "all" | "niwa-only" | ToolAllowance;
-
-export const ToolsModeSchema = z.union([
-  z.literal("all"),
-  z.literal("niwa-only"),
-  z.object({ allow: z.array(z.string().min(1)).readonly() }).strict(),
-]);
-
-/** The mode said the way a refusal says it. */
-export function describeToolsMode(mode: ToolsMode): string {
-  return typeof mode === "string" ? `tools ${mode}` : `tools allow [${mode.allow.join(", ")}]`;
-}
+export { ToolsModeSchema, describeToolsMode };
+export type { ToolAllowance, ToolsMode };
 
 export const NO_VISIBLE_ACTIONS: VisibleActions = { actions: [], disabledTools: [] };
 
@@ -154,81 +159,36 @@ export const DeliveryReceiptSchema = z.object({
 });
 export type DeliveryReceipt = z.output<typeof DeliveryReceiptSchema>;
 
-/**
- * What the harness says it decided about a tool call without asking: allow or deny, who decided
- * (a classifier, a rule, the mode, a hook, the user). The words of `decidedBy`, `ruleKind` and `mode`
- * are the harness's own and may grow, so they are kept as it says them. The harness's free-text
- * reason is not part of it: a session record carries no free text, and the schema drops it.
- */
-export const PermissionMarkSchema = z.object({
-  decision: z.enum(["allow", "deny"]).optional(),
-  decidedBy: z.string().optional(),
-  /** The kind of the rule that decided, `null` when no rule did; a mark without the key (an older build) reads as `null`. */
-  ruleKind: z.string().nullable().default(null),
-  mode: z.string().optional(),
-});
-export type PermissionMark = z.output<typeof PermissionMarkSchema>;
-
-/**
- * The model a session really runs, as the harness names it: the answer the harness gave, never the
- * alias or the request. It is what a resume pins the session to.
- */
-export const ModelNameSchema = z.string().min(1).brand<"ModelName">();
-export type ModelName = z.output<typeof ModelNameSchema>;
-
-/** The model a harness named; a name that is empty is no name. */
-export function modelName(value: string): ModelName {
-  return ModelNameSchema.parse(value);
-}
-
-/** The name of a wire protocol, in the harness's own words: `codex app-server`. */
-export const ProtocolNameSchema = z.string().min(1).brand<"ProtocolName">();
-export type ProtocolName = z.output<typeof ProtocolNameSchema>;
-
-/** The value of the discriminator of a message in a wire protocol (a method, a type): what a build of niwa knows or does not. */
-export const VariantNameSchema = z.string().brand<"VariantName">();
-export type VariantName = z.output<typeof VariantNameSchema>;
-
-/**
- * How a turn ended, as far as the harness knows: `completed` (its result says it finished), `failed`
- * (the harness refused it or reported an error for it), `unknown` (the connection went, or the
- * harness did not answer, so nobody knows what became of it). A harness that says none leaves it out.
- */
-export const TurnOutcomeSchema = z.enum(["completed", "failed", "unknown"]);
-export type TurnOutcome = z.output<typeof TurnOutcomeSchema>;
-
-import { TurnFailureSchema } from "./failure.ts";
-import type { TurnFailure } from "./failure.ts";
+export {
+  CompactionTriggerSchema,
+  McpServerStateSchema,
+  McpServerStatusSchema,
+  ModelNameSchema,
+  PermissionMarkSchema,
+  ProtocolNameSchema,
+  SubagentPhaseSchema,
+  TurnOutcomeSchema,
+  TurnUsageSchema,
+  VariantNameSchema,
+  modelName,
+  rawJson,
+  unknownVariantSigns,
+};
+export type {
+  CompactionTrigger,
+  McpServerState,
+  McpServerStatus,
+  ModelName,
+  PermissionMark,
+  ProtocolName,
+  SubagentPhase,
+  TurnOutcome,
+  TurnUsage,
+  VariantName,
+};
 
 export { TurnFailureKindSchema, TurnFailureSchema } from "./failure.ts";
 export type { TurnFailure, TurnFailureKind } from "./failure.ts";
-
-/**
- * Token, cache, context-window and cost accounting for a turn, as reported by the harness.
- * `scope` distinguishes per-turn deltas (`"turn"`) from running session totals (`"cumulative"`).
- */
-export const TurnUsageSchema = z.object({
-  input: z.number().int().nonnegative(),
-  output: z.number().int().nonnegative(),
-  cachedRead: z.number().int().nonnegative().optional(),
-  cachedWrite: z.number().int().nonnegative().optional(),
-  thought: z.number().int().nonnegative().optional(),
-  total: z.number().int().nonnegative().optional(),
-  contextWindow: z.number().int().positive().optional(),
-  costUsd: z.number().nonnegative().optional(),
-  model: ModelNameSchema.optional(),
-  incomplete: z.boolean().optional(),
-  scope: z.enum(["turn", "cumulative"]).optional(),
-});
-export type TurnUsage = z.output<typeof TurnUsageSchema>;
-
-/** What triggered a context compaction, when the harness reports it. */
-export const CompactionTriggerSchema = z.enum(["auto", "manual", "overflow"]);
-export type CompactionTrigger = z.output<typeof CompactionTriggerSchema>;
-
-/** Lifecycle phase of a subagent reported through `LifeEvent("subagent")`. */
-export const SubagentPhaseSchema = z.enum(["started", "updated", "finished"]);
-export type SubagentPhase = z.output<typeof SubagentPhaseSchema>;
 
 /** One model offered by a harness installation, as discovered live or configured on the instance. */
 export const HarnessModelSchema = z.object({
@@ -314,21 +274,6 @@ export interface DelegationControl {
   transcript(id: SessionId, options: DelegationTranscriptOptions): Promise<DelegationTranscriptResult>;
 }
 
-/** Connection state of one MCP server inside a session. */
-export const McpServerStateSchema = z.enum(["pending", "connected", "failed", "needs-auth", "disabled"]);
-export type McpServerState = z.output<typeof McpServerStateSchema>;
-
-/** Latest status snapshot of one MCP server reported by a harness. */
-export const McpServerStatusSchema = z.object({
-  server: z.string().min(1),
-  status: McpServerStateSchema,
-  error: z.string().optional(),
-  reason: z.string().optional(),
-  toolCount: z.number().int().nonnegative().optional(),
-  source: z.string().optional(),
-});
-export type McpServerStatus = z.output<typeof McpServerStatusSchema>;
-
 /** Instruction channels a harness control side declares and whether it supports empty start. */
 export const ContextChannelsSchema = z.object({
   turnContext: z.boolean(),
@@ -340,150 +285,9 @@ export const ContextChannelsSchema = z.object({
 });
 export type ContextChannels = z.output<typeof ContextChannelsSchema>;
 
-/** A sign of life. */
-export const LifeEventSchema = z.discriminatedUnion("kind", [
-  z.object({
-    kind: z.literal("turn-started"),
-    turn: z.number().int().positive(),
-    at: z.number().int().nonnegative().optional(),
-  }),
-  z.object({
-    kind: z.literal("turn-ended"),
-    turn: z.number().int().positive(),
-    at: z.number().int().nonnegative().optional(),
-    outcome: TurnOutcomeSchema.optional(),
-    /** Safe diagnostic supplied by the harness when a turn reports an error. */
-    diagnostic: z.string().optional(),
-    failure: TurnFailureSchema.optional(),
-    /** Token, cache, context-window and cost accounting for this turn, when the harness reports it. */
-    usage: TurnUsageSchema.optional(),
-    /** What the harness's process wrote to its stderr, when the turn failed: the journal keeps it as an artifact. */
-    stderr: z.string().optional(),
-    /** The final assistant answer from this turn, when the harness provides it. */
-    answer: z.string().optional(),
-    /** Read a fallback answer by a reference captured from this turn. Called only for tracked turns. */
-    readAnswer: z.custom<() => Promise<string>>((value) => typeof value === "function").optional(),
-  }),
-  z.object({
-    kind: z.literal("turn-discarded"),
-    turn: z.number().int().positive(),
-  }),
-  z.object({
-    kind: z.literal("activity"),
-    at: z.number().int().nonnegative(),
-    detail: z.string().optional(),
-    /** The name of the tool the activity is a call of, when the harness says it; the sessions record keeps it only as a short identifier. */
-    tool: z.string().optional(),
-    /** The decision on a tool call the harness made by itself, when it says so. */
-    permission: PermissionMarkSchema.optional(),
-  }),
-  /**
-   * Claude Code's advisor (a stronger model it asks for a review) was called, or answered. The
-   * answer is named by its kind, never by its text; the model is known only once it answered.
-   */
-  z.object({
-    kind: z.literal("advisor"),
-    at: z.number().int().nonnegative(),
-    phase: z.enum(["started", "finished"]),
-    callId: z.string().min(1),
-    model: z.string().optional(),
-    result: z.enum(["text", "redacted", "error"]).optional(),
-    errorCode: z.string().optional(),
-  }),
-  /**
-   * A message of the harness's protocol that niwa's snapshot of the protocol does not know (the
-   * harness got newer): the protocol, the value of its discriminator, and the message as it came.
-   */
-  z.object({
-    kind: z.literal("unknown-variant"),
-    at: z.number().int().nonnegative(),
-    /** The wire protocol the message came in. */
-    protocol: ProtocolNameSchema,
-    /** The value of the message's discriminator that this build of niwa does not know. */
-    variant: VariantNameSchema,
-    /** The message as it arrived. */
-    raw: z.json(),
-  }),
-  z.object({
-    /**
-     * The harness named the model the session runs. A harness says it as soon as it knows, which
-     * is after the start for the ones whose program names it with its first turn.
-     */
-    kind: z.literal("model"),
-    model: ModelNameSchema,
-  }),
-  /**
-   * The harness compacted the session's context. A harness that only reports the boundary leaves
-   * `summary` out; one that exposes its summary or token counts supplies them here.
-   */
-  z.object({
-    kind: z.literal("compacted"),
-    at: z.number().int().nonnegative(),
-    summary: z.string().optional(),
-    trigger: CompactionTriggerSchema.optional(),
-    tokensBefore: z.number().int().nonnegative().optional(),
-    tokensAfter: z.number().int().nonnegative().optional(),
-  }),
-  /**
-   * A subagent spawned, updated, or finished inside the session.
-   */
-  z.object({
-    kind: z.literal("subagent"),
-    at: z.number().int().nonnegative(),
-    phase: SubagentPhaseSchema,
-    childId: z.string().min(1),
-    parentCallId: z.string().min(1).optional(),
-    role: z.string().min(1).optional(),
-    status: z.string().min(1).optional(),
-  }),
-  /**
-   * An MCP server inside the session changed connection state (started, connected, failed, needs auth, disabled).
-   */
-  z.object({
-    kind: z.literal("mcp-status"),
-    at: z.number().int().nonnegative(),
-    server: z.string().min(1),
-    status: McpServerStateSchema,
-    error: z.string().optional(),
-    reason: z.string().optional(),
-    toolCount: z.number().int().nonnegative().optional(),
-    source: z.string().optional(),
-  }),
-]);
-export type LifeEvent = z.output<typeof LifeEventSchema>;
-
-/**
- * A message as JSON, by its JSON text: what a harness put together from its parts may hold
- * `undefined` (no params), which JSON leaves out, and the message is not lost for it. A value that
- * has no JSON text (a cycle) reads as `null`.
- */
-export function rawJson(value: unknown): Extract<LifeEvent, { kind: "unknown-variant" }>["raw"] {
-  try {
-    const text = JSON.stringify(value);
-    return text === undefined ? null : z.json().parse(JSON.parse(text));
-  } catch {
-    return null;
-  }
-}
-
-/**
- * The signs of life of a message that is not in niwa's snapshot of a protocol (the harness got
- * newer): the typed unknown, which the sessions plugin writes once for each variant, and an activity.
- * A session that keeps sending what niwa does not know is at work, and the unknown alone, written
- * once, would not say so. `detail` is what the activity says; it is the variant when not given.
- */
-export function unknownVariantSigns(
-  at: number,
-  protocol: ProtocolName,
-  variant: VariantName,
-  raw: unknown,
-  detail: string = variant,
-): [LifeEvent, LifeEvent] {
-  return [
-    { kind: "unknown-variant", at, protocol, variant, raw: rawJson(raw) },
-    { kind: "activity", at, detail },
-  ];
-}
+/** Unified live + offline session event schema; `LifeEvent` is an alias for `SessionEvent`. */
+export const LifeEventSchema = SessionEventSchema;
+export type LifeEvent = SessionEvent;
 
 /**
  * After a restart a last "turn started" proves nothing about now, so `unknown` is a first-class
@@ -721,7 +525,7 @@ export interface SessionControl {
    * a bounded few, and given to the first stream opened on the session. After that nothing is
    * kept.
    */
-  life(id: SessionId): AsyncIterable<LifeEvent>;
+  life(id: SessionId): AsyncIterable<SessionEvent>;
 
   state(id: SessionId): Promise<SessionState>;
 

@@ -10,9 +10,12 @@
  * turn in flight, not signs a driver needs; the ended events say what they came to.
  */
 
+import { optionalJsonOf } from "@niwa-labs/core";
+import type { JsonValue } from "@niwa-labs/core";
 import { ProtocolNameSchema, classifyHttpStatus, classifyStructuredError, turnFailure } from "@niwa-labs/harness";
-import type { ProtocolName, TurnFailure } from "@niwa-labs/harness";
+import type { ProtocolName, ToolCategory, TurnFailure } from "@niwa-labs/harness";
 import type { EventSubscribeOutput, FormCreated, PermissionAsked, SessionStructuredError, V2EventRpc } from "@opencode/client";
+import { opencodeToolShape } from "./tools.ts";
 
 /** The wire protocol of an opencode session, in niwa's own words. */
 export const OPENCODE_PROTOCOL: ProtocolName = ProtocolNameSchema.parse("opencode server v2");
@@ -55,7 +58,28 @@ export type EventAction =
    * known, and the model a step runs, when the event named one (niwa reports it once, and never
    * the model it chose itself).
    */
-  | { readonly do: "activity"; readonly detail: string; readonly tool?: string; readonly model?: string }
+  | { readonly do: "activity"; readonly detail: string; readonly tool?: string; readonly category?: ToolCategory; readonly model?: string }
+  /** A tool call with its resolved name, normalized category, and optional input. */
+  | {
+      readonly do: "tool-call";
+      readonly detail: string;
+      readonly callId: string;
+      readonly name: string;
+      readonly category: ToolCategory;
+      readonly target?: string;
+      readonly paths?: readonly string[];
+      readonly input?: JsonValue;
+    }
+  /** The terminal result of a tool call. */
+  | {
+      readonly do: "tool-result";
+      readonly detail: string;
+      readonly callId: string;
+      readonly name?: string;
+      readonly category?: ToolCategory;
+      readonly ok: boolean;
+      readonly output?: JsonValue;
+    }
   /** An MCP server changed connection state; the control side queries `mcp.list` for its status. */
   | { readonly do: "mcp-status"; readonly server: string }
   /** A type this client does not know: a newer server, degraded to signs. */
@@ -223,21 +247,79 @@ export function eventAction(ev: ServerEvent, names: ToolNames): EventAction {
       return { do: "activity", detail: "a text began" };
     case "session.reasoning.started":
       return { do: "activity", detail: "a reasoning began" };
-    case "session.tool.input.started":
+    case "session.tool.input.started": {
       // The only event that names the tool of a call; the calls, the runs and the results name
       // only the call's id, so the name is kept for them.
       names.remember(ev.data.id, ev.data.name);
-      return { do: "activity", detail: `the tool ${ev.data.name} was called`, tool: ev.data.name };
-    case "session.tool.input.ended":
-      return { do: "activity", detail: `the tool ${names.nameOf(ev.data.id) ?? ev.data.id} was given its input`, tool: names.nameOf(ev.data.id) };
-    case "session.tool.called":
-      return { do: "activity", detail: `the tool ${names.nameOf(ev.data.id) ?? ev.data.id} ran`, tool: names.nameOf(ev.data.id) };
-    case "session.tool.progress":
-      return { do: "activity", detail: `the tool ${names.nameOf(ev.data.id) ?? ev.data.id} made progress`, tool: names.nameOf(ev.data.id) };
-    case "session.tool.success":
-      return { do: "activity", detail: `the tool ${names.nameOf(ev.data.id) ?? ev.data.id} succeeded`, tool: names.nameOf(ev.data.id) };
-    case "session.tool.failed":
-      return { do: "activity", detail: `the tool ${names.nameOf(ev.data.id) ?? ev.data.id} failed: ${errorOf(ev.data.error, "no reason given")}`, tool: names.nameOf(ev.data.id) };
+      const category = opencodeToolShape(ev.data.name, undefined).category;
+      return { do: "activity", detail: `the tool ${ev.data.name} was called`, tool: ev.data.name, category };
+    }
+    case "session.tool.input.ended": {
+      const name = names.nameOf(ev.data.id);
+      const category = name === undefined ? undefined : opencodeToolShape(name, undefined).category;
+      return {
+        do: "activity",
+        detail: `the tool ${name ?? ev.data.id} was given its input`,
+        ...(name === undefined ? {} : { tool: name }),
+        ...(category === undefined ? {} : { category }),
+      };
+    }
+    case "session.tool.called": {
+      const name = names.nameOf(ev.data.id);
+      if (name === undefined || name === "") {
+        return { do: "activity", detail: `the tool ${ev.data.id} ran` };
+      }
+      const shape = opencodeToolShape(name, ev.data.input);
+      const input = optionalJsonOf(ev.data.input);
+      return {
+        do: "tool-call",
+        detail: `the tool ${name} ran`,
+        callId: ev.data.id,
+        name,
+        category: shape.category,
+        ...(shape.target === undefined ? {} : { target: shape.target }),
+        ...(shape.paths === undefined ? {} : { paths: shape.paths }),
+        ...(input === undefined ? {} : { input }),
+      };
+    }
+    case "session.tool.progress": {
+      const name = names.nameOf(ev.data.id);
+      const category = name === undefined ? undefined : opencodeToolShape(name, undefined).category;
+      return {
+        do: "activity",
+        detail: `the tool ${name ?? ev.data.id} made progress`,
+        ...(name === undefined ? {} : { tool: name }),
+        ...(category === undefined ? {} : { category }),
+      };
+    }
+    case "session.tool.success": {
+      const name = names.nameOf(ev.data.id);
+      const category = name === undefined ? undefined : opencodeToolShape(name, undefined).category;
+      const output = optionalJsonOf(ev.data.content);
+      return {
+        do: "tool-result",
+        detail: `the tool ${name ?? ev.data.id} succeeded`,
+        callId: ev.data.id,
+        ...(name === undefined ? {} : { name }),
+        ...(category === undefined ? {} : { category }),
+        ok: true,
+        ...(output === undefined ? {} : { output }),
+      };
+    }
+    case "session.tool.failed": {
+      const name = names.nameOf(ev.data.id);
+      const category = name === undefined ? undefined : opencodeToolShape(name, undefined).category;
+      const output = optionalJsonOf(ev.data.content ?? ev.data.error);
+      return {
+        do: "tool-result",
+        detail: `the tool ${name ?? ev.data.id} failed: ${errorOf(ev.data.error, "no reason given")}`,
+        callId: ev.data.id,
+        ...(name === undefined ? {} : { name }),
+        ...(category === undefined ? {} : { category }),
+        ok: false,
+        ...(output === undefined ? {} : { output }),
+      };
+    }
     case "session.inbox.delivered":
       return { do: "activity", detail: "a queued message was taken into a turn" };
     case "session.retry.scheduled":

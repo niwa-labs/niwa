@@ -214,10 +214,10 @@ describe("Wave 3B grok wiring", () => {
     await ctrl.send(session, "check");
     const events = await stream;
 
-    const compacted = events.find((e) => e.kind === "compacted");
+    const compacted = events.find((e) => e.kind === "compaction");
     expect(compacted).toBeDefined();
     expect(LifeEventSchema.parse(compacted)).toMatchObject({
-      kind: "compacted",
+      kind: "compaction",
       trigger: "auto",
       summary: "compacted summary",
       tokensBefore: 180000,

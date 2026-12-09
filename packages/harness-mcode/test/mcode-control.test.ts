@@ -908,17 +908,18 @@ test("upstream carries tool names across tool_call and tool_call_update and does
   const seen = firstTurnEnded(control.life(id));
   await control.send(id, "go");
   const toolCalls = (await seen).filter(
-    (event): event is Extract<LifeEvent, { kind: "activity" }> =>
-      event.kind === "activity" && (event.detail === "tool_call" || event.detail === "tool_call_update"),
+    (event): event is Extract<LifeEvent, { kind: "tool-call" | "tool-result" | "activity" }> =>
+      (event.kind === "tool-call" || event.kind === "tool-result" || event.kind === "activity") &&
+      (event.detail === "tool_call" || event.detail === "tool_call_update"),
   );
   expect(toolCalls).toHaveLength(5);
   expect(toolCalls.every((event) => event.permission === undefined)).toBe(true);
-  expect(toolCalls.map((e) => [e.detail, e.tool])).toEqual([
-    ["tool_call", "Read"],
-    ["tool_call_update", "Read"],
-    ["tool_call", "Read"],
-    ["tool_call", "Read"],
-    ["tool_call", "Read"],
+  expect(toolCalls.map((e) => [e.kind, e.detail, e.kind === "activity" ? e.tool : e.name, e.category])).toEqual([
+    ["tool-call", "tool_call", "Read", "read"],
+    ["tool-result", "tool_call_update", "Read", "read"],
+    ["tool-call", "tool_call", "Read", "read"],
+    ["tool-call", "tool_call", "Read", "read"],
+    ["tool-call", "tool_call", "Read", "read"],
   ]);
 });
 

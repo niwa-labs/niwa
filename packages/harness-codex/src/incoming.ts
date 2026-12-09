@@ -10,12 +10,13 @@
 
 import { z } from "zod";
 
-import { assertNever } from "@niwa-labs/core";
+import { assertNever, optionalJsonOf } from "@niwa-labs/core";
 import type { JsonValue } from "@niwa-labs/core";
 import { classifyHttpStatus, classifyStructuredError, turnFailure } from "@niwa-labs/harness";
-import type { McpServerState, SubagentPhase, TurnFailure, TurnUsage } from "@niwa-labs/harness";
+import type { McpServerState, SubagentPhase, ToolCategory, TurnFailure, TurnUsage } from "@niwa-labs/harness";
 
 import type { RequestId, ServerNotification, ThreadItem, ThreadTokenUsage, TokenUsageBreakdown } from "./protocol/generated/app-server.ts";
+import { codexToolShape } from "./tools.ts";
 
 /** A turn as it ended: Codex's id of it when it gave one, the status Codex gave it, the reason when it gave one, and its structured failure when it failed or stopped. */
 export interface EndedTurn {
@@ -113,6 +114,27 @@ export type Incoming =
   | { readonly kind: "turn-ended"; readonly turn: EndedTurn }
   /** An item that changes files was announced: an approval of it names no path, so the paths are kept. */
   | { readonly kind: "file-change"; readonly detail: string; readonly itemId: string; readonly paths: readonly string[] }
+  /** A tool call started inside a turn. */
+  | {
+      readonly kind: "tool-call";
+      readonly detail: string;
+      readonly callId?: string;
+      readonly name: string;
+      readonly category: ToolCategory;
+      readonly target?: string;
+      readonly paths?: readonly string[];
+      readonly input?: JsonValue;
+    }
+  /** A tool call completed inside a turn. */
+  | {
+      readonly kind: "tool-result";
+      readonly detail: string;
+      readonly callId?: string;
+      readonly name?: string;
+      readonly category?: ToolCategory;
+      readonly ok?: boolean;
+      readonly output?: JsonValue;
+    }
   /** The final answer of the turn, as it stands. */
   | { readonly kind: "answer"; readonly detail: string; readonly text: string; readonly turnId?: string }
   /** Token usage reported for a turn (`thread/tokenUsage/updated`). */
@@ -248,9 +270,16 @@ function collabSubagentSigns(
   return events;
 }
 
+function compactText(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.replace(/\s+/g, " ").trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 /** The meaning of an item that was announced (`started`) or is done (`completed`). */
 function incomingOfItem(method: "item/started" | "item/completed", item: ThreadItem, turnId: string): Incoming {
   const detail = `${method} ${item.type}`;
+  const callId = item.id !== "" ? item.id : undefined;
   switch (item.type) {
     case "agentMessage":
       // Only the final answer of a turn is its answer: a commentary or a partial message is not.
@@ -263,24 +292,138 @@ function incomingOfItem(method: "item/started" | "item/completed", item: ThreadI
       if (method === "item/started") {
         return { kind: "file-change", detail, itemId: item.id, paths: item.changes.map((change) => change.path) };
       }
-      return sign(detail);
+      return {
+        kind: "tool-result",
+        detail,
+        ...(callId === undefined ? {} : { callId }),
+        name: "apply_patch",
+        category: "edit",
+        ok: item.status === "completed",
+      };
+    case "commandExecution": {
+      if (method === "item/started") {
+        const target = compactText(item.command);
+        return {
+          kind: "tool-call",
+          detail,
+          ...(callId === undefined ? {} : { callId }),
+          name: "exec_command",
+          category: "shell",
+          ...(target === undefined ? {} : { target }),
+        };
+      }
+      const output = item.aggregatedOutput != null ? item.aggregatedOutput : undefined;
+      return {
+        kind: "tool-result",
+        detail,
+        ...(callId === undefined ? {} : { callId }),
+        name: "exec_command",
+        category: "shell",
+        ok: item.status === "completed" && (item.exitCode == null || item.exitCode === 0),
+        ...(output === undefined ? {} : { output }),
+      };
+    }
+    case "mcpToolCall": {
+      const name = item.server !== "" ? `${item.server}__${item.tool}` : item.tool;
+      if (method === "item/started") {
+        const input = optionalJsonOf(item.arguments);
+        return {
+          kind: "tool-call",
+          detail,
+          ...(callId === undefined ? {} : { callId }),
+          name,
+          category: "mcp",
+          ...(input === undefined ? {} : { input }),
+        };
+      }
+      const output = optionalJsonOf(item.result ?? item.error ?? undefined);
+      return {
+        kind: "tool-result",
+        detail,
+        ...(callId === undefined ? {} : { callId }),
+        name,
+        category: "mcp",
+        ok: item.status === "completed" && item.error == null,
+        ...(output === undefined ? {} : { output }),
+      };
+    }
+    case "dynamicToolCall": {
+      const shape = codexToolShape(item.tool, item.arguments);
+      if (method === "item/started") {
+        const input = optionalJsonOf(item.arguments);
+        return {
+          kind: "tool-call",
+          detail,
+          ...(callId === undefined ? {} : { callId }),
+          name: item.tool,
+          category: shape.category,
+          ...(shape.target === undefined ? {} : { target: shape.target }),
+          ...(shape.paths === undefined ? {} : { paths: shape.paths }),
+          ...(input === undefined ? {} : { input }),
+        };
+      }
+      return {
+        kind: "tool-result",
+        detail,
+        ...(callId === undefined ? {} : { callId }),
+        name: item.tool,
+        category: shape.category,
+        ok: item.success ?? item.status === "completed",
+      };
+    }
+    case "webSearch": {
+      if (method === "item/started") {
+        const target = compactText(item.query);
+        return {
+          kind: "tool-call",
+          detail,
+          ...(callId === undefined ? {} : { callId }),
+          name: "web_search",
+          category: "web",
+          ...(target === undefined ? {} : { target }),
+        };
+      }
+      return {
+        kind: "tool-result",
+        detail,
+        ...(callId === undefined ? {} : { callId }),
+        name: "web_search",
+        category: "web",
+        ok: true,
+      };
+    }
+    case "imageView": {
+      if (method === "item/started") {
+        const target = item.path !== "" ? item.path : undefined;
+        return {
+          kind: "tool-call",
+          detail,
+          ...(callId === undefined ? {} : { callId }),
+          name: "view_image",
+          category: "read",
+          ...(target === undefined ? {} : { target }),
+        };
+      }
+      return {
+        kind: "tool-result",
+        detail,
+        ...(callId === undefined ? {} : { callId }),
+        name: "view_image",
+        category: "read",
+        ok: true,
+      };
+    }
     case "collabAgentToolCall": {
       const events = collabSubagentSigns(method, item);
       return events.length > 0 ? { kind: "subagent", detail, events } : sign(detail);
     }
-    // The rest of the items are the work of the turn. None is kept: the turn's answer is the
-    // agent's final message, and what the other items did is in Codex's own rollout.
+    // The rest of the items are non-tool steps of the turn.
     case "userMessage":
     case "hookPrompt":
     case "functionCallOutput":
     case "plan":
     case "reasoning":
-    case "commandExecution":
-    case "mcpToolCall":
-    case "dynamicToolCall":
     case "subAgentActivity":
-    case "webSearch":
-    case "imageView":
     case "sleep":
     case "imageGeneration":
     case "enteredReviewMode":

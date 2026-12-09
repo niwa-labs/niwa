@@ -14,8 +14,35 @@ import { z } from "zod";
 
 import type { Harness } from "./instance.ts";
 import type { KindOptions, OptionBlocks } from "./options.ts";
-import { describeToolsMode } from "./control.ts";
-import type { PromptAttachment, PromptAttachmentKind, ToolsMode } from "./control.ts";
+import type { PromptAttachment, PromptAttachmentKind } from "./control.ts";
+
+/** An allow-list of the harness's own tools: the names are the harness's own. */
+export interface ToolAllowance {
+  readonly allow: readonly string[];
+}
+
+/**
+ * The tools a session may use, for its whole life:
+ *
+ * - `all`: the harness's own tools, as the harness has them;
+ * - `niwa-only`: none of the harness's own tools, only those of the MCP servers niwa gives it;
+ * - `{ allow }`: exactly the harness's own tools named, and those of the servers niwa gives it.
+ *
+ * A kind that cannot hold a session to the mode refuses it with `Unsupported` before the first
+ * prompt; a tool left on silently would be a promise broken.
+ */
+export type ToolsMode = "all" | "niwa-only" | ToolAllowance;
+
+export const ToolsModeSchema = z.union([
+  z.literal("all"),
+  z.literal("niwa-only"),
+  z.object({ allow: z.array(z.string().min(1)).readonly() }).strict(),
+]);
+
+/** The mode said the way a refusal says it. */
+export function describeToolsMode(mode: ToolsMode): string {
+  return typeof mode === "string" ? `tools ${mode}` : `tools allow [${mode.allow.join(", ")}]`;
+}
 
 /** The three sides of a harness. */
 export type HarnessSide = "reading" | "control" | "insert";

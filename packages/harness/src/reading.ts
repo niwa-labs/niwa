@@ -6,38 +6,48 @@
 
 import { z } from "zod";
 
-import { JsonValueSchema } from "@niwa-labs/core";
 import type { Timestamp } from "@niwa-labs/core";
 
-import { HarnessIdSchema } from "./instance.ts";
-import { ChecklistItemSchema, ToolCategorySchema } from "./tools.ts";
+import {
+  AssistantEventSchema,
+  ChecklistEventSchema,
+  CompactionEventSchema,
+  ImageMarkSchema,
+  InsertedRangeSchema,
+  InsertionOriginSchema,
+  LocatorSchema,
+  NativeSessionIdSchema,
+  NestedEventSchema,
+  PermissionEventSchema,
+  SessionIdSchema,
+  ThinkingEventSchema,
+  ToolCallEventSchema,
+  ToolResultEventSchema,
+  UnknownEventSchema,
+  UserEventSchema,
+  sameSession,
+  sessionId,
+} from "./events.ts";
+import type {
+  ImageMark,
+  InsertedRange,
+  InsertionOrigin,
+  Locator,
+  NativeSessionId,
+  SessionId,
+} from "./events.ts";
 
-/** The id the harness gave a session. Niwa issues no session ids of its own. */
-export const NativeSessionIdSchema = z.string().min(1).brand<"NativeSessionId">();
-export type NativeSessionId = z.output<typeof NativeSessionIdSchema>;
-
-/** The identity of a session: the harness id and the id that harness gave it. */
-export const SessionIdSchema = z.object({
-  harness: HarnessIdSchema,
-  native: NativeSessionIdSchema,
-});
-export type SessionId = z.output<typeof SessionIdSchema>;
-
-export function sessionId(harness: SessionId["harness"], native: string): SessionId {
-  return { harness, native: NativeSessionIdSchema.parse(native) };
-}
-
-export function sameSession(a: SessionId, b: SessionId): boolean {
-  return a.harness === b.harness && a.native === b.native;
-}
-
-/**
- * The reading side's own pointer into the harness's storage, tied to the revision of the session
- * file it was taken from. Opaque to everyone else: only the side that issued it may look inside,
- * and it is not a cursor over niwa's journal.
- */
-export const LocatorSchema = z.string().min(1).brand<"Locator">();
-export type Locator = z.output<typeof LocatorSchema>;
+export {
+  ImageMarkSchema,
+  InsertedRangeSchema,
+  InsertionOriginSchema,
+  LocatorSchema,
+  NativeSessionIdSchema,
+  SessionIdSchema,
+  sameSession,
+  sessionId,
+};
+export type { ImageMark, InsertedRange, InsertionOrigin, Locator, NativeSessionId, SessionId };
 
 /** What the reading side knows for sure about a session; an unknown field is absent. */
 export interface SessionInfo {
@@ -84,42 +94,8 @@ export function unavailableCoverage(reason: string): Coverage {
   return { status: "unavailable", reason };
 }
 
-/**
- * Who put a piece of text into a message that its sender did not write:
- *
- * - `harness`: the harness's own preamble, reminder or environment;
- * - `command`: a slash command and what it ran;
- * - `hook`: what a hook added;
- * - `niwa`: what niwa added.
- */
-export const InsertionOriginSchema = z.enum(["harness", "command", "hook", "niwa"]);
-export type InsertionOrigin = z.output<typeof InsertionOriginSchema>;
-
-/** A stretch of a message's text that was inserted, not written: from `from` up to, not including, `to`, in UTF-16 units of the text. */
-export const InsertedRangeSchema = z
-  .object({
-    from: z.number().int().nonnegative(),
-    to: z.number().int().positive(),
-    origin: InsertionOriginSchema,
-  })
-  .refine((range) => range.to > range.from, "an inserted range is not empty");
-export type InsertedRange = z.output<typeof InsertedRangeSchema>;
-
-/**
- * An image in a message or in the result of a tool. The image itself is not kept: only that it was
- * there, where, and its media type when the harness says it. `at` is where it stood in the content
- * the record keeps: for a user message, a UTF-16 offset in `text`; for a tool result, the index
- * among the blocks of `output` when that is a list of blocks (the image block itself is not in the
- * list, so `at` is where it would go back), else an offset in `output` as text.
- */
-export const ImageMarkSchema = z.object({
-  at: z.number().int().nonnegative(),
-  mime: z.string().min(1).optional(),
-});
-export type ImageMark = z.output<typeof ImageMarkSchema>;
-
-/** What every record carries: where it is, when it happened, and whether it is whole. */
-const recordBase = {
+/** What every stored record attaches to a unified `SessionEvent`: where it lives, when it happened, and whether it is whole. */
+export const StoredEventFields = {
   locator: LocatorSchema,
   at: z.number().int().nonnegative().optional(),
   /** A half-written tail of a running session: marked, and the reader does not move past it. */
@@ -132,118 +108,55 @@ const recordBase = {
   reanchored: z.literal(true).optional(),
 };
 
-export const UserRecordSchema = z.object({
-  kind: z.literal("user"),
-  text: z.string(),
-  /**
-   * The stretches of `text` somebody other than the person put there. Absent when the reader cannot
-   * tell what is inserted; present, even empty, it is the whole truth: everything outside the ranges
-   * is what the person said.
-   */
-  inserted: z.array(InsertedRangeSchema).optional(),
-  /** The images the message held, where they stood. */
-  images: z.array(ImageMarkSchema).optional(),
-  ...recordBase,
-});
+export const UserRecordSchema = UserEventSchema.extend(StoredEventFields);
 
-export const AssistantRecordSchema = z.object({
-  kind: z.literal("assistant"),
-  text: z.string(),
-  model: z.string().optional(),
-  ...recordBase,
-});
+export const AssistantRecordSchema = AssistantEventSchema.extend(StoredEventFields);
 
 /** What the model thought before it answered; a thought the harness keeps sealed has no text. */
-export const ThinkingRecordSchema = z.object({
-  kind: z.literal("thinking"),
-  text: z.string(),
-  redacted: z.boolean(),
-  ...recordBase,
-});
+export const ThinkingRecordSchema = ThinkingEventSchema.extend(StoredEventFields);
 
-export const ToolCallRecordSchema = z.object({
-  kind: z.literal("tool-call"),
+export const ToolCallRecordSchema = ToolCallEventSchema.extend({
   /** The harness's id of the call, so its result can be paired with it. */
   callId: z.string().min(1),
-  /** The harness's own name of the tool. */
-  name: z.string().min(1),
-  /** What the call does, in the words every harness shares. */
-  category: ToolCategorySchema,
-  /** The path, command, pattern, address or task the call is about, when the kind can tell. */
-  target: z.string().optional(),
-  /**
-   * Every path an edit call names, when the kind can tell them all (one patch may change several
-   * files); `target` is the first of them. Absent when the call names at most `target`.
-   */
-  paths: z.array(z.string().min(1)).min(1).optional(),
-  input: JsonValueSchema.optional(),
-  ...recordBase,
+  ...StoredEventFields,
 });
 
-export const ToolResultRecordSchema = z.object({
-  kind: z.literal("tool-result"),
+export const ToolResultRecordSchema = ToolResultEventSchema.extend({
   callId: z.string().min(1),
-  name: z.string().optional(),
-  output: JsonValueSchema.optional(),
-  ok: z.boolean().optional(),
-  /** The images the result held, taken out of `output`, where they stood. */
-  images: z.array(ImageMarkSchema).optional(),
-  ...recordBase,
+  ...StoredEventFields,
 });
 
 /** The harness replaced the context with its own summary. */
-export const CompactionRecordSchema = z.object({
-  kind: z.literal("compaction"),
+export const CompactionRecordSchema = CompactionEventSchema.extend({
   summary: z.string(),
-  ...recordBase,
+  ...StoredEventFields,
 });
 
 /**
  * The agent's checklist of its work, whole, as an update left it. `callId` names the tool call
  * that made the update, when a call did.
  */
-export const ChecklistRecordSchema = z.object({
-  kind: z.literal("checklist"),
-  callId: z.string().min(1).optional(),
-  items: z.array(ChecklistItemSchema),
-  ...recordBase,
-});
+export const ChecklistRecordSchema = ChecklistEventSchema.extend(StoredEventFields);
 
 /**
  * A tool call that asked for permission, as the harness recorded it, and what became of it:
  * `allowed`, `denied`, or `unanswered` when the transcript holds no answer.
  */
-export const PermissionRecordSchema = z.object({
-  kind: z.literal("permission"),
-  callId: z.string().min(1).optional(),
-  /** The harness's own name of the tool. */
-  tool: z.string().min(1).optional(),
-  outcome: z.enum(["allowed", "denied", "unanswered"]),
-  ...recordBase,
-});
+export const PermissionRecordSchema = PermissionEventSchema.extend(StoredEventFields);
 
 /** The harness spawned a session inside this one. */
-export const NestedRecordSchema = z.object({
-  kind: z.literal("nested"),
-  child: SessionIdSchema,
-  ...recordBase,
-});
+export const NestedRecordSchema = NestedEventSchema.extend(StoredEventFields);
 
 /**
  * A record niwa does not understand: an unfamiliar record is "unknown" with its raw data kept,
  * never an error.
  */
-export const UnknownRecordSchema = z.object({
-  kind: z.literal("unknown"),
-  raw: z.unknown(),
-  /** Identified as technical metadata by the harness reader. Kept for full and raw reads. */
-  metadata: z.literal(true).optional(),
-  ...recordBase,
-});
+export const UnknownRecordSchema = UnknownEventSchema.extend(StoredEventFields);
 
 /**
- * The common record kinds: few, and the same for every harness.
-
+ * The common record kinds: few, and the same for every harness. Each record extends the matching
+ * `SessionEvent` kind with storage metadata (`locator`, `incomplete`, `reanchored`), so every
+ * `SessionRecord` / `StoredSessionEvent` is directly assignable to `SessionEvent`.
  */
 export const SessionRecordSchema = z.discriminatedUnion("kind", [
   UserRecordSchema,
@@ -259,6 +172,10 @@ export const SessionRecordSchema = z.discriminatedUnion("kind", [
 ]);
 
 export type SessionRecord = z.output<typeof SessionRecordSchema>;
+
+/** Alias emphasizing that stored transcript records are `SessionEvent`s with reading metadata (`locator`, `incomplete`, `reanchored`). */
+export const StoredSessionEventSchema = SessionRecordSchema;
+export type StoredSessionEvent = SessionRecord;
 
 /** The kind of a session record, by name. */
 export type SessionRecordKind = SessionRecord["kind"];

@@ -683,9 +683,46 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
         if (!replaying) drainQueue(session);
         return;
       }
-      case "file-change":
+      case "file-change": {
         session.rememberFileChange(incoming.itemId, incoming.paths);
-        break;
+        const target = incoming.paths[0];
+        publishNotification(session, {
+          kind: "tool-call",
+          at,
+          ...(incoming.itemId !== "" ? { callId: incoming.itemId } : {}),
+          name: "apply_patch",
+          category: "edit",
+          ...(target === undefined ? {} : { target }),
+          ...(incoming.paths.length > 1 ? { paths: [...incoming.paths] } : {}),
+          detail: incoming.detail,
+        });
+        return;
+      }
+      case "tool-call":
+        publishNotification(session, {
+          kind: "tool-call",
+          at,
+          ...(incoming.callId === undefined ? {} : { callId: incoming.callId }),
+          name: incoming.name,
+          category: incoming.category,
+          ...(incoming.target === undefined ? {} : { target: incoming.target }),
+          ...(incoming.paths === undefined ? {} : { paths: [...incoming.paths] }),
+          ...(incoming.input === undefined ? {} : { input: incoming.input }),
+          detail: incoming.detail,
+        });
+        return;
+      case "tool-result":
+        publishNotification(session, {
+          kind: "tool-result",
+          at,
+          ...(incoming.callId === undefined ? {} : { callId: incoming.callId }),
+          ...(incoming.name === undefined ? {} : { name: incoming.name }),
+          ...(incoming.category === undefined ? {} : { category: incoming.category }),
+          ...(incoming.ok === undefined ? {} : { ok: incoming.ok }),
+          ...(incoming.output === undefined ? {} : { output: incoming.output }),
+          detail: incoming.detail,
+        });
+        return;
       case "answer":
         session.text = incoming.text;
         break;
@@ -693,7 +730,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
         session.turnUsage = incoming.usage;
         break;
       case "compacted":
-        publishNotification(session, { kind: "compacted", at });
+        publishNotification(session, { kind: "compaction", at });
         break;
       case "subagent":
         for (const event of incoming.events) publishNotification(session, { kind: "subagent", at, ...event });

@@ -622,7 +622,7 @@ test("an event type this client does not know is a sign of the unknown, and the 
   })();
   await c.send(session, "script");
   await watching;
-  const unknown = events.flatMap((event) => (event.kind === "unknown-variant" ? [event] : []));
+  const unknown = events.flatMap((event) => (event.kind === "unknown" ? [event] : []));
   expect(unknown.map((event) => [String(event.protocol), String(event.variant)])).toEqual([["opencode server v2", "session.hypothetical"]]);
   expect(unknown[0]?.raw).toMatchObject({ type: "session.hypothetical", data: { x: 1 } });
   expect(events.some((event) => event.kind === "activity" && event.detail === "session.hypothetical")).toBe(true);

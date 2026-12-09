@@ -283,9 +283,9 @@ test("opencode emits TurnUsage from session.step.ended and session.usage.updated
   const { session } = await c.start({ prompt: promptFromText("step-and-compact"), cwd: dir });
   const first = await collectUntilTurnEnd(c, session);
 
-  const compacted = first.find((e) => e.kind === "compacted");
+  const compacted = first.find((e) => e.kind === "compaction");
   expect(compacted).toMatchObject({
-    kind: "compacted",
+    kind: "compaction",
     trigger: "auto",
     summary: "Summary of compacted context",
   });
@@ -455,7 +455,7 @@ test("opencode carriedHub never leaks on mid-resume throw and receives early sub
   });
   // Wait briefly for the early SSE event delivered during subscribe() to be observed.
   await new Promise((r) => setTimeout(r, 30));
-  expect(watched.some((e) => e.kind === "compacted" && e.summary === "early-on-subscribe")).toBe(true);
+  expect(watched.some((e) => e.kind === "compaction" && e.summary === "early-on-subscribe")).toBe(true);
 
   // 3. Mid-resume failure after detachHub closes carriedHub so the active life() loop ends cleanly.
   await expect(

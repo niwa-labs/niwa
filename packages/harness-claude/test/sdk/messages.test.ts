@@ -37,7 +37,7 @@ function assistant(content: readonly object[], iterations: readonly object[] = [
 function unknownSigns(variant: string, raw: unknown): LifeEvent[] {
   return [
     {
-      kind: "unknown-variant",
+      kind: "unknown",
       at: AT,
       protocol: ProtocolNameSchema.parse("claude-agent-sdk"),
       variant: VariantNameSchema.parse(variant),
@@ -54,7 +54,7 @@ function signs(message: SDKMessage): LifeEvent[] {
 }
 
 const detailOf = (sign: LifeEvent | undefined): string | undefined =>
-  sign?.kind === "activity" ? sign.detail : sign?.kind;
+  sign?.kind === "activity" || sign?.kind === "tool-call" || sign?.kind === "tool-result" ? sign.detail : sign?.kind;
 
 const SYSTEM: { readonly [K in SystemSubtype]: object } = {
   init: { model: "haiku", tools: [] },
@@ -96,7 +96,7 @@ test("every system subtype is a sign of life; compaction, subagents and denials 
     expect(detailOf(last)).toBe(`system:${subtype}`);
     if (typedSubtypes.has(subtype)) {
       expect(out).toHaveLength(2);
-      expect(out[0]?.kind).toBe(subtype === "compact_boundary" ? "compacted" : "subagent");
+      expect(out[0]?.kind).toBe(subtype === "compact_boundary" ? "compaction" : "subagent");
     }
   }
   const [denied] = signs(wire({ type: "system", subtype: "permission_denied", ...SYSTEM.permission_denied }));
@@ -108,7 +108,7 @@ test("every system subtype is a sign of life; compaction, subagents and denials 
   });
 });
 
-test("compact_boundary emits LifeEvent('compacted') with trigger and token counts", () => {
+test("compact_boundary emits SessionEvent('compaction') with trigger and token counts", () => {
   const out = signs(
     wire({
       type: "system",
@@ -117,7 +117,7 @@ test("compact_boundary emits LifeEvent('compacted') with trigger and token count
     }),
   );
   expect(out).toEqual([
-    { kind: "compacted", at: AT, trigger: "manual", tokensBefore: 95_000, tokensAfter: 12_500 },
+    { kind: "compaction", at: AT, trigger: "manual", tokensBefore: 95_000, tokensAfter: 12_500 },
     { kind: "activity", at: AT, detail: "system:compact_boundary" },
   ]);
 });
@@ -271,12 +271,12 @@ test("a message, a subtype, an event or a block newer than the snapshot is an un
   const message = wire({ type: "brand_new", detail: 1 });
   expect(signs(message)).toEqual(unknownSigns("brand_new", message));
   expect(signs(wire({ type: "system", subtype: "brand_new" }))[0]).toMatchObject({
-    kind: "unknown-variant",
+    kind: "unknown",
     variant: "system:brand_new",
   });
   expect(
     signs(wire({ type: "stream_event", parent_tool_use_id: null, event: { type: "brand_new" } }))[0],
-  ).toMatchObject({ kind: "unknown-variant", variant: "stream_event:brand_new" });
+  ).toMatchObject({ kind: "unknown", variant: "stream_event:brand_new" });
   const block = { type: "brand_new_block", payload: 1 };
   expect(signs(assistant([block]))).toEqual(unknownSigns("content_block:brand_new_block", block));
 });

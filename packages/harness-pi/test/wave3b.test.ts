@@ -186,9 +186,9 @@ test("pi emits aggregated TurnUsage on turn-ended and LifeEvent(compacted) on co
   const { session } = await pi.start({ prompt: promptFromText("compact-ok") });
   const events = await collectUntilTurnEnd(pi, session);
 
-  const compacted = events.find((event) => event.kind === "compacted");
+  const compacted = events.find((event) => event.kind === "compaction");
   expect(compacted).toMatchObject({
-    kind: "compacted",
+    kind: "compaction",
     trigger: "auto",
     summary: "Compacted earlier turns",
     tokensBefore: 42000,
@@ -218,7 +218,7 @@ test("pi emits aggregated TurnUsage on turn-ended and LifeEvent(compacted) on co
   const nextEvents = collectUntilTurnEnd(pi, session);
   await pi.send(session, "compact-aborted");
   const second = await nextEvents;
-  expect(second.some((event) => event.kind === "compacted")).toBe(false);
+  expect(second.some((event) => event.kind === "compaction")).toBe(false);
 });
 
 test("pi honors ResumeOptions.effort on cold resume and refuses invalid levels", async () => {

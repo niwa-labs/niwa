@@ -281,7 +281,7 @@ describe("Wave 3B ncode wiring", () => {
     await ctrl.send(session, "compact-turn");
     const events = await stream;
 
-    const compacted = events.filter((e) => e.kind === "compacted");
+    const compacted = events.filter((e) => e.kind === "compaction");
     expect(compacted).toHaveLength(1);
     expect(() => LifeEventSchema.parse(compacted[0])).not.toThrow();
 

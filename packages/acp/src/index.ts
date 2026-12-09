@@ -3,6 +3,7 @@ export { AcpClient } from "./client.ts";
 export type { AcpClientOptions, AgentNotification, AgentRequest, CallOptions, RequestId, RpcFrame, RpcOutcome, Written } from "./client.ts";
 export { answerText } from "./content.ts";
 export type { AcpContent } from "./content.ts";
+export { acpToolCategory } from "./tools.ts";
 export { acpVariant, readVariant } from "./variant.ts";
 export type { Read, UnknownVariant } from "./variant.ts";
 export { DEFAULT_STDERR_TAIL_BYTES, StderrTail } from "./stderr-tail.ts";

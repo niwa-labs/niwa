@@ -5,13 +5,15 @@
  * gains does not compile until someone decides what niwa does with it.
  */
 
-import { assertNever } from "@niwa-labs/core";
+import { assertNever, optionalJsonOf } from "@niwa-labs/core";
+import type { JsonValue } from "@niwa-labs/core";
 import { turnFailure } from "@niwa-labs/harness";
-import type { CompactionTrigger, SubagentPhase, TurnFailure, TurnUsage } from "@niwa-labs/harness";
+import type { CompactionTrigger, SubagentPhase, ToolCategory, TurnFailure, TurnUsage } from "@niwa-labs/harness";
 import { z } from "zod";
 
 import type { Notification, RequestAnswer, RequestMethod, ServerRequest, SessionEvent } from "./protocol/index.ts";
 import type { NotificationMcpTelemetry, NotificationSessionEventTurnCompleted, RequestPermissionParams, RequestUserInputParams } from "./protocol/generated/zcode-protocol.ts";
+import { zcodeToolShape } from "./tools.ts";
 
 /** How a turn ended, with the answer the server gave. */
 export interface TurnEnd {
@@ -50,6 +52,19 @@ export interface ZcodeSubagentNotice {
   readonly parentCallId?: string;
   readonly role?: string;
   readonly status?: string;
+}
+
+/** Structured tool call or result extracted from `part.started` / `part.upserted` (`tool`) or `tool.updated`. */
+export interface ZcodeToolNotice {
+  readonly callId: string;
+  readonly name: string;
+  readonly category: ToolCategory;
+  readonly target?: string;
+  readonly paths?: readonly string[];
+  readonly input?: JsonValue;
+  readonly phase: "pending" | "started" | "completed" | "error";
+  readonly output?: JsonValue;
+  readonly detail: string;
 }
 
 const ErrorDetails = z.object({
@@ -368,6 +383,76 @@ export function extractZcodeSubagent(event: SessionEvent): ZcodeSubagentNotice |
     role: part.agent,
     ...(rawStatus === undefined ? (phase === "started" ? { status: "running" } : {}) : { status: rawStatus }),
   };
+}
+
+/** Extract a structured tool call or result notice from ZCode `part` (`tool`) or `tool.updated` events. */
+export function extractZcodeTool(event: SessionEvent): ZcodeToolNotice | undefined {
+  if (event.type === "part.started" || event.type === "part.upserted") {
+    const part = event.payload?.part;
+    if (part?.type !== "tool") return undefined;
+    const shape = zcodeToolShape(part.tool, part.state.input);
+    const input = optionalJsonOf(part.state.input);
+    const phase: ZcodeToolNotice["phase"] =
+      part.state.status === "completed"
+        ? "completed"
+        : part.state.status === "error"
+          ? "error"
+          : part.state.status === "running"
+            ? "started"
+            : "pending";
+    const output =
+      part.state.status === "completed"
+        ? optionalJsonOf(part.state.output)
+        : part.state.status === "error"
+          ? optionalJsonOf(part.state.error)
+          : undefined;
+    return {
+      callId: part.callId,
+      name: part.tool,
+      category: shape.category,
+      ...(shape.target === undefined ? {} : { target: shape.target }),
+      ...(shape.paths === undefined ? {} : { paths: shape.paths }),
+      ...(input === undefined ? {} : { input }),
+      phase,
+      ...(output === undefined ? {} : { output }),
+      detail: event.type,
+    };
+  }
+  if (event.type === "tool.updated" && event.payload !== undefined && "toolCallId" in event.payload && "toolName" in event.payload) {
+    const payload = event.payload as Record<string, unknown>;
+    const callId = nonEmptyStringOf(payload["toolCallId"]);
+    const name = nonEmptyStringOf(payload["toolName"]);
+    const kind = nonEmptyStringOf(payload["kind"]);
+    if (callId === undefined || name === undefined || kind === undefined) return undefined;
+    if (kind === "scheduled" || kind === "started") {
+      const rawInput = payload["input"];
+      const shape = zcodeToolShape(name, rawInput);
+      const input = optionalJsonOf(rawInput);
+      return {
+        callId,
+        name,
+        category: shape.category,
+        ...(shape.target === undefined ? {} : { target: shape.target }),
+        ...(shape.paths === undefined ? {} : { paths: shape.paths }),
+        ...(input === undefined ? {} : { input }),
+        phase: "started",
+        detail: event.type,
+      };
+    }
+    if (kind === "result" || kind === "error") {
+      const shape = zcodeToolShape(name, undefined);
+      const output = optionalJsonOf(kind === "result" ? (payload["output"] ?? payload["result"]) : payload["error"]);
+      return {
+        callId,
+        name,
+        category: shape.category,
+        phase: kind === "result" ? "completed" : "error",
+        ...(output === undefined ? {} : { output }),
+        detail: event.type,
+      };
+    }
+  }
+  return undefined;
 }
 
 /** What a session event comes to. The event of a subagent is told apart by the caller, which knows the session. */

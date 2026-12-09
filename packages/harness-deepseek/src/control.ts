@@ -1,5 +1,6 @@
-import { AcpPermissionBridge } from "@niwa-labs/acp";
+import { AcpPermissionBridge, acpToolCategory } from "@niwa-labs/acp";
 import type { AcpToolCallInfo, AgentNotification, AgentRequest } from "@niwa-labs/acp";
+import { optionalJsonOf } from "@niwa-labs/core";
 import {
   DEFAULT_TURN_TIMEOUT_MS,
   InputNotSent,
@@ -35,6 +36,7 @@ import { CANCELLED, permissionAsk } from "./permission.ts";
 import { DEEPSEEK_ACP_ARGS, DeepSeekRequestFailed, failureText, modelOptionOf, openDeepSeek, rejectionText } from "./protocol.ts";
 import type { DeepSeekConnection, DeepSeekTurnOutcome } from "./protocol.ts";
 import { DSH_BIN_ENV, dshHome } from "./profile.ts";
+import { deepseekToolShape } from "./tools.ts";
 import {
   CANCEL_GRACE_MS, PROMPT_WRITE_CONFIRM_MS, SESSION_CLOSE_TIMEOUT_MS, SESSION_STOP_GRACE_MS,
 } from "./timeouts.ts";
@@ -296,12 +298,51 @@ export function deepseekControl(
         });
       }
       if (session.active) {
-        const tool = title ?? (callId !== undefined ? session.toolCalls.get(callId)?.title : undefined);
+        const at = Date.now();
+        const rememberedCall = callId !== undefined ? session.toolCalls.get(callId) : undefined;
+        const tool = title ?? rememberedCall?.title;
+        const effectiveKind = toolKind ?? rememberedCall?.kind;
+        const rawInput = Object.hasOwn(update, "rawInput") ? update["rawInput"] : rememberedCall?.rawInput;
         const status = typeof update["status"] === "string" ? update["status"] : undefined;
         const detail = kind === "tool_call"
           ? tool ? `DeepSeek tool call: ${tool}` : "DeepSeek tool call"
           : status ? `DeepSeek tool call ${status}` : "DeepSeek tool update";
-        session.emit({ kind: "activity", at: Date.now(), detail, ...(tool !== undefined ? { tool } : {}) });
+        const shape = tool === undefined ? undefined : deepseekToolShape(tool, rawInput, effectiveKind);
+        const category = shape?.category ?? acpToolCategory(effectiveKind);
+        if (kind === "tool_call" && tool !== undefined) {
+          const input = optionalJsonOf(rawInput);
+          session.emit({
+            kind: "tool-call",
+            at,
+            ...(callId === undefined ? {} : { callId }),
+            name: tool,
+            category: category ?? "other",
+            ...(shape?.target === undefined ? {} : { target: shape.target }),
+            ...(shape?.paths === undefined ? {} : { paths: shape.paths }),
+            ...(input === undefined ? {} : { input }),
+            detail,
+          });
+        } else if (kind === "tool_call_update" && (status === "completed" || status === "failed")) {
+          const output = Object.hasOwn(update, "rawOutput") ? optionalJsonOf(update["rawOutput"]) : undefined;
+          session.emit({
+            kind: "tool-result",
+            at,
+            ...(callId === undefined ? {} : { callId }),
+            ...(tool === undefined ? {} : { name: tool }),
+            ...(category === undefined ? {} : { category }),
+            ok: status === "completed",
+            ...(output === undefined ? {} : { output }),
+            detail,
+          });
+        } else {
+          session.emit({
+            kind: "activity",
+            at,
+            detail,
+            ...(tool !== undefined ? { tool } : {}),
+            ...(category !== undefined ? { category } : {}),
+          });
+        }
       }
       return;
     }
