@@ -5,7 +5,7 @@
  * 3. Live `Amend` (`workflow.revise`): validate-before-touch, live revision while waiting, `session.handoff`
  *    + orphan session cleanup, live adoption of open `request` and `child_run` + child retargeting on child
  *    revision, `latest: true` / `version` / arbitrary `file` clearing, refusal of superseded/cancelled runs.
- * 4. Crash recovery on boot (`do-not-repeat` -> `api.checkAction` `completed` vs `unknown` + `recheck` choice).
+ * 4. Crash recovery on boot (`do-not-repeat` pauses honestly as `unknown`, refuses `recheck`, resumes on `retry`).
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
@@ -447,77 +447,19 @@ describe("Pillar D — Native WorkflowRunner, Hybrid Parking & Live Amend", () =
     expect(askedSessions.filter((x) => x.prompt === "after-v2")).toHaveLength(1);
   }, 45_000);
 
-  test("crash recovery on boot: do-not-repeat calls api.checkAction (completed settles without rerun; unknown pauses with recheck)", async () => {
-    const home = await tempHome();
-    homes.push(home);
-    let checkStatus: "unknown" | "completed" = "unknown";
-    let actionExecutions = 0;
+  test("crash recovery on boot: interrupted do-not-repeat step pauses honestly without rerun and resumes on retry", async () => {
+    const crashHome = await tempHome();
+    homes.push(crashHome);
 
-    const sideEffectPlugin = plugin("v2-fx", (api) => {
-      api.action(
-        action("v2.charge", {
-          description: "Non-repeatable external charge",
-          input: z.object({ amount: z.number() }),
-          output: z.object({ receipt: z.string() }),
-          recovery: "do-not-repeat",
-          effect: "irreversible",
-          run: () => {
-            actionExecutions += 1;
-            return { receipt: `exec-${String(actionExecutions)}` };
-          },
-          check: async (operationId) => {
-            if (checkStatus === "completed") return { status: "completed", value: { receipt: `checked:${String(operationId)}` } };
-            return { status: "unknown" };
-          },
-        }),
-      );
-    });
-
-    const scriptFile = await scriptIn(home.path, "charge.ts", [
-      'export default workflow({ uses: ["v2.charge"], output: z.string() }, async () => {',
+    const scriptFile = await scriptIn(crashHome.path, "charge.ts", [
+      'export default workflow({ uses: ["v2.charge"], output: z.string() }, async (_input, niwa) => {',
       '  const res = await niwa.v2.charge({ amount: 42 }, { label: "pay" });',
       "  return res.receipt;",
       "});",
     ]);
 
-    // First boot: start a run, capture its requested/started metadata, then synthesize an interrupted do-not-repeat step directly.
-    let host = createNiwa({ home: home.path });
-    host.use(requests(), sideEffectPlugin, workflow({ parkAfterMs: 50 }));
-    await host.serve();
-    hosts.push(host);
-
-    // Emit a crashed run directly via plugin-level seed: use a helper run to get valid file hash, then cancel it.
-    const seed = await host.call(workflowStart, { file: scriptFile, wait: true, timeoutMs: 10_000 });
-    expect(seed.state).toBe("finished");
-    expect(actionExecutions).toBe(1);
-    const seedReq = ofType(await host.records.read(), RunRequested.name)[0]!.data as { hash: string; contract?: string };
-    await host.close();
-    hosts.pop();
-
-    // Open a fresh home with a seeded plugin that writes a mid-step crashed run (StepStarted without StepSettled) before boot!
-    const crashHome = await tempHome();
-    homes.push(crashHome);
-    const crashedRun = "run-crash1" as never;
-    const crashedRun2 = "run-crash2" as never;
-
-    const seeder = plugin("v2-seeder", (api) => {
-      api.action(
-        action("v2.seed-crash", {
-          description: "Seed crashed step",
-          input: z.object({ run: z.string() }),
-          output: z.object({ ok: z.literal(true) }),
-          recovery: "repeat",
-          effect: "record",
-          run: () => ({ ok: true as const }),
-        }),
-      );
-    });
-
-    // Write crashed records via journal by starting host with workflow, emitting synthetic records via raw journal?
-    // Even cleaner: use a controllable blocking action that hangs until host.close()!
-    let releaseFirst: (() => void) | undefined;
     let blockCalls = 0;
-    let recoveryMode: "unknown" | "completed" = "unknown";
+    let shouldBlock = true;
     const blockingPlugin = plugin("v2-block", (api) => {
       api.action(
         action("v2.charge", {
@@ -528,6 +470,7 @@ describe("Pillar D — Native WorkflowRunner, Hybrid Parking & Live Amend", () =
           effect: "irreversible",
           run: async (_input, ctx) => {
             blockCalls += 1;
+            if (!shouldBlock) return { receipt: `exec-${String(blockCalls)}` };
             await new Promise<void>((_resolve, reject) => {
               if (ctx.signal?.aborted) {
                 reject(ctx.signal.reason ?? new Error("aborted"));
@@ -537,17 +480,9 @@ describe("Pillar D — Native WorkflowRunner, Hybrid Parking & Live Amend", () =
             });
             return { receipt: "never-returned" };
           },
-          check: async (operationId) => {
-            if (recoveryMode === "completed") return { status: "completed", value: { receipt: `verified:${String(operationId)}` } };
-            return { status: "unknown" };
-          },
         }),
       );
     });
-    void seeder;
-    void seedReq;
-    void crashedRun;
-    void crashedRun2;
 
     const bootBlocking = async (): Promise<Host> => {
       const h = createNiwa({ home: crashHome.path });
@@ -557,7 +492,7 @@ describe("Pillar D — Native WorkflowRunner, Hybrid Parking & Live Amend", () =
       return h;
     };
 
-    host = await bootBlocking();
+    let host = await bootBlocking();
     const { run } = await host.call(workflowStart, { file: scriptFile });
     await eventually(async () => blockCalls === 1, 10_000, "blocking charge should start");
 
@@ -565,27 +500,33 @@ describe("Pillar D — Native WorkflowRunner, Hybrid Parking & Live Amend", () =
     await host.close();
     hosts.pop();
 
-    // Case A: Reboot while `check()` returns `unknown` -> pauses with ["retry", "skip", "cancel", "recheck"], ZERO re-execution!
-    recoveryMode = "unknown";
+    // Case A: Reboot settles the interrupted do-not-repeat step as `unknown` and pauses with ["retry", "skip", "cancel"], ZERO re-execution.
     host = await bootBlocking();
     const paused = (await host.call(workflowWait, { run, timeoutMs: 10_000 })) as RunStatus;
     expect(paused.state).toBe("paused");
-    expect(paused.choices).toEqual(["retry", "skip", "cancel", "recheck"]);
+    expect(paused.choices).toEqual(["retry", "skip", "cancel"]);
     expect(blockCalls).toBe(1);
 
-    // Case B: Now external side confirms completion (`check()` -> `completed`), owner resolves with `recheck` -> finishes without re-executing!
-    recoveryMode = "completed";
-    await host.call(workflowResume, { run, choice: "recheck" });
+    const pausedInspect = await host.call(workflowInspect, { run });
+    expect(pausedInspect.steps.find((s) => s.key === "label:pay")?.status).toBe("unknown");
+
+    // `recheck` is no longer offered.
+    await expect(host.call(workflowResume, { run, choice: "recheck" as never })).rejects.toThrow(/does not offer recheck/);
+    expect(blockCalls).toBe(1);
+
+    // Case B: Operator explicitly chooses `retry` -> re-runs once and finishes cleanly.
+    shouldBlock = false;
+    await host.call(workflowResume, { run, choice: "retry" });
     const finished = await host.call(workflowWait, { run, timeoutMs: 10_000 });
     expect(finished).toMatchObject({
       state: "finished",
-      outcome: { status: "done", result: `verified:${run}/label:pay#1` },
+      outcome: { status: "done", result: "exec-2" },
     });
-    expect(blockCalls).toBe(1);
+    expect(blockCalls).toBe(2);
 
-    // Also verify StepStarted/StepSettled records exist and inspect shows the step cleanly.
     const inspected = await host.call(workflowInspect, { run });
-    expect(inspected.steps.find((s) => s.key === "label:pay")?.status).toBe("completed");
+    const paySteps = inspected.steps.filter((s) => s.key === "label:pay");
+    expect(paySteps.map((s) => s.status)).toEqual(["unknown", "completed"]);
     const recs = await host.records.read();
     expect(ofType(recs, StepStarted.name).some((r) => (r.data as { key: string }).key === "label:pay")).toBe(true);
     expect(ofType(recs, StepSettled.name).some((r) => (r.data as { key: string }).key === "label:pay")).toBe(true);

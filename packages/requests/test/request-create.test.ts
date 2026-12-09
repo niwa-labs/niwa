@@ -37,8 +37,8 @@ test("request.create returns { id, status: 'open' } without blocking even inside
   host.use(
     plugin("reqtest", (api) => {
       api.declare(Trigger);
-      api.on(Trigger, async (data, step) => {
-        const res = await step(requestCreate, {
+      api.on(Trigger, async (data, ctx) => {
+        const res = await ctx.call(requestCreate, {
           to: owner,
           question: QuestionName.parse("reqtest.approve"),
           input: { kind: "text", title: `Approve ${data.label}?` },

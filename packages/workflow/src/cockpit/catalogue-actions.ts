@@ -35,10 +35,6 @@ export const catalogueEvents = {
   types: [
     "workflow.*",
     "request.*",
-    "niwa.invocation.state",
-    "niwa.invocation.resolved",
-    "niwa.invocation.moved",
-    "niwa.step.*",
     "session.turn.*",
     "session.started",
     "session.detached",
