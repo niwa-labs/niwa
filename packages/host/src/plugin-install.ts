@@ -18,6 +18,7 @@ import { PLUGIN_INSTALL, PLUGIN_RELEASES, PLUGIN_ROLLBACK, PLUGIN_UNINSTALL, plu
 import type { Action, Caller, JournalReader } from "@niwa-labs/core";
 import type { Plugin } from "@niwa-labs/plugin";
 
+import { pinHostModules } from "./module-pin.ts";
 import { PluginReleaseSchema } from "./plugin-releases.ts";
 import type { PluginRelease } from "./plugin-releases.ts";
 
@@ -193,6 +194,7 @@ export async function loadPluginModule(module: string, expected?: string): Promi
 }
 
 async function importPlugin(file: string): Promise<Plugin> {
+  pinHostModules();
   const loaded: { default?: unknown } = await import(file);
   return PluginValue.parse(loaded.default);
 }

@@ -15,7 +15,7 @@ import { pathToFileURL } from "node:url";
 import { join, resolve } from "node:path";
 
 import { tokenOf, connect, livingHolderPid } from "@niwa-labs/client";
-import { createNiwa } from "@niwa-labs/host";
+import { createNiwa, pinHostModules } from "@niwa-labs/host";
 import type { Plugin } from "@niwa-labs/plugin";
 
 /** A plugin is anything the host can install: it has a name and a setup function. */
@@ -52,6 +52,7 @@ export function pluginsOf(module: Record<string, unknown>): Plugin[] {
  */
 export async function serveComposition(opts: { file: string; home: string }): Promise<void> {
   const path = resolve(opts.file);
+  pinHostModules();
   const module = (await import(pathToFileURL(path).href)) as Record<string, unknown>;
   const plugins = pluginsOf(module);
   if (plugins.length === 0) {
