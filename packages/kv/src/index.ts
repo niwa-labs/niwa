@@ -93,11 +93,22 @@ function requireSegment(label: string, value: string): string {
   return value;
 }
 
-/** Exclusive upper bound for a non-empty prefix so range scans use the primary key index without LIKE wildcards. */
+/**
+ * Exclusive UTF-8 upper bound for a non-empty prefix so range scans use the primary key index
+ * without LIKE wildcards. Operates on Unicode scalar values (which share strict byte order with
+ * SQLite's UTF-8 BINARY collation), skipping UTF-16 surrogates (U+D800..U+DFFF).
+ */
 function prefixUpperBound(prefix: string): string | undefined {
-  const last = prefix.charCodeAt(prefix.length - 1);
-  if (last >= 0xffff) return undefined;
-  return `${prefix.slice(0, -1)}${String.fromCharCode(last + 1)}`;
+  const points = Array.from(prefix);
+  for (let i = points.length - 1; i >= 0; i -= 1) {
+    const cp = points[i]!.codePointAt(0)!;
+    if (cp >= 0xd800 && cp <= 0xdfff) return undefined;
+    if (cp < 0x10ffff) {
+      const next = cp === 0xd7ff ? 0xe000 : cp + 1;
+      return points.slice(0, i).join("") + String.fromCodePoint(next);
+    }
+  }
+  return undefined;
 }
 
 function readOne(client: DrizzleDb, namespace: string, key: string): KvEntry | null {
@@ -200,7 +211,7 @@ function listMany(
         : and(
             eq(kvEntries.namespace, namespace),
             gte(kvEntries.key, prefix),
-            sql`substr(${kvEntries.key}, 1, ${prefix.length}) = ${prefix}`,
+            sql`substr(${kvEntries.key}, 1, ${Array.from(prefix).length}) = ${prefix}`,
           )!;
   }
 

@@ -515,8 +515,7 @@ class SqliteJournal implements SqliteJournalHandle {
     const guards = new Map(types.flatMap(type => type.guard ? [[type.name, type.guard] as const] : []));
     if (guards.size === this.guards.size && [...guards].every(([type, guard]) => this.guards.get(type) === guard)) return;
     const families = [...guards.keys()].filter(isFamily);
-    inTransaction(this.db, () => {
-      this.assertOwnership();
+    this.runInTransaction(() => {
       this.db.run("CREATE TEMP TABLE IF NOT EXISTS guard_states (namespace TEXT, entity TEXT, state BLOB NOT NULL, PRIMARY KEY(namespace, entity))");
       this.db.run("DELETE FROM guard_states");
       if (guards.size === 0) return;

@@ -97,6 +97,29 @@ test("kv.get, kv.set, kv.delete, and kv.list handle versioning, conflicts, and l
     ["user%1/b", 2],
   ]);
 
+  // UTF-8 boundary prefixes: U+D7FF (before surrogate gap), U+FFFF (before 4-byte UTF-8), and emoji (surrogate pair)
+  await host.call(kvSet, { namespace: "utf8", key: "\ud7ff/a", value: 1 });
+  await host.call(kvSet, { namespace: "utf8", key: "\ue000/b", value: 2 });
+  await host.call(kvSet, { namespace: "utf8", key: "\uffff/a", value: 3 });
+  await host.call(kvSet, { namespace: "utf8", key: "🚀/a", value: 4 });
+  await host.call(kvSet, { namespace: "utf8", key: "🚀/b", value: 5 });
+  await host.call(kvSet, { namespace: "utf8", key: "🚁/c", value: 6 });
+  await host.call(kvSet, { namespace: "utf8", key: "\u{10ffff}/max", value: 7 });
+
+  expect((await host.call(kvList, { namespace: "utf8", prefix: "\ud7ff" })).entries.map((e) => e.key)).toEqual([
+    "\ud7ff/a",
+  ]);
+  expect((await host.call(kvList, { namespace: "utf8", prefix: "\uffff" })).entries.map((e) => e.key)).toEqual([
+    "\uffff/a",
+  ]);
+  expect((await host.call(kvList, { namespace: "utf8", prefix: "🚀" })).entries.map((e) => e.key)).toEqual([
+    "🚀/a",
+    "🚀/b",
+  ]);
+  expect((await host.call(kvList, { namespace: "utf8", prefix: "\u{10ffff}" })).entries.map((e) => e.key)).toEqual([
+    "\u{10ffff}/max",
+  ]);
+
   const limited = await host.call(kvList, { namespace: "prefs", limit: 2 });
   expect(limited.entries.map((e) => e.key)).toEqual(["theme", "user%1/a"]);
 

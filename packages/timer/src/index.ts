@@ -32,7 +32,7 @@
  * timer that was down for an hour does not wake up an hour later with an hour of firings queued
  * behind it.
  *
- * The next due of every timer is kept in the state of the plugin, so the host knows after a
+ * The next due of every timer is kept in the `timer_schedules` table, so the host knows after a
  * restart which dues it missed.
  *
  * **A sleep is a wait, and a wait is durable.** `sleep(ms)` inside a handler says when the code

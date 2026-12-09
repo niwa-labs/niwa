@@ -70,7 +70,7 @@ export interface DefaultCompositionOptions {
 }
 
 /**
- * The plugins of the default composition: messages, requests, tasks, timers, git, history, the inserts'
+ * The plugins of the default composition: kv, messages, requests, tasks, timers, git, history, the inserts'
  * reports (so a harness can say a session ended), sessions, proc and the rules that widen a box (sharing
  * one sandbox, so a run finds every installation's places closed), the agents module and workflow.
  */
