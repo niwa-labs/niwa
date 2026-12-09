@@ -1,16 +1,8 @@
-// A step that names its action: the host resolves the name.
-//
-// The scenario runs in one process, against a real host on a temporary home:
-//
-//   1. a step by name calls the action the host serves under it, and its answer is the value
-//   2. a name nobody serves throws the typed UnknownAction to the code, and the invocation
-//      pauses on the step even when the code swallows the error
-//   3. `step.outcome` with a name nobody serves answers "failed" and still takes the step's key,
-//      so the step after it keeps its own
+// Calling an action by name from a reactive handler: the host resolves the name.
 
 import { expect, test } from "bun:test";
 
-import { action, actionName, CORE_TYPES, record, seq, UnknownAction } from "@niwa-labs/core";
+import { action, actionName, CORE_TYPES, record, UnknownAction } from "@niwa-labs/core";
 import { createNiwa } from "@niwa-labs/host";
 import { plugin } from "@niwa-labs/plugin";
 import type { ActionName, RecordTypeName, StoredRecord } from "@niwa-labs/core";
@@ -49,21 +41,20 @@ const caller = plugin("sbn", (api) => {
   api.declare(Trigger, Result);
   api.action(upper);
   api.action(start);
-  api.on(Trigger, async (trigger, step) => {
+  api.on(Trigger, async (trigger, ctx) => {
     if (trigger.mode === "found") {
-      const answer = await step<{ text: string }, { text: string }>(SERVED, { text: "done" });
-      await step.emit(Result, { text: answer.text });
+      const answer = await ctx.call<{ text: string }, { text: string }>(SERVED, { text: "done" });
+      await ctx.emit(Result, { text: answer.text });
     } else if (trigger.mode === "missing") {
       try {
-        await step(MISSING, {});
+        await ctx.call(MISSING, {});
       } catch (error) {
-        // The code swallows the error: the invocation still pauses.
-        await step.emit(Result, { text: error instanceof UnknownAction ? error.action : "other" });
+        await ctx.emit(Result, { text: error instanceof UnknownAction ? error.action : "other" });
       }
     } else {
-      const outcome = await step.outcome(MISSING, {});
-      const after = await step<{ text: string }, { text: string }>(SERVED, { text: outcome.status });
-      await step.emit(Result, { text: after.text });
+      const outcome = await ctx.outcome(MISSING, {});
+      const after = await ctx.call<{ text: string }, { text: string }>(SERVED, { text: outcome.status });
+      await ctx.emit(Result, { text: after.text });
     }
   });
 });
@@ -86,37 +77,25 @@ async function run(mode: "found" | "missing" | "outcome", then: (niwa: Host) => 
   }
 }
 
-test("a step by name calls the action the host serves", async () => {
+test("a call by name calls the action the host serves", async () => {
   await run("found", async (niwa) => {
     await eventually(async () => (await recordsOf(niwa, Result.name)).length === 1, 5_000, "the result");
     expect((await recordsOf(niwa, Result.name))[0]?.data).toEqual({ text: "DONE" });
   });
 });
 
-test("a name nobody serves is a typed error, and the invocation pauses on the step", async () => {
+test("a name nobody serves throws typed UnknownAction which the handler can catch", async () => {
   await run("missing", async (niwa) => {
-    await eventually(
-      async () =>
-        (await recordsOf(niwa, CORE_TYPES.invocationState)).some(
-          (r) => (r.data as { state?: string }).state === "paused",
-        ),
-      5_000,
-      "the invocation should pause",
-    );
+    await eventually(async () => (await recordsOf(niwa, Result.name)).length === 1, 5_000, "the result");
     const results = await recordsOf(niwa, Result.name);
     expect(results.map((r) => r.data)).toEqual([{ text: MISSING }]);
-    const paused = (await recordsOf(niwa, CORE_TYPES.invocationState)).filter(
-      (r) => (r.data as { state?: string }).state === "paused",
-    );
-    expect(JSON.stringify(paused[0]?.data)).toContain(MISSING);
+    expect(await recordsOf(niwa, CORE_TYPES.handlerFailed)).toHaveLength(0);
   });
 });
 
-test("an outcome by an unserved name is failed, and the next step keeps its key", async () => {
+test("an outcome by an unserved name is failed, and the handler continues", async () => {
   await run("outcome", async (niwa) => {
     await eventually(async () => (await recordsOf(niwa, Result.name)).length === 1, 5_000, "the result");
     expect((await recordsOf(niwa, Result.name))[0]?.data).toEqual({ text: "FAILED" });
-    const intents = await recordsOf(niwa, CORE_TYPES.stepIntent);
-    expect(intents.map((r) => (r.data as { key?: string }).key)).toEqual(["2"]);
   });
 });

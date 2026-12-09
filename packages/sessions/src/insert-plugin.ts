@@ -10,12 +10,21 @@
  * handler: this module does not import the requests module.
  */
 
+import { eq } from "drizzle-orm";
+import { sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 
-import { OptionIdSchema, action, actionName, record, timestamp } from "@niwa-labs/core";
+import { OptionIdSchema, action, record, timestamp } from "@niwa-labs/core";
 import { plugin } from "@niwa-labs/plugin";
-import type { ActionContext, ActionName, Answer, Question, Step, Timestamp } from "@niwa-labs/core";
-import type { Plugin } from "@niwa-labs/plugin";
+import type { ActionContext, Question, Timestamp } from "@niwa-labs/core";
+import type { Plugin, PluginMigration } from "@niwa-labs/plugin";
+import {
+  QuestionName,
+  RequestAnswered,
+  RequestCancelledRecord,
+  RequestExpiredRecord,
+  requestAsk,
+} from "@niwa-labs/requests/records";
 import {
   CompactedEventSchema,
   INSERT_REPORT_ACTION,
@@ -26,13 +35,10 @@ import {
   SessionEndedEventSchema,
   SessionIdSchema,
 } from "@niwa-labs/harness";
-import type { InsertEvent, PermissionAnswer, PermissionAskedEvent } from "@niwa-labs/harness";
+import type { InsertEvent, PermissionAnswer, PermissionAskedEvent, SessionId } from "@niwa-labs/harness";
 
-import { permissionId, PermissionIdSchema } from "./insert-routing.ts";
-import type { PermissionId, PermissionRouter } from "./insert-routing.ts";
-
-/** The name of the action that asks a question and waits for the answer. */
-const REQUEST_ASK: ActionName = actionName("request.ask");
+import { PermissionIdSchema } from "./insert-routing.ts";
+import type { PermissionRouter } from "./insert-routing.ts";
 
 /** A nested session was spawned inside a session. */
 export const NestedSpawned = record(
@@ -71,6 +77,22 @@ export type InsertReportOutput = z.output<typeof InsertReportOutputSchema>;
 /** The name of the question the owner is asked about a tool that wants to go on. */
 export const PERMISSION_QUESTION = "insert.permission";
 
+const insertPermissionPendingTable = sqliteTable("insert_permission_pending", {
+  requestId: text("request_id").primaryKey(),
+  eventJson: text("event_json").notNull(),
+});
+
+const INSERT_PERMISSION_MIGRATIONS: readonly PluginMigration[] = [
+  {
+    version: 1,
+    name: "create_insert_permission_pending",
+    sql: `CREATE TABLE IF NOT EXISTS insert_permission_pending (
+      request_id TEXT PRIMARY KEY,
+      event_json TEXT NOT NULL
+    );`,
+  },
+];
+
 /** The ids of the options the owner picks from about a tool that asks for permission. */
 const ALLOW = OptionIdSchema.parse("allow");
 const DENY = OptionIdSchema.parse("deny");
@@ -87,28 +109,6 @@ function permissionQuestion(event: PermissionAskedEvent): Question {
     ],
     subject: { tool: event.tool, kind: "tool", target: event.detail ?? "" },
   };
-}
-
-/**
- * What the requests module is asked for.
- *
- * The shape is the contract of the name: this module does not import the requests module,
- * so it declares what it sends, and the requests module checks it.
- */
-interface RequestAskInput {
-  /** Who may answer. */
-  to: { readonly kind: "owner" };
-  /** The name of the question. */
-  question: string;
-  /** What is asked: the question, whole. */
-  input: Question;
-  /** When the question stops waiting. Without one it waits for ever. */
-  deadline?: Timestamp;
-}
-
-/** What the requests module answers: the answer, with the id of the request. */
-interface RequestAskOutput {
-  readonly answer: Answer;
 }
 
 /** What the plugin needs to turn a permission question into a question for the owner. */
@@ -155,91 +155,74 @@ export function insertPlugin(options: InsertPluginOptions = {}): Plugin {
 
     // Without a routing there is nowhere to carry the answer, so the question stays a record.
     if (router === undefined) return;
+    api.db.migrate(INSERT_PERMISSION_MIGRATIONS);
 
-    // The question reaches the owner as a request, and the answer comes back through the
-    // routing to the side that asked.
-    api.on(PermissionAsked, { concurrency: Number.POSITIVE_INFINITY }, async (data, step) => {
+    // Restore pending permission questions on the router after a host restart.
+    api.service(() => {
+      if (api.db.open) {
+        for (const row of api.db.client.select().from(insertPermissionPendingTable).all()) {
+          const event = PermissionAskedEventSchema.parse(JSON.parse(row.eventJson));
+          const side = router.sideOf(event.session);
+          if (side !== undefined) router.ask(side, event);
+        }
+      }
+      return () => {};
+    });
+
+    // Open a non-blocking owner request for each permission prompt; deliver the answer reactively.
+    api.on(PermissionAsked, { concurrency: Number.POSITIVE_INFINITY }, async (data, ctx) => {
       const side = router.sideOf(data.session);
-      // Nobody can carry the answer: the question stays a record, and nobody waits for it.
       if (side === undefined) return;
       const event: PermissionAskedEvent = { kind: "permission-asked", ...data };
       router.ask(side, event);
-
-      const id = permissionId(data.session, data.requestId);
-      const answer = await askOwner(step, router, event, id, await deadlineOf(step, timeoutMs));
-      if (answer === undefined) return;
-
-      const carried: PermissionAnswer = {
-        requestId: data.requestId,
-        allow: "ids" in answer && answer.ids[0] === ALLOW,
-      };
-      await router.answer(data.session, carried);
-    });
-  }, { version: "1" });
-}
-
-/**
- * The question for the owner, and the answer to the side when the question ends without one.
- *
- * A request that is cancelled or has expired ends the wait with a typed error of its own. The
- * side that asked is still waiting for an answer, so the side is told "deny" and why: nobody
- * waits for ever, and the routing keeps no pending question.
- *
- * This module does not import the requests module, so the two errors are told apart by their
- * name. Anything else is not theirs and is thrown again.
- */
-async function askOwner(
-  step: Step,
-  router: PermissionRouter,
-  event: PermissionAskedEvent,
-  id: PermissionId,
-  deadline: Timestamp | undefined,
-): Promise<Answer | undefined> {
-  try {
-    const asked = await step<RequestAskInput, RequestAskOutput>(
-      REQUEST_ASK,
-      {
+      const deadline: Timestamp | undefined = timeoutMs === undefined ? undefined : timestamp(ctx.now() + timeoutMs);
+      const asked = await ctx.call(requestAsk, {
         to: { kind: "owner" },
-        question: PERMISSION_QUESTION,
+        question: QuestionName.parse(PERMISSION_QUESTION),
         input: permissionQuestion(event),
         ...(deadline === undefined ? {} : { deadline }),
-      },
-      // The step is named by the question itself: the same question is the same step, however
-      // many times the report of it is made.
-      { key: id },
-    );
-    return asked.answer;
-  } catch (error) {
-    const reason = reasonOf(error);
-    if (reason === undefined) throw error;
-    // The question ended without an answer, so the side is told "deny" and why it ended. The
-    // routing forgets the question: nobody waits for an answer that will never come.
-    await router.answer(event.session, {
-      requestId: event.requestId,
-      allow: false,
-      reason,
+      });
+      api.db.transaction((tx) => {
+        tx.client
+          .insert(insertPermissionPendingTable)
+          .values({
+            requestId: asked.id,
+            eventJson: JSON.stringify(event),
+          })
+          .onConflictDoNothing()
+          .run();
+      });
     });
-    return undefined;
-  }
-}
 
-/**
- * When the question stops waiting, read as a step so a replay reads the same moment again.
- *
- * Without a timeout there is no deadline, and the question waits for ever.
- */
-async function deadlineOf(step: Step, timeoutMs: number | undefined): Promise<Timestamp | undefined> {
-  if (timeoutMs === undefined) return undefined;
-  const now = await step.now();
-  return timestamp(now + timeoutMs);
-}
-
-/** Why the wait ended without an answer: "cancelled" or "expired"; nothing else is ours. */
-function reasonOf(error: unknown): "cancelled" | "expired" | undefined {
-  if (!(error instanceof Error)) return undefined;
-  if (error.name === "RequestCancelled") return "cancelled";
-  if (error.name === "RequestExpired") return "expired";
-  return undefined;
+    api.on(
+      [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord],
+      { id: "permission-resolve", concurrency: Number.POSITIVE_INFINITY },
+      async (event) => {
+        if (!api.db.open) return;
+        const row = api.db.client
+          .select()
+          .from(insertPermissionPendingTable)
+          .where(eq(insertPermissionPendingTable.requestId, event.data.id))
+          .get();
+        if (row === undefined) return;
+        api.db.transaction((tx) => {
+          tx.client.delete(insertPermissionPendingTable).where(eq(insertPermissionPendingTable.requestId, event.data.id)).run();
+        });
+        const askedEvent = PermissionAskedEventSchema.parse(JSON.parse(row.eventJson));
+        if (event.type === RequestAnswered.name) {
+          const answered = event.data as z.output<typeof RequestAnswered.schema>;
+          const carried: PermissionAnswer = {
+            requestId: askedEvent.requestId,
+            allow: "ids" in answered.answer && answered.answer.ids[0] === ALLOW,
+          };
+          await router.answer(askedEvent.session, carried);
+          return;
+        }
+        const reason = event.type === RequestCancelledRecord.name ? "cancelled" : "expired";
+        await router.answer(askedEvent.session, { requestId: askedEvent.requestId, allow: false, reason });
+      },
+    );
+  }, { version: "1" });
 }
 
 function write(ctx: ActionContext, event: InsertEvent) {

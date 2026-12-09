@@ -26,7 +26,7 @@ import {
 } from "@niwa-labs/core";
 import { token } from "./token.ts";
 import { channelName } from "./live.ts";
-import type { ClientId, HandlerId, InvocationId } from "@niwa-labs/core";
+import type { ClientId, HandlerId } from "@niwa-labs/core";
 
 /** The largest pending line the decoder accepts, in characters: a UTF-8 char takes up to 4 bytes. */
 const DEFAULT_MAX_LINE_LENGTH = 8 * 1024 * 1024;
@@ -72,7 +72,6 @@ const streamIdSchema = identifier(z.string(), streamId);
 const seqSchema = identifier(z.number(), seq);
 const timestampSchema = identifier(z.number(), timestamp);
 const handlerIdSchema = nameSchema<HandlerId>("handler id");
-const invocationIdSchema = nameSchema<InvocationId>("invocation id");
 const channelSchema = identifier(z.string(), channelName);
 const tokenSchema = identifier(z.string(), token);
 
@@ -86,7 +85,7 @@ export const callerSchema = z.discriminatedUnion("kind", [
     principal: principalSchema.optional(),
     grant: z.string().min(1).transform((id) => grantId(id)).optional(),
   }),
-  z.strictObject({ kind: z.literal("handler"), issuedBy: z.string().min(1).optional(), handler: handlerIdSchema, invocation: invocationIdSchema }),
+  z.strictObject({ kind: z.literal("handler"), issuedBy: z.string().min(1).optional(), handler: handlerIdSchema }),
 ]);
 
 /** A committed record as it travels over the wire: every field of the stored record. */

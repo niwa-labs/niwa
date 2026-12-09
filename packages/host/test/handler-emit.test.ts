@@ -32,8 +32,8 @@ async function serving(home: string, plugins: Plugin[]): Promise<Host> {
 const recordsOf = (niwa: Host, type?: string): Promise<StoredRecord[]> =>
   niwa.records.read().then((rows) => (type === undefined ? rows : rows.filter((row) => row.type === type)));
 
-const statesOf = async (niwa: Host): Promise<Array<{ invocation: string; state: string }>> =>
-  (await recordsOf(niwa, CORE_TYPES.invocationState)).map((row) => row.data as { invocation: string; state: string });
+const failuresOf = async (niwa: Host): Promise<Array<{ handler: string; error: string }>> =>
+  (await recordsOf(niwa, CORE_TYPES.handlerFailed)).map((row) => row.data as { handler: string; error: string });
 
 test("a handler may not write a type another plugin owns without a grant", async () => {
   const home = await tempHome();
@@ -42,15 +42,14 @@ test("a handler may not write a type another plugin owns without a grant", async
       producer(),
       plugin("sub-intruder", (api) => {
         api.declare(Echo);
-        api.on(Echo, { from: "start" }, async (data, step) => {
-          await step.emit(Answer, { n: data.n });
+        api.on(Echo, { from: "start" }, async (data, ctx) => {
+          await ctx.emit(Answer, { n: data.n });
         });
       }),
     ]);
     await niwa.emit(Echo, { n: 1 });
-    await eventually(async () => (await statesOf(niwa)).some((one) => one.state === "paused"));
-    const paused = (await recordsOf(niwa, CORE_TYPES.invocationState)).find((row) => (row.data as { state: string }).state === "paused");
-    expect(String((paused?.data as { reason?: string }).reason)).toContain("sub-producer");
+    await eventually(async () => (await failuresOf(niwa)).length === 1);
+    expect(String((await failuresOf(niwa))[0]?.error)).toContain("sub-producer");
     expect(await recordsOf(niwa, Answer.name)).toEqual([]);
     await niwa.close();
   } finally {
@@ -66,13 +65,13 @@ test("a handler's record is checked against the schema of the type's owner, not 
       producer(),
       plugin("sub-consumer", (api) => {
         api.declare(Echo);
-        api.on(Item, async (_data, step) => {
-          await step.emit(Loose, { n: "not a number" });
+        api.on(Item, async (_data, ctx) => {
+          await ctx.emit(Loose, { n: "not a number" });
         });
       }),
     ]);
     await niwa.emit(Item, { n: 1 });
-    await eventually(async () => (await statesOf(niwa)).some((one) => one.state === "paused"));
+    await eventually(async () => (await failuresOf(niwa)).length === 1);
     expect(await recordsOf(niwa, Echo.name)).toEqual([]);
     await niwa.close();
   } finally {
@@ -98,16 +97,16 @@ test("a plugin whose name has a slash writes its own types from its handlers, an
       plugin("org", (api) => api.declare(Echo)),
       plugin("org/app", (api) => {
         api.declare(Own);
-        api.on(Item, async (data, step) => {
-          await step.emit(Own, { n: data.n });
-          if (data.n === 2) await step.emit(Echo, { n: data.n });
+        api.on(Item, async (data, ctx) => {
+          await ctx.emit(Own, { n: data.n });
+          if (data.n === 2) await ctx.emit(Echo, { n: data.n });
         });
       }),
     ]);
     await niwa.emit(Item, { n: 1 });
     await eventually(async () => (await recordsOf(niwa, Own.name)).length === 1);
     await niwa.emit(Item, { n: 2 });
-    await eventually(async () => (await statesOf(niwa)).some((one) => one.state === "paused"));
+    await eventually(async () => (await failuresOf(niwa)).length === 1);
     expect(await recordsOf(niwa, Echo.name)).toEqual([]);
     await niwa.close();
   } finally {

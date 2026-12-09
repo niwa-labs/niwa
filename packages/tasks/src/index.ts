@@ -26,7 +26,7 @@
 import { z } from "zod";
 
 import { ARTIFACT_THRESHOLD, action } from "@niwa-labs/core";
-import type { Action, ActionContext, Address, ArtifactStore, Caller, Seq, Step, StoredRecord } from "@niwa-labs/core";
+import type { Action, ActionContext, Address, ArtifactStore, Caller } from "@niwa-labs/core";
 import { bindingOf, COCKPIT_MODULE, plugin } from "@niwa-labs/plugin";
 import { fileURLToPath } from "node:url";
 import type { CallerBinding, MessagesOptions, Plugin } from "@niwa-labs/plugin";
@@ -100,97 +100,79 @@ export function tasks(opts: TasksOptions = {}): Plugin {
     api.action(reads.assigned);
     api.action(taskInternalEndAction(store));
 
-    // Hand the work over: the Assignment goes to the responsible address, on behalf of the asker.
-    // It carries the result schema the task declared, so whoever does the work is shown it.
-    api.on(TaskCreated, async (data, step) => {
-      await step(messageSendRef, {
-        from: data.askedBy,
-        to: data.responsible,
-        task: data.id,
-        body: {
-          type: "assignment",
-          text: data.text,
-          kind: data.kind,
-          ...(data.result === undefined ? {} : { result: data.result }),
+    // Deliver task messages (assignment, updates, result/failure) strictly in journal seq order per task.
+    api.on(
+      [TaskCreated, TaskUpdated, TaskDone],
+      {
+        id: "task.messages",
+        reentrant: { depth: 1 },
+        concurrency: {
+          by: (event) =>
+            event.type === TaskCreated.name
+              ? (event.data as z.output<typeof TaskCreated.schema>).id
+              : (event.data as { task: string }).task,
         },
-      });
-    });
+        requires: [MessageSent],
+      },
+      async (event, ctx) => {
+        if (event.type === TaskCreated.name) {
+          const data = event.data as z.output<typeof TaskCreated.schema>;
+          await ctx.call(messageSendRef, {
+            from: data.askedBy,
+            to: data.responsible,
+            task: data.id,
+            body: {
+              type: "assignment",
+              text: data.text,
+              kind: data.kind,
+              ...(data.result === undefined ? {} : { result: data.result }),
+            },
+          });
+          return;
+        }
+        if (event.type === TaskUpdated.name) {
+          const data = event.data as z.output<typeof TaskUpdated.schema>;
+          const contract = store.state(data.task)?.contract;
+          if (contract === undefined) return;
+          await ctx.call(messageSendRef, {
+            from: contract.responsible,
+            to: contract.reportTo,
+            task: data.task,
+            body: {
+              type: "update",
+              text: data.text,
+              ...(data.data === undefined ? {} : { data: data.data }),
+            },
+          });
+          return;
+        }
+        if (event.type === TaskDone.name) {
+          const data = event.data as z.output<typeof TaskDone.schema>;
+          const contract = store.state(data.task)?.contract;
+          if (contract === undefined) return;
+          await ctx.call(messageSendRef, {
+            from: contract.responsible,
+            to: contract.reportTo,
+            task: data.task,
+            body: outcomeBody(data.outcome, api.artifacts),
+          });
+        }
+      },
+    );
 
     // An assignment for an executor is work to do: the executor starts a session, asks it for
     // the result and ends the task with what the session said.
-    // Each task is worked on by its own session, for as long as it takes.
     api.on(ExecutorAssignment, { concurrency: Number.POSITIVE_INFINITY }, executorHandler(store, api.authorize));
-
-    // The updates go where the task says to report: from the responsible party to that address.
-    api.on(TaskUpdated, async (data, step) => {
-      const contract = store.state(data.task)?.contract;
-      if (contract === undefined) return;
-      await step(messageSendRef, {
-        from: contract.responsible,
-        to: contract.reportTo,
-        task: data.task,
-        body: {
-          type: "update",
-          text: data.text,
-          ...(data.data === undefined ? {} : { data: data.data }),
-        },
-      });
-    });
-
-    // The end of the task goes there too: the Result, or the Failure, after the updates written
-    // before it. The outcomes of two tasks owe each other nothing, so one that waits for its
-    // updates holds no other.
-    api.on(
-      TaskDone,
-      { id: "task.done.report", concurrency: Number.POSITIVE_INFINITY, requires: [MessageSent] },
-      async (data, step, record) => {
-        const contract = store.state(data.task)?.contract;
-        if (contract === undefined) return;
-        await updatesDelivered(store, step, data.task, record.seq);
-        await step(messageSendRef, {
-          from: contract.responsible,
-          to: contract.reportTo,
-          task: data.task,
-          body: outcomeBody(data.outcome, api.artifacts),
-        });
-      },
-    );
-
-    // Mark delivered task updates durably as their update messages commit.
-    api.on(
-      MessageSent,
-      { id: "task.update.delivered", from: "start", filter: { "body.type": "update" } },
-      (_data, _step, record) => {
-        if (record.cause !== null) store.markUpdateDelivered(record.cause);
-      },
-    );
 
     // Wake the callers waiting for the result: they read it from the store.
     api.on(
       TaskDone,
       { id: "task.done.wake" },
-      async (data) => {
+      (data) => {
         waiters.wake(data.task);
       },
     );
   }, { version: "1" });
-}
-
-/**
- * Wait until the updates written before the end of a task have been sent, so the addressee never
- * reads a progress report after the result.
- *
- * Each update is sent by a handler of its own, which may be late. Whatever is not sent yet is sent
- * after the end was written, so the wait starts at the end: a message sent while this looks is not
- * missed, and each message that arrives takes the wait one step on.
- */
-async function updatesDelivered(store: TaskStore, step: Step, task: TaskId, end: Seq): Promise<void> {
-  let from = end;
-  for (let round = 1; store.hasPendingUpdatesBefore(task, end); round += 1) {
-    const arrived = await step.wait(MessageSent, { key: `updates-${String(round)}`, from, filter: { task, "body.type": "update" } });
-    store.markDeliveredAt(arrived.at);
-    from = arrived.at;
-  }
 }
 
 /** The callers that wait for the end of a task in this process, by task. */
@@ -396,23 +378,18 @@ export function taskResultAction(store: TaskStore, waiters: TaskWaiters) {
     recovery: "repeat",
     effect: "read",
     world: "niwa",
-    async run(input, ctx) {
+    async run(input) {
       for (;;) {
-        const watch = ctx.invocation === undefined ? waiters.watch(input.task) : undefined;
+        const watch = waiters.watch(input.task);
         try {
           const state = store.state(input.task);
           if (state === undefined) {
             throw new TaskRefusal("unknown", `the task "${input.task}" does not exist`);
           }
           if (state.status === "done") return { task: input.task, outcome: state.outcome };
-          if (watch === undefined) {
-            const from = store.createdSeq(input.task);
-            await ctx.wait(TaskDone, { filter: { task: input.task }, ...(from === undefined ? {} : { from }) });
-          } else {
-            await watch.woken;
-          }
+          await watch.woken;
         } finally {
-          watch?.stop();
+          watch.stop();
         }
       }
     },

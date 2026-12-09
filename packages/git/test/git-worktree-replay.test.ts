@@ -8,7 +8,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, realpathSync, writeFileS
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { eventually, gate, spawnHost, tempHome, connectAsOwner, lastState, watch } from "@niwa-labs/testing";
+import { eventually, gate, spawnHost, tempHome, connectAsOwner, watch } from "@niwa-labs/testing";
 
 import { gitWorktreeCreate } from "../src/index.ts";
 import { Start, Remove } from "./fixtures/git-worktree-host.ts";
@@ -44,7 +44,11 @@ test("a create cut off inside git is made again under the same identity and take
     second = spawnHost(HOST_SCRIPT, home.path);
     await second.ready();
     const seen = observer.seen;
-    await eventually(() => lastState(seen)?.state === "done", 20_000, "the handler should end as done");
+    await eventually(
+      () => seen.some((row) => row.type === "git.worktree.created"),
+      20_000,
+      "the worktree should be created after restart",
+    );
 
     const created = seen.filter((row) => row.type === "git.worktree.created").map((row) => row.data as { id: string; path: string });
     expect(created).toHaveLength(1);
@@ -111,7 +115,11 @@ test("a matched removal interrupted after Git is settled once on restart", async
     second = spawnHost(HOST_SCRIPT, home.path);
     await second.ready();
     const seen = observer.seen;
-    await eventually(() => lastState(seen)?.state === "done", 15_000, "removal should finish after restart");
+    await eventually(
+      () => seen.some((row) => row.type === "git.worktree.removed"),
+      15_000,
+      "removal should finish after restart",
+    );
     expect(seen.filter((row) => row.type === "git.worktree.removal.claimed")).toHaveLength(1);
     expect(seen.filter((row) => row.type === "git.worktree.removed").map((row) => row.data)).toEqual([{ id: tree.id, forced: false, branchKept: true }]);
     expect(gitIn(repo, "rev-parse", tree.branch)).toBe(tree.baseSha);

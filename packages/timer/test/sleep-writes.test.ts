@@ -10,7 +10,7 @@ import { plugin } from "@niwa-labs/plugin";
 import { createNiwa, eventually, tempHome, testClock } from "@niwa-labs/testing";
 import { z } from "zod";
 
-import { sleep, timers } from "../src/index.ts";
+import { TimerSlept, sleepKey, timerSleepRequest, timers } from "../src/index.ts";
 import type { TimerEntity } from "../src/index.ts";
 import { failing } from "./fixtures/failing-writes.ts";
 
@@ -35,9 +35,11 @@ test("a wake that could not be written is tried again, and the handler wakes", a
     niwa.use(
       plugin("sleeper", (api) => {
         api.declare(Start, Woke);
-        api.on(Start, async (_data, step) => {
-          await sleep(step, 200);
-          await step.emit(Woke, { note: "woke" });
+        api.on(Start, async (_data, ctx, row) => {
+          await ctx.call(timerSleepRequest, { at: ctx.now() + 200, key: sleepKey(`w:${row.id}`) });
+        });
+        api.on(TimerSlept, async (_data, ctx) => {
+          await ctx.emit(Woke, { note: "woke" });
         });
       }),
     );
@@ -50,40 +52,6 @@ test("a wake that could not be written is tried again, and the handler wakes", a
     await clock.advance(1000);
     await eventually(async () => ofType(await niwa.records.read(), Woke.name).length === 1, 10_000, "the handler stayed asleep");
     expect(ofType(await niwa.records.read(), "timer.slept")).toHaveLength(1);
-  } finally {
-    await niwa.close();
-    await home.cleanup();
-  }
-});
-
-test("a second sleep at a key the invocation slept at is refused instead of waiting for ever", async () => {
-  const home = await tempHome();
-  const clock = testClock(START);
-  const niwa = createNiwa({ home: home.path, clock });
-  try {
-    niwa.use(timers([]));
-    niwa.use(
-      plugin("sleeper", (api) => {
-        api.declare(Start, Woke);
-        api.on(Start, async (_data, step) => {
-          await sleep(step, 100, "place");
-          let note = "second sleep allowed";
-          try {
-            await sleep(step, 100, "place");
-          } catch (error) {
-            note = error instanceof Error ? error.message : String(error);
-          }
-          await step.emit(Woke, { note });
-        });
-      }),
-    );
-    await niwa.serve();
-    await niwa.emit(Start, {});
-    await eventually(async () => ofType(await niwa.records.read(), "timer.sleep.requested").length === 1, 10_000, "no request");
-    await clock.advance(100);
-    await eventually(async () => ofType(await niwa.records.read(), Woke.name).length === 1, 10_000, "the handler did not go on");
-    const [woke] = ofType(await niwa.records.read(), Woke.name);
-    expect((woke?.data as { note: string }).note).toContain("slept at already");
   } finally {
     await niwa.close();
     await home.cleanup();

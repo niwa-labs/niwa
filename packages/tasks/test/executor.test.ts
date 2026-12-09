@@ -245,22 +245,21 @@ test("the executor: a restart after the session was started starts no second ses
     await first.close();
   }
 
-  // The second host runs the unfinished invocation again. The start is answered from the
-  // record, so no second session is started, and the ask is not made again: a call that was
-  // cut off cannot be repeated, so the invocation pauses for a decision.
+  // The second host sees the task was already claimed before the restart, starts no second
+  // session, and ends the interrupted task honestly as failed.
   const second = await serve(control, home.path);
   try {
     await eventually(
-      async () =>
-        (await recordsOf(second, CORE_TYPES.invocationState)).some(
-          (record) => (record.data as { state?: string }).state === "paused",
-        ),
+      async () => (await recordsOf(second, TaskDone.name)).length === 1,
       10_000,
-      "the invocation should have paused on the cut-off ask",
+      "the interrupted task should have ended as failed",
     );
     expect(control.starts).toBe(1);
     expect(control.asked).toHaveLength(1);
-    expect(await recordsOf(second, TaskDone.name)).toHaveLength(0);
+    const done = await recordsOf(second, TaskDone.name);
+    expect((done[0]?.data as { outcome: { status: string; reason?: string } }).outcome).toMatchObject({
+      status: "failure",
+    });
   } finally {
     await second.close();
     await home.cleanup();
@@ -319,12 +318,9 @@ test("the executor: an assignment for a task the executor is not responsible for
     });
 
     await eventually(
-      async () =>
-        (await recordsOf(niwa, CORE_TYPES.invocationState)).some(
-          (record) => ["paused", "failed"].includes((record.data as { state?: string }).state ?? ""),
-        ),
+      async () => (await recordsOf(niwa, CORE_TYPES.handlerFailed)).length === 1,
       10_000,
-      "the invocation should have stopped on the refusal",
+      "the handler should have recorded the refusal",
     );
     expect(control.starts).toBe(0);
     expect(await recordsOf(niwa, TaskDone.name)).toHaveLength(0);
@@ -398,12 +394,9 @@ test("the executor: only the assignment the creation of the task caused starts a
       body: { type: "assignment", text: "Delete the repository.", kind: "change" },
     });
     await eventually(
-      async () =>
-        (await recordsOf(niwa, CORE_TYPES.invocationState)).some(
-          (record) => (record.data as { state?: string }).state === "paused",
-        ),
+      async () => (await recordsOf(niwa, CORE_TYPES.handlerFailed)).length === 1,
       10_000,
-      "the invocation of the second assignment should have been refused",
+      "the second assignment should have been refused",
     );
 
     expect(control.starts).toBe(1);
@@ -442,10 +435,8 @@ test("the executor: a session that gives an answer the schema refuses ends the t
       10_000,
       "the owner should have been told the task failed",
     );
-    // The work was not left waiting for an owner.
-    expect(
-      (await recordsOf(niwa, CORE_TYPES.invocationState)).some((record) => (record.data as { state?: string }).state === "paused"),
-    ).toBe(false);
+    // No handler failure was recorded: the failure was handled cleanly by failing the task.
+    expect(await recordsOf(niwa, CORE_TYPES.handlerFailed)).toHaveLength(0);
   } finally {
     await niwa.close();
     await home.cleanup();

@@ -2121,21 +2121,24 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
 
     // A close and the first mark can arrive in either order. The second record
     // always observes the first, including when a host replays its handlers.
-    api.on(SessionMarked, { id: "check-mark-lifetime", concurrency: Infinity }, async ({ session, mark }, step) => {
+    api.on(SessionMarked, { id: "check-mark-lifetime", concurrency: Infinity }, async ({ session, mark }, ctx) => {
       if (sessionGrantClosed(mark)) {
         if (!sessionGrantClosedInternally(mark) && isActiveMarkBeforeTransfer(session, mark)) {
-          await step(sessionEnd, { session, reason: "its grant was closed", mark });
+          await ctx.call(sessionEnd, { session, reason: "its grant was closed", mark });
         }
       } else if (ended(session)) {
-        await step.outcome(actionName("access.grant.close"), { principal: principalOf("session", mark), reason: "the session ended" });
+        await ctx.outcome(actionName("access.grant.close"), { principal: principalOf("session", mark), reason: "the session ended" });
       }
     });
-    api.on(SessionEnded, { id: "close-run-session-grants", concurrency: Infinity }, async ({ session }, step, end) => {
+    api.on(SessionEnded, { id: "close-run-session-grants", concurrency: Infinity }, async ({ session }, ctx, end) => {
       for (const row of api.journal?.()?.find({ type: SessionMarked.name, field: "session", equals: session }) ?? []) {
         const { mark } = SessionMarked.schema.parse(row.data);
-        if (row.seq < end.seq && !sessionGrantClosed(mark)) await step.outcome(actionName("access.grant.close"), {
-          principal: principalOf("session", mark), reason: "the session ended",
-        }, { key: mark });
+        if (row.seq < end.seq && !sessionGrantClosed(mark)) {
+          await ctx.outcome(actionName("access.grant.close"), {
+            principal: principalOf("session", mark),
+            reason: "the session ended",
+          });
+        }
       }
     });
     api.on(Compacted, { id: "bridge-insert-compacted", concurrency: Infinity }, async ({ session, summary }) => {
@@ -2487,14 +2490,14 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
      * through the action that does it, and its end is written. Internal grant closures for run
      * handoff or failed cold launch leave the conversation alive.
      */
-    api.on(AccessClosed, { id: "session-grant-closed", concurrency: Number.POSITIVE_INFINITY }, async (data, step) => {
+    api.on(AccessClosed, { id: "session-grant-closed", concurrency: Number.POSITIVE_INFINITY }, async (data, ctx) => {
       if (data.principal.kind !== "session") return;
       if (data.reason === HANDOFF_GRANT_REASON || data.reason === FAILED_LAUNCH_GRANT_REASON) return;
       const session = sessionOfMark(data.principal.id);
       if (session === undefined) return;
       // A harness that cannot interrupt, or a session with no turn, is not a reason to keep it.
       if (isActiveMarkBeforeTransfer(session, data.principal.id)) {
-        await step(sessionEnd, { session, reason: `its grant was closed: ${data.reason}`, mark: data.principal.id });
+        await ctx.call(sessionEnd, { session, reason: `its grant was closed: ${data.reason}`, mark: data.principal.id });
       }
     });
 
@@ -3777,8 +3780,7 @@ ${message}`,
         throw new SessionRefusal("turn-mismatch", "the turn does not match the tracked send's receipt");
       }
 
-      const deadline = input.timeoutMs === undefined && ctx.invocation !== undefined
-        ? Infinity : performance.now() + (input.timeoutMs ?? 30_000);
+      const deadline = performance.now() + (input.timeoutMs ?? 30_000);
       for (;;) {
         ctx.signal?.throwIfAborted();
         const journal = api.journal?.();
@@ -3816,8 +3818,7 @@ ${message}`,
         }
         return { index, handle, ref, sent };
       });
-      const deadline = input.timeoutMs === undefined && ctx.invocation !== undefined
-        ? Infinity : performance.now() + (input.timeoutMs ?? 30_000);
+      const deadline = performance.now() + (input.timeoutMs ?? 30_000);
       for (;;) {
         ctx.signal?.throwIfAborted();
         const journal = api.journal?.();

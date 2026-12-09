@@ -51,6 +51,19 @@ export const EFFECTS: readonly Effect[] = ["read", "record", "write", "irreversi
 /** Where the effect of an action may land. */
 export const WORLDS: readonly World[] = ["niwa", "local", "external"];
 
+/** Pseudo-action names recorded by workflow wait/clock/random steps. */
+export const WAIT_ACTION: ActionName = actionName("niwa.wait");
+export const NOW_ACTION: ActionName = actionName("niwa.now");
+export const RANDOM_ACTION: ActionName = actionName("niwa.random");
+
+/** Whether a step key equals `prefix` or lies under it (`.` or `~` boundary). */
+export function keyUnder(key: string, prefix: string): boolean {
+  if (prefix === "") return true;
+  if (!key.startsWith(prefix)) return false;
+  const next = key.charAt(prefix.length);
+  return next === "" || next === "." || next === "~";
+}
+
 /**
  * The name of an action: how it is called by name, how it is keyed in the registry and how it is
  * seen from outside.

@@ -1,6 +1,6 @@
 // The contracts of a plugin: what a plugin is given and what it hands over.
 import type { Database } from "bun:sqlite";
-import type { Subscribable } from "./trigger.ts";
+import type { Subscribable, SubscribableEvent } from "./trigger.ts";
 
 import type {
   Action,
@@ -334,12 +334,17 @@ export interface PluginApi {
    */
   live(channel: string, frame: LiveFrame): void;
   /**
-   * Handle the records of a type, or of a trigger over one (`timer.daily("21:00")`): one invocation
-   * for each record, admitted once. See `HandlerOptions` for where it starts, what it lets through
-   * and how many run at once.
+   * Handle the records of one or more record types / triggers (`timer.daily("21:00")`):
+   * delivered in ascending `seq` order with a persisted subscription cursor that advances after
+   * the handler finishes. See `HandlerOptions` for `from`, `filter`, and `concurrency`.
    */
   on<T>(source: Subscribable<T>, handler: Handler<T>): void;
   on<T>(source: Subscribable<T>, opts: HandlerOptions<NoInfer<T>>, handler: Handler<T>): void;
+  on<const Sources extends readonly [Subscribable<any>, ...Subscribable<any>[]]>(
+    sources: Sources,
+    opts: Omit<HandlerOptions<SubscribableEvent<Sources[number]>>, "id" | "filter"> & { readonly id: string },
+    handler: Handler<SubscribableEvent<Sources[number]>>,
+  ): void;
   /**
    * Subscriptions that grow from the journal, as `catalog` is for actions: read at every look for new
    * work, each served like a handler of this plugin under its own id. An installed workflow is one.

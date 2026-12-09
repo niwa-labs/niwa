@@ -8,6 +8,7 @@
 // the host only starts when the file is run directly.
 
 import { EntityDescription, record } from "@niwa-labs/core";
+import type { OperationId } from "@niwa-labs/core";
 import { plugin } from "@niwa-labs/plugin";
 import { createNiwa } from "@niwa-labs/testing";
 import { git, gitWorktreeCreate, gitWorktreeRemove } from "../../src/index.ts";
@@ -18,11 +19,15 @@ export const Start = record("git-replay.start", z.object({ repo: z.string() }), 
 
 const replay = plugin("git-replay", (api) => {
   api.declare(Start, Remove);
-  api.on(Remove, async (data, step) => {
-    await step(gitWorktreeRemove, data);
+  api.on(Remove, async (data, ctx, record) => {
+    await ctx.call(gitWorktreeRemove, data, { operationId: `remove:${record.id}` as OperationId });
   });
-  api.on(Start, async (data, step) => {
-    await step(gitWorktreeCreate, { repo: data.repo, description: EntityDescription.parse("made once") });
+  api.on(Start, async (data, ctx, record) => {
+    await ctx.call(
+      gitWorktreeCreate,
+      { repo: data.repo, description: EntityDescription.parse("made once") },
+      { operationId: `create:${record.id}` as OperationId },
+    );
   });
 });
 

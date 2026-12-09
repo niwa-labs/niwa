@@ -92,16 +92,8 @@ export function timestamp(value: number): Timestamp {
  */
 export const CORE_TYPES = {
   recordRefused: recordTypeName(CORE.recordRefused),
-  invocationAdmitted: recordTypeName(CORE.invocationAdmitted),
-  invocationState: recordTypeName(CORE.invocationState),
-  invocationResolved: recordTypeName(CORE.invocationResolved),
-  invocationMoved: recordTypeName(CORE.invocationMoved),
-  stepDecision: recordTypeName(CORE.stepDecision),
-  stepIntent: recordTypeName(CORE.stepIntent),
-  stepOutcome: recordTypeName(CORE.stepOutcome),
-  stepCancelled: recordTypeName(CORE.stepCancelled),
+  handlerFailed: recordTypeName(CORE.handlerFailed),
   stateChanged: recordTypeName(CORE.stateChanged),
-  stateRead: recordTypeName(CORE.stateRead),
   accessIssued: recordTypeName(CORE.accessIssued),
   accessGranted: recordTypeName(CORE.accessGranted),
   accessClosed: recordTypeName(CORE.accessClosed),

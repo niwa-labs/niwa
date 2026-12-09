@@ -55,19 +55,16 @@ async function eventually(fn: () => boolean | Promise<boolean>, message: string)
   }
 }
 
-const states = async (niwa: Host) =>
-  (await niwa.records.read({ types: [CORE_TYPES.invocationState] })).map((row) => (row.data as { state: string }).state);
-
 test("a result that does not fit is a refusal the handler catches and corrects, and the handler goes on", async () => {
   const corrector = plugin("worker", (api) => {
     api.declare(Job, Saw);
-    api.on(Job, async (job, step) => {
+    api.on(Job, async (job, ctx) => {
       try {
-        await step(taskFinish, { task: job.task, result: { files: "two" } });
+        await ctx.call(taskFinish, { task: job.task, result: { files: "two" } });
       } catch (error) {
         if (!(error instanceof TaskRefusal) || error.code !== "result-invalid") throw error;
-        await step.emit(Saw, { task: job.task, note: error.code });
-        await step(taskFinish, { task: job.task, result: { files: 2 } });
+        await ctx.emit(Saw, { task: job.task, note: error.code });
+        await ctx.call(taskFinish, { task: job.task, result: { files: 2 } });
       }
     });
   });
@@ -87,20 +84,20 @@ test("a result that does not fit is a refusal the handler catches and corrects, 
       await client.emit(Job, { task: id });
       await eventually(async () => (await niwa.records.read({ types: ["worker.saw" as never] })).length === 1, "the refusal should have been caught");
       expect(await niwa.call(taskResult, { task: id })).toEqual({ task: id, outcome: { status: "result", result: { files: 2 } } });
-      // The refusal paused nothing: the handler ran to its end.
-      expect(await states(niwa)).not.toContain("paused");
+      // The refusal was caught cleanly: no handler failure was recorded.
+      expect(await niwa.records.read({ types: [CORE_TYPES.handlerFailed] })).toHaveLength(0);
     } finally {
       await client.close().catch(() => {});
     }
   });
 }, 30_000);
 
-test("a handler that asks for the result of an open task waits as an invocation, and goes on when the task ends", async () => {
+test("a handler that asks for the result of an open task waits for it and goes on when the task ends", async () => {
   const waiter = plugin("worker", (api) => {
     api.declare(Job, Saw);
-    api.on(Job, async (job, step) => {
-      const got = await step(taskResult, { task: job.task });
-      await step.emit(Saw, { task: job.task, note: got.outcome.status });
+    api.on(Job, async (job, ctx) => {
+      const got = await ctx.call(taskResult, { task: job.task });
+      await ctx.emit(Saw, { task: job.task, note: got.outcome.status });
     });
   });
 
@@ -116,10 +113,8 @@ test("a handler that asks for the result of an open task waits as an invocation,
     const client = await connectAsOwner(home);
     try {
       await client.emit(Job, { task: id });
-      // The invocation is waiting for the end of the task: it is not a step that runs in memory.
-      await eventually(async () => (await states(niwa)).includes("waiting"), "the invocation should be waiting");
-      await Bun.sleep(200);
-      expect((await states(niwa)).at(-1)).toBe("waiting");
+      await Bun.sleep(150);
+      expect(await niwa.records.read({ types: ["worker.saw" as never] })).toHaveLength(0);
 
       await client.call(taskFinish, { task: id, result: "done" });
       await eventually(async () => (await niwa.records.read({ types: ["worker.saw" as never] })).length === 1, "the handler should have gone on");

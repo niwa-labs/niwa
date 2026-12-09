@@ -3,10 +3,7 @@
 // The rules this file keeps:
 // - one writer: the journal is opened once, and only here;
 // - append first, publish after: nobody sees a record before it is committed;
-// - delivery is at-least-once: the identity of an invocation is deterministic, so admitting it
-//   twice is harmless;
-// - an invocation is pinned to the version of the plugin it was admitted on: work in
-//   flight finishes on its own code;
+// - reactive subscriptions track a persisted cursor per handler and advance only after handling;
 // - a client is named by the host from the connection, never by what it sends.
 
 import { dirname } from "node:path";
@@ -22,7 +19,6 @@ import {
   action,
   actionName,
   realClock,
-  IntegrityError,
   PluginInstallFailed,
   CatchableError,
   effectPossibleAfter,
@@ -38,20 +34,9 @@ import {
   causes,
   trace,
   DeniedError,
-  WAIT_ACTION,
-  offeredChoices,
   OWNER,
   OWNER_TOKEN_FILE,
   principalOf,
-  CANCEL_INVOCATION_ACTION,
-  CANCEL_STEPS_ACTION,
-  MOVE_ACTION,
-  RESOLVE_ACTION,
-  attemptRecordId,
-  attemptsOf,
-  cancelOf,
-  resolveId,
-  shortInvocation,
   CORE_TYPES,
   newId,
   newRecordId,
@@ -79,13 +64,13 @@ import type {
   Action,
   ActionName,
   ActionStep,
+  ActionStepOptions,
   Ask,
   AskOutcome,
   AuthorizeHow,
   Asker,
   CallOptions,
   Grant,
-  AnyWaited,
   AppendEntry,
   Caller,
   Effect,
@@ -94,8 +79,9 @@ import type {
   EmitOptions,
   EmitBatch,
   Handler,
+  HandlerCallOptions,
+  HandlerContext,
   HandlerId,
-  InvocationId,
   Journal,
   LiveFrame,
   NewRecord,
@@ -112,7 +98,6 @@ import type {
   Seq,
   StreamId,
   Timestamp,
-  StepKey,
   StoredRecord,
   Token,
   TracedRecord,
@@ -120,24 +105,15 @@ import type {
   RecordReadQuery,
   RecordQuery,
   ResolvedQuery,
-  WaitEntry,
-  WaitQuery,
-  Waited,
 } from "@niwa-labs/core";
 import { describe as buildDescription } from "./describe.ts";
 import {
   decide,
   permit,
   settleAsk,
-  admits,
-  findWaited,
-  invocationId,
-  abortSteps,
-  runInvocation,
-  stepKey,
   openJournal,
 } from "@niwa-labs/core/journal";
-import type { ActionEmitSync, Permit, Placement, RunnerDeps, SqliteJournalHandle } from "@niwa-labs/core/journal";
+import type { Permit, SqliteJournalHandle } from "@niwa-labs/core/journal";
 import { Doors, loadHostKey } from "./doors.ts";
 import {
   readOwnerToken,
@@ -190,8 +166,6 @@ import type { PluginRelease } from "./plugin-releases.ts";
 import { COCKPIT_MODULE, pluginVersion, pluginName } from "@niwa-labs/plugin";
 import { catalogOf } from "./cockpit-catalog.ts";
 import { artifactStore, secretStore } from "./stores.ts";
-import { AdmittedData, InvocationIndex, MovedData, RunQueue, StateData } from "./invocation-index.ts";
-import type { RunSpec } from "./invocation-index.ts";
 import type { HostMessage, LiveSubscription, RecordFeed } from "@niwa-labs/client";
 import { isTrigger } from "@niwa-labs/plugin";
 import type { Trigger } from "@niwa-labs/plugin";
@@ -217,9 +191,6 @@ function clientIdOf(value: string): ClientId {
 function newOperationId(): OperationId {
   return newId("op") as OperationId;
 }
-
-/** The pseudo-key of a pause that is not about a step. */
-const NO_STEP = "" as StepKey;
 
 /**
  * The clock of the transport: the real time.
@@ -261,29 +232,36 @@ const ACCESS_TYPES = new Set<string>([
   CORE_TYPES.accessAnswered,
 ]);
 
+/** Placement of one emitted record in the journal. */
+interface Placement {
+  readonly id: RecordId;
+  readonly stream: StreamId;
+  readonly cause: RecordId | null;
+  readonly root: RecordId;
+}
+
+/** Synchronous transactional emit helper backing `ActionDb`. */
+interface ActionEmitSync {
+  emit<T>(type: RecordType<T>, data: T): StoredRecord;
+  emitAll<const T extends readonly RecordType<any>[]>(entries: EmitBatch<T>): StoredRecord[];
+  snapshot(): unknown;
+  restore(saved: unknown): void;
+}
+
 /** The types the core writes itself: nothing outside writes them. */
 const CORE_TYPE_NAMES = new Set<string>(Object.values(CORE_TYPES));
 
-const AdmittedWithPosition = AdmittedData.extend({ recordSeq: z.number(), recordType: z.string() });
-const PositionData = z.object({ subscription: z.string(), seq: z.number().int().nonnegative(), reason: z.string() });
-
-/** Why a subscription's position moved past records without admitting them again. */
-type PassReason = "installed" | "filtered" | "schema" | "self" | "reentry" | "already-admitted";
-
 /** What a handler says about the records it subscribes to, checked when it is registered. */
 interface Subscribing {
-  /** Equality on paths of the data: records that do not hold it advance the position and wake nothing. */
+  /** Equality on paths of the data: records that do not hold it advance the cursor and wake nothing. */
   readonly filter: Readonly<Record<string, unknown>> | undefined;
   /** Where a new subscription starts: now, the start, or the position a subscriber from the journal gives. */
   readonly from: SubscriptionStart | Seq;
-  /** A limit on unfinished invocations, or one per selected key. */
+  /** A limit on concurrent in-flight records, or one per selected key. */
   readonly concurrency: SubscriptionConcurrency<any>;
-  /** How many of its own invocations may stand on the chain of a record that wakes it; 0 when none may. */
+  /** How many of its own writes may stand on the chain of a record that wakes it; 0 when none may. */
   readonly depth: number;
 }
-
-/** The subscribing of a handler that says nothing: from now, one at a time, never its own records. */
-const SUBSCRIBING: Subscribing = { filter: undefined, from: "now", concurrency: 1, depth: 0 };
 
 /** The options of a handler as the host keeps them, refused when they cannot be served. */
 function subscribingOf(where: string, options: HandlerOptions<any>): Subscribing {
@@ -308,31 +286,51 @@ function subscribingOf(where: string, options: HandlerOptions<any>): Subscribing
   return { filter, from, concurrency, depth };
 }
 
+/** One record source inside a handler registration. */
+interface HandlerSource {
+  readonly type: AnyType;
+  readonly filter: Readonly<Record<string, unknown>> | undefined;
+  /** Set when the source is a trigger: the plugin named as the one that writes its records. */
+  readonly trigger?: { readonly provider: string | undefined };
+}
+
 /** One handler a plugin declared. */
 interface HandlerEntry {
   readonly name: string;
-  readonly type: AnyType;
+  readonly sources: readonly HandlerSource[];
+  readonly multi: boolean;
   readonly handler: Handler<any>;
   /** The record types another plugin has to declare for this handler to work. */
   readonly requires: readonly AnyType[];
   readonly subscribing: Subscribing;
-  /** Set when the handler subscribes to a trigger: the plugin named as the one that writes its records. */
-  readonly trigger?: { readonly provider: string | undefined };
 }
 
 /** A subscription the host serves: a handler a plugin registered, or a subscriber it reads from the journal. */
 interface Served {
+  readonly owner: PluginName;
   /** The record types it reads, as names or families: every type of its selectors. */
   readonly types: readonly RecordTypeName[];
   /** What wakes it: a record of one selector's types whose data holds that selector's filter. */
   readonly selectors: readonly Selector[];
-  /** The version of the schema a record must have to be read through the handler's type; any when absent. */
-  readonly schema: number | undefined;
-  readonly version: PluginVersion;
+  /** Matching sources (with schema versions) for static `api.on` handlers; undefined for dynamic `api.subscribers`. */
+  readonly sources: readonly HandlerSource[] | undefined;
+  readonly multi: boolean;
   readonly handler: Handler<any>;
   readonly subscribing: Subscribing;
   /** The position after which it admits nothing: the end of a subscriber that ended. */
   readonly until?: Seq;
+}
+
+/** In-memory cursor and in-flight execution tracker for one reactive subscription. */
+interface SubscriptionRuntime {
+  /** Durable contiguous seq persisted in `subscription_cursors`. */
+  cursor: Seq;
+  /** Currently executing record seqs mapped to their optional concurrency key. */
+  readonly running: Map<Seq, SubscriptionKey | undefined>;
+  /** Completed or passed-over record seqs > cursor awaiting an earlier in-flight seq. */
+  readonly done: Set<Seq>;
+  /** Currently active concurrency keys for `{ by }` subscriptions. */
+  readonly activeKeys: Set<SubscriptionKey>;
 }
 
 /**
@@ -340,9 +338,6 @@ interface Served {
  * absent when the query names none, as they are in the core: every type.
  */
 type Selector = Omit<ResolvedQuery, "from">;
-
-/** The type a subscriber's handler reads its records through: any data, as it was written. */
-const ANY_DATA = z.unknown();
 
 /** What one installed version of a plugin declared while its setup function ran. */
 interface Installed {
@@ -384,16 +379,6 @@ interface DisabledBootPlugin {
   readonly knownExports: boolean;
   readonly types: ReadonlySet<string>;
   readonly actions: ReadonlySet<string>;
-}
-
-/** A handler of one version of one plugin, kept so work in flight can finish on it. */
-interface Pinned {
-  readonly handler: Handler<any>;
-  readonly type: AnyType;
-}
-
-function pinKey(handler: HandlerId, version: PluginVersion): string {
-  return `${handler}@${version}`;
 }
 
 /**
@@ -555,59 +540,6 @@ class Connection {
   }
 }
 
-/** The state of one invocation, as the last state record says. */
-function latestStates(journal: Journal): Map<string, string> {
-  const states = new Map<string, string>();
-  for (const row of journal.find({ type: CORE_TYPES.invocationState })) {
-    const data = StateData.safeParse(row.data);
-    if (data.success) states.set(data.data.invocation, data.data.state);
-  }
-  return states;
-}
-
-const MoveInput = z
-  .object({
-    invocation: z.string().optional(),
-    all: z.boolean().optional(),
-  })
-  .refine(
-    (input) => (input.invocation !== undefined) !== (input.all === true),
-    "give either invocation or all: true",
-  );
-
-const MoveOutput = z.union([
-  z.object({ from: z.string(), to: z.string() }),
-  z.object({
-    moved: z.array(
-      z.object({
-        invocation: z.string(),
-        from: z.string(),
-        to: z.string(),
-      }),
-    ),
-  }),
-]);
-
-const CancelInvocationInput = z.object({ invocation: z.string() });
-
-/** What a cancel of steps names: the invocation, the key prefixes it gives up, the ones it spares, and why. */
-const CancelStepsInput = z.object({
-  invocation: z.string(),
-  prefixes: z.array(z.string().min(1)).min(1),
-  except: z.array(z.string().min(1)).optional(),
-  reason: z.string().min(1),
-});
-
-const ResolveInput = z
-  .object({
-    invocation: z.string().optional(),
-    /** Instead of the invocation: the run whose one paused invocation it is. */
-    run: z.string().optional(),
-    choice: z.enum(["retry", "skip", "cancel"]),
-    key: z.string().optional(),
-  })
-  .refine((input) => (input.invocation === undefined) !== (input.run === undefined), "give the invocation (id, or a unique start or end of it), or the run whose paused invocation it is");
-
 /** The longest the host waits for one service to release what it owns. */
 const STOP_TIMEOUT_MS = 5_000;
 
@@ -663,8 +595,6 @@ class Niwa implements Host {
   private readonly home: string;
   private readonly plugins = new Map<PluginName, Installed>();
   private readonly configured = new Set<PluginName>();
-  /** Every version of every handler that was installed: work in flight finishes on its own. */
-  private readonly pinned = new Map<string, Pinned>();
   private readonly types = new Map<RecordTypeName, AnyType>();
   /** Reads that wait for a commit: each is called when a record is committed. */
   private readonly commitWaiters = new Set<() => void>();
@@ -703,24 +633,14 @@ class Niwa implements Host {
   /** Everything that watches the journal: the host's own subscriptions and the clients'. */
   private readonly feeds = new Set<Feed>();
   private readonly connections = new Set<Connection>();
-  /** Journal-driven reducer of invocation states, subscription capacity slots, and wait lookup index. */
-  private readonly invocations = new InvocationIndex();
-  /** In-memory execution queue of currently running invocations. */
-  private readonly runQueue = new RunQueue();
-  /** How far each subscription has looked: read from the journal on first use. */
-  private readonly positions = new Map<HandlerId, Seq>();
-  /** How far each subscription's position is kept in the journal: by a position record or an admission. */
-  private readonly kept = new Map<HandlerId, Seq>();
+  /** In-memory cursor and in-flight execution state per reactive subscription. */
+  private readonly subscriptions = new Map<HandlerId, SubscriptionRuntime>();
   /** The subscribers read from the journal at the last look: they are read again at the next. */
   private readonly dynamic = new Set<HandlerId>();
   /** The functions that stop the running services, by the plugin that declared them. */
   private readonly stoppers = new Map<PluginName, Array<() => void | Promise<void>>>();
   /** What the services are still releasing: the host waits for it before it is gone. */
   private readonly stopping: Array<Promise<void>> = [];
-  private readonly resolver = this.resolveAction();
-  private readonly mover = this.moveAction();
-  private readonly canceller = this.cancelStepsAction();
-  private readonly invCanceller = this.cancelInvocationAction();
   private readonly installer = pluginInstallAction({
     check: (name) => this.checkModuleName(pluginName(name)),
     recorded: (id) => {
@@ -899,7 +819,6 @@ class Niwa implements Host {
     readonly installed: Installed;
     readonly replaced: Installed | undefined;
     readonly savedProfiles: ReturnType<AccessControl["declaredProfiles"]>;
-    readonly addedPinKeys: string[];
     readonly refuse: () => void;
   } {
     const savedProfiles = this.access.declaredProfiles();
@@ -931,7 +850,6 @@ class Niwa implements Host {
   ): {
     readonly installed: Installed;
     readonly replaced: Installed | undefined;
-    readonly addedPinKeys: string[];
   } {
     const installed: Installed = {
       source: plugin,
@@ -1031,43 +949,62 @@ class Niwa implements Host {
         this.liveBus.send(channelName(channel), frameFor(channel, frame));
       },
       on: (
-        source: Subscribable<any>,
+        sourceOrSources: Subscribable<any> | readonly [Subscribable<any>, ...Subscribable<any>[]],
         optsOrHandler: HandlerOptions<any> | Handler<any>,
         maybeHandler?: Handler<any>,
       ) => {
-        const type = isTrigger(source) ? source.type : source;
+        const multi = Array.isArray(sourceOrSources);
+        const rawSources: readonly Subscribable<any>[] = multi
+          ? (sourceOrSources as readonly Subscribable<any>[])
+          : [sourceOrSources as Subscribable<any>];
+        if (rawSources.length === 0) {
+          throw new TypeError(`plugin "${plugin.name}": api.on requires at least one record type`);
+        }
         const [options, handler]: [HandlerOptions<any>, Handler<any> | undefined] =
           typeof optsOrHandler === "function"
             ? [{}, optsOrHandler]
             : [optsOrHandler, maybeHandler];
-        if (handler === undefined) throw new TypeError(`a handler of "${type.name}" is missing`);
-        // A trigger names its handlers after what it watches, so two triggers of the same type are two
-        // different handlers.
-        const name = options.id ?? source.name;
+        if (handler === undefined) {
+          const first = rawSources[0]!;
+          throw new TypeError(`a handler of "${(isTrigger(first) ? first.type : first).name}" is missing`);
+        }
+        const name = multi ? options.id : (options.id ?? (sourceOrSources as Subscribable<any>).name);
+        if (name === undefined || name.length === 0) {
+          throw new TypeError(`plugin "${plugin.name}": a multi-type handler requires an explicit id`);
+        }
         if (name.includes("/")) {
           throw new TypeError(
             `plugin "${plugin.name}" names a handler "${name}": a handler id is the name of the plugin, a "/" and the handler's own name, so the name has none`,
           );
         }
-        // The journal holds the handler id, not the function: two with one id could not be told apart.
         if (installed.handlers.some((entry) => entry.name === name)) {
           throw new Error(
             `plugin "${plugin.name}" declares two handlers with the id "${name}": a handler id must name one handler`,
           );
         }
-        const filter = isTrigger(source)
-          ? combinedFilter(`plugin "${plugin.name}", handler "${name}"`, source, options.filter)
-          : options.filter;
-        const subscribing = subscribingOf(`plugin "${plugin.name}", handler "${name}"`, { ...options, filter });
-        // What a trigger needs offered for its records to be written at all, the subscribing plugin offers.
-        if (isTrigger(source) && source.offer !== undefined) offer(source.offer.key, source.offer.value);
+        const sources: HandlerSource[] = rawSources.map((src) => {
+          const type = isTrigger(src) ? src.type : src;
+          const filter = isTrigger(src)
+            ? combinedFilter(`plugin "${plugin.name}", handler "${name}"`, src, multi ? undefined : options.filter)
+            : (multi ? undefined : options.filter);
+          if (isTrigger(src) && src.offer !== undefined) offer(src.offer.key, src.offer.value);
+          return {
+            type,
+            filter: filter as Readonly<Record<string, unknown>> | undefined,
+            ...(isTrigger(src) ? { trigger: { provider: src.provider } } : {}),
+          };
+        });
+        const subscribing = subscribingOf(`plugin "${plugin.name}", handler "${name}"`, {
+          ...options,
+          filter: multi ? undefined : sources[0]!.filter,
+        });
         installed.handlers.push({
           name,
-          type,
+          sources,
+          multi,
           handler,
           requires: options.requires ?? [],
           subscribing,
-          ...(isTrigger(source) ? { trigger: { provider: source.provider } } : {}),
         });
       },
       // The reader is a function: the journal opens when the host starts serving, which is
@@ -1231,23 +1168,13 @@ class Niwa implements Host {
       if (guardIndexChanged) this.prepareGuards(plugin.name, replaced?.types ?? []);
       throw error;
     }
-    // Earlier versions stay pinned: they were pinned when they were installed.
-    const addedPinKeys: string[] = [];
-    for (const entry of installed.handlers) {
-      const key = pinKey(handlerIdOf(`${plugin.name}/${entry.name}`), plugin.version);
-      if (!this.pinned.has(key)) addedPinKeys.push(key);
-      this.pinned.set(key, {
-        handler: entry.handler,
-        type: entry.type,
-      });
-    }
     if (options.restoringVersion !== undefined || options.deferActivation === true) {
-      return { installed, replaced, addedPinKeys };
+      return { installed, replaced };
     }
     this.stopServicesOf(plugin.name);
     this.rebuild();
     if (this.journal !== undefined) this.startServicesOf(plugin.name);
-    return { installed, replaced, addedPinKeys };
+    return { installed, replaced };
   }
 
   /** A replacement whose fold cannot replay history leaves the previous plugin serving. */
@@ -1579,7 +1506,6 @@ class Niwa implements Host {
         const errMsg = errorMessage(trialError);
         await this.stopServicesOfAndWait(name);
         staged.refuse();
-        for (const key of staged.addedPinKeys) this.pinned.delete(key);
 
         let restoredPrevOk = false;
         let fallbackError: string | undefined;
@@ -1767,7 +1693,6 @@ class Niwa implements Host {
         const errMsg = errorMessage(error);
         await this.stopServicesOfAndWait(name);
         staged.refuse();
-        for (const key of staged.addedPinKeys) this.pinned.delete(key);
         if (staged.replaced !== undefined) {
           this.plugins.set(name, staged.replaced);
           this.access.restoreProfiles(staged.savedProfiles);
@@ -2321,21 +2246,6 @@ class Niwa implements Host {
     });
   }
 
-  /** The one paused invocation of a run: the ones whose waking record names the run (a unique start of its id is enough). */
-  private pausedOfRun(journal: Journal, run: string, pausedIds: readonly string[]): string {
-    const of = pausedIds.filter((id) => {
-      const admitted = journal.get(recordId(id));
-      const data = admitted === undefined ? undefined : AdmittedData.safeParse(admitted.data);
-      const woken = data?.success === true ? journal.get(recordId(data.data.record)) : undefined;
-      const named = (woken?.data as { run?: unknown } | undefined)?.run;
-      return typeof named === "string" && named.startsWith(run);
-    });
-    const [only, ...more] = of;
-    if (only === undefined) throw new Error(`the run "${run}" has no paused invocation`);
-    if (more.length > 0) throw new Error(`the run "${run}" has ${String(of.length)} paused invocations: ${of.join(", ")}: name one`);
-    return only;
-  }
-
   /** The action that says whether the host is up and what it holds. */
   private statusAction(): AnyAction {
     return action(STATUS_ACTION, {
@@ -2455,31 +2365,30 @@ class Niwa implements Host {
         this.typesOf.set(declared.name, new Set(installed.types.map((type) => type.name)));
       }
       for (const entry of installed.handlers) {
+        const types = [...new Set(entry.sources.map((src) => src.type.name))];
+        const selectors: Selector[] = entry.sources.map((src) => ({
+          types: [src.type.name],
+          ...(src.filter === undefined ? {} : { filter: src.filter }),
+        }));
         this.handlers.set(handlerIdOf(`${name}/${entry.name}`), {
-          types: [entry.type.name],
-          selectors: [{ types: [entry.type.name], filter: entry.subscribing.filter }],
-          schema: entry.type.version,
-          version: installed.version,
+          owner: name,
+          types,
+          selectors,
+          sources: entry.sources,
+          multi: entry.multi,
           handler: entry.handler,
           subscribing: entry.subscribing,
         });
       }
     }
-    // The host registers one action for itself: the way an owner answers a paused invocation.
-    this.actions.set(this.resolver.name, this.resolver);
-    this.actions.set(this.mover.name, this.mover);
-    this.actions.set(this.canceller.name, this.canceller);
-    this.actions.set(this.invCanceller.name, this.invCanceller);
-    // And one more: the way anyone asks what a plugin would do differently over recorded records.
-    // And the dynamic plugin lifecycle actions: install, uninstall, rollback, and releases.
+    // Dynamic plugin lifecycle actions: install, uninstall, rollback, and releases.
     this.actions.set(this.installer.name, this.installer);
     this.actions.set(this.uninstaller.name, this.uninstaller);
     this.actions.set(this.rollbacker.name, this.rollbacker);
     this.actions.set(this.releaseLister.name, this.releaseLister);
-    // And the observation ones: reading what happened is an action, so the surfaces generate
-    // their tools and their commands from the same list as everything else.
+    // Observation actions: reading what happened is an action.
     for (const reader of this.readers) this.actions.set(reader.name, reader);
-    // And the ones of access: profiles, a grant changed or closed, the switch, and the explanation.
+    // Access actions: profiles, a grant changed or closed, the switch, and the explanation.
     for (const entry of this.accessActionList) this.actions.set(entry.name, entry);
     // A subscription installed while the host serves starts where the journal is now, not where
     // it is when the host next looks for work.
@@ -2490,269 +2399,6 @@ class Niwa implements Host {
   private requireJournal(): SqliteJournalHandle {
     if (this.journal === undefined) throw new Error("the host is not serving");
     return this.journal;
-  }
-
-  /** The last state record of an invocation, when it has one. */
-  private lastState(
-    journal: Journal,
-    invocation: InvocationId,
-  ): { state: string; key: string | undefined; choices: string[] | undefined } | undefined {
-    const rows = journal.find({
-      type: CORE_TYPES.invocationState,
-      field: "invocation",
-      equals: invocation,
-    });
-    const data = StateData.safeParse(rows.at(-1)?.data);
-    return data.success ? { state: data.data.state, key: data.data.key, choices: data.data.choices } : undefined;
-  }
-
-  /**
-   * The action the host registers for itself: answer a paused invocation.
-   *
-   * The answer is written as a record first, and then the invocation runs again with it in hand.
-   */
-  private resolveAction(): AnyAction {
-    return action(RESOLVE_ACTION, {
-      description: "Answer a paused invocation: retry the step, skip it, or cancel the invocation.",
-      input: ResolveInput,
-      output: z.object({ resolved: z.boolean() }),
-      // The answer is written as a record and the invocation runs again with it: the choice
-      // stands whatever happens to the call, so it may be made again.
-      recovery: "repeat",
-      effect: "record",
-      world: "niwa",
-      run: async (input: z.infer<typeof ResolveInput>, ctx) => {
-        const journal = this.requireJournal();
-        // The invocation is named by its id, or by a unique start, end or short form of the id of one that is paused.
-        const pausedIds = [...latestStates(journal)].filter(([, state]) => state === "paused").map(([id]) => String(id));
-        // What a part of an id or a run would name is every paused invocation of the host: a client that is not the owner gives the whole id.
-        if (input.run !== undefined || journal.get(recordId(input.invocation ?? "")) === undefined) requireOwner(ctx.caller, "names an invocation by a part of its id or by its run");
-        const named =
-          input.run === undefined
-            ? (resolveId(input.invocation ?? "", pausedIds, "paused invocation", shortInvocation) ?? input.invocation ?? "")
-            : this.pausedOfRun(journal, input.run, pausedIds);
-        const admitted = journal.get(recordId(named));
-        const spec =
-          admitted?.type === CORE_TYPES.invocationAdmitted
-            ? this.specOf(journal, admitted)
-            : undefined;
-        if (spec === undefined) throw new Error(`unknown invocation "${named}"`);
-        const paused = this.lastState(journal, spec.invocation);
-        if (paused?.state !== "paused") {
-          throw new Error(`invocation "${named}" is not paused`);
-        }
-        // The step the answer is about: the one it names, or the one the invocation paused on.
-        const keyName = input.key ?? paused.key;
-        const key = keyName === undefined ? NO_STEP : stepKey(keyName);
-        // Only what the pause offers (a wait is only cancelled, a pause on no step has no step to skip): the rule the
-        // pause was written with, and the one a surface shows.
-        const offered = offeredChoices(journal, spec.invocation, { choices: paused.choices, key });
-        if (!offered.includes(input.choice)) {
-          const intent = journal.get(attemptRecordId(spec.invocation, key, 0, "intent"));
-          const waited = (intent?.data as { action?: unknown } | undefined)?.action === WAIT_ACTION;
-          throw new Error(
-            waited
-              ? `step ${key} is a wait: it can only be cancelled, not ${input.choice}`
-              : `the pause of invocation "${named}" does not offer ${input.choice}: it offers ${offered.join(", ")}`,
-          );
-        }
-        // The answer carries the attempt it answers, so it applies to that run and not to later ones.
-        const attempt = attemptsOf(journal, spec.invocation, key) - 1;
-        const records = [
-          this.invocationRecord(spec, "res", CORE_TYPES.invocationResolved, {
-            invocation: spec.invocation,
-            key,
-            choice: input.choice,
-            attempt,
-          }, ctx.caller),
-        ];
-        if (input.choice === "cancel") {
-          records.push(this.stateRecord(spec, "done", "cancelled"));
-        }
-        this.append(records);
-        // Retry calls the step as a new attempt, skip continues without it.
-        if (input.choice !== "cancel") this.schedule(spec);
-        return { resolved: true };
-      },
-    });
-  }
-
-  /**
-   * The action the host registers for itself: cancel the steps of an invocation under some keys.
-   *
-   * The cancel is written as a record first, so it holds whatever process runs the invocation
-   * later. Then the calls it holds that are in flight here are aborted, and an invocation that
-   * waits runs again: a wait the cancel holds ends, and the code that made it goes on. The
-   * invocation itself may cancel its own steps; any other caller is the owner.
-   */
-  private cancelStepsAction(): AnyAction {
-    return action(CANCEL_STEPS_ACTION, {
-      description:
-        "Cancel the steps of an invocation under some key prefixes: a step not called yet is not called, a call in flight is aborted, and each ends as cancelled.",
-      input: CancelStepsInput,
-      output: z.object({ aborted: z.number().int() }),
-      // The cancel is written under the id of the operation: a call made again finds it and
-      // writes nothing twice.
-      recovery: "repeat",
-      effect: "record",
-      world: "niwa",
-      run: async (input: z.infer<typeof CancelStepsInput>, ctx) => {
-        const journal = this.requireJournal();
-        const admitted = journal.get(recordId(input.invocation));
-        const spec =
-          admitted?.type === CORE_TYPES.invocationAdmitted ? this.specOf(journal, admitted) : undefined;
-        if (spec === undefined) throw new Error(`unknown invocation "${input.invocation}"`);
-        const own = ctx.caller.kind === "handler" && ctx.caller.invocation === spec.invocation;
-        if (!own) requireOwner(ctx.caller, "cancels the steps of an invocation");
-        const cancel = {
-          invocation: spec.invocation,
-          prefixes: input.prefixes,
-          ...(input.except === undefined || input.except.length === 0 ? {} : { except: input.except }),
-          reason: input.reason,
-        };
-        const id = recordId(`sc:${ctx.operationId}`);
-        if (journal.get(id) === undefined) {
-          this.append([{ ...this.invocationRecord(spec, "sc", CORE_TYPES.stepCancelled, cancel, ctx.caller), id }]);
-        }
-        const aborted = abortSteps(cancel);
-        // A waiting invocation runs again, so the waits the cancel holds end; one that is running now runs
-        // again if it ends waiting, since it may wait on a step the cancel holds.
-        const entry = this.invocations.get(spec.invocation);
-        if (this.runQueue.isRunning(spec.invocation)) this.runQueue.markStepsCancelled(spec.invocation);
-        else if (entry?.state === "waiting") this.schedule(entry.spec);
-        return { aborted };
-      },
-    });
-  }
-
-  /**
-   * The action the host registers for itself: cancel an invocation in waiting, paused, or running
-   * state. Authorized for the owner or the plugin that owns the invocation's handler.
-   */
-  private cancelInvocationAction(): AnyAction {
-    return action(CANCEL_INVOCATION_ACTION, {
-      description:
-        "Cancel an unfinished invocation (waiting, paused, or running). Waiting and paused invocations end as done immediately; running invocations abort in-flight steps and end as done instead of parking or pausing.",
-      input: CancelInvocationInput,
-      output: z.object({ cancelled: z.boolean() }),
-      recovery: "repeat",
-      effect: "record",
-      world: "niwa",
-      run: async (input: z.infer<typeof CancelInvocationInput>, ctx) => {
-        const journal = this.requireJournal();
-        const admitted = journal.get(recordId(input.invocation));
-        const spec =
-          admitted?.type === CORE_TYPES.invocationAdmitted ? this.specOf(journal, admitted) : undefined;
-        if (spec === undefined) throw new Error(`unknown invocation "${input.invocation}"`);
-        const handlerPlugin = String(spec.handlerId).slice(0, String(spec.handlerId).lastIndexOf("/"));
-        const isHandlerPlugin =
-          (ctx.caller.kind === "client" &&
-            ctx.caller.principal?.kind === "plugin" &&
-            String(ctx.caller.principal.id) === handlerPlugin) ||
-          (ctx.caller.kind === "handler" &&
-            String(ctx.caller.handler).slice(0, String(ctx.caller.handler).lastIndexOf("/")) === handlerPlugin);
-        if (!isHandlerPlugin) {
-          if (ctx.caller.kind === "handler") {
-            throw new DeniedError("only the owner or the handler's plugin cancels an invocation");
-          }
-          requireOwner(ctx.caller, "or the handler's plugin cancels an invocation");
-        }
-        if (this.invocations.isDone(spec.invocation) || this.lastState(journal, spec.invocation)?.state === "done") {
-          return { cancelled: false };
-        }
-        if (this.runQueue.isRunning(spec.invocation)) {
-          this.runQueue.markCancelling(spec.invocation);
-          abortSteps({ invocation: spec.invocation, prefixes: [""], reason: "invocation cancelled" });
-          return { cancelled: true };
-        }
-        abortSteps({ invocation: spec.invocation, prefixes: [""], reason: "invocation cancelled" });
-        this.append([this.stateRecord(spec, "done", "cancelled")]);
-        return { cancelled: true };
-      },
-    });
-  }
-
-  /**
-   * The action the host registers for itself: move an unfinished invocation onto the version of
-   * its plugin that is installed now.
-   *
-   * It is the explicit operation: nothing moves work except this call. The move is a record, so
-   * a restart keeps it; the invocation then replays its recorded steps on the new code, and a
-   * step the new code does not make the same way pauses it as a replay mismatch.
-   */
-  private moveAction(): AnyAction {
-    return action(MOVE_ACTION, {
-      description:
-        "Move an unfinished invocation (or all invocations paused with plugin version unavailable when all: true) onto the installed version of its plugin. Work is never moved by a restart.",
-      input: MoveInput,
-      output: MoveOutput,
-      // The record of the move is written under the id of the operation: a call made again
-      // finds it and moves nothing twice.
-      recovery: "repeat",
-      effect: "record",
-      world: "niwa",
-      run: async (input: z.infer<typeof MoveInput>, ctx) => {
-        requireOwner(ctx.caller, "moves an invocation onto the installed plugin version");
-        const journal = this.requireJournal();
-        if (input.all === true) {
-          const moved: Array<{ invocation: string; from: string; to: string }> = [];
-          for (const entry of [...this.invocations.unfinished()]) {
-            if (entry.state !== "paused") continue;
-            if (entry.reason === undefined || !entry.reason.includes("plugin version unavailable")) continue;
-            if (this.runQueue.isRunning(entry.spec.invocation)) continue;
-            const current = this.handlers.get(entry.spec.handlerId);
-            if (current === undefined || current.version === entry.spec.version) continue;
-            const spec = entry.spec;
-            const move = { from: spec.version, to: current.version };
-            const id = recordId(`mv:${ctx.operationId}:${spec.invocation}`);
-            if (journal.get(id) === undefined) {
-              this.append([
-                {
-                  ...this.invocationRecord(spec, "mv", CORE_TYPES.invocationMoved, { invocation: spec.invocation, ...move }, ctx.caller),
-                  id,
-                },
-              ]);
-            }
-            this.schedule({ ...spec, version: current.version });
-            moved.push({ invocation: spec.invocation, from: move.from, to: move.to });
-          }
-          return { moved };
-        }
-        const targetInvocation = input.invocation!;
-        const admitted = journal.get(recordId(targetInvocation));
-        const spec =
-          admitted?.type === CORE_TYPES.invocationAdmitted ? this.specOf(journal, admitted) : undefined;
-        if (spec === undefined) throw new Error(`unknown invocation "${targetInvocation}"`);
-        const id = recordId(`mv:${ctx.operationId}`);
-        const done = journal.get(id);
-        if (done !== undefined) {
-          const data = z.object({ from: z.string(), to: z.string() }).parse(done.data);
-          return { from: data.from, to: data.to };
-        }
-        if (this.invocations.isDone(spec.invocation) || this.lastState(journal, spec.invocation)?.state === "done") {
-          throw new Error(`invocation "${targetInvocation}" is done: there is nothing to move`);
-        }
-        const current = this.handlers.get(spec.handlerId);
-        if (current === undefined) {
-          throw new Error(`no installed plugin has the handler "${spec.handlerId}": there is nothing to move onto`);
-        }
-        if (current.version === spec.version) {
-          throw new Error(`invocation "${targetInvocation}" is already on version ${spec.version}`);
-        }
-        if (this.runQueue.isRunning(spec.invocation)) {
-          throw new Error(`invocation "${targetInvocation}" is running: move it when it waits or pauses`);
-        }
-        const move = { from: spec.version, to: current.version };
-        this.append([
-          {
-            ...this.invocationRecord(spec, "mv", CORE_TYPES.invocationMoved, { invocation: spec.invocation, ...move }, ctx.caller),
-            id,
-          },
-        ]);
-        this.schedule({ ...spec, version: current.version });
-        return move;
-      },
-    });
   }
 
   // --- serving ---------------------------------------------------------------
@@ -2806,11 +2452,8 @@ class Niwa implements Host {
       }
       const startedDynamicServices = new Set<PluginName>();
       await this.validateBootProviders(restoredDynamic, startedDynamicServices, disabledThisBoot, reportedConfiguredMissing);
-      this.positions.clear();
-      this.kept.clear();
-      this.invocations.clear();
+      this.subscriptions.clear();
       this.rebuild();
-      this.resume(journal);
       this.pump(journal);
       rmSync(path, { force: true }); // the old holder's file: this host binds its own
       this.server = Bun.listen<Connection>({
@@ -3077,7 +2720,7 @@ class Niwa implements Host {
     const plugins = [...this.plugins].filter(([name]) => name !== excluding);
     const names = new Set(plugins.map(([name]) => String(name)));
     const actions = new Set([
-      this.installer.name, this.uninstaller.name, this.rollbacker.name, this.releaseLister.name, this.resolver.name, this.mover.name, this.canceller.name, this.invCanceller.name,
+      this.installer.name, this.uninstaller.name, this.rollbacker.name, this.releaseLister.name,
       ...this.readers.map((reader) => reader.name), ...this.accessActionList.map((entry) => entry.name),
       ...plugins.flatMap(([, entry]) => entry.actions.map((declared) => declared.name)),
     ]);
@@ -3097,10 +2740,12 @@ class Niwa implements Host {
     let catalog: Set<ActionName> | undefined;
     for (const [name, entry] of plugins) {
       for (const handler of entry.handlers) {
-        if (handler.trigger === undefined || declared.has(handler.type.name) || CORE_TYPE_NAMES.has(handler.type.name)) continue;
-        const error = new MissingProvider(name, handler.name, handler.type.name, handler.trigger.provider ?? handler.type.provider);
-        if (tolerateConfigured?.(error) === true) continue;
-        throw error;
+        for (const source of handler.sources) {
+          if (source.trigger === undefined || declared.has(source.type.name) || CORE_TYPE_NAMES.has(source.type.name)) continue;
+          const error = new MissingProvider(name, handler.name, source.type.name, source.trigger.provider ?? source.type.provider);
+          if (tolerateConfigured?.(error) === true) continue;
+          throw error;
+        }
       }
       for (const needed of entry.needs.actions) {
         const action = actionName(needed);
@@ -3134,73 +2779,7 @@ class Niwa implements Host {
     }
   }
 
-  /**
-   * Restore unfinished invocations from the journal on startup before services start.
-   *
-   * Waiting invocations whose plugin version is installed restore their wait slots directly
-   * without re-executing or replaying the handler (unless a matching record or step cancel
-   * already arrived after the invocation entered waiting). Waiting invocations whose plugin
-   * version is missing are scheduled so `execute()` records the "plugin version unavailable" pause.
-   */
-  private resume(journal: Journal): void {
-    const unfinished = this.invocations.rebuild(journal);
-    for (const entry of unfinished) {
-      const { spec, state, stateSeq } = entry;
-      // A paused invocation is unfinished: it holds its place in its subscription until it is decided.
-      if (state === "paused") continue;
-      if (state === "waiting") {
-        const pinned = this.pinned.get(pinKey(spec.handlerId, spec.version));
-        if (pinned === undefined) {
-          this.schedule(spec);
-          continue;
-        }
-        const slots = this.invocations.openSlotsOf(spec.invocation);
-        const keys = this.invocations.openWaitKeysOf(spec.invocation);
-        if (slots.length === 0 || keys.some((key) => cancelOf(journal, spec.invocation, key) !== undefined)) {
-          this.schedule(spec);
-          continue;
-        }
-        const after = stateSeq ?? seq(0);
-        const arrived = slots.some((slot) =>
-          journal.find({ type: slot.type, after }).some((row) => admits(slot.key, row.data)),
-        );
-        if (arrived) {
-          this.schedule(spec, true);
-          continue;
-        }
-        this.invocations.park(spec.invocation);
-        continue;
-      }
-      this.schedule(spec);
-    }
-  }
-
-  /** The spec of an invocation, read from its admitted record. */
-  private specOf(
-    journal: Journal,
-    admitted: StoredRecord,
-    known?: StoredRecord,
-  ): RunSpec | undefined {
-    const data = AdmittedData.safeParse(admitted.data);
-    if (!data.success) return undefined;
-    const woken = known ?? journal.get(recordId(data.data.record));
-    if (woken === undefined) return undefined;
-    const handler = handlerIdOf(data.data.handler);
-    const invocation = invocationId(handler, woken.id);
-    // The version it was admitted on, unless the owner moved it since: the last move wins.
-    const moved = MovedData.safeParse(
-      journal.find({ type: CORE_TYPES.invocationMoved, field: "invocation", equals: invocation }).at(-1)?.data,
-    );
-    return {
-      invocation,
-      handlerId: handler,
-      record: woken,
-      version: pluginVersion(moved.success ? moved.data.to : data.data.pluginVersion),
-      key: data.data.keyed?.key,
-    };
-  }
-
-  // --- admission -------------------------------------------------------------
+  // --- reactive subscriptions ------------------------------------------------
 
   /** Look for new work, once after the current step of the event loop. */
   private requestPump(): void {
@@ -3213,115 +2792,322 @@ class Niwa implements Host {
       try {
         this.pump(journal);
       } catch (error) {
-        this.fail("admission", error);
+        this.fail("subscription pump", error);
       }
     });
   }
 
   /**
-   * Admit the records that no subscription has seen yet. Runs to the end without waiting.
+   * Deliver new records to every reactive subscription in ascending `seq` order.
    *
-   * A subscription reads the records of its type after its position. A record it admits moves the
-   * position in the same commit as the admission, which carries it. A record it passes over — the
-   * filter does not hold, another version of the schema, a chain its own invocations caused — moves
-   * the position too, by one position record for the stretch it passed with the reason of the last
-   * one, so a restart does not read them again. A subscription that has as many unfinished
-   * invocations as it may have stops before the next record it would admit. A keyed subscription
-   * can admit records of other keys beyond a busy key, but keeps its position before the gap.
-   * The admissions identify the records already served when it scans that range again.
+   * Each subscription tracks a persisted cursor in `subscription_cursors` that advances only
+   * after the handler finishes (or skips a non-matching / self-caused record). On boot, missed
+   * records after the persisted cursor are caught up automatically.
    */
-  private pump(journal: Journal): void {
+  private pump(journal: SqliteJournalHandle): void {
     this.readSubscribers(journal);
     for (const [id, entry] of this.handlers) {
-      const subscribing = entry.subscribing;
-      let after = this.positions.get(id) ?? this.loadPosition(journal, id, entry);
-      if (entry.until !== undefined && after >= entry.until) continue;
-      let passed: { seq: Seq; reason: PassReason } | undefined;
-      let gap = false;
-      for (const record of journal.query({ types: entry.types, from: after })) {
+      const rt = this.runtimeOf(journal, id, entry);
+      if (entry.until !== undefined && rt.cursor >= entry.until) continue;
+      const concurrency = entry.subscribing.concurrency;
+      for (const record of journal.query({ types: entry.types, from: rt.cursor })) {
         if (entry.until !== undefined && record.seq > entry.until) break;
-        // The positions of subscriptions are their own bookkeeping: no subscription is woken by one, and
-        // passing over one writes nothing, or two subscriptions of the family would answer each other.
-        if (record.type === CORE_TYPES.subscriptionPosition) {
-          if (!gap) after = record.seq;
+        if (rt.running.has(record.seq) || rt.done.has(record.seq)) continue;
+        if (record.type === CORE_TYPES.subscriptionPosition || record.type === CORE_TYPES.handlerFailed) {
+          rt.done.add(record.seq);
           continue;
         }
-        const reason = journal.get(recordId(invocationId(id, record.id)))?.type === CORE_TYPES.invocationAdmitted
-          ? "already-admitted"
-          : this.passOver(journal, id, entry, record);
-        if (reason !== undefined) {
-          if (!gap) {
-            after = record.seq;
-            passed = { seq: record.seq, reason };
-          }
+        if (this.passOver(journal, id, entry, record)) {
+          rt.done.add(record.seq);
           continue;
         }
-        const active = this.invocations.activeOf(id);
-        const concurrency = subscribing.concurrency;
+        let parsed: unknown;
+        try {
+          parsed = this.parseFor(entry, record);
+        } catch (error) {
+          this.recordHandlerFailure(id, record, error);
+          rt.done.add(record.seq);
+          continue;
+        }
         let key: SubscriptionKey | undefined;
         if (typeof concurrency === "number") {
-          if ((active?.size ?? 0) >= concurrency) break;
+          if (rt.running.size >= concurrency) break;
         } else {
-          // When switching from numeric concurrency, let the work with no recorded key finish.
-          if (active?.keys.has(undefined)) break;
           try {
-            const pinned = this.pinned.get(pinKey(id, entry.version));
-            if (pinned === undefined) throw new Error("the subscription has no installed handler");
-            const selected: unknown = concurrency.by(pinned.type.schema.parse(record.data));
+            const selected: unknown = concurrency.by(parsed);
             if (typeof selected !== "string" && !(typeof selected === "number" && Number.isFinite(selected))) {
               if (selected instanceof Promise) void selected.catch(() => {});
               throw new TypeError("concurrency.by must return a string or a finite number synchronously");
             }
             key = selected;
           } catch (error) {
-            this.fail(`selecting the key for ${id} on ${record.id}`, error);
-            break;
-          }
-          if (active?.keys.has(key)) {
-            gap = true;
+            this.recordHandlerFailure(id, record, error);
+            rt.done.add(record.seq);
             continue;
           }
+          if (rt.activeKeys.has(key)) continue;
         }
-        if (!gap) after = record.seq;
-        const spec = this.admit(journal, id, entry.version, record, key === undefined ? undefined : { key, cursor: after });
-        this.keep(id, after);
-        if (spec !== undefined) {
-          this.schedule(spec);
-        }
+        rt.running.set(record.seq, key);
+        if (key !== undefined) rt.activeKeys.add(key);
+        void this.dispatchHandler(id, entry, rt, record, parsed, key);
       }
-      this.positions.set(id, after);
-      if (passed !== undefined && passed.seq > (this.kept.get(id) ?? seq(0))) this.writePosition(id, passed.seq, passed.reason);
+      this.advanceCursor(journal, id, rt, entry);
     }
   }
 
-  /** Why a subscription does not admit a record of its type, or nothing when it admits it. */
+  /** Advance and persist the contiguous cursor of a subscription past all completed/skipped records. */
+  private advanceCursor(journal: SqliteJournalHandle, id: HandlerId, rt: SubscriptionRuntime, entry: Served): void {
+    if (rt.done.size === 0) return;
+    let minRunning = Number.POSITIVE_INFINITY;
+    for (const activeSeq of rt.running.keys()) {
+      if (activeSeq < minRunning) minRunning = activeSeq;
+    }
+    let advanced = rt.cursor;
+    for (const record of journal.query({ types: entry.types, from: rt.cursor })) {
+      if (entry.until !== undefined && record.seq > entry.until) break;
+      if (record.seq >= minRunning) break;
+      if (!rt.done.has(record.seq)) break;
+      rt.done.delete(record.seq);
+      advanced = record.seq;
+    }
+    if (advanced > rt.cursor) {
+      rt.cursor = advanced;
+      journal.setSubscriptionCursor(id, advanced);
+    }
+  }
+
+  /** Parse record payload according to a subscription's declared source schema(s). */
+  private parseFor(entry: Served, record: StoredRecord): unknown {
+    if (entry.sources === undefined) return record.data;
+    if (!entry.multi) return entry.sources[0]!.type.schema.parse(record.data);
+    const source = entry.sources.find((src) => selectsType({ types: [src.type.name] }, record.type));
+    if (source === undefined) return { type: record.type, data: record.data };
+    return { type: record.type, data: source.type.schema.parse(record.data) };
+  }
+
+  /** Run a reactive handler for one record and advance the cursor once it settles. */
+  private async dispatchHandler(
+    id: HandlerId,
+    entry: Served,
+    rt: SubscriptionRuntime,
+    record: StoredRecord,
+    data: unknown,
+    key: SubscriptionKey | undefined,
+  ): Promise<void> {
+    let keepCursor = false;
+    try {
+      const ctx = this.makeHandlerContext(id, entry.owner, record);
+      await entry.handler(data, ctx, record);
+    } catch (error) {
+      if (this.journal === undefined) {
+        keepCursor = true;
+      } else if (error instanceof LostOwnership) {
+        keepCursor = true;
+        this.fail(`running ${id} on ${record.id}`, error);
+      } else {
+        this.recordHandlerFailure(id, record, error);
+      }
+    } finally {
+      rt.running.delete(record.seq);
+      if (key !== undefined) rt.activeKeys.delete(key);
+      if (!keepCursor && this.journal !== undefined) {
+        rt.done.add(record.seq);
+        try {
+          this.advanceCursor(this.journal, id, rt, entry);
+        } catch (error) {
+          this.fail(`advancing cursor of ${id}`, error);
+        }
+        this.requestPump();
+      }
+    }
+  }
+
+  /** Record a handler failure in the journal and log it without crashing or looping. */
+  private recordHandlerFailure(id: HandlerId, record: StoredRecord, error: unknown): void {
+    const message = errorMessage(error);
+    console.error(`niwa: handler ${id} failed on ${record.id} (seq ${String(record.seq)}): ${message}`);
+    if (this.journal === undefined) return;
+    try {
+      this.append([
+        {
+          id: newRecordId("hf"),
+          stream: streamId(`handler:${id}`),
+          type: CORE_TYPES.handlerFailed,
+          schema: 1,
+          data: { handler: id, record: record.id, seq: record.seq, error: message },
+          actor: { kind: "host" },
+          cause: record.id,
+          root: record.root,
+        },
+      ]);
+    } catch (writeError) {
+      this.fail(`recording failure of ${id}`, writeError);
+    }
+  }
+
+  /** Build the direct reactive `HandlerContext` for one record delivery. */
+  private makeHandlerContext(id: HandlerId, owner: PluginName, record: StoredRecord): HandlerContext {
+    const actor: Caller = { kind: "handler", handler: id };
+    const causal = { cause: record.id, root: record.root };
+    let emitOrdinal = 0;
+    let batchOrdinal = 0;
+
+    const writeHandlerEntries = (
+      entries: readonly { type: RecordType<any>; data: unknown; opts?: EmitOptions }[],
+      batch?: RecordId,
+    ): StoredRecord[] => {
+      const writes: AppendEntry[] = entries.map(({ type, data, opts }) => {
+        const declared = this.declaredType(type.name);
+        if (declared === undefined) throw new UnknownType(type.name);
+        if (declared.providerOnly !== undefined && declared.providerOnly !== owner) {
+          throw new DeniedError(`only "${declared.providerOnly}" may emit "${type.name}"`);
+        }
+        this.permitEmit(actor, type.name);
+        const parsed = declared.schema.safeParse(data);
+        if (!parsed.success) throw new ValidationError(`the data of "${type.name}" is not valid`, parsed.error.issues);
+        const recId = opts?.id === undefined ? newRecordId("he") : recordId(opts.id);
+        return {
+          record: {
+            id: recId,
+            stream: streamId(`handler:${id}`),
+            type: type.name,
+            schema: declared.version,
+            data: parsed.data,
+            actor: declared.providerOnly === undefined ? actor : { ...actor, issuedBy: declared.providerOnly },
+            cause: record.id,
+            root: record.root,
+          },
+          ...(opts?.links === undefined ? {} : { links: opts.links }),
+        };
+      });
+      return this.appendAll(writes, batch);
+    };
+
+    const handlerEmitSync: ActionEmitSync = {
+      emit: (type, data) => {
+        emitOrdinal += 1;
+        return writeHandlerEntries([{ type, data }])[0]!;
+      },
+      emitAll: (entries) => {
+        batchOrdinal += 1;
+        return writeHandlerEntries(entries, recordId(`hb:${id}:${record.id}:${String(batchOrdinal)}`));
+      },
+      snapshot: () => ({ emitOrdinal, batchOrdinal }),
+      restore: (saved) => {
+        const state = saved as { emitOrdinal: number; batchOrdinal: number };
+        emitOrdinal = state.emitOrdinal;
+        batchOrdinal = state.batchOrdinal;
+      },
+    };
+
+    const callDirect = async <I, O, In = I>(
+      target: ActionTarget<I, O, In>,
+      input: NoInfer<In>,
+      opts?: HandlerCallOptions,
+    ): Promise<OutsideCall<O>> => {
+      const caller = opts?.as === undefined ? actor : this.callerOfPrincipal(opts.as);
+      const made: MadeUnder = {
+        operation: opts?.operationId ?? newOperationId(),
+        actor,
+        began: () => {},
+      };
+      return this.outsideCall<I, O, In>(
+        caller,
+        target,
+        input,
+        false,
+        opts?.reason,
+        made,
+        opts?.signal,
+        causal,
+        opts?.as !== undefined,
+      );
+    };
+
+    return {
+      record,
+      handler: id,
+      now: () => timestamp(this.clock.now()),
+      db: this.makeActionDb(handlerEmitSync),
+      emit: async (type, data, opts) => writeHandlerEntries([{ type, data, opts }])[0]!,
+      emitAll: async (entries) => writeHandlerEntries(entries),
+      call: async <I, O, In = I>(target: ActionTarget<I, O, In>, input: NoInfer<In>, opts?: HandlerCallOptions): Promise<O> => {
+        const result = await callDirect(target, input, opts);
+        switch (result.kind) {
+          case "completed":
+            return result.value;
+          case "unknown-action":
+            throw new UnknownAction(result.action);
+          case "denied":
+            throw new DeniedError(result.reason, result.denied);
+          case "invalid-input":
+          case "invalid-output":
+            throw new ValidationError(result.message, result.issues);
+        }
+      },
+      outcome: async <I, O, In = I>(
+        target: ActionTarget<I, O, In>,
+        input: NoInfer<In>,
+        opts?: HandlerCallOptions,
+      ): Promise<Outcome<O>> => {
+        let result: OutsideCall<O>;
+        try {
+          result = await callDirect(target, input, opts);
+        } catch (error) {
+          if (error instanceof CatchableError) throw error;
+          return {
+            status: "failed",
+            error: error instanceof Error ? error.message : String(error),
+            effectPossible: effectPossibleAfter(error),
+          };
+        }
+        switch (result.kind) {
+          case "completed":
+            return { status: "completed", value: result.value };
+          case "denied":
+            return { status: "denied", reason: result.reason };
+          case "unknown-action":
+            return { status: "failed", error: new UnknownAction(result.action).message, effectPossible: false };
+          case "invalid-input":
+            return { status: "failed", error: result.message, effectPossible: false };
+          case "invalid-output":
+            return { status: "failed", error: result.message, effectPossible: true };
+        }
+      },
+    };
+  }
+
+  /** Whether a subscription passes over a record (schema version mismatch, filter mismatch, or own-chain reentry). */
   private passOver(
     journal: Journal,
     id: HandlerId,
     entry: Served,
     record: StoredRecord,
-  ): PassReason | undefined {
-    // A record of another version of the type is not this handler's business: it is passed over and
-    // stays readable, because the journal is the history of what happened.
-    if (entry.schema !== undefined && record.schema !== entry.schema) return "schema";
-    if (!entry.selectors.some((one) => matchesQuery(one, record))) return "filtered";
+  ): boolean {
+    if (entry.sources !== undefined) {
+      const matched = entry.sources.some(
+        (src, idx) =>
+          src.type.version === record.schema &&
+          entry.selectors[idx] !== undefined &&
+          matchesQuery(entry.selectors[idx]!, record),
+      );
+      if (!matched) return true;
+    } else if (!entry.selectors.some((one) => matchesQuery(one, record))) {
+      return true;
+    }
     const chain = this.ownChain(journal, id, record);
     if (chain.length > entry.subscribing.depth) {
-      if (entry.subscribing.depth === 0) return "self";
-      console.error(
-        `niwa: ${id} is not woken by ${record.id}: its own invocations caused it ${String(chain.length)} times, past its depth ${String(entry.subscribing.depth)} (${chain.join(" <- ")})`,
-      );
-      return "reentry";
+      if (entry.subscribing.depth > 0) {
+        console.error(
+          `niwa: ${id} is not woken by ${record.id}: its own handlers caused it ${String(chain.length)} times, past its depth ${String(entry.subscribing.depth)} (${chain.join(" <- ")})`,
+        );
+      }
+      return true;
     }
-    return undefined;
+    return false;
   }
 
-  /**
-   * The records on a record's chain of causes, itself first, that the subscription's own invocations
-   * wrote: what it would be woken by again if it were woken by this one. The writer is the actor: an
-   * invocation writes as its handler, and so does an action it calls, even as another principal. The
-   * cause alone cannot say it: every subscription that admitted a record is woken by the same one.
-   */
+  /** The records on a record's chain of causes written by this subscription's own handler. */
   private ownChain(journal: Journal, id: HandlerId, record: StoredRecord): RecordId[] {
     const own: RecordId[] = [];
     for (let row: StoredRecord | undefined = record; row !== undefined; row = row.cause === null ? undefined : journal.get(row.cause)) {
@@ -3330,42 +3116,16 @@ class Niwa implements Host {
     return own;
   }
 
-  /** The position a subscription has kept in the journal moved to here. */
-  private keep(id: HandlerId, at: Seq): void {
-    if (at > (this.kept.get(id) ?? seq(0))) this.kept.set(id, at);
-  }
-
-  /** Record that a subscription has looked up to a position, and why it admitted nothing on the way. */
-  private writePosition(id: HandlerId, at: Seq, reason: PassReason): void {
-    this.append([
-      {
-        id: newRecordId("pos"),
-        stream: streamId(`subscription:${id}`),
-        type: CORE_TYPES.subscriptionPosition,
-        schema: 1,
-        data: { subscription: id, seq: at, reason },
-        actor: { kind: "host" },
-        cause: null,
-        root: recordId(`subscription:${id}`),
-      },
-    ]);
-    this.keep(id, at);
-  }
-
-  /** Read the positions of the subscriptions, and place the new ones where they start. */
-  private placeSubscriptions(journal: Journal): void {
+  /** Initialize persisted cursors for any newly installed subscriptions. */
+  private placeSubscriptions(journal: SqliteJournalHandle): void {
     this.readSubscribers(journal);
     for (const [id, entry] of this.handlers) {
-      if (!this.positions.has(id)) this.loadPosition(journal, id, entry);
+      this.runtimeOf(journal, id, entry);
     }
   }
 
-  /**
-   * The subscriptions the plugins read from the journal, served as handlers are: each under the name
-   * of its plugin, pinned on the plugin's version so an invocation it admitted runs after a restart.
-   * One that is no longer read admits nothing more; what it admitted finishes.
-   */
-  private readSubscribers(journal: Journal): void {
+  /** Dynamic subscriptions read from plugins via `api.subscribers`. */
+  private readSubscribers(journal: SqliteJournalHandle): void {
     for (const id of this.dynamic) this.handlers.delete(id);
     this.dynamic.clear();
     for (const [name, installed] of this.plugins) {
@@ -3391,7 +3151,6 @@ class Niwa implements Host {
               ...(one.concurrency === undefined ? {} : { concurrency: one.concurrency }),
             });
             selectors = one.queries.map((query) => {
-              // The position of a subscriber is its own (`from`, `until`): a query that carries one says two things.
               if ((query as RecordQuery).from !== undefined) throw new TypeError("a query of a subscriber has no position: the subscriber has its own");
               const { types, filter, stream } = resolveQuery(query);
               return { ...(types === undefined ? {} : { types }), ...(filter === undefined ? {} : { filter }), ...(stream === undefined ? {} : { stream }) };
@@ -3401,263 +3160,40 @@ class Niwa implements Host {
             continue;
           }
           this.handlers.set(id, {
-            // A query that names no type wakes on every type: so does the subscriber.
+            owner: name,
             types: selectors.some((query) => query.types === undefined || query.types.length === 0) ? [] : [...new Set(selectors.flatMap((query) => query.types ?? []))],
             selectors,
-            schema: undefined,
-            version: installed.version,
+            sources: undefined,
+            multi: false,
             handler: one.handler,
             subscribing: { ...subscribing, from: seq(one.from) },
             ...(one.until === undefined ? {} : { until: seq(one.until) }),
           });
           this.dynamic.add(id);
-          this.pinned.set(pinKey(id, installed.version), {
-            handler: one.handler,
-            type: { kind: "record", name: recordTypeName(one.id), version: 1, schema: ANY_DATA },
-          });
         }
       }
     }
     void journal;
   }
 
-  /**
-   * Commit the admission of one record by one handler. When it was admitted before, on another
-   * version, the committed one wins: the invocation runs on the version it was admitted on.
-   */
-  private admit(
-    journal: Journal,
-    handler: HandlerId,
-    version: PluginVersion,
-    record: StoredRecord,
-    keyed: { key: SubscriptionKey; cursor: Seq } | undefined,
-  ): RunSpec | undefined {
-    const invocation = invocationId(handler, record.id);
-    const admitted: NewRecord = {
-      id: recordId(invocation),
-      stream: streamId(`invocation:${invocation}`),
-      type: CORE_TYPES.invocationAdmitted,
-      schema: 1,
-      data: {
-        invocation,
-        handler,
-        record: record.id,
-        recordSeq: record.seq,
-        recordType: record.type,
-        pluginVersion: version,
-        ...(keyed === undefined ? {} : { keyed }),
-      },
-      actor: { kind: "host" },
-      cause: record.id,
-      root: record.root,
+  /** Get or initialize the durable-cursor runtime state of a subscription. */
+  private runtimeOf(journal: SqliteJournalHandle, id: HandlerId, entry: Served): SubscriptionRuntime {
+    const existing = this.subscriptions.get(id);
+    if (existing !== undefined) return existing;
+    let cursor = journal.getSubscriptionCursor(id);
+    if (cursor === undefined) {
+      const { from } = entry.subscribing;
+      cursor = typeof from === "number" ? from : from === "start" ? seq(0) : journal.last();
+      journal.setSubscriptionCursor(id, cursor);
+    }
+    const created: SubscriptionRuntime = {
+      cursor,
+      running: new Map(),
+      done: new Set(),
+      activeKeys: new Set(),
     };
-    let committed: StoredRecord | undefined;
-    try {
-      committed = this.append([admitted])[0];
-    } catch (error) {
-      if (!(error instanceof IntegrityError)) throw error;
-      committed = journal.get(admitted.id);
-    }
-    return committed === undefined ? undefined : this.specOf(journal, committed, record);
-  }
-
-  /**
-   * The position of a subscription, from the journal: the farthest position it committed, through
-   * a position record or an admission. A subscription with neither starts at the beginning,
-   * or where the journal is now, written down once so a restart does not move it.
-   */
-  private loadPosition(journal: Journal, id: HandlerId, entry: Served): Seq {
-    const { types, subscribing: { from, concurrency } } = entry;
-    let position = seq(0);
-    let known = false;
-    const last = PositionData.safeParse(
-      journal.find({ type: CORE_TYPES.subscriptionPosition, field: "subscription", equals: id }).at(-1)?.data,
-    );
-    if (last.success) {
-      position = seq(last.data.seq);
-      known = true;
-    }
-    const rows = journal.find({ type: CORE_TYPES.invocationAdmitted, field: "handler", equals: id });
-    for (const row of rows) {
-      const data = AdmittedWithPosition.safeParse(row.data);
-      if (!data.success) continue;
-      if (!selectsType({ types }, data.data.recordType)) continue;
-      known = true;
-      const cursor = data.data.keyed?.cursor ?? data.data.recordSeq;
-      if (cursor > position) position = seq(cursor);
-    }
-    if (!known && typeof from === "number") position = from;
-    this.positions.set(id, position);
-    this.keep(id, position);
-    // A keyed subscription can encounter a gap before its first admission (a selector can fail).
-    // Keep its starting position even then, so `now` does not skip that gap on restart.
-    if (!known && (typeof concurrency !== "number" || (from === "now" && journal.query({ types }, 1).length > 0))) {
-      if (from === "now") position = journal.last();
-      this.positions.set(id, position);
-      this.writePosition(id, position, "installed");
-    }
-    return position;
-  }
-
-  // --- running ---------------------------------------------------------------
-
-  /** Run an invocation, or run it once more after the current run when it is running. */
-  private schedule(spec: RunSpec, woken = false): void {
-    this.runQueue.schedule(spec, woken, {
-      isDone: (id) => this.invocations.isDone(id),
-      isOpen: () => this.journal !== undefined,
-      run: (nextSpec, nextWoken) => this.execute(nextSpec, nextWoken),
-    });
-  }
-
-  /** One run of an invocation. Never throws: what goes wrong is written down or reported. */
-  private async execute(spec: RunSpec, woken: boolean): Promise<void> {
-    const journal = this.journal;
-    if (journal === undefined) return;
-    if (this.invocations.isDone(spec.invocation)) return;
-    if (this.runQueue.isCancelling(spec.invocation)) {
-      this.append([this.stateRecord(spec, "done", "cancelled")]);
-      return;
-    }
-    this.invocations.unparkById(spec.invocation);
-    try {
-      const pinned = this.pinned.get(pinKey(spec.handlerId, spec.version));
-      if (pinned === undefined) {
-        if (this.runQueue.isCancelling(spec.invocation)) {
-          this.append([this.stateRecord(spec, "done", "cancelled")]);
-          return;
-        }
-        this.append([
-          this.stateRecord(
-            spec,
-            "paused",
-            `plugin version unavailable: version ${spec.version} of ${spec.handlerId} is not kept; move it onto the installed version with ${MOVE_ACTION}, or cancel it`,
-            ["cancel"],
-          ),
-        ]);
-        return;
-      }
-      const before = journal.last();
-      const result = await runInvocation(this.deps(journal), {
-        id: spec.invocation,
-        handlerId: spec.handlerId,
-        record: spec.record,
-        handler: pinned.handler,
-        parse: (data: unknown) => pinned.type.schema.parse(data),
-        woken,
-      });
-      if (this.runQueue.isCancelling(spec.invocation)) {
-        if (result !== "done" && !this.invocations.isDone(spec.invocation)) {
-          this.append([this.stateRecord(spec, "done", "cancelled")]);
-        }
-        return;
-      }
-      if (result === "waiting") {
-        if (this.runQueue.consumeStepsCancelled(spec.invocation)) {
-          this.invocations.unparkById(spec.invocation);
-          this.schedule(spec);
-        } else if (!this.runQueue.willRunAgain(spec.invocation)) {
-          this.parkAfterRun(journal, spec, before);
-        }
-      } else {
-        this.runQueue.consumeStepsCancelled(spec.invocation);
-      }
-    } catch (error) {
-      if (this.journal === undefined) return; // the host is closed: nothing to say it to
-      if (error instanceof LostOwnership) {
-        this.fail(`running ${spec.invocation}`, error);
-        return;
-      }
-      if (this.runQueue.isCancelling(spec.invocation)) {
-        try {
-          if (!this.invocations.isDone(spec.invocation)) {
-            this.append([this.stateRecord(spec, "done", "cancelled")]);
-          }
-        } catch (writeError) {
-          this.fail(`cancelling ${spec.invocation}`, writeError);
-        }
-        return;
-      }
-      // Any other failure of the host is recorded as a pause, so an owner sees it.
-      const reason = `host error: ${error instanceof Error ? error.message : String(error)}`;
-      try {
-        this.append([this.stateRecord(spec, "paused", reason)]);
-      } catch (writeError) {
-        this.fail(`recording the failure of ${spec.invocation}`, writeError);
-      }
-    }
-  }
-
-  /**
-   * Ensure a waiting invocation is parked after `runInvocation` returns `"waiting"`.
-   *
-   * On a quiet wake no `niwa.invocation.state` record is written, so `publish()` did not re-index
-   * its wait slots; parking here restores them. If a matching record arrived while the invocation
-   * ran, wake it immediately instead of parking.
-   */
-  private parkAfterRun(journal: Journal, spec: RunSpec, before: Seq): void {
-    const slots = this.invocations.openSlotsOf(spec.invocation);
-    if (slots.length === 0) return;
-    const arrived = slots.some((slot) =>
-      journal.find({ type: slot.type, after: before }).some((row) => admits(slot.key, row.data)),
-    );
-    if (arrived) {
-      this.invocations.unparkById(spec.invocation);
-      this.schedule(spec, true);
-      return;
-    }
-    this.invocations.park(spec.invocation);
-  }
-
-  private invocationRecord(
-    spec: RunSpec,
-    prefix: string,
-    type: RecordTypeName,
-    data: object,
-    actor: Caller = { kind: "host" },
-  ): NewRecord {
-    return {
-      id: newRecordId(prefix),
-      stream: streamId(`invocation:${spec.invocation}`),
-      type,
-      schema: 1,
-      data,
-      actor,
-      cause: spec.record.id,
-      root: spec.record.root,
-    };
-  }
-
-  private stateRecord(spec: RunSpec, state: string, reason: string, choices?: string[]): NewRecord {
-    return this.invocationRecord(spec, "st", CORE_TYPES.invocationState, {
-      invocation: spec.invocation,
-      state,
-      reason,
-      ...(choices === undefined ? {} : { choices }),
-    });
-  }
-
-  private deps(journal: Journal): RunnerDeps {
-    return {
-      journal,
-      artifacts: this.artifacts,
-      now: () => this.clock.now(),
-      append: (records) => this.append(records),
-      appendAll: (entries, batch) => this.appendAll(entries, batch),
-      resolveAction: (name) => this.resolveActionByName(name),
-      standingOf: (caller) => this.access.standing(caller),
-      emit: async (action, caller, entries, batch, claim) => this.emitAs(action, caller, entries, batch, claim),
-      emitSync: (action, caller, entries, batch, claim) => this.emitAs(action, caller, entries, batch, claim),
-      actionDb: (emit) => this.makeActionDb(emit),
-      admitEmit: (caller, name, data) => {
-        const declared = this.declaredType(name);
-        if (declared === undefined) throw new UnknownType(name);
-        this.permitEmit(caller, name);
-        const parsed = declared.schema.safeParse(data);
-        if (!parsed.success) throw new ValidationError(`the data of "${name}" is not valid`, parsed.error.issues);
-        return { data: parsed.data, version: declared.version };
-      },
-    };
+    this.subscriptions.set(id, created);
+    return created;
   }
 
   /** A failure nobody is waiting for: the journal was taken over, or it is told to the operator. */
@@ -3902,10 +3438,6 @@ class Niwa implements Host {
       for (const record of records) feed.push(record);
     }
     let needPump = false;
-    for (const record of records) {
-      const { releasedSlot } = this.invocations.fold(record, (id) => this.journal?.get(id));
-      if (releasedSlot) needPump = true;
-    }
     for (const listener of this.commitListenersSnapshot()) {
       try {
         listener(records);
@@ -3918,10 +3450,6 @@ class Niwa implements Host {
         // A closed grant is the one core record that plugins react to: they stop what it covered.
         if (record.type === CORE_TYPES.accessClosed) needPump = true;
         continue;
-      }
-      for (const spec of this.invocations.waitersOf(record)) {
-        this.invocations.unparkById(spec.invocation);
-        this.schedule(spec, true);
       }
       needPump = true;
     }
@@ -4121,9 +3649,15 @@ class Niwa implements Host {
     reason?: string,
     made?: MadeUnder,
     signal?: AbortSignal,
+    causal?: { readonly cause: RecordId; readonly root: RecordId },
+    madeAs = false,
   ): Promise<OutsideCall<O>> {
     const name = targetName(target);
-    const found = this.actionOf(name);
+    const found =
+      this.actionOf(name) ??
+      (!atDoor && typeof target === "object" && "run" in target && typeof target.run === "function"
+        ? (target as Action<any, any, any>)
+        : undefined);
     if (found === undefined) {
       // A subject that may not call a name is not told whether it exists.
       const standing = atDoor ? this.access.standing(caller) : undefined;
@@ -4134,12 +3668,17 @@ class Niwa implements Host {
       return { kind: "denied", reason: answer.reason, ...(denied === undefined ? {} : { denied }) };
     }
     // The same point every call passes through: schema, effect, and grant decide.
-    const standing = atDoor ? this.access.standing(caller) : undefined;
+    const heldAs = !atDoor && madeAs ? this.access.standing(caller) : undefined;
+    const standing = atDoor
+      ? this.access.standing(caller)
+      : heldAs !== undefined && (heldAs.kind === "closed" || heldAs.kind === "off")
+        ? heldAs
+        : undefined;
     const decision = await decide({
       action: found,
       input,
       caller,
-      ...(standing === undefined ? {} : { standing, ask: this.askOwner() }),
+      ...(standing === undefined ? {} : { standing, ...(atDoor ? { ask: this.askOwner() } : {}) }),
       ...(reason === undefined ? {} : { reason }),
     });
     if (decision.kind === "invalid") {
@@ -4183,8 +3722,8 @@ class Niwa implements Host {
         const place: Placement = {
           id,
           stream: streamId(`input:${type.name}`),
-          cause: tail?.id ?? null,
-          root: tail?.root ?? id,
+          cause: tail?.id ?? causal?.cause ?? null,
+          root: tail?.root ?? causal?.root ?? id,
         };
         tail = place;
         return { type, data, place };
@@ -4218,42 +3757,15 @@ class Niwa implements Host {
       db: this.makeActionDb(outsideEmitSync),
       operationId: operation,
       caller,
-      // A call the caller can cancel is aborted with it, as a step's call is with the step.
       ...(signal === undefined ? {} : { signal }),
       ...(decision.access?.allowed === true && decision.access.answered !== undefined ? { answered: decision.access.answered } : {}),
-      // A call outside an invocation starts a chain of its own: the first record has no cause
-      // and is its own root, and the later ones of the same call belong to it. Every record
-      // after the first hangs on the one before it, so the trace down from the root reaches
-      // all of them.
       emit: async (type, data) => outsideEmitSync.emit(type, data),
       emitAll: async (entries) => outsideEmitSync.emitAll(entries),
-      // A call outside an invocation has no invocation to suspend, so it cannot wait. The
-      // answer is looked for and its absence is reported: the caller asked for something that
-      // is not there, and that is said rather than waited for.
-      wait: async <T>(type: RecordType<T>, query?: WaitQuery<T>): Promise<Waited<T>> => {
-        const entry = { type, ...(query?.filter === undefined ? {} : { filter: query.filter }) };
-        const found = findWaited(this.requireJournal(), [entry], query?.from ?? seq(0));
-        if (found === undefined) throw new Error(`no record of "${type.name}" has arrived`);
-        return { data: found.data as T, at: found.at };
-      },
-      // A call outside an invocation cannot wait either: the answer is looked for and its
-      // absence is reported. The oldest record of the types that matches is the answer.
-      waitAnyOf: async <Entries extends readonly WaitEntry<any>[]>(
-        entries: Entries,
-        opts?: { readonly from?: Seq },
-      ): Promise<AnyWaited<Entries[number]["type"]>> => {
-        const found = findWaited(this.requireJournal(), entries, opts?.from ?? seq(0));
-        if (found !== undefined) return found as AnyWaited<Entries[number]["type"]>;
-        throw new Error(`no record of ${entries.map((entry) => `"${entry.type.name}"`).join(" or ")} has arrived`);
-      },
-      // A call made inside a call outside an invocation is a call outside an invocation too:
-      // there is no invocation to record it in, so it goes through the same point as any other
-      // call, with the same caller — and it stops with the caller's cancellation, as the call
-      // it was made by does.
       step: this.outsideStep(
         caller,
         signal,
         made === undefined ? undefined : { operation, ...(made.actor === undefined ? {} : { actor: made.actor }) },
+        causal,
       ),
     });
     const checked = found.output.safeParse(output);
@@ -4267,15 +3779,13 @@ class Niwa implements Host {
     return { kind: "completed", value: checked.data };
   }
 
-  /**
-   * The step an action is given outside an invocation.
-   *
-   * There is no invocation to record the call in, so it is a direct call: it goes through the
-   * same point as any other call, with the same caller, and it is not durable — as direct calls
-   * are today. The records it writes hang on the record before it, as the records of any other
-   * call outside an invocation do.
-   */
-  private outsideStep(caller: Caller, signal?: AbortSignal, parent?: { operation: OperationId; actor?: Caller }): ActionStep {
+  /** Direct nested action call available inside an action's `run` body. */
+  private outsideStep(
+    caller: Caller,
+    signal?: AbortSignal,
+    parent?: { operation: OperationId; actor?: Caller },
+    causal?: { readonly cause: RecordId; readonly root: RecordId },
+  ): ActionStep {
     let ordinal = 0;
     const childMade = (): MadeUnder | undefined =>
       parent === undefined
@@ -4288,8 +3798,20 @@ class Niwa implements Host {
     const call = async <I, O, In = I>(
       target: ActionTarget<I, O, In>,
       input: NoInfer<In>,
+      opts?: ActionStepOptions,
     ): Promise<O> => {
-      const result = await this.outsideCall<I, O, In>(caller, target, input, false, undefined, childMade(), signal);
+      const nextCaller = opts?.as === undefined ? caller : this.callerOfPrincipal(opts.as);
+      const result = await this.outsideCall<I, O, In>(
+        nextCaller,
+        target,
+        input,
+        false,
+        undefined,
+        childMade(),
+        signal,
+        causal,
+        opts?.as !== undefined,
+      );
       switch (result.kind) {
         case "completed":
           return result.value;
@@ -4306,17 +3828,24 @@ class Niwa implements Host {
       outcome: async <I, O, In = I>(
         target: ActionTarget<I, O, In>,
         input: NoInfer<In>,
+        opts?: ActionStepOptions,
       ): Promise<Outcome<O>> => {
+        const nextCaller = opts?.as === undefined ? caller : this.callerOfPrincipal(opts.as);
         let result: Awaited<ReturnType<typeof this.outsideCall<I, O, In>>>;
         try {
-          result = await this.outsideCall<I, O, In>(caller, target, input, false, undefined, childMade(), signal);
+          result = await this.outsideCall<I, O, In>(
+            nextCaller,
+            target,
+            input,
+            false,
+            undefined,
+            childMade(),
+            signal,
+            causal,
+            opts?.as !== undefined,
+          );
         } catch (error) {
-          // An error the caller catches belongs to the code that called the action, here as in an
-          // invocation.
           if (error instanceof CatchableError) throw error;
-          // An action that throws is a failed outcome, as it is for a step inside an invocation:
-          // the code asked for the outcome, not for an exception. It may have done something unless it
-          // says it sent nothing.
           return { status: "failed", error: error instanceof Error ? error.message : String(error), effectPossible: effectPossibleAfter(error) };
         }
         switch (result.kind) {
@@ -4330,10 +3859,8 @@ class Niwa implements Host {
               error: new UnknownAction(result.action).message,
               effectPossible: false,
             };
-          // The body never started: nothing can have happened.
           case "invalid-input":
             return { status: "failed", error: result.message, effectPossible: false };
-          // The body ran and its answer was refused: what it did may have happened.
           case "invalid-output":
             return { status: "failed", error: result.message, effectPossible: true };
         }
@@ -4356,7 +3883,7 @@ class Niwa implements Host {
     for (const feed of this.feeds) feed.close();
     this.feeds.clear();
     this.liveBus.close();
-    this.invocations.clearWaits();
+    this.subscriptions.clear();
     // The services stop before the journal closes: a service that is still writing must find the
     // journal open, and a service that writes after the close would fail for no good reason.
     for (const name of [...this.stoppers.keys()]) this.stopServicesOf(name);

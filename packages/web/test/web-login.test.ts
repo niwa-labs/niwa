@@ -11,7 +11,7 @@ import { expect, test } from "bun:test";
 
 import { owner, record } from "@niwa-labs/core";
 import type { StoredRecord } from "@niwa-labs/core";
-import { createNiwa, eventually, tempHome, loginWeb, plugin, watch, webFetch, connectAsOwner, opt, answeredBy, requestAsk, question, requests } from "@niwa-labs/testing";
+import { createNiwa, eventually, tempHome, loginWeb, plugin, watch, webFetch, connectAsOwner, opt, RequestAnswered, requestAsk, question, requests } from "@niwa-labs/testing";
 import { z } from "zod";
 
 import type { WebServer } from "../src/index.ts";
@@ -25,9 +25,15 @@ const Pick = question("web-login.pick", { kind: "choice", title: "Pick one", opt
 function executor() {
   return plugin("web-login-executor", (api) => {
     api.declare(Start, Done);
-    api.on(Start, async (_data, step) => {
-      const { answer } = answeredBy(await step(requestAsk, { to: owner, ...Pick }));
-      await step.emit(Done, { answer: JSON.stringify(answer) });
+    const asked = new Set<string>();
+    api.on(Start, async (_data, ctx) => {
+      const { id } = await ctx.call(requestAsk, { to: owner, ...Pick });
+      asked.add(id);
+    });
+    api.on(RequestAnswered, async (data, ctx) => {
+      if (!asked.has(data.id)) return;
+      asked.delete(data.id);
+      await ctx.emit(Done, { answer: JSON.stringify(data.answer) });
     });
   });
 }

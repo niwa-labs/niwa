@@ -15,7 +15,7 @@
  */
 
 import { action, actionName, actionRef, jsonOf } from "@niwa-labs/core";
-import type { Address, Step, StoredRecord } from "@niwa-labs/core";
+import type { Address, HandlerContext, StoredRecord } from "@niwa-labs/core";
 import { z } from "zod";
 
 import { trigger } from "@niwa-labs/plugin";
@@ -107,7 +107,7 @@ export function taskInternalEndAction(store: TaskStore) {
 export function executorHandler(
   store: TaskStore,
   authorize: PluginApi["authorize"],
-): (message: Message, step: Step, record: StoredRecord) => Promise<void> {
+): (message: Message, ctx: HandlerContext, record: StoredRecord) => Promise<void> {
   const check = action("task.executor.authorize", {
     description: "Checks the task creator's permission before each executor call.",
     input: z.object({ name: z.enum(["session.start", "session.ask"]), input: z.unknown() }),
@@ -119,7 +119,7 @@ export function executorHandler(
       return true;
     },
   });
-  return async (message, step, record) => {
+  return async (message, ctx, record) => {
     if (!forExecutor(message)) return;
     if (message.task === undefined) {
       throw new TaskRefusal("no-task", "the assignment names no task");
@@ -152,24 +152,26 @@ export function executorHandler(
       if (state?.status === "done") return;
       const kept: TaskOutcome = fitsRecord(task, outcome) ? outcome : { status: "failure", reason: "the result is too large to be kept with the task" };
       decide(state, { kind: "finish", task, by: address, outcome: kept });
-      await step(taskInternalEndRef, { task, outcome: kept }, { key: "done" });
+      await ctx.call(taskInternalEndRef, { task, outcome: kept });
     };
 
-    // Each authorization is its own durable step. Replaying a completed
-    // launch never repeats the owner's permission question.
-    const call = async <O>(name: "session.start" | "session.ask", input: unknown, key: string):
+    if (!store.claimExecutor(task, record.id)) {
+      return end({ status: "failure", reason: "the executor was interrupted by a host restart" });
+    }
+
+    const call = async <O>(name: "session.start" | "session.ask", input: unknown):
       Promise<{ ok: true; value: O } | { ok: false; reason: string }> => {
-      const options = initiator === undefined ? { key } : { key, as: initiator };
+      const options = initiator === undefined ? {} : { as: initiator };
       if (initiator !== undefined) {
-        const checked = await step.outcome(check, { name, input }, { key: `${key}:permission`, as: initiator });
+        const checked = await ctx.outcome(check, { name, input }, { as: initiator });
         if (checked.status !== "completed") return { ok: false, reason: checked.status === "failed" ? checked.error : checked.status };
       }
       const target = actionName(name);
-      const outcome = await step.outcome<unknown, O>(target, input, options);
+      const outcome = await ctx.outcome<unknown, O>(target, input, options);
       if (outcome.status === "completed") return { ok: true, value: outcome.value };
       if (outcome.status === "failed") return { ok: false, reason: outcome.error || "it failed" };
       if (outcome.status === "denied") return { ok: false, reason: outcome.reason };
-      return { ok: true, value: await step<unknown, O>(target, input, options) };
+      return { ok: false, reason: outcome.status };
     };
     const started = await call<{ session: string }>("session.start", {
       harness,
@@ -186,14 +188,14 @@ export function executorHandler(
           ...(declared === undefined ? {} : { result: declared }),
         },
       }),
-    }, "start");
+    });
     if (!started.ok) return end({ status: "failure", reason: `the session could not be started: ${started.reason}` });
 
     const answered = await call<{ value: unknown }>("session.ask", {
       session: started.value.session,
       prompt: "Give the result of the task.",
       schema: declared ?? RESULT_SCHEMA,
-    }, "ask");
+    });
     if (!answered.ok) return end({ status: "failure", reason: `the session gave no result: ${answered.reason}` });
 
     await end(outcomeOf(answered.value.value, declared !== undefined));

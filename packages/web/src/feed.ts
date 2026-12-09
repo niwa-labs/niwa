@@ -6,7 +6,7 @@
  * page can link to it and the trace can start from it.
  */
 
-import { QuestionSchema, CORE_TYPES, recordTypeName, seq } from "@niwa-labs/core";
+import { QuestionSchema, recordTypeName, seq } from "@niwa-labs/core";
 import type { Question, RecordId, StoredRecord } from "@niwa-labs/core";
 import type { NiwaApi } from "@niwa-labs/client";
 
@@ -58,21 +58,14 @@ function field(data: unknown, name: string): string | undefined {
  * closes it, and is on the feed only when it is addressed to the owner.
  */
 export function feedOf(records: readonly StoredRecord[]): FeedEntry[] {
-  const latestState = new Map<string, StoredRecord>();
-  const lastAnswer = new Map<string, number>();
   const openedRequests = new Map<string, StoredRecord>();
   const closedRequests = new Set<string>();
   // The ids niwa gave the sessions it started, by their pair `<harness> <native>`.
   const sessions = new Map<string, string>();
 
   for (const record of records) {
-    const invocation = field(record.data, "invocation");
     const request = field(record.data, "request") ?? field(record.data, "id");
-    if (record.type === CORE_TYPES.invocationState && invocation !== undefined) {
-      latestState.set(invocation, record);
-    } else if (record.type === CORE_TYPES.invocationResolved && invocation !== undefined) {
-      lastAnswer.set(invocation, record.seq);
-    } else if (record.type === REQUEST_CREATED && request !== undefined) {
+    if (record.type === REQUEST_CREATED && request !== undefined) {
       openedRequests.set(request, record);
     } else if (REQUEST_CLOSING.includes(record.type) && request !== undefined) {
       closedRequests.add(request);
@@ -84,20 +77,6 @@ export function feedOf(records: readonly StoredRecord[]): FeedEntry[] {
   }
 
   const entries: FeedEntry[] = [];
-  for (const [invocation, record] of latestState) {
-    if (field(record.data, "state") !== "paused") continue;
-    if ((lastAnswer.get(invocation) ?? -1) > record.seq) continue;
-    const key = field(record.data, "key");
-    entries.push({
-      kind: "paused",
-      id: invocation,
-      record: record.id,
-      text: field(record.data, "reason") ?? "the invocation is paused",
-      choices: choicesOf((record.data as { choices?: unknown }).choices),
-      ...(key === undefined ? {} : { key }),
-      at: record.at,
-    });
-  }
   for (const [id, record] of openedRequests) {
     if (closedRequests.has(id)) continue;
     if ((record.data as { to?: { kind?: unknown } } | null)?.to?.kind !== "owner") continue;
@@ -118,18 +97,8 @@ export function feedOf(records: readonly StoredRecord[]): FeedEntry[] {
   return entries.sort((a, b) => a.at - b.at || a.id.localeCompare(b.id));
 }
 
-/** The choices of a paused state, keeping only the ones the core offers. */
-function choicesOf(value: unknown): FeedChoice[] {
-  if (!Array.isArray(value)) return [];
-  return value.filter(
-    (choice): choice is FeedChoice => choice === "retry" || choice === "skip" || choice === "cancel",
-  );
-}
-
 /** The record types that can change the feed: the journal is read for these and no others. */
 const FEED_TYPES = [
-  CORE_TYPES.invocationState,
-  CORE_TYPES.invocationResolved,
   REQUEST_CREATED,
   SESSION_STARTED,
   ...REQUEST_CLOSING,

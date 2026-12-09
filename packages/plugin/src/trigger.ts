@@ -9,7 +9,7 @@
  * offer the subscribing plugin makes so that they are written at all (the schedule of a timer).
  */
 
-import type { PathFilter, RecordType } from "@niwa-labs/core";
+import type { PathFilter, RecordType, RecordTypeName } from "@niwa-labs/core";
 
 import type { OfferKey } from "./plugin-types.ts";
 
@@ -56,6 +56,14 @@ export function trigger<T, V = never>(
 
 /** What `api.on` takes: a record type, or a trigger over one. */
 export type Subscribable<T> = RecordType<T> | Trigger<T>;
+
+/** Event delivered to a multi-type `api.on([TypeA, TypeB], { id }, handler)` subscription. */
+export type SubscribableEvent<S extends Subscribable<any>> =
+  S extends RecordType<infer T>
+    ? { readonly type: RecordTypeName; readonly data: T }
+    : S extends Trigger<infer T>
+      ? { readonly type: RecordTypeName; readonly data: T }
+      : never;
 
 /** Is it a trigger, not a plain record type? */
 export function isTrigger<T>(source: Subscribable<T>): source is Trigger<T> {

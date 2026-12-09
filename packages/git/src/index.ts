@@ -514,7 +514,7 @@ export function git(options: GitOptions = {}): Plugin {
         id: "head-on-turn-end",
         queries: [{ types: ["session.started", "session.ended", "session.turn-ended"] }],
         from: firstServed,
-        handler: async (data, step, stored) => {
+        handler: async (data, ctx, stored) => {
           const payload = data as { session?: unknown; cwd?: unknown };
           const session = payload.session;
           if (typeof session !== "string") return;
@@ -531,7 +531,7 @@ export function git(options: GitOptions = {}): Plugin {
           const at = real(cwd);
           for (const { worktree } of worktrees.live()) {
             if (!within(at, real(worktree.path))) continue;
-            await step(gitHeadObserve, { worktree: worktree.id, session: session as SessionRef }, { key: `observe:${worktree.id}` });
+            await ctx.call(gitHeadObserve, { worktree: worktree.id, session: session as SessionRef });
           }
         },
       };

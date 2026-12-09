@@ -50,22 +50,18 @@ import {
   UnknownId,
   action,
   actionRef,
-  currentInvocation,
   idSchema,
   recordId,
   seq,
-  shortInvocation,
   shortRun,
   stableJson,
   timestamp,
 } from "@niwa-labs/core";
 import type {
   Id,
-  InvocationScope,
   JournalReader,
   RecordId,
   RecordType,
-  Step,
   StoredRecord,
   Timestamp,
 } from "@niwa-labs/core";
@@ -235,82 +231,9 @@ export const timer = {
 };
 
 /**
- * The key of one sleep: the invocation and the sleeping place.
- *
- * It is a function of the two, so the same sleeping place always has the same key, and two
- * sleeping places of one invocation never have the same one.
- */
-function sleepKeyOf(scope: InvocationScope, place: string): SleepKey {
-  return sleepKey(`${scope.invocation}:${place}`);
-}
-
-/**
- * How many sleeps one run of one invocation has asked for.
- *
- * It is the number of the sleeping place: a handler that sleeps twice has two places, and the
- * wake of one is not the answer of the other. The count belongs to the run, so a replay of the
- * handler reaches the same places again.
- */
-const sleepsOf = new WeakMap<InvocationScope, number>();
-
-/** The sleeping places one invocation has used, so a place is never slept at twice. */
-const placesOf = new WeakMap<InvocationScope, Set<string>>();
-
-/**
- * Sleep for `ms` milliseconds, and go on when the time has come.
- *
- * A sleep is a step, like a call: the moment is read through the clock of the host, so the code
- * between the steps is reproducible, and the wait survives a restart. A host that was down while
- * the sleep was running wakes the handler once — at the moment that was asked for, or at once when
- * that moment passed while the host was down.
- *
- * The `key` names the sleeping place. One sleeping place is one sleep: a handler that sleeps
- * twice may give the two sleeps two keys; without one, the sleeps are told apart by their
- * number.
- *
- * @throws when the sleep is asked for outside an invocation: there is nothing to wait with, or
- * when the key was used by an earlier sleep of the same invocation: the wake of a place comes once.
- */
-export async function sleep(step: Step, ms: number, key?: string): Promise<void> {
-  if (!Number.isFinite(ms) || ms < 0) {
-    throw new TypeError(`a sleep must be a non-negative number of milliseconds, got ${String(ms)}`);
-  }
-  const scope = currentInvocation();
-  if (scope === undefined) {
-    throw new Error("a sleep is a step of an invocation: it cannot be made outside one");
-  }
-  const number = (sleepsOf.get(scope) ?? 0) + 1;
-  const waitKey = `timer.sleep-${number}`;
-  const named = key ?? waitKey;
-  const places = placesOf.get(scope) ?? new Set<string>();
-  if (places.has(named)) {
-    throw new Error(`the sleeping place "${named}" was slept at already in this invocation: a place is woken once, so a second sleep needs a key of its own`);
-  }
-  const place = sleepKeyOf(scope, named);
-  places.add(named);
-  placesOf.set(scope, places);
-  sleepsOf.set(scope, number);
-  const at = (await step.now()) + ms;
-  // The wait is begun before the request is written. The wake of a sleep can only be written
-  // after the request is, and a wait looks for the records that came after it began: a wait
-  // that began after the request could miss a wake that was written in between, and the handler
-  // would wait for ever.
-  const waiting = step.wait(TimerSlept, { filter: { key: place }, key: waitKey });
-  // The wait refuses when no wake has come, and the refusal is the suspension of the invocation.
-  // It is caught here, so the request can be written, and it is raised again below.
-  const settled = waiting.then(
-    (value) => ({ refused: false as const, value }),
-    (error: unknown) => ({ refused: true as const, error }),
-  );
-  await step(timerSleepRequest, { at, key: place }, { key: `timer.sleep-emit-${number}` });
-  const outcome = await settled;
-  if (outcome.refused) throw outcome.error;
-}
-
-/**
  * What a handler that sleeps needs the host to have: the timers plugin declares the two records
- * of a sleep. A handler that calls `sleep` names them in `requires`, so a host without the timers
- * refuses to serve instead of failing the handler (or waiting for ever) when a sleep is asked for.
+ * of a sleep. A handler that calls `timer.sleep-request` names them in `requires`, so a host without the timers
+ * refuses to serve instead of failing when a sleep is asked for.
  */
 export const SLEEP_NEEDS: readonly RecordType<any>[] = [
   { ...SleepRequested, provider: "timers" },
@@ -682,7 +605,7 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
             sleeps: pendingSleeps().map(({ at, row }) => {
               // The run that asked is the data of the record the chain began with; a handler that is no run is named by its invocation.
               const asked = (api.journal?.()?.get(row.root)?.data as { run?: unknown } | undefined)?.run;
-              const who = typeof asked === "string" ? shortRun(asked) : row.actor.kind === "handler" ? shortInvocation(String(row.actor.invocation)) : row.actor.kind;
+              const who = typeof asked === "string" ? shortRun(asked) : row.actor.kind === "handler" ? String(row.actor.handler) : row.actor.kind;
               // The request is written by the sleep's step: its id is the step's operation, `<invocation>/<key>/emit/1`.
               const label = String(row.id).replace(/\/emit\/\d+$/, "").split("/").at(-1)?.replace(/~arm$/, "").replace(/^label:/, "") ?? "";
               return `${clockOf(at)}  ${who}  ${label}`;

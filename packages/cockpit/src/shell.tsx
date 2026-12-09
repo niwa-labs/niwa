@@ -6,7 +6,7 @@ import { useEffect, useRef } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { Outlet, useRouterState } from "@tanstack/react-router";
 
-import { PausedPluginVersions, useFaults } from "./faults.tsx";
+import { useFaults } from "./faults.tsx";
 import { useStatus } from "./status.tsx";
 
 const LINK = "flex items-center gap-2 rounded-md px-2 py-1.5 text-sm hover:bg-accent";
@@ -75,7 +75,6 @@ export function Shell() {
       </header>
       <div className="desk-body">
         <Faults faults={faults} />
-        <PausedPluginVersions />
         <main>
           <Outlet />
         </main>

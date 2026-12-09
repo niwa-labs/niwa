@@ -21,7 +21,7 @@ import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 import { RecordRefused, UnknownId, action, actionName, actionRef, agent as agentAddress, addressText, isOwnerGrant, owner as ownerAddress, providerWrote } from "@niwa-labs/core";
-import type { ActionContext, Address, Caller, Step, StoredRecord } from "@niwa-labs/core";
+import type { ActionContext, Address, Caller, HandlerContext, StoredRecord } from "@niwa-labs/core";
 import { z } from "zod";
 import { AGENT, BUILTIN_WORKFLOW, bindingOf, plugin, trigger } from "@niwa-labs/plugin";
 import type { AgentOffer, CallerBinding, MessagesOptions, Plugin, PluginApi } from "@niwa-labs/plugin";
@@ -379,11 +379,11 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
     // A message to an agent's address waits in its inbox as a turn, with its sender as the author. The
     // outcome and the updates of a task are facts about the task.
     for (const source of [SentToAgent, ReceivedForAgent]) {
-      api.on(source, { concurrency: Number.POSITIVE_INFINITY }, async (message, step, record) => {
+      api.on(source, { concurrency: Number.POSITIVE_INFINITY }, async (message, ctx, record) => {
         if (!providerWrote(record, "messages")) return;
         if (message.to.kind !== "agent" || !defined().has(message.to.id)) return;
         const task = message.task !== undefined && ["update", "result", "failure"].includes(message.body.type) ? message.task : undefined;
-        await step(agentInternalTurnQueue, {
+        await ctx.call(agentInternalTurnQueue, {
           agent: message.to.id,
           turn: message.id,
           kind: task === undefined ? "message" : "fact",
@@ -398,13 +398,13 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
     }
 
     // A pause or the end of a session attached to an agent makes a digest due; any other session's is no business of the agents.
-    const due = async (id: { harness: string; native: string }, ended: boolean, step: Step, record: StoredRecord): Promise<void> => {
+    const due = async (id: { harness: string; native: string }, ended: boolean, ctx: HandlerContext, record: StoredRecord): Promise<void> => {
       const session = `${id.harness} ${id.native}`;
       const attached = store.attachmentAt(session, record.seq);
-      if (attached !== undefined) await step.emit(AgentDigestDue, { agent: attached.agent, session, ended, attachment: attached.id });
+      if (attached !== undefined) await ctx.emit(AgentDigestDue, { agent: attached.agent, session, ended, attachment: attached.id });
     };
-    api.on(HistorySessionPaused, { id: "digest-on-pause", concurrency: Number.POSITIVE_INFINITY }, (data, step, record) => due(data.session, false, step, record));
-    api.on(HistorySessionEnded, { id: "digest-on-end", concurrency: Number.POSITIVE_INFINITY }, (data, step, record) => due(data.session, true, step, record));
+    api.on(HistorySessionPaused, { id: "digest-on-pause", concurrency: Number.POSITIVE_INFINITY }, (data, ctx, record) => due(data.session, false, ctx, record));
+    api.on(HistorySessionEnded, { id: "digest-on-end", concurrency: Number.POSITIVE_INFINITY }, (data, ctx, record) => due(data.session, true, ctx, record));
 
     /**
      * The turns reach the main session one at a time, in the order they were queued. The ladder: the
@@ -412,9 +412,9 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
      * be resumed is followed by a new one, seeded from it. A turn that cannot be delivered is written as
      * failed, saying whether it may have gone; it never holds up the turns after it.
      */
-    const deliver = async (turn: ReturnType<typeof AgentTurnQueued.schema.parse>, step: Step) => {
+    const deliver = async (turn: ReturnType<typeof AgentTurnQueued.schema.parse>, ctx: HandlerContext) => {
       const found = defined().get(turn.agent);
-      const failed = (status: "unsent" | "possibly-sent", reason: string) => step(agentInternalTurnFail, { agent: turn.agent, turn: turn.turn, status, reason }, { key: "failed" });
+      const failed = (status: "unsent" | "possibly-sent", reason: string) => ctx.call(agentInternalTurnFail, { agent: turn.agent, turn: turn.turn, status, reason });
       if (found === undefined) return void (await failed("unsent", `there is no agent "${turn.agent}"`));
       const { definition } = found;
       if (turn.replyTo !== undefined && !definition.hands.includes(agentReply.name)) {
@@ -424,11 +424,11 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
       const startedForTurn = store.sessionForFirstTurn(turn.agent, turn.turn);
       const finishStart = async (session: string, receipt?: DeliveryReceipt) => {
         if (receipt !== undefined) {
-          await step(agentInternalTurnDeliver, { agent: turn.agent, turn: turn.turn, session, receipt }, { key: "delivered" });
+          await ctx.call(agentInternalTurnDeliver, { agent: turn.agent, turn: turn.turn, session, receipt });
           return;
         }
-        const sent = await step.outcome(sessionSend, { session, message: text, operation: turn.turn }, { key: "send-first" });
-        if (sent.status === "completed") await step(agentInternalTurnDeliver, { agent: turn.agent, turn: turn.turn, session, receipt: sent.value.receipt }, { key: "delivered" });
+        const sent = await ctx.outcome(sessionSend, { session, message: text, operation: turn.turn });
+        if (sent.status === "completed") await ctx.call(agentInternalTurnDeliver, { agent: turn.agent, turn: turn.turn, session, receipt: sent.value.receipt });
         else await failed(sent.status === "failed" && !sent.effectPossible ? "unsent" : "possibly-sent", sent.status === "failed" ? sent.error : sent.status);
       };
       if (startedForTurn !== undefined) return finishStart(startedForTurn.session, startedForTurn.firstTurn?.receipt);
@@ -446,18 +446,16 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
       if (route === undefined) {
         const session = mainOf(turn.agent)?.session;
         route = { agent: turn.agent, turn: turn.turn, ...(session === undefined ? {} : { session }), held: session !== undefined && store.heldNow(session, servedAt) };
-        await step(agentInternalTurnRoute, route, { key: "route" });
+        await ctx.call(agentInternalTurnRoute, route);
       }
       const main = route.session === undefined ? undefined : { session: route.session };
 
-      // The steps are keyed by what they do: a replay that finds the session otherwise than the first run
-      // did takes the same steps again by their names, and a send made once is answered from its record.
       if (main !== undefined) {
         /** Send into the main session; true when the turn is settled, false when it surely did not go. */
-        const sendInto = async (key: string): Promise<boolean> => {
-          const sent = await step.outcome(sessionSend, { session: main.session, message: text, operation: turn.turn }, { key });
+        const sendInto = async (): Promise<boolean> => {
+          const sent = await ctx.outcome(sessionSend, { session: main.session, message: text, operation: turn.turn });
           if (sent.status === "completed") {
-            await step(agentInternalTurnDeliver, { agent: turn.agent, turn: turn.turn, session: main.session, receipt: sent.value.receipt }, { key: "delivered" });
+            await ctx.call(agentInternalTurnDeliver, { agent: turn.agent, turn: turn.turn, session: main.session, receipt: sent.value.receipt });
             return true;
           }
           // A send that failed saying nothing went is tried again; any other failure may have delivered the turn.
@@ -467,10 +465,10 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         };
         // A session the host holds takes the turn; one whose process turns out gone, or a host before this one
         // held, is resumed first.
-        if (route.held && (await sendInto("send"))) return;
-        const resumed = await step.outcome(sessionResume, { session: main.session }, { key: "resume" });
+        if (route.held && (await sendInto())) return;
+        const resumed = await ctx.outcome(sessionResume, { session: main.session });
         if (resumed.status === "completed") {
-          if (!(await sendInto("send-resumed"))) await failed("unsent", "the resumed session did not take the turn");
+          if (!(await sendInto())) await failed("unsent", "the resumed session did not take the turn");
           return;
         }
       }
@@ -482,8 +480,8 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
       if (harness === undefined) return void (await failed("unsent", `the role "${definition.role ?? ""}" of agent "${turn.agent}" names no harness`));
       const model = definition.model ?? roleTarget?.model;
       const effort = definition.effort ?? roleTarget?.effort;
-      const seed = main === undefined ? undefined : await seedOf(step, main.session);
-      const offeredSections = await sectionsOf(step, turn.agent);
+      const seed = main === undefined ? undefined : await seedOf(ctx, main.session);
+      const offeredSections = await sectionsOf(ctx, turn.agent);
       const prompt = {
         sections: [
           ...(definition.character === undefined ? [] : [{ id: "character", tier: "constant" as const, text: definition.character }]),
@@ -493,7 +491,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
           { id: "turn", tier: "volatile" as const, text },
         ],
       };
-      const started = await step.outcome(
+      const started = await ctx.outcome(
         sessionStart,
         {
           harness,
@@ -505,13 +503,12 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
           ...(definition.project === undefined ? {} : { cwd: definition.project.cwd }),
           operation: `agent ${turn.agent} ${turn.turn}`,
         },
-        { key: "start" },
       );
       if (started.status !== "completed") {
         return void (await failed(started.status === "failed" && !started.effectPossible ? "unsent" : "possibly-sent", started.status === "failed" ? started.error : started.status));
       }
-      await step.outcome(sessionBelong, { session: started.value.ref, to: agentAddress(turn.agent), source: "explicit" }, { key: "belong" });
-      await step(
+      await ctx.outcome(sessionBelong, { session: started.value.ref, to: agentAddress(turn.agent), source: "explicit" });
+      await ctx.call(
         agentInternalSessionStart,
         {
           agent: turn.agent,
@@ -523,7 +520,6 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
           parts: partVersions(definition),
           origin: main === undefined || seed === undefined ? { kind: "first" } : { kind: "seeded", from: main.session, seed: seed.kind },
         },
-        { key: "session" },
       );
       await finishStart(started.value.ref, started.value.receipt);
     };
@@ -545,7 +541,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
             ],
           },
         ],
-        handler: async (data, _step, record) => {
+        handler: async (data, _ctx, record) => {
           switch (record.type) {
             case SessionMarked.name: {
               const d = data as { session?: unknown; mark?: unknown };
@@ -584,11 +580,11 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         id: `mailbox:${name}`,
         from: 0,
         queries: [{ types: [AgentTurnQueued.name], filter: { agent: name } }],
-        handler: async (data: unknown, step: Step, record: StoredRecord) => {
+        handler: async (data: unknown, ctx: HandlerContext, record: StoredRecord) => {
           if (!providerWrote(record, "agents")) return;
           const turn = AgentTurnQueued.schema.parse(data);
           if (!store.isWaiting(name, turn.turn)) return;
-          const delivered = deliver(turn, step);
+          const delivered = deliver(turn, ctx);
           delivering.set(turn.turn, delivered);
           try {
             await delivered;
@@ -599,18 +595,13 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
       })),
     ]);
 
-    /**
-     * The sections plugins offer for the prompt of a new session of an agent, as their actions write them now: each a
-     * step of its own, so a turn handled again reads what the first start was given. A section that fails, or says
-     * nothing, is left out: the session starts without it rather than not at all.
-     */
-    const sectionsOf = async (step: Step, name: string): Promise<Array<{ id: string; tier: "stable"; text: string }>> => {
+    const sectionsOf = async (ctx: HandlerContext, name: string): Promise<Array<{ id: string; tier: "stable"; text: string }>> => {
       const sections: Array<{ id: string; tier: "stable"; text: string }> = [];
       for (const { plugin: by, value } of api.offers(AGENT_PROMPT_SECTION)) {
         if (value.agent !== undefined && value.agent !== name) continue;
         const id = `${String(by)}:${value.id}`;
         if (sections.some((one) => one.id === id)) continue;
-        const written = await step.outcome<unknown, unknown>(actionName(value.action), { agent: name }, { key: `section:${id}` });
+        const written = await ctx.outcome<unknown, unknown>(actionName(value.action), { agent: name });
         const parsed = written.status === "completed" ? PromptSectionOutput.safeParse(written.value) : undefined;
         if (parsed?.success === true && parsed.data.text.trim() !== "") sections.push({ id, tier: "stable", text: parsed.data.text.trim() });
       }
@@ -625,16 +616,11 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         `A task you make (task.create) reports back to you when its askedBy and reportTo are agent:${name}: its outcome then comes to you as a fact.`,
       ].join(" ");
 
-    /**
-     * The seed of a session that follows another: the harness's own compaction summary when it made one,
-     * else a brief read from the transcript. It always points back to the old session, which is read
-     * through niwa's actions for what the seed does not carry.
-     */
-    const seedOf = async (step: Step, old: string): Promise<{ kind: "compaction" | "transcript"; text: string }> => {
+    const seedOf = async (ctx: HandlerContext, old: string): Promise<{ kind: "compaction" | "transcript"; text: string }> => {
       const pointer = `Your previous session was ${old}. What this summary leaves out, read there with session.read or session.search.`;
       const compaction = store.compactionSummary(old);
       if (compaction !== undefined) return { kind: "compaction", text: `${compaction}\n\n${pointer}` };
-      const read = await step.outcome(sessionRead, { session: old, mode: "brief" }, { key: "seed" });
+      const read = await ctx.outcome(sessionRead, { session: old, mode: "brief" });
       const brief = read.status === "completed" && read.value.digest?.view.mode === "brief" ? read.value.digest.view.brief : undefined;
       if (brief === undefined) return { kind: "transcript", text: pointer };
       const lines = [
@@ -821,12 +807,11 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         run: async (input, ctx) => {
           require(input.agent);
           // Sent by the messages module, so the sender is the address the caller speaks as, never one it names.
-          const principal = ctx.invocation !== undefined && ctx.caller.kind === "client" ? ctx.caller.principal : undefined;
           const sent = await ctx.step(messageSendRef, {
             to: agentAddress(input.agent),
             ...(input.replyTo === undefined ? {} : { replyTo: input.replyTo }),
             body: { type: "update", text: input.text },
-          }, principal === undefined ? {} : { as: principal });
+          });
           return { message: sent.id };
         },
       }),

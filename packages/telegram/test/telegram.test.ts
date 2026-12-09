@@ -81,12 +81,18 @@ const Continued = record("test.continued", z.object({ answer: z.string() }));
 function asker(): ReturnType<typeof plugin> {
   return plugin("test-asker", (api) => {
     api.declare(Start, Continued);
+    const askedIds = new Set<string>();
     // Each question is asked on its own: one that waits does not hold up the next.
-    api.on(Start, { concurrency: Number.POSITIVE_INFINITY }, async (data, step) => {
+    api.on(Start, { concurrency: Number.POSITIVE_INFINITY }, async (data, ctx) => {
       const base = data.kind === undefined ? Choice : Others[data.kind];
       const asked = data.detail === undefined ? base : { ...base, input: { ...base.input, detail: data.detail } };
-      const { answer } = answeredBy(await step(requestAsk, { to: data.to, ...asked }));
-      await step.emit(Continued, { answer: JSON.stringify(answer) });
+      const { id } = await ctx.call(requestAsk, { to: data.to, ...asked });
+      askedIds.add(id);
+    });
+    api.on(RequestAnswered, async (data, ctx) => {
+      if (!askedIds.has(data.id)) return;
+      askedIds.delete(data.id);
+      await ctx.emit(Continued, { answer: JSON.stringify(data.answer) });
     });
   });
 }

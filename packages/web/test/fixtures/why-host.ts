@@ -21,8 +21,8 @@ export function makePlugin() {
   return plugin("why", (api) => {
     api.declare(Start);
     api.declare(Done);
-    api.on(Start, async (data, step) => {
-      await step.emit(Done, { text: `done: ${data.text}` });
+    api.on(Start, async (data, ctx) => {
+      await ctx.emit(Done, { text: `done: ${data.text}` });
     });
   });
 }

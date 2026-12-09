@@ -6,7 +6,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { and, asc, eq, inArray, lt } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, lt } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 import {
@@ -329,6 +329,18 @@ export class TaskStore {
       .update(tasksTable)
       .set({ status: "done", outcomeJson: JSON.stringify(outcome) })
       .where(and(eq(tasksTable.id, task), eq(tasksTable.status, "open")))
+      .returning({ id: tasksTable.id })
+      .all();
+    return updated.length > 0;
+  }
+
+  /** Atomically claim single-shot executor ownership for an open task; returns false if already claimed. */
+  claimExecutor(task: TaskId, assignmentRecordId: RecordId): boolean {
+    if (!this.db.open) return false;
+    const updated = this.db.client
+      .update(tasksTable)
+      .set({ assignmentRecordId })
+      .where(and(eq(tasksTable.id, task), eq(tasksTable.status, "open"), isNull(tasksTable.assignmentRecordId)))
       .returning({ id: tasksTable.id })
       .all();
     return updated.length > 0;

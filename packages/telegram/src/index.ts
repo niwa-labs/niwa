@@ -36,12 +36,10 @@ import { z } from "zod";
 import {
   REQUEST_ANSWER,
   RequestAnswered,
-  RequestCancelled,
   RequestCancelledRecord,
   RequestCreated,
   RequestExpiredRecord,
   RequestId,
-  answeredBy,
   question,
   operatorAnswered,
   requestAsk,
@@ -683,15 +681,15 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
     api.declare(Received, Ignored, Posted, Pressed, TelegramReplyDelivery);
     if (opts.agent !== undefined) {
       api.needs({ actions: [agentTell], types: [AgentTurnQueued, AgentTurnFailed, AgentTurnReplied] });
-      api.on(AgentTurnFailed, { id: "inbox-failure", from: "start" }, async (failed, step, record) => {
+      api.on(AgentTurnFailed, { id: "inbox-failure", from: "start" }, async (failed, ctx, record) => {
         if (!providerWrote(record, "agents") || failed.agent !== opts.agent) return;
         const row = api.journal?.()?.find({ type: AgentTurnQueued.name, field: "turn", equals: failed.turn }).find((row) => providerWrote(row, "agents"));
         const route = AgentTurnQueued.schema.safeParse(row?.data).data?.replyTo;
         if (route?.channel !== "telegram" || route.bot !== service.botId || route.chat !== opts.owner) return;
         const status = failed.status === "unsent" ? "The agent did not receive this message" : "Delivery to the agent is uncertain";
-        await step.outcome(send, { text: fit(`${status}: ${failed.reason}`), replyTo: messageSchema.parse(route.message) });
+        await ctx.outcome(send, { text: fit(`${status}: ${failed.reason}`), replyTo: messageSchema.parse(route.message) });
       });
-      api.on(AgentTurnReplied, { id: "reply", from: "start", concurrency: Number.POSITIVE_INFINITY }, async (reply, step, record) => {
+      api.on(AgentTurnReplied, { id: "reply", from: "start", concurrency: Number.POSITIVE_INFINITY }, async (reply, ctx, record) => {
         if (!providerWrote(record, "agents")) return;
         const route = reply.replyTo;
         if (reply.agent !== opts.agent || route.channel !== "telegram" || route.bot !== service.botId || route.chat !== opts.owner) return;
@@ -699,14 +697,14 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
         const destination = { turn: reply.turn, bot: route.bot, chat: opts.owner, replyTo };
         let sentParts = 0;
         for (const text of telegramParts(reply.text)) {
-          const outcome = await step.outcome(send, { text, replyTo }, { key: `part-${sentParts}` });
+          const outcome = await ctx.outcome(send, { text, replyTo });
           if (outcome.status !== "completed") {
-            await step.emit(TelegramReplyDelivery, { ...destination, sentParts, status: mayHaveArrived(outcome) ? "possibly-sent" : "unsent", reason: reasonOf(outcome) });
+            await ctx.emit(TelegramReplyDelivery, { ...destination, sentParts, status: mayHaveArrived(outcome) ? "possibly-sent" : "unsent", reason: reasonOf(outcome) });
             return;
           }
           sentParts++;
         }
-        await step.emit(TelegramReplyDelivery, { ...destination, sentParts, status: "sent" });
+        await ctx.emit(TelegramReplyDelivery, { ...destination, sentParts, status: "sent" });
       });
     }
     api.action(send);
@@ -715,69 +713,98 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
     // Without a hook nothing is delivered, so no action says that something was.
     if (toAgent !== undefined) api.action(deliver);
 
-    // The poll loop only records. Delivery is a step of this handler, so it never holds up the
-    // messages after it. A delivery that failed, or was cut off by a restart, is never resent by
-    // itself: the owner is asked, and only his "retry" delivers again.
-    // A message the agent cannot take waits for the owner's word: the messages after it do not.
-    api.on(Received, { id: "agent", concurrency: Number.POSITIVE_INFINITY }, async (data, step, record) => {
+    const askUndelivered = async (
+      ctx: Parameters<Parameters<typeof api.on>[2]>[1],
+      item: { readonly bot: string; readonly chat: ChatId; readonly message: MessageId; readonly text: string },
+      uncertain: boolean,
+    ): Promise<void> => {
+      const asked = await ctx.outcome(requestAsk, {
+        to: { kind: "owner" },
+        answerPolicy: "owner-only",
+        ...undelivered(item.text, uncertain),
+      });
+      if (asked.status !== "completed") return;
+      api.db.transaction((tx) => {
+        store.savePendingDelivery(tx.client, {
+          requestId: asked.value.id,
+          bot: item.bot,
+          chat: item.chat,
+          message: item.message,
+          text: item.text,
+        });
+      });
+    };
+
+    const attemptDelivery = async (
+      ctx: Parameters<Parameters<typeof api.on>[2]>[1],
+      item: { readonly bot: string; readonly chat: ChatId; readonly message: MessageId; readonly text: string },
+    ): Promise<void> => {
+      const agent = opts.agent;
+      if (agent === undefined && toAgent === undefined) return;
+      const outcome = agent === undefined
+        ? await ctx.outcome(deliver, { text: item.text })
+        : await ctx.outcome(agentTell, {
+            agent,
+            text: item.text,
+            replyTo: { channel: "telegram", bot: item.bot, chat: item.chat, message: item.message },
+          });
+      if (outcome.status === "completed") return;
+      await askUndelivered(ctx, item, mayHaveArrived(outcome));
+    };
+
+    // The poll loop only records. Delivery runs reactively; failures ask the owner non-blockingly.
+    api.on(Received, { id: "agent", concurrency: Number.POSITIVE_INFINITY }, async (data, ctx, record) => {
       if (!fromPoller(record) || data.bot !== service.botId || data.chat !== opts.owner || data.text.trim() === "") return;
-      // A reply to the message that shows a request answers it: it is the owner's answer, not a
-      // word to the agent.
       const shown =
         data.reply === undefined ? undefined : await postedFor(store, { bot: data.bot, chat: data.chat, message: data.reply }, 0);
       if (shown !== undefined) {
         const read = answerFromReply(shown, data.text);
-        if ("problem" in read) return void (await step.outcome(send, { text: fit(read.problem) }));
-        const outcome = await step.outcome(REQUEST_ANSWER, { id: shown.request, answer: read.answer });
-        if (outcome.status === "completed") return void (await step.outcome(send, { text: `Answered: ${shown.question}` }));
+        if ("problem" in read) return void (await ctx.outcome(send, { text: fit(read.problem) }));
+        const outcome = await ctx.outcome(REQUEST_ANSWER, { id: shown.request, answer: read.answer });
+        if (outcome.status === "completed") return void (await ctx.outcome(send, { text: `Answered: ${shown.question}` }));
         const reason = reasonOf(outcome);
         console.error(`niwa: telegram: the request "${shown.request}" was not answered: ${reason}`);
-        return void (await step.outcome(send, { text: fit(`Your answer was not accepted: ${reason}`) }));
+        return void (await ctx.outcome(send, { text: fit(`Your answer was not accepted: ${reason}`) }));
       }
-      const agent = opts.agent;
-      if (agent === undefined && toAgent === undefined) return;
-      for (;;) {
-        const outcome = agent === undefined
-          ? await step.outcome(deliver, { text: data.text })
-          : await step.outcome(agentTell, {
-              agent, text: data.text, replyTo: { channel: "telegram", bot: data.bot, chat: data.chat, message: data.message },
-            });
-        if (outcome.status === "completed") return;
-        let answer: Answer;
-        try {
-          ({ answer } = answeredBy(
-            await step(requestAsk, { to: { kind: "owner" }, answerPolicy: "owner-only", ...undelivered(data.text, mayHaveArrived(outcome)) }),
-          ));
-        } catch (error) {
-          if (error instanceof RequestCancelled) return;
-          throw error;
+      const item = { bot: data.bot, chat: data.chat, message: data.message, text: data.text };
+      if (!store.claimDeliveryAttempt(record.id)) {
+        if (opts.agent !== undefined || toAgent !== undefined) {
+          await askUndelivered(ctx, item, true);
         }
-        if (!("ids" in answer) || answer.ids[0] !== RETRY) return;
+        return;
       }
+      await attemptDelivery(ctx, item);
     });
+
+    api.on(
+      [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord],
+      { id: "agent-retry", concurrency: Number.POSITIVE_INFINITY },
+      async (event, ctx) => {
+        const pending = store.takePendingDelivery(event.data.id);
+        if (pending === undefined) return;
+        if (event.type !== RequestAnswered.name) return;
+        const answered = event.data as z.output<typeof RequestAnswered.schema>;
+        if (!("ids" in answered.answer) || answered.answer.ids[0] !== RETRY) return;
+        await attemptDelivery(ctx, pending);
+      },
+    );
     api.service((ctx) => service.start(ctx, api.db, store));
 
     // A request addressed to the owner is shown to him: a message with the choices as buttons.
-    // Each request is posted on its own: a post that fails is reported and leaves the requests
-    // after it alone. A new subscription reads from the start, so a request that was open before
-    // this surface was installed is posted too; one that is ended or already shown is passed over.
-    api.on(RequestCreated, { id: "request", from: "start" }, async (data: Created, step, record) => {
+    api.on(RequestCreated, { id: "request", from: "start" }, async (data: Created, ctx, record) => {
       if (!providerWrote(record, "requests") || data.to.kind !== "owner") return;
       if (ended(api, data.id) || store.postedTo(data.id, service.botId, opts.owner)) return;
-      const outcome = await step.outcome(postRequest, { request: data.id });
+      const outcome = await ctx.outcome(postRequest, { request: data.id });
       if (outcome.status === "completed") return;
       console.error(`niwa: telegram: the request "${data.id}" was not posted: ${reasonOf(outcome)}`);
     });
 
-    // A press of a button is the owner's answer: the request is answered, and the one who asked
-    // goes on. The press says at once what became of it: a toast on the button, and a message
-    // when the answer was not taken, so a refusal is never mistaken for an answer. A press on a
-    // request that is not open any more is refused, and nothing waits for a decision.
-    api.on(Pressed, { id: "press", concurrency: Number.POSITIVE_INFINITY }, async (data, step, record) => {
+    // A press of a button is the owner's answer: the request is answered, and the one who asked goes on.
+    api.on(Pressed, { id: "press", concurrency: Number.POSITIVE_INFINITY }, async (data, ctx, record) => {
       if (!fromPoller(record) || data.bot !== service.botId || data.chat !== opts.owner) return;
       const told = async (toast: string, notice?: string): Promise<void> => {
-        await step.outcome(acknowledge, { query: data.query, text: toast });
-        if (notice !== undefined) await step.outcome(send, { text: fit(notice) });
+        await ctx.outcome(acknowledge, { query: data.query, text: toast });
+        if (notice !== undefined) await ctx.outcome(send, { text: fit(notice) });
       };
       const parsed = parseCallback(data.data);
       if (parsed === undefined) return void (await told("Unknown button"));
@@ -786,14 +813,14 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
       if (posted === undefined || answer === undefined) {
         return void (await told("Not accepted", "That button does not belong to a request that is open here."));
       }
-      const outcome = await step.outcome(REQUEST_ANSWER, { id: posted.request, answer: { ids: [OptionIdSchema.parse(answer)] } });
+      const outcome = await ctx.outcome(REQUEST_ANSWER, { id: posted.request, answer: { ids: [OptionIdSchema.parse(answer)] } });
       if (outcome.status === "completed") return void (await told("Answer sent"));
       const reason = reasonOf(outcome);
       console.error(`niwa: telegram: the request "${posted.request}" was not answered: ${reason}`);
       await told("Not accepted", `Your answer was not accepted: ${reason}`);
     });
   });
-  const ownerHandlers = new Set([`${PLUGIN_NAME}/agent`, `${PLUGIN_NAME}/press`]);
+  const ownerHandlers = new Set([`${PLUGIN_NAME}/agent`, `${PLUGIN_NAME}/agent-retry`, `${PLUGIN_NAME}/press`]);
   const bind = (fallback: CallerBinding = bindingOf()): CallerBinding => {
     return (caller: Caller) => {
       if (caller.kind === "handler" && ownerHandlers.has(caller.handler)) {

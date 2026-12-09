@@ -171,9 +171,7 @@ test("a message to a session is delivered as text, and the receipt is recorded o
     expect(control.entered).toBe(1);
 
     // Only the message to the session woke the delivery handler.
-    const admitted = await recordsOf(niwa, CORE_TYPES.invocationAdmitted);
-    expect(admitted.length).toBe(1);
-    expect((admitted[0]?.data as { handler: string }).handler).toBe("messages/message.sent:session");
+    expect(await recordsOf(niwa, MessageDelivered.name)).toHaveLength(1);
   } finally {
     await niwa.close();
     await home.cleanup();
@@ -219,17 +217,14 @@ test("a host that is closed while the send is in flight does not send the messag
     await first.close();
   }
 
-  // The second host replays the unfinished invocation. The call was cut off and cannot be
-  // made again, so the session is not sent the message twice.
+  // The second host sees the delivery was cut off before its outcome was known and refuses
+  // to send the message a second time.
   const second = await serve(control, home.path);
   try {
     await eventually(
-      async () =>
-        (await recordsOf(second, CORE_TYPES.invocationState)).some(
-          (record) => (record.data as { state?: string }).state === "paused",
-        ),
+      async () => (await recordsOf(second, CORE_TYPES.handlerFailed)).length === 1,
       5_000,
-      "the replay of the cut-off call should pause the invocation",
+      "the cut-off send should fail without resending",
     );
     expect(control.entered).toBe(1);
     expect(control.sent.length).toBe(1);
@@ -239,32 +234,37 @@ test("a host that is closed while the send is in flight does not send the messag
   }
 });
 
-test("a delivery that was cut off is not made again when its paused step is retried", async () => {
+test("a delivery that was cut off is not made again when retried directly", async () => {
   const home = await tempHome();
   const control = new FakeControl();
   control.block = true;
   const first = await serve(control, home.path);
 
+  let messageId = "";
   try {
-    await first.call(messageSend(), toSession());
+    const sent = await first.call(messageSend(), toSession());
+    messageId = sent.id;
     await eventually(() => control.entered === 1, 5_000, "the send should be begun");
   } finally {
     await first.close();
   }
 
-  // The replay pauses the cut-off step; the owner decides to try it again.
+  // The second host refuses to send the same message id again after the cut-off.
   const second = await serve(control, home.path);
   try {
-    const paused = async (): Promise<StoredRecord[]> =>
-      (await recordsOf(second, CORE_TYPES.invocationState)).filter((record) => (record.data as { state?: string }).state === "paused");
-    await eventually(async () => (await paused()).length === 1, 5_000, "the replay should pause the invocation");
-    const invocation = (((await paused())[0]?.data ?? {}) as { invocation?: string }).invocation ?? "";
+    await eventually(
+      async () => (await recordsOf(second, CORE_TYPES.handlerFailed)).length === 1,
+      5_000,
+      "the cut-off delivery should record a failure on restart",
+    );
     control.block = false;
-    await second.call("niwa.invocation.resolve" as never, { invocation, choice: "retry" } as never);
-
-    // The sessions module knows the send by the message, so it says the outcome is not known
-    // instead of sending the text into the session a second time.
-    await eventually(async () => (await paused()).length === 2, 5_000, "the retry should pause again");
+    await expect(
+      second.call("session.send" as never, {
+        session: { harness: HARNESS, native: SESSION },
+        message: control.sent[0] ?? TEXT,
+        operation: messageId,
+      } as never),
+    ).rejects.toThrow("cut off");
     expect(control.entered).toBe(1);
     expect(control.sent.length).toBe(1);
   } finally {

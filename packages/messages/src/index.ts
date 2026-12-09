@@ -238,16 +238,14 @@ export function messages(opts?: MessagesOptions): Plugin {
     // sent from inside or came in from outside. A session slow to take a message holds no message to
     // another session.
     for (const source of [MessageToSession, MessageReceivedForSession]) {
-      api.on(source, { concurrency: Number.POSITIVE_INFINITY }, async (message, step) => {
+      api.on(source, { concurrency: Number.POSITIVE_INFINITY }, async (message, ctx) => {
         if (message.to.kind !== "session") return;
-        // The operation is the message: a delivery that was cut off is answered from what the sessions
-        // module recorded of it, and is never made twice.
-        const sent = await step(sessionSend, {
+        const sent = await ctx.call(sessionSend, {
           session: { harness: message.to.harness, native: message.to.id },
           message: render(message),
           operation: message.id,
         });
-        await step.emit(MessageDelivered, { message, receipt: sent.receipt });
+        await ctx.emit(MessageDelivered, { message, receipt: sent.receipt });
       });
     }
   }, { version: "1" });

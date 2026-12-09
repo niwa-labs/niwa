@@ -1309,10 +1309,10 @@ export function workflow(opts: WorkflowOptions = {}) {
 
       const startRun =
         (installation: Installation): Handler<unknown> =>
-        async (_data, step, stored) => {
-          const { run, phases } = await step(birth, { installation: installation.seq, record: stored.id }, { key: `birth:${installation.seq}` });
+        async (_data, ctx, stored) => {
+          const { run, phases } = await ctx.call(birth, { installation: installation.seq, record: stored.id });
           if (run === undefined) return;
-          await step.emit(
+          await ctx.emit(
             RunRequested,
             {
               run,
@@ -1326,7 +1326,6 @@ export function workflow(opts: WorkflowOptions = {}) {
               ...(installation.version === undefined ? {} : { version: installation.version }),
               installation: installation.id,
             },
-            { key: `run:${installation.seq}` },
           );
         };
 
@@ -1886,9 +1885,9 @@ export function workflow(opts: WorkflowOptions = {}) {
         }),
       );
 
-      api.on(BuiltinsWanted, { id: BUILTINS_HANDLER }, async (data, step) => {
-        await step(builtinRetire, { keep: data.items.map(({ plugin: p, name }) => ({ plugin: p, name })) }, { key: "retire" });
-        await Promise.all(data.items.map((item) => step(builtinSync, item, { key: `sync:${item.plugin}:${item.name}` })));
+      api.on(BuiltinsWanted, { id: BUILTINS_HANDLER }, async (data, ctx) => {
+        await ctx.call(builtinRetire, { keep: data.items.map(({ plugin: p, name }) => ({ plugin: p, name })) });
+        await Promise.all(data.items.map((item) => ctx.call(builtinSync, item)));
       });
 
       // --- dynamic `flow.<id>` catalog ------------------------------------------------------

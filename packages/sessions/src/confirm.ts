@@ -12,12 +12,21 @@
  * serves is a failed step.
  */
 
+import { eq } from "drizzle-orm";
+import { sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 
-import { FormSchemaSchema, actionName, record, seq, stableJson, toJsonSchema } from "@niwa-labs/core";
+import { FormSchemaSchema, record, seq, stableJson, toJsonSchema } from "@niwa-labs/core";
 import { plugin } from "@niwa-labs/plugin";
-import type { ActionName, Answer, Question, Step, Timestamp } from "@niwa-labs/core";
-import type { Plugin } from "@niwa-labs/plugin";
+import type { Question } from "@niwa-labs/core";
+import type { Plugin, PluginMigration } from "@niwa-labs/plugin";
+import {
+  QuestionName,
+  RequestAnswered,
+  RequestCancelledRecord,
+  RequestExpiredRecord,
+  requestAsk,
+} from "@niwa-labs/requests/records";
 import {
   HarnessBinarySchema,
   HarnessIdSchema,
@@ -36,11 +45,24 @@ import type {
 
 import { HarnessProposed } from "./discover.ts";
 
-/** The name of the action that asks a question and waits for the answer. */
-const REQUEST_ASK: ActionName = actionName("request.ask");
-
 /** The name of the question the owner is asked about a discovered harness. */
 export const HARNESS_CONFIRM_QUESTION = "harness.confirm";
+
+const harnessConfirmPendingTable = sqliteTable("harness_confirm_pending", {
+  requestId: text("request_id").primaryKey(),
+  proposalJson: text("proposal_json").notNull(),
+});
+
+const HARNESS_CONFIRM_MIGRATIONS: readonly PluginMigration[] = [
+  {
+    version: 1,
+    name: "create_harness_confirm_pending",
+    sql: `CREATE TABLE IF NOT EXISTS harness_confirm_pending (
+      request_id    TEXT PRIMARY KEY,
+      proposal_json TEXT NOT NULL
+    );`,
+  },
+];
 
 /** The fields the owner must give: an instance has an id and a machine. */
 export const HARNESS_CONFIRM_FIELDS = ["id", "machine"] as const;
@@ -83,28 +105,6 @@ function confirmQuestion(proposal: HarnessProposal): Question {
   };
 }
 
-/**
- * What the requests module is asked for.
- *
- * The shape is the contract of the name: this module does not import the requests module,
- * so it declares what it sends, and the requests module checks it.
- */
-interface RequestAskInput {
-  /** Who may answer. */
-  to: { readonly kind: "owner" };
-  /** The name of the question. */
-  question: string;
-  /** What is asked: the question, whole. */
-  input: Question;
-  /** When the question stops waiting. Without one it waits for ever. */
-  deadline?: Timestamp;
-}
-
-/** What the requests module answers: the answer, with the id of the request. */
-interface RequestAskOutput {
-  readonly answer: Answer;
-}
-
 /** What the plugin needs to confirm a proposal. */
 export interface HarnessConfirmOptions {
   /** Where the confirmed instances are put. */
@@ -135,6 +135,7 @@ export function harnessConfirm(options: HarnessConfirmOptions): Plugin {
   };
   return plugin("harness-confirm", (api) => {
     api.declare(HarnessConfirmed);
+    api.db.migrate(HARNESS_CONFIRM_MIGRATIONS);
 
     // The registry is memory and the journal is the truth: what the owner confirmed before the
     // host stopped is put back when it serves again.
@@ -145,55 +146,55 @@ export function harnessConfirm(options: HarnessConfirmOptions): Plugin {
       return () => {};
     });
 
-    api.on(HarnessProposed, { concurrency: Number.POSITIVE_INFINITY }, async (data, step, record) => {
-      const answer = await askOwner(step, data, record.id);
-      // The question ended without an answer: the proposal stays a proposal.
-      if (answer === undefined) return;
-      // The owner said no: nothing is written and nothing is registered.
-      if (answer.answer === "no") return;
-
-      const confirmed = {
-        id: answer.id,
-        kind: data.kind,
-        machine: answer.machine,
-        home: data.home,
-        ...(data.binary === undefined ? {} : { binary: data.binary }),
-      };
-      const binding = bindingOf(confirmed);
-      // Refused before anything is written: a confirmation the registry cannot take must not
-      // reach the journal, where it would be put back at every start.
-      checkFree(registry, binding.instance);
-      await step.emit(HarnessConfirmed, confirmed);
-      register(registry, binding);
+    api.on(HarnessProposed, { concurrency: Number.POSITIVE_INFINITY }, async (data, ctx) => {
+      const asked = await ctx.call(requestAsk, {
+        to: { kind: "owner" },
+        question: QuestionName.parse(HARNESS_CONFIRM_QUESTION),
+        input: confirmQuestion(data),
+      });
+      api.db.transaction((tx) => {
+        tx.client
+          .insert(harnessConfirmPendingTable)
+          .values({ requestId: asked.id, proposalJson: JSON.stringify(data) })
+          .onConflictDoNothing()
+          .run();
+      });
     });
-  }, { version: "1" });
-}
 
-/**
- * The question for the owner, and the answer when there is one.
- *
- * A request that is cancelled or has expired ends the wait with a typed error of its own. The
- * owner did not answer, so the proposal stays a proposal and nothing is registered.
- */
-async function askOwner(
-  step: Step,
-  proposal: HarnessProposal,
-  key: string,
-): Promise<HarnessConfirmAnswer | undefined> {
-  try {
-    const { answer } = await step<RequestAskInput, RequestAskOutput>(
-      REQUEST_ASK,
-      { to: { kind: "owner" }, question: HARNESS_CONFIRM_QUESTION, input: confirmQuestion(proposal) },
-      // The step is named by the proposal: the same proposal is the same question, however many
-      // times it is found.
-      { key },
+    api.on(
+      [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord],
+      { id: "harness-confirm-resolve", concurrency: Number.POSITIVE_INFINITY },
+      async (event, ctx) => {
+        const row = api.db.open
+          ? api.db.client
+              .select()
+              .from(harnessConfirmPendingTable)
+              .where(eq(harnessConfirmPendingTable.requestId, event.data.id))
+              .get()
+          : undefined;
+        if (row === undefined) return;
+        api.db.transaction((tx) => {
+          tx.client.delete(harnessConfirmPendingTable).where(eq(harnessConfirmPendingTable.requestId, event.data.id)).run();
+        });
+        if (event.type !== RequestAnswered.name) return;
+        const answered = event.data as z.output<typeof RequestAnswered.schema>;
+        const parsed = "form" in answered.answer ? HarnessConfirmAnswerSchema.safeParse(answered.answer.form) : undefined;
+        if (!parsed?.success || parsed.data.answer === "no") return;
+        const data = HarnessProposalSchema.parse(JSON.parse(row.proposalJson));
+        const confirmed = {
+          id: parsed.data.id,
+          kind: data.kind,
+          machine: parsed.data.machine,
+          home: data.home,
+          ...(data.binary === undefined ? {} : { binary: data.binary }),
+        };
+        const binding = bindingOf(confirmed);
+        checkFree(registry, binding.instance);
+        await ctx.emit(HarnessConfirmed, confirmed);
+        register(registry, binding);
+      },
     );
-    // The requests module checked the value against the schema of the form; it is read here once more for its type.
-    return "form" in answer ? HarnessConfirmAnswerSchema.parse(answer.form) : undefined;
-  } catch (error) {
-    if (reasonOf(error) === undefined) throw error;
-    return undefined;
-  }
+  }, { version: "1" });
 }
 
 /**
@@ -217,12 +218,4 @@ function checkFree(registry: HarnessInstanceRegistry, instance: Harness): boolea
     );
   }
   return false;
-}
-
-/** Why the wait ended without an answer: "cancelled" or "expired"; nothing else is ours. */
-function reasonOf(error: unknown): "cancelled" | "expired" | undefined {
-  if (!(error instanceof Error)) return undefined;
-  if (error.name === "RequestCancelled") return "cancelled";
-  if (error.name === "RequestExpired") return "expired";
-  return undefined;
 }

@@ -95,12 +95,12 @@ function strategyPlugin(fake: Strategy) {
     api.declare(Work);
     const store = new TaskStore(api.db, () => api.journal?.());
     const acts = taskActions(store, bind);
-    api.on(Work, async (work, step) => {
+    api.on(Work, async (work, ctx) => {
       const contract = store.state(work.task)?.contract;
       if (contract === undefined || !(await fake.accept(contract))) return;
       const answer = await fake.answer(contract);
-      if (answer.status === "result") await step(acts.finish, { task: work.task, result: answer.result });
-      else await step(acts.fail, { task: work.task, reason: answer.reason });
+      if (answer.status === "result") await ctx.call(acts.finish, { task: work.task, result: answer.result });
+      else await ctx.call(acts.fail, { task: work.task, reason: answer.reason });
     });
   });
 }

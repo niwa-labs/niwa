@@ -34,7 +34,6 @@ import type {
   RecordActor,
   ClientId,
   HandlerId,
-  InvocationId,
   Journal,
   JournalQuery,
   NewRecord,
@@ -97,6 +96,11 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
   applied_at INTEGER NOT NULL,
   PRIMARY KEY (plugin, version)
 );
+CREATE TABLE IF NOT EXISTS subscription_cursors (
+  id         TEXT    PRIMARY KEY,
+  seq        INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
 `;
 
 /** Typed Drizzle ORM client over the shared `bun:sqlite` connection. */
@@ -137,6 +141,10 @@ export interface SqliteJournalHandle extends Journal {
   migratePlugin(plugin: string, migrations: readonly JournalMigration[]): AppliedMigration[];
   /** List migrations recorded in `schema_migrations`, optionally filtered to one plugin. */
   appliedMigrations(plugin?: string): AppliedMigration[];
+  /** Read the durable cursor seq of a subscription, or undefined if none recorded yet. */
+  getSubscriptionCursor(id: string): Seq | undefined;
+  /** Persist the durable cursor seq of a subscription. */
+  setSubscriptionCursor(id: string, at: Seq): void;
 }
 
 function isThenable(value: unknown): value is PromiseLike<unknown> {
@@ -286,11 +294,10 @@ function decodeActor(text: string): RecordActor {
         ...(held === undefined ? {} : { grant: held }),
       };
     }
-    if (value.kind === "handler" && typeof value.handler === "string" && typeof value.invocation === "string") {
+    if (value.kind === "handler" && typeof value.handler === "string") {
       return {
         kind: "handler", ...issuer,
         handler: value.handler as HandlerId,
-        invocation: value.invocation as InvocationId,
       };
     }
   }
@@ -816,6 +823,24 @@ class SqliteJournal implements SqliteJournalHandle {
       .query<{ seq: number }, []>("SELECT COALESCE(MAX(seq), 0) AS seq FROM records")
       .get();
     return seqOf(row?.seq ?? 0);
+  }
+
+  getSubscriptionCursor(id: string): Seq | undefined {
+    this.assertOpen();
+    const row = this.db
+      .query<{ seq: number }, [string]>("SELECT seq FROM subscription_cursors WHERE id = ?")
+      .get(id);
+    return row === null ? undefined : seqOf(row.seq);
+  }
+
+  setSubscriptionCursor(id: string, at: Seq): void {
+    this.assertOpen();
+    this.assertOwnership();
+    this.db.run(
+      "INSERT INTO subscription_cursors (id, seq, updated_at) VALUES (?, ?, ?) " +
+        "ON CONFLICT(id) DO UPDATE SET seq = MAX(subscription_cursors.seq, excluded.seq), updated_at = excluded.updated_at",
+      [id, Number(at), this.clock.now()],
+    );
   }
 
   /**

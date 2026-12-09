@@ -23,7 +23,7 @@ import { expect, test } from "bun:test";
 
 import { owner, record } from "@niwa-labs/core";
 import type { StoredRecord, Timestamp } from "@niwa-labs/core";
-import { createNiwa, Deadline, eventually, tempHome, loginWeb, plugin, watch, webFetch, connectAsOwner, opt, pick, answeredBy, requestAsk, question, requests } from "@niwa-labs/testing";
+import { createNiwa, Deadline, eventually, tempHome, loginWeb, plugin, watch, webFetch, connectAsOwner, opt, pick, RequestAnswered, requestAsk, question, requests } from "@niwa-labs/testing";
 import { z } from "zod";
 
 import type { WebServer } from "../src/index.ts";
@@ -46,17 +46,23 @@ const ReleaseBranch = question("answer.release.branch", { kind: "choice", title:
 function executor() {
   return plugin("answer-executor", (api) => {
     api.declare(Start, Answered);
+    const pending = new Map<string, string>();
     // Each release waits for its own answer: one that waits holds no other.
-    api.on(Start, { concurrency: Number.POSITIVE_INFINITY }, async (data, step) => {
-      const { answer: raw } = answeredBy(
-        await step(requestAsk, {
-          to: data.other === true ? { kind: "client", id: "someone-else" } : owner,
-          ...ReleaseBranch,
-          input: { ...ReleaseBranch.input, detail: data.release },
-          ...(data.deadline === undefined ? {} : { deadline: data.deadline }),
-        }),
-      );
-      await step.emit(Answered, { release: data.release, branch: "ids" in raw && raw.ids[0] === "next" ? "next" : "main" });
+    api.on(Start, { concurrency: Number.POSITIVE_INFINITY }, async (data, ctx) => {
+      const { id } = await ctx.call(requestAsk, {
+        to: data.other === true ? { kind: "client", id: "someone-else" } : owner,
+        ...ReleaseBranch,
+        input: { ...ReleaseBranch.input, detail: data.release },
+        ...(data.deadline === undefined ? {} : { deadline: data.deadline }),
+      });
+      pending.set(id, data.release);
+    });
+    api.on(RequestAnswered, async (data, ctx) => {
+      const release = pending.get(data.id);
+      if (release === undefined) return;
+      pending.delete(data.id);
+      const raw = data.answer;
+      await ctx.emit(Answered, { release, branch: "ids" in raw && raw.ids[0] === "next" ? "next" : "main" });
     });
   });
 }

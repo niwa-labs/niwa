@@ -12,7 +12,6 @@ import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 
 import {
-  CORE_TYPES,
   ID_HASH_MAX,
   ID_HASH_MIN,
   ID_PREFIXES,
@@ -27,7 +26,7 @@ import type { CallerBinding, DrizzleDb, PluginDb, PluginMigration } from "@niwa-
 
 import { RequestId } from "./records.ts";
 import { RequestRefusal } from "./state.ts";
-import type { Created, Paused, RequestState } from "./state.ts";
+import type { Created, RequestState } from "./state.ts";
 
 /** Drizzle table holding every request's current materialized state. */
 export const requestsTable = sqliteTable(
@@ -58,14 +57,6 @@ export const requestsTable = sqliteTable(
   ],
 );
 
-/** Drizzle table tracking currently paused invocations for `request.open`. */
-export const requestPausedTable = sqliteTable("request_paused_invocations", {
-  invocation: text("invocation").primaryKey(),
-  key: text("key"),
-  reason: text("reason"),
-  choicesJson: text("choices_json").notNull(),
-});
-
 /** Additive migrations owned by `@niwa-labs/requests`. */
 export const REQUESTS_MIGRATIONS: readonly PluginMigration[] = [
   {
@@ -94,26 +85,11 @@ CREATE INDEX IF NOT EXISTS idx_requests_cause_question ON requests(cause, questi
 CREATE INDEX IF NOT EXISTS idx_requests_to_status ON requests(to_json, status);
 CREATE INDEX IF NOT EXISTS idx_requests_from_client_status ON requests(from_client_id, status);
 CREATE INDEX IF NOT EXISTS idx_requests_seed_record_id ON requests(seed_record_id);
-
-CREATE TABLE IF NOT EXISTS request_paused_invocations (
-  invocation   TEXT PRIMARY KEY,
-  key          TEXT,
-  reason       TEXT,
-  choices_json TEXT NOT NULL
-);
 `,
   },
 ];
 
 type RequestRow = typeof requestsTable.$inferSelect;
-
-const InvocationStateData = z.object({
-  invocation: z.string().min(1),
-  state: z.string(),
-  key: z.string().optional(),
-  reason: z.string().optional(),
-  choices: z.array(z.string()).optional(),
-});
 
 function decodeCreated(row: RequestRow): Created {
   const to = JSON.parse(row.toJson) as Address;
@@ -156,10 +132,8 @@ function candidateRequestIds(seed: RecordId): string[] {
   return out;
 }
 
-/** Indexed Drizzle-backed store for requests and paused invocations. */
+/** Indexed Drizzle-backed store for requests. */
 export class RequestStore {
-  private pausedIds: Set<string> | undefined;
-
   constructor(
     private readonly db: PluginDb,
     private readonly reader: () => JournalReader | undefined,
@@ -351,22 +325,6 @@ export class RequestStore {
     return row === undefined ? undefined : RequestId.parse(row.id);
   }
 
-  /** Currently paused invocations for `request.open`. */
-  paused(): Paused[] {
-    if (!this.db.open) return [];
-    return this.db.client
-      .select()
-      .from(requestPausedTable)
-      .orderBy(asc(requestPausedTable.invocation))
-      .all()
-      .map((row) => ({
-        invocation: row.invocation,
-        choices: JSON.parse(row.choicesJson) as string[],
-        ...(row.key === null ? {} : { key: row.key }),
-        ...(row.reason === null ? {} : { reason: row.reason }),
-      }));
-  }
-
   /** Insert a newly created request row (idempotent on duplicate id). */
   insertCreated(
     client: DrizzleDb,
@@ -446,65 +404,6 @@ export class RequestStore {
       .returning({ id: requestsTable.id })
       .all();
     return updated.length > 0;
-  }
-
-  /**
-   * Synchronize paused invocation records into `request_paused_invocations`.
-   *
-   * Uses an in-memory set of currently paused invocation IDs (hydrated on first open) so running
-   * or finished transitions for unpaused invocations never open a SQLite write transaction.
-   */
-  syncPausedInvocations(records: readonly StoredRecord[]): void {
-    if (!this.db.open) return;
-    const changes: Array<z.infer<typeof InvocationStateData>> = [];
-    for (const record of records) {
-      if (record.type !== CORE_TYPES.invocationState) continue;
-      const parsed = InvocationStateData.safeParse(record.data);
-      if (!parsed.success) continue;
-      const paused = this.ensurePausedIds();
-      if (parsed.data.state === "paused" || paused.has(parsed.data.invocation)) {
-        changes.push(parsed.data);
-      }
-    }
-    if (changes.length === 0) return;
-
-    const paused = this.ensurePausedIds();
-    this.db.transaction((tx) => {
-      for (const data of changes) {
-        if (data.state === "paused") {
-          tx.client
-            .insert(requestPausedTable)
-            .values({
-              invocation: data.invocation,
-              key: data.key ?? null,
-              reason: data.reason ?? null,
-              choicesJson: JSON.stringify(data.choices ?? []),
-            })
-            .onConflictDoUpdate({
-              target: requestPausedTable.invocation,
-              set: {
-                key: data.key ?? null,
-                reason: data.reason ?? null,
-                choicesJson: JSON.stringify(data.choices ?? []),
-              },
-            })
-            .run();
-        } else {
-          tx.client.delete(requestPausedTable).where(eq(requestPausedTable.invocation, data.invocation)).run();
-        }
-      }
-    });
-    for (const data of changes) {
-      if (data.state === "paused") paused.add(data.invocation);
-      else paused.delete(data.invocation);
-    }
-  }
-
-  private ensurePausedIds(): Set<string> {
-    if (this.pausedIds !== undefined) return this.pausedIds;
-    const rows = this.db.client.select({ invocation: requestPausedTable.invocation }).from(requestPausedTable).all();
-    this.pausedIds = new Set(rows.map((row) => row.invocation));
-    return this.pausedIds;
   }
 
   private exists(id: RequestId): boolean {

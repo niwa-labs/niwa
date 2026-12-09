@@ -80,9 +80,10 @@ export function makePlugin(home: string, gateName = "block", pluginName = "singl
     api.declare(Start, Probe);
     api.action(block);
     api.action(finish);
-    api.on(Start, async (data, step) => {
-      await step(block, { n: data.n });
-      await step(finish, { n: data.n });
+    api.on(Start, async (data, ctx) => {
+      await ctx.call(block, { n: data.n });
+      await ctx.emit(Probe, { n: data.n });
+      await ctx.call(finish, { n: data.n });
     });
   });
 }

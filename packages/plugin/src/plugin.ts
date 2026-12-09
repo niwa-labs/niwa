@@ -134,20 +134,27 @@ export function withoutHandler(source: Plugin, handler: string): Plugin {
       let removed = false;
       let kept = 0;
       const on = (
-        type: Subscribable<any>,
+        typeOrTypes: Subscribable<any> | readonly [Subscribable<any>, ...Subscribable<any>[]],
         optsOrHandler: HandlerOptions<any> | Handler<any>,
         maybeHandler?: Handler<any>,
       ): void => {
         const [options, run]: [HandlerOptions<any>, Handler<any> | undefined] =
           typeof optsOrHandler === "function" ? [{}, optsOrHandler] : [optsOrHandler, maybeHandler];
-        if (run === undefined) throw new TypeError(`a handler of "${type.name}" is missing`);
-        const name = options.id ?? type.name;
+        if (run === undefined) throw new TypeError("a handler is missing");
+        const name = Array.isArray(typeOrTypes)
+          ? options.id
+          : (options.id ?? (typeOrTypes as Subscribable<any>).name);
+        if (name === undefined) throw new TypeError("a multi-type handler requires an explicit id");
         if (name === handler) {
           removed = true;
           return;
         }
         kept += 1;
-        api.on(type, options, run);
+        if (Array.isArray(typeOrTypes)) {
+          api.on(typeOrTypes as unknown as readonly [Subscribable<any>, ...Subscribable<any>[]], { ...options, id: name }, run);
+        } else {
+          api.on(typeOrTypes as Subscribable<any>, options, run);
+        }
       };
       const returned: unknown = source.setup({ ...api, on });
       if (isThenable(returned)) {

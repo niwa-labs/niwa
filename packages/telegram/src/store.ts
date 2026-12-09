@@ -41,6 +41,20 @@ export const telegramPostedRequestsTable = sqliteTable(
   ],
 );
 
+/** Drizzle table mapping owner retry requests to undelivered Telegram messages. */
+export const telegramPendingDeliveriesTable = sqliteTable("telegram_pending_deliveries", {
+  requestId: text("request_id").primaryKey(),
+  bot: text("bot").notNull(),
+  chat: integer("chat").notNull(),
+  message: integer("message").notNull(),
+  text: text("text").notNull(),
+});
+
+/** Drizzle table recording incoming Telegram records whose agent delivery has already been attempted. */
+export const telegramAttemptedDeliveriesTable = sqliteTable("telegram_attempted_deliveries", {
+  recordId: text("record_id").primaryKey(),
+});
+
 /** Additive migrations owned by `@niwa-labs/telegram`. */
 export const TELEGRAM_MIGRATIONS: readonly PluginMigration[] = [
   {
@@ -66,6 +80,23 @@ CREATE TABLE IF NOT EXISTS telegram_posted_requests (
   PRIMARY KEY (bot, chat, message)
 );
 CREATE INDEX IF NOT EXISTS idx_telegram_posted_request_bot_chat ON telegram_posted_requests(request, bot, chat);
+`,
+  },
+  {
+    version: 2,
+    name: "create_telegram_pending_deliveries",
+    sql: `
+CREATE TABLE IF NOT EXISTS telegram_pending_deliveries (
+  request_id TEXT    PRIMARY KEY,
+  bot        TEXT    NOT NULL,
+  chat       INTEGER NOT NULL,
+  message    INTEGER NOT NULL,
+  text       TEXT    NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS telegram_attempted_deliveries (
+  record_id  TEXT    PRIMARY KEY
+);
 `,
   },
 ];
@@ -205,5 +236,58 @@ export class TelegramStore {
         },
       })
       .run();
+  }
+
+  /** Record a pending owner retry request for an undelivered Telegram message. */
+  savePendingDelivery(
+    client: DrizzleDb,
+    row: { readonly requestId: string; readonly bot: string; readonly chat: ChatId; readonly message: MessageId; readonly text: string },
+  ): void {
+    client
+      .insert(telegramPendingDeliveriesTable)
+      .values({
+        requestId: row.requestId,
+        bot: row.bot,
+        chat: row.chat,
+        message: row.message,
+        text: row.text,
+      })
+      .onConflictDoNothing()
+      .run();
+  }
+
+  /** Pop and return a pending delivery row for a resolved retry request, if any. */
+  takePendingDelivery(
+    requestId: string,
+  ): { readonly bot: string; readonly chat: ChatId; readonly message: MessageId; readonly text: string } | undefined {
+    if (!this.db.open) return undefined;
+    const row = this.db.client
+      .select()
+      .from(telegramPendingDeliveriesTable)
+      .where(eq(telegramPendingDeliveriesTable.requestId, requestId))
+      .get();
+    if (row === undefined) return undefined;
+    this.db.client
+      .delete(telegramPendingDeliveriesTable)
+      .where(eq(telegramPendingDeliveriesTable.requestId, requestId))
+      .run();
+    return {
+      bot: row.bot,
+      chat: chatSchema.parse(row.chat),
+      message: messageSchema.parse(row.message),
+      text: row.text,
+    };
+  }
+
+  /** Atomically claim the single delivery attempt for a received Telegram record; returns false if already attempted. */
+  claimDeliveryAttempt(recordId: string): boolean {
+    if (!this.db.open) return false;
+    const inserted = this.db.client
+      .insert(telegramAttemptedDeliveriesTable)
+      .values({ recordId })
+      .onConflictDoNothing()
+      .returning({ recordId: telegramAttemptedDeliveriesTable.recordId })
+      .all();
+    return inserted.length > 0;
   }
 }

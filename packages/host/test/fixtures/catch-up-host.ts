@@ -30,6 +30,8 @@ import { z } from "zod";
 
 /** The item the handler handles. */
 export const Item = record("catch-up.item", z.object({ n: z.number() }), { open: true });
+/** Recorded by the handler after handling one item. */
+export const Handled = record("catch-up.handled", z.object({ n: z.number() }));
 
 /** The variants this program knows. */
 export const VARIANTS = ["nohandler", "handler"] as const;
@@ -57,13 +59,14 @@ export function makePlugin(home: string, withHandler: boolean) {
   });
 
   return plugin("catch-up", (api) => {
-    api.declare(Item);
+    api.declare(Item, Handled);
     api.action(seen);
 
     if (withHandler) {
       // A new subscription starts where the journal is; this one asks for what was written before it.
-      api.on(Item, { from: "start" }, async (data, step) => {
-        await step(seen, { n: data.n });
+      api.on(Item, { from: "start" }, async (data, ctx) => {
+        const res = await ctx.call(seen, { n: data.n });
+        await ctx.emit(Handled, { n: res.n });
       });
     }
   });

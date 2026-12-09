@@ -80,8 +80,8 @@ export function makePlugin(home: string) {
     api.action(shout);
     api.action(handle);
     api.action(unloadExtra);
-    api.on(Note, async (data, step) => {
-      await step(handle, { text: data.text });
+    api.on(Note, async (data, ctx) => {
+      await ctx.call(handle, { text: data.text });
     });
   });
 }

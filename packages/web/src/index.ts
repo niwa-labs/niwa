@@ -45,7 +45,7 @@ import { randomBytes } from "node:crypto";
 
 import { z } from "zod";
 
-import { actionName, RESOLVE_ACTION, RecordQuerySchema, recordId, seq } from "@niwa-labs/core";
+import { actionName, RecordQuerySchema, recordId, seq } from "@niwa-labs/core";
 import { readOwnerToken, connect, RECORDS_READ_ACTION } from "@niwa-labs/client";
 import type { ActionName, Description, RecordQuery, SpeaksFor } from "@niwa-labs/core";
 import type { NiwaApi } from "@niwa-labs/client";
@@ -326,15 +326,7 @@ async function route(context: Context, request: Request): Promise<Response> {
     case "/feed":
       return json(200, await readFeed(api));
     case "/resolve":
-      return post(request, ResolveBody, async (body) => {
-        try {
-          // A recheck that finds nothing to complete the step with is answered, and resolves nothing.
-          const answered = await api.call(actionName(RESOLVE_ACTION), body) as { resolved?: unknown } | undefined;
-          return json(200, { resolved: answered?.resolved !== false });
-        } catch (error) {
-          return refused(error, `the invocation was not answered: ${errorText(error)}`);
-        }
-      });
+      return json(410, { error: "invocation pause resolution has been removed" });
     default:
       return post(request, AnswerBody, async (body) => {
         try {

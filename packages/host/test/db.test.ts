@@ -413,8 +413,8 @@ test("ctx.db.transaction inside an invocation preserves handler actor, invocatio
         },
       });
       api.action(persist);
-      api.on(Triggered, async (data, step) => {
-        await step(persist, { id: data.id });
+      api.on(Triggered, async (data, ctx) => {
+        await ctx.call(persist, { id: data.id });
       });
     }),
   );

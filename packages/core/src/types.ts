@@ -18,11 +18,7 @@ export type PluginName = Brand<string, "PluginName">;
 export type PluginVersion = Brand<string, "PluginVersion">;
 /** `${pluginName}/${handlerName}` */
 export type HandlerId = Brand<string, "HandlerId">;
-/** `inv:${handlerId}:${recordId}` */
-export type InvocationId = Brand<string, "InvocationId">;
-/** Explicit key or the ordinal of key-less calls. */
-export type StepKey = Brand<string, "StepKey">;
-/** `${invocationId}/${stepKey}`; stable across repeats of the same step. */
+/** Unique identifier for one action execution. */
 export type OperationId = Brand<string, "OperationId">;
 export type ClientId = Brand<string, "ClientId">;
 /** The record that issued a grant: what a decision, a record and a child point back to. */
@@ -75,7 +71,7 @@ export interface Grant {
 export type Caller =
   | { kind: "host" }
   | { kind: "client"; id: ClientId; principal?: Principal; grant?: GrantId }
-  | { kind: "handler"; handler: HandlerId; invocation: InvocationId };
+  | { kind: "handler"; handler: HandlerId };
 
 /** Host-stamped issuing plugin for protected action output. The original caller is retained. */
 export type RecordActor = Caller & { readonly issuedBy?: string };
@@ -139,55 +135,6 @@ export interface RecordType<T> {
 
 /** A JSON Schema, as it travels: a plain document, never a class. */
 export type JsonSchema = JsonSchemaValue;
-
-/**
- * What wakes a wait, as the host indexes it: a field of the record data and the value that field
- * must have, taken from the wait's filter. It is recorded with the wait, so a restart rebuilds the
- * host's index of waiters from the journal. A record whose field differs is never the answer.
- */
-export interface WaitKey {
-  readonly field: string;
-  readonly equals: string;
-}
-
-/**
- * What a wait is for: equality on paths of the data, and the position to look after. Without a
- * position the answer is a record committed after the wait began.
- */
-export interface WaitQuery<T> {
-  readonly filter?: PathFilter<T>;
-  readonly from?: Seq;
-}
-
-/**
- * The answer of a wait: the data of the record, and its position. A wait that goes on from that
- * position finds the next record and misses none in between.
- */
-export interface Waited<T> {
-  readonly data: T;
-  readonly at: Seq;
-}
-
-/** One of the types a wait for the first of several is for, with the filter on its data. */
-export interface WaitEntry<T> {
-  readonly type: RecordType<T>;
-  readonly filter?: PathFilter<T>;
-}
-
-/**
- * The answer of a wait for the first of several record types: which type arrived, its data, and
- * its position.
- *
- * The type is a union of the types waited for, so the caller reads the data of the one it
- * expects without a cast, and the type of the answer tells it which one arrived.
- */
-export type AnyWaited<Type extends RecordType<any>> = Type extends RecordType<any>
-  ? {
-      readonly type: Type["name"];
-      readonly data: Type extends RecordType<infer Data> ? Data : never;
-      readonly at: Seq;
-    }
-  : never;
 
 /**
  * One action as niwa describes itself.
@@ -327,21 +274,13 @@ export interface ActionDb {
 export interface ActionContext {
   /** Shared SQLite + Drizzle ORM database surface with action-attributed transactional emit. */
   readonly db: ActionDb;
-  /** Stable across repeats of the same step. */
+  /** Operation identifier of this call. */
   operationId: OperationId;
   /**
-   * Aborted when the step this call is made in is cancelled: the work it stood for is no longer
-   * wanted, and its outcome is written as cancelled whatever the call returns after that. Also
-   * set for a call made outside an invocation whose caller can cancel it, and aborted when it
-   * does; absent for a call nobody can cancel.
+   * Aborted when the caller cancels this call; absent for a call nobody can cancel.
    */
   signal?: AbortSignal;
   caller: Caller;
-  /**
-   * The invocation this call runs in, as a step of it. Absent for a call made outside an
-   * invocation, which cannot wait: an action that waits for a record may answer at once instead.
-   */
-  invocation?: InvocationId;
   /**
    * The owner's answer that let this very call through at the door, when the call asked and was
    * answered. Absent for a call that did not ask, and for any call made inside an action.
@@ -350,63 +289,20 @@ export interface ActionContext {
   /**
    * Write a record of a type the action's own plugin declares.
    *
-   * The runtime places the record: the actor is the caller, and the cause and the root come
-   * from the invocation this call runs in; a call outside an invocation starts its own chain.
-   * The id follows the operation, so a repeat of the same step returns the record it wrote.
+   * The runtime places the record: the actor is the caller, and the id follows the operation.
    */
   emit<T>(type: RecordType<T>, data: T): Promise<StoredRecord>;
   /** Commit all records or refuse the whole batch. */
   emitAll<const T extends readonly RecordType<any>[]>(entries: EmitBatch<T>): Promise<StoredRecord[]>;
-  /**
-   * Wait for a record of a declared type, of its version, whose data holds the filter.
-   *
-   * The wait suspends the invocation the call runs in: it ends as "waiting", and it is
-   * resumed when such a record arrives. The wait survives a restart, and it does not miss a
-   * record that arrived while it was looking.
-   *
-   * The answer is looked for after `from` when it is given, and after the wait began when not;
-   * it carries the record's position, to wait or read on from. A call outside an invocation
-   * cannot wait: there is no invocation to suspend, so the answer is looked for and its absence
-   * is reported.
-   */
-  wait<T>(type: RecordType<T>, query?: WaitQuery<NoInfer<T>>): Promise<Waited<T>>;
-  /**
-   * Wait for the first of several record types to arrive, each with its own filter.
-   *
-   * The answer carries the type, the data and the position of the record that arrived, so the
-   * caller knows what happened without a cast.
-   */
-  waitAnyOf<Entries extends readonly WaitEntry<any>[]>(
-    entries: Entries,
-    opts?: { readonly from?: Seq },
-  ): Promise<AnyWaited<Entries[number]["type"]>>;
-  /**
-   * Call another action as a step of this one.
-   *
-   * Inside an invocation the nested call is a step of the same invocation, under the key
-   * `<stepKey>.step-N`: the intent, the outcome, the replay and the recovery contract are
-   * those of a top-level step, and the call survives a restart. Outside an invocation there
-   * is nothing to record it in, so it is a direct call with the same caller.
-   *
-   * The action may be given by value, by typed reference or by name. A reference is looked up by
-   * its name, as a name is. A name nobody serves is a failed step.
-   */
+  /** Call another action directly with the same caller (or an explicit principal via `as`). */
   step: ActionStep;
 }
 
-/**
- * The step function an action is given: it calls another action the way a handler does.
- *
- * It is the same contract as the handler's step, with one difference: the key of a nested
- * step belongs to the step that made it, so it never takes a number away from the steps of
- * the handler.
- */
+/** Direct nested action call available inside an action's `run` body. */
 export interface ActionStep {
-  /**
-   * Returns the value; any other outcome pauses the invocation.
-   */
+  /** Call the action and return its output; throws on failure, denial, or invalid input/output. */
   <I, O, In = I>(action: ActionTarget<I, O, In>, input: NoInfer<In>, opts?: ActionStepOptions): Promise<O>;
-  /** Returns the outcome to the code instead of pausing. */
+  /** Call the action and return its structured Outcome instead of throwing. */
   outcome<I, O, In = I>(
     action: ActionTarget<I, O, In>,
     input: NoInfer<In>,
@@ -478,18 +374,16 @@ export type Outcome<O> =
   /** The work the step stood for was given up: the step was not called, or its call was cut short. */
   | { status: "cancelled"; reason: string };
 
-export interface StepOptions {
-  /** Explicit step key. Default: ordinal of the call inside the invocation ("1", "2", ...). */
-  key?: string; // becomes a StepKey
-  /** Why the step makes its call: shown to the owner when a rule asks about it. */
-  reason?: string;
-  /**
-   * Make the call as this principal, not as the handler: the action sees a caller bound to it, so
-   * what it trusts a handler for (an owner's word, a sender's address) it does not trust here. The
-   * records of the step stay the handler's own. What the action calls inside itself is not made as
-   * this principal: it is the action's own work.
-   */
-  as?: Principal;
+/** Options for calling an action from inside a reactive record handler. */
+export interface HandlerCallOptions {
+  /** Why the handler makes this call. */
+  readonly reason?: string;
+  /** Make the call as this principal, holding it to its grant. */
+  readonly as?: Principal;
+  /** Optional explicit operation id. */
+  readonly operationId?: OperationId;
+  /** Optional abort signal. */
+  readonly signal?: AbortSignal;
 }
 
 /** What a caller may say with a call. */
@@ -522,75 +416,33 @@ export interface EmitOptions {
   links?: RecordId[];
 }
 
-/** Options for a record written from inside a handler. */
-export interface StepEmitOptions {
-  /** Explicit key. Default: ordinal of the emits by this invocation ("1", "2", ...). */
-  key?: string;
-  /** Records this one depends on, apart from its cause. */
-  links?: RecordId[];
+/** Runtime context passed to a reactive `api.on(...)` record handler. */
+export interface HandlerContext {
+  /** The triggering journal record. */
+  readonly record: StoredRecord;
+  /** The subscription handler id (`${pluginName}/${id}`). */
+  readonly handler: HandlerId;
+  /** Host clock in milliseconds since epoch. */
+  now(): Timestamp;
+  /**
+   * Shared SQLite + Drizzle ORM database surface whose `tx.emit` attributes records to this
+   * handler (`actor: { kind: "handler", handler }`, `cause: record.id`, `root: record.root`).
+   */
+  readonly db: ActionDb;
+  /** Call an action directly; throws on failure, denial, or validation error. */
+  call<I, O, In = I>(action: ActionTarget<I, O, In>, input: NoInfer<In>, opts?: HandlerCallOptions): Promise<O>;
+  /** Call an action directly and return its structured Outcome instead of throwing. */
+  outcome<I, O, In = I>(action: ActionTarget<I, O, In>, input: NoInfer<In>, opts?: HandlerCallOptions): Promise<Outcome<O>>;
+  /**
+   * Write a record owned by this plugin with `actor: { kind: "handler", handler }`,
+   * `cause: record.id`, and `root: record.root`.
+   */
+  emit<T>(type: RecordType<T>, data: T, opts?: EmitOptions): Promise<StoredRecord>;
+  /** Write a batch of owned records atomically with handler attribution and causal placement. */
+  emitAll<const T extends readonly RecordType<any>[]>(entries: EmitBatch<T, EmitOptions>): Promise<StoredRecord[]>;
 }
 
-/** The step function handed to a handler. */
-export interface Step {
-  /**
-   * Returns the value; any other outcome pauses the invocation.
-   *
-   * The action may be given by value, by typed reference or by name; a reference is looked up by
-   * its name, and only an action by value runs as it is. A name is the contract between two modules:
-   * the module that owns the action checks the input and the answer, and the caller knows
-   * neither. A name nobody serves is a failed step.
-   */
-  <I, O, In = I>(
-    action: ActionTarget<I, O, In>,
-    input: NoInfer<In>,
-    opts?: StepOptions,
-  ): Promise<O>;
-  /** Returns the outcome to the code instead of pausing. */
-  outcome<I, O, In = I>(
-    action: ActionTarget<I, O, In>,
-    input: NoInfer<In>,
-    opts?: StepOptions,
-  ): Promise<Outcome<O>>;
-  /**
-   * Waits for a record of `type`, of its version, whose data holds the filter: committed after
-   * `from` when it is given, after this step's intent when not. The invocation is "waiting" until
-   * then; the wait survives a restart, and a replay answers with the same record and position.
-   */
-  wait<T>(type: RecordType<T>, opts?: StepOptions & WaitQuery<NoInfer<T>>): Promise<Waited<T>>;
-  /**
-   * Write a record from inside the handler: the waking record is its cause, the root of the
-   * waking record is its root, and the handler is its actor.
-   *
-   * The id is deterministic — `${invocation}/emit/${key}` — so a replay returns the record that
-   * was written the first time instead of writing a second one.
-   */
-  emit<T>(type: RecordType<T>, data: T, opts?: StepEmitOptions): Promise<StoredRecord>;
-  emitAll<const T extends readonly RecordType<any>[]>(
-    entries: EmitBatch<T, Pick<StepEmitOptions, "links">>, opts?: StepOptions,
-  ): Promise<StoredRecord[]>;
-  /**
-   * Say that the work of this invocation is no longer wanted (the run it serves was cancelled).
-   * A step that does not complete after that does not pause the invocation, and the step that
-   * was in flight ends the invocation as done instead of leaving a decision nobody needs.
-   */
-  abandon(): void;
-  /**
-   * The clock, read as a step: the value is recorded, so a replay reads the same moment again.
-   */
-  now(opts?: StepOptions): Promise<number>;
-  /**
-   * A random number, read as a step: the value is recorded, so a replay reads the same one again.
-   */
-  random(opts?: StepOptions): Promise<number>;
-}
-
-/** What an owner can decide about a paused invocation. */
-export type PauseChoice = "retry" | "skip" | "cancel";
-
-/** The choices a paused invocation offers. */
-export const PAUSE_CHOICES: readonly PauseChoice[] = ["retry", "skip", "cancel"];
-
-export type Handler<T> = (data: T, step: Step, record: StoredRecord) => Promise<void> | void;
+export type Handler<T> = (data: T, ctx: HandlerContext, record: StoredRecord) => Promise<void> | void;
 
 /** What a call carries when its caller is held to the grant: the input the question shows, and why. */
 export interface AuthorizeHow {
@@ -636,8 +488,6 @@ export type Ask = (question: AskQuestion) => Promise<AskOutcome>;
  * module. `now` is the clock of the host, for a deadline. It never rejects: no owner to ask is "unanswered".
  */
 export type Asker = (question: AskQuestion, now: Timestamp) => Promise<AskOutcome>;
-
-export type InvocationState = "admitted" | "running" | "waiting" | "done" | "paused";
 
 /** A record in a trace: the record, and how far down from the start it is. */
 export interface TracedRecord extends StoredRecord {
@@ -699,16 +549,8 @@ export interface Journal extends JournalReader {
 /** Built-in record type names written by the core itself. */
 export const CORE = {
   recordRefused: "niwa.record.refused",
-  invocationAdmitted: "niwa.invocation.admitted", // { invocation, handler, record, pluginVersion }
-  invocationState: "niwa.invocation.state",       // { invocation, state, reason?, choices?, key? }
-  invocationResolved: "niwa.invocation.resolved", // { invocation, key, choice }
-  invocationMoved: "niwa.invocation.moved",       // { invocation, from, to }
-  stepDecision: "niwa.step.decision",             // { invocation, key, attempt, requested, final, denied, reason?, effect? }
-  stepIntent: "niwa.step.intent",                 // { invocation, key, action, input, operationId, recovery?, effect? }
-  stepOutcome: "niwa.step.outcome",               // { invocation, key, outcome }
-  stepCancelled: "niwa.step.cancelled",           // { invocation, prefixes, except?, reason }
+  handlerFailed: "niwa.handler.failed",           // { handler, record, seq, error }
   stateChanged: "niwa.state.changed",             // { plugin, name, op, value }
-  stateRead: "niwa.state.read",                   // { plugin, name, op, value }
   accessIssued: "niwa.access.issued",             // { mac, principal }
   accessGranted: "niwa.access.granted",           // { principal, rules, parent? }
   accessClosed: "niwa.access.closed",             // { grant, principal, reason }

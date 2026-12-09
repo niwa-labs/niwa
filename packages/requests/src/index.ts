@@ -16,7 +16,7 @@
 
 import { z } from "zod";
 
-import { action, isSuspend, providerWrote, recordId, stableJson, Address } from "@niwa-labs/core";
+import { action, providerWrote, recordId, stableJson, Address } from "@niwa-labs/core";
 import type { Action, Answer, Caller, OperationId, RecordId, RecordType, Timestamp } from "@niwa-labs/core";
 import { COCKPIT_MODULE, plugin, bindingOf } from "@niwa-labs/plugin";
 import { fileURLToPath } from "node:url";
@@ -47,7 +47,7 @@ import {
   operatorAnswered,
   sameAddress,
 } from "./state.ts";
-import { REQUESTS_MIGRATIONS, RequestStore, requestPausedTable, requestsTable } from "./store.ts";
+import { REQUESTS_MIGRATIONS, RequestStore, requestsTable } from "./store.ts";
 
 export { ACCESS_ASK } from "./access-ask.ts";
 export { question } from "./question.ts";
@@ -67,7 +67,7 @@ export { ResolverRegistry } from "./resolver.ts";
 export type { Resolver, ResolverInfo, ResolverRequest, ResolverResult } from "./resolver.ts";
 export { RequestCancelled, RequestExpired, RequestRefusal, fold } from "./state.ts";
 export type { AnswerVerdict, RequestState } from "./state.ts";
-export { REQUESTS_MIGRATIONS, RequestStore, requestPausedTable, requestsTable } from "./store.ts";
+export { REQUESTS_MIGRATIONS, RequestStore, requestsTable } from "./store.ts";
 
 /** How long the module waits before it tries again to expire a request it could not. */
 const EXPIRY_RETRY_MS = 1000;
@@ -132,12 +132,6 @@ export function askWith(bind: CallerBinding, store: RequestStore): Action<z.infe
         ctx.caller.kind === "client" && ctx.caller.principal?.kind === "run"
           ? { kind: "client", id: ctx.caller.id }
           : ((ctx.caller.kind === "client" ? undefined : input.from) ?? bind(ctx.caller));
-      // While this process waits, the zod schema of the value of a form checks it whole: JSON
-      // Schema cannot say a refinement, and an answer that fails one must be refused, not written.
-      // `check` is given only by a caller in this process. Outside an invocation this ask does not
-      // wait, but that caller may: it waits for the answer itself, and releases the hold
-      // (`releaseAnswerCheck`) when it stops.
-      const waits = ctx.invocation !== undefined;
       if (input.check !== undefined) holdAnswerCheck(id, input.check);
       try {
         const data = {
@@ -149,38 +143,14 @@ export function askWith(bind: CallerBinding, store: RequestStore): Action<z.infe
           ...(from === undefined ? {} : { from }),
           ...(input.deadline === undefined ? {} : { deadline: input.deadline }),
         };
-        const created = ctx.db.transaction((tx) => {
+        ctx.db.transaction((tx) => {
           const record = tx.emit(RequestCreated, data);
           store.insertCreated(tx.client, data, { seedRecordId: record.id, cause: record.cause, seq: record.seq });
           return record;
         });
-        // A call outside an invocation cannot wait: it leaves the request open and says so, and
-        // the caller reads the answer later by the id. A `check` it gave stays held for it.
-        if (!waits) return { id, status: "open" as const };
-        let after = created.seq;
-        for (;;) {
-          const ended = await ctx.waitAnyOf(
-            [
-              { type: RequestAnswered, filter: { id } },
-              { type: RequestCancelledRecord, filter: { id } },
-              { type: RequestExpiredRecord, filter: { id } },
-            ] as const,
-            { from: after },
-          );
-          const state = store.getById(id);
-          if (state?.status === "answered") {
-            releaseAnswerCheck(id);
-            return { id, answer: state.answer };
-          }
-          if (state?.status === "cancelled") throw new RequestCancelled(id);
-          if (state?.status === "expired") throw new RequestExpired(id);
-          // A historical row without provider provenance cannot end the wait.
-          after = ended.at;
-        }
+        return { id, status: "open" as const };
       } catch (error) {
-        // A wait that suspends the invocation throws, and the schema stays held for the run that
-        // resumes it; any other failure ends the ask, and with it the hold.
-        if (!isSuspend(error)) releaseAnswerCheck(id);
+        releaseAnswerCheck(id);
         throw error;
       }
     },
@@ -333,7 +303,6 @@ export function requestActions(store: RequestStore, bind: CallerBinding, resolve
     world: "niwa",
     async run(input) {
       const requests: z.infer<typeof OpenOutput>["requests"] = [...store.open(input.to)];
-      for (const paused of store.paused()) requests.push({ kind: "paused", ...paused, choices: [...paused.choices] });
       return { requests };
     },
   });
@@ -454,7 +423,6 @@ export function requests(opts: RequestsOptions = {}): Plugin {
     api.declare(...REQUEST_TYPES);
     api.db.migrate(REQUESTS_MIGRATIONS);
     const store = new RequestStore(api.db, () => api.journal?.(), bind);
-    api.onCommit((records) => store.syncPausedInvocations(records));
     // The clock of the host, known once the service runs: an answer is held to the deadline by it.
     let clock: (() => Timestamp) | undefined;
     const expiry: Expiry = {
@@ -604,31 +572,34 @@ export function requests(opts: RequestsOptions = {}): Plugin {
     // The ones that end a question of a rule that asks let its call go on, or deny it.
     // The decision of an access ask is the owner's only when the owner wrote the record: who did is
     // the actor the host stamped on it, bound as any caller is, never the `by` the data claims.
-    api.on(RequestAnswered, (data, _step, written) => {
+    api.on(RequestAnswered, (data, _ctx, written) => {
       rearm?.();
+      releaseAnswerCheck(data.id);
       const state = store.getById(data.id);
       if (state?.status === "answered" && operatorAnswered(written, bind)) {
         asks.end(data.id, outcomeOf(state.answer), bind(written.actor));
       }
     });
-    api.on(RequestCancelledRecord, (data, _step, record) => {
+    api.on(RequestCancelledRecord, (data, _ctx, record) => {
       if (!providerWrote(record, "requests")) return;
       rearm?.();
+      releaseAnswerCheck(data.id);
       asks.end(data.id, "unanswered");
     });
-    api.on(RequestExpiredRecord, (data, _step, record) => {
+    api.on(RequestExpiredRecord, (data, _ctx, record) => {
       if (!providerWrote(record, "requests")) return;
       rearm?.();
+      releaseAnswerCheck(data.id);
       asks.end(data.id, "unanswered");
     });
 
     // A request reaches its resolvers as soon as it exists; a resolver that fails leaves it open.
     // A resolver may take its time over one request: the others do not wait for it.
-    api.on(RequestCreated, { concurrency: Number.POSITIVE_INFINITY }, async (data, step, record) => {
+    api.on(RequestCreated, { concurrency: Number.POSITIVE_INFINITY }, async (data, ctx, record) => {
       if (!providerWrote(record, "requests")) return;
       rearm?.();
       if (data.answerPolicy === "owner-only" || resolvers.resolversFor(data.question).length === 0) return;
-      await step(written.resolve, { id: data.id });
+      await ctx.call(written.resolve, { id: data.id });
     });
   }, { version: "1" });
 }

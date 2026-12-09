@@ -396,7 +396,7 @@ export function history(options: HistoryOptions): Plugin {
         id: "niwa-sessions",
         queries: [{ types: [SESSION_STARTED, SESSION_ENDED, INSERT_SESSION_ENDED] }],
         from: firstServed,
-        handler: async (data, step, stored) => {
+        handler: async (data, ctx, stored) => {
           const { session, cwd } = data as { session?: unknown; cwd?: unknown };
           if (stored.type === SESSION_STARTED) {
             const id = sessionOfRef(session);
@@ -405,7 +405,7 @@ export function history(options: HistoryOptions): Plugin {
             // A session of an installation with no reading side has no transcript to follow.
             if (bindings.find((candidate) => candidate.instance.id === id.harness)?.reading === undefined) return;
             await begin(id, async () => {
-              await step(recordAutoSeenRef, { session: id, harness: id.harness, ...(typeof cwd === "string" ? { cwd } : {}) }, { key: "seen" });
+              await ctx.call(recordAutoSeenRef, { session: id, harness: id.harness, ...(typeof cwd === "string" ? { cwd } : {}) });
               follow(id, {});
             });
             return;
@@ -413,7 +413,7 @@ export function history(options: HistoryOptions): Plugin {
           const id = stored.type === SESSION_ENDED ? sessionOfRef(session) : sessionOfPair(session);
           if (id === undefined) return;
           const why: EndSignal = stored.type === SESSION_ENDED ? "session-ended" : "end-hook";
-          await finish(id, () => step(recordAutoEndedRef, { session: id, certainty: certaintyOf(why), why }, { key: "ended" }));
+          await finish(id, () => ctx.call(recordAutoEndedRef, { session: id, certainty: certaintyOf(why), why }));
         },
       };
       return [sessions];
