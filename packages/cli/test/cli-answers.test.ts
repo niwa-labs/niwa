@@ -74,3 +74,37 @@ test("a description is printed as the list of actions and types", () => {
   expect(out).toContain("text: string");
   expect(out).toContain("note.written (v1)");
 });
+
+test("json format is compact without indentation and paged trace/causes render cleanly", () => {
+  expect(renderAnswer({ ok: true, count: 2 }, "json")).toBe('{"ok":true,"count":2}');
+  expect(renderAnswer(undefined, "json")).toBe("null");
+
+  const pagedTrace = renderAnswer(
+    { nodes: [{ ...RECORD, depth: 1 }], depthCapped: true, nextCursor: "cur_1" },
+    "text",
+    "niwa.trace",
+  );
+  expect(pagedTrace).toContain("note.written");
+  expect(pagedTrace).toContain("depthCapped: true");
+  expect(pagedTrace).toContain("nextCursor: cur_1");
+
+  const emptyCauses = renderAnswer({ nodes: [] }, "text", "niwa.causes");
+  expect(emptyCauses).toBe("no recorded causes");
+
+  const compactDescribe = renderAnswer(
+    {
+      actions: [
+        {
+          name: "note.add",
+          description: "Add a note.",
+          recovery: "repeat",
+          effect: "write",
+        },
+      ],
+      generatedFamilies: [{ prefix: "flow.", count: 2 }],
+    },
+    "text",
+  );
+  expect(compactDescribe).toContain("note.add");
+  expect(compactDescribe).toContain("flow.* (2)");
+});

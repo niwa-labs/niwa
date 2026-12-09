@@ -27,7 +27,8 @@ const Mine = z.object({
   principal: principalSchema.optional(),
   unlimited: z.boolean(),
   closed: z.string().optional(),
-  rules: z.array(RuleSpecSchema),
+  rules: z.array(RuleSpecSchema).optional(),
+  nextCursor: z.string().optional(),
 });
 
 /**
@@ -38,18 +39,25 @@ const Mine = z.object({
  */
 export async function viewerOf(api: NiwaApi, fallbackId: string): Promise<Viewer> {
   const everything = (await api.describe()).actions.map(({ name }) => String(name));
-  let mine: z.output<typeof Mine>;
+  let first: z.output<typeof Mine>;
   try {
-    mine = Mine.parse(await api.call(accessMine, {}));
+    first = Mine.parse(await api.call(accessMine, { includeRules: true, limit: 100 }));
   } catch (error) {
     if (isDenied(error)) return { id: fallbackId, owner: false, actions: [] };
     throw error;
   }
-  const id = mine.principal === undefined ? fallbackId : String(mine.principal.id);
-  const owner = mine.principal?.kind === "owner";
-  if (mine.closed !== undefined) return { id, owner, actions: [] };
-  if (mine.unlimited) return { id, owner, actions: everything.sort() };
-  const rules = grant(mine.rules);
+  const id = first.principal === undefined ? fallbackId : String(first.principal.id);
+  const owner = first.principal?.kind === "owner";
+  if (first.closed !== undefined) return { id, owner, actions: [] };
+  if (first.unlimited) return { id, owner, actions: everything.sort() };
+  const allRules = [...(first.rules ?? [])];
+  let cursor = first.nextCursor;
+  while (cursor !== undefined) {
+    const page = Mine.parse(await api.call(accessMine, { includeRules: true, limit: 100, cursor }));
+    allRules.push(...(page.rules ?? []));
+    cursor = page.nextCursor;
+  }
+  const rules = grant(allRules);
   return { id, owner, actions: everything.filter((name) => match(rules, "call", name) !== undefined).sort() };
 }
 

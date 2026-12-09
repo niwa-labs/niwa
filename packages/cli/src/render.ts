@@ -13,7 +13,14 @@
 import type { z } from "zod";
 
 import { shortForm } from "@niwa-labs/core";
-import type { StatusOutput, DescriptionAnswer, RecordAnswer, TracedRecordAnswer } from "@niwa-labs/client";
+import type {
+  CausesAnswer,
+  DescriptionAnswer,
+  RecordAnswer,
+  StatusOutput,
+  TracedRecordAnswer,
+  TracedRecordsAnswer,
+} from "@niwa-labs/client";
 import type { JsonSchema } from "@niwa-labs/core";
 
 /** How something is printed. */
@@ -30,8 +37,10 @@ function field(value: unknown): string {
 
 /** One record as a person reads it: the position, the type, and what it says. */
 export function recordLine(record: RecordAnswer): string {
-  const who = record.actor.kind === "host" ? "host" : record.actor.kind;
-  return `${String(record.seq).padStart(6)}  ${record.type}  ${who}  ${field(record.data)}`;
+  const who =
+    record.actor === undefined ? "-" : record.actor.kind === "host" ? "host" : record.actor.kind;
+  const body = record.data !== undefined ? field(record.data) : (record.preview ?? "");
+  return `${String(record.seq).padStart(6)}  ${record.type}  ${who}  ${body}`.trimEnd();
 }
 
 /** The records, one per line. */
@@ -46,15 +55,27 @@ export function tracedLine(record: TracedRecordAnswer): string {
 }
 
 /** The causes of a record, one per line. */
-export function renderCauses(records: RecordAnswer[]): string {
-  if (records.length === 0) return "no recorded causes";
-  return records.map(recordLine).join("\n");
+export function renderCauses(input: CausesAnswer | RecordAnswer[]): string {
+  const nodes = Array.isArray(input) ? input : input.nodes;
+  if (nodes.length === 0) return "no recorded causes";
+  const lines = nodes.map(recordLine);
+  if (!Array.isArray(input)) {
+    if (input.depthCapped === true) lines.push("depthCapped: true");
+    if (input.nextCursor !== undefined) lines.push(`nextCursor: ${input.nextCursor}`);
+  }
+  return lines.join("\n");
 }
 
 /** The trace, one record per line, deeper first. */
-export function renderTrace(records: TracedRecordAnswer[]): string {
-  if (records.length === 0) return "nothing grew from that record";
-  return records.map(tracedLine).join("\n");
+export function renderTrace(input: TracedRecordsAnswer | TracedRecordAnswer[]): string {
+  const nodes = Array.isArray(input) ? input : input.nodes;
+  if (nodes.length === 0) return "nothing grew from that record";
+  const lines = nodes.map(tracedLine);
+  if (!Array.isArray(input)) {
+    if (input.depthCapped === true) lines.push("depthCapped: true");
+    if (input.nextCursor !== undefined) lines.push(`nextCursor: ${input.nextCursor}`);
+  }
+  return lines.join("\n");
 }
 
 /** The fields of an input schema, with their types. */
@@ -70,7 +91,10 @@ export function fieldsOf(schema: JsonSchema): string[] {
 }
 
 /** One action of the description, as a person reads it. */
-export function actionLine(action: DescriptionAnswer["actions"][number]): string {
+export function actionLine(action: NonNullable<DescriptionAnswer["actions"]>[number]): string {
+  if (action.input === undefined) {
+    return `${action.name}\n    ${action.description}\n    recovery: ${action.recovery}`;
+  }
   const fields = fieldsOf(action.input);
   const shown = fields.length === 0 ? "no fields" : fields.join(", ");
   return `${action.name}\n    ${action.description}\n    fields: ${shown}  recovery: ${action.recovery}`;
@@ -78,11 +102,24 @@ export function actionLine(action: DescriptionAnswer["actions"][number]): string
 
 /** The description, as a person reads it. */
 export function renderDescription(description: DescriptionAnswer): string {
-  const lines: string[] = ["actions:"];
-  for (const action of description.actions) lines.push(`  ${actionLine(action)}`);
-  lines.push("types:");
-  for (const record of description.types) {
-    lines.push(`  ${record.name} (v${String(record.version)})`);
+  const lines: string[] = [];
+  if (description.actions !== undefined) {
+    lines.push("actions:");
+    for (const action of description.actions) lines.push(`  ${actionLine(action)}`);
+  }
+  if (description.types !== undefined) {
+    lines.push("types:");
+    for (const record of description.types) {
+      lines.push(`  ${record.name} (v${String(record.version)})`);
+    }
+  }
+  if (description.generatedFamilies !== undefined && description.generatedFamilies.length > 0) {
+    lines.push(
+      `generated: ${description.generatedFamilies.map((f) => `${f.prefix}* (${String(f.count)})`).join(", ")}`,
+    );
+  }
+  if (description.nextCursor !== undefined) {
+    lines.push(`nextCursor: ${description.nextCursor}`);
   }
   return lines.join("\n");
 }
@@ -94,7 +131,7 @@ export function renderDescription(description: DescriptionAnswer): string {
  * facts and not a rendering of them.
  */
 export function renderValue(value: unknown, format: Format): string {
-  if (format === "json") return JSON.stringify(value, null, 2);
+  if (format === "json") return JSON.stringify(value ?? null);
   if (value === null || value === undefined) return "";
   if (typeof value === "string") return shortForm(value);
   if (typeof value === "number" || typeof value === "boolean") return String(value);
@@ -118,7 +155,11 @@ export function renderStatus(status: z.infer<typeof StatusOutput>): string {
     Object.entries(summary).map(([name, count]) => `${name}=${String(count)}`).join(" ");
   return [
     `up  pid ${String(status.pid)}  ${status.home}  journal seq ${String(status.seq)}`,
-    ...status.plugins.map((plugin) => `${plugin.name}  ${plugin.summary === undefined ? "" : counts(plugin.summary)}`.trimEnd()),
+    ...status.plugins.map((plugin) => {
+      const version = plugin.version ?? "1";
+      const suffix = plugin.summary === undefined ? "" : counts(plugin.summary);
+      return `${plugin.name}${version === "1" ? "" : `@${version}`}  ${suffix}`.trimEnd();
+    }),
   ].join("\n");
 }
 

@@ -27,11 +27,19 @@ interface LogOptions {
   from: number;
   stream: string | undefined;
   filter: RecordFilterInput;
+  includeNoise: boolean;
   json: boolean;
 }
 
 /** What a read answers with, as the wire carries it. */
-const Read = z.object({ records: z.array(storedRecordSchema), next: z.number() });
+const Read = z.object({
+  records: z.array(storedRecordSchema),
+  next: z.number(),
+  hasMore: z.literal(true).optional(),
+  nextCursor: z.string().optional(),
+});
+
+const READ_PAGE_LIMIT = 200;
 
 /** The record a session niwa started is named in: its pair, and the id niwa gave it. */
 const SessionStarted = z.object({ session: z.string(), id: z.string() });
@@ -42,11 +50,23 @@ const SessionStarted = z.object({ session: z.string(), id: z.string() });
  * The records of a session name it by its pair; a line names it by its id, and `--session` takes it.
  */
 async function sessionIdsOf(api: NiwaApi): Promise<Map<string, string>> {
-  const found = Read.parse(await api.call(RECORDS_READ_ACTION, { from: 0, types: ["session.started"] }));
   const ids = new Map<string, string>();
-  for (const record of found.records) {
-    const started = SessionStarted.safeParse(record.data);
-    if (started.success) ids.set(started.data.session, started.data.id);
+  let from = 0;
+  for (;;) {
+    const found = Read.parse(
+      await api.call(RECORDS_READ_ACTION, {
+        from,
+        types: ["session.started"],
+        limit: READ_PAGE_LIMIT,
+        detail: "record",
+      }),
+    );
+    for (const record of found.records) {
+      const started = SessionStarted.safeParse(record.data);
+      if (started.success) ids.set(started.data.session, started.data.id);
+    }
+    if (found.hasMore !== true || found.next <= from) break;
+    from = found.next;
   }
   return ids;
 }
@@ -101,7 +121,17 @@ function pointOf(name: string, text: string | undefined, now: number): { seq: nu
 function optionsOf(args: readonly string[], json: boolean, now: number): LogOptions {
   const types: string[] = [];
   const filter: { -readonly [K in keyof RecordFilterInput]: RecordFilterInput[K] } = {};
-  const options: LogOptions = { tail: undefined, limit: undefined, follow: false, waitMs: undefined, from: 0, stream: undefined, filter, json };
+  const options: LogOptions = {
+    tail: undefined,
+    limit: undefined,
+    follow: false,
+    waitMs: undefined,
+    from: 0,
+    stream: undefined,
+    filter,
+    includeNoise: false,
+    json,
+  };
   let all = false;
   let since = false;
   for (let index = 0; index < args.length; index += 1) {
@@ -145,6 +175,7 @@ function optionsOf(args: readonly string[], json: boolean, now: number): LogOpti
     }
   }
   // The noise is hidden unless the records were asked for by type or `--all` asked for everything.
+  options.includeNoise = all;
   if (types.length === 0 && !all) types.push(...NOISE);
   if (types.length > 0) filter.types = types;
   // Without a span or a count, the last records; with a span, all that it holds.
@@ -163,13 +194,21 @@ export async function log(
   const options = optionsOf(args, json, Date.now());
   const sessions = await sessionIdsOf(api);
   if (options.filter.session !== undefined) options.filter.session = sessionFilterOf(options.filter.session, sessions);
-  const read = async (from: Seq, extra: { tail?: number; limit?: number; waitMs?: number }) =>
+  const read = async (
+    from: Seq | undefined,
+    extra: { tail?: number; limit?: number; waitMs?: number; cursor?: string; filter?: RecordFilterInput },
+  ) =>
     Read.parse(
       await api.call(RECORDS_SEARCH_ACTION, {
-        from,
-        filter: options.filter,
+        ...(from === undefined ? {} : { from }),
+        filter: extra.filter ?? options.filter,
+        detail: "record",
+        ...(options.includeNoise ? { includeNoise: true } : {}),
         ...(options.stream === undefined ? {} : { stream: options.stream }),
-        ...extra,
+        ...(extra.tail === undefined ? {} : { tail: extra.tail }),
+        ...(extra.limit === undefined ? {} : { limit: extra.limit }),
+        ...(extra.waitMs === undefined ? {} : { waitMs: extra.waitMs }),
+        ...(extra.cursor === undefined ? {} : { cursor: extra.cursor }),
       }),
     );
   const show = (records: readonly StoredRecord[]): void => {
@@ -180,19 +219,67 @@ export async function log(
     }
   };
 
-  const first = await read(seq(options.from), {
-    ...(options.tail === undefined ? {} : { tail: options.tail }),
-    ...(options.limit === undefined ? {} : { limit: options.limit }),
-  });
-  show(first.records);
+  let nextFrom = seq(options.from);
+  let shown = 0;
+
+  if (options.tail !== undefined) {
+    let remaining = options.tail;
+    const pages: StoredRecord[][] = [];
+    let cursor: string | undefined;
+    let firstNext: number | undefined;
+    while (remaining > 0) {
+      const pageSize = Math.min(remaining, READ_PAGE_LIMIT);
+      const page = await read(cursor === undefined ? seq(options.from) : undefined, {
+        tail: pageSize,
+        ...(cursor === undefined ? {} : { cursor }),
+      });
+      if (firstNext === undefined) firstNext = page.next;
+      pages.push(page.records);
+      remaining -= page.records.length;
+      if (page.nextCursor === undefined || page.records.length === 0) break;
+      cursor = page.nextCursor;
+    }
+    for (let i = pages.length - 1; i >= 0; i -= 1) {
+      const records = pages[i]!;
+      show(records);
+      shown += records.length;
+    }
+    nextFrom = seq(firstNext ?? options.from);
+  } else {
+    // Fix an upper seq bound for initial `--since` catch-up so live writes never starve the transition to follow.
+    let initialFilter = options.filter;
+    let snapshotBound: number | undefined;
+    if (options.filter.until === undefined) {
+      const head = (await api.call(RECORDS_READ_ACTION, { tail: 1 })) as { next?: number };
+      if (typeof head.next === "number" && head.next >= options.from) {
+        snapshotBound = head.next;
+        initialFilter = { ...options.filter, until: snapshotBound };
+      }
+    }
+    let pageFrom = seq(options.from);
+    for (;;) {
+      const remaining = options.limit === undefined ? READ_PAGE_LIMIT : Math.min(options.limit - shown, READ_PAGE_LIMIT);
+      if (remaining <= 0) break;
+      const page = await read(pageFrom, { limit: remaining, filter: initialFilter });
+      show(page.records);
+      shown += page.records.length;
+      nextFrom = seq(page.next);
+      if (page.hasMore !== true || page.next <= pageFrom) break;
+      pageFrom = seq(page.next);
+    }
+    if (snapshotBound !== undefined && nextFrom < snapshotBound) {
+      nextFrom = seq(snapshotBound);
+    }
+  }
+
   if (!options.follow) return;
 
-  let from = seq(first.next);
-  let shown = first.records.length;
+  let from = nextFrom;
   while (options.limit === undefined || shown < options.limit) {
+    const remaining = options.limit === undefined ? READ_PAGE_LIMIT : Math.min(options.limit - shown, READ_PAGE_LIMIT);
     const more = await read(from, {
       waitMs: options.waitMs ?? POLL_MS,
-      ...(options.limit === undefined ? {} : { limit: options.limit - shown }),
+      limit: remaining,
     });
     show(more.records);
     shown += more.records.length;

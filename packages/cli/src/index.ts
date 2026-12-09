@@ -22,8 +22,10 @@
 import { homedir } from "node:os";
 import { join } from "node:path";
 
+import { z } from "zod";
 import {
   CAUSES_ACTION,
+  CausesOutput,
   connect,
   livingHolderPid,
   DescriptionOutput,
@@ -33,10 +35,11 @@ import {
   STOP_ACTION,
   StatusOutput,
   TRACE_ACTION,
+  TracedRecordSummaryOutput,
   TracedRecordsOutput,
   withWorkingDirectory,
 } from "@niwa-labs/client";
-import type { ActionDescription, Seq, Token } from "@niwa-labs/core";
+import type { ActionDescription, Description, Token } from "@niwa-labs/core";
 import type { NiwaApi } from "@niwa-labs/client";
 import { AGENT_USAGE, runAgentCommand } from "./agent.ts";
 import { LOG_USAGE, LogUsage, log } from "./log.ts";
@@ -321,10 +324,22 @@ export async function run(args: CliArgs, out: (text: string) => void): Promise<C
     return { output: `no host is serving ${args.home} (start it with "niwa serve <composition>")`, code: HOST_DOWN };
   }
   try {
+    let cachedDescription: Promise<Description> | undefined;
+    const describeOnce = (): Promise<Description> => {
+      cachedDescription ??= api.describe();
+      return cachedDescription;
+    };
+    const cachedApi: NiwaApi = new Proxy(api, {
+      get(target, prop) {
+        if (prop === "describe") return describeOnce;
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
     if (isBuiltin(args.command)) {
-      return await runBuiltin(api, args, out);
+      return await runBuiltin(cachedApi, args, out);
     }
-    const description = await api.describe();
+    const description = await describeOnce();
     const wanted = COMMAND_ALIASES[args.command] ?? args.command;
     const action = description.actions.find((entry) => entry.name === wanted);
     if (action === undefined) {
@@ -333,7 +348,7 @@ export async function run(args: CliArgs, out: (text: string) => void): Promise<C
           `Run "niwa help" to see what there is.`,
       );
     }
-    const result = await runAction(api, action, args, format);
+    const result = await runAction(cachedApi, action, args, format);
     if (action.name !== STOP_ACTION) return result;
     // The host answers before it closes: the command ends when the journal is free again.
     if (!(await untilDown(args))) {
@@ -416,20 +431,40 @@ async function runAction(
  * record types it is. Anything else is printed as the value it is, so the machine form is the
  * value itself.
  */
+const TracedRecordArray = z.array(TracedRecordSummaryOutput);
+
 export function renderAnswer(value: unknown, format: Format, action?: string): string {
-  if (format === "json") return JSON.stringify(value, null, 2);
-  const description = DescriptionOutput.safeParse(value);
-  if (description.success) return renderDescription(description.data);
+  if (format === "json") return JSON.stringify(value ?? null);
+  if (value !== null && typeof value === "object" && !Array.isArray(value)) {
+    const obj = value as Record<string, unknown>;
+    if ("actions" in obj || "types" in obj) {
+      const description = DescriptionOutput.safeParse(value);
+      if (description.success) return renderDescription(description.data);
+    }
+  }
   const status = StatusOutput.safeParse(value);
   if (status.success) return renderStatus(status.data);
   const read = RecordsOutput.safeParse(value);
-  if (read.success) return `${renderRecords(read.data.records)}\nnext: ${String(read.data.next)}`;
+  if (read.success) {
+    const lines = [renderRecords(read.data.records), `next: ${String(read.data.next)}`];
+    if (read.data.nextCursor !== undefined) lines.push(`nextCursor: ${read.data.nextCursor}`);
+    if (read.data.chunk !== undefined) lines.push(read.data.chunk.text);
+    return lines.join("\n");
+  }
   if (action === CAUSES_ACTION) {
+    const pagedCauses = CausesOutput.safeParse(value);
+    if (pagedCauses.success) return renderCauses(pagedCauses.data);
     const causes = RecordList.safeParse(value);
     if (causes.success) return renderCauses(causes.data);
   }
-  const trace = TracedRecordsOutput.safeParse(value);
-  if (trace.success && (trace.data.length > 0 || action === TRACE_ACTION)) return renderTrace(trace.data);
+  const pagedTrace = TracedRecordsOutput.safeParse(value);
+  if (pagedTrace.success && (pagedTrace.data.nodes.length > 0 || action === TRACE_ACTION)) {
+    return renderTrace(pagedTrace.data);
+  }
+  const tracedArray = TracedRecordArray.safeParse(value);
+  if (tracedArray.success && (tracedArray.data.length > 0 || action === TRACE_ACTION)) {
+    return renderTrace(tracedArray.data);
+  }
   const records = RecordList.safeParse(value);
   if (records.success) return renderRecords(records.data);
   return renderValue(value, format);
@@ -457,7 +492,7 @@ async function runBuiltin(
     case "agent": {
       const done = await runAgentCommand(api, args.args, { env: args.env ?? process.env, cwd: args.cwd ?? process.cwd() });
       if (!done.ok) throw new CliError(done.reason);
-      return { output: args.json ? JSON.stringify(done.answer, null, 2) : done.answer.briefing, code: 0 };
+      return { output: args.json ? JSON.stringify(done.answer ?? null) : done.answer.briefing, code: 0 };
     }
     default:
       throw new CliError(`there is no command "${args.command}"`);

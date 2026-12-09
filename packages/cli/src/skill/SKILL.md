@@ -22,9 +22,12 @@ defines them. Where this file and the host disagree, the host is right.
 
 ## Reach it
 
-- **MCP.** If tools such as `session_start` or `task_create` are in your tool list, use them. A tool
-  name is the action name with `.` and `-` written as `_` (`session.open-questions` is
-  `session_open_questions`).
+- **MCP.** If tools such as `session_start` or `task_create` are in your tool list, call them directly.
+  A tool name is the action name with `.` and `-` written as `_` (`session.open-questions` is
+  `session_open_questions`). When the MCP server runs in progressive discovery mode, you see
+  `tool_search` and `tool_call` (plus `submit_answer` / `task_finish` when an open question or task
+  is assigned): call `tool_search` with a domain query or exact action name to fetch its compact
+  schema, then invoke it through `tool_call`.
 - **CLI otherwise.** `niwa <group>.<action> --field value ...`, for example
   `niwa task.get --id task-3f9a21`. A field that is an object or a list takes JSON
   (`--visible '{"actions":["task.*"]}'`). Every flag is the field of the same name, so a field
@@ -42,12 +45,14 @@ Below, actions are written `group.action`; translate to your surface.
 Once per session, before the first real call:
 
 1. `niwa status` - the host is up, and which plugins it runs.
-2. `niwa help` lists every action of the host and its fields. On MCP the tool list is the same thing. For the full input schema of an action:
-   `niwa --json niwa.describe`. Never guess a field name; read it there.
+2. `niwa help` lists every action of the host and its fields. On MCP, use your direct tools or
+   `tool_search`. To inspect specific action schemas over CLI without dumping the whole catalog:
+   `niwa --json niwa.describe --names '["session.start"]'` or `niwa --json niwa.describe --prefix workflow.`.
+   Never guess a field name; read it there.
 3. `harness.list`, then `harness.get --name <name>` - the harness instances you may start sessions
    on (names look like `claude-sonnet`, `codex-luna`), with their kind and the options block they
    take.
-4. Before any workflow work: `workflow.guide`.
+4. Before any workflow work: `workflow.guide` (pass `section` or `prefix` to fetch specific parts).
 
 ## Use niwa, or do it yourself
 

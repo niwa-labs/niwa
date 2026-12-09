@@ -138,6 +138,7 @@ export async function runAgentCommand(api: NiwaApi, args: readonly string[], con
     ...(parsed.harness === undefined ? { kind: session.kind } : { harness: parsed.harness }),
     native: session.native,
     cwd: context.cwd,
+    includeBriefing: true,
     ...(session.pid === undefined ? {} : { pid: session.pid }),
   })) as { briefing: string } & Record<string, unknown>;
   return { ok: true, answer };
