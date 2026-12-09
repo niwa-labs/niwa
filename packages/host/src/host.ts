@@ -9,6 +9,7 @@
 //   flight finishes on its own code;
 // - a client is named by the host from the connection, never by what it sends.
 
+import { dirname } from "node:path";
 import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import type { Database } from "bun:sqlite";
 import { homedir } from "node:os";
@@ -108,6 +109,7 @@ import type {
   RecordType,
   RecordTypeName,
   Recovery,
+  RuleSpec,
   Seq,
   StreamId,
   Timestamp,
@@ -172,7 +174,21 @@ import {
 import { AccessControl } from "./access-control.ts";
 import { CallOperations } from "./call-operations.ts";
 import { accessActions } from "./access-actions.ts";
-import { PluginInstalledData, currentInstallations, installationOf, pluginInstallAction, pluginUninstallAction, removeCopyIfStale, removeStaleCopies, restorePlugin } from "./plugin-install.ts";
+import {
+  PluginInstalledData,
+  PluginRolledBackData,
+  pluginInstallAction,
+  pluginReleasesAction,
+  pluginRollbackAction,
+  pluginUninstallAction,
+  pruneStaleCopies,
+  removeCopyIfUnkept,
+  removeStaleCopies,
+  restorePluginRelease,
+} from "./plugin-install.ts";
+import type { PluginInstallation, PluginRollbackResult } from "./plugin-install.ts";
+import { PluginReleaseStore } from "./plugin-releases.ts";
+import type { PluginRelease } from "./plugin-releases.ts";
 import { COCKPIT_MODULE, handlerSource, pluginVersion, pluginName, sealVersion } from "@niwa-labs/plugin";
 import { catalogOf } from "./cockpit-catalog.ts";
 import { artifactStore, secretStore } from "./stores.ts";
@@ -181,7 +197,7 @@ import type { RunSpec } from "./invocation-index.ts";
 import type { HostMessage, LiveSubscription, RecordFeed } from "@niwa-labs/client";
 import { isTrigger } from "@niwa-labs/plugin";
 import type { Trigger } from "@niwa-labs/plugin";
-import type { ActionDb, ActionDbTransaction, AppliedMigration, DrizzleDb, OfferKey, Offered, HandlerOptions, Plugin, PluginDb, PluginDbTransaction, PluginMigration, PluginNeeds, Service, ServiceContext, Subscribable, Subscriber, SubscriptionConcurrency, SubscriptionKey, SubscriptionStart, SyncResult } from "@niwa-labs/plugin";
+import type { ActionDb, ActionDbTransaction, AppliedMigration, DrizzleDb, OfferKey, Offered, HandlerOptions, Plugin, PluginDb, PluginDbTransaction, PluginMigration, PluginNeeds, Service, ServiceContext, ServiceStop, Subscribable, Subscriber, SubscriptionConcurrency, SubscriptionKey, SubscriptionStart, SyncResult } from "@niwa-labs/plugin";
 import type { Host, HostDb, HostDbTransaction, HostOptions } from "./host-types.ts";
 
 /** The reader of an offer point that the host itself reads. */
@@ -342,6 +358,8 @@ interface Installed {
   readonly services: Service[];
   /** The profiles the plugin declared: the only ones it may set. */
   readonly profiles: Set<string>;
+  /** Default rules registered via `api.profile` for profile rebuild after rollback/unload. */
+  readonly profileDefaults: Map<string, () => readonly RuleSpec[]>;
   /** The actions the plugin reads from the journal as it grows, besides the ones it declared. */
   readonly catalogs: Array<() => readonly AnyAction[]>;
   /** The subscriptions the plugin reads from the journal as it grows, besides the handlers it registered. */
@@ -587,6 +605,9 @@ const ResolveInput = z
 /** The longest the host waits for one service to release what it owns. */
 const STOP_TIMEOUT_MS = 5_000;
 
+/** The longest the host waits for one dynamic plugin service startup promise to settle. */
+const START_TIMEOUT_MS = 5_000;
+
 /** The longest delay a timer takes: a longer one fires at once. */
 const MAX_TIMER_MS = 2 ** 31 - 1;
 
@@ -605,6 +626,31 @@ function boundedStop(stopping: Promise<void>): Promise<void> {
     timer = setTimeout(() => reject(new Error(`did not stop within ${STOP_TIMEOUT_MS} ms`)), STOP_TIMEOUT_MS);
   });
   return Promise.race([stopping, timeout]).finally(() => clearTimeout(timer));
+}
+
+/** A dynamic service startup promise that hangs must fail trial rather than block install or boot. */
+function boundedStart(name: PluginName, starting: PromiseLike<ServiceStop>): Promise<ServiceStop> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const wrapped = Promise.resolve(starting).then((stop) => {
+    if (timedOut && typeof stop === "function") {
+      Promise.resolve(stop()).catch(() => undefined);
+    }
+    return stop;
+  });
+  // Prevent unhandled rejections if the timeout fires before the startup promise rejects.
+  wrapped.catch(() => undefined);
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      reject(new Error(`service of "${name}" did not start within ${START_TIMEOUT_MS} ms`));
+    }, START_TIMEOUT_MS);
+  });
+  return Promise.race([wrapped, timeout]).finally(() => clearTimeout(timer));
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 class Niwa implements Host {
@@ -675,39 +721,41 @@ class Niwa implements Host {
       const row = this.requireJournal().get(id);
       return row?.type === CORE_TYPES.pluginInstalled ? PluginInstalledData.parse(row.data) : undefined;
     },
-    install: async (caller, plugin, data, id) => {
-      const journal = this.requireJournal();
-      this.checkModuleName(plugin.name);
-      const before = installationOf(journal, data.plugin);
-      this.install(plugin, { commit: () => {
-        this.append([{ id, stream: streamId("plugin"), type: CORE_TYPES.pluginInstalled, schema: 1, data: { ...data, version: plugin.version }, actor: caller, cause: null, root: id }]);
-      } });
-      if (before !== undefined) await removeCopyIfStale(journal, before);
+    install: async (caller, plugin, data, id) => this.installDynamicPlugin(caller, plugin, data, id),
+    cleanupSnapshot: async (snapshotPath) => {
+      await removeCopyIfUnkept(snapshotPath, this.requireReleases().keptSnapshotPaths());
     },
   });
-  private readonly uninstaller = pluginUninstallAction(
-    () => this.requireJournal(),
-    async (caller, installation, id) => {
-      const name = pluginName(installation.plugin);
-      if (this.configured.has(name)) throw new Error(`"${name}" is configured on this host`);
-      const installed = this.plugins.get(name);
-      if (installed !== undefined) {
-        for (const [other, entry] of this.plugins) {
-          if (other === name) continue;
-          for (const point of entry.readInSetup) {
-            if (installed.offers.some(({ key }) => key.name === point)) {
-              throw new Error(`"${other}" read offers from "${name}" at "${point}" during setup`);
-            }
-          }
-        }
-      }
-      this.requireProviders(name);
-      const data = { plugin: installation.plugin, hash: installation.hash };
-      this.append([{ id, stream: streamId("plugin"), type: CORE_TYPES.pluginUninstalled, schema: 1, data, actor: caller, cause: null, root: id }]);
-      this.unload(name);
-      await removeCopyIfStale(this.requireJournal(), installation);
+  private readonly uninstaller = pluginUninstallAction({
+    journal: () => this.requireJournal(),
+    current: (name) => {
+      const active = this.requireReleases().currentActive(name);
+      if (active === undefined) return undefined;
+      return { plugin: active.plugin, version: active.version, module: active.module, hash: active.hash };
     },
-  );
+    remove: async (caller, installation, id) => this.uninstallDynamicPlugin(caller, installation, id),
+  });
+  private readonly rollbacker = pluginRollbackAction({
+    recorded: (id) => {
+      const row = this.requireJournal().get(id);
+      if (row?.type !== CORE_TYPES.pluginRolledBack) return undefined;
+      const parsed = PluginRolledBackData.safeParse(row.data);
+      if (!parsed.success) return undefined;
+      return {
+        plugin: parsed.data.plugin,
+        fromReleaseId: parsed.data.failedReleaseId,
+        toReleaseId: parsed.data.restoredReleaseId,
+        fromVersion: parsed.data.failedVersion,
+        toVersion: parsed.data.restoredVersion,
+        fromHash: parsed.data.failedHash,
+        toHash: parsed.data.restoredHash,
+      };
+    },
+    rollback: async (caller, name, reason, id) => this.rollbackDynamicPlugin(caller, pluginName(name), reason, id),
+  });
+  private readonly releaseLister = pluginReleasesAction({
+    list: (plugin) => this.requireReleases().list(plugin),
+  });
 
   private checkModuleName(name: PluginName): void {
     if (this.configured.has(name)) throw new Error(`"${name}" is configured on this host`);
@@ -735,6 +783,10 @@ class Niwa implements Host {
   /** The identity of the socket file this host bound: only that file is this host's to remove. */
   private socketFile: string | undefined;
   private journal: SqliteJournalHandle | undefined;
+  /** Release generation store for dynamically installed plugins; open while serving. */
+  private releases: PluginReleaseStore | undefined;
+  /** Serializes concurrent dynamic plugin lifecycle operations (install / rollback / uninstall). */
+  private pluginOp: Promise<void> = Promise.resolve();
   /** Active synchronous `db.transaction` frames buffering records until outermost commit. */
   private readonly txStack: Array<{ readonly committed: StoredRecord[] }> = [];
   private server: Bun.UnixSocketListener<Connection> | undefined;
@@ -834,23 +886,47 @@ class Niwa implements Host {
    * swapped in. Any other outcome puts the shared things back and leaves the installed plugin as
    * it was.
    */
-  private install(plugin: Plugin, options: { restoringVersion?: string; commit?: () => void } = {}): void {
-    const profiles = this.access.declaredProfiles();
+  private install(
+    plugin: Plugin,
+    options: { restoringVersion?: string; commit?: () => void; checkProviders?: boolean; deferActivation?: boolean } = {},
+  ): {
+    readonly installed: Installed;
+    readonly replaced: Installed | undefined;
+    readonly savedProfiles: ReturnType<AccessControl["declaredProfiles"]>;
+    readonly addedPinKeys: string[];
+    readonly refuse: () => void;
+  } {
+    const savedProfiles = this.access.declaredProfiles();
     // Set when the install is refused: the api of the plugin then changes nothing in the host.
     let refused = false;
     const live = (): void => {
       if (refused) throw new Error(`plugin "${plugin.name}" was not installed: its api changes nothing any more`);
     };
     try {
-      this.stage(plugin, live, options);
+      const staged = this.stage(plugin, live, options);
+      return {
+        ...staged,
+        savedProfiles,
+        refuse: () => {
+          refused = true;
+        },
+      };
     } catch (error) {
       refused = true;
-      this.access.restoreProfiles(profiles);
+      this.access.restoreProfiles(savedProfiles);
       throw error;
     }
   }
 
-  private stage(plugin: Plugin, live: () => void, options: { restoringVersion?: string; commit?: () => void }): void {
+  private stage(
+    plugin: Plugin,
+    live: () => void,
+    options: { restoringVersion?: string; commit?: () => void; checkProviders?: boolean; deferActivation?: boolean },
+  ): {
+    readonly installed: Installed;
+    readonly replaced: Installed | undefined;
+    readonly addedPinKeys: string[];
+  } {
     const sources: string[] = [];
     const installed: Installed = {
       source: plugin,
@@ -860,6 +936,7 @@ class Niwa implements Host {
       handlers: [],
       services: [],
       profiles: new Set(),
+      profileDefaults: new Map(),
       catalogs: [],
       subscribers: [],
       offers: [],
@@ -1028,6 +1105,7 @@ class Niwa implements Host {
       profile: (name, rules) => {
         live();
         installed.profiles.add(name);
+        installed.profileDefaults.set(name, rules);
         this.access.declareProfile(name, rules);
       },
       asker: (ask) => {
@@ -1143,7 +1221,7 @@ class Niwa implements Host {
     this.plugins.set(plugin.name, installed);
     let guardIndexChanged = false;
     try {
-      if (options.commit !== undefined) this.requireProviders();
+      if (options.commit !== undefined || options.checkProviders === true) this.requireProviders();
       this.prepareGuards(plugin.name, installed.types);
       guardIndexChanged = true;
       if (this.journal !== undefined && installed.migrations.length > 0) {
@@ -1157,16 +1235,22 @@ class Niwa implements Host {
       throw error;
     }
     // Earlier versions stay pinned: they were pinned when they were installed.
+    const addedPinKeys: string[] = [];
     for (const entry of installed.handlers) {
-      this.pinned.set(pinKey(handlerIdOf(`${plugin.name}/${entry.name}`), plugin.version), {
+      const key = pinKey(handlerIdOf(`${plugin.name}/${entry.name}`), plugin.version);
+      if (!this.pinned.has(key)) addedPinKeys.push(key);
+      this.pinned.set(key, {
         handler: entry.handler,
         type: entry.type,
       });
     }
-    if (options.restoringVersion !== undefined) return;
+    if (options.restoringVersion !== undefined || options.deferActivation === true) {
+      return { installed, replaced, addedPinKeys };
+    }
     this.stopServicesOf(plugin.name);
     this.rebuild();
     if (this.journal !== undefined) this.startServicesOf(plugin.name);
+    return { installed, replaced, addedPinKeys };
   }
 
   /** A replacement whose fold cannot replay history leaves the previous plugin serving. */
@@ -1174,6 +1258,15 @@ class Niwa implements Host {
     if (!this.journal) return;
     const others = [...this.plugins].flatMap(([name, plugin]) => name === owner ? [] : plugin.types);
     this.journal.setGuards([...others, ...next]);
+  }
+
+  /** Rebuild declared profile defaults from the currently installed plugins. */
+  private rebuildProfiles(): void {
+    const entries: Array<readonly [string, () => readonly RuleSpec[]]> = [];
+    for (const installed of this.plugins.values()) {
+      for (const pair of installed.profileDefaults) entries.push(pair);
+    }
+    this.access.rebuildProfiles(entries);
   }
 
   installed(name: PluginName): Plugin | undefined {
@@ -1184,25 +1277,80 @@ class Niwa implements Host {
     this.prepareGuards(name, []);
     this.stopServicesOf(name);
     this.plugins.delete(name);
+    this.rebuildProfiles();
     this.rebuild();
   }
 
   /**
-   * Start the services of the plugins that are installed.
+   * Start the services of one configured plugin.
    *
-   * A service runs while the host serves and stops when it does not. It is started after the
-   * journal is open, so what it writes lands in the journal of this host.
+   * Failures are logged rather than aborting configured startup; dynamic plugins use
+   * `startServicesStrict` so failures trigger trial rollback.
    */
-  private startServices(): void {
-    for (const name of this.plugins.keys()) this.startServicesOf(name);
-  }
-
-  /** Start the services of one installed plugin. */
   private startServicesOf(name: PluginName): void {
     for (const start of this.plugins.get(name)?.services ?? []) {
       const run = { stopped: false };
       try {
-        const stop = start(this.serviceContext(name, run));
+        const started = start(this.serviceContext(name, run));
+        if (isThenable(started)) {
+          Promise.resolve(started)
+            .then((stop) => {
+              if (run.stopped) {
+                if (typeof stop === "function") Promise.resolve(stop()).catch(() => undefined);
+                return;
+              }
+              if (typeof stop !== "function") {
+                run.stopped = true;
+                this.fail(`starting the service of "${name}"`, new TypeError(`service of "${name}" must return a stop function`));
+                return;
+              }
+              this.stoppers.set(name, [
+                ...(this.stoppers.get(name) ?? []),
+                () => {
+                  run.stopped = true;
+                  return stop();
+                },
+              ]);
+            })
+            .catch((error: unknown) => {
+              run.stopped = true;
+              this.fail(`starting the service of "${name}"`, error);
+            });
+        } else {
+          const stop = started;
+          this.stoppers.set(name, [
+            ...(this.stoppers.get(name) ?? []),
+            () => {
+              run.stopped = true;
+              return stop();
+            },
+          ]);
+        }
+      } catch (error) {
+        run.stopped = true;
+        this.fail(`starting the service of "${name}"`, error);
+      }
+    }
+  }
+
+  /**
+   * Start every service of one dynamic plugin and verify startup succeeds.
+   *
+   * Any synchronous throw, rejected startup promise, startup timeout, or invalid stop return
+   * stops all already-started services of this plugin and rethrows so the caller can roll back.
+   */
+  private async startServicesStrict(name: PluginName): Promise<void> {
+    const services = this.plugins.get(name)?.services ?? [];
+    for (const start of services) {
+      const run = { stopped: false };
+      try {
+        const started = start(this.serviceContext(name, run));
+        const stop = isThenable(started)
+          ? await boundedStart(name, started as PromiseLike<ServiceStop>)
+          : started;
+        if (typeof stop !== "function") {
+          throw new TypeError(`service of "${name}" must return a stop function`);
+        }
         this.stoppers.set(name, [
           ...(this.stoppers.get(name) ?? []),
           () => {
@@ -1212,30 +1360,664 @@ class Niwa implements Host {
         ]);
       } catch (error) {
         run.stopped = true;
-        this.fail(`starting the service of "${name}"`, error);
+        await this.stopServicesOfAndWait(name);
+        throw error;
       }
     }
   }
 
   /** Stop the services of one plugin: they do not outlive the plugin that declared them. */
-  private stopServicesOf(name: PluginName): void {
+  private stopServicesOf(name: PluginName): Array<Promise<void>> {
     const stoppers = this.stoppers.get(name);
-    if (stoppers === undefined) return;
+    if (stoppers === undefined) return [];
     this.stoppers.delete(name);
+    const pending: Array<Promise<void>> = [];
     for (const stop of stoppers) {
       try {
         const stopping = stop();
         if (stopping instanceof Promise) {
           // A service that owns something releases it asynchronously: the host waits for it, so
           // what the service owns is gone before the host is gone.
-          this.stopping.push(
-            boundedStop(stopping).catch((error: unknown) => {
-              this.fail(`stopping the service of "${name}"`, error);
-            }),
-          );
+          const tracked = boundedStop(stopping).catch((error: unknown) => {
+            this.fail(`stopping the service of "${name}"`, error);
+          });
+          this.stopping.push(tracked);
+          pending.push(tracked);
         }
       } catch (error) {
         this.fail(`stopping the service of "${name}"`, error);
+      }
+    }
+    return pending;
+  }
+
+  /** Stop all services of one plugin and wait for any asynchronous stop hooks to finish. */
+  private async stopServicesOfAndWait(name: PluginName): Promise<void> {
+    const pending = this.stopServicesOf(name);
+    if (pending.length > 0) await Promise.all(pending);
+  }
+
+  private requireReleases(): PluginReleaseStore {
+    if (this.releases === undefined) throw new Error("the host is not serving");
+    return this.releases;
+  }
+
+  /** Serialize dynamic plugin mutations (install, rollback, uninstall) so trials never interleave. */
+  private async withPluginLock<T>(fn: () => Promise<T>): Promise<T> {
+    const previous = this.pluginOp;
+    let releaseLock!: () => void;
+    this.pluginOp = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      releaseLock();
+    }
+  }
+
+  /** Run SQLite mutations and journal appends in one transaction, deferring `publish` until commit. */
+  private inHostAtomic<T>(fn: () => T): T {
+    const journal = this.requireJournal();
+    const frame = { committed: [] as StoredRecord[] };
+    this.txStack.push(frame);
+    let result: T;
+    try {
+      result = journal.runInTransaction(fn);
+    } catch (error) {
+      this.txStack.pop();
+      throw error;
+    }
+    this.txStack.pop();
+    if (this.txStack.length > 0) {
+      this.txStack.at(-1)!.committed.push(...frame.committed);
+    } else if (frame.committed.length > 0) {
+      for (const row of frame.committed) if (ACCESS_TYPES.has(row.type)) this.doors?.fold(row);
+      this.publish(frame.committed);
+    }
+    return result;
+  }
+
+  private emitPluginTrialFailed(
+    actor: Caller,
+    data: {
+      readonly plugin: string;
+      readonly releaseId: string;
+      readonly version: string;
+      readonly hash: string;
+      readonly phase: "install" | "boot";
+      readonly stage: "load" | "stage" | "providers" | "trial" | "service";
+      readonly error: string;
+      readonly disabled: boolean;
+      readonly fallbackError?: string;
+    },
+  ): void {
+    const id = newRecordId("ptf");
+    this.append([{
+      id,
+      stream: streamId("plugin"),
+      type: CORE_TYPES.pluginTrialFailed,
+      schema: 1,
+      data,
+      actor,
+      cause: null,
+      root: id,
+    }]);
+  }
+
+  private emitPluginRolledBack(
+    actor: Caller,
+    data: {
+      readonly plugin: string;
+      readonly failedReleaseId: string;
+      readonly restoredReleaseId: string;
+      readonly failedVersion: string;
+      readonly restoredVersion: string;
+      readonly failedHash: string;
+      readonly restoredHash: string;
+      readonly phase: "install" | "boot" | "manual";
+      readonly reason: string;
+    },
+    id: RecordId = newRecordId("prb"),
+  ): void {
+    this.append([{
+      id,
+      stream: streamId("plugin"),
+      type: CORE_TYPES.pluginRolledBack,
+      schema: 1,
+      data,
+      actor,
+      cause: null,
+      root: id,
+    }]);
+  }
+
+  private async prunePluginSnapshots(plugin?: string, extraDirs?: Iterable<string>): Promise<void> {
+    const releases = this.releases;
+    if (releases === undefined) return;
+    const dirs = releases.watchedDirectories(plugin);
+    if (extraDirs !== undefined) {
+      for (const dir of extraDirs) dirs.add(dir);
+    }
+    await pruneStaleCopies(dirs, releases.keptSnapshotPaths());
+  }
+
+  /**
+   * Live dynamic plugin install/upgrade through `candidate -> trial -> active`, with automatic
+   * rollback to the previous active release if trial startup fails.
+   */
+  private async installDynamicPlugin(
+    caller: Caller,
+    plugin: Plugin,
+    data: Omit<PluginInstallation, "version"> & { readonly snapshotPath: string },
+    id: RecordId,
+  ): Promise<{ plugin: string; version: string; hash: string }> {
+    return this.withPluginLock(async () => {
+      const journal = this.requireJournal();
+      const existing = journal.get(id);
+      if (existing?.type === CORE_TYPES.pluginInstalled) {
+        const parsed = PluginInstalledData.parse(existing.data);
+        return { plugin: parsed.plugin, version: parsed.version, hash: parsed.hash };
+      }
+      const releases = this.requireReleases();
+      const name = pluginName(data.plugin);
+      this.checkModuleName(name);
+
+      const prevRelease = releases.currentActive(name);
+      const previousId =
+        prevRelease === undefined
+          ? null
+          : prevRelease.hash === data.hash
+            ? prevRelease.previousId
+            : prevRelease.id;
+
+      const candidate = releases.create({
+        plugin: name,
+        version: plugin.version,
+        module: data.module,
+        snapshotPath: data.snapshotPath,
+        hash: data.hash,
+        status: "candidate",
+        previousId,
+        now: this.clock.now(),
+      });
+
+      // Stage candidate: setup, version seal, offer/type/guard checks, provider checks, migrations.
+      let staged: ReturnType<Niwa["install"]>;
+      try {
+        staged = this.install(plugin, { checkProviders: true, deferActivation: true });
+      } catch (error) {
+        const errMsg = errorMessage(error);
+        const now = this.clock.now();
+        this.inHostAtomic(() => {
+          releases.markFailed(candidate.id, errMsg, now, plugin.version);
+          this.emitPluginTrialFailed(caller, {
+            plugin: name,
+            releaseId: candidate.id,
+            version: plugin.version,
+            hash: data.hash,
+            phase: "install",
+            stage: "stage",
+            error: errMsg,
+            disabled: prevRelease === undefined,
+          });
+        });
+        await this.prunePluginSnapshots(name, [dirname(data.snapshotPath)]);
+        throw error;
+      }
+
+      const candidateVersion = staged.installed.version;
+      releases.markTrial(candidate.id, candidateVersion, this.clock.now());
+
+      // Swap live registrations and trial candidate services.
+      await this.stopServicesOfAndWait(name);
+      this.rebuild();
+
+      try {
+        await this.startServicesStrict(name);
+      } catch (trialError) {
+        const errMsg = errorMessage(trialError);
+        await this.stopServicesOfAndWait(name);
+        staged.refuse();
+        for (const key of staged.addedPinKeys) this.pinned.delete(key);
+
+        let restoredPrevOk = false;
+        let fallbackError: string | undefined;
+        if (staged.replaced !== undefined) {
+          this.plugins.set(name, staged.replaced);
+          this.access.restoreProfiles(staged.savedProfiles);
+          this.prepareGuards(name, staged.replaced.types);
+          this.rebuild();
+          try {
+            await this.startServicesStrict(name);
+            restoredPrevOk = true;
+          } catch (restoreError) {
+            fallbackError = errorMessage(restoreError);
+            await this.stopServicesOfAndWait(name);
+            this.plugins.delete(name);
+            this.prepareGuards(name, []);
+            this.rebuildProfiles();
+            this.rebuild();
+          }
+        } else {
+          this.plugins.delete(name);
+          this.access.restoreProfiles(staged.savedProfiles);
+          this.prepareGuards(name, []);
+          this.rebuild();
+        }
+
+        const now = this.clock.now();
+        this.inHostAtomic(() => {
+          if (prevRelease !== undefined && restoredPrevOk) {
+            releases.markRolledBack(candidate.id, errMsg, now, candidateVersion);
+            this.emitPluginTrialFailed(caller, {
+              plugin: name,
+              releaseId: candidate.id,
+              version: candidateVersion,
+              hash: data.hash,
+              phase: "install",
+              stage: "trial",
+              error: errMsg,
+              disabled: false,
+            });
+            this.emitPluginRolledBack(caller, {
+              plugin: name,
+              failedReleaseId: candidate.id,
+              restoredReleaseId: prevRelease.id,
+              failedVersion: candidateVersion,
+              restoredVersion: prevRelease.version,
+              failedHash: data.hash,
+              restoredHash: prevRelease.hash,
+              phase: "install",
+              reason: errMsg,
+            });
+          } else {
+            releases.markFailed(candidate.id, errMsg, now, candidateVersion);
+            if (prevRelease !== undefined && fallbackError !== undefined) {
+              releases.markFailed(prevRelease.id, fallbackError, now);
+            }
+            this.emitPluginTrialFailed(caller, {
+              plugin: name,
+              releaseId: candidate.id,
+              version: candidateVersion,
+              hash: data.hash,
+              phase: "install",
+              stage: "trial",
+              error: errMsg,
+              disabled: true,
+              ...(fallbackError === undefined ? {} : { fallbackError }),
+            });
+          }
+        });
+        await this.prunePluginSnapshots(name, [dirname(data.snapshotPath)]);
+
+        if (prevRelease !== undefined && restoredPrevOk) {
+          throw new Error(
+            `plugin "${name}" failed trial startup (${errMsg}); rolled back to "${prevRelease.version}"`,
+            { cause: trialError },
+          );
+        }
+        throw new Error(
+          `plugin "${name}" failed trial startup (${errMsg}); install aborted`,
+          { cause: trialError },
+        );
+      }
+
+      // Trial succeeded: atomically promote release to active and record `niwa.plugin.installed`.
+      const installedRecordData = {
+        plugin: name,
+        version: candidateVersion,
+        module: data.module,
+        hash: data.hash,
+      };
+      this.inHostAtomic(() => {
+        releases.promoteActive(candidate.id, name, candidateVersion, this.clock.now());
+        this.append([{
+          id,
+          stream: streamId("plugin"),
+          type: CORE_TYPES.pluginInstalled,
+          schema: 1,
+          data: installedRecordData,
+          actor: caller,
+          cause: null,
+          root: id,
+        }]);
+      });
+
+      // Prune snapshots older than active + previous-good.
+      await this.prunePluginSnapshots(name, [dirname(data.snapshotPath)]);
+      return { plugin: name, version: candidateVersion, hash: data.hash };
+    });
+  }
+
+  /** Uninstall a dynamically installed plugin, unloading it and pruning all of its snapshots. */
+  private async uninstallDynamicPlugin(
+    caller: Caller,
+    installation: PluginInstallation,
+    id: RecordId,
+  ): Promise<void> {
+    return this.withPluginLock(async () => {
+      const releases = this.requireReleases();
+      const name = pluginName(installation.plugin);
+      if (this.configured.has(name)) throw new Error(`"${name}" is configured on this host`);
+      const installed = this.plugins.get(name);
+      if (installed !== undefined) {
+        for (const [other, entry] of this.plugins) {
+          if (other === name) continue;
+          for (const point of entry.readInSetup) {
+            if (installed.offers.some(({ key }) => key.name === point)) {
+              throw new Error(`"${other}" read offers from "${name}" at "${point}" during setup`);
+            }
+          }
+        }
+      }
+      this.requireProviders(name);
+      const active = releases.currentActive(name);
+      const data = { plugin: installation.plugin, hash: installation.hash };
+      this.inHostAtomic(() => {
+        if (active !== undefined) releases.markUninstalled(active.id, this.clock.now());
+        this.append([{
+          id,
+          stream: streamId("plugin"),
+          type: CORE_TYPES.pluginUninstalled,
+          schema: 1,
+          data,
+          actor: caller,
+          cause: null,
+          root: id,
+        }]);
+      });
+      this.prepareGuards(name, []);
+      await this.stopServicesOfAndWait(name);
+      this.plugins.delete(name);
+      this.rebuildProfiles();
+      this.rebuild();
+      await this.prunePluginSnapshots(name, [dirname(installation.module)]);
+    });
+  }
+
+  /** Manually roll back a dynamic plugin to its previous working release snapshot. */
+  private async rollbackDynamicPlugin(
+    caller: Caller,
+    name: PluginName,
+    reason: string | undefined,
+    id: RecordId,
+  ): Promise<PluginRollbackResult> {
+    return this.withPluginLock(async () => {
+      const releases = this.requireReleases();
+      this.checkModuleName(name);
+      const current = releases.currentActive(name);
+      if (current === undefined) throw new Error(`"${name}" is not installed from a module`);
+      const target = current.previousId === null ? undefined : releases.get(current.previousId);
+      if (target === undefined) throw new Error(`"${name}" has no previous release to roll back to`);
+
+      const restoredPlugin = await restorePluginRelease(target);
+      const staged = this.install(restoredPlugin, {
+        restoringVersion: target.version,
+        checkProviders: true,
+        deferActivation: true,
+      });
+
+      await this.stopServicesOfAndWait(name);
+      this.rebuild();
+
+      try {
+        await this.startServicesStrict(name);
+      } catch (error) {
+        const errMsg = errorMessage(error);
+        await this.stopServicesOfAndWait(name);
+        staged.refuse();
+        for (const key of staged.addedPinKeys) this.pinned.delete(key);
+        if (staged.replaced !== undefined) {
+          this.plugins.set(name, staged.replaced);
+          this.access.restoreProfiles(staged.savedProfiles);
+          this.prepareGuards(name, staged.replaced.types);
+          this.rebuild();
+          await this.startServicesStrict(name).catch((restartError: unknown) => {
+            this.fail(`restarting "${name}" after failed rollback`, restartError);
+          });
+        }
+        throw new Error(
+          `rollback of "${name}" to "${target.version}" failed (${errMsg}); kept "${current.version}" active`,
+          { cause: error },
+        );
+      }
+
+      const rollbackReason = reason ?? "manual rollback";
+      this.inHostAtomic(() => {
+        const now = this.clock.now();
+        releases.markRolledBack(current.id, rollbackReason, now);
+        releases.markActive(target.id, name, now);
+        this.emitPluginRolledBack(
+          caller,
+          {
+            plugin: name,
+            failedReleaseId: current.id,
+            restoredReleaseId: target.id,
+            failedVersion: current.version,
+            restoredVersion: target.version,
+            failedHash: current.hash,
+            restoredHash: target.hash,
+            phase: "manual",
+            reason: rollbackReason,
+          },
+          id,
+        );
+      });
+
+      await this.prunePluginSnapshots(name, [dirname(current.snapshotPath), dirname(target.snapshotPath)]);
+      return {
+        plugin: name,
+        fromReleaseId: current.id,
+        toReleaseId: target.id,
+        fromVersion: current.version,
+        toVersion: target.version,
+        fromHash: current.hash,
+        toHash: target.hash,
+      };
+    });
+  }
+
+  /** Load and stage one release during host boot (without starting its services yet). */
+  private async restoreOneRelease(release: PluginRelease): Promise<void> {
+    const name = pluginName(release.plugin);
+    this.checkModuleName(name);
+    const restored = await restorePluginRelease(release);
+    this.install(restored, { restoringVersion: release.version });
+  }
+
+  /** Promote a `trial` release that survived a crash and booted cleanly to `active`. */
+  private promoteInterruptedTrial(release: PluginRelease): void {
+    const releases = this.requireReleases();
+    const id = newRecordId("pi");
+    this.inHostAtomic(() => {
+      releases.promoteActive(release.id, release.plugin, release.version, this.clock.now());
+      this.append([{
+        id,
+        stream: streamId("plugin"),
+        type: CORE_TYPES.pluginInstalled,
+        schema: 1,
+        data: {
+          plugin: release.plugin,
+          version: release.version,
+          module: release.module,
+          hash: release.hash,
+        },
+        actor: { kind: "host" },
+        cause: null,
+        root: id,
+      }]);
+    });
+  }
+
+  /**
+   * Unbrickable boot recovery for one failed dynamic plugin release.
+   *
+   * Attempts automatic rollback to `previous_id` from its preserved snapshot; if no previous
+   * working release exists or the previous release also fails, disables the plugin cleanly with
+   * status `failed` so the host and core communication channel always finish booting.
+   */
+  private async rollbackOrDisableOnBoot(
+    failedRelease: PluginRelease,
+    stage: "load" | "stage" | "providers" | "service",
+    error: unknown,
+    servicesStarted: boolean,
+    restoredDynamic: Map<PluginName, PluginRelease>,
+  ): Promise<boolean> {
+    const releases = this.requireReleases();
+    const name = pluginName(failedRelease.plugin);
+    const errMsg = errorMessage(error);
+    restoredDynamic.delete(name);
+
+    // If a plugin is now statically configured on this host, never unload the configured plugin.
+    if (this.configured.has(name)) {
+      this.inHostAtomic(() => {
+        releases.markFailed(failedRelease.id, errMsg, this.clock.now());
+        this.emitPluginTrialFailed({ kind: "host" }, {
+          plugin: name,
+          releaseId: failedRelease.id,
+          version: failedRelease.version,
+          hash: failedRelease.hash,
+          phase: "boot",
+          stage,
+          error: errMsg,
+          disabled: true,
+        });
+      });
+      console.error(`niwa: dynamic plugin "${name}" skipped on boot (${errMsg}); configured plugin kept`);
+      return false;
+    }
+
+    if (servicesStarted) await this.stopServicesOfAndWait(name);
+    if (this.plugins.has(name)) {
+      this.plugins.delete(name);
+      this.prepareGuards(name, []);
+      this.rebuildProfiles();
+      if (servicesStarted) this.rebuild();
+    }
+
+    const previous = failedRelease.previousId === null ? undefined : releases.get(failedRelease.previousId);
+    if (previous !== undefined) {
+      try {
+        await this.restoreOneRelease(previous);
+        if (servicesStarted) {
+          this.rebuild();
+          await this.startServicesStrict(name);
+        }
+        this.inHostAtomic(() => {
+          const now = this.clock.now();
+          releases.markRolledBack(failedRelease.id, errMsg, now);
+          releases.markActive(previous.id, name, now);
+          this.emitPluginTrialFailed({ kind: "host" }, {
+            plugin: name,
+            releaseId: failedRelease.id,
+            version: failedRelease.version,
+            hash: failedRelease.hash,
+            phase: "boot",
+            stage,
+            error: errMsg,
+            disabled: false,
+          });
+          this.emitPluginRolledBack({ kind: "host" }, {
+            plugin: name,
+            failedReleaseId: failedRelease.id,
+            restoredReleaseId: previous.id,
+            failedVersion: failedRelease.version,
+            restoredVersion: previous.version,
+            failedHash: failedRelease.hash,
+            restoredHash: previous.hash,
+            phase: "boot",
+            reason: errMsg,
+          });
+        });
+        restoredDynamic.set(name, previous);
+        console.error(
+          `niwa: dynamic plugin "${name}" (${failedRelease.version}) failed on boot (${errMsg}); rolled back to "${previous.version}"`,
+        );
+        return true;
+      } catch (fallbackError) {
+        const fallbackErrMsg = errorMessage(fallbackError);
+        if (servicesStarted) await this.stopServicesOfAndWait(name);
+        if (this.plugins.has(name)) {
+          this.plugins.delete(name);
+          this.prepareGuards(name, []);
+          this.rebuildProfiles();
+          if (servicesStarted) this.rebuild();
+        }
+        this.inHostAtomic(() => {
+          const now = this.clock.now();
+          releases.markFailed(failedRelease.id, errMsg, now);
+          releases.markFailed(previous.id, fallbackErrMsg, now);
+          this.emitPluginTrialFailed({ kind: "host" }, {
+            plugin: name,
+            releaseId: failedRelease.id,
+            version: failedRelease.version,
+            hash: failedRelease.hash,
+            phase: "boot",
+            stage,
+            error: errMsg,
+            disabled: true,
+            fallbackError: fallbackErrMsg,
+          });
+        });
+        console.error(
+          `niwa: dynamic plugin "${name}" (${failedRelease.version}) failed on boot (${errMsg}) and rollback to "${previous.version}" also failed (${fallbackErrMsg}); disabled`,
+        );
+        return false;
+      }
+    }
+
+    this.inHostAtomic(() => {
+      releases.markFailed(failedRelease.id, errMsg, this.clock.now());
+      this.emitPluginTrialFailed({ kind: "host" }, {
+        plugin: name,
+        releaseId: failedRelease.id,
+        version: failedRelease.version,
+        hash: failedRelease.hash,
+        phase: "boot",
+        stage,
+        error: errMsg,
+        disabled: true,
+      });
+    });
+    console.error(
+      `niwa: dynamic plugin "${name}" (${failedRelease.version}) failed on boot (${errMsg}) with no prior release; disabled`,
+    );
+    return false;
+  }
+
+  /**
+   * Re-validate provider constraints across restored dynamic plugins during boot.
+   *
+   * Any dynamic plugin missing a provider, need, or offer reader is rolled back to its previous
+   * release (or disabled) so it never bricks the host; a configured plugin error still throws.
+   */
+  private async validateBootProviders(
+    restoredDynamic: Map<PluginName, PluginRelease>,
+    startedServices: Set<PluginName>,
+  ): Promise<void> {
+    for (;;) {
+      try {
+        this.requireProviders();
+        return;
+      } catch (error) {
+        const offending =
+          error instanceof MissingProvider || error instanceof MissingNeed || error instanceof MissingReader
+            ? pluginName(error.plugin)
+            : undefined;
+        const dynamicRelease = offending === undefined ? undefined : restoredDynamic.get(offending);
+        if (dynamicRelease === undefined || offending === undefined) throw error;
+        const hadStarted = startedServices.has(offending);
+        const rolledBack = await this.rollbackOrDisableOnBoot(
+          dynamicRelease,
+          "providers",
+          error,
+          hadStarted,
+          restoredDynamic,
+        );
+        if (hadStarted && !rolledBack) startedServices.delete(offending);
+        if (hadStarted) this.rebuild();
       }
     }
   }
@@ -1568,9 +2350,11 @@ class Niwa implements Host {
     this.actions.set(this.canceller.name, this.canceller);
     this.actions.set(this.invCanceller.name, this.invCanceller);
     // And one more: the way anyone asks what a plugin would do differently over recorded records.
-    // And the install of a plugin from a file: its target is the plugin, so a grant can limit it.
+    // And the dynamic plugin lifecycle actions: install, uninstall, rollback, and releases.
     this.actions.set(this.installer.name, this.installer);
     this.actions.set(this.uninstaller.name, this.uninstaller);
+    this.actions.set(this.rollbacker.name, this.rollbacker);
+    this.actions.set(this.releaseLister.name, this.releaseLister);
     // And the observation ones: reading what happened is an action, so the surfaces generate
     // their tools and their commands from the same list as everything else.
     for (const reader of this.readers) this.actions.set(reader.name, reader);
@@ -1883,13 +2667,28 @@ class Niwa implements Host {
       }
       journal.setGuards([...this.types.values()]);
       this.openDoors(journal);
-      // Before anything loads a plugin file again: the copies of files no installation is made from are taken away.
-      await removeStaleCopies(journal);
-      for (const installation of currentInstallations(journal).values()) {
-        this.checkModuleName(pluginName(installation.plugin));
-        this.install(await restorePlugin(installation), { restoringVersion: installation.version });
+      const releases = new PluginReleaseStore(journal.drizzle, journal.sqlite);
+      this.releases = releases;
+      releases.syncFromJournal(journal, this.clock.now());
+      // Remove orphaned copies while preserving active/trial snapshots and their previous-good fallbacks.
+      await removeStaleCopies(journal, releases.keptSnapshotPaths(), releases.watchedDirectories());
+
+      const restoredDynamic = new Map<PluginName, PluginRelease>();
+      for (const candidate of releases.bootCandidates()) {
+        const name = pluginName(candidate.plugin);
+        let stage: "load" | "stage" = "load";
+        try {
+          this.checkModuleName(name);
+          const restored = await restorePluginRelease(candidate);
+          stage = "stage";
+          this.install(restored, { restoringVersion: candidate.version });
+          restoredDynamic.set(name, candidate);
+        } catch (error) {
+          await this.rollbackOrDisableOnBoot(candidate, stage, error, false, restoredDynamic);
+        }
       }
-      this.requireProviders();
+      const startedDynamicServices = new Set<PluginName>();
+      await this.validateBootProviders(restoredDynamic, startedDynamicServices);
       this.positions.clear();
       this.kept.clear();
       this.invocations.clear();
@@ -1924,15 +2723,37 @@ class Niwa implements Host {
         },
       });
       this.socketFile = socketIdentity(path);
-      // Started last: a service that fails to start must not leave a host half-served, and what a
-      // service writes lands in the journal that is open now.
-      this.startServices();
+      // Started last: configured services start first, then dynamic plugin services run under
+      // strict startup verification with automatic rollback to previous-good on failure.
+      for (const name of this.plugins.keys()) {
+        if (this.configured.has(name)) this.startServicesOf(name);
+      }
+      for (const name of [...restoredDynamic.keys()]) {
+        if (startedDynamicServices.has(name)) continue;
+        const release = restoredDynamic.get(name);
+        if (release === undefined) continue;
+        try {
+          await this.startServicesStrict(name);
+          startedDynamicServices.add(name);
+          if (release.status === "trial") {
+            this.promoteInterruptedTrial(release);
+          }
+        } catch (error) {
+          const rolledBack = await this.rollbackOrDisableOnBoot(release, "service", error, true, restoredDynamic);
+          if (rolledBack) startedDynamicServices.add(name);
+          this.rebuild();
+          await this.validateBootProviders(restoredDynamic, startedDynamicServices);
+        }
+      }
+      await this.prunePluginSnapshots();
     } catch (error) {
       // The host could not serve: the journal is given back, so the next host may take it over.
       journal.close();
       this.journal = undefined;
+      this.releases = undefined;
       this.doors = undefined;
       for (const name of this.plugins.keys()) if (!this.configured.has(name)) this.plugins.delete(name);
+      this.rebuildProfiles();
       this.rebuild();
       throw error;
     }
@@ -2129,7 +2950,7 @@ class Niwa implements Host {
     const plugins = [...this.plugins].filter(([name]) => name !== excluding);
     const names = new Set(plugins.map(([name]) => String(name)));
     const actions = new Set([
-      this.installer.name, this.uninstaller.name, this.resolver.name, this.mover.name, this.canceller.name, this.invCanceller.name,
+      this.installer.name, this.uninstaller.name, this.rollbacker.name, this.releaseLister.name, this.resolver.name, this.mover.name, this.canceller.name, this.invCanceller.name,
       ...this.readers.map((reader) => reader.name), ...this.accessActionList.map((entry) => entry.name),
       ...plugins.flatMap(([, entry]) => entry.actions.map((declared) => declared.name)),
     ]);
@@ -3405,6 +4226,7 @@ class Niwa implements Host {
     }
     this.journal?.close();
     this.journal = undefined;
+    this.releases = undefined;
     this.doors = undefined;
     this.socketFile = undefined;
   }
@@ -3626,7 +4448,7 @@ function offeredAt(installed: Installed, point: string): string {
 }
 
 /** Does a value behave as a promise? */
-function isThenable(value: unknown): boolean {
+function isThenable(value: unknown): value is PromiseLike<unknown> {
   return (typeof value === "object" || typeof value === "function") && value !== null && typeof (value as { then?: unknown }).then === "function";
 }
 

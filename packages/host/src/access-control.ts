@@ -94,6 +94,13 @@ export class AccessControl {
     for (const [name, rules] of declared) this.defaults.set(name, rules);
   }
 
+  /** Rebuild declared profile defaults from the currently installed plugins. */
+  rebuildProfiles(entries: Iterable<readonly [string, ProfileDefault]>): void {
+    this.defaults.clear();
+    this.defaults.set("default", () => DEFAULT_PROFILE);
+    for (const [name, rules] of entries) this.defaults.set(name, rules);
+  }
+
   /**
    * What a caller stands on. A connection with no token, or one the host did not make, is a client
    * the host never issued a token to: it stands on the `default` profile, and only the owner's

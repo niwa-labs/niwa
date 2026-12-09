@@ -5,6 +5,7 @@ export * from "./access-control.ts";
 export * from "./access-actions.ts";
 export * from "./doors.ts";
 export * from "./plugin-install.ts";
+export * from "./plugin-releases.ts";
 export * from "./describe.ts";
 export * from "./host-types.ts";
 export { secretStore } from "./stores.ts";

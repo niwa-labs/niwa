@@ -750,6 +750,8 @@ export const CORE = {
   accessAnswered: "niwa.access.answered",         // { grant, principal, name, target?, scope, request? }
   pluginInstalled: "niwa.plugin.installed",       // { plugin, version, module, hash }
   pluginUninstalled: "niwa.plugin.uninstalled",   // { plugin, hash }
+  pluginTrialFailed: "niwa.plugin.trial-failed",  // { plugin, releaseId, version, hash, phase, stage, error, disabled }
+  pluginRolledBack: "niwa.plugin.rolled-back",    // { plugin, failedReleaseId, restoredReleaseId, failedVersion, restoredVersion, failedHash, restoredHash, phase, reason }
   subscriptionPosition: "niwa.subscription.position", // { subscription, seq, reason }
   callBegan: "niwa.call.began",                   // { operation, action, digest }
   callSettled: "niwa.call.settled",               // { operation, action, digest, outcome }

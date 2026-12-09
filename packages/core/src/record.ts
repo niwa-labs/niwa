@@ -111,6 +111,8 @@ export const CORE_TYPES = {
   accessAnswered: recordTypeName(CORE.accessAnswered),
   pluginInstalled: recordTypeName(CORE.pluginInstalled),
   pluginUninstalled: recordTypeName(CORE.pluginUninstalled),
+  pluginTrialFailed: recordTypeName(CORE.pluginTrialFailed),
+  pluginRolledBack: recordTypeName(CORE.pluginRolledBack),
   subscriptionPosition: recordTypeName(CORE.subscriptionPosition),
   callBegan: recordTypeName(CORE.callBegan),
   callSettled: recordTypeName(CORE.callSettled),

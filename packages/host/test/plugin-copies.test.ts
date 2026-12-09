@@ -1,6 +1,6 @@
-// The copies `plugin.install` imports (`.<hash><ext>`, beside the file) do not pile up:
-// a plugin installed again with a new hash takes the copy of its
-// previous file away, and a host start takes away the copies no installation is made from.
+// The copies `plugin.install` imports (`.<hash><ext>`, beside the file) keep the active release
+// and its previous working release for rollback, prune older generations, and remove stale copies
+// on host start and uninstall.
 
 import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
@@ -14,6 +14,7 @@ import { z } from "zod";
 
 const PLUGIN_ENTRY = fileURLToPath(new URL("../../plugin/src/index.ts", import.meta.url));
 const INSTALL = actionName("plugin.install");
+const UNINSTALL = actionName("plugin.uninstall");
 /** A host with one plugin of its own: the actions of the host are served once a plugin is installed. */
 const withBase = (home: string) => {
   const niwa = createNiwa({ home });
@@ -27,28 +28,43 @@ async function write(path: string, version: string): Promise<void> {
   await Bun.write(path, `import { plugin } from "${PLUGIN_ENTRY}";\nexport default plugin("swapped", () => {}, { version: "${version}" });\n`);
 }
 
-test("a plugin installed again with a new hash takes the copy of its previous file away; the same hash keeps it", async () => {
+test("upgrading preserves the previous active snapshot for rollback, prunes older generations, and removes all snapshots on uninstall", async () => {
   const home = await tempHome();
   const niwa = withBase(home.path);
   await niwa.serve();
   const owner = await connectAsOwner(home.path);
   try {
     const path = `${home.path}/swapped.ts`;
-    await write(path, "v1");
+    await write(path, "1.0.0");
     const first = Installed.parse(await owner.call(INSTALL, { plugin: "swapped", module: path }));
     const copyOf = (hash: string) => `${home.path}/.${hash}.ts`;
     expect(existsSync(copyOf(first.hash))).toBe(true);
 
-    // The same file again: it is the copy the plugin is made from, so it stays.
+    // Reinstalling the same file hash keeps its snapshot intact.
     await owner.call(INSTALL, { plugin: "swapped", module: path });
     expect(existsSync(copyOf(first.hash))).toBe(true);
 
-    await write(path, "v2");
+    // Upgrading to a second release keeps the previous active snapshot for rollback.
+    await write(path, "2.0.0");
     const second = Installed.parse(await owner.call(INSTALL, { plugin: "swapped", module: path }));
     expect(second.hash).not.toBe(first.hash);
+    expect(existsSync(copyOf(first.hash))).toBe(true);
+    expect(existsSync(copyOf(second.hash))).toBe(true);
+    expect(String(niwa.installed(pluginName("swapped"))?.version)).toBe("2.0.0");
+
+    // Upgrading again prunes snapshots older than previous-good while keeping active + previous-good.
+    await write(path, "3.0.0");
+    const third = Installed.parse(await owner.call(INSTALL, { plugin: "swapped", module: path }));
+    expect(third.hash).not.toBe(second.hash);
     expect(existsSync(copyOf(first.hash))).toBe(false);
     expect(existsSync(copyOf(second.hash))).toBe(true);
-    expect(String(niwa.installed(pluginName("swapped"))?.version)).toBe("v2");
+    expect(existsSync(copyOf(third.hash))).toBe(true);
+    expect(String(niwa.installed(pluginName("swapped"))?.version)).toBe("3.0.0");
+
+    // Uninstalling removes both active and previous-good snapshots.
+    await owner.call(UNINSTALL, { plugin: "swapped", hash: third.hash });
+    expect(existsSync(copyOf(second.hash))).toBe(false);
+    expect(existsSync(copyOf(third.hash))).toBe(false);
   } finally {
     await owner.close();
     await niwa.close();

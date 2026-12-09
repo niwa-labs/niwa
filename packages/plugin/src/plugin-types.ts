@@ -158,14 +158,17 @@ export interface ServiceContext {
   schedule(at: number, fn: () => void | Promise<void>): () => void;
 }
 
+/** Stop callback returned when a service starts. */
+export type ServiceStop = () => void | Promise<void>;
+
 /**
  * A service: work the host runs while it serves.
  *
- * It returns the function that stops it. The host calls that when the host closes or when the
- * plugin is unloaded, and waits for it when it is a promise: what the service owns must be
- * released before the host is gone.
+ * It returns the function that stops it (synchronously or as a startup promise). The host calls
+ * that when the host closes or when the plugin is unloaded, and waits for it when it is a
+ * promise: what the service owns must be released before the host is gone.
  */
-export type Service = (ctx: ServiceContext) => () => void | Promise<void>;
+export type Service = (ctx: ServiceContext) => ServiceStop | Promise<ServiceStop>;
 
 /**
  * A point where plugins offer something to another plugin that reads it: the built-in workflows a

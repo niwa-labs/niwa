@@ -98,6 +98,8 @@ test("declared values: a declared action is described with its schemas, an undec
       "niwa.records.search",
       "niwa.trace",
       "plugin.install",
+      "plugin.releases",
+      "plugin.rollback",
       "plugin.uninstall",
     ]);
 

@@ -1,10 +1,10 @@
 /**
- * Installing a plugin from a file: `plugin.install@<name>`.
+ * Dynamic plugin lifecycle actions: `plugin.install@<name>`, `plugin.uninstall@<name>`,
+ * `plugin.rollback@<name>`, and `plugin.releases`.
  *
- * One core action for the install and the replacement of a plugin module. The target of a call is
- * the name of the plugin, so a grant can limit who may install which plugin (`plugin.install@rin/*`),
- * and the file is pinned by its hash: the call may name the hash the file is expected to have, and
- * the hash that was installed is written down.
+ * Every module file is hashed once and imported through a content-addressed copy beside the file
+ * (`.<sha256><ext>`). Upgrading preserves the previous active release's snapshot so live trial
+ * failures, boot failures, and manual rollbacks never depend on the mutable source path.
  */
 
 import { createHash } from "node:crypto";
@@ -13,10 +13,13 @@ import { dirname, extname, isAbsolute, join, resolve } from "node:path";
 
 import { z } from "zod";
 
-import { action, CORE_TYPES, NotSent, recordId, seq } from "@niwa-labs/core";
-import { PLUGIN_INSTALL, PLUGIN_UNINSTALL, pluginName } from "@niwa-labs/plugin";
+import { action, CORE_TYPES, DeniedError, NotSent, recordId, seq } from "@niwa-labs/core";
+import { PLUGIN_INSTALL, PLUGIN_RELEASES, PLUGIN_ROLLBACK, PLUGIN_UNINSTALL, pluginName } from "@niwa-labs/plugin";
 import type { Action, Caller, JournalReader } from "@niwa-labs/core";
 import type { Plugin } from "@niwa-labs/plugin";
+
+import { PluginReleaseSchema } from "./plugin-releases.ts";
+import type { PluginRelease } from "./plugin-releases.ts";
 
 /** What was written down when a plugin was installed from a file. */
 export const PluginInstalledData = z.object({
@@ -31,20 +34,51 @@ export const PluginInstalledData = z.object({
 /** One installation of a plugin from a file, as the journal holds it. */
 export type PluginInstallation = z.infer<typeof PluginInstalledData>;
 
+/** Diagnostic record emitted when a dynamic plugin fails staging, trial, or boot restoration. */
+export const PluginTrialFailedData = z.object({
+  plugin: z.string().min(1),
+  releaseId: z.string().min(1),
+  version: z.string().min(1),
+  hash: z.string().min(1),
+  phase: z.enum(["install", "boot"]),
+  stage: z.enum(["load", "stage", "providers", "trial", "service"]),
+  error: z.string().min(1),
+  disabled: z.boolean(),
+  fallbackError: z.string().min(1).optional(),
+});
+
+export type PluginTrialFailed = z.infer<typeof PluginTrialFailedData>;
+
+/** Lifecycle record emitted whenever a dynamic plugin rolls back to a previous release. */
+export const PluginRolledBackData = z.object({
+  plugin: z.string().min(1),
+  failedReleaseId: z.string().min(1),
+  restoredReleaseId: z.string().min(1),
+  failedVersion: z.string().min(1),
+  restoredVersion: z.string().min(1),
+  failedHash: z.string().min(1),
+  restoredHash: z.string().min(1),
+  phase: z.enum(["install", "boot", "manual"]),
+  reason: z.string().min(1),
+});
+
+export type PluginRolledBack = z.infer<typeof PluginRolledBackData>;
+
 /** A plugin, as a module exports it. */
 const PluginValue = z.custom<Plugin>(
   (value) => typeof value === "object" && value !== null && "kind" in value && value.kind === "plugin",
   { message: "a module that exports a plugin" },
 );
 
-/** The plugin a module exports and the hash of the file it came from. */
+/** The plugin a module exports, the hash of the file it came from, and its content-addressed copy path. */
 export interface LoadedPlugin {
   readonly plugin: Plugin;
   readonly hash: string;
+  readonly snapshotPath: string;
 }
 
 /** The copy a module file is imported through: beside the file, named by its hash. */
-function copyPathOf(module: string, hash: string): string {
+export function copyPathOf(module: string, hash: string): string {
   return join(dirname(module), `.${hash}${extname(module)}`);
 }
 
@@ -88,6 +122,22 @@ function keptCopies(journal: JournalReader): Set<string> {
   return new Set([...currentInstallations(journal).values()].map((one) => copyPathOf(one.module, one.hash)));
 }
 
+/** Remove a snapshot copy if it is not referenced by any kept release. */
+export async function removeCopyIfUnkept(path: string, kept: ReadonlySet<string>): Promise<void> {
+  if (!kept.has(path)) await removeCopy(path);
+}
+
+/** Remove every content-addressed copy in `directories` that is not in `kept`. */
+export async function pruneStaleCopies(directories: Iterable<string>, kept: ReadonlySet<string>): Promise<void> {
+  for (const dir of new Set(directories)) {
+    const names = await readdir(dir).catch(() => []);
+    for (const name of names) {
+      const path = join(dir, name);
+      if (COPY_NAME.test(name) && !kept.has(path)) await removeCopy(path);
+    }
+  }
+}
+
 /** Remove the copy an installation was made from, unless a current installation is made from it too. */
 export async function removeCopyIfStale(journal: JournalReader, installation: PluginInstallation): Promise<void> {
   const copy = copyPathOf(installation.module, installation.hash);
@@ -95,22 +145,24 @@ export async function removeCopyIfStale(journal: JournalReader, installation: Pl
 }
 
 /**
- * Remove the copies no installation is made from any more.
+ * Remove the copies no kept release or installation is made from any more.
  *
  * A host start looks beside every file a plugin was ever installed from, and takes away the copies
- * (`.<hash><ext>`) that the current installations do not name. A copy that is wanted again is made
- * again by the next load.
+ * (`.<hash><ext>`) that are not in the kept set. A copy that is wanted again is made again by the
+ * next load.
  */
-export async function removeStaleCopies(journal: JournalReader): Promise<void> {
+export async function removeStaleCopies(
+  journal: JournalReader,
+  kept?: ReadonlySet<string>,
+  extraDirectories?: Iterable<string>,
+): Promise<void> {
   const installations = installationsIn(journal);
-  const kept = keptCopies(journal);
-  for (const dir of new Set(installations.map((one) => dirname(one.module)))) {
-    const names = await readdir(dir).catch(() => []);
-    for (const name of names) {
-      const path = join(dir, name);
-      if (COPY_NAME.test(name) && !kept.has(path)) await removeCopy(path);
-    }
+  const preserve = kept ?? keptCopies(journal);
+  const dirs = new Set(installations.map((one) => dirname(one.module)));
+  if (extraDirectories !== undefined) {
+    for (const dir of extraDirectories) dirs.add(dir);
   }
+  await pruneStaleCopies(dirs, preserve);
 }
 
 /**
@@ -134,17 +186,24 @@ export async function loadPluginModule(module: string, expected?: string): Promi
   }
   const copy = copyPathOf(path, hash);
   const existing = await readCopy(copy, hash);
+  let created = false;
   if (existing === undefined) {
     // Written aside and renamed in: a load at the same time never imports half a file.
     const aside = `${copy}.${crypto.randomUUID()}`;
     try {
       await writeFile(aside, bytes);
       await rename(aside, copy);
+      created = true;
     } finally {
       await rm(aside, { force: true });
     }
   }
-  return { plugin: await importPlugin(copy), hash };
+  try {
+    return { plugin: await importPlugin(copy), hash, snapshotPath: copy };
+  } catch (error) {
+    if (created) await removeCopy(copy);
+    throw error;
+  }
 }
 
 async function importPlugin(file: string): Promise<Plugin> {
@@ -154,10 +213,21 @@ async function importPlugin(file: string): Promise<Plugin> {
 
 /** Restore the installed bytes even when the original has been edited or removed. */
 export async function restorePlugin(installation: PluginInstallation): Promise<Plugin> {
-  const { plugin, module, hash } = installation;
-  const copy = copyPathOf(module, hash);
-  const bytes = await readCopy(copy, hash);
-  const restored = bytes === undefined ? (await loadPluginModule(module, hash)).plugin : await importPlugin(copy);
+  return restorePluginRelease({
+    plugin: installation.plugin,
+    module: installation.module,
+    snapshotPath: copyPathOf(installation.module, installation.hash),
+    hash: installation.hash,
+  });
+}
+
+/** Restore a plugin release from its preserved content-addressed snapshot (never trusting mutable source). */
+export async function restorePluginRelease(
+  release: Pick<PluginRelease, "plugin" | "module" | "snapshotPath" | "hash">,
+): Promise<Plugin> {
+  const { plugin, module, snapshotPath, hash } = release;
+  const bytes = await readCopy(snapshotPath, hash);
+  const restored = bytes === undefined ? (await loadPluginModule(module, hash)).plugin : await importPlugin(snapshotPath);
   if (restored.name !== plugin) throw new Error(`the installed file for "${plugin}" exports a different plugin`);
   return restored;
 }
@@ -173,11 +243,17 @@ async function readCopy(copy: string, hash: string): Promise<Buffer | undefined>
   return bytes;
 }
 
-/** What the action needs from the host. */
+/** What `plugin.install` needs from the host. */
 export interface PluginInstallDeps {
-  install(caller: Caller, plugin: Plugin, data: Omit<PluginInstallation, "version">, id: ReturnType<typeof recordId>): Promise<void>;
+  install(
+    caller: Caller,
+    plugin: Plugin,
+    data: Omit<PluginInstallation, "version"> & { readonly snapshotPath: string },
+    id: ReturnType<typeof recordId>,
+  ): Promise<{ plugin: string; version: string; hash: string }>;
   recorded(id: ReturnType<typeof recordId>): PluginInstallation | undefined;
   check(plugin: string): void;
+  cleanupSnapshot(snapshotPath: string): Promise<void>;
 }
 
 const Input = z.object({
@@ -195,7 +271,7 @@ const Output = z.object({ plugin: z.string(), version: z.string(), hash: z.strin
 export function pluginInstallAction(deps: PluginInstallDeps): Action<z.infer<typeof Input>, z.infer<typeof Output>> {
   return action(PLUGIN_INSTALL, {
     description:
-      "Installs a plugin from a module file, or replaces the installed plugin of that name. The target is the plugin's name; the module has to export exactly that plugin, and, when a hash is given, to be the file with that hash.",
+      "Installs a plugin from a module file, or upgrades the installed plugin of that name through candidate -> trial -> active with automatic rollback on failure. The target is the plugin's name; the module has to export exactly that plugin, and, when a hash is given, to be the file with that hash.",
     input: Input,
     output: Output,
     recovery: "repeat",
@@ -210,21 +286,29 @@ export function pluginInstallAction(deps: PluginInstallDeps): Action<z.infer<typ
       deps.check(named);
       const loaded = await loadPluginModule(input.module, input.hash);
       if (loaded.plugin.name !== named) {
+        await deps.cleanupSnapshot(loaded.snapshotPath);
         throw new Error(`${input.module} exports the plugin "${loaded.plugin.name}", not "${named}"`);
       }
       const module = isAbsolute(input.module) ? input.module : resolve(process.cwd(), input.module);
-      await deps.install(ctx.caller, loaded.plugin, { plugin: named, module, hash: loaded.hash }, id);
-      return { plugin: named, version: loaded.plugin.version, hash: loaded.hash };
+      return await deps.install(
+        ctx.caller,
+        loaded.plugin,
+        { plugin: named, module, snapshotPath: loaded.snapshotPath, hash: loaded.hash },
+        id,
+      );
     },
   });
 }
 
 const UninstallInput = z.object({ plugin: z.string().min(1), hash: z.string().regex(/^[a-f0-9]{64}$/) });
 
-export function pluginUninstallAction(
-  journal: () => JournalReader,
-  remove: (caller: Caller, installation: PluginInstallation, id: ReturnType<typeof recordId>) => Promise<void>,
-) {
+export interface PluginUninstallDeps {
+  journal(): JournalReader;
+  current(plugin: string): PluginInstallation | undefined;
+  remove(caller: Caller, installation: PluginInstallation, id: ReturnType<typeof recordId>): Promise<void>;
+}
+
+export function pluginUninstallAction(deps: PluginUninstallDeps) {
   return action(PLUGIN_UNINSTALL, {
     description: "Uninstalls a module-installed plugin at its current hash. Only the owner can uninstall.",
     input: UninstallInput,
@@ -234,16 +318,104 @@ export function pluginUninstallAction(
     world: "local",
     target: (input) => input.plugin,
     async run(input, ctx) {
-      if (ctx.caller.kind !== "client" || ctx.caller.principal?.kind !== "owner") throw new Error("only the owner can uninstall a plugin");
+      if (ctx.caller.kind !== "client" || ctx.caller.principal?.kind !== "owner") {
+        throw new Error("only the owner can uninstall a plugin");
+      }
       const name = pluginName(input.plugin);
       const id = recordId(`${ctx.operationId}/uninstalled`);
-      const log = journal();
+      const log = deps.journal();
       if (log.get(id) !== undefined) return input;
-      const installation = installationOf(log, name);
+      const installation = deps.current(name);
       if (installation === undefined) throw new Error(`"${name}" is not installed from a module`);
       if (installation.hash !== input.hash) throw new Error(`"${name}" no longer has the selected hash`);
-      await remove(ctx.caller, installation, id);
+      await deps.remove(ctx.caller, installation, id);
       return input;
+    },
+  });
+}
+
+const RollbackInput = z.object({
+  plugin: z.string().min(1),
+  reason: z.string().min(1).optional(),
+});
+
+const RollbackOutput = z.object({
+  plugin: z.string(),
+  fromReleaseId: z.string(),
+  toReleaseId: z.string(),
+  fromVersion: z.string(),
+  toVersion: z.string(),
+  fromHash: z.string(),
+  toHash: z.string(),
+});
+
+export type PluginRollbackResult = z.infer<typeof RollbackOutput>;
+
+export interface PluginRollbackDeps {
+  recorded(id: ReturnType<typeof recordId>): PluginRollbackResult | undefined;
+  rollback(
+    caller: Caller,
+    plugin: string,
+    reason: string | undefined,
+    id: ReturnType<typeof recordId>,
+  ): Promise<PluginRollbackResult>;
+}
+
+/** The action `plugin.rollback`: restores a dynamic plugin to its previous working snapshot. */
+export function pluginRollbackAction(
+  deps: PluginRollbackDeps,
+): Action<z.infer<typeof RollbackInput>, PluginRollbackResult> {
+  return action(PLUGIN_ROLLBACK, {
+    description:
+      "Rolls back a dynamically installed plugin to its previous working snapshot. Only the owner can roll back a plugin.",
+    input: RollbackInput,
+    output: RollbackOutput,
+    recovery: "repeat",
+    effect: "write",
+    world: "local",
+    target: (input) => input.plugin,
+    async run(input, ctx) {
+      if (ctx.caller.kind !== "host" && !(ctx.caller.kind === "client" && ctx.caller.principal?.kind === "owner")) {
+        throw new DeniedError("only the owner can roll back a plugin");
+      }
+      const id = recordId(`${ctx.operationId}/rolled-back`);
+      const done = deps.recorded(id);
+      if (done !== undefined) return done;
+      const name = pluginName(input.plugin);
+      return await deps.rollback(ctx.caller, name, input.reason, id);
+    },
+  });
+}
+
+const ReleasesInput = z.object({
+  plugin: z.string().min(1).optional(),
+});
+
+const ReleasesOutput = z.object({
+  releases: z.array(PluginReleaseSchema),
+});
+
+export interface PluginReleasesDeps {
+  list(plugin?: string): PluginRelease[];
+}
+
+/** The action `plugin.releases`: inspects dynamic plugin release generations and lifecycle states. */
+export function pluginReleasesAction(
+  deps: PluginReleasesDeps,
+): Action<z.infer<typeof ReleasesInput>, z.infer<typeof ReleasesOutput>> {
+  return action(PLUGIN_RELEASES, {
+    description: "Lists release generations and lifecycle statuses for dynamically installed plugins.",
+    input: ReleasesInput,
+    output: ReleasesOutput,
+    recovery: "repeat",
+    effect: "read",
+    world: "niwa",
+    run(input, ctx) {
+      if (ctx.caller.kind !== "host" && !(ctx.caller.kind === "client" && ctx.caller.principal?.kind === "owner")) {
+        throw new DeniedError("only the owner sees plugin releases");
+      }
+      const filter = input.plugin === undefined ? undefined : pluginName(input.plugin);
+      return { releases: deps.list(filter) };
     },
   });
 }
