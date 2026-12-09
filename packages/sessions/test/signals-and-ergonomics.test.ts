@@ -121,7 +121,7 @@ describe("sessions signal consumer & ergonomics", () => {
     };
     for (const field of [
       "harness", "prompt", "effects", "model", "effort", "mode", "cwd",
-      "worktree", "visible", "box", "tools", "operation", "schema", "stuckAfter",
+      "visible", "box", "tools", "operation", "schema", "stuckAfter",
     ]) {
       expect(startSchema.properties[field]?.description, `missing description on ${field}`).toBeTruthy();
     }

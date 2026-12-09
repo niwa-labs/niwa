@@ -58,7 +58,6 @@ export const SessionBeforeStart = ephemeralSignal({
     effort: z.string().min(1).optional(),
     mode: SessionModeSchema.optional(),
     box: SessionBoxSchema.optional(),
-    worktree: z.boolean(),
     hasPrompt: z.boolean(),
     caller: SignalCallerSchema,
   }),

@@ -12,8 +12,7 @@
 
 import type { Action, ActionContext } from "@niwa-labs/core";
 import { DESCRIPTION_MAX, DESCRIPTION_MIN, EntityDescription, JsonSchemaValue, action } from "@niwa-labs/core";
-import { WorktreeOption, gitWorktreeGet, gitWorktreeRemove } from "@niwa-labs/git/records";
-import type { WorktreeOptionGiven } from "@niwa-labs/git/records";
+import { WorktreeOption, gitWorktreeCreate, gitWorktreeGet, gitWorktreeRemove } from "@niwa-labs/git/records";
 import { PromptSchema, SessionModeSchema, ToolsModeSchema, blocksOf, withBlocks } from "@niwa-labs/harness";
 import type { OptionBlocks } from "@niwa-labs/harness";
 import { SessionBoxSchema } from "@niwa-labs/sandbox";
@@ -130,10 +129,14 @@ function isObjectSchema(schema: JsonSchemaValue): boolean {
   return typeof schema === "object" && schema !== null && (schema as { type?: unknown }).type === "object";
 }
 
-/** The worktree an agent call asks session.start for: the description is the call's label, else the first line of its prompt. */
-function worktreeAsked(option: WorktreeOption, label: string | undefined, prompt: string): WorktreeOptionGiven {
+/** The worktree an agent call asks git.worktree.create for: the description is the call's label, else the first line of its prompt. */
+function worktreeAsked(
+  option: WorktreeOption,
+  label: string | undefined,
+  prompt: string,
+): { repo?: string; base?: string; description: EntityDescription } {
   const asked = option === true ? {} : option;
-  if (asked.description !== undefined) return asked;
+  if (asked.description !== undefined) return { ...asked, description: asked.description };
   const line = (label ?? prompt).split("\n").map((part) => part.trim()).find((part) => part.length > 0) ?? "";
   const text = line.length >= DESCRIPTION_MIN ? line.slice(0, DESCRIPTION_MAX).trim() : "an agent call";
   return { ...asked, description: EntityDescription.parse(text.length >= DESCRIPTION_MIN ? text : "an agent call") };
@@ -178,6 +181,19 @@ export function sessionAgent(harness: string, launch: HarnessLaunch = {}): Actio
       // The session is the run's: started as the run, it is held to the run's grant (its box, its tools),
       // as every call of the script is.
       const run = ctx.caller.kind === "client" ? ctx.caller.principal : undefined;
+      const as = run === undefined ? {} : { as: run };
+      let worktree: { id: string; path: string; branch: string } | undefined;
+      if (input.worktree !== undefined) {
+        const promptText = typeof input.prompt === "string" ? input.prompt : input.prompt?.sections[0]?.text ?? "workflow session";
+        const asked = worktreeAsked(input.worktree, input.label, promptText);
+        const created = await ctx.step(gitWorktreeCreate, {
+          repo: asked.repo ?? input.cwd ?? process.cwd(),
+          ...(asked.base === undefined ? {} : { base: asked.base }),
+          description: asked.description,
+        }, as);
+        worktree = { id: created.id, path: created.path, branch: created.branch };
+      }
+      const cwd = worktree?.path ?? input.cwd;
       const started = await ctx.step(sessionStart, {
         harness,
         prompt: "",
@@ -186,16 +202,16 @@ export function sessionAgent(harness: string, launch: HarnessLaunch = {}): Actio
         ...(input.effort === undefined ? {} : { effort: input.effort }),
         ...(input.tools === undefined ? {} : { tools: input.tools }),
         ...(input.mode === undefined ? {} : { mode: input.mode }),
-        ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
-        ...(input.worktree === undefined ? {} : { worktree: worktreeAsked(input.worktree, input.label, typeof input.prompt === "string" ? input.prompt : input.prompt?.sections[0]?.text ?? "workflow session") }),
+        ...(cwd === undefined ? {} : { cwd }),
         ...(input.stuckAfter === undefined ? {} : { stuckAfter: input.stuckAfter }),
         ...(input.box === undefined ? {} : { box: input.box }),
         ...blocksOfCall(harness, input),
         visible: { actions: [...new Set([...VISIBLE_ACTIONS, ...(input.visible ?? [])])], disabledTools: [] },
-      }, run === undefined ? {} : { as: run });
-      if (input.prompt === undefined) return started;
-      const { session, worktree } = started;
-      const as = run === undefined ? {} : { as: run };
+      }, as);
+      if (input.prompt === undefined) {
+        return worktree === undefined ? started : { ...started, worktree };
+      }
+      const { session } = started;
       // A parked turn will re-enter this step. Keep its session until it has an answer.
       const { value } = await ctx.step(sessionAsk, {
         session,

@@ -1,7 +1,7 @@
 // The git module's worktrees, on real git repositories in temporary directories: a worktree is made
 // from the current branch with the ignored files `.worktreeinclude` names, the list flags what is odd,
-// a remove refuses a dirty, unmerged or occupied worktree unless forced, `session.start({ worktree })`
-// runs the session in one, `ask({ worktree })` removes a clean one and keeps a changed one, and the
+// a remove refuses a dirty, unmerged or occupied worktree unless forced, a session started in a
+// worktree cwd runs in one, `ask({ worktree })` removes a clean one and keeps a changed one, and the
 // built-in cleanup removes the old clean ones only. The replay of a create cut off by a crash is
 // tested in the git package.
 
@@ -237,15 +237,13 @@ test("the list flags a worktree whose directory is gone and a directory of the s
   expect((await host.call(gitWorktreeList, {})).items.map((item) => item.id)).toEqual([kept.id]);
 });
 
-test("session.start({ worktree }) runs the session in a new worktree of its cwd", async () => {
+test("a session started in a worktree created via git.worktree.create runs in that worktree", async () => {
   const repo = await makeRepo();
   const { host, control } = await served(true);
 
-  const started = await host.call(sessionStart, { harness: HARNESS, prompt: "", cwd: repo, worktree: true });
+  const made = await host.call(gitWorktreeCreate, { repo, description: "a session of claude-sonnet" });
+  await host.call(sessionStart, { harness: HARNESS, prompt: "", cwd: made.path });
 
-  const made = started.worktree;
-  expect(made).toBeDefined();
-  if (made === undefined) return;
   expect(control.starts[0]?.cwd).toBe(made.path);
   const [record] = await ofType(host, "session.started");
   expect((record?.data as { cwd?: string }).cwd).toBe(made.path);
@@ -391,9 +389,8 @@ test("the list shows each worktree's head and the remote its base pushes to, whe
 test("a head that moved in a worktree is recorded once, for the session whose turn ended there or the caller that looked", async () => {
   const repo = await makeRepo();
   const { host } = await served(true);
-  const started = await host.call(sessionStart, { harness: HARNESS, prompt: "", cwd: repo, worktree: true });
-  const made = started.worktree;
-  if (made === undefined) throw new Error("no worktree");
+  const made = await host.call(gitWorktreeCreate, { repo, description: "head observe" });
+  const started = await host.call(sessionStart, { harness: HARNESS, prompt: "", cwd: made.path });
   const commit = (file: string): string => {
     writeFileSync(join(made.path, file), `${file}\n`);
     gitIn(made.path, "add", file);

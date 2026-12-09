@@ -23,7 +23,6 @@ export interface PreflightContext {
   readonly stage: "start" | "resume";
   readonly harness: string;
   readonly cwd?: string;
-  readonly worktree?: boolean;
   readonly coldLaunch?: boolean;
 }
 
@@ -123,7 +122,6 @@ export function sessionPreflight(options: SessionPreflightOptions = {}): Plugin 
           stage: "start",
           harness: payload.harness,
           ...(payload.cwd === undefined ? {} : { cwd: payload.cwd }),
-          worktree: payload.worktree,
         }),
     });
     api.offer(SIGNAL_HANDLER, {

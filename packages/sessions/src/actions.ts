@@ -39,7 +39,6 @@ import {
   UnknownRecordSchema,
   UserRecordSchema,
 } from "@niwa-labs/harness";
-import { SessionWorktree, WorktreeOption } from "@niwa-labs/git/records";
 import { BoxAccessSchema, SessionBoxDefaultSchema, SessionBoxSchema } from "@niwa-labs/sandbox";
 import { CoverageSchema, ReadAnswerSchema, SearchMatchSchema, SearchQuerySchema, readInput } from "@niwa-labs/history/records";
 
@@ -288,12 +287,6 @@ const SessionStartFields = z.object({
   /** Ambient workspace/user configuration mode; defaults to `"isolated"` where supported. */
   context: ContextModeSchema.optional().describe("Context isolation mode persisted across cold resumes: 'isolated' (default), 'project', or 'owner'."),
   cwd: z.string().min(1).optional().describe("Working directory for the session; CLI and MCP auto-fill the caller's cwd when omitted."),
-  /**
-   * Run the session in a new git worktree (the git module's `git.worktree.create`): `true`, or the repository,
-   * the base and the description. The repository is `cwd` by default, else the host's directory; the session's
-   * cwd is the worktree. It stays until it is removed.
-   */
-  worktree: WorktreeOption.optional().describe("Create and run inside a new git worktree: true, or { repo?, base?, description? }."),
   /** Which niwa actions the session sees, and which harness tools are off. */
   visible: VisibleActionsInputSchema.optional().describe("Niwa actions exposed via MCP (`actions`) and harness tools to switch off (`disabledTools`)."),
   /**
@@ -330,7 +323,7 @@ export const SESSION_START_FIELDS: readonly string[] = Object.keys(SessionStartF
 
 export const sessionStart = actionRef("session.start", {
   description:
-    "Starts a session. Discover harnesses and kind option blocks via `harness.list`/`harness.get`, and sandbox profiles via `session.box-profiles`. With `worktree` it runs in a new git worktree of the repository (`cwd` by default), which stays until it is removed. It returns as soon as the harness has named the session; until then there is a start in progress, not a session. The prompt becomes the first turn, delivered like a send: the receipt says whether it started or was queued, and the end of that turn is not waited for — the handle it answers is the one session.turn-wait takes, so two calls cover a whole question and its answer. Give `operation` to make a retry safe: the same id with the same prompt answers the session it made. Additional top-level keys named after the harness's kind (`claude` for Claude Code) hold kind-specific options for the whole life of the session; the block of another kind is refused.",
+    "Starts a session. Discover harnesses and kind option blocks via `harness.list`/`harness.get`, and sandbox profiles via `session.box-profiles`. It returns as soon as the harness has named the session; until then there is a start in progress, not a session. The prompt becomes the first turn, delivered like a send: the receipt says whether it started or was queued, and the end of that turn is not waited for — the handle it answers is the one session.turn-wait takes, so two calls cover a whole question and its answer. Give `operation` to make a retry safe: the same id with the same prompt answers the session it made. Additional top-level keys named after the harness's kind (`claude` for Claude Code) hold kind-specific options for the whole life of the session; the block of another kind is refused.",
   // Every key that is not a field is the options block of the harness's kind, an object named after it: what
   // is in it is the kind's schema to check, so it is checked once the harness is known.
   input: withBlocks(SessionStartFields),
@@ -338,8 +331,6 @@ export const sessionStart = actionRef("session.start", {
   output: z.object({
     /** The id niwa gave the session: what every session action takes. */
     session: NiwaSessionIdSchema,
-    /** The worktree the session runs in, when it was started in one. */
-    worktree: SessionWorktree.optional(),
     /** The harness and the id it gave the session, `<harness> <native>`. */
     ref: z.string().min(1),
     /** What became of the prompt: the first turn started or queued. Absent when there was none. */

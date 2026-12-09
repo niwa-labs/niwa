@@ -36,9 +36,7 @@ import {
   runIdOfPrincipal,
   AccessGranted,
   Address,
-  DESCRIPTION_MAX,
   DeniedError,
-  EntityDescription,
   IdIndex,
   JsonSchemaValue,
   TOKEN_ENV,
@@ -92,9 +90,7 @@ import {
   resolvePosture,
   supports,
 } from "@niwa-labs/harness";
-import { WorktreeCreated, gitWorktreeCreate } from "@niwa-labs/git/records";
 import { readTranscript, searchSession } from "@niwa-labs/history";
-import type { Worktree, WorktreeOption } from "@niwa-labs/git/records";
 import type {
   ContextMode,
   DeliveryReceipt,
@@ -2331,12 +2327,6 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             ? manifestParsed.data.sandbox
             : defaultAdapterName();
       const environmentRevision = launchEnvironment.current(sent.session)?.revision;
-      const made = cwd === undefined
-        ? undefined
-        : journal.find({ type: WorktreeCreated.name, field: "path", equals: cwd }).flatMap((stored) => {
-            const parsed = WorktreeCreated.schema.safeParse(stored.data);
-            return parsed.success ? [parsed.data] : [];
-          }).at(-1);
       return {
         digest: sent.digest,
         answer: {
@@ -2350,7 +2340,6 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               ...(outcome.receipt.turn === undefined ? {} : { turn: outcome.receipt.turn }),
             },
           } : {}),
-          ...(made === undefined ? {} : { worktree: { id: made.id, path: made.path, branch: made.branch } }),
           operation,
           ...(cwd === undefined ? {} : { cwd }),
           ...(mode === undefined ? {} : { mode }),
@@ -2699,8 +2688,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           throw new SessionRefusal("ended-parent", "the session that asked for a helper has ended");
         }
         const run = principal?.kind === "run" ? runIdOfPrincipal(principal.id) : parentSession === undefined ? undefined : ownerRunOf(parentSession);
-        if (parent?.run !== undefined && (input.worktree !== undefined ||
-          (input.cwd !== undefined && (parent.cwd === undefined || realpathSync(input.cwd) !== realpathSync(parent.cwd))))) {
+        if (parent?.run !== undefined &&
+          input.cwd !== undefined && (parent.cwd === undefined || realpathSync(input.cwd) !== realpathSync(parent.cwd))) {
           throw new SessionRefusal("different-project", "a helper starts in its parent's working directory");
         }
         const rights = api.rights(ctx.caller);
@@ -2721,9 +2710,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         const recordedBox: SessionBoxInput | undefined = input.box ?? (boxChoice.mode === "harness" ? "harness" : undefined);
         requirePlainChild(input.box, ctx.caller);
         requireHarnessBox(boxChoice, ctx.caller);
-        // A session asked to run in a worktree gets one made by the git module, and runs in it.
-        const worktree = input.worktree === undefined ? undefined : await worktreeFor(ctx, input.harness, input.worktree, input.cwd);
-        const cwd = worktree?.path ?? input.cwd ?? parent?.cwd;
+        const cwd = input.cwd ?? parent?.cwd;
         resolvedCwd = cwd;
         let launch = await launchFor(rules, cwd, input.harness, input.box, ctx.caller, parentDefaults, input.mode, visible.actions);
         const sandboxName = launchSandboxName(launch);
@@ -2744,7 +2731,6 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 ...(effectiveEffort === undefined ? {} : { effort: effectiveEffort }),
                 ...(input.mode === undefined ? {} : { mode: input.mode }),
                 ...(recordedBox === undefined ? {} : { box: recordedBox }),
-                worktree: input.worktree !== undefined,
                 hasPrompt: realInput,
                 caller: signalCallerOf(ctx.caller),
               })
@@ -2947,7 +2933,6 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           return {
             session: issued,
             ref,
-            ...(worktree === undefined ? {} : { worktree: { id: worktree.id, path: worktree.path, branch: worktree.branch } }),
             operation,
             ...enriched,
           };
@@ -2997,7 +2982,6 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           ref,
           receipt: first,
           handle: { session: ref, operation, ...(first.turn === undefined ? {} : { turn: first.turn }) },
-          ...(worktree === undefined ? {} : { worktree: { id: worktree.id, path: worktree.path, branch: worktree.branch } }),
           operation,
           ...enriched,
         };
@@ -4368,20 +4352,6 @@ function controlFor(bindings: readonly HarnessBinding[], harness: string, abilit
  * A side without a reading side, or without the ability to list, is not asked and not blamed.
  * A side that fails is reported: the list is what is known, not proof that there is nothing more.
  */
-/**
- * Make the worktree a session runs in, through the git module's action: the repository is the one
- * asked for, else the session's cwd, else the host's directory; the description is the one asked
- * for, else the harness's.
- */
-async function worktreeFor(ctx: ActionContext, harness: string, option: WorktreeOption, cwd: string | undefined): Promise<Worktree> {
-  const asked = option === true ? {} : option;
-  return ctx.step(gitWorktreeCreate, {
-    repo: asked.repo ?? cwd ?? process.cwd(),
-    ...(asked.base === undefined ? {} : { base: asked.base }),
-    description: asked.description ?? EntityDescription.parse(`a session of ${harness}`.slice(0, DESCRIPTION_MAX)),
-  }, ctx.caller.kind === "client" && ctx.caller.principal !== undefined ? { as: ctx.caller.principal } : {});
-}
-
 async function listFromSides(
   bindings: readonly HarnessBinding[],
   harness: string | undefined,
