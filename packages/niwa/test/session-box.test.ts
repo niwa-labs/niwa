@@ -487,3 +487,42 @@ test("a failed turn of a boxed session carries hints and the manifest ref", asyn
   expect(turn?.manifest).toBe(manifest.mark);
   expect(turn?.hints?.[0]).toMatchObject({ op: "write", path: outside, verdict: "not-granted" });
 });
+
+test("a read-only session in a registered worktree gets no Git metadata write grants, and lookup errors become box-refused", async () => {
+  const dir = await workdir();
+  const common = join(dir, "repo", ".git");
+  const admin = join(common, "worktrees", "wt-1");
+  const objects = join(common, "objects");
+  const refs = join(common, "refs");
+  const logs = join(common, "logs");
+  const tree = join(dir, "worktrees", "wt-1");
+  await mkdir(admin, { recursive: true });
+  await mkdir(tree, { recursive: true });
+  let failLookup = false;
+  const control = new Recording();
+  const host = await served([{ instance: instance("rec"), control }], {
+    grantsFor: () => {
+      if (failLookup) throw new Error("tampered worktree metadata");
+      return { read: [common], write: [admin, objects, refs, logs] };
+    },
+  });
+  undo.push(useSandbox("srt", passthrough("srt")));
+
+  // Read-only box: gets read access to common, ZERO write entries for admin/objects/refs/logs.
+  await host.call(START, { harness: "rec", prompt: "review", cwd: tree, box: { only: [{ read: "." }] } });
+  const roSpec = boxSpec(control.starts[0]?.box?.spec ?? { cwd: "/" });
+  expect(strings(roSpec.read)).toContain(common);
+  for (const meta of [admin, objects, refs, logs]) expect(strings(roSpec.write)).not.toContain(meta);
+
+  // Writable box: gets write access to admin/objects/refs/logs.
+  await host.call(START, { harness: "rec", prompt: "edit", cwd: tree, box: { allow: ["project"] } });
+  const rwSpec = boxSpec(control.starts[1]?.box?.spec ?? { cwd: "/" });
+  for (const meta of [admin, objects, refs, logs]) expect(strings(rwSpec.write)).toContain(meta);
+
+  // Refusal from grantsFor converts cleanly into a box-refused SessionRefusal.
+  failLookup = true;
+  await expect(host.call(START, { harness: "rec", prompt: "edit", cwd: tree })).rejects.toMatchObject({
+    code: "box-refused",
+    message: expect.stringContaining("tampered worktree metadata"),
+  });
+});

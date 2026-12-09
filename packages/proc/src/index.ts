@@ -258,11 +258,11 @@ export function proc(options: ProcOptions = {}): Plugin {
               cwd,
               defaults: boxDefault,
               request: input.box,
-              reads: (extra?.read ?? []).map((path) => ({ path, from: origin })),
+              reads: (extra?.read ?? []).map((path) => ({ path, from: origin, when: "reads-cwd" as const })),
               writes: [
                 { path: cwd, from: "cwd" },
                 { path: temp, from: "temp" },
-                ...(extra?.write ?? []).map((path) => ({ path, from: origin })),
+                ...(extra?.write ?? []).map((path) => ({ path, from: origin, when: "writes-cwd" as const })),
               ],
               closed: [...closedPlacesOf(home()), api.secrets.dir].map((path) => ({ path, from: "niwa" })),
               network: false,

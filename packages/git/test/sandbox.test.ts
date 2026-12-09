@@ -7,7 +7,6 @@ import {
   GitMetadataRefusal,
   gitWorktreeCreate,
   gitWorktreeGet,
-  inspectLinkedCheckout,
   resolveWorktreeGrants,
   tryResolveWorktreeGrants,
   worktreeGrantsFor,
@@ -65,6 +64,14 @@ test("resolveWorktreeGrants returns plain serializable grants for a valid worktr
   mkdirSync(logsPath);
   expect(resolveWorktreeGrants(worktree).write).toContain(logsPath);
 
+  // Tampered commondir or gitdir inside admin is refused.
+  const outside = join(root, "outside");
+  mkdirSync(outside);
+  writeFileSync(join(admin, "commondir"), `${outside}\n`);
+  expect(() => resolveWorktreeGrants(worktree)).toThrow(GitMetadataRefusal);
+  writeFileSync(join(admin, "commondir"), "../..\n");
+  expect(resolveWorktreeGrants(worktree).read).toEqual([common]);
+
   // Symlinked .git pointer file is refused (O_NOFOLLOW).
   const realPointer = join(root, "real-pointer");
   writeFileSync(realPointer, `gitdir: ${admin}\n`);
@@ -73,44 +80,46 @@ test("resolveWorktreeGrants returns plain serializable grants for a valid worktr
   expect(() => resolveWorktreeGrants(worktree)).toThrow(GitMetadataRefusal);
 });
 
-test("resolveWorktreeGrants verifies alternates safely and includes canonical alternates read-only", () => {
+test("resolveWorktreeGrants never grants paths written to objects/info/alternates and refuses symlinked alternates", () => {
   const root = makeTempRoot();
   const main = join(root, "main");
-  const shared = join(root, "shared-objects");
+  const siblingSecret = join(root, "sibling-secrets");
   const tree = join(root, "trees", "wt1");
   mkdirSync(main);
-  mkdirSync(shared);
+  mkdirSync(siblingSecret);
   gitIn(main, "init", "-q");
   gitIn(main, "commit", "-q", "--allow-empty", "-m", "fixture");
   gitIn(main, "worktree", "add", "-qb", "fixture", tree);
 
   const common = join(main, ".git");
+  const admin = join(common, "worktrees", "wt1");
   const worktree = { id: "wt1", path: tree, repo: main };
   const infoDir = join(common, "objects", "info");
   mkdirSync(infoDir, { recursive: true });
   const altFile = join(infoDir, "alternates");
 
-  // Valid canonical alternate directory is added to read grants (never write).
-  writeFileSync(altFile, `# comment\n${shared}\n`);
+  // A boxed process has write access to <common>/objects; writing `/` or an external directory
+  // into objects/info/alternates must NEVER widen the next launch's read or write grants.
+  writeFileSync(altFile, `/\n${siblingSecret}\n`);
   const grants = resolveWorktreeGrants(worktree);
-  expect(grants.read).toEqual([common, shared]);
-  expect(grants.write).not.toContain(shared);
+  expect(grants).toEqual({
+    read: [common],
+    write: [admin, join(common, "objects"), join(common, "refs"), join(common, "logs")],
+  });
+  expect(grants.read).not.toContain("/");
+  expect(grants.read).not.toContain(siblingSecret);
+  expect(grants.write).not.toContain("/");
+  expect(grants.write).not.toContain(siblingSecret);
 
-  // Symlinked alternate target is refused.
-  const alias = join(root, "shared-alias");
-  symlinkSync(shared, alias);
-  writeFileSync(altFile, `${alias}\n`);
-  expect(() => resolveWorktreeGrants(worktree)).toThrow(GitMetadataRefusal);
-
-  // Symlinked alternates file itself is refused (O_NOFOLLOW).
+  // Symlinked alternates file is refused.
   const altTarget = join(root, "alt-file");
-  writeFileSync(altTarget, `${shared}\n`);
+  writeFileSync(altTarget, `${siblingSecret}\n`);
   rmSync(altFile);
   symlinkSync(altTarget, altFile);
   expect(() => resolveWorktreeGrants(worktree)).toThrow(GitMetadataRefusal);
 });
 
-test("resolveWorktreeGrants verifies submodules and refuses escaping or symlinked submodule pointers", () => {
+test("resolveWorktreeGrants verifies submodules (including quoted paths) and refuses escaping or symlinked pointers", () => {
   const root = makeTempRoot();
   const main = join(root, "main");
   const tree = join(root, "trees", "wt1");
@@ -122,12 +131,12 @@ test("resolveWorktreeGrants verifies submodules and refuses escaping or symlinke
   const common = join(main, ".git");
   const worktree = { id: "wt1", path: tree, repo: main };
 
-  // Valid submodule pointing inside <common>/modules passes.
-  const subModuleGitDir = join(common, "modules", "sub");
+  // Valid submodule (with quoted path containing a space) pointing inside <common>/modules passes.
+  const subModuleGitDir = join(common, "modules", "sub mod");
   mkdirSync(subModuleGitDir, { recursive: true });
-  const subDir = join(tree, "deps", "sub");
+  const subDir = join(tree, "deps", "sub mod");
   mkdirSync(subDir, { recursive: true });
-  writeFileSync(join(tree, ".gitmodules"), '[submodule "sub"]\n\tpath = deps/sub\n\turl = https://example.invalid/sub.git\n');
+  writeFileSync(join(tree, ".gitmodules"), '[submodule "sub"]\n\tpath = "deps/sub mod"\n\turl = https://example.invalid/sub.git\n');
   writeFileSync(join(subDir, ".git"), `gitdir: ${subModuleGitDir}\n`);
   expect(resolveWorktreeGrants(worktree).read).toEqual([common]);
 
@@ -144,86 +153,10 @@ test("resolveWorktreeGrants verifies submodules and refuses escaping or symlinke
 
   // Symlinked .gitmodules is refused.
   const realMod = join(root, "real-gitmodules");
-  writeFileSync(realMod, '[submodule "sub"]\n\tpath = deps/sub\n');
+  writeFileSync(realMod, '[submodule "sub"]\n\tpath = "deps/sub mod"\n');
   rmSync(join(tree, ".gitmodules"));
   symlinkSync(realMod, join(tree, ".gitmodules"));
   expect(() => resolveWorktreeGrants(worktree)).toThrow(GitMetadataRefusal);
-});
-
-test("inspectLinkedCheckout validates unregistered linked checkouts, closed paths, and symlink redirection", () => {
-  const root = makeTempRoot();
-  const main = join(root, "main");
-  const tree = join(root, "trees", "wt1");
-  mkdirSync(main);
-  gitIn(main, "init", "-q");
-  gitIn(main, "commit", "-q", "--allow-empty", "-m", "fixture");
-  gitIn(main, "worktree", "add", "-qb", "fixture", tree);
-
-  const common = join(main, ".git");
-  const admin = join(common, "worktrees", "wt1");
-  const worktree = { id: "wt1", path: tree, repo: main };
-
-  // Ordinary repo subdirectory yields no external grants.
-  mkdirSync(join(main, "pkg"));
-  expect(inspectLinkedCheckout(join(main, "pkg"))).toEqual({ read: [], write: [] });
-
-  // Unregistered linked checkout requires explicit read grants for both admin and common.
-  expect(() => inspectLinkedCheckout(tree)).toThrow(JSON.stringify({ read: admin }));
-  expect(() =>
-    inspectLinkedCheckout(tree, { authorized: [{ path: admin, mode: "read" }] }),
-  ).toThrow(`common Git directory ${common} needs explicit read access`);
-  expect(
-    inspectLinkedCheckout(tree, { authorized: [{ path: common, mode: "read" }] }),
-  ).toEqual({ read: [], write: [] });
-
-  // Closed pointer or metadata directories are refused with code "closed".
-  for (const closedPath of [join(tree, ".git"), admin, join(admin, "commondir")]) {
-    let caught: unknown;
-    try {
-      inspectLinkedCheckout(tree, {
-        authorized: [{ path: common, mode: "read" }],
-        isClosed: (p) => p === closedPath,
-      });
-    } catch (error) {
-      caught = error;
-    }
-    expect(caught).toBeInstanceOf(GitMetadataRefusal);
-    expect((caught as GitMetadataRefusal).code).toBe("closed");
-    expect((caught as GitMetadataRefusal).message).toContain(closedPath);
-  }
-
-  // Registered worktree returns its full plain grants.
-  expect(inspectLinkedCheckout(tree, { registered: worktree })).toEqual({
-    read: [common],
-    write: [admin, join(common, "objects"), join(common, "refs"), join(common, "logs")],
-  });
-
-  // Separate commondir and symlink redirection attacks are caught without leaking target.
-  const outside = join(root, "outside-git");
-  mkdirSync(outside);
-  writeFileSync(join(admin, "commondir"), `${outside}\n`);
-  expect(() =>
-    inspectLinkedCheckout(tree, { authorized: [{ path: admin, mode: "read" }] }),
-  ).toThrow(JSON.stringify({ read: outside }));
-  expect(
-    inspectLinkedCheckout(tree, {
-      authorized: [{ path: admin, mode: "read" }, { path: outside, mode: "read" }],
-    }),
-  ).toEqual({ read: [], write: [] });
-
-  writeFileSync(join(outside, "commondir"), "/ungranted\n");
-  const alias = join(common, "worktrees", "alias");
-  symlinkSync(outside, alias);
-  writeFileSync(join(tree, ".git"), `gitdir: ${alias}\n`);
-  let redirected: unknown;
-  try {
-    inspectLinkedCheckout(tree, { authorized: [{ path: common, mode: "read" }] });
-  } catch (error) {
-    redirected = error;
-  }
-  expect(redirected).toBeInstanceOf(GitMetadataRefusal);
-  expect((redirected as GitMetadataRefusal).message).toContain("cannot verify checkout pointer");
-  expect((redirected as GitMetadataRefusal).message).not.toContain("/ungranted");
 });
 
 test("git.worktree.create, git.worktree.get, and worktreeGrantsFor expose plain serializable sandbox grants", async () => {
@@ -245,6 +178,14 @@ test("git.worktree.create, git.worktree.get, and worktreeGrantsFor expose plain 
 
   const got = await host.call(gitWorktreeGet, { id: made.id });
   expect(got.sandbox).toEqual(expected);
+
+  // Writing `/` into objects/info/alternates after creation does not widen git.worktree.get grants.
+  const infoDir = join(repo, ".git", "objects", "info");
+  mkdirSync(infoDir, { recursive: true });
+  writeFileSync(join(infoDir, "alternates"), "/\n");
+  const afterPoison = await host.call(gitWorktreeGet, { id: made.id });
+  expect(afterPoison.sandbox).toEqual(expected);
+  expect(afterPoison.sandbox?.read).not.toContain("/");
 
   // Removing the directory on disk makes git.worktree.get omit sandbox grants cleanly.
   rmSync(made.path, { recursive: true, force: true });

@@ -493,6 +493,34 @@ test("a box accepts explicit read and write path grants without inspecting Git p
   }
   expect(allows(granted, common, "write")).toBe(false);
 
+  // On a read-only box (`reads-cwd` only), `writes-cwd` grants are omitted so no write paths leak,
+  // while `reads-cwd` grants stay read-only; a box with no cwd access gets neither.
+  const readOnly = host().plan({
+    cwd: tree,
+    defaults: { allow: [{ read: "." }] },
+    reads: [{ path: common, from: "repository", when: "reads-cwd" }],
+    writes: [
+      { path: admin, from: "repository", when: "writes-cwd" },
+      { path: join(common, "objects"), from: "repository", when: "writes-cwd" },
+      { path: join(common, "refs"), from: "repository", when: "writes-cwd" },
+      { path: join(common, "logs"), from: "repository", when: "writes-cwd" },
+    ],
+    network: false,
+  });
+  expect(readOnly.refusals).toEqual([]);
+  expect(readOnly.paths).toContainEqual({ path: common, mode: "read", from: "repository" });
+  expect(readOnly.paths.some((need) => need.from === "repository" && need.mode === "write")).toBe(false);
+
+  const noCwdAccess = host().plan({
+    cwd: tree,
+    defaults: { only: [] },
+    reads: [{ path: common, from: "repository", when: "reads-cwd" }],
+    writes: [{ path: admin, from: "repository", when: "writes-cwd" }],
+    network: false,
+  });
+  expect(noCwdAccess.refusals).toEqual([]);
+  expect(noCwdAccess.paths.some((need) => need.from === "repository")).toBe(false);
+
   // A read grant already covered by an explicit write grant is not duplicated as read-only.
   const alreadyWritable = host().plan({
     cwd: tree,

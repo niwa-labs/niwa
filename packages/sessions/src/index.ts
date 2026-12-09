@@ -1631,7 +1631,12 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const temp = realpathSync(mkdtempSync(join(tmpdir(), "niwa-box-")));
       const rights = api.rights(caller);
       try {
-        const extraGrants = cwd === undefined ? undefined : options.grantsFor?.(api, cwd);
+        let extraGrants: { readonly read?: readonly string[]; readonly write?: readonly string[]; readonly from?: string } | undefined;
+        try {
+          extraGrants = cwd === undefined ? undefined : options.grantsFor?.(api, cwd);
+        } catch (error) {
+          throw error instanceof BoxRefused ? error : new BoxRefused([{ code: "not-granted", message: error instanceof Error ? error.message : String(error) }]);
+        }
         const grantOrigin = extraGrants?.from ?? "repository";
         const plan = boxes.plan({
           cwd: cwd ?? process.cwd(),
@@ -1641,8 +1646,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           owner: harness,
           profiles: serverProfiles,
           sessionTemp: temp,
-          reads: (extraGrants?.read ?? []).map((path) => ({ path, from: grantOrigin })),
-          writes: [{ path: temp, from: "temp" }, ...(extraGrants?.write ?? []).map((path) => ({ path, from: grantOrigin }))],
+          reads: (extraGrants?.read ?? []).map((path) => ({ path, from: grantOrigin, when: "reads-cwd" as const })),
+          writes: [{ path: temp, from: "temp" }, ...(extraGrants?.write ?? []).map((path) => ({ path, from: grantOrigin, when: "writes-cwd" as const }))],
           closed: [...closedPlacesOf(api.home()), api.secrets.dir].map((path) => ({ path, from: "niwa" })),
           network: true,
         });

@@ -1,9 +1,12 @@
 /**
  * Git metadata verification and plain sandbox path grant resolution.
  *
- * Inspects `.git` pointers, `gitdir:`, `commondir`, `objects/info/alternates`, and submodule
- * pointers using `O_NOFOLLOW` regular-file reads and canonical directory checks, returning plain
- * serializable `{ read, write }` path lists so `@niwa-labs/sandbox` stays completely unaware of Git.
+ * Inspects `.git` pointers, `gitdir:`, `commondir`, and submodule pointers using `O_NOFOLLOW`
+ * regular-file reads and canonical directory checks, returning plain serializable `{ read, write }`
+ * path lists so `@niwa-labs/sandbox` stays completely unaware of Git.
+ *
+ * Read grants are NEVER derived from files inside writable Git directories (such as
+ * `objects/info/alternates`), so a boxed process cannot widen its own read access across launches.
  */
 
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from "node:fs";
@@ -17,7 +20,6 @@ import { registeredWorktree } from "./registration.ts";
 export { WorktreeSandboxGrants } from "./record-types.ts";
 
 const MAX_POINTER_BYTES = 8192;
-const MAX_ALTERNATE_DEPTH = 5;
 
 /** Coordinates of a registered managed Git worktree. */
 export interface WorktreeTarget {
@@ -40,23 +42,9 @@ export class GitMetadataRefusal extends Error {
   }
 }
 
-/** Options for inspecting a linked checkout (registered or external). */
-export interface InspectLinkedCheckoutOptions {
-  readonly registered?: WorktreeTarget;
-  readonly authorized?: readonly { readonly path: string; readonly mode: "read" | "write" }[];
-  readonly isClosed?: (path: string) => boolean;
-}
-
 /** Whether `root` equals or contains `target`. */
 function covers(root: string, target: string): boolean {
   return root === target || target.startsWith(root.endsWith("/") ? root : `${root}/`);
-}
-
-/** Format a path as a `box.read@<target>` rule target for refusal guidance. */
-function placeTarget(path: string): string {
-  const escaped = (char: string): string =>
-    [...new TextEncoder().encode(char)].map((byte) => `%${byte.toString(16).toUpperCase().padStart(2, "0")}`).join("");
-  return path.replace(/[\s*@:{}%]/g, escaped);
 }
 
 /** Read a small regular metadata file without following symlinks or blocking on special files. */
@@ -105,65 +93,42 @@ function directoryChainIsReal(root: string, target: string): boolean {
   });
 }
 
-/** Parse one non-comment line from `objects/info/alternates`. */
-function parseAlternateEntry(line: string): string | undefined {
-  if (line === "" || line.startsWith("#")) return undefined;
-  if (line.includes("\0")) throw new Error("invalid NUL in alternates entry");
-  if (!line.startsWith("\"")) return line;
-  if (line.length < 2 || !line.endsWith("\"")) throw new Error("unterminated quoted alternates entry");
+/** Parse a plain or double-quoted value from a `.gitmodules` `path = ...` line. */
+function parseGitConfigPath(raw: string): string {
+  if (!raw.startsWith("\"")) return raw;
+  if (raw.length < 2 || !raw.endsWith("\"")) throw new Error("unterminated quoted path in .gitmodules");
   let out = "";
-  for (let i = 1; i < line.length - 1; i += 1) {
-    const ch = line[i] as string;
+  for (let i = 1; i < raw.length - 1; i += 1) {
+    const ch = raw[i] as string;
     if (ch !== "\\") {
       out += ch;
       continue;
     }
     i += 1;
-    if (i >= line.length - 1) throw new Error("dangling escape in alternates entry");
-    const next = line[i] as string;
+    if (i >= raw.length - 1) throw new Error("dangling escape in .gitmodules");
+    const next = raw[i] as string;
     if (next === "\\" || next === "\"") out += next;
     else if (next === "t") out += "\t";
-    else throw new Error("unsupported escape in alternates entry");
+    else throw new Error("unsupported escape in .gitmodules");
   }
-  if (out === "" || out.includes("\0")) throw new Error("invalid quoted alternates entry");
   return out;
 }
 
 /**
- * Safely inspect `objects/info/alternates` (and chained alternates up to Git's depth limit) using
- * `O_NOFOLLOW` regular-file reads and canonical directory validation.
+ * Verify that `objects/info` and `objects/info/alternates` are not symlinks. Alternates are NEVER
+ * converted into sandbox read grants because `<common>/objects` is writable by the box.
  */
-function resolveAlternates(
-  objectsDir: string,
-  checkTarget: (target: string, altFile: string) => void,
-  seen = new Set<string>([objectsDir]),
-  depth = 0,
-): string[] {
-  const infoDir = join(objectsDir, "info");
+function verifyAlternatesNotSymlinked(common: string): void {
+  const infoDir = join(common, "objects", "info");
   const infoStat = lstatSync(infoDir, { throwIfNoEntry: false });
-  if (infoStat !== undefined && !infoStat.isDirectory()) throw new Error("objects/info is not a directory");
-  if (infoStat === undefined) return [];
+  if (infoStat === undefined) return;
+  if (!infoStat.isDirectory()) throw new Error("objects/info is not a directory");
 
   const altFile = join(infoDir, "alternates");
   const altStat = lstatSync(altFile, { throwIfNoEntry: false });
-  if (altStat === undefined) return [];
-  if (!altStat.isFile()) throw new Error("objects/info/alternates is not a regular file");
-  if (depth >= MAX_ALTERNATE_DEPTH) throw new Error("alternates chain exceeds maximum depth");
-
-  const content = readGitPointer(altFile, { allowEmpty: true });
-  const results: string[] = [];
-  for (const rawLine of content.split(/\r?\n/)) {
-    const entry = parseAlternateEntry(rawLine);
-    if (entry === undefined) continue;
-    const target = resolve(objectsDir, entry);
-    if (!isCanonicalDirectory(target)) throw new Error(`alternate objects directory is not a canonical directory: ${target}`);
-    checkTarget(target, altFile);
-    if (seen.has(target)) continue;
-    seen.add(target);
-    results.push(target);
-    results.push(...resolveAlternates(target, checkTarget, seen, depth + 1));
+  if (altStat !== undefined && !altStat.isFile()) {
+    throw new Error("objects/info/alternates is not a regular file");
   }
-  return results;
 }
 
 /**
@@ -189,7 +154,7 @@ function verifySubmodules(checkoutPath: string, common: string, admin: string): 
   for (const rawLine of content.split(/\r?\n/)) {
     const match = /^\s*path\s*=\s*(.+?)\s*$/.exec(rawLine);
     if (!match) continue;
-    const subRel = match[1] as string;
+    const subRel = parseGitConfigPath(match[1] as string);
     if (!subRel || subRel.includes("\0") || isAbsolute(subRel)) throw new Error("invalid submodule path in .gitmodules");
     const subDir = resolve(checkoutPath, subRel);
     if (!covers(checkoutPath, subDir) || subDir === checkoutPath) throw new Error("submodule path escapes checkout");
@@ -217,8 +182,9 @@ function verifySubmodules(checkoutPath: string, common: string, admin: string): 
 
 /**
  * Verify a registered managed worktree's on-disk Git metadata (`O_NOFOLLOW`, canonical directories,
- * bidirectional `gitdir`/`commondir` pointers, `objects`/`refs`/`logs`, submodules, and alternates)
- * and return plain serializable sandbox path grants.
+ * bidirectional `gitdir`/`commondir` pointers, `objects`/`refs`/`logs`, and submodules) and return
+ * plain serializable sandbox path grants covering only `<common>` (read) and `<admin>`, `objects`,
+ * `refs`, `logs` (write).
  */
 export function resolveWorktreeGrants(worktree: WorktreeTarget): WorktreeSandboxGrants {
   const { id, path, repo } = worktree;
@@ -264,11 +230,11 @@ export function resolveWorktreeGrants(worktree: WorktreeTarget): WorktreeSandbox
       write.push(partPath);
     }
 
+    verifyAlternatesNotSymlinked(common);
     verifySubmodules(path, common, admin);
-    const alternates = resolveAlternates(join(common, "objects"), () => {});
 
     return {
-      read: [common, ...alternates],
+      read: [common],
       write,
     };
   } catch (error) {
@@ -284,96 +250,6 @@ export function tryResolveWorktreeGrants(worktree: WorktreeTarget): WorktreeSand
   } catch (error) {
     if (error instanceof GitMetadataRefusal) return undefined;
     throw error;
-  }
-}
-
-/**
- * Inspect external Git metadata for a directory (registered managed worktree or external linked
- * checkout). Only a verified host registration supplies additional grants; an external linked
- * checkout validates that its `gitdir`, `commondir`, and any `alternates` are already covered by
- * `authorized` and not closed.
- */
-export function inspectLinkedCheckout(dir: string, options: InspectLinkedCheckoutOptions = {}): WorktreeSandboxGrants {
-  const registered = options.registered;
-  const authorized = options.authorized ?? [];
-  const isClosed = options.isClosed ?? (() => false);
-
-  const refuse = (why: string): never => {
-    throw new GitMetadataRefusal("not-granted", `Git metadata for ${dir}: ${why}`);
-  };
-  const requireOpen = (target: string, label: string) => {
-    if (isClosed(target)) {
-      throw new GitMetadataRefusal(
-        "closed",
-        `Git metadata for ${dir}: ${label} ${target} is closed. Choose a checkout whose Git metadata the box may read`,
-      );
-    }
-  };
-  const checkDirectory = (target: string, label: string): boolean => {
-    requireOpen(target, label);
-    const grant = authorized.find((need) => covers(need.path, target));
-    if (grant === undefined) {
-      return refuse(
-        `${label} ${target} needs explicit read access. After verifying it, add ${JSON.stringify({ read: target })} to box.allow or box.only and authorize box.read@${placeTarget(target)} if required`,
-      );
-    }
-    return directoryChainIsReal(grant.path, target);
-  };
-
-  for (let at = dir; ; at = dirname(at)) {
-    const dot = join(at, ".git");
-    let entry;
-    try {
-      entry = lstatSync(dot, { throwIfNoEntry: false });
-    } catch {
-      return refuse(`cannot inspect ${dot}`);
-    }
-    const expected = registered?.path === at ? registered : undefined;
-    if (expected || entry) {
-      if (entry?.isDirectory() && !expected) return { read: [], write: [] };
-      const invalid = () =>
-        refuse(
-          `cannot verify ${expected ? "registered checkout" : "checkout pointer"} at ${dot}. From the checkout, run git rev-parse --path-format=absolute --git-dir --git-common-dir`,
-        );
-      if (!entry?.isFile() || entry.size > MAX_POINTER_BYTES) return invalid();
-      if (expected) {
-        try {
-          const grants = resolveWorktreeGrants(expected);
-          for (const p of [...grants.read, ...grants.write]) requireOpen(p, "Git directory");
-          return grants;
-        } catch (error) {
-          if (error instanceof GitMetadataRefusal && error.code === "closed") throw error;
-          return invalid();
-        }
-      }
-      try {
-        requireOpen(dot, "checkout pointer");
-        const name = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(readGitPointer(dot))?.[1];
-        if (!name || name.includes("\0")) return invalid();
-        const pointed = resolve(at, name);
-        if (!checkDirectory(pointed, "checkout Git directory")) return invalid();
-        const commonFile = join(pointed, "commondir");
-        requireOpen(commonFile, "Git common directory pointer");
-        let common = pointed;
-        if (lstatSync(commonFile, { throwIfNoEntry: false }) !== undefined) {
-          const commonName = /^([^\r\n\0]+)\r?\n?$/.exec(readGitPointer(commonFile))?.[1];
-          if (!commonName) return invalid();
-          common = resolve(pointed, commonName);
-          if (!checkDirectory(common, "common Git directory")) return invalid();
-        }
-        resolveAlternates(join(common, "objects"), (altTarget, altFile) => {
-          requireOpen(altFile, "Git alternates pointer");
-          if (!checkDirectory(altTarget, "Git alternate objects directory")) {
-            throw new Error("alternate directory symlink check failed");
-          }
-        });
-        return { read: [], write: [] };
-      } catch (error) {
-        if (error instanceof GitMetadataRefusal) throw error;
-        return invalid();
-      }
-    }
-    if (dirname(at) === at) return { read: [], write: [] };
   }
 }
 

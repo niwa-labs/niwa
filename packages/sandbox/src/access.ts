@@ -198,9 +198,9 @@ export interface PlanInput {
   /** The installation whose profile the box takes as its own, whatever the request says. */
   readonly owner?: string;
   /** Places the box reads whatever the request says, with where each came from. */
-  readonly reads?: readonly { readonly path: string; readonly from: Origin }[];
+  readonly reads?: readonly { readonly path: string; readonly from: Origin; readonly when?: "always" | "reads-cwd" | "writes-cwd" }[];
   /** Places the box writes whatever the request says, with where each came from. */
-  readonly writes?: readonly { readonly path: string; readonly from: Origin }[];
+  readonly writes?: readonly { readonly path: string; readonly from: Origin; readonly when?: "always" | "reads-cwd" | "writes-cwd" }[];
   /**
    * The profiles the launch itself brings along, by who declared them (`mcp:niwa`): a server it
    * starts, an overlay it writes. A profile is given inline or by name. The declarer is trusted by
@@ -798,13 +798,29 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
     if (name === "project") grantProject(origin);
     else grantToolchains(origin);
   }
+  for (const write of input.writes ?? []) {
+    if (write.when === undefined || write.when === "always") {
+      paths.push({ path: realPlace(write.path, home), mode: "write", from: write.from });
+    }
+  }
+  const writesCwd = paths.some((need) => need.mode === "write" && covers(need.path, cwd));
+  const readsCwd = writesCwd || paths.some((need) => covers(need.path, cwd));
+  const grantApplies = (when: "always" | "reads-cwd" | "writes-cwd" | undefined): boolean =>
+    when === undefined || when === "always" || (when === "reads-cwd" ? readsCwd : writesCwd);
   for (const read of input.reads ?? []) {
+    if (!grantApplies(read.when)) continue;
     const path = realPlace(read.path, home);
     if (!paths.some((one) => one.mode === "write" && covers(one.path, path))) {
       paths.push({ path, mode: "read", from: read.from });
     }
   }
-  for (const write of input.writes ?? []) paths.push({ path: realPlace(write.path, home), mode: "write", from: write.from });
+  for (const write of input.writes ?? []) {
+    if (write.when === undefined || write.when === "always" || !grantApplies(write.when)) continue;
+    const path = realPlace(write.path, home);
+    if (!paths.some((one) => one.mode === "write" && covers(one.path, path))) {
+      paths.push({ path, mode: "write", from: write.from });
+    }
+  }
 
   // The probes, once every other path is known: each existing file they find is read, unless a path
   // of the box already covers it, and a closed one is left out and said so.

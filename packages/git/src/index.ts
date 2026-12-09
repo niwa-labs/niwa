@@ -54,12 +54,11 @@ import { tryResolveWorktreeGrants } from "./sandbox.ts";
 export {
   GitMetadataRefusal,
   WorktreeSandboxGrants,
-  inspectLinkedCheckout,
   resolveWorktreeGrants,
   tryResolveWorktreeGrants,
   worktreeGrantsFor,
 } from "./sandbox.ts";
-export type { GitSandboxRefusalCode, InspectLinkedCheckoutOptions, WorktreeTarget } from "./sandbox.ts";
+export type { GitSandboxRefusalCode, WorktreeTarget } from "./sandbox.ts";
 import { CheckoutVerified, HeadMoved, RemoteUpdated, WorktreeCreated, WorktreeRemovalClaimed, WorktreeRemoved, WorktreeReserved } from "./record-types.ts";
 import type { RemovalMatch, Worktree, WorktreeId } from "./record-types.ts";
 import { GIT_MIGRATIONS, GitStore, gitSessionCwdsTable, gitWorktreesTable } from "./store.ts";
