@@ -1,11 +1,11 @@
 // Standalone @niwa-labs/kv plugin: shared versioned key-value storage backed by Drizzle ORM
 // in the host's single SQLite database.
 
-import { and, asc, count, eq, gte, lt, sql } from "drizzle-orm";
+import { and, asc, count, eq } from "drizzle-orm";
 import { integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 import { action, ValidationError } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
+import { plugin, prefixCondition } from "@niwa-labs/plugin";
 import type { DrizzleDb, Plugin, PluginDb, PluginMigration, SyncResult } from "@niwa-labs/plugin";
 
 import {
@@ -91,24 +91,6 @@ function requireSegment(label: string, value: string): string {
     throw new ValidationError(`kv ${label} must be a non-empty string`);
   }
   return value;
-}
-
-/**
- * Exclusive UTF-8 upper bound for a non-empty prefix so range scans use the primary key index
- * without LIKE wildcards. Operates on Unicode scalar values (which share strict byte order with
- * SQLite's UTF-8 BINARY collation), skipping UTF-16 surrogates (U+D800..U+DFFF).
- */
-function prefixUpperBound(prefix: string): string | undefined {
-  const points = Array.from(prefix);
-  for (let i = points.length - 1; i >= 0; i -= 1) {
-    const cp = points[i]!.codePointAt(0)!;
-    if (cp >= 0xd800 && cp <= 0xdfff) return undefined;
-    if (cp < 0x10ffff) {
-      const next = cp === 0xd7ff ? 0xe000 : cp + 1;
-      return points.slice(0, i).join("") + String.fromCodePoint(next);
-    }
-  }
-  return undefined;
 }
 
 function readOne(client: DrizzleDb, namespace: string, key: string): KvEntry | null {
@@ -202,18 +184,10 @@ function listMany(
   opts?: { readonly prefix?: string; readonly limit?: number },
 ): KvEntry[] {
   const prefix = opts?.prefix;
-  let condition = eq(kvEntries.namespace, namespace);
-  if (prefix !== undefined && prefix.length > 0) {
-    const upper = prefixUpperBound(prefix);
-    condition =
-      upper !== undefined
-        ? and(eq(kvEntries.namespace, namespace), gte(kvEntries.key, prefix), lt(kvEntries.key, upper))!
-        : and(
-            eq(kvEntries.namespace, namespace),
-            gte(kvEntries.key, prefix),
-            sql`substr(${kvEntries.key}, 1, ${Array.from(prefix).length}) = ${prefix}`,
-          )!;
-  }
+  const condition =
+    prefix !== undefined && prefix.length > 0
+      ? and(eq(kvEntries.namespace, namespace), prefixCondition(kvEntries.key, prefix))!
+      : eq(kvEntries.namespace, namespace);
 
   const base = client.select().from(kvEntries).where(condition).orderBy(asc(kvEntries.key));
   const rows = opts?.limit !== undefined ? base.limit(opts.limit).all() : base.all();
