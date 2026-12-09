@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.5.0 — 2026-12-09
+
+- Back core host services and built-in plugins with indexed SQLite tables
+  managed through Drizzle migrations, committing state and journal records
+  atomically with secure page wiping on delete, and replace the legacy state
+  store with a standalone versioned key-value plugin.
+- Replace suspending invocation replay with durable-cursor reactive handlers
+  across subscriptions, drop unused action interceptors and automatic
+  crash-recheck recovery loops, and keep plugin versions stable across code
+  edits unless bumped explicitly.
+- Drop build-time AST rewriting from workflow scripts in favor of explicit
+  step keys and an explicit host client argument, adding multi-channel waits
+  with atomic cancellation, clean loop resets onto successor runs, per-branch
+  mutation tracking without Git coupling, composable non-blocking requests,
+  and stricter resume-point validation.
+- Add a host session process pool with idle and capacity eviction, transparent
+  cold resumes that preserve grants and context, and step-by-step session
+  handles with scoped cleanup; unify live and offline agent streams into an
+  in-memory event bus, and move non-native structured answers onto turn-bound
+  slots with on-demand answer tool provisioning.
+- Add a trial and rollback lifecycle for dynamic plugins that verifies startup
+  before activation, rolls back failed updates automatically, and keeps the
+  host bootable if a dynamic plugin fails; pin host workspace modules and
+  shared runtime libraries to a single copy at startup.
+- Isolate Claude Code worker context by default so sessions do not silently
+  inherit user settings, hooks, plugins, or MCP servers, resolve home symlinks
+  for sandboxed transcript writes, and keep question handling wired across
+  permission modes; unify MiniMax Code and Ncode ACP control with updated
+  model, variant, and redacted error handling, handle ZCode reply-language
+  requests, and mark DeepSeek image attachments unsupported.
+- Sanitize sandbox guest PATH against granted directories for agent sessions
+  and boxed commands, decouple Git worktree metadata checks from the sandbox
+  layer, block privilege-widening Git alternates, and withhold Git metadata
+  write access from read-only boxes.
+- Lengthen newly issued host tokens to 32 characters, narrow default
+  unauthenticated socket permissions, authorize live session streaming, record
+  only denied access decisions while cancelling stale approval prompts on
+  boot, and reload rotated owner tokens on web and MCP reconnects.
+- Cache host action descriptions and the MCP tool catalog to eliminate
+  per-call JSON Schema recomputation, suppress repeated denial noise from
+  restricted MCP sessions, and bound running-session discovery and MiniMax
+  Code runtime lookups to avoid full-table scans.
+- Add an inline source viewer for workflow runs and registered versions
+  directly from the Cockpit home panel, share canonical action contracts
+  across Cockpit bundles, allow granted read-only sessions to inspect runs,
+  update ungated built-in workflows in place, and polish Cockpit assets,
+  workflow guide examples, and CLI causality output.
+
 ## 0.4.0 — 2026-12-03
 
 - Run workflows in a native host service with a single step and wait replay
