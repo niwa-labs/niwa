@@ -9,8 +9,8 @@
 
 import { z } from "zod";
 
-import { EntityDescription, IdIndex, record, recordId, seq } from "@niwa-labs/core";
-import type { ActionContext, IssuedId, JournalReader, RecordId, RecordType } from "@niwa-labs/core";
+import { EntityDescription, record, recordId } from "@niwa-labs/core";
+import type { ActionContext, RecordId } from "@niwa-labs/core";
 import { trigger } from "@niwa-labs/plugin";
 import type { Trigger } from "@niwa-labs/plugin";
 import { DeliveryReceiptSchema } from "@niwa-labs/sessions/records";
@@ -82,42 +82,6 @@ export const MessageReceivedForSession: Trigger<MessageType> = trigger(MessageRe
 /** The record an action writes first: the one its entity is born in, and the seed of the entity's id. */
 export function birthOf(ctx: ActionContext): RecordId {
   return recordId(`${ctx.operationId}/emit/1`);
-}
-
-/**
- * The ids the journal holds, each with the seed it was issued from.
- *
- * Every record of the types that parses carries one id (`idOf`), and its own record id is the seed.
- */
-export function issuedIds<T>(
-  journal: JournalReader | undefined,
-  types: readonly RecordType<T>[],
-  idOf: (data: T) => string,
-): IssuedId[] {
-  if (journal === undefined) return [];
-  const byName = new Map(types.map((type) => [type.name, type]));
-  const issued: IssuedId[] = [];
-  for (const stored of journal.since(seq(0), [...byName.keys()])) {
-    const parsed = byName.get(stored.type)?.schema.safeParse(stored.data);
-    if (parsed?.success === true) issued.push({ id: idOf(parsed.data), seed: stored.id });
-  }
-  return issued;
-}
-
-/** The ids of messages: a message is born when it is sent or received. */
-export function messageIds(journal: () => JournalReader | undefined): IdIndex<"message"> {
-  return new IdIndex("message", () => issuedIds(journal(), [MessageSent, MessageReceived], (message) => message.id));
-}
-
-/** The messages the journal holds, sent and received, in the order they were written. */
-export function messagesOf(journal: JournalReader | undefined): Message[] {
-  if (journal === undefined) return [];
-  const found: Message[] = [];
-  for (const stored of journal.since(seq(0), [MessageSent.name, MessageReceived.name])) {
-    const parsed = Message.safeParse(stored.data);
-    if (parsed.success) found.push(parsed.data);
-  }
-  return found;
 }
 
 /**

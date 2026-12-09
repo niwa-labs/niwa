@@ -9,12 +9,12 @@ import { expect, test } from "bun:test";
 import { createNiwa } from "@niwa-labs/host";
 import { plugin } from "@niwa-labs/plugin";
 import { recordId } from "@niwa-labs/core";
-import type { Address as AddressType, JournalReader } from "@niwa-labs/core";
+import type { Address as AddressType } from "@niwa-labs/core";
 import {
   MessageId,
   MessageSent,
+  MessageStore,
   messageGetRef,
-  messageIds,
   messageListRef,
   messageReceiveRef,
   messages,
@@ -218,28 +218,33 @@ test("a message gets an id niwa issues, and list and get find it again, sent or 
 
 test("a message id is seeded by the record it is written in: a repeated call gets the id it had", async () => {
   const home = await tempHome();
-  let journal: () => JournalReader | undefined = () => undefined;
+  let store: MessageStore | undefined;
   const niwa = createNiwa({ home: home.path });
   niwa.use(messages());
   niwa.use(
     plugin("probe", (api) => {
-      journal = () => api.journal?.();
+      store = new MessageStore(api.db);
     }),
   );
   await niwa.serve();
   try {
-    const ids = messageIds(() => journal());
     const written = await niwa.emit(MessageSent, {
       id: MessageId.parse("msg-aaaaaa"),
       from: OWNER,
       to: ASKER,
       body: { type: "update", text: "hi" },
     });
+    store!.insert(
+      niwa.db.client,
+      "sent",
+      { id: MessageId.parse("msg-aaaaaa"), from: OWNER, to: ASKER, body: { type: "update", text: "hi" } },
+      written,
+    );
 
     // The record the message was written in is its seed: the same seed finds the same id, whatever its hash would give.
-    expect<unknown>(ids.issue(written.id)).toBe("msg-aaaaaa");
+    expect<unknown>(store!.issueId(written.id)).toBe("msg-aaaaaa");
     // Another record gets an id of its own.
-    const other = ids.issue(recordId("op-2/emit/1"));
+    const other = store!.issueId(recordId("op-2/emit/1"));
     expect(other).not.toBe("msg-aaaaaa");
     expect(other).toMatch(/^msg-[0-9a-f]{6,8}$/);
   } finally {

@@ -24,7 +24,7 @@
 
 import type { z } from "zod";
 
-import { NotSent, action, actionName } from "@niwa-labs/core";
+import { NotSent, action, actionName, issueId } from "@niwa-labs/core";
 import type { Action, ActionContext, ActionName, Address, Caller, RecordId } from "@niwa-labs/core";
 import { fileURLToPath } from "node:url";
 import { COCKPIT_MODULE, bindingOf, plugin } from "@niwa-labs/plugin";
@@ -34,7 +34,7 @@ import { sessionSend } from "@niwa-labs/sessions/records";
 import { messageGetRef, messageListRef, messageReceiveRef, messageSendRef } from "./actions.ts";
 import { Message, MessageInput } from "./envelope.ts";
 import type { MessageId } from "./envelope.ts";
-import { MessageDelivered, MessageReceived, MessageReceivedForSession, MessageSent, MessageToSession, birthOf, describeMessage, messageIds } from "./records.ts";
+import { MessageDelivered, MessageReceived, MessageReceivedForSession, MessageSent, MessageToSession, birthOf, describeMessage } from "./records.ts";
 import { render } from "./render.ts";
 import { MESSAGES_MIGRATIONS, MessageStore, messagesTable } from "./store.ts";
 
@@ -61,9 +61,6 @@ export {
   MessageToSession,
   birthOf,
   describeMessage,
-  issuedIds,
-  messageIds,
-  messagesOf,
 } from "./records.ts";
 export { contentText, render } from "./render.ts";
 export { MessageKind, messageGetRef, messageListRef, messageReceiveRef, messageSendRef } from "./actions.ts";
@@ -128,9 +125,11 @@ function envelopeOf(input: MessageInput, from: Address, ctx: ActionContext, ids:
  * The input is the envelope without its id. The sender is the caller when the caller is
  * known, and the payload's own sender when it is not.
  */
+const defaultIssuer: MessageIdIssuer = { issue: (seed) => issueId("message", seed, []) };
+
 export function messageSend(
   opts?: MessagesOptions,
-  ids: MessageIdIssuer = messageIds(() => undefined),
+  ids: MessageIdIssuer = defaultIssuer,
   store?: MessageStore,
 ): Action<MessageInput, Message, z.input<typeof MessageInput>> {
   const bind = bindingOf(opts);
@@ -164,7 +163,7 @@ export function messageSend(
  */
 export function messageReceive(
   opts?: MessagesOptions,
-  ids: MessageIdIssuer = messageIds(() => undefined),
+  ids: MessageIdIssuer = defaultIssuer,
   store?: MessageStore,
 ): Action<MessageInput, Message, z.input<typeof MessageInput>> {
   const bind = bindingOf(opts);

@@ -6,7 +6,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { and, asc, eq, gt, gte, inArray, lt, or, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 import {
@@ -19,6 +19,7 @@ import {
   stableJson,
 } from "@niwa-labs/core";
 import type { Address, IssuedId, RecordId, StoredRecord } from "@niwa-labs/core";
+import { shortIdCondition } from "@niwa-labs/plugin";
 import type { DrizzleDb, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 
 import { Message, MessageId } from "./envelope.ts";
@@ -76,19 +77,6 @@ CREATE INDEX IF NOT EXISTS idx_messages_seed_record_id ON messages(seed_record_i
 
 type MessageRow = typeof messagesTable.$inferSelect;
 
-function prefixUpperBound(prefix: string): string | undefined {
-  const points = Array.from(prefix);
-  for (let i = points.length - 1; i >= 0; i -= 1) {
-    const cp = points[i]!.codePointAt(0)!;
-    if (cp >= 0xd800 && cp <= 0xdfff) return undefined;
-    if (cp < 0x10ffff) {
-      const next = cp === 0xd7ff ? 0xe000 : cp + 1;
-      return points.slice(0, i).join("") + String.fromCodePoint(next);
-    }
-  }
-  return undefined;
-}
-
 function candidateMessageIds(seed: RecordId): string[] {
   const hash = createHash("sha256").update(`message\0${seed}`).digest("hex");
   const out: string[] = [];
@@ -140,24 +128,11 @@ export class MessageStore {
     const exact = this.db.client.select().from(messagesTable).where(eq(messagesTable.id, text)).get();
     if (exact !== undefined) return decodeRow(exact);
 
-    const bare = text.replace(/^…/, "");
-    const rows =
-      bare.length === 0
-        ? this.db.client.select().from(messagesTable).orderBy(asc(messagesTable.seq), asc(messagesTable.id)).all()
-        : (() => {
-            const upper = prefixUpperBound(bare);
-            const prefixCond =
-              upper !== undefined
-                ? and(gte(messagesTable.id, bare), lt(messagesTable.id, upper))
-                : sql`substr(${messagesTable.id}, 1, ${bare.length}) = ${bare}`;
-            const suffixCond = sql`length(${messagesTable.id}) >= ${bare.length} AND substr(${messagesTable.id}, -${bare.length}) = ${bare}`;
-            return this.db.client
-              .select()
-              .from(messagesTable)
-              .where(or(prefixCond, suffixCond))
-              .orderBy(asc(messagesTable.seq), asc(messagesTable.id))
-              .all();
-          })();
+    const cond = shortIdCondition(messagesTable.id, text);
+    const base = this.db.client.select().from(messagesTable);
+    const rows = (cond === undefined ? base : base.where(cond))
+      .orderBy(asc(messagesTable.seq), asc(messagesTable.id))
+      .all();
     const matched = resolveId(
       text,
       rows.map((row) => row.id),

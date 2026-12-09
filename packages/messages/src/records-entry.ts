@@ -28,9 +28,6 @@ export {
   MessageToSession,
   birthOf,
   describeMessage,
-  issuedIds,
-  messageIds,
-  messagesOf,
 } from "./records.ts";
 export { MessageKind, messageGetRef, messageListRef, messageReceiveRef, messageSendRef } from "./actions.ts";
 export { contentText, render } from "./render.ts";
