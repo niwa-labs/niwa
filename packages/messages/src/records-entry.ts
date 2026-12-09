@@ -29,5 +29,17 @@ export {
   birthOf,
   describeMessage,
 } from "./records.ts";
-export { MessageKind, messageGetRef, messageListRef, messageReceiveRef, messageSendRef } from "./actions.ts";
+export {
+  MessageKind,
+  MessageListItem,
+  MessageReceipt,
+  MessageReceiveInput,
+  MessageSendInput,
+  MessageView,
+  MessageViewBody,
+  messageGetRef,
+  messageListRef,
+  messageReceiveRef,
+  messageSendRef,
+} from "./actions.ts";
 export { contentText, render } from "./render.ts";

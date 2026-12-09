@@ -5,7 +5,7 @@ import { type Question } from "@niwa-labs/core";
 import { Badge, DataValue, fieldLabel, PageSection } from "@niwa-labs/ui-kit";
 import { useQueryClient } from "@tanstack/react-query";
 
-import { requestOpen, type OpenRequest } from "../actions.ts";
+import { requestOpen, type CompactQuestion, type OpenRequest } from "../actions.ts";
 import { AnswerForm } from "./answer-form.tsx";
 import { addressText, subjectLines } from "./answers.ts";
 import { RequestHistory } from "./history.tsx";
@@ -33,7 +33,9 @@ function RequestAddress({ address }: { address: { kind: string; id?: string | un
   return <>{addressText(address)}</>;
 }
 
-function RequestCard({ request, onSent }: { request: OpenRequest; onSent: () => void }) {
+type FullOpenRequest = OpenRequest & { input: CompactQuestion };
+
+function RequestCard({ request, onSent }: { request: FullOpenRequest; onSent: () => void }) {
   return (
     <article data-slot="request" data-kind={request.input.kind} className="min-w-0 flex flex-col gap-3 py-2">
       <header className="min-w-0">
@@ -73,11 +75,11 @@ export function RequestsTile() { return <RequestsPage home />; }
 
 export function RequestsPage({ home = false }: { home?: boolean } = {}) {
   const queryClient = useQueryClient();
-  const open = useCall(requestOpen, {}, { refreshOn: { types: ["request.*"] } });
+  const open = useCall(requestOpen, { includeInput: true }, { refreshOn: { types: ["request.*"] } });
   const reread = (): void => void queryClient.invalidateQueries({ queryKey: ["niwa", "call"] });
   const entries = open.data?.requests as unknown as Array<OpenRequest> | undefined;
-  const questions = entries?.filter((entry): entry is OpenRequest =>
-    "input" in entry && (!home || entry.to.kind === "owner"),
+  const questions = entries?.filter((entry): entry is FullOpenRequest =>
+    entry.input !== undefined && (!home || entry.to.kind === "owner"),
   ) ?? [];
   if (home && open.data && questions.length === 0) return null;
   return (

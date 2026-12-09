@@ -1,10 +1,23 @@
 // Standalone @niwa-labs/kv plugin: shared versioned key-value storage backed by Drizzle ORM
 // in the host's single SQLite database.
 
-import { and, asc, count, eq } from "drizzle-orm";
+import { and, asc, count, eq, gt } from "drizzle-orm";
 import { integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { z } from "zod";
 
-import { action, ValidationError } from "@niwa-labs/core";
+import {
+  DEFAULT_PAGE_LIMIT,
+  SUMMARY_DEFAULT_MAX_BYTES,
+  SUMMARY_HARD_MAX_BYTES,
+  ValidationError,
+  action,
+  decodeCursor,
+  encodeCursor,
+  hashCursorFilter,
+  packPageWithinBytes,
+  previewText,
+  sliceFieldUtf8,
+} from "@niwa-labs/core";
 import { plugin, prefixCondition } from "@niwa-labs/plugin";
 import type { DrizzleDb, Plugin, PluginDb, PluginMigration, SyncResult } from "@niwa-labs/plugin";
 
@@ -16,7 +29,7 @@ import {
   kvList,
   kvSet,
 } from "./records.ts";
-import type { KvEntry, KvService, KvTransaction } from "./records.ts";
+import type { KvEntry, KvListEntry, KvService, KvTransaction } from "./records.ts";
 
 export * from "./records.ts";
 
@@ -93,12 +106,16 @@ function requireSegment(label: string, value: string): string {
   return value;
 }
 
-function readOne(client: DrizzleDb, namespace: string, key: string): KvEntry | null {
-  const row = client
+function readRawOne(client: DrizzleDb, namespace: string, key: string): KvRow | undefined {
+  return client
     .select()
     .from(kvEntries)
     .where(and(eq(kvEntries.namespace, namespace), eq(kvEntries.key, key)))
     .get();
+}
+
+function readOne(client: DrizzleDb, namespace: string, key: string): KvEntry | null {
+  const row = readRawOne(client, namespace, key);
   return row === undefined ? null : decodeRow(row);
 }
 
@@ -223,59 +240,188 @@ function createKvService(db: PluginDb, clock: () => number): KvService {
   };
 }
 
+const KV_LIST_CURSOR_KEY = z.string().min(1);
+
 /** Standalone versioned key-value plugin backed by `kv_entries` in the shared SQLite database. */
 export function kv(options: KvOptions = {}): Plugin {
   const clock = options.clock ?? (() => Date.now());
-  return plugin("kv", (api) => {
-    api.db.migrate(KV_MIGRATIONS);
-    const service = createKvService(api.db, clock);
-    api.offer(KV_SERVICE, service);
+  return plugin(
+    "kv",
+    (api) => {
+      api.db.migrate(KV_MIGRATIONS);
+      const service = createKvService(api.db, clock);
+      api.offer(KV_SERVICE, service);
 
-    api.action(
-      action(kvGet, {
-        recovery: "repeat",
-        effect: "read",
-        world: "niwa",
-        idempotent: true,
-        run: ({ namespace, key }) => ({ entry: service.get(namespace, key) }),
-      }),
-    );
-
-    api.action(
-      action(kvSet, {
-        recovery: "repeat",
-        effect: "record",
-        world: "niwa",
-        run: ({ namespace, key, value, expectedVersion }) => ({
-          entry: service.set(namespace, key, value, { expectedVersion }),
+      api.action(
+        action(kvGet, {
+          recovery: "repeat",
+          effect: "read",
+          world: "niwa",
+          idempotent: true,
+          run: ({ namespace, key, detail, field, offsetBytes, maxBytes }) => {
+            requireSegment("namespace", namespace);
+            requireSegment("key", key);
+            if (field === undefined && (offsetBytes !== undefined || maxBytes !== undefined)) {
+              throw new ValidationError('offsetBytes and maxBytes require field: "value"');
+            }
+            const row = readRawOne(api.db.client, namespace, key);
+            if (row === undefined) return { entry: null };
+            if (field === "value") {
+              const chunk = sliceFieldUtf8({
+                field: "value",
+                content: row.valueJson,
+                offsetBytes,
+                maxBytes,
+              });
+              return {
+                entry: { version: row.version, updatedAt: row.updatedAt },
+                chunk,
+              };
+            }
+            const totalBytes = Buffer.byteLength(row.valueJson, "utf8");
+            if (detail !== "full" && totalBytes > SUMMARY_HARD_MAX_BYTES) {
+              return {
+                entry: {
+                  version: row.version,
+                  updatedAt: row.updatedAt,
+                  truncated: true as const,
+                  totalBytes,
+                  preview: previewText(row.valueJson).text,
+                },
+              };
+            }
+            return {
+              entry: {
+                value: JSON.parse(row.valueJson) as unknown,
+                version: row.version,
+                updatedAt: row.updatedAt,
+              },
+            };
+          },
         }),
-      }),
-    );
+      );
 
-    api.action(
-      action(kvDelete, {
-        recovery: "repeat",
-        effect: "record",
-        world: "niwa",
-        destructive: true,
-        run: ({ namespace, key, expectedVersion }) => service.delete(namespace, key, { expectedVersion }),
-      }),
-    );
+      api.action(
+        action(kvSet, {
+          recovery: "repeat",
+          effect: "record",
+          world: "niwa",
+          run: ({ namespace, key, value, expectedVersion, includeValue }) => {
+            const entry = service.set(namespace, key, value, { expectedVersion });
+            return {
+              key: entry.key,
+              version: entry.version,
+              updatedAt: entry.updatedAt,
+              ...(includeValue === true ? { value: entry.value } : {}),
+            };
+          },
+        }),
+      );
 
-    api.action(
-      action(kvList, {
-        recovery: "repeat",
-        effect: "read",
-        world: "niwa",
-        idempotent: true,
-        run: ({ namespace, prefix, limit }) => ({ entries: service.list(namespace, { prefix, limit }) }),
-      }),
-    );
+      api.action(
+        action(kvDelete, {
+          recovery: "repeat",
+          effect: "record",
+          world: "niwa",
+          destructive: true,
+          run: ({ namespace, key, expectedVersion }) => service.delete(namespace, key, { expectedVersion }),
+        }),
+      );
 
-    api.summarize(() => {
-      if (!api.db.open) return { entries: 0 };
-      const row = api.db.client.select({ total: count() }).from(kvEntries).get();
-      return { entries: row?.total ?? 0 };
-    });
-  });
+      api.action(
+        action(kvList, {
+          recovery: "repeat",
+          effect: "read",
+          world: "niwa",
+          idempotent: true,
+          run: ({ namespace, prefix, includeValues, limit, cursor }) => {
+            requireSegment("namespace", namespace);
+            const pageLimit = limit ?? DEFAULT_PAGE_LIMIT;
+            const withValues = includeValues === true;
+            const filterHash = hashCursorFilter({
+              namespace,
+              prefix: prefix ?? null,
+              includeValues: withValues,
+            });
+            const afterKey =
+              cursor === undefined
+                ? undefined
+                : decodeCursor(cursor, {
+                    action: "kv.list",
+                    filterHash,
+                    keySchema: KV_LIST_CURSOR_KEY,
+                  }).key;
+
+            const baseCondition =
+              prefix !== undefined && prefix.length > 0
+                ? and(eq(kvEntries.namespace, namespace), prefixCondition(kvEntries.key, prefix))!
+                : eq(kvEntries.namespace, namespace);
+            const pageCondition =
+              afterKey === undefined ? baseCondition : and(baseCondition, gt(kvEntries.key, afterKey))!;
+
+            const totalRow = api.db.client.select({ total: count() }).from(kvEntries).where(baseCondition).get();
+            const total = totalRow?.total ?? 0;
+
+            const fetched = api.db.client
+              .select()
+              .from(kvEntries)
+              .where(pageCondition)
+              .orderBy(asc(kvEntries.key))
+              .limit(pageLimit + 1)
+              .all();
+
+            const hasMoreBeyondLimit = fetched.length > pageLimit;
+            const candidates: KvListEntry[] = fetched.slice(0, pageLimit).map((row) => ({
+              key: row.key,
+              version: row.version,
+              updatedAt: row.updatedAt,
+              valueBytes: Buffer.byteLength(row.valueJson, "utf8"),
+              ...(withValues ? { value: JSON.parse(row.valueJson) as unknown } : {}),
+            }));
+
+            let entries: KvListEntry[];
+            let hasMore: boolean;
+            if (withValues) {
+              const packed = packPageWithinBytes(
+                candidates,
+                SUMMARY_DEFAULT_MAX_BYTES,
+                (items, more) => ({
+                  namespace,
+                  entries: items,
+                  total,
+                  ...(more ? { nextCursor: "x".repeat(128), hasMore: true } : {}),
+                }),
+                hasMoreBeyondLimit,
+              );
+              entries = packed.items;
+              hasMore = hasMoreBeyondLimit || packed.stoppedByBytes;
+            } else {
+              entries = candidates;
+              hasMore = hasMoreBeyondLimit;
+            }
+
+            const lastKey = entries.at(-1)?.key;
+            return {
+              namespace,
+              entries,
+              total,
+              ...(hasMore && lastKey !== undefined
+                ? {
+                    nextCursor: encodeCursor({ a: "kv.list", f: filterHash, k: lastKey }),
+                    hasMore: true as const,
+                  }
+                : {}),
+            };
+          },
+        }),
+      );
+
+      api.summarize(() => {
+        if (!api.db.open) return { entries: 0 };
+        const row = api.db.client.select({ total: count() }).from(kvEntries).get();
+        return { entries: row?.total ?? 0 };
+      });
+    },
+    { summary: "Versioned JSON key-value store by namespace" },
+  );
 }

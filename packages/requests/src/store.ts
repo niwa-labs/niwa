@@ -6,7 +6,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { and, asc, count, eq, inArray, isNotNull, lte, min } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, isNotNull, lt, lte, min, or } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 import { z } from "zod";
 
@@ -247,6 +247,33 @@ export class RequestStore {
       .map(decodeCreated);
   }
 
+  /** Open requests, newest first, with optional addressee filter and cursor pagination. */
+  openPage(filter: {
+    readonly to?: Address;
+    readonly beforeCursor?: readonly [number, string];
+    readonly limit?: number;
+  } = {}): Array<{ readonly createdSeq: number; readonly created: Created }> {
+    if (!this.db.open) return [];
+    const clauses = [eq(requestsTable.status, "open")];
+    if (filter.to !== undefined) clauses.push(eq(requestsTable.toJson, stableJson(filter.to)));
+    if (filter.beforeCursor !== undefined) {
+      const [cursorSeq, cursorId] = filter.beforeCursor;
+      clauses.push(
+        or(
+          lt(requestsTable.createdSeq, cursorSeq),
+          and(eq(requestsTable.createdSeq, cursorSeq), lt(requestsTable.id, cursorId)),
+        )!,
+      );
+    }
+    const base = this.db.client
+      .select()
+      .from(requestsTable)
+      .where(and(...clauses))
+      .orderBy(desc(requestsTable.createdSeq), desc(requestsTable.id));
+    const rows = filter.limit !== undefined ? base.limit(filter.limit).all() : base.all();
+    return rows.map((row) => ({ createdSeq: row.createdSeq, created: decodeCreated(row) }));
+  }
+
   /** Requests filtered by status, addressee, sender, and/or question name, oldest first. */
   list(filter: {
     readonly status?: RequestState["status"];
@@ -263,6 +290,39 @@ export class RequestStore {
     const query = this.db.client.select().from(requestsTable);
     const filtered = clauses.length === 0 ? query : query.where(and(...clauses));
     return filtered.orderBy(asc(requestsTable.createdSeq), asc(requestsTable.id)).all().map(decodeState);
+  }
+
+  /** Requests filtered by status, addressee, sender, and/or question name, newest first with cursor pagination. */
+  listPage(filter: {
+    readonly status?: RequestState["status"];
+    readonly to?: Address;
+    readonly from?: Address;
+    readonly question?: string;
+    readonly beforeCursor?: readonly [number, string];
+    readonly limit?: number;
+  }): Array<{ readonly createdSeq: number; readonly state: RequestState }> {
+    if (!this.db.open) return [];
+    const clauses = [];
+    if (filter.status !== undefined) clauses.push(eq(requestsTable.status, filter.status));
+    if (filter.to !== undefined) clauses.push(eq(requestsTable.toJson, stableJson(filter.to)));
+    if (filter.from !== undefined) clauses.push(eq(requestsTable.fromJson, stableJson(filter.from)));
+    if (filter.question !== undefined) clauses.push(eq(requestsTable.question, filter.question));
+    if (filter.beforeCursor !== undefined) {
+      const [cursorSeq, cursorId] = filter.beforeCursor;
+      clauses.push(
+        or(
+          lt(requestsTable.createdSeq, cursorSeq),
+          and(eq(requestsTable.createdSeq, cursorSeq), lt(requestsTable.id, cursorId)),
+        )!,
+      );
+    }
+    const query = this.db.client.select().from(requestsTable);
+    const filtered = (clauses.length === 0 ? query : query.where(and(...clauses))).orderBy(
+      desc(requestsTable.createdSeq),
+      desc(requestsTable.id),
+    );
+    const rows = filter.limit !== undefined ? filtered.limit(filter.limit).all() : filtered.all();
+    return rows.map((row) => ({ createdSeq: row.createdSeq, state: decodeState(row) }));
   }
 
   /** Count of open requests for `api.summarize`. */

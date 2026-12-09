@@ -1,11 +1,11 @@
 import { definePlugin, EntityLink, PageCommands, PageLink, useCall, type PageProps } from "@niwa-labs/cockpit-sdk";
 import type { Address } from "@niwa-labs/core";
-import { Badge, CopyValue, DataValue, PageSection, SchemaView } from "@niwa-labs/ui-kit";
+import { Badge, Button, CopyValue, DataValue, PageSection, SchemaView } from "@niwa-labs/ui-kit";
 import { useState } from "react";
 import type { z } from "zod";
 
 import { MessageKind, messageGetRef, messageListRef } from "../actions.ts";
-import type { Message as MessageRecord } from "../envelope.ts";
+import type { MessageView } from "../actions.ts";
 import { resultValue } from "../text.ts";
 
 const labels: Record<z.infer<typeof MessageKind>, string> = {
@@ -31,10 +31,12 @@ function Participant({ value }: { value: Address }) {
 }
 
 function Messages() {
-  const inbox = useCall(messageListRef, {}, { refreshOn });
+  const [cursorStack, setCursorStack] = useState<string[]>([]);
+  const cursor = cursorStack.at(-1);
+  const inbox = useCall(messageListRef, cursor === undefined ? {} : { cursor }, { refreshOn });
   const [filter, setFilter] = useState("");
   const query = filter.trim().toLowerCase();
-  const rows = inbox.data?.items.toReversed().filter((message) =>
+  const rows = inbox.data?.items.filter((message) =>
     [message.description, labels[message.kind], message.id, who(message.from), who(message.to), message.task]
       .join(" ").toLowerCase().includes(query),
   );
@@ -56,26 +58,45 @@ function Messages() {
       ) : rows.length === 0 ? (
         <p>{query ? "По этому запросу ничего не найдено." : "Сообщений пока нет."}</p>
       ) : (
-        <ul className="divide-y">
-          {rows.map((message) => {
-            const prefix = message.kind + ":";
-            const subject = message.description.startsWith(prefix) ? message.description.slice(prefix.length).trim() : message.description;
-            // An older host can cut a result that begins with a JSON object before the closing brace.
-            const truncated = message.kind === "result" && /^\{\s*"[^"]+"\s*:/.test(subject) && subject.endsWith("…");
-            return (
-              <li key={message.id} className="min-w-0 flex flex-col gap-1 py-2">
-                <PageLink to={"/messages/" + encodeURIComponent(message.id)} className="text-base font-semibold wrap-anywhere hover:underline">
-                  {(truncated ? "" : subject) || labels[message.kind]}
-                </PageLink>
-                <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm text-muted-foreground wrap-anywhere">
-                  <Badge variant="secondary">{labels[message.kind]}</Badge>
-                  <span>{who(message.from)} → {who(message.to)}</span>
-                  {message.task && <EntityLink entity={{ kind: "task", id: message.task }} label="Связанная задача" />}
-                </div>
-              </li>
-            );
-          })}
-        </ul>
+        <>
+          <ul className="divide-y">
+            {rows.map((message) => {
+              const subject = message.description;
+              // An older host can cut a result that begins with a JSON object before the closing brace.
+              const truncated = message.kind === "result" && /^\{\s*"[^"]+"\s*:/.test(subject) && subject.endsWith("…");
+              return (
+                <li key={message.id} className="min-w-0 flex flex-col gap-1 py-2">
+                  <PageLink to={"/messages/" + encodeURIComponent(message.id)} className="text-base font-semibold wrap-anywhere hover:underline">
+                    {(truncated ? "" : subject) || labels[message.kind]}
+                  </PageLink>
+                  <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm text-muted-foreground wrap-anywhere">
+                    <Badge variant="secondary">{labels[message.kind]}</Badge>
+                    <span>{who(message.from)} → {who(message.to)}</span>
+                    {message.task && <EntityLink entity={{ kind: "task", id: message.task }} label="Связанная задача" />}
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+          {(cursorStack.length > 0 || inbox.data?.nextCursor !== undefined) && (
+            <div className="flex items-center gap-2 pt-2">
+              {cursorStack.length > 0 && (
+                <Button variant="outline" size="sm" onClick={() => setCursorStack((stack) => stack.slice(0, -1))}>
+                  Назад
+                </Button>
+              )}
+              {inbox.data?.nextCursor !== undefined && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setCursorStack((stack) => [...stack, inbox.data!.nextCursor!])}
+                >
+                  Дальше
+                </Button>
+              )}
+            </div>
+          )}
+        </>
       )}
     </>
   );
@@ -85,13 +106,20 @@ function Message({ params }: PageProps<"/messages/$id">) {
   const message = useCall(messageGetRef, { id: params.id }, { refreshOn });
   if (message.isPending) return <p role="status">Загружаю сообщение…</p>;
   if (message.isError) return <p role="alert">Не удалось загрузить сообщение.</p>;
-  const data = message.data as unknown as MessageRecord;
+  const data = message.data as unknown as MessageView;
   const { body } = data;
-  const result = body.type === "result" ? resultValue(body.text) : undefined;
-  const largeResult = body.type === "result" && body.text.startsWith("The result is ") &&
-    body.text.includes("too large to carry in a message: it is kept as an artifact") && data.task !== undefined;
+  const bodyText =
+    body.text ??
+    (body.type === "failure"
+      ? (body.reason ?? "")
+      : body.type === "result" && body.data !== undefined
+        ? JSON.stringify(body.data)
+        : "");
+  const result = body.type === "result" ? resultValue(bodyText) : undefined;
+  const largeResult = body.type === "result" && bodyText.startsWith("The result is ") &&
+    bodyText.includes("too large to carry in a message: it is kept as an artifact") && data.task !== undefined;
   const attachment = body.type === "result" && (
-    body.data === body.text || (result !== undefined && JSON.stringify(body.data) === JSON.stringify(result))
+    body.data === bodyText || (result !== undefined && JSON.stringify(body.data) === JSON.stringify(result))
   ) ? undefined : body.data;
   const question = "question" in body ? body.question : undefined;
   return (
@@ -112,7 +140,7 @@ function Message({ params }: PageProps<"/messages/$id">) {
       {largeResult ? (
         <p>Полный результат доступен в карточке связанной задачи.</p>
       ) : result === undefined ? (
-        <p className="whitespace-pre-wrap wrap-anywhere">{body.text}</p>
+        <p className="whitespace-pre-wrap wrap-anywhere">{bodyText}</p>
       ) : <PageSection title="Итог"><DataValue value={result} /></PageSection>}
       <PageSection title="О сообщении">
         <dl className="nw-fields">
@@ -120,7 +148,7 @@ function Message({ params }: PageProps<"/messages/$id">) {
           <div><dt>Получатель</dt><dd><Participant value={data.to} /></dd></div>
           {data.task && <div><dt>Задача</dt><dd><EntityLink entity={{ kind: "task", id: data.task }} /></dd></div>}
           {"kind" in body && body.kind && <div><dt>Вид работы</dt><dd>{body.kind}</dd></div>}
-          {"reason" in body && body.reason && body.reason !== body.text && <div><dt>Причина</dt><dd><DataValue value={body.reason} /></dd></div>}
+          {"reason" in body && body.reason && body.reason !== bodyText && <div><dt>Причина</dt><dd><DataValue value={body.reason} /></dd></div>}
         </dl>
       </PageSection>
       {"result" in body && body.result !== undefined && <PageSection title="Ожидаемый результат"><SchemaView schema={body.result} /></PageSection>}

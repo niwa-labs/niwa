@@ -29,11 +29,25 @@
  * directory, written before the checkout), so a replayed create finds what it made and makes the same.
  */
 
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { z } from "zod";
 
-import { CatchableError, EntityDescription, action, idSchema, recordId, stableJson } from "@niwa-labs/core";
+import {
+  CatchableError,
+  DEFAULT_PAGE_LIMIT,
+  EntityDescription,
+  ValidationError,
+  action,
+  decodeCursor,
+  encodeCursor,
+  hashCursorFilter,
+  idSchema,
+  recordId,
+  stableJson,
+} from "@niwa-labs/core";
 import type { ActionContext, RecordId, SessionRef } from "@niwa-labs/core";
 import { BUILTIN_WORKFLOW, TIMER_OFFER, plugin } from "@niwa-labs/plugin";
 import type { Plugin, Subscriber } from "@niwa-labs/plugin";
@@ -46,7 +60,7 @@ import {
   gitWorktreeList,
   gitWorktreeRemove,
 } from "./actions.ts";
-import type { WorktreeEntity, WorktreeState } from "./actions.ts";
+import type { WorktreeEntity, WorktreeListItem, WorktreeState, WorktreeStateFilter } from "./actions.ts";
 import { aheadOf, branchOf, commitOf, commonDirOf, copyIncluded, currentBase, gitOut, gitRun, headOf, isDirty, repoOf, topOf, verifiedRemote } from "./git.ts";
 import { registeredWorktree, verifyCheckout } from "./registration.ts";
 export { registeredWorktree } from "./registration.ts";
@@ -199,7 +213,9 @@ async function registeredWorktrees(repo: string): Promise<Array<{ path: string; 
     const [worktree, ...details] = row.split("\0");
     if (!worktree?.startsWith("worktree ")) return [];
     return [{ path: worktree.slice("worktree ".length), ref: details.find((field) => field.startsWith("branch "))?.slice("branch ".length) }];
-  });
+  },
+    { summary: "Managed Git worktrees, branches, and head tracking" },
+  );
 }
 
 /** An update-ref can delete a branch in use, so check the other worktrees first. */
@@ -296,6 +312,38 @@ export interface GitOptions {
   readonly cleanup?: CleanupOptions | false;
 }
 
+/** Run async `fn` across `items` with bounded concurrency, preserving order. */
+async function mapBounded<T, R>(items: readonly T[], concurrency: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const out = new Array<R>(items.length);
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const idx = next;
+      next += 1;
+      if (idx >= items.length) return;
+      out[idx] = await fn(items[idx]!);
+    }
+  };
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, () => worker());
+  await Promise.all(workers);
+  return out;
+}
+
+const LIST_CONCURRENCY = 4;
+const MAX_OBSERVE_RECEIPTS = 64;
+const WORKTREE_LIST_CURSOR_KEY = z.tuple([z.union([z.literal(0), z.literal(1)]), z.number().int().nonnegative(), z.string().min(1)]);
+const OBSERVE_CURSOR_KEY = z.number().int().min(1);
+
+function matchesStateFilter(item: WorktreeListItem, state: WorktreeStateFilter | undefined): boolean {
+  if (state === undefined) return true;
+  if (state === "ok") return item.state === "ok";
+  if (state === "missing" || state === "gone") return item.state === "missing";
+  if (state === "orphan") return item.state === "orphan";
+  if (state === "clean") return item.state === "ok" && item.dirty === false;
+  if (state === "dirty") return item.state === "ok" && item.dirty === true;
+  return false;
+}
+
 /** The git module. */
 export function git(options: GitOptions = {}): Plugin {
   const cleanup = options.cleanup === false ? undefined : { daily: options.cleanup?.daily ?? "04:00", days: options.cleanup?.days ?? 30 };
@@ -303,7 +351,9 @@ export function git(options: GitOptions = {}): Plugin {
     throw new TypeError(`git({ cleanup }): days is a whole number of days, not ${String(cleanup.days)}`);
   }
 
-  return plugin("git", (api) => {
+  return plugin(
+    "git",
+    (api) => {
     // The cleanup is a workflow the module ships, on a timer it offers: the host lists neither.
     if (cleanup !== undefined) {
       api.offer(TIMER_OFFER, { id: CLEANUP_TIMER, daily: cleanup.daily, description: "The daily cleanup of old git worktrees" });
@@ -320,6 +370,7 @@ export function git(options: GitOptions = {}): Plugin {
     api.db.migrate(GIT_MIGRATIONS);
     const worktrees = new GitStore(api.db);
     const store = () => join(api.home(), "worktrees");
+    const observeReceipts = new Map<string, ReadonlyArray<{ worktree: WorktreeId; head: string }>>();
 
     api.declare(CheckoutVerified, WorktreeReserved, WorktreeCreated, WorktreeRemovalClaimed, WorktreeRemoved, HeadMoved, RemoteUpdated);
 
@@ -335,7 +386,7 @@ export function git(options: GitOptions = {}): Plugin {
           const id = worktrees.issueId(birth);
           const known = worktrees.get(id);
           if (known !== undefined) {
-            const sandbox = tryResolveWorktreeGrants(known.worktree);
+            const sandbox = input.includeSandbox === true ? tryResolveWorktreeGrants(known.worktree) : undefined;
             return { ...known.worktree, ...(sandbox === undefined ? {} : { sandbox }) };
           }
           // What an earlier attempt reserved is what this one makes: the base is not read again.
@@ -373,7 +424,7 @@ export function git(options: GitOptions = {}): Plugin {
             const record = tx.emit(WorktreeCreated, worktree);
             worktrees.recordCreated(tx.client, worktree, record);
           });
-          const sandbox = tryResolveWorktreeGrants(worktree);
+          const sandbox = input.includeSandbox === true ? tryResolveWorktreeGrants(worktree) : undefined;
           return { ...worktree, ...(sandbox === undefined ? {} : { sandbox }) };
         },
       }),
@@ -384,30 +435,163 @@ export function git(options: GitOptions = {}): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "local",
-        async run() {
-          const live = worktrees.live();
-          const named = new Set<string>(live.map((entry) => entry.worktree.id));
+        async run(input) {
+          const pageLimit = input.limit ?? DEFAULT_PAGE_LIMIT;
+          const repoFilter = input.repo === undefined ? undefined : real(resolve(input.repo));
+          const filterHash = hashCursorFilter({
+            repo: repoFilter ?? null,
+            state: input.state ?? null,
+          });
+          const after =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, {
+                  action: "git.worktree.list",
+                  filterHash,
+                  keySchema: WORKTREE_LIST_CURSOR_KEY,
+                }).key;
+
+          const allLive = worktrees.liveNewestFirst();
+          const named = new Set<string>(allLive.map((entry) => entry.worktree.id));
+          const filteredLive =
+            repoFilter === undefined
+              ? allLive
+              : allLive.filter((entry) => entry.worktree.repo === repoFilter || real(entry.worktree.repo) === repoFilter);
+
+          type Candidate =
+            | { readonly kind: "recorded"; readonly key: readonly [0, number, string]; readonly entry: WorktreeEntry }
+            | { readonly kind: "orphan"; readonly key: readonly [1, number, string]; readonly name: string };
+
+          const candidates: Candidate[] = [];
+          if (input.state !== "orphan") {
+            for (const entry of filteredLive) {
+              candidates.push({ kind: "recorded", key: [0, entry.createdSeq, entry.worktree.id], entry });
+            }
+          }
+          if (repoFilter === undefined && (input.state === undefined || input.state === "orphan")) {
+            const orphanNames = orphanDirs(store())
+              .filter((name) => !named.has(name))
+              .sort((a, b) => a.localeCompare(b));
+            for (const name of orphanNames) {
+              candidates.push({ kind: "orphan", key: [1, 0, name], name });
+            }
+          }
+
+          const afterCandidate = (key: Candidate["key"]): boolean => {
+            if (after === undefined) return true;
+            if (key[0] !== after[0]) return key[0] > after[0];
+            if (key[0] === 0) {
+              // Recorded entries are ordered createdSeq DESC, id DESC.
+              return key[1] < after[1] || (key[1] === after[1] && key[2] < after[2]);
+            }
+            // Orphans are ordered name ASC.
+            return key[2] > after[2];
+          };
+
+          const remaining = candidates.filter((c) => afterCandidate(c.key));
           const now = Date.now();
-          const recorded = await Promise.all(
-            live.map(async ({ worktree, at }) => ({
-              id: worktree.id,
-              description: worktree.description,
-              state: (existsSync(worktree.path) ? "ok" : "missing") satisfies WorktreeState,
-              path: worktree.path,
-              branch: worktree.branch,
-              repo: worktree.repo,
-              base: worktree.base,
-              ageDays: Math.max(0, (now - at) / DAY_MS),
-              ...(await standing(worktree)),
-            })),
-          );
-          const orphans = orphanDirs(store()).filter((name) => !named.has(name)).map((name) => ({
-            id: idSchema("worktree").parse(name),
-            description: description("a directory no record names"),
-            state: "orphan" satisfies WorktreeState,
-            path: join(store(), name),
-          }));
-          return { items: [...recorded, ...orphans] };
+          const inspectCandidate = async (
+            candidate: Candidate,
+          ): Promise<{ readonly key: Candidate["key"]; readonly item: WorktreeListItem }> => {
+            if (candidate.kind === "orphan") {
+              return {
+                key: candidate.key,
+                item: {
+                  id: idSchema("worktree").parse(candidate.name),
+                  description: description("a directory no record names"),
+                  state: "orphan",
+                  path: join(store(), candidate.name),
+                },
+              };
+            }
+            const { worktree, at } = candidate.entry;
+            const ageDays = Math.floor(Math.max(0, (now - at) / DAY_MS) * 100) / 100;
+            const branchField = worktree.branch === worktree.id ? {} : { branch: worktree.branch };
+            if (!existsSync(worktree.path)) {
+              const inspected = await inspect(worktree);
+              return {
+                key: candidate.key,
+                item: {
+                  id: worktree.id,
+                  description: worktree.description,
+                  state: "missing",
+                  path: worktree.path,
+                  ...branchField,
+                  repo: worktree.repo,
+                  base: worktree.base,
+                  ageDays,
+                  aheadOfBase: inspected.standing.aheadOfBase,
+                  ...(inspected.standing.remote === undefined ? {} : { remote: inspected.standing.remote }),
+                },
+              };
+            }
+            const inspected = await inspect(worktree);
+            // Re-check presence after git subprocesses so a concurrent directory removal never yields a false dirty: false.
+            const stillPresent = existsSync(worktree.path);
+            if (!stillPresent) {
+              return {
+                key: candidate.key,
+                item: {
+                  id: worktree.id,
+                  description: worktree.description,
+                  state: "missing",
+                  path: worktree.path,
+                  ...branchField,
+                  repo: worktree.repo,
+                  base: worktree.base,
+                  ageDays,
+                  aheadOfBase: inspected.standing.aheadOfBase,
+                  ...(inspected.standing.remote === undefined ? {} : { remote: inspected.standing.remote }),
+                },
+              };
+            }
+            return {
+              key: candidate.key,
+              item: {
+                id: worktree.id,
+                description: worktree.description,
+                state: "ok",
+                path: worktree.path,
+                ...branchField,
+                repo: worktree.repo,
+                base: worktree.base,
+                ageDays,
+                ...(inspected.sound ? { dirty: inspected.standing.dirty } : {}),
+                aheadOfBase: inspected.standing.aheadOfBase,
+                ...(inspected.standing.head === undefined ? {} : { head: inspected.standing.head }),
+                ...(inspected.standing.remote === undefined ? {} : { remote: inspected.standing.remote }),
+              },
+            };
+          };
+
+          const matched: Array<{ readonly key: Candidate["key"]; readonly item: WorktreeListItem }> = [];
+          const windowSize = Math.min(Math.max(pageLimit + 1, 8), 32);
+          for (let offset = 0; offset < remaining.length && matched.length < pageLimit + 1; offset += windowSize) {
+            const batch = remaining.slice(offset, offset + windowSize);
+            const evaluated = await mapBounded(batch, LIST_CONCURRENCY, inspectCandidate);
+            for (const row of evaluated) {
+              if (!matchesStateFilter(row.item, input.state)) continue;
+              matched.push(row);
+              if (matched.length >= pageLimit + 1) break;
+            }
+          }
+
+          const hasMore = matched.length > pageLimit;
+          const page = matched.slice(0, pageLimit);
+          const last = page.at(-1);
+          return {
+            items: page.map((row) => row.item),
+            ...(hasMore && last !== undefined
+              ? {
+                  nextCursor: encodeCursor({
+                    a: "git.worktree.list",
+                    f: filterHash,
+                    k: last.key,
+                  }),
+                  hasMore: true as const,
+                }
+              : {}),
+          };
         },
       }),
     );
@@ -421,7 +605,7 @@ export function git(options: GitOptions = {}): Plugin {
           const id = worktrees.requireId(input.id);
           const entry = worktrees.get(id);
           if (entry === undefined || entry.removed) throw new WorktreeRefusal("orphan", `the worktree "${id}" was removed`);
-          const sandbox = tryResolveWorktreeGrants(entry.worktree);
+          const sandbox = input.includeSandbox === true ? tryResolveWorktreeGrants(entry.worktree) : undefined;
           return { ...entry.worktree, ...(await standing(entry.worktree)), ...(sandbox === undefined ? {} : { sandbox }) };
         },
       }),
@@ -448,6 +632,43 @@ export function git(options: GitOptions = {}): Plugin {
         effect: "record",
         world: "niwa",
         async run(input, ctx) {
+          const pageLimit = input.limit ?? DEFAULT_PAGE_LIMIT;
+          const filterHash = hashCursorFilter({
+            worktree: input.worktree ?? null,
+            session: input.session ?? null,
+          });
+          if (input.cursor !== undefined) {
+            const decoded = decodeCursor(input.cursor, {
+              action: "git.head.observe",
+              filterHash,
+              keySchema: OBSERVE_CURSOR_KEY,
+            });
+            const receiptId = typeof decoded.snapshot === "string" ? decoded.snapshot : undefined;
+            const stored = receiptId === undefined ? undefined : observeReceipts.get(receiptId);
+            if (stored === undefined) {
+              throw new ValidationError("the cursor for git.head.observe has expired: call git.head.observe without cursor");
+            }
+            const offset = decoded.key;
+            const page = stored.slice(offset, offset + pageLimit);
+            const nextOffset = offset + page.length;
+            const hasMore = nextOffset < stored.length;
+            return {
+              movedCount: stored.length,
+              moved: [...page],
+              ...(hasMore && receiptId !== undefined
+                ? {
+                    nextCursor: encodeCursor({
+                      a: "git.head.observe",
+                      f: filterHash,
+                      s: receiptId,
+                      k: nextOffset,
+                    }),
+                    hasMore: true as const,
+                  }
+                : {}),
+            };
+          }
+
           const only = input.worktree === undefined ? undefined : worktrees.requireId(input.worktree);
           const moved: Array<{ worktree: WorktreeId; head: string }> = [];
           // The records are numbered in the order they are written: an attempt that was cut off wrote the first
@@ -498,7 +719,29 @@ export function git(options: GitOptions = {}): Plugin {
               }
             });
           }
-          return { moved };
+          const movedCount = moved.length;
+          const page = moved.slice(0, pageLimit);
+          const hasMore = movedCount > pageLimit;
+          let nextCursor: string | undefined;
+          if (hasMore) {
+            const receiptId = randomUUID();
+            observeReceipts.set(receiptId, moved);
+            if (observeReceipts.size > MAX_OBSERVE_RECEIPTS) {
+              const oldest = observeReceipts.keys().next().value;
+              if (oldest !== undefined) observeReceipts.delete(oldest);
+            }
+            nextCursor = encodeCursor({
+              a: "git.head.observe",
+              f: filterHash,
+              s: receiptId,
+              k: page.length,
+            });
+          }
+          return {
+            movedCount,
+            moved: page,
+            ...(hasMore && nextCursor !== undefined ? { nextCursor, hasMore: true as const } : {}),
+          };
         },
       }),
     );
@@ -634,7 +877,9 @@ export function git(options: GitOptions = {}): Plugin {
       }),
     );
 
-  });
+  },
+    { summary: "Managed Git worktrees, branches, and head tracking" },
+  );
 }
 
 /** A fixed description of the module's own. */
@@ -654,6 +899,8 @@ function orphanDirs(store: string): string[] {
 export {
   CreatedWorktree,
   SessionWorktree,
+  WorktreeListItem,
+  WorktreeStateFilter,
   gitCleanupConfig,
   gitHeadObserve,
   WorktreeEntity,

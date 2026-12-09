@@ -164,7 +164,13 @@ test("git.worktree.create, git.worktree.get, and worktreeGrantsFor expose plain 
   dirs.push(repo);
   const { host } = await served(held);
 
-  const made = await host.call(gitWorktreeCreate, { repo, description: "with sandbox grants" });
+  // By default, sandbox grants are omitted from git.worktree.create and git.worktree.get
+  const madeCompact = await host.call(gitWorktreeCreate, { repo, description: "default without sandbox" });
+  expect(madeCompact.sandbox).toBeUndefined();
+  const gotCompact = await host.call(gitWorktreeGet, { id: madeCompact.id });
+  expect(gotCompact.sandbox).toBeUndefined();
+
+  const made = await host.call(gitWorktreeCreate, { repo, description: "with sandbox grants", includeSandbox: true });
   const expected = {
     read: [join(repo, ".git")],
     write: [
@@ -176,20 +182,20 @@ test("git.worktree.create, git.worktree.get, and worktreeGrantsFor expose plain 
   };
   expect(made.sandbox).toEqual(expected);
 
-  const got = await host.call(gitWorktreeGet, { id: made.id });
+  const got = await host.call(gitWorktreeGet, { id: made.id, includeSandbox: true });
   expect(got.sandbox).toEqual(expected);
 
   // Writing `/` into objects/info/alternates after creation does not widen git.worktree.get grants.
   const infoDir = join(repo, ".git", "objects", "info");
   mkdirSync(infoDir, { recursive: true });
   writeFileSync(join(infoDir, "alternates"), "/\n");
-  const afterPoison = await host.call(gitWorktreeGet, { id: made.id });
+  const afterPoison = await host.call(gitWorktreeGet, { id: made.id, includeSandbox: true });
   expect(afterPoison.sandbox).toEqual(expected);
   expect(afterPoison.sandbox?.read).not.toContain("/");
 
   // Removing the directory on disk makes git.worktree.get omit sandbox grants cleanly.
   rmSync(made.path, { recursive: true, force: true });
-  const missing = await host.call(gitWorktreeGet, { id: made.id });
+  const missing = await host.call(gitWorktreeGet, { id: made.id, includeSandbox: true });
   expect(missing.sandbox).toBeUndefined();
 
   // worktreeGrantsFor returns undefined for an unregistered directory.

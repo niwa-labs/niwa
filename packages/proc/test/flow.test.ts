@@ -76,7 +76,7 @@ test("a script names the rules of the box in its uses, and its runs are widened 
   const script = (uses: string) => `
     export default workflow({ uses: [${uses}], output: z.json() }, async (): Promise<any> => {
       try {
-        const run = await call("proc.run", { cmd: ["true"], cwd: "$WORK", timeout: 10000, box: { allow: ["bun"] } }) as any;
+        const run = await call("proc.run", { cmd: ["true"], cwd: "$WORK", timeout: 10000, box: { allow: ["bun"] }, includeBox: true }) as any;
         return { rules: run.box.rules };
       } catch (error) {
         return { refused: String(error) };

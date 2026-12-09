@@ -2,7 +2,8 @@
 
 import { EntityLink, PageCommands, PageLink, useCall, type PageProps } from "@niwa-labs/cockpit-sdk";
 import type { Address } from "@niwa-labs/core";
-import { CopyValue, DataValue, PageSection, SchemaView, StateRing } from "@niwa-labs/ui-kit";
+import { Button, CopyValue, DataValue, PageSection, SchemaView, StateRing } from "@niwa-labs/ui-kit";
+import { useState } from "react";
 import type { z } from "zod";
 
 import { taskGet, taskList, type TaskEntity } from "../actions.ts";
@@ -64,21 +65,56 @@ function TaskRow({ task }: { task: TaskItem }) {
 }
 
 export function TasksPage() {
-  const tasks = useCall(taskList, {}, { refreshOn });
-  if (tasks.isPending) return <p role="status">Загружаю задачи…</p>;
-  if (tasks.isError) return <p role="alert">Не удалось загрузить задачи.</p>;
-  const open = tasks.data.items.filter((task) => task.status === "open").toReversed();
-  const done = tasks.data.items.filter((task) => task.status === "done").toReversed();
+  const [openStack, setOpenStack] = useState<string[]>([]);
+  const [doneStack, setDoneStack] = useState<string[]>([]);
+  const openCursor = openStack.at(-1);
+  const doneCursor = doneStack.at(-1);
+  const openQuery = useCall(taskList, openCursor === undefined ? {} : { cursor: openCursor }, { refreshOn });
+  const doneQuery = useCall(
+    taskList,
+    doneCursor === undefined ? { status: "done" } : { status: "done", cursor: doneCursor },
+    { refreshOn },
+  );
+  if (openQuery.isPending && doneQuery.isPending) return <p role="status">Загружаю задачи…</p>;
+  if (openQuery.isError && doneQuery.isError) return <p role="alert">Не удалось загрузить задачи.</p>;
+  const open = openQuery.data?.items ?? [];
+  const done = doneQuery.data?.items ?? [];
   return (
     <>
       <PageSection title="В работе">
-        {open.length === 0 ? <p>Открытых задач нет.</p> : (
-          <ul data-slot="tasks" className="divide-y">{open.map((task) => <TaskRow key={task.id} task={task} />)}</ul>
+        {openQuery.isError ? (
+          <p role="alert">Не удалось загрузить открытые задачи.</p>
+        ) : open.length === 0 ? (
+          <p>Открытых задач нет.</p>
+        ) : (
+          <>
+            <ul data-slot="tasks" className="divide-y">{open.map((task) => <TaskRow key={task.id} task={task} />)}</ul>
+            {(openStack.length > 0 || openQuery.data?.nextCursor !== undefined) && (
+              <div className="flex items-center gap-2 pt-2">
+                {openStack.length > 0 && (
+                  <Button variant="outline" size="sm" onClick={() => setOpenStack((s) => s.slice(0, -1))}>Назад</Button>
+                )}
+                {openQuery.data?.nextCursor !== undefined && (
+                  <Button variant="outline" size="sm" onClick={() => setOpenStack((s) => [...s, openQuery.data!.nextCursor!])}>Дальше</Button>
+                )}
+              </div>
+            )}
+          </>
         )}
       </PageSection>
       {done.length > 0 && (
         <PageSection title="Завершённые">
           <ul data-slot="completed-tasks" className="divide-y">{done.map((task) => <TaskRow key={task.id} task={task} />)}</ul>
+          {(doneStack.length > 0 || doneQuery.data?.nextCursor !== undefined) && (
+            <div className="flex items-center gap-2 pt-2">
+              {doneStack.length > 0 && (
+                <Button variant="outline" size="sm" onClick={() => setDoneStack((s) => s.slice(0, -1))}>Назад</Button>
+              )}
+              {doneQuery.data?.nextCursor !== undefined && (
+                <Button variant="outline" size="sm" onClick={() => setDoneStack((s) => [...s, doneQuery.data!.nextCursor!])}>Дальше</Button>
+              )}
+            </div>
+          )}
         </PageSection>
       )}
     </>
@@ -90,6 +126,8 @@ export function TaskPage({ params }: PageProps<"/tasks/$taskId">) {
   if (task.isPending) return <p role="status">Загружаю задачу…</p>;
   if (task.isError) return <p role="alert">Не удалось загрузить задачу.</p>;
   const data = task.data as unknown as TaskEntity;
+  const taskText = data.text ?? data.description;
+  const reportTo = data.reportTo ?? data.askedBy;
   const state = data.status === "open" ? "running" : data.outcome?.status === "failure" ? "failed" : "done";
   const status = state === "running" ? "В работе" : state === "failed" ? "Не выполнена" : "Завершена";
   return (
@@ -108,12 +146,12 @@ export function TaskPage({ params }: PageProps<"/tasks/$taskId">) {
           ]} />
         )}
       </header>
-      {data.text !== data.description && <p className="whitespace-pre-wrap wrap-anywhere">{data.text}</p>}
+      {taskText !== data.description && <p className="whitespace-pre-wrap wrap-anywhere">{taskText}</p>}
       <PageSection title="Участники">
         <dl className="nw-fields">
           <div><dt>Поставил задачу</dt><dd><TaskAddress address={data.askedBy} /></dd></div>
           <div><dt>Ответственный</dt><dd><TaskAddress address={data.responsible} /></dd></div>
-          <div><dt>Получатель отчёта</dt><dd><TaskAddress address={data.reportTo} /></dd></div>
+          <div><dt>Получатель отчёта</dt><dd><TaskAddress address={reportTo} /></dd></div>
         </dl>
       </PageSection>
       {data.outcome?.status === "failure" ? (

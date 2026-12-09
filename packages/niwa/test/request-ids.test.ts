@@ -164,9 +164,10 @@ test("request.list filters by how a request stands, who may answer it and the qu
   expect((await listOf(client, { status: "answered" })).items.map((item) => item.id)).toEqual([one]);
   expect((await listOf(client, { status: "open" })).items.map((item) => item.id)).toEqual([two]);
   expect((await listOf(client, { status: "cancelled" })).items).toEqual([]);
-  expect((await listOf(client, { to: owner })).items).toHaveLength(2);
+  expect((await listOf(client, { to: owner })).items).toHaveLength(1);
+  expect((await listOf(client, { to: owner, allStatuses: true })).items).toHaveLength(2);
   expect((await listOf(client, { to: { kind: "client", id: "nobody" } })).items).toEqual([]);
-  expect((await listOf(client, { question: "release.branch" })).items).toHaveLength(2);
+  expect((await listOf(client, { question: "release.branch", allStatuses: true })).items).toHaveLength(2);
   expect((await listOf(client, { question: "release.other" })).items).toEqual([]);
   expect((await listOf(client, { from: { kind: "client", id: "nobody" } })).items).toEqual([]);
 

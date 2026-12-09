@@ -209,9 +209,10 @@ test("addresses: a message unfolds into text that says who sent it", async () =>
       to: { kind: "agent", id: "executor" },
       task: TaskId.parse("task-1a2b3c"),
       body: { type: "assignment", kind: "change", text: "Move the parsing." },
+      includeBody: true,
     });
 
-    const text = render(sent);
+    const text = render(sent as Message);
     expect(text).toContain("agent rin");
     expect(text).toContain("agent executor");
     expect(text).toContain("assignment");

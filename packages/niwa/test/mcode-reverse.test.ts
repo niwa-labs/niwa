@@ -226,7 +226,7 @@ interface OpenRequest {
 }
 
 async function reverseRequests(niwa: Host): Promise<OpenRequest[]> {
-  const { requests: all } = await call<{ requests: OpenRequest[] }>(niwa, "request.open", {});
+  const { requests: all } = await call<{ requests: OpenRequest[] }>(niwa, "request.open", { includeInput: true });
   return all.filter((entry) => entry.question === "session.reverse");
 }
 
@@ -348,7 +348,8 @@ test("a questionnaire is a request per step, and the answers go back as the form
   await call(niwa, "request.answer", { id: first.id, answer: { ids: ["dayjs"] } });
 
   const second = await nextRequest(niwa, 10_000, first.id);
-  expect(second.input).toMatchObject({ kind: "multi", title: "Which features?", allowOther: false });
+  expect(second.input).toMatchObject({ kind: "multi", title: "Which features?" });
+  expect((second.input as { allowOther?: boolean }).allowOther).toBeUndefined();
   await call(niwa, "request.answer", { id: second.id, answer: { ids: ["tz", "locale"] } });
 
   const third = await nextRequest(niwa, 10_000, second.id);
@@ -392,8 +393,9 @@ test("a questionnaire that reaches a client without form support as a permission
   await call(niwa, "session.start", { harness: HARNESS, prompt: "go", cwd: dir, visible: { actions: ["tool:*"] } });
 
   const request = await nextRequest(niwa);
-  expect(request.input).toMatchObject({ kind: "choice", title: "Which colour?", allowOther: false });
-  expect(request.input.options?.map((option) => [option.id, option.label, option.flavor])).toEqual([
+  expect(request.input).toMatchObject({ kind: "choice", title: "Which colour?" });
+  expect((request.input as { allowOther?: boolean }).allowOther).toBeUndefined();
+  expect(request.input.options?.map((option) => [option.id, option.label, option.flavor ?? "plain"])).toEqual([
     ["questionnaire:q1:red", "red", "plain"],
     ["questionnaire:q1:blue", "blue", "plain"],
   ]);

@@ -31,7 +31,9 @@ test("a firing that could not be written keeps its due, and the timer fires when
     expect(failures["timer.fired"]).toBe(0);
     expect(ofType(await niwa.records.read(), "timer.fired")).toHaveLength(0);
     // The timer is not done: it still has the due it could not fire.
-    expect((await listed(niwa))[0]).toMatchObject({ nextDue: START + 1000, lastFiring: null });
+    const first = (await listed(niwa))[0];
+    expect(first).toMatchObject({ nextDue: START + 1000 });
+    expect(first?.lastFiring).toBeUndefined();
 
     await clock.advance(1000);
     await eventually(async () => ofType(await niwa.records.read(), "timer.fired").length === 1, 10_000, "the firing was not retried");

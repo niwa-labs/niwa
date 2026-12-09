@@ -1,9 +1,9 @@
 import { PageLink, useCall, useViewer, type PageProps } from "@niwa-labs/cockpit-sdk";
-import type { Answer, Question } from "@niwa-labs/core";
-import { Badge, CopyValue, DataValue, PageSection, SchemaView } from "@niwa-labs/ui-kit";
+import type { Answer } from "@niwa-labs/core";
+import { Badge, Button, CopyValue, DataValue, PageSection, SchemaView } from "@niwa-labs/ui-kit";
 import { useState } from "react";
 
-import { requestGet, requestList, type RequestEntity, type RequestStatus as State } from "../actions.ts";
+import { requestGet, requestList, type CompactQuestion, type RequestEntity, type RequestStatus as State } from "../actions.ts";
 import { AnswerForm } from "./answer-form.tsx";
 import { addressText } from "./answers.ts";
 
@@ -24,9 +24,15 @@ function RequestStatus({ status }: { status: State }) {
 export function RequestHistory() {
   const viewer = useViewer();
   const [status, setStatus] = useState<"" | (typeof closedStates)[number]>("");
-  const result = useCall(requestList, status ? { status } : {}, { enabled: viewer.can(requestList), refreshOn });
+  const [cursorStack, setCursorStack] = useState<string[]>([]);
+  const cursor = cursorStack.at(-1);
+  const queryInput = {
+    ...(status ? { status } : { allStatuses: true }),
+    ...(cursor === undefined ? {} : { cursor }),
+  };
+  const result = useCall(requestList, queryInput, { enabled: viewer.can(requestList), refreshOn });
   if (!viewer.can(requestList)) return null;
-  const entries = result.data?.items.filter((request) => request.status !== "open").toReversed();
+  const entries = result.data?.items.filter((request) => request.status !== "open");
   return (
     <PageSection title="История запросов" actions={
       <label className="flex flex-wrap items-center gap-2 text-sm">
@@ -35,7 +41,10 @@ export function RequestHistory() {
           aria-label="Статус запросов"
           className="rounded-md border bg-background px-2 py-1"
           value={status}
-          onChange={(event) => setStatus(event.target.value as typeof status)}
+          onChange={(event) => {
+            setStatus(event.target.value as typeof status);
+            setCursorStack([]);
+          }}
         >
           <option value="">Все</option>
           {closedStates.map((state) => <option value={state} key={state}>{LABELS[state]}</option>)}
@@ -49,25 +58,45 @@ export function RequestHistory() {
       ) : entries.length === 0 ? (
         <p>{status ? "Запросов с таким статусом нет." : "Закрытых запросов пока нет."}</p>
       ) : (
-        <ul className="divide-y">
-          {entries.map((request) => (
-            <li key={request.id} className="min-w-0 flex flex-col gap-1 py-2">
-              <PageLink to={"/requests/" + encodeURIComponent(request.id)} className="text-base font-semibold wrap-anywhere hover:underline">
-                {request.description}
-              </PageLink>
-              <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground wrap-anywhere">
-                <RequestStatus status={request.status} />
-                <span>Адресат · {addressText(request.to)}</span>
-              </div>
-            </li>
-          ))}
-        </ul>
+        <>
+          <ul className="divide-y">
+            {entries.map((request) => (
+              <li key={request.id} className="min-w-0 flex flex-col gap-1 py-2">
+                <PageLink to={"/requests/" + encodeURIComponent(request.id)} className="text-base font-semibold wrap-anywhere hover:underline">
+                  {request.description}
+                </PageLink>
+                <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground wrap-anywhere">
+                  <RequestStatus status={request.status} />
+                  <span>Адресат · {addressText(request.to)}</span>
+                </div>
+              </li>
+            ))}
+          </ul>
+          {(cursorStack.length > 0 || result.data?.nextCursor !== undefined) && (
+            <div className="flex items-center gap-2 pt-2">
+              {cursorStack.length > 0 && (
+                <Button variant="outline" size="sm" onClick={() => setCursorStack((stack) => stack.slice(0, -1))}>
+                  Назад
+                </Button>
+              )}
+              {result.data?.nextCursor !== undefined && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => setCursorStack((stack) => [...stack, result.data!.nextCursor!])}
+                >
+                  Дальше
+                </Button>
+              )}
+            </div>
+          )}
+        </>
       )}
     </PageSection>
   );
 }
 
-function AnswerValue({ input, answer }: { input: Question; answer: Answer }) {
+function AnswerValue({ input, answer }: { input: CompactQuestion; answer: Answer }) {
   if ("cancelled" in answer) return <p>Запрос отменён.</p>;
   if ("text" in answer) return <p className="whitespace-pre-wrap wrap-anywhere">{answer.text}</p>;
   if ("form" in answer) return <DataValue value={answer.form} />;

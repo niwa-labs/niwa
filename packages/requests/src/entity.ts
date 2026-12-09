@@ -6,7 +6,8 @@ import { DESCRIPTION_MAX, DESCRIPTION_MIN, EntityDescription } from "@niwa-labs/
 
 import type { z } from "zod";
 
-import type { RequestEntity, requestList } from "./actions.ts";
+import { compactQuestion } from "./actions.ts";
+import type { OpenRequest, RequestEntity, requestList } from "./actions.ts";
 import type { Created, RequestState } from "./state.ts";
 
 /** A request's title cut to what a list shows: one line, at most `DESCRIPTION_MAX` characters, an ellipsis where it was cut. */
@@ -47,12 +48,36 @@ export function itemOf(state: RequestState): z.infer<typeof requestList.output>[
   };
 }
 
-/** The whole request: what was asked, to whom, and how it stands. */
-export function entityOf(state: RequestState): z.infer<typeof RequestEntity> {
+/** What `request.open` returns for an open request, with optional compact `input`. */
+export function openItemOf(created: Created, includeInput: boolean): OpenRequest {
   return {
-    ...itemOf(state),
-    input: state.created.input,
+    id: created.id,
+    to: created.to,
+    ...(created.answerPolicy === undefined ? {} : { answerPolicy: created.answerPolicy }),
+    ...(created.from === undefined ? {} : { from: created.from }),
+    question: created.question,
+    title: created.input.title,
+    kind: created.input.kind,
+    ...(created.deadline === undefined ? {} : { deadline: created.deadline }),
+    ...(includeInput ? { input: compactQuestion(created.input) } : {}),
+  };
+}
+
+/** The whole request: what was asked, to whom, and how it stands. */
+export function entityOf(state: RequestState, detail: "summary" | "full" = "summary"): z.infer<typeof RequestEntity> {
+  const item = itemOf(state);
+  const full = detail === "full";
+  const includeDescription = full || item.description !== state.created.input.title;
+  const { description, ...rest } = item;
+  return {
+    ...rest,
+    ...(includeDescription ? { description } : {}),
+    input: full ? state.created.input : compactQuestion(state.created.input),
     ...(state.status === "answered" ? { answer: state.answer } : {}),
-    ...(state.status === "answered" || state.status === "cancelled" ? (state.by === undefined ? {} : { by: state.by }) : {}),
+    ...(state.status === "answered" || state.status === "cancelled"
+      ? state.by === undefined
+        ? {}
+        : { by: state.by }
+      : {}),
   };
 }

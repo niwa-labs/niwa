@@ -146,6 +146,7 @@ export function insertPlugin(options: InsertPluginOptions = {}): Plugin {
         recovery: "repeat",
         effect: "record",
         world: "niwa",
+        internal: true,
         run: async (event, ctx): Promise<InsertReportOutput> => {
           const written = await write(ctx, event);
           return { reported: true, record: written.id };

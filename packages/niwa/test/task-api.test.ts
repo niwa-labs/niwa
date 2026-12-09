@@ -95,8 +95,8 @@ test("task.list shows ids and descriptions, task.get one task by any text that n
 
     const listed = await client.call(taskList, {});
     expect<unknown>(listed.items.map((item) => [item.id, item.description, item.status])).toEqual([
-      [parser, "Split the parser", "open"],
       [lockfile, "Fix the lockfile", "open"],
+      [parser, "Split the parser", "open"],
     ]);
     expect(listed.items[0]).toMatchObject({ kind: "change", responsible: OWNER });
 
@@ -137,7 +137,7 @@ test("a result that does not fit the declared schema is refused and the task sta
     expect((await client.call(taskGet, { id })).status).toBe("open");
     expect(await client.call(taskFinish, { task: id, result: { files: 2 } })).toEqual({
       task: id,
-      outcome: { status: "result", result: { files: 2 } },
+      status: "done",
     });
     expect(await client.call(taskResult, { task: id })).toEqual({
       task: id,
@@ -147,13 +147,21 @@ test("a result that does not fit the declared schema is refused and the task sta
 
     // A failure is not a result: it needs no shape.
     const failing = (await client.call(taskCreate, contract("Count the dirs", SHAPE))).id;
-    expect((await client.call(taskFail, { task: failing, reason: "no dirs" })).outcome).toEqual({
-      status: "failure",
-      reason: "no dirs",
+    expect(await client.call(taskFail, { task: failing, reason: "no dirs", includeResult: true })).toEqual({
+      task: failing,
+      status: "failed",
+      outcome: {
+        status: "failure",
+        reason: "no dirs",
+      },
     });
     // A task that declared nothing takes any result.
     const plain = (await client.call(taskCreate, contract("Say anything"))).id;
-    expect((await client.call(taskFinish, { task: plain, result: [1, "a"] })).outcome.status).toBe("result");
+    expect(await client.call(taskFinish, { task: plain, result: [1, "a"] })).toEqual({
+      task: plain,
+      status: "done",
+    });
+    expect((await client.call(taskResult, { task: plain })).outcome?.status).toBe("result");
   });
 }, 30_000);
 
@@ -177,8 +185,8 @@ test("task.assigned shows the caller the open tasks, with the schema of the ones
 
     expect<unknown>(await client.call(taskAssigned, {})).toEqual({
       tasks: [
-        { task: declared, description: "Count the files", result: SHAPE },
         { task: open, description: "Say anything" },
+        { task: declared, description: "Count the files", result: SHAPE },
       ],
     });
     await client.call(taskFinish, { task: declared, result: { files: 1 } });
@@ -197,17 +205,18 @@ test("a message gets an id niwa issues, and list and get find it again, sent or 
       from: { kind: "client", id: "outside" },
       to: OWNER,
       body: { type: "question", text: "Is the parser split yet?\nPlease answer soon." },
+      includeBody: true,
     });
     expect(received.id).toMatch(/^msg-[0-9a-f]{6,8}$/);
 
     const listed = (await client.call(messageListRef, {})).items;
-    // The assignment and the result of the task, then the one that came in.
-    expect(listed.map((item) => item.kind)).toEqual(["assignment", "result", "question"]);
+    // Newest first: the inbound question, then the result and the assignment of the task.
+    expect(listed.map((item) => item.kind)).toEqual(["question", "result", "assignment"]);
     expect(new Set(listed.map((item) => item.id)).size).toBe(3);
-    expect<unknown>(listed[0]?.description).toBe("assignment: Do the work: Split the parser.");
-    expect(listed[2]).toMatchObject({ id: received.id, description: "question: Is the parser split yet?", to: OWNER });
+    expect<unknown>(listed[2]?.description).toBe("Do the work: Split the parser.");
+    expect(listed[0]).toMatchObject({ id: received.id, description: "Is the parser split yet?", to: OWNER });
     expect(listed.filter((item) => item.task === task)).toHaveLength(2);
-    expect((await client.call(messageListRef, { task })).items.map((item) => item.kind)).toEqual(["assignment", "result"]);
+    expect((await client.call(messageListRef, { task })).items.map((item) => item.kind)).toEqual(["result", "assignment"]);
 
     expect(await client.call(messageGetRef, { id: received.id })).toEqual(received);
     expect((await client.call(messageGetRef, { id: received.id.slice(-5) })).id).toBe(received.id);
@@ -282,7 +291,7 @@ test("the MCP tool that finishes a task shows the schema of the results the call
     expect(refused.isError).toBe(true);
     expect(textOf(refused)).toContain("does not fit the schema");
     const done = await pair.client.callTool({ name: "task_finish", arguments: { task: id, result: { files: 4 } } });
-    expect(jsonOf(done)).toEqual({ task: id, outcome: { status: "result", result: { files: 4 } } });
+    expect(jsonOf(done)).toEqual({ task: id, status: "done" });
 
     // The task is done: it is not owed any more.
     expect(JSON.stringify((await finishTool())?.inputSchema)).not.toContain(id);

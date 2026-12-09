@@ -3,6 +3,8 @@
 import type { AnswerSchema, JsonValue, Question, QuestionInput } from "@niwa-labs/core";
 import type { z } from "zod";
 
+import type { CompactQuestion } from "../actions.ts";
+
 type AnswerInput = z.input<typeof AnswerSchema>;
 
 /** What the person has filled in so far. */
@@ -23,10 +25,10 @@ export function addressText(address: { kind: string; id?: string | undefined; ha
 }
 
 /** The answer a question takes from what was filled in; a problem says what is missing or wrong. */
-export function answerOf(question: Question | QuestionInput, filled: Filled): Built {
+export function answerOf(question: Question | QuestionInput | CompactQuestion, filled: Filled): Built {
   // A question that takes "other" has two ways to answer: pick from its options, or write one of your own.
   // Both at once is not an answer, and the text is never dropped in silence.
-  if ("allowOther" in question && question.allowOther === true && filled.text.trim() !== "") {
+  if ("allowOther" in question && (question.allowOther ?? false) && filled.text.trim() !== "") {
     return filled.picked.length > 0 ? { problem: "Выберите вариант или напишите свой ответ." } : otherAnswer(filled.text);
   }
   switch (question.kind) {

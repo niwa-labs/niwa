@@ -12,11 +12,11 @@ test("a result preview uses the outcome instead of truncated JSON", () => {
     to: { kind: "owner" },
     body: { type: "result", text },
   });
-  expect(describeMessage(result)).toBe("result: Проверено без ошибок");
+  expect(describeMessage(result)).toBe("Проверено без ошибок");
   expect(resultValue(text)).toEqual({ checks: 48, outcome: "Проверено без ошибок" });
-  expect(describeMessage({ ...result, body: { type: "result", text: '{"checks":48}' } })).toBe("result:");
+  expect(describeMessage({ ...result, body: { type: "result", text: '{"checks":48}' } })).toBe("result");
   expect(resultValue('[{"checks":48}]')).toEqual([{ checks: 48 }]);
   const plain = "{notes} Keep the original prose.";
   expect(resultValue(plain)).toBeUndefined();
-  expect(describeMessage({ ...result, body: { type: "result", text: plain } })).toBe("result: " + plain);
+  expect(describeMessage({ ...result, body: { type: "result", text: plain } })).toBe(plain);
 });

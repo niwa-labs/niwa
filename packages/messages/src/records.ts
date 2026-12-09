@@ -85,10 +85,7 @@ export function birthOf(ctx: ActionContext): RecordId {
 }
 
 /**
- * A few words about a message, for a list: what kind it is and how its text begins.
- *
- * A message has no author-given description, so it is read off the body: the kind, then the first
- * line of the text, cut to fit.
+ * A few words about a message, for a list: how its text begins, without repeating the kind prefix.
  */
 export function describeMessage(message: Message): EntityDescription {
   const { body } = message;
@@ -98,8 +95,15 @@ export function describeMessage(message: Message): EntityDescription {
     : Array.isArray(result) ? "" : ["summary", "outcome", "description", "text"].map((key) => result[key]).find(
       (value): value is string => typeof value === "string" && value.trim() !== "" && resultValue(value) === undefined,
     ) ?? "";
-  const first = preview.split(/[\r\n]/, 1)[0]?.trim() ?? "";
-  const line = `${message.body.type}: ${first}`.trim();
+  const firstLine = preview.split(/[\r\n]/, 1)[0]?.trim() ?? "";
+  const firstNonEmpty = firstLine.length > 0
+    ? firstLine
+    : preview.split(/[\r\n]+/).map((part) => part.trim()).find((part) => part.length > 0) ?? "";
+  const line = firstNonEmpty.length >= 3
+    ? firstNonEmpty
+    : firstNonEmpty.length > 0
+      ? `${firstNonEmpty} (${message.body.type})`
+      : message.body.type;
   const cut = line.length <= 60 ? line : `${line.slice(0, 59).trimEnd()}…`;
   return EntityDescription.parse(cut);
 }

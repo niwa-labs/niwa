@@ -45,10 +45,12 @@ import { BoxRefused, SandboxUnavailable, admit, boxManifest, nono, realPlace, re
 import type { BoxAccess, BoxSpec, Origin, Sandbox, SandboxHost, SandboxManifest } from "@niwa-labs/sandbox";
 
 import { OutputCapture } from "./artifact.ts";
+import type { Captured } from "./artifact.ts";
 import { ProcRefusal } from "./refusal.ts";
-import { MAX_TAIL_BYTES, ProcFinished, fileTarget, procExec, procRun } from "./records.ts";
+import { DEFAULT_TAIL_BYTES, MAX_TAIL_BYTES, ProcFinished, fileTarget, procExec, procRun } from "./records.ts";
 import type { ProcFinishedData, ProcResult } from "./records.ts";
 import { launchPlain, supervise } from "./supervise.ts";
+import type { Ended } from "./supervise.ts";
 
 export * from "./records.ts";
 export { boxRules } from "./box-rules.ts";
@@ -86,7 +88,6 @@ export interface ProcOptions {
 }
 
 const DEFAULT_OUTPUT_LIMIT = 16 * 1024 * 1024;
-const DEFAULT_TAIL_BYTES = 4096;
 const DEFAULT_KILL_GRACE_MS = 2000;
 const DRAIN_MS = 1000;
 
@@ -184,15 +185,20 @@ function wholeNumber(name: string, value: number | undefined, fallback: number, 
 /** Room left in a record for what is not the tail: names the record's own fields and the escaping of the paths. */
 const RECORD_SLACK = 8 * 1024;
 
-/** The result with its tail cut from the front, for as long as the record that carries it would be more than a record holds. */
-function fitted(data: Omit<ProcFinishedData, keyof ProcResult>, result: ProcResult): ProcResult {
-  let tail = result.tail;
-  while (tail.length > 0 && Buffer.byteLength(JSON.stringify({ ...data, ...result, tail })) > RECORD_DATA_LIMIT - RECORD_SLACK) {
+/** The record payload with its tail cut from the front, for as long as the record that carries it would be more than a record holds. */
+function fitted(
+  data: Pick<ProcFinishedData, "action" | "cwd" | "program" | "box">,
+  recordResult: Omit<ProcFinishedData, "action" | "cwd" | "program" | "box">,
+): { readonly result: Omit<ProcFinishedData, "action" | "cwd" | "program" | "box">; readonly cut: boolean } {
+  let tail = recordResult.tail;
+  let cut = false;
+  while (tail.length > 0 && Buffer.byteLength(JSON.stringify({ ...data, ...recordResult, tail })) > RECORD_DATA_LIMIT - RECORD_SLACK) {
+    cut = true;
     tail = tail.slice(Math.ceil(tail.length / 2));
     // A cut in the middle of a character leaves half of it.
     if (/^[\uDC00-\uDFFF]/.test(tail)) tail = tail.slice(1);
   }
-  return { ...result, tail };
+  return { result: { ...recordResult, tail }, cut };
 }
 
 /** The proc module. */
@@ -215,19 +221,41 @@ export function proc(options: ProcOptions = {}): Plugin {
   /** The sandbox of a run: the host's, or nono. */
   const runSandbox = async (): Promise<Sandbox> => await requireSandbox(boxes.adapter === undefined ? nono() : sandboxOf(boxes.adapter));
 
-  return plugin("proc", (api) => {
-    api.declare(ProcFinished);
-    const home = () => api.home();
+  return plugin(
+    "proc",
+    (api) => {
+      api.declare(ProcFinished);
+      const home = () => api.home();
 
-    const finish = async (
-      ctx: ActionContext,
-      data: Omit<ProcFinishedData, keyof ProcResult>,
-      result: ProcResult,
-    ): Promise<ProcResult> => {
-      const kept = fitted(data, result);
-      await ctx.emit(ProcFinished, { ...data, ...kept });
-      return kept;
-    };
+      const finish = async (
+        ctx: ActionContext,
+        data: Pick<ProcFinishedData, "action" | "cwd" | "program" | "box">,
+        ended: Ended,
+        captured: Captured,
+      ): Promise<ProcResult> => {
+        const { result: kept, cut } = fitted(data, {
+          outcome: ended.outcome,
+          exit: ended.exit,
+          durationMs: ended.durationMs,
+          tail: captured.tail,
+          truncated: captured.truncated,
+          outputCut: ended.outputCut,
+          output: captured.output,
+        });
+        const written = await ctx.emit(ProcFinished, { ...data, ...kept });
+        const tailTruncated = captured.tailTruncated || cut || captured.truncated;
+        const outputCut = ended.outputCut || captured.truncated;
+        return {
+          outcome: kept.outcome,
+          exit: kept.exit,
+          durationMs: kept.durationMs,
+          tail: kept.tail,
+          ...(tailTruncated ? { truncated: true as const } : {}),
+          ...(outputCut ? { outputCut: true as const } : {}),
+          output: kept.output,
+          record: written.id,
+        };
+      };
 
     api.action(
       action(procRun, {
@@ -279,13 +307,14 @@ export function proc(options: ProcOptions = {}): Plugin {
             throw new ProcRefusal("box-refused", "the box manifest exceeds the space available in the completion record");
           }
           makeTemp(cwd, temp);
+          const runTailBytes = input.tailBytes ?? tailBytes;
           let capture: OutputCapture | undefined;
           try {
-            capture = new OutputCapture({ artifacts: api.artifacts, secrets: [], limit, tailBytes });
+            capture = new OutputCapture({ artifacts: api.artifacts, secrets: [], limit, tailBytes: runTailBytes });
             const child = await beforeStart(() => sandbox.launch(admitted.spec, input.cmd, { detached: true }));
             const ended = await supervise(child, capture, { timeout: input.timeout, killGraceMs, drainMs: DRAIN_MS, signal: ctx.signal });
-            const result = await finish(ctx, data, { ...ended, ...capture.finish() });
-            return { ...result, box };
+            const result = await finish(ctx, data, ended, capture.finish());
+            return { ...result, ...(input.includeBox === true ? { box } : {}) };
           } catch (error) {
             capture?.discard();
             throw error;
@@ -317,12 +346,13 @@ export function proc(options: ProcOptions = {}): Plugin {
             env[name] = typeof value === "string" ? value : given(value.secret);
           }
           for (const name of input.secrets ?? []) env[name] = given(name);
-          const capture = new OutputCapture({ artifacts: api.artifacts, secrets: values, limit, tailBytes });
+          const runTailBytes = input.tailBytes ?? tailBytes;
+          const capture = new OutputCapture({ artifacts: api.artifacts, secrets: values, limit, tailBytes: runTailBytes });
           try {
             ctx.signal?.throwIfAborted();
             const child = launchPlain(input.cmd, cwd, env);
             const ended = await supervise(child, capture, { timeout: input.timeout, killGraceMs, drainMs: DRAIN_MS, signal: ctx.signal });
-            return await finish(ctx, { action: "proc.exec", cwd, program: input.cmd[0] as string }, { ...ended, ...capture.finish() });
+            return await finish(ctx, { action: "proc.exec", cwd, program: input.cmd[0] as string }, ended, capture.finish());
           } catch (error) {
             capture.discard();
             throw error;
@@ -330,5 +360,7 @@ export function proc(options: ProcOptions = {}): Plugin {
         },
       }),
     );
-  });
+    },
+    { summary: "Run local commands with or without sandbox" },
+  );
 }

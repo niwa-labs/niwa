@@ -8,7 +8,7 @@
 
 import { z } from "zod";
 
-import { EntityDescription, SessionRefSchema, actionRef, getRef, listRef } from "@niwa-labs/core";
+import { EntityDescription, IdText, SessionRefSchema, actionRef } from "@niwa-labs/core";
 
 import { CommitId, RemovalMatch, Worktree, WorktreeId, WorktreeRemote, WorktreeSandboxGrants } from "./record-types.ts";
 
@@ -30,22 +30,21 @@ export type WorktreeOptionGiven = z.input<typeof WorktreeOption>;
 export const SessionWorktree = Worktree.pick({ id: true, path: true, branch: true });
 export type SessionWorktree = z.infer<typeof SessionWorktree>;
 
-/** A created worktree together with its resolved plain sandbox read/write path grants. */
+/** A created worktree together with optional resolved plain sandbox read/write path grants. */
 export const CreatedWorktree = Worktree.extend({
-  /** Plain sandbox path grants resolved from the checkout's verified Git metadata; absent if the checkout cannot be verified on replay. */
+  /** Plain sandbox path grants resolved from the checkout's verified Git metadata; included only when `includeSandbox: true`. */
   sandbox: WorktreeSandboxGrants.optional(),
 });
 export type CreatedWorktree = z.infer<typeof CreatedWorktree>;
 
 export const gitWorktreeCreate = actionRef("git.worktree.create", {
   description:
-    "Make a git worktree: a checkout of `repo` (any directory inside it) on a new branch named like its id, in a directory niwa keeps. " +
-    "`base` is the branch or commit to start from; without it, the repository's current branch (its commit when HEAD is detached). " +
-    "The ignored files that `<repo>/.worktreeinclude` lists (gitignore syntax) are copied in. Niwa never merges: the branch is the result.",
+    "Create an isolated Git worktree and branch managed by Niwa, copying .worktreeinclude files. Pass includeSandbox for sandbox path rules.",
   input: z.strictObject({
-    repo: z.string().min(1),
-    base: z.string().min(1).optional(),
-    description: EntityDescription,
+    repo: z.string().min(1).describe("Path to local Git repository or subdirectory"),
+    base: z.string().min(1).optional().describe("Starting branch or commit (defaults to current branch/HEAD)"),
+    description: EntityDescription.describe("One-line purpose summary (3-60 chars)"),
+    includeSandbox: z.boolean().optional().describe("Include resolved .git read/write sandbox paths"),
   }),
   output: CreatedWorktree,
 });
@@ -54,29 +53,46 @@ export const gitWorktreeCreate = actionRef("git.worktree.create", {
 export const WorktreeState = z.enum(["ok", "missing", "orphan"]);
 export type WorktreeState = z.infer<typeof WorktreeState>;
 
-export const gitWorktreeList = listRef("git.worktree.list", {
-  kind: "worktree",
-  noun: "git worktree",
-  detail:
-    "Each recorded one shows its age in days and how it stands now (dirty, commits ahead of its base), which is what a cleanup reads, " +
-    "its head commit, and the remote a push of its base goes to (`host` and `path` of the project) when the repository's configuration verifies one. " +
-    "`state` flags the odd ones: `missing` is a worktree whose directory is gone, `orphan` a directory in niwa's store that no record names.",
-  item: {
-    state: WorktreeState,
-    path: z.string().min(1),
-    branch: z.string().min(1).optional(),
-    repo: z.string().min(1).optional(),
-    base: z.string().min(1).optional(),
-    /** Days since it was made; absent for an orphan. */
-    ageDays: z.number().nonnegative().optional(),
-    /** How it stands now, as `git.worktree.get` says; absent for an orphan. */
-    dirty: z.boolean().optional(),
-    aheadOfBase: z.number().int().nonnegative().optional(),
-    /** The commit its head is on now; absent for an orphan and a worktree whose directory is gone. */
-    head: CommitId.optional(),
-    /** The verified remote of its base; absent when none is. */
-    remote: WorktreeRemote.optional(),
-  },
+/** Filter states accepted by `git.worktree.list`. */
+export const WorktreeStateFilter = z.enum(["ok", "missing", "orphan", "clean", "dirty", "gone"]);
+export type WorktreeStateFilter = z.infer<typeof WorktreeStateFilter>;
+
+/** One worktree summary item returned by `git.worktree.list` (`branch` omitted when equal to `id`). */
+export const WorktreeListItem = z.object({
+  id: WorktreeId,
+  description: EntityDescription,
+  state: WorktreeState,
+  path: z.string().min(1),
+  /** Branch name when different from `id` (`branch ?? id`). */
+  branch: z.string().min(1).optional(),
+  repo: z.string().min(1).optional(),
+  base: z.string().min(1).optional(),
+  /** Days since it was made; absent for an orphan. */
+  ageDays: z.number().nonnegative().optional(),
+  /** Uncommitted changes or untracked files; absent for an orphan or missing directory. */
+  dirty: z.boolean().optional(),
+  aheadOfBase: z.number().int().nonnegative().optional(),
+  /** The commit its head is on now; absent for an orphan and a worktree whose directory is gone. */
+  head: CommitId.optional(),
+  /** The verified remote of its base; absent when none is. */
+  remote: WorktreeRemote.optional(),
+});
+export type WorktreeListItem = z.infer<typeof WorktreeListItem>;
+
+export const gitWorktreeList = actionRef("git.worktree.list", {
+  description:
+    "List managed Git worktrees with branch, head, dirty/ahead status, age in days, and verified remote (default limit 20; filter by repo or state).",
+  input: z.object({
+    repo: z.string().min(1).optional().describe("Filter by source repository path"),
+    state: WorktreeStateFilter.optional().describe("Filter by worktree state (e.g. \"ok\", \"missing\", \"orphan\")"),
+    limit: z.number().int().min(1).max(100).optional().describe("Max worktrees per page (default 20, max 100)"),
+    cursor: z.string().min(1).max(2048).optional().describe("Pagination cursor from previous nextCursor"),
+  }),
+  output: z.object({
+    items: z.array(WorktreeListItem),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });
 
 /** One worktree as `git.worktree.get` shows it: as made, and how it stands now. */
@@ -89,42 +105,56 @@ export const WorktreeEntity = Worktree.extend({
   head: CommitId.optional(),
   /** The verified remote of its base; absent when none is. */
   remote: WorktreeRemote.optional(),
-  /** Plain sandbox path grants resolved from the checkout's verified Git metadata; absent when missing or unverifiable. */
+  /** Plain sandbox path grants resolved from the checkout's verified Git metadata; included only when `includeSandbox: true`. */
   sandbox: WorktreeSandboxGrants.optional(),
 });
 export type WorktreeEntity = z.infer<typeof WorktreeEntity>;
 
-export const gitWorktreeGet = getRef("git.worktree.get", {
-  kind: "worktree",
-  noun: "git worktree",
-  detail: "It shows what the worktree was made from and how it stands: dirty, commits ahead of its base, its head and the verified remote of its base.",
-  entity: WorktreeEntity,
+export const gitWorktreeGet = actionRef("git.worktree.get", {
+  description:
+    "Read one managed Git worktree's status, base, head, dirty/ahead state, and verified remote by id or fragment. Pass includeSandbox for sandbox paths.",
+  input: z.object({
+    id: IdText.describe("Worktree id (wt-...) or unique fragment"),
+    includeSandbox: z.boolean().optional().describe("Include resolved .git read/write sandbox paths"),
+  }),
+  output: WorktreeEntity,
 });
 
 export const gitWorktreeRemove = actionRef("git.worktree.remove", {
   description:
-    "Remove a git worktree: its directory and its branch. It is refused when the worktree is dirty, has commits its base does not have " +
-    "(on its branch or on the head of its checkout), or it cannot be read, unless `force`; " +
-    "git's own refusals (a locked worktree) stand without it. An orphan directory (no record, or one that took the place of a removed worktree) " +
-    "is removed only with `force`. A worktree that is gone already is a no-op. With `onlyIf`, remove only the clean registered " +
-    "checkout matching the local repository, branch, head and forge project. This mode retains the branch and uses no force.",
-  input: z.strictObject({ id: z.string().min(1), force: z.boolean().optional(), onlyIf: RemovalMatch.optional() })
-    .refine((input) => input.force !== true || input.onlyIf === undefined, { message: "onlyIf cannot be combined with force" }),
+    "Remove a clean, merged Git worktree and its branch. Refuses dirty or unmerged checkouts unless force=true; pass onlyIf for guarded cleanup.",
+  input: z
+    .strictObject({
+      id: z.string().min(1).describe("Worktree id (wt-...) to remove"),
+      force: z.boolean().optional().describe("Remove dirty, ahead-of-base, or orphan worktrees"),
+      onlyIf: RemovalMatch.optional().describe("Guarded match ({repo, path, branch, head, project}) retaining branch"),
+    })
+    .refine((input) => input.force !== true || input.onlyIf === undefined, {
+      message: "onlyIf cannot be combined with force",
+    }),
   output: z.object({ id: z.string().min(1), removed: z.boolean() }),
 });
 
 export const gitHeadObserve = actionRef("git.head.observe", {
   description:
-    "Look at the heads of the worktrees niwa keeps (or of `worktree` alone) and record `git.head.moved` for each that is on another commit than " +
-    "the last one recorded for it, and `git.remote.updated` for each whose verified remote is another than the last one recorded for it. " +
-    "`session` names the session, as `<harness> <native>`, that moved them; without it the record is of the caller. " +
-    "A head that has not moved is not recorded again. The module looks by itself when a session's turn ends in a worktree.",
-  input: z.strictObject({ worktree: z.string().min(1).optional(), session: SessionRefSchema.optional() }),
-  output: z.object({ moved: z.array(z.object({ worktree: WorktreeId, head: CommitId })) }),
+    "Check managed worktrees for head commit or remote changes and record movements (default 20 moved entries; pass cursor for more).",
+  input: z.strictObject({
+    worktree: z.string().min(1).optional().describe("Specific worktree id (omit to check all managed worktrees)"),
+    session: SessionRefSchema.optional().describe("Session attribution as \"<harness> <native>\""),
+    limit: z.number().int().min(1).max(100).optional().describe("Max moved entries per page (default 20, max 100)"),
+    cursor: z.string().min(1).max(2048).optional().describe("Pagination cursor for stored movement receipt"),
+  }),
+  output: z.object({
+    movedCount: z.number().int().nonnegative(),
+    moved: z.array(z.object({ worktree: WorktreeId, head: CommitId })),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });
 
 export const gitCleanupConfig = actionRef("git.cleanup.config", {
   description: "How the built-in cleanup of old worktrees is set: how many days a worktree is kept before it may be removed.",
   input: z.object({}),
   output: z.object({ days: z.number().int().min(0) }),
+  internal: true,
 });

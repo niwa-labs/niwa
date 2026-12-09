@@ -6,7 +6,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { and, asc, eq, gt, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, lt, or } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 import {
@@ -23,6 +23,7 @@ import { shortIdCondition } from "@niwa-labs/plugin";
 import type { DrizzleDb, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 
 import { Message, MessageId } from "./envelope.ts";
+import type { MessageBodyType } from "./envelope.ts";
 
 /** Drizzle table holding sent and received message envelopes. */
 export const messagesTable = sqliteTable(
@@ -144,27 +145,53 @@ export class MessageStore {
     return decodeRow(found);
   }
 
-  /** List messages oldest first with optional indexed filters on task, to, from, and seq cursor. */
+  /** List messages oldest first with optional indexed filters on task, to, from, kind, and seq cursor. */
   list(filter: {
     readonly task?: string;
     readonly to?: Address;
     readonly from?: Address;
+    readonly kind?: MessageBodyType;
     readonly afterSeq?: number;
     readonly limit?: number;
   } = {}): Message[] {
+    return this.listEntries({ ...filter, order: "asc" }).map((entry) => entry.message);
+  }
+
+  /** List messages with their journal seq in either ascending or descending order with optional cursor tuple. */
+  listEntries(filter: {
+    readonly task?: string;
+    readonly to?: Address;
+    readonly from?: Address;
+    readonly kind?: MessageBodyType;
+    readonly afterSeq?: number;
+    readonly beforeCursor?: readonly [number, string];
+    readonly order?: "asc" | "desc";
+    readonly limit?: number;
+  } = {}): Array<{ readonly seq: number; readonly message: Message }> {
     if (!this.db.open) return [];
     const clauses = [];
     if (filter.task !== undefined) clauses.push(eq(messagesTable.task, filter.task));
     if (filter.to !== undefined) clauses.push(eq(messagesTable.toJson, stableJson(filter.to)));
     if (filter.from !== undefined) clauses.push(eq(messagesTable.fromJson, stableJson(filter.from)));
+    if (filter.kind !== undefined) clauses.push(eq(messagesTable.kind, filter.kind));
     if (filter.afterSeq !== undefined) clauses.push(gt(messagesTable.seq, filter.afterSeq));
+    if (filter.beforeCursor !== undefined) {
+      const [cursorSeq, cursorId] = filter.beforeCursor;
+      clauses.push(
+        or(
+          lt(messagesTable.seq, cursorSeq),
+          and(eq(messagesTable.seq, cursorSeq), lt(messagesTable.id, cursorId)),
+        )!,
+      );
+    }
     const base = this.db.client.select().from(messagesTable);
-    const filtered = (clauses.length === 0 ? base : base.where(and(...clauses))).orderBy(
-      asc(messagesTable.seq),
-      asc(messagesTable.id),
-    );
+    const ordering =
+      filter.order === "desc"
+        ? [desc(messagesTable.seq), desc(messagesTable.id)]
+        : [asc(messagesTable.seq), asc(messagesTable.id)];
+    const filtered = (clauses.length === 0 ? base : base.where(and(...clauses))).orderBy(...ordering);
     const rows = filter.limit !== undefined ? filtered.limit(filter.limit).all() : filtered.all();
-    return rows.map(decodeRow);
+    return rows.map((row) => ({ seq: row.seq, message: decodeRow(row) }));
   }
 
   /** Insert a message row (idempotent on duplicate id). */

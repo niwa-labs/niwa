@@ -584,7 +584,7 @@ test.each(["cancel", "finish", "branch"])("a run owns its authenticated session 
   await eventually(async () => {
     const { requests } = await host.call(requestOpen, {});
     for (const entry of requests) {
-      if (!("kind" in entry) && entry.question === "session.reverse") {
+      if (entry.question === "session.reverse") {
         expect(entry.to).toEqual({ kind: "owner" });
         question = entry.id;
       }

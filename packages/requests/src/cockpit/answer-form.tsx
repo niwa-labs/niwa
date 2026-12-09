@@ -1,12 +1,12 @@
 import { readFields, SchemaFields, useAction, useViewer, type FormSchema } from "@niwa-labs/cockpit-sdk";
-import type { JsonValue, QuestionOption } from "@niwa-labs/core";
+import type { JsonValue } from "@niwa-labs/core";
 import { Button, cn } from "@niwa-labs/ui-kit";
 import { useState } from "react";
 
-import { requestAnswer, requestResolve, type OpenRequest } from "../actions.ts";
+import { requestAnswer, requestResolve, type CompactQuestion, type CompactQuestionOption, type OpenRequest } from "../actions.ts";
 import { answerOf, EMPTY, type Built, type Filled } from "./answers.ts";
 
-function OptionButton({ option, selected, onPick }: { option: QuestionOption; selected: boolean; onPick: () => void }) {
+function OptionButton({ option, selected, onPick }: { option: CompactQuestionOption; selected: boolean; onPick: () => void }) {
   return (
     <button
       type="button"
@@ -23,7 +23,7 @@ function OptionButton({ option, selected, onPick }: { option: QuestionOption; se
   );
 }
 
-export function AnswerForm({ request, onSent }: { request: Pick<OpenRequest, "id" | "to" | "answerPolicy" | "input">; onSent: () => void }) {
+export function AnswerForm({ request, onSent }: { request: Pick<OpenRequest, "id" | "to" | "answerPolicy"> & { input: CompactQuestion }; onSent: () => void }) {
   const question = request.input;
   const viewer = useViewer();
   const overriding = viewer.owner && request.to.kind !== "owner" && request.answerPolicy !== "owner-only";
@@ -51,7 +51,7 @@ export function AnswerForm({ request, onSent }: { request: Pick<OpenRequest, "id
     : answer.data?.accepted === false
       ? answer.data.reason === "expired" ? "Срок ответа истёк." : "Запрос уже закрыт."
       : undefined;
-  const typed = question.kind === "text" || ("allowOther" in question && question.allowOther === true);
+  const typed = question.kind === "text" || ("allowOther" in question && (question.allowOther ?? false));
   const schema: FormSchema | undefined = question.kind === "form" ? question.schema : undefined;
   if (!allowed) return <p className="text-sm text-muted-foreground">Ответ доступен адресату запроса.</p>;
 

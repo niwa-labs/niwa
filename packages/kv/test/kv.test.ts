@@ -39,36 +39,40 @@ test("kv.get, kv.set, kv.delete, and kv.list handle versioning, conflicts, and l
   // Missing key
   expect(await host.call(kvGet, { namespace: "prefs", key: "theme" })).toEqual({ entry: null });
 
-  // Create-only with expectedVersion: 0
+  // Create-only with expectedVersion: 0 (compact receipt by default, no value echo)
   const first = await host.call(kvSet, {
     namespace: "prefs",
     key: "theme",
     value: { mode: "dark" },
     expectedVersion: 0,
   });
-  expect(first.entry).toEqual({
-    namespace: "prefs",
+  expect(first).toEqual({
     key: "theme",
-    value: { mode: "dark" },
     version: 1,
     updatedAt: now,
   });
+  expect("value" in first).toBe(false);
 
   // Create-only conflict when key already exists
   await expect(
     host.call(kvSet, { namespace: "prefs", key: "theme", value: { mode: "light" }, expectedVersion: 0 }),
   ).rejects.toThrow(KvConflictError);
 
-  // Matching expectedVersion succeeds and bumps version
+  // Matching expectedVersion succeeds and bumps version; includeValue echoes value
   now += 500;
   const second = await host.call(kvSet, {
     namespace: "prefs",
     key: "theme",
     value: { mode: "light" },
     expectedVersion: 1,
+    includeValue: true,
   });
-  expect(second.entry.version).toBe(2);
-  expect(second.entry.updatedAt).toBe(now);
+  expect(second).toEqual({
+    key: "theme",
+    version: 2,
+    updatedAt: now,
+    value: { mode: "light" },
+  });
 
   // Stale expectedVersion fails
   await expect(
@@ -78,7 +82,7 @@ test("kv.get, kv.set, kv.delete, and kv.list handle versioning, conflicts, and l
   // Unconditional upsert bumps version
   now += 500;
   const third = await host.call(kvSet, { namespace: "prefs", key: "theme", value: { mode: "auto" } });
-  expect(third.entry.version).toBe(3);
+  expect(third.version).toBe(3);
 
   // Rejects undefined value
   await expect(
@@ -91,7 +95,16 @@ test("kv.get, kv.set, kv.delete, and kv.list handle versioning, conflicts, and l
   await host.call(kvSet, { namespace: "prefs", key: "userX1/c", value: 3 });
   await host.call(kvSet, { namespace: "other", key: "user%1/d", value: 4 });
 
-  const prefixed = await host.call(kvList, { namespace: "prefs", prefix: "user%1/" });
+  // Default kv.list omits values and lifts namespace to root
+  const prefixedCompact = await host.call(kvList, { namespace: "prefs", prefix: "user%1/" });
+  expect(prefixedCompact.namespace).toBe("prefs");
+  expect(prefixedCompact.total).toBe(2);
+  expect(prefixedCompact.entries.map((e) => [e.key, e.value, e.valueBytes])).toEqual([
+    ["user%1/a", undefined, 1],
+    ["user%1/b", undefined, 1],
+  ]);
+
+  const prefixed = await host.call(kvList, { namespace: "prefs", prefix: "user%1/", includeValues: true });
   expect(prefixed.entries.map((e) => [e.key, e.value])).toEqual([
     ["user%1/a", 1],
     ["user%1/b", 2],
@@ -122,6 +135,16 @@ test("kv.get, kv.set, kv.delete, and kv.list handle versioning, conflicts, and l
 
   const limited = await host.call(kvList, { namespace: "prefs", limit: 2 });
   expect(limited.entries.map((e) => e.key)).toEqual(["theme", "user%1/a"]);
+  expect(limited.hasMore).toBe(true);
+  expect(limited.nextCursor).toBeDefined();
+  const page2 = await host.call(kvList, { namespace: "prefs", limit: 2, cursor: limited.nextCursor });
+  expect(page2.entries.map((e) => e.key)).toEqual(["user%1/b", "userX1/c"]);
+  expect(page2.hasMore).toBeUndefined();
+  expect(page2.nextCursor).toBeUndefined();
+  // Cursor mismatch fails
+  await expect(
+    host.call(kvList, { namespace: "prefs", prefix: "user", limit: 2, cursor: limited.nextCursor }),
+  ).rejects.toThrow(/cursor/);
 
   // Delete with wrong expectedVersion fails
   await expect(host.call(kvDelete, { namespace: "prefs", key: "theme", expectedVersion: 2 })).rejects.toThrow(
@@ -154,10 +177,62 @@ test("kv entries persist across host restart in <home>/journal.db", async () => 
   await second.serve();
   try {
     const read = await second.call(kvGet, { namespace: "app", key: "cursor" });
-    expect(read.entry).toMatchObject({ namespace: "app", key: "cursor", value: { seq: 42 }, version: 1 });
+    expect(read.entry).toMatchObject({ value: { seq: 42 }, version: 1 });
+    expect("namespace" in (read.entry ?? {})).toBe(false);
+    expect("key" in (read.entry ?? {})).toBe(false);
   } finally {
     await second.close();
   }
+});
+
+test("kv.get distinguishes missing, null, empty string, and chunks oversized values", async () => {
+  expect(kv().summary).toBe("Versioned JSON key-value store by namespace");
+  const { host } = await makeHost(() => 1_700_000_000_000);
+  await host.call(kvSet, { namespace: "edge", key: "null-val", value: null });
+  await host.call(kvSet, { namespace: "edge", key: "empty-str", value: "" });
+  const bigValue = "x".repeat(70_000);
+  await host.call(kvSet, { namespace: "edge", key: "big", value: bigValue });
+
+  expect(await host.call(kvGet, { namespace: "edge", key: "missing" })).toEqual({ entry: null });
+  expect(await host.call(kvGet, { namespace: "edge", key: "null-val" })).toEqual({
+    entry: { value: null, version: 1, updatedAt: 1_700_000_000_000 },
+  });
+  expect(await host.call(kvGet, { namespace: "edge", key: "empty-str" })).toEqual({
+    entry: { value: "", version: 1, updatedAt: 1_700_000_000_000 },
+  });
+
+  // Oversized summary returns preview + totalBytes + truncated:true
+  const bigSummary = await host.call(kvGet, { namespace: "edge", key: "big" });
+  expect(bigSummary.entry?.truncated).toBe(true);
+  expect(bigSummary.entry?.totalBytes).toBeGreaterThan(64 * 1024);
+  expect(bigSummary.entry?.value).toBeUndefined();
+
+  // Chunked read reassembles exact serialized JSON
+  let assembled = "";
+  let offset: number | undefined = 0;
+  while (offset !== undefined) {
+    const res: { chunk?: { text: string; nextOffsetBytes?: number } } = await host.call(kvGet, {
+      namespace: "edge",
+      key: "big",
+      field: "value",
+      offsetBytes: offset,
+      maxBytes: 16_384,
+    });
+    expect(res.chunk).toBeDefined();
+    assembled += res.chunk!.text;
+    offset = res.chunk!.nextOffsetBytes;
+  }
+  expect(JSON.parse(assembled)).toBe(bigValue);
+
+  // includeValues byte-packing paginates large entries
+  await host.call(kvSet, { namespace: "pack", key: "a", value: "a".repeat(10_000) });
+  await host.call(kvSet, { namespace: "pack", key: "b", value: "b".repeat(10_000) });
+  const p1 = await host.call(kvList, { namespace: "pack", includeValues: true });
+  expect(p1.entries.map((e) => e.key)).toEqual(["a"]);
+  expect(p1.hasMore).toBe(true);
+  const p2 = await host.call(kvList, { namespace: "pack", includeValues: true, cursor: p1.nextCursor });
+  expect(p2.entries.map((e) => e.key)).toEqual(["b"]);
+  expect(p2.hasMore).toBeUndefined();
 });
 
 test("another plugin can use synchronous kvService(api) atomically inside api.db.transaction with tx.emit", async () => {

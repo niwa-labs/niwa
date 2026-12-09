@@ -1,7 +1,7 @@
 import { definePlugin, EntityLink, PageLink, recordList, useCall, useProjection } from "@niwa-labs/cockpit-sdk";
 import { Badge, PageSection } from "@niwa-labs/ui-kit";
 
-import { TimerFired, timerList, type TimerEntity } from "../records.ts";
+import { TimerFired, timerList, type PendingSleep, type TimerEntity } from "../records.ts";
 
 const refreshOn = { types: ["timer.*"] };
 const recent = recordList({ types: ["timer.fired", "timer.slept"] }, 30);
@@ -37,6 +37,7 @@ function Schedule({ value }: { value: TimerEntity["schedule"] }) {
 }
 
 function nameOf(entry: TimerEntity): string {
+  if (entry.description === undefined) return entry.name;
   const automatic = /^(?:every \d+(?:\.\d+)?ms|daily \d\d:\d\d(?::\d\d)?|at \d{4}-\d\d-\d\dT[^\s]+)$/;
   return automatic.test(entry.description) ? entry.name : entry.description;
 }
@@ -61,24 +62,18 @@ function TimerRows({ rows }: { rows: TimerEntity[] }) {
   );
 }
 
-function WaitingSteps({ sleeps }: { sleeps: string[] }) {
+function WaitingSteps({ sleeps }: { sleeps: PendingSleep[] }) {
   if (sleeps.length === 0) return null;
   return (
     <PageSection title="Ожидают пробуждения">
       <ul className="divide-y">
-        {sleeps.map((line, index) => {
-          // timer.list uses two spaces between the local clock, the owner of the wait and its label.
-          const columns = /^(.*?) {2}(\S+) {2}(.*)$/.exec(line);
-          const [, clock, owner, label] = columns ?? [];
-          const run = owner && /^run[-_][0-9a-z-]+$/i.test(owner) ? owner : undefined;
-          return (
-            <li key={line + index} className="flex min-w-0 flex-wrap items-center gap-2 py-2">
-              <span className="font-medium wrap-anywhere">{label || "Ожидание шага"}</span>
-              {clock && <span className="text-sm text-muted-foreground">Пробуждение · {clock}</span>}
-              {run && <EntityLink entity={{ kind: "run", id: run }} short />}
-            </li>
-          );
-        })}
+        {sleeps.map((sleep) => (
+          <li key={sleep.key} className="flex min-w-0 flex-wrap items-center gap-2 py-2">
+            <span className="font-medium wrap-anywhere">{sleep.target || "Ожидание шага"}</span>
+            <span className="text-sm text-muted-foreground">Пробуждение · <Clock at={sleep.at} /></span>
+            {sleep.run && <EntityLink entity={{ kind: "run", id: sleep.run }} short />}
+          </li>
+        ))}
       </ul>
     </PageSection>
   );
@@ -86,7 +81,9 @@ function WaitingSteps({ sleeps }: { sleeps: string[] }) {
 
 function TimerTile() {
   const timers = useCall(timerList, {}, { refreshOn });
-  const upcoming = timers.data ? pending(timers.data.timers) : [];
+  const timerRows = timers.data?.timers ?? [];
+  const sleepRows = timers.data?.sleeps ?? [];
+  const upcoming = pending(timerRows);
   return (
     <PageSection title="Таймеры">
       {timers.isPending ? <p role="status">Загружаю расписание…</p> : timers.isError ? (
@@ -94,7 +91,7 @@ function TimerTile() {
       ) : upcoming.length === 0 ? <p>Ближайших срабатываний нет.</p> : (
         <TimerRows rows={upcoming.slice(0, 4)} />
       )}
-      {Boolean(timers.data?.sleeps.length) && <p className="text-sm text-muted-foreground">Ожидают пробуждения · {timers.data?.sleeps.length}</p>}
+      {sleepRows.length > 0 && <p className="text-sm text-muted-foreground">Ожидают пробуждения · {sleepRows.length}</p>}
       <PageLink to="/timers" className="text-sm text-primary hover:underline">Все таймеры →</PageLink>
     </PageSection>
   );
@@ -103,10 +100,12 @@ function TimerTile() {
 function Timers() {
   const timers = useCall(timerList, {}, { refreshOn });
   const events = useProjection(recent);
-  const upcoming = timers.data ? pending(timers.data.timers) : [];
+  const timerRows = timers.data?.timers ?? [];
+  const sleepRows = timers.data?.sleeps ?? [];
+  const upcoming = pending(timerRows);
   const next = upcoming[0];
-  const finished = timers.data?.timers.filter((entry) => entry.nextDue === null) ?? [];
-  const names = new Map<string, string>(timers.data?.timers.map((entry) => [entry.name, nameOf(entry)]));
+  const finished = timerRows.filter((entry) => entry.nextDue === null);
+  const names = new Map<string, string>(timerRows.map((entry) => [entry.name, nameOf(entry)]));
   return (
     <>
       <PageSection title="Расписание">
@@ -126,7 +125,7 @@ function Timers() {
           </>
         )}
       </PageSection>
-      <WaitingSteps sleeps={timers.data?.sleeps ?? []} />
+      <WaitingSteps sleeps={sleepRows} />
       {finished.length > 0 && <PageSection title="Без следующего срабатывания"><TimerRows rows={finished} /></PageSection>}
       <PageSection title="Последние срабатывания и пробуждения">
         {events.length === 0 ? <p>Срабатываний и пробуждений пока нет.</p> : (

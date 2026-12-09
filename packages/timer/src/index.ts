@@ -43,13 +43,18 @@
  */
 
 import {
+  DEFAULT_PAGE_LIMIT,
   DeniedError,
   EntityDescription,
   IdIndex,
   IntegrityError,
   UnknownId,
+  ValidationError,
   action,
   actionRef,
+  decodeCursor,
+  encodeCursor,
+  hashCursorFilter,
   idSchema,
   recordId,
   seq,
@@ -71,7 +76,7 @@ import { COCKPIT_MODULE, TIMER_OFFER, plugin, trigger } from "@niwa-labs/plugin"
 import type { MissedRule, Plugin, PluginDb, PluginMigration, ServiceContext, TimerDef, TimerOffer, Trigger } from "@niwa-labs/plugin";
 import { z } from "zod";
 
-import { SleepRequested, TimerEntity, TimerFired, TimerId, TimerSchedule, TimerSlept, clockOf, readSleepKey, sleepKey, timerFiredQuery, timerGet, timerId, timerList, timerSleepRequest } from "./records.ts";
+import { PendingSleep, SleepRequested, TimerEntity, TimerFired, TimerId, TimerSchedule, TimerSlept, clockOf, readSleepKey, sleepKey, timerFiredQuery, timerGet, timerId, timerList, timerSleepRequest } from "./records.ts";
 import type {
   SleepKey,
   SleepRequestedData,
@@ -79,7 +84,7 @@ import type {
   TimerSleptData,
 } from "./records.ts";
 
-export { SleepRequested, TimerEntity, TimerFired, TimerId, TimerSchedule, TimerSlept, clockOf, readSleepKey, sleepKey, timerFiredQuery, timerGet, timerId, timerList, timerSleepRequest } from "./records.ts";
+export { PendingSleep, SleepRequested, TimerEntity, TimerFired, TimerId, TimerSchedule, TimerSlept, clockOf, readSleepKey, sleepKey, timerFiredQuery, timerGet, timerId, timerList, timerSleepRequest } from "./records.ts";
 export type {
   SleepKey,
   SleepRequestedData,
@@ -301,6 +306,7 @@ interface Scheduled {
   readonly id: TimerId;
   readonly def: TimerDef;
   readonly description: EntityDescription;
+  readonly autoDescription: boolean;
   readonly missed: MissedRule;
   /** The next moment the timer is due. Meaningless once the timer is done. */
   due: Timestamp;
@@ -564,31 +570,66 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
       };
     });
     /** The sleeps that are not over: the records that asked for them, by the sleeping place. */
-    const pendingSleeps = (): Array<{ at: number; row: StoredRecord }> => {
+    const pendingSleeps = (): Array<{ key: string; at: number; row: StoredRecord }> => {
       const journal = api.journal?.();
       // A record whose key cannot be one is no sleep: the scan of the service reports it.
       const ended = new Set(journal?.since(seq(0), [TimerSlept.name]).map((row) => (row.data as TimerSleptData).key));
-      const pending = new Map<string, { at: number; row: StoredRecord }>();
+      const pending = new Map<string, { key: string; at: number; row: StoredRecord }>();
       for (const row of journal?.since(seq(0), [SleepRequested.name]) ?? []) {
         const data = row.data as SleepRequestedData;
-        if (readSleepKey(data.key) !== undefined && !ended.has(data.key)) pending.set(data.key, { at: data.at, row });
+        if (readSleepKey(data.key) !== undefined && !ended.has(data.key)) {
+          pending.set(data.key, { key: data.key, at: data.at, row });
+        }
       }
-      return [...pending.values()].sort((a, b) => a.at - b.at);
+      return [...pending.values()].sort((a, b) => a.at - b.at || a.key.localeCompare(b.key));
+    };
+    const sleepOf = ({ key, at, row }: { key: string; at: number; row: StoredRecord }): PendingSleep => {
+      const asked = (api.journal?.()?.get(row.root)?.data as { run?: unknown } | undefined)?.run;
+      const run = typeof asked === "string" ? shortRun(asked) : undefined;
+      const label =
+        String(row.id)
+          .replace(/\/emit\/\d+$/, "")
+          .split("/")
+          .at(-1)
+          ?.replace(/~arm$/, "")
+          .replace(/^label:/, "") ?? "";
+      const target =
+        label.length > 0
+          ? label
+          : run === undefined && row.actor.kind === "handler"
+            ? String(row.actor.handler)
+            : undefined;
+      return {
+        key,
+        at,
+        ...(run === undefined ? {} : { run }),
+        ...(target === undefined ? {} : { target }),
+      };
     };
     api.summarize(() => ({ sleeps: pendingSleeps().length }));
     /** A timer as its owner sees it: what it is, when it is next due, the last firing of it. */
-    const entityOf = (entry: Scheduled): TimerEntity => {
+    const entityOf = (entry: Scheduled, detail: "summary" | "full" = "summary"): TimerEntity => {
       const saved = savedBy(api.db).get(entry.id);
       const last = ledger.latestOf(entry.id);
+      const full = detail === "full";
+      const lastFiring = last === undefined ? null : idSchema("firing").parse(last);
       return {
         name: entry.id,
-        description: entry.description,
+        ...(full || !entry.autoDescription ? { description: entry.description } : {}),
         schedule: scheduleOf(entry.def),
-        missed: entry.missed,
+        ...(full || entry.missed !== "once" ? { missed: entry.missed } : {}),
         nextDue: saved === undefined || saved.done ? null : saved.due,
-        lastFiring: last === undefined ? null : idSchema("firing").parse(last),
+        ...(full || lastFiring !== null ? { lastFiring } : {}),
       };
     };
+    const compareTimers = (a: TimerEntity, b: TimerEntity): number => {
+      const aDue = a.nextDue ?? Number.POSITIVE_INFINITY;
+      const bDue = b.nextDue ?? Number.POSITIVE_INFINITY;
+      if (aDue !== bDue) return aDue - bDue;
+      return String(a.name).localeCompare(String(b.name));
+    };
+    const TIMER_CURSOR_KEY = z.tuple([z.number().nullable(), z.string().min(1)]);
+    const SLEEP_CURSOR_KEY = z.tuple([z.number(), z.string().min(1)]);
     // The timers and the sleeps name the runs that asked: they are the owner's to see.
     const onlyOwner = (caller: { kind: string; principal?: { kind: string } }): void => {
       if (caller.kind === "client" && caller.principal?.kind !== "owner") throw new DeniedError("only the owner sees the pending sleeps and timers");
@@ -599,18 +640,97 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: (_input, ctx) => {
+        run: (input, ctx) => {
           onlyOwner(ctx.caller);
+          const section = input.section ?? "all";
+          const detail = input.detail ?? "summary";
+          const pageLimit = input.limit ?? DEFAULT_PAGE_LIMIT;
+          const allTimers = scheduleOfHost()
+            .filter((entry) => input.name === undefined || String(entry.id).startsWith(input.name))
+            .map((entry) => entityOf(entry, detail))
+            .sort(compareTimers);
+          const allSleeps = pendingSleeps().map(sleepOf);
+
+          if (section === "timers") {
+            const filterHash = hashCursorFilter({ section, name: input.name ?? null, detail });
+            const after =
+              input.cursor === undefined
+                ? undefined
+                : decodeCursor(input.cursor, {
+                    action: "timer.list",
+                    filterHash,
+                    keySchema: TIMER_CURSOR_KEY,
+                  }).key;
+            const remaining =
+              after === undefined
+                ? allTimers
+                : allTimers.filter((item) => {
+                    const aDue = item.nextDue ?? Number.POSITIVE_INFINITY;
+                    const cDue = after[0] ?? Number.POSITIVE_INFINITY;
+                    return aDue > cDue || (aDue === cDue && String(item.name).localeCompare(after[1]) > 0);
+                  });
+            const hasMore = remaining.length > pageLimit;
+            const page = remaining.slice(0, pageLimit);
+            const last = page.at(-1);
+            return {
+              timers: page,
+              ...(hasMore && last !== undefined
+                ? {
+                    nextCursor: encodeCursor({
+                      a: "timer.list",
+                      f: filterHash,
+                      k: [last.nextDue, String(last.name)],
+                    }),
+                    hasMore: true as const,
+                  }
+                : {}),
+            };
+          }
+
+          if (section === "sleeps") {
+            const filterHash = hashCursorFilter({ section });
+            const after =
+              input.cursor === undefined
+                ? undefined
+                : decodeCursor(input.cursor, {
+                    action: "timer.list",
+                    filterHash,
+                    keySchema: SLEEP_CURSOR_KEY,
+                  }).key;
+            const remaining =
+              after === undefined
+                ? allSleeps
+                : allSleeps.filter(
+                    (item) => item.at > after[0] || (item.at === after[0] && item.key.localeCompare(after[1]) > 0),
+                  );
+            const hasMore = remaining.length > pageLimit;
+            const page = remaining.slice(0, pageLimit);
+            const last = page.at(-1);
+            return {
+              sleeps: page,
+              ...(hasMore && last !== undefined
+                ? {
+                    nextCursor: encodeCursor({
+                      a: "timer.list",
+                      f: filterHash,
+                      k: [last.at, last.key],
+                    }),
+                    hasMore: true as const,
+                  }
+                : {}),
+            };
+          }
+
+          if (input.cursor !== undefined) {
+            throw new ValidationError('pass section: "timers" or section: "sleeps" when paginating with cursor');
+          }
+          const timersPage = allTimers.slice(0, pageLimit);
+          const sleepsPage = allSleeps.slice(0, pageLimit);
+          const hasMore = allTimers.length > pageLimit || allSleeps.length > pageLimit;
           return {
-            sleeps: pendingSleeps().map(({ at, row }) => {
-              // The run that asked is the data of the record the chain began with; a handler that is no run is named by its invocation.
-              const asked = (api.journal?.()?.get(row.root)?.data as { run?: unknown } | undefined)?.run;
-              const who = typeof asked === "string" ? shortRun(asked) : row.actor.kind === "handler" ? String(row.actor.handler) : row.actor.kind;
-              // The request is written by the sleep's step: its id is the step's operation, `<invocation>/<key>/emit/1`.
-              const label = String(row.id).replace(/\/emit\/\d+$/, "").split("/").at(-1)?.replace(/~arm$/, "").replace(/^label:/, "") ?? "";
-              return `${clockOf(at)}  ${who}  ${label}`;
-            }),
-            timers: scheduleOfHost().map(entityOf),
+            sleeps: sleepsPage,
+            timers: timersPage,
+            ...(hasMore ? { hasMore: true as const } : {}),
           };
         },
       }),
@@ -620,11 +740,11 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: ({ name }, ctx) => {
+        run: ({ name, detail }, ctx) => {
           onlyOwner(ctx.caller);
           const entry = scheduleOfHost().find((one) => one.id === name);
           if (entry === undefined) throw new UnknownId(name, "timer");
-          return entityOf(entry);
+          return entityOf(entry, detail ?? "summary");
         },
       }),
     );
@@ -646,7 +766,7 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
     api.on(SleepRequested, { id: "timer-sleep" }, (data) => {
       askSleep?.(data);
     });
-  }, { version: "1" });
+  }, { version: "1", summary: "Scheduled timers and durable sleep deadlines" });
 }
 
 /** The schedule of a timer, as data. */
@@ -683,13 +803,14 @@ function build(def: TimerDef): Scheduled {
   if (def.every !== undefined) requirePeriod(def.every);
   if (def.at !== undefined) timestamp(def.at);
   if (def.daily !== undefined) parseTimeOfDay(def.daily);
+  const autoDescription = def.description === undefined;
   const description = EntityDescription.safeParse(def.description ?? scheduleText(def));
   if (!description.success) throw new TypeError(`timer "${id}" has a bad description: ${description.error.issues[0]?.message ?? "invalid"}`);
   const missed = def.missed ?? DEFAULT_MISSED;
   if (missed !== "once" && missed !== "skip") {
     throw new Error(`timer "${id}" has an unknown missed rule "${String(missed)}"`);
   }
-  return { id, def, description: description.data, missed, due: timestamp(0), done: false, firing: false, retryAt: 0 };
+  return { id, def, description: description.data, autoDescription, missed, due: timestamp(0), done: false, firing: false, retryAt: 0 };
 }
 
 /** A period is a positive whole number of milliseconds: the moments it makes are timestamps. */

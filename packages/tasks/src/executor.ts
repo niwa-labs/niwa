@@ -83,6 +83,7 @@ const taskInternalEndRef = actionRef("task.internal.end", {
   description: "Records the outcome of an executor task atomically with its task row.",
   input: z.object({ task: TaskId, outcome: TaskOutcomeSchema }),
   output: z.object({}),
+  internal: true,
 });
 
 /** Build the handler-guarded internal action that commits `TaskDone` and updates `tasks`. */

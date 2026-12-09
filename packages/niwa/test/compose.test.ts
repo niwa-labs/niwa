@@ -77,7 +77,7 @@ test("a proc.run of the default composition finds every harness installation's p
     try {
       const work = join(home.path, "work");
       mkdirSync(work);
-      const result = (await host.call(niwa.procRun.name, { cmd: ["/usr/bin/true"], cwd: work, timeout: 10_000 })) as { box: { closed: unknown[]; request: unknown } };
+      const result = (await host.call(niwa.procRun.name, { cmd: ["/usr/bin/true"], cwd: work, timeout: 10_000, includeBox: true })) as { box: { closed: unknown[]; request: unknown } };
       expect(result.box.closed).toContainEqual({ path: realpathSync(codexHome), from: "harness:codex-luna" });
       expect(result.box.request).toEqual({ mode: "allow", items: [{ item: "git", from: "host" }] });
     } finally {

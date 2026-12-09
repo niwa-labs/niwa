@@ -16,7 +16,18 @@
 
 import { z } from "zod";
 
-import { action, providerWrote, recordId, stableJson, Address } from "@niwa-labs/core";
+import {
+  DEFAULT_PAGE_LIMIT,
+  ValidationError,
+  action,
+  decodeCursor,
+  encodeCursor,
+  hashCursorFilter,
+  providerWrote,
+  recordId,
+  stableJson,
+  Address,
+} from "@niwa-labs/core";
 import type { Action, Answer, Caller, OperationId, RecordId, RecordType, Timestamp } from "@niwa-labs/core";
 import { COCKPIT_MODULE, plugin, bindingOf } from "@niwa-labs/plugin";
 import { fileURLToPath } from "node:url";
@@ -24,7 +35,7 @@ import type { CallerBinding, Plugin } from "@niwa-labs/plugin";
 
 import { ACCESS_ASK, PendingAsks, outcomeOf, requestOf } from "./access-ask.ts";
 import { AskInput, AskOpen, AskOutput, OpenOutput, requestAnswer, requestAsk, requestCancel, requestCreate, requestFind, requestGet, requestList, requestOpen, requestResolve } from "./actions.ts";
-import { entityOf, itemOf } from "./entity.ts";
+import { entityOf, itemOf, openItemOf } from "./entity.ts";
 import { holdAnswerCheck, releaseAnswerCheck } from "./question.ts";
 import {
   REQUEST_TYPES,
@@ -50,7 +61,7 @@ import {
 import { REQUESTS_MIGRATIONS, RequestStore, requestsTable } from "./store.ts";
 
 export { ACCESS_ASK } from "./access-ask.ts";
-export { question } from "./question.ts";
+export { holdAnswerCheck, question, releaseAnswerCheck } from "./question.ts";
 export type { DeclaredQuestion } from "./question.ts";
 export {
   Deadline,
@@ -137,7 +148,6 @@ function createOpenRequest(
     store.insertCreated(tx.client, data, { seedRecordId: record.id, cause: record.cause, seq: record.seq });
     return record;
   });
-  if (input.check !== undefined) holdAnswerCheck(id, input.check);
   return { id, seq: created.seq };
 }
 
@@ -326,14 +336,50 @@ export function requestActions(store: RequestStore, bind: CallerBinding, resolve
     },
   });
 
+  const REQUEST_CURSOR_KEY = z.tuple([z.number().int().nonnegative(), z.string().min(1)]);
+
   const open = action(requestOpen, {
     // A read of what waits changes nothing: it may be made again.
     recovery: "repeat",
     effect: "read",
     world: "niwa",
     async run(input) {
-      const requests: z.infer<typeof OpenOutput>["requests"] = [...store.open(input.to)];
-      return { requests };
+      const pageLimit = input.limit ?? DEFAULT_PAGE_LIMIT;
+      const includeInput = input.includeInput === true;
+      const filterHash = hashCursorFilter({
+        to: input.to ?? null,
+        includeInput,
+      });
+      const beforeCursor =
+        input.cursor === undefined
+          ? undefined
+          : decodeCursor(input.cursor, {
+              action: "request.open",
+              filterHash,
+              keySchema: REQUEST_CURSOR_KEY,
+            }).key;
+      const rows = store.openPage({
+        to: input.to,
+        beforeCursor,
+        limit: pageLimit + 1,
+      });
+      const hasMore = rows.length > pageLimit;
+      const page = rows.slice(0, pageLimit);
+      const last = page.at(-1);
+      const requests: z.infer<typeof OpenOutput>["requests"] = page.map(({ created }) => openItemOf(created, includeInput));
+      return {
+        requests,
+        ...(hasMore && last !== undefined
+          ? {
+              nextCursor: encodeCursor({
+                a: "request.open",
+                f: filterHash,
+                k: [last.createdSeq, last.created.id],
+              }),
+              hasMore: true as const,
+            }
+          : {}),
+      };
     },
   });
 
@@ -343,7 +389,50 @@ export function requestActions(store: RequestStore, bind: CallerBinding, resolve
     effect: "read",
     world: "niwa",
     async run(input) {
-      return { items: store.list(input).map(itemOf) };
+      if (input.status !== undefined && input.allStatuses === true) {
+        throw new ValidationError("status and allStatuses cannot be used together");
+      }
+      const effectiveStatus = input.allStatuses === true ? undefined : (input.status ?? "open");
+      const pageLimit = input.limit ?? DEFAULT_PAGE_LIMIT;
+      const filterHash = hashCursorFilter({
+        status: effectiveStatus ?? null,
+        allStatuses: input.allStatuses === true,
+        to: input.to ?? null,
+        from: input.from ?? null,
+        question: input.question ?? null,
+      });
+      const beforeCursor =
+        input.cursor === undefined
+          ? undefined
+          : decodeCursor(input.cursor, {
+              action: "request.list",
+              filterHash,
+              keySchema: REQUEST_CURSOR_KEY,
+            }).key;
+      const rows = store.listPage({
+        status: effectiveStatus,
+        to: input.to,
+        from: input.from,
+        question: input.question,
+        beforeCursor,
+        limit: pageLimit + 1,
+      });
+      const hasMore = rows.length > pageLimit;
+      const page = rows.slice(0, pageLimit);
+      const last = page.at(-1);
+      return {
+        items: page.map(({ state }) => itemOf(state)),
+        ...(hasMore && last !== undefined
+          ? {
+              nextCursor: encodeCursor({
+                a: "request.list",
+                f: filterHash,
+                k: [last.createdSeq, last.state.created.id],
+              }),
+              hasMore: true as const,
+            }
+          : {}),
+      };
     },
   });
 
@@ -352,7 +441,7 @@ export function requestActions(store: RequestStore, bind: CallerBinding, resolve
     effect: "read",
     world: "niwa",
     async run(input) {
-      return entityOf(store.get(input.id));
+      return entityOf(store.get(input.id), input.detail ?? "summary");
     },
   });
 
@@ -632,14 +721,20 @@ export function requests(opts: RequestsOptions = {}): Plugin {
       if (data.answerPolicy === "owner-only" || resolvers.resolversFor(data.question).length === 0) return;
       await ctx.call(written.resolve, { id: data.id });
     });
-  }, { version: "1" });
+  }, { version: "1", summary: "Human and agent questions, forms, and approvals" });
 }
 export {
   AskAnswered,
   AskInput,
   AskOpen,
   AskOutput,
+  CompactQuestionOptionSchema,
+  CompactQuestionSchema,
+  OpenRequest,
+  QuestionKindSchema,
+  RequestListItem,
   answeredBy,
+  compactQuestion,
   REQUEST_ANSWER,
   REQUEST_ASK,
   REQUEST_CANCEL,

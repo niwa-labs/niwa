@@ -47,7 +47,7 @@ test("a run's box writes its cwd and a temp directory in it, reaches nothing, an
   process.env["NIWA_ID"] = "leaked-session";
   process.env["GITLAB_TOKEN"] = "leaked-token";
   try {
-    const result = await host.niwa.call(procRun, { cmd: sh("env"), cwd, timeout: 10_000, env: { MODE: "ci" } });
+    const result = await host.niwa.call(procRun, { cmd: sh("env"), cwd, timeout: 10_000, env: { MODE: "ci" }, includeBox: true });
     const [spec] = sandbox.specs;
     expect(sandbox.specs).toHaveLength(1);
     const temp = spec?.env["TMPDIR"] ?? "";
@@ -60,10 +60,10 @@ test("a run's box writes its cwd and a temp directory in it, reaches nothing, an
     expect(spec?.closed.map(String)).toEqual(
       expect.arrayContaining([join(home, "owner.token"), join(home, "host.key"), join(home, "journal.db"), join(home, "secrets"), join(realpathSync(homedir()), ".ssh")]),
     );
-    expect(result.box.request).toEqual({ mode: "allow", items: [{ item: "toolchains", from: "host" }, { item: "git", from: "host" }] });
-    expect(result.box.paths).toContainEqual({ path: cwd, mode: "write", from: "cwd" });
-    expect(result.box.paths).toContainEqual({ path: temp, mode: "write", from: "temp" });
-    expect(result.box.env.sort()).toEqual(["HOME", "MODE", "NPM_CONFIG_USERCONFIG", "PATH", "TEMP", "TMP", "TMPDIR"]);
+    expect(result.box?.request).toEqual({ mode: "allow", items: [{ item: "toolchains", from: "host" }, { item: "git", from: "host" }] });
+    expect(result.box?.paths).toContainEqual({ path: cwd, mode: "write", from: "cwd" });
+    expect(result.box?.paths).toContainEqual({ path: temp, mode: "write", from: "temp" });
+    expect(result.box?.env.sort()).toEqual(["HOME", "MODE", "NPM_CONFIG_USERCONFIG", "PATH", "TEMP", "TMP", "TMPDIR"]);
     const seen = outputOf(host, result.output);
     expect(seen).toContain("MODE=ci");
     expect(seen).not.toContain("leaked");
@@ -82,11 +82,12 @@ test("the box a run and its record name carries the policy the sandbox applies, 
   }));
   const host = await start({ sandbox });
   const cwd = realpathSync(dirIn(host.home, "work"));
-  const result = await host.niwa.call(procRun, { cmd: sh("true"), cwd, timeout: 10_000 });
-  expect(result.box.policy.write).toContain(join(cwd, ".own"));
-  expect(result.box.policy.devices).toEqual(["/dev/null", "/dev/tty"]);
-  expect(result.box.policy.read).toEqual({ only: [cwd, "/opt/tool"] });
+  const result = await host.niwa.call(procRun, { cmd: sh("true"), cwd, timeout: 10_000, includeBox: true });
+  expect(result.box?.policy.write).toContain(join(cwd, ".own"));
+  expect(result.box?.policy.devices).toEqual(["/dev/null", "/dev/tty"]);
+  expect(result.box?.policy.read).toEqual({ only: [cwd, "/opt/tool"] });
   const finished = (await host.niwa.records.read()).filter((row) => row.type === "proc.finished");
+  expect(finished[0]?.id).toBe(result.record);
   expect((finished[0]?.data as { box?: unknown }).box).toEqual(result.box);
 });
 
@@ -156,9 +157,9 @@ test("a run takes the profiles it asks for, and the places of every other profil
     const recording = recordingSandbox();
     const host = await start({ sandbox: recording, boxes });
     const cwd = realpathSync(dirIn(host.home, "work"));
-    const result = await host.niwa.call(procRun, { cmd: ["/usr/bin/true"], cwd, timeout: 10_000, box: { allow: ["tool"] } });
-    expect(result.box.paths).toContainEqual({ path: join(base, "tool-cache"), mode: "write", from: "profile:tool" });
-    expect(result.box.closed).toContainEqual({ path: join(base, "codex-home"), from: "harness:codex-luna" });
+    const result = await host.niwa.call(procRun, { cmd: ["/usr/bin/true"], cwd, timeout: 10_000, box: { allow: ["tool"] }, includeBox: true });
+    expect(result.box?.paths).toContainEqual({ path: join(base, "tool-cache"), mode: "write", from: "profile:tool" });
+    expect(result.box?.closed).toContainEqual({ path: join(base, "codex-home"), from: "harness:codex-luna" });
     expect(recording.specs[0]?.write.map(String)).toContain(join(base, "tool-cache"));
 
     await host.niwa.call(procRun, { cmd: ["/usr/bin/true"], cwd, timeout: 10_000 });
@@ -288,11 +289,36 @@ test("grantsFor supplies plain read and write grants to the box and converts loo
   extraRead = realpathSync(dirIn(host.home, "meta-read"));
   extraWrite = realpathSync(dirIn(host.home, "meta-write"));
 
-  const result = await host.niwa.call(procRun, { cmd: ["/usr/bin/true"], cwd, timeout: 5_000 });
+  const result = await host.niwa.call(procRun, { cmd: ["/usr/bin/true"], cwd, timeout: 5_000, includeBox: true });
   expect(result.exit).toBe(0);
-  expect(result.box.paths).toContainEqual({ path: extraRead, mode: "read", from: "repository" });
-  expect(result.box.paths).toContainEqual({ path: extraWrite, mode: "write", from: "repository" });
+  expect(result.box?.paths).toContainEqual({ path: extraRead, mode: "read", from: "repository" });
+  expect(result.box?.paths).toContainEqual({ path: extraWrite, mode: "write", from: "repository" });
 
   mode = "fail";
   await expect(host.niwa.call(procRun, { cmd: ["/usr/bin/true"], cwd, timeout: 5_000 })).rejects.toThrow(/unverifiable checkout metadata/);
+});
+
+test("proc.run omits box, truncated:false, and outputCut:false by default while keeping record pointer and tailBytes override", async () => {
+  const host = await start({ sandbox: recordingSandbox() });
+  const cwd = realpathSync(dirIn(host.home, "work"));
+  const compact = await host.niwa.call(procRun, { cmd: sh("echo ok"), cwd, timeout: 10_000 });
+  expect(compact.box).toBeUndefined();
+  expect("box" in compact).toBe(false);
+  expect("truncated" in compact).toBe(false);
+  expect("outputCut" in compact).toBe(false);
+  expect(compact.record).toMatch(/^.+$/);
+  const finished = (await host.niwa.records.read()).find((row) => row.id === compact.record);
+  expect(finished?.type).toBe("proc.finished");
+  expect((finished?.data as { box?: unknown }).box).toBeDefined();
+
+  const long = await host.niwa.call(procRun, {
+    cmd: sh("i=0; while [ $i -lt 200 ]; do echo line-$i; i=$((i+1)); done"),
+    cwd,
+    timeout: 10_000,
+    tailBytes: 256,
+  });
+  expect(long.truncated).toBe(true);
+  expect("outputCut" in long).toBe(false);
+  expect(Buffer.byteLength(long.tail)).toBeLessThanOrEqual(256);
+  expect(long.output.size).toBeGreaterThan(256);
 });

@@ -6,7 +6,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { and, asc, eq, inArray, ne } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, ne } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 import {
@@ -94,6 +94,7 @@ type WorktreeRow = typeof gitWorktreesTable.$inferSelect;
 export interface WorktreeEntry {
   readonly worktree: Worktree;
   readonly at: number;
+  readonly createdSeq: number;
   readonly removed: boolean;
   readonly lastHead?: string;
   readonly lastRemote?: WorktreeRemote;
@@ -121,6 +122,7 @@ function decodeEntry(row: WorktreeRow): WorktreeEntry {
   return {
     worktree,
     at: row.createdAt,
+    createdSeq: row.createdSeq,
     removed: row.status === "removed",
     ...(row.lastHead === null ? {} : { lastHead: row.lastHead }),
     ...(row.lastRemoteJson === null ? {} : { lastRemote: JSON.parse(row.lastRemoteJson) as WorktreeRemote }),
@@ -198,6 +200,18 @@ export class GitStore {
       .from(gitWorktreesTable)
       .where(eq(gitWorktreesTable.status, "active"))
       .orderBy(asc(gitWorktreesTable.createdSeq), asc(gitWorktreesTable.id))
+      .all()
+      .map(decodeEntry);
+  }
+
+  /** List active worktrees newest first for paginated listing. */
+  liveNewestFirst(): WorktreeEntry[] {
+    if (!this.db.open) return [];
+    return this.db.client
+      .select()
+      .from(gitWorktreesTable)
+      .where(eq(gitWorktreesTable.status, "active"))
+      .orderBy(desc(gitWorktreesTable.createdSeq), desc(gitWorktreesTable.id))
       .all()
       .map(decodeEntry);
   }

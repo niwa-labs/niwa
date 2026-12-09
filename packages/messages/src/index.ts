@@ -22,16 +22,39 @@
  * One agent writes to another by address.
  */
 
-import type { z } from "zod";
+import { z } from "zod";
 
-import { NotSent, action, actionName, issueId } from "@niwa-labs/core";
+import {
+  DEFAULT_PAGE_LIMIT,
+  NotSent,
+  ValidationError,
+  action,
+  actionName,
+  decodeCursor,
+  encodeCursor,
+  hashCursorFilter,
+  issueId,
+  sliceFieldUtf8,
+} from "@niwa-labs/core";
 import type { Action, ActionContext, ActionName, Address, Caller, RecordId } from "@niwa-labs/core";
 import { fileURLToPath } from "node:url";
 import { COCKPIT_MODULE, bindingOf, plugin } from "@niwa-labs/plugin";
 import type { CallerBinding, MessagesOptions, Plugin } from "@niwa-labs/plugin";
 import { sessionSend } from "@niwa-labs/sessions/records";
 
-import { messageGetRef, messageListRef, messageReceiveRef, messageSendRef } from "./actions.ts";
+import {
+  messageGetRef,
+  messageListRef,
+  messageReceiveRef,
+  messageSendRef,
+} from "./actions.ts";
+import type {
+  MessageReceipt,
+  MessageReceiveInput,
+  MessageSendInput,
+  MessageView,
+  MessageViewBody,
+} from "./actions.ts";
 import { Message, MessageInput } from "./envelope.ts";
 import type { MessageId } from "./envelope.ts";
 import { MessageDelivered, MessageReceived, MessageReceivedForSession, MessageSent, MessageToSession, birthOf, describeMessage } from "./records.ts";
@@ -63,7 +86,19 @@ export {
   describeMessage,
 } from "./records.ts";
 export { contentText, render } from "./render.ts";
-export { MessageKind, messageGetRef, messageListRef, messageReceiveRef, messageSendRef } from "./actions.ts";
+export {
+  MessageKind,
+  MessageListItem,
+  MessageReceipt,
+  MessageReceiveInput,
+  MessageSendInput,
+  MessageView,
+  MessageViewBody,
+  messageGetRef,
+  messageListRef,
+  messageReceiveRef,
+  messageSendRef,
+} from "./actions.ts";
 export { MESSAGES_MIGRATIONS, MessageStore, messagesTable } from "./store.ts";
 
 /** The name of the action that sends a message. */
@@ -119,6 +154,31 @@ function envelopeOf(input: MessageInput, from: Address, ctx: ActionContext, ids:
   };
 }
 
+function receiptOf(envelope: Message, includeBody: boolean | undefined): MessageReceipt {
+  if (includeBody === true) return envelope;
+  return {
+    id: envelope.id,
+    from: envelope.from,
+    to: envelope.to,
+    ...(envelope.task === undefined ? {} : { task: envelope.task }),
+  };
+}
+
+function compactBody(body: Message["body"], detail: "summary" | "full" | undefined): MessageViewBody {
+  if (detail === "full") return body;
+  if (body.type === "result" && body.data !== undefined && body.text === JSON.stringify(body.data)) {
+    const { text: _omitted, ...rest } = body;
+    return rest;
+  }
+  if (body.type === "failure" && body.reason !== undefined && body.text === body.reason) {
+    const { text: _omitted, ...rest } = body;
+    return rest;
+  }
+  return body;
+}
+
+const MESSAGE_LIST_CURSOR_KEY = z.tuple([z.number().int().nonnegative(), z.string().min(1)]);
+
 /**
  * The action that sends a message: the system sends it out.
  *
@@ -131,14 +191,14 @@ export function messageSend(
   opts?: MessagesOptions,
   ids: MessageIdIssuer = defaultIssuer,
   store?: MessageStore,
-): Action<MessageInput, Message, z.input<typeof MessageInput>> {
+): Action<MessageSendInput, MessageReceipt, z.input<typeof MessageSendInput>> {
   const bind = bindingOf(opts);
   return action(messageSendRef, {
     // The write is idempotent by the id of the message, so the call may be made again.
     recovery: "repeat",
     effect: "record",
     world: "niwa",
-    async run(input, ctx): Promise<Message> {
+    async run(input, ctx): Promise<MessageReceipt> {
       const from = senderOf(ctx.caller, input.from, bind);
       const envelope = envelopeOf(input, from, ctx, ids);
       if (store !== undefined) {
@@ -149,7 +209,7 @@ export function messageSend(
       } else {
         await ctx.emit(MessageSent, envelope);
       }
-      return envelope;
+      return receiptOf(envelope, input.includeBody);
     },
   });
 }
@@ -165,13 +225,13 @@ export function messageReceive(
   opts?: MessagesOptions,
   ids: MessageIdIssuer = defaultIssuer,
   store?: MessageStore,
-): Action<MessageInput, Message, z.input<typeof MessageInput>> {
+): Action<MessageReceiveInput, MessageReceipt, z.input<typeof MessageReceiveInput>> {
   const bind = bindingOf(opts);
   return action(messageReceiveRef, {
     recovery: "repeat",
     effect: "record",
     world: "niwa",
-    async run(input, ctx): Promise<Message> {
+    async run(input, ctx): Promise<MessageReceipt> {
       const from = senderOf(ctx.caller, input.from, bind);
       const envelope = envelopeOf(input, from, ctx, ids);
       if (store !== undefined) {
@@ -182,7 +242,7 @@ export function messageReceive(
       } else {
         await ctx.emit(MessageReceived, envelope);
       }
-      return envelope;
+      return receiptOf(envelope, input.includeBody);
     },
   });
 }
@@ -213,16 +273,63 @@ export function messages(opts?: MessagesOptions): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: async (input) => ({
-          items: store.list({ task: input.task }).map((message) => ({
-            id: message.id,
-            description: describeMessage(message),
-            from: message.from,
-            to: message.to,
-            kind: message.body.type,
-            ...(message.task === undefined ? {} : { task: message.task }),
-          })),
-        }),
+        run: async (input) => {
+          if (input.afterSeq !== undefined && input.cursor !== undefined) {
+            throw new ValidationError("afterSeq and cursor cannot be used together");
+          }
+          const pageLimit = input.limit ?? DEFAULT_PAGE_LIMIT;
+          const filterHash = hashCursorFilter({
+            task: input.task ?? null,
+            to: input.to ?? null,
+            from: input.from ?? null,
+            kind: input.kind ?? null,
+          });
+          const beforeCursor =
+            input.cursor === undefined
+              ? undefined
+              : decodeCursor(input.cursor, {
+                  action: "message.list",
+                  filterHash,
+                  keySchema: MESSAGE_LIST_CURSOR_KEY,
+                }).key;
+
+          const forward = input.afterSeq !== undefined;
+          const rows = store.listEntries({
+            task: input.task,
+            to: input.to,
+            from: input.from,
+            kind: input.kind,
+            afterSeq: input.afterSeq,
+            beforeCursor,
+            order: forward ? "asc" : "desc",
+            limit: pageLimit + 1,
+          });
+          const hasMore = rows.length > pageLimit;
+          const page = rows.slice(0, pageLimit);
+          const last = page.at(-1);
+          return {
+            items: page.map(({ message }) => ({
+              id: message.id,
+              description: describeMessage(message),
+              from: message.from,
+              to: message.to,
+              kind: message.body.type,
+              ...(message.task === undefined ? {} : { task: message.task }),
+            })),
+            ...(hasMore && last !== undefined
+              ? forward
+                ? { next: last.seq, hasMore: true as const }
+                : {
+                    nextCursor: encodeCursor({
+                      a: "message.list",
+                      f: filterHash,
+                      k: [last.seq, last.message.id],
+                    }),
+                    hasMore: true as const,
+                  }
+              : {}),
+          };
+        },
       }),
     );
     api.action(
@@ -230,7 +337,59 @@ export function messages(opts?: MessagesOptions): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: async (input) => store.get(input.id),
+        run: async (input): Promise<MessageView> => {
+          if (input.field === undefined && (input.offsetBytes !== undefined || input.maxBytes !== undefined)) {
+            throw new ValidationError('offsetBytes and maxBytes require field ("text" or "data")');
+          }
+          const message = store.get(input.id);
+          if (input.field === "text") {
+            const chunk = sliceFieldUtf8({
+              field: "text",
+              content: message.body.text,
+              offsetBytes: input.offsetBytes,
+              maxBytes: input.maxBytes,
+            });
+            const { text: _omitted, ...bodyRest } = message.body;
+            return {
+              id: message.id,
+              from: message.from,
+              to: message.to,
+              ...(message.task === undefined ? {} : { task: message.task }),
+              ...(message.replyTo === undefined ? {} : { replyTo: message.replyTo }),
+              body: bodyRest as MessageViewBody,
+              chunk,
+            };
+          }
+          if (input.field === "data") {
+            if (message.body.data === undefined) {
+              throw new ValidationError(`message "${message.id}" has no data field`);
+            }
+            const chunk = sliceFieldUtf8({
+              field: "data",
+              content: JSON.stringify(message.body.data),
+              offsetBytes: input.offsetBytes,
+              maxBytes: input.maxBytes,
+            });
+            const { data: _omitted, ...bodyRest } = message.body;
+            return {
+              id: message.id,
+              from: message.from,
+              to: message.to,
+              ...(message.task === undefined ? {} : { task: message.task }),
+              ...(message.replyTo === undefined ? {} : { replyTo: message.replyTo }),
+              body: compactBody(bodyRest as Message["body"], input.detail),
+              chunk,
+            };
+          }
+          return {
+            id: message.id,
+            from: message.from,
+            to: message.to,
+            ...(message.task === undefined ? {} : { task: message.task }),
+            ...(message.replyTo === undefined ? {} : { replyTo: message.replyTo }),
+            body: compactBody(message.body, input.detail),
+          };
+        },
       }),
     );
 
@@ -248,5 +407,5 @@ export function messages(opts?: MessagesOptions): Plugin {
         await ctx.emit(MessageDelivered, { message, receipt: sent.receipt });
       });
     }
-  }, { version: "1" });
+  }, { version: "1", summary: "Agent and task messages, inbox, and envelopes" });
 }

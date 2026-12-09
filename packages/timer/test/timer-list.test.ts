@@ -10,8 +10,8 @@ import { IdIndex, actionName, issueId, recordId, seq, timestamp } from "@niwa-la
 import type { IssuedId } from "@niwa-labs/core";
 import { createNiwa, tempHome, testClock } from "@niwa-labs/testing";
 
-import { firingId, timer, timerId, timers } from "../src/index.ts";
-import type { TimerEntity } from "../src/index.ts";
+import { SleepRequested, firingId, timer, timerId, timers } from "../src/index.ts";
+import type { PendingSleep, TimerEntity } from "../src/index.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -46,26 +46,85 @@ test("a firing has the common id, the hash of its timer and its due, and timer.l
     }
     expect(new Set(firings.map((row) => row.id)).size).toBe(3);
 
-    const { sleeps, timers: listed } = (await niwa.call(LIST, {})) as { sleeps: string[]; timers: TimerEntity[] };
+    const { sleeps, timers: listed } = (await niwa.call(LIST, {})) as { sleeps: PendingSleep[]; timers: TimerEntity[] };
     expect(sleeps).toEqual([]);
     expect(listed.map((one) => String(one.name))).toEqual(["morning", "every:864000000", "once-later"]);
 
     const morning = listed[0];
     const lastMorning = firings.filter((row) => (row.data as { timer: string }).timer === "morning").at(-1)?.id;
-    expect(morning).toMatchObject({
-      name: "morning",
-      description: "the morning round",
+    expect(morning).toEqual({
+      name: timerId("morning"),
+      description: "the morning round" as TimerEntity["description"],
       schedule: { kind: "daily", time: "03:17" },
-      missed: "once",
       nextDue: new Date(2024, 0, 4, 3, 17, 0, 0).getTime(),
-      lastFiring: lastMorning,
+      lastFiring: lastMorning as TimerEntity["lastFiring"],
     });
-    // A timer without a description is described by its schedule; one that has not fired has no last firing.
-    expect(listed[1]).toMatchObject({ description: "every 864000000ms", schedule: { kind: "every", ms: 10 * DAY_MS }, lastFiring: null });
-    expect(listed[2]).toMatchObject({ schedule: { kind: "at", at: start + 100 * DAY_MS }, missed: "skip", nextDue: start + 100 * DAY_MS, lastFiring: null });
+    expect("missed" in morning!).toBe(false);
 
+    // A timer without an author description omits auto-description and null lastFiring in summary mode.
+    expect(listed[1]).toEqual({
+      name: timerId("every:864000000"),
+      schedule: { kind: "every", ms: 10 * DAY_MS },
+      nextDue: start + 10 * DAY_MS,
+    });
+    expect(listed[2]).toEqual({
+      name: timerId("once-later"),
+      schedule: { kind: "at", at: start + 100 * DAY_MS },
+      missed: "skip",
+      nextDue: start + 100 * DAY_MS,
+    });
+
+    // detail: "full" restores missed: "once", auto-description, and explicit lastFiring: null
     expect(await niwa.call(GET, { name: "morning" })).toEqual(morning);
+    expect(await niwa.call(GET, { name: "every:864000000", detail: "full" })).toMatchObject({
+      description: "every 864000000ms",
+      missed: "once",
+      lastFiring: null,
+    });
     await expect(niwa.call(GET, { name: "nobody" })).rejects.toThrow('no timer "nobody"');
+
+    // Pagination via section="timers" + name prefix filter
+    const p1 = (await niwa.call(LIST, { section: "timers", limit: 2 })) as {
+      timers?: TimerEntity[];
+      sleeps?: PendingSleep[];
+      nextCursor?: string;
+      hasMore?: true;
+    };
+    expect(p1.sleeps).toBeUndefined();
+    expect(p1.timers?.map((t) => String(t.name))).toEqual(["morning", "every:864000000"]);
+    expect(p1.hasMore).toBe(true);
+    const p2 = (await niwa.call(LIST, { section: "timers", limit: 2, cursor: p1.nextCursor })) as {
+      timers?: TimerEntity[];
+      nextCursor?: string;
+      hasMore?: true;
+    };
+    expect(p2.timers?.map((t) => String(t.name))).toEqual(["once-later"]);
+    expect(p2.hasMore).toBeUndefined();
+
+    // Structured sleeps via section="sleeps"
+    await niwa.call(actionName("timer.sleep.request"), { key: "k-1", at: start + 50 * DAY_MS });
+    await niwa.call(actionName("timer.sleep.request"), { key: "k-2", at: start + 60 * DAY_MS });
+    const s1 = (await niwa.call(LIST, { section: "sleeps", limit: 1 })) as {
+      sleeps?: PendingSleep[];
+      timers?: TimerEntity[];
+      nextCursor?: string;
+      hasMore?: true;
+    };
+    expect(s1.timers).toBeUndefined();
+    expect(s1.sleeps).toHaveLength(1);
+    expect(s1.sleeps?.[0]).toMatchObject({ key: "k-1", at: start + 50 * DAY_MS });
+    expect(s1.hasMore).toBe(true);
+    const s2 = (await niwa.call(LIST, { section: "sleeps", limit: 1, cursor: s1.nextCursor })) as {
+      sleeps?: PendingSleep[];
+      hasMore?: true;
+    };
+    expect(s2.sleeps?.[0]).toMatchObject({ key: "k-2", at: start + 60 * DAY_MS });
+    expect(s2.hasMore).toBeUndefined();
+
+    // Plugin summary and internal action flag
+    expect(timers([]).summary).toBe("Scheduled timers and durable sleep deadlines");
+    const described = await niwa.describe();
+    expect(described.actions.find((a) => a.name === "timer.sleep.request")?.internal).toBe(true);
   } finally {
     await niwa.close();
     await home.cleanup();

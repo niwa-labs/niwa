@@ -3,7 +3,9 @@
 import { expect, test } from "bun:test";
 
 import { secret } from "@niwa-labs/core";
+import { createNiwa, tempHome } from "@niwa-labs/testing";
 
+import { boxRules, proc } from "../src/index.ts";
 import { procExec, procRun } from "../src/records.ts";
 import { procHost } from "./support.ts";
 
@@ -24,7 +26,28 @@ test("a call needs an absolute directory, a program and a timeout inside the lim
   expect(procRun.input.safeParse({ ...base, cmd: [""] }).success).toBe(false);
   expect(procRun.input.safeParse({ ...base, timeout: 0 }).success).toBe(false);
   expect(procRun.input.safeParse({ ...base, timeout: 3_600_001 }).success).toBe(false);
+  expect(procRun.input.safeParse({ ...base, tailBytes: 255 }).success).toBe(false);
+  expect(procRun.input.safeParse({ ...base, tailBytes: 32_769 }).success).toBe(false);
+  expect(procRun.input.safeParse({ ...base, tailBytes: 2048, includeBox: true }).success).toBe(true);
   expect(procExec.input.safeParse({ ...base, extra: 1 }).success).toBe(false);
+});
+
+test("box rule actions are marked internal and plugin summaries match contract", async () => {
+  expect(proc().summary).toBe("Run local commands with or without sandbox");
+  expect(boxRules().summary).toBeUndefined();
+  const home = await tempHome();
+  const niwa = createNiwa({ home: home.path });
+  niwa.use(boxRules());
+  await niwa.serve();
+  try {
+    const described = await niwa.describe();
+    const boxActions = described.actions.filter((one) => one.name.startsWith("box."));
+    expect(boxActions.map((one) => one.name).sort()).toEqual(["box.net", "box.read", "box.use", "box.write"]);
+    for (const one of boxActions) expect(one.internal).toBe(true);
+  } finally {
+    await niwa.close();
+    await home.cleanup();
+  }
 });
 
 test("a secret reference names a variable-like secret", () => {

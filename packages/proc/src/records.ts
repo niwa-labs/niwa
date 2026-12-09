@@ -34,7 +34,16 @@ export function fileTarget(path: string): string {
 /** The most a command may be given to finish, in milliseconds: an hour. */
 export const MAX_TIMEOUT_MS = 3_600_000;
 
-/** The most bytes of output a result may carry as its tail. */
+/** The minimum per-call tail size a caller may ask for, in bytes. */
+export const MIN_TAIL_BYTES = 256;
+
+/** The default bytes of output a result carries as its tail (2 KiB). */
+export const DEFAULT_TAIL_BYTES = 2048;
+
+/** The maximum per-call tail size a caller may ask for, in bytes (32 KiB). */
+export const MAX_CALL_TAIL_BYTES = 32 * 1024;
+
+/** The most bytes of output a host option may configure as its tail (64 KiB). */
 export const MAX_TAIL_BYTES = 64 * 1024;
 
 /** The longest working directory or program a call may name: what a path may be, so the record that names them stays small. */
@@ -57,6 +66,8 @@ const Cwd = z
 
 const Timeout = z.number().int().min(1).max(MAX_TIMEOUT_MS);
 
+const TailBytes = z.number().int().min(MIN_TAIL_BYTES).max(MAX_CALL_TAIL_BYTES);
+
 /**
  * How a command ended: it exited on its own, it was stopped for running out of time, or it was
  * stopped because the call was cancelled.
@@ -65,8 +76,8 @@ export const ProcOutcome = z.enum(["exited", "timed-out", "cancelled"]);
 export type ProcOutcome = z.infer<typeof ProcOutcome>;
 
 /**
- * What a command did. A command that exits with a failure is a result, not a failed action: the
- * caller reads `exit`.
+ * What a command did, as returned by `proc.run` and `proc.exec`. A command that exits with a
+ * failure is a result, not a failed action: the caller reads `exit`.
  */
 export const ProcResult = z.strictObject({
   outcome: ProcOutcome,
@@ -75,58 +86,57 @@ export const ProcResult = z.strictObject({
   durationMs: z.number().int().nonnegative(),
   /** The end of the output, bounded. The rest is in `output`. */
   tail: z.string(),
-  /** The output was longer than what is kept: the artifact holds its start and `tail` its end. */
-  truncated: z.boolean(),
-  /**
-   * Reading the output was given up while something the command started, outside its process group,
-   * still held the pipes open: what it wrote after that is in neither `output` nor `tail`.
-   */
-  outputCut: z.boolean(),
+  /** Present and true when `tail` is shorter than the full output. */
+  truncated: z.literal(true).optional(),
+  /** Present and true when the stored output artifact was cut off by the capture limit or an unclosed pipe. */
+  outputCut: z.literal(true).optional(),
   /** The output, stdout and stderr in the order they came, as an artifact of the host. */
   output: ArtifactRefSchema,
+  /** Journal record id of the full `proc.finished` record (including sandbox manifest for `proc.run`). */
+  record: z.string().min(1),
 });
 export type ProcResult = z.infer<typeof ProcResult>;
 
+/** Canonical `proc.finished` record payload stored in the journal. */
+const ProcRecordResult = z.strictObject({
+  outcome: ProcOutcome,
+  exit: z.number().int().nullable(),
+  durationMs: z.number().int().nonnegative(),
+  tail: z.string(),
+  truncated: z.boolean(),
+  outputCut: z.boolean(),
+  output: ArtifactRefSchema,
+});
+
 export const procRun = actionRef("proc.run", {
   description:
-    "Run a command in a box: it writes `cwd` and a temp directory inside it, it has no network and no credentials. " +
-    "`cmd` is the program and its arguments, run as they are (a shell is [\"sh\", \"-c\", \"…\"]). " +
-    "`timeout` is in milliseconds; a command that runs longer is stopped, with everything it started, as is one whose call is cancelled. " +
-    "`env` is the whole environment besides PATH, HOME (the user's own) and a TMPDIR (also TMP and TEMP) inside `cwd` that exists for the run and is removed after it. " +
-    "`box` adds to the host's default (`allow`, by default the toolchains: the PATH, Homebrew and the catalog's programs, readable) or replaces it (`only`): a profile by its name (`bun`, `git`, `npm`, `node`, `cargo`, `uv` and the host's), `\"toolchains\"`, or a path (`{ read }`, `{ write }`). " +
-    "The places of every profile the run does not take, the user's keys and niwa's own secrets are closed to it. Going beyond the default needs the caller's `box.use@<profile>`, `box.read@<path>` or `box.write@<path>` rule. " +
-    "A command that needs credentials or the network is for proc.exec. " +
-    "The result has the exit code, the end of the output (`tail`) and the output as an artifact, which keeps its first 16 MiB: with `truncated` the artifact holds the start and `tail` the end. " +
-    "A non-zero exit is a result, not an error. A command is stopped with its process group: one that left the group is not reached. " +
-    "A grant names the real path of `cwd` (`proc.run@/work/repo`); a space or another character a rule cannot hold is written as % and its hex code (`My%20Project`). " +
-    "Class: write, local.",
+    "Run a command in a local sandbox with writable cwd and no network or credentials. Omits box manifest by default (pass includeBox); use proc.exec when network or secrets are needed.",
   input: z.strictObject({
-    cmd: Cmd,
-    cwd: Cwd,
-    timeout: Timeout,
-    env: z.record(EnvName, z.string()).optional(),
-    box: BoxAccessSchema.optional(),
+    cmd: Cmd.describe("Program and arguments argv array (no implicit shell)"),
+    cwd: Cwd.describe("Working directory (writable, with isolated per-run TMPDIR)"),
+    timeout: Timeout.describe("Timeout in ms before killing process group (1-3600000)"),
+    env: z.record(EnvName, z.string()).optional().describe("Extra environment variables (besides PATH, HOME, TMPDIR)"),
+    box: BoxAccessSchema.optional().describe("Sandbox profile/path rules ({ allow } or { only })"),
+    tailBytes: TailBytes.optional().describe("Max output tail bytes returned (default 2048, max 32768)"),
+    includeBox: z.boolean().optional().describe("Include full resolved sandbox manifest in response"),
   }),
-  output: ProcResult.extend({ box: BoxManifestSchema }),
+  output: ProcResult.extend({ box: BoxManifestSchema.optional() }),
 });
 
 export const procExec = actionRef("proc.exec", {
   description:
-    "Run a command with no box: nothing limits what it writes or reaches. Irreversible and external, so a grant names it. " +
-    "`cmd` is the program and its arguments, run as they are; put no secret in it. " +
-    "`timeout` is in milliseconds; a command that runs longer is stopped, with everything it started. " +
-    "`env` values are text or a secret reference, `secret(\"name\")`; `secrets` lists secrets given to the command as variables of their own names. " +
-    "The values are resolved where the command starts and are never written down; known secret values are removed from the output. " +
-    "`net` says the command is meant to reach the network: it is for the owner who is asked, nothing enforces it. " +
-    "The result has the exit code, the end of the output (`tail`) and the output as an artifact, which keeps its first 16 MiB: with `truncated` the artifact holds the start and `tail` the end. " +
-    "A grant names the real path of `cwd` as `proc.exec@/work/repo`, with a space or another character a rule cannot hold written as % and its hex code. Class: irreversible, external.",
+    "Run an unsandboxed command with full filesystem/network access and host-resolved secret env vars (irreversible; redacts known secrets from output).",
   input: z.strictObject({
-    cmd: Cmd,
-    cwd: Cwd,
-    timeout: Timeout,
-    env: z.record(EnvName, z.union([z.string(), SecretRef])).optional(),
-    net: z.boolean().optional(),
-    secrets: z.array(SecretName).optional(),
+    cmd: Cmd.describe("Program and arguments argv array (never inline secrets here)"),
+    cwd: Cwd.describe("Working directory path (grant target proc.exec@<cwd>)"),
+    timeout: Timeout.describe("Timeout in ms before killing process group (1-3600000)"),
+    env: z
+      .record(EnvName, z.union([z.string(), SecretRef]))
+      .optional()
+      .describe("Environment map (values may be strings or secret(\"name\") refs)"),
+    net: z.boolean().optional().describe("Declare network intent for owner approval prompts"),
+    secrets: z.array(SecretName).optional().describe("Secret names injected as same-named env vars"),
+    tailBytes: TailBytes.optional().describe("Max output tail bytes returned (default 2048, max 32768)"),
   }),
   output: ProcResult,
 });
@@ -140,6 +150,7 @@ export const boxUse = actionRef("box.use", {
     "Calling it answers that the caller holds the rule for `profile`; a call the grant does not cover is refused. Class: read, local.",
   input: z.strictObject({ profile: z.string().regex(/^[a-z0-9][a-z0-9._-]*$/, "a profile name") }),
   output: Held,
+  internal: true,
 });
 
 export const boxRead = actionRef("box.read", {
@@ -148,6 +159,7 @@ export const boxRead = actionRef("box.read", {
     "Calling it answers that the caller holds the rule for `path` (absolute, its real path is taken); a call the grant does not cover is refused. Class: read, local.",
   input: z.strictObject({ path: Cwd }),
   output: Held,
+  internal: true,
 });
 
 export const boxWrite = actionRef("box.write", {
@@ -156,6 +168,7 @@ export const boxWrite = actionRef("box.write", {
     "Calling it answers that the caller holds the rule for `path` (absolute, its real path is taken); a call the grant does not cover is refused. Class: read, local.",
   input: z.strictObject({ path: Cwd }),
   output: Held,
+  internal: true,
 });
 
 export const boxNet = actionRef("box.net", {
@@ -164,12 +177,13 @@ export const boxNet = actionRef("box.net", {
     "Calling it answers that the caller holds the rule for `host`; a call the grant does not cover is refused. Class: read, local.",
   input: z.strictObject({ host: z.string().regex(/^[^\s*@:{}/%]+$/, "a host") }),
   output: Held,
+  internal: true,
 });
 
 /** A command ended. Written by both actions, once the output is stored. */
 export const ProcFinished = record(
   "proc.finished",
-  ProcResult.extend({
+  ProcRecordResult.extend({
     action: z.enum(["proc.run", "proc.exec"]),
     cwd: z.string(),
     /** The program, without its arguments: they may say more than a journal should keep. */

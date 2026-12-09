@@ -78,7 +78,7 @@ async function served(
   const owner = await connectAsOwner(home.path);
   const subject = await connect({ home: home.path, token: secret });
   clients.push(owner, subject);
-  const open = async () => AskedList.parse(await owner.call(REQUEST_OPEN, {})).requests;
+  const open = async () => AskedList.parse(await owner.call(REQUEST_OPEN, { includeInput: true })).requests;
   const served: Served = {
     host,
     home: home.path,
@@ -278,7 +278,7 @@ test("stale open access.ask requests from a prior process are cancelled on host 
   await restarted.serve();
   const owner = await connectAsOwner(home.path);
   try {
-    const open = AskedList.parse(await owner.call(REQUEST_OPEN, {})).requests;
+    const open = AskedList.parse(await owner.call(REQUEST_OPEN, { includeInput: true })).requests;
     expect(open.map((req) => req.id)).toEqual([other.id]);
     expect(await owner.call(REQUEST_GET, { id: askId })).toMatchObject({ id: askId, status: "cancelled" });
   } finally {

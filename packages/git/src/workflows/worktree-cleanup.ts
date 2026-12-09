@@ -27,7 +27,17 @@ export default workflow(
   },
   async (_trigger, niwa) => {
     const { days } = await niwa.git.cleanup.config({}, { key: "config" });
-    const { items } = (await niwa.git.worktree.list({}, { key: "list" })) as { items: Listed[] };
+    const items: Listed[] = [];
+    let cursor: string | undefined;
+    for (let page = 0; ; page += 1) {
+      const response = (await niwa.git.worktree.list(
+        cursor === undefined ? { limit: 100 } : { limit: 100, cursor },
+        { key: page === 0 ? "list" : `list-${String(page)}` },
+      )) as { items: Listed[]; nextCursor?: string };
+      items.push(...response.items);
+      if (response.nextCursor === undefined) break;
+      cursor = response.nextCursor;
+    }
     const old = items.filter(
       (item) =>
         item.state === "ok" &&

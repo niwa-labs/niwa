@@ -72,6 +72,7 @@ export interface Captured {
   readonly output: ArtifactRef;
   readonly tail: string;
   readonly truncated: boolean;
+  readonly tailTruncated: boolean;
 }
 
 /** The most bytes a stream's held-back end may keep the other stream waiting for. */
@@ -125,6 +126,7 @@ export class OutputCapture {
   readonly #carry: Record<Stream, number> = { out: 0, err: 0 };
   #size = 0;
   #truncated = false;
+  #tailTruncated = false;
   #tail: Buffer = Buffer.alloc(0);
 
   constructor(options: CaptureOptions) {
@@ -159,7 +161,12 @@ export class OutputCapture {
   finish(): Captured {
     this.#release(true);
     this.#keep(this.#merged.end());
-    return { output: this.#writer.finish(), tail: new TextDecoder().decode(this.#tail), truncated: this.#truncated };
+    return {
+      output: this.#writer.finish(),
+      tail: new TextDecoder().decode(this.#tail),
+      truncated: this.#truncated,
+      tailTruncated: this.#tailTruncated,
+    };
   }
 
   /** Throws away what was captured: the command never got to its end. */
@@ -220,6 +227,9 @@ export class OutputCapture {
       this.#size += stored.length;
     }
     this.#tail = Buffer.concat([this.#tail, bytes]);
-    if (this.#tail.length > tailBytes) this.#tail = this.#tail.subarray(this.#tail.length - tailBytes);
+    if (this.#tail.length > tailBytes) {
+      this.#tailTruncated = true;
+      this.#tail = this.#tail.subarray(this.#tail.length - tailBytes);
+    }
   }
 }

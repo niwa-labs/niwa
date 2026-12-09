@@ -25,7 +25,16 @@
 
 import { z } from "zod";
 
-import { ARTIFACT_THRESHOLD, action } from "@niwa-labs/core";
+import {
+  ARTIFACT_THRESHOLD,
+  DEFAULT_PAGE_LIMIT,
+  ValidationError,
+  action,
+  decodeCursor,
+  encodeCursor,
+  hashCursorFilter,
+  sliceFieldUtf8,
+} from "@niwa-labs/core";
 import type { Action, ActionContext, Address, ArtifactStore, Caller } from "@niwa-labs/core";
 import { bindingOf, COCKPIT_MODULE, plugin } from "@niwa-labs/plugin";
 import { fileURLToPath } from "node:url";
@@ -42,6 +51,9 @@ import {
   FinishInput,
   OutcomeOutput,
   ReportInput,
+  TaskEndOutput,
+  TaskListItem,
+  TaskResultOutput,
   taskAssigned,
   taskCreate,
   taskFail,
@@ -61,10 +73,10 @@ export interface TaskActions {
   readonly report: Action<z.infer<typeof ReportInput>, { task: TaskId }, z.input<typeof ReportInput>>;
   readonly finish: Action<
     z.infer<typeof FinishInput>,
-    z.infer<typeof OutcomeOutput>,
+    z.infer<typeof TaskEndOutput>,
     z.input<typeof FinishInput>
   >;
-  readonly fail: Action<z.infer<typeof FailInput>, z.infer<typeof OutcomeOutput>, z.input<typeof FailInput>>;
+  readonly fail: Action<z.infer<typeof FailInput>, z.infer<typeof TaskEndOutput>, z.input<typeof FailInput>>;
 }
 
 /** What the plugin is given. */
@@ -172,7 +184,7 @@ export function tasks(opts: TasksOptions = {}): Plugin {
         waiters.wake(data.task);
       },
     );
-  }, { version: "1" });
+  }, { version: "1", summary: "Tracked tasks, progress reports, and typed outcomes" });
 }
 
 /** The callers that wait for the end of a task in this process, by task. */
@@ -281,13 +293,19 @@ export function taskActions(store: TaskStore, bind: CallerBinding): TaskActions 
     ctx: ActionContext,
     task: TaskId,
     outcome: TaskOutcome,
-  ): Promise<z.infer<typeof OutcomeOutput>> => {
+    includeResult?: boolean,
+  ): Promise<z.infer<typeof TaskEndOutput>> => {
     decide(store.state(task), { kind: "finish", task, by: speaksAs(ctx.caller), outcome });
     ctx.db.transaction((tx) => {
       tx.emit(TaskDone, { task, outcome });
       store.markDone(tx.client, task, outcome);
     });
-    return { task, outcome };
+    const status = outcome.status === "failure" ? ("failed" as const) : ("done" as const);
+    return {
+      task,
+      status,
+      ...(includeResult === true ? { outcome } : {}),
+    };
   };
 
   const finish = action(taskFinish, {
@@ -295,7 +313,7 @@ export function taskActions(store: TaskStore, bind: CallerBinding): TaskActions 
     recovery: "do-not-repeat",
     effect: "record",
     world: "niwa",
-    run: (input, ctx) => end(ctx, input.task, { status: "result", result: input.result }),
+    run: (input, ctx) => end(ctx, input.task, { status: "result", result: input.result }, input.includeResult),
   });
 
   const fail = action(taskFail, {
@@ -303,16 +321,37 @@ export function taskActions(store: TaskStore, bind: CallerBinding): TaskActions 
     recovery: "do-not-repeat",
     effect: "record",
     world: "niwa",
-    run: (input, ctx) => end(ctx, input.task, { status: "failure", reason: input.reason }),
+    run: (input, ctx) => end(ctx, input.task, { status: "failure", reason: input.reason }, input.includeResult),
   });
 
   return { create, report, finish, fail };
 }
 
 /** What a task is, as `task.get` shows it. */
-function entityOf(state: TaskState): TaskEntity {
-  return { ...state.contract, status: state.status, ...(state.status === "done" ? { outcome: state.outcome } : {}) };
+function entityOf(
+  state: TaskState,
+  opts: { readonly detail?: "summary" | "full"; readonly includeSchema?: boolean } = {},
+): TaskEntity {
+  const full = opts.detail === "full";
+  const { contract } = state;
+  const includeText = full || contract.text !== contract.description;
+  const includeReportTo = full || !sameAddress(contract.reportTo, contract.askedBy);
+  const includeSchema = state.status === "open" || opts.includeSchema === true || full;
+  return {
+    id: contract.id,
+    kind: contract.kind,
+    description: contract.description,
+    ...(includeText ? { text: contract.text } : {}),
+    askedBy: contract.askedBy,
+    responsible: contract.responsible,
+    ...(includeReportTo ? { reportTo: contract.reportTo } : {}),
+    ...(includeSchema && contract.result !== undefined ? { result: contract.result } : {}),
+    status: state.status,
+    ...(state.status === "done" ? { outcome: state.outcome } : {}),
+  };
 }
+
+const TASK_CURSOR_KEY = z.tuple([z.number().int().nonnegative(), z.string().min(1)]);
 
 /** The actions that read tasks: the list, one task, and the open tasks of the caller. */
 function taskReads(store: TaskStore, bind: CallerBinding) {
@@ -320,16 +359,60 @@ function taskReads(store: TaskStore, bind: CallerBinding) {
     recovery: "repeat",
     effect: "read",
     world: "niwa",
-    run: async (input) => ({
-      items: store.list(input.status).map((state) => ({
-        id: state.contract.id,
-        description: state.contract.description,
-        status: state.status,
-        kind: state.contract.kind,
-        responsible: state.contract.responsible,
-        askedBy: state.contract.askedBy,
-      })),
-    }),
+    run: async (input) => {
+      if (input.status !== undefined && input.allStatuses === true) {
+        throw new ValidationError("status and allStatuses cannot be used together");
+      }
+      const effectiveStatus = input.allStatuses === true ? undefined : (input.status ?? "open");
+      const pageLimit = input.limit ?? DEFAULT_PAGE_LIMIT;
+      const filterHash = hashCursorFilter({
+        status: effectiveStatus ?? null,
+        allStatuses: input.allStatuses === true,
+        responsible: input.responsible ?? null,
+        askedBy: input.askedBy ?? null,
+        kind: input.kind ?? null,
+      });
+      const beforeCursor =
+        input.cursor === undefined
+          ? undefined
+          : decodeCursor(input.cursor, {
+              action: "task.list",
+              filterHash,
+              keySchema: TASK_CURSOR_KEY,
+            }).key;
+
+      const rows = store.listPage({
+        status: effectiveStatus,
+        responsible: input.responsible,
+        askedBy: input.askedBy,
+        kind: input.kind,
+        beforeCursor,
+        limit: pageLimit + 1,
+      });
+      const hasMore = rows.length > pageLimit;
+      const page = rows.slice(0, pageLimit);
+      const last = page.at(-1);
+      return {
+        items: page.map(({ state }) => ({
+          id: state.contract.id,
+          description: state.contract.description,
+          status: state.status,
+          kind: state.contract.kind,
+          responsible: state.contract.responsible,
+          askedBy: state.contract.askedBy,
+        })),
+        ...(hasMore && last !== undefined
+          ? {
+              nextCursor: encodeCursor({
+                a: "task.list",
+                f: filterHash,
+                k: [last.createdSeq, last.state.contract.id],
+              }),
+              hasMore: true as const,
+            }
+          : {}),
+      };
+    },
   });
 
   const get = action(taskGet, {
@@ -340,7 +423,7 @@ function taskReads(store: TaskStore, bind: CallerBinding) {
       const id = store.requireId(input.id);
       const state = store.state(id);
       if (state === undefined) throw new TaskRefusal("unknown", `the task "${id}" does not exist`);
-      return entityOf(state);
+      return entityOf(state, { detail: input.detail, includeSchema: input.includeSchema });
     },
   });
 
@@ -348,15 +431,47 @@ function taskReads(store: TaskStore, bind: CallerBinding) {
     recovery: "repeat",
     effect: "read",
     world: "niwa",
-    run: async (_input, ctx) => {
+    run: async (input, ctx) => {
       const me = bind(ctx.caller);
       if (me === undefined) return { tasks: [] };
+      const pageLimit = input.limit ?? DEFAULT_PAGE_LIMIT;
+      const filterHash = hashCursorFilter({
+        responsible: me,
+        task: input.task ?? null,
+      });
+      const beforeCursor =
+        input.cursor === undefined
+          ? undefined
+          : decodeCursor(input.cursor, {
+              action: "task.assigned",
+              filterHash,
+              keySchema: TASK_CURSOR_KEY,
+            }).key;
+      const rows = store.assignedPage({
+        responsible: me,
+        task: input.task,
+        beforeCursor,
+        limit: pageLimit + 1,
+      });
+      const hasMore = rows.length > pageLimit;
+      const page = rows.slice(0, pageLimit);
+      const last = page.at(-1);
       return {
-        tasks: store.assignedTo(me).map((contract) => ({
+        tasks: page.map(({ contract }) => ({
           task: contract.id,
           description: contract.description,
           ...(contract.result === undefined ? {} : { result: contract.result }),
         })),
+        ...(hasMore && last !== undefined
+          ? {
+              nextCursor: encodeCursor({
+                a: "task.assigned",
+                f: filterHash,
+                k: [last.createdSeq, last.contract.id],
+              }),
+              hasMore: true as const,
+            }
+          : {}),
       };
     },
   });
@@ -379,6 +494,9 @@ export function taskResultAction(store: TaskStore, waiters: TaskWaiters) {
     effect: "read",
     world: "niwa",
     async run(input) {
+      if (input.field === undefined && (input.offsetBytes !== undefined || input.maxBytes !== undefined)) {
+        throw new ValidationError('offsetBytes and maxBytes require field: "result"');
+      }
       for (;;) {
         const watch = waiters.watch(input.task);
         try {
@@ -386,7 +504,21 @@ export function taskResultAction(store: TaskStore, waiters: TaskWaiters) {
           if (state === undefined) {
             throw new TaskRefusal("unknown", `the task "${input.task}" does not exist`);
           }
-          if (state.status === "done") return { task: input.task, outcome: state.outcome };
+          if (state.status === "done") {
+            if (input.field === "result") {
+              if (state.outcome.status === "failure") {
+                return { task: input.task, outcome: state.outcome };
+              }
+              const chunk = sliceFieldUtf8({
+                field: "result",
+                content: JSON.stringify(state.outcome.result),
+                offsetBytes: input.offsetBytes,
+                maxBytes: input.maxBytes,
+              });
+              return { task: input.task, chunk };
+            }
+            return { task: input.task, outcome: state.outcome };
+          }
           await watch.woken;
         } finally {
           watch.stop();
@@ -446,7 +578,14 @@ function textOf(result: unknown): string {
 
 export {
   CreateInput,
+  FailInput,
+  FinishInput,
+  OutcomeOutput,
+  ReportInput,
+  TaskEndOutput,
   TaskEntity,
+  TaskListItem,
+  TaskResultOutput,
   TaskStatus,
   taskAssigned,
   taskCreate,

@@ -6,7 +6,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { and, asc, eq, inArray, isNull, lt } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, lt, or } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 import {
@@ -200,6 +200,39 @@ export class TaskStore {
     return filtered.orderBy(asc(tasksTable.createdSeq), asc(tasksTable.id)).all().map(decodeState);
   }
 
+  /** List tasks newest first with server-side filters and cursor pagination. */
+  listPage(filter: {
+    readonly status?: TaskState["status"];
+    readonly responsible?: Address;
+    readonly askedBy?: Address;
+    readonly kind?: string;
+    readonly beforeCursor?: readonly [number, string];
+    readonly limit?: number;
+  } = {}): Array<{ readonly createdSeq: number; readonly state: TaskState }> {
+    if (!this.db.open) return [];
+    const clauses = [];
+    if (filter.status !== undefined) clauses.push(eq(tasksTable.status, filter.status));
+    if (filter.responsible !== undefined) clauses.push(eq(tasksTable.responsibleJson, stableJson(filter.responsible)));
+    if (filter.askedBy !== undefined) clauses.push(eq(tasksTable.askedByJson, stableJson(filter.askedBy)));
+    if (filter.kind !== undefined) clauses.push(eq(tasksTable.kind, filter.kind));
+    if (filter.beforeCursor !== undefined) {
+      const [cursorSeq, cursorId] = filter.beforeCursor;
+      clauses.push(
+        or(
+          lt(tasksTable.createdSeq, cursorSeq),
+          and(eq(tasksTable.createdSeq, cursorSeq), lt(tasksTable.id, cursorId)),
+        )!,
+      );
+    }
+    const base = this.db.client.select().from(tasksTable);
+    const filtered = (clauses.length === 0 ? base : base.where(and(...clauses))).orderBy(
+      desc(tasksTable.createdSeq),
+      desc(tasksTable.id),
+    );
+    const rows = filter.limit !== undefined ? filtered.limit(filter.limit).all() : filtered.all();
+    return rows.map((row) => ({ createdSeq: row.createdSeq, state: decodeState(row) }));
+  }
+
   /** Open tasks assigned to one responsible address, oldest first. */
   assignedTo(responsible: Address): TaskContract[] {
     if (!this.db.open) return [];
@@ -210,6 +243,37 @@ export class TaskStore {
       .orderBy(asc(tasksTable.createdSeq), asc(tasksTable.id))
       .all()
       .map((row) => decodeState(row).contract);
+  }
+
+  /** Open tasks assigned to one responsible address, newest first with optional task filter and cursor pagination. */
+  assignedPage(filter: {
+    readonly responsible: Address;
+    readonly task?: string;
+    readonly beforeCursor?: readonly [number, string];
+    readonly limit?: number;
+  }): Array<{ readonly createdSeq: number; readonly contract: TaskContract }> {
+    if (!this.db.open) return [];
+    const clauses = [
+      eq(tasksTable.responsibleJson, stableJson(filter.responsible)),
+      eq(tasksTable.status, "open"),
+    ];
+    if (filter.task !== undefined) clauses.push(eq(tasksTable.id, filter.task));
+    if (filter.beforeCursor !== undefined) {
+      const [cursorSeq, cursorId] = filter.beforeCursor;
+      clauses.push(
+        or(
+          lt(tasksTable.createdSeq, cursorSeq),
+          and(eq(tasksTable.createdSeq, cursorSeq), lt(tasksTable.id, cursorId)),
+        )!,
+      );
+    }
+    const base = this.db.client
+      .select()
+      .from(tasksTable)
+      .where(and(...clauses))
+      .orderBy(desc(tasksTable.createdSeq), desc(tasksTable.id));
+    const rows = filter.limit !== undefined ? base.limit(filter.limit).all() : base.all();
+    return rows.map((row) => ({ createdSeq: row.createdSeq, contract: decodeState(row).contract }));
   }
 
   /** The journal record that created a task (O(1) lookup via indexed `seed_record_id`). */

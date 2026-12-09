@@ -59,11 +59,11 @@ test("a box wider than the host's default needs the caller's box rules, and the 
   expect((await narrow.call(procRun, { cmd: ["/usr/bin/true"], cwd: here, timeout: 10_000, box: { only: [] } })).exit).toBe(0);
 
   const wide = await as([`proc.run@${here}`, "box.use@*", `box.read@${realpathSync(host.home)}/*`]);
-  const result = await wide.call(procRun, { cmd: ["/usr/bin/true"], cwd: here, timeout: 10_000, box });
+  const result = await wide.call(procRun, { cmd: ["/usr/bin/true"], cwd: here, timeout: 10_000, box, includeBox: true });
   expect(result.exit).toBe(0);
-  expect(result.box.rules).toEqual(["box.use@*", `box.read@${realpathSync(host.home)}/*`]);
+  expect(result.box?.rules).toEqual(["box.use@*", `box.read@${realpathSync(host.home)}/*`]);
   const finished = (await host.niwa.records.read()).filter((row) => row.type === "proc.finished").at(-1);
-  expect((finished?.data as { box: { rules: string[] } }).box.rules).toEqual(result.box.rules);
+  expect((finished?.data as { box: { rules: string[] } }).box.rules).toEqual(result.box?.rules);
 });
 
 test("a link to a directory is the directory it leads to: the grant of that place covers it, and the link's own name does not", async () => {

@@ -26,7 +26,10 @@ import {
   RequestCreated,
   RequestExpiredRecord,
   QuestionName,
+  RequestId,
   ResolverRegistry,
+  holdAnswerCheck,
+  releaseAnswerCheck,
   requestAsk,
   question,
   requests,
@@ -686,9 +689,7 @@ function prober() {
     api.declare(Probe);
     api.on(Probe, { concurrency: Number.POSITIVE_INFINITY }, async (data, ctx) => {
       const asked = probeQuestion(data.shape);
-      // While the ask waits, the zod schema of the value checks it whole: JSON Schema cannot say "even".
-      const check = data.shape === "even" ? z.number().refine((n) => n % 2 === 0, "an even number") : undefined;
-      await ctx.call(requestAsk, { to: owner, ...asked, ...(check === undefined ? {} : { check }) });
+      await ctx.call(requestAsk, { to: owner, ...asked });
     });
   });
 }
@@ -761,10 +762,18 @@ test("ans-1: while the ask waits, its schema checks the answer whole, refinement
   await host.serve();
   const ownerClient = await connectAsOwner(home.path, OWNER_CLIENT);
   const observed = await watch(home.path);
+  let heldId: ReturnType<typeof RequestId.parse> | undefined;
   try {
+    // Non-serializable `check` is refused by the wire/action schema; callers register refinements in-process via holdAnswerCheck.
+    await expect(
+      ownerClient.call(REQUEST_ASK, { to: owner, ...probeQuestion("even"), check: {} }),
+    ).rejects.toThrow(/check/);
+
     await host.emit(Probe, { shape: "even" });
     await eventually(() => of(observed.seen, RequestCreated).length === 1, 10_000, "no request");
     const id = requestIdOf(observed.seen);
+    heldId = RequestId.parse(id);
+    holdAnswerCheck(heldId, z.number().refine((n) => n % 2 === 0, "an even number"));
     // JSON Schema cannot say "even": the recorded schema is a number, the refinement is not lost.
     await expect(ownerClient.call(REQUEST_ANSWER, { id, answer: { form: 3 } })).rejects.toThrow("an even number");
     expect(of(observed.seen, RequestAnswered)).toHaveLength(0);
@@ -774,6 +783,7 @@ test("ans-1: while the ask waits, its schema checks the answer whole, refinement
     );
     expect(answered.accepted).toBe(true);
   } finally {
+    if (heldId !== undefined) releaseAnswerCheck(heldId);
     await observed.stop();
     await ownerClient.close();
     await host.close();

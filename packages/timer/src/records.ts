@@ -117,6 +117,7 @@ export const timerSleepRequest = actionRef("timer.sleep.request", {
   description: "Ask for the wake of a sleeping place at a moment, in milliseconds since the epoch.",
   input: SleepRequested.schema,
   output: z.object({}),
+  internal: true,
 });
 
 /**
@@ -156,32 +157,62 @@ export const TimerSchedule = z.discriminatedUnion("kind", [
 ]);
 export type TimerSchedule = z.infer<typeof TimerSchedule>;
 
+/** One pending durable sleep awaiting its wake timestamp. */
+export const PendingSleep = z.object({
+  key: z.string().min(1),
+  at: z.number(),
+  run: z.string().min(1).optional(),
+  target: z.string().min(1).optional(),
+});
+export type PendingSleep = z.infer<typeof PendingSleep>;
+
 /** One timer as `timer.list` and `timer.get` show it. */
 export const TimerEntity = z.object({
   /** The author's name for the timer: what the firings carry and what `timer.get` takes. */
   name: TimerId,
-  description: EntityDescription,
+  /** Author-supplied description (omitted in summary when auto-generated from schedule). */
+  description: EntityDescription.optional(),
   schedule: TimerSchedule,
-  /** What the timer does with the dues missed while the host was down. */
-  missed: z.enum(["once", "skip"]),
+  /** What the timer does with the dues missed while the host was down (defaults to `"once"`, omitted in summary). */
+  missed: z.enum(["once", "skip"]).optional(),
   /** The next moment the timer is due, in milliseconds since the epoch; null when it is done. */
   nextDue: z.number().nullable(),
-  /** The firing with the latest due, null when the timer has not fired. */
-  lastFiring: idSchema("firing").nullable(),
+  /** The firing with the latest due (omitted in summary when never fired; explicit `null` with `detail: "full"`). */
+  lastFiring: idSchema("firing").nullable().optional(),
 });
 export type TimerEntity = z.infer<typeof TimerEntity>;
 
-/** What `timer.list` shows: the pending sleeps, one line each, and the timers. */
+/** What `timer.list` shows: the pending sleeps and configured timers. */
 export const timerList = actionRef("timer.list", {
   description:
-    "The pending sleeps and the timers. A sleep is one line: the moment it ends, the run or invocation that asked and its label. A timer is its name, description, schedule, next due and the id of its last firing; take a name from here to get one.",
-  input: z.object({}),
-  output: z.object({ sleeps: z.array(z.string()), timers: z.array(TimerEntity) }),
+    "List configured recurring timers and pending durable sleeps ordered by next due time (default limit 20; pass section or cursor for more).",
+  input: z.object({
+    section: z
+      .enum(["all", "timers", "sleeps"])
+      .optional()
+      .describe("Select \"timers\" or \"sleeps\" (omit for overview)"),
+    name: z.string().min(1).optional().describe("Filter timers by name prefix"),
+    detail: z
+      .enum(["summary", "full"])
+      .optional()
+      .describe("Include missed policy and null lastFiring fields"),
+    limit: z.number().int().min(1).max(100).optional().describe("Max items per page (default 20, max 100)"),
+    cursor: z.string().min(1).max(2048).optional().describe("Pagination cursor from previous nextCursor"),
+  }),
+  output: z.object({
+    sleeps: z.array(PendingSleep).optional(),
+    timers: z.array(TimerEntity).optional(),
+    nextCursor: z.string().min(1).optional(),
+    hasMore: z.literal(true).optional(),
+  }),
 });
 
 /** One timer by its name. */
 export const timerGet = actionRef("timer.get", {
-  description: "Get one timer by its name: its description, schedule, next due and the id of its last firing.",
-  input: z.object({ name: z.string().min(1) }),
+  description: "Read a named timer's schedule, next due timestamp, and last firing record.",
+  input: z.object({
+    name: z.string().min(1).describe("Timer name from timer.list"),
+    detail: z.enum(["summary", "full"]).optional().describe("Include missed policy and null lastFiring"),
+  }),
   output: TimerEntity,
 });

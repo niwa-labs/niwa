@@ -21,7 +21,13 @@ export {
   AskInput,
   AskOpen,
   AskOutput,
+  CompactQuestionOptionSchema,
+  CompactQuestionSchema,
+  OpenRequest,
+  QuestionKindSchema,
+  RequestListItem,
   answeredBy,
+  compactQuestion,
   REQUEST_ANSWER,
   REQUEST_ASK,
   REQUEST_CANCEL,
@@ -43,7 +49,7 @@ export {
   requestOpen,
   requestResolve,
 } from "./actions.ts";
-export { question, releaseAnswerCheck } from "./question.ts";
+export { holdAnswerCheck, question, releaseAnswerCheck } from "./question.ts";
 export type { DeclaredQuestion } from "./question.ts";
 export { RequestCancelled, RequestExpired, fold, operatorAnswered } from "./state.ts";
 export type { AnswerVerdict, RequestState } from "./state.ts";
