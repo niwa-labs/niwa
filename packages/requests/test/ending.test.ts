@@ -2,27 +2,31 @@
 // a request that ends while a resolver works, an answer that does not fit, a deadline that passed.
 // The actions run on a journal held in memory, so the order of the writes is the test's.
 
+import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { drizzle } from "drizzle-orm/bun-sqlite";
 import { z } from "zod";
 
 import { owner, recordId, seq, streamId } from "@niwa-labs/core";
 import type { ActionContext, Address, Caller, JournalReader, OperationId, RecordType, StoredRecord, Timestamp } from "@niwa-labs/core";
+import type { PluginDb, PluginDbTransaction } from "@niwa-labs/plugin";
 
 import { requestActions } from "../src/index.ts";
 import type { Expiry } from "../src/index.ts";
-import { REQUEST_TYPES, RequestAnswered, RequestCancelledRecord, RequestCreated, RequestExpiredRecord, RequestId, expiryId } from "../src/records.ts";
+import { RequestAnswered, RequestCancelledRecord, RequestCreated, RequestExpiredRecord, RequestId, expiryId } from "../src/records.ts";
 import { ResolverRegistry } from "../src/resolver.ts";
 import type { Resolver } from "../src/resolver.ts";
 import { question } from "../src/question.ts";
-import { RequestLedger } from "../src/state.ts";
+import { REQUESTS_MIGRATIONS, RequestStore } from "../src/store.ts";
 
 const run = "run:abc";
 const asker: Address = { kind: "client", id: run };
 const text = question("t.text", { kind: "text", title: "Say something" });
 
-/** A journal in memory that the ledger reads and the stub context writes. */
+/** A journal in memory that syncs committed rows into the Drizzle store like host onCommit. */
 class Memory {
   readonly rows: StoredRecord[] = [];
+  onAppend?: (row: StoredRecord) => void;
 
   readonly reader = {
     get: (id: string) => this.rows.find((row) => row.id === id),
@@ -46,6 +50,7 @@ class Memory {
       at: 0 as Timestamp,
     };
     this.rows.push(row);
+    this.onAppend?.(row);
     return row;
   }
 
@@ -64,7 +69,24 @@ interface World {
 
 function world(resolver?: Resolver, asSurface?: (caller: Caller) => Address | undefined): World {
   const memory = new Memory();
-  const ledger = new RequestLedger(REQUEST_TYPES.map((type) => type.name), () => memory.reader);
+  const sqlite = new Database(":memory:");
+  for (const migration of REQUESTS_MIGRATIONS) {
+    if (migration.sql) sqlite.exec(migration.sql);
+  }
+  const client = drizzle(sqlite);
+  const db: PluginDb = {
+    migrate: () => undefined,
+    client,
+    drizzle: client,
+    sqlite,
+    open: true,
+    appliedMigrations: () => [],
+    transaction: <T>(fn: (tx: PluginDbTransaction) => T) =>
+      fn(Object.assign(Object.create(client), { client, sqlite }) as PluginDbTransaction),
+  };
+  const bind = (caller: Caller): Address | undefined => (caller.kind === "client" ? (caller.id === "owner" ? owner : { kind: "client", id: caller.id }) : asSurface?.(caller));
+  const store = new RequestStore(db, () => memory.reader, bind);
+  memory.onAppend = (row) => store.applyRecords([row]);
   const resolvers = new ResolverRegistry();
   if (resolver !== undefined) resolvers.register(text, resolver);
   const time: { now: Timestamp | undefined } = { now: undefined };
@@ -74,17 +96,27 @@ function world(resolver?: Resolver, asSurface?: (caller: Caller) => Address | un
       memory.append(RequestExpiredRecord, { id }, String(expiryId(id)));
     },
   };
-  const bind = (caller: Caller): Address | undefined => (caller.kind === "client" ? (caller.id === "owner" ? owner : { kind: "client", id: caller.id }) : asSurface?.(caller));
   return {
     memory,
     time,
-    actions: requestActions(ledger, bind, resolvers, expiry),
-    context: (operation, caller = { kind: "client", id: "owner", principal: { kind: "owner", id: "owner" } } as Caller) =>
-      ({
+    actions: requestActions(store, bind, resolvers, expiry),
+    context: (operation, caller = { kind: "client", id: "owner", principal: { kind: "owner", id: "owner" } } as Caller) => {
+      const emitSync = <T>(type: RecordType<T>, data: T) =>
+        memory.append(type, data, `${operation}/emit/1`, { ...caller, issuedBy: "requests" });
+      return {
         operationId: operation as OperationId,
         caller,
-        emit: async <T>(type: RecordType<T>, data: T) => memory.append(type, data, `${operation}/emit/1`, { ...caller, issuedBy: "requests" }),
-      }) as unknown as ActionContext,
+        emit: async <T>(type: RecordType<T>, data: T) => emitSync(type, data),
+        db: {
+          client,
+          drizzle: client,
+          sqlite,
+          open: true,
+          transaction: <T>(fn: (tx: unknown) => T) =>
+            fn(Object.assign(Object.create(client), { client, sqlite, emit: emitSync })),
+        },
+      } as unknown as ActionContext;
+    },
   };
 }
 

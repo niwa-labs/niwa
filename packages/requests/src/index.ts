@@ -40,15 +40,14 @@ import { ResolverRegistry } from "./resolver.ts";
 import {
   RequestCancelled,
   RequestExpired,
-  RequestLedger,
   RequestRefusal,
   checkAnswer,
   decideAnswer,
   decideCancel,
   operatorAnswered,
-  requestOfCause,
   sameAddress,
 } from "./state.ts";
+import { REQUESTS_MIGRATIONS, RequestStore, requestPausedTable, requestsTable } from "./store.ts";
 
 export { ACCESS_ASK } from "./access-ask.ts";
 export { question } from "./question.ts";
@@ -66,8 +65,9 @@ export {
 } from "./records.ts";
 export { ResolverRegistry } from "./resolver.ts";
 export type { Resolver, ResolverInfo, ResolverRequest, ResolverResult } from "./resolver.ts";
-export { RequestCancelled, RequestExpired, RequestLedger, RequestRefusal, fold } from "./state.ts";
+export { RequestCancelled, RequestExpired, RequestRefusal, fold } from "./state.ts";
 export type { AnswerVerdict, RequestState } from "./state.ts";
+export { REQUESTS_MIGRATIONS, RequestStore, requestPausedTable, requestsTable } from "./store.ts";
 
 /** How long the module waits before it tries again to expire a request it could not. */
 const EXPIRY_RETRY_MS = 1000;
@@ -115,7 +115,7 @@ function createdRecordOf(operation: OperationId): RecordId {
  * two latter end the wait with an error the caller catches — `RequestCancelled` or
  * `RequestExpired` — so nobody waits for ever.
  */
-export function askWith(bind: CallerBinding, ledger: RequestLedger): Action<z.infer<typeof AskInput>, z.infer<typeof AskOutput>, z.input<typeof AskInput>> {
+export function askWith(bind: CallerBinding, store: RequestStore): Action<z.infer<typeof AskInput>, z.infer<typeof AskOutput>, z.input<typeof AskInput>> {
   return action(requestAsk, {
     // The request is written under the id of the operation, so the question is the same one
     // however many times the call is made: it may be made again, and the wait finds the
@@ -125,7 +125,7 @@ export function askWith(bind: CallerBinding, ledger: RequestLedger): Action<z.in
     world: "niwa",
     async run(input, ctx) {
       if (input.answerPolicy === "owner-only" && input.to.kind !== "owner") throw new Error("An owner-only request must address the owner");
-      const id = ledger.ids.issue(createdRecordOf(ctx.operationId));
+      const id = store.issueId(createdRecordOf(ctx.operationId));
       // A run asks as itself, whatever the host binds its other callers to: the owner sees who asks.
       // A client is held to its binding; a handler or the host, in-process, may say who asks.
       const from: Address | undefined =
@@ -140,7 +140,7 @@ export function askWith(bind: CallerBinding, ledger: RequestLedger): Action<z.in
       const waits = ctx.invocation !== undefined;
       if (input.check !== undefined) holdAnswerCheck(id, input.check);
       try {
-        const created = await ctx.emit(RequestCreated, {
+        const data = {
           id,
           to: input.to,
           ...(input.answerPolicy === undefined ? {} : { answerPolicy: input.answerPolicy }),
@@ -148,6 +148,11 @@ export function askWith(bind: CallerBinding, ledger: RequestLedger): Action<z.in
           input: input.input,
           ...(from === undefined ? {} : { from }),
           ...(input.deadline === undefined ? {} : { deadline: input.deadline }),
+        };
+        const created = ctx.db.transaction((tx) => {
+          const record = tx.emit(RequestCreated, data);
+          store.insertCreated(tx.client, data, { seedRecordId: record.id, cause: record.cause, seq: record.seq });
+          return record;
         });
         // A call outside an invocation cannot wait: it leaves the request open and says so, and
         // the caller reads the answer later by the id. A `check` it gave stays held for it.
@@ -162,7 +167,7 @@ export function askWith(bind: CallerBinding, ledger: RequestLedger): Action<z.in
             ] as const,
             { from: after },
           );
-          const state = ledger.requests().get(id);
+          const state = store.getById(id);
           if (state?.status === "answered") {
             releaseAnswerCheck(id);
             return { id, answer: state.answer };
@@ -217,21 +222,21 @@ export interface Expiry {
  * is one. The record of an action takes its id from the operation, so a try made again finds it,
  * whatever it called the request by.
  */
-function writtenBefore<T extends { id: RequestId }>(ledger: RequestLedger, operation: OperationId, type: RecordType<T>): T | undefined {
-  const stored = ledger.recordOf(createdRecordOf(operation));
+function writtenBefore<T extends { id: RequestId }>(store: RequestStore, operation: OperationId, type: RecordType<T>): T | undefined {
+  const stored = store.recordOf(createdRecordOf(operation));
   if (stored?.type !== type.name || !providerWrote(stored, "requests")) return undefined;
   const data = type.schema.safeParse(stored.data);
   return data.success ? data.data : undefined;
 }
 
 /** The actions that read and write the state of requests, from the facts and the binding. */
-export function requestActions(ledger: RequestLedger, bind: CallerBinding, resolvers: ResolverRegistry, expiry: Expiry) {
+export function requestActions(store: RequestStore, bind: CallerBinding, resolvers: ResolverRegistry, expiry: Expiry) {
   /**
    * Whether the request is open and its deadline has passed by the clock of the host. It is
    * ended as expired then, before the timer gets to it, so no answer is taken between the two.
    */
   const expiredNow = async (id: RequestId): Promise<boolean> => {
-    const state = ledger.requests().get(id);
+    const state = store.getById(id);
     const now = expiry.now();
     if (state?.status !== "open" || now === undefined) return false;
     const { deadline } = state.created;
@@ -242,13 +247,13 @@ export function requestActions(ledger: RequestLedger, bind: CallerBinding, resol
 
   /** How the request ended other than by an answer, when it did: an answer written after that does not stand. */
   const endedBefore = (id: RequestId): "cancelled" | "expired" | undefined => {
-    const status = ledger.requests().get(id)?.status;
+    const status = store.getById(id)?.status;
     return status === "cancelled" || status === "expired" ? status : undefined;
   };
 
   /** Whether the answer written for the request is the one that stands: nothing ended it first. */
   const stands = (id: RequestId, answer: Answer): boolean => {
-    const state = ledger.requests().get(id);
+    const state = store.getById(id);
     return state?.status === "answered" && stableJson(state.answer) === stableJson(answer);
   };
 
@@ -261,14 +266,14 @@ export function requestActions(ledger: RequestLedger, bind: CallerBinding, resol
     async run(input, ctx) {
       // A try that was cut off after its answer was written finds it: the request is named by the
       // record of this operation, not by what the call said, which may be a run with no open ask now.
-      const written = writtenBefore(ledger, ctx.operationId, RequestAnswered);
+      const written = writtenBefore(store, ctx.operationId, RequestAnswered);
       if (written !== undefined) {
         const reason = endedBefore(written.id);
         return reason === undefined ? { id: written.id, accepted: true } : { id: written.id, accepted: false, reason };
       }
       const by = bind(ctx.caller);
-      const id = ledger.named(input, (request) => by !== undefined && (by.kind === "owner" || sameAddress(by, request.to)));
-      const state = ledger.requests().get(id);
+      const id = store.named(input, (request) => by !== undefined && (by.kind === "owner" || sameAddress(by, request.to)));
+      const state = store.getById(id);
       if (state?.created.answerPolicy === "owner-only" && (by?.kind !== "owner" ||
           (ctx.caller.kind === "client" ? ctx.caller.principal?.kind !== "owner" : ctx.caller.kind !== "handler"))) {
         throw new RequestRefusal("not-addressee", "Only the owner may answer this request");
@@ -282,7 +287,10 @@ export function requestActions(ledger: RequestLedger, bind: CallerBinding, resol
       if (verdict.kind === "write") {
         // An answer that comes after the deadline comes too late, whether or not the timer has run.
         if (await expiredNow(id)) return { id, accepted: false, reason: "expired" };
-        await ctx.emit(RequestAnswered, { id, answer: input.answer, ...(by === undefined ? {} : { by }) });
+        ctx.db.transaction((tx) => {
+          const record = tx.emit(RequestAnswered, { id, answer: input.answer, ...(by === undefined ? {} : { by }) });
+          store.markAnswered(tx.client, id, input.answer, by, operatorAnswered(record, bind));
+        });
         // Something may have ended the request while this was written: the first end stands.
         const reason = endedBefore(id);
         if (reason !== undefined) return { id, accepted: false, reason };
@@ -298,17 +306,20 @@ export function requestActions(ledger: RequestLedger, bind: CallerBinding, resol
     effect: "record",
     world: "niwa",
     async run(input, ctx) {
-      const cancelled = writtenBefore(ledger, ctx.operationId, RequestCancelledRecord);
+      const cancelled = writtenBefore(store, ctx.operationId, RequestCancelledRecord);
       if (cancelled !== undefined) return { id: cancelled.id };
       // A client is held to its binding; a handler or the host, in-process, may say who cancels.
       const by = bind(ctx.caller) ?? (ctx.caller.kind === "client" ? undefined : input.by);
-      const id = ledger.named(input, (request) => by !== undefined && (by.kind === "owner" || [request.to, request.from].some((party) => party !== undefined && sameAddress(by, party))));
-      const verdict = decideCancel(id, ledger.requests().get(id), by);
+      const id = store.named(input, (request) => by !== undefined && (by.kind === "owner" || [request.to, request.from].some((party) => party !== undefined && sameAddress(by, party))));
+      const verdict = decideCancel(id, store.getById(id), by);
       if (verdict === "write") {
-        await ctx.emit(RequestCancelledRecord, {
-          id,
-          ...(input.reason === undefined ? {} : { reason: input.reason }),
-          ...(by === undefined ? {} : { by }),
+        ctx.db.transaction((tx) => {
+          tx.emit(RequestCancelledRecord, {
+            id,
+            ...(input.reason === undefined ? {} : { reason: input.reason }),
+            ...(by === undefined ? {} : { by }),
+          });
+          store.markCancelled(tx.client, id, by);
         });
       }
       return { id };
@@ -321,13 +332,8 @@ export function requestActions(ledger: RequestLedger, bind: CallerBinding, resol
     effect: "read",
     world: "niwa",
     async run(input) {
-      const requests: z.infer<typeof OpenOutput>["requests"] = [];
-      for (const state of ledger.requests().values()) {
-        if (state.status !== "open") continue;
-        if (input.to !== undefined && !sameAddress(state.created.to, input.to)) continue;
-        requests.push(state.created);
-      }
-      for (const paused of ledger.paused()) requests.push({ kind: "paused", ...paused, choices: [...paused.choices] });
+      const requests: z.infer<typeof OpenOutput>["requests"] = [...store.open(input.to)];
+      for (const paused of store.paused()) requests.push({ kind: "paused", ...paused, choices: [...paused.choices] });
       return { requests };
     },
   });
@@ -338,16 +344,7 @@ export function requestActions(ledger: RequestLedger, bind: CallerBinding, resol
     effect: "read",
     world: "niwa",
     async run(input) {
-      const items = [...ledger.requests().values()]
-        .filter(
-          (state) =>
-            (input.status === undefined || state.status === input.status) &&
-            (input.to === undefined || sameAddress(state.created.to, input.to)) &&
-            (input.from === undefined || (state.created.from !== undefined && sameAddress(state.created.from, input.from))) &&
-            (input.question === undefined || state.created.question === input.question),
-        )
-        .map(itemOf);
-      return { items };
+      return { items: store.list(input).map(itemOf) };
     },
   });
 
@@ -356,7 +353,7 @@ export function requestActions(ledger: RequestLedger, bind: CallerBinding, resol
     effect: "read",
     world: "niwa",
     async run(input) {
-      return entityOf(ledger.get(input.id));
+      return entityOf(store.get(input.id));
     },
   });
 
@@ -368,12 +365,12 @@ export function requestActions(ledger: RequestLedger, bind: CallerBinding, resol
     world: "niwa",
     async run(input, ctx) {
       // A try that was cut off after its answer was written finds it, whoever gave the answer.
-      const written = writtenBefore(ledger, ctx.operationId, RequestAnswered);
+      const written = writtenBefore(store, ctx.operationId, RequestAnswered);
       if (written !== undefined) return { answered: stands(written.id, written.answer) };
       // The id is the whole id of a request: a short form is not tried, so a request that does not
       // exist is never taken for a longer one that starts the same.
       const id = input.id;
-      const state = ledger.requests().get(id);
+      const state = store.getById(id);
       if (state?.created.answerPolicy === "owner-only") return { answered: false };
       // A client that gives an answer is held to its binding as the one who answers is: the
       // addressee, or the owner. `submit-answer` and answers forwarded by another module reach the request here.
@@ -394,13 +391,16 @@ export function requestActions(ledger: RequestLedger, bind: CallerBinding, resol
       if (input.answer !== undefined) {
         checkAnswer(state.created, input.answer);
         const info = input.info;
-        await ctx.emit(RequestAnswered, {
-          id,
-          answer: input.answer,
-          ...(by === undefined ? {} : { by }),
-          ...(info?.how === undefined ? {} : { how: info.how }),
-          ...(info?.area === undefined ? {} : { area: info.area }),
-          ...(info?.source === undefined ? {} : { source: info.source }),
+        ctx.db.transaction((tx) => {
+          const record = tx.emit(RequestAnswered, {
+            id,
+            answer: input.answer!,
+            ...(by === undefined ? {} : { by }),
+            ...(info?.how === undefined ? {} : { how: info.how }),
+            ...(info?.area === undefined ? {} : { area: info.area }),
+            ...(info?.source === undefined ? {} : { source: info.source }),
+          });
+          store.markAnswered(tx.client, id, input.answer!, by, operatorAnswered(record, bind));
         });
         return { answered: stands(id, input.answer) };
       }
@@ -408,7 +408,7 @@ export function requestActions(ledger: RequestLedger, bind: CallerBinding, resol
         const result = await resolver({ question: name, input: asked, to, ...(from === undefined ? {} : { from }) });
         if (!result.answered) continue;
         // The request went on while the resolver worked: what ended it first stands.
-        const current = ledger.requests().get(id);
+        const current = store.getById(id);
         if (current?.status !== "open") return { answered: false };
         if (await expiredNow(id)) return { answered: false };
         // The answer of a resolver must fit the question as the answer of anyone does; one that
@@ -424,12 +424,15 @@ export function requestActions(ledger: RequestLedger, bind: CallerBinding, resol
         // its question. How the resolver found it is told apart from it, so that the way it
         // was found does not have to pass the schema of the answer.
         const info = result.info;
-        await ctx.emit(RequestAnswered, {
-          id,
-          answer: result.answer,
-          ...(info?.how === undefined ? {} : { how: info.how }),
-          ...(info?.area === undefined ? {} : { area: info.area }),
-          ...(info?.source === undefined ? {} : { source: info.source }),
+        ctx.db.transaction((tx) => {
+          const record = tx.emit(RequestAnswered, {
+            id,
+            answer: result.answer,
+            ...(info?.how === undefined ? {} : { how: info.how }),
+            ...(info?.area === undefined ? {} : { area: info.area }),
+            ...(info?.source === undefined ? {} : { source: info.source }),
+          });
+          store.markAnswered(tx.client, id, result.answer, undefined, operatorAnswered(record, bind));
         });
         return { answered: stands(id, result.answer) };
       }
@@ -449,21 +452,26 @@ export function requests(opts: RequestsOptions = {}): Plugin {
     // The page of this plugin in the cockpit: a client module, offered by the path of its source.
     api.offer(COCKPIT_MODULE, { id: "requests", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
     api.declare(...REQUEST_TYPES);
-    const types = REQUEST_TYPES.map((type) => type.name);
-    const ledger = new RequestLedger(types, () => api.journal?.(), bind);
+    api.db.migrate(REQUESTS_MIGRATIONS);
+    const store = new RequestStore(api.db, () => api.journal?.(), bind);
+    api.onCommit((records) => store.applyExternalRecords(records));
     // The clock of the host, known once the service runs: an answer is held to the deadline by it.
     let clock: (() => Timestamp) | undefined;
     const expiry: Expiry = {
       now: () => clock?.(),
-      // The id of the expiry is a function of the request, so the timer and an answer that finds the deadline passed write the same record.
+      // Atomic row update + RequestExpiredRecord emit in one SQLite transaction.
       expire: async (id) => {
-        await api.emit(RequestExpiredRecord, { id }, { id: expiryId(id) });
+        api.db.transaction((tx) => {
+          if (store.markExpired(tx.client, id)) {
+            tx.emit(RequestExpiredRecord, { id }, { id: expiryId(id) });
+          }
+        });
       },
     };
-    const written = requestActions(ledger, bind, resolvers, expiry);
-    api.summarize(() => ({ open: [...ledger.requests().values()].filter((state) => state.status === "open").length }));
+    const written = requestActions(store, bind, resolvers, expiry);
+    api.summarize(() => ({ open: store.countOpen() }));
 
-    api.action(askWith(bind, ledger));
+    api.action(askWith(bind, store));
     api.action(written.answer);
     api.action(written.cancel);
     api.action(written.open);
@@ -476,8 +484,7 @@ export function requests(opts: RequestsOptions = {}): Plugin {
         effect: "read",
         world: "niwa",
         async run(input) {
-          const journal = api.journal?.();
-          return { id: journal === undefined ? undefined : requestOfCause(journal, recordId(input.cause), input.question) };
+          return { id: store.findByCause(recordId(input.cause), input.question) };
         },
       }),
     );
@@ -487,10 +494,14 @@ export function requests(opts: RequestsOptions = {}): Plugin {
     api.asker(async (asked, now) => {
       // The record is named here, so the id is issued from it as the id of an ask of a call is.
       const born = recordId(`ask:${crypto.randomUUID()}`);
-      const id = ledger.ids.issue(born);
+      const id = store.issueId(born);
       const ended = asks.expect(id);
       try {
-        await api.emit(RequestCreated, requestOf(id, asked, now, opts.askTimeoutMs ?? DEFAULT_ASK_TIMEOUT_MS), { id: born });
+        const data = requestOf(id, asked, now, opts.askTimeoutMs ?? DEFAULT_ASK_TIMEOUT_MS);
+        api.db.transaction((tx) => {
+          const record = tx.emit(RequestCreated, data, { id: born });
+          store.insertCreated(tx.client, data, { seedRecordId: record.id, cause: record.cause, seq: record.seq });
+        });
       } catch {
         asks.forget(id);
         return "unanswered";
@@ -513,11 +524,7 @@ export function requests(opts: RequestsOptions = {}): Plugin {
         cancel?.();
         cancel = undefined;
         if (stopped) return;
-        let nearest: number | undefined;
-        for (const state of ledger.requests().values()) {
-          const deadline = state.status === "open" ? state.created.deadline : undefined;
-          if (deadline !== undefined && (nearest === undefined || deadline < nearest)) nearest = deadline;
-        }
+        const nearest = store.nearestDeadline();
         if (nearest === undefined) return;
         const wait = retry ? EXPIRY_RETRY_MS : Math.min(Math.max(nearest - ctx.now(), 0), MAX_TIMER_MS);
         // The clock of the host: a host whose clock is moved by hand expires what is due.
@@ -528,19 +535,20 @@ export function requests(opts: RequestsOptions = {}): Plugin {
         cancel = undefined;
         const now = ctx.now();
         let failed = false;
-        for (const state of ledger.requests().values()) {
-          if (state.status !== "open") continue;
-          const { deadline } = state.created;
-          if (deadline === undefined || deadline > now) continue;
+        for (const id of store.dueExpired(now)) {
           if (stopped) return;
           try {
-            await ctx.emit(RequestExpiredRecord, { id: state.created.id }, { id: expiryId(state.created.id) });
+            api.db.transaction((tx) => {
+              if (store.markExpired(tx.client, id)) {
+                tx.emit(RequestExpiredRecord, { id }, { id: expiryId(id) });
+              }
+            });
           } catch (error) {
             // The host is closing, or the write failed: the request stays open and is tried again.
             if (stopped) return;
             failed = true;
             console.error(
-              `niwa: the request "${state.created.id}" could not be expired: ${
+              `niwa: the request "${id}" could not be expired: ${
                 error instanceof Error ? error.message : String(error)
               }`,
             );
@@ -553,26 +561,33 @@ export function requests(opts: RequestsOptions = {}): Plugin {
       clock = () => ctx.now();
       // Cancel any open `access.ask` requests left dangling from a prior process lifetime:
       // `PendingAsks` lives in memory, so nobody can wake on them and callers must retry.
-      const staleAsks = [...ledger.requests().values()].filter(
-        (state) => state.status === "open" && state.created.question === ACCESS_ASK && !asks.has(state.created.id),
-      );
+      const staleAsks = store.openByQuestion(ACCESS_ASK).filter((id) => !asks.has(id));
       if (staleAsks.length > 0) {
-        void ctx
-          .emitAll(
-            staleAsks.map((state) => ({
-              type: RequestCancelledRecord,
-              data: { id: state.created.id, reason: "host restarted while waiting for access approval" },
-              opts: { id: recordId(`boot-cancel:${state.created.id}`) },
-            })),
-          )
-          .catch((error) => {
-            if (stopped) return;
+        try {
+          api.db.transaction((tx) => {
+            const cancelled: RequestId[] = [];
+            for (const id of staleAsks) {
+              if (store.markCancelled(tx.client, id)) cancelled.push(id);
+            }
+            if (cancelled.length > 0) {
+              tx.emitAll(
+                cancelled.map((id) => ({
+                  type: RequestCancelledRecord,
+                  data: { id, reason: "host restarted while waiting for access approval" },
+                  opts: { id: recordId(`boot-cancel:${id}`) },
+                })),
+              );
+            }
+          });
+        } catch (error) {
+          if (!stopped) {
             console.error(
               `niwa: could not cancel stale access.ask requests on boot: ${
                 error instanceof Error ? error.message : String(error)
               }`,
             );
-          });
+          }
+        }
       }
       // The requests that were already past their deadline when the host started end now.
       arm(false);
@@ -591,7 +606,7 @@ export function requests(opts: RequestsOptions = {}): Plugin {
     // the actor the host stamped on it, bound as any caller is, never the `by` the data claims.
     api.on(RequestAnswered, (data, _step, written) => {
       rearm?.();
-      const state = ledger.requests().get(data.id);
+      const state = store.getById(data.id);
       if (state?.status === "answered" && operatorAnswered(written, bind)) {
         asks.end(data.id, outcomeOf(state.answer), bind(written.actor));
       }

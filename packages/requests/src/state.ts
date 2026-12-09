@@ -1,14 +1,13 @@
 /**
- * The state of a request, folded from the journal, and the rules about who may do what to it.
- * The records are the truth; what is held in memory is a reading of them. The first end of a request stands; a
- * later answer, cancel or expiry of the same request is passed over.
+ * The rules about who may do what to a request, and the pure fold helper over request facts.
+ * The first end of a request stands; a later answer, cancel or expiry of the same request is passed over.
  */
 
 import { z } from "zod";
 
-import { CORE_TYPES, CatchableError, IdIndex, UnknownId, answerMismatch, providerWrote, seq, stableJson } from "@niwa-labs/core";
+import { CatchableError, answerMismatch, providerWrote, stableJson } from "@niwa-labs/core";
 import type { CallerBinding } from "@niwa-labs/plugin";
-import type { Answer, IssuedId, JournalReader, RecordId, RecordTypeName, Seq, StoredRecord, Address } from "@niwa-labs/core";
+import type { Answer, StoredRecord, Address } from "@niwa-labs/core";
 
 import {
   RequestAnswered,
@@ -114,113 +113,6 @@ function applyFact(states: Map<RequestId, RequestState>, fact: Fact, bind?: Call
   return undefined;
 }
 
-/**
- * The requests and the paused invocations as of the last record read, kept between calls.
- *
- * The journal is the truth; this is a reading of it that goes on from where it stopped, so an
- * answer does not fold the whole history again. A journal that is not the one it read starts it
- * over.
- */
-export class RequestLedger {
-  private readonly states = new Map<RequestId, RequestState>();
-  private readonly latest = new Map<string, z.infer<typeof InvocationState>>();
-  /** Each request id with the journal record it was born in: what a replayed ask is found by. */
-  private readonly issued = new Map<RequestId, IssuedId>();
-  private cursor: Seq = seq(0);
-  private source: JournalReader | undefined;
-  /** The ids of the requests: issues a new one, and resolves what a person typed. */
-  readonly ids: IdIndex<"request">;
-
-  constructor(
-    private readonly types: RecordTypeName[],
-    private readonly reader: () => JournalReader | undefined,
-    private readonly bind?: CallerBinding,
-  ) {
-    this.ids = new IdIndex("request", () => {
-      this.catchUp();
-      return [...this.issued.values()];
-    });
-  }
-
-  /** A record of the journal by its id, when the host is serving and holds it. */
-  recordOf(id: RecordId): StoredRecord | undefined {
-    return this.reader()?.get(id);
-  }
-
-  /** The state of every request, up to the last record of the journal. */
-  requests(): ReadonlyMap<RequestId, RequestState> {
-    this.catchUp();
-    return this.states;
-  }
-
-  /**
-   * The request a command names: an id, a unique prefix or suffix of one, or the run whose one
-   * open ask it is. A whole id of an existing request names that one before any short form is tried. A text that names no request but is an id is said as an id, so a request the
-   * caller may not act on is refused for that and not for being unknown.
-   */
-  named(input: { id?: string | undefined; run?: string | undefined }, sees: (request: Created) => boolean = () => true): RequestId {
-    if (input.id !== undefined) {
-      // The whole id of a request names it, open or ended: a longer id that starts with the same text
-      // is another request. Whether the caller may act on it is for the command to decide.
-      const whole = RequestId.safeParse(input.id);
-      if (whole.success && this.requests().has(whole.data)) return whole.data;
-    }
-    // Only the requests the caller may act on are candidates: a short text never names, or lists in a refusal, another's.
-    const states = [...this.requests().values()].filter((state) => sees(state.created));
-    if (input.id !== undefined) {
-      // What is open is looked at first: a text that names one open request is that one, though it also ends an old one.
-      const open = new Set(states.filter((state) => state.status === "open").map((state) => state.created.id));
-      const seen = new Set(states.map((state) => state.created.id));
-      const named = this.ids.resolve(input.id, (id) => open.has(RequestId.parse(id))) ?? this.ids.resolve(input.id, (id) => seen.has(RequestId.parse(id)));
-      if (named !== undefined) return named;
-      const exact = RequestId.safeParse(input.id);
-      if (exact.success) return exact.data;
-      throw new RequestRefusal("unknown", `the request "${input.id}" does not exist`);
-    }
-    const run = input.run ?? "";
-    const asks = states.filter((state) => state.status === "open" && state.created.from?.kind === "client" && state.created.from.id.startsWith(`run:${run}`)).map((state) => state.created.id);
-    const [only, ...more] = asks;
-    if (only === undefined) throw new RequestRefusal("no-open-ask", `the run "${run}" has no open ask`);
-    if (more.length > 0) throw new RequestRefusal("several-asks", `the run "${run}" has ${String(asks.length)} open asks: ${asks.join(", ")}: name one`);
-    return only;
-  }
-
-  /** The request a text names: an id, a unique prefix or suffix of one. A text that names none is `UnknownId`. */
-  get(text: string): RequestState {
-    const state = this.requests().get(this.ids.require(text));
-    if (state === undefined) throw new UnknownId(text, "request");
-    return state;
-  }
-
-  /** The invocations whose latest state is "paused", up to the last record of the journal. */
-  paused(): Paused[] {
-    this.catchUp();
-    return pausedIn(this.latest.values());
-  }
-
-  private catchUp(): void {
-    const journal = this.reader();
-    if (journal === undefined) return;
-    if (journal !== this.source) {
-      this.source = journal;
-      this.states.clear();
-      this.issued.clear();
-      this.latest.clear();
-      this.cursor = seq(0);
-    }
-    for (const record of journal.since(this.cursor, [...this.types, CORE_TYPES.invocationState])) {
-      this.cursor = record.seq;
-      if (record.type === CORE_TYPES.invocationState) {
-        const data = InvocationState.safeParse(record.data);
-        if (data.success) this.latest.set(data.data.invocation, data.data);
-      } else {
-        const created = applyFact(this.states, record, this.bind);
-        if (created !== undefined) this.issued.set(created.id, { id: created.id, seed: record.id });
-      }
-    }
-  }
-}
-
 /** The request a fact ends, and the state it leaves the request in. */
 function endOf(
   fact: Fact,
@@ -241,19 +133,6 @@ function endOf(
     const data = RequestExpiredRecord.schema.safeParse(fact.data);
     if (!data.success) return undefined;
     return { id: data.data.id, close: (created) => ({ status: "expired", created }) };
-  }
-  return undefined;
-}
-
-/**
- * The request of this question that a record caused: what a handler woken by the record asked. How a
- * handler finds its own request again: a caller does not choose the id of one.
- */
-export function requestOfCause(journal: JournalReader, cause: RecordId, question: string): RequestId | undefined {
-  for (const stored of journal.find({ type: RequestCreated.name })) {
-    if (stored.cause !== cause) continue;
-    const created = RequestCreated.schema.safeParse(stored.data);
-    if (created.success && created.data.question === question) return created.data.id;
   }
   return undefined;
 }
@@ -368,31 +247,10 @@ function requireOpen(id: RequestId, state: RequestState | undefined): Created {
   return state.created;
 }
 
-/** The data of a state change of an invocation, as far as the list of open work needs it. */
-const InvocationState = z.object({
-  invocation: z.string().min(1),
-  state: z.string(),
-  key: z.string().optional(),
-  reason: z.string().optional(),
-  choices: z.array(z.string()).optional(),
-});
-
 /** An invocation that is paused: it waits for a decision between typed choices. */
 export interface Paused {
   readonly invocation: string;
   readonly choices: readonly string[];
   readonly key?: string;
   readonly reason?: string;
-}
-
-/** The invocations among these whose state is "paused". */
-function pausedIn(latest: Iterable<z.infer<typeof InvocationState>>): Paused[] {
-  return [...latest]
-    .filter((data) => data.state === "paused")
-    .map((data) => ({
-      invocation: data.invocation,
-      choices: data.choices ?? [],
-      ...(data.key === undefined ? {} : { key: data.key }),
-      ...(data.reason === undefined ? {} : { reason: data.reason }),
-    }));
 }
