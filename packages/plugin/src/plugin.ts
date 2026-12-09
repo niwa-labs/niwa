@@ -84,9 +84,24 @@ function isThenable(value: unknown): boolean {
   return (typeof value === "object" || typeof value === "function") && value !== null && typeof (value as { then?: unknown }).then === "function";
 }
 
-interface PluginOptions {
+export interface PluginOptions {
   /** Optional metadata version of the plugin. Default: `"1"`. */
   version?: string;
+  /** Concise 1-line domain summary (3-7 words) for MCP instructions and tool discovery; omit for internal-only plugins. */
+  summary?: string;
+}
+
+const SINGLE_LINE_SUMMARY = /^\S[^\r\n]*$/;
+
+function validateSummary(plugin: string, summary: unknown): string {
+  if (typeof summary !== "string") {
+    throw new TypeError(`plugin "${plugin}": summary must be a non-empty single-line string`);
+  }
+  const trimmed = summary.trim();
+  if (!SINGLE_LINE_SUMMARY.test(trimmed)) {
+    throw new TypeError(`plugin "${plugin}": summary must be a non-empty single-line string`);
+  }
+  return trimmed;
 }
 
 /**
@@ -98,7 +113,7 @@ interface PluginOptions {
  * installed later.
  *
  * @throws when the name is not a valid plugin name, when the version is empty,
- * or when there is no setup function.
+ * when summary is empty or multiline, or when there is no setup function.
  */
 export function plugin<S extends (api: PluginApi) => void>(
   name: string,
@@ -108,11 +123,14 @@ export function plugin<S extends (api: PluginApi) => void>(
   if (typeof setup !== "function") {
     throw new Error(`plugin "${String(name)}" needs a setup function`);
   }
+  const validatedName = pluginName(name);
   const version = opts?.version === undefined ? DEFAULT_PLUGIN_VERSION : pluginVersion(opts.version);
+  const summary = opts?.summary === undefined ? undefined : validateSummary(validatedName, opts.summary);
   return {
     kind: "plugin",
-    name: pluginName(name),
+    name: validatedName,
     version,
+    ...(summary === undefined ? {} : { summary }),
     setup,
   };
 }
@@ -130,6 +148,7 @@ export function withoutHandler(source: Plugin, handler: string): Plugin {
     kind: "plugin",
     name: source.name,
     version: source.version,
+    ...(source.summary === undefined ? {} : { summary: source.summary }),
     setup(api) {
       let removed = false;
       let kept = 0;

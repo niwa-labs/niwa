@@ -13,6 +13,7 @@ import { z } from "zod";
 import { actionRef } from "./action.ts";
 import { idSchema } from "./ids.ts";
 import type { Id, IdKind } from "./ids.ts";
+import { DEFAULT_MAX_PAGE_LIMIT, DEFAULT_PAGE_LIMIT } from "./pagination.ts";
 
 /** A description is a few words a person reads in a list: not empty, not a wall, one line. */
 export const DESCRIPTION_MIN = 3;
@@ -50,14 +51,47 @@ export function listRef<K extends IdKind, Filter extends z.ZodRawShape = Empty, 
     readonly filter?: Filter;
     /** The module's fields of each entry, besides `id` and `description`. */
     readonly item?: Item;
+    /** Default page size (default 20). */
+    readonly defaultLimit?: number;
+    /** Maximum page size (default 100). */
+    readonly maxLimit?: number;
+    /** Hide from default agent catalogs, default niwa.describe, and workflow declarations. */
+    readonly internal?: boolean;
   },
 ) {
-  const filter = z.object(shapeOrEmpty(spec.filter));
+  const defaultLimit = spec.defaultLimit ?? DEFAULT_PAGE_LIMIT;
+  const maxLimit = spec.maxLimit ?? DEFAULT_MAX_PAGE_LIMIT;
+  const paginationInput = {
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .max(maxLimit)
+      .optional()
+      .describe(`Max items per page (default ${String(defaultLimit)}, max ${String(maxLimit)}).`),
+    cursor: z
+      .string()
+      .min(1)
+      .max(2048)
+      .optional()
+      .describe("Opaque pagination cursor from previous nextCursor."),
+  };
+  const filterShape = {
+    ...paginationInput,
+    ...shapeOrEmpty(spec.filter),
+  } as Omit<typeof paginationInput, keyof Filter> & Filter;
+  const filter = z.object(filterShape);
   const item = z.object({ id: idSchema(spec.kind), description: EntityDescription }).extend(shapeOrEmpty(spec.item));
   return actionRef(name, {
     description: `List the ${spec.noun}s: the id and the description of each, and what else shows at a glance. Take an id from here to get one.${spec.detail === undefined ? "" : ` ${spec.detail}`}`,
     input: filter,
-    output: z.object({ items: z.array(item) }),
+    output: z.object({
+      items: z.array(item),
+      nextCursor: z.string().min(1).optional(),
+      hasMore: z.literal(true).optional(),
+      total: z.number().int().nonnegative().optional(),
+    }),
+    ...(spec.internal === true ? { internal: true } : {}),
   });
 }
 

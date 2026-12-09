@@ -136,6 +136,12 @@ export interface RecordType<T> {
 /** A JSON Schema, as it travels: a plain document, never a class. */
 export type JsonSchema = JsonSchemaValue;
 
+/** One plugin as niwa describes itself: its name and concise summary. */
+export interface PluginDescription {
+  name: PluginName;
+  summary?: string;
+}
+
 /**
  * One action as niwa describes itself.
  *
@@ -157,6 +163,10 @@ export interface ActionDescription {
   idempotent?: boolean;
   /** The action destroys or overwrites something, when it says so; an irreversible one always does. */
   destructive?: boolean;
+  /** Present and true for internal/service/rule-only actions. */
+  internal?: boolean;
+  /** Owning plugin name (or "host" for built-in host actions). */
+  plugin?: PluginName;
   /** The schema of the input, as JSON Schema. */
   input: JsonSchema;
   /** The schema of the output, as JSON Schema. */
@@ -176,6 +186,8 @@ export interface RecordDescription {
 export interface Description {
   actions: ActionDescription[];
   types: RecordDescription[];
+  /** Active plugins visible to the caller that declare at least one public action and/or summary. */
+  plugins?: PluginDescription[];
 }
 
 /**
@@ -337,6 +349,8 @@ export interface ActionRef<I, O, In = I> {
   description: string;
   input: z.ZodType<I, In>;
   output: z.ZodType<O>;
+  /** Hidden from default agent tool catalogs, default niwa.describe, and workflow script declarations. */
+  readonly internal?: boolean;
   /**
    * The `@target` of a call: what a rule `name@target` of a grant is matched against, such as the
    * area of `rin.decide`. Absent for an action whose rules have no target.

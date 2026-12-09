@@ -498,5 +498,7 @@ export interface Plugin {
   name: PluginName;
   /** Optional metadata version of the plugin (default `"1"`). */
   version: PluginVersion;
+  /** Optional concise 1-line domain summary (3-7 words) for MCP instructions and tool discovery. */
+  summary?: string;
   setup(api: PluginApi): void;
 }

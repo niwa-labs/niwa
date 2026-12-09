@@ -20,6 +20,7 @@ export * from "./types.ts";
 export * from "./access.ts";
 export * from "./denied.ts";
 export * from "./json-schema.ts";
+export * from "./pagination.ts";
 export * from "./tool-name.ts";
 export * from "./speaks-for.ts";
 export * from "./session-ref.ts";

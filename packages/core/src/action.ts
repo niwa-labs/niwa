@@ -140,6 +140,8 @@ export interface ActionSpec<I, O, In = I> {
   idempotent?: boolean;
   /** The action destroys or overwrites something. An irreversible action always does. */
   destructive?: boolean;
+  /** Hidden from default agent tool catalogs, default niwa.describe, and workflow script declarations. */
+  readonly internal?: boolean;
   /** The `@target` of a call, for the rules of a grant that name one. */
   target?(input: I): string | undefined;
   /** The body: what the action actually does. */
@@ -216,6 +218,9 @@ export function action<I, O, In = I>(
           description: target.description,
           input: target.input,
           output: target.output,
+          ...(target.internal === undefined && rawSpec.internal === undefined
+            ? {}
+            : { internal: target.internal ?? rawSpec.internal }),
           ...(target.target === undefined || rawSpec.target !== undefined
             ? {}
             : { target: target.target }),
@@ -250,7 +255,7 @@ export function action<I, O, In = I>(
   if (world !== undefined && !WORLDS.includes(world)) {
     throw new TypeError(`action "${key}": world must be one of ${WORLDS.join(", ")}, got ${describe(world)}`);
   }
-  for (const flag of ["idempotent", "destructive"] as const) {
+  for (const flag of ["idempotent", "destructive", "internal"] as const) {
     const value = spec[flag];
     if (value !== undefined && typeof value !== "boolean") {
       throw new TypeError(`action "${key}": ${flag} must be a boolean, got ${describe(value)}`);
@@ -278,6 +283,7 @@ export function action<I, O, In = I>(
     ...(world === undefined ? {} : { world }),
     ...(spec.idempotent === undefined ? {} : { idempotent: spec.idempotent }),
     ...(spec.destructive === undefined ? {} : { destructive: spec.destructive }),
+    ...(spec.internal === true ? { internal: true } : {}),
     ...(targetOf === undefined ? {} : { target: targetOf }),
     ...(classify === undefined ? {} : { classify }),
     // The wrapper is what makes the promise total: a synchronous body and a synchronous throw
@@ -340,17 +346,21 @@ export function heldAction<I, O, In = I>(target: ActionTarget<I, O, In>): Action
  */
 export function actionRef<I, O, In = I>(
   name: string,
-  spec: Pick<ActionSpec<I, O, In>, "description" | "input" | "output" | "target">,
+  spec: Pick<ActionSpec<I, O, In>, "description" | "input" | "output" | "target" | "internal">,
 ): ActionRef<I, O, In> {
   const key = actionName(name);
   requireDescription(key, spec.description);
   requireSchema(key, "input", spec.input);
   requireSchema(key, "output", spec.output);
+  if (spec.internal !== undefined && typeof spec.internal !== "boolean") {
+    throw new TypeError(`action "${key}": internal must be a boolean, got ${describe(spec.internal)}`);
+  }
   return {
     name: key,
     description: spec.description,
     input: spec.input,
     output: spec.output,
+    ...(spec.internal === true ? { internal: true } : {}),
     ...(spec.target === undefined ? {} : { target: spec.target }),
   };
 }
