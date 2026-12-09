@@ -17,6 +17,7 @@ import type {
   DeliveryReceipt,
   Harness,
   LifeEvent,
+  ResumeOptions,
   SessionControl,
   SessionId,
   SessionState,
@@ -34,11 +35,14 @@ const HARNESS = "plain-harness";
 /** A control side without structured output that tracks delivered messages and pushes life events per session. */
 class PlainControl implements SessionControl {
   readonly starts: StartOptions[] = [];
+  readonly resumes: Array<{ session: string; options: ResumeOptions | undefined }> = [];
+  readonly closes: string[] = [];
   readonly sent: Array<{ session: string; message: string }> = [];
   readonly interrupted: string[] = [];
   nextReceipt?: DeliveryReceipt;
   private counter = 0;
   private readonly turns = new Map<string, number>();
+  private readonly states = new Map<string, SessionState>();
   private readonly lifeQueues = new Map<string, LifeEvent[]>();
   private readonly lifeWakes = new Map<string, () => void>();
   private readonly lifeEnded = new Set<string>();
@@ -47,10 +51,24 @@ class PlainControl implements SessionControl {
     this.starts.push(options);
     this.counter += 1;
     const native = `session-${this.counter}`;
+    this.states.set(native, "idle");
     return { session: sessionId(harnessId(HARNESS), native) };
   }
 
-  async resume(): Promise<void> {}
+  async resume(id: SessionId, options?: ResumeOptions): Promise<void> {
+    this.resumes.push({ session: id.native, options });
+    this.states.set(id.native, "idle");
+    this.turns.set(id.native, 0);
+  }
+
+  async close(id: SessionId): Promise<void> {
+    this.closes.push(id.native);
+    this.states.set(id.native, "unknown");
+  }
+
+  setState(native: string, state: SessionState): void {
+    this.states.set(native, state);
+  }
 
   async send(id: SessionId, message: string): Promise<DeliveryReceipt> {
     this.sent.push({ session: id.native, message });
@@ -106,8 +124,8 @@ class PlainControl implements SessionControl {
     }
   }
 
-  async state(): Promise<SessionState> {
-    return "idle";
+  async state(id: SessionId): Promise<SessionState> {
+    return this.states.get(id.native) ?? "idle";
   }
 }
 
@@ -625,4 +643,145 @@ test("unnumbered queued receipt after host restart binds to the exact started tu
   pending.failTurn(ref, 6, "completed");
   await expect(slot.promise).rejects.toThrow(/turn 6.*ended.*without submitting a valid answer/);
   expect(pending.size).toBe(0);
+});
+
+test("session.ask on a non-native session started without visible upgrades MCP and grant on demand", async () => {
+  const { niwa, home, control } = await served();
+  const started = await call<{ session: string; ref: string }>(niwa, "session.start", {
+    harness: HARNESS,
+    prompt: "init",
+  });
+  expect(control.starts[0]?.servers).toBeUndefined();
+  expect(control.starts[0]?.visible?.actions).toEqual([]);
+
+  const asked = call<{ value: unknown }>(niwa, "session.ask", {
+    session: started.session,
+    prompt: "return structured ok",
+    schema: SCHEMA,
+  });
+  void asked.catch(() => {});
+
+  await eventually(() => control.sent.length === 1);
+  expect(control.closes).toEqual(["session-1"]);
+  expect(control.resumes).toHaveLength(1);
+  const resumed = control.resumes[0]?.options;
+  expect(resumed?.visible?.actions).toEqual([SUBMIT_ANSWER_ACTION]);
+  expect(resumed?.servers?.[0]?.tools).toEqual(["submit_answer"]);
+  const env = resumed?.servers?.[0]?.env;
+  expect(env?.NIWA_VISIBLE).toBe(SUBMIT_ANSWER_ACTION);
+  const secret = env?.NIWA_ID;
+  const mark = env?.NIWA_SESSION_MARK;
+  expect(secret).toBeTruthy();
+  expect(mark).toBeTruthy();
+
+  const id = extractQuestionId(control.sent[0]!.message);
+  const sessionClient = await connect({ home, token: token(secret!) });
+  cleanups.push(() => sessionClient.close());
+  expect(await sessionClient.call(sessionOpenQuestions, { mark: mark! })).toEqual({
+    questions: [{ request: id, schema: SCHEMA }],
+  });
+  expect(
+    await sessionClient.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: { answer: "upgraded" } }),
+  ).toEqual({ accepted: true });
+  expect(await asked).toEqual({ value: { answer: "upgraded" } });
+
+  // A second session.ask reuses the already-upgraded session without closing or re-resuming.
+  const second = call<{ value: unknown }>(niwa, "session.ask", {
+    session: started.session,
+    prompt: "second ask",
+    schema: SCHEMA,
+  });
+  void second.catch(() => {});
+  await eventually(() => control.sent.length === 2);
+  expect(control.closes).toHaveLength(1);
+  expect(control.resumes).toHaveLength(1);
+  const id2 = extractQuestionId(control.sent[1]!.message);
+  expect(
+    await sessionClient.call(actionName(SUBMIT_ANSWER_ACTION), { question: id2, value: { answer: "warm" } }),
+  ).toEqual({ accepted: true });
+  expect(await second).toEqual({ value: { answer: "warm" } });
+});
+
+test("session.ask upgrade preserves launch tool rules and waits for a running turn before reattaching", async () => {
+  const { niwa, home, control } = await served();
+  const started = await call<{ session: string; ref: string }>(niwa, "session.start", {
+    harness: HARNESS,
+    prompt: "init",
+    visible: { actions: ["tool:Read"] },
+  });
+  const native = started.ref.split(" ")[1]!;
+  expect(control.starts[0]?.servers).toBeUndefined();
+  expect(control.starts[0]?.tools).toEqual({ allow: ["Read"] });
+
+  // Simulate an active turn running when session.ask arrives.
+  control.setState(native, "running");
+  const asked = call<{ value: unknown }>(niwa, "session.ask", {
+    session: started.session,
+    prompt: "answer after turn 1",
+    schema: SCHEMA,
+  });
+  void asked.catch(() => {});
+
+  // Must not kill the running turn immediately.
+  await Bun.sleep(60);
+  expect(control.closes).toHaveLength(0);
+  expect(control.resumes).toHaveLength(0);
+
+  // Once turn 1 settles to idle, session.ask reattaches with submit-answer AND preserved tool:Read.
+  control.setState(native, "idle");
+  control.pushLife(native, { kind: "turn-ended", turn: 1, outcome: "completed" });
+
+  await eventually(() => control.sent.length === 1);
+  expect(control.closes).toEqual([native]);
+  expect(control.resumes).toHaveLength(1);
+  expect(control.resumes[0]?.options?.tools).toEqual({ allow: ["Read"] });
+  expect(control.resumes[0]?.options?.visible?.actions).toEqual([SUBMIT_ANSWER_ACTION]);
+
+  const secret = control.resumes[0]?.options?.servers?.[0]?.env.NIWA_ID;
+  const sessionClient = await connect({ home, token: token(secret!) });
+  cleanups.push(() => sessionClient.close());
+  const id = extractQuestionId(control.sent[0]!.message);
+  expect(
+    await sessionClient.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: { answer: "preserved" } }),
+  ).toEqual({ accepted: true });
+  expect(await asked).toEqual({ value: { answer: "preserved" } });
+});
+
+test("cold resume by a limited run preserves submit-answer on a non-native session", async () => {
+  const { niwa, home, control } = await served();
+  const runToken = niwa.issueToken(principalOf("run", "run-limited"), {
+    grant: grant(["call:session.start", "call:session.ask", "call:session.send", "call:session.resume"]),
+  });
+  const runClient = await connect({ home, token: runToken });
+  cleanups.push(() => runClient.close());
+
+  const started = await runClient.call<{ harness: string; prompt: string; visible: { actions: string[] } }, { session: string; ref: string }>(
+    actionName("session.start"),
+    { harness: HARNESS, prompt: "", visible: { actions: [SUBMIT_ANSWER_ACTION] } },
+  );
+  const native = started.ref.split(" ")[1]!;
+  expect(control.starts[0]?.visible?.actions).toEqual([SUBMIT_ANSWER_ACTION]);
+
+  // Simulate process detach -> cold resume by the same limited run.
+  await control.close(sessionId(harnessId(HARNESS), native));
+  const asked = runClient.call<unknown, { value: unknown }>(actionName("session.ask"), {
+    session: started.session,
+    prompt: "after cold resume",
+    schema: SCHEMA,
+  });
+  void asked.catch(() => {});
+
+  await eventually(() => control.sent.length === 1);
+  expect(control.resumes).toHaveLength(1);
+  expect(control.resumes[0]?.options?.visible?.actions).toEqual([SUBMIT_ANSWER_ACTION]);
+  expect(control.resumes[0]?.options?.servers?.[0]?.env.NIWA_VISIBLE).toBe(SUBMIT_ANSWER_ACTION);
+
+  const secret = control.resumes[0]?.options?.servers?.[0]?.env.NIWA_ID;
+  const sessionClient = await connect({ home, token: token(secret!) });
+  cleanups.push(() => sessionClient.close());
+  const id = extractQuestionId(control.sent[0]!.message);
+  expect(
+    await sessionClient.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: { answer: "resumed-run" } }),
+  ).toEqual({ accepted: true });
+  expect(await asked).toEqual({ value: { answer: "resumed-run" } });
 });

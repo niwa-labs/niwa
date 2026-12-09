@@ -3004,6 +3004,13 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       }
     };
 
+    const grantHasSubmitAnswer = (restored: ReturnType<typeof lastLaunchOf>): boolean =>
+      restored !== undefined &&
+      specsOf(restored.rules).some((spec) => {
+        const entry = rule(spec);
+        return entry.verb === "call" && String(entry.name) === SUBMIT_ANSWER_ACTION;
+      });
+
     const narrowRequestedForIssuer = (
       issuer: Caller,
       harness: string,
@@ -3011,12 +3018,25 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       explicitVisible: VisibleActionsInput | undefined,
       owned: ReturnType<typeof startedOf>,
       ownerRun: string | undefined,
+      requireSubmitAnswer = false,
     ): { requested: VisibleActionsInput | undefined; visible: VisibleActions; rules: Grant; narrowedByIssuer: boolean } => {
+      const addSubmitAnswer = requireSubmitAnswer && !supports(instanceOf(bindings, harness), "control", "structuredOutput");
+      const withSubmitAnswer = (input: VisibleActionsInput | undefined): VisibleActionsInput | undefined => {
+        if (!addSubmitAnswer) return input;
+        const actions = input?.actions ?? [];
+        const has = actions.some((spec) => {
+          const entry = rule(spec);
+          return entry.verb === "call" && String(entry.name) === SUBMIT_ANSWER_ACTION;
+        });
+        return has && input !== undefined
+          ? input
+          : { ...(input ?? {}), actions: [...actions, SUBMIT_ANSWER_ACTION] };
+      };
       if (explicitVisible !== undefined) {
-        const requested: VisibleActionsInput = {
+        const requested = withSubmitAnswer({
           ...explicitVisible,
           disabledTools: [...new Set([...(owned?.disabledTools ?? []), ...(explicitVisible.disabledTools ?? [])])],
-        };
+        })!;
         const visible = visibleFor(harness, callsOf(requested));
         let rules = grantOfSession(issuer, requested, visible);
         if (ownerRun !== undefined && restored !== undefined) {
@@ -3027,17 +3047,22 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         return { requested, visible, rules, narrowedByIssuer: false };
       }
       if (restored === undefined) {
-        const visible = visibleFor(harness, undefined);
-        return { requested: undefined, visible, rules: grantOfSession(issuer, undefined, visible), narrowedByIssuer: false };
+        const requested = withSubmitAnswer(undefined);
+        const visible = visibleFor(harness, callsOf(requested));
+        return { requested, visible, rules: grantOfSession(issuer, requested, visible), narrowedByIssuer: false };
       }
       const issuerRights = api.rights(issuer);
       if (issuerRights === "unlimited") {
-        const requested = restored.request;
+        const requested = withSubmitAnswer(restored.request);
         const visible = visibleFor(harness, callsOf(requested));
         const rules = grantOfSession(issuer, requested, visible);
         return { requested, visible, rules, narrowedByIssuer: false };
       }
       const ownNames = new Set<string>([SUBMIT_ANSWER_ACTION, sessionOpenQuestions.name, accessMine]);
+      const hadSubmitAnswer = (restored.request.actions ?? []).some((spec) => {
+        const entry = rule(spec);
+        return entry.verb === "call" && String(entry.name) === SUBMIT_ANSWER_ACTION;
+      });
       const restoredActions = (restored.request.actions ?? []).filter((spec) => {
         const entry = rule(spec);
         return entry.verb !== "call" || !ownNames.has(String(entry.name));
@@ -3069,8 +3094,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         }
         effectiveActions = intersected;
       }
+      const needsSubmitAction = addSubmitAnswer || (hadSubmitAnswer && !supports(instanceOf(bindings, harness), "control", "structuredOutput"));
       const requested: VisibleActionsInput = {
-        actions: effectiveActions,
+        actions: needsSubmitAction ? [...effectiveActions, SUBMIT_ANSWER_ACTION] : effectiveActions,
         disabledTools: restored.request.disabledTools,
       };
       const visible = visibleFor(harness, callsOf(requested));
@@ -3103,8 +3129,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       visible?: VisibleActionsInput;
       check?: () => void;
       admitSlot?: boolean;
+      requireSubmitAnswer?: boolean;
     }): Promise<z.output<typeof sessionResume.output>> => {
-      const { ref, id, control, caller, ctx, prompt, rawPrompt, effort: requestedEffort, context: requestedContext, visible: explicitVisible, check, admitSlot = false } = params;
+      const { ref, id, control, caller, ctx, prompt, rawPrompt, effort: requestedEffort, context: requestedContext, visible: explicitVisible, check, admitSlot = false, requireSubmitAnswer = false } = params;
       if (ended(ref)) {
         throw new SessionRefusal("ended-session", "the session has ended");
       }
@@ -3132,11 +3159,24 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         resumeMode = owned?.mode;
 
         const issuer = issuerForAttach(ref, caller, restored);
-        const { requested, visible, rules, narrowedByIssuer } = narrowRequestedForIssuer(issuer, id.harness, restored, explicitVisible, owned, ownerRun);
+        const upgradingForAsk =
+          requireSubmitAnswer === true &&
+          options.niwaMcp !== undefined &&
+          !supports(instanceOf(bindings, id.harness), "control", "structuredOutput") &&
+          !grantHasSubmitAnswer(restored);
+        const { requested, visible, rules, narrowedByIssuer } = narrowRequestedForIssuer(
+          issuer,
+          id.harness,
+          restored,
+          explicitVisible,
+          owned,
+          ownerRun,
+          upgradingForAsk,
+        );
 
         const priorState = await control.state(id);
         const markClosed = restored !== undefined && sessionGrantClosed(restored.mark);
-        const gone = priorState === "unknown" || markClosed;
+        const gone = priorState === "unknown" || markClosed || upgradingForAsk;
         if (gone && (options.environmentContext !== undefined || launchEnvironment.current(ref) !== undefined)) {
           if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "another cold launch is preparing its context");
           launchingContext.add(ref);
@@ -3218,7 +3258,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         check?.();
         checkActiveControl(ref, caller);
         const token =
-          reuseMark && explicitVisible === undefined && !narrowedByIssuer
+          reuseMark && explicitVisible === undefined && !narrowedByIssuer && !upgradingForAsk
             ? api.issueToken("session", mark, { parent: issuer })
             : tokenFor(mark, rules, issuer);
         if (!reuseMark) issuedFreshMark = mark;
@@ -3412,7 +3452,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       ref: SessionRef,
       caller: Caller,
       ctx: ActionContext,
-      opts?: { check?: () => void; context?: ContextMode },
+      opts?: { check?: () => void; context?: ContextMode; requireSubmitAnswer?: boolean },
     ): Promise<void> => {
       if (ended(ref)) {
         throw new SessionRefusal("ended-session", "the session has ended");
@@ -3421,28 +3461,50 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const binding = bindings.find((one) => one.instance.id === id.harness);
       if (binding?.control === undefined) return;
       const control = binding.control;
-      await withSessionLock(ref, async () => {
-        if (ended(ref)) {
-          throw new SessionRefusal("ended-session", "the session has ended");
+      const needsAskUpgrade = (): boolean =>
+        opts?.requireSubmitAnswer === true &&
+        options.niwaMcp !== undefined &&
+        !supports(binding.instance, "control", "structuredOutput") &&
+        !grantHasSubmitAnswer(lastLaunchOf(ref));
+
+      for (;;) {
+        if (needsAskUpgrade()) {
+          while (!ended(ref) && (await control.state(id)) === "running") {
+            ctx.signal?.throwIfAborted();
+            await api.untilCommit(200, ctx.signal);
+          }
         }
-        opts?.check?.();
-        checkActiveControl(ref, caller);
-        const priorState = await control.state(id);
-        const restored = lastLaunchOf(ref);
-        const markClosed = restored !== undefined && sessionGrantClosed(restored.mark);
-        if (priorState !== "unknown" && !markClosed) return;
-        if (!supports(binding.instance, "control", "resume") && !markClosed) return;
-        requireAbility(binding.instance, "control", "resume");
-        await attachLocked({
-          ref,
-          id,
-          control,
-          caller,
-          ctx,
-          context: opts?.context,
-          check: opts?.check,
+        let retryRunning = false;
+        await withSessionLock(ref, async () => {
+          if (ended(ref)) {
+            throw new SessionRefusal("ended-session", "the session has ended");
+          }
+          opts?.check?.();
+          checkActiveControl(ref, caller);
+          const priorState = await control.state(id);
+          const restored = lastLaunchOf(ref);
+          const markClosed = restored !== undefined && sessionGrantClosed(restored.mark);
+          const upgradingForAsk = needsAskUpgrade();
+          if (upgradingForAsk && priorState === "running") {
+            retryRunning = true;
+            return;
+          }
+          if (priorState !== "unknown" && !markClosed && !upgradingForAsk) return;
+          if (!supports(binding.instance, "control", "resume") && !markClosed && !upgradingForAsk) return;
+          requireAbility(binding.instance, "control", "resume");
+          await attachLocked({
+            ref,
+            id,
+            control,
+            caller,
+            ctx,
+            context: opts?.context,
+            check: opts?.check,
+            requireSubmitAnswer: opts?.requireSubmitAnswer,
+          });
         });
-      });
+        if (!retryRunning) return;
+      }
     };
 
     const resumeAction = (check?: () => void) => action(sessionResume, {
@@ -4137,8 +4199,17 @@ ${message}`,
           const schema = z.fromJSONSchema(input.schema);
           const releaseAsk = pool.acquireTurn(ref);
           try {
-            await ensureAttached(ref, ctx.caller, ctx, { context: input.context });
-            if (supports(instance, "control", "structuredOutput")) {
+            const nativeStructured = supports(instance, "control", "structuredOutput");
+            if (!nativeStructured && askPrompt.attachments !== undefined && askPrompt.attachments.length > 0) {
+              throw new Unsupported(
+                id.harness,
+                "control",
+                "ask",
+                "attachments on session.ask require native structured output; use session.turn-send with schema instead",
+              );
+            }
+            await ensureAttached(ref, ctx.caller, ctx, { context: input.context, requireSubmitAnswer: !nativeStructured });
+            if (nativeStructured) {
               await ctx.emit(SessionAskStarted, { session: ref, operation: ctx.operationId, schema: input.schema });
               const maxRetries = ASK_RETRIES;
               let prompt = askPrompt;
@@ -4181,14 +4252,6 @@ ${message}`,
                   ...(askPrompt.attachments === undefined ? {} : { attachments: askPrompt.attachments }),
                 };
               }
-            }
-            if (askPrompt.attachments !== undefined && askPrompt.attachments.length > 0) {
-              throw new Unsupported(
-                id.harness,
-                "control",
-                "ask",
-                "attachments on session.ask require native structured output; use session.turn-send with schema instead",
-              );
             }
             // The harness cannot answer natively: register a turn-bound structured-answer slot,
             // deliver the prompt directly through the session send pipeline, and resolve via `submit-answer`.
