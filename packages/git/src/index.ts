@@ -33,8 +33,8 @@ import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync } from "node:f
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { CatchableError, EntityDescription, IdIndex, action, idSchema, recordId, seq, stableJson } from "@niwa-labs/core";
-import type { ActionContext, IssuedId, JournalReader, RecordId, RecordTypeName, SessionRef } from "@niwa-labs/core";
+import { CatchableError, EntityDescription, action, idSchema, recordId, stableJson } from "@niwa-labs/core";
+import type { ActionContext, RecordId, SessionRef } from "@niwa-labs/core";
 import { BUILTIN_WORKFLOW, TIMER_OFFER, plugin } from "@niwa-labs/plugin";
 import type { Plugin, Subscriber } from "@niwa-labs/plugin";
 
@@ -50,8 +50,10 @@ import type { WorktreeEntity, WorktreeState } from "./actions.ts";
 import { aheadOf, branchOf, commitOf, commonDirOf, copyIncluded, currentBase, gitOut, gitRun, headOf, isDirty, repoOf, topOf, verifiedRemote } from "./git.ts";
 import { registeredWorktree, verifyCheckout } from "./registration.ts";
 export { registeredWorktree } from "./registration.ts";
-import { CheckoutVerified, HeadMoved, RemoteUpdated, WorktreeCreated, WorktreeRemote, WorktreeRemovalClaimed, WorktreeRemoved, WorktreeReserved } from "./record-types.ts";
+import { CheckoutVerified, HeadMoved, RemoteUpdated, WorktreeCreated, WorktreeRemovalClaimed, WorktreeRemoved, WorktreeReserved } from "./record-types.ts";
 import type { RemovalMatch, Worktree, WorktreeId } from "./record-types.ts";
+import { GIT_MIGRATIONS, GitStore, gitSessionCwdsTable, gitWorktreesTable } from "./store.ts";
+import type { WorktreeEntry } from "./store.ts";
 
 const DAY_MS = 86_400_000;
 
@@ -79,43 +81,6 @@ export class WorktreeRefusal extends CatchableError {
     super(message);
     this.code = code;
   }
-}
-
-/** What the journal says of one worktree. */
-interface Entry {
-  readonly worktree: Worktree;
-  /** When it was made, from its record. */
-  readonly at: number;
-  readonly removed: boolean;
-}
-
-/** The worktrees the journal holds, by id, in the order they were made. */
-function fold(journal: JournalReader | undefined): Map<string, Entry> {
-  const entries = new Map<string, Entry>();
-  if (journal === undefined) return entries;
-  for (const stored of journal.since(seq(0), [WorktreeCreated.name, WorktreeRemoved.name])) {
-    if (stored.type === WorktreeCreated.name) {
-      const parsed = WorktreeCreated.schema.safeParse(stored.data);
-      if (parsed.success) entries.set(parsed.data.id, { worktree: parsed.data, at: stored.at, removed: false });
-      continue;
-    }
-    const parsed = WorktreeRemoved.schema.safeParse(stored.data);
-    const known = parsed.success ? entries.get(parsed.data.id) : undefined;
-    if (parsed.success && known !== undefined) entries.set(parsed.data.id, { ...known, removed: true });
-  }
-  return entries;
-}
-
-/** A worktree id comes from its first record, which may be a creation without a reservation. */
-function worktreeIds(journal: () => JournalReader | undefined): IdIndex<"worktree"> {
-  return new IdIndex("worktree", () => {
-    const issued = new Map<string, IssuedId>();
-    for (const stored of journal()?.since(seq(0), [WorktreeReserved.name, WorktreeCreated.name]) ?? []) {
-      const parsed = WorktreeCreated.schema.safeParse(stored.data);
-      if (parsed.success && !issued.has(parsed.data.id)) issued.set(parsed.data.id, { id: parsed.data.id, seed: stored.id });
-    }
-    return [...issued.values()];
-  });
 }
 
 /** The record an action writes first: the seed of what it makes, the same when the step is made again. */
@@ -194,38 +159,6 @@ async function inspect(worktree: Worktree): Promise<Inspected> {
 }
 
 const standing = async (worktree: Worktree): Promise<Standing> => (await inspect(worktree)).standing;
-
-/** The last head recorded for each worktree: the one its last `git.head.moved` names, else none. */
-function recordedHeads(journal: JournalReader | undefined): Map<string, string> {
-  const heads = new Map<string, string>();
-  for (const stored of journal?.since(seq(0), [HeadMoved.name]) ?? []) {
-    const parsed = HeadMoved.schema.safeParse(stored.data);
-    if (parsed.success) heads.set(parsed.data.worktree, parsed.data.head);
-  }
-  return heads;
-}
-
-/** The last verified remote recorded for each worktree: absent for one whose last record says there is none. */
-function recordedRemotes(journal: JournalReader | undefined): Map<string, WorktreeRemote> {
-  const remotes = new Map<string, WorktreeRemote>();
-  for (const stored of journal?.since(seq(0), [RemoteUpdated.name]) ?? []) {
-    const parsed = RemoteUpdated.schema.safeParse(stored.data);
-    if (!parsed.success) continue;
-    if (parsed.data.remote === undefined) remotes.delete(parsed.data.worktree);
-    else remotes.set(parsed.data.worktree, parsed.data.remote);
-  }
-  return remotes;
-}
-
-/** The directory a session was started in, by its ref, from the sessions module's records read by name. */
-function cwdOfSession(journal: JournalReader | undefined, session: string): string | undefined {
-  let cwd: string | undefined;
-  for (const stored of journal?.since(seq(0), ["session.started" as RecordTypeName]) ?? []) {
-    const data = stored.data as { session?: unknown; cwd?: unknown };
-    if (data.session === session && typeof data.cwd === "string") cwd = data.cwd;
-  }
-  return cwd;
-}
 
 /** Why a worktree may not be removed, or undefined when it may. */
 function refusalOf(id: string, inspected: Inspected): WorktreeRefusal | undefined {
@@ -375,9 +308,10 @@ export function git(options: GitOptions = {}): Plugin {
     }
 
     const journal = () => api.journal?.();
-    const ids = worktreeIds(journal);
+    api.db.migrate(GIT_MIGRATIONS);
+    const worktrees = new GitStore(api.db);
+    api.onCommit((records) => worktrees.applySessionRecords(records));
     const store = () => join(api.home(), "worktrees");
-    const entries = () => fold(journal());
 
     api.declare(CheckoutVerified, WorktreeReserved, WorktreeCreated, WorktreeRemovalClaimed, WorktreeRemoved, HeadMoved, RemoteUpdated);
 
@@ -390,8 +324,8 @@ export function git(options: GitOptions = {}): Plugin {
         world: "local",
         async run(input, ctx) {
           const birth = birthOf(ctx);
-          const id = ids.issue(birth);
-          const known = entries().get(id);
+          const id = worktrees.issueId(birth);
+          const known = worktrees.get(id);
           if (known !== undefined) return known.worktree;
           // What an earlier attempt reserved is what this one makes: the base is not read again.
           const earlier = journal()?.get(birth);
@@ -416,12 +350,18 @@ export function git(options: GitOptions = {}): Plugin {
               throw new WorktreeRefusal("changed", "the reserved checkout differs from the requested repository");
             }
           }
-          await ctx.emit(WorktreeReserved, reserved);
+          ctx.db.transaction((tx) => {
+            const record = tx.emit(WorktreeReserved, reserved);
+            worktrees.recordReserved(tx.client, reserved, record);
+          });
           const { source, ...worktree } = reserved;
           await checkout(worktree, earlier !== undefined);
           await copyIncluded(source ?? worktree.repo, worktree.path);
           await verifyCheckout(api, worktree, `${ctx.operationId}/emit/2`);
-          await ctx.emit(WorktreeCreated, worktree);
+          ctx.db.transaction((tx) => {
+            const record = tx.emit(WorktreeCreated, worktree);
+            worktrees.recordCreated(tx.client, worktree, record);
+          });
           return worktree;
         },
       }),
@@ -433,7 +373,7 @@ export function git(options: GitOptions = {}): Plugin {
         effect: "read",
         world: "local",
         async run() {
-          const live = [...entries().values()].filter((entry) => !entry.removed);
+          const live = worktrees.live();
           const named = new Set<string>(live.map((entry) => entry.worktree.id));
           const now = Date.now();
           const recorded = await Promise.all(
@@ -466,8 +406,8 @@ export function git(options: GitOptions = {}): Plugin {
         effect: "read",
         world: "local",
         async run(input) {
-          const id = ids.require(input.id);
-          const entry = entries().get(id);
+          const id = worktrees.requireId(input.id);
+          const entry = worktrees.get(id);
           if (entry === undefined || entry.removed) throw new WorktreeRefusal("orphan", `the worktree "${id}" was removed`);
           return { ...entry.worktree, ...(await standing(entry.worktree)) };
         },
@@ -495,7 +435,7 @@ export function git(options: GitOptions = {}): Plugin {
         effect: "record",
         world: "niwa",
         async run(input, ctx) {
-          const only = input.worktree === undefined ? undefined : ids.require(input.worktree);
+          const only = input.worktree === undefined ? undefined : worktrees.requireId(input.worktree);
           const moved: Array<{ worktree: WorktreeId; head: string }> = [];
           // The records are numbered in the order they are written: an attempt that was cut off wrote the first
           // ones, and they are written again as they were, so the new ones follow them and are not taken for them.
@@ -510,29 +450,38 @@ export function git(options: GitOptions = {}): Plugin {
             await ctx.emit(HeadMoved, head);
             moved.push({ worktree: head.worktree, head: head.head });
           }
-          for (const { worktree, removed } of entries().values()) {
-            if (removed || (only !== undefined && worktree.id !== only)) continue;
-            await worktreeTurn(worktree.id, async () => {
+          for (const candidate of worktrees.live()) {
+            if (only !== undefined && candidate.worktree.id !== only) continue;
+            await worktreeTurn(candidate.worktree.id, async () => {
+              const current = worktrees.get(candidate.worktree.id);
+              if (current === undefined || current.removed) return;
+              const { worktree } = current;
               if (!existsSync(worktree.path)) return;
               const head = await headOf(worktree.path);
-              const previous = recordedHeads(journal()).get(worktree.id) ?? worktree.baseSha;
+              const previous = current.lastHead ?? worktree.baseSha;
               if (head !== undefined && head !== previous) {
                 const branch = await branchOf(worktree.path);
-                await ctx.emit(HeadMoved, {
-                  worktree: worktree.id,
-                  repo: worktree.repo,
-                  path: worktree.path,
-                  ...(branch === undefined ? {} : { branch }),
-                  head,
-                  previous,
-                  ...(input.session === undefined ? {} : { session: input.session }),
+                ctx.db.transaction((tx) => {
+                  tx.emit(HeadMoved, {
+                    worktree: worktree.id,
+                    repo: worktree.repo,
+                    path: worktree.path,
+                    ...(branch === undefined ? {} : { branch }),
+                    head,
+                    previous,
+                    ...(input.session === undefined ? {} : { session: input.session }),
+                  });
+                  worktrees.recordHead(tx.client, worktree.id, head);
                 });
                 moved.push({ worktree: worktree.id, head });
               }
               const remote = existsSync(worktree.repo) ? await verifiedRemote(worktree.repo, worktree.base) : undefined;
-              const recorded = recordedRemotes(journal()).get(worktree.id);
+              const recorded = current.lastRemote;
               if (stableJson(remote ?? null) !== stableJson(recorded ?? null)) {
-                await ctx.emit(RemoteUpdated, { worktree: worktree.id, repo: worktree.repo, ...(remote === undefined ? {} : { remote }) });
+                ctx.db.transaction((tx) => {
+                  tx.emit(RemoteUpdated, { worktree: worktree.id, repo: worktree.repo, ...(remote === undefined ? {} : { remote }) });
+                  worktrees.recordRemote(tx.client, worktree.id, remote);
+                });
               }
             });
           }
@@ -555,11 +504,11 @@ export function git(options: GitOptions = {}): Plugin {
         handler: async (data, step) => {
           const session = (data as { session?: unknown }).session;
           if (typeof session !== "string") return;
-          const cwd = cwdOfSession(journal(), session);
+          const cwd = worktrees.sessionCwd(session);
           if (cwd === undefined) return;
           const at = real(cwd);
-          for (const { worktree, removed } of entries().values()) {
-            if (removed || !within(at, real(worktree.path))) continue;
+          for (const { worktree } of worktrees.live()) {
+            if (!within(at, real(worktree.path))) continue;
             await step(gitHeadObserve, { worktree: worktree.id, session: session as SessionRef }, { key: `observe:${worktree.id}` });
           }
         },
@@ -569,7 +518,7 @@ export function git(options: GitOptions = {}): Plugin {
 
     /** Remove a recorded worktree: refused unless it may go or it is forced, then written. */
     const removeEntry = async (
-      entry: Entry,
+      entry: WorktreeEntry,
       force: boolean,
       emit: (data: { id: WorktreeId; forced: boolean }) => Promise<unknown>,
     ): Promise<void> => {
@@ -614,7 +563,10 @@ export function git(options: GitOptions = {}): Plugin {
         if (removed.code !== 0) throw new WorktreeRefusal("changed", `git keeps ${path}: ${removed.stderr.trim()}`);
       }
       if (existsSync(path)) throw new WorktreeRefusal("changed", `the worktree "${id}" is still present`);
-      await ctx.emit(WorktreeRemoved, { id, forced: false, branchKept: true });
+      ctx.db.transaction((tx) => {
+        tx.emit(WorktreeRemoved, { id, forced: false, branchKept: true });
+        worktrees.recordRemoved(tx.client, id);
+      });
     };
 
     api.action(
@@ -625,9 +577,9 @@ export function git(options: GitOptions = {}): Plugin {
         world: "local", destructive: true,
         async run(input, ctx) {
           const force = input.force ?? false;
-          const id = ids.resolve(input.id);
+          const id = worktrees.resolveId(input.id);
           return worktreeTurn(id ?? input.id, async () => {
-            const entry = id === undefined ? undefined : entries().get(id);
+            const entry = id === undefined ? undefined : worktrees.get(id);
             if (input.onlyIf !== undefined) {
               if (entry === undefined || input.id !== entry.worktree.id) return { id: input.id, removed: false };
               if (entry.removed) {
@@ -638,7 +590,12 @@ export function git(options: GitOptions = {}): Plugin {
               return { id: entry.worktree.id, removed: true };
             }
             if (entry !== undefined && !entry.removed) {
-              await removeEntry(entry, force, (data) => ctx.emit(WorktreeRemoved, data));
+              await removeEntry(entry, force, async (data) => {
+                ctx.db.transaction((tx) => {
+                  tx.emit(WorktreeRemoved, data);
+                  worktrees.recordRemoved(tx.client, data.id);
+                });
+              });
               return { id: entry.worktree.id, removed: true };
             }
             // A directory of the store that no record names, or that took the place of a worktree that was removed.
@@ -698,3 +655,5 @@ export {
   WorktreeRemoved,
   WorktreeReserved,
 } from "./record-types.ts";
+export { GIT_MIGRATIONS, GitStore, gitSessionCwdsTable, gitWorktreesTable } from "./store.ts";
+export type { WorktreeEntry } from "./store.ts";

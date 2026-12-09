@@ -113,7 +113,7 @@ test("a worktree created before reservations can still be named and its create r
   const [birth] = journal.of("git.worktree.reserved");
   const [created] = journal.of("git.worktree.created");
   if (birth === undefined || created === undefined) throw new Error("the create must write both records");
-  journal.records.splice(0, journal.records.length, { ...created, id: birth.id, seq: birth.seq });
+  journal.replace([{ ...created, id: birth.id, seq: birth.seq }]);
 
   await expect(run(actions, journal, "git.worktree.get", { id: made.id }, "get")).resolves.toMatchObject({ id: made.id });
   await expect(run(actions, journal, "git.worktree.create", { repo, ...NOTE }, operation)).resolves.toEqual(made);
@@ -129,7 +129,7 @@ test("removal can find the repository when a recorded linked source has gone", a
   const [birth] = journal.of("git.worktree.reserved");
   const [created] = journal.of("git.worktree.created");
   if (birth === undefined || created === undefined) throw new Error("the create must write both records");
-  journal.records.splice(0, journal.records.length, { ...created, id: birth.id, seq: birth.seq, data: { ...made, repo: source } });
+  journal.replace([{ ...created, id: birth.id, seq: birth.seq, data: { ...made, repo: source } }]);
   gitIn(repo, "worktree", "remove", source);
   commitIn(made.path, "child.txt");
 
