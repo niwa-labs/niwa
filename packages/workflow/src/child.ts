@@ -173,9 +173,10 @@ function keyOf(explicitKey: string | undefined): string {
   if (explicitKey !== undefined) {
     if (explicitKey.trim() === "") throw new Error("step key must be a non-empty string");
     if (explicitKey.includes("~")) throw new Error(`the label "${explicitKey}" holds "~", which is kept for the steps of a call`);
-    const full = branch !== undefined && branch.path.includes("@") ? `${branch.path}.label:${explicitKey}` : `label:${explicitKey}`;
+    const scoped = branch !== undefined && branch.path !== "";
+    const full = scoped ? `${branch.path}.label:${explicitKey}` : `label:${explicitKey}`;
     if (usedKeys.has(full)) {
-      throw new Error(`the label "${explicitKey}" is used twice in this ${branch !== undefined && branch.path.includes("@") ? `branch "${branch.path}"` : "run"}: a label names one call`);
+      throw new Error(`the label "${explicitKey}" is used twice in this ${scoped ? `branch "${branch.path}"` : "run"}: a label names one call`);
     }
     usedKeys.add(full);
     return full;

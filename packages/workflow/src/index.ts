@@ -603,6 +603,27 @@ export function workflow(opts: WorkflowOptions = {}) {
         }
       };
 
+      const emitSynced = async <T>(
+        type: RecordType<T>,
+        data: T,
+        opts?: { ctx?: Pick<ActionContext, "emit" | "db">; id?: ReturnType<typeof recordId> },
+      ): Promise<StoredRecord> => {
+        const emitOpts = opts?.id === undefined ? undefined : { id: opts.id };
+        if (wfDb.open) {
+          const dbHandle = opts?.ctx !== undefined ? opts.ctx.db : api.db;
+          return dbHandle.transaction((tx) => {
+            const rec = emitOpts === undefined ? tx.emit(type, data) : tx.emit(type, data, emitOpts);
+            runner.markSynced(rec.id);
+            wfDb.syncRecord(tx.client, rec);
+            return rec;
+          });
+        }
+        if (opts?.ctx !== undefined) {
+          return opts.ctx.emit(type, data);
+        }
+        return emitOpts === undefined ? api.emit(type, data) : api.emit(type, data, emitOpts);
+      };
+
       const deadlineTimers = new Map<string, () => void>();
 
       const watchDeadline = (run: string): void => {
@@ -615,7 +636,7 @@ export function workflow(opts: WorkflowOptions = {}) {
           changeControl(run, async () => {
             deadlineTimers.delete(run);
             if (statusOf(journal(), run, syncedStore()).state === "finished" || deadlineOf(journal(), run) !== at) return;
-            await clock.emit(RunPauseRequested, { run: RunId.parse(run), kind: "deadline", deadline: at });
+            await emitSynced(RunPauseRequested, { run: RunId.parse(run), kind: "deadline", deadline: at });
           }),
         );
         deadlineTimers.set(run, stop);
@@ -630,27 +651,8 @@ export function workflow(opts: WorkflowOptions = {}) {
       async function cancelTree(run: RunId, emitCtx?: Pick<ActionContext, "emit" | "db">): Promise<void> {
         const folded = syncedStore();
         const latest = folded.followSuperseded(run);
-        const emit = emitCtx !== undefined
-          ? <T>(type: RecordType<T>, data: T) =>
-              wfDb.open
-                ? Promise.resolve(
-                    emitCtx.db.transaction((tx) => {
-                      const rec = tx.emit(type, data);
-                      wfDb.syncRecord(tx.client, rec);
-                      return rec;
-                    }),
-                  )
-                : emitCtx.emit(type, data)
-          : <T>(type: RecordType<T>, data: T) =>
-              wfDb.open
-                ? Promise.resolve(
-                    api.db.transaction((tx) => {
-                      const rec = tx.emit(type, data);
-                      wfDb.syncRecord(tx.client, rec);
-                      return rec;
-                    }),
-                  )
-                : api.emit(type, data);
+        const emit = <T>(type: RecordType<T>, data: T) =>
+          emitSynced(type, data, emitCtx === undefined ? undefined : { ctx: emitCtx });
 
         if (statusOf(journal(), latest, syncedStore()).state !== "finished") {
           await changeControl(latest, async () => {
@@ -750,7 +752,7 @@ export function workflow(opts: WorkflowOptions = {}) {
             {
               caller,
               operationId,
-              emit: (type, data) => api.emit(type, data, { id: recordId(`${operationId}/emit/1`) }),
+              emit: (type, data) => emitSynced(type, data, { id: recordId(`${operationId}/emit/1`) }),
               stepCall: (target, stepInput) => api.call(target, stepInput),
             },
             {
@@ -807,6 +809,7 @@ export function workflow(opts: WorkflowOptions = {}) {
           if (wfDb.open) {
             api.db.transaction((tx) => {
               const supRec = tx.emit(RunSuperseded, { run: oldRun, by: nextRun, reason: "continued-as-new" });
+              runner.markSynced(supRec.id);
               wfDb.markRunSuperseded(tx.client, oldRun, nextRun, {
                 at: Number(supRec.at),
                 seq: supRec.seq,
@@ -814,6 +817,7 @@ export function workflow(opts: WorkflowOptions = {}) {
                 continued: true,
               });
               const reqRec = tx.emit(RunRequested, requestedPayload);
+              runner.markSynced(reqRec.id);
               wfDb.upsertRunRequested(tx.client, requestedPayload, {
                 at: Number(reqRec.at),
                 seq: reqRec.seq,
@@ -822,6 +826,7 @@ export function workflow(opts: WorkflowOptions = {}) {
               });
               if (existingHold !== undefined) {
                 const holdRec = tx.emit(RunHoldRequested, { run: nextRun, tree: existingHold.tree, effects: "deny" });
+                runner.markSynced(holdRec.id);
                 wfDb.syncRecord(tx.client, holdRec);
               }
             });
@@ -856,16 +861,7 @@ export function workflow(opts: WorkflowOptions = {}) {
       const actionRequestCtx = (ctx: ActionContext): RunRequestCtx => ({
         caller: ctx.caller,
         operationId: ctx.operationId,
-        emit: async (type, data) => {
-          if (wfDb.open) {
-            return ctx.db.transaction((tx) => {
-              const rec = tx.emit(type, data);
-              wfDb.syncRecord(tx.client, rec);
-              return rec;
-            });
-          }
-          return ctx.emit(type, data);
-        },
+        emit: (type, data) => emitSynced(type, data, { ctx }),
         stepCall: (target, input) => ctx.step(target, input),
       });
 
@@ -994,11 +990,14 @@ export function workflow(opts: WorkflowOptions = {}) {
           if (wfDb.open) {
             ctx.db.transaction((tx) => {
               const supRec = tx.emit(RunSuperseded, { run: oldRun, by: newRun, reason: "revised" });
+              runner.markSynced(supRec.id);
               wfDb.markRunSuperseded(tx.client, oldRun, newRun, { at: Number(supRec.at), seq: supRec.seq, recordId: supRec.id });
               const reqRec = tx.emit(RunRequested, requestedPayload);
+              runner.markSynced(reqRec.id);
               wfDb.upsertRunRequested(tx.client, requestedPayload, { at: Number(reqRec.at), seq: reqRec.seq, recordId: reqRec.id });
               if (existingHold !== undefined) {
                 const holdRec = tx.emit(RunHoldRequested, { run: newRun, tree: existingHold.tree, effects: "deny" });
+                runner.markSynced(holdRec.id);
                 wfDb.syncRecord(tx.client, holdRec);
               }
             });
@@ -1167,7 +1166,7 @@ export function workflow(opts: WorkflowOptions = {}) {
         await changeControl(run, async () => {
           const status = statusOf(journal(), run, syncedStore());
           if (status.state !== "finished" && status.manualPause === undefined) {
-            await ctx.emit(RunPauseRequested, { run });
+            await emitSynced(RunPauseRequested, { run }, { ctx });
           }
         });
         for (const child of syncedStore().childrenOf(run)) {
@@ -1181,7 +1180,7 @@ export function workflow(opts: WorkflowOptions = {}) {
           const latestChild = syncedStore().followSuperseded(child);
           await changeControl(latestChild, async () => {
             const pause = activeManualPause(journal(), latestChild);
-            if (pause !== undefined) await ctx.emit(RunContinued, { run: latestChild, pause: String(pause.id) });
+            if (pause !== undefined) await emitSynced(RunContinued, { run: latestChild, pause: String(pause.id) }, { ctx });
           });
           await continueChildren(latestChild, ctx);
         }
@@ -1199,7 +1198,7 @@ export function workflow(opts: WorkflowOptions = {}) {
               const held = await changeControl(run, async () => {
                 const status = statusOf(journal(), run, syncedStore());
                 if (status.state !== "finished" && activeHold(journal(), run) === undefined) {
-                  await ctx.emit(RunHoldRequested, { run, tree: input.tree === true, effects: "deny" });
+                  await emitSynced(RunHoldRequested, { run, tree: input.tree === true, effects: "deny" }, { ctx });
                 }
                 return statusOf(journal(), run, syncedStore());
               });
@@ -1214,10 +1213,24 @@ export function workflow(opts: WorkflowOptions = {}) {
       const extendTree = async (run: string, from: number, to: number, ctx: ActionContext): Promise<void> => {
         const latest = syncedStore().followSuperseded(RunId.parse(run));
         await changeControl(latest, async () => {
-          await ctx.emit(RunDeadlineExtended, { run: latest, deadline: to });
           const pause = activeManualPause(journal(), latest);
-          if (pause !== undefined && deadlineReached(pause) !== undefined) {
-            await ctx.emit(RunContinued, { run: latest, pause: String(pause.id) });
+          const releaseDeadline = pause !== undefined && deadlineReached(pause) !== undefined;
+          if (wfDb.open) {
+            ctx.db.transaction((tx) => {
+              const extRec = tx.emit(RunDeadlineExtended, { run: latest, deadline: to });
+              runner.markSynced(extRec.id);
+              wfDb.syncRecord(tx.client, extRec);
+              if (releaseDeadline) {
+                const contRec = tx.emit(RunContinued, { run: latest, pause: String(pause.id) });
+                runner.markSynced(contRec.id);
+                wfDb.syncRecord(tx.client, contRec);
+              }
+            });
+          } else {
+            await ctx.emit(RunDeadlineExtended, { run: latest, deadline: to });
+            if (releaseDeadline) {
+              await ctx.emit(RunContinued, { run: latest, pause: String(pause.id) });
+            }
           }
         });
         watchDeadline(latest);
@@ -1261,14 +1274,14 @@ export function workflow(opts: WorkflowOptions = {}) {
               const pause = activeManualPause(journal(), run);
               const hold = activeHold(journal(), run);
               if (hold !== undefined && String(hold.id) === input.pause) {
-                await ctx.emit(RunContinued, { run, pause: input.pause });
+                await emitSynced(RunContinued, { run, pause: input.pause }, { ctx });
                 return false;
               }
               if (pause === undefined || String(pause.id) !== input.pause) return false;
               if (deadlineReached(pause) !== undefined) {
                 throw new RunRefusal("deadline", `the run "${run}" reached its deadline: give it more time with workflow.extend, or cancel it`);
               }
-              await ctx.emit(RunContinued, { run, pause: input.pause });
+              await emitSynced(RunContinued, { run, pause: input.pause }, { ctx });
               return true;
             });
             if (released) await continueChildren(run, ctx);
@@ -1560,6 +1573,7 @@ export function workflow(opts: WorkflowOptions = {}) {
         if (wfDb.open) {
           ctx.db.transaction((tx) => {
             const rec = tx.emit(SubscriptionInstalled, installedData);
+            runner.markSynced(rec.id);
             wfDb.insertInstallation(tx.client, installedData, { recordId: rec.id, seq: rec.seq });
           });
         } else {
@@ -1590,6 +1604,7 @@ export function workflow(opts: WorkflowOptions = {}) {
         if (wfDb.open) {
           ctx.db.transaction((tx) => {
             const rec = tx.emit(SubscriptionUninstalled, { installation: id, reason });
+            runner.markSynced(rec.id);
             wfDb.markInstallationRemoved(tx.client, id, rec.seq);
           });
         } else {
@@ -1704,7 +1719,8 @@ export function workflow(opts: WorkflowOptions = {}) {
           const recheckPayload = { workflow: dependent.id, version: latest.version, because: changed, ok, errors, calls };
           if (wfDb.open) {
             ctx.db.transaction((tx) => {
-              tx.emit(WorkflowRechecked, recheckPayload);
+              const rec = tx.emit(WorkflowRechecked, recheckPayload);
+              runner.markSynced(rec.id);
               wfDb.markVersionRechecked(tx.client, recheckPayload);
             });
           } else {
@@ -1779,6 +1795,7 @@ export function workflow(opts: WorkflowOptions = {}) {
         if (wfDb.open) {
           ctx.db.transaction((tx) => {
             const rec = tx.emit(WorkflowRegistered, regPayload);
+            runner.markSynced(rec.id);
             wfDb.upsertVersion(tx.client, regPayload, { recordId: rec.id, seq: rec.seq });
           });
         } else {

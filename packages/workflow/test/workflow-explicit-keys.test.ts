@@ -127,12 +127,16 @@ test("explicit niwa parameter and explicit short step keys work across actions, 
           const right = s.start("right", () => niwa.ektest.echo({ tag: "R" }, { key: "fetch" }));
           return { left: await left.value(), right: await right.value() };
         });
+        const par = await niwa.parallel({
+          a: () => niwa.ektest.echo({ tag: "PA" }, { key: "fetch" }),
+          b: () => niwa.ektest.echo({ tag: "PB" }, { key: "fetch" }),
+        });
         const w = await niwa.wait("ping-wait", "ektest.ping", { timeout: 0 });
         return {
           first: a.tag,
           second: b.tag,
-          branchA: (scoped.left as { tag: string }).tag,
-          branchB: (scoped.right as { tag: string }).tag,
+          branchA: (scoped.left as { tag: string }).tag + "/" + (par.a as { tag: string }).tag,
+          branchB: (scoped.right as { tag: string }).tag + "/" + (par.b as { tag: string }).tag,
           waited: "timedOut" in w ? "timedOut" : "got",
         };
       },
@@ -149,8 +153,8 @@ test("explicit niwa parameter and explicit short step keys work across actions, 
   expect(done.outcome?.result).toEqual({
     first: "alpha",
     second: "alpha-next",
-    branchA: "L",
-    branchB: "R",
+    branchA: "L/PA",
+    branchB: "R/PB",
     waited: "timedOut",
   });
 
@@ -164,6 +168,8 @@ test("explicit niwa parameter and explicit short step keys work across actions, 
   expect(keys).toContain("label:second");
   expect(keys).toContain("@fanout.left.label:fetch");
   expect(keys).toContain("@fanout.right.label:fetch");
+  expect(keys).toContain("p1.a.label:fetch");
+  expect(keys).toContain("p1.b.label:fetch");
   expect(keys).toContain("label:ping-wait");
 });
 

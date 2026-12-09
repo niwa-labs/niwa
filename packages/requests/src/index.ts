@@ -123,7 +123,6 @@ function createOpenRequest(
     ctx.caller.kind === "client" && ctx.caller.principal?.kind === "run"
       ? { kind: "client", id: ctx.caller.id }
       : ((ctx.caller.kind === "client" ? undefined : input.from) ?? bind(ctx.caller));
-  if (input.check !== undefined) holdAnswerCheck(id, input.check);
   const data = {
     id,
     to: input.to,
@@ -138,6 +137,7 @@ function createOpenRequest(
     store.insertCreated(tx.client, data, { seedRecordId: record.id, cause: record.cause, seq: record.seq });
     return record;
   });
+  if (input.check !== undefined) holdAnswerCheck(id, input.check);
   return { id, seq: created.seq };
 }
 

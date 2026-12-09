@@ -9,11 +9,12 @@
  * host restarts preserve exact branch mutation state with zero Git coupling.
  */
 
-import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 import { keyUnder, seq } from "@niwa-labs/core";
 import type { EntityDescription, JsonValue, Principal, RecordId, Seq, StoredRecord } from "@niwa-labs/core";
+import { prefixCondition } from "@niwa-labs/plugin";
 import type { DrizzleDb, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 import type { z } from "zod";
 
@@ -762,7 +763,6 @@ export class WorkflowDb {
    * Returns `true` if mutation propagated upward.
    */
   propagateScopeMutation(client: DrizzleDb, runId: string, scopePath: string): boolean {
-    const prefix = `${scopePath}.%`;
     const mutatedChild = client
       .select({ branchId: workflowBranchesTable.branchId })
       .from(workflowBranchesTable)
@@ -770,7 +770,11 @@ export class WorkflowDb {
         and(
           eq(workflowBranchesTable.runId, runId),
           eq(workflowBranchesTable.mutated, 1),
-          sql`(${workflowBranchesTable.branchId} = ${scopePath} OR ${workflowBranchesTable.parentBranchId} = ${scopePath} OR ${workflowBranchesTable.branchId} LIKE ${prefix})`,
+          or(
+            eq(workflowBranchesTable.branchId, scopePath),
+            eq(workflowBranchesTable.parentBranchId, scopePath),
+            prefixCondition(workflowBranchesTable.branchId, `${scopePath}.`),
+          ),
         ),
       )
       .limit(1)

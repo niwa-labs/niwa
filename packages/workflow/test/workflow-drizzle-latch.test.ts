@@ -432,3 +432,145 @@ test("SessionEventObserved classifies read-only agent turns as non-mutating and 
   expect(r3.b).toBeGreaterThan(r2.b);
   expect(querySqlite<{ mutated: number }>(home.path, "SELECT mutated FROM workflow_branches WHERE run_id = ? AND branch_id = ''", rev2.run)).toEqual([{ mutated: 1 }]);
 }, 30_000);
+
+test("opaque activity/tool-result events trip mutated = 1; empty session.start + startTurn with read-only tools leaves mutated = 0", async () => {
+  const home = await tempHome();
+  homes.push(home);
+  let seqNum = 0;
+  let emitEvents: ((ref: string, turn: number, mode: "opaque-activity" | "opaque-result" | "readonly-turn") => void) | undefined;
+
+  const sessionStartFake = action("session.start.obs2", {
+    description: "Fake session start supporting empty open and one-shot prompt",
+    input: z.object({ prompt: z.string().optional(), harness: z.string().optional(), label: z.string().optional() }),
+    output: z.object({ session: z.string(), ref: z.string(), answer: z.string().optional(), n: z.number() }),
+    recovery: "do-not-repeat",
+    effect: "write",
+    run: async ({ prompt }) => {
+      seqNum += 1;
+      const ref = `obs2 native-${String(seqNum)}`;
+      if (prompt !== undefined && prompt !== "") {
+        emitEvents?.(ref, 1, prompt.includes("result") ? "opaque-result" : "opaque-activity");
+      }
+      return { session: `s-obs2-${String(seqNum)}`, ref, ...(prompt === undefined ? {} : { answer: prompt }), n: seqNum };
+    },
+  });
+
+  const sessionTurnSendFake = action("session.turn-send", {
+    description: "Fake non-blocking turn send",
+    input: z.object({ session: z.string(), message: z.string() }),
+    output: z.object({
+      receipt: z.object({ status: z.literal("started"), turn: z.number() }),
+      handle: z.object({ session: z.string(), operation: z.string(), turn: z.number() }),
+    }),
+    recovery: "do-not-repeat",
+    effect: "write",
+    run: async ({ session }) => {
+      seqNum += 1;
+      return {
+        receipt: { status: "started" as const, turn: 1 },
+        handle: { session, operation: `op-${String(seqNum)}`, turn: 1 },
+      };
+    },
+  });
+
+  const sessionTurnWaitFake = action("session.turn-wait", {
+    description: "Fake turn wait emitting read-only tool event",
+    input: z.object({ session: z.string(), operation: z.string(), turn: z.number().optional() }),
+    output: z.object({ status: z.literal("completed"), value: z.string() }),
+    recovery: "repeat",
+    effect: "read",
+    run: async ({ session, turn }) => {
+      emitEvents?.(session, turn ?? 1, "readonly-turn");
+      return { status: "completed" as const, value: "inspected" };
+    },
+  });
+
+  const sessionEndFake = action("session.end", {
+    description: "Fake session end",
+    input: z.object({ session: z.string(), reason: z.string() }),
+    output: z.object({ ended: z.boolean() }),
+    recovery: "repeat",
+    effect: "read",
+    run: async () => ({ ended: true }),
+  });
+
+  const niwa = createNiwa({ home: home.path, clock: testClock(1_700_000_000_000) });
+  niwa.use(requests());
+  niwa.use(timers([]));
+  niwa.use(
+    plugin("obs2-harness", (api) => {
+      api.action(sessionStartFake);
+      api.action(sessionTurnSendFake);
+      api.action(sessionTurnWaitFake);
+      api.action(sessionEndFake);
+      emitEvents = (ref, turn, mode) => {
+        const id = sessionId(harnessId("obs2"), ref.replace(/^obs2 /, ""));
+        for (const offer of api.offers({ kind: "offer", name: "signal.handler", reader: "host" } as never) as Array<{ value: { signal: unknown; run: (p: unknown) => void } }>) {
+          if (offer.value.signal !== SessionEventObserved) continue;
+          if (mode === "opaque-activity") {
+            offer.value.run({ session: ref, id, turn, event: { kind: "turn-started", turn, at: 1 } });
+            offer.value.run({ session: ref, id, turn, event: { kind: "activity", at: 2, tool: "bash" } });
+            offer.value.run({ session: ref, id, turn, event: { kind: "turn-ended", turn, at: 3 } });
+          } else if (mode === "opaque-result") {
+            offer.value.run({ session: ref, id, turn, event: { kind: "turn-started", turn, at: 1 } });
+            offer.value.run({ session: ref, id, turn, event: { kind: "tool-result", name: "bash", ok: true } });
+            offer.value.run({ session: ref, id, turn, event: { kind: "turn-ended", turn, at: 3 } });
+          } else {
+            offer.value.run({ session: ref, id, turn, event: { kind: "turn-started", turn, at: 1 } });
+            offer.value.run({ session: ref, id, turn, event: { kind: "tool-call", name: "Read", category: "read" } });
+            offer.value.run({ session: ref, id, turn, event: { kind: "tool-result", name: "Read", category: "read", ok: true } });
+            offer.value.run({ session: ref, id, turn, event: { kind: "turn-ended", turn, at: 3 } });
+          }
+        }
+      };
+    }),
+  );
+  niwa.use(workflow({ agentAction: sessionStartFake }));
+  await niwa.serve();
+  hosts.push(niwa);
+
+  const call = <T>(name: string, input: unknown): Promise<T> => niwa.call(name as ActionName, input as never) as Promise<T>;
+  const waitDone = async (run: string) => {
+    await eventually(async () => (await call<{ state: string }>("workflow.wait", { run, timeoutMs: 50 })).state === "finished", 15_000);
+  };
+
+  // 1. Opaque `activity { tool: "bash" }` (no category) flips mutated = 1.
+  const opaqueFile = join(home.path, "opaque-activity.ts");
+  await writeFile(
+    opaqueFile,
+    `export default workflow({ output: z.string() }, async (_input, niwa) => {
+      const r = await niwa.ask({ key: "t" }, "run bash");
+      return r.answer;
+    });\n`,
+  );
+  const runOpaque = (await call<{ run: string }>("workflow.start", { file: opaqueFile })).run;
+  await waitDone(runOpaque);
+  expect(querySqlite<{ mutated: number }>(home.path, "SELECT mutated FROM workflow_branches WHERE run_id = ? AND branch_id = ''", runOpaque)).toEqual([{ mutated: 1 }]);
+
+  // 2. Opaque `tool-result { name: "bash" }` (no category) flips mutated = 1.
+  const opaqueResFile = join(home.path, "opaque-result.ts");
+  await writeFile(
+    opaqueResFile,
+    `export default workflow({ output: z.string() }, async (_input, niwa) => {
+      const r = await niwa.ask({ key: "t" }, "tool result");
+      return r.answer;
+    });\n`,
+  );
+  const runOpaqueRes = (await call<{ run: string }>("workflow.start", { file: opaqueResFile })).run;
+  await waitDone(runOpaqueRes);
+  expect(querySqlite<{ mutated: number }>(home.path, "SELECT mutated FROM workflow_branches WHERE run_id = ? AND branch_id = ''", runOpaqueRes)).toEqual([{ mutated: 1 }]);
+
+  // 3. Empty `sessions.open` + `startTurn` (`session.turn-send`) + read-only `turn.wait()` keeps mutated = 0!
+  const stepSessionFile = join(home.path, "step-session-readonly.ts");
+  await writeFile(
+    stepSessionFile,
+    `export default workflow({ output: z.string() }, async (_input, niwa) => {
+      await using s = await niwa.sessions.open({ key: "open" });
+      const turn = await s.startTurn("inspect repo", { key: "send" });
+      return await turn.wait({ key: "wait" });
+    });\n`,
+  );
+  const runReadOnly = (await call<{ run: string }>("workflow.start", { file: stepSessionFile })).run;
+  await waitDone(runReadOnly);
+  expect(querySqlite<{ mutated: number }>(home.path, "SELECT mutated FROM workflow_branches WHERE run_id = ? AND branch_id = ''", runReadOnly)).toEqual([{ mutated: 0 }]);
+}, 30_000);

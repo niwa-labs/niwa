@@ -345,11 +345,25 @@ const SESSION_TURN_ACTIONS = new Set([
   "session.ask-and-wait",
 ]);
 
-function isMutatingToolCallEvent(event: SessionEventObservedPayload["event"]): boolean {
-  if (event.kind !== "tool-call") return false;
-  if (READ_ONLY_TOOL_CATEGORIES.has(event.category)) return false;
-  if (event.category === "mcp" && SUBMIT_ANSWER_TOOL_RE.test(event.name)) return false;
-  return true;
+function isReadOnlyTool(category: string | undefined, name: string | undefined): boolean {
+  if (category !== undefined && READ_ONLY_TOOL_CATEGORIES.has(category)) return true;
+  if ((category === "mcp" || category === undefined) && name !== undefined && SUBMIT_ANSWER_TOOL_RE.test(name)) return true;
+  return false;
+}
+
+function isMutatingToolEvent(event: SessionEventObservedPayload["event"]): boolean {
+  if (event.kind === "tool-call") {
+    return !isReadOnlyTool(event.category, event.name);
+  }
+  if (event.kind === "tool-result") {
+    // Missing or non-read-only category (other than submit-answer) is conservatively treated as mutating.
+    return !isReadOnlyTool(event.category, event.name);
+  }
+  if (event.kind === "activity" && event.tool !== undefined) {
+    // Opaque tool activity with missing or non-read-only category (other than submit-answer) is mutating.
+    return !isReadOnlyTool(event.category, event.tool);
+  }
+  return false;
 }
 
 function isSessionTurnAction(action: string): boolean {
@@ -418,9 +432,35 @@ export class WorkflowRunner {
 
   constructor(private readonly deps: WorkflowRunnerDeps) {}
 
+  /** Mark a workflow record id as already projected atomically to Drizzle so `onCommit` skips re-syncing it. */
+  markSynced(id: RecordId): void {
+    this.syncedRecordIds.add(String(id));
+  }
+
+  /** Number of active in-memory wait listeners/groups pinned for `run` (for leak testing). */
+  activeWaiterCountFor(run: string): number {
+    let count = 0;
+    for (const group of this.waitAnyGroups.values()) {
+      if (group.run === run) count += 1;
+    }
+    for (const set of this.anyRecordWaiters.values()) {
+      for (const l of set) if (l.group.run === run) count += 1;
+    }
+    for (const set of this.anyRequestWaiters.values()) {
+      for (const l of set) if (l.group.run === run) count += 1;
+    }
+    for (const set of this.anyChildWaiters.values()) {
+      for (const l of set) if (l.group.run === run) count += 1;
+    }
+    for (const set of this.anyTurnWaiters.values()) {
+      for (const l of set) if (l.group.run === run) count += 1;
+    }
+    return count;
+  }
+
   /** Observe live `SessionEvent`s from `SessionEventObserved` to classify agent turns as read-only vs mutating. */
   observeSessionEvent(payload: SessionEventObservedPayload): void {
-    const mutating = isMutatingToolCallEvent(payload.event);
+    const mutating = isMutatingToolEvent(payload.event);
     const update = (map: Map<string, SessionMutationStats>, key: string): void => {
       let entry = map.get(key);
       if (entry === undefined) {
@@ -456,10 +496,17 @@ export class WorkflowRunner {
     turn?: number;
     childRun?: RunId;
     isAgent?: boolean;
+    hasPrompt?: boolean;
   }): boolean {
-    const { action, effect, sessionRef, turn, childRun, isAgent } = opts;
+    const { action, effect, sessionRef, turn, childRun, isAgent, hasPrompt } = opts;
     if (PROC_MUTATING_ACTIONS.has(action)) return true;
     if (PURE_CACHEABLE_ACTIONS.has(action) || action === String(RECORDS_READ) || action.startsWith("wf.")) {
+      return false;
+    }
+    // Non-blocking turn dispatch and empty session open do not execute mutating tools themselves;
+    // turn completion (`turn-wait`, `turn-wait-many`, `wait.any({ kind: "turn" })`) classifies mutation.
+    if (action === "session.turn-send") return false;
+    if ((action === "session.start" || action.startsWith("session.start.")) && hasPrompt === false) {
       return false;
     }
     if (action.startsWith("flow.")) {
@@ -474,7 +521,7 @@ export class WorkflowRunner {
       if (stats !== undefined && stats.sawEvents) {
         return stats.sawMutatingTool;
       }
-      // Harness didn't report tool categories (or stub action): fall back to declared effect.
+      // Harness didn't report events (or stub action): fall back to declared effect.
       return effect === "write" || effect === "irreversible";
     }
     return effect === "write" || effect === "irreversible";
@@ -529,6 +576,46 @@ export class WorkflowRunner {
         this.timers.delete(id);
         cancel();
       }
+    }
+  }
+
+  /** Remove all timers and in-memory wait listeners (including `wait.any` groups) owned by `run`. */
+  private clearRunWaiters(run: string): void {
+    this.clearRunTimers(run);
+    for (const group of [...this.waitAnyGroups.values()]) {
+      if (group.run === run) {
+        this.unregisterWaitAnyGroup(group.run, group.key);
+      }
+    }
+    for (const [type, map] of [...this.recordWaiters]) {
+      for (const [sKey, entry] of [...map]) {
+        if (entry.run === run) map.delete(sKey);
+      }
+      if (map.size === 0) this.recordWaiters.delete(type);
+    }
+    for (const [reqId, set] of [...this.requestWaiters]) {
+      for (const entry of [...set]) {
+        if (entry.run === run) set.delete(entry);
+      }
+      if (set.size === 0) this.requestWaiters.delete(reqId);
+    }
+    for (const [child, set] of [...this.childRunWaiters]) {
+      for (const entry of [...set]) {
+        if (entry.run === run) set.delete(entry);
+      }
+      if (set.size === 0) this.childRunWaiters.delete(child);
+    }
+    for (const [tKey, set] of [...this.turnWaiters]) {
+      for (const entry of [...set]) {
+        if (entry.run === run) set.delete(entry);
+      }
+      if (set.size === 0) this.turnWaiters.delete(tKey);
+    }
+    for (const [tKey, set] of [...this.turnsWaiters]) {
+      for (const entry of [...set]) {
+        if (entry.run === run) set.delete(entry);
+      }
+      if (set.size === 0) this.turnsWaiters.delete(tKey);
     }
   }
 
@@ -936,15 +1023,16 @@ export class WorkflowRunner {
         }
         case RunSuperseded.name: {
           const data = RunSuperseded.schema.parse(row.data);
+          this.clearRunWaiters(data.run);
           this.retargetChildRunWaiters(data.run, data.by);
           break;
         }
         case RunFinished.name: {
           const data = RunFinished.schema.parse(row.data);
+          this.clearRunWaiters(data.run);
           if (data.outcome.status === "superseded") {
             this.retargetChildRunWaiters(data.run, data.outcome.by);
           } else {
-            this.clearRunTimers(data.run);
             const waiters = this.childRunWaiters.get(data.run);
             if (waiters !== undefined && waiters.size > 0) {
               this.childRunWaiters.delete(data.run);
@@ -2765,7 +2853,7 @@ export class WorkflowRunner {
 
       // Reset per-session live event observation before starting a live turn on an existing session.
       let targetSessionRef: string | undefined;
-      if (isSessionTurnAction(name) && input !== null && typeof input === "object" && "session" in input) {
+      if ((isSessionTurnAction(name) || name === "session.turn-send") && input !== null && typeof input === "object" && "session" in input) {
         const rawSess = (input as { session?: unknown }).session;
         const resolved =
           typeof rawSess === "string"
@@ -2821,11 +2909,17 @@ export class WorkflowRunner {
           resource?.kind === "session"
             ? resource.ref
             : targetSessionRef ?? this.deps.store.sessionByOperation(operationId, true)?.ref;
+        const rawPrompt =
+          input !== null && typeof input === "object" && "prompt" in input
+            ? (input as { prompt?: unknown }).prompt
+            : undefined;
+        const hasPrompt = typeof rawPrompt === "string" ? rawPrompt.trim().length > 0 : rawPrompt !== undefined;
         const mutated = this.isStepMutating({
           action: name,
           ...(effect === undefined ? {} : { effect }),
           ...(observedSessionRef === undefined ? {} : { sessionRef: observedSessionRef }),
           isAgent: opts.agent === true,
+          hasPrompt,
         });
         await this.emitStepSettled(run, key, attempt, outcomeToRecord(value, this.deps.api.artifacts), resource, undefined, mutated);
         return value;

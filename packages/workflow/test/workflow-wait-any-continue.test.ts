@@ -401,3 +401,47 @@ test("parent waiting on child via flow.<id> and wait.any(child) seamlessly retar
   expect(parentAnyDone.outcome?.status).toBe("done");
   expect(parentAnyDone.outcome?.result).toEqual({ kind: "child", finalStep: 2 });
 });
+
+test("wait.any cleans up all SQLite rows and in-memory listeners on cancel and continueAsNew", async () => {
+  const { home, host, wf, emitSignal } = await setup({ parkAfterMs: 25 });
+  const cancelFile = join(home.path, "wait-any-cancel.ts");
+  await writeFile(
+    cancelFile,
+    `export default workflow(
+      {
+        description: "wait.any that gets cancelled",
+        output: z.string(),
+      },
+      async (_input, niwa) => {
+        await niwa.wait.any("blocked", [
+          { kind: "timer", after: "2h", tag: "t" },
+          { kind: "event", type: "anytest.signal", filter: { kind: "never" }, tag: "e" },
+          { kind: "message", direction: "received", filter: { channel: "none" }, tag: "m" },
+        ]);
+        return "unreachable";
+      },
+    );\n`,
+  );
+
+  const started = (await host.call(wf("start"), { file: cancelFile })) as { run: string };
+  await eventually(() => {
+    const rows = querySqlite<{ id: string }>(home.path, "SELECT id FROM workflow_waits WHERE run_id = ?", started.run);
+    return rows.length === 3;
+  });
+
+  await host.call(wf("cancel"), { run: started.run });
+  const afterCancel = querySqlite<{ id: string }>(home.path, "SELECT id FROM workflow_waits WHERE run_id = ?", started.run);
+  expect(afterCancel).toEqual([]);
+
+  // Emitting a matching signal after cancel must NOT re-trigger or resurrect the cancelled run.
+  await host.call(emitSignal, { kind: "never", n: 99 });
+  await Bun.sleep(50);
+  const statusAfter = (await host.call(wf("wait"), { run: started.run, timeoutMs: 200 })) as {
+    state: string;
+    outcome?: { status: string };
+  };
+  expect(statusAfter.state).toBe("finished");
+  expect(statusAfter.outcome?.status).toBe("cancelled");
+  expect(querySqlite<{ id: string }>(home.path, "SELECT id FROM workflow_waits WHERE run_id = ?", started.run)).toEqual([]);
+});
+
