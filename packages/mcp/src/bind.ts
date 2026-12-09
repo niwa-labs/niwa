@@ -6,8 +6,7 @@
  */
 
 import { connect } from "@niwa-labs/client";
-import type { NiwaApi } from "@niwa-labs/client";
-import type { Token } from "@niwa-labs/core";
+import type { NiwaApi, TokenSource } from "@niwa-labs/client";
 
 /** The id of one MCP session. */
 export type SessionId = string;
@@ -24,10 +23,10 @@ export function clientIdOf(sessionId: SessionId): string {
 }
 
 /** How the core client of a session is opened: by connecting to the host of the home. */
-export type Connector = (opts: { home: string; id: string; token?: Token }) => Promise<NiwaApi>;
+export type Connector = (opts: { home: string; id: string; token?: TokenSource }) => Promise<NiwaApi>;
 
 /** Open the core client of one session. */
-export async function bind(opts: { home: string; sessionId: SessionId; token?: Token; connect?: Connector }): Promise<Binding> {
+export async function bind(opts: { home: string; sessionId: SessionId; token?: TokenSource; connect?: Connector }): Promise<Binding> {
   const api = await (opts.connect ?? connect)({
     home: opts.home,
     id: clientIdOf(opts.sessionId),

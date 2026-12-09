@@ -6,6 +6,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { ToolListChangedNotificationSchema } from "@modelcontextprotocol/sdk/types.js";
 
+import { HostError } from "@niwa-labs/client";
+
 import { createMcpServer } from "../src/index.ts";
 import type { McpServerOptions } from "../src/index.ts";
 import { declared, FakeHost, until } from "./fake-host.ts";
@@ -185,4 +187,22 @@ test("a session whose visible list excludes niwa.records.read polls without prob
   await until(() => changed() === 1, "the notification");
   expect(await names()).toEqual(["a_one", "a_two"]);
   expect(host.calls.filter((call) => call.action === "niwa.records.read")).toEqual([]);
+});
+
+test("polling stops probing task.assigned and session.open-questions after a grant denial", async () => {
+  const host = new FakeHost();
+  host.readMode = "denied";
+  host.actions = [declared("task.finish"), declared("task.assigned"), declared("submit-answer"), declared("session.open-questions")];
+  host.answers.set("task.assigned", () => {
+    throw new HostError("task.assigned is not in the grant", "DeniedError", { grant: "default", missing: "call:task.assigned" });
+  });
+  host.answers.set("session.open-questions", () => {
+    throw new HostError("session.open-questions is not in the grant", "DeniedError", { grant: "default", missing: "call:session.open-questions" });
+  });
+  const { names } = await started(host, { mark: "mark-1", refreshMs: 20 });
+  expect(await names()).toEqual(["session_open_questions", "submit_answer", "task_assigned", "task_finish"]);
+  await settle(250);
+  expect(host.described).toBeGreaterThanOrEqual(4);
+  expect(host.calls.filter((call) => call.action === "task.assigned")).toHaveLength(1);
+  expect(host.calls.filter((call) => call.action === "session.open-questions")).toHaveLength(1);
 });

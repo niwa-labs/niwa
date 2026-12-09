@@ -21,8 +21,9 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { z } from "zod";
 
 import { actionName, JsonSchemaValue, recordTypeName, seq } from "@niwa-labs/core";
-import type { JsonSchema, Token } from "@niwa-labs/core";
+import type { JsonSchema } from "@niwa-labs/core";
 import { HostError, RECORDS_READ_ACTION, RecordsOutput, withWorkingDirectory } from "@niwa-labs/client";
+import type { TokenSource } from "@niwa-labs/client";
 import { bind, type Binding, type Connector, type SessionId } from "./bind.ts";
 import {
   OPEN_QUESTIONS,
@@ -67,7 +68,7 @@ export interface McpServerOptions {
    */
   readonly mark?: string;
   /** Who the server is: the token of the session it serves (`NIWA_ID`), else the owner's. */
-  readonly token?: Token;
+  readonly token?: TokenSource;
   /** How the core client of a session is opened; by default, by connecting to the host of the home. */
   readonly connect?: Connector;
   /** How often a session that may not read the journal looks at its tools again, in milliseconds; less often while they do not change. */
@@ -122,11 +123,14 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
   };
   server.onclose = () => void end().catch(() => undefined);
 
+  // Remember actions this connection was denied so polling does not spam `niwa.access.decided`.
+  const deniedProbes = { assignedTasks: false, openQuestions: false };
+
   // The tools as the session sees them now, and the fingerprint of the last list the server
   // gave out or looked at: the harness caches `tools[]`, so it is told only when this changes.
   const shownTools = async (api: Binding["api"]) => {
     const { tools, actions } = catalogOf(await api.describe(), opts.visible);
-    return exactFinishTool(api, await exactAnswerTool(api, tools, actions, opts.mark), actions);
+    return exactFinishTool(api, await exactAnswerTool(api, tools, actions, opts.mark, deniedProbes), actions, deniedProbes);
   };
   let lastShown: string | undefined;
 
@@ -246,14 +250,16 @@ async function exactAnswerTool(
   tools: readonly Tool[],
   actions: ReadonlyMap<string, string>,
   mark: string | undefined,
+  denied: { openQuestions: boolean },
 ): Promise<Tool[]> {
   const index = tools.findIndex((tool) => actions.get(tool.name) === SUBMIT_ANSWER);
-  if (mark === undefined || index === -1) return [...tools];
+  if (mark === undefined || index === -1 || denied.openQuestions) return [...tools];
   let questions: OpenQuestion[];
   try {
     const listed = OpenQuestionsOutput.parse(await api.call(actionName(OPEN_QUESTIONS), { mark }));
     questions = listed.questions;
-  } catch {
+  } catch (error) {
+    if (error instanceof HostError && error.denied !== undefined) denied.openQuestions = true;
     return [...tools];
   }
   return tools.map((tool, at) => (at === index ? withOpenQuestions(tool, questions) : tool));
@@ -307,14 +313,16 @@ async function exactFinishTool(
   api: Binding["api"],
   tools: readonly Tool[],
   actions: ReadonlyMap<string, string>,
+  denied: { assignedTasks: boolean },
 ): Promise<Tool[]> {
   const index = tools.findIndex((tool) => actions.get(tool.name) === TASK_FINISH);
   // The caller asks only what it may see: a session that was not shown `task.assigned` is not made to be denied it.
-  if (index === -1 || ![...actions.values()].includes(TASK_ASSIGNED)) return [...tools];
+  if (index === -1 || denied.assignedTasks || ![...actions.values()].includes(TASK_ASSIGNED)) return [...tools];
   let tasks: AssignedTask[];
   try {
     tasks = AssignedTasksOutput.parse(await api.call(actionName(TASK_ASSIGNED), {})).tasks;
-  } catch {
+  } catch (error) {
+    if (error instanceof HostError && error.denied !== undefined) denied.assignedTasks = true;
     return [...tools];
   }
   return tools.map((tool, at) => (at === index ? withAssignedTasks(tool, tasks) : tool));

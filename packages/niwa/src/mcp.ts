@@ -19,12 +19,12 @@ import { serveMcp } from "@niwa-labs/mcp";
 export async function runMcp(home: string, env: Record<string, string | undefined>): Promise<void> {
   const visible = env["NIWA_VISIBLE"]?.split(",").map((name) => name.trim()).filter((name) => name !== "");
   const mark = env["NIWA_SESSION_MARK"]?.trim() || undefined;
-  const token = tokenOf(home, env);
+  const token = () => tokenOf(home, env);
   const mcp = await serveMcp({
     home,
     visible,
     ...(mark === undefined ? {} : { mark }),
-    ...(token === undefined ? {} : { token }),
+    token,
   });
   mcp.server.onclose = ((previous) => () => {
     previous?.();

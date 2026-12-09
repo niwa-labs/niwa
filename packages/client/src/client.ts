@@ -125,11 +125,23 @@ interface PendingCall {
   reject(error: Error): void;
 }
 
+/** A static token or a provider called fresh each time a socket opens (for owner-token reload on reconnect). */
+export type TokenSource = Token | (() => Token | undefined);
+
+function resolveToken(source: TokenSource | undefined): Token | undefined {
+  if (typeof source !== "function") return source;
+  try {
+    return source();
+  } catch {
+    return undefined;
+  }
+}
+
 interface ConnectionOptions {
   readonly home: string;
   readonly client: ClientId;
   /** The token the connection shows in `hello`; without one it is a plain client. */
-  readonly token: Token | undefined;
+  readonly token: TokenSource | undefined;
   /** Called for every record of a subscription opened on this connection. */
   readonly onRecord?: (record: StoredRecord) => void;
   /** Called for every live frame of a live subscription opened on this connection. */
@@ -208,11 +220,12 @@ class WireConnection {
     }
     this.socket = socket;
     try {
+      const token = resolveToken(this.options.token);
       this.send({
         id: this.helloId,
         op: "hello",
         client: this.options.client,
-        ...(this.options.token === undefined ? {} : { token: this.options.token }),
+        ...(token === undefined ? {} : { token }),
       });
     } catch (error) {
       // A hello that cannot be built or written leaves a connection nobody holds: close it.
@@ -415,7 +428,7 @@ class WireConnection {
 interface SubscriptionOptions {
   readonly home: string;
   readonly client: ClientId;
-  readonly token: Token | undefined;
+  readonly token: TokenSource | undefined;
   /** The records the consumer asked for; the cursor starts at the query's position. */
   readonly query: ResolvedQuery;
   /** Called once when the subscription is over (closed or failed). */
@@ -630,7 +643,7 @@ class RecordSubscription {
 interface ChannelSubscriptionOptions {
   readonly home: string;
   readonly client: ClientId;
-  readonly token: Token | undefined;
+  readonly token: TokenSource | undefined;
   readonly channel: string;
   /** Called once when the subscription is over (closed or failed). */
   readonly onDone: () => void;
@@ -814,13 +827,13 @@ class Client implements NiwaApi {
 
   private readonly home: string;
   private readonly client: ClientId;
-  private readonly token: Token | undefined;
+  private readonly token: TokenSource | undefined;
   private link: Promise<WireConnection>;
   private readonly subscriptions = new Set<RecordSubscription>();
   private readonly liveSubscriptions = new Set<ChannelSubscription>();
   private isClosed = false;
 
-  constructor(home: string, client: ClientId, token: Token | undefined, connection: WireConnection) {
+  constructor(home: string, client: ClientId, token: TokenSource | undefined, connection: WireConnection) {
     this.home = home;
     this.client = client;
     this.token = token;
@@ -974,7 +987,7 @@ class Client implements NiwaApi {
   }
 }
 
-async function openConnection(home: string, client: ClientId, token: Token | undefined): Promise<WireConnection> {
+async function openConnection(home: string, client: ClientId, token: TokenSource | undefined): Promise<WireConnection> {
   const connection = new WireConnection({ home, client, token });
   await connection.open();
   return connection;
@@ -987,7 +1000,7 @@ async function openConnection(home: string, client: ClientId, token: Token | und
  * Who the connection is comes from `token` alone: `id` is only
  * a name for people. Without a token, or with one the host does not know, it is a plain client.
  */
-export async function connect(opts: { home: string; id?: string; token?: Token }): Promise<NiwaApi> {
+export async function connect(opts: { home: string; id?: string; token?: TokenSource }): Promise<NiwaApi> {
   const client = (opts.id ?? `client-${crypto.randomUUID()}`) as ClientId;
   return new Client(opts.home, client, opts.token, await openConnection(opts.home, client, opts.token));
 }
