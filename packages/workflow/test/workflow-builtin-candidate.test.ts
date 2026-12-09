@@ -228,3 +228,43 @@ test("trial descendants use the pinned candidate and a late suite cannot roll it
   ]);
   expect((await host.call(workflowStart, { id: entry.id, args: { n: 1 }, wait: true, timeoutMs: 20_000 })).outcome).toEqual({ status: "done", result: "v2" });
 }, 90_000);
+
+test("removing gated accepts an existing candidate version in place and installs its triggers", async () => {
+  const home = await tempHome();
+  homes.push(home);
+  const file = join(await tempDir("ungate"), "entry.ts");
+  script(file, "v1");
+  const first = await served(home.path, file);
+  await eventually(async () => (await ofType(first, "workflow.registered")).length === 1, 20_000);
+  const [before] = (await first.call(workflowList, {})).items;
+  expect(before?.candidate).toBe(true);
+  expect((await first.call(workflowInstallationList, {})).items).toEqual([]);
+  await first.close();
+  hosts.pop();
+
+  const ungated = plugin("gated", (api) => {
+    api.declare(Go, Release);
+    api.offer(BUILTIN_WORKFLOW, { name: "entry", file, description: "Answer every go", triggers: [Go] });
+  });
+  const second = createNiwa({ home: home.path });
+  second.use(ungated, workflow());
+  await second.serve();
+  hosts.push(second);
+
+  await eventually(
+    async () => {
+      const [listed] = (await second.call(workflowList, {})).items;
+      const installations = (await second.call(workflowInstallationList, {})).items;
+      return listed?.candidate === undefined && installations.length === 1;
+    },
+    20_000,
+    "ungated built-in was not accepted and installed",
+  );
+  const [after] = (await second.call(workflowList, {})).items;
+  expect(after?.id).toBe(before?.id);
+  expect(after?.candidate).toBeUndefined();
+  expect((await second.call(workflowStart, { id: after!.id, args: { n: 1 }, wait: true, timeoutMs: 20_000 })).outcome).toEqual({
+    status: "done",
+    result: "v1",
+  });
+}, 60_000);

@@ -1769,7 +1769,12 @@ export function workflow(opts: WorkflowOptions = {}) {
         if (holder !== undefined) {
           throw new RunRefusal("name-taken", `the name "${String(name)}" is used by the workflow ${holder.id}: a workflow takes a name of its own, its records are written under it`);
         }
-        if (existing !== undefined && existing.latest.version === version && existing.latest.description === description) {
+        if (
+          existing !== undefined &&
+          existing.latest.version === version &&
+          existing.latest.description === description &&
+          !(existing.latest.candidate === true && builtin?.candidate !== true)
+        ) {
           storeVersion(api.home(), existing.id, version, file);
           linkOfferedPackages(api.home(), scriptPackages().packages);
           return { id: existing.id, version, description: existing.latest.description, added: false, rechecked: [] };
@@ -1936,7 +1941,9 @@ export function workflow(opts: WorkflowOptions = {}) {
       const installable = (registered: RegisteredWorkflow): boolean => registered.latest.candidate !== true && (registered.latest.on?.length ?? 0) > 0;
 
       const isRegistered = (registered: RegisteredWorkflow, item: WantedBuiltin): boolean => {
-        if (item.gated !== true) return registered.latest.version === item.version && registered.latest.description === item.description;
+        if (item.gated !== true) {
+          return registered.latest.candidate !== true && registered.latest.version === item.version && registered.latest.description === item.description;
+        }
         return registered.versions.some((one) => one.version === item.version);
       };
 

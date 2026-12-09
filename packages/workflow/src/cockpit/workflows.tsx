@@ -98,9 +98,12 @@ export function WorkflowCatalogue({ search }: PageProps<"/workflows">) {
                     </>
                   )}
                   {w.candidate && (
-                    <span className="nw-tag" data-tone="amber">
-                      Кандидат
-                    </span>
+                    <>
+                      {" "}
+                      <span className="nw-tag" data-tone="amber">
+                        Кандидат
+                      </span>
+                    </>
                   )}{" "}
                   <CopyValue value={w.id} />
                   <small>
