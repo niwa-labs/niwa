@@ -11,6 +11,7 @@ import { harnessId, sessionId } from "@niwa-labs/harness";
 import type { Locator, SessionRecord } from "@niwa-labs/harness";
 
 import { McodeReading } from "../src/mcode/reading.ts";
+import { sessionTitles } from "../src/mcode/titles.ts";
 import { tempDirSync } from "@niwa-labs/testing";
 
 let home: string;
@@ -305,4 +306,61 @@ test("session titles still load from a cleanly closed WAL-mode runtime-state.sql
   const listed = await all(reading().list());
   expect(listed).toHaveLength(1);
   expect(listed[0]?.title).toBe("WAL runtime title");
+});
+
+test("list respects limit and avoids full-table scanning unrelated rows in runtime-state.sqlite", async () => {
+  const makeDatedSession = (native: string, stamp: string, updatedAtMs: number) => {
+    const encoded = Buffer.from(native).toString("base64url");
+    const dir = join(home, "v2", "sessions", "2026", "10", "07", `${stamp}-session_${encoded}`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "manifest.json"), JSON.stringify({ sessionId: native, createdAtMs: updatedAtMs, updatedAtMs }));
+    writeFileSync(join(dir, "messages.jsonl"), user(`fallback ${native}`));
+  };
+  makeDatedSession("mvs_oldest", "10-00-00-000", 1000);
+  makeDatedSession("mvs_middle", "11-00-00-000", 2000);
+  makeDatedSession("mvs_newest", "12-00-00-000", 3000);
+
+  const statePath = join(home, "v2", "sqlite", "runtime-state.sqlite");
+  mkdirSync(join(home, "v2", "sqlite"), { recursive: true });
+  const db = new Database(statePath);
+  db.run("create table local_runtime_sessions (session_id text primary key, record_json text not null, title text)");
+  const insert = db.query("insert into local_runtime_sessions values (?, ?, ?)");
+  const bigBlob = "x".repeat(8_192);
+  db.transaction(() => {
+    for (let i = 0; i < 600; i += 1) {
+      insert.run(`mvs_unrelated_${i}`, bigBlob, `Unrelated ${i}`);
+    }
+    insert.run("mvs_oldest", "{}", "Oldest title");
+    insert.run("mvs_middle", "{}", "Middle title");
+    insert.run("mvs_newest", "{}", "Newest title");
+  })();
+  db.close();
+
+  const limited = [];
+  for await (const info of reading().list({ limit: 2 })) limited.push(info);
+  expect(limited.map((item) => [String(item.id.native), item.title])).toEqual([
+    ["mvs_newest", "Newest title"],
+    ["mvs_middle", "Middle title"],
+  ]);
+
+  const zero = [];
+  for await (const info of reading().list({ limit: 0 })) zero.push(info);
+  expect(zero).toEqual([]);
+
+  // Early break out of async iteration stops cleanly and closes SQLite handle.
+  const firstOnly = [];
+  for await (const info of reading().list()) {
+    firstOnly.push(info);
+    break;
+  }
+  expect(firstOnly.map((item) => String(item.id.native))).toEqual(["mvs_newest"]);
+
+  // Direct sessionTitles honors SQL limit and chunks >500 native ids without scanning the whole table.
+  expect(sessionTitles(statePath, undefined, 3).size).toBe(3);
+  const manyNatives = [...Array.from({ length: 550 }, (_, i) => `mvs_missing_${i}`), "mvs_newest", "mvs_oldest"];
+  const chunked = sessionTitles(statePath, manyNatives);
+  expect([...chunked.entries()].sort()).toEqual([
+    ["mvs_newest", "Newest title"],
+    ["mvs_oldest", "Oldest title"],
+  ]);
 });

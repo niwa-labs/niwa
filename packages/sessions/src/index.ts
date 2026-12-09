@@ -109,6 +109,7 @@ import type {
   SendOptions,
   SessionControl,
   SessionEvent,
+  SessionFilter,
   SessionId,
   SessionInfo,
   SessionMode,
@@ -1558,7 +1559,12 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
      * A side that cannot list is named in `unreadable`: its sessions may exist, and the answer
      * must not read as "there are none".
      */
-    const survey = async (harness: string | undefined, cwd: string | undefined, managedOnly = false) => {
+    const survey = async (
+      harness: string | undefined,
+      cwd: string | undefined,
+      managedOnly = false,
+      sideLimit?: number,
+    ) => {
       const catalog = new SessionCatalog();
       const managed = api.db.open ? dbListSessions(api.db.client, bootedAt, { harness, cwd }) : [];
       for (const entry of managed) catalog.remember(entry);
@@ -1566,7 +1572,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const own = new Set(managed.map((entry) => entry.ref));
       const { listed, unreadable } = managedOnly
         ? { listed: [], unreadable: [] }
-        : await listFromSides(bindings, harness, cwd);
+        : await listFromSides(bindings, harness, cwd, sideLimit);
       for (const info of listed) {
         catalog.remember({
           ref: sessionRef(info.id),
@@ -1830,8 +1836,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         effect: "read",
         world: "niwa",
         run: async (input) => {
-          const { entries, unreadable, own } = await survey(input.harness, undefined, input.all !== true);
           const limit = input.limit ?? DEFAULT_RUNNING_LIMIT;
+          const sideLimit = input.all === true ? Math.max(limit + 1, Math.min(limit * 2 + 1, limit + 50)) : undefined;
+          const { entries, unreadable, own } = await survey(input.harness, undefined, input.all !== true, sideLimit);
           const shown = entries.filter((entry) => input.all === true || own.has(entry.ref));
           const latestFirst = (state: SessionEntry["state"]): SessionEntry[] =>
             shown.filter((entry) => entry.state === state).sort((a, b) => (b.lastActivityAt ?? 0) - (a.lastActivityAt ?? 0));
@@ -4373,6 +4380,7 @@ async function listFromSides(
   bindings: readonly HarnessBinding[],
   harness: string | undefined,
   cwd: string | undefined,
+  limit?: number,
 ): Promise<{ listed: SessionInfo[]; unreadable: { harness: string; reason: string }[] }> {
   const listed: SessionInfo[] = [];
   const unreadable: { harness: string; reason: string }[] = [];
@@ -4382,11 +4390,21 @@ async function listFromSides(
       binding.reading !== undefined &&
       supports(binding.instance, "reading", "list"),
   );
+  const filter =
+    cwd === undefined && limit === undefined
+      ? undefined
+      : ({
+          ...(cwd === undefined ? {} : { cwd }),
+          ...(limit === undefined ? {} : { limit }),
+        } as SessionFilter);
   const results = await Promise.all(
     selected.map(async (binding) => {
       const items: SessionInfo[] = [];
       try {
-        for await (const info of binding.reading!.list(cwd === undefined ? undefined : { cwd })) items.push(info);
+        for await (const info of binding.reading!.list(filter)) {
+          items.push(info);
+          if (limit !== undefined && items.length >= limit) break;
+        }
         return { items, error: undefined };
       } catch (error) {
         return {

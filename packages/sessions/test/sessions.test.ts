@@ -560,6 +560,28 @@ test("running separates running from unknown, and never copies content into the 
   expect(SessionActivity.schema.safeParse({ session: a, tool: "ran: cat /etc/passwd" }).success).toBe(false);
 });
 
+test("running with all bounds reading-side discovery instead of scanning unbounded histories", async () => {
+  let receivedFilter: unknown;
+  let yielded = 0;
+  const largeReading: SessionReading = {
+    ...fakeReading({}),
+    async *list(filter) {
+      receivedFilter = filter;
+      for (let i = 0; i < 500; i += 1) {
+        yielded += 1;
+        yield { ...info("a", `ext-${i}`), updatedAt: (500 - i) * 1000 as Timestamp };
+      }
+    },
+  };
+  const actions = install({ harnesses: [{ instance: instance("a", true), reading: largeReading }] }, undefined);
+  const res = await actions["session.running"]!({ all: true, limit: 5 });
+  expect(res.unknown).toHaveLength(5);
+  expect(res.omitted).toBeGreaterThan(0);
+  expect((receivedFilter as { limit?: number } | undefined)?.limit).toBeGreaterThan(5);
+  expect((receivedFilter as { limit?: number } | undefined)?.limit).toBeLessThan(50);
+  expect(yielded).toBeLessThan(50);
+});
+
 test("life: a turn open before the restart is unknown, a newer record proves running", () => {
   const ref = sessionRef(sessionId(harnessId("a"), "s"));
   const started = stored(SessionStarted.name, { session: ref, id: "s-5e5e5e" }, BEFORE);

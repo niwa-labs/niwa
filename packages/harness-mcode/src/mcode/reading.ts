@@ -75,8 +75,14 @@ import {
   nativeIdFromDirName,
   subdirsOf,
 } from "./paths.ts";
-import { runtimeStatePathOf, sessionTitles } from "./titles.ts";
+import { openRuntimeTitles, runtimeStatePathOf } from "./titles.ts";
+import type { RuntimeTitleLookup } from "./titles.ts";
 import { mcodeChecklist, mcodeToolShape } from "./tools.ts";
+
+export interface McodeSessionFilter extends SessionFilter {
+  /** Stop after yielding at most this many sessions. */
+  readonly limit?: number;
+}
 
 export interface McodeReadingOptions {
   /** The id of the installation this side serves. */
@@ -432,38 +438,49 @@ export class McodeReading implements SessionReading {
   readonly rawSchema = z.union([RawRecordSchema, z.json()]);
 
   /** The sessions on disk, newest first. */
-  async *list(filter?: SessionFilter): AsyncIterable<SessionInfo> {
+  async *list(filter?: McodeSessionFilter): AsyncIterable<SessionInfo> {
+    const limit = filter?.limit;
+    if (limit !== undefined && limit <= 0) return;
+    if (filter?.natives !== undefined && filter.natives.length === 0) return;
     const listed = new Set<string>();
-    const titles = sessionTitles(this.#runtimeStatePath, filter?.natives);
     const wanted = filter?.natives === undefined ? undefined : new Set(filter.natives);
-    for await (const found of this.#discover()) {
-      const info = await this.#infoOf(found, titles, wanted);
-      if (info === null) continue;
-      listed.add(info.id.native);
-      if (filter?.cwd !== undefined && info.cwd !== filter.cwd) continue;
-      if (filter?.since !== undefined && (info.updatedAt === undefined || info.updatedAt < filter.since)) {
-        continue;
+    const titles = openRuntimeTitles(this.#runtimeStatePath);
+    let yielded = 0;
+    try {
+      for await (const found of this.#discover()) {
+        const info = await this.#infoOf(found, titles, wanted, filter);
+        if (info === null) continue;
+        listed.add(info.id.native);
+        yield info;
+        yielded += 1;
+        if (limit !== undefined && yielded >= limit) return;
       }
-      yield info;
-    }
-    // Sessions the durable history holds and no session directory names: all that is known of
-    // them is the id and what they say, so a filter on the directory or the time leaves them out.
-    if (filter?.cwd !== undefined || filter?.since !== undefined) return;
-    for (const native of durableSessions(this.#durablePath)) {
-      if (listed.has(native) || !NativeSessionIdSchema.safeParse(native).success) continue;
-      if (wanted !== undefined && !wanted.has(native)) continue;
-      const id: SessionId = { harness: this.#harness, native: NativeSessionIdSchema.parse(native) };
-      const title = titles.get(native) ?? this.#durableTitle(native) ?? undefined;
-      listed.add(native);
-      yield { id, ...(title !== undefined ? { title } : {}) };
-    }
-    if (this.#perSessionStores) {
-      for (const native of sessionStoreIds(this.#home, wanted, listed)) {
-        const parsed = NativeSessionIdSchema.safeParse(native);
-        if (!parsed.success) continue;
-        const title = titles.get(native);
-        yield { id: { harness: this.#harness, native: parsed.data }, ...(title !== undefined ? { title } : {}) };
+      // Sessions the durable history holds and no session directory names: all that is known of
+      // them is the id and what they say, so a filter on the directory or the time leaves them out.
+      if (filter?.cwd !== undefined || filter?.since !== undefined) return;
+      const durableCap = limit === undefined || wanted !== undefined ? undefined : limit - yielded + listed.size;
+      for (const native of durableSessions(this.#durablePath, durableCap)) {
+        if (listed.has(native) || !NativeSessionIdSchema.safeParse(native).success) continue;
+        if (wanted !== undefined && !wanted.has(native)) continue;
+        const id: SessionId = { harness: this.#harness, native: NativeSessionIdSchema.parse(native) };
+        const title = titles.get(native) ?? this.#durableTitle(native) ?? undefined;
+        listed.add(native);
+        yield { id, ...(title !== undefined ? { title } : {}) };
+        yielded += 1;
+        if (limit !== undefined && yielded >= limit) return;
       }
+      if (this.#perSessionStores) {
+        for (const native of sessionStoreIds(this.#home, wanted, listed)) {
+          const parsed = NativeSessionIdSchema.safeParse(native);
+          if (!parsed.success) continue;
+          const title = titles.get(native);
+          yield { id: { harness: this.#harness, native: parsed.data }, ...(title !== undefined ? { title } : {}) };
+          yielded += 1;
+          if (limit !== undefined && yielded >= limit) return;
+        }
+      }
+    } finally {
+      titles.close();
     }
   }
 
@@ -831,8 +848,9 @@ export class McodeReading implements SessionReading {
   /** The id is the manifest's, the directory name is the fallback; `null` when neither names one. */
   async #infoOf(
     found: FoundSession,
-    titles: ReadonlyMap<string, string>,
+    titles: RuntimeTitleLookup,
     wanted?: ReadonlySet<string>,
+    filter?: SessionFilter,
   ): Promise<SessionInfo | null> {
     const manifest = await this.#manifestOf(found);
     const native = manifest?.sessionId ?? nativeIdFromDirName(found.dirName);
@@ -841,7 +859,11 @@ export class McodeReading implements SessionReading {
     if (wanted !== undefined && !wanted.has(native)) return null;
     const startedAt = toTimestamp(manifest?.createdAtMs);
     const updatedAt = toTimestamp(manifest?.updatedAtMs) ?? startedAt;
+    if (filter?.since !== undefined && (updatedAt === undefined || updatedAt < filter.since)) {
+      return null;
+    }
     const cwd = (await this.#contextOf(found))?.workspaceDir ?? undefined;
+    if (filter?.cwd !== undefined && cwd !== filter.cwd) return null;
     const id: SessionId = { harness: this.#harness, native: NativeSessionIdSchema.parse(native) };
     const title = titles.get(native) ?? (await this.#titleOf(id, found));
     return {

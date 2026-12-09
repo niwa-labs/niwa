@@ -191,17 +191,16 @@ export function durableHasSession(path: string, native: string): boolean | null 
   }
 }
 
-/** The ids of the sessions the database holds. */
-export function durableSessions(path: string): string[] {
-  if (!existsSync(path)) return [];
+/** The ids of the sessions the database holds, optionally capped at `limit`. */
+export function durableSessions(path: string, limit?: number): string[] {
+  if ((limit !== undefined && limit <= 0) || !existsSync(path)) return [];
   try {
     const db = open(path);
     try {
-      const rows = db
-        .query(
-          "select distinct substr(entry_id, 1, instr(entry_id, '|') - 1) as id from entries where entry_id >= 'mvs_' and entry_id < 'mvs`' and instr(entry_id, '|') > 0",
-        )
-        .all() as Array<{ id: string }>;
+      const sql =
+        "select distinct substr(entry_id, 1, instr(entry_id, '|') - 1) as id from entries where entry_id >= 'mvs_' and entry_id < 'mvs`' and instr(entry_id, '|') > 0" +
+        (limit !== undefined ? " limit ?" : "");
+      const rows = (limit !== undefined ? db.query(sql).all(limit) : db.query(sql).all()) as Array<{ id: string }>;
       return rows.map((row) => row.id);
     } finally {
       db.close();
