@@ -891,6 +891,7 @@ export function openJournal(home: string, opts: { takeover?: boolean; clock?: Cl
     db.run("PRAGMA busy_timeout = 5000");
     db.run("PRAGMA synchronous = FULL");
     db.run("PRAGMA foreign_keys = ON");
+    db.run("PRAGMA secure_delete = ON");
     migrate(db);
     const instance = crypto.randomUUID();
     const epoch = claimWriter(db, instance, opts.takeover === true);

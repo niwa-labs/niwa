@@ -28,17 +28,19 @@ const items = sqliteTable("test_items", {
   count: integer("count").notNull(),
 });
 
-test("file journal configures WAL, synchronous=FULL, foreign_keys=ON, and busy_timeout=5000", async () => {
+test("file journal configures WAL, synchronous=FULL, foreign_keys=ON, secure_delete=ON, and busy_timeout=5000", async () => {
   const home = await tempHome();
   const journal = openJournal(home);
   try {
     const mode = journal.sqlite.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get();
     const sync = journal.sqlite.query<{ synchronous: number }, []>("PRAGMA synchronous").get();
     const fk = journal.sqlite.query<{ foreign_keys: number }, []>("PRAGMA foreign_keys").get();
+    const secureDelete = journal.sqlite.query<{ secure_delete: number }, []>("PRAGMA secure_delete").get();
     const timeout = journal.sqlite.query<{ timeout: number }, []>("PRAGMA busy_timeout").get();
     expect(mode?.journal_mode.toLowerCase()).toBe("wal");
     expect(sync?.synchronous).toBe(2); // FULL
     expect(fk?.foreign_keys).toBe(1);
+    expect(secureDelete?.secure_delete).toBe(1);
     expect(timeout?.timeout).toBe(5000);
   } finally {
     journal.close();
