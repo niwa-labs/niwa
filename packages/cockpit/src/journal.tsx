@@ -35,6 +35,8 @@ const eventNames: Readonly<Record<string, string>> = {
   "niwa.invocation.moved": "Обработчик перенесён на новую версию",
   "niwa.plugin.installed": "Установлен модуль",
   "niwa.plugin.uninstalled": "Удалён модуль",
+  "niwa.plugin.trial-failed": "Сбой проверки модуля",
+  "niwa.plugin.rolled-back": "Откат модуля",
   "niwa.record.refused": "Запись отклонена",
   "niwa.state.changed": "Обновлено состояние",
   "niwa.state.read": "Прочитано состояние",

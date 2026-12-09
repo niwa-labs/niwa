@@ -45,6 +45,8 @@ export const PluginTrialFailedData = z.object({
   error: z.string().min(1),
   disabled: z.boolean(),
   fallbackError: z.string().min(1).optional(),
+  missingKey: z.string().min(1).optional(),
+  disabledPlugin: z.string().min(1).optional(),
 });
 
 export type PluginTrialFailed = z.infer<typeof PluginTrialFailedData>;
@@ -113,15 +115,6 @@ export function currentInstallations(journal: JournalReader): Map<string, Plugin
   return current;
 }
 
-/** What a plugin is installed from now, if it was installed from a file. */
-export function installationOf(journal: JournalReader, plugin: string): PluginInstallation | undefined {
-  return currentInstallations(journal).get(plugin);
-}
-
-function keptCopies(journal: JournalReader): Set<string> {
-  return new Set([...currentInstallations(journal).values()].map((one) => copyPathOf(one.module, one.hash)));
-}
-
 /** Remove a snapshot copy if it is not referenced by any kept release. */
 export async function removeCopyIfUnkept(path: string, kept: ReadonlySet<string>): Promise<void> {
   if (!kept.has(path)) await removeCopy(path);
@@ -138,31 +131,24 @@ export async function pruneStaleCopies(directories: Iterable<string>, kept: Read
   }
 }
 
-/** Remove the copy an installation was made from, unless a current installation is made from it too. */
-export async function removeCopyIfStale(journal: JournalReader, installation: PluginInstallation): Promise<void> {
-  const copy = copyPathOf(installation.module, installation.hash);
-  if (!keptCopies(journal).has(copy)) await removeCopy(copy);
-}
-
 /**
- * Remove the copies no kept release or installation is made from any more.
+ * Remove the copies no kept release is made from any more.
  *
  * A host start looks beside every file a plugin was ever installed from, and takes away the copies
- * (`.<hash><ext>`) that are not in the kept set. A copy that is wanted again is made again by the
- * next load.
+ * (`.<hash><ext>`) that are not in `kept`. A copy that is wanted again is made again by the next
+ * load.
  */
 export async function removeStaleCopies(
   journal: JournalReader,
-  kept?: ReadonlySet<string>,
+  kept: ReadonlySet<string>,
   extraDirectories?: Iterable<string>,
 ): Promise<void> {
   const installations = installationsIn(journal);
-  const preserve = kept ?? keptCopies(journal);
   const dirs = new Set(installations.map((one) => dirname(one.module)));
   if (extraDirectories !== undefined) {
     for (const dir of extraDirectories) dirs.add(dir);
   }
-  await pruneStaleCopies(dirs, preserve);
+  await pruneStaleCopies(dirs, kept);
 }
 
 /**
@@ -209,16 +195,6 @@ export async function loadPluginModule(module: string, expected?: string): Promi
 async function importPlugin(file: string): Promise<Plugin> {
   const loaded: { default?: unknown } = await import(file);
   return PluginValue.parse(loaded.default);
-}
-
-/** Restore the installed bytes even when the original has been edited or removed. */
-export async function restorePlugin(installation: PluginInstallation): Promise<Plugin> {
-  return restorePluginRelease({
-    plugin: installation.plugin,
-    module: installation.module,
-    snapshotPath: copyPathOf(installation.module, installation.hash),
-    hash: installation.hash,
-  });
 }
 
 /** Restore a plugin release from its preserved content-addressed snapshot (never trusting mutable source). */

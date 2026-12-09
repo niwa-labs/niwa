@@ -380,6 +380,14 @@ interface Installed {
   readonly migrations: PluginMigration[];
 }
 
+/** A dynamic plugin disabled during this boot, with any staged exports captured before unload. */
+interface DisabledBootPlugin {
+  readonly release: PluginRelease;
+  readonly knownExports: boolean;
+  readonly types: ReadonlySet<string>;
+  readonly actions: ReadonlySet<string>;
+}
+
 /** A handler of one version of one plugin, kept so work in flight can finish on it. */
 interface Pinned {
   readonly handler: Handler<any>;
@@ -1451,6 +1459,8 @@ class Niwa implements Host {
       readonly error: string;
       readonly disabled: boolean;
       readonly fallbackError?: string;
+      readonly missingKey?: string;
+      readonly disabledPlugin?: string;
     },
   ): void {
     const id = newRecordId("ptf");
@@ -1804,6 +1814,22 @@ class Niwa implements Host {
           },
           id,
         );
+        const restoredId = recordId(`${id}/installed`);
+        this.append([{
+          id: restoredId,
+          stream: streamId("plugin"),
+          type: CORE_TYPES.pluginInstalled,
+          schema: 1,
+          data: {
+            plugin: name,
+            version: target.version,
+            module: target.module,
+            hash: target.hash,
+          },
+          actor: caller,
+          cause: id,
+          root: id,
+        }]);
       });
 
       await this.prunePluginSnapshots(name, [dirname(current.snapshotPath), dirname(target.snapshotPath)]);
@@ -1820,10 +1846,11 @@ class Niwa implements Host {
   }
 
   /** Load and stage one release during host boot (without starting its services yet). */
-  private async restoreOneRelease(release: PluginRelease): Promise<void> {
+  private async restoreOneRelease(release: PluginRelease, onLoaded?: () => void): Promise<void> {
     const name = pluginName(release.plugin);
     this.checkModuleName(name);
     const restored = await restorePluginRelease(release);
+    onLoaded?.();
     this.install(restored, { restoringVersion: release.version });
   }
 
@@ -1864,6 +1891,7 @@ class Niwa implements Host {
     error: unknown,
     servicesStarted: boolean,
     restoredDynamic: Map<PluginName, PluginRelease>,
+    disabledThisBoot: Map<PluginName, DisabledBootPlugin>,
   ): Promise<boolean> {
     const releases = this.requireReleases();
     const name = pluginName(failedRelease.plugin);
@@ -1888,6 +1916,17 @@ class Niwa implements Host {
       console.error(`niwa: dynamic plugin "${name}" skipped on boot (${errMsg}); configured plugin kept`);
       return false;
     }
+
+    const stagedBeforeUnload = this.plugins.get(name);
+    const disabledSnapshot: DisabledBootPlugin =
+      stagedBeforeUnload === undefined
+        ? { release: failedRelease, knownExports: false, types: new Set(), actions: new Set() }
+        : {
+            release: failedRelease,
+            knownExports: true,
+            types: new Set(stagedBeforeUnload.types.map((t) => String(t.name))),
+            actions: new Set(stagedBeforeUnload.actions.map((a) => String(a.name))),
+          };
 
     if (servicesStarted) await this.stopServicesOfAndWait(name);
     if (this.plugins.has(name)) {
@@ -1919,17 +1958,38 @@ class Niwa implements Host {
             error: errMsg,
             disabled: false,
           });
-          this.emitPluginRolledBack({ kind: "host" }, {
-            plugin: name,
-            failedReleaseId: failedRelease.id,
-            restoredReleaseId: previous.id,
-            failedVersion: failedRelease.version,
-            restoredVersion: previous.version,
-            failedHash: failedRelease.hash,
-            restoredHash: previous.hash,
-            phase: "boot",
-            reason: errMsg,
-          });
+          const rollbackId = newRecordId("prb");
+          this.emitPluginRolledBack(
+            { kind: "host" },
+            {
+              plugin: name,
+              failedReleaseId: failedRelease.id,
+              restoredReleaseId: previous.id,
+              failedVersion: failedRelease.version,
+              restoredVersion: previous.version,
+              failedHash: failedRelease.hash,
+              restoredHash: previous.hash,
+              phase: "boot",
+              reason: errMsg,
+            },
+            rollbackId,
+          );
+          const restoredId = newRecordId("pi");
+          this.append([{
+            id: restoredId,
+            stream: streamId("plugin"),
+            type: CORE_TYPES.pluginInstalled,
+            schema: 1,
+            data: {
+              plugin: name,
+              version: previous.version,
+              module: previous.module,
+              hash: previous.hash,
+            },
+            actor: { kind: "host" },
+            cause: rollbackId,
+            root: rollbackId,
+          }]);
         });
         restoredDynamic.set(name, previous);
         console.error(
@@ -1945,6 +2005,7 @@ class Niwa implements Host {
           this.rebuildProfiles();
           if (servicesStarted) this.rebuild();
         }
+        disabledThisBoot.set(name, disabledSnapshot);
         this.inHostAtomic(() => {
           const now = this.clock.now();
           releases.markFailed(failedRelease.id, errMsg, now);
@@ -1968,6 +2029,7 @@ class Niwa implements Host {
       }
     }
 
+    disabledThisBoot.set(name, disabledSnapshot);
     this.inHostAtomic(() => {
       releases.markFailed(failedRelease.id, errMsg, this.clock.now());
       this.emitPluginTrialFailed({ kind: "host" }, {
@@ -1987,19 +2049,88 @@ class Niwa implements Host {
     return false;
   }
 
+  /** Match a configured plugin's missing provider/need/reader against dynamic plugins disabled this boot. */
+  private matchDisabledBootProvider(
+    error: MissingProvider | MissingNeed | MissingReader,
+    disabledThisBoot: ReadonlyMap<PluginName, DisabledBootPlugin>,
+  ): { readonly source: DisabledBootPlugin; readonly missingKey: string } | undefined {
+    if (disabledThisBoot.size === 0 || !this.configured.has(pluginName(error.plugin))) return undefined;
+    if (error instanceof MissingReader) {
+      let readerName: PluginName;
+      try {
+        readerName = pluginName(error.reader);
+      } catch {
+        return undefined;
+      }
+      const source = disabledThisBoot.get(readerName);
+      return source === undefined ? undefined : { source, missingKey: error.point };
+    }
+    if (error instanceof MissingNeed) {
+      let unknownFallback: DisabledBootPlugin | undefined;
+      for (const entry of disabledThisBoot.values()) {
+        if (entry.knownExports) {
+          const has = error.kind === "action" ? entry.actions.has(error.needed) : entry.types.has(error.needed);
+          if (has) return { source: entry, missingKey: error.needed };
+        } else {
+          unknownFallback ??= entry;
+        }
+      }
+      return unknownFallback === undefined ? undefined : { source: unknownFallback, missingKey: error.needed };
+    }
+    let unknownFallback: DisabledBootPlugin | undefined;
+    for (const entry of disabledThisBoot.values()) {
+      if (entry.knownExports) {
+        if (entry.types.has(String(error.type))) return { source: entry, missingKey: String(error.type) };
+      } else {
+        unknownFallback ??= entry;
+      }
+    }
+    return unknownFallback === undefined ? undefined : { source: unknownFallback, missingKey: String(error.type) };
+  }
+
   /**
    * Re-validate provider constraints across restored dynamic plugins during boot.
    *
    * Any dynamic plugin missing a provider, need, or offer reader is rolled back to its previous
-   * release (or disabled) so it never bricks the host; a configured plugin error still throws.
+   * release (or disabled). If a configured plugin loses a provider only because a dynamic plugin
+   * was disabled on this boot, record a diagnostic and continue booting instead of bricking the
+   * host; genuine static-composition errors still throw.
    */
   private async validateBootProviders(
     restoredDynamic: Map<PluginName, PluginRelease>,
     startedServices: Set<PluginName>,
+    disabledThisBoot: Map<PluginName, DisabledBootPlugin>,
+    reportedConfiguredMissing: Set<string>,
   ): Promise<void> {
+    const tolerateConfigured = (error: MissingProvider | MissingNeed | MissingReader): boolean => {
+      const matched = this.matchDisabledBootProvider(error, disabledThisBoot);
+      if (matched === undefined) return false;
+      const dedupeKey = `${error.plugin}:${matched.missingKey}`;
+      if (!reportedConfiguredMissing.has(dedupeKey)) {
+        reportedConfiguredMissing.add(dedupeKey);
+        const configuredEntry = this.plugins.get(pluginName(error.plugin));
+        this.emitPluginTrialFailed({ kind: "host" }, {
+          plugin: error.plugin,
+          releaseId: matched.source.release.id,
+          version: configuredEntry === undefined ? "configured" : String(configuredEntry.version),
+          hash: matched.source.release.hash,
+          phase: "boot",
+          stage: "providers",
+          error: error.message,
+          disabled: false,
+          missingKey: matched.missingKey,
+          disabledPlugin: matched.source.release.plugin,
+        });
+        console.error(
+          `niwa: configured plugin "${error.plugin}" is missing "${matched.missingKey}" because dynamic plugin "${matched.source.release.plugin}" was disabled on boot; continuing host boot`,
+        );
+      }
+      return true;
+    };
+
     for (;;) {
       try {
-        this.requireProviders();
+        this.requireProviders(undefined, tolerateConfigured);
         return;
       } catch (error) {
         const offending =
@@ -2015,6 +2146,7 @@ class Niwa implements Host {
           error,
           hadStarted,
           restoredDynamic,
+          disabledThisBoot,
         );
         if (hadStarted && !rolledBack) startedServices.delete(offending);
         if (hadStarted) this.rebuild();
@@ -2674,21 +2806,22 @@ class Niwa implements Host {
       await removeStaleCopies(journal, releases.keptSnapshotPaths(), releases.watchedDirectories());
 
       const restoredDynamic = new Map<PluginName, PluginRelease>();
+      const disabledThisBoot = new Map<PluginName, DisabledBootPlugin>();
+      const reportedConfiguredMissing = new Set<string>();
       for (const candidate of releases.bootCandidates()) {
         const name = pluginName(candidate.plugin);
         let stage: "load" | "stage" = "load";
         try {
-          this.checkModuleName(name);
-          const restored = await restorePluginRelease(candidate);
-          stage = "stage";
-          this.install(restored, { restoringVersion: candidate.version });
+          await this.restoreOneRelease(candidate, () => {
+            stage = "stage";
+          });
           restoredDynamic.set(name, candidate);
         } catch (error) {
-          await this.rollbackOrDisableOnBoot(candidate, stage, error, false, restoredDynamic);
+          await this.rollbackOrDisableOnBoot(candidate, stage, error, false, restoredDynamic, disabledThisBoot);
         }
       }
       const startedDynamicServices = new Set<PluginName>();
-      await this.validateBootProviders(restoredDynamic, startedDynamicServices);
+      await this.validateBootProviders(restoredDynamic, startedDynamicServices, disabledThisBoot, reportedConfiguredMissing);
       this.positions.clear();
       this.kept.clear();
       this.invocations.clear();
@@ -2739,10 +2872,17 @@ class Niwa implements Host {
             this.promoteInterruptedTrial(release);
           }
         } catch (error) {
-          const rolledBack = await this.rollbackOrDisableOnBoot(release, "service", error, true, restoredDynamic);
+          const rolledBack = await this.rollbackOrDisableOnBoot(
+            release,
+            "service",
+            error,
+            true,
+            restoredDynamic,
+            disabledThisBoot,
+          );
           if (rolledBack) startedDynamicServices.add(name);
           this.rebuild();
-          await this.validateBootProviders(restoredDynamic, startedDynamicServices);
+          await this.validateBootProviders(restoredDynamic, startedDynamicServices, disabledThisBoot, reportedConfiguredMissing);
         }
       }
       await this.prunePluginSnapshots();
@@ -2946,7 +3086,10 @@ class Niwa implements Host {
    * record type no installed plugin declares would wait forever, and the host says so before it
    * serves. A plain type is not checked: its records may come from a client or another host.
    */
-  private requireProviders(excluding?: PluginName): void {
+  private requireProviders(
+    excluding?: PluginName,
+    tolerateConfigured?: (error: MissingProvider | MissingNeed | MissingReader) => boolean,
+  ): void {
     const plugins = [...this.plugins].filter(([name]) => name !== excluding);
     const names = new Set(plugins.map(([name]) => String(name)));
     const actions = new Set([
@@ -2959,7 +3102,9 @@ class Niwa implements Host {
       for (const { key } of entry.offers) {
         // The host reads the points that name it: no plugin has to be installed to read them.
         if (key.reader !== HOST_READER && !names.has(key.reader)) {
-          throw new MissingReader(name, key.name, key.reader);
+          const error = new MissingReader(name, key.name, key.reader);
+          if (tolerateConfigured?.(error) === true) continue;
+          throw error;
         }
       }
     }
@@ -2969,7 +3114,9 @@ class Niwa implements Host {
     for (const [name, entry] of plugins) {
       for (const handler of entry.handlers) {
         if (handler.trigger === undefined || declared.has(handler.type.name) || CORE_TYPE_NAMES.has(handler.type.name)) continue;
-        throw new MissingProvider(name, handler.name, handler.type.name, handler.trigger.provider ?? handler.type.provider);
+        const error = new MissingProvider(name, handler.name, handler.type.name, handler.trigger.provider ?? handler.type.provider);
+        if (tolerateConfigured?.(error) === true) continue;
+        throw error;
       }
       for (const needed of entry.needs.actions) {
         const action = actionName(needed);
@@ -2978,16 +3125,26 @@ class Niwa implements Host {
         catalog ??= new Set(this.catalogued()
           .filter(({ installed }) => installed.source.name !== excluding)
           .map(({ action }) => action.name));
-        if (!catalog.has(action)) throw new MissingNeed(name, "action", needed);
+        if (!catalog.has(action)) {
+          const error = new MissingNeed(name, "action", needed);
+          if (tolerateConfigured?.(error) === true) continue;
+          throw error;
+        }
       }
       for (const needed of entry.needs.types) {
-        if (!declared.has(needed) && !CORE_TYPE_NAMES.has(needed)) throw new MissingNeed(name, "type", needed);
+        if (!declared.has(needed) && !CORE_TYPE_NAMES.has(needed)) {
+          const error = new MissingNeed(name, "type", needed);
+          if (tolerateConfigured?.(error) === true) continue;
+          throw error;
+        }
       }
       // What a handler needs from another plugin is checked for every handler, filtered or not.
       for (const handler of entry.handlers) {
         for (const needed of handler.requires) {
           if (declared.has(needed.name) || CORE_TYPE_NAMES.has(needed.name)) continue;
-          throw new MissingProvider(name, handler.name, needed.name, needed.provider, "needs");
+          const error = new MissingProvider(name, handler.name, needed.name, needed.provider, "needs");
+          if (tolerateConfigured?.(error) === true) continue;
+          throw error;
         }
       }
     }

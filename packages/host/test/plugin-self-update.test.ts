@@ -10,7 +10,7 @@ import { connect } from "@niwa-labs/client";
 import { CORE_TYPES, actionName, grant, principalOf } from "@niwa-labs/core";
 import { createNiwa } from "@niwa-labs/host";
 import type { PluginRelease } from "@niwa-labs/host";
-import { PLUGIN_INSTALL, PLUGIN_RELEASES, PLUGIN_ROLLBACK, PLUGIN_UNINSTALL, plugin, pluginName } from "@niwa-labs/plugin";
+import { PLUGIN_INSTALL, PLUGIN_RELEASES, PLUGIN_ROLLBACK, PLUGIN_UNINSTALL, offerKey, plugin, pluginName } from "@niwa-labs/plugin";
 import { connectAsOwner, tempHome } from "@niwa-labs/testing";
 import { z } from "zod";
 
@@ -392,6 +392,14 @@ test("host restart auto-rolls back a dynamic plugin whose upgraded service crash
       phase: "boot",
     });
 
+    // Journal-only readers (e.g. rin.self.history) see the restored release as latest installed.
+    const installedRecords = await host.records.read({ types: [CORE_TYPES.pluginInstalled] });
+    expect(installedRecords.at(-1)?.data).toMatchObject({
+      plugin: "rin/worker",
+      version: "1.0.0",
+      hash: first.hash,
+    });
+
     const { releases } = ReleasesResult.parse(await owner.call(PLUGIN_RELEASES, { plugin: "rin/worker" }));
     expect(releases.map((r) => [r.version, r.status])).toEqual([
       ["2.0.0", "rolled-back"],
@@ -661,6 +669,14 @@ test("manual plugin.rollback restores the previous snapshot cleanly and enforces
       reason: "regression spotted",
     });
 
+    // Journal-only readers also see the restored release as the latest `niwa.plugin.installed`.
+    const installedRecords = await host.records.read({ types: [CORE_TYPES.pluginInstalled] });
+    expect(installedRecords.at(-1)?.data).toMatchObject({
+      plugin: "rin/worker",
+      version: "1.0.0",
+      hash: first.hash,
+    });
+
     // Uninstalling after rollback works against the restored active hash (first.hash).
     await expect(owner.call(PLUGIN_UNINSTALL, { plugin: "rin/worker", hash: second.hash })).rejects.toThrow(
       "selected hash",
@@ -735,6 +751,97 @@ test("host restart rolls back a dynamic consumer whose provider plugin fails on 
   } finally {
     await owner.close().catch(() => {});
     await host.close();
+    await home.cleanup();
+  }
+});
+
+test("configured plugin needing a disabled dynamic plugin logs a diagnostic and does not brick boot", async () => {
+  const home = await tempHome();
+  const logFile = join(home.path, "service.log");
+  const modPath = join(home.path, "dynamic-provider.ts");
+  const crashFlag = join(home.path, "dynamic-provider-crash.flag");
+
+  // First boot installs dynamic plugin `rin/ext` cleanly (with no prior release).
+  let host = makeBaseHost(home.path);
+  await host.serve();
+  let owner = await connectAsOwner(home.path);
+  try {
+    await Bun.write(
+      modPath,
+      dynamicPluginSource({
+        name: "rin/ext",
+        version: "1.0.0",
+        actionValue: "ext-ok",
+        logFile,
+        failInServiceIfFlagExists: crashFlag,
+      }),
+    );
+    await owner.call(PLUGIN_INSTALL, { plugin: "rin/ext", module: modPath });
+    await owner.close();
+    await host.close();
+
+    // Now dynamic `rin/ext` breaks on restart while configured plugins `cfg-need` and `cfg-offer` depend on it.
+    writeFileSync(crashFlag, "crash");
+    const extPoint = offerKey<string>("ext.hook", "rin/ext");
+    host = createNiwa({ home: home.path });
+    host.use(
+      plugin("base", () => {}),
+      plugin("cfg-need", (api) => {
+        api.needs({ actions: ["rin.ext.ping"] });
+      }),
+      plugin("cfg-offer", (api) => {
+        api.offer(extPoint, "hello");
+      }),
+    );
+    await host.serve();
+    owner = await connectAsOwner(home.path);
+
+    // Host booted cleanly despite `rin/ext` being disabled with no previous release.
+    expect(host.installed(pluginName("base"))).toBeDefined();
+    expect(host.installed(pluginName("cfg-need"))).toBeDefined();
+    expect(host.installed(pluginName("cfg-offer"))).toBeDefined();
+    expect(host.installed(pluginName("rin/ext"))).toBeUndefined();
+
+    const failedRecords = await host.records.read({ types: [CORE_TYPES.pluginTrialFailed] });
+    const providerDiags = failedRecords.filter(
+      (r) => (r.data as { stage?: string }).stage === "providers",
+    );
+    expect(providerDiags.map((r) => r.data)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          plugin: "cfg-need",
+          phase: "boot",
+          stage: "providers",
+          missingKey: "rin.ext.ping",
+          disabledPlugin: "rin/ext",
+          disabled: false,
+        }),
+        expect.objectContaining({
+          plugin: "cfg-offer",
+          phase: "boot",
+          stage: "providers",
+          missingKey: "ext.hook",
+          disabledPlugin: "rin/ext",
+          disabled: false,
+        }),
+      ]),
+    );
+    await owner.close();
+    await host.close();
+
+    // Genuine static-composition error (unrelated missing action) still refuses to serve!
+    const badHost = createNiwa({ home: home.path });
+    badHost.use(
+      plugin("base", () => {}),
+      plugin("cfg-broken", (api) => {
+        api.needs({ actions: ["totally.nonexistent.action"] });
+      }),
+    );
+    await expect(badHost.serve()).rejects.toThrow("totally.nonexistent.action");
+    await badHost.close();
+  } finally {
+    await owner.close().catch(() => {});
+    await host.close().catch(() => {});
     await home.cleanup();
   }
 });
