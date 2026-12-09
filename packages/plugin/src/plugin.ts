@@ -58,8 +58,7 @@ export function offerKey<T>(name: string, reader: string): OfferKey<T> {
 /**
  * The version of a plugin. Constructed only here.
  *
- * The version is compared for equality and written into the journal, so it is
- * an opaque non-empty string: `1.0.0`, `r3`, or the hash below.
+ * The version is optional metadata written into release records (default `"1"`).
  *
  * @throws when the version is empty.
  */
@@ -70,35 +69,7 @@ export function pluginVersion(version: string): PluginVersion {
   return version as PluginVersion;
 }
 
-/** A hash of the code, so a version depends only on the code, not on the process or the time. */
-function hashOfCode(parts: readonly string[]): PluginVersion {
-  return pluginVersion(BigInt.asUintN(64, BigInt(Bun.hash(parts.join("\n\0\n")))).toString(16));
-}
-
-/**
- * The text of a handler as the version sees it: its id and its source. A handler defined outside
- * the setup function is not in the setup's text, so the host hands the handlers over when it runs
- * the setup (`sealVersion`).
- */
-export function handlerSource(id: string, run: Handler<any>): string {
-  return `${id}\n${run.toString()}`;
-}
-
-/**
- * The key of the method a plugin made by `plugin()` carries to finish its default version. It is
- * a registry symbol, so the host finds it on a plugin built by another copy of this package.
- */
-export const SEAL_VERSION: unique symbol = Symbol.for("niwa.plugin.sealVersion") as never;
-
-/**
- * Finish the default version of a plugin once its setup has run: it then covers the handlers too.
- *
- * A plugin with an explicit version, or one that was not made by `plugin()`, keeps its version.
- * Until the setup has run the version is the hash of the setup text alone.
- */
-export function sealVersion(source: Plugin, handlers: readonly string[]): void {
-  source[SEAL_VERSION]?.(handlers);
-}
+const DEFAULT_PLUGIN_VERSION: PluginVersion = pluginVersion("1");
 
 /**
  * What a setup function may be: one that returns nothing. A function that returns a promise, or one
@@ -114,16 +85,12 @@ function isThenable(value: unknown): boolean {
 }
 
 interface PluginOptions {
-  /**
-   * The explicit version of the plugin. Default: a hash of the setup code and of
-   * its handlers' code once the host has run the setup, so the same code always
-   * carries the same version and changed code carries a new one.
-   */
+  /** Optional metadata version of the plugin. Default: `"1"`. */
   version?: string;
 }
 
 /**
- * A plugin: a name, a version and a setup function that declares record types,
+ * A plugin: a name, an optional version and a setup function that declares record types,
  * actions and handlers through the api it receives.
  *
  * The setup function is not called here. The host calls it when the plugin is
@@ -141,26 +108,17 @@ export function plugin<S extends (api: PluginApi) => void>(
   if (typeof setup !== "function") {
     throw new Error(`plugin "${String(name)}" needs a setup function`);
   }
-  const explicit = opts?.version === undefined ? undefined : pluginVersion(opts.version);
-  let derived: PluginVersion | undefined;
+  const version = opts?.version === undefined ? DEFAULT_PLUGIN_VERSION : pluginVersion(opts.version);
   return {
     kind: "plugin",
     name: pluginName(name),
-    get version() {
-      return explicit ?? derived ?? hashOfCode([setup.toString()]);
-    },
+    version,
     setup,
-    ...(explicit === undefined && {
-      [SEAL_VERSION]: (handlers: readonly string[]) => {
-        derived = hashOfCode([setup.toString(), ...handlers]);
-      },
-    }),
   };
 }
 
 /**
- * The plugin without one of its handlers: the same name, the same registrations, and a version
- * of its own, so installing it replaces the plugin and work in flight finishes on the old one.
+ * The plugin without one of its handlers: the same name and remaining registrations.
  *
  * The handler is named as the plugin names it, by the id it gives it (or the name of the type).
  *
@@ -171,18 +129,10 @@ export function withoutHandler(source: Plugin, handler: string): Plugin {
   return {
     kind: "plugin",
     name: source.name,
-    // Read when asked: the version of the source is final only once its setup has run, and it is
-    // the setup of this plugin that runs it (below).
-    get version() {
-      // The pair is hashed from its JSON text: whatever the handler is called, one pair has one text,
-      // so "a" then "b" never meets a single handler named "a-without-b", and the version stays the
-      // same length however many handlers were taken away one after another.
-      return hashOfCode([JSON.stringify([source.version, "without", handler])]);
-    },
+    version: source.version,
     setup(api) {
       let removed = false;
       let kept = 0;
-      const sources: string[] = [];
       const on = (
         type: Subscribable<any>,
         optsOrHandler: HandlerOptions<any> | Handler<any>,
@@ -192,7 +142,6 @@ export function withoutHandler(source: Plugin, handler: string): Plugin {
           typeof optsOrHandler === "function" ? [{}, optsOrHandler] : [optsOrHandler, maybeHandler];
         if (run === undefined) throw new TypeError(`a handler of "${type.name}" is missing`);
         const name = options.id ?? type.name;
-        sources.push(handlerSource(name, run));
         if (name === handler) {
           removed = true;
           return;
@@ -208,9 +157,6 @@ export function withoutHandler(source: Plugin, handler: string): Plugin {
           `plugin "${source.name}" has an asynchronous setup: a setup runs to its end before the plugin is installed, so it must not return a promise`,
         );
       }
-      // The source's own version covers all its handlers, the removed one too: the same code has
-      // the same version whether it is installed whole or without a handler.
-      sealVersion(source, sources);
       if (!removed) throw new CannotRemoveHandler(source.name, handler, "unknown");
       if (kept === 0) throw new CannotRemoveHandler(source.name, handler, "last");
     },

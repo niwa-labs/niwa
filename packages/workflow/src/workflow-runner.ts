@@ -583,74 +583,22 @@ export class WorkflowRunner {
     }
   }
 
-  /** Check a step's durable outcome, including nested `session.ask` inside one-shot `session.start.<harness>`. */
-  private async checkStepOutcome(
-    run: RunId,
-    step: StepAttemptState,
-    principal: Principal,
-  ): Promise<{ status: "completed"; value: unknown; resource?: StepResource } | { status: "failed"; error: string } | { status: "unknown" }> {
-    const direct = await this.deps.api.checkAction(step.action, step.operationId as OperationId, principal);
-    if (direct.status !== "unknown") return direct;
-    const inputObj = step.input !== null && typeof step.input === "object" && !Array.isArray(step.input)
-      ? (step.input as Record<string, unknown>)
-      : undefined;
-    if (step.action.startsWith("session.start.") && inputObj?.prompt !== undefined) {
-      const nestedAsk = await this.deps.api.checkAction(
-        "session.ask",
-        `${step.operationId}/step-2` as OperationId,
-        principal,
-      );
-      if (nestedAsk.status === "failed") return nestedAsk;
-      if (nestedAsk.status === "completed") {
-        const raw = nestedAsk.value as { value?: unknown } | undefined;
-        const answer = raw !== undefined && typeof raw === "object" && "value" in raw ? raw.value : raw;
-        const started = this.deps.store.sessionByOperation(step.operationId, true);
-        let resource: StepResource | undefined;
-        if (started !== undefined) {
-          resource = { kind: "session", id: started.id, ref: started.ref };
-          if (!started.ended) {
-            await this.deps.api
-              .call(sessionEnd, { session: started.ref, reason: "workflow question finished" }, { as: principal })
-              .catch(() => undefined);
-          }
-        }
-        return { status: "completed", value: answer, ...(resource === undefined ? {} : { resource }) };
-      }
-    }
-    return { status: "unknown" };
-  }
-
   /** Crash recovery for a run whose host died mid-execution of a non-wait step. */
   private async recoverCrashedRun(run: RunId): Promise<void> {
     if (this.closed) return;
     const state = this.deps.store.get(run);
     if (state === undefined || state.finished !== undefined || state.paused !== undefined) return;
     const inFlight = this.deps.store.inFlightNonWaitSteps(run);
-    const principal = principalOf("run", run);
 
     for (const step of inFlight) {
       if (this.closed) return;
       const recovery = step.recovery ?? this.deps.api.actionMeta(step.action)?.recovery ?? "do-not-repeat";
       if (recovery === "repeat" || recovery === "repeat-with-key") continue;
 
-      const checked = await this.checkStepOutcome(run, step, principal);
-      if (this.closed) return;
-      if (checked.status === "completed") {
-        await this.emitStepSettled(run, step.key, step.attempt, outcomeToRecord(checked.value, this.deps.api.artifacts), checked.resource);
-      } else if (checked.status === "failed") {
-        await this.emitStepSettled(run, step.key, step.attempt, {
-          status: "failed",
-          error: checked.error,
-          effectPossible: true,
-        });
-        await this.emitPaused(run, checked.error, step.key, step.attempt, ["retry", "skip", "cancel"]);
-        return;
-      } else {
-        const reason = `step "${step.key}" (${step.action}) was interrupted before its outcome was recorded`;
-        await this.emitStepSettled(run, step.key, step.attempt, { status: "unknown", reason });
-        await this.emitPaused(run, reason, step.key, step.attempt, ["retry", "skip", "cancel", "recheck"]);
-        return;
-      }
+      const reason = `step "${step.key}" (${step.action}) was interrupted before its outcome was recorded`;
+      await this.emitStepSettled(run, step.key, step.attempt, { status: "unknown", reason });
+      await this.emitPaused(run, reason, step.key, step.attempt, ["retry", "skip", "cancel"]);
+      return;
     }
 
     const updated = this.deps.store.get(run);
@@ -1376,40 +1324,10 @@ export class WorkflowRunner {
     }
 
     if (choice === "recheck") {
-      if (pause.key === undefined) {
-        throw this.deps.errors.refusal("recheck-unknown", `the pause of the run "${run}" has no step to recheck`);
-      }
-      const step = state.steps.get(pause.key);
-      if (step === undefined) {
-        throw this.deps.errors.refusal("recheck-unknown", `the step "${pause.key}" of run "${run}" cannot be rechecked`);
-      }
-      const checked = await this.checkStepOutcome(run, step, principalOf("run", run));
-      if (checked.status === "unknown") {
-        throw this.deps.errors.refusal(
-          "recheck-unknown",
-          `the step the run "${run}" paused on is still unknown: nothing its actions can read now completes it`,
-        );
-      }
-      await this.deps.api.emit(StepResolved, { run, key: pause.key, attempt: step.attempt, choice: "recheck" });
-      if (checked.status === "completed") {
-        await this.emitStepSettled(run, step.key, step.attempt, outcomeToRecord(checked.value, this.deps.api.artifacts), checked.resource, "recheck");
-        this.wakeRun(run);
-      } else {
-        await this.emitStepSettled(
-          run,
-          step.key,
-          step.attempt,
-          {
-            status: "failed",
-            error: checked.error,
-            effectPossible: true,
-          },
-          undefined,
-          "recheck",
-        );
-        await this.emitPaused(run, checked.error, step.key, step.attempt, ["retry", "skip", "cancel"]);
-      }
-      return { finished: false };
+      throw this.deps.errors.refusal(
+        "recheck-unknown",
+        `step recheck is not supported; retry, skip, or cancel run "${run}"`,
+      );
     }
 
     if (choice === "skip") {

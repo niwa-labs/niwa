@@ -84,7 +84,6 @@ import type {
   AuthorizeHow,
   Asker,
   CallOptions,
-  CheckResult,
   Grant,
   AnyWaited,
   AppendEntry,
@@ -135,7 +134,6 @@ import {
   invocationId,
   abortSteps,
   runInvocation,
-  recheckCompletes,
   stepKey,
   openJournal,
 } from "@niwa-labs/core/journal";
@@ -189,7 +187,7 @@ import {
 import type { PluginInstallation, PluginRollbackResult } from "./plugin-install.ts";
 import { PluginReleaseStore } from "./plugin-releases.ts";
 import type { PluginRelease } from "./plugin-releases.ts";
-import { COCKPIT_MODULE, handlerSource, pluginVersion, pluginName, sealVersion } from "@niwa-labs/plugin";
+import { COCKPIT_MODULE, pluginVersion, pluginName } from "@niwa-labs/plugin";
 import { catalogOf } from "./cockpit-catalog.ts";
 import { artifactStore, secretStore } from "./stores.ts";
 import { AdmittedData, InvocationIndex, MovedData, RunQueue, StateData } from "./invocation-index.ts";
@@ -605,7 +603,7 @@ const ResolveInput = z
     invocation: z.string().optional(),
     /** Instead of the invocation: the run whose one paused invocation it is. */
     run: z.string().optional(),
-    choice: z.enum(["retry", "skip", "cancel", "recheck"]),
+    choice: z.enum(["retry", "skip", "cancel"]),
     key: z.string().optional(),
   })
   .refine((input) => (input.invocation === undefined) !== (input.run === undefined), "give the invocation (id, or a unique start or end of it), or the run whose paused invocation it is");
@@ -935,7 +933,6 @@ class Niwa implements Host {
     readonly replaced: Installed | undefined;
     readonly addedPinKeys: string[];
   } {
-    const sources: string[] = [];
     const installed: Installed = {
       source: plugin,
       version: plugin.version,
@@ -1072,7 +1069,6 @@ class Niwa implements Host {
           subscribing,
           ...(isTrigger(source) ? { trigger: { provider: source.provider } } : {}),
         });
-        sources.push(handlerSource(name, handler));
       },
       // The reader is a function: the journal opens when the host starts serving, which is
       // after the plugin is installed. A plugin asks for it when it needs it, and gets
@@ -1155,17 +1151,6 @@ class Niwa implements Host {
             : { actor: caller, operation: opts.operationId, began: () => {} };
         return this.runAction(caller, target, input, atDoor, opts?.reason, made, opts?.signal);
       },
-      checkAction: async <O = unknown>(name: string, operationId: OperationId, as?: Principal): Promise<CheckResult<O>> => {
-        live();
-        const found = this.resolveActionByName(name);
-        if (found?.check === undefined) return { status: "unknown" };
-        const caller = as === undefined ? ({ kind: "host" } as const) : this.callerOfPrincipal(as);
-        try {
-          return (await found.check(operationId, { operationId, caller })) as CheckResult<O>;
-        } catch {
-          return { status: "unknown" };
-        }
-      },
       actionMeta: (name: string): { readonly effect: Effect; readonly recovery: Recovery } | undefined => {
         live();
         const found = this.resolveActionByName(name);
@@ -1188,12 +1173,6 @@ class Niwa implements Host {
         `plugin "${plugin.name}" has an asynchronous setup: a setup runs to its end before the plugin is installed, so it must not return a promise`,
       );
     }
-    // The version of a plugin without an explicit one covers the handlers it registered, wherever
-    // they are defined: the setup has run, so they are known now.
-    for (const {name, guard} of installed.types) {
-      if (guard) sources.push(JSON.stringify([name, guard.group, ...[guard.key, guard.initial, guard.admit, guard.fold].map(String)]));
-    }
-    sealVersion(plugin, sources);
     installed.version = plugin.version;
     if (options.restoringVersion !== undefined && installed.version !== options.restoringVersion) {
       throw new Error(`the restored version of "${plugin.name}" differs from its recorded version`);
@@ -2534,7 +2513,7 @@ class Niwa implements Host {
    */
   private resolveAction(): AnyAction {
     return action(RESOLVE_ACTION, {
-      description: "Answer a paused invocation: retry the step, skip it, cancel the invocation, or recheck how a step that was cut off ended. A recheck is recorded only when the step's actions can now complete it from their evidence; it never calls the step again.",
+      description: "Answer a paused invocation: retry the step, skip it, or cancel the invocation.",
       input: ResolveInput,
       output: z.object({ resolved: z.boolean() }),
       // The answer is written as a record and the invocation runs again with it: the choice
@@ -2576,11 +2555,6 @@ class Niwa implements Host {
               ? `step ${key} is a wait: it can only be cancelled, not ${input.choice}`
               : `the pause of invocation "${named}" does not offer ${input.choice}: it offers ${offered.join(", ")}`,
           );
-        }
-        // A recheck that the evidence would not complete is refused before anything is written: the
-        // step stays unknown, and the pause stays as it was.
-        if (input.choice === "recheck" && !(await recheckCompletes(this.deps(journal), spec.invocation, key, ctx.caller))) {
-          return { resolved: false };
         }
         // The answer carries the attempt it answers, so it applies to that run and not to later ones.
         const attempt = attemptsOf(journal, spec.invocation, key) - 1;

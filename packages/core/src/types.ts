@@ -423,9 +423,6 @@ export interface ActionStepOptions {
   readonly as?: Principal;
 }
 
-/** What a check sees: it reads the outcome, it never writes. */
-export type CheckContext = Omit<ActionContext, "emit" | "emitAll" | "wait" | "waitAnyOf" | "step" | "db">;
-
 /**
  * The client-side face of an action: its name and its two schemas, with nothing to run.
  *
@@ -470,32 +467,8 @@ export interface Action<I, O, In = I> extends ActionRef<I, O, In> {
   idempotent?: boolean;
   /** The action destroys or overwrites something; absent when it does not say. */
   destructive?: boolean;
-  /**
-   * Every effect of a call is a step it makes inside itself. A cut-off call is then entered again
-   * when a nested call it made was cut off and that call's check now completes it: the nested
-   * steps replay, and nothing the call did is done twice. Absent, a cut-off call is judged by its
-   * own check and its recovery contract only.
-   */
-  reentersOnNestedCheck?: boolean;
   run(input: I, ctx: ActionContext): Promise<O>;
-  /**
-   * What happened to a call that was cut off, asked by its operation id.
-   *
-   * It turns unknown into completed or failed. It is checking an outcome, not reattaching to
-   * live work: the answer says whether the effect happened, not whether it is still running.
-   */
-  check?(operationId: OperationId, ctx: CheckContext): Promise<CheckResult<O>>;
 }
-
-/**
- * What a check says about a call that was cut off.
- *
- * "unknown" is the honest answer: the other side cannot say whether the effect happened.
- */
-export type CheckResult<O = unknown> =
-  | { status: "completed"; value: O }
-  | { status: "failed"; error: string }
-  | { status: "unknown" };
 
 export type Outcome<O> =
   | { status: "completed"; value: O }
@@ -611,16 +584,11 @@ export interface Step {
   random(opts?: StepOptions): Promise<number>;
 }
 
-/**
- * What an owner can decide about a paused invocation.
- *
- * `recheck` asks again how a call that was cut off ended, from evidence the actions can read now:
- * the step ends only when that evidence completes it, and the call is never made again.
- */
-export type PauseChoice = "retry" | "skip" | "cancel" | "recheck";
+/** What an owner can decide about a paused invocation. */
+export type PauseChoice = "retry" | "skip" | "cancel";
 
 /** The choices a paused invocation offers. */
-export const PAUSE_CHOICES: readonly PauseChoice[] = ["retry", "skip", "cancel", "recheck"];
+export const PAUSE_CHOICES: readonly PauseChoice[] = ["retry", "skip", "cancel"];
 
 export type Handler<T> = (data: T, step: Step, record: StoredRecord) => Promise<void> | void;
 

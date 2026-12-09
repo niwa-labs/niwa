@@ -103,49 +103,13 @@ async function served(
 /** The operation id a record was written under: the record is `<operation>/emit/1`. */
 const operationOf = (written: StoredRecord | undefined) => (written?.id ?? "").slice(0, -"/emit/1".length) as OperationId;
 
-test("a call that was cut off is answered from the record it wrote: create, report, finish and fail", async () => {
-  await served(async ({ store, acts }, niwa, home) => {
-    const caller: Caller = { kind: "host" };
-    const asked = (operation: OperationId) => ({ operationId: operation, caller });
+test("store.written looks up records emitted by operation id", async () => {
+  await served(async ({ store }, niwa) => {
     const input = { kind: "change", description: CONTRACT.description, text: CONTRACT.text, askedBy: ASKER, responsible: WORKER, reportTo: ASKER };
-    const worker = await connectAsOwner(home, "worker");
-    try {
-      const { id } = await niwa.call(taskCreate, input);
-      await worker.call(taskReport, { task: id, text: "half way" });
-      await worker.call(taskFinish, { task: id, result: "done" });
-
-      // The task has ended, so the same report made again would be refused; the one that was
-      // written stands, and the check says so.
-      const reported = operationOf((await niwa.records.read({ types: [TaskUpdated.name] }))[0]);
-      expect(await acts.report.check?.(reported, asked(reported))).toEqual({
-        status: "completed",
-        value: { task: id },
-      });
-      const made = operationOf(store.created(id));
-      expect(await acts.create.check?.(made, asked(made))).toEqual({ status: "completed", value: { id } });
-      const [end] = await niwa.records.read({ types: [TaskDone.name] });
-      const finished = operationOf(end);
-      expect(await acts.finish.check?.(finished, asked(finished))).toEqual({
-        status: "completed",
-        value: { task: id, outcome: { status: "result", result: "done" } },
-      });
-
-      const failing = (await niwa.call(taskCreate, input)).id;
-      await worker.call(taskFail, { task: failing, reason: "broke" });
-      const ends = await niwa.records.read({ types: [TaskDone.name] });
-      const failed = operationOf(ends[1]);
-      expect(await acts.fail.check?.(failed, asked(failed))).toEqual({
-        status: "completed",
-        value: { task: failing, outcome: { status: "failure", reason: "broke" } },
-      });
-
-      // An operation that wrote nothing is not known to have done anything, and one that wrote
-      // another kind of fact is not an answer to the question.
-      const none = "op-none" as OperationId;
-      expect(await acts.create.check?.(none, asked(none))).toEqual({ status: "unknown" });
-      expect(await acts.finish.check?.(made, asked(made))).toEqual({ status: "unknown" });
-    } finally {
-      await worker.close().catch(() => {});
-    }
+    const { id } = await niwa.call(taskCreate, input);
+    const created = store.created(id);
+    expect(created).toBeDefined();
+    expect(store.written(operationOf(created))?.id).toBe(created?.id);
+    expect(store.written("op-none")).toBeUndefined();
   });
 }, 30_000);

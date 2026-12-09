@@ -30,10 +30,7 @@ import type {
   ActionName,
   ActionRef,
   ActionTarget,
-  CheckContext,
-  CheckResult,
   Effect,
-  OperationId,
   RecordTypeName,
   Recovery,
   World,
@@ -130,24 +127,10 @@ export interface ActionSpec<I, O, In = I> {
   idempotent?: boolean;
   /** The action destroys or overwrites something. An irreversible action always does. */
   destructive?: boolean;
-  /**
-   * Every effect of a call is a step it makes inside itself. A cut-off call is then entered again
-   * when a nested call it made was cut off and that call's check now completes it: the nested
-   * steps replay, and nothing the call did is done twice. Absent, a cut-off call is judged by its
-   * own check and its recovery contract only.
-   */
-  reentersOnNestedCheck?: boolean;
   /** The `@target` of a call, for the rules of a grant that name one. */
   target?(input: I): string | undefined;
   /** The body: what the action actually does. */
   run(input: I, ctx: ActionContext): Promise<O> | O;
-  /**
-   * What happened to a call that was cut off, asked by its operation id.
-   *
-   * Optional. When it is there, a cut-off call asks it first: its answer becomes the outcome.
-   * It turns unknown into completed or failed, and it never reattaches to live work.
-   */
-  check?(operationId: OperationId, ctx: CheckContext): Promise<CheckResult<O>>;
 }
 
 /**
@@ -254,7 +237,7 @@ export function action<I, O, In = I>(
   if (world !== undefined && !WORLDS.includes(world)) {
     throw new TypeError(`action "${key}": world must be one of ${WORLDS.join(", ")}, got ${describe(world)}`);
   }
-  for (const flag of ["idempotent", "destructive", "reentersOnNestedCheck"] as const) {
+  for (const flag of ["idempotent", "destructive"] as const) {
     const value = spec[flag];
     if (value !== undefined && typeof value !== "boolean") {
       throw new TypeError(`action "${key}": ${flag} must be a boolean, got ${describe(value)}`);
@@ -269,7 +252,6 @@ export function action<I, O, In = I>(
     throw new TypeError(`action "${key}": classify must be a function, got ${describe(classify)}`);
   }
 
-  const check = spec.check;
   const targetOf = spec.target;
   return {
     kind: "action",
@@ -283,20 +265,11 @@ export function action<I, O, In = I>(
     ...(world === undefined ? {} : { world }),
     ...(spec.idempotent === undefined ? {} : { idempotent: spec.idempotent }),
     ...(spec.destructive === undefined ? {} : { destructive: spec.destructive }),
-    ...(spec.reentersOnNestedCheck === undefined ? {} : { reentersOnNestedCheck: spec.reentersOnNestedCheck }),
     ...(targetOf === undefined ? {} : { target: targetOf }),
     ...(classify === undefined ? {} : { classify }),
     // The wrapper is what makes the promise total: a synchronous body and a synchronous throw
     // both come out as a promise.
     run: async (input: I, ctx: ActionContext): Promise<O> => body(input, ctx),
-    ...(check === undefined
-      ? {}
-      : {
-          check: async (
-            operationId: OperationId,
-            ctx: CheckContext,
-          ): Promise<CheckResult<O>> => check(operationId, ctx),
-        }),
   };
 }
 

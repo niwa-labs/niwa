@@ -1,6 +1,5 @@
 // The contracts of a plugin: what a plugin is given and what it hands over.
 import type { Database } from "bun:sqlite";
-import type { SEAL_VERSION } from "./plugin.ts";
 import type { Subscribable } from "./trigger.ts";
 
 import type {
@@ -10,7 +9,6 @@ import type {
   ArtifactStore,
   ActionRef,
   ActionTarget,
-  CheckResult,
   DrizzleDb,
   Effect,
   Ask,
@@ -479,11 +477,6 @@ export interface PluginApi {
     },
   ): Promise<O>;
   /**
-   * Ask an action's `check` handler what happened to a cut-off operation. Returns
-   * `{ status: "unknown" }` when the action is not found, declares no `check`, or its check throws.
-   */
-  checkAction<O = unknown>(name: string, operationId: OperationId, as?: Principal): Promise<CheckResult<O>>;
-  /**
    * The effect class and recovery contract of a registered or catalogued action by name;
    * undefined when no action of that name is served.
    */
@@ -498,9 +491,7 @@ export interface PluginApi {
 export interface Plugin {
   kind: "plugin";
   name: PluginName;
-  /** Explicit version or a hash of the setup function's source. */
+  /** Optional metadata version of the plugin (default `"1"`). */
   version: PluginVersion;
   setup(api: PluginApi): void;
-  /** Finishes the default version once the setup has run (`sealVersion`); absent when explicit. */
-  readonly [SEAL_VERSION]?: (handlers: readonly string[]) => void;
 }

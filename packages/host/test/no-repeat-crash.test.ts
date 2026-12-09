@@ -86,8 +86,8 @@ test("crash in a call that must not be repeated: the invocation pauses, and retr
   const run = await pausedAfterCrash();
   try {
     const paused = lastState(run.seen);
-    // The outcome is unknown, so a recheck is offered too; the action has no check, so it finds nothing.
-    expect(paused?.choices).toEqual(["retry", "skip", "cancel", "recheck"]);
+    // The outcome is unknown: retry, skip, or cancel are offered (no automatic recheck).
+    expect(paused?.choices).toEqual(["retry", "skip", "cancel"]);
     expect(paused?.key).toBe("1");
 
     // The step's outcome is "unknown", and the action was called at most once.
@@ -99,7 +99,6 @@ test("crash in a call that must not be repeated: the invocation pauses, and retr
 
     // The owner chooses retry: the step is called again, and the invocation finishes.
     const client = await connectAsOwner(run.homePath);
-    expect(await client.call(RESOLVE, { invocation: invocationOf(run.seen), choice: "recheck" })).toEqual({ resolved: false });
     await client.call(RESOLVE, { invocation: invocationOf(run.seen), choice: "retry" });
     await eventually(
       () => lastState(run.seen)?.state === "done",

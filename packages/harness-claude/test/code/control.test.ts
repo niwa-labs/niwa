@@ -28,7 +28,6 @@ import { onSpawn } from "@niwa-labs/sandbox";
 import { claudePrompt, fakeSdkQuery, live, tempDir } from "@niwa-labs/testing";
 
 import { claudeCodeControl, type ClaudeCodeSessionControl } from "../../src/code/control.ts";
-import { promptUuid } from "../../src/code/receipts.ts";
 import type { SdkQuery } from "../../src/sdk/control.ts";
 import { scriptedQuery } from "../sdk/scripted.ts";
 
@@ -282,64 +281,6 @@ test("AskUserQuestion is disabled when reverse is absent, and allowed & handled 
     behavior: "allow",
     updatedInput: { answers: { "Which branch?": "main" } },
   });
-});
-
-test("ask passes promptUuid(receipt) on SDKUserMessage and askReceipt recovers structured_output from native JSONL", async () => {
-  const home = join(dir, "claude-home");
-  const fake = scriptedQuery();
-  control = claudeCodeControl({ harness: "fake", home, query: fake.query });
-
-  const { session: id } = await control.start({ prompt: promptFromText("one") });
-  const receiptKey = "inv/call-1.step-2#0";
-  const answer = await control.ask(id, {
-    schema: z.string(),
-    prompt: promptFromText("word?"),
-    receipt: receiptKey,
-  });
-  expect(answer.value).toBe("ok");
-
-  // First query (start) had no uuid; second query (ask) carried promptUuid(receiptKey).
-  expect(fake.served[0]?.messages[0]?.uuid).toBeUndefined();
-  expect(fake.served[1]?.messages[0]?.uuid).toBe(promptUuid(receiptKey));
-
-  // Before a matching transcript exists on disk, askReceipt returns undefined.
-  expect(await control.askReceipt?.(id, receiptKey)).toBeUndefined();
-
-  // Write a real-format Claude Code JSONL transcript with structured_output attachment.
-  const projectDir = join(home, "projects", "-tmp-test");
-  await mkdir(projectDir, { recursive: true });
-  const pUuid = promptUuid(receiptKey);
-  const lines = [
-    { type: "user", uuid: pUuid, sessionId: id.native, parentUuid: null, message: { role: "user", content: "word?" } },
-    {
-      type: "assistant",
-      uuid: "asst-1",
-      sessionId: id.native,
-      parentUuid: pUuid,
-      message: {
-        stop_reason: "tool_use",
-        content: [{ type: "tool_use", id: "toolu_so_1", name: "StructuredOutput", input: { word: "recovered" } }],
-      },
-    },
-    {
-      type: "attachment",
-      uuid: "att-so-1",
-      sessionId: id.native,
-      parentUuid: "asst-1",
-      attachment: { type: "structured_output", data: { word: "recovered" }, toolUseID: "toolu_so_1" },
-    },
-    {
-      type: "user",
-      uuid: "user-tr-1",
-      sessionId: id.native,
-      parentUuid: "asst-1",
-      message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_so_1", content: "ok" }] },
-    },
-  ];
-  await writeFile(join(projectDir, `${id.native}.jsonl`), lines.map((line) => JSON.stringify(line)).join("\n") + "\n");
-
-  const recovered = await control.askReceipt?.(id, receiptKey);
-  expect(recovered).toMatchObject({ stopReason: "end_turn", value: { word: "recovered" } });
 });
 
 test("working modes map cleanly (ask -> default, auto -> auto, full -> bypassPermissions) with auto default", async () => {

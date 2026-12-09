@@ -110,7 +110,6 @@ import type {
   SessionControl,
   SessionEvent,
   SessionId,
-  AskReceipt,
   SessionInfo,
   SessionMode,
   SessionReading,
@@ -4158,7 +4157,6 @@ ${message}`,
                     return control.ask(id, {
                       schema,
                       prompt: withTurnContext(prompt, text),
-                      receipt: askReceiptKey(ctx.operationId, retry),
                       ...blocksOfSession(startedOf(ref)),
                     });
                   });
@@ -4206,46 +4204,6 @@ ${message}`,
             releaseAsk();
           }
         },
-        // A question cut off by a restart may still be answered by the session's process, which
-        // outlives the host. The harness checks durable evidence for the exact prompt and reports
-        // an unknown outcome when it cannot establish how that prompt ended.
-        check: async (operation) => {
-          const journal = api.journal?.();
-          const recorded = journal?.find({ type: SessionAskStarted.name, field: "operation", equals: operation }).at(-1);
-          const parsedAsk = recorded === undefined ? undefined : SessionAskStarted.schema.safeParse(recorded.data);
-          let targetSession: z.output<typeof SessionRefInput> | undefined = parsedAsk?.success ? parsedAsk.data.session : undefined;
-          let targetSchema: JsonSchemaValue | undefined = parsedAsk?.success ? parsedAsk.data.schema : undefined;
-          if (targetSession === undefined || targetSchema === undefined) {
-            const intent = journal?.find({ type: CORE_TYPES.stepIntent, field: "operationId", equals: operation }).at(-1);
-            const asked = sessionAsk.input.safeParse((intent?.data as { input?: unknown } | undefined)?.input);
-            if (!asked.success) return { status: "unknown" };
-            targetSession = asked.data.session;
-            targetSchema = asked.data.schema;
-          }
-          let id: SessionId;
-          try {
-            id = sessionOf(refOf(targetSession));
-          } catch {
-            return { status: "unknown" };
-          }
-          const control = bindings.find((binding) => binding.instance.id === id.harness)?.control;
-          if (control?.askReceipt === undefined) return { status: "unknown" };
-          // The question is asked again when its answer did not pass the schema: the last prompt
-          // that ended is the one whose receipt counts.
-          let receipt: AskReceipt | undefined;
-          for (let retry = 0; retry <= ASK_RETRIES; retry++) {
-            const found = await control.askReceipt(id, askReceiptKey(operation, retry));
-            if (found === undefined) break;
-            receipt = found;
-          }
-          if (receipt === undefined) return { status: "unknown" };
-          if (receipt.stopReason !== "end_turn") {
-            return { status: "failed", error: `the agent ended the question with ${receipt.stopReason}` };
-          }
-          const parsed = z.fromJSONSchema(targetSchema).safeParse(receipt.value);
-          // An answer that does not pass would have been asked again: what came of that is not known.
-          return parsed.success ? { status: "completed", value: { value: parsed.data } } : { status: "unknown" };
-        },
       }),
     );
   }, { version: "1" });
@@ -4255,11 +4213,6 @@ ${message}`,
 
 /** How many times a question whose answer did not pass its schema is asked again. */
 const ASK_RETRIES = 3;
-
-/** The receipt key of one prompt of a question: its operation and which try it is. */
-function askReceiptKey(operation: string, retry: number): string {
-  return `${operation}#ask-${retry}`;
-}
 
 /** The sessions plugin: a plugin that also exposes caller binding, the live event bus, and the host process pool. */
 export type SessionsPlugin = Plugin & {

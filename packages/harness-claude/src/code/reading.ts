@@ -9,7 +9,6 @@
  */
 
 import { createHash } from "node:crypto";
-import { nativeAskResult } from "./native-ask-result.ts";
 import { open, readFile, stat } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { join } from "node:path";
@@ -437,17 +436,6 @@ export class ClaudeCodeReading implements SessionReading {
       await handle.close();
     }
     return out;
-  }
-
-  /** Recover a completed question from Claude Code's native session log. */
-  async askResult(id: SessionId, promptUuid: string) {
-    const found = await this.#find(id);
-    if (found === null) return undefined;
-    try {
-      return nativeAskResult(await readFile(found.path, "utf8"), id.native, promptUuid);
-    } catch {
-      return undefined;
-    }
   }
 
   /** The log of a session, by its id. */

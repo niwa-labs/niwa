@@ -31,13 +31,9 @@ import { PAUSE_CHOICES } from "./types.ts";
 import { CORE_TYPES, recordId } from "./record.ts";
 import type {
   ActionName,
-  Action,
-  Caller,
-  CheckResult,
   InvocationId,
   Journal,
   OperationId,
-  Outcome,
   PauseChoice,
   RecordId,
   StepKey,
@@ -123,15 +119,12 @@ export function attemptOperationId(
   return (attempt === 0 ? plain : `${plain}#${attempt + 1}`) as OperationId;
 }
 
-/**
- * The id of the intent, the decision or the outcome record of one attempt of one step. The
- * `recheck` record is the outcome a recheck found for an attempt that had ended unknown.
- */
+/** The id of the intent, the decision or the outcome record of one attempt of one step. */
 export function attemptRecordId(
   invocation: InvocationId,
   key: StepKey,
   attempt: number,
-  kind: "intent" | "decision" | "outcome" | "recheck",
+  kind: "intent" | "decision" | "outcome",
 ): RecordId {
   return recordId(
     attempt === 0
@@ -178,33 +171,4 @@ export function resolutionOf(
     if (choice !== undefined) found = { invocation, key, choice };
   }
   return found;
-}
-
-/**
- * The outcome of a cut-off call, asked of the action.
- *
- * The action's check knows whether the effect happened: it turns unknown into completed or
- * failed. Without a check, or when the check fails, the answer is unknown. The recovery contract
- * decides what happens next, not what happened.
- */
-export async function checkOutcome<I, O, In = I>(
-  action: Action<I, O, In>,
-  operationId: OperationId,
-  ctx: { caller: Caller },
-): Promise<Outcome<O>> {
-  if (action.check === undefined) return { status: "unknown" };
-  let answered: CheckResult<O>;
-  try {
-    answered = await action.check(operationId, { operationId, caller: ctx.caller });
-  } catch {
-    return { status: "unknown" };
-  }
-  switch (answered.status) {
-    case "completed":
-      return { status: "completed", value: answered.value };
-    case "failed":
-      return { status: "failed", error: answered.error, effectPossible: true };
-    case "unknown":
-      return { status: "unknown" };
-  }
 }

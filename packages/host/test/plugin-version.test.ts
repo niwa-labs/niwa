@@ -53,10 +53,10 @@ async function installedVersion(made: ReturnType<typeof pluginWith>): Promise<st
   }
 }
 
-test("the default version covers a handler defined outside the setup function", async () => {
-  const one = await installedVersion(pluginWith(handlerOne));
-  expect(await installedVersion(pluginWith(handlerOneAgain))).toBe(one);
-  expect(await installedVersion(pluginWith(handlerTwo))).not.toBe(one);
+test("the default version is 1 when omitted regardless of handler code", async () => {
+  expect(await installedVersion(pluginWith(handlerOne))).toBe("1");
+  expect(await installedVersion(pluginWith(handlerOneAgain))).toBe("1");
+  expect(await installedVersion(pluginWith(handlerTwo))).toBe("1");
 });
 
 test("an explicit version is kept whatever the code is", async () => {
@@ -74,11 +74,11 @@ const finishNew: Handler<z.infer<typeof Start.schema>> = async (data, step) => {
   await step.emit(Done, { n: data.n, by: "new" });
 };
 
-function worker(handler: Handler<z.infer<typeof Start.schema>>) {
+function worker(handler: Handler<z.infer<typeof Start.schema>>, version: string) {
   return plugin("pv-work", (api) => {
     api.declare(Start, Answer, Done);
     api.on(Start, handler);
-  });
+  }, { version });
 }
 
 function statesOf(records: StoredRecord[]): Array<{ state: string; reason?: string; choices?: string[] }> {
@@ -91,7 +91,7 @@ test("a restart onto changed code pauses unfinished work; only the explicit move
   const home = await tempHome();
   try {
     const first = createNiwa({ home: home.path });
-    first.use(worker(finishOld));
+    first.use(worker(finishOld, "v1"));
     await first.serve();
     await first.emit(Start, { n: 1 });
     await eventually(
@@ -102,7 +102,7 @@ test("a restart onto changed code pauses unfinished work; only the explicit move
     await first.close();
 
     const second = createNiwa({ home: home.path });
-    const next = worker(finishNew);
+    const next = worker(finishNew, "v2");
     second.use(next);
     await second.serve();
     try {
@@ -157,23 +157,14 @@ function twoHandlers(handler: () => void) {
   });
 }
 
-test("a plugin without a handler carries the version of its source code, handlers outside the setup included", async () => {
+test("a plugin without a handler preserves its version metadata", async () => {
   const home = await tempHome();
   const niwa = createNiwa({ home: home.path });
   try {
-    const versionOf = (made: ReturnType<typeof twoHandlers>) => {
-      const without = withoutHandler(made, Spare.name);
-      niwa.use(without);
-      return String(without.version);
-    };
-    const one = versionOf(twoHandlers(handlerOne));
-    expect(versionOf(twoHandlers(handlerOneAgain))).toBe(one);
-    expect(versionOf(twoHandlers(handlerTwo))).not.toBe(one);
-
-    // The source installed whole and then taken without the handler is the same code, the same version.
     const whole = twoHandlers(handlerOne);
-    niwa.use(whole);
-    expect(String(withoutHandler(whole, Spare.name).version)).toBe(one);
+    const without = withoutHandler(whole, Spare.name);
+    niwa.use(without);
+    expect(String(without.version)).toBe("1");
   } finally {
     await home.cleanup();
   }

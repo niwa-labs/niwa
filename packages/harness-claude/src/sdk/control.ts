@@ -53,7 +53,6 @@ import type {
   SessionMode,
   AskAnswer,
   AskOptions,
-  AskReceipt,
   DeliveryReceipt,
   McpServerState,
   HarnessModel,
@@ -94,7 +93,6 @@ import { localClaude } from "../code/control.ts";
 import { claudeHomeEnv, claudePrivateEnv, claudeTempEnv } from "../code/needs.ts";
 import type { ClaudeBoxedApiKey } from "../code/needs.ts";
 import { ClaudeCodeReading } from "../code/reading.ts";
-import { parseAnswerJson, promptUuid } from "../code/receipts.ts";
 import { StartupDiagnostics } from "../startup-diagnostics.ts";
 import { toolGuardHooks } from "../tool-guard.ts";
 import { claudeBlockOf, claudeEnv } from "../code/options.ts";
@@ -787,13 +785,6 @@ export class ClaudeSdkControl implements SessionControl {
     return await this.#inTurn(id, () => this.#askOnce(id, options, images));
   }
 
-  /** Recover a completed question from Claude Code's native session log by receipt key. */
-  async askReceipt(id: SessionId, receipt: string): Promise<AskReceipt | undefined> {
-    const found = await this.#reading.askResult(id, promptUuid(receipt));
-    if (found === undefined) return undefined;
-    return { stopReason: found.stopReason, value: parseAnswerJson(found.answer), at: timestamp(Date.now()) };
-  }
-
   async #askOnce<T>(id: SessionId, options: AskOptions<T>, images: readonly ResolvedClaudeImage[]): Promise<AskAnswer<T>> {
     const { system, turn } = splitPrompt(options.prompt);
     const stored = this.#plans.get(id.native);
@@ -804,7 +795,6 @@ export class ClaudeSdkControl implements SessionControl {
     const held = this.#sessions.get(id.native);
     const plan: ProcessPlan = { ...stored, claude: { ...stored.claude, ...claudeBlockOf(options.blocks) }, reverse: held?.reverse ?? stored.reverse };
     await requireBox(plan.box);
-    const uuid = options.receipt === undefined ? undefined : promptUuid(options.receipt);
     // Its own query over the same session id, under the limits the session's own process was given.
     const open = (): Questioning<AskAnswer<T>> => {
       const session = this.#open(
@@ -817,7 +807,7 @@ export class ClaudeSdkControl implements SessionControl {
         plan.reverse,
       );
       session.initialized = true;
-      session.submit(turn, images, uuid);
+      session.submit(turn, images);
       const done = (async (): Promise<AskAnswer<T>> => {
         try {
           const result = await this.#runTurn(session);

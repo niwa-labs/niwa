@@ -244,24 +244,6 @@ test("a replay of a recorded output that its schema no longer reads pauses the i
 });
 
 
-test("a call that a check found complete gives its value as the output schema reads it", async () => {
-  const b = await bench();
-  const When = z.object({ at: z.coerce.date() });
-  const { made } = counted("step.found", "do-not-repeat", When, () => ({ at: new Date(0) }), {
-    check: () => Promise.resolve({ status: "completed", value: { at: "1970-01-01T00:00:00.000Z" } as never }),
-  });
-  b.cutOffWhen(writesOf(CORE_TYPES.stepOutcome));
-  await b.run((_data, step) => step(made, {}).then(() => undefined));
-  b.cutOffWhen(undefined);
-  let got: unknown;
-  await b.run(async (_data, step) => {
-    got = await step(made, {});
-  });
-  expect((got as z.infer<typeof When>).at).toBeInstanceOf(Date);
-  b.close();
-});
-
-
 test.each(["owner", "audit"] as const)("a recorded owner pause takes precedence over a sibling wait with %s first", async (first) => {
   let denied = true;
   const b = await bench();

@@ -33,19 +33,10 @@ test("the default binding makes a client speak as itself and the owner as the ow
   expect(bindingOf({ bind: custom })).toBe(custom);
 });
 
-test("removing handlers one after another never meets removing one handler of a longer name", () => {
-  const source = plugin("two-steps", () => undefined, { version: "1" });
-  const stepwise = withoutHandler(withoutHandler(source, "a"), "b");
-  const single = withoutHandler(source, "a-without-b");
-  expect(stepwise.version).not.toBe(single.version);
-  expect(withoutHandler(withoutHandler(source, "b"), "a").version).not.toBe(stepwise.version);
-  expect(withoutHandler(source, "a").version).not.toBe(source.version);
-});
-
-test("the version of a plugin without handlers does not grow with the removals", () => {
-  const source = plugin("many-steps", () => undefined, { version: "1" });
-  let stepwise = source;
-  for (let index = 0; index < 18; index += 1) stepwise = withoutHandler(stepwise, `h${String(index)}`);
-  expect(stepwise.version.length).toBeLessThan(64);
-  expect(stepwise.version).not.toBe(withoutHandler(source, "h0").version);
+test("plugin defaults version to 1 when omitted and accepts explicit version metadata", () => {
+  const implicit = plugin("default-ver", () => undefined);
+  expect(String(implicit.version)).toBe("1");
+  const explicit = plugin("explicit-ver", () => undefined, { version: "2.0" });
+  expect(String(explicit.version)).toBe("2.0");
+  expect(withoutHandler(explicit, "a").version).toBe(explicit.version);
 });
