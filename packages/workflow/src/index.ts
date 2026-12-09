@@ -173,6 +173,7 @@ import {
 import type { EmittedRecord, FlowCall } from "./records.ts";
 import { builtinOf, builtinOfferOf, declaredBy, dependentsOf, flowActionName, readersOf, versionOf, workflowIdsOf, workflowsOf } from "./registry.ts";
 import type { RegisteredWorkflow } from "./registry.ts";
+import { fromMatchesKey } from "./revise.ts";
 import type { RevisionReport } from "./revise.ts";
 import { RunStore, runStoreOf } from "./run-store.ts";
 import type { RunRecordState } from "./run-store.ts";
@@ -914,6 +915,15 @@ export function workflow(opts: WorkflowOptions = {}) {
         }
 
         // Step 1: Validate BEFORE stopping or mutating `oldRun`!
+        if (input.from !== undefined) {
+          const oldState = syncedStore().get(oldRun);
+          if (oldState === undefined || !fromMatchesRecordedRun(oldState, input.from)) {
+            throw new RunRefusal(
+              "unknown-from",
+              `from "${input.from}" matched no recorded step, branch, or phase in run "${oldRun}"`,
+            );
+          }
+        }
         const closure = hashScriptClosure(target.file);
         if (closure === undefined) {
           throw new RunRefusal("script-unreadable", `the script "${target.file}" cannot be read`);
@@ -2300,6 +2310,30 @@ function isOwnerOrStarter(caller: Caller, started: Principal | undefined): boole
 
 function earliest(a: number | undefined, b: number | undefined): number | undefined {
   return a === undefined ? b : b === undefined ? a : Math.min(a, b);
+}
+
+function fromMatchesRecordedRun(state: RunRecordState, from: string): boolean {
+  if (state.reachedPhases.has(from)) return true;
+  for (const phase of state.stepPhases.values()) {
+    if (phase === from) return true;
+  }
+  for (const [key, step] of state.steps) {
+    if (!key.includes("~") && fromMatchesKey(key, from)) return true;
+    if (step.branch !== undefined && keyUnder(step.branch, from)) return true;
+    if (step.phase === from) return true;
+  }
+  for (const scope of state.openedScopes.keys()) {
+    if (keyUnder(scope, from)) return true;
+  }
+  for (const [scope, settled] of state.settledBranches) {
+    for (const entry of settled) {
+      if (keyUnder(`${scope}.${entry.key}`, from)) return true;
+    }
+  }
+  for (const branch of state.branchPhases.keys()) {
+    if (branch !== "" && keyUnder(branch, from)) return true;
+  }
+  return false;
 }
 
 function depthOf(store: RunStore, run: string): number {

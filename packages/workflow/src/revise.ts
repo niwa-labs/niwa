@@ -11,7 +11,7 @@
  * Nothing is taken from another run: the calls compared are the run's own.
  */
 
-import { stableJson } from "@niwa-labs/core";
+import { keyUnder, stableJson } from "@niwa-labs/core";
 import type { JsonValue, Recovery } from "@niwa-labs/core";
 
 /** One call of a run, as the journal holds it. */
@@ -68,6 +68,27 @@ function identityOf(call: { action: string; input: JsonValue }, agent: boolean):
 /** Whether a recorded call and a current one are the same call. */
 export function sameCall(recorded: { action: string; input: JsonValue }, current: CurrentCall): boolean {
   return identityOf(recorded, current.agent === true) === identityOf(current, current.agent === true);
+}
+
+/**
+ * Whether a `from` selector matches a step key.
+ *
+ * Matches exact keys and branch/scope prefixes (`keyUnder`), plus bare explicit step keys
+ * (`k2_check` -> `label:k2_check`, `branch.k2_check` -> `branch.label:k2_check`).
+ */
+export function fromMatchesKey(key: string, from: string): boolean {
+  if (keyUnder(key, from)) return true;
+  const labeled = labeledFromKey(from);
+  return labeled !== undefined && keyUnder(key, labeled);
+}
+
+function labeledFromKey(from: string): string | undefined {
+  if (from === "") return undefined;
+  const dot = from.lastIndexOf(".");
+  if (dot === -1) return from.startsWith("label:") ? undefined : `label:${from}`;
+  const tail = from.slice(dot + 1);
+  if (tail === "" || tail.startsWith("label:")) return undefined;
+  return `${from.slice(0, dot)}.label:${tail}`;
 }
 
 /** Whether a recorded call has an effect: it was made under a contract other than `repeat`. */

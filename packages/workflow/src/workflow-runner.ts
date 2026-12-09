@@ -102,7 +102,7 @@ import {
 } from "./records.ts";
 import type { Issue, JsonSchemaValue, RunOutcome, StepOutcome, StepResource, StepWaitSpec, WaitAnySourceSpec, WorkflowId, WorkflowVersion } from "./records.ts";
 import { ReplaySettleOrder } from "./replay-order.ts";
-import { decide } from "./revise.ts";
+import { decide, fromMatchesKey } from "./revise.ts";
 import type { CurrentCall, RecordedCall, RevisionReport } from "./revise.ts";
 import { DEFAULT_PARK_AFTER_MS, hasLiveChild, parkRun, runScript, stopRunAndWait } from "./runner.ts";
 import type { CallRequest, ScriptBox } from "./runner.ts";
@@ -2646,7 +2646,7 @@ export class WorkflowRunner {
       const pure = isPureCacheableStep(req.request.op, current.action);
       const recompute =
         state.requested.from !== undefined &&
-        (keyUnder(key, state.requested.from) || (phase !== undefined && phase === state.requested.from));
+        (fromMatchesKey(key, state.requested.from) || (phase !== undefined && phase === state.requested.from));
       const oldRun = amend?.oldRun ?? state.resumedFrom;
       if (oldRun !== undefined) {
         const before = amend !== undefined ? amend.imported.get(key) : this.deps.db.getLatestStep(oldRun, key);
@@ -3922,7 +3922,7 @@ export class WorkflowRunner {
           const branchMutated = this.deps.db.isBranchMutated(run, branchId);
           const fromMatches =
             state.requested.from !== undefined &&
-            (keyUnder(request.scope, state.requested.from) || keyUnder(state.requested.from, request.scope));
+            (fromMatchesKey(request.scope, state.requested.from) || keyUnder(state.requested.from, request.scope));
           const oldRun = amend?.oldRun ?? state.resumedFrom;
           if (!branchMutated && !fromMatches && oldRun !== undefined) {
             const before = amend !== undefined ? amend.imported.get(raceKey) : this.deps.db.getLatestStep(oldRun, raceKey);

@@ -165,6 +165,57 @@ test("the owner asks for the steps from one on to run again: prefix stays cached
   expect(await t.reusedKeys(resumed.run)).toEqual(["label:a", "label:r1"]);
 }, 30_000);
 
+test("workflow.resume --from matches bare explicit top-level and branched step keys", async () => {
+  const t = await setup();
+  await t.write(script("second"));
+  const run = await t.start();
+  await t.ended(run);
+
+  // Bare top-level key "b" matches internal "label:b".
+  const resumed = await t.resume(run, "b");
+  expect(await t.ended(resumed.run)).toEqual(["first", "read:one", "second", "read:two", "write:once"]);
+  expect(t.calls.slice(5)).toEqual(["agent:second", "read:two", "write:once"]);
+  expect(await t.reusedKeys(resumed.run)).toEqual(["label:a", "label:r1"]);
+
+  // Bare branched key "@s.x.check" matches internal "@s.x.label:check" while sibling branch stays cached.
+  await t.write(`export default workflow({ uses: ["rev.*"], output: z.json() }, async () => {
+    const got = await scope("s", undefined, async (s) => {
+      s.start("x", async () => {
+        await niwa.rev.read({ name: "x1" }, { key: "prep" });
+        return (await niwa.rev.write({ name: "x2" }, { key: "check" })).at;
+      });
+      s.start("y", async () => (await niwa.rev.read({ name: "y1" }, { key: "keep" })).at);
+      return await s.rest();
+    });
+    const after = await niwa.rev.read({ name: "after" }, { key: "done" });
+    return [got.x.value, got.y.value, after.at];
+  });`);
+  const beforeScoped = t.calls.length;
+  const scopedRun = await t.start();
+  await t.ended(scopedRun);
+  const afterFirst = t.calls.length;
+  expect(t.calls.slice(beforeScoped, afterFirst).sort()).toEqual(["read:after", "read:x1", "read:y1", "write:x2"]);
+
+  const scopedResumed = await t.resume(scopedRun, "@s.x.check");
+  await t.ended(scopedResumed.run);
+  expect(t.calls.slice(afterFirst).sort()).toEqual(["read:after", "write:x2"]);
+  expect((await t.reusedKeys(scopedResumed.run)).sort()).toEqual(["@s.x.label:prep", "@s.y.label:keep"]);
+}, 30_000);
+
+test("workflow.resume --from refuses when no recorded step, branch, or phase matches", async () => {
+  const t = await setup();
+  await t.write(script("second"));
+  const run = await t.start();
+  await t.ended(run);
+  const callsBefore = t.calls.length;
+
+  await expect(t.resume(run, "no_such_step")).rejects.toThrow(/matched no recorded step, branch, or phase/);
+  await expect(t.resume(run, "label:no_such_step")).rejects.toThrow(/matched no recorded step, branch, or phase/);
+  expect(t.calls.length).toBe(callsBefore);
+  // Prior run must remain untouched (not superseded).
+  expect((await t.inspect(run)).status.supersededBy).toBeUndefined();
+}, 30_000);
+
 test("the owner asks for a phase to run again: its steps run, and the steps before it are taken", async () => {
   const t = await setup();
   await t.write(`export default workflow({ uses: ["rev.*"], phases: [{ title: "Gather" }, { title: "Judge" }], output: z.json() }, async () => {
