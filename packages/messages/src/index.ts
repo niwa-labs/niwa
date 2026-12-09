@@ -24,8 +24,8 @@
 
 import type { z } from "zod";
 
-import { NotSent, UnknownId, action, actionName } from "@niwa-labs/core";
-import type { Action, ActionContext, ActionName, Address, Caller, IdIndex } from "@niwa-labs/core";
+import { NotSent, action, actionName } from "@niwa-labs/core";
+import type { Action, ActionContext, ActionName, Address, Caller, RecordId } from "@niwa-labs/core";
 import { fileURLToPath } from "node:url";
 import { COCKPIT_MODULE, bindingOf, plugin } from "@niwa-labs/plugin";
 import type { CallerBinding, MessagesOptions, Plugin } from "@niwa-labs/plugin";
@@ -33,8 +33,10 @@ import { sessionSend } from "@niwa-labs/sessions/records";
 
 import { messageGetRef, messageListRef, messageReceiveRef, messageSendRef } from "./actions.ts";
 import { Message, MessageInput } from "./envelope.ts";
-import { MessageDelivered, MessageReceived, MessageReceivedForSession, MessageSent, MessageToSession, birthOf, describeMessage, messageIds, messagesOf } from "./records.ts";
+import type { MessageId } from "./envelope.ts";
+import { MessageDelivered, MessageReceived, MessageReceivedForSession, MessageSent, MessageToSession, birthOf, describeMessage, messageIds } from "./records.ts";
 import { render } from "./render.ts";
+import { MESSAGES_MIGRATIONS, MessageStore, messagesTable } from "./store.ts";
 
 export {
   Assignment,
@@ -65,6 +67,7 @@ export {
 } from "./records.ts";
 export { contentText, render } from "./render.ts";
 export { MessageKind, messageGetRef, messageListRef, messageReceiveRef, messageSendRef } from "./actions.ts";
+export { MESSAGES_MIGRATIONS, MessageStore, messagesTable } from "./store.ts";
 
 /** The name of the action that sends a message. */
 export const MESSAGE_SEND: ActionName = actionName("message.send");
@@ -101,7 +104,11 @@ function senderOf(caller: Caller, given: Address | undefined, bind: CallerBindin
  * call that was cut off and made again gets the same id and writes the same record once, not two
  * messages.
  */
-function envelopeOf(input: MessageInput, from: Address, ctx: ActionContext, ids: IdIndex<"message">): Message {
+interface MessageIdIssuer {
+  issue(seed: RecordId): MessageId;
+}
+
+function envelopeOf(input: MessageInput, from: Address, ctx: ActionContext, ids: MessageIdIssuer): Message {
   if (input.replyTo !== undefined && (from.kind !== "owner" || input.to.kind !== "agent")) {
     throw new NotSent("Only an owner message to an agent may carry a reply route");
   }
@@ -123,7 +130,8 @@ function envelopeOf(input: MessageInput, from: Address, ctx: ActionContext, ids:
  */
 export function messageSend(
   opts?: MessagesOptions,
-  ids: IdIndex<"message"> = messageIds(() => undefined),
+  ids: MessageIdIssuer = messageIds(() => undefined),
+  store?: MessageStore,
 ): Action<MessageInput, Message, z.input<typeof MessageInput>> {
   const bind = bindingOf(opts);
   return action(messageSendRef, {
@@ -134,7 +142,14 @@ export function messageSend(
     async run(input, ctx): Promise<Message> {
       const from = senderOf(ctx.caller, input.from, bind);
       const envelope = envelopeOf(input, from, ctx, ids);
-      await ctx.emit(MessageSent, envelope);
+      if (store !== undefined) {
+        ctx.db.transaction((tx) => {
+          const record = tx.emit(MessageSent, envelope);
+          store.insert(tx.client, "sent", envelope, record);
+        });
+      } else {
+        await ctx.emit(MessageSent, envelope);
+      }
       return envelope;
     },
   });
@@ -149,7 +164,8 @@ export function messageSend(
  */
 export function messageReceive(
   opts?: MessagesOptions,
-  ids: IdIndex<"message"> = messageIds(() => undefined),
+  ids: MessageIdIssuer = messageIds(() => undefined),
+  store?: MessageStore,
 ): Action<MessageInput, Message, z.input<typeof MessageInput>> {
   const bind = bindingOf(opts);
   return action(messageReceiveRef, {
@@ -159,7 +175,14 @@ export function messageReceive(
     async run(input, ctx): Promise<Message> {
       const from = senderOf(ctx.caller, input.from, bind);
       const envelope = envelopeOf(input, from, ctx, ids);
-      await ctx.emit(MessageReceived, envelope);
+      if (store !== undefined) {
+        ctx.db.transaction((tx) => {
+          const record = tx.emit(MessageReceived, envelope);
+          store.insert(tx.client, "received", envelope, record);
+        });
+      } else {
+        await ctx.emit(MessageReceived, envelope);
+      }
       return envelope;
     },
   });
@@ -180,26 +203,26 @@ export function messageReceive(
 export function messages(opts?: MessagesOptions): Plugin {
   return plugin("messages", (api) => {
     api.offer(COCKPIT_MODULE, { id: "messages", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
-    const ids = messageIds(() => api.journal?.());
+    api.db.migrate(MESSAGES_MIGRATIONS);
+    const store = new MessageStore(api.db);
+    const issuer: MessageIdIssuer = { issue: (seed) => store.issueId(seed) };
     api.declare(MessageSent, MessageReceived, MessageDelivered);
-    api.action(messageSend(opts, ids));
-    api.action(messageReceive(opts, ids));
+    api.action(messageSend(opts, issuer, store));
+    api.action(messageReceive(opts, issuer, store));
     api.action(
       action(messageListRef, {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
         run: async (input) => ({
-          items: messagesOf(api.journal?.())
-            .filter((message) => input.task === undefined || message.task === input.task)
-            .map((message) => ({
-              id: message.id,
-              description: describeMessage(message),
-              from: message.from,
-              to: message.to,
-              kind: message.body.type,
-              ...(message.task === undefined ? {} : { task: message.task }),
-            })),
+          items: store.list({ task: input.task }).map((message) => ({
+            id: message.id,
+            description: describeMessage(message),
+            from: message.from,
+            to: message.to,
+            kind: message.body.type,
+            ...(message.task === undefined ? {} : { task: message.task }),
+          })),
         }),
       }),
     );
@@ -208,12 +231,7 @@ export function messages(opts?: MessagesOptions): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
-        run: async (input) => {
-          const id = ids.require(input.id);
-          const found = messagesOf(api.journal?.()).find((message) => message.id === id);
-          if (found === undefined) throw new UnknownId(input.id, "message");
-          return found;
-        },
+        run: async (input) => store.get(input.id),
       }),
     );
 

@@ -13,6 +13,7 @@
     "@niwa-labs/core": "workspace:*",
     "@niwa-labs/plugin": "workspace:*",
     "@niwa-labs/sessions": "workspace:*",
+    "drizzle-orm": "^0.45.4",
     "zod": "^4.6.7",
     "@niwa-labs/ui-kit": "workspace:*"
   },
