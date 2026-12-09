@@ -11,6 +11,7 @@ export * from "@niwa-labs/harness";
 export * from "@niwa-labs/sandbox";
 export * from "@niwa-labs/script";
 export * from "@niwa-labs/signal";
+export * from "@niwa-labs/kv";
 export * from "@niwa-labs/requests";
 export * from "@niwa-labs/messages";
 export * from "@niwa-labs/tasks";

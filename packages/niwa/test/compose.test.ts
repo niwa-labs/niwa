@@ -37,7 +37,7 @@ test("the kinds that read skills are the seven harness kinds that have a place f
 });
 
 test("the package re-exports the foundation, the plugins and the kinds", () => {
-  for (const name of ["createNiwa", "connect", "plugin", "action", "sessions", "workflow", "requests", "claudeCode", "codex", "pi", "serveComposition", "NIWA_CLI"]) {
+  for (const name of ["createNiwa", "connect", "plugin", "action", "kv", "sessions", "workflow", "requests", "claudeCode", "codex", "pi", "serveComposition", "NIWA_CLI"]) {
     expect(name in niwa).toBe(true);
   }
 });
@@ -46,13 +46,13 @@ test("the default composition holds the base plugins with history and the agents
   const home = await tempHome();
   try {
     const plugins = niwa.defaultComposition({ home: home.path, harnesses: new niwa.HarnessInstanceRegistry(), agents: { default: "rin" } });
-    expect(plugins.map((one) => String(one.name))).toEqual(["messages", "requests", "tasks", "timers", "git", "history", "insert", "sessions", "proc", "box", "agents", "workflow"]);
+    expect(plugins.map((one) => String(one.name))).toEqual(["kv", "messages", "requests", "tasks", "timers", "git", "history", "insert", "sessions", "proc", "box", "agents", "workflow"]);
     const host = createNiwa({ home: home.path });
     host.use(...plugins);
     await host.serve();
     try {
       const names = (await host.describe()).actions.map((action) => String(action.name));
-      for (const name of ["history.list", "history.read", "history.search", "history.watch", "history.signal", "insert.report", "agent.attach", "agent.tell", "workflow.start"]) expect(names).toContain(name);
+      for (const name of ["kv.get", "kv.set", "kv.delete", "kv.list", "history.list", "history.read", "history.search", "history.watch", "history.signal", "insert.report", "agent.attach", "agent.tell", "workflow.start"]) expect(names).toContain(name);
     } finally {
       await host.close();
     }

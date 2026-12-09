@@ -332,6 +332,19 @@
         "@niwa-labs/testing": "workspace:*",
       },
     },
+    "packages/kv": {
+      "name": "@niwa-labs/kv",
+      "version": "0.4.0",
+      "dependencies": {
+        "@niwa-labs/core": "workspace:*",
+        "@niwa-labs/plugin": "workspace:*",
+        "drizzle-orm": "^0.45.4",
+        "zod": "^4.6.7",
+      },
+      "devDependencies": {
+        "@niwa-labs/testing": "workspace:*",
+      },
+    },
     "packages/mcp": {
       "name": "@niwa-labs/mcp",
       "version": "0.4.0",
@@ -402,6 +415,7 @@
         "@niwa-labs/harness-zcode": "workspace:*",
         "@niwa-labs/history": "workspace:*",
         "@niwa-labs/host": "workspace:*",
+        "@niwa-labs/kv": "workspace:*",
         "@niwa-labs/mcp": "workspace:*",
         "@niwa-labs/messages": "workspace:*",
         "@niwa-labs/plugin": "workspace:*",
@@ -596,6 +610,7 @@
         "@niwa-labs/harness": "workspace:*",
         "@niwa-labs/history": "workspace:*",
         "@niwa-labs/host": "workspace:*",
+        "@niwa-labs/kv": "workspace:*",
         "@niwa-labs/messages": "workspace:*",
         "@niwa-labs/plugin": "workspace:*",
         "@niwa-labs/requests": "workspace:*",
@@ -976,6 +991,8 @@
     "@niwa-labs/history": ["@niwa-labs/history@workspace:packages/history"],
 
     "@niwa-labs/host": ["@niwa-labs/host@workspace:packages/host"],
+
+    "@niwa-labs/kv": ["@niwa-labs/kv@workspace:packages/kv"],
 
     "@niwa-labs/mcp": ["@niwa-labs/mcp@workspace:packages/mcp"],
 

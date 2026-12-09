@@ -36,6 +36,7 @@
     "@niwa-labs/harness-zcode": "workspace:*",
     "@niwa-labs/history": "workspace:*",
     "@niwa-labs/host": "workspace:*",
+    "@niwa-labs/kv": "workspace:*",
     "@niwa-labs/mcp": "workspace:*",
     "@niwa-labs/messages": "workspace:*",
     "@niwa-labs/plugin": "workspace:*",

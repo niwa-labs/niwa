@@ -14,6 +14,7 @@ import { git, registeredWorktree } from "@niwa-labs/git";
 import type { GitOptions } from "@niwa-labs/git";
 import type { HarnessInstanceRegistry } from "@niwa-labs/harness";
 import { history } from "@niwa-labs/history";
+import { kv } from "@niwa-labs/kv";
 import { messages } from "@niwa-labs/messages";
 import type { CallerBinding, Plugin } from "@niwa-labs/plugin";
 import { sandbox } from "@niwa-labs/sandbox";
@@ -95,6 +96,7 @@ export function defaultComposition(options: DefaultCompositionOptions): Plugin[]
   const bound = agents.bind(made.bind());
   const bind: CallerBinding = options.bind === undefined ? bound : options.bind(bound);
   return [
+    kv(),
     messages({ bind }),
     requests({ bind }),
     tasks({ messages: { bind } }),

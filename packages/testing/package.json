@@ -14,6 +14,7 @@
     "@niwa-labs/harness": "workspace:*",
     "@niwa-labs/history": "workspace:*",
     "@niwa-labs/host": "workspace:*",
+    "@niwa-labs/kv": "workspace:*",
     "@niwa-labs/messages": "workspace:*",
     "@niwa-labs/plugin": "workspace:*",
     "@niwa-labs/requests": "workspace:*",

@@ -14,6 +14,7 @@ import { counter, gate } from "./index.ts";
 export { describe } from "@niwa-labs/host";
 export { CLEANUP_TIMER, WorktreeRefusal, git, registeredWorktree } from "@niwa-labs/git";
 export { historyRead } from "@niwa-labs/history/records";
+export { kv } from "@niwa-labs/kv";
 export { messages } from "@niwa-labs/messages";
 export { TaskDone, tasks } from "@niwa-labs/tasks";
 export { timer, timerList, timers } from "@niwa-labs/timer";
