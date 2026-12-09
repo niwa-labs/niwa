@@ -456,6 +456,28 @@ const TurnWaitResult = z.discriminatedUnion("status", [
   z.object({ status: z.literal("timed-out") }),
 ]);
 
+export const sessionTurn = actionRef("session.turn", {
+  description:
+    "Unified turn action: deliver a prompt (plain text or structured sections) with optional `into`, `schema`, and `attachments`. Waits for settlement by default (`wait: true`), or returns immediately with `{ receipt, handle }` when `wait: false`.",
+  input: z.object({
+    session: SessionRefInput,
+    prompt: PromptInputSchema,
+    into: z.literal("turn").optional(),
+    schema: JsonSchemaValue.optional(),
+    attachments: z.array(PromptAttachmentSchema).readonly().optional(),
+    /** Wait for the turn to settle before returning (default `true`); pass `false` for split start/wait. */
+    wait: z.boolean().optional(),
+    timeoutMs: TurnTimeout,
+    operation: TurnOperation.max(200).optional(),
+    effects: TurnEffectsSchema.optional(),
+  }),
+  output: z.object({
+    receipt: DeliveryReceiptSchema,
+    handle: SessionTurnHandle,
+    result: TurnWaitResult.optional(),
+  }),
+});
+
 export const sessionTurnWait = actionRef("session.turn-wait", {
   description: "Wait for the exact turn named by a tracked session.send handle. A timeout leaves the turn running. Outside a workflow the default timeout is 30 seconds.",
   input: SessionTurnHandle.extend({ session: SessionRefInput, timeoutMs: TurnTimeout }),

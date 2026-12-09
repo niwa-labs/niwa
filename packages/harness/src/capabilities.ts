@@ -80,6 +80,17 @@ export const AttachmentCapabilitiesSchema = z.object({
 });
 export type AttachmentCapabilities = z.output<typeof AttachmentCapabilitiesSchema>;
 
+/**
+ * Process topology of a harness control side:
+ * - `"per-session"` (default, 1:1): each attached session owns an OS process that can be evicted individually when idle.
+ * - `"shared"` (1:N): multiple sessions share a daemon process kept alive until all sessions on that harness are idle.
+ */
+export const ProcessModelSchema = z.enum(["per-session", "shared"]);
+export type ProcessModel = z.output<typeof ProcessModelSchema>;
+
+/** Default harness process model when omitted from control capabilities. */
+export const DEFAULT_PROCESS_MODEL: ProcessModel = "per-session";
+
 export const ControlCapabilitiesSchema = z.object({
   start: z.boolean(),
   resume: z.boolean(),
@@ -114,6 +125,8 @@ export const ControlCapabilitiesSchema = z.object({
   attachments: AttachmentCapabilitiesSchema.optional(),
   /** Live subagent/delegation control (`control.delegation`); absent means unsupported. */
   delegation: z.boolean().optional(),
+  /** Process topology (`"per-session"` 1:1 default, or `"shared"` 1:N daemon). */
+  processModel: ProcessModelSchema.optional(),
 });
 export type ControlCapabilities = z.output<typeof ControlCapabilitiesSchema>;
 
@@ -145,7 +158,7 @@ export type SideCapabilities = z.output<typeof SideCapabilitiesSchema>;
 /** The ability names of each side. */
 export interface SideAbilities {
   reading: keyof ReadingCapabilities;
-  control: Exclude<keyof ControlCapabilities, "launch" | "tools" | "attachments">;
+  control: Exclude<keyof ControlCapabilities, "launch" | "tools" | "attachments" | "processModel">;
   insert: keyof InsertCapabilities;
 }
 

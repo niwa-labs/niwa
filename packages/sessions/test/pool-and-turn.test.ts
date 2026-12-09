@@ -1,0 +1,408 @@
+import { describe, expect, test } from "bun:test";
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
+
+import { AccessClosed, record, timestamp } from "@niwa-labs/core";
+import {
+  LifeEventHub,
+  harnessId,
+  harnessKind,
+  machineId,
+  sessionId,
+} from "@niwa-labs/harness";
+import type {
+  AskAnswer,
+  AskOptions,
+  DeliveryReceipt,
+  Harness,
+  LifeEvent,
+  ProcessModel,
+  ResumeOptions,
+  SessionControl,
+  SessionId,
+  SessionState,
+  StartOptions,
+  StartedSession,
+} from "@niwa-labs/harness";
+import { plugin } from "@niwa-labs/plugin";
+import { createNiwa, eventually, openBoxes, tempHome } from "@niwa-labs/testing";
+import { z } from "zod";
+
+import {
+  SessionDetached,
+  SessionEnded,
+  SessionMarked,
+  openSession,
+  sessionEnd,
+  sessionGet,
+  sessionStart,
+  sessionTurn,
+  sessionTurnWait,
+  sessions,
+} from "../src/index.ts";
+
+function makeHarness(id: string, processModel: ProcessModel = "per-session"): Harness {
+  return {
+    id: harnessId(id),
+    kind: harnessKind(`${id}-kind`),
+    machine: machineId("local"),
+    home: `/tmp/${id}-home`,
+    sides: {
+      control: {
+        start: true,
+        resume: true,
+        send: true,
+        interrupt: true,
+        ask: true,
+        structuredOutput: true,
+        processModel,
+        launch: { model: true, effort: [], modes: ["auto", "full"] },
+      },
+    },
+  };
+}
+
+class MultiSessionControl implements SessionControl {
+  readonly sessions = new Map<string, { alive: boolean; hub: LifeEventHub; turn: number }>();
+  readonly closedIds: string[] = [];
+  readonly resumedIds: string[] = [];
+  autoFinish = true;
+  counter = 0;
+
+  constructor(private readonly harnessName: string) {}
+
+  async start(options: StartOptions): Promise<StartedSession> {
+    const native = `s-${++this.counter}`;
+    const id = sessionId(harnessId(this.harnessName), native);
+    const hub = new LifeEventHub();
+    const state = { alive: true, hub, turn: 0 };
+    this.sessions.set(native, state);
+    const text = options.prompt.sections.map((s) => s.text).join("\n").trim();
+    if (text === "") return { session: id };
+    state.turn += 1;
+    const t = state.turn;
+    if (this.autoFinish) {
+      queueMicrotask(() => {
+        hub.emit({ kind: "turn-started", turn: t, at: Date.now() });
+        hub.emit({ kind: "turn-ended", turn: t, at: Date.now(), outcome: "completed", answer: `start:${text}` });
+      });
+    } else {
+      queueMicrotask(() => {
+        hub.emit({ kind: "turn-started", turn: t, at: Date.now() });
+      });
+    }
+    return { session: id, first: { status: "started", turn: t, at: timestamp(Date.now()) } };
+  }
+
+  async resume(id: SessionId, _options?: ResumeOptions): Promise<void> {
+    this.resumedIds.push(id.native);
+    const hub = new LifeEventHub();
+    this.sessions.set(id.native, { alive: true, hub, turn: 0 });
+  }
+
+  async send(id: SessionId, message: string): Promise<DeliveryReceipt> {
+    const s = this.sessions.get(id.native);
+    if (!s || !s.alive) throw new Error(`process for ${id.native} is not attached`);
+    s.turn += 1;
+    const t = s.turn;
+    const answer = message.includes("JSON Schema") ? JSON.stringify({ reply: message.split("\n")[0] }) : `echo:${message}`;
+    if (this.autoFinish) {
+      queueMicrotask(() => {
+        s.hub.emit({ kind: "turn-started", turn: t, at: Date.now() });
+        s.hub.emit({ kind: "turn-ended", turn: t, at: Date.now(), outcome: "completed", answer });
+      });
+    } else {
+      queueMicrotask(() => {
+        s.hub.emit({ kind: "turn-started", turn: t, at: Date.now() });
+      });
+    }
+    return { status: "started", turn: t, at: timestamp(Date.now()) };
+  }
+
+  finishTurn(native: string, answer = "done"): void {
+    const s = this.sessions.get(native);
+    if (!s) return;
+    s.hub.emit({ kind: "turn-ended", turn: s.turn, at: Date.now(), outcome: "completed", answer });
+  }
+
+  async ask<T>(id: SessionId, options: AskOptions<T>): Promise<AskAnswer<T>> {
+    const s = this.sessions.get(id.native);
+    if (!s || !s.alive) throw new Error("not attached");
+    return { session: id, value: options.schema.parse({ ok: true }), at: timestamp(Date.now()) };
+  }
+
+  async interrupt(): Promise<void> {}
+
+  async close(id: SessionId): Promise<void> {
+    const s = this.sessions.get(id.native);
+    if (!s) return;
+    s.alive = false;
+    this.closedIds.push(id.native);
+    s.hub.close();
+  }
+
+  async dispose(): Promise<void> {
+    for (const [, s] of this.sessions) {
+      s.alive = false;
+      s.hub.close();
+    }
+  }
+
+  life(id: SessionId): AsyncIterable<LifeEvent> {
+    return this.sessions.get(id.native)!.hub.stream();
+  }
+
+  async state(id: SessionId): Promise<SessionState> {
+    const s = this.sessions.get(id.native);
+    return s?.alive ? "idle" : "unknown";
+  }
+}
+
+describe("SessionProcessPool, worktree eviction, unified session.turn, and await using SessionHandle", () => {
+  test("1:1 per-session pool evicts idle process on timeout, keeps logical session & grant open, and transparently resumes on next turn", async () => {
+    const home = await tempHome();
+    const control = new MultiSessionControl("pool-1to1");
+    const sessPlugin = sessions({
+      harnesses: [{ instance: makeHarness("pool-1to1", "per-session"), control }],
+      pool: { idleTimeoutMs: 60 },
+      sandbox: openBoxes(),
+    });
+    const host = createNiwa({ home: home.path });
+    host.use(sessPlugin);
+    await host.serve();
+    try {
+      const started = await host.call(sessionStart, { harness: "pool-1to1", prompt: "", cwd: home.path });
+      expect(sessPlugin.pool.has(started.ref as never)).toBe(true);
+
+      // Idle timeout evicts OS process automatically without ending logical session or closing its grant.
+      await eventually(() => control.closedIds.includes("s-1"), 2_000, "idle session should be evicted");
+      expect(sessPlugin.pool.has(started.ref as never)).toBe(false);
+      await eventually(async () => (await host.records.read({ types: [SessionDetached] })).length >= 1, 2_000);
+      expect(await host.records.read({ types: [SessionEnded] })).toHaveLength(0);
+      expect((await host.call(sessionGet, { id: started.session })).state).toBe("idle");
+
+      // Next unified session.turn transparently resumes the evicted session under the exact same grant!
+      const turn = await host.call(sessionTurn, { session: started.session, prompt: "after eviction" });
+      expect(turn.result).toEqual({ status: "completed", value: "echo:after eviction" });
+      expect(control.resumedIds).toEqual(["s-1"]);
+      expect((await host.records.read({ types: [SessionMarked] })).filter((r) => r.data.session === started.ref)).toHaveLength(1);
+      expect((await host.records.read({ types: [AccessClosed] })).filter((r) => r.data.principal.kind === "session")).toHaveLength(0);
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
+
+  test("active turns are NEVER evicted even after idleTimeoutMs elapses", async () => {
+    const home = await tempHome();
+    const control = new MultiSessionControl("pool-active");
+    control.autoFinish = false;
+    const sessPlugin = sessions({
+      harnesses: [{ instance: makeHarness("pool-active", "per-session"), control }],
+      pool: { idleTimeoutMs: 40 },
+      sandbox: openBoxes(),
+    });
+    const host = createNiwa({ home: home.path });
+    host.use(sessPlugin);
+    await host.serve();
+    try {
+      const started = await host.call(sessionStart, { harness: "pool-active", prompt: "long work", cwd: home.path });
+      await eventually(() => sessPlugin.pool.activeTurnsOf(started.ref as never) > 0, 2_000);
+
+      // Sleep well past idleTimeoutMs: process must NOT be evicted while the turn is active!
+      await Bun.sleep(120);
+      expect(control.closedIds).toEqual([]);
+      expect(sessPlugin.pool.has(started.ref as never)).toBe(true);
+
+      // Once the turn finishes, idle timeout evicts the process cleanly.
+      control.finishTurn("s-1", "finished");
+      await eventually(() => control.closedIds.includes("s-1"), 2_000, "idle eviction after turn ends");
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
+
+  test("1:N shared harness keeps daemon sessions warm while any peer has an active turn, evicting once all peers are idle", async () => {
+    const home = await tempHome();
+    const control = new MultiSessionControl("pool-shared");
+    control.autoFinish = false;
+    const sessPlugin = sessions({
+      harnesses: [{ instance: makeHarness("pool-shared", "shared"), control }],
+      pool: { idleTimeoutMs: 50 },
+      sandbox: openBoxes(),
+    });
+    const host = createNiwa({ home: home.path });
+    host.use(sessPlugin);
+    await host.serve();
+    try {
+      // s-1 is idle; s-2 has an active turn on the same shared-process harness.
+      await host.call(sessionStart, { harness: "pool-shared", prompt: "", cwd: home.path });
+      const s2 = await host.call(sessionStart, { harness: "pool-shared", prompt: "busy peer", cwd: home.path });
+      await eventually(() => sessPlugin.pool.activeTurnsOf(s2.ref as never) > 0, 2_000);
+
+      await Bun.sleep(120);
+      // Shared daemon stays alive because s-2 is active — neither s-1 nor s-2 was evicted!
+      expect(control.closedIds).toEqual([]);
+      expect(sessPlugin.pool.warmCount("pool-shared")).toBe(2);
+
+      // Finish s-2's turn -> now ALL sessions on the shared harness are idle -> both evict after idleTimeoutMs.
+      control.finishTurn("s-2", "done");
+      await eventually(() => control.closedIds.length === 2, 2_000, "all shared sessions evict when all idle");
+      expect(sessPlugin.pool.warmCount("pool-shared")).toBe(0);
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
+
+  test("maxWarm cap evicts least-recently-used idle session first and skips active sessions", async () => {
+    const home = await tempHome();
+    let now = 1_000;
+    const control = new MultiSessionControl("pool-lru");
+    const sessPlugin = sessions({
+      harnesses: [{ instance: makeHarness("pool-lru", "per-session"), control }],
+      pool: { idleTimeoutMs: 0, maxWarm: 2, clock: () => now },
+      sandbox: openBoxes(),
+    });
+    const host = createNiwa({ home: home.path });
+    host.use(sessPlugin);
+    await host.serve();
+    try {
+      const s1 = await host.call(sessionStart, { harness: "pool-lru", prompt: "", cwd: home.path });
+      now += 100;
+      const s2 = await host.call(sessionStart, { harness: "pool-lru", prompt: "", cwd: home.path });
+      now += 100;
+      // Touch s1 with a turn so s2 becomes the least recently used idle session.
+      await host.call(sessionTurn, { session: s1.session, prompt: "bump s1" });
+      await eventually(() => sessPlugin.pool.isIdle(s1.ref as never), 2_000);
+      now += 100;
+
+      // Starting s3 exceeds maxWarm=2 -> s2 (LRU) is evicted, s1 and s3 stay warm!
+      const s3 = await host.call(sessionStart, { harness: "pool-lru", prompt: "", cwd: home.path });
+      expect(control.closedIds).toEqual(["s-2"]);
+      expect(sessPlugin.pool.has(s1.ref as never)).toBe(true);
+      expect(sessPlugin.pool.has(s2.ref as never)).toBe(false);
+      expect(sessPlugin.pool.has(s3.ref as never)).toBe(true);
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
+
+  test("git.worktree.removed evicts idle warm sessions pinned to that worktree cwd without interrupting active turns", async () => {
+    const home = await tempHome();
+    const wt1 = join(home.path, "wt-1");
+    const wt2 = join(home.path, "wt-2");
+    mkdirSync(wt1, { recursive: true });
+    mkdirSync(wt2, { recursive: true });
+
+    const FakeWorktreeCreated = record("git.worktree.created", z.object({ id: z.string(), path: z.string() }));
+    const FakeWorktreeRemoved = record("git.worktree.removed", z.object({ id: z.string(), forced: z.boolean() }));
+
+    const control = new MultiSessionControl("pool-wt");
+    control.autoFinish = false;
+    const sessPlugin = sessions({
+      harnesses: [{ instance: makeHarness("pool-wt", "per-session"), control }],
+      pool: { idleTimeoutMs: 0 },
+      sandbox: openBoxes(),
+    });
+    const host = createNiwa({ home: home.path });
+    host.use(
+      plugin("fake-git", (api) => {
+        api.declare(FakeWorktreeCreated, FakeWorktreeRemoved);
+      }),
+    );
+    host.use(sessPlugin);
+    await host.serve();
+    try {
+      const idleInWt1 = await host.call(sessionStart, { harness: "pool-wt", prompt: "", cwd: wt1 });
+      const busyInWt1 = await host.call(sessionStart, { harness: "pool-wt", prompt: "active in wt1", cwd: wt1 });
+      const idleInWt2 = await host.call(sessionStart, { harness: "pool-wt", prompt: "", cwd: wt2 });
+      await eventually(() => sessPlugin.pool.activeTurnsOf(busyInWt1.ref as never) > 0, 2_000);
+
+      await host.emit(FakeWorktreeCreated, { id: "wt-id-1", path: wt1 });
+      await host.emit(FakeWorktreeRemoved, { id: "wt-id-1", forced: false });
+
+      await eventually(() => control.closedIds.includes("s-1"), 2_000, "idle process in removed worktree evicted");
+      // Active session in wt1 and idle session in wt2 stay warm!
+      expect(control.closedIds).toEqual(["s-1"]);
+      expect(sessPlugin.pool.has(idleInWt1.ref as never)).toBe(false);
+      expect(sessPlugin.pool.has(busyInWt1.ref as never)).toBe(true);
+      expect(sessPlugin.pool.has(idleInWt2.ref as never)).toBe(true);
+
+      control.finishTurn("s-2", "done");
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
+
+  test("SessionHandle supports await using (idempotent logical end) and unified session.turn (wait: true & wait: false)", async () => {
+    const home = await tempHome();
+    const control = new MultiSessionControl("pool-handle");
+    const sessPlugin = sessions({
+      harnesses: [{ instance: makeHarness("pool-handle", "per-session"), control }],
+      pool: { idleTimeoutMs: 0 },
+      sandbox: openBoxes(),
+    });
+    const host = createNiwa({ home: home.path });
+    host.use(sessPlugin);
+    await host.serve();
+    try {
+      let disposedId!: string;
+      let disposedRef!: string;
+      {
+        await using session = await openSession(host, {
+          harness: "pool-handle",
+          prompt: "",
+          cwd: home.path,
+          context: "project",
+        });
+        disposedId = session.id;
+        disposedRef = session.ref;
+        expect(session.context).toBe("project");
+
+        // Immediate wait (default wait: true)
+        const immediate = await session.turn("hello world");
+        expect(immediate.result).toEqual({ status: "completed", value: "echo:hello world" });
+
+        // Structured schema validation via unified turn
+        const structured = await session.turn("summarize", {
+          schema: { type: "object", properties: { reply: { type: "string" } }, required: ["reply"] },
+        });
+        expect(structured.result).toEqual({ status: "completed", value: { reply: "summarize" } });
+
+        // Split start + wait (`wait: false`)
+        const split = await session.turn("split turn", { wait: false });
+        expect(split.result).toBeUndefined();
+        const waited = await session.wait(split.handle, 5_000);
+        expect(waited).toEqual({ status: "completed", value: "echo:split turn" });
+        expect(session.ended).toBe(false);
+      }
+
+      // Leaving the `await using` block ended the logical session, closed its grant, and released its pool slot!
+      expect((await host.call(sessionGet, { id: disposedId })).state).toBe("ended");
+      expect(sessPlugin.pool.has(disposedRef as never)).toBe(false);
+      await expect(host.call(sessionTurn, { session: disposedId, prompt: "after end" })).rejects.toThrow(/ended/);
+
+      // Explicit end() before exiting `await using` is idempotent.
+      {
+        await using second = await openSession(host, { harness: "pool-handle", prompt: "", cwd: home.path });
+        const firstEnd = await second.end("explicitly done");
+        expect(firstEnd).toEqual({ ended: true });
+        expect(second.ended).toBe(true);
+        // Exiting block invokes [Symbol.asyncDispose]() -> no-op, no error.
+      }
+      // Also verify direct session.turnWait works with handles from session.turn({ wait: false }).
+      const manual = await host.call(sessionStart, { harness: "pool-handle", prompt: "", cwd: home.path });
+      const asyncTurn = await host.call(sessionTurn, { session: manual.session, prompt: "manual", wait: false });
+      const manualResult = await host.call(sessionTurnWait, { ...asyncTurn.handle, timeoutMs: 5_000 });
+      expect(manualResult).toEqual({ status: "completed", value: "echo:manual" });
+      await host.call(sessionEnd, { session: manual.session, reason: "cleanup" });
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
+});

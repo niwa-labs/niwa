@@ -52,6 +52,7 @@ export {
   sessionDelegationMessage,
   sessionDelegationStop,
   sessionDelegationTranscript,
+  sessionTurn,
   sessionTurnWait,
   sessionTurnWaitMany,
   sessionTurnSend,
@@ -132,4 +133,7 @@ export {
   SignalCallerSchema,
 } from "./signals.ts";
 export type { SessionEventObservedPayload, SignalCaller } from "./signals.ts";
+export { SessionHandle, attachSession, openSession } from "./handle.ts";
+export type { OpenedSessionHandle, SessionCaller, SessionHandleInfo, SessionTurnOptions } from "./handle.ts";
+export type { PoolEntrySnapshot, SessionPoolOptions, SessionProcessPoolView } from "./pool.ts";
 export type { LiveSessionEvent, SessionEventFilter, SessionEventListener, SessionEventStreamOptions } from "./events.ts";

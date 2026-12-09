@@ -72,6 +72,7 @@ import {
   AskAnswerValidationError,
   DEFAULT_CONTEXT_MODE,
   DEFAULT_MAX_ATTACHMENT_BYTES,
+  DEFAULT_PROCESS_MODEL,
   DeliveryReceiptSchema,
   HarnessInstanceRegistry,
   InputNotSent,
@@ -106,6 +107,7 @@ import type {
   OptionBlocks,
   PermissionMark,
   Posture,
+  ProcessModel,
   Prompt,
   PromptAttachment,
   SendOptions,
@@ -168,6 +170,10 @@ import { SessionRefSchema, sessionOf, sessionRef } from "./identity.ts";
 import type { NiwaSessionId, SessionRef } from "./identity.ts";
 import { HarnessCaps } from "./caps.ts";
 import type { Slot } from "./caps.ts";
+import { SessionProcessPool } from "./pool.ts";
+import type { SessionPoolOptions, SessionProcessPoolView } from "./pool.ts";
+import { SessionHandle, attachSession, openSession } from "./handle.ts";
+import type { OpenedSessionHandle, SessionCaller, SessionHandleInfo, SessionTurnOptions } from "./handle.ts";
 import { PromptInputSchema, promptFrom } from "./prompt.ts";
 import {
   SESSION_TYPES,
@@ -211,6 +217,7 @@ import {
   sessionDelegationMessage,
   sessionDelegationStop,
   sessionDelegationTranscript,
+  sessionTurn,
   sessionTurnSend,
   sessionTurnWait,
   sessionTurnWaitMany,
@@ -354,6 +361,8 @@ export interface SessionsOptions {
    * harness has none.
    */
   readonly caps?: Readonly<Record<string, number>>;
+  /** Host process pool settings (idle eviction timeout, per-harness maxWarm LRU cap, clock). */
+  readonly pool?: SessionPoolOptions;
   /** Enable launch environment context and configure trusted instruction publishers. */
   readonly environmentContext?: EnvironmentContextOptions;
 }
@@ -415,6 +424,17 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
   const bindings = resolveBindings(options);
   // The session a mark names, once the plugin is installed: what the binding of a session's own client reads.
   let sessionOfClientMark: ((mark: string) => SessionRef | undefined) | undefined;
+  // Active host process pool reference, bound during plugin setup.
+  let activePool: SessionProcessPool | undefined;
+  const poolView: SessionProcessPoolView = {
+    has: (ref) => activePool?.has(ref) ?? false,
+    warmCount: (harness) => activePool?.warmCount(harness) ?? 0,
+    activeTurnsOf: (ref) => activePool?.activeTurnsOf(ref) ?? 0,
+    isIdle: (ref) => activePool?.isIdle(ref) ?? false,
+    snapshot: () => activePool?.snapshot() ?? [],
+    evict: async (ref, reason) => (activePool ? await activePool.evict(ref, reason) : false),
+    evictIdleForCwd: async (cwd, reason) => (activePool ? await activePool.evictIdleForCwd(cwd, reason) : []),
+  };
   // A turn left open before this moment proves nothing about now.
   const bootedAt = Date.now() as Timestamp;
   // The sessions whose signs of life are being followed: one loop per session.
@@ -804,6 +824,44 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         if (sessionLocks.get(ref) === tail) sessionLocks.delete(ref);
       }
     };
+    const processModelOf = (harness: string): ProcessModel =>
+      bindings.find((one) => one.instance.id === harness)?.instance.sides.control?.processModel ?? DEFAULT_PROCESS_MODEL;
+    const evictionReasons = new Map<SessionRef, string>();
+    const pendingStartLeases = new Map<SessionRef, () => void>();
+    const releasePendingStartLease = (ref: SessionRef): void => {
+      const release = pendingStartLeases.get(ref);
+      if (release !== undefined) {
+        pendingStartLeases.delete(ref);
+        release();
+      }
+    };
+    const pool = new SessionProcessPool(options.pool, {
+      withSessionLock,
+      capOf: (harness) => caps.capOf(harness),
+      onBeforeEvict: (ref, reason) => {
+        evictionReasons.set(ref, reason);
+      },
+      onEvicted: (ref, reason) => {
+        releasePendingStartLease(ref);
+        if (followed.has(ref)) return;
+        evictionReasons.delete(ref);
+        if (!ending.has(ref) && !ended(ref) && api.db.open) {
+          const currentMark = lastLaunchOf(ref)?.mark;
+          api.db.transaction((tx) => {
+            const rec = markSynced(
+              tx.emit(SessionDetached, {
+                session: ref,
+                ...(currentMark === undefined ? {} : { mark: currentMark }),
+                reason,
+              }),
+            );
+            dbRecordDetached(tx.client, ref, rec.at);
+          });
+          bumpTurnVersion(ref);
+        }
+      },
+    });
+    activePool = pool;
     const openTracked = new Map<SessionRef, Set<string>>();
     let settleChain: Promise<void> = Promise.resolve();
     const settledInJournal = (journal: JournalReader, ref: SessionRef, operation: string): boolean =>
@@ -855,6 +913,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     type SendOutput = z.output<typeof sessionSend.output>;
     const sendsRunning = new Map<string, { digest: string; answer: Promise<SendOutput> }>();
     api.service((service) => {
+      pool.reopen();
       retryNow = service.now;
       servedAfter = api.journal?.()?.last() ?? seq(0);
       openTracked.clear();
@@ -885,6 +944,20 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             // Already persisted atomically inside the same SQLite transaction — zero extra writes.
           } else if (row.type.startsWith("session.")) {
             external.push(row);
+          }
+          if (row.type === "git.worktree.removed") {
+            const data = row.data as { id?: unknown; path?: unknown };
+            const paths: string[] = [];
+            if (typeof data.path === "string" && data.path.length > 0) paths.push(data.path);
+            if (typeof data.id === "string" && data.id.length > 0) {
+              for (const created of api.journal?.()?.find({ type: "git.worktree.created" as never, field: "id", equals: data.id }) ?? []) {
+                const createdPath = (created.data as { path?: unknown }).path;
+                if (typeof createdPath === "string" && createdPath.length > 0) paths.push(createdPath);
+              }
+            }
+            for (const removedPath of new Set(paths)) {
+              void pool.evictIdleForCwd(removedPath, "worktree removed");
+            }
           }
           if (row.type === SessionInputSettled.name) {
             const parsed = SessionInputSettled.schema.safeParse(row.data);
@@ -959,6 +1032,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     api.service(() => {
       const stopped = new Set<SessionControl>();
       return async (): Promise<void> => {
+        pool.dispose();
+        pendingStartLeases.clear();
+        evictionReasons.clear();
         pendingAsks.dispose("the host is stopping");
         for (const binding of bindings) {
           const control = binding.control;
@@ -1137,6 +1213,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       // Latest MCP status snapshot per server: skip identical consecutive updates to avoid journal spam.
       const lastMcp = new Map<string, string>();
       let activeTurn: number | undefined;
+      let turnLease: (() => void) | undefined;
       let streamCutoff: number | undefined;
       const failDetached = (): void => {
         if (followGenerations.get(ref) !== generation) return;
@@ -1163,6 +1240,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 const turn = beginning(ref, event.turn);
                 if (turn === undefined) break;
                 activeTurn = turn;
+                turnLease?.();
+                turnLease = pool.acquireTurn(ref);
+                releasePendingStartLease(ref);
                 activeAt = -Infinity;
                 pending = undefined;
                 pendingTool = undefined;
@@ -1282,7 +1362,14 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 if (!discarded) bumpTurnVersion(ref);
                 pendingAsks.failTurn(ref, turn, how);
                 observeEvent(ref, id, event, turn);
-                if (activeTurn === turn) activeTurn = undefined;
+                releasePendingStartLease(ref);
+                if (activeTurn === turn) {
+                  activeTurn = undefined;
+                  turnLease?.();
+                  turnLease = undefined;
+                } else {
+                  pool.touch(ref);
+                }
                 break;
               }
               case "activity":
@@ -1309,6 +1396,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 }
                 if (Date.now() - activeAt >= ACTIVITY_EVERY_MS) {
                   activeAt = Date.now();
+                  pool.touch(ref);
                   const permission = pending;
                   const tool = pendingTool;
                   pending = undefined;
@@ -1407,6 +1495,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           }
           // The control side closes the stream when the process attachment ends; the conversation itself stays alive.
           failDetached();
+          const detachReason = evictionReasons.get(ref) ?? "the control side closed the session";
+          evictionReasons.delete(ref);
           if (!ending.has(ref) && !ended(ref) && api.db.open) {
             const currentMark = lastLaunchOf(ref)?.mark;
             api.db.transaction((tx) => {
@@ -1414,7 +1504,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 tx.emit(SessionDetached, {
                   session: ref,
                   ...(currentMark === undefined ? {} : { mark: currentMark }),
-                  reason: "the control side closed the session",
+                  reason: detachReason,
                 }),
               );
               dbRecordDetached(tx.client, ref, rec.at);
@@ -1425,6 +1515,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           // The stream stopped, or the host closed. What was written stays; the state of the
           // session reads as unknown from here on.
         } finally {
+          releasePendingStartLease(ref);
+          turnLease?.();
+          turnLease = undefined;
+          evictionReasons.delete(ref);
+          pool.releaseSession(ref);
           failDetached();
           followed.delete(ref);
         }
@@ -2689,6 +2784,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           if (boxed !== undefined) rmSync(boxed.temp, { recursive: true, force: true });
           throw error;
         }
+        // Evict LRU idle warm processes on this harness if maxWarm / cap is reached.
+        await pool.makeRoom(instance.id);
         await ctx.emit(SessionStartReserved, { operation, digest, mark, ...launchMeta, ...(cwd === undefined ? {} : { cwd }) }).catch((error: unknown) => {
           slot.release();
           throw error;
@@ -2800,6 +2897,14 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           ...(environmentRevision === undefined ? {} : { environmentRevision }),
         };
         if (first === undefined) {
+          pool.register({
+            ref,
+            id,
+            harness: instance.id,
+            processModel: processModelOf(instance.id),
+            ...(cwd === undefined ? {} : { cwd }),
+            control,
+          });
           follow(control, ref, id);
           observedStart = true;
           observeLaunch({
@@ -2832,6 +2937,16 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           if (interrupting.get(ref)?.inputs.has(operation)) {
             await cancelRetry(ref, track, first.turn, (data) => ctx.emit(SessionRetryCancelled, data));
           }
+          pool.register({
+            ref,
+            id,
+            harness: instance.id,
+            processModel: processModelOf(instance.id),
+            ...(cwd === undefined ? {} : { cwd }),
+            control,
+          });
+          releasePendingStartLease(ref);
+          pendingStartLeases.set(ref, pool.acquireTurn(ref));
           follow(control, ref, id);
         } finally {
           attaching.delete(ref);
@@ -3065,6 +3180,10 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         if (gone && priorState !== "unknown") {
           await control.close?.(id);
         }
+        // Evict LRU idle warm processes on this harness if maxWarm / cap is reached before cold launch.
+        if (gone) {
+          await pool.makeRoom(id.harness, ref);
+        }
         // A process that is launched again counts its turns from 1: the records go on from the last.
         if (gone) restart(ref);
         if (launches) resumeMark = mark;
@@ -3168,6 +3287,18 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           }
         }
         slot?.reached(ref, receipt ?? { status: "started" });
+        pool.register({
+          ref,
+          id,
+          harness: id.harness,
+          processModel: processModelOf(id.harness),
+          ...(startedIn === undefined ? {} : { cwd: startedIn }),
+          control,
+        });
+        if (realPrompt) {
+          releasePendingStartLease(ref);
+          pendingStartLeases.set(ref, pool.acquireTurn(ref));
+        }
         follow(control, ref, id);
         issuedFreshMark = undefined;
         observedResume = true;
@@ -3378,9 +3509,14 @@ ${message}`,
         }
       };
       if (operation === undefined) {
-        checkActiveControl(ref, ctx.caller);
-        await ensureAttached(ref, ctx.caller, ctx, { check: retrying?.check });
-        return answerOf(await deliver(await caps.admit(id.harness, ref)));
+        const releaseDispatch = pool.acquireTurn(ref);
+        try {
+          checkActiveControl(ref, ctx.caller);
+          await ensureAttached(ref, ctx.caller, ctx, { check: retrying?.check });
+          return answerOf(await deliver(await caps.admit(id.harness, ref)));
+        } finally {
+          releaseDispatch();
+        }
       }
 
       const body =
@@ -3407,48 +3543,53 @@ ${message}`,
       }
 
       const run = async (): Promise<SendOutput> => {
-        if (retrying !== undefined) await waitForInterrupt(ref);
-        retrying?.check();
-        checkActiveControl(ref, ctx.caller);
-        await ensureAttached(ref, ctx.caller, ctx, { check: retrying?.check });
-        // Wait for capacity before writing an intent that would otherwise mean possibly sent.
-        const slot = await caps.admit(id.harness, ref);
+        const releaseDispatch = pool.acquireTurn(ref);
         try {
           if (retrying !== undefined) await waitForInterrupt(ref);
           retrying?.check();
           checkActiveControl(ref, ctx.caller);
-          await ctx.emit(SessionInputSending, { session: ref, operation, digest });
-        } catch (error) {
-          slot.release();
-          throw error;
-        }
-        const pending = pendingTracked.get(ref) ?? new Set<{ done: Promise<void>; operation: string }>();
-        const done = Promise.withResolvers<void>();
-        const waiting = track === undefined ? undefined : { done: done.promise, operation };
-        if (waiting !== undefined) {
-          pending.add(waiting);
-          pendingTracked.set(ref, pending);
-        }
-        try {
-          const outcome = await outcomeOf(deliver(slot));
-          await ctx.emit(SessionInputSettled, { session: ref, operation, outcome, ...(track === undefined ? {} : { track }) });
-          // The receipt names the turn of a send that an interrupt of the session was confirmed over while it
-          // had no receipt: the turn ends as interrupted, and nothing of it is retried.
-          if (track !== undefined && interrupting.get(ref)?.inputs.has(operation)) {
-            await cancelRetry(ref, track, outcome.status === "accepted" ? outcome.receipt.turn : undefined,
-              (data) => ctx.emit(SessionRetryCancelled, data));
+          await ensureAttached(ref, ctx.caller, ctx, { check: retrying?.check });
+          // Wait for capacity before writing an intent that would otherwise mean possibly sent.
+          const slot = await caps.admit(id.harness, ref);
+          try {
+            if (retrying !== undefined) await waitForInterrupt(ref);
+            retrying?.check();
+            checkActiveControl(ref, ctx.caller);
+            await ctx.emit(SessionInputSending, { session: ref, operation, digest });
+          } catch (error) {
+            slot.release();
+            throw error;
           }
-          switch (outcome.status) {
-            case "accepted": return answerOf(outcome.receipt);
-            case "unsent": throw new InputNotSent(id.harness, "send", outcome.reason);
-            case "possibly-sent": throw new InputPossiblySent(id.harness, "send", outcome.reason);
+          const pending = pendingTracked.get(ref) ?? new Set<{ done: Promise<void>; operation: string }>();
+          const done = Promise.withResolvers<void>();
+          const waiting = track === undefined ? undefined : { done: done.promise, operation };
+          if (waiting !== undefined) {
+            pending.add(waiting);
+            pendingTracked.set(ref, pending);
+          }
+          try {
+            const outcome = await outcomeOf(deliver(slot));
+            await ctx.emit(SessionInputSettled, { session: ref, operation, outcome, ...(track === undefined ? {} : { track }) });
+            // The receipt names the turn of a send that an interrupt of the session was confirmed over while it
+            // had no receipt: the turn ends as interrupted, and nothing of it is retried.
+            if (track !== undefined && interrupting.get(ref)?.inputs.has(operation)) {
+              await cancelRetry(ref, track, outcome.status === "accepted" ? outcome.receipt.turn : undefined,
+                (data) => ctx.emit(SessionRetryCancelled, data));
+            }
+            switch (outcome.status) {
+              case "accepted": return answerOf(outcome.receipt);
+              case "unsent": throw new InputNotSent(id.harness, "send", outcome.reason);
+              case "possibly-sent": throw new InputPossiblySent(id.harness, "send", outcome.reason);
+            }
+          } finally {
+            if (waiting !== undefined) {
+              pending.delete(waiting);
+              if (pending.size === 0) pendingTracked.delete(ref);
+              done.resolve();
+            }
           }
         } finally {
-          if (waiting !== undefined) {
-            pending.delete(waiting);
-            if (pending.size === 0) pendingTracked.delete(ref);
-            done.resolve();
-          }
+          releaseDispatch();
         }
       };
       const answer = run();
@@ -3670,11 +3811,58 @@ ${message}`,
       run: send,
     }));
 
+    const runTurn = async (
+      input: z.output<typeof sessionTurn.input>,
+      ctx: ActionContext,
+    ): Promise<z.output<typeof sessionTurn.output>> => {
+      const message = input.prompt.sections.map((section) => section.text).join("\n");
+      const attachments = mergeAttachments(input.prompt.attachments, input.attachments);
+      const { receipt, handle } = await sendTracked(
+        {
+          session: input.session,
+          message,
+          ...(attachments === undefined ? {} : { attachments }),
+          ...(input.into === undefined ? {} : { into: input.into }),
+          ...(input.schema === undefined ? {} : { schema: input.schema }),
+          ...(input.operation === undefined ? {} : { operation: input.operation }),
+          ...(input.effects === undefined ? {} : { effects: input.effects }),
+        },
+        ctx,
+      );
+      if (input.wait === false) {
+        return { receipt, handle };
+      }
+      const result = await waitForTurn({ ...handle, timeoutMs: input.timeoutMs }, ctx);
+      return { receipt, handle, result };
+    };
+
+    api.action(action(sessionTurn, {
+      recovery: "repeat-with-key",
+      effect: "write",
+      world: "local",
+      run: runTurn,
+    }));
+
     api.action(action(sessionTurnSend, {
       recovery: "repeat-with-key",
       effect: "write",
       world: "local",
-      run: sendTracked,
+      run: async (input, ctx) => {
+        const { receipt, handle } = await runTurn(
+          {
+            session: input.session,
+            prompt: promptFrom(input.message),
+            ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
+            ...(input.into === undefined ? {} : { into: input.into }),
+            ...(input.schema === undefined ? {} : { schema: input.schema }),
+            ...(input.operation === undefined ? {} : { operation: input.operation }),
+            ...(input.effects === undefined ? {} : { effects: input.effects }),
+            wait: false,
+          },
+          ctx,
+        );
+        return { receipt, handle };
+      },
     }));
 
     api.action(action(sessionTurnWait, {
@@ -3696,8 +3884,21 @@ ${message}`,
       effect: "write",
       world: "local",
       run: async ({ timeoutMs, ...input }, ctx) => {
-        const { handle } = await sendTracked(input, ctx);
-        return { handle, result: await waitForTurn({ ...handle, timeoutMs }, ctx) };
+        const out = await runTurn(
+          {
+            session: input.session,
+            prompt: promptFrom(input.message),
+            ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
+            ...(input.into === undefined ? {} : { into: input.into }),
+            ...(input.schema === undefined ? {} : { schema: input.schema }),
+            ...(input.operation === undefined ? {} : { operation: input.operation }),
+            ...(input.effects === undefined ? {} : { effects: input.effects }),
+            wait: true,
+            timeoutMs,
+          },
+          ctx,
+        );
+        return { handle: out.handle, result: out.result! };
       },
     }));
 
@@ -3775,6 +3976,8 @@ ${message}`,
                   interrupting.set(ref, goingOf(ref));
                   await control.interrupt(id).catch(() => interrupting.delete(ref));
                 }
+                releasePendingStartLease(ref);
+                pool.releaseSession(ref);
                 await control?.close?.(id);
                 pendingAsks.failSession(ref, `session "${ref}" ended before submitting an answer`);
                 ctx.db.transaction((tx) => {
@@ -3845,6 +4048,8 @@ ${message}`,
             }
             const id = sessionOf(ref);
             const control = bindings.find((binding) => binding.instance.id === id.harness)?.control;
+            releasePendingStartLease(ref);
+            pool.releaseSession(ref);
             if (control !== undefined && (await control.state(id).catch(() => "unknown")) !== "unknown") {
               await control.close?.(id);
             }
@@ -3895,71 +4100,76 @@ ${message}`,
               ? input.prompt
               : { ...input.prompt, attachments: resolvedAskAttachments };
           const schema = z.fromJSONSchema(input.schema);
-          await ensureAttached(ref, ctx.caller, ctx, { context: input.context });
-          if (supports(instance, "control", "structuredOutput")) {
-            await ctx.emit(SessionAskStarted, { session: ref, operation: ctx.operationId, schema: input.schema });
-            const maxRetries = ASK_RETRIES;
-            let prompt = askPrompt;
-            let validation: AskAnswerValidationError | ValidationError | undefined;
-            for (let retry = 0; ; retry++) {
-              ctx.signal?.throwIfAborted();
-              const slot = await caps.admit(id.harness, ref);
-              try {
+          const releaseAsk = pool.acquireTurn(ref);
+          try {
+            await ensureAttached(ref, ctx.caller, ctx, { context: input.context });
+            if (supports(instance, "control", "structuredOutput")) {
+              await ctx.emit(SessionAskStarted, { session: ref, operation: ctx.operationId, schema: input.schema });
+              const maxRetries = ASK_RETRIES;
+              let prompt = askPrompt;
+              let validation: AskAnswerValidationError | ValidationError | undefined;
+              for (let retry = 0; ; retry++) {
                 ctx.signal?.throwIfAborted();
-                if (validation && (closing.has(ref) || ended(ref) ||
-                  interruptsRunning.has(ref) || interrupting.has(ref))) throw validation;
-                checkActiveControl(ref, ctx.caller);
-                if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
-                const answer = await launchEnvironment.input(ctx, ref, ctx.operationId, hasTurn(prompt), text => {
+                const slot = await caps.admit(id.harness, ref);
+                try {
+                  ctx.signal?.throwIfAborted();
+                  if (validation && (closing.has(ref) || ended(ref) ||
+                    interruptsRunning.has(ref) || interrupting.has(ref))) throw validation;
                   checkActiveControl(ref, ctx.caller);
                   if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
-                  return control.ask(id, {
-                    schema,
-                    prompt: withTurnContext(prompt, text),
-                    receipt: askReceiptKey(ctx.operationId, retry),
-                    ...blocksOfSession(startedOf(ref)),
+                  const answer = await launchEnvironment.input(ctx, ref, ctx.operationId, hasTurn(prompt), text => {
+                    checkActiveControl(ref, ctx.caller);
+                    if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
+                    return control.ask(id, {
+                      schema,
+                      prompt: withTurnContext(prompt, text),
+                      receipt: askReceiptKey(ctx.operationId, retry),
+                      ...blocksOfSession(startedOf(ref)),
+                    });
                   });
-                });
-                const parsed = schema.safeParse(answer.value);
-                if (parsed.success) return { value: parsed.data };
-                validation = new ValidationError(`the answer of the session "${ref}" does not pass its schema`, parsed.error.issues);
-              } catch (error) {
-                if (!(error instanceof AskAnswerValidationError) || error === validation) throw error;
-                validation = error;
-              } finally {
-                slot.release();
+                  const parsed = schema.safeParse(answer.value);
+                  if (parsed.success) return { value: parsed.data };
+                  validation = new ValidationError(`the answer of the session "${ref}" does not pass its schema`, parsed.error.issues);
+                } catch (error) {
+                  if (!(error instanceof AskAnswerValidationError) || error === validation) throw error;
+                  validation = error;
+                } finally {
+                  slot.release();
+                }
+                if (retry === maxRetries) throw validation;
+                prompt = {
+                  sections: [...askPrompt.sections, {
+                    id: "answer-schema-retry",
+                    tier: "volatile",
+                    text: "Your previous answer did not match the requested schema. Repeat the answer to the original request using the work already completed. Correct these validation issues:\n" +
+                      JSON.stringify(validation.issues, null, 2),
+                  }],
+                  ...(askPrompt.attachments === undefined ? {} : { attachments: askPrompt.attachments }),
+                };
               }
-              if (retry === maxRetries) throw validation;
-              prompt = {
-                sections: [...askPrompt.sections, {
-                  id: "answer-schema-retry",
-                  tier: "volatile",
-                  text: "Your previous answer did not match the requested schema. Repeat the answer to the original request using the work already completed. Correct these validation issues:\n" +
-                    JSON.stringify(validation.issues, null, 2),
-                }],
-                ...(askPrompt.attachments === undefined ? {} : { attachments: askPrompt.attachments }),
-              };
             }
+            if (askPrompt.attachments !== undefined && askPrompt.attachments.length > 0) {
+              throw new Unsupported(
+                id.harness,
+                "control",
+                "ask",
+                "attachments on session.ask require native structured output; use session.turn-send with schema instead",
+              );
+            }
+            // The harness cannot answer natively: register a turn-bound structured-answer slot,
+            // deliver the prompt directly through the session send pipeline, and resolve via `submit-answer`.
+            const value = await askNonNative(ctx, {
+              session: ref,
+              prompt: askPrompt,
+              schema,
+              jsonSchema: input.schema,
+              pending: pendingAsks,
+              deliver: async (message) => (await send({ session: ref, message }, ctx)).receipt,
+            });
+            return { value };
+          } finally {
+            releaseAsk();
           }
-          if (askPrompt.attachments !== undefined && askPrompt.attachments.length > 0) {
-            throw new Unsupported(
-              id.harness,
-              "control",
-              "ask",
-              "attachments on session.ask require native structured output; use session.turn-send with schema instead",
-            );
-          }
-          // The harness cannot answer natively: register a turn-bound structured-answer slot,
-          // deliver the prompt directly through the session send pipeline, and resolve via `submit-answer`.
-          const value = await askNonNative(ctx, {
-            session: ref,
-            prompt: askPrompt,
-            schema,
-            jsonSchema: input.schema,
-            pending: pendingAsks,
-            deliver: async (message) => (await send({ session: ref, message }, ctx)).receipt,
-          });
-          return { value };
         },
         // A question cut off by a restart may still be answered by the session's process, which
         // outlives the host. The harness checks durable evidence for the exact prompt and reports
@@ -4005,7 +4215,7 @@ ${message}`,
     );
   }, { version: "1" });
 
-  return Object.assign(made, { bind, events });
+  return Object.assign(made, { bind, events, pool: poolView });
 }
 
 /** How many times a question whose answer did not pass its schema is asked again. */
@@ -4016,11 +4226,13 @@ function askReceiptKey(operation: string, retry: number): string {
   return `${operation}#ask-${retry}`;
 }
 
-/** The sessions plugin: a plugin that also exposes caller binding and the ephemeral live event bus. */
+/** The sessions plugin: a plugin that also exposes caller binding, the live event bus, and the host process pool. */
 export type SessionsPlugin = Plugin & {
   bind(fallback?: CallerBinding): CallerBinding;
   /** Ephemeral in-memory live event subscription bus across all followed sessions (never persisted to `journal.db`). */
   readonly events: SessionEventBus;
+  /** Read/eviction view of the host-owned session process pool. */
+  readonly pool: SessionProcessPoolView;
 };
 
 /** What the sandbox reports of a box, as the funnel hears it before the process starts. */
@@ -4208,6 +4420,7 @@ export {
   sessionDelegationMessage,
   sessionDelegationStop,
   sessionDelegationTranscript,
+  sessionTurn,
   sessionTurnSend,
   sessionTurnWait,
   sessionTurnWaitMany,
@@ -4265,6 +4478,10 @@ export type { PermissionId } from "./insert-routing.ts";
 export { EnvironmentSnapshot, SESSION_ENVIRONMENT_CONTEXT, SessionEnvironmentInput, SessionEnvironmentPrepared, SessionEnvironmentReady } from "./environment.ts";
 export type { EnvironmentContextOptions, EnvironmentContextProvider, EnvironmentSection } from "./environment.ts";
 
+export { DEFAULT_IDLE_TIMEOUT_MS, SessionProcessPool } from "./pool.ts";
+export type { PoolEntrySnapshot, PoolRegisterInput, SessionPoolDeps, SessionPoolOptions, SessionProcessPoolView } from "./pool.ts";
+export { SessionHandle, attachSession, openSession } from "./handle.ts";
+export type { OpenedSessionHandle, SessionCaller, SessionHandleInfo, SessionTurnOptions } from "./handle.ts";
 export { SessionEventBus } from "./events.ts";
 export type { LiveSessionEvent, SessionEventFilter, SessionEventListener, SessionEventStreamOptions } from "./events.ts";
 export {
