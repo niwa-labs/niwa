@@ -104,7 +104,7 @@ test("inspect shows the declared phases with their states and steps, and links p
   }
 }, 30_000);
 
-test("inspect uses run ownership and reports a skipped step without a session", async () => {
+test("inspect allows explicitly granted diagnostic sessions while denying ungranted sessions and keeping mutations owner-only", async () => {
   const home = await tempHome();
   const host = createNiwa({ home: home.path });
   const fail = action("inspect.fail", {
@@ -119,12 +119,21 @@ test("inspect uses run ownership and reports a skipped step without a session", 
   const clients: Array<Awaited<ReturnType<typeof connect>>> = [];
   try {
     await host.serve();
-    for (const name of ["starter", "other"]) {
-      const token = host.issueToken(principalOf("session", name), { grant: grant(["workflow.inspect", "workflow.start", "inspect.fail"]) });
-      clients.push(await connect({ home: home.path, id: `session:${name}`, token }));
-    }
-    const [starter, other] = clients;
-    if (starter === undefined || other === undefined) throw new Error("clients did not connect");
+    const starterToken = host.issueToken(principalOf("session", "starter"), {
+      grant: grant(["workflow.inspect", "workflow.start", "inspect.fail"]),
+    });
+    const triageToken = host.issueToken(principalOf("session", "triage"), {
+      grant: grant(["workflow.inspect", "workflow.resume"]),
+    });
+    const ungrantedToken = host.issueToken(principalOf("session", "ungranted"), {
+      grant: grant(["workflow.start", "inspect.fail"]),
+    });
+    const starter = await connect({ home: home.path, id: "session:starter", token: starterToken });
+    const triage = await connect({ home: home.path, id: "session:triage", token: triageToken });
+    const ungranted = await connect({ home: home.path, id: "session:ungranted", token: ungrantedToken });
+    const defaultClient = await connect({ home: home.path, id: "session:default" });
+    clients.push(starter, triage, ungranted, defaultClient);
+
     const file = join(home.path, "pause.js");
     await writeFile(file, `export default workflow({ uses: ["inspect.fail"], phases: [{ title: "check" }] }, async () => {
       phase("check");
@@ -132,7 +141,28 @@ test("inspect uses run ownership and reports a skipped step without a session", 
     });`);
     const { run } = await starter.call(workflowStart, { file });
     await host.call(workflowWait, { run, timeoutMs: 15_000 });
-    await expect(other.call(workflowInspect, { run })).rejects.toThrow("whoever made it");
+
+    // Owner-started run too (the primary Tier-2 triage scenario).
+    const { run: ownerRun } = await host.call(workflowStart, { file });
+    await host.call(workflowWait, { run: ownerRun, timeoutMs: 15_000 });
+
+    // Ungranted sessions and default clients are denied workflow.inspect by AccessControl.
+    await expect(ungranted.call(workflowInspect, { run })).rejects.toThrow();
+    await expect(ungranted.call(workflowInspect, { run: ownerRun })).rejects.toThrow();
+    await expect(defaultClient.call(workflowInspect, { run: ownerRun })).rejects.toThrow();
+
+    // Explicitly granted read-only diagnostic session can inspect both owner-started and session-started runs.
+    const triageOnOwner = await triage.call(workflowInspect, { run: ownerRun });
+    expect(triageOnOwner.status.state).toBe("paused");
+    expect(triageOnOwner.run).toBe(ownerRun);
+    const triageOnStarter = await triage.call(workflowInspect, { run });
+    expect(triageOnStarter.status.state).toBe("paused");
+    expect(triageOnStarter.run).toBe(run);
+
+    // Mutating run controls remain restricted to the owner or starter even when granted in the token.
+    await expect(triage.call(workflowResume, { run, choice: "skip" })).rejects.toThrow("whoever made it");
+    await expect(triage.call(workflowResume, { run: ownerRun, choice: "skip" })).rejects.toThrow("whoever made it");
+
     const paused = await starter.call(workflowInspect, { run });
     expect(paused.status.state).toBe("paused");
     expect(paused.phases[0]).toMatchObject({ title: "check", state: "current" });

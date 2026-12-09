@@ -1084,9 +1084,12 @@ export function workflow(opts: WorkflowOptions = {}) {
           effect: "read",
           world: "niwa",
           run: (input, ctx) => {
-            const run = runOf(input.run, ctx.caller);
             const reader = journal();
-            mayAct(ctx.caller, ownerOfRun(reader, run), `inspect the run "${run}"`);
+            // Read-only inspection is gated by AccessControl (`call:workflow.inspect`), which is not
+            // in default grants; explicitly granted diagnostic sessions (e.g. triage) may inspect any run.
+            const run =
+              runIndex.resolve(input.run, (id) => isOwnerOrStarter(ctx.caller, ownerOfRun(reader, id))) ??
+              runIndex.require(input.run);
             const inspection = inspectRun(reader, run, api.artifacts);
             if (inspection === undefined) throw new RunRefusal("unknown-run", `unknown run "${run}"`);
             return inspection;

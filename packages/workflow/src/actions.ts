@@ -287,7 +287,7 @@ export const workflowWait = actionRef("workflow.wait", {
 });
 
 export const workflowInspect = actionRef("workflow.inspect", {
-  description: "Read a run's current state and the phases and script steps recorded in the journal. For whoever started the run, and the owner.",
+  description: "Read a run's current state and the phases and script steps recorded in the journal.",
   input: RunInput,
   output: WorkflowInspection,
 });
