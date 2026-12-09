@@ -581,26 +581,26 @@ test("life: a turn open before the restart is unknown, a newer record proves run
   expect(lifeOf([started, turn, stored(SessionEnded.name, { session: ref }, AFTER)], BOOT)).toBe("ended");
 });
 
-test("the catalog is built in one pass and keeps what is known when a fact is absent", () => {
+test("the catalog remembers entries and keeps what is known when a fact is absent", () => {
   const ref = sessionRef(sessionId(harnessId("a"), "s"));
-  const catalog = SessionCatalog.fromRecords(
-    [
-      stored(SessionStarted.name, { session: ref, id: "s-5e5e5e" }, BEFORE),
-      stored(SessionModel.name, { session: ref, model: "m-first" }, BEFORE),
-      stored(SessionModel.name, { session: ref, model: "m" }, AFTER),
-      stored(SessionActivity.name, { session: ref }, AFTER),
-    ],
-    BOOT,
-  );
+  const catalog = new SessionCatalog();
+  catalog.remember({
+    ref,
+    id: "s-5e5e5e" as never,
+    model: "m",
+    startedAt: BEFORE,
+    lastActivityAt: AFTER,
+    state: "idle",
+  });
   catalog.remember({ ref, cwd: "/w", state: "unknown" });
-  // The model is the one the harness named last; a start record carries none.
   expect(catalog.get(ref)).toMatchObject({ model: "m", cwd: "/w", startedAt: BEFORE, lastActivityAt: AFTER, state: "idle" });
 });
 
-test("a session whose harness has not named its model has none", () => {
+test("a session whose harness has not named its model has none", async () => {
   const ref = sessionRef(sessionId(harnessId("a"), "s"));
-  const catalog = SessionCatalog.fromRecords([stored(SessionStarted.name, { session: ref, id: "s-5e5e5e", model: "asked" }, BEFORE)], BOOT);
-  expect(catalog.get(ref)?.model).toBeUndefined();
+  const actions = install({}, reader([stored(SessionStarted.name, { session: ref, id: "s-5e5e5e", model: "asked" }, BEFORE)]));
+  const listed = await actions["session.list"]!({});
+  expect(listed.sessions[0]?.model).toBeUndefined();
 });
 
 test("belong: the catalog lists the belonging with its source, and saying it twice writes nothing new", async () => {

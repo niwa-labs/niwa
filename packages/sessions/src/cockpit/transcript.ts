@@ -1,13 +1,14 @@
 /** A transcript as the page draws it: turns, tool calls with their results, and the notes between. */
 
-import type { TranscriptRecord } from "./actions.ts";
+import type { SessionRecord } from "../contracts.ts";
+export type TranscriptRecord = SessionRecord;
 
 export type TranscriptItem =
   | { kind: "turn"; key: string; role: "user" | "assistant"; text: string; model?: string | undefined }
   | { kind: "tool"; key: string; name: string; category?: string | undefined; target?: string | undefined; paths?: string[] | undefined; input: unknown; output: unknown; state: "running" | "done" | "failed" }
   | { kind: "note"; key: string; label: string; text: string; collapsible?: boolean };
 
-function userText(record: Extract<TranscriptRecord, { kind: "user" }>): string {
+function userText(record: Extract<SessionRecord, { kind: "user" }>): string {
   let text = "";
   let cursor = 0;
   for (const { from, to } of [...(record.inserted ?? [])].sort((a, b) => a.from - b.from)) {
@@ -40,7 +41,7 @@ function assistantText(text: string): string {
  * The items of a transcript, in order. A tool result joins the call it answers by the call's id, wherever it lies after it; a
  * call with no result yet is running; a result whose call is not in the page (it lies before the window) stands alone.
  */
-export function itemsOf(records: readonly TranscriptRecord[]): TranscriptItem[] {
+export function itemsOf(records: readonly SessionRecord[]): TranscriptItem[] {
   const items: TranscriptItem[] = [];
   const open = new Map<string, Extract<TranscriptItem, { kind: "tool" }>>();
   records.forEach((record, index) => {

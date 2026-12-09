@@ -19,7 +19,7 @@ import {
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { HomeTileProps } from "@niwa-labs/cockpit-sdk";
-import { listAction, readAction, sessionStateAction, type SessionEntry, type SessionUsageTotals, type TranscriptRecord } from "./actions.ts";
+import { sessionGet, sessionList, sessionRead, type SessionEntry, type SessionRecord, type UsageTotals } from "../contracts.ts";
 import { SessionSandboxBadge } from "@niwa-labs/cockpit-sdk";
 import { itemsOf, type TranscriptItem } from "./transcript.ts";
 
@@ -35,7 +35,7 @@ function formatCostUsd(costUsd: number): string {
   return `$${costUsd.toFixed(2)}`;
 }
 
-function formatSessionUsage(usage: SessionUsageTotals): { label: string; title: string } {
+function formatSessionUsage(usage: UsageTotals): { label: string; title: string } {
   const parts = [`${formatTokens(usage.total)} tok`];
   if (usage.costUsd > 0) parts.push(formatCostUsd(usage.costUsd));
   const detail = [`вход ${formatTokens(usage.input)}`, `выход ${formatTokens(usage.output)}`];
@@ -105,7 +105,7 @@ function SessionRow({ entry }: { entry: SessionEntry }) {
 }
 
 export function SessionsTile({ project, reportProjects }: HomeTileProps) {
-  const sessions = useCall(listAction, { managedOnly: true, limit: 500 }, { refreshOn: { types: ["session.*"] } });
+  const sessions = useCall(sessionList, { managedOnly: true, limit: 500 }, { refreshOn: { types: ["session.*"] } });
   const dirs = useMemo(() => [...new Set(sessions.data?.sessions.flatMap(s => s.cwd ? [s.cwd] : []))], [sessions.data]);
   useEffect(() => reportProjects?.(dirs), [dirs, reportProjects]);
   const independent = sessions.data?.sessions.filter(s => !s.run && (!project || s.cwd === project));
@@ -135,7 +135,7 @@ export function SessionsPage() {
 function SessionResults({ managedOnly }: { managedOnly: boolean }) {
   const [cursors, setCursors] = useState<string[]>([]);
   const cursor = cursors.at(-1);
-  const sessions = useCall(listAction, { managedOnly, limit: 100, ...(cursor && { cursor }) }, { refreshOn: { types: ["session.*"] } });
+  const sessions = useCall(sessionList, { managedOnly, limit: 100, ...(cursor && { cursor }) }, { refreshOn: { types: ["session.*"] } });
   const nextCursor = sessions.data?.nextCursor;
   return (
     <div className="flex min-w-0 flex-col gap-3">
@@ -265,14 +265,14 @@ export function SessionPage({ params }: PageProps<"/sessions/$sessionId">) {
 }
 
 function SessionTranscript({ id }: { id: string }) {
-  const read = useCall(readAction, { session: id, window: { limit: 200 } }, { refreshOn: { types: ["session.*"] } });
-  const session = useCall(sessionStateAction, { id }, {
+  const read = useCall(sessionRead, { session: id, window: { limit: 200 } }, { refreshOn: { types: ["session.*"] } });
+  const session = useCall(sessionGet, { id }, {
     enabled: /^s-[0-9a-z-]+$/i.test(id),
     refreshOn: { types: ["session.turn-started", "session.turn-ended", "session.ended", "session.mcp-status"] },
   });
-  const earlier = useAction(readAction);
+  const earlier = useAction(sessionRead);
   const loading = useRef(false);
-  const [history, setHistory] = useState<{ records: TranscriptRecord[]; hasEarlier: boolean }>();
+  const [history, setHistory] = useState<{ records: SessionRecord[]; hasEarlier: boolean }>();
   const tail = read.data;
   const [lastTail, setLastTail] = useState(tail);
   if (tail !== lastTail) {
@@ -344,7 +344,7 @@ function SessionTranscript({ id }: { id: string }) {
           </div>
         );
       })()}
-      {read.data?.coverage?.reason && <p role="alert">{read.data.coverage.reason}</p>}
+      {read.data?.coverage && "reason" in read.data.coverage && read.data.coverage.reason && <p role="alert">{read.data.coverage.reason}</p>}
       {read.isPending ? (
         <p className="p-4 text-sm text-muted-foreground">Loading the transcript…</p>
       ) : read.isError ? (

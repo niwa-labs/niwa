@@ -2,13 +2,17 @@
 
 import { expect, test } from "bun:test";
 
-import { TranscriptRecord } from "../src/cockpit/actions.ts";
+import { SessionRecordSchema, type SessionRecord } from "../src/contracts.ts";
 import { itemsOf } from "../src/cockpit/transcript.ts";
+
+function rec(record: Record<string, unknown>): SessionRecord {
+  return SessionRecordSchema.parse({ locator: "loc", incomplete: false, ...record });
+}
 
 test("turns keep their order and say who spoke", () => {
   const items = itemsOf([
-    { kind: "user", text: "hi", locator: "1" },
-    { kind: "assistant", text: "hello", model: "m", locator: "2" },
+    rec({ kind: "user", text: "hi", locator: "1" }),
+    rec({ kind: "assistant", text: "hello", model: "m", locator: "2" }),
   ]);
   expect(items).toMatchObject([
     { kind: "turn", role: "user", text: "hi", key: "1" },
@@ -19,16 +23,16 @@ test("turns keep their order and say who spoke", () => {
 test("chat draws a structured text answer with its Markdown and line breaks", () => {
   const answer = "Короткий итог.\n\n- Проверки прошли\n- Отчёт готов";
   const raw = JSON.stringify({ answer });
-  const reply = { kind: "assistant", text: raw, model: "GLM-5.4" } as const;
+  const reply = rec({ kind: "assistant", text: raw, model: "GLM-5.4" });
   expect(itemsOf([reply])).toMatchObject([
     { kind: "turn", role: "assistant", text: answer, model: "GLM-5.4" },
   ]);
-  expect(reply.text).toBe(raw);
+  expect(reply.kind === "assistant" ? reply.text : undefined).toBe(raw);
 
   for (const text of [JSON.stringify({ answer, status: "ok" }), '{"answer":["one"]}', '{"answer":""}', '{"answer":', "```json\n" + raw + "\n```"]) {
-    expect(itemsOf([{ kind: "assistant", text }])).toMatchObject([{ kind: "turn", text }]);
+    expect(itemsOf([rec({ kind: "assistant", text })])).toMatchObject([{ kind: "turn", text }]);
   }
-  expect(itemsOf([{ kind: "user", text: raw }])).toMatchObject([{ kind: "turn", text: raw }]);
+  expect(itemsOf([rec({ kind: "user", text: raw })])).toMatchObject([{ kind: "turn", text: raw }]);
 });
 
 test("chat hides marked metadata and injected text, while preserving the messages and tool output", () => {
@@ -38,13 +42,13 @@ test("chat hides marked metadata and injected text, while preserving the message
     { kind: "user", text: "before startup after", inserted: [{ from: 7, to: 15, origin: "harness" }] },
     { kind: "user", text: "context", inserted: [{ from: 0, to: 7, origin: "harness" }], images: [{ at: 7, mime: "image/png" }] },
     { kind: "user", text: "# AGENTS.md instructions copied for review" },
-    { kind: "tool-call", callId: "c", name: "exec", input: { cmd: "bun test" } },
+    { kind: "tool-call", callId: "c", name: "exec", category: "shell", input: { cmd: "bun test" } },
     { kind: "tool-result", callId: "c", output: "ok" },
     { kind: "assistant", text: "Done" },
     { kind: "unknown" },
-  ].map((record) => TranscriptRecord.parse(record));
+  ].map((entry) => rec(entry));
   expect(itemsOf(records)).toMatchObject([
-    { kind: "turn", role: "user", text: "before after", key: "#2" },
+    { kind: "turn", role: "user", text: "before after", key: "loc" },
     { kind: "turn", role: "user", text: "[image]" },
     { kind: "turn", role: "user", text: "# AGENTS.md instructions copied for review" },
     { kind: "tool", name: "exec", input: { cmd: "bun test" }, output: "ok" },
@@ -54,11 +58,11 @@ test("chat hides marked metadata and injected text, while preserving the message
 });
 
 test("a tool result joins its call by id, wherever it lies after it", () => {
-  const records: TranscriptRecord[] = [
-    { kind: "tool-call", callId: "c1", name: "read", input: { path: "a" } },
-    { kind: "tool-call", callId: "c2", name: "write", input: {} },
-    { kind: "tool-result", callId: "c2", ok: false, output: "denied" },
-    { kind: "tool-result", callId: "c1", output: "text" },
+  const records: SessionRecord[] = [
+    rec({ kind: "tool-call", callId: "c1", name: "read", category: "read", input: { path: "a" } }),
+    rec({ kind: "tool-call", callId: "c2", name: "write", category: "edit", input: {} }),
+    rec({ kind: "tool-result", callId: "c2", ok: false, output: "denied" }),
+    rec({ kind: "tool-result", callId: "c1", output: "text" }),
   ];
   expect(itemsOf(records)).toMatchObject([
     { kind: "tool", name: "read", input: { path: "a" }, output: "text", state: "done" },
@@ -68,8 +72,8 @@ test("a tool result joins its call by id, wherever it lies after it", () => {
 
 test("a call with no result is running, and a result whose call lies before the window stands alone", () => {
   const items = itemsOf([
-    { kind: "tool-result", callId: "early", name: "grep", output: "x" },
-    { kind: "tool-call", callId: "late", name: "bash" },
+    rec({ kind: "tool-result", callId: "early", name: "grep", output: "x" }),
+    rec({ kind: "tool-call", callId: "late", name: "bash", category: "shell" }),
   ]);
   expect(items).toMatchObject([
     { kind: "tool", name: "grep", state: "done", input: undefined },
@@ -79,10 +83,10 @@ test("a call with no result is running, and a result whose call lies before the 
 
 test("notes name the nested session and keep a sealed thought sealed", () => {
   const items = itemsOf([
-    { kind: "thinking", text: "secret", redacted: true },
-    { kind: "compaction", summary: "so far" },
-    { kind: "nested", child: { harness: "claude", native: "abc" } },
-    { kind: "unknown" },
+    rec({ kind: "thinking", text: "secret", redacted: true }),
+    rec({ kind: "compaction", summary: "so far" }),
+    rec({ kind: "nested", child: { harness: "claude", native: "abc" } }),
+    rec({ kind: "unknown" }),
   ]);
   expect(items.map((item) => (item.kind === "note" ? [item.label, item.text] : item.kind))).toEqual([
     ["Thinking", "Kept sealed by the harness."],
@@ -93,13 +97,17 @@ test("notes name the nested session and keep a sealed thought sealed", () => {
 });
 
 test("a record without a locator is keyed by its place", () => {
-  expect(itemsOf([{ kind: "user", text: "a" }, { kind: "user", text: "b" }]).map((item) => item.key)).toEqual(["#0", "#1"]);
+  const withoutLocator = [
+    { kind: "user", text: "a", incomplete: false },
+    { kind: "user", text: "b", incomplete: false },
+  ] as unknown as SessionRecord[];
+  expect(itemsOf(withoutLocator).map((item) => item.key)).toEqual(["#0", "#1"]);
 });
 
 test("a checklist is drawn as how far it is, and a permission as its tool and outcome", () => {
   const items = itemsOf([
-    { kind: "checklist", items: [{ text: "a", state: "done" }, { text: "b", state: "active" }] },
-    { kind: "permission", tool: "Bash", outcome: "denied" },
+    rec({ kind: "checklist", items: [{ text: "a", state: "done" }, { text: "b", state: "active" }] }),
+    rec({ kind: "permission", tool: "Bash", outcome: "denied" }),
   ]);
   expect(items.map((item) => (item.kind === "note" ? [item.label, item.text] : item.kind))).toEqual([
     ["Checklist", "1 of 2 done"],

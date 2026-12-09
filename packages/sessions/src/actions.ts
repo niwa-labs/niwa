@@ -9,10 +9,8 @@
 import { z } from "zod";
 import { TurnEffectsSchema } from "./retry.ts";
 
-import { JsonSchemaValue, actionRef, getRef, Address } from "@niwa-labs/core";
+import { JsonSchemaValue, actionRef } from "@niwa-labs/core";
 import {
-  AssistantRecordSchema,
-  CompactionRecordSchema,
   ContextChannelsSchema,
   ContextModeSchema,
   DelegationGetResultSchema,
@@ -21,10 +19,7 @@ import {
   DelegationTranscriptResultSchema,
   DeliveryReceiptSchema,
   HarnessModelSchema,
-  McpServerStatusSchema,
   PromptAttachmentSchema,
-  UsageTotalsSchema,
-  NestedRecordSchema,
   HarnessIdSchema,
   HarnessKindSchema,
   HarnessSidesSchema,
@@ -32,174 +27,64 @@ import {
   OptionsBlockNameSchema,
   withBlocks,
   SessionModeSchema,
-  ThinkingRecordSchema,
   ToolsModeSchema,
-  ToolCallRecordSchema,
-  ToolResultRecordSchema,
-  UnknownRecordSchema,
-  UserRecordSchema,
 } from "@niwa-labs/harness";
-import { BoxAccessSchema, SessionBoxDefaultSchema, SessionBoxSchema } from "@niwa-labs/sandbox";
-import { CoverageSchema, ReadAnswerSchema, SearchMatchSchema, SearchQuerySchema, readInput } from "@niwa-labs/history/records";
+import { SessionBoxDefaultSchema, SessionBoxSchema } from "@niwa-labs/sandbox";
 
-import { NiwaSessionIdSchema } from "./identity.ts";
+import {
+  BelongingSchema,
+  NiwaSessionIdSchema,
+  OpenQuestionSchema,
+  SESSION_LIST_DEFAULT,
+  SESSION_LIST_MAX,
+  SessionEntrySchema,
+  SessionRefInput,
+  SessionTurnHandle,
+  TURN_WAIT_MANY_MAX,
+  TurnSettledResult,
+  TurnTimeout,
+  TurnWaitResult,
+  UnreadableSchema,
+  sessionBelong,
+  sessionEnd,
+  sessionGet,
+  sessionHandoff,
+  sessionInterrupt,
+  sessionList,
+  sessionOpenQuestions,
+  sessionRead,
+  sessionRunning,
+  sessionSearch,
+  sessionTurnWait,
+  sessionTurnWaitMany,
+} from "./contracts.ts";
 import { PromptInputSchema } from "./prompt.ts";
-import { BelongingSource, TurnSettledResult } from "./records.ts";
 import { VisibleActionsInputSchema } from "./visible.ts";
 
-/**
- * The session an action is given: the id niwa gave it (`s-3fa9c2`) or any text that names one, such
- * as the start or the end of the id. A session niwa did not start has no such id: it is named by its
- * pair, `<harness> <native>` or `{ harness, native }`.
- */
-export const SessionRefInput = z.union([
-  z.string().min(1),
-  z.object({ harness: z.string().min(1), native: z.string().min(1) }),
-]);
-
-/** One session, as the actions report it. */
-export const SessionEntrySchema = z.object({
-  /** The id niwa gave the session; absent for a session niwa did not start. */
-  id: NiwaSessionIdSchema.optional(),
-  /** The pointer: which harness, and which session of it, `<harness> <native>`. */
-  ref: z.string().min(1),
-  /**
-   * A readable title: the harness's own name or summary of the session, else its first message
-   * from a person, trimmed to about 60 characters. Absent when neither is known.
-   */
-  title: z.string().optional(),
-  run: z.string().optional(),
-  cwd: z.string().optional(),
-  model: z.string().optional(),
-  /** The reasoning effort chosen for this session, when set. */
-  effort: z.string().optional(),
-  /** Ambient workspace/user context isolation mode persisted for this session. */
-  context: ContextModeSchema.optional(),
-  startedAt: z.number().int().nonnegative().optional(),
-  lastActivityAt: z.number().int().nonnegative().optional(),
-  /** Aggregated token, cache and USD spend totals across turns of this session that reported usage. */
-  usage: UsageTotalsSchema.optional(),
-  /** Latest known connection status of MCP servers reported inside this session. */
-  mcpServers: z.array(McpServerStatusSchema).optional(),
-  /** What niwa knows about its state right now. */
-  state: z.enum(["running", "idle", "ended", "unknown"]),
-});
-
-/** Whom a session serves: a record of its own, apart from the session. */
-export const BelongingSchema = z.object({
-  session: z.string().min(1),
-  to: Address,
-  source: BelongingSource,
-});
-
-/** A harness whose sessions could not be listed: its absence from the list proves nothing. */
-export const UnreadableSchema = z.object({ harness: z.string().min(1), reason: z.string() });
-
-/** How many sessions a page of `session.list` holds when no limit is said. */
-export const SESSION_LIST_DEFAULT = 100;
-/** The most sessions one page may hold: a page must stay far below the wire line limit. */
-export const SESSION_LIST_MAX = 500;
-
-export const sessionList = actionRef("session.list", {
-  description: "Lists the sessions niwa knows about, most recently active first and a page at a time (`nextCursor` gives the next page), each with a readable title when one is known, and whom each serves.",
-  input: z.object({
-    /** Only sessions of this harness. */
-    harness: z.string().min(1).optional(),
-    /** Only sessions in this working directory. */
-    cwd: z.string().min(1).optional(),
-    managedOnly: z.boolean().describe("List only sessions that niwa started, using its own catalog.").optional(),
-    limit: z.number().int().positive().max(SESSION_LIST_MAX).describe(`How many sessions one page holds; ${SESSION_LIST_DEFAULT} when not said.`).optional(),
-    cursor: z.string().min(1).describe("The `nextCursor` of the previous page: the page that follows it. Keep the other fields the same.").optional(),
-  }),
-  output: z.object({
-    /** One page of the sessions, the most recently active first. */
-    sessions: z.array(SessionEntrySchema),
-    /** How many sessions match in all, across every page. */
-    total: z.number().int().nonnegative(),
-    /** Pass as `cursor` to get the next page; absent on the last page. */
-    nextCursor: z.string().min(1).optional(),
-    /** Says that the page is not the whole list, and how to get the rest; absent on the last page. */
-    hint: z.string().optional(),
-    /** The attachments of the listed sessions, each with its source. */
-    belongings: z.array(BelongingSchema),
-    unreadable: z.array(UnreadableSchema),
-  }),
-});
-
-export const sessionGet = getRef("session.get", {
-  kind: "session",
-  noun: "session niwa started",
-  detail: "It says the harness and the harness's own id of the session, its state, and whom it serves.",
-  entity: SessionEntrySchema.extend({
-    id: NiwaSessionIdSchema,
-    /** Whom the session serves, each with its source. */
-    belongings: z.array(BelongingSchema),
-  }),
-});
-
-export const sessionBelong = actionRef("session.belong", {
-  description: "Says whom a session serves: the address it belongs to, with the source of the choice. The same session and the same address are one belonging, however many times it is said.",
-  input: z.object({
-    /** The session that serves this address. */
-    session: SessionRefInput,
-    /** Whom the session serves. */
-    to: Address,
-    /** Where the attachment came from. */
-    source: z.literal("explicit"),
-  }),
-  output: z.object({
-    session: z.string().min(1),
-    to: Address,
-    source: z.literal("explicit"),
-    /** True when the belonging was already written and nothing new was said. */
-    known: z.boolean(),
-  }),
-});
-
-export const sessionRead = actionRef("session.read", {
-  description: "Reads the transcript of a session through the harness's reading side. The transcript is never written into niwa's journal.",
-  /** The session to read, and what to read of it: see `history.read`, which takes the same. */
-  input: readInput(SessionRefInput),
-  output: ReadAnswerSchema,
-});
-
-export const sessionSearch = actionRef("session.search", {
-  description: "Searches the transcript of a session through the harness's reading side: the records that hold every word of the query, case aside, each with its index and a short snippet. The index is the one session records are counted by from the start, as agent.fetch-from-old fetches them.",
-  input: SearchQuerySchema.extend({
-    /** The session to search. */
-    session: SessionRefInput,
-  }),
-  output: z.object({
-    /** The records that matched, in the harness's order. */
-    matches: z.array(SearchMatchSchema),
-    /** True when there are more matches after these. */
-    more: z.boolean(),
-    /** How much of the session was actually read: a failed read is not "no matches". */
-    coverage: CoverageSchema,
-  }),
-});
-
-export const sessionRunning = actionRef("session.running", {
-  description:
-    "What is running now, one line each: the sessions niwa runs, the latest first. A session whose state cannot be known is reported as unknown, never as idle. With all, the sessions found on the machine that niwa does not run are listed too.",
-  input: z.object({
-    /** Only sessions of this harness. */
-    harness: z.string().min(1).optional(),
-    /** At most this many lines of each list. Default: 20. */
-    limit: z.number().int().positive().optional(),
-    /** Add the sessions found on the machine that niwa does not run: their state cannot be known. */
-    all: z.boolean().optional(),
-  }),
-  output: z.object({
-    /** `<session>  <last activity>  <model>  <title>`. */
-    running: z.array(z.string()),
-    /** The sessions whose state cannot be known right now, in the same form. */
-    unknown: z.array(z.string()),
-    /** How many sessions were left out of the two lists by the limit. */
-    omitted: z.number().int().nonnegative(),
-    unreadable: z.array(UnreadableSchema),
-  }),
-});
+export {
+  BelongingSchema,
+  OpenQuestionSchema,
+  SESSION_LIST_DEFAULT,
+  SESSION_LIST_MAX,
+  SessionEntrySchema,
+  SessionRefInput,
+  SessionTurnHandle,
+  TURN_WAIT_MANY_MAX,
+  TurnSettledResult,
+  UnreadableSchema,
+  sessionBelong,
+  sessionEnd,
+  sessionGet,
+  sessionHandoff,
+  sessionInterrupt,
+  sessionList,
+  sessionOpenQuestions,
+  sessionRead,
+  sessionRunning,
+  sessionSearch,
+  sessionTurnWait,
+  sessionTurnWaitMany,
+};
 
 /**
  * A harness instance as the sessions module binds it: its name (the id its author gave), its kind, the model it is
@@ -259,14 +144,6 @@ export const harnessModels = actionRef("harness.models", {
 });
 
 const TurnOperation = z.string().min(1);
-const TurnNumber = z.number().int().positive();
-const TurnTimeout = z.number().int().nonnegative().max(2_147_483_647).optional();
-
-export const SessionTurnHandle = z.object({
-  session: z.string().min(1),
-  operation: TurnOperation,
-  turn: TurnNumber.optional(),
-});
 
 /** The fields of `session.start`: every other key of its input is an options block. */
 const SessionStartFields = z.object({
@@ -440,13 +317,6 @@ export const sessionTurnSend = actionRef("session.turn-send", {
   output: z.object({ receipt: DeliveryReceiptSchema, handle: SessionTurnHandle }),
 });
 
-export { TurnSettledResult };
-
-const TurnWaitResult = z.discriminatedUnion("status", [
-  ...TurnSettledResult.options,
-  z.object({ status: z.literal("timed-out") }),
-]);
-
 export const sessionTurn = actionRef("session.turn", {
   description:
     "Unified turn action: deliver a prompt (plain text or structured sections) with optional `into`, `schema`, and `attachments`. Waits for settlement by default (`wait: true`), or returns immediately with `{ receipt, handle }` when `wait: false`.",
@@ -469,70 +339,10 @@ export const sessionTurn = actionRef("session.turn", {
   }),
 });
 
-export const sessionTurnWait = actionRef("session.turn-wait", {
-  description: "Wait for the exact turn named by a tracked session.send handle. A timeout leaves the turn running. Outside a workflow the default timeout is 30 seconds.",
-  input: SessionTurnHandle.extend({ session: SessionRefInput, timeoutMs: TurnTimeout }),
-  output: TurnWaitResult,
-});
-
-/** The most handles one group wait may hold: a wait is one answer, not a catalogue of the host. */
-export const TURN_WAIT_MANY_MAX = 64;
-
-export const sessionTurnWaitMany = actionRef("session.turn-wait-many", {
-  description:
-    "Wait for a group of tracked turns at once: until the first of them settles on any outcome (a failure settles it too), or until every one has. The answer names the entries that settled and the handles still pending, each by its index among the handles given and in their order, and whether the deadline ran out; one handle listed twice is answered twice, once per place. Nothing is sent, consumed or cancelled: a handle named pending, and one named done, can be waited for again. Every handle and the caller's right to it is checked before anything is reported, so one unknown handle refuses the whole call. A timeout is not an error: the turns keep running. Outside a workflow the default timeout is 30 seconds.",
-  input: z.object({
-    handles: z.array(SessionTurnHandle).min(1).max(TURN_WAIT_MANY_MAX),
-    /** `first`: wake when any handle settles. `all`: wake when every handle has. */
-    until: z.enum(["first", "all"]),
-    timeoutMs: TurnTimeout,
-  }),
-  output: z.object({
-    /** The handles that settled, in the order their handles were given, each with how its turn ended. */
-    done: z.array(z.object({
-      /** The index of the handle among the handles given. */
-      index: z.number().int().nonnegative(),
-      handle: SessionTurnHandle,
-      result: TurnSettledResult,
-    })),
-    /** The handles still pending, in the order they were given. */
-    pending: z.array(z.object({
-      index: z.number().int().nonnegative(),
-      handle: SessionTurnHandle,
-    })),
-    /** True when the deadline ran out before the wait was satisfied. */
-    timedOut: z.boolean(),
-  }),
-});
-
 export const sessionAskAndWait = actionRef("session.ask-and-wait", {
   description: "Send a tracked message and wait for its exact turn. Keep the returned handle to wait again after a timeout.",
   input: TurnSendInput.extend({ timeoutMs: TurnTimeout }),
   output: z.object({ handle: SessionTurnHandle, result: TurnWaitResult }),
-});
-
-export const sessionInterrupt = actionRef("session.interrupt", {
-  description: "Interrupts the running turn of a session. It happens only on an explicit request, and only where the harness declares it can.",
-  input: z.object({ session: SessionRefInput, workflowCleanup: z.boolean().optional() }),
-  output: z.object({ interrupted: z.boolean() }),
-});
-
-export const sessionEnd = actionRef("session.end", {
-  description:
-    "Ends a session: a turn it runs is interrupted where the harness can, its process is let go where the harness holds one, and its end is written with the reason. A session that already ended is left as it is.",
-  input: z.object({ session: SessionRefInput, reason: z.string().min(1), mark: z.string().optional(), workflowCleanup: z.boolean().optional() }),
-  output: z.object({ ended: z.boolean() }),
-});
-
-export const sessionHandoff = actionRef("session.handoff", {
-  description:
-    "Transfers ownership of a workflow session from one run to another, detaching any live process and closing the previous run's session grant so the receiving run can reattach under its own grant.",
-  input: z.object({
-    session: SessionRefInput,
-    fromRun: z.string().min(1),
-    toRun: z.string().min(1),
-  }),
-  output: z.object({ transferred: z.boolean() }),
 });
 
 export const sessionAsk = actionRef("session.ask", {
@@ -546,23 +356,6 @@ export const sessionAsk = actionRef("session.ask", {
     context: ContextModeSchema.optional(),
   }),
   output: z.object({ value: z.unknown() }),
-});
-
-/** One open question of a session: the active question id, and the schema its answer must pass. */
-export const OpenQuestionSchema = z.object({
-  /** The id of the active question: what `submit-answer` takes as `question`. */
-  request: z.string().min(1),
-  /** The schema of the answer, as JSON Schema. `{}` when nothing says what it must pass. */
-  schema: JsonSchemaValue,
-});
-
-export const sessionOpenQuestions = actionRef("session.open-questions", {
-  description: "Lists the open questions of the session that a niwa MCP server with this mark serves, each with the schema its answer must pass. An unknown mark has none.",
-  input: z.object({
-    /** The mark the niwa MCP server was given in NIWA_SESSION_MARK. */
-    mark: z.string().min(1),
-  }),
-  output: z.object({ questions: z.array(OpenQuestionSchema) }),
 });
 
 export const sessionDelegationGet = actionRef("session.delegation.get", {

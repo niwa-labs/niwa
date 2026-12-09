@@ -1,19 +1,43 @@
-// The copy of the session actions the cockpit module keeps reads what the host answers and sends what it takes.
+// The cockpit module shares canonical pure browser-safe action contracts without duplicating schemas.
 
 import { expect, test } from "bun:test";
+import { fileURLToPath } from "node:url";
+import { ReadAnswerSchema, readInput } from "@niwa-labs/history/records";
 import { unreadable, unsendable } from "@niwa-labs/testing";
 
-import { sessionList, sessionRead } from "../src/index.ts";
-import { listAction, readAction } from "../src/cockpit/actions.ts";
+import { sessionEnd, sessionGet, sessionList, sessionRead } from "../src/index.ts";
+import {
+  SessionRefInput,
+  sessionEnd as contractEnd,
+  sessionGet as contractGet,
+  sessionList as contractList,
+  sessionRead as contractRead,
+} from "../src/contracts.ts";
 
-test("the session list is read from what the host answers", () => {
-  expect(listAction.name).toBe(String(sessionList.name));
-  expect(unsendable(listAction.input, sessionList.input)).toEqual([]);
-  expect(unreadable(listAction.output, sessionList.output)).toEqual([]);
+test("the cockpit shares the exact canonical session action contracts", () => {
+  expect(contractList).toBe(sessionList);
+  expect(contractGet).toBe(sessionGet);
+  expect(contractRead).toBe(sessionRead);
+  expect(contractEnd).toBe(sessionEnd);
 });
 
-test("a transcript is read from what the host answers", () => {
-  expect(readAction.name).toBe(String(sessionRead.name));
-  expect(unsendable(readAction.input, sessionRead.input)).toEqual([]);
-  expect(unreadable(readAction.output, sessionRead.output)).toEqual([]);
+test("browser-safe session.read matches the history reading contract", () => {
+  expect(unsendable(contractRead.input, readInput(SessionRefInput))).toEqual([]);
+  expect(unreadable(contractRead.output, ReadAnswerSchema)).toEqual([]);
+});
+
+test("sessions cockpit bundles for browser without node: or bun: leaks", async () => {
+  const entry = fileURLToPath(new URL("../src/cockpit/index.tsx", import.meta.url));
+  const res = await Bun.build({
+    entrypoints: [entry],
+    target: "browser",
+    format: "esm",
+    external: ["react", "react-dom", "react/jsx-runtime", "@tanstack/react-query", "@niwa-labs/cockpit-sdk", "@niwa-labs/ui-kit"],
+    metafile: true,
+  });
+  expect(res.success).toBe(true);
+  const text = await res.outputs[0]!.text();
+  const metaImports = Object.values(res.metafile!.outputs).flatMap((o) => o.imports.map((i) => i.path));
+  expect(metaImports.filter((p) => /^(node|bun):/.test(p))).toEqual([]);
+  expect([...text.matchAll(/import\s*[^;]*from\s*["'](node|bun):[^"']+["']|require\(["'](node|bun):[^"']+["']\)/g)]).toEqual([]);
 });
