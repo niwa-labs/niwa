@@ -1,8 +1,8 @@
 /**
  * Indexed Drizzle tables owned by `@niwa-labs/sessions` in the shared SQLite database.
  *
- * Replaces O(N) `since(seq(0))` journal folds (`SessionCatalog.fromRecords`, `sessionOfMark`,
- * `caps.ts` running-turn scans, `sessionIdsOf`) with O(1) / indexed SQLite queries written
+ * Replaces O(N) `since(seq(0))` journal folds (`sessionOfMark`, `caps.ts`
+ * running-turn scans, `sessionIdsOf`) with O(1) / indexed SQLite queries written
  * atomically inside `ctx.db.transaction` / `api.db.transaction` alongside `tx.emit(...)`.
  */
 
