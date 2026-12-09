@@ -1105,7 +1105,17 @@ class Niwa implements Host {
       // A plugin starts sessions and runs; the owner and the plugins are the host's to make.
       issueToken: (kind, id, opts) => {
         if (kind !== "session" && kind !== "run") throw new TypeError(`a plugin makes no token for "${String(kind)}"`);
-        return this.issue(principalOf(kind, id), opts);
+        const principal = principalOf(kind, id);
+        if (opts.grant === undefined) {
+          const subject = this.callerOfPrincipal(principal);
+          const standing = this.access.standing(subject);
+          if (standing.kind === "closed") throw new DeniedError(`the subject's grant was closed: ${standing.reason}`);
+          if (standing.kind === "off") throw new DeniedError("all access is switched off");
+          if (standing.kind !== "limited" || this.access.grantIdOf(subject) === undefined) {
+            throw new DeniedError(`cannot reuse grant for ${kind}:${id}: no active grant exists`);
+          }
+        }
+        return this.issue(principal, opts);
       },
       narrow: (caller, requested) => this.access.narrowFor(caller, requested),
       rights: (caller) => this.access.rightsOf(caller),

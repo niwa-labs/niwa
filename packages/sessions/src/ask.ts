@@ -30,6 +30,9 @@ export const SUBMIT_ANSWER_ACTION = "submit-answer";
 /** Maximum settled question ids retained to distinguish stale/already-settled answers from unknown ones. */
 const MAX_SETTLED = 512;
 
+/** Maximum unclaimed turn-started entries buffered per session for out-of-order unnumbered receipts. */
+const MAX_UNCLAIMED_STARTS = 64;
+
 /** What was asked of a session, as the session reads it: a prompt is its sections' text. */
 function promptText(prompt: unknown): string {
   const parsed = PromptSchema.safeParse(prompt);
@@ -73,7 +76,7 @@ interface PendingSlot {
   readonly schema: z.ZodType<unknown>;
   readonly jsonSchema: JsonSchemaValue;
   readonly registeredSeq: number;
-  readonly registeredTurnSnapshot: number;
+  readonly registeredStartSeq: number;
   turn?: number;
   steeredIntoRunningTurn: boolean;
   delivered: boolean;
@@ -127,8 +130,9 @@ function abortError(reason: unknown, id: string): Error {
 export class PendingTurnAsks {
   private readonly active = new Map<string, PendingSlot>();
   private readonly settled = new Map<string, { readonly session: SessionRef; readonly status: "answered" | "closed" }>();
-  private readonly lastStartedTurn = new Map<SessionRef, number>();
+  private readonly unclaimedStarts = new Map<SessionRef, Array<{ readonly seq: number; readonly turn: number }>>();
   private nextSeq = 0;
+  private startSeq = 0;
 
   /** Number of currently active pending slots (for diagnostics and tests). */
   get size(): number {
@@ -181,7 +185,7 @@ export class PendingTurnAsks {
       schema: args.schema,
       jsonSchema: args.jsonSchema,
       registeredSeq: ++this.nextSeq,
-      registeredTurnSnapshot: this.lastStartedTurn.get(args.session) ?? 0,
+      registeredStartSeq: this.startSeq,
       steeredIntoRunningTurn: false,
       delivered: false,
       settled: false,
@@ -212,22 +216,23 @@ export class PendingTurnAsks {
       slot.delivered = true;
       if (receipt?.turn !== undefined) {
         slot.turn = receipt.turn;
+        const queue = this.unclaimedStarts.get(slot.session);
+        if (queue !== undefined) {
+          const idx = queue.findIndex((entry) => entry.turn === receipt.turn);
+          if (idx >= 0) {
+            queue.splice(idx, 1);
+            if (queue.length === 0) this.unclaimedStarts.delete(slot.session);
+          }
+        }
       } else if (receipt?.status === "delivered") {
         slot.steeredIntoRunningTurn = true;
       } else {
-        const latest = this.lastStartedTurn.get(slot.session) ?? 0;
-        if (latest > slot.registeredTurnSnapshot) {
-          const claimed = new Set<number>();
-          for (const other of this.active.values()) {
-            if (other !== slot && other.session === slot.session && other.turn !== undefined) {
-              claimed.add(other.turn);
-            }
-          }
-          for (let candidate = slot.registeredTurnSnapshot + 1; candidate <= latest; candidate += 1) {
-            if (!claimed.has(candidate)) {
-              slot.turn = candidate;
-              break;
-            }
+        const queue = this.unclaimedStarts.get(slot.session);
+        if (queue !== undefined) {
+          const idx = queue.findIndex((entry) => entry.seq > slot.registeredStartSeq);
+          if (idx >= 0) {
+            slot.turn = queue.splice(idx, 1)[0]!.turn;
+            if (queue.length === 0) this.unclaimedStarts.delete(slot.session);
           }
         }
       }
@@ -297,17 +302,16 @@ export class PendingTurnAsks {
 
   /**
    * Record that `turn` started on `session` and bind the oldest delivered unnumbered slot to it.
-   * Also advances the session's turn watermark so an in-flight `send()` whose unnumbered `queued`
-   * receipt returns after `turn-started` binds immediately to `snapshot + 1`.
+   * When no delivered slot consumes `turn`, buffers `{ seq, turn }` in a bounded per-session queue
+   * so an in-flight `send()` whose unnumbered `queued` receipt returns afterwards binds to the
+   * exact started turn (even across host restarts or turn number gaps).
    */
   noteTurnStarted(session: SessionRef, turn: number): void {
-    this.lastStartedTurn.set(session, Math.max(this.lastStartedTurn.get(session) ?? 0, turn));
     this.bindNextTurn(session, turn);
   }
 
   /** Bind the oldest delivered slot of `session` with no turn number yet (e.g. unnumbered `queued`) to `turn`. */
   bindNextTurn(session: SessionRef, turn: number): void {
-    this.lastStartedTurn.set(session, Math.max(this.lastStartedTurn.get(session) ?? 0, turn));
     for (const slot of this.active.values()) {
       if (slot.session !== session || !slot.delivered || slot.turn !== undefined || slot.steeredIntoRunningTurn) {
         continue;
@@ -315,6 +319,12 @@ export class PendingTurnAsks {
       slot.turn = turn;
       return;
     }
+    const queue = this.unclaimedStarts.get(session) ?? [];
+    queue.push({ seq: ++this.startSeq, turn });
+    if (queue.length > MAX_UNCLAIMED_STARTS) {
+      queue.splice(0, queue.length - MAX_UNCLAIMED_STARTS);
+    }
+    this.unclaimedStarts.set(session, queue);
   }
 
   /** Clean up and reject any pending slot bound to `turn` of `session` when that turn ends unanswered. */
@@ -337,6 +347,9 @@ export class PendingTurnAsks {
       if (opts?.maxSeq !== undefined && slot.registeredSeq > opts.maxSeq) continue;
       this.closeSlot(slot, new Error(reason));
     }
+    if (opts?.maxSeq === undefined) {
+      this.unclaimedStarts.delete(session);
+    }
   }
 
   /** Clean up and reject every active pending slot on host shutdown/dispose. */
@@ -344,7 +357,7 @@ export class PendingTurnAsks {
     for (const slot of [...this.active.values()]) {
       this.closeSlot(slot, new Error(reason));
     }
-    this.lastStartedTurn.clear();
+    this.unclaimedStarts.clear();
   }
 
   private closeSlot(slot: PendingSlot, error: Error): void {

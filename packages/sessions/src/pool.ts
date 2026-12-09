@@ -210,7 +210,8 @@ export class SessionProcessPool implements SessionProcessPoolView {
   /**
    * Mark a turn (or in-flight dispatch) active for `ref`.
    * Guarantees the pool will NOT evict `ref` (or its shared harness daemon) until every acquired
-   * lease is released. Returns an idempotent release function.
+   * lease is released. Returns an idempotent release function bound to this attachment epoch so
+   * stale releases from an evicted/replaced process never decrement a newer attachment's refcount.
    */
   acquireTurn(ref: SessionRef): () => void {
     const entry = this.#entries.get(ref);
@@ -225,6 +226,11 @@ export class SessionProcessPool implements SessionProcessPoolView {
     return () => {
       if (released) return;
       released = true;
+      const current = this.#entries.get(ref);
+      if (entry !== undefined) {
+        if (current === entry) this.releaseTurn(ref);
+        return;
+      }
       this.releaseTurn(ref);
     };
   }
@@ -437,16 +443,20 @@ export class SessionProcessPool implements SessionProcessPoolView {
   }
 
   async #onSharedTimeout(harness: string): Promise<void> {
-    if (this.#disposed) return;
-    const peers = [...this.#entries.values()].filter((e) => e.harness === harness && e.processModel === "shared");
+    const sharedPeers = (): PoolEntry[] =>
+      [...this.#entries.values()].filter((e) => e.harness === harness && e.processModel === "shared");
+    const peers = sharedPeers();
     if (peers.length === 0) return;
-    if (peers.some((e) => e.activeTurns > 0)) return;
-    const latestActivity = Math.max(...peers.map((e) => e.lastUsedAt));
-    if (this.#clock() - latestActivity < this.#idleTimeoutMs) {
-      this.#reconcileSharedTimer(harness);
-      return;
-    }
     for (const peer of peers) {
+      if (this.#disposed) return;
+      const current = sharedPeers();
+      if (current.length === 0) return;
+      if (current.some((e) => e.activeTurns > 0)) return;
+      const latestActivity = Math.max(...current.map((e) => e.lastUsedAt));
+      if (this.#clock() - latestActivity < this.#idleTimeoutMs) {
+        this.#reconcileSharedTimer(harness);
+        return;
+      }
       await this.evict(peer.ref, "shared harness idle timeout");
     }
   }

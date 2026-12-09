@@ -249,6 +249,23 @@ import type { LiveSessionEvent } from "./events.ts";
 import { SessionBeforeResume, SessionBeforeStart, SessionEventObserved, SessionLaunchObserved, signalCallerOf } from "./signals.ts";
 import type { SessionLaunchObservedPayload } from "./signals.ts";
 
+/** Record types mirrored into Drizzle tables when emitted externally (e.g. direct `host.emit` in tests). */
+const MIRRORED_SESSION_TYPES = new Set<string>([
+  SessionStarted.name,
+  SessionMarked.name,
+  SessionModel.name,
+  SessionTurnStarted.name,
+  SessionTurnEnded.name,
+  SessionActivity.name,
+  SessionAdvisor.name,
+  SessionUnknownVariant.name,
+  SessionMcpStatus.name,
+  SessionDetached.name,
+  SessionEnded.name,
+  SessionTransferred.name,
+  SessionBelongs.name,
+]);
+
 /** The plugin name. */
 const PLUGIN_NAME = "sessions";
 
@@ -437,8 +454,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
   };
   // A turn left open before this moment proves nothing about now.
   const bootedAt = Date.now() as Timestamp;
-  // The sessions whose signs of life are being followed: one loop per session.
-  const followed = new Set<SessionRef>();
+  // The sessions whose signs of life are being followed, mapped to their active follower generation.
+  const followed = new Map<SessionRef, number>();
   // Ephemeral in-memory bus fanning out live unified SessionEvents without writing to journal.db.
   const events = new SessionEventBus();
   /** The sessions `session.end` ended: their end is written once, by it, not again when their stream closes. */
@@ -789,7 +806,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     const sessionIds = new IdIndex("session", () => (api.db.open ? dbListSessionIds(api.db.client) : []));
     const caps = new HarnessCaps(options.caps ?? {}, {
       untilCommit: (ms) => api.untilCommit(ms),
-      followed: () => followed,
+      followed: () => followed.keys(),
       harnessOf: (ref) => sessionOf(ref).harness,
       isRunning: (ref) => (api.db.open ? dbIsSessionRunning(api.db.client, ref, bootedAt) : false),
       turnVersion: (ref) => turnVersions.get(ref) ?? 0,
@@ -845,7 +862,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       onEvicted: (ref, reason) => {
         releasePendingStartLease(ref);
         if (followed.has(ref)) return;
-        evictionReasons.delete(ref);
+        if (!evictionReasons.delete(ref)) return;
         if (!ending.has(ref) && !ended(ref) && api.db.open) {
           const currentMark = lastLaunchOf(ref)?.mark;
           api.db.transaction((tx) => {
@@ -943,7 +960,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         for (const row of records) {
           if (syncedRecordIds.delete(row.id)) {
             // Already persisted atomically inside the same SQLite transaction — zero extra writes.
-          } else if (row.type.startsWith("session.")) {
+          } else if (MIRRORED_SESSION_TYPES.has(row.type)) {
             external.push(row);
           }
           if (row.type === "git.worktree.removed") {
@@ -1195,10 +1212,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
      * plugin's own `emit`. A record says that something happened, never what.
      */
     const follow = (control: SessionControl, ref: SessionRef, id: SessionId): void => {
-      if (followed.has(ref)) return;
-      followed.add(ref);
-      const generation = (followGenerations.get(ref) ?? 0) + 1;
+      const currentGen = followGenerations.get(ref);
+      if (currentGen !== undefined && followed.get(ref) === currentGen) return;
+      const generation = (currentGen ?? 0) + 1;
       followGenerations.set(ref, generation);
+      followed.set(ref, generation);
       // A busy turn reports a sign of life many times a second: one record in a few seconds says it as well.
       let activeAt = -Infinity;
       // The latest decision seen since the last record: a record carries it, so a burst of marked
@@ -1224,6 +1242,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const loop = (async () => {
         try {
           for await (const event of control.life(id)) {
+            if (followGenerations.get(ref) !== generation) break;
             if (event.kind !== "turn-started" && event.kind !== "turn-ended" && event.kind !== "turn-discarded") {
               observeEvent(ref, id, event, activeTurn);
             }
@@ -1495,34 +1514,41 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             }
           }
           // The control side closes the stream when the process attachment ends; the conversation itself stays alive.
-          failDetached();
-          const detachReason = evictionReasons.get(ref) ?? "the control side closed the session";
-          evictionReasons.delete(ref);
-          if (!ending.has(ref) && !ended(ref) && api.db.open) {
-            const currentMark = lastLaunchOf(ref)?.mark;
-            api.db.transaction((tx) => {
-              const rec = markSynced(
-                tx.emit(SessionDetached, {
-                  session: ref,
-                  ...(currentMark === undefined ? {} : { mark: currentMark }),
-                  reason: detachReason,
-                }),
-              );
-              dbRecordDetached(tx.client, ref, rec.at);
-            });
-            bumpTurnVersion(ref);
+          if (followGenerations.get(ref) === generation) {
+            failDetached();
+            const detachReason = evictionReasons.get(ref) ?? "the control side closed the session";
+            evictionReasons.delete(ref);
+            if (!ending.has(ref) && !ended(ref) && api.db.open) {
+              const currentMark = lastLaunchOf(ref)?.mark;
+              api.db.transaction((tx) => {
+                const rec = markSynced(
+                  tx.emit(SessionDetached, {
+                    session: ref,
+                    ...(currentMark === undefined ? {} : { mark: currentMark }),
+                    reason: detachReason,
+                  }),
+                );
+                dbRecordDetached(tx.client, ref, rec.at);
+              });
+              bumpTurnVersion(ref);
+            }
           }
         } catch {
           // The stream stopped, or the host closed. What was written stays; the state of the
           // session reads as unknown from here on.
         } finally {
-          releasePendingStartLease(ref);
-          turnLease?.();
-          turnLease = undefined;
-          evictionReasons.delete(ref);
-          pool.releaseSession(ref);
-          failDetached();
-          followed.delete(ref);
+          if (followGenerations.get(ref) === generation) {
+            releasePendingStartLease(ref);
+            turnLease?.();
+            turnLease = undefined;
+            evictionReasons.delete(ref);
+            pool.releaseSession(ref);
+            failDetached();
+            if (followed.get(ref) === generation) followed.delete(ref);
+          } else {
+            turnLease?.();
+            turnLease = undefined;
+          }
         }
       })();
       const loops = followers.get(control) ?? new Set<Promise<void>>();
@@ -2947,7 +2973,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             control,
           });
           releasePendingStartLease(ref);
-          pendingStartLeases.set(ref, pool.acquireTurn(ref));
+          if (first.status !== "handled") {
+            pendingStartLeases.set(ref, pool.acquireTurn(ref));
+          }
           follow(control, ref, id);
         } finally {
           attaching.delete(ref);
@@ -2997,7 +3025,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       explicitVisible: VisibleActionsInput | undefined,
       owned: ReturnType<typeof startedOf>,
       ownerRun: string | undefined,
-    ): { requested: VisibleActionsInput | undefined; visible: VisibleActions; rules: Grant } => {
+    ): { requested: VisibleActionsInput | undefined; visible: VisibleActions; rules: Grant; narrowedByIssuer: boolean } => {
       if (explicitVisible !== undefined) {
         const requested: VisibleActionsInput = {
           ...explicitVisible,
@@ -3010,18 +3038,18 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           if ("refused" in kept) throw new SessionRefusal("wider-than-session", "a resumed session cannot widen its grant");
           rules = kept.rules;
         }
-        return { requested, visible, rules };
+        return { requested, visible, rules, narrowedByIssuer: false };
       }
       if (restored === undefined) {
         const visible = visibleFor(harness, undefined);
-        return { requested: undefined, visible, rules: grantOfSession(issuer, undefined, visible) };
+        return { requested: undefined, visible, rules: grantOfSession(issuer, undefined, visible), narrowedByIssuer: false };
       }
       const issuerRights = api.rights(issuer);
       if (issuerRights === "unlimited") {
         const requested = restored.request;
         const visible = visibleFor(harness, callsOf(requested));
         const rules = grantOfSession(issuer, requested, visible);
-        return { requested, visible, rules };
+        return { requested, visible, rules, narrowedByIssuer: false };
       }
       const ownNames = new Set<string>([SUBMIT_ANSWER_ACTION, sessionOpenQuestions.name, accessMine]);
       const restoredActions = (restored.request.actions ?? []).filter((spec) => {
@@ -3030,9 +3058,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       });
       const direct = api.narrow(issuer, restoredActions);
       let effectiveActions: typeof restoredActions;
+      let narrowedByIssuer = false;
       if (!("refused" in direct)) {
         effectiveActions = restoredActions;
       } else {
+        narrowedByIssuer = true;
         const seen = new Set<string>();
         const intersected: typeof restoredActions = [];
         const add = (spec: (typeof restoredActions)[number]) => {
@@ -3059,7 +3089,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       };
       const visible = visibleFor(harness, callsOf(requested));
       const rules = grantOfSession(issuer, requested, visible);
-      return { requested, visible, rules };
+      return { requested, visible, rules, narrowedByIssuer };
     };
 
     const issuerForAttach = (ref: SessionRef, caller: Caller, restored: ReturnType<typeof lastLaunchOf>): Caller => {
@@ -3116,7 +3146,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         resumeMode = owned?.mode;
 
         const issuer = issuerForAttach(ref, caller, restored);
-        const { requested, visible, rules } = narrowRequestedForIssuer(issuer, id.harness, restored, explicitVisible, owned, ownerRun);
+        const { requested, visible, rules, narrowedByIssuer } = narrowRequestedForIssuer(issuer, id.harness, restored, explicitVisible, owned, ownerRun);
 
         const priorState = await control.state(id);
         const markClosed = restored !== undefined && sessionGrantClosed(restored.mark);
@@ -3179,10 +3209,12 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         }
         // If the previous process was still alive but its grant was closed, stop it before cold-launching a new one.
         if (gone && priorState !== "unknown") {
+          pool.releaseSession(ref);
           await control.close?.(id);
         }
         // Evict LRU idle warm processes on this harness if maxWarm / cap is reached before cold launch.
         if (gone) {
+          pool.releaseSession(ref);
           await pool.makeRoom(id.harness, ref);
         }
         // A process that is launched again counts its turns from 1: the records go on from the last.
@@ -3199,7 +3231,10 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         launch = withPreparedBox(launch, contextPlan);
         check?.();
         checkActiveControl(ref, caller);
-        const token = tokenFor(mark, rules, issuer);
+        const token =
+          reuseMark && explicitVisible === undefined && !narrowedByIssuer
+            ? api.issueToken("session", mark, { parent: issuer })
+            : tokenFor(mark, rules, issuer);
         if (!reuseMark) issuedFreshMark = mark;
         const servers = launches ? serversOf(visible.actions, mark, token) : undefined;
         // Record newly minted mark before the harness takes it on so its MCP server finds the session.
@@ -3257,6 +3292,12 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         }
         let receipt: DeliveryReceipt | undefined;
         let handle: z.output<typeof SessionTurnHandle> | undefined;
+        let startLease: (() => void) | undefined;
+        if (realPrompt) {
+          releasePendingStartLease(ref);
+          startLease = pool.acquireTurn(ref);
+          pendingStartLeases.set(ref, startLease);
+        }
         try {
           if (gone) {
             // Bind the revision before dispatch so a restart can find an unsettled first input.
@@ -3279,6 +3320,19 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           } else if (realPrompt) {
             receipt = { status: "queued" };
           }
+          if (startLease !== undefined && (!gone && priorState === "running")) {
+            // On a warm resume into an already-running turn, follow() holds the active turnLease.
+            if (pendingStartLeases.get(ref) === startLease) pendingStartLeases.delete(ref);
+            startLease();
+            startLease = undefined;
+          }
+        } catch (error) {
+          if (startLease !== undefined) {
+            if (pendingStartLeases.get(ref) === startLease) pendingStartLeases.delete(ref);
+            startLease();
+            startLease = undefined;
+          }
+          throw error;
         } finally {
           if (pendingEntry !== undefined) {
             const set = pendingTracked.get(ref);
@@ -3296,10 +3350,6 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           ...(startedIn === undefined ? {} : { cwd: startedIn }),
           control,
         });
-        if (realPrompt) {
-          releasePendingStartLease(ref);
-          pendingStartLeases.set(ref, pool.acquireTurn(ref));
-        }
         follow(control, ref, id);
         issuedFreshMark = undefined;
         observedResume = true;

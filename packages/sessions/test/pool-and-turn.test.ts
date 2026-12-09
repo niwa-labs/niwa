@@ -35,6 +35,7 @@ import {
   openSession,
   sessionEnd,
   sessionGet,
+  sessionResume,
   sessionStart,
   sessionTurn,
   sessionTurnWait,
@@ -68,6 +69,9 @@ class MultiSessionControl implements SessionControl {
   readonly resumedIds: string[] = [];
   autoFinish = true;
   counter = 0;
+  nextStartStatus: "started" | "handled" = "started";
+  keepOldHubOnResume = false;
+  readonly oldHubs: LifeEventHub[] = [];
 
   constructor(private readonly harnessName: string) {}
 
@@ -79,6 +83,10 @@ class MultiSessionControl implements SessionControl {
     this.sessions.set(native, state);
     const text = options.prompt.sections.map((s) => s.text).join("\n").trim();
     if (text === "") return { session: id };
+    if (this.nextStartStatus === "handled") {
+      this.nextStartStatus = "started";
+      return { session: id, first: { status: "handled", at: timestamp(Date.now()) } };
+    }
     state.turn += 1;
     const t = state.turn;
     if (this.autoFinish) {
@@ -94,10 +102,25 @@ class MultiSessionControl implements SessionControl {
     return { session: id, first: { status: "started", turn: t, at: timestamp(Date.now()) } };
   }
 
-  async resume(id: SessionId, _options?: ResumeOptions): Promise<void> {
+  async resume(id: SessionId, options?: ResumeOptions): Promise<void> {
     this.resumedIds.push(id.native);
-    const hub = new LifeEventHub();
-    this.sessions.set(id.native, { alive: true, hub, turn: 0 });
+    const prev = this.sessions.get(id.native);
+    if (prev && this.keepOldHubOnResume) {
+      this.oldHubs.push(prev.hub);
+    }
+    const existingLive = prev !== undefined && prev.alive;
+    const state = existingLive ? prev : { alive: true, hub: new LifeEventHub(), turn: 0 };
+    this.sessions.set(id.native, state);
+    const text = options?.prompt?.sections.map((s) => s.text).join("\n").trim() ?? "";
+    if (text !== "") {
+      state.turn += 1;
+      const t = state.turn;
+      if (this.autoFinish) {
+        // Emit synchronously so warm resume sees turn-started/turn-ended during dispatch.
+        state.hub.emit({ kind: "turn-started", turn: t, at: Date.now() });
+        state.hub.emit({ kind: "turn-ended", turn: t, at: Date.now(), outcome: "completed", answer: `resumed:${text}` });
+      }
+    }
   }
 
   async send(id: SessionId, message: string): Promise<DeliveryReceipt> {
@@ -178,6 +201,9 @@ describe("SessionProcessPool, worktree eviction, unified session.turn, and await
       await eventually(() => control.closedIds.includes("s-1"), 2_000, "idle session should be evicted");
       expect(sessPlugin.pool.has(started.ref as never)).toBe(false);
       await eventually(async () => (await host.records.read({ types: [SessionDetached] })).length >= 1, 2_000);
+      // Verify SessionDetached is emitted exactly once (never duplicated between follow() and onEvicted()).
+      await Bun.sleep(30);
+      expect(await host.records.read({ types: [SessionDetached] })).toHaveLength(1);
       expect(await host.records.read({ types: [SessionEnded] })).toHaveLength(0);
       expect((await host.call(sessionGet, { id: started.session })).state).toBe("idle");
 
@@ -400,6 +426,73 @@ describe("SessionProcessPool, worktree eviction, unified session.turn, and await
       const manualResult = await host.call(sessionTurnWait, { ...asyncTurn.handle, timeoutMs: 5_000 });
       expect(manualResult).toEqual({ status: "completed", value: "echo:manual" });
       await host.call(sessionEnd, { session: manual.session, reason: "cleanup" });
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
+
+  test("handled start receipt and warm resume with prompt never leak activeTurns in the pool", async () => {
+    const home = await tempHome();
+    const control = new MultiSessionControl("pool-no-leak");
+    const sessPlugin = sessions({
+      harnesses: [{ instance: makeHarness("pool-no-leak", "per-session"), control }],
+      pool: { idleTimeoutMs: 50 },
+      sandbox: openBoxes(),
+    });
+    const host = createNiwa({ home: home.path });
+    host.use(sessPlugin);
+    await host.serve();
+    try {
+      // 1. Start with first.status === "handled" must leave activeTurns = 0 so idle eviction fires.
+      control.nextStartStatus = "handled";
+      const s1 = await host.call(sessionStart, { harness: "pool-no-leak", prompt: "/help", cwd: home.path });
+      expect(sessPlugin.pool.activeTurnsOf(s1.ref as never)).toBe(0);
+      await eventually(() => control.closedIds.includes("s-1"), 2_000, "handled start should evict when idle");
+
+      // 2. Warm resume with prompt whose turn completes during dispatch must not leak activeTurns = 1.
+      const s2 = await host.call(sessionStart, { harness: "pool-no-leak", prompt: "", cwd: home.path });
+      await host.call(sessionResume, { session: s2.session, prompt: "warm prompt" });
+      await eventually(() => sessPlugin.pool.activeTurnsOf(s2.ref as never) === 0, 2_000, "warm resume activeTurns returns to 0");
+      await eventually(() => control.closedIds.includes("s-2"), 2_000, "warm resumed session should evict when idle");
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
+
+  test("stale follow() exit after cold resume never clobbers the newly resumed pool entry", async () => {
+    const home = await tempHome();
+    const control = new MultiSessionControl("pool-stale-follow");
+    control.keepOldHubOnResume = true;
+    const sessPlugin = sessions({
+      harnesses: [{ instance: makeHarness("pool-stale-follow", "per-session"), control }],
+      pool: { idleTimeoutMs: 0 },
+      sandbox: openBoxes(),
+    });
+    const host = createNiwa({ home: home.path });
+    host.use(sessPlugin);
+    await host.serve();
+    try {
+      const started = await host.call(sessionStart, { harness: "pool-stale-follow", prompt: "", cwd: home.path });
+      // Simulate process 1 disappearing (state() -> "unknown") while its old life stream closes slightly later.
+      control.sessions.get("s-1")!.alive = false;
+
+      // Cold resume launches process 2 BEFORE process 1's old hub finishes closing!
+      const resumed = await host.call(sessionResume, { session: started.session });
+      expect(resumed.coldLaunch).toBe(true);
+      expect(control.oldHubs).toHaveLength(1);
+      expect(sessPlugin.pool.has(started.ref as never)).toBe(true);
+
+      // Now close process 1's stale stream -> must NOT remove process 2 from pool or emit stale SessionDetached!
+      control.oldHubs[0]!.close();
+      await Bun.sleep(50);
+      expect(sessPlugin.pool.has(started.ref as never)).toBe(true);
+      expect(await host.records.read({ types: [SessionDetached] })).toHaveLength(0);
+
+      // Process 2 continues serving turns cleanly.
+      const turn = await host.call(sessionTurn, { session: started.session, prompt: "alive on gen 2" });
+      expect(turn.result).toEqual({ status: "completed", value: "echo:alive on gen 2" });
     } finally {
       await host.close();
       await home.cleanup();

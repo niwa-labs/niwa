@@ -603,3 +603,26 @@ test("turn-started firing before send() returns an unnumbered queued receipt bin
   await expect(slot.promise).rejects.toThrow(/turn 2.*ended.*without submitting a valid answer/);
   expect(pending.size).toBe(0);
 });
+
+test("unnumbered queued receipt after host restart binds to the exact started turn (e.g. turn 6), not turn 1", async () => {
+  // Fresh PendingTurnAsks after host restart (no prior turn starts recorded in memory).
+  const pending = new PendingTurnAsks();
+  const ref = `${HARNESS} session-restarted` as never;
+  const schema = z.object({ answer: z.string() });
+
+  const slot = pending.register({ session: ref, schema, jsonSchema: SCHEMA });
+  void slot.promise.catch(() => {});
+
+  // Cold resume starts turn 6 BEFORE send() returns an unnumbered { status: "queued" } receipt.
+  pending.noteTurnStarted(ref, 6);
+  slot.markDelivered({ status: "queued" });
+
+  // Turn 1 ending must NOT affect the slot bound to turn 6.
+  pending.failTurn(ref, 1, "completed");
+  expect(pending.size).toBe(1);
+
+  // Turn 6 ending unanswered MUST reject the slot cleanly instead of hanging.
+  pending.failTurn(ref, 6, "completed");
+  await expect(slot.promise).rejects.toThrow(/turn 6.*ended.*without submitting a valid answer/);
+  expect(pending.size).toBe(0);
+});

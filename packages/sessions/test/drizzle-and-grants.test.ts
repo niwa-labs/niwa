@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { join } from "node:path";
 
-import { AccessClosed, timestamp } from "@niwa-labs/core";
+import { AccessClosed, AccessGranted, TOKEN_ENV, action, grant, principalOf, timestamp } from "@niwa-labs/core";
+import type { Token } from "@niwa-labs/core";
 import {
   LifeEventHub,
   harnessId,
@@ -23,7 +24,9 @@ import type {
   StartOptions,
   StartedSession,
 } from "@niwa-labs/harness";
-import { createNiwa, eventually, openBoxes, tempHome } from "@niwa-labs/testing";
+import { plugin } from "@niwa-labs/plugin";
+import { connect, createNiwa, eventually, openBoxes, tempHome } from "@niwa-labs/testing";
+import { z } from "zod";
 
 import {
   SessionMarked,
@@ -268,6 +271,100 @@ describe("Drizzle session tables, context persistence, and stable session grant 
       expect(control.starts[0]?.context).toBe("isolated");
       expect((await host.call(sessionGet, { id: started.session })).context).toBe("isolated");
     } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
+
+  test("preserves exact GrantId and prior run approvals across pool eviction + cold resume, and refuses ungranted token reuse", async () => {
+    const home = await tempHome();
+    const control = new TrackingControl("ctx-grant");
+    const probe = action("probe.read", {
+      description: "Read-only probe gated by ask: true",
+      input: z.object({}),
+      output: z.object({ ok: z.boolean() }),
+      recovery: "repeat",
+      effect: "read",
+      run: () => ({ ok: true }),
+    });
+    let asks = 0;
+    let issueUngranted!: () => Token;
+    const sessPlugin = sessions({
+      harnesses: [{ instance: makeHarness(), control }],
+      niwaMcp: { command: "niwa", args: ["mcp"] },
+      pool: { idleTimeoutMs: 0 },
+      sandbox: openBoxes(),
+    });
+    const host = createNiwa({ home: home.path });
+    host.use(
+      plugin("probe-plugin", (api) => {
+        api.action(probe);
+        api.asker(async () => {
+          asks += 1;
+          return "run";
+        });
+        issueUngranted = () => api.issueToken("session", "never-granted", { parent: { kind: "host" } });
+      }),
+    );
+    host.use(sessPlugin);
+    await host.serve();
+
+    const runClient = await connect({
+      home: home.path,
+      id: "run-grant-1",
+      token: host.issueToken(principalOf("run", "run-grant-1"), {
+        grant: grant(["call:session.start", "call:session.resume", "call:session.send", { do: "call:probe.read", ask: true }]),
+      }),
+    });
+
+    try {
+      // Plugin cannot mint an ungranted session token when no active grant exists.
+      expect(() => issueUngranted()).toThrow(/no active grant exists/);
+
+      const started = await runClient.call(sessionStart, {
+        harness: HARNESS,
+        prompt: "",
+        cwd: home.path,
+        visible: { actions: ["probe.read"] },
+      });
+      const token1 = control.starts[0]!.env![TOKEN_ENV] as Token;
+      const mark = (await host.records.read({ types: [SessionMarked] }))[0]!.data.mark;
+      const grantsBefore = (await host.records.read({ types: [AccessGranted] })).filter(
+        (r) => r.data.principal.kind === "session" && r.data.principal.id === mark,
+      );
+      expect(grantsBefore).toHaveLength(1);
+
+      // First probe call triggers owner ask -> answered "run" (keyed on GrantId).
+      const sessionClient1 = await connect({ home: home.path, id: "sess-1", token: token1 });
+      try {
+        expect(await sessionClient1.call(probe, {})).toEqual({ ok: true });
+        expect(asks).toBe(1);
+      } finally {
+        await sessionClient1.close();
+      }
+
+      // Evict idle process via pool, then transparently cold-resume on session.send.
+      expect(await sessPlugin.pool.evict(started.ref as never, "idle timeout")).toBe(true);
+      await runClient.call(sessionSend, { session: started.session, message: "resume after eviction" });
+      expect(control.resumes).toHaveLength(1);
+
+      // No new AccessGranted record was emitted -> GrantId is preserved!
+      const grantsAfter = (await host.records.read({ types: [AccessGranted] })).filter(
+        (r) => r.data.principal.kind === "session" && r.data.principal.id === mark,
+      );
+      expect(grantsAfter).toHaveLength(1);
+
+      // New token issued on cold resume inherits the exact same GrantId and prior "run" approval (zero second prompt!).
+      const token2 = control.resumes[0]!.env![TOKEN_ENV] as Token;
+      const sessionClient2 = await connect({ home: home.path, id: "sess-2", token: token2 });
+      try {
+        expect(await sessionClient2.call(probe, {})).toEqual({ ok: true });
+        expect(asks).toBe(1);
+      } finally {
+        await sessionClient2.close();
+      }
+    } finally {
+      await runClient.close();
       await host.close();
       await home.cleanup();
     }
