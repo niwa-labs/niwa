@@ -14,7 +14,9 @@
 
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { isAbsolute, join, resolve, sep } from "node:path";
+
+import { realPlace } from "./profile.ts";
 
 import type { BoxPolicy, Sandbox, SandboxManifest } from "./sandbox.ts";
 import { BoxRefused, SandboxUnavailable } from "./sandbox.ts";
@@ -59,9 +61,30 @@ export interface SrtManifest extends SandboxManifest {
  */
 const LAUNCHER_ENV: Readonly<Record<string, string>> = { PATH: SYSTEM_PATH };
 
+/** Drop `PATH` entries covered by `closed` so Seatbelt deny-read entries cannot trigger EPERM. */
+function sanitizeClosedPath(rawPath: string, closed: readonly string[]): string {
+  if (closed.length === 0) return rawPath;
+  const denied = closed.map((path) => realPlace(path));
+  const kept: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of rawPath.split(":")) {
+    if (!isAbsolute(entry)) continue;
+    const expandedEntry = homeExpanded(entry);
+    const resolvedEntry = realPlace(expandedEntry);
+    if (denied.some((root) => covers(root, expandedEntry) || covers(root, resolvedEntry))) continue;
+    if (seen.has(entry)) continue;
+    seen.add(entry);
+    kept.push(entry);
+  }
+  return kept.join(":");
+}
+
 /** The command's environment: its PATH is the system's unless the spec lists its own. */
-function withPath(env: Readonly<Record<string, string>>): Readonly<Record<string, string>> {
-  return "PATH" in env ? env : { PATH: SYSTEM_PATH, ...env };
+function withPath(env: Readonly<Record<string, string>>, closed: readonly string[]): Readonly<Record<string, string>> {
+  if (!("PATH" in env)) return { PATH: SYSTEM_PATH, ...env };
+  const path = env["PATH"];
+  if (path === undefined || closed.length === 0) return env;
+  return { ...env, PATH: sanitizeClosedPath(path, closed) };
 }
 
 /** The srt CLI as a command: the package's own entry run by the current runtime, not found through PATH. */
@@ -144,7 +167,7 @@ export function srt(options: SrtOptions = {}): Sandbox<SrtManifest> {
     return {
       sandbox: "srt",
       cwd: spec.cwd,
-      env: withPath(spec.env),
+      env: withPath(spec.env, spec.closed),
       policy: srtPolicy(spec),
       settings: {
         network: { allowedDomains: spec.net, deniedDomains: [], allowUnixSockets: spec.sockets },

@@ -20,9 +20,10 @@
  */
 
 import { realpathSync, statSync } from "node:fs";
+import type { Stats } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 
 import type { BoxPolicy, Sandbox, SandboxManifest } from "./sandbox.ts";
 import { BoxRefused, SandboxUnavailable, socketBindRefusals } from "./sandbox.ts";
@@ -57,13 +58,74 @@ function covers(root: string, path: string): boolean {
   return path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
 }
 
+/** Stat a path following symlinks, returning undefined when absent or unreadable. */
+function statOf(path: string): Stats | undefined {
+  try {
+    return statSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
 /** Is the place at this path a file? A path that is not there is taken for a directory to be made. */
 function isFile(path: string): boolean {
-  try {
-    return statSync(homeExpanded(path)).isFile();
-  } catch {
-    return false;
+  return statOf(homeExpanded(path))?.isFile() === true;
+}
+
+/**
+ * Filter a guest `PATH` against the directories this nono manifest actually grants.
+ *
+ * On macOS Seatbelt (deny-by-default), `posix_spawnp` / libuv aborts synchronously with `EPERM`
+ * when a `PATH` search hits an ungranted, closed, non-existent, or ungranted-symlink directory
+ * before reaching later valid entries such as `/opt/homebrew/bin` or `/usr/bin`.
+ *
+ * Keeps only existing absolute directories covered by granted directory roots or directly holding
+ * a granted executable file (such as a harness profile's `bin("node")`), resolving symlinked
+ * entries to their canonical target, excluding closed or home-enclosing roots, preserving order,
+ * and deduplicating.
+ */
+function sanitizeGuestPath(rawPath: string, spec: BoxSpec, platform: NodeJS.Platform): string {
+  const home = expanded(homedir());
+  const closedRoots = spec.closed.map(expanded);
+  const grantedDirs: string[] = [expanded(spec.cwd)];
+  const executableFileDirs = new Set<string>();
+
+  for (const path of [...spec.read, ...spec.write]) {
+    const abs = homeExpanded(path);
+    const st = statOf(abs);
+    if (st?.isFile()) {
+      if ((st.mode & 0o111) !== 0) {
+        executableFileDirs.add(resolved(dirname(abs)));
+        executableFileDirs.add(dirname(resolved(abs)));
+      }
+    } else {
+      grantedDirs.push(resolved(abs));
+    }
   }
+  for (const path of [...systemReads(platform), ...systemWrites(platform)]) {
+    if (!isFile(path)) grantedDirs.push(expanded(path));
+  }
+
+  const kept: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of rawPath.split(":")) {
+    if (!isAbsolute(entry)) continue;
+    const st = statOf(entry);
+    if (!st?.isDirectory()) continue;
+    let canonical: string;
+    try {
+      canonical = realpathSync(entry);
+    } catch {
+      continue;
+    }
+    if (canonical === "/" || covers(canonical, home)) continue;
+    if (closedRoots.some((closed) => covers(closed, canonical))) continue;
+    if (!grantedDirs.some((root) => covers(root, canonical)) && !executableFileDirs.has(canonical)) continue;
+    if (seen.has(canonical)) continue;
+    seen.add(canonical);
+    kept.push(canonical);
+  }
+  return kept.join(":");
 }
 
 /** The flag that grants a path for reading, or for reading and writing: a file's flag for a file. */
@@ -312,10 +374,17 @@ export function nono(options: NonoOptions = {}): Sandbox<NonoManifest> {
     });
     if (carved.length > 0) throw new BoxRefused(carved, "nono");
     const net = spec.net.length === 0 ? ["--block-net"] : spec.net.flatMap((host) => ["--allow-domain", host]);
+    const rawEnv: Readonly<Record<string, string>> = spec.env;
+    const rawPath = rawEnv["PATH"];
+    const guestEnv: Record<string, string> = {
+      ...rawEnv,
+      ...(rawPath === undefined ? {} : { PATH: sanitizeGuestPath(rawPath, spec, platform) }),
+      ...(account === undefined ? {} : { USER: account }),
+    };
     const config: NonoManifest = {
       sandbox: "nono",
       cwd: spec.cwd,
-      env: account === undefined ? spec.env : { ...spec.env, USER: account },
+      env: guestEnv,
       policy: {
         write: distinct(spec.write.map(homeExpanded)),
         devices: systemWrites(platform),

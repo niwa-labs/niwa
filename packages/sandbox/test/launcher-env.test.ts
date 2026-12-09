@@ -10,8 +10,7 @@
 //      starts in its own
 //   5. the values of the command's environment are in no command line while the box runs
 
-import { chmod, readFile, writeFile } from "node:fs/promises";
-import { realpath } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "bun:test";
@@ -75,7 +74,9 @@ exec "$@"
 
 test("the wrapper that applies the restrictions runs with the host's environment, not the command's", async () => {
   for (const { sandbox, seen, dir } of await wrapped()) {
-    const spec = boxSpec({ cwd: dir, env: { ...HOSTILE, PATH: "/custom/bin:/usr/bin:/bin", MARKER: "for-the-command" } });
+    const customBin = join(await realpath(dir), "custom-bin");
+    await mkdir(customBin);
+    const spec = boxSpec({ cwd: dir, env: { ...HOSTILE, PATH: `${customBin}:/usr/bin:/bin`, MARKER: "for-the-command" } });
     const result = await ran(sandbox, spec, ["/usr/bin/env"]);
     expect(result.code).toBe(0);
 
@@ -87,7 +88,7 @@ test("the wrapper that applies the restrictions runs with the host's environment
 
     for (const [name, value] of Object.entries(HOSTILE)) expect(result.stdout).toContain(`${name}=${value}`);
     expect(result.stdout).toContain("MARKER=for-the-command");
-    expect(result.stdout).toContain("PATH=/custom/bin:/usr/bin:/bin");
+    expect(result.stdout).toContain(`PATH=${customBin}:/usr/bin:/bin`);
   }
 });
 
