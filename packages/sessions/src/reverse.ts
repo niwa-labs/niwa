@@ -178,6 +178,49 @@ export function installReverse(api: PluginApi): ReverseRouting {
 
   const pendingByRequest = new Map<string, z.output<typeof SessionReverseAsked.schema>>();
   const requestByReverse = new Map<string, RequestId>();
+  const settling = new Set<string>();
+
+  const terminalEventOf = (requestId: string): { readonly type: string; readonly data: unknown } | undefined => {
+    const reader = api.journal?.();
+    if (reader === undefined) return undefined;
+    for (const type of [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord]) {
+      const hit = reader.find({ type: type.name, field: "id", equals: requestId })[0];
+      if (hit !== undefined) return { type: hit.type, data: hit.data };
+    }
+    return undefined;
+  };
+
+  const settleReverse = async (
+    requestId: string,
+    event: { readonly type: string; readonly data: unknown },
+    ctx: HandlerContext,
+  ): Promise<void> => {
+    if (settling.has(requestId)) return;
+    const data = pendingByRequest.get(requestId);
+    if (data === undefined) return;
+    settling.add(requestId);
+    try {
+      if (event.type === RequestAnswered.name) {
+        const answered = event.data as z.output<typeof RequestAnswered.schema>;
+        const given = settled(data.question, answered.answer);
+        await ctx.emit(SessionReverseAnswered, {
+          id: data.id,
+          session: data.session,
+          by: "starter",
+          answer: given.answer,
+          ...(given.always === undefined ? {} : { always: given.always }),
+        });
+        waiting.get(data.id)?.resolve(given.answer);
+      } else {
+        await closeUnanswered(ctx, data);
+        waiting.get(data.id)?.resolve({ cancelled: true });
+      }
+      pendingByRequest.delete(requestId);
+      requestByReverse.delete(data.id);
+    } finally {
+      settling.delete(requestId);
+    }
+  };
 
   // Open a non-blocking request to the starter and settle reactively when the request ends.
   api.on(SessionReverseAsked, { id: "session-reverse-ask", concurrency: Number.POSITIVE_INFINITY }, async (data, ctx) => {
@@ -196,31 +239,17 @@ export function installReverse(api: PluginApi): ReverseRouting {
     }
     pendingByRequest.set(asked.id, data);
     requestByReverse.set(data.id, asked.id);
+    const already = terminalEventOf(asked.id);
+    if (already !== undefined) {
+      await settleReverse(asked.id, already, ctx);
+    }
   });
 
   api.on(
     [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord],
     { id: "session-reverse-resolve", concurrency: Number.POSITIVE_INFINITY },
     async (event, ctx) => {
-      const data = pendingByRequest.get(event.data.id);
-      if (data === undefined) return;
-      pendingByRequest.delete(event.data.id);
-      requestByReverse.delete(data.id);
-      if (event.type === RequestAnswered.name) {
-        const answered = event.data as z.output<typeof RequestAnswered.schema>;
-        const given = settled(data.question, answered.answer);
-        await ctx.emit(SessionReverseAnswered, {
-          id: data.id,
-          session: data.session,
-          by: "starter",
-          answer: given.answer,
-          ...(given.always === undefined ? {} : { always: given.always }),
-        });
-        waiting.get(data.id)?.resolve(given.answer);
-        return;
-      }
-      waiting.get(data.id)?.resolve({ cancelled: true });
-      await closeUnanswered(ctx, data);
+      await settleReverse(event.data.id, event, ctx);
     },
   );
 

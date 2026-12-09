@@ -281,9 +281,7 @@ export interface TelegramHooks {
    *
    * It returns what became of the delivery, the outcome of its last call: a call that failed, was
    * denied or was cut short is reported to the owner, who is asked whether to send again. A hook
-   * that calls with `ctx.step` instead pauses the invocation on any outcome but success, and the
-   * owner is never told. A hook that returns nothing delivered; one that throws did not, though it
-   * may have got part of the way.
+   * that returns nothing delivered; one that throws did not, though it may have got part of the way.
    *
    * Without it the message stays in the journal and the agent reads it there.
    */
@@ -713,6 +711,39 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
     // Without a hook nothing is delivered, so no action says that something was.
     if (toAgent !== undefined) api.action(deliver);
 
+    const terminalRequestEventOf = (requestId: string): { readonly type: string; readonly data: unknown } | undefined => {
+      const reader = api.journal?.();
+      if (reader === undefined) return undefined;
+      for (const type of [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord]) {
+        const hit = reader.find({ type: type.name, field: "id", equals: requestId })[0];
+        if (hit !== undefined) return { type: hit.type, data: hit.data };
+      }
+      return undefined;
+    };
+
+    const settlingRetries = new Set<string>();
+    const settlePendingDelivery = async (
+      requestId: string,
+      event: { readonly type: string; readonly data: unknown },
+      ctx: Parameters<Parameters<typeof api.on>[2]>[1],
+    ): Promise<void> => {
+      if (settlingRetries.has(requestId)) return;
+      const pending = store.getPendingDelivery(requestId);
+      if (pending === undefined) return;
+      settlingRetries.add(requestId);
+      try {
+        if (event.type === RequestAnswered.name) {
+          const answered = event.data as z.output<typeof RequestAnswered.schema>;
+          if ("ids" in answered.answer && answered.answer.ids[0] === RETRY) {
+            await attemptDelivery(ctx, pending);
+          }
+        }
+        store.deletePendingDelivery(requestId);
+      } finally {
+        settlingRetries.delete(requestId);
+      }
+    };
+
     const askUndelivered = async (
       ctx: Parameters<Parameters<typeof api.on>[2]>[1],
       item: { readonly bot: string; readonly chat: ChatId; readonly message: MessageId; readonly text: string },
@@ -733,6 +764,10 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
           text: item.text,
         });
       });
+      const already = terminalRequestEventOf(asked.value.id);
+      if (already !== undefined) {
+        await settlePendingDelivery(asked.value.id, already, ctx);
+      }
     };
 
     const attemptDelivery = async (
@@ -780,12 +815,7 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
       [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord],
       { id: "agent-retry", concurrency: Number.POSITIVE_INFINITY },
       async (event, ctx) => {
-        const pending = store.takePendingDelivery(event.data.id);
-        if (pending === undefined) return;
-        if (event.type !== RequestAnswered.name) return;
-        const answered = event.data as z.output<typeof RequestAnswered.schema>;
-        if (!("ids" in answered.answer) || answered.answer.ids[0] !== RETRY) return;
-        await attemptDelivery(ctx, pending);
+        await settlePendingDelivery(event.data.id, event, ctx);
       },
     );
     api.service((ctx) => service.start(ctx, api.db, store));

@@ -25,7 +25,7 @@ import type { ActionName } from "@niwa-labs/core";
 import { harnessId, machineId } from "@niwa-labs/harness";
 import type { Harness, SessionControl } from "@niwa-labs/harness";
 import { messages } from "@niwa-labs/messages";
-import { question, requests } from "@niwa-labs/requests";
+import { RequestAnswered, RequestCancelledRecord, RequestExpiredRecord, question, requestAsk, requests } from "@niwa-labs/requests";
 import { sessions } from "@niwa-labs/sessions";
 import { z } from "zod";
 
@@ -154,58 +154,83 @@ function asker(): ReturnType<typeof plugin> {
       }),
     );
 
-    api.on(Asked, { concurrency: Number.POSITIVE_INFINITY }, async (data, step) => {
+    const pending = new Set<string>();
+    const settling = new Set<string>();
+
+    const settleOwnerAnswer = async (
+      requestId: string,
+      status: "answered" | "cancelled" | "expired",
+      ownerAnswer: unknown,
+      ctx: { call: <I, O, In = I>(target: ActionName, input: In) => Promise<O> },
+    ): Promise<void> => {
+      if (!pending.has(requestId) || settling.has(requestId)) return;
+      settling.add(requestId);
       let outcome: { ownerAnswer?: unknown; sessionAnswer?: unknown; error?: string };
       try {
-        // 1. The owner is asked: the request is addressed to the owner, and only the owner may
-        //    answer it.
-        const ownerAnswer = await step<
-          { to: typeof owner; question: unknown; input: unknown },
-          unknown
-        >(
-          "request.ask" as never,
-          { to: owner, ...Choice, input: { ...Choice.input, detail: data.what } } as never,
-          { key: "ask-owner" },
-        );
-
-        // 2. The session is asked the niwa way, with a schema. The session is given niwa's own
-        //    MCP server, so it can call "submit-answer".
-        const started = await step<
-          { harness: string; prompt: string; visible: { actions: string[]; disabledTools: string[] } },
-          { session: string }
-        >(
-          "session.start" as never,
-          {
+        if (status !== "answered") {
+          outcome = { error: `Request ${status}` };
+        } else {
+          // 2. The session is asked the niwa way, with a schema. The session is given niwa's own
+          //    MCP server, so it can call "submit-answer".
+          const started = await ctx.call<
+            { harness: string; prompt: string; visible: { actions: string[]; disabledTools: string[] } },
+            { session: string }
+          >(actionName("session.start"), {
             harness: HARNESS,
             prompt: "You answer questions for a caller. You answer with the niwa tool submit-answer.",
             visible: { actions: ["submit-answer"], disabledTools: [] },
-          } as never,
-          { key: "start-session" },
-        );
-        const answer = await step<
-          { session: string; prompt: string; schema: object },
-          { value: unknown }
-        >(
-          "session.ask" as never,
-          {
-            session: started.session,
-            prompt: `Answer with the word ${String((ownerAnswer as { text?: string } | undefined)?.text ?? "ok")}.`,
-            schema: ANSWER_SCHEMA,
-          } as never,
-          { key: "ask-session" },
-        );
-
-        outcome = { ownerAnswer, sessionAnswer: answer.value };
+          });
+          const answer = await ctx.call<{ session: string; prompt: string; schema: object }, { value: unknown }>(
+            actionName("session.ask"),
+            {
+              session: started.session,
+              prompt: `Answer with the word ${String((ownerAnswer as { text?: string } | undefined)?.text ?? "ok")}.`,
+              schema: ANSWER_SCHEMA,
+            },
+          );
+          outcome = { ownerAnswer, sessionAnswer: answer.value };
+        }
       } catch (error) {
-        // A step that failed pauses the invocation and one that waits suspends it: both are
-        // the invocation's own, so they go on up. Only a refusal is an outcome.
-        if (error instanceof Error && (error.name === "PauseSignal" || error.name === "SuspendSignal")) throw error;
         outcome = {
           error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
         };
+      } finally {
+        settling.delete(requestId);
       }
-      await step(REPORT, outcome, { key: "report" });
+      pending.delete(requestId);
+      await ctx.call(REPORT, outcome);
+    };
+
+    api.on(Asked, { id: "ask", concurrency: Number.POSITIVE_INFINITY }, async (data, ctx) => {
+      try {
+        // 1. The owner is asked: the request is addressed to the owner, and only the owner may
+        //    answer it.
+        const asked = await ctx.call(requestAsk, {
+          to: owner,
+          ...Choice,
+          input: { ...Choice.input, detail: data.what },
+        });
+        pending.add(asked.id);
+      } catch (error) {
+        await ctx.call(REPORT, {
+          error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+        });
+      }
     });
+
+    api.on(
+      [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord],
+      { id: "resolved", concurrency: Number.POSITIVE_INFINITY },
+      async (event, ctx) => {
+        if (event.type === RequestAnswered.name) {
+          await settleOwnerAnswer(event.data.id, "answered", event.data.answer, ctx);
+        } else if (event.type === RequestCancelledRecord.name) {
+          await settleOwnerAnswer(event.data.id, "cancelled", undefined, ctx);
+        } else {
+          await settleOwnerAnswer(event.data.id, "expired", undefined, ctx);
+        }
+      },
+    );
   });
 }
 

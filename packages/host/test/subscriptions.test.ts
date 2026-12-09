@@ -297,3 +297,51 @@ test("ownChain still blocks reentry when a handler emits via an action called as
     await home.cleanup();
   }
 });
+
+test("handler redelivery after restart reuses the same deterministic operationId for ctx.call", async () => {
+  const home = await tempHome();
+  try {
+    const operations: string[] = [];
+    let holdFirstRun = true;
+    let entered = false;
+    const never = new Promise<void>(() => {});
+
+    const recordOp = action("sub-dedup.call", {
+      description: "Record the operationId passed to the action.",
+      input: z.object({ n: z.number() }),
+      output: z.object({ ok: z.boolean() }),
+      recovery: "repeat",
+      effect: "record",
+      run: async (_input, ctx) => {
+        operations.push(String(ctx.operationId));
+        return { ok: true };
+      },
+    });
+
+    const dedupPlugin = (): Plugin =>
+      plugin("sub-dedup", (api) => {
+        api.action(recordOp);
+        api.on(Item, { id: "dedup" }, async (data, ctx) => {
+          await ctx.call(recordOp, { n: data.n });
+          if (holdFirstRun) {
+            entered = true;
+            await never;
+          }
+        });
+      });
+
+    const first = await serving(home.path, [producer(), dedupPlugin()]);
+    const emitted = await first.emit(Item, { n: 42 });
+    await eventually(() => entered);
+    await first.close();
+
+    holdFirstRun = false;
+    const second = await serving(home.path, [producer(), dedupPlugin()]);
+    await eventually(() => operations.length === 2);
+    expect(operations[0]).toBe(`sub-dedup/dedup:${String(emitted.id)}:sub-dedup.call:1`);
+    expect(operations[1]).toBe(operations[0]);
+    await second.close();
+  } finally {
+    await home.cleanup();
+  }
+});

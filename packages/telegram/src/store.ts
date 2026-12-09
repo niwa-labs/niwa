@@ -256,8 +256,8 @@ export class TelegramStore {
       .run();
   }
 
-  /** Pop and return a pending delivery row for a resolved retry request, if any. */
-  takePendingDelivery(
+  /** Read a pending delivery row for a retry request without deleting it. */
+  getPendingDelivery(
     requestId: string,
   ): { readonly bot: string; readonly chat: ChatId; readonly message: MessageId; readonly text: string } | undefined {
     if (!this.db.open) return undefined;
@@ -267,16 +267,21 @@ export class TelegramStore {
       .where(eq(telegramPendingDeliveriesTable.requestId, requestId))
       .get();
     if (row === undefined) return undefined;
-    this.db.client
-      .delete(telegramPendingDeliveriesTable)
-      .where(eq(telegramPendingDeliveriesTable.requestId, requestId))
-      .run();
     return {
       bot: row.bot,
       chat: chatSchema.parse(row.chat),
       message: messageSchema.parse(row.message),
       text: row.text,
     };
+  }
+
+  /** Delete a pending delivery row after retry resolution completes. */
+  deletePendingDelivery(requestId: string): void {
+    if (!this.db.open) return;
+    this.db.client
+      .delete(telegramPendingDeliveriesTable)
+      .where(eq(telegramPendingDeliveriesTable.requestId, requestId))
+      .run();
   }
 
   /** Atomically claim the single delivery attempt for a received Telegram record; returns false if already attempted. */

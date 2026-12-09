@@ -146,6 +146,57 @@ export function harnessConfirm(options: HarnessConfirmOptions): Plugin {
       return () => {};
     });
 
+    const terminalEventOf = (requestId: string): { readonly type: string; readonly data: unknown } | undefined => {
+      const reader = api.journal?.();
+      if (reader === undefined) return undefined;
+      for (const type of [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord]) {
+        const hit = reader.find({ type: type.name, field: "id", equals: requestId })[0];
+        if (hit !== undefined) return { type: hit.type, data: hit.data };
+      }
+      return undefined;
+    };
+
+    const settling = new Set<string>();
+    const settleConfirm = async (
+      requestId: string,
+      event: { readonly type: string; readonly data: unknown },
+      ctx: Parameters<Parameters<typeof api.on>[2]>[1],
+    ): Promise<void> => {
+      if (!api.db.open || settling.has(requestId)) return;
+      settling.add(requestId);
+      try {
+        const row = api.db.client
+          .select()
+          .from(harnessConfirmPendingTable)
+          .where(eq(harnessConfirmPendingTable.requestId, requestId))
+          .get();
+        if (row === undefined) return;
+        if (event.type === RequestAnswered.name) {
+          const answered = event.data as z.output<typeof RequestAnswered.schema>;
+          const parsed = "form" in answered.answer ? HarnessConfirmAnswerSchema.safeParse(answered.answer.form) : undefined;
+          if (parsed?.success && parsed.data.answer !== "no") {
+            const data = HarnessProposalSchema.parse(JSON.parse(row.proposalJson));
+            const confirmed = {
+              id: parsed.data.id,
+              kind: data.kind,
+              machine: parsed.data.machine,
+              home: data.home,
+              ...(data.binary === undefined ? {} : { binary: data.binary }),
+            };
+            const binding = bindingOf(confirmed);
+            checkFree(registry, binding.instance);
+            await ctx.emit(HarnessConfirmed, confirmed);
+            register(registry, binding);
+          }
+        }
+        api.db.transaction((tx) => {
+          tx.client.delete(harnessConfirmPendingTable).where(eq(harnessConfirmPendingTable.requestId, requestId)).run();
+        });
+      } finally {
+        settling.delete(requestId);
+      }
+    };
+
     api.on(HarnessProposed, { concurrency: Number.POSITIVE_INFINITY }, async (data, ctx) => {
       const asked = await ctx.call(requestAsk, {
         to: { kind: "owner" },
@@ -159,39 +210,17 @@ export function harnessConfirm(options: HarnessConfirmOptions): Plugin {
           .onConflictDoNothing()
           .run();
       });
+      const already = terminalEventOf(asked.id);
+      if (already !== undefined) {
+        await settleConfirm(asked.id, already, ctx);
+      }
     });
 
     api.on(
       [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord],
       { id: "harness-confirm-resolve", concurrency: Number.POSITIVE_INFINITY },
       async (event, ctx) => {
-        const row = api.db.open
-          ? api.db.client
-              .select()
-              .from(harnessConfirmPendingTable)
-              .where(eq(harnessConfirmPendingTable.requestId, event.data.id))
-              .get()
-          : undefined;
-        if (row === undefined) return;
-        api.db.transaction((tx) => {
-          tx.client.delete(harnessConfirmPendingTable).where(eq(harnessConfirmPendingTable.requestId, event.data.id)).run();
-        });
-        if (event.type !== RequestAnswered.name) return;
-        const answered = event.data as z.output<typeof RequestAnswered.schema>;
-        const parsed = "form" in answered.answer ? HarnessConfirmAnswerSchema.safeParse(answered.answer.form) : undefined;
-        if (!parsed?.success || parsed.data.answer === "no") return;
-        const data = HarnessProposalSchema.parse(JSON.parse(row.proposalJson));
-        const confirmed = {
-          id: parsed.data.id,
-          kind: data.kind,
-          machine: parsed.data.machine,
-          home: data.home,
-          ...(data.binary === undefined ? {} : { binary: data.binary }),
-        };
-        const binding = bindingOf(confirmed);
-        checkFree(registry, binding.instance);
-        await ctx.emit(HarnessConfirmed, confirmed);
-        register(registry, binding);
+        await settleConfirm(event.data.id, event, ctx);
       },
     );
   }, { version: "1" });

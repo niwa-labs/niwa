@@ -1,18 +1,17 @@
-// Ids a person types: a request, a run or an invocation is named by a unique start or end of its id,
-// or by its short form; a text that fits several is refused with the candidates; a run names its own
-// open ask (`request.answer --run`) and its own pause (`workflow.resume --run --choice`).
+// Ids a person types: a request or a run is named by a unique start or end of its id, or by its
+// short form; a text that fits several is refused with the candidates; a run names its own open
+// ask (`request.answer --run`) and its own pause (`workflow.resume --run --choice`).
 
 import { afterEach, expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import type { NiwaApi } from "@niwa-labs/client";
-import { RESOLVE_ACTION, action, actionName, record, shortInvocation, shortRun } from "@niwa-labs/core";
+import { actionName, shortRun } from "@niwa-labs/core";
 import { logLine } from "@niwa-labs/cli";
 import {
   createNiwa,
   eventually,
-  plugin,
   tempHome,
   connectAsOwner,
   requests,
@@ -20,7 +19,6 @@ import {
   workflow,
 } from "@niwa-labs/testing";
 import type { Host } from "@niwa-labs/testing";
-import { z } from "zod";
 
 const START = actionName("workflow.start");
 const WAIT = actionName("workflow.wait");
@@ -40,32 +38,11 @@ afterEach(async () => {
   for (const home of homes.splice(0)) await home.cleanup();
 });
 
-const Ping = record("short-ids.ping", z.object({ mode: z.enum(["pause", "wait"]), run: z.string().optional() }));
-const Pong = record("short-ids.pong", z.object({}));
-const FAIL_STEP = action("short-ids.fail", {
-  description: "Fails to pause the invocation.",
-  input: z.object({}),
-  output: z.object({}),
-  recovery: "do-not-repeat",
-  effect: "write",
-  run: () => {
-    throw new Error("boom");
-  },
-});
-
 async function served(): Promise<{ host: Host; owner: NiwaApi; home: string }> {
   const home = await tempHome();
   homes.push(home);
   const host = createNiwa({ home: home.path });
-  const probe = plugin("short-ids-probe", (api) => {
-    api.declare(Ping, Pong);
-    api.action(FAIL_STEP);
-    api.on(Ping, { concurrency: Number.POSITIVE_INFINITY }, async (data, step) => {
-      if (data.mode === "pause") await step(FAIL_STEP, {});
-      else await step.wait(Pong);
-    });
-  });
-  host.use(probe, requests(), timers([]), workflow());
+  host.use(requests(), timers([]), workflow());
   await host.serve();
   hosts.push(host);
   const owner = await connectAsOwner(home.path);
@@ -133,8 +110,8 @@ test("a request is named by its id, a unique end of it, or by the run that asked
   await expect(owner.call(CANCEL, { id: "req-nothing" })).rejects.toThrow("does not exist");
 }, 30_000);
 
-test("a run is named by a unique start of its id; its pause is answered by the run, and an invocation by its short form", async () => {
-  const { host, owner, home } = await served();
+test("a run is named by a unique start of its id and its pause is answered by the run", async () => {
+  const { owner, home } = await served();
   const boom = await scriptIn(home, "boom.js", 'export default workflow({}, async () => { throw new Error("boom"); });');
   const runBoom1 = ((await owner.call(START, { file: boom })) as { run: string }).run;
   const runBoom2 = ((await owner.call(START, { file: boom })) as { run: string }).run;
@@ -152,43 +129,6 @@ test("a run is named by a unique start of its id; its pause is answered by the r
 
   await owner.call(RESUME, { choice: "cancel", run: runBoom2.slice(0, 7) });
   await eventually(async () => (await stateOf(owner, runBoom2)).state === "finished", 20_000);
-
-  await host.emit(Ping, { mode: "pause" });
-  let pausedInv: string | undefined;
-  await eventually(async () => {
-    const row = (await host.records.read()).find(
-      (one) => one.type === "niwa.invocation.state" && (one.data as { state?: string }).state === "paused",
-    );
-    pausedInv = (row?.data as { invocation?: string } | undefined)?.invocation;
-    return pausedInv !== undefined;
-  }, 20_000);
-  await host.call(RESOLVE_ACTION, { invocation: shortInvocation(pausedInv!), choice: "cancel" });
-  await eventually(async () =>
-    (await host.records.read()).some(
-      (one) =>
-        one.type === "niwa.invocation.state" &&
-        (one.data as { invocation?: string; state?: string }).invocation === pausedInv &&
-        (one.data as { state?: string }).state === "done",
-    ),
-  20_000);
-}, 30_000);
-
-test("niwa.invocation.resolve takes --run: the one paused invocation of that run", async () => {
-  const { host } = await served();
-  const runPause1 = "run-aabbcc11";
-  await host.emit(Ping, { mode: "pause", run: runPause1 });
-  await eventually(async () =>
-    (await host.records.read()).some(
-      (one) => one.type === "niwa.invocation.state" && (one.data as { state?: string }).state === "paused",
-    ),
-  20_000);
-  await expect(host.call(RESOLVE_ACTION, { run: "run-ffffff", choice: "cancel" })).rejects.toThrow("has no paused invocation");
-  await host.call(RESOLVE_ACTION, { run: runPause1.slice(0, 7), choice: "cancel" });
-  await eventually(async () =>
-    (await host.records.read()).some(
-      (one) => one.type === "niwa.invocation.state" && (one.data as { state?: string }).state === "done",
-    ),
-  20_000);
 }, 30_000);
 
 test("short forms: a long run id shows its first eight characters", () => {
@@ -197,24 +137,17 @@ test("short forms: a long run id shows its first eight characters", () => {
   expect(shortRun("run_boom")).toBe("run_boom");
 }, 30_000);
 
-test("niwa log shows a short subject: the request by its id, the invocation by its hash, and the data gets the room", async () => {
+test("niwa log shows a short subject: the request by its id, and the data gets the room", async () => {
   const { host, owner, home } = await served();
   const runLog = ((await owner.call(START, { file: await scriptIn(home, "log.js", asker("ship")) })) as { run: string }).run;
   await openAsks(owner, [runLog]);
-  await host.emit(Ping, { mode: "wait" });
-  const waiting = (line: string): boolean => line.includes("invocation.state") && line.includes("waiting");
-  let lines: string[] = [];
   let created: string | undefined;
   await eventually(async () => {
     const rows = await host.records.read();
-    lines = rows.map((one) => logLine(one, 200));
-    // The record itself, not another that names its type (the position of a subscription to it).
     const row = rows.find((one) => one.type === "request.created");
     created = row === undefined ? undefined : logLine(row, 200);
-    return lines.some(waiting);
-  }, 20_000, "the invocation should be logged as waiting");
+    return created !== undefined;
+  }, 20_000, "the request should be logged");
   expect(created).toMatch(/request\.created +req-[0-9a-f]{6,8} /);
   expect(created).not.toContain("op_");
-  const state = lines.find(waiting);
-  expect(state).toMatch(/invocation:inv_[0-9a-f]{8} {2}state=waiting/);
 }, 30_000);

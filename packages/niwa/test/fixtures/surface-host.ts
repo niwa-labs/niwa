@@ -131,9 +131,9 @@ export function makePlugin() {
     api.action(whoami);
     api.action(addAction);
     api.action(handled);
-    // The handler of Note: it writes to the journal, so the CLI has records to read.
-    api.on(Note, async (data, step) => {
-      await step(handled, { text: data.text });
+    // The handler of Note: it calls handled, verifying reactive dispatch works end-to-end.
+    api.on(Note, async (data, ctx) => {
+      await ctx.call(handled, { text: data.text });
     });
   });
 }

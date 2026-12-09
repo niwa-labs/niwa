@@ -164,7 +164,7 @@ test("a trigger of a type the core writes is not refused, and a plugin installed
   try {
     niwa.use(
       plugin("core-watcher", (api) => {
-        api.on(trigger(record("niwa.invocation.state", z.object({})), { name: "core:state", filter: {} }), () => {});
+        api.on(trigger(record("niwa.handler.failed", z.object({})), { name: "core:failed", filter: {} }), () => {});
       }),
     );
     await niwa.serve();

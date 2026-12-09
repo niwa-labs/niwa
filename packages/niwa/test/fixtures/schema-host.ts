@@ -168,30 +168,26 @@ function asker(): ReturnType<typeof plugin> {
       },
     });
     api.action(report);
-    api.on(Asked, { concurrency: Number.POSITIVE_INFINITY }, async (data, step) => {
+    api.on(Asked, { concurrency: Number.POSITIVE_INFINITY }, async (data, ctx) => {
       const schema = data.schema === "impossible" ? IMPOSSIBLE_SCHEMA : ANSWER_SCHEMA;
       let outcome: { session: string; value?: unknown; error?: string };
       try {
-        const answer = await step<{ session: string; prompt: string; schema: object }, { value: unknown }>(
+        const answer = await ctx.call<{ session: string; prompt: string; schema: object }, { value: unknown }>(
           SESSION_ASK,
           {
             session: data.session,
             prompt: "What is 21 + 21? Answer with the number only.",
             schema,
           },
-          { key: "ask" },
         );
         outcome = { session: data.session, value: answer.value };
       } catch (error) {
-        // A step that failed pauses the invocation and one that waits suspends it: both are
-        // the invocation's own, so they go on up. Only a refusal is an outcome.
-        if (error instanceof Error && (error.name === "PauseSignal" || error.name === "SuspendSignal")) throw error;
         outcome = {
           session: data.session,
           error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
         };
       }
-      await step(report, outcome, { key: "report" });
+      await ctx.call(report, outcome);
     });
   });
 }

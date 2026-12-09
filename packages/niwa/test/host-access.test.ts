@@ -101,14 +101,11 @@ test("a short id never names, or lists in a refusal, a run or a request of anoth
   expect(none).toContain("has no open ask");
 }, 30_000);
 
-test("a client that is not the owner names an invocation by its whole id only", async () => {
+test("a client that is not the owner cannot resume another principal's paused run", async () => {
   const { owner, home, limited } = await served();
   const other = await limited("other");
   const boom = await scriptIn(home, "boom.js", 'export default workflow({}, async () => { throw new Error("boom"); });');
   const runBoom = ((await owner.call(actionName("workflow.start"), { file: boom })) as { run: string }).run;
   await owner.call(actionName("workflow.wait"), { timeoutMs: 20_000, run: runBoom });
-  const resolve = actionName("niwa.invocation.resolve");
-  await expect(other.call(resolve, { run: runBoom, choice: "cancel" })).rejects.toThrow("only the owner");
-  await expect(other.call(resolve, { invocation: "boom", choice: "cancel" })).rejects.toThrow("only the owner");
   await expect(other.call(actionName("workflow.resume"), { run: runBoom, choice: "cancel" })).rejects.toThrow("only the owner or whoever made it");
 }, 30_000);

@@ -74,21 +74,21 @@ test("the CLI reads the records of the journal, traces a record and reads its ca
     // The observation actions of the core are commands, because the host declares them.
     const records = await cli(homePath, ["niwa.records.read"]);
     expect(records.code).toBe(0);
-    expect(records.out).toContain("niwa.invocation.admitted");
+    expect(records.out).toContain(Note.name);
 
     // The machine form is JSON: a script reads it.
     const machine = await cli(homePath, ["--json", "niwa.records.read"]);
     expect(machine.code).toBe(0);
     const parsed = (JSON.parse(machine.out) as { records: Array<{ type: string; id: string }> }).records;
     expect(Array.isArray(parsed)).toBe(true);
-    expect(parsed.some((record) => record.type === "niwa.invocation.admitted")).toBe(true);
+    expect(parsed.some((record) => record.type === Note.name)).toBe(true);
 
     // The trace of a record that exists is not empty, and the causes of it are readable.
-    const id = parsed.find((record) => record.type === "niwa.invocation.admitted")?.id;
+    const id = parsed.find((record) => record.type === Note.name)?.id;
     expect(id).toBeDefined();
     const traced = await cli(homePath, ["niwa.trace", "--id", String(id)]);
     expect(traced.code).toBe(0);
-    expect(traced.out).toContain("niwa.invocation.admitted");
+    expect(traced.out).toContain(Note.name);
 
     const caused = await cli(homePath, ["niwa.causes", "--id", String(id)]);
     expect(caused.code).toBe(0);
@@ -325,7 +325,7 @@ test("niwa log prints one line per record, hides the noise, filters, and follows
     // The noise is hidden unless everything is asked for.
     const quiet = await cli(home.path, ["log", "-n", "200"]);
     expect(quiet.out).not.toContain("step.intent");
-    expect((await cli(home.path, ["log", "-n", "500", "--all"])).out).toContain("invocation.admitted");
+    expect((await cli(home.path, ["log", "-n", "500", "--all"])).out).toContain("access.issued");
 
     // The machine form is one record per line.
     const machine = await cli(home.path, ["log", "--json", "--type", "surface.note", "-n", "3"]);
@@ -454,9 +454,11 @@ test("the CLI speaks as the owner: a request to the owner is answered from the t
     host.use(
       plugin("cli-asker", (api) => {
         api.declare(Start, Continued);
-        api.on(Start, async (data, step) => {
-          const { answer } = answeredBy(await step(requestAsk, { to: data.to, ...Choice }));
-          await step.emit(Continued, { answer: JSON.stringify(answer) });
+        api.on(Start, async (data, ctx) => {
+          await ctx.call(requestAsk, { to: data.to, ...Choice });
+        });
+        api.on(RequestAnswered, async (data, ctx) => {
+          await ctx.emit(Continued, { answer: JSON.stringify(data.answer) });
         });
       }),
     );

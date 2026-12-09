@@ -35,11 +35,8 @@ const WORKFLOW_START: NiwaActionName = actionName("workflow.start");
 /** The action that waits for a run to finish or pause. */
 const WORKFLOW_WAIT: NiwaActionName = actionName("workflow.wait");
 
-/** The action that resolves a paused invocation. */
-const RESOLVE: NiwaActionName = actionName("niwa.invocation.resolve");
-
-/** The action that lists what waits. */
-const REQUEST_OPEN: NiwaActionName = actionName("request.open");
+/** The action that resumes a paused workflow run. */
+const WORKFLOW_RESUME: NiwaActionName = actionName("workflow.resume");
 
 /** How long a run may take before the test gives up on it. */
 const RUN_DEADLINE_MS = 900_000;
@@ -65,38 +62,19 @@ function must<T>(value: T | undefined, what: string): T {
 /** The data of a "workflow.run.finished" record. */
 const RunFinishedData = z.object({ run: z.string(), outcome: z.object({ status: z.string(), result: z.unknown().optional() }) });
 
-/** The data of a step intent: the action and the input of the step. */
-const StepIntentData = z.object({
-  invocation: z.string(),
+/** The data of a workflow step start: the action and the input of the step. */
+const StepStartedData = z.object({
+  run: z.string(),
   key: z.string(),
   action: z.string(),
   input: z.unknown(),
 });
 
-/** The data of a step outcome. */
-const StepOutcomeData = z.object({
-  invocation: z.string(),
+/** The data of a workflow step settlement. */
+const StepSettledData = z.object({
+  run: z.string(),
   key: z.string(),
   outcome: z.object({ status: z.string() }),
-});
-
-/** The data of an invocation state. */
-const InvocationState = z.object({
-  invocation: z.string(),
-  state: z.string(),
-  reason: z.string().optional(),
-  choices: z.array(z.string()).optional(),
-  key: z.string().optional(),
-});
-
-/** What "request.open" answers. */
-const OpenOutput = z.object({
-  requests: z.array(
-    z.union([
-      z.object({ kind: z.literal("paused"), invocation: z.string(), choices: z.array(z.string()) }),
-      z.object({ id: z.string() }).passthrough(),
-    ]),
-  ),
 });
 
 /** Wait until the condition holds; the failure says what was waited for. */
@@ -147,8 +125,8 @@ test.skipIf(!(live && Bun.which("mcode")))(
       expect(runFinished.run).toBe(started.run);
 
       // 2. The step keys are distinct: the two calls of the parallel are told apart.
-      const intents = recordsOf(records, "niwa.step.intent").map((record) =>
-        StepIntentData.parse(record.data),
+      const intents = recordsOf(records, "workflow.step.started").map((record) =>
+        StepStartedData.parse(record.data),
       );
       const agentSteps = intents.filter((entry) => entry.action.startsWith("session.start."));
       const keys = agentSteps.map((entry) => entry.key);
@@ -165,8 +143,8 @@ test.skipIf(!(live && Bun.which("mcode")))(
       expect(labels).toEqual(["work:alpha", "work:bravo", "work:charlie"]);
 
       // Every call ended: none of them is still in flight.
-      const outcomes = recordsOf(records, "niwa.step.outcome").map((record) =>
-        StepOutcomeData.parse(record.data),
+      const outcomes = recordsOf(records, "workflow.step.settled").map((record) =>
+        StepSettledData.parse(record.data),
       );
       for (const step of agentSteps) {
         const ended = outcomes.find((entry) => entry.key === step.key);
@@ -189,7 +167,7 @@ test.skipIf(!(live && Bun.which("mcode")))(
       );
       const traced = await api.trace(runRequested.id);
       const tracedTypes = traced.map((record) => typeOf(record));
-      expect(tracedTypes).toContain("niwa.step.intent");
+      expect(tracedTypes).toContain("workflow.step.started");
       expect(tracedTypes).toContain("session.started");
       expect(tracedTypes).toContain("workflow.run.finished");
       const roots = new Set(traced.map((record) => String(record.root)));
@@ -250,19 +228,13 @@ test.skipIf(!(live && Bun.which("mcode")))(
       expect(waited.reason).toContain("the script is broken");
       const pausedRecords = await api.records.read();
 
-      // The pause is a request the owner sees.
-      const open = OpenOutput.parse(await api.call(REQUEST_OPEN, {}));
-      const openPauses = open.requests.filter((entry) => entry.kind === "paused");
-      expect(openPauses).toHaveLength(1);
-      expect(openPauses[0]?.choices).toEqual(["retry", "cancel"]);
-
       // How many sessions were started before the pause: the two calls of the script.
       const sessionsBefore = recordsOf(pausedRecords, "session.started").length;
       expect(sessionsBefore).toBe(2);
 
       // The script is fixed and the owner retries: the run finishes.
       await Bun.write(flag, "1");
-      await api.call(RESOLVE, { invocation: openPauses[0]?.invocation, choice: "retry" });
+      await api.call(WORKFLOW_RESUME, { run: started.run, choice: "retry" });
 
       await runFinishes(api, started.run, RUN_DEADLINE_MS);
       const after = await api.records.read();
@@ -278,7 +250,7 @@ test.skipIf(!(live && Bun.which("mcode")))(
 
       // The sends to the sessions: the question of each session was asked once, and no more.
       // The workflow asks a session with "session.ask", so that is what the journal shows.
-      const asks = recordsOf(after, "niwa.step.intent").filter(
+      const asks = recordsOf(after, "workflow.step.started").filter(
         (record) => (record.data as { action?: string }).action === "session.ask",
       );
       expect(asks.length).toBe(sessionsBefore);
@@ -286,10 +258,6 @@ test.skipIf(!(live && Bun.which("mcode")))(
       // The run finished with the result of the script.
       const finished = must(recordsOf(after, "workflow.run.finished")[0], "record of the finished run");
       expect(RunFinishedData.parse(finished.data).run).toBe(started.run);
-
-      // The pause is gone: nothing waits any more.
-      const openAfter = OpenOutput.parse(await api.call(REQUEST_OPEN, {}));
-      expect(openAfter.requests.filter((entry) => entry.kind === "paused")).toHaveLength(0);
 
       console.log(`second run: the retry finished without asking the agents again (${String(sessionsAfter)} sessions)`);
     } finally {

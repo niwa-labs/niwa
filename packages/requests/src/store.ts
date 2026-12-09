@@ -1,9 +1,8 @@
 /**
  * Indexed Drizzle ORM persistence for `@niwa-labs/requests`.
  *
- * Replaces the O(N) full-journal `RequestLedger` fold with SQLite tables (`requests` and
- * `request_paused_invocations`) indexed by status, deadline, question, cause, addressee, and
- * run/client sender.
+ * Replaces the O(N) full-journal `RequestLedger` fold with an indexed `requests` SQLite table
+ * queried by status, deadline, question, cause, addressee, and run/client sender.
  */
 
 import { createHash } from "node:crypto";

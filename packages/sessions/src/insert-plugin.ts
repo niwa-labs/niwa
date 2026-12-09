@@ -169,6 +169,47 @@ export function insertPlugin(options: InsertPluginOptions = {}): Plugin {
       return () => {};
     });
 
+    const terminalEventOf = (requestId: string): { readonly type: string; readonly data: unknown } | undefined => {
+      const reader = api.journal?.();
+      if (reader === undefined) return undefined;
+      for (const type of [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord]) {
+        const hit = reader.find({ type: type.name, field: "id", equals: requestId })[0];
+        if (hit !== undefined) return { type: hit.type, data: hit.data };
+      }
+      return undefined;
+    };
+
+    const settling = new Set<string>();
+    const settlePermission = async (requestId: string, event: { readonly type: string; readonly data: unknown }): Promise<void> => {
+      if (!api.db.open || settling.has(requestId)) return;
+      settling.add(requestId);
+      try {
+        const row = api.db.client
+          .select()
+          .from(insertPermissionPendingTable)
+          .where(eq(insertPermissionPendingTable.requestId, requestId))
+          .get();
+        if (row === undefined) return;
+        const askedEvent = PermissionAskedEventSchema.parse(JSON.parse(row.eventJson));
+        if (event.type === RequestAnswered.name) {
+          const answered = event.data as z.output<typeof RequestAnswered.schema>;
+          const carried: PermissionAnswer = {
+            requestId: askedEvent.requestId,
+            allow: "ids" in answered.answer && answered.answer.ids[0] === ALLOW,
+          };
+          await router.answer(askedEvent.session, carried);
+        } else {
+          const reason = event.type === RequestCancelledRecord.name ? "cancelled" : "expired";
+          await router.answer(askedEvent.session, { requestId: askedEvent.requestId, allow: false, reason });
+        }
+        api.db.transaction((tx) => {
+          tx.client.delete(insertPermissionPendingTable).where(eq(insertPermissionPendingTable.requestId, requestId)).run();
+        });
+      } finally {
+        settling.delete(requestId);
+      }
+    };
+
     // Open a non-blocking owner request for each permission prompt; deliver the answer reactively.
     api.on(PermissionAsked, { concurrency: Number.POSITIVE_INFINITY }, async (data, ctx) => {
       const side = router.sideOf(data.session);
@@ -192,34 +233,17 @@ export function insertPlugin(options: InsertPluginOptions = {}): Plugin {
           .onConflictDoNothing()
           .run();
       });
+      const already = terminalEventOf(asked.id);
+      if (already !== undefined) {
+        await settlePermission(asked.id, already);
+      }
     });
 
     api.on(
       [RequestAnswered, RequestCancelledRecord, RequestExpiredRecord],
       { id: "permission-resolve", concurrency: Number.POSITIVE_INFINITY },
       async (event) => {
-        if (!api.db.open) return;
-        const row = api.db.client
-          .select()
-          .from(insertPermissionPendingTable)
-          .where(eq(insertPermissionPendingTable.requestId, event.data.id))
-          .get();
-        if (row === undefined) return;
-        api.db.transaction((tx) => {
-          tx.client.delete(insertPermissionPendingTable).where(eq(insertPermissionPendingTable.requestId, event.data.id)).run();
-        });
-        const askedEvent = PermissionAskedEventSchema.parse(JSON.parse(row.eventJson));
-        if (event.type === RequestAnswered.name) {
-          const answered = event.data as z.output<typeof RequestAnswered.schema>;
-          const carried: PermissionAnswer = {
-            requestId: askedEvent.requestId,
-            allow: "ids" in answered.answer && answered.answer.ids[0] === ALLOW,
-          };
-          await router.answer(askedEvent.session, carried);
-          return;
-        }
-        const reason = event.type === RequestCancelledRecord.name ? "cancelled" : "expired";
-        await router.answer(askedEvent.session, { requestId: askedEvent.requestId, allow: false, reason });
+        await settlePermission(event.data.id, event);
       },
     );
   }, { version: "1" });

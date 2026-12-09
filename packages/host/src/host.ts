@@ -2951,6 +2951,7 @@ class Niwa implements Host {
     const causal = { cause: record.id, root: record.root };
     let emitOrdinal = 0;
     let batchOrdinal = 0;
+    const callOrdinals = new Map<string, number>();
 
     const writeHandlerEntries = (
       entries: readonly { type: RecordType<any>; data: unknown; opts?: EmitOptions }[],
@@ -3006,8 +3007,11 @@ class Niwa implements Host {
       opts?: HandlerCallOptions,
     ): Promise<OutsideCall<O>> => {
       const caller = opts?.as === undefined ? actor : this.callerOfPrincipal(opts.as);
+      const targetName = typeof target === "string" ? target : String(target.name);
+      const ordinal = (callOrdinals.get(targetName) ?? 0) + 1;
+      callOrdinals.set(targetName, ordinal);
       const made: MadeUnder = {
-        operation: opts?.operationId ?? newOperationId(),
+        operation: opts?.operationId ?? (`${id}:${record.id}:${targetName}:${String(ordinal)}` as OperationId),
         actor,
         began: () => {},
       };
