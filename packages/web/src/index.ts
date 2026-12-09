@@ -231,6 +231,7 @@ function instanceHostname(): string {
 const METHODS: Readonly<Record<string, string>> = {
   [LOGIN_PATH]: "GET",
   "/": "GET",
+  "/favicon.ico": "GET",
   "/events": "GET",
   "/api/info": "GET",
   "/api/viewer": "GET",
@@ -275,6 +276,8 @@ async function route(context: Context, request: Request): Promise<Response> {
     }
     case "/":
       return app === undefined ? html(pages.feed()) : appPage(app);
+    case "/favicon.ico":
+      return new Response(null, { status: 204, headers: SECURITY_HEADERS });
     case "/api/viewer":
       return json(200, await viewerOf(api, WEB_CLIENT_ID));
     case "/api/catalogue":

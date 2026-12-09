@@ -45,6 +45,12 @@ export function tracedLine(record: TracedRecordAnswer): string {
   return `${"  ".repeat(record.depth)}${recordLine(record)}`;
 }
 
+/** The causes of a record, one per line. */
+export function renderCauses(records: RecordAnswer[]): string {
+  if (records.length === 0) return "no recorded causes";
+  return records.map(recordLine).join("\n");
+}
+
 /** The trace, one record per line, deeper first. */
 export function renderTrace(records: TracedRecordAnswer[]): string {
   if (records.length === 0) return "nothing grew from that record";

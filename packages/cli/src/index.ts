@@ -23,6 +23,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 import {
+  CAUSES_ACTION,
   connect,
   livingHolderPid,
   DescriptionOutput,
@@ -31,6 +32,7 @@ import {
   STATUS_ACTION,
   STOP_ACTION,
   StatusOutput,
+  TRACE_ACTION,
   TracedRecordsOutput,
   withWorkingDirectory,
 } from "@niwa-labs/client";
@@ -42,6 +44,7 @@ import { SKILL_USAGE } from "./skill/command.ts";
 import {
   fieldsOf,
   recordLine,
+  renderCauses,
   renderDescription,
   renderRecords,
   renderStatus,
@@ -402,7 +405,7 @@ async function runAction(
     { fillCwd: action.effect !== "read" },
   );
   const result = await api.call(action.name, input);
-  return { output: renderAnswer(result, format), code: 0 };
+  return { output: renderAnswer(result, format, action.name), code: 0 };
 }
 
 /**
@@ -413,7 +416,7 @@ async function runAction(
  * record types it is. Anything else is printed as the value it is, so the machine form is the
  * value itself.
  */
-export function renderAnswer(value: unknown, format: Format): string {
+export function renderAnswer(value: unknown, format: Format, action?: string): string {
   if (format === "json") return JSON.stringify(value, null, 2);
   const description = DescriptionOutput.safeParse(value);
   if (description.success) return renderDescription(description.data);
@@ -421,8 +424,12 @@ export function renderAnswer(value: unknown, format: Format): string {
   if (status.success) return renderStatus(status.data);
   const read = RecordsOutput.safeParse(value);
   if (read.success) return `${renderRecords(read.data.records)}\nnext: ${String(read.data.next)}`;
+  if (action === CAUSES_ACTION) {
+    const causes = RecordList.safeParse(value);
+    if (causes.success) return renderCauses(causes.data);
+  }
   const trace = TracedRecordsOutput.safeParse(value);
-  if (trace.success) return renderTrace(trace.data);
+  if (trace.success && (trace.data.length > 0 || action === TRACE_ACTION)) return renderTrace(trace.data);
   const records = RecordList.safeParse(value);
   if (records.success) return renderRecords(records.data);
   return renderValue(value, format);

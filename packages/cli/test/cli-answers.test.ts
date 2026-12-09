@@ -36,6 +36,14 @@ test("a list of records without a depth is printed as records", () => {
   expect(out).not.toContain("next:");
 });
 
+test("empty niwa.causes and niwa.trace render distinct direction-accurate messages", () => {
+  expect(renderAnswer([], "text", "niwa.causes")).toBe("no recorded causes");
+  expect(renderAnswer([RECORD], "text", "niwa.causes")).toContain("note.written");
+  expect(renderAnswer([], "text", "niwa.trace")).toBe("nothing grew from that record");
+  expect(renderAnswer([], "text")).toBe("no records");
+  expect(renderAnswer([], "json", "niwa.causes")).toBe("[]");
+});
+
 test("a value that only looks like a read is printed as the value it is", () => {
   const looksLikeRead = { records: [{ id: "r1", seq: "seven", type: 3 }], next: 1 };
   const out = renderAnswer(looksLikeRead, "text");

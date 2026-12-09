@@ -88,8 +88,11 @@ test("the app's files are served with their types, and nothing outside the folde
   expect((await webFetch(`${web.url}/assets/%2e%2e/index.html`)).status).toBe(404);
   expect((await webFetch(`${web.url}/assets/..%2f..%2fsecret.txt`)).status).toBe(404);
   expect((await webFetch(`${web.url}/assets/%00`)).status).toBe(404);
-  // A file that is not there is not a page of the app.
-  expect((await webFetch(`${web.url}/favicon.ico`)).status).toBe(404);
+  // A file that is not there is not a page of the app, while /favicon.ico returns 204 instead of logging a 404.
+  expect((await webFetch(`${web.url}/missing.ico`)).status).toBe(404);
+  expect((await webFetch(`${web.url}/favicon.ico`)).status).toBe(204);
+  expect((await webFetch(`${web.url}/favicon.ico`, { method: "POST" })).status).toBe(405);
+  expect((await fetch(`${web.url}/favicon.ico`)).status).toBe(401);
   expect((await webFetch(`${web.url}/api/nothing`)).status).toBe(404);
   expect((await webFetch(`${web.url}/runs/run-1`, { method: "POST" })).status).toBe(405);
   // Without the cookie nothing is served.

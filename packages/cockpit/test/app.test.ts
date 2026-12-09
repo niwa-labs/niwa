@@ -283,6 +283,12 @@ test("the app is built from the kit and the SDK too, so a change in either makes
   expect(named.every((source) => existsSync(source))).toBe(true);
 });
 
+test("index.html declares an inline SVG favicon so browsers do not log a 404 for /favicon.ico", () => {
+  const html = readFileSync(join(PACKAGE_ROOT, "index.html"), "utf8");
+  expect(html).toContain('rel="icon"');
+  expect(html).toContain('href="data:image/svg+xml,');
+});
+
 test("a module that registers the shell's own path is left out, and the router still builds", async () => {
   const seen: string[] = [];
   const modules: Record<string, unknown> = {
