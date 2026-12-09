@@ -54,6 +54,7 @@ import {
   selectsType,
 } from "@niwa-labs/core";
 import type {
+  ActionDescription,
   ArtifactStore,
   SecretStore,
   Clock,
@@ -90,6 +91,7 @@ import type {
   PluginName,
   PluginVersion,
   Principal,
+  RecordDescription,
   RecordId,
   RecordType,
   RecordTypeName,
@@ -106,7 +108,7 @@ import type {
   RecordQuery,
   ResolvedQuery,
 } from "@niwa-labs/core";
-import { describe as buildDescription } from "./describe.ts";
+import { describeAction, describeRecordType } from "./describe.ts";
 import {
   decide,
   permit,
@@ -629,6 +631,12 @@ class Niwa implements Host {
   /** The types each action may write: the ones its own plugin declares. */
   private readonly typesOf = new Map<ActionName, Set<RecordTypeName>>();
   private readonly actions = new Map<ActionName, AnyAction>();
+  /** Cached self-description for statically registered actions and record types. */
+  private describedBase: { readonly actions: readonly ActionDescription[]; readonly types: readonly RecordDescription[] } | undefined;
+  /** Cached full `describe()` answer, valid while dynamic catalog action references stay unchanged. */
+  private describedFull: { readonly catalog: readonly AnyAction[]; readonly description: Description } | undefined;
+  /** Per-action description cache so adding/removing one dynamic action avoids re-rendering the rest. */
+  private readonly describedActions = new WeakMap<AnyAction, ActionDescription>();
   private readonly handlers = new Map<HandlerId, Served>();
   /** Everything that watches the journal: the host's own subscriptions and the clients'. */
   private readonly feeds = new Set<Feed>();
@@ -2323,10 +2331,25 @@ class Niwa implements Host {
     }
   }
 
-  /** Every action: the declared ones, then the ones the catalogs read now that no declared one shadows. */
-  private allActions(): AnyAction[] {
-    const read = this.catalogued().map((entry) => entry.action).filter((entry) => !this.actions.has(entry.name));
-    return [...this.actions.values(), ...read];
+  /** Dynamic catalog actions not shadowed by a declared action. */
+  private catalogActions(): AnyAction[] {
+    return this.catalogued()
+      .map((entry) => entry.action)
+      .filter((entry) => !this.actions.has(entry.name));
+  }
+
+  /** Clear cached self-description after registrations or journal availability change. */
+  private invalidateDescription(): void {
+    this.describedBase = undefined;
+    this.describedFull = undefined;
+  }
+
+  private describeOneAction(entry: AnyAction): ActionDescription {
+    const cached = this.describedActions.get(entry);
+    if (cached !== undefined) return cached;
+    const built = describeAction(entry);
+    this.describedActions.set(entry, built);
+    return built;
   }
 
   /** The record types an action may write: the ones of the plugin that declares or catalogs it. */
@@ -2390,6 +2413,7 @@ class Niwa implements Host {
     for (const reader of this.readers) this.actions.set(reader.name, reader);
     // Access actions: profiles, a grant changed or closed, the switch, and the explanation.
     for (const entry of this.accessActionList) this.actions.set(entry.name, entry);
+    this.invalidateDescription();
     // A subscription installed while the host serves starts where the journal is now, not where
     // it is when the host next looks for work.
     if (this.journal !== undefined) this.placeSubscriptions(this.journal);
@@ -3530,7 +3554,28 @@ class Niwa implements Host {
 
   /** What niwa is: the actions and record types the loaded plugins declared. */
   async describe(): Promise<Description> {
-    return buildDescription({ actions: this.allActions(), types: this.types.values() });
+    const catalog = this.catalogActions();
+    const cached = this.describedFull;
+    if (cached !== undefined && sameReferences(cached.catalog, catalog)) {
+      return cached.description;
+    }
+    let base = this.describedBase;
+    if (base === undefined) {
+      base = {
+        actions: [...this.actions.values()].map((entry) => this.describeOneAction(entry)),
+        types: [...this.types.values()].map(describeRecordType),
+      };
+      this.describedBase = base;
+    }
+    const description: Description = {
+      actions:
+        catalog.length === 0
+          ? [...base.actions]
+          : [...base.actions, ...catalog.map((entry) => this.describeOneAction(entry))],
+      types: [...base.types],
+    };
+    this.describedFull = { catalog, description };
+    return description;
   }
 
   readonly live = {
@@ -3898,6 +3943,7 @@ class Niwa implements Host {
     }
     this.journal?.close();
     this.journal = undefined;
+    this.invalidateDescription();
     this.releases = undefined;
     this.doors = undefined;
     this.socketFile = undefined;
@@ -4129,6 +4175,14 @@ function offeredAt(installed: Installed, point: string): string {
 /** Does a value behave as a promise? */
 function isThenable(value: unknown): value is PromiseLike<unknown> {
   return (typeof value === "object" || typeof value === "function") && value !== null && typeof (value as { then?: unknown }).then === "function";
+}
+
+function sameReferences<T>(a: readonly T[], b: readonly T[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
 }
 
 /** `~` at the start of a home is the home of the user. */

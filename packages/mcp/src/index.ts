@@ -1,7 +1,8 @@
 /**
  * index.ts — the MCP server: a thin client of the core.
  *
- * It keeps no list of actions: tools are built from `describe()` on every list and every call.
+ * It keeps no hardcoded list of actions: tools are built from `describe()`, cached in memory across
+ * calls, and refreshed on `tools/list`, watched catalog changes, and cache misses.
  * The caller is the MCP session: one core client per session, opened with the session's id and
  * closed when the session ends. A tool argument that names somebody else is only an argument.
  */
@@ -21,7 +22,7 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 import { z } from "zod";
 
 import { actionName, JsonSchemaValue, recordTypeName, seq } from "@niwa-labs/core";
-import type { JsonSchema } from "@niwa-labs/core";
+import type { ActionName, Description, JsonSchema } from "@niwa-labs/core";
 import { HostError, RECORDS_READ_ACTION, RecordsOutput, withWorkingDirectory } from "@niwa-labs/client";
 import type { TokenSource } from "@niwa-labs/client";
 import { bind, type Binding, type Connector, type SessionId } from "./bind.ts";
@@ -35,7 +36,7 @@ import {
   withAssignedTasks,
   withOpenQuestions,
 } from "./tools.ts";
-import type { AssignedTask, OpenQuestion, Tool } from "./tools.ts";
+import type { AssignedTask, Catalog, OpenQuestion, Tool } from "./tools.ts";
 
 export { catalogOf } from "./tools.ts";
 export type { Catalog, Tool } from "./tools.ts";
@@ -117,6 +118,7 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
   let cleanup: Promise<void> | undefined;
   const end = (): Promise<void> => {
     closed = true;
+    cachedCatalog = undefined;
     stopped.abort();
     void watching?.return?.();
     return (cleanup ??= closeBindings());
@@ -126,10 +128,18 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
   // Remember actions this connection was denied so polling does not spam `niwa.access.decided`.
   const deniedProbes = { assignedTasks: false, openQuestions: false };
 
+  // Cached catalog for `callTool()`: populated on `tools/list`, refreshed by `watch`, or loaded on demand/miss.
+  let cachedCatalog: CachedCatalog | undefined;
+  const loadCatalog = async (api: Binding["api"]): Promise<CachedCatalog> => {
+    const loaded = buildCachedCatalog(await api.describe(), opts.visible);
+    cachedCatalog = loaded;
+    return loaded;
+  };
+
   // The tools as the session sees them now, and the fingerprint of the last list the server
   // gave out or looked at: the harness caches `tools[]`, so it is told only when this changes.
   const shownTools = async (api: Binding["api"]) => {
-    const { tools, actions } = catalogOf(await api.describe(), opts.visible);
+    const { tools, actions } = (await loadCatalog(api)).catalog;
     return exactFinishTool(api, await exactAnswerTool(api, tools, actions, opts.mark, deniedProbes), actions, deniedProbes);
   };
   let lastShown: string | undefined;
@@ -221,7 +231,19 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
     const binding = await bindingOf(extra.sessionId);
     try {
       // The request's cancellation is the call's: a caller that gave up does not leave a waiter on the host.
-      return answer(await callTool(binding, request.params.name, request.params.arguments ?? {}, opts.visible, extra.signal));
+      return answer(
+        await callTool(
+          binding,
+          request.params.name,
+          request.params.arguments ?? {},
+          () => cachedCatalog,
+          loadCatalog,
+          () => {
+            cachedCatalog = undefined;
+          },
+          extra.signal,
+        ),
+      );
     } catch (error) {
       return { content: [{ type: "text", text: errorText(error) }], isError: true };
     }
@@ -361,31 +383,73 @@ function answer(value: unknown): CallToolResult {
   return { content: [{ type: "text", text: JSON.stringify(value ?? null, null, 2) }] };
 }
 
+interface CachedTool {
+  readonly action: ActionName;
+  readonly wrapped: boolean;
+  readonly inputSchema: JsonSchema;
+  readonly fillCwd: boolean;
+}
+
+interface CachedCatalog {
+  readonly catalog: Catalog;
+  readonly byName: ReadonlyMap<string, CachedTool>;
+}
+
+function buildCachedCatalog(description: Description, visible: readonly string[] | undefined): CachedCatalog {
+  const catalog = catalogOf(description, visible);
+  const effects = new Map(description.actions.map((entry) => [entry.name, entry.effect]));
+  const byName = new Map<string, CachedTool>();
+  for (const tool of catalog.tools) {
+    const action = catalog.actions.get(tool.name);
+    if (action === undefined) continue;
+    byName.set(tool.name, {
+      action,
+      wrapped: catalog.wrapped.has(tool.name),
+      inputSchema: tool.inputSchema,
+      fillCwd: effects.get(action) !== "read",
+    });
+  }
+  return { catalog, byName };
+}
+
 /** Run one tool for the session of `binding`; throws when the call fails. */
 async function callTool(
   binding: Binding,
   name: string,
   args: Record<string, unknown>,
-  visible: readonly string[] | undefined,
+  getCached: () => CachedCatalog | undefined,
+  refreshCatalog: (api: Binding["api"]) => Promise<CachedCatalog>,
+  invalidateCatalog: () => void,
   signal?: AbortSignal,
 ): Promise<unknown> {
   const { api } = binding;
-  const description = await api.describe();
-  const catalog = catalogOf(description, visible);
+  let cached = getCached();
+  let refreshed = false;
+  if (cached === undefined) {
+    cached = await refreshCatalog(api);
+    refreshed = true;
+  }
+  let entry = cached.byName.get(name);
+  if (entry === undefined && !refreshed) {
+    cached = await refreshCatalog(api);
+    entry = cached.byName.get(name);
+  }
   // A tool the session may not see is not a tool at all: the call is refused by name.
-  if (!catalog.tools.some((tool) => tool.name === name)) {
+  if (entry === undefined) {
     throw new Error(`there is no tool "${name}"`);
   }
-  const action = catalog.actions.get(name);
-  if (action === undefined) throw new Error(`there is no tool "${name}"`);
   // The caller's cancellation of the request is carried into the call, when it has one.
   const opts = signal === undefined ? undefined : { signal };
-  // An action that takes no object has its input in `input`.
-  if (catalog.wrapped.has(name)) return api.call(action, args[WRAPPED_INPUT], opts);
-  // The session works where its server was started: fill `directory` always, and `cwd` only for non-read actions.
-  const described = description.actions.find((entry) => entry.name === action);
-  const input = catalog.tools.find((tool) => tool.name === name)?.inputSchema;
-  return api.call(action, withWorkingDirectory(input as JsonSchema | undefined, args, undefined, { fillCwd: described?.effect !== "read" }), opts);
+  // An action that takes no object has its input in `input`; otherwise fill `directory` always and `cwd` for non-read actions.
+  const input = entry.wrapped
+    ? args[WRAPPED_INPUT]
+    : withWorkingDirectory(entry.inputSchema, args, undefined, { fillCwd: entry.fillCwd });
+  try {
+    return await api.call(entry.action, input, opts);
+  } catch (error) {
+    if (error instanceof HostError && error.code === "UnknownAction") invalidateCatalog();
+    throw error;
+  }
 }
 
 /** The streams of a stdio server: the process's own unless a caller gives others. */
