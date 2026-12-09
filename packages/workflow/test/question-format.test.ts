@@ -15,7 +15,7 @@ import { z } from "zod";
 
 import { AnswerSchema, QuestionSchema, answerMismatch, seq, owner } from "@niwa-labs/core";
 import type { StoredRecord } from "@niwa-labs/core";
-import { QuestionName, REQUEST_ANSWER, RequestAnswered, RequestCreated } from "@niwa-labs/requests/records";
+import { QuestionName, REQUEST_ANSWER, RequestAnswered, RequestCreated, requestAsk } from "@niwa-labs/requests/records";
 import { createNiwa, requests, eventually, tempHome, connectAsOwner, opt, pick, timers, requestIdOf } from "@niwa-labs/testing";
 import type { Host } from "@niwa-labs/testing";
 import { workflow, workflowCheck, workflowStart } from "../src/index.ts";
@@ -114,13 +114,14 @@ test("a request records its question whole, and an answer of the wrong kind is r
   const { host, home } = await served();
   const client = await connectAsOwner(home);
   try {
+    const ids: Record<string, string> = {};
     for (const [name, question] of Object.entries(KINDS)) {
-      await host.emit(RequestCreated, {
-        id: requestIdOf(name),
+      const asked = await client.call(requestAsk, {
         to: owner,
         question: QuestionName.parse(`format.${name}`),
         input: QuestionSchema.parse(question),
       });
+      ids[name] = asked.id;
     }
     // The record alone says what was asked: no process that asked is needed to draw it.
     const created = (await recordsOf(host, RequestCreated.name)).map((row) => RequestCreated.schema.parse(row.data));
@@ -138,7 +139,7 @@ test("a request records its question whole, and an answer of the wrong kind is r
       permission: { cancelled: true },
     };
     for (const [name, answer] of Object.entries(wrong)) {
-      await expect(client.call(REQUEST_ANSWER, { id: requestIdOf(name), answer })).rejects.toThrow("not valid");
+      await expect(client.call(REQUEST_ANSWER, { id: ids[name]!, answer })).rejects.toThrow("not valid");
     }
     expect(await recordsOf(host, RequestAnswered.name)).toHaveLength(0);
 
@@ -151,11 +152,11 @@ test("a request records its question whole, and an answer of the wrong kind is r
       permission: pick("ok"),
     };
     for (const [name, answer] of Object.entries(right)) {
-      expect(await client.call(REQUEST_ANSWER, { id: requestIdOf(name), answer })).toMatchObject({ accepted: true });
+      expect(await client.call(REQUEST_ANSWER, { id: ids[name]!, answer })).toMatchObject({ accepted: true });
     }
     const answered = (await recordsOf(host, RequestAnswered.name)).map((row) => RequestAnswered.schema.parse(row.data));
     expect(answered).toHaveLength(6);
-    expect(answered.find((data) => data.id === requestIdOf("text"))?.answer).toEqual({ text: "hello" });
+    expect(answered.find((data) => data.id === ids.text)?.answer).toEqual({ text: "hello" });
   } finally {
     await client.close();
   }
