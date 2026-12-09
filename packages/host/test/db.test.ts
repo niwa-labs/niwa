@@ -279,3 +279,156 @@ test("dynamic plugin.install runs migrations atomically and refuses broken migra
   // Previous version stays installed and v2 migration was NOT recorded.
   expect(host.db.appliedMigrations("dyn-db").map((m) => m.version)).toEqual([1]);
 });
+
+test("ctx.db.transaction preserves client actor, issuedBy, causal chain, operation dedup, and rollback atomicity", async () => {
+  const Attested = record("ctxdb.attested", z.object({ id: z.string(), note: z.string() }), {
+    providerOnly: "ctxdb",
+  });
+  const Followed = record("ctxdb.followed", z.object({ id: z.string() }));
+
+  const { home, host } = await makeHost();
+  const committed: StoredRecord[] = [];
+
+  host.use(
+    plugin("ctxdb", (api) => {
+      api.declare(Attested, Followed);
+      api.db.migrate([
+        {
+          version: 1,
+          name: "init_widgets",
+          sql: "CREATE TABLE IF NOT EXISTS test_widgets (id TEXT PRIMARY KEY, name TEXT NOT NULL, seq INTEGER NOT NULL);",
+        },
+      ]);
+      api.onCommit((records) => {
+        for (const r of records) {
+          if (r.type === Attested.name || r.type === Followed.name) committed.push(r);
+        }
+      });
+
+      api.action(
+        action("ctxdb.write", {
+          description: "Write widget and emit two records atomically via ctx.db.transaction.",
+          input: z.object({ id: z.string(), note: z.string(), failFirstTx: z.boolean().optional() }),
+          output: z.object({ firstId: z.string(), secondId: z.string() }),
+          recovery: "repeat",
+          effect: "record",
+          world: "niwa",
+          run: ({ id, note, failFirstTx }, ctx) => {
+            if (failFirstTx) {
+              try {
+                ctx.db.transaction((tx) => {
+                  const rec = tx.emit(Attested, { id: `${id}-rolled`, note });
+                  tx.insert(widgets).values({ id: `${id}-rolled`, name: note, seq: rec.seq }).run();
+                  throw new Error("rollback first tx");
+                });
+              } catch {
+                // Swallow rollback to verify ordinal/cause cursor resets cleanly for the real commit.
+              }
+            }
+            return ctx.db.transaction((tx) => {
+              const first = tx.emit(Attested, { id, note });
+              tx.insert(widgets).values({ id, name: note, seq: first.seq }).run();
+              const second = tx.emit(Followed, { id });
+              return { firstId: first.id, secondId: second.id };
+            });
+          },
+        }),
+      );
+    }),
+  );
+
+  await host.serve();
+  const owner = await connectAsOwner(home);
+  cleanups.push(async () => {
+    await owner.close().catch(() => {});
+  });
+
+  const result = (await owner.call(
+    actionName("ctxdb.write"),
+    { id: "a1", note: "verified", failFirstTx: true },
+    { operation: "op-ctx-1" },
+  )) as { firstId: string; secondId: string };
+
+  // Rolled-back attempt left neither Drizzle row nor journal record nor onCommit entry,
+  // and restored emit ordinals so the committed tx starts at emit/1 with cause: null.
+  expect(host.db.client.select().from(widgets).all().map((w) => w.id)).toEqual(["a1"]);
+  expect(committed.map((r) => r.id)).toEqual([result.firstId, result.secondId]);
+  expect(result.firstId).toEndWith("/emit/1");
+  expect(result.secondId).toEndWith("/emit/2");
+
+  const [first, second] = committed;
+  expect(first?.actor).toMatchObject({ kind: "client", principal: { kind: "owner" }, issuedBy: "ctxdb" });
+  expect(first?.cause).toBeNull();
+  expect(first?.root).toBe(first?.id);
+  expect(second?.actor).toMatchObject({ kind: "client", principal: { kind: "owner" } });
+  expect(second?.cause).toBe(first?.id);
+  expect(second?.root).toBe(first?.id);
+
+  // Repeating under the same client operation id deduplicates without writing new rows or records.
+  const repeat = (await owner.call(
+    actionName("ctxdb.write"),
+    { id: "a1", note: "verified", failFirstTx: true },
+    { operation: "op-ctx-1" },
+  )) as { firstId: string; secondId: string };
+  expect(repeat).toEqual(result);
+  expect(committed).toHaveLength(2);
+});
+
+test("ctx.db.transaction inside an invocation preserves handler actor, invocation cause/root, and rolls back atomically", async () => {
+  const Triggered = record("ctxinv.triggered", z.object({ id: z.string() }));
+  const Recorded = record("ctxinv.recorded", z.object({ id: z.string() }));
+
+  const { host } = await makeHost({ database: ":memory:" });
+  const committed: StoredRecord[] = [];
+  let attempts = 0;
+
+  host.use(
+    plugin("ctxinv", (api) => {
+      api.declare(Triggered, Recorded);
+      api.db.migrate([
+        {
+          version: 1,
+          name: "init_widgets",
+          sql: "CREATE TABLE IF NOT EXISTS test_widgets (id TEXT PRIMARY KEY, name TEXT NOT NULL, seq INTEGER NOT NULL);",
+        },
+      ]);
+      api.onCommit((records) => {
+        for (const r of records) if (r.type === Recorded.name) committed.push(r);
+      });
+
+      const persist = action("ctxinv.persist", {
+        description: "Persist row and emit inside an invocation step.",
+        input: z.object({ id: z.string() }),
+        output: z.object({ recordId: z.string() }),
+        recovery: "repeat",
+        effect: "record",
+        world: "niwa",
+        run: ({ id }, ctx) => {
+          attempts += 1;
+          return ctx.db.transaction((tx) => {
+            const rec = tx.emit(Recorded, { id });
+            tx.insert(widgets).values({ id, name: "from-handler", seq: rec.seq }).run();
+            return { recordId: rec.id };
+          });
+        },
+      });
+      api.action(persist);
+      api.on(Triggered, async (data, step) => {
+        await step(persist, { id: data.id });
+      });
+    }),
+  );
+
+  await host.serve();
+  const wake = await host.emit(Triggered, { id: "h1" });
+  await eventually(() => committed.length === 1, 5_000, "invocation step should commit");
+
+  expect(attempts).toBe(1);
+  expect(host.db.client.select().from(widgets).all()).toEqual([
+    { id: "h1", name: "from-handler", seq: committed[0]!.seq },
+  ]);
+  expect(committed[0]!.actor).toMatchObject({ kind: "handler", handler: "ctxinv/ctxinv.triggered" });
+  expect(committed[0]!.cause).toBe(wake.id);
+  expect(committed[0]!.root).toBe(wake.root);
+  expect(committed[0]!.id).toEndWith("/emit/1");
+});

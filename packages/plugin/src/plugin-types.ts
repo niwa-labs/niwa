@@ -1,15 +1,17 @@
 // The contracts of a plugin: what a plugin is given and what it hands over.
 import type { Database } from "bun:sqlite";
-import type { BunSQLiteDatabase } from "drizzle-orm/bun-sqlite";
 import type { SEAL_VERSION } from "./plugin.ts";
 import type { Subscribable } from "./trigger.ts";
 
 import type {
   Action,
+  ActionDb,
+  ActionDbTransaction,
   ArtifactStore,
   ActionRef,
   ActionTarget,
   CheckResult,
+  DrizzleDb,
   Effect,
   Ask,
   Asker,
@@ -28,7 +30,9 @@ import type {
   RecordType,
   Recovery,
   SecretStore,
+  SqliteDatabase,
   StoredRecord,
+  SyncResult,
   Timestamp,
   Token,
   Verb,
@@ -37,6 +41,8 @@ import type {
   PathFilter,
   RuleSpec,
 } from "@niwa-labs/core";
+
+export type { ActionDb, ActionDbTransaction, DrizzleDb, SqliteDatabase, SyncResult };
 
 /**
  * Where a new subscription starts: `"now"`, the position of the journal when it is installed, or
@@ -191,12 +197,6 @@ export interface PluginNeeds {
   readonly types?: ReadonlyArray<RecordType<any> | string>;
 }
 
-/** Typed Drizzle ORM client over the shared SQLite database (`<home>/journal.db`). */
-export type DrizzleDb = BunSQLiteDatabase<Record<string, never>>;
-
-/** Rejects Promise/thenable return values on synchronous database transaction callbacks. */
-export type SyncResult<T> = [Extract<T, PromiseLike<unknown>>] extends [never] ? unknown : never;
-
 /** One additive, rollback-safe schema migration scoped to a plugin. */
 export interface PluginMigration {
   /** Strictly positive integer version unique within this plugin (1, 2, 3...). */
@@ -227,10 +227,11 @@ export interface AppliedMigration {
 /**
  * Synchronous Drizzle + SQLite transaction handle passed to `api.db.transaction(fn)`.
  *
- * Exposes all Drizzle query builders directly (`tx.select()`, `tx.insert()`, `tx.update()`,
- * `tx.delete()`, etc.) alongside `tx.emit()` / `tx.emitAll()` so a plugin can write Drizzle rows
- * and append journal records in the exact same SQLite transaction. `onCommit` listeners and
- * subscription pumps run only after the outermost transaction commits (never on rollback).
+ * Intended for plugin services and record handlers: `tx.emit()` / `tx.emitAll()` write
+ * host-attributed records (`actor: { kind: "host" }`, `cause: null`, like `api.emit`) in the
+ * exact same SQLite transaction. Inside an action's `run(input, ctx)`, use `ctx.db.transaction`
+ * instead so caller attribution (`actor`, `issuedBy`), causal placement, and operation-derived ids
+ * are preserved.
  */
 export interface PluginDbTransaction extends Omit<DrizzleDb, "transaction"> {
   /** Typed Drizzle ORM client participating in this SQLite transaction. */
@@ -238,11 +239,15 @@ export interface PluginDbTransaction extends Omit<DrizzleDb, "transaction"> {
   /** Raw `bun:sqlite` connection participating in this transaction (escape hatch for FTS5/PRAGMA). */
   readonly sqlite: Database;
   /**
-   * Append a record of one of this plugin's own declared types in the active SQLite transaction.
-   * Committed atomically with Drizzle writes; `onCommit`/pumps fire only after commit succeeds.
+   * Append a host-attributed record of one of this plugin's own declared types in the active
+   * SQLite transaction (like `api.emit`). Committed atomically with Drizzle writes; `onCommit`
+   * and subscription pumps fire only after the outermost transaction commits.
+   *
+   * Inside action `run(input, ctx)` handlers, prefer `ctx.db.transaction` so caller attribution
+   * and operation-derived ids are preserved.
    */
   emit<T>(type: RecordType<T>, data: T, opts?: EmitOptions): StoredRecord;
-  /** Append multiple owned records atomically in the active SQLite transaction. */
+  /** Append multiple host-attributed owned records atomically in the active SQLite transaction. */
   emitAll<const T extends readonly RecordType<any>[]>(entries: EmitBatch<T, EmitOptions>): StoredRecord[];
   /** Nested synchronous savepoint inside this transaction. */
   transaction<T>(fn: (tx: PluginDbTransaction) => T & SyncResult<T>): T;
@@ -279,7 +284,9 @@ export interface PluginDb {
   readonly open: boolean;
   /**
    * Execute a synchronous callback inside a SQLite transaction (`BEGIN IMMEDIATE`, or `SAVEPOINT`
-   * when nested). Async callbacks / thenable return values are rejected and rolled back.
+   * when nested) for services and record handlers (`tx.emit` is host-attributed, like `api.emit`).
+   * Inside action `run(input, ctx)` handlers, use `ctx.db.transaction` to preserve caller
+   * attribution and operation-derived ids. Async callbacks / thenables are rejected and rolled back.
    */
   transaction<T>(fn: (tx: PluginDbTransaction) => T & SyncResult<T>): T;
   /** Applied migrations recorded in `schema_migrations` for this plugin. */

@@ -3,8 +3,14 @@
 
 import { z } from "zod";
 import { actionRef } from "@niwa-labs/core";
+import type { DrizzleDb } from "@niwa-labs/core";
 import { offerKey } from "@niwa-labs/plugin";
-import type { PluginApi, PluginDbTransaction } from "@niwa-labs/plugin";
+import type { PluginApi } from "@niwa-labs/plugin";
+
+/** Any synchronous transaction handle exposing a Drizzle `client` (`PluginDbTransaction` or `ActionDbTransaction`). */
+export interface KvTransaction {
+  readonly client: DrizzleDb;
+}
 
 /** One versioned entry stored in `kv_entries`. */
 export const KvEntrySchema = z.object({
@@ -106,23 +112,23 @@ export const kvList = actionRef("kv.list", {
   output: KvListOutput,
 });
 
-/** Synchronous in-process KV helper offered by `@niwa-labs/kv` for use inside `api.db.transaction()`. */
+/** Synchronous in-process KV helper offered by `@niwa-labs/kv` for use inside `ctx.db.transaction()` or `api.db.transaction()`. */
 export interface KvService {
-  get(namespace: string, key: string, tx?: PluginDbTransaction): KvEntry | null;
+  get(namespace: string, key: string, tx?: KvTransaction): KvEntry | null;
   set(
     namespace: string,
     key: string,
     value: unknown,
-    opts?: { readonly expectedVersion?: number; readonly tx?: PluginDbTransaction },
+    opts?: { readonly expectedVersion?: number; readonly tx?: KvTransaction },
   ): KvEntry;
   delete(
     namespace: string,
     key: string,
-    opts?: { readonly expectedVersion?: number; readonly tx?: PluginDbTransaction },
+    opts?: { readonly expectedVersion?: number; readonly tx?: KvTransaction },
   ): { readonly deleted: boolean; readonly previousVersion: number | null };
   list(
     namespace: string,
-    opts?: { readonly prefix?: string; readonly limit?: number; readonly tx?: PluginDbTransaction },
+    opts?: { readonly prefix?: string; readonly limit?: number; readonly tx?: KvTransaction },
   ): KvEntry[];
 }
 

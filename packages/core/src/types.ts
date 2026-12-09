@@ -1,6 +1,7 @@
 // Shared contracts of the core. Every core file implements against these types.
 // Changing this file is a design decision, not an implementation detail.
 
+import type { BunSQLiteDatabase, drizzle } from "drizzle-orm/bun-sqlite";
 import type { z } from "zod";
 
 import type { JsonSchemaValue } from "./question.ts";
@@ -265,7 +266,67 @@ export type Effect = "read" | "record" | "write" | "irreversible";
  */
 export type World = "niwa" | "local" | "external";
 
+/** Typed Drizzle ORM client over the shared SQLite database (`<home>/journal.db`). */
+export type DrizzleDb = BunSQLiteDatabase<Record<string, never>>;
+
+/** Raw `bun:sqlite` `Database` type derived via Drizzle without importing `bun:sqlite` directly in core contracts. */
+export type SqliteDatabase = ReturnType<typeof drizzle>["$client"];
+
+/** Rejects Promise/thenable return values on synchronous database transaction callbacks. */
+export type SyncResult<T> = [Extract<T, PromiseLike<unknown>>] extends [never] ? unknown : never;
+
+/**
+ * Synchronous Drizzle + SQLite transaction handle passed to `ctx.db.transaction(fn)` inside an action.
+ *
+ * Exposes all Drizzle query builders directly (`tx.select()`, `tx.insert()`, `tx.update()`,
+ * `tx.delete()`, etc.) alongside `tx.emit()` / `tx.emitAll()`, which preserve the action's caller
+ * attribution (`actor`, including `issuedBy`), causal placement (`stream`, `cause`, `root`),
+ * operation-derived idempotent record ids, and `terminalClaimOf` inside the exact same SQLite
+ * transaction. `onCommit` listeners and subscription pumps run only after the outermost transaction
+ * commits (never on rollback).
+ */
+export interface ActionDbTransaction extends Omit<DrizzleDb, "transaction"> {
+  /** Typed Drizzle ORM client participating in this SQLite transaction. */
+  readonly client: DrizzleDb;
+  /** Raw `bun:sqlite` connection participating in this transaction (escape hatch for FTS5/PRAGMA). */
+  readonly sqlite: SqliteDatabase;
+  /**
+   * Append a record of a type the action's own plugin declares in this same SQLite transaction.
+   * Identical placement, caller attribution, and operation-derived idempotency to `ctx.emit`.
+   */
+  emit<T>(type: RecordType<T>, data: T): StoredRecord;
+  /** Append a batch of records atomically in this same SQLite transaction, identically to `ctx.emitAll`. */
+  emitAll<const T extends readonly RecordType<any>[]>(entries: EmitBatch<T>): StoredRecord[];
+  /** Nested synchronous savepoint inside this transaction. */
+  transaction<T>(fn: (tx: ActionDbTransaction) => T & SyncResult<T>): T;
+}
+
+/**
+ * Database surface on `ActionContext` for actions running on a host.
+ *
+ * Prefer `ctx.db.transaction((tx) => ...)` inside action `run` handlers whenever writing Drizzle
+ * rows alongside emitting records so caller attribution, causal chains, and operation-derived ids
+ * are preserved atomically.
+ */
+export interface ActionDb {
+  /** Typed Drizzle ORM client over the shared SQLite connection. */
+  readonly client: DrizzleDb;
+  /** Alias for `client`. */
+  readonly drizzle: DrizzleDb;
+  /** Raw `bun:sqlite` connection (escape hatch for FTS5/PRAGMA/custom triggers). */
+  readonly sqlite: SqliteDatabase;
+  /** Whether the underlying SQLite database is currently open. */
+  readonly open: boolean;
+  /**
+   * Execute a synchronous callback inside a SQLite transaction (`BEGIN IMMEDIATE`, or `SAVEPOINT`
+   * when nested). Async callbacks / thenable return values are rejected and rolled back.
+   */
+  transaction<T>(fn: (tx: ActionDbTransaction) => T & SyncResult<T>): T;
+}
+
 export interface ActionContext {
+  /** Shared SQLite + Drizzle ORM database surface with action-attributed transactional emit. */
+  readonly db: ActionDb;
   /** Stable across repeats of the same step. */
   operationId: OperationId;
   /**
@@ -363,7 +424,7 @@ export interface ActionStepOptions {
 }
 
 /** What a check sees: it reads the outcome, it never writes. */
-export type CheckContext = Omit<ActionContext, "emit" | "emitAll" | "wait" | "waitAnyOf" | "step">;
+export type CheckContext = Omit<ActionContext, "emit" | "emitAll" | "wait" | "waitAnyOf" | "step" | "db">;
 
 /**
  * The client-side face of an action: its name and its two schemas, with nothing to run.

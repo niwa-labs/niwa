@@ -17,7 +17,6 @@ import { z } from "zod";
 
 import {
   effectOfCall,
-  actionEmits,
   RecordRefused,
   action,
   actionName,
@@ -138,7 +137,7 @@ import {
   stepKey,
   openJournal,
 } from "@niwa-labs/core/journal";
-import type { Permit, Placement, RunnerDeps, SqliteJournalHandle } from "@niwa-labs/core/journal";
+import type { ActionEmitSync, Permit, Placement, RunnerDeps, SqliteJournalHandle } from "@niwa-labs/core/journal";
 import { Doors, loadHostKey } from "./doors.ts";
 import {
   readOwnerToken,
@@ -182,7 +181,7 @@ import type { RunSpec } from "./invocation-index.ts";
 import type { HostMessage, LiveSubscription, RecordFeed } from "@niwa-labs/client";
 import { isTrigger } from "@niwa-labs/plugin";
 import type { Trigger } from "@niwa-labs/plugin";
-import type { AppliedMigration, DrizzleDb, OfferKey, Offered, HandlerOptions, Plugin, PluginDb, PluginDbTransaction, PluginMigration, PluginNeeds, Service, ServiceContext, Subscribable, Subscriber, SubscriptionConcurrency, SubscriptionKey, SubscriptionStart, SyncResult } from "@niwa-labs/plugin";
+import type { ActionDb, ActionDbTransaction, AppliedMigration, DrizzleDb, OfferKey, Offered, HandlerOptions, Plugin, PluginDb, PluginDbTransaction, PluginMigration, PluginNeeds, Service, ServiceContext, Subscribable, Subscriber, SubscriptionConcurrency, SubscriptionKey, SubscriptionStart, SyncResult } from "@niwa-labs/plugin";
 import type { Host, HostDb, HostDbTransaction, HostOptions } from "./host-types.ts";
 
 /** The reader of an offer point that the host itself reads. */
@@ -2686,6 +2685,8 @@ class Niwa implements Host {
       resolveAction: (name) => this.resolveActionByName(name),
       standingOf: (caller) => this.access.standing(caller),
       emit: async (action, caller, entries, batch, claim) => this.emitAs(action, caller, entries, batch, claim),
+      emitSync: (action, caller, entries, batch, claim) => this.emitAs(action, caller, entries, batch, claim),
+      actionDb: (emit) => this.makeActionDb(emit),
       admitEmit: (caller, name, data) => {
         const declared = this.declaredType(name);
         if (declared === undefined) throw new UnknownType(name);
@@ -2763,6 +2764,87 @@ class Niwa implements Host {
       (nested) => this.runPluginTransaction(owner, nested),
       fn,
     );
+  }
+
+  /** Build an action-scoped `ctx.db` handle whose `tx.emit` preserves caller attribution and placement. */
+  private makeActionDb(emit: ActionEmitSync): ActionDb {
+    const self = this;
+    return {
+      get client(): DrizzleDb {
+        return self.requireJournal().drizzle;
+      },
+      get drizzle(): DrizzleDb {
+        return self.requireJournal().drizzle;
+      },
+      get sqlite(): Database {
+        return self.requireJournal().sqlite;
+      },
+      get open(): boolean {
+        return self.journal !== undefined;
+      },
+      transaction: <T>(fn: (tx: ActionDbTransaction) => T & SyncResult<T>): T =>
+        self.runActionTransaction(emit, fn),
+    };
+  }
+
+  /** Execute a synchronous action Drizzle + SQLite transaction preserving caller attribution and causal placement. */
+  private runActionTransaction<T>(
+    emit: ActionEmitSync,
+    fn: (tx: ActionDbTransaction) => T & SyncResult<T>,
+  ): T {
+    const journal = this.requireJournal();
+    const frame = { committed: [] as StoredRecord[] };
+    const saved = emit.snapshot();
+    let active = true;
+    const assertActive = (): void => {
+      if (!active) throw new Error("cannot emit on a finished database transaction");
+    };
+    const tx = Object.create(journal.drizzle, {
+      client: { value: journal.drizzle, enumerable: true },
+      sqlite: { value: journal.sqlite, enumerable: true },
+      emit: {
+        value: <R>(type: RecordType<R>, data: R): StoredRecord => {
+          assertActive();
+          return emit.emit(type, data);
+        },
+        enumerable: true,
+      },
+      emitAll: {
+        value: <const R extends readonly AnyType[]>(entries: EmitBatch<R>): StoredRecord[] => {
+          assertActive();
+          return emit.emitAll(entries);
+        },
+        enumerable: true,
+      },
+      transaction: {
+        value: <U>(inner: (innerTx: ActionDbTransaction) => U & SyncResult<U>): U => {
+          assertActive();
+          return this.runActionTransaction(emit, inner);
+        },
+        enumerable: true,
+      },
+    }) as ActionDbTransaction;
+
+    this.txStack.push(frame);
+    let result: T;
+    try {
+      result = journal.runInTransaction(() => fn(tx));
+    } catch (error) {
+      active = false;
+      this.txStack.pop();
+      emit.restore(saved);
+      throw error;
+    }
+    active = false;
+    this.txStack.pop();
+
+    if (this.txStack.length > 0) {
+      this.txStack.at(-1)!.committed.push(...frame.committed);
+    } else if (frame.committed.length > 0) {
+      for (const row of frame.committed) if (ACCESS_TYPES.has(row.type)) this.doors?.fold(row);
+      this.publish(frame.committed);
+    }
+    return result;
   }
 
   /** Execute a synchronous host Drizzle + SQLite transaction with atomic transactional emit. */
@@ -3127,7 +3209,51 @@ class Niwa implements Host {
     const operation = made?.operation ?? newOperationId();
     made?.began();
     let previous: Pick<StoredRecord, "id" | "root"> | undefined;
+    let ordinal = 0;
+    let batchSeq = 0;
+    const writeOutside = (
+      entries: readonly { type: RecordType<any>; data: unknown; ordinal: number }[],
+      batch?: number,
+    ): StoredRecord[] => {
+      let tail = previous;
+      const placed = entries.map(({ type, data, ordinal: ord }) => {
+        const id = recordId(`${operation}/emit/${ord}`);
+        const place: Placement = {
+          id,
+          stream: streamId(`input:${type.name}`),
+          cause: tail?.id ?? null,
+          root: tail?.root ?? id,
+        };
+        tail = place;
+        return { type, data, place };
+      });
+      try {
+        const rows = this.emitAs(
+          name,
+          made?.actor ?? caller,
+          placed,
+          batch === undefined ? undefined : recordId(`${operation}/batch/${batch}`),
+        );
+        previous = rows.at(-1) ?? previous;
+        return rows;
+      } catch (error) {
+        if (error instanceof RecordRefused) previous = error.audit;
+        throw error;
+      }
+    };
+    const outsideEmitSync: ActionEmitSync = {
+      emit: (type, data) => writeOutside([{ type, data, ordinal: ++ordinal }])[0]!,
+      emitAll: (entries) => writeOutside(entries.map(({ type, data }) => ({ type, data, ordinal: ++ordinal })), ++batchSeq),
+      snapshot: () => ({ ordinal, batchSeq, previous }),
+      restore: (saved) => {
+        const state = saved as { ordinal: number; batchSeq: number; previous: Pick<StoredRecord, "id" | "root"> | undefined };
+        ordinal = state.ordinal;
+        batchSeq = state.batchSeq;
+        previous = state.previous;
+      },
+    };
     const output = await found.run(decision.final, {
+      db: this.makeActionDb(outsideEmitSync),
       operationId: operation,
       caller,
       // A call the caller can cancel is aborted with it, as a step's call is with the step.
@@ -3137,23 +3263,8 @@ class Niwa implements Host {
       // and is its own root, and the later ones of the same call belong to it. Every record
       // after the first hangs on the one before it, so the trace down from the root reaches
       // all of them.
-      ...actionEmits(async (entries, batch) => {
-        let tail = previous;
-        const placed = entries.map(({type, data, ordinal}) => {
-          const id = recordId(`${operation}/emit/${ordinal}`);
-          const place: Placement = {id, stream: streamId(`input:${type.name}`), cause: tail?.id ?? null, root: tail?.root ?? id};
-          tail = place;
-          return {type, data, place};
-        });
-        try {
-          const rows = this.emitAs(name, made?.actor ?? caller, placed, batch === undefined ? undefined : recordId(`${operation}/batch/${batch}`));
-          previous = rows.at(-1) ?? previous;
-          return rows;
-        } catch (error) {
-          if (error instanceof RecordRefused) previous = error.audit;
-          throw error;
-        }
-      }),
+      emit: async (type, data) => outsideEmitSync.emit(type, data),
+      emitAll: async (entries) => outsideEmitSync.emitAll(entries),
       // A call outside an invocation has no invocation to suspend, so it cannot wait. The
       // answer is looked for and its absence is reported: the caller asked for something that
       // is not there, and that is said rather than waited for.

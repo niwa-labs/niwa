@@ -27,7 +27,7 @@ import {
 } from "../outcome.ts";
 import type { StepsCancelled } from "../outcome.ts";
 import { CatchableError, RecordRefused, IntegrityError, StepCancelled, UnknownAction, effectPossibleAfter } from "../errors.ts";
-import { actionEmits, CORE_TYPES, newRecordId, recordId, stableJson, streamId } from "../record.ts";
+import { CORE_TYPES, newRecordId, recordId, stableJson, streamId } from "../record.ts";
 import { keptOutcome, storedOutcome } from "../stores.ts";
 import type { ArtifactStore } from "../stores.ts";
 import type {
@@ -35,11 +35,14 @@ import type {
   ActionTarget,
   Action,
   ActionContext,
+  ActionDb,
+  ActionDbTransaction,
   ActionName,
   ActionStep,
   AnyWaited,
   AppendEntry,
   Caller,
+  DrizzleDb,
   Handler,
   HandlerId,
   InvocationId,
@@ -55,6 +58,7 @@ import type {
   Recovery,
   Effect,
   Seq,
+  SqliteDatabase,
   Step,
   StepEmitOptions,
   EmitBatch,
@@ -62,12 +66,14 @@ import type {
   StepOptions,
   StoredRecord,
   StreamId,
+  SyncResult,
   JournalReader,
   WaitEntry,
   WaitKey,
   WaitQuery,
   Waited,
 } from "../types.ts";
+import type { SqliteJournalHandle } from "./journal.ts";
 
 /** One invocation of one handler, as the host hands it over. */
 export interface InvocationSpec {
@@ -117,12 +123,30 @@ export interface RunnerDeps {
    */
   emit(action: ActionName, caller: Caller, entries: readonly { type: RecordType<any>; data: unknown; place: Placement }[], batch?: RecordId, terminalClaimOf?: OperationId): Promise<StoredRecord[]>;
   /**
+   * Synchronous record write on behalf of an action, used inside `ctx.db.transaction((tx) => tx.emit(...))`.
+   * Preserves caller attribution, placement, and operation-derived ids inside the active SQLite transaction.
+   */
+  emitSync?(action: ActionName, caller: Caller, entries: readonly { type: RecordType<any>; data: unknown; place: Placement }[], batch?: RecordId, terminalClaimOf?: OperationId): StoredRecord[];
+  /**
+   * Build the `ctx.db` handle for an action running inside an invocation, sharing the host's
+   * transaction stack so `onCommit` and subscription pumps wait until outermost commit.
+   */
+  actionDb?(emit: ActionEmitSync): ActionDb;
+  /**
    * Check a record a handler writes, as a record written over the wire is checked: the type is
    * declared, and the handler's own plugin declares it, or it is open, or the caller's grant lets it
    * write it. The data is read through the schema of the type as it is declared, not through the copy
    * the handler holds. Throws when the record may not be written.
    */
   admitEmit(caller: Caller, type: RecordTypeName, data: unknown): { readonly data: unknown; readonly version: number };
+}
+
+/** Synchronous action-attributed emit bridge passed to `RunnerDeps.actionDb`. */
+export interface ActionEmitSync {
+  emit<T>(type: RecordType<T>, data: T): StoredRecord;
+  emitAll<const T extends readonly RecordType<any>[]>(entries: EmitBatch<T>): StoredRecord[];
+  snapshot(): unknown;
+  restore(saved: unknown): void;
 }
 
 /** Where a record written by a call belongs: under the invocation, or on its own chain. */
@@ -993,12 +1017,16 @@ async function callAction<I, O, In = I>(
     controller.signal.addEventListener("abort", () => reject(controller.signal), { once: true });
   });
   try {
+    const emits = emitFor(ctx, action.name, operation, action.terminalClaim);
+    const db = ctx.deps.actionDb ? ctx.deps.actionDb(emits.sync) : fallbackActionDb(ctx.deps.journal, emits.sync);
     const running = action.run(input, {
+      db,
       operationId: operation,
       caller: callerAs(ctx, as),
       invocation: ctx.invocation,
       signal: controller.signal,
-      ...emitFor(ctx, action.name, operation, action.terminalClaim),
+      emit: emits.emit,
+      emitAll: emits.emitAll,
       wait: waitFor(ctx, key, attempt),
       waitAnyOf: waitAnyFor(ctx, key, attempt),
       step: nested.step,
@@ -1052,16 +1080,127 @@ async function callAction<I, O, In = I>(
  * returns the record it wrote instead of writing a second one.
  */
 function emitFor(ctx: RunContext, action: ActionName, operation: OperationId, terminalClaim?: RecordTypeName) {
-  return actionEmits(async (entries, batch) => {
-    const placed = entries.map(({type, data, ordinal}) => ({
-      type, data, place: {id: recordId(`${operation}/emit/${ordinal}`), stream: ctx.stream, cause: ctx.cause, root: ctx.root},
+  let ordinal = 0;
+  let batch = 0;
+  const prepare = (entries: readonly { type: RecordType<any>; data: unknown; ordinal: number }[], batchNo?: number) => {
+    const placed = entries.map(({ type, data, ordinal: ord }) => ({
+      type,
+      data,
+      place: { id: recordId(`${operation}/emit/${ord}`), stream: ctx.stream, cause: ctx.cause, root: ctx.root },
     }));
-    if (placed.some(({place}) => ctx.deps.journal.get(place.id) === undefined)) startRunning(ctx);
+    if (placed.some(({ place }) => ctx.deps.journal.get(place.id) === undefined)) startRunning(ctx);
     const first = entries[0];
-    const claim = batch === undefined && first?.ordinal === 1 && first.type.name === terminalClaim;
-    return ctx.deps.emit(action, ctx.actor, placed,
-      batch === undefined ? undefined : recordId(`${operation}/batch/${batch}`), claim ? operation : undefined);
-  });
+    const claim = batchNo === undefined && first?.ordinal === 1 && first.type.name === terminalClaim;
+    const batchId = batchNo === undefined ? undefined : recordId(`${operation}/batch/${batchNo}`);
+    return { placed, batchId, claimId: claim ? operation : undefined };
+  };
+
+  const emitSyncBatch = (entries: readonly { type: RecordType<any>; data: unknown; ordinal: number }[], batchNo?: number): StoredRecord[] => {
+    if (ctx.deps.emitSync === undefined) {
+      throw new Error("synchronous transactional emit is not available without a host");
+    }
+    const { placed, batchId, claimId } = prepare(entries, batchNo);
+    return ctx.deps.emitSync(action, ctx.actor, placed, batchId, claimId);
+  };
+
+  const sync: ActionEmitSync = {
+    emit: (type, data) => emitSyncBatch([{ type, data, ordinal: ++ordinal }])[0]!,
+    emitAll: (entries) => emitSyncBatch(entries.map(({ type, data }) => ({ type, data, ordinal: ++ordinal })), ++batch),
+    snapshot: () => ({ ordinal, batch }),
+    restore: (saved) => {
+      const state = saved as { ordinal: number; batch: number };
+      ordinal = state.ordinal;
+      batch = state.batch;
+    },
+  };
+
+  return {
+    emit: async <T>(type: RecordType<T>, data: T): Promise<StoredRecord> => {
+      const { placed, batchId, claimId } = prepare([{ type, data, ordinal: ++ordinal }]);
+      return (await ctx.deps.emit(action, ctx.actor, placed, batchId, claimId))[0]!;
+    },
+    emitAll: async <const T extends readonly RecordType<any>[]>(entries: EmitBatch<T>): Promise<StoredRecord[]> => {
+      const { placed, batchId, claimId } = prepare(
+        entries.map(({ type, data }) => ({ type, data, ordinal: ++ordinal })),
+        ++batch,
+      );
+      return ctx.deps.emit(action, ctx.actor, placed, batchId, claimId);
+    },
+    sync,
+  };
+}
+
+function isSqliteJournal(journal: Journal): journal is SqliteJournalHandle {
+  return typeof (journal as Partial<SqliteJournalHandle>).runInTransaction === "function";
+}
+
+function fallbackActionDb(journal: Journal, emit: ActionEmitSync): ActionDb {
+  const requireHandle = (): SqliteJournalHandle => {
+    if (!isSqliteJournal(journal)) throw new Error("database is not available in this context");
+    return journal;
+  };
+  const runTx = <T>(fn: (tx: ActionDbTransaction) => T & SyncResult<T>): T => {
+    const handle = requireHandle();
+    const saved = emit.snapshot();
+    let active = true;
+    const assertActive = (): void => {
+      if (!active) throw new Error("cannot emit on a finished database transaction");
+    };
+    const tx = Object.create(handle.drizzle, {
+      client: { value: handle.drizzle, enumerable: true },
+      sqlite: { value: handle.sqlite, enumerable: true },
+      emit: {
+        value: <R>(type: RecordType<R>, data: R): StoredRecord => {
+          assertActive();
+          return emit.emit(type, data);
+        },
+        enumerable: true,
+      },
+      emitAll: {
+        value: <const R extends readonly RecordType<any>[]>(entries: EmitBatch<R>): StoredRecord[] => {
+          assertActive();
+          return emit.emitAll(entries);
+        },
+        enumerable: true,
+      },
+      transaction: {
+        value: <U>(inner: (innerTx: ActionDbTransaction) => U & SyncResult<U>): U => {
+          assertActive();
+          return runTx(inner);
+        },
+        enumerable: true,
+      },
+    }) as ActionDbTransaction;
+    try {
+      return handle.runInTransaction(() => fn(tx));
+    } catch (error) {
+      emit.restore(saved);
+      throw error;
+    } finally {
+      active = false;
+    }
+  };
+  return {
+    get client(): DrizzleDb {
+      return requireHandle().drizzle;
+    },
+    get drizzle(): DrizzleDb {
+      return requireHandle().drizzle;
+    },
+    get sqlite(): SqliteDatabase {
+      return requireHandle().sqlite;
+    },
+    get open(): boolean {
+      if (!isSqliteJournal(journal)) return false;
+      try {
+        void journal.sqlite;
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    transaction: runTx,
+  };
 }
 
 /**

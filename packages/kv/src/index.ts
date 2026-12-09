@@ -6,7 +6,7 @@ import { integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core"
 
 import { action, ValidationError } from "@niwa-labs/core";
 import { plugin } from "@niwa-labs/plugin";
-import type { DrizzleDb, Plugin, PluginDb, PluginDbTransaction, PluginMigration, SyncResult } from "@niwa-labs/plugin";
+import type { DrizzleDb, Plugin, PluginDb, PluginMigration, SyncResult } from "@niwa-labs/plugin";
 
 import {
   KV_SERVICE,
@@ -16,7 +16,7 @@ import {
   kvList,
   kvSet,
 } from "./records.ts";
-import type { KvEntry, KvService } from "./records.ts";
+import type { KvEntry, KvService, KvTransaction } from "./records.ts";
 
 export * from "./records.ts";
 
@@ -210,7 +210,7 @@ function listMany(
 }
 
 function createKvService(db: PluginDb, clock: () => number): KvService {
-  const withTx = <T>(tx: PluginDbTransaction | undefined, fn: (client: DrizzleDb) => T & SyncResult<T>): T =>
+  const withTx = <T>(tx: KvTransaction | undefined, fn: (client: DrizzleDb) => T & SyncResult<T>): T =>
     tx !== undefined ? fn(tx.client) : db.transaction((inner) => fn(inner.client));
 
   return {
