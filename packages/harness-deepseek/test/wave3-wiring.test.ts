@@ -2,11 +2,11 @@
  * Wave 3B wiring tests for `@niwa-labs/harness-deepseek`:
  * - TurnUsage on `turn-ended` (from ACP `PromptResponse.usage` + `usage_update` and `usage_update`-only)
  * - `ResumeOptions.effort` on cold resume and `attachIdle`
- * - `PromptAttachment` (image via base64 + local path, fail closed on file/artifact)
+ * - `PromptAttachment` (fail closed with `Unsupported` on both image and file attachments)
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, mkdir, readFile, rm, symlink, truncate, writeFile } from "node:fs/promises";
+import { chmod, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import {
@@ -225,11 +225,11 @@ for await (const chunk of Bun.stdin.stream()) {
 }
 
 describe("Wave 3B deepseek wiring", () => {
-  test("declares image attachments in capabilities and sides", () => {
-    expect(DEEPSEEK_ATTACHMENTS).toEqual({ image: true, file: false });
-    expect(deepseekSides.control?.attachments).toEqual({ image: true, file: false });
+  test("declares image and file attachments unsupported in capabilities and sides", () => {
+    expect(DEEPSEEK_ATTACHMENTS).toEqual({ image: false, file: false });
+    expect(deepseekSides.control?.attachments).toEqual({ image: false, file: false });
     expect(DEEPSEEK_CAPABILITIES.control.attachments).toEqual({
-      image: { supported: true, status: "admitted" },
+      image: { supported: false },
       file: { supported: false },
     });
   });
@@ -300,11 +300,10 @@ describe("Wave 3B deepseek wiring", () => {
     ]);
   });
 
-  test("delivers image PromptAttachments via ACP ContentBlocks and fails closed on file/artifact", async () => {
+  test("rejects image and file PromptAttachments with Unsupported before launching or sending", async () => {
     const { control: ctrl, readLog } = await startFakeDeepSeek();
     const jpgPath = join(dir, "photo.jpg");
-    const jpgBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
-    await writeFile(jpgPath, jpgBytes);
+    await writeFile(jpgPath, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]));
 
     const base64Img: PromptAttachment = { kind: "image", source: { base64: "YWJj", mime: "image/png" } };
     const pathImg: PromptAttachment = { kind: "image", source: { path: jpgPath } };
@@ -314,30 +313,23 @@ describe("Wave 3B deepseek wiring", () => {
       source: { artifact: { digest: `sha256:${"b".repeat(64)}`, size: 6, type: "image/jpeg" } },
     };
 
-    await expect(
-      ctrl.start({ prompt: { sections: [], attachments: [fileAtt] }, cwd: dir }),
-    ).rejects.toBeInstanceOf(Unsupported);
-    await expect(
-      ctrl.start({ prompt: { sections: [], attachments: [artifactAtt] }, cwd: dir }),
-    ).rejects.toBeInstanceOf(Unsupported);
+    for (const attachment of [base64Img, pathImg, fileAtt, artifactAtt]) {
+      await expect(
+        ctrl.start({ prompt: { sections: [], attachments: [attachment] }, cwd: dir }),
+      ).rejects.toBeInstanceOf(Unsupported);
+    }
 
-    const { session, first } = await ctrl.start({
-      prompt: { sections: [], attachments: [base64Img] },
-      cwd: dir,
-    });
-    expect(first?.status).toBe("started");
-    await collectTurnEvents(ctrl.life(session));
+    const { session } = await ctrl.start({ prompt: promptFromText(""), cwd: dir });
+    for (const attachment of [base64Img, pathImg, fileAtt]) {
+      await expect(
+        ctrl.send(session, "inspect", { attachments: [attachment] }),
+      ).rejects.toBeInstanceOf(Unsupported);
+      await expect(
+        ctrl.resume(session, { prompt: { sections: [], attachments: [attachment] }, cwd: dir }),
+      ).rejects.toBeInstanceOf(Unsupported);
+    }
 
-    const sent = collectTurnEvents(ctrl.life(session));
-    await ctrl.send(session, "inspect", { attachments: [pathImg] });
-    await sent;
-
-    const prompts = (await readLog("prompts.log")) as Array<Array<Record<string, unknown>>>;
-    expect(prompts[0]).toEqual([{ type: "image", data: "YWJj", mimeType: "image/png" }]);
-    expect(prompts[1]).toEqual([
-      { type: "text", text: "inspect" },
-      { type: "image", data: jpgBytes.toString("base64"), mimeType: "image/jpeg" },
-    ]);
+    expect(await readLog("prompts.log")).toEqual([]);
   });
 
   test("emits per-turn costUsd deltas across multi-turn cumulative usage_update costs (P0-2)", async () => {
@@ -367,24 +359,5 @@ describe("Wave 3B deepseek wiring", () => {
       { scope: "turn", costUsd: 0.20 },
       { scope: "turn", costUsd: 0.05 },
     ]);
-  });
-
-  test("hardens local image reads against symlinks to non-images, non-regular files, and >20 MiB files (P0-1)", async () => {
-    const { control: ctrl } = await startFakeDeepSeek();
-    const secretPath = join(dir, "secret.txt");
-    const leakPng = join(dir, "leak.png");
-    await writeFile(secretPath, "not-an-image");
-    await symlink(secretPath, leakPng);
-    const subDir = join(dir, "dir.png");
-    await mkdir(subDir);
-    const hugePng = join(dir, "huge.png");
-    await writeFile(hugePng, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
-    await truncate(hugePng, 20 * 1024 * 1024 + 1);
-
-    for (const badPath of [leakPng, subDir, "/dev/zero", hugePng]) {
-      await expect(
-        ctrl.start({ prompt: { sections: [], attachments: [{ kind: "image", source: { path: badPath } }] }, cwd: dir }),
-      ).rejects.toBeInstanceOf(Unsupported);
-    }
   });
 });

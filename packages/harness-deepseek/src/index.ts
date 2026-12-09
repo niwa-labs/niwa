@@ -96,7 +96,7 @@ export const DEEPSEEK_CAPABILITIES: KindCapabilities = {
     structuredOutput: UNSUPPORTED,
     launch: { model: ADMITTED, effort: DEEPSEEK_LAUNCH.effort, modes: DEEPSEEK_LAUNCH.modes },
     tools: { niwaOnly: UNSUPPORTED, allow: UNSUPPORTED },
-    attachments: { image: ADMITTED, file: UNSUPPORTED },
+    attachments: { image: UNSUPPORTED, file: UNSUPPORTED },
   },
   insert: NO_INSERT,
 };

@@ -10,7 +10,6 @@ import {
   inputFailure,
   modelName,
   normalizeSystemAppend,
-  readBoundedImageFile,
   requireAttachments,
   requireLaunch,
   requireTools,
@@ -66,8 +65,12 @@ export const DEEPSEEK_LAUNCH: LaunchCapabilities = {
 /** The tool modes DeepSeek can hold a session to, beyond `all`: none. */
 export const DEEPSEEK_TOOLS = { niwaOnly: false, allow: false };
 
-/** Multimodal prompt/send attachments DeepSeek ACP supports (`image` via ACP `ImageContent` blocks). */
-export const DEEPSEEK_ATTACHMENTS: AttachmentCapabilities = { image: true, file: false };
+/**
+ * Multimodal prompt/send attachments DeepSeek ACP supports: none.
+ * Live `dsh --profile acp` advertises `agentCapabilities.promptCapabilities.image: false`
+ * and rejects inline image prompts with JSON-RPC `-32602`.
+ */
+export const DEEPSEEK_ATTACHMENTS: AttachmentCapabilities = { image: false, file: false };
 
 /** The reply to a permission request of the agent that ends without an answer. */
 const CANCELLED_REPLY = { outcome: CANCELLED };
@@ -207,27 +210,11 @@ export function deepseekControl(
   const unavailable = (ability: string, detail: string) => new Unavailable(harness, "control", ability, detail);
   const unsupported = (ability: string, detail: string) => new Unsupported(harness, "control", ability, detail);
 
-  async function resolveImageAttachments(
+  function validateAttachments(
     ability: "start" | "resume" | "send",
     attachments: readonly PromptAttachment[] | undefined,
-  ): Promise<Array<Record<string, unknown>>> {
+  ): void {
     requireAttachments(harness, ability, DEEPSEEK_ATTACHMENTS, attachments);
-    if (attachments === undefined || attachments.length === 0) return [];
-    const blocks: Array<Record<string, unknown>> = [];
-    for (const attachment of attachments) {
-      const { source } = attachment;
-      if ("base64" in source) {
-        blocks.push({ type: "image", data: source.base64, mimeType: source.mime });
-        continue;
-      }
-      if ("path" in source) {
-        const { base64, mime } = await readBoundedImageFile(harness, ability, source.path);
-        blocks.push({ type: "image", data: base64, mimeType: mime });
-        continue;
-      }
-      throw unsupported(ability, "artifact attachment sources are not supported directly by DeepSeek");
-    }
-    return blocks;
   }
 
   function validate(
@@ -501,7 +488,7 @@ export function deepseekControl(
     async start(plan: StartOptions) {
       const effort = plan.effort ?? instance.effort ?? options.effort;
       validate("start", plan, effort);
-      const attachments = await resolveImageAttachments("start", plan.prompt.attachments);
+      validateAttachments("start", plan.prompt.attachments);
       const session = await open("start", realPlace(plan.cwd ?? process.cwd()), plan, plan.model ?? instance.model, effort);
       const id = sessionId(harness, session.wire.nativeId);
       try { await plan.named?.(id); } catch (error) {
@@ -510,7 +497,7 @@ export function deepseekControl(
       }
       const text = plan.prompt.sections.map(({ text }) => text).join("\n\n");
       try {
-        const first = text.trim() || attachments.length > 0 ? await deliver(session, text, attachments) : undefined;
+        const first = text.trim() ? await deliver(session, text) : undefined;
         return { session: id, mode: "ask", ...(first ? { first } : {}) };
       } catch (error) {
         await closeSession(session);
@@ -521,7 +508,7 @@ export function deepseekControl(
 
     async resume(id, plan = {}) {
       validate("resume", plan, plan.effort);
-      const attachments = await resolveImageAttachments("resume", plan.prompt?.attachments);
+      validateAttachments("resume", plan.prompt?.attachments);
       // Each caller's explicit prompt belongs to its own resume invocation.
       while (resuming.has(id.native)) await resuming.get(id.native);
       if (disposed) throw unavailable("resume", "the control side is closed");
@@ -538,7 +525,7 @@ export function deepseekControl(
           session = await open("resume", cwd, plan, plan.model ?? former?.model ?? instance.model, plan.effort ?? former?.effort, id.native);
         }
         const text = plan.prompt?.sections.map(({ text }) => text).join("\n\n") ?? "";
-        if (text.trim() || attachments.length > 0) await deliver(session, text, attachments);
+        if (text.trim()) await deliver(session, text);
       })();
       resuming.set(id.native, work);
       try { await work; } finally { resuming.delete(id.native); }
@@ -568,10 +555,10 @@ export function deepseekControl(
 
     async send(id, message, plan) {
       if (plan?.into === "turn") throw unsupported("send", "DeepSeek cannot insert a prompt into a running turn");
-      const attachments = await resolveImageAttachments("send", plan?.attachments);
+      validateAttachments("send", plan?.attachments);
       const session = sessions.get(id.native);
       if (!session) throw new InputNotSent(harness, "send", "there is no live DeepSeek session");
-      return deliver(session, message, attachments);
+      return deliver(session, message);
     },
 
     async interrupt(id) {
