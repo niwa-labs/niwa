@@ -500,5 +500,7 @@ export interface Plugin {
   version: PluginVersion;
   /** Optional concise 1-line domain summary (3-7 words) for MCP instructions and tool discovery. */
   summary?: string;
+  /** Optional skill name documenting how agents use this plugin (e.g. `"niwa-workflows"`). */
+  readonly skill?: string;
   setup(api: PluginApi): void;
 }

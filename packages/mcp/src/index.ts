@@ -30,6 +30,7 @@ import { HostError, RECORDS_READ_ACTION, RecordsOutput, withWorkingDirectory } f
 import type { TokenSource } from "@niwa-labs/client";
 import { bind, type Binding, type Connector, type SessionId } from "./bind.ts";
 import {
+  SEARCH_MAX_BYTES,
   TOOL_CALL,
   TOOL_SEARCH,
   ToolCallInput,
@@ -73,8 +74,8 @@ const MAX_PROBE_PAGES = 50;
  * since the tools say what they do and not how niwa is used.
  */
 export const INSTRUCTIONS = [
-  "niwa is the owner's local agent host. How to use it: run `niwa skill` (prints the skill).",
-  "To install the skill for yourself: `niwa skill install --harness <your harness kind>`.",
+  "niwa is the owner's local agent host. How to use it: run `niwa skill` (prints the skill) or `niwa skill list` (lists shipped skills).",
+  "To install skills for yourself: `niwa skill install --harness <your harness kind>`.",
 ].join("\n");
 
 /**
@@ -85,7 +86,7 @@ export function buildInstructions(
   effectiveMode: "direct" | "search",
 ): string {
   const lines: string[] = [
-    "Niwa local agent host. Run `niwa skill` for usage (`niwa skill install --harness <your harness kind>` to install).",
+    "Niwa local agent host. Run `niwa skill` for usage (`niwa skill list` to list skills, `niwa skill install --harness <your harness kind>` to install).",
   ];
   if (effectiveMode === "search") {
     lines.push("Use tool_search to discover actions and schemas, then invoke via tool_call.");
@@ -94,7 +95,9 @@ export function buildInstructions(
   if (listed.length > 0) {
     lines.push("Domains:");
     for (const plugin of listed) {
-      lines.push(`- ${plugin.name}: ${plugin.summary!.trim()}`);
+      const skill = plugin.skill?.trim();
+      const skillSuffix = skill !== undefined && skill.length > 0 ? ` (skill: ${skill})` : "";
+      lines.push(`- ${plugin.name}: ${plugin.summary!.trim()}${skillSuffix}`);
     }
   }
   return lines.join("\n");
@@ -673,7 +676,7 @@ async function callTool(
     }
     const parsed = ToolSearchInput.safeParse(args);
     if (!parsed.success) throw formatValidationError(TOOL_SEARCH, parsed.error);
-    return searchCatalog(cached.searchableEntries, parsed.data);
+    return searchCatalog(cached.searchableEntries, parsed.data, SEARCH_MAX_BYTES, cached.description.plugins ?? cached.domains);
   }
 
   if (name === TOOL_CALL) {

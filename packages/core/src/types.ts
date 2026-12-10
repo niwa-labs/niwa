@@ -136,10 +136,11 @@ export interface RecordType<T> {
 /** A JSON Schema, as it travels: a plain document, never a class. */
 export type JsonSchema = JsonSchemaValue;
 
-/** One plugin as niwa describes itself: its name and concise summary. */
+/** One plugin as niwa describes itself: its name, concise summary, and optional skill name. */
 export interface PluginDescription {
   name: PluginName;
   summary?: string;
+  readonly skill?: string;
 }
 
 /**

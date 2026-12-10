@@ -75,6 +75,7 @@ export interface ToolSearchResult {
   readonly tools: ToolSearchItem[];
   readonly total: number;
   readonly nextOffset?: number;
+  readonly skills?: string[];
 }
 
 /**
@@ -122,7 +123,12 @@ export function visibleDomainPlugins(
     const summary = plugin.summary?.trim();
     if (summary === undefined || summary.length === 0) continue;
     if (!active.has(String(plugin.name))) continue;
-    domains.push({ name: plugin.name, summary });
+    const skill = plugin.skill?.trim();
+    domains.push({
+      name: plugin.name,
+      summary,
+      ...(skill !== undefined && skill.length > 0 ? { skill } : {}),
+    });
   }
   return domains;
 }
@@ -135,7 +141,8 @@ export function buildToolSearchTool(domains: readonly PluginDescription[]): Tool
   if (domains.length > 0) {
     lines.push("Available domains:");
     for (const domain of domains) {
-      lines.push(`- ${domain.name}: ${domain.summary}`);
+      const skillSuffix = domain.skill !== undefined && domain.skill.length > 0 ? ` (skill: ${domain.skill})` : "";
+      lines.push(`- ${domain.name}: ${domain.summary}${skillSuffix}`);
     }
   }
   return {
@@ -277,7 +284,29 @@ export function searchCatalog(
   entries: readonly CatalogEntry[],
   params: ToolSearchParams,
   maxBytes: number = SEARCH_MAX_BYTES,
+  plugins?: readonly PluginDescription[],
 ): ToolSearchResult {
+  const pluginSkill = new Map<string, string>();
+  for (const plugin of plugins ?? []) {
+    const skill = plugin.skill?.trim();
+    if (skill !== undefined && skill.length > 0) {
+      pluginSkill.set(String(plugin.name), skill);
+    }
+  }
+  const skillsFor = (items: readonly ToolSearchItem[]): string[] => {
+    if (pluginSkill.size === 0) return [];
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const item of items) {
+      if (item.plugin === undefined) continue;
+      const skill = pluginSkill.get(item.plugin);
+      if (skill !== undefined && !seen.has(skill)) {
+        seen.add(skill);
+        out.push(skill);
+      }
+    }
+    return out;
+  };
   const pluginFilter = params.plugin?.trim().toLowerCase();
   const filtered =
     pluginFilter !== undefined && pluginFilter.length > 0
@@ -341,9 +370,13 @@ export function searchCatalog(
     const item = toSearchItem(entry);
     const candidate = [...packed, item];
     const hasMoreAfter = offset + candidate.length < total;
-    const envelope: ToolSearchResult = hasMoreAfter
-      ? { tools: candidate, total, nextOffset: offset + candidate.length }
-      : { tools: candidate, total };
+    const candidateSkills = skillsFor(candidate);
+    const envelope: ToolSearchResult = {
+      tools: candidate,
+      total,
+      ...(hasMoreAfter ? { nextOffset: offset + candidate.length } : {}),
+      ...(candidateSkills.length > 0 ? { skills: candidateSkills } : {}),
+    };
     if (packed.length > 0 && utf8Bytes(JSON.stringify(envelope)) > maxBytes) {
       break;
     }
@@ -351,5 +384,11 @@ export function searchCatalog(
   }
 
   const nextOffset = offset + packed.length < total ? offset + packed.length : undefined;
-  return nextOffset === undefined ? { tools: packed, total } : { tools: packed, total, nextOffset };
+  const packedSkills = skillsFor(packed);
+  return {
+    tools: packed,
+    total,
+    ...(nextOffset === undefined ? {} : { nextOffset }),
+    ...(packedSkills.length > 0 ? { skills: packedSkills } : {}),
+  };
 }

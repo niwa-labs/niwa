@@ -2627,8 +2627,15 @@ class Niwa implements Host {
     for (const [name, installed] of this.plugins) {
       if (seen.has(name)) continue;
       const summary = installed.source.summary;
-      if (summary === undefined || summary.length === 0) continue;
-      if (activePlugins.has(name)) out.push({ name, summary });
+      const skill = installed.source.skill;
+      if ((summary === undefined || summary.length === 0) && (skill === undefined || skill.length === 0)) continue;
+      if (activePlugins.has(name)) {
+        out.push({
+          name,
+          ...(summary !== undefined && summary.length > 0 ? { summary } : {}),
+          ...(skill !== undefined && skill.length > 0 ? { skill } : {}),
+        });
+      }
     }
     return out;
   }

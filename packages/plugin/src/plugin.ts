@@ -89,9 +89,12 @@ export interface PluginOptions {
   version?: string;
   /** Concise 1-line domain summary (3-7 words) for MCP instructions and tool discovery; omit for internal-only plugins. */
   summary?: string;
+  /** Optional skill name documenting how agents use this plugin (e.g. `"niwa-workflows"`). */
+  readonly skill?: string;
 }
 
 const SINGLE_LINE_SUMMARY = /^\S[^\r\n]*$/;
+const SKILL_NAME_PATTERN = /^[a-z0-9][a-z0-9-]*$/;
 
 function validateSummary(plugin: string, summary: unknown): string {
   if (typeof summary !== "string") {
@@ -100,6 +103,18 @@ function validateSummary(plugin: string, summary: unknown): string {
   const trimmed = summary.trim();
   if (!SINGLE_LINE_SUMMARY.test(trimmed)) {
     throw new TypeError(`plugin "${plugin}": summary must be a non-empty single-line string`);
+  }
+  return trimmed;
+}
+
+function validateSkill(plugin: string, skill: unknown): string | undefined {
+  if (typeof skill !== "string") {
+    throw new TypeError(`plugin "${plugin}": skill must be a string`);
+  }
+  const trimmed = skill.trim();
+  if (trimmed.length === 0) return undefined;
+  if (!SKILL_NAME_PATTERN.test(trimmed)) {
+    throw new TypeError(`plugin "${plugin}": skill "${trimmed}" must match ${SKILL_NAME_PATTERN.source}`);
   }
   return trimmed;
 }
@@ -113,7 +128,7 @@ function validateSummary(plugin: string, summary: unknown): string {
  * installed later.
  *
  * @throws when the name is not a valid plugin name, when the version is empty,
- * when summary is empty or multiline, or when there is no setup function.
+ * when summary is empty or multiline, when skill is invalid, or when there is no setup function.
  */
 export function plugin<S extends (api: PluginApi) => void>(
   name: string,
@@ -126,11 +141,13 @@ export function plugin<S extends (api: PluginApi) => void>(
   const validatedName = pluginName(name);
   const version = opts?.version === undefined ? DEFAULT_PLUGIN_VERSION : pluginVersion(opts.version);
   const summary = opts?.summary === undefined ? undefined : validateSummary(validatedName, opts.summary);
+  const skill = opts?.skill === undefined ? undefined : validateSkill(validatedName, opts.skill);
   return {
     kind: "plugin",
     name: validatedName,
     version,
     ...(summary === undefined ? {} : { summary }),
+    ...(skill === undefined ? {} : { skill }),
     setup,
   };
 }
@@ -149,6 +166,7 @@ export function withoutHandler(source: Plugin, handler: string): Plugin {
     name: source.name,
     version: source.version,
     ...(source.summary === undefined ? {} : { summary: source.summary }),
+    ...(source.skill === undefined ? {} : { skill: source.skill }),
     setup(api) {
       let removed = false;
       let kept = 0;

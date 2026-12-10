@@ -295,6 +295,7 @@ export const DescriptionOutput = z.object({
       z.object({
         name: z.string(),
         summary: z.string().optional(),
+        skill: z.string().min(1).optional(),
       }),
     )
     .optional(),

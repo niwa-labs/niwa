@@ -147,6 +147,7 @@ export const descriptionSchema = z.strictObject({
       z.strictObject({
         name: pluginNameSchema,
         summary: z.string().optional(),
+        skill: z.string().min(1).optional(),
       }),
     )
     .optional(),

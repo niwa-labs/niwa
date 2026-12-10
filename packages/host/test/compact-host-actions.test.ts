@@ -38,7 +38,7 @@ test("wire describe filters Description.plugins by grant and stamps plugin owner
           }),
         );
       },
-      { summary: "Manage alpha test items" },
+      { summary: "Manage alpha test items", skill: "niwa-alpha" },
     ),
   );
   host.use(
@@ -93,6 +93,12 @@ test("wire describe filters Description.plugins by grant and stamps plugin owner
 
     // beta-internal has only internal actions; gamma-nosummary has no summary.
     expect(ownerDesc.plugins?.map((p) => p.name)).toEqual(["host", "access", "plugin", "alpha"]);
+    expect(ownerDesc.plugins?.find((p) => p.name === "alpha")?.skill).toBe("niwa-alpha");
+    expect(ownerDesc.plugins?.find((p) => p.name === "host")?.skill).toBeUndefined();
+    const describedAction = (await owner.call(DESCRIBE_ACTION, {})) as {
+      plugins?: Array<{ name: string; summary?: string; skill?: string }>;
+    };
+    expect(describedAction.plugins?.find((p) => p.name === "alpha")?.skill).toBe("niwa-alpha");
     expect(ownerDesc.plugins?.find((p) => p.name === "access")?.summary).toBe(
       "Grants, access profiles, rule checks, and switch",
     );

@@ -457,3 +457,44 @@ test("initialize builds dynamic non-truncated instructions from visible active p
   });
   expect(offlineClient.getInstructions()).toBe(INSTRUCTIONS);
 });
+
+test("plugin skill metadata appears in MCP instructions, tool_search domains, and deduplicated tool_search skills[]", async () => {
+  const host = new FakeHost();
+  host.plugins = [
+    { name: pluginName("workflow"), summary: "Run, inspect, check, and manage durable workflows", skill: "niwa-workflows" },
+    { name: pluginName("memory"), summary: "Agent long-term notes, pages, search, and context", skill: "niwa-memory" },
+    { name: pluginName("commitments"), summary: "Promises, deadlines, reminders, and completion status", skill: "niwa-memory" },
+    { name: pluginName("sessions"), summary: "Start, control, read, and search agent sessions" },
+  ];
+  host.actions = [
+    declared("workflow.start", { type: "object", properties: {} }, { description: "Start a workflow run.", plugin: pluginName("workflow") }),
+    declared("memory.search", { type: "object", properties: {} }, { description: "Search notes in memory.", plugin: pluginName("memory") }),
+    declared("commitment.list", { type: "object", properties: {} }, { description: "List open commitments in memory.", plugin: pluginName("commitments") }),
+    declared("session.read", { type: "object", properties: {} }, { description: "Read a session transcript.", plugin: pluginName("sessions") }),
+  ];
+
+  const { client } = await connectMcp(host, { catalog: "search" });
+  const instructions = client.getInstructions() ?? "";
+  expect(instructions).toContain("- workflow: Run, inspect, check, and manage durable workflows (skill: niwa-workflows)");
+  expect(instructions).toContain("- memory: Agent long-term notes, pages, search, and context (skill: niwa-memory)");
+  expect(instructions).toContain("- sessions: Start, control, read, and search agent sessions");
+  expect(instructions).not.toContain("sessions: Start, control, read, and search agent sessions (skill:");
+
+  const searchTool = (await client.listTools()).tools.find((t) => t.name === TOOL_SEARCH)!;
+  expect(searchTool.description).toContain("- workflow: Run, inspect, check, and manage durable workflows (skill: niwa-workflows)");
+  expect(searchTool.description).not.toContain("sessions: Start, control, read, and search agent sessions (skill:");
+
+  // Browse all actions -> deduplicated skills array preserving encounter order.
+  const allRes = JSON.parse(
+    textOf(await client.callTool({ name: TOOL_SEARCH, arguments: { limit: 10 } })),
+  ) as ToolSearchResult;
+  expect(allRes.skills).toEqual(["niwa-memory", "niwa-workflows"]);
+
+  // Plugin with no declared skill -> skills field omitted completely.
+  const sessionsRes = JSON.parse(
+    textOf(await client.callTool({ name: TOOL_SEARCH, arguments: { plugin: "sessions" } })),
+  ) as ToolSearchResult;
+  expect(sessionsRes.tools.map((t) => t.action)).toEqual(["session.read"]);
+  expect(sessionsRes.skills).toBeUndefined();
+  expect("skills" in sessionsRes).toBe(false);
+});

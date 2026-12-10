@@ -2729,7 +2729,7 @@ export function workflow(opts: WorkflowOptions = {}) {
       };
       api.catalog(() => (api.journal?.() === undefined ? [] : registeredWorkflows().map(flowOf)));
     },
-    { version: "1", summary: "Run, inspect, check, and manage durable workflows" },
+    { version: "1", summary: "Run, inspect, check, and manage durable workflows", skill: "niwa-workflows" },
   );
 }
 
