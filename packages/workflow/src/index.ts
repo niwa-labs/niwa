@@ -194,7 +194,6 @@ import {
   runEntry,
   runExists,
   runIds,
-  runLine,
   statusOf,
 } from "./status.ts";
 import type { PendingOperations, RunState as RunStateName, RunStatus } from "./status.ts";
@@ -2360,7 +2359,8 @@ export function workflow(opts: WorkflowOptions = {}) {
                       filterHash,
                       keySchema: IndexCursorKey,
                     }).key + 1;
-              const remaining = found.versions.slice(start);
+              const newestFirst = found.versions.toReversed();
+              const remaining = newestFirst.slice(start);
               const hasMore = remaining.length > limit;
               const page = hasMore ? remaining.slice(0, limit) : remaining;
               const nextCursor =

@@ -80,7 +80,7 @@ function WaitingSteps({ sleeps }: { sleeps: PendingSleep[] }) {
 }
 
 function TimerTile() {
-  const timers = useCall(timerList, {}, { refreshOn });
+  const timers = useCall(timerList, { limit: 100 }, { refreshOn });
   const timerRows = timers.data?.timers ?? [];
   const sleepRows = timers.data?.sleeps ?? [];
   const upcoming = pending(timerRows);
@@ -98,7 +98,7 @@ function TimerTile() {
 }
 
 function Timers() {
-  const timers = useCall(timerList, {}, { refreshOn });
+  const timers = useCall(timerList, { limit: 100 }, { refreshOn });
   const events = useProjection(recent);
   const timerRows = timers.data?.timers ?? [];
   const sleepRows = timers.data?.sleeps ?? [];

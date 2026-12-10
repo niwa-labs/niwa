@@ -2,14 +2,15 @@ import { useState } from "react";
 import { CopyValue, DataValue, FileRef, IdChip } from "@niwa-labs/ui-kit";
 /** One run: where it stands, and its plan of phases and steps with the controls to run it again or stop it. */
 
-import { EntityLink, PageLink, useAction, useCall, useViewer, type PageProps } from "@niwa-labs/cockpit-sdk";
+import { EntityLink, PageLink, useAction, useViewer, type PageProps } from "@niwa-labs/cockpit-sdk";
 import { useQueryClient } from "@tanstack/react-query";
 import { PhasePlan, StateRing, formatAgo, formatDuration, type PhasePlanStep, type PlanTarget } from "@niwa-labs/ui-kit";
 
-import { workflowInspect, workflowResume, workflowStop, type WorkflowInspection as Inspection, type WorkflowStep as Step } from "../actions.ts";
+import { workflowResume, workflowStop, type WorkflowInspection as Inspection, type WorkflowStep as Step } from "../actions.ts";
 import type { InspectedSession } from "../contracts.ts";
 import { planOf, recomputeOf, stepDuration, stepState, stopOf } from "./plan.ts";
 import { InspectedTrack } from "./track.tsx";
+import { useWorkflowInspection } from "./use-inspection.ts";
 import { catalogueEvents } from "./catalogue-actions.ts";
 import { RunCommands } from "./run-commands.tsx";
 import { ringOf } from "./runs.tsx";
@@ -144,11 +145,7 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
   const viewer = useViewer();
   const queryClient = useQueryClient();
   const [showHistorical, setShowHistorical] = useState(false);
-  const inspection = useCall(
-    workflowInspect,
-    showHistorical ? { run, historical: true, limit: 100 } : { run },
-    { refreshOn: catalogueEvents },
-  );
+  const inspection = useWorkflowInspection(run, { historical: showHistorical, refreshOn: catalogueEvents });
   const resume = useAction(workflowResume);
   const stop = useAction(workflowStop);
 
@@ -244,10 +241,24 @@ export function RunPage({ params, inHomePanel = false }: PageProps<"/runs/$runId
           {showHistorical ? "Скрыть предыдущие попытки" : `Показать предыдущие попытки (${data.historicalOmitted})`}
         </button>
       ) : null}
-      {status.outcome?.status === "done" && status.outcome.result !== undefined && (
+      {status.outcome?.status === "done" &&
+        (status.outcome.result !== undefined || (status.outcome.truncated === true && status.outcome.resultPreview !== undefined)) && (
         <details open>
-          <summary>Результат</summary>
-          <DataValue value={status.outcome.result} />
+          <summary>
+            Результат
+            {status.outcome.result === undefined && status.outcome.truncated === true && status.outcome.totalBytes !== undefined
+              ? ` (фрагмент из ${status.outcome.totalBytes} Б)`
+              : status.outcome.result === undefined && status.outcome.truncated === true
+                ? " (фрагмент)"
+                : ""}
+          </summary>
+          {status.outcome.result !== undefined ? (
+            <DataValue value={status.outcome.result} />
+          ) : (
+            <pre data-slot="run-result-preview" className="overflow-x-auto whitespace-pre-wrap wrap-anywhere text-xs">
+              {status.outcome.resultPreview}
+            </pre>
+          )}
         </details>
       )}
       <RunDiagnosis diagnosis={data.diagnosis} />

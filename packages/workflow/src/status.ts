@@ -381,32 +381,4 @@ export function runEntry(journal: JournalReader, run: string, store?: RunStore):
   };
 }
 
-/**
- * One line of a list of runs: the id, the name, the state, a few words of what it is up to or how
- * it ended, the questions it asked, and for a paused run the command that answers its pause.
- */
-export function runLine(journal: JournalReader, run: string, store?: RunStore): string {
-  const folded = store ?? runStoreOf(journal);
-  const status = statusOf(journal, run, folded);
-  const short = shortRun(run);
-  const about = aboutRun(status);
-  const choices = status.choices ?? [];
-  const resolve =
-    status.state !== "paused"
-      ? ""
-      : status.manualPause?.kind === "deadline" && choices.includes("extend")
-        ? `extend: niwa workflow.extend --run ${short} --by MS | niwa workflow.cancel --run ${short}`
-        : status.manualPause !== undefined && choices.length === 0
-          ? `continue: niwa workflow.continue --run ${short} --pause ${status.manualPause.id}`
-          : choices.length === 1 && choices[0] === "cancel"
-            ? `resolve: niwa workflow.revise --run ${short} --file F | niwa workflow.cancel --run ${short}`
-            : `resolve: niwa workflow.resume --run ${short} --choice ${choices.join("|")}`;
-  // A run that is going shows its question in what it waits for.
-  const requests = status.requests ?? [];
-  const open = requests.length === 0 || status.state === "running" ? "" : `asks: ${requests.join(",")}`;
-  return [short, nameOfRun(journal, run, folded), status.state, cut(about, 60), status.waiting ?? "", open, resolve]
-    .filter((part) => part !== "")
-    .join("  ");
-}
-
 export type { RecordId };

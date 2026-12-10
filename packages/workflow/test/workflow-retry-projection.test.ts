@@ -5,7 +5,6 @@ import { requestAsk } from "@niwa-labs/requests/records";
 import { SessionStarted } from "@niwa-labs/sessions/records";
 
 import { WorkflowInspection, inspectRun } from "../src/inspect.ts";
-import { workflowInspect } from "../src/actions.ts";
 import { WAIT_NAME } from "../src/bridge.ts";
 import { PhaseEntered, RunFinished, RunId, RunPaused, RunRequested, RunStarted, RunSuperseded, StepPhase, StepResolved, StepSettled, StepStarted } from "../src/records.ts";
 import { runEntry, statusOf } from "../src/status.ts";

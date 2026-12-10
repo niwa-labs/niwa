@@ -55,23 +55,25 @@ export function RequestHistory() {
         <p role="alert">Не удалось загрузить историю запросов.</p>
       ) : entries === undefined ? (
         <p role="status">Загружаю историю…</p>
-      ) : entries.length === 0 ? (
-        <p>{status ? "Запросов с таким статусом нет." : "Закрытых запросов пока нет."}</p>
       ) : (
         <>
-          <ul className="divide-y">
-            {entries.map((request) => (
-              <li key={request.id} className="min-w-0 flex flex-col gap-1 py-2">
-                <PageLink to={"/requests/" + encodeURIComponent(request.id)} className="text-base font-semibold wrap-anywhere hover:underline">
-                  {request.description}
-                </PageLink>
-                <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground wrap-anywhere">
-                  <RequestStatus status={request.status} />
-                  <span>Адресат · {addressText(request.to)}</span>
-                </div>
-              </li>
-            ))}
-          </ul>
+          {entries.length === 0 ? (
+            <p>{status ? "Запросов с таким статусом нет." : "Закрытых запросов пока нет."}</p>
+          ) : (
+            <ul className="divide-y">
+              {entries.map((request) => (
+                <li key={request.id} className="min-w-0 flex flex-col gap-1 py-2">
+                  <PageLink to={"/requests/" + encodeURIComponent(request.id)} className="text-base font-semibold wrap-anywhere hover:underline">
+                    {request.description}
+                  </PageLink>
+                  <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground wrap-anywhere">
+                    <RequestStatus status={request.status} />
+                    <span>Адресат · {addressText(request.to)}</span>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
           {(cursorStack.length > 0 || result.data?.nextCursor !== undefined) && (
             <div className="flex items-center gap-2 pt-2">
               {cursorStack.length > 0 && (

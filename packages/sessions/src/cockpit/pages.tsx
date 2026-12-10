@@ -271,7 +271,7 @@ export function SessionPage({ params }: PageProps<"/sessions/$sessionId">) {
 }
 
 function SessionTranscript({ id }: { id: string }) {
-  const read = useCall(sessionRead, { session: id, mode: "full", window: { limit: 200 } }, { refreshOn: { types: ["session.*"] } });
+  const read = useCall(sessionRead, { session: id, mode: "full", locators: "all", maxBytes: 65536, window: { limit: 200 } }, { refreshOn: { types: ["session.*"] } });
   const session = useCall(sessionGet, { id }, {
     enabled: /^s-[0-9a-z-]+$/i.test(id),
     refreshOn: { types: ["session.turn-started", "session.turn-ended", "session.ended", "session.mcp-status"] },
@@ -303,7 +303,7 @@ function SessionTranscript({ id }: { id: string }) {
     if (!canLoad || !before || loading.current) return;
     loading.current = true;
     try {
-      const page = await earlier.mutateAsync({ session: id, mode: "full", window: { limit: 200, before } });
+      const page = await earlier.mutateAsync({ session: id, mode: "full", locators: "all", maxBytes: 65536, window: { limit: 200, before } });
       if (page.coverage?.status === "unavailable") throw new Error(page.coverage.reason);
       const pageRecords = page.records ?? [];
       setHistory(current => ({

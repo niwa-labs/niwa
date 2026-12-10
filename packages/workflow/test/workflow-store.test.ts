@@ -118,7 +118,7 @@ test("two versions are kept side by side, and a start runs the latest one", asyn
   expect(latestOnly.versions[0]?.version).toBe(second.version);
 
   const stored = (await host.call(workflowGet, { id: first.id, allVersions: true })).versions.map((one) => one.stored);
-  expect(stored).toEqual([join(home, "workflows", first.id, first.version, "flows", "label.ts"), join(home, "workflows", first.id, second.version, "flows", "label.ts")]);
+  expect(stored).toEqual([join(home, "workflows", first.id, second.version, "flows", "label.ts"), join(home, "workflows", first.id, first.version, "flows", "label.ts")]);
   for (const entry of stored) expect(existsSync(entry ?? "")).toBe(true);
   expect(readFileSync(join(home, "workflows", first.id, first.version, "lib", "label.ts"), "utf8")).toContain('"one"');
   expect(readFileSync(join(home, "workflows", first.id, second.version, "lib", "label.ts"), "utf8")).toContain('"two"');

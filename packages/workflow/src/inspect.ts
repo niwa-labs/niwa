@@ -773,9 +773,10 @@ export function inspectRun(
   }
 
   // Build paginated steps (shared by `section: "steps"` and `section: "overview"`).
+  // Both sections paginate the exact same step list, so an overview `nextCursor` can be followed via `section: "steps"`.
   const stepFilterHash = hashCursorFilter({
     run,
-    section: section === "steps" ? "steps" : "overview",
+    section: "steps",
     historical: includeHistorical,
     includePrompt,
     includeArgs,

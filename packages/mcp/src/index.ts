@@ -46,7 +46,6 @@ import {
   TASK_FINISH,
   WRAPPED_INPUT,
   catalogEntriesOf,
-  catalogOf,
   withAssignedTasks,
   withOpenQuestions,
 } from "./tools.ts";

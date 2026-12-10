@@ -273,7 +273,7 @@ export function WorkflowDetails({ params }: PageProps<"/workflows/$workflowId">)
         <p>{!viewer.can(catalogue.get) ? "Нет доступа к сценарию." : (got.error?.message ?? "Загружаю сценарий…")}</p>
       </article>
     );
-  const latest = entity.versions.filter((v) => !v.candidate && !v.superseded).at(-1);
+  const latest = entity.versions.find((v) => !v.candidate && !v.superseded);
   const installations = entity.installations ?? [];
   const runs = history.data?.entries;
   return (
@@ -284,7 +284,7 @@ export function WorkflowDetails({ params }: PageProps<"/workflows/$workflowId">)
       <header className="desk-heading">
         <div>
           <h1>
-            {(latest ?? entity.versions.at(-1))?.file
+            {(latest ?? entity.versions[0])?.file
               .split(/[\\/]/)
               .at(-1)
               ?.replace(/\.[^.]+$/, "") ?? entity.description}
@@ -302,11 +302,11 @@ export function WorkflowDetails({ params }: PageProps<"/workflows/$workflowId">)
         <h2>
           Версии <small>{entity.totalVersions}</small>
         </h2>
-        {entity.versions.toReversed().map((v) => (
+        {entity.versions.map((v) => (
           <details
             className="desk-version"
             key={v.version}
-            open={v.version === (latest ?? entity.versions.at(-1))?.version}
+            open={v.version === (latest ?? entity.versions[0])?.version}
           >
             <summary>
               <span className="nw-tag" data-tone="blue">

@@ -1375,3 +1375,59 @@ test("telegram: the quote of a long message never cuts an emoji in half", async 
     await home.cleanup();
   }
 }, 30_000);
+
+test("telegram: exposes plugin summary and handcrafted action and parameter descriptions", async () => {
+  const home = await tempHome();
+  const fake = fakeTelegram();
+  const host = createNiwa({ home: home.path });
+  try {
+    const surface = telegram(options(fake.base), { toAgent: async () => {} });
+    expect(surface.summary).toBe("Owner Telegram chat messages and request buttons");
+    host.use(requests({ bind: surface.bind() }));
+    host.use(surface);
+    await host.serve();
+    const desc = await host.describe();
+    expect(desc.plugins?.find((p) => p.name === "telegram")?.summary).toBe(
+      "Owner Telegram chat messages and request buttons",
+    );
+    const byName = new Map(desc.actions.map((a) => [a.name, a]));
+    expect(byName.get("telegram.send")?.description).toBe(
+      "Send a plain-text message (1-4096 chars) to the owner's private Telegram chat.",
+    );
+    expect(
+      (byName.get("telegram.send")?.input as { properties?: Record<string, { description?: string }> }).properties,
+    ).toMatchObject({
+      text: { description: "Message text (1-4096 UTF-16 code units)" },
+      replyTo: { description: "Optional Telegram message id to reply to" },
+    });
+    expect(byName.get("telegram.post-request")?.description).toBe(
+      "Post an open owner-addressed Niwa request with inline answer buttons to the owner's Telegram chat.",
+    );
+    expect(
+      (byName.get("telegram.post-request")?.input as { properties?: Record<string, { description?: string }> }).properties,
+    ).toMatchObject({
+      request: { description: "Open owner-addressed request id (req-...)" },
+    });
+    expect(byName.get("telegram.acknowledge")?.description).toBe(
+      "Acknowledge a Telegram inline-button callback query with an optional toast message.",
+    );
+    expect(
+      (byName.get("telegram.acknowledge")?.input as { properties?: Record<string, { description?: string }> }).properties,
+    ).toMatchObject({
+      query: { description: "Telegram callback_query id" },
+      text: { description: "Optional toast notification text (max 200 chars)" },
+    });
+    expect(byName.get("telegram.to-agent")?.description).toBe(
+      "Forward an inbound message from the owner's Telegram chat to the configured main agent.",
+    );
+    expect(
+      (byName.get("telegram.to-agent")?.input as { properties?: Record<string, { description?: string }> }).properties,
+    ).toMatchObject({
+      text: { description: "Inbound owner message text" },
+    });
+  } finally {
+    await host.close();
+    fake.stop();
+    await home.cleanup();
+  }
+}, 30_000);

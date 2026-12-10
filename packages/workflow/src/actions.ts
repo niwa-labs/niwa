@@ -11,7 +11,6 @@ import { z } from "zod";
 import { EntityDescription, FieldChunkSchema, IdText, actionRef } from "@niwa-labs/core";
 
 import {
-  CompactPhaseProgress,
   InspectSection,
   Measures,
   RevisionSummary,

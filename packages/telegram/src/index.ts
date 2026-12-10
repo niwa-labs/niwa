@@ -536,7 +536,10 @@ export class TelegramService {
 }
 
 /** The input of the action that sends a message. */
-const SendInput = z.object({ text: z.string(), replyTo: messageSchema.optional() });
+const SendInput = z.object({
+  text: z.string().describe("Message text (1-4096 UTF-16 code units)"),
+  replyTo: messageSchema.optional().describe("Optional Telegram message id to reply to"),
+});
 
 /**
  * The action that sends a message to the owner's chat.
@@ -552,7 +555,7 @@ export function telegramSend(opts: {
   owner: ChatId;
 }): Action<z.infer<typeof SendInput>, { messageId: MessageId; chat: ChatId }, z.input<typeof SendInput>> {
   return action(TELEGRAM_SEND, {
-    description: "Send a text message to the owner's Telegram chat.",
+    description: "Send a plain-text message (1-4096 chars) to the owner's private Telegram chat.",
     input: SendInput,
     output: z.object({ messageId: messageSchema, chat: chatSchema }),
     recovery: "do-not-repeat",
@@ -595,8 +598,11 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
   const send = telegramSend({ bot: service.client, owner: opts.owner });
 
   const acknowledge = action(TELEGRAM_ACKNOWLEDGE, {
-    description: "Tell Telegram that a press of a button was seen, with a word for the one who pressed it.",
-    input: z.object({ query: z.string(), text: z.string().max(200).optional() }),
+    description: "Acknowledge a Telegram inline-button callback query with an optional toast message.",
+    input: z.object({
+      query: z.string().describe("Telegram callback_query id"),
+      text: z.string().max(200).optional().describe("Optional toast notification text (max 200 chars)"),
+    }),
     output: z.object({}),
     recovery: "do-not-repeat",
     effect: "write",
@@ -609,8 +615,8 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
 
   const toAgent = hooks.toAgent;
   const deliver = action(TELEGRAM_TO_AGENT, {
-    description: "Hand a message of the owner's chat to the owner's main agent.",
-    input: z.object({ text: z.string() }),
+    description: "Forward an inbound message from the owner's Telegram chat to the configured main agent.",
+    input: z.object({ text: z.string().describe("Inbound owner message text") }),
     output: z.object({}),
     recovery: "do-not-repeat",
     effect: "write",
@@ -638,8 +644,8 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
 
   /** Post a request addressed to the owner: what it asks, as the message and the buttons that answer it. */
   const postRequest = action(TELEGRAM_POST_REQUEST, {
-    description: "Show an open request addressed to the owner in the owner's Telegram chat.",
-    input: z.object({ request: RequestId }),
+    description: "Post an open owner-addressed Niwa request with inline answer buttons to the owner's Telegram chat.",
+    input: z.object({ request: RequestId.describe("Open owner-addressed request id (req-...)") }),
     output: z.object({ messageId: messageSchema, chat: chatSchema }),
     recovery: "do-not-repeat",
     effect: "write",
@@ -849,7 +855,7 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
       console.error(`niwa: telegram: the request "${posted.request}" was not answered: ${reason}`);
       await told("Not accepted", `Your answer was not accepted: ${reason}`);
     });
-  });
+  }, { summary: "Owner Telegram chat messages and request buttons" });
   const ownerHandlers = new Set([`${PLUGIN_NAME}/agent`, `${PLUGIN_NAME}/agent-retry`, `${PLUGIN_NAME}/press`]);
   const bind = (fallback: CallerBinding = bindingOf()): CallerBinding => {
     return (caller: Caller) => {

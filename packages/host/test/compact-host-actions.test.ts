@@ -88,14 +88,36 @@ test("wire describe filters Description.plugins by grant and stamps plugin owner
     expect(ownerDesc.actions.find((a) => a.name === "niwa.host.stop")?.internal).toBe(true);
     expect(ownerDesc.actions.find((a) => a.name === "alpha.list")?.plugin).toBe("alpha");
     expect(ownerDesc.actions.find((a) => a.name === "niwa.describe")?.plugin).toBe("host");
+    expect(ownerDesc.actions.find((a) => a.name === "access.mine")?.plugin).toBe("access");
+    expect(ownerDesc.actions.find((a) => a.name === "plugin.releases")?.plugin).toBe("plugin");
 
     // beta-internal has only internal actions; gamma-nosummary has no summary.
-    expect(ownerDesc.plugins?.map((p) => p.name)).toEqual(["host", "alpha"]);
+    expect(ownerDesc.plugins?.map((p) => p.name)).toEqual(["host", "access", "plugin", "alpha"]);
+    expect(ownerDesc.plugins?.find((p) => p.name === "access")?.summary).toBe(
+      "Grants, access profiles, rule checks, and switch",
+    );
+    expect(ownerDesc.plugins?.find((p) => p.name === "plugin")?.summary).toBe(
+      "Dynamic plugin installs, rollbacks, and release history",
+    );
 
     // Scoped caller sees only plugins with permitted public actions.
     const scopedDesc = await scoped.describe();
     expect(scopedDesc.plugins?.map((p) => p.name)).toEqual(["host", "alpha"]);
     expect(scopedDesc.actions.length).toBe(ownerDesc.actions.length);
+
+    // Narrow caller with only access.mine sees only the access domain.
+    const accessOnlyToken = host.issueToken(principalOf("session", "access-only"), {
+      grant: grant(["access.mine"]),
+    });
+    const accessOnly = await connect({ home: home.path, id: "access-only", token: accessOnlyToken });
+    try {
+      const accessDesc = await accessOnly.describe();
+      expect(accessDesc.plugins).toEqual([
+        { name: "access", summary: "Grants, access profiles, rule checks, and switch" },
+      ]);
+    } finally {
+      await accessOnly.close();
+    }
 
     // Narrow caller with no host actions sees only alpha.
     const alphaOnlyToken = host.issueToken(principalOf("session", "alpha-only"), {
@@ -739,6 +761,52 @@ test("socket-connected owner sees irreversible actions and their plugins in niwa
     expect(actionsRes.actions).toEqual([
       expect.objectContaining({ name: "danger.merge", effect: "irreversible" }),
     ]);
+  } finally {
+    await owner.close();
+    await host.close();
+    await home.cleanup();
+  }
+});
+
+test("niwa.records.read and niwa.records.search clamp oversized record.data to preview when includeData=true", async () => {
+  const home = await tempHome();
+  const host = createNiwa({ home: home.path });
+  host.use(
+    plugin("notes", (api) => {
+      api.declare(Note);
+    }),
+  );
+  await host.serve();
+  const owner = await connectAsOwner(home.path);
+  try {
+    await owner.emit(Note, { n: 1, body: "X".repeat(25_000) });
+
+    const tailRead = (await owner.call(RECORDS_READ_ACTION, {
+      types: [Note.name],
+      includeData: true,
+    })) as { records: Array<{ data?: unknown; preview?: string; truncated?: boolean }> };
+    expect(Buffer.byteLength(JSON.stringify(tailRead), "utf8")).toBeLessThanOrEqual(16_384);
+    expect(tailRead.records).toHaveLength(1);
+    expect(tailRead.records[0]?.data).toBeUndefined();
+    expect(tailRead.records[0]?.truncated).toBe(true);
+    expect(tailRead.records[0]?.preview).toContain("XXXX");
+
+    const forwardRead = (await owner.call(RECORDS_READ_ACTION, {
+      from: 0,
+      types: [Note.name],
+      includeData: true,
+    })) as { records: Array<{ data?: unknown; preview?: string; truncated?: boolean }> };
+    expect(Buffer.byteLength(JSON.stringify(forwardRead), "utf8")).toBeLessThanOrEqual(16_384);
+    expect(forwardRead.records[0]?.data).toBeUndefined();
+    expect(forwardRead.records[0]?.truncated).toBe(true);
+
+    const searchRead = (await owner.call(RECORDS_SEARCH_ACTION, {
+      types: [Note.name],
+      includeData: true,
+    })) as { records: Array<{ data?: unknown; preview?: string; truncated?: boolean }> };
+    expect(Buffer.byteLength(JSON.stringify(searchRead), "utf8")).toBeLessThanOrEqual(16_384);
+    expect(searchRead.records[0]?.data).toBeUndefined();
+    expect(searchRead.records[0]?.truncated).toBe(true);
   } finally {
     await owner.close();
     await host.close();

@@ -8,6 +8,7 @@ import { workflowInspect, workflowRuns } from "../src/actions.ts";
 import { DashboardRuns } from "../src/cockpit/dashboard.tsx";
 import { RunPage } from "../src/cockpit/run-page.tsx";
 import { workflowStepLabel, workflowTimeline } from "../src/cockpit/timeline.ts";
+import { workflowInspectInput } from "../src/cockpit/use-inspection.ts";
 import { inspectRun } from "../src/inspect.ts";
 import { PhaseEntered, RunFinished, RunId, RunRequested, RunStarted, StepPhase, StepSettled, StepStarted, type StepResource } from "../src/records.ts";
 
@@ -151,7 +152,7 @@ test("Tower keeps agent links on the compact desk and its chronological axis in 
     run: inspection.run, name: "Tower prestudy", state: "paused",
     requestedAt: inspection.origin.requestedAt, about: "done", requests: 0,
   }] });
-  queries.setQueryData(callKey(workflowInspect, { run: inspection.run }), inspection);
+  queries.setQueryData(callKey(workflowInspect, workflowInspectInput(inspection.run)), inspection);
   const host = httpHostClient();
   const services = {
     host, viewer: createViewer({ id: "owner", owner: true, actions: [workflowRuns.name, workflowInspect.name] }),

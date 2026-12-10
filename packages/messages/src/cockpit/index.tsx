@@ -55,29 +55,31 @@ function Messages() {
         <p role="alert">Не удалось загрузить сообщения.</p>
       ) : rows === undefined ? (
         <p role="status">Загружаю сообщения…</p>
-      ) : rows.length === 0 ? (
-        <p>{query ? "По этому запросу ничего не найдено." : "Сообщений пока нет."}</p>
       ) : (
         <>
-          <ul className="divide-y">
-            {rows.map((message) => {
-              const subject = message.description;
-              // An older host can cut a result that begins with a JSON object before the closing brace.
-              const truncated = message.kind === "result" && /^\{\s*"[^"]+"\s*:/.test(subject) && subject.endsWith("…");
-              return (
-                <li key={message.id} className="min-w-0 flex flex-col gap-1 py-2">
-                  <PageLink to={"/messages/" + encodeURIComponent(message.id)} className="text-base font-semibold wrap-anywhere hover:underline">
-                    {(truncated ? "" : subject) || labels[message.kind]}
-                  </PageLink>
-                  <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm text-muted-foreground wrap-anywhere">
-                    <Badge variant="secondary">{labels[message.kind]}</Badge>
-                    <span>{who(message.from)} → {who(message.to)}</span>
-                    {message.task && <EntityLink entity={{ kind: "task", id: message.task }} label="Связанная задача" />}
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
+          {rows.length === 0 ? (
+            <p>{query ? "По этому запросу ничего не найдено." : "Сообщений пока нет."}</p>
+          ) : (
+            <ul className="divide-y">
+              {rows.map((message) => {
+                const subject = message.description;
+                // An older host can cut a result that begins with a JSON object before the closing brace.
+                const truncated = message.kind === "result" && /^\{\s*"[^"]+"\s*:/.test(subject) && subject.endsWith("…");
+                return (
+                  <li key={message.id} className="min-w-0 flex flex-col gap-1 py-2">
+                    <PageLink to={"/messages/" + encodeURIComponent(message.id)} className="text-base font-semibold wrap-anywhere hover:underline">
+                      {(truncated ? "" : subject) || labels[message.kind]}
+                    </PageLink>
+                    <div className="flex min-w-0 flex-wrap items-center gap-2 text-sm text-muted-foreground wrap-anywhere">
+                      <Badge variant="secondary">{labels[message.kind]}</Badge>
+                      <span>{who(message.from)} → {who(message.to)}</span>
+                      {message.task && <EntityLink entity={{ kind: "task", id: message.task }} label="Связанная задача" />}
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
           {(cursorStack.length > 0 || inbox.data?.nextCursor !== undefined) && (
             <div className="flex items-center gap-2 pt-2">
               {cursorStack.length > 0 && (

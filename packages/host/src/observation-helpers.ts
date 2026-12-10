@@ -57,11 +57,15 @@ import type {
 } from "@niwa-labs/client";
 import { pluginName } from "@niwa-labs/plugin";
 
-/** Plugin name stamped on built-in host actions. */
+/** Plugin names stamped on built-in host, access, and dynamic plugin lifecycle actions. */
 export const HOST_PLUGIN_NAME = pluginName("host");
+export const ACCESS_PLUGIN_NAME = pluginName("access");
+export const PLUGIN_PLUGIN_NAME = pluginName("plugin");
 
-/** Concise domain summary for built-in host actions in MCP instructions and discovery. */
+/** Concise domain summaries for built-in host domains in MCP instructions and discovery. */
 export const HOST_PLUGIN_SUMMARY = "Host journal records, causal traces, and catalog";
+export const ACCESS_PLUGIN_SUMMARY = "Grants, access profiles, rule checks, and switch";
+export const PLUGIN_PLUGIN_SUMMARY = "Dynamic plugin installs, rollbacks, and release history";
 
 /** High-frequency bookkeeping record types omitted from `niwa.records.search` by default. */
 const DEFAULT_SEARCH_NOISE = [
@@ -72,7 +76,12 @@ const DEFAULT_SEARCH_NOISE = [
 ] as const;
 
 const SCAN_CHUNK = 1000;
+const PAGE_ENVELOPE_RESERVE_BYTES = 512;
 const BeforeSeqCursorKey = z.number().int().positive();
+
+function recordMaxDataBytes(pageBudgetBytes: number): number {
+  return Math.max(256, pageBudgetBytes - PAGE_ENVELOPE_RESERVE_BYTES);
+}
 const TraceCursorKey = z.tuple([z.number().int().nonnegative(), z.string().min(1)]);
 const CauseCursorKey = z.string().min(1);
 
@@ -321,6 +330,7 @@ export function readJournalRecords(
   const detail = input.detail ?? "summary";
   const includeData = detail === "record" ? true : (input.includeData ?? false);
   const maxBytes = input.maxBytes ?? SUMMARY_DEFAULT_MAX_BYTES;
+  const pageMaxDataBytes = detail === "record" ? undefined : recordMaxDataBytes(maxBytes);
   const from = seq(input.from ?? 0);
   const query = resolveQuery({
     from,
@@ -336,7 +346,13 @@ export function readJournalRecords(
     const raw = journal.query(query, limit + 1);
     const hasMoreByLimit = raw.length > limit;
     const candidates = hasMoreByLimit ? raw.slice(0, limit) : raw;
-    const formatted = candidates.map((row) => formatRecord(row, { detail, includeData }).view);
+    const formatted = candidates.map((row) =>
+      formatRecord(row, {
+        detail,
+        includeData,
+        ...(pageMaxDataBytes === undefined ? {} : { maxDataBytes: pageMaxDataBytes }),
+      }).view,
+    );
 
     let kept = formatted;
     let stoppedByBytes = false;
@@ -395,7 +411,13 @@ export function readJournalRecords(
 
   const hasEarlierByLimit = raw.length > count;
   const window = hasEarlierByLimit ? raw.slice(raw.length - count) : raw;
-  const formatted = window.map((row) => formatRecord(row, { detail, includeData }).view);
+  const formatted = window.map((row) =>
+    formatRecord(row, {
+      detail,
+      includeData,
+      ...(pageMaxDataBytes === undefined ? {} : { maxDataBytes: pageMaxDataBytes }),
+    }).view,
+  );
 
   let kept = formatted;
   let stoppedByBytes = false;
@@ -446,6 +468,7 @@ export function searchJournalRecords(
 
   const detail = input.detail ?? "summary";
   const includeData = detail === "record" ? true : (input.includeData ?? false);
+  const pageMaxDataBytes = detail === "record" ? undefined : recordMaxDataBytes(SUMMARY_DEFAULT_MAX_BYTES);
   const from = seq(input.from ?? 0);
   const filter: RecordFilterInput = input.filter ?? {};
   const stream = input.stream === undefined ? undefined : streamId(input.stream);
@@ -479,7 +502,13 @@ export function searchJournalRecords(
     const raw = scanForwardWindow(journal, from, end, limit + 1, predicate, stream);
     const hasMoreByLimit = raw.length > limit;
     const candidates = hasMoreByLimit ? raw.slice(0, limit) : raw;
-    const formatted = candidates.map((row) => formatRecord(row, { detail, includeData }).view);
+    const formatted = candidates.map((row) =>
+      formatRecord(row, {
+        detail,
+        includeData,
+        ...(pageMaxDataBytes === undefined ? {} : { maxDataBytes: pageMaxDataBytes }),
+      }).view,
+    );
 
     let kept = formatted;
     let stoppedByBytes = false;
@@ -529,7 +558,13 @@ export function searchJournalRecords(
   const raw = scanTailWindow(journal, from, upTo, count + 1, predicate, stream);
   const hasEarlierByLimit = raw.length > count;
   const window = hasEarlierByLimit ? raw.slice(raw.length - count) : raw;
-  const formatted = window.map((row) => formatRecord(row, { detail, includeData }).view);
+  const formatted = window.map((row) =>
+    formatRecord(row, {
+      detail,
+      includeData,
+      ...(pageMaxDataBytes === undefined ? {} : { maxDataBytes: pageMaxDataBytes }),
+    }).view,
+  );
 
   let kept = formatted;
   let stoppedByBytes = false;
@@ -631,8 +666,14 @@ export function traceJournalRecords(
 
   const hasMoreByLimit = discovered.length > limit;
   const candidates = hasMoreByLimit ? discovered.slice(0, limit) : discovered;
+  const maxDataBytes = detail === "record" ? undefined : recordMaxDataBytes(SUMMARY_DEFAULT_MAX_BYTES);
   const formatted: TracedRecordAnswer[] = candidates.map((row) => ({
-    ...formatRecord(row, { detail, includeData, keepGraphFields: true }).view,
+    ...formatRecord(row, {
+      detail,
+      includeData,
+      keepGraphFields: true,
+      ...(maxDataBytes === undefined ? {} : { maxDataBytes }),
+    }).view,
     depth: depths.get(row.id) ?? 0,
   }));
 
@@ -737,7 +778,14 @@ export function causesJournalRecords(
 
   const hasMoreByLimit = visible.length > limit;
   const candidates = hasMoreByLimit ? visible.slice(0, limit) : visible;
-  const formatted = candidates.map((row) => formatRecord(row, { detail, includeData }).view);
+  const maxDataBytes = detail === "record" ? undefined : recordMaxDataBytes(SUMMARY_DEFAULT_MAX_BYTES);
+  const formatted = candidates.map((row) =>
+    formatRecord(row, {
+      detail,
+      includeData,
+      ...(maxDataBytes === undefined ? {} : { maxDataBytes }),
+    }).view,
+  );
 
   let kept = formatted;
   let stoppedByBytes = false;

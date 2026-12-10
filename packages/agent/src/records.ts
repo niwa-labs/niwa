@@ -262,7 +262,12 @@ export const AGENT_BRIEFING: OfferKey<BriefingSection> = offerKey("agent.briefin
 /** What the action of a briefing section is asked with. */
 export const BriefingSectionInput = z.object({ agent: AgentName });
 /** What it answers: the text of the section; an empty text leaves the section out. */
-export const BriefingSectionOutput = z.object({ text: z.string() });
+export const BriefingSectionOutput = z.object({
+  text: z.string(),
+  hasMore: z.boolean().optional(),
+  nextCursor: z.string().min(1).optional(),
+  truncated: z.boolean().optional(),
+});
 
 /**
  * A section a plugin adds to the prompt of an agent's sessions: the action that writes it, asked with `{ agent }` when a

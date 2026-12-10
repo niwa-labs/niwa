@@ -10,7 +10,7 @@ import { IdIndex, actionName, issueId, recordId, seq, timestamp } from "@niwa-la
 import type { IssuedId } from "@niwa-labs/core";
 import { createNiwa, tempHome, testClock } from "@niwa-labs/testing";
 
-import { SleepRequested, firingId, timer, timerId, timers } from "../src/index.ts";
+import { firingId, timer, timerId, timers } from "../src/index.ts";
 import type { PendingSleep, TimerEntity } from "../src/index.ts";
 
 const DAY_MS = 24 * 60 * 60 * 1000;

@@ -12,7 +12,7 @@
 import { checklistProgress } from "@niwa-labs/harness";
 import type { Locator, SessionRecord } from "@niwa-labs/harness";
 
-import { ARGS_CHARS, RESULT_CHARS, compress, editedPaths, saidOf } from "./compress.ts";
+import { ARGS_CHARS, RESULT_CHARS, compress, saidOf } from "./compress.ts";
 import type { CompressOptions, Compressed } from "./compress.ts";
 import type { Brief, DigestEntry, DigestMode, DigestView, ReadField, ReadFullHint } from "./entries.ts";
 import { EMPTY_FILE_INDEX } from "./files.ts";

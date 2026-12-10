@@ -95,18 +95,19 @@ test("register issues wf-…, a new version under the id, the same version again
   expect(other.id).not.toBe(first.id);
 
   const { items } = await host.call(workflowList, {});
-  expect(items).toEqual([
-    expect.objectContaining({ id: first.id, description: "Double a number", version: second.version, versionsCount: 2 }),
-    expect.objectContaining({ id: other.id }),
-  ]);
-  expect(items[0]?.broken).toBeUndefined();
-  expect(items[0]?.installationsCount).toBeUndefined();
-  expect(items[1]?.versionsCount).toBeUndefined();
+  expect(items).toHaveLength(2);
+  const firstItem = items.find((item) => item.id === first.id);
+  const otherItem = items.find((item) => item.id === other.id);
+  expect(firstItem).toMatchObject({ id: first.id, description: "Double a number", version: second.version, versionsCount: 2 });
+  expect(otherItem).toMatchObject({ id: other.id });
+  expect(firstItem?.broken).toBeUndefined();
+  expect(firstItem?.installationsCount).toBeUndefined();
+  expect(otherItem?.versionsCount).toBeUndefined();
   const got = await host.call(workflowGet, { id: first.id.slice(-4), allVersions: true });
   expect(got.id).toBe(first.id);
   expect(got.totalVersions).toBe(2);
-  expect(got.versions.map((one) => one.version)).toEqual([first.version, second.version]);
-  expect(got.versions[1]).toMatchObject({ input: { type: "object", required: ["n"] }, output: { type: "object" } });
+  expect(got.versions.map((one) => one.version)).toEqual([second.version, first.version]);
+  expect(got.versions[0]).toMatchObject({ input: { type: "object", required: ["n"] }, output: { type: "object" } });
 }, 60_000);
 
 test("a workflow is registered with a description: a script that says none is refused", async () => {

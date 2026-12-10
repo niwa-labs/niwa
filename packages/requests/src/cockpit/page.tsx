@@ -2,8 +2,9 @@
 
 import { EntityLink, useCall } from "@niwa-labs/cockpit-sdk";
 import { type Question } from "@niwa-labs/core";
-import { Badge, DataValue, fieldLabel, PageSection } from "@niwa-labs/ui-kit";
+import { Badge, Button, DataValue, fieldLabel, PageSection } from "@niwa-labs/ui-kit";
 import { useQueryClient } from "@tanstack/react-query";
+import { useState } from "react";
 
 import { requestOpen, type CompactQuestion, type OpenRequest } from "../actions.ts";
 import { AnswerForm } from "./answer-form.tsx";
@@ -75,24 +76,57 @@ export function RequestsTile() { return <RequestsPage home />; }
 
 export function RequestsPage({ home = false }: { home?: boolean } = {}) {
   const queryClient = useQueryClient();
-  const open = useCall(requestOpen, { includeInput: true }, { refreshOn: { types: ["request.*"] } });
+  const [cursorStack, setCursorStack] = useState<string[]>([]);
+  const cursor = cursorStack.at(-1);
+  const open = useCall(
+    requestOpen,
+    {
+      includeInput: true,
+      ...(home ? { to: { kind: "owner" as const } } : {}),
+      ...(cursor === undefined ? {} : { cursor }),
+    },
+    { refreshOn: { types: ["request.*"] } },
+  );
   const reread = (): void => void queryClient.invalidateQueries({ queryKey: ["niwa", "call"] });
   const entries = open.data?.requests as unknown as Array<OpenRequest> | undefined;
   const questions = entries?.filter((entry): entry is FullOpenRequest =>
     entry.input !== undefined && (!home || entry.to.kind === "owner"),
   ) ?? [];
-  if (home && open.data && questions.length === 0) return null;
+  const hasPager = cursorStack.length > 0 || open.data?.nextCursor !== undefined;
+  if (home && open.data && questions.length === 0 && !hasPager) return null;
   return (
     <>
       <PageSection title="Ждут ответа">
         {open.isPending ? <p role="status">Загружаю запросы…</p> : open.isError ? (
           <p role="alert">Не удалось загрузить запросы.</p>
-        ) : questions.length === 0 ? (
-          <p>Запросов без ответа нет.</p>
         ) : (
-          <div data-slot="requests" className="divide-y">
-            {questions.map((request) => <RequestCard key={request.id} request={request} onSent={reread} />)}
-          </div>
+          <>
+            {questions.length === 0 ? (
+              <p>Запросов без ответа нет.</p>
+            ) : (
+              <div data-slot="requests" className="divide-y">
+                {questions.map((request) => <RequestCard key={request.id} request={request} onSent={reread} />)}
+              </div>
+            )}
+            {hasPager && (
+              <div className="flex items-center gap-2 pt-2">
+                {cursorStack.length > 0 && (
+                  <Button variant="outline" size="sm" onClick={() => setCursorStack((stack) => stack.slice(0, -1))}>
+                    Назад
+                  </Button>
+                )}
+                {open.data?.nextCursor !== undefined && (
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setCursorStack((stack) => [...stack, open.data!.nextCursor!])}
+                  >
+                    Дальше
+                  </Button>
+                )}
+              </div>
+            )}
+          </>
         )}
       </PageSection>
       {!home && <RequestHistory />}

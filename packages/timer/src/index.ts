@@ -76,7 +76,7 @@ import { COCKPIT_MODULE, TIMER_OFFER, plugin, trigger } from "@niwa-labs/plugin"
 import type { MissedRule, Plugin, PluginDb, PluginMigration, ServiceContext, TimerDef, TimerOffer, Trigger } from "@niwa-labs/plugin";
 import { z } from "zod";
 
-import { PendingSleep, SleepRequested, TimerEntity, TimerFired, TimerId, TimerSchedule, TimerSlept, clockOf, readSleepKey, sleepKey, timerFiredQuery, timerGet, timerId, timerList, timerSleepRequest } from "./records.ts";
+import { PendingSleep, SleepRequested, TimerEntity, TimerFired, TimerId, TimerSchedule, TimerSlept, readSleepKey, sleepKey, timerFiredQuery, timerGet, timerId, timerList, timerSleepRequest } from "./records.ts";
 import type {
   SleepKey,
   SleepRequestedData,

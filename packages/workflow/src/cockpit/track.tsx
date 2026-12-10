@@ -18,6 +18,7 @@ import type { InspectedSession, RunStatusCore } from "../contracts.ts";
 import { catalogueEvents } from "./catalogue-actions.ts";
 import { partitionInspectionSteps, phaseState, stepState } from "./plan.ts";
 import { workflowStepLabel, workflowTimeline, type Moment } from "./timeline.ts";
+import { useWorkflowInspection } from "./use-inspection.ts";
 
 function kindOf(s: Step): ExecutionStep["kind"] {
   if (s.session || s.action.startsWith("session.start") || s.action === "session.ask") return "agent";
@@ -41,7 +42,7 @@ function useRunTimers(open: readonly Step[]): Timers {
   const viewer = useViewer();
   const schedules = useCall(
     timerList,
-    {},
+    { limit: 100 },
     { enabled: viewer.can(timerList) && open.some((s) => s.timerName !== undefined), refreshOn: { types: ["timer.*"] } },
   );
   return schedules.data?.timers ?? [];
@@ -268,10 +269,18 @@ export function InspectedTrack({
           )}
         </p>
       )}
-      {!detail && status.outcome?.status === "done" && status.outcome.result != null && (
+      {!detail &&
+        status.outcome?.status === "done" &&
+        (status.outcome.result != null || (status.outcome.truncated === true && status.outcome.resultPreview !== undefined)) && (
         <details className="nw-run-result">
           <summary>Результат запуска</summary>
-          <DataValue value={status.outcome.result} />
+          {status.outcome.result != null ? (
+            <DataValue value={status.outcome.result} />
+          ) : (
+            <pre data-slot="run-result-preview" className="overflow-x-auto whitespace-pre-wrap wrap-anywhere text-xs">
+              {status.outcome.resultPreview}
+            </pre>
+          )}
         </details>
       )}
     </>
@@ -309,13 +318,11 @@ export function RunTrack({ entry, waiting }: { entry: RunEntry; waiting: boolean
   const viewer = useViewer();
   const finished = entry.state === "finished";
   // Avoid N+1 `workflow.inspect` calls on finished runs: `RunEntry` already carries phases and summary.
-  const inspection = useCall(
-    workflowInspect,
-    { run: entry.run },
-    { enabled: !finished && viewer.can(workflowInspect), refreshOn: catalogueEvents },
-  );
-  const inspected = inspection.data as unknown as Inspection | undefined;
-  const data = finished ? undefined : inspected;
+  const inspection = useWorkflowInspection(entry.run, {
+    enabled: !finished && viewer.can(workflowInspect),
+    refreshOn: catalogueEvents,
+  });
+  const data = finished ? undefined : inspection.data;
   const status = data?.status;
   const open = data ? (data.steps ?? []).filter((s) => !s.historical && !s.endedAt && s.status === "running") : [];
   const timers = useRunTimers(open);

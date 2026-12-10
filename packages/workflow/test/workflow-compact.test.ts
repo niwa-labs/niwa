@@ -1,9 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { z } from "zod";
 
-import { action, actionName, recordId, seq, timestamp } from "@niwa-labs/core";
+import { actionName, recordId, seq, timestamp } from "@niwa-labs/core";
 import type { Actor, JournalQuery, JournalReader, RecordId, RecordTypeName, Seq, StoredRecord, Timestamp } from "@niwa-labs/core";
 import { plugin } from "@niwa-labs/plugin";
 import { createNiwa, requests, tempHome, timers } from "@niwa-labs/testing";
@@ -85,8 +84,6 @@ import {
   workflowRegister,
   workflowRuns,
   workflowStart,
-  workflowStats,
-  workflowWait,
 } from "../src/index.ts";
 import { inspectRun } from "../src/inspect.ts";
 
@@ -233,9 +230,11 @@ describe("Packet 4 compact workflow contracts", () => {
 
     const verPage1 = await host.call(workflowGet, { id: reg1.id, allVersions: true, limit: 1 });
     expect(verPage1.versions).toHaveLength(1);
+    expect(verPage1.versions[0]?.version).toBe(reg1v2.version);
     expect(verPage1.hasMore).toBe(true);
     const verPage2 = await host.call(workflowGet, { id: reg1.id, allVersions: true, limit: 1, cursor: verPage1.nextCursor });
     expect(verPage2.versions).toHaveLength(1);
+    expect(verPage2.versions[0]?.version).toBe(reg1.version);
     expect(verPage2.hasMore).toBeUndefined();
 
     // Start runs and test workflow.runs filters, newest-first ordering, no `runs[]`, and cursor pagination.
@@ -350,6 +349,60 @@ describe("Packet 4 compact workflow contracts", () => {
     // Full origin args via includeArgs: true.
     const withArgs = inspectRun(journal, run, undefined, { section: "origin", includeArgs: true })!;
     expect(withArgs.origin?.args).toEqual(hugeArgs);
+  });
+
+  test("workflow.inspect overview nextCursor can be drained via section='steps'", () => {
+    const journal = new MemoryJournal();
+    const run = RunId.parse("run-0000beef");
+    const actor: Actor = { kind: "plugin", plugin: "workflow" };
+    const t0 = 1_700_000_000_000;
+    journal.append(
+      { id: recordId("s-req"), type: RunRequested.name, data: { run, file: "/tmp/steps.ts", args: {} }, actor },
+      timestamp(t0),
+    );
+    for (let i = 1; i <= 5; i += 1) {
+      journal.append(
+        {
+          id: recordId(`s-step-${i}`),
+          type: StepStarted.name,
+          data: {
+            run,
+            key: `label:s${i}`,
+            attempt: 1,
+            action: "niwa.now",
+            input: {},
+            inputHash: `h-${i}`,
+            operationId: `op-${i}`,
+          },
+          actor,
+        },
+        timestamp(t0 + i * 10),
+      );
+      journal.append(
+        {
+          id: recordId(`s-step-${i}-end`),
+          type: StepSettled.name,
+          data: { run, key: `label:s${i}`, attempt: 1, settledSeq: i, outcome: { status: "completed", value: i } },
+          actor,
+        },
+        timestamp(t0 + i * 10 + 5),
+      );
+    }
+
+    const page1 = inspectRun(journal, run, undefined, { limit: 2 })!;
+    expect(page1.steps?.map((s) => s.label)).toEqual(["s1", "s2"]);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.nextCursor).toBeDefined();
+
+    const page2 = inspectRun(journal, run, undefined, { section: "steps", limit: 2, cursor: page1.nextCursor })!;
+    expect(page2.steps?.map((s) => s.label)).toEqual(["s3", "s4"]);
+    expect(page2.hasMore).toBe(true);
+    expect(page2.nextCursor).toBeDefined();
+
+    const page3 = inspectRun(journal, run, undefined, { section: "steps", limit: 2, cursor: page2.nextCursor })!;
+    expect(page3.steps?.map((s) => s.label)).toEqual(["s5"]);
+    expect(page3.hasMore).toBeUndefined();
+    expect(page3.nextCursor).toBeUndefined();
   });
 
   test("workflow.stats omits zero counters and caveats by default and paginates sections", () => {

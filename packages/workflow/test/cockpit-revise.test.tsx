@@ -17,6 +17,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { workflowInspect, type WorkflowInspection as Inspection } from "../src/actions.ts";
 import { RunCommands } from "../src/cockpit/run-commands.tsx";
 import { RunPage } from "../src/cockpit/run-page.tsx";
+import { workflowInspectInput } from "../src/cockpit/use-inspection.ts";
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
@@ -97,7 +98,7 @@ async function renderStatic(view: React.ReactNode, queries: QueryClient, actions
 test("RunPage renders superseded and resumedFrom lineage links", async () => {
   const queries = new QueryClient();
   queries.setQueryData(
-    callKey(workflowInspect, { run: "run-old" }),
+    callKey(workflowInspect, workflowInspectInput("run-old")),
     makeInspection({
       state: "finished",
       revisable: false,
@@ -195,4 +196,106 @@ test("RunCommands shows revise form for waiting/revisable runs and submits lates
   });
   expect(navigated).toEqual(["/runs/run-new"]);
   expect(container.querySelector('a[href="/runs/run-new"]')).not.toBeNull();
+});
+
+test("RunPage renders resultPreview fallback when outcome result is truncated and drains section='steps' pages", async () => {
+  const queries = new QueryClient();
+  const truncated = makeInspection({
+    state: "finished",
+    outcome: {
+      status: "done",
+      resultPreview: '{"summary":"large payload..."}',
+      truncated: true,
+      totalBytes: 90_000,
+    },
+  });
+  queries.setQueryData(callKey(workflowInspect, workflowInspectInput("run-old")), truncated);
+  const html = await renderStatic(<RunPage params={{ runId: "run-old" }} search={{}} />, queries, [workflowInspect.name]);
+  expect(html).toContain('data-slot="run-result-preview"');
+  expect(html).toContain("large payload...");
+  expect(html).toContain("90000");
+
+  // Multi-page steps drain on mount.
+  const drainQueries = new QueryClient();
+  const calls: Array<{ action: string; input: unknown }> = [];
+  const page1: Inspection = {
+    ...makeInspection({ state: "running" }),
+    steps: [
+      {
+        id: "step-1",
+        key: "label:first",
+        label: "first-step",
+        action: "niwa.now",
+        startedAt: "2026-12-03T10:00:01.000Z",
+        endedAt: "2026-12-03T10:00:02.000Z",
+        status: "completed",
+      },
+    ],
+    hasMore: true,
+    nextCursor: "cur-page-2",
+  };
+  const page2: Inspection = {
+    run: "run-old",
+    section: "steps",
+    steps: [
+      {
+        id: "step-2",
+        key: "label:later",
+        label: "later-live-step",
+        action: "niwa.now",
+        startedAt: "2026-12-03T10:00:03.000Z",
+        status: "running",
+      },
+    ],
+  };
+  const host = makeHost((action, input) => {
+    calls.push({ action, input });
+    if (action === "workflow.inspect") {
+      const inp = input as { section?: string; cursor?: string };
+      if (inp.section === "steps" && inp.cursor === "cur-page-2") return page2;
+      return page1;
+    }
+    return {};
+  });
+  const services = {
+    host,
+    viewer: createViewer({ id: "owner", owner: true, actions: [workflowInspect.name] }),
+    records: createRecordStream(host),
+  };
+  const { registry } = await loadPlugins(
+    [{ id: "test", load: async () => ({ default: definePlugin({ id: "test", setup() {} }) }) }],
+    services,
+  );
+
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  roots.push({ root, container });
+
+  await act(async () => {
+    root.render(
+      <QueryClientProvider client={drainQueries}>
+        <CockpitProvider runtime={{ ...services, registry, navigator: { navigate() {} }, reportFault() {} }}>
+          <RunPage params={{ runId: "run-old" }} search={{}} />
+        </CockpitProvider>
+      </QueryClientProvider>,
+    );
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 50));
+  });
+
+  expect(container.textContent).toContain("first-step");
+  expect(container.textContent).toContain("later-live-step");
+  expect(calls).toContainEqual({
+    action: "workflow.inspect",
+    input: {
+      run: "run-old",
+      limit: 100,
+      maxBytes: 65536,
+      includeResult: true,
+      section: "steps",
+      cursor: "cur-page-2",
+    },
+  });
 });

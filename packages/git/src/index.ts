@@ -60,7 +60,7 @@ import {
   gitWorktreeList,
   gitWorktreeRemove,
 } from "./actions.ts";
-import type { WorktreeEntity, WorktreeListItem, WorktreeState, WorktreeStateFilter } from "./actions.ts";
+import type { WorktreeEntity, WorktreeListItem, WorktreeStateFilter } from "./actions.ts";
 import { aheadOf, branchOf, commitOf, commonDirOf, copyIncluded, currentBase, gitOut, gitRun, headOf, isDirty, repoOf, topOf, verifiedRemote } from "./git.ts";
 import { registeredWorktree, verifyCheckout } from "./registration.ts";
 export { registeredWorktree } from "./registration.ts";
@@ -213,9 +213,7 @@ async function registeredWorktrees(repo: string): Promise<Array<{ path: string; 
     const [worktree, ...details] = row.split("\0");
     if (!worktree?.startsWith("worktree ")) return [];
     return [{ path: worktree.slice("worktree ".length), ref: details.find((field) => field.startsWith("branch "))?.slice("branch ".length) }];
-  },
-    { summary: "Managed Git worktrees, branches, and head tracking" },
-  );
+  });
 }
 
 /** An update-ref can delete a branch in use, so check the other worktrees first. */

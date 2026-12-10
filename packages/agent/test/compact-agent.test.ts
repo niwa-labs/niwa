@@ -231,6 +231,81 @@ describe("packages/agent compact contracts", () => {
     expect(bounds.project?.cwd).toBe("/work/niwa");
   });
 
+  test("agent.get defaults section to attached when following bare overview nextCursor", async () => {
+    const { call } = setupAgents(
+      {
+        default: "rin",
+        agents: [{ name: "rin", harness: "pi", prompt: "Help." }],
+      },
+      {
+        step: (action) => {
+          if (action === sessionRead.name) return { records: [{ locator: "l1" }] };
+          if (action === "history.watch") return { watching: true };
+          throw new Error(`Unexpected step: ${action}`);
+        },
+      },
+    );
+
+    await call("agent.attach", { harness: "pi", native: "s-1", cwd: "/work/1" });
+    await call("agent.attach", { harness: "pi", native: "s-2", cwd: "/work/2" });
+    await call("agent.attach", { harness: "pi", native: "s-3", cwd: "/work/3" });
+
+    const page1 = await call<{
+      attached?: Array<{ session: string; cwd: string }>;
+      attachedCount?: number;
+      hasMore?: true;
+      nextCursor?: string;
+    }>("agent.get", { agent: "rin", limit: 1 });
+    expect(page1.attached).toHaveLength(1);
+    expect(page1.attachedCount).toBe(3);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.nextCursor).toBeDefined();
+
+    // Follow nextCursor directly without passing section: "attached".
+    const page2 = await call<{
+      attached?: Array<{ session: string; cwd: string }>;
+      attachedCount?: number;
+      hasMore?: true;
+      nextCursor?: string;
+    }>("agent.get", { agent: "rin", limit: 2, cursor: page1.nextCursor });
+    expect(page2.attached).toHaveLength(2);
+    expect(page2.attachedCount).toBe(3);
+    expect(page2.hasMore).toBeUndefined();
+    expect(page2.nextCursor).toBeUndefined();
+    expect(page2.attached?.map((row) => row.session)).not.toContain(page1.attached?.[0]?.session);
+  });
+
+  test("agent.briefing appends continuation pointer when AGENT_BRIEFING provider returns nextCursor or truncated", async () => {
+    const { call } = setupAgents(
+      {
+        agents: [{ name: "rin", harness: "pi", prompt: "Help." }],
+      },
+      {
+        briefingSections: [
+          { title: "Memory", action: "memory.briefing" },
+          { title: "Commitments", action: "commitments.briefing" },
+        ],
+        step: (action) => {
+          if (action === taskList.name) return { items: [] };
+          if (action === requestOpen.name) return { requests: [] };
+          if (action === "memory.briefing") {
+            return { text: "- Note A", hasMore: true, nextCursor: "cur-mem-2" };
+          }
+          if (action === "commitments.briefing") {
+            return { text: "- Promise 1", truncated: true };
+          }
+          throw new Error(`Unexpected step: ${action}`);
+        },
+      },
+    );
+
+    const out = await call<{ text: string }>("agent.briefing", { agent: "rin" });
+    expect(out.text).toContain("Memory:\n- Note A");
+    expect(out.text).toContain('memory.briefing with cursor "cur-mem-2"');
+    expect(out.text).toContain("Commitments:\n- Promise 1");
+    expect(out.text).toContain('commitments.briefing({ agent: "rin" })');
+  });
+
   test("agent.briefing uses server-side task.list askedBy, compact request.open title, and budget+cursor pagination", async () => {
     const extraText = "Detailed briefing notes for the agent.\n".repeat(45);
     const { call, calls } = setupAgents(

@@ -756,7 +756,15 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
       for (const { value } of api.offers(AGENT_BRIEFING)) {
         const written = await ctx.step.outcome<unknown, unknown>(actionName(value.action), { agent: name });
         const parsed = written.status === "completed" ? BriefingSectionOutput.safeParse(written.value) : undefined;
-        if (parsed?.success === true && parsed.data.text.trim() !== "") sections.push(`${value.title}:\n${parsed.data.text.trim()}`);
+        if (parsed?.success === true && parsed.data.text.trim() !== "") {
+          const continuation =
+            parsed.data.nextCursor !== undefined
+              ? `\n(More available via ${value.action} with cursor "${parsed.data.nextCursor}".)`
+              : parsed.data.truncated === true || parsed.data.hasMore === true
+                ? `\n(Truncated; call ${value.action}({ agent: "${name}" }) for more.)`
+                : "";
+          sections.push(`${value.title}:\n${parsed.data.text.trim()}${continuation}`);
+        }
       }
       const full = sections.join("\n\n");
       const chunk = sliceFieldUtf8({
@@ -889,7 +897,9 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
             ...(queued > 0 ? { queued } : {}),
           };
 
-          if (input.section === "hands") {
+          const section = input.section ?? (input.cursor !== undefined ? "attached" : undefined);
+
+          if (section === "hands") {
             const limit = input.limit ?? DEFAULT_PAGE_LIMIT;
             const filterHash = hashCursorFilter({ agent: definition.name, section: "hands" });
             const offset =
@@ -911,7 +921,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
             };
           }
 
-          if (input.section === "attached") {
+          if (section === "attached") {
             const limit = input.limit ?? DEFAULT_PAGE_LIMIT;
             const filterHash = hashCursorFilter({ agent: definition.name, section: "attached" });
             const offset =

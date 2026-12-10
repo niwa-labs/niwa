@@ -158,10 +158,14 @@ import {
   TracedRecordsOutput,
 } from "@niwa-labs/client";
 import {
+  ACCESS_PLUGIN_NAME,
+  ACCESS_PLUGIN_SUMMARY,
   canCallAction,
   causesJournalRecords,
   HOST_PLUGIN_NAME,
   HOST_PLUGIN_SUMMARY,
+  PLUGIN_PLUGIN_NAME,
+  PLUGIN_PLUGIN_SUMMARY,
   readJournalRecords,
   searchJournalRecords,
   traceJournalRecords,
@@ -2609,10 +2613,19 @@ class Niwa implements Host {
       if (canCallAction(rights, entry)) activePlugins.add(entry.plugin);
     }
     const out: PluginDescription[] = [];
-    if (activePlugins.has(HOST_PLUGIN_NAME)) {
-      out.push({ name: HOST_PLUGIN_NAME, summary: HOST_PLUGIN_SUMMARY });
+    const seen = new Set<PluginName>();
+    for (const builtin of [
+      { name: HOST_PLUGIN_NAME, summary: HOST_PLUGIN_SUMMARY },
+      { name: ACCESS_PLUGIN_NAME, summary: ACCESS_PLUGIN_SUMMARY },
+      { name: PLUGIN_PLUGIN_NAME, summary: PLUGIN_PLUGIN_SUMMARY },
+    ]) {
+      if (activePlugins.has(builtin.name)) {
+        out.push(builtin);
+        seen.add(builtin.name);
+      }
     }
     for (const [name, installed] of this.plugins) {
+      if (seen.has(name)) continue;
       const summary = installed.source.summary;
       if (summary === undefined || summary.length === 0) continue;
       if (activePlugins.has(name)) out.push({ name, summary });
@@ -2677,7 +2690,7 @@ class Niwa implements Host {
     // Dynamic plugin lifecycle actions: install, uninstall, rollback, and releases.
     for (const entry of [this.installer, this.uninstaller, this.rollbacker, this.releaseLister]) {
       this.actions.set(entry.name, entry);
-      this.actionOwners.set(entry.name, HOST_PLUGIN_NAME);
+      this.actionOwners.set(entry.name, PLUGIN_PLUGIN_NAME);
     }
     // Observation actions: reading what happened is an action.
     for (const reader of this.readers) {
@@ -2687,7 +2700,7 @@ class Niwa implements Host {
     // Access actions: profiles, a grant changed or closed, the switch, and the explanation.
     for (const entry of this.accessActionList) {
       this.actions.set(entry.name, entry);
-      this.actionOwners.set(entry.name, HOST_PLUGIN_NAME);
+      this.actionOwners.set(entry.name, ACCESS_PLUGIN_NAME);
     }
     this.invalidateDescription();
     // A subscription installed while the host serves starts where the journal is now, not where

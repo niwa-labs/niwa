@@ -209,8 +209,8 @@ test("trial descendants use the pinned candidate and a late suite cannot roll it
   ]);
   const before = (await host.call(workflowGet, { id: entry.id, allVersions: true })).versions;
   expect(before.map(({ version, candidate, superseded }) => ({ version, candidate, superseded }))).toEqual([
-    { version: v1, candidate: undefined, superseded: true },
     { version: v2, candidate: true, superseded: undefined },
+    { version: v1, candidate: undefined, superseded: true },
   ]);
   await expect(host.call(workflowStart, { id: entry.id, version: v1, args: { n: 1 } })).rejects.toThrow("unaccepted candidate");
 
