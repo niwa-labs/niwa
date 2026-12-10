@@ -166,3 +166,42 @@ test("a real MCP server over stdio waits on a group of turns, first and all", as
     await home.cleanup();
   }
 }, 30_000);
+
+test("session.start and session.send wait inline when waitMs is passed over MCP stdio and CLI", async () => {
+  const home = await tempHome();
+  const host = spawnHost(HOST, home.path, ["--tracked"]);
+  let mcp: Awaited<ReturnType<typeof stdioMcp>> | undefined;
+  try {
+    await host.ready();
+    mcp = await stdioMcp(home.path);
+    setTimeout(() => {
+      appendFileSync(join(home.path, "life.log"), "turn-started 1\nturn-ended 1 completed one-shot MCP\n");
+    }, 60);
+    const started = await mcp.call("session_start", {
+      harness: "fake-harness",
+      prompt: "one-shot start",
+      operation: "one-shot",
+      waitMs: 5000,
+    }) as { session: string; handle: { session: string; operation: string; turn?: number }; result: unknown };
+    expect(started.handle).toEqual({ session: "fake-harness session-1", operation: "one-shot", turn: 1 });
+    expect(started.result).toEqual({ status: "completed", value: "one-shot MCP" });
+    expect(mcp.calls).toEqual(["session_start"]);
+
+    const cliSent = await cli(
+      home.path,
+      "session.send",
+      "--session",
+      started.session,
+      "--message",
+      "instant CLI inline",
+      "--wait-ms",
+      "5000",
+    ) as { handle?: { turn?: number }; result?: unknown };
+    expect(cliSent.handle?.turn).toBe(2);
+    expect(cliSent.result).toEqual({ status: "completed", value: "CLI inline" });
+  } finally {
+    await mcp?.close();
+    await host.stop();
+    await home.cleanup();
+  }
+}, 30_000);

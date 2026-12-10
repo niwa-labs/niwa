@@ -2944,20 +2944,31 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             }
             return answer;
           };
+          const finalizeStartAnswer = async (
+            answer: z.output<typeof sessionStart.output>,
+          ): Promise<z.output<typeof sessionStart.output>> => {
+            const compacted = compactStartAnswer(answer);
+            if (input.waitMs !== undefined && compacted.handle !== undefined) {
+              const result = await waitForTurn({ ...compacted.handle, timeoutMs: input.waitMs }, ctx);
+              return { ...compacted, result };
+            }
+            return compacted;
+          };
           const digestInput = { ...input };
           delete (digestInput as { detail?: unknown }).detail;
+          delete (digestInput as { waitMs?: unknown }).waitMs;
           const digest = createHash("sha256").update(stableJson([ctx.caller.kind === "client" ? ctx.caller.principal ?? ctx.caller.id : ctx.caller.kind, digestInput])).digest("hex");
           const conflict = () => new SessionRefusal("operation-conflict", `operation "${operation}" was another input of a session`);
           // A retry while the start runs waits for it: the harness is asked once.
           const running = startsRunning.get(operation);
           if (running !== undefined) {
             if (running.digest !== digest) throw conflict();
-            return compactStartAnswer(await running.answer);
+            return await finalizeStartAnswer(await running.answer);
           }
           const before = startUnder(operation, input.context);
           if (before !== undefined) {
             if (before.digest !== digest || before.answer === undefined) throw conflict();
-            return compactStartAnswer(before.answer);
+            return await finalizeStartAnswer(before.answer);
           }
           // A start that was cut off after it asked its harness is never asked again: the session it made is
           // answered when the harness named one, and otherwise its prompt may have gone with a session nobody knows.
@@ -3024,15 +3035,17 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             await ctx.emit(SessionInputSettled, { session: ref, operation, outcome: { status: "possibly-sent", reason } });
             const answer = startUnder(operation, input.context)?.answer;
             if (answer === undefined) throw new Error(`the start under operation "${operation}" was written and cannot be read back`);
-            return compactStartAnswer(answer);
+            return await finalizeStartAnswer(answer);
           }
           const answer = starting(input, ctx, operation, digest);
           startsRunning.set(operation, { digest, answer });
+          let started: z.output<typeof sessionStart.output>;
           try {
-            return compactStartAnswer(await answer);
+            started = await answer;
           } finally {
             startsRunning.delete(operation);
           }
+          return await finalizeStartAnswer(started);
         },
       }),
     );
@@ -4015,11 +4028,20 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             admitSlot: true,
           }),
         );
-        if (input.detail === "full") return answer;
-        const compacted = { ...answer };
-        if (compacted.coldLaunch === false) delete compacted.coldLaunch;
-        if (compacted.handle !== undefined && compacted.operation === compacted.handle.operation) {
-          delete compacted.operation;
+        const compacted =
+          input.detail === "full"
+            ? answer
+            : (() => {
+                const copy = { ...answer };
+                if (copy.coldLaunch === false) delete copy.coldLaunch;
+                if (copy.handle !== undefined && copy.operation === copy.handle.operation) {
+                  delete copy.operation;
+                }
+                return copy;
+              })();
+        if (input.waitMs !== undefined && compacted.handle !== undefined) {
+          const result = await waitForTurn({ ...compacted.handle, timeoutMs: input.waitMs }, ctx);
+          return { ...compacted, result };
         }
         return compacted;
       },
@@ -4033,7 +4055,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const { ref, id, control } = controlOf(input.session, "send", ctx.caller);
       requireAttachments(id.harness, "send", instanceOf(bindings, id.harness).sides.control?.attachments, input.attachments);
       const resolvedAttachments = resolveAttachments(input.attachments, ctx.caller);
-      const retry = input.effects === undefined && input.into === undefined && (input.track || input.schema !== undefined)
+      const wantsTrack = input.track === true || input.schema !== undefined || input.waitMs !== undefined;
+      const retry = input.effects === undefined && input.into === undefined && wantsTrack
         ? startedOf(ref)?.retry : input.effects?.[0];
       if (retrying === undefined && retry !== undefined && (api.offers(SESSION_RETRY).length !== 1 || input.into !== undefined)) {
         throw new SessionRefusal("retry-unavailable", "retry requires one installed retry provider and a new tracked turn");
@@ -4041,7 +4064,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       if (retrying === undefined && input.operation?.startsWith("session-retry:")) {
         throw new SessionRefusal("operation-conflict", "this operation prefix is reserved for sessions");
       }
-      const track: TrackedSend | undefined = retrying?.track ?? (retry !== undefined || input.schema !== undefined || input.track ? {
+      const track: TrackedSend | undefined = retrying?.track ?? (retry !== undefined || wantsTrack ? {
         ...(input.schema === undefined ? {} : { schema: input.schema }),
         ...(retry === undefined ? {} : { retry }),
       } : undefined);
@@ -4385,7 +4408,14 @@ ${message}`,
       recovery: "do-not-repeat",
       effect: "write",
       world: "local",
-      run: send,
+      run: async (input, ctx) => {
+        const out = await send(input, ctx);
+        if (input.waitMs !== undefined && out.handle !== undefined) {
+          const result = await waitForTurn({ ...out.handle, timeoutMs: input.waitMs }, ctx);
+          return { ...out, result };
+        }
+        return out;
+      },
     }));
 
     const runTurn = async (

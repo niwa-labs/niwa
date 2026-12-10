@@ -191,6 +191,7 @@ const SessionStartFields = z.object({
   operation: z.string().min(1).max(200).optional().describe("Idempotency key for safe retries"),
   schema: JsonSchemaValue.optional().describe("JSON Schema validating the first turn's answer"),
   stuckAfter: z.number().int().positive().optional().describe("Inactivity threshold in ms before marking turn stuck"),
+  waitMs: TurnTimeout.describe("Wait up to this many ms for the first turn to settle and return result (ignored on empty prompt; timeout leaves turn running)"),
   detail: z.enum(["summary", "full"]).optional().describe("Include full launch metadata and duplicate handle fields"),
 });
 
@@ -199,7 +200,7 @@ export const SESSION_START_FIELDS: readonly string[] = Object.keys(SessionStartF
 
 export const sessionStart = actionRef("session.start", {
   description:
-    "Launch a managed agent session on a harness and optionally send its first turn without waiting. Discover harnesses via harness.list and boxes via session.box-profiles; wait via session.turn-wait.",
+    "Launch a managed agent session on a harness and optionally send its first turn (pass waitMs to wait for result, or wait via session.turn-wait). Discover harnesses via harness.list and boxes via session.box-profiles.",
   input: withBlocks(SessionStartFields),
   target: (input) => input.harness,
   output: z.object({
@@ -207,6 +208,7 @@ export const sessionStart = actionRef("session.start", {
     ref: z.string().min(1),
     receipt: DeliveryReceiptSchema.optional(),
     handle: SessionTurnHandle.optional(),
+    result: TurnWaitResult.optional(),
     operation: z.string().min(1).optional(),
     cwd: z.string().min(1).optional(),
     effort: z.string().min(1).optional(),
@@ -219,13 +221,14 @@ export const sessionStart = actionRef("session.start", {
 
 export const sessionResume = actionRef("session.resume", {
   description:
-    "Resume a session, cold-launching its harness process if exited and optionally delivering a follow-up prompt.",
+    "Resume a session, cold-launching its harness process if exited and optionally delivering a follow-up prompt (pass waitMs to wait for result).",
   input: z.object({
     session: SessionRefInput.describe("Session id (s-...) or { harness, native } ref"),
     prompt: PromptInputSchema.optional().describe("Optional follow-up prompt (returns handle for session.turn-wait)"),
     effort: z.string().min(1).optional().describe("Reasoning effort override"),
     context: ContextModeSchema.optional().describe("Context mode on cold launch (\"isolated\", \"project\", \"owner\")"),
     visible: VisibleActionsInputSchema.optional().describe("Narrowed MCP actions and disabled harness tools"),
+    waitMs: TurnTimeout.describe("Wait up to this many ms for the prompt turn to settle and return result (ignored without a prompt; timeout leaves turn running)"),
     detail: z.enum(["summary", "full"]).optional().describe("Include full launch and duplicate handle fields"),
   }),
   output: z.object({
@@ -240,6 +243,7 @@ export const sessionResume = actionRef("session.resume", {
     operation: z.string().min(1).optional(),
     receipt: DeliveryReceiptSchema.optional(),
     handle: SessionTurnHandle.optional(),
+    result: TurnWaitResult.optional(),
   }),
 });
 
@@ -285,7 +289,7 @@ const TurnSendInput = z.object({
 
 export const sessionSend = actionRef("session.send", {
   description:
-    "Send or queue a message into a session without waiting. Pass track=true or schema for a session.turn-wait handle, and operation for safe retries.",
+    "Send or queue a message into a session. Pass waitMs to wait for result (implies track=true), track=true or schema for a session.turn-wait handle, and operation for safe retries.",
   input: z.object({
     session: SessionRefInput.describe("Session id (s-...) or { harness, native } ref"),
     message: z.string().describe("Message text to deliver or queue"),
@@ -294,9 +298,14 @@ export const sessionSend = actionRef("session.send", {
     operation: TurnOperation.max(200).optional().describe("Idempotency key preventing duplicate sends on retry"),
     schema: JsonSchemaValue.optional().describe("JSON Schema validating the turn's answer"),
     track: z.boolean().optional().describe("Return a durable handle for session.turn-wait"),
+    waitMs: TurnTimeout.describe("Wait up to this many ms for the turn to settle and return result (implies track=true; timeout leaves turn running)"),
     effects: TurnEffectsSchema.optional().describe("Retry/turn effects applied to tracked turn"),
   }),
-  output: z.object({ receipt: DeliveryReceiptSchema, handle: SessionTurnHandle.optional() }),
+  output: z.object({
+    receipt: DeliveryReceiptSchema,
+    handle: SessionTurnHandle.optional(),
+    result: TurnWaitResult.optional(),
+  }),
 });
 
 export const sessionTurnSend = actionRef("session.turn-send", {
