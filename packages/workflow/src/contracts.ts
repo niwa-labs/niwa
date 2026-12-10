@@ -204,6 +204,8 @@ export const RunStatus = RunStatusCore.extend({
   phasesTotal: z.number().int().positive().optional(),
   /** Present when more declared phases exist beyond the compact preview. */
   phasesTruncated: z.literal(true).optional(),
+  /** Exact read action invocation to inspect all declared phases when truncated. */
+  phasesReadHint: z.string().optional(),
 });
 export type RunStatus = z.infer<typeof RunStatus>;
 

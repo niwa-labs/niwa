@@ -198,7 +198,7 @@ export function phasesOf(journal: JournalReader, run: string, status: Pick<RunSt
 
 /** Strip duplicated `run` and `phases` fields when embedding status inside `WorkflowInspection`. */
 export function statusCoreOf(status: RunStatus): RunStatusCore {
-  const { run: _run, phases: _phases, phasesTotal: _phasesTotal, phasesTruncated: _phasesTruncated, ...core } = status;
+  const { run: _run, phases: _phases, phasesTotal: _phasesTotal, phasesTruncated: _phasesTruncated, phasesReadHint: _phasesReadHint, ...core } = status;
   return core;
 }
 
@@ -224,7 +224,11 @@ export function statusOf(
       : {
           phases: compactPhases,
           ...(phases !== undefined && phases.length > DEFAULT_STATUS_PHASE_LIMIT
-            ? { phasesTotal: phases.length, phasesTruncated: true as const }
+            ? {
+                phasesTotal: phases.length,
+                phasesTruncated: true as const,
+                phasesReadHint: `workflow.inspect({ run: ${JSON.stringify(run)}, section: "phases" })`,
+              }
             : {}),
         };
   if (status.state !== "running") return { ...status, ...plan };

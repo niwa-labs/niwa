@@ -635,6 +635,8 @@ export const SearchMatchSchema = z.object({
   locator: z.string().min(1),
   snippet: z.string(),
   truncated: z.literal(true).optional(),
+  totalBytes: z.number().int().nonnegative().optional(),
+  readHint: z.string().optional(),
 });
 
 export const sessionSearch = actionRef("session.search", {

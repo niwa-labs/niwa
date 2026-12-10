@@ -205,4 +205,25 @@ test("searchSession supports kind filter, cursor pagination, and omits not-scann
   expect(page2.matches[0]?.index).toBe(2);
   expect(page2.hasMore).toBeUndefined();
   expect(page2.nextCursor).toBeUndefined();
+
+  // Truncated snippets include totalBytes and readHint pointing back to the full record field.
+  const longText = `${"prefix ".repeat(40)}needle${" suffix".repeat(40)}`;
+  const longRecords: SessionRecord[] = [
+    { kind: "user", text: "first at locator", locator: at(1), incomplete: false },
+    { kind: "assistant", text: longText, locator: at(1), incomplete: false },
+  ];
+  const longReading: SessionReading = { ...reading, async *read() { yield* longRecords; } };
+  const clipped = await searchSession({ instance, reading: longReading }, ID, { query: "needle" });
+  expect(clipped.matches[0]?.truncated).toBe(true);
+  expect(clipped.matches[0]?.totalBytes).toBe(Buffer.byteLength(longText, "utf8"));
+  expect(clipped.matches[0]?.readHint).toBe(
+    `history.read({ session: ${JSON.stringify({ harness: ID.harness, native: ID.native })}, atLocator: "L1", groupIndex: 1, field: "text", offsetBytes: 0 })`,
+  );
+  const full = await readTranscript({ instance, reading: longReading }, ID, {
+    atLocator: "L1",
+    groupIndex: 1,
+    field: "text",
+    offsetBytes: 0,
+  });
+  expect(full.chunk?.text).toBe(longText);
 });

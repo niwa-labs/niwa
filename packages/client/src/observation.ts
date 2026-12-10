@@ -205,6 +205,8 @@ export const RecordSummaryOutput = z.object({
   actor: callerSchema.optional(),
   preview: z.string().optional(),
   truncated: z.literal(true).optional(),
+  totalBytes: z.number().int().nonnegative().optional(),
+  readHint: z.string().optional(),
   data: z.unknown().optional(),
 });
 

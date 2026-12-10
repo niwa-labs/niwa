@@ -112,6 +112,44 @@ export interface SearchPageResult {
   readonly coverage?: Coverage;
 }
 
+function searchReadField(record: SessionRecord): "text" | "input" | "output" | "summary" | "raw" {
+  switch (record.kind) {
+    case "user":
+    case "assistant":
+    case "thinking":
+      return "text";
+    case "tool-call":
+      return "input";
+    case "tool-result":
+      return "output";
+    case "compaction":
+      return "summary";
+    default:
+      return "raw";
+  }
+}
+
+function searchReadHint(
+  actionName: string,
+  locator: SessionRecord["locator"],
+  groupIndex: number,
+  field: "text" | "input" | "output" | "summary" | "raw",
+  sessionRef?: unknown,
+): string {
+  const readAction = actionName === "session.search" ? "session.read" : "history.read";
+  const parts: string[] = [];
+  if (sessionRef !== undefined) parts.push(`session: ${JSON.stringify(sessionRef)}`);
+  parts.push(`atLocator: ${JSON.stringify(locator)}`);
+  if (groupIndex > 0) parts.push(`groupIndex: ${String(groupIndex)}`);
+  parts.push(`field: ${JSON.stringify(field)}`, "offsetBytes: 0");
+  return `${readAction}({ ${parts.join(", ")} })`;
+}
+
+export interface SearchRecordsOptions {
+  readonly session?: unknown;
+  readonly samePosition?: (a: SessionRecord["locator"], b: SessionRecord["locator"]) => boolean;
+}
+
 /**
  * Search the records of a transcript.
  *
@@ -122,6 +160,7 @@ export async function searchRecords(
   records: AsyncIterable<SessionRecord>,
   query: SearchQuery,
   actionName = "history.search",
+  options?: SearchRecordsOptions,
 ): Promise<{ matches: SearchMatch[]; hasMore?: true; nextCursor?: string }> {
   if (query.offset !== undefined && query.cursor !== undefined) {
     throw new ValidationError("offset and cursor cannot be combined");
@@ -135,10 +174,19 @@ export async function searchRecords(
       ? decodeCursor(query.cursor, { action: actionName, filterHash, keySchema: SearchCursorKeySchema }).key.offset
       : (query.offset ?? 0);
 
+  const samePos = options?.samePosition ?? ((a: SessionRecord["locator"], b: SessionRecord["locator"]) => a === b);
   const matches: SearchMatch[] = [];
   let found = 0;
   let index = 0;
+  let lastLocator: SessionRecord["locator"] | undefined;
+  let groupIndex = 0;
   for await (const record of records) {
+    if (lastLocator !== undefined && samePos(lastLocator, record.locator)) {
+      groupIndex += 1;
+    } else {
+      lastLocator = record.locator;
+      groupIndex = 0;
+    }
     if (kindSet === undefined || kindSet.has(record.kind)) {
       const text = recordText(record);
       const matched = text === undefined ? undefined : matchTextDetailed(text, query.query);
@@ -156,7 +204,13 @@ export async function searchRecords(
             kind: record.kind,
             locator: record.locator,
             snippet: matched.snippet,
-            ...(matched.truncated ? { truncated: true as const } : {}),
+            ...(matched.truncated
+              ? {
+                  truncated: true as const,
+                  totalBytes: Buffer.byteLength(text!, "utf8"),
+                  readHint: searchReadHint(actionName, record.locator, groupIndex, searchReadField(record), options?.session),
+                }
+              : {}),
           });
         }
         found += 1;
@@ -177,6 +231,7 @@ export async function searchTranscript(
   id: SessionId,
   query: SearchQuery,
   actionName = "history.search",
+  sessionRef?: unknown,
 ): Promise<SearchPageResult> {
   let failure: string | undefined;
   const guarded = async function* (): AsyncGenerator<SessionRecord> {
@@ -186,7 +241,10 @@ export async function searchTranscript(
       failure = error instanceof Error ? error.message : String(error);
     }
   };
-  const found = await searchRecords(guarded(), query, actionName);
+  const found = await searchRecords(guarded(), query, actionName, {
+    session: sessionRef ?? { harness: id.harness, native: id.native },
+    ...(reading.samePosition === undefined ? {} : { samePosition: (a, b) => reading.samePosition!(a, b) }),
+  });
   if (failure !== undefined) return { ...found, coverage: failedCoverage(failure) };
   try {
     const coverage = await reading.coverage(id);

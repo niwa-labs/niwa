@@ -193,12 +193,13 @@ export async function searchSession(
   id: SessionId,
   input: SearchQuery,
   actionName = "history.search",
+  sessionRef?: unknown,
 ): Promise<{ matches: SearchMatch[]; hasMore?: true; nextCursor?: string; coverage?: Coverage }> {
   if (binding === undefined || binding.reading === undefined) {
     return { matches: [], coverage: unavailableCoverage(`harness "${id.harness}" has no reading side`) };
   }
   requireAbility(binding.instance, "reading", "read");
-  return await searchTranscript(binding.reading, id, input, actionName);
+  return await searchTranscript(binding.reading, id, input, actionName, sessionRef);
 }
 
 const HistoryListCursorKeySchema = z.object({

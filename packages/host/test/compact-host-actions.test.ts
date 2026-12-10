@@ -261,9 +261,9 @@ test("niwa.records.read supports compact summaries, backward cursor pagination, 
       emitted.push(rec.id);
     }
 
-    // Bare read returns latest 20 summaries with preview + truncated and backward nextCursor.
+    // Bare read returns latest 20 summaries with preview + truncated + totalBytes + readHint and backward nextCursor.
     const first = (await owner.call(RECORDS_READ_ACTION, { types: ["compact.note"] })) as {
-      records: Array<{ id: string; preview?: string; truncated?: true; data?: unknown }>;
+      records: Array<{ id: string; preview?: string; truncated?: true; totalBytes?: number; readHint?: string; data?: unknown }>;
       next: number;
       nextCursor?: string;
       hasMore?: true;
@@ -272,6 +272,8 @@ test("niwa.records.read supports compact summaries, backward cursor pagination, 
     expect(first.records[0]?.data).toBeUndefined();
     expect(first.records[0]?.preview).toBeDefined();
     expect(first.records[0]?.truncated).toBe(true);
+    expect(first.records[0]?.totalBytes).toBeGreaterThan(300);
+    expect(first.records[0]?.readHint).toContain(`niwa.records.read({ id: "${first.records[0]!.id}", detail: "record" })`);
     expect(first.hasMore).toBe(true);
     expect(first.nextCursor).toBeDefined();
 
@@ -700,6 +702,9 @@ test("plugin.releases returns compact summaries by default, full details via id/
     expect(page1.releases[0]?.["hash"]).toBeUndefined();
     expect(page1.releases[0]?.["hasError"]).toBe(true);
     expect(typeof page1.releases[0]?.["errorPreview"]).toBe("string");
+    expect(page1.releases[0]?.["errorTruncated"]).toBe(true);
+    expect(page1.releases[0]?.["errorTotalBytes"]).toBe(Buffer.byteLength(`Failure detail ${"x".repeat(300)}`, "utf8"));
+    expect(page1.releases[0]?.["readHint"]).toBe('plugin.releases({ id: "rel_012" })');
 
     // Second page collects remaining 2 items.
     const page2 = (await owner.call(PLUGIN_RELEASES, {
@@ -774,7 +779,7 @@ test("socket-connected owner sees irreversible actions and their plugins in niwa
   }
 });
 
-test("niwa.records.read and niwa.records.search clamp oversized record.data to preview when includeData=true", async () => {
+test("niwa.records.read and niwa.records.search clamp oversized record.data with totalBytes and readHint, and following readHint returns full data", async () => {
   const home = await tempHome();
   const host = createNiwa({ home: home.path });
   host.use(
@@ -785,34 +790,71 @@ test("niwa.records.read and niwa.records.search clamp oversized record.data to p
   await host.serve();
   const owner = await connectAsOwner(home.path);
   try {
-    await owner.emit(Note, { n: 1, body: "X".repeat(25_000) });
+    const payload = { n: 1, body: "X".repeat(25_000) };
+    const emitted = await owner.emit(Note, payload);
+    const expectedBytes = Buffer.byteLength(JSON.stringify(payload), "utf8");
+
+    type RecordRow = { id: string; data?: unknown; preview?: string; truncated?: boolean; totalBytes?: number; readHint?: string };
+
+    const assertTruncatedMeta = (row: RecordRow | undefined) => {
+      expect(row?.data).toBeUndefined();
+      expect(row?.truncated).toBe(true);
+      expect(row?.totalBytes).toBe(expectedBytes);
+      expect(row?.readHint).toContain(`niwa.records.read({ id: "${emitted.id}", detail: "record" })`);
+      expect(row?.readHint).toContain(`niwa.records.read({ id: "${emitted.id}", field: "data", offsetBytes: 0 })`);
+    };
 
     const tailRead = (await owner.call(RECORDS_READ_ACTION, {
       types: [Note.name],
       includeData: true,
-    })) as { records: Array<{ data?: unknown; preview?: string; truncated?: boolean }> };
+    })) as { records: RecordRow[] };
     expect(Buffer.byteLength(JSON.stringify(tailRead), "utf8")).toBeLessThanOrEqual(16_384);
     expect(tailRead.records).toHaveLength(1);
-    expect(tailRead.records[0]?.data).toBeUndefined();
-    expect(tailRead.records[0]?.truncated).toBe(true);
+    assertTruncatedMeta(tailRead.records[0]);
     expect(tailRead.records[0]?.preview).toContain("XXXX");
 
     const forwardRead = (await owner.call(RECORDS_READ_ACTION, {
       from: 0,
       types: [Note.name],
       includeData: true,
-    })) as { records: Array<{ data?: unknown; preview?: string; truncated?: boolean }> };
+    })) as { records: RecordRow[] };
     expect(Buffer.byteLength(JSON.stringify(forwardRead), "utf8")).toBeLessThanOrEqual(16_384);
-    expect(forwardRead.records[0]?.data).toBeUndefined();
-    expect(forwardRead.records[0]?.truncated).toBe(true);
+    assertTruncatedMeta(forwardRead.records[0]);
 
     const searchRead = (await owner.call(RECORDS_SEARCH_ACTION, {
       types: [Note.name],
       includeData: true,
-    })) as { records: Array<{ data?: unknown; preview?: string; truncated?: boolean }> };
+    })) as { records: RecordRow[] };
     expect(Buffer.byteLength(JSON.stringify(searchRead), "utf8")).toBeLessThanOrEqual(16_384);
-    expect(searchRead.records[0]?.data).toBeUndefined();
-    expect(searchRead.records[0]?.truncated).toBe(true);
+    assertTruncatedMeta(searchRead.records[0]);
+
+    const summaryRead = (await owner.call(RECORDS_READ_ACTION, {
+      types: [Note.name],
+    })) as { records: RecordRow[] };
+    assertTruncatedMeta(summaryRead.records[0]);
+
+    // Following readHint with detail: "record" returns the full unclipped record.
+    const fullRecord = (await owner.call(RECORDS_READ_ACTION, {
+      id: emitted.id,
+      detail: "record",
+    })) as { records: Array<{ id: string; data: { n: number; body: string } }> };
+    expect(fullRecord.records).toHaveLength(1);
+    expect(fullRecord.records[0]?.data).toEqual(payload);
+
+    // Following readHint with chunked field: "data" reassembles the exact full JSON payload.
+    let offset: number | undefined = 0;
+    let assembled = "";
+    while (offset !== undefined) {
+      const page = (await owner.call(RECORDS_READ_ACTION, {
+        id: emitted.id,
+        field: "data",
+        offsetBytes: offset,
+      })) as { chunk: { text: string; nextOffsetBytes?: number; totalBytes: number } };
+      expect(page.chunk.totalBytes).toBe(expectedBytes);
+      assembled += page.chunk.text;
+      offset = page.chunk.nextOffsetBytes;
+    }
+    expect(JSON.parse(assembled)).toEqual(payload);
   } finally {
     await owner.close();
     await host.close();

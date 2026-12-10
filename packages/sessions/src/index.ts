@@ -1916,6 +1916,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             id,
             input,
             "session.search",
+            input.session,
           );
         },
       }),

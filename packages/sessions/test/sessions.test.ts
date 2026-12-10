@@ -748,6 +748,9 @@ test("search finds the records that hold every word, with their index and a snip
   expect(cut.matches[0].snippet.startsWith("…")).toBe(true);
   expect(cut.matches[0].snippet.endsWith("…")).toBe(true);
   expect(cut.matches[0].snippet).toContain("needle");
+  expect(cut.matches[0].truncated).toBe(true);
+  expect(cut.matches[0].totalBytes).toBe(Buffer.byteLength(`${"x ".repeat(100)}needle${" y".repeat(100)}`, "utf8"));
+  expect(cut.matches[0].readHint).toBe('session.read({ session: "a s1", atLocator: "l1", field: "text", offsetBytes: 0 })');
 
   // A read that fails is said, never shown as no matches; what matched before it is kept.
   const torn = await actions["session.search"]!({ session: "t s1", query: "plan" });

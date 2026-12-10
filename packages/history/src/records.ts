@@ -74,6 +74,10 @@ export const SearchMatchSchema = z.object({
   snippet: z.string(),
   /** Present when the snippet was shortened from the full matching text. */
   truncated: z.literal(true).optional(),
+  /** Full UTF-8 byte length of the matched text when `truncated` is true. */
+  totalBytes: z.number().int().nonnegative().optional(),
+  /** Exact read action invocation to fetch the complete record content when `truncated` is true. */
+  readHint: z.string().optional(),
 });
 export type SearchMatch = z.infer<typeof SearchMatchSchema>;
 

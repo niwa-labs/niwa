@@ -51,6 +51,15 @@ the same way.
 these packages from their own root `package.json` overrides. Run `bun install`
 here first; linked packages resolve their dependencies from this checkout.
 
+## Contracts and invariants
+
+- **No silent truncation**: Any truncation or clipping of prompts, tool
+  results, logs, records, or payloads MUST emit the full size (`totalBytes` /
+  `totalChars`) AND an explicit retrieval pointer (`readHint`, `readFull`,
+  `nextStep`, or file path) telling the caller or UI exactly how to fetch the
+  complete content. Silently dropping data or returning bare `truncated: true`
+  or `…` without a retrieval pointer is a bug.
+
 ## Commits
 
 - Author and committer: `Niwa Mori <mori@niwa.sh>` (set in the repository

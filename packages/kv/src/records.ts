@@ -30,6 +30,7 @@ export const KvGetEntrySchema = z.object({
   truncated: z.literal(true).optional(),
   totalBytes: z.number().int().nonnegative().optional(),
   preview: z.string().optional(),
+  readHint: z.string().optional(),
 });
 export type KvGetEntry = z.infer<typeof KvGetEntrySchema>;
 

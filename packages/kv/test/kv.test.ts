@@ -201,11 +201,17 @@ test("kv.get distinguishes missing, null, empty string, and chunks oversized val
     entry: { value: "", version: 1, updatedAt: 1_700_000_000_000 },
   });
 
-  // Oversized summary returns preview + totalBytes + truncated:true
+  // Oversized summary returns preview + totalBytes + truncated:true + readHint
   const bigSummary = await host.call(kvGet, { namespace: "edge", key: "big" });
   expect(bigSummary.entry?.truncated).toBe(true);
   expect(bigSummary.entry?.totalBytes).toBeGreaterThan(64 * 1024);
   expect(bigSummary.entry?.value).toBeUndefined();
+  expect(bigSummary.entry?.readHint).toContain('kv.get({ namespace: "edge", key: "big", detail: "full" })');
+  expect(bigSummary.entry?.readHint).toContain('kv.get({ namespace: "edge", key: "big", field: "value", offsetBytes: 0 })');
+
+  // Following readHint with detail: "full" returns the full value
+  const bigFull = await host.call(kvGet, { namespace: "edge", key: "big", detail: "full" });
+  expect(bigFull.entry?.value).toBe(bigValue);
 
   // Chunked read reassembles exact serialized JSON
   let assembled = "";

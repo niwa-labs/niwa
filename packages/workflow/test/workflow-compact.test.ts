@@ -86,6 +86,7 @@ import {
   workflowStart,
 } from "../src/index.ts";
 import { inspectRun } from "../src/inspect.ts";
+import { statusOf } from "../src/status.ts";
 
 const homes: Array<{ cleanup(): Promise<void> }> = [];
 const hosts: Host[] = [];
@@ -471,4 +472,19 @@ describe("Packet 4 compact workflow contracts", () => {
     expect(c2.chunk?.nextOffsetBytes).toBeUndefined();
     expect(JSON.parse((c1.chunk?.text ?? "") + (c2.chunk?.text ?? ""))).toBe("X".repeat(20_000));
   }, 30_000);
+
+  test("statusOf includes phasesTotal and phasesReadHint when declared phases exceed compact limit", () => {
+    const journal = new MemoryJournal();
+    const run = RunId.parse("run-aaaaaa");
+    const phases = Array.from({ length: 12 }, (_, idx) => ({ title: `Phase ${String(idx + 1)}` }));
+    journal.append(
+      { id: recordId("r-req"), type: RunRequested.name, data: { run, file: "/tmp/p.ts", args: {}, phases }, actor: { kind: "host" } },
+      timestamp(1_700_000_000_000),
+    );
+    const st = statusOf(journal, run);
+    expect(st.phases).toHaveLength(10);
+    expect(st.phasesTruncated).toBe(true);
+    expect(st.phasesTotal).toBe(12);
+    expect(st.phasesReadHint).toBe(`workflow.inspect({ run: "${run}", section: "phases" })`);
+  });
 });

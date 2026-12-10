@@ -411,13 +411,26 @@ export interface PluginReleasesDeps {
 
 function summarizeRelease(release: PluginRelease): PluginReleaseItem {
   const err = release.error;
+  const preview = err !== null && err.length > 0 ? previewText(err) : undefined;
   return {
     id: release.id,
     plugin: release.plugin,
     version: release.version,
     status: release.status,
     createdAt: release.createdAt,
-    ...(err !== null && err.length > 0 ? { hasError: true as const, errorPreview: previewText(err).text } : {}),
+    ...(preview !== undefined
+      ? {
+          hasError: true as const,
+          errorPreview: preview.text,
+          ...(preview.truncated
+            ? {
+                errorTruncated: true as const,
+                errorTotalBytes: Buffer.byteLength(err!, "utf8"),
+                readHint: `plugin.releases({ id: ${JSON.stringify(release.id)} })`,
+              }
+            : {}),
+        }
+      : {}),
   };
 }
 

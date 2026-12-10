@@ -108,6 +108,14 @@ function globToRegex(pattern: string): RegExp {
   );
 }
 
+function recordReadHint(id: RecordId, totalBytes: number, chunkThresholdBytes: number): string {
+  const full = `niwa.records.read({ id: ${JSON.stringify(id)}, detail: "record" })`;
+  if (totalBytes > chunkThresholdBytes) {
+    return `${full} or chunked niwa.records.read({ id: ${JSON.stringify(id)}, field: "data", offsetBytes: 0 })`;
+  }
+  return full;
+}
+
 /** Format a stored record either as canonical full `StoredRecord` (`detail: "record"`) or compact summary. */
 export function formatRecord(
   record: StoredRecord,
@@ -154,19 +162,20 @@ export function formatRecord(
 
   if (record.data === undefined) return { view: base };
 
+  const raw = typeof record.data === "string" ? record.data : JSON.stringify(record.data);
+  if (raw === undefined) return { view: base };
+  const totalBytes = Buffer.byteLength(raw, "utf8");
+
   if (opts.includeData) {
-    const raw = typeof record.data === "string" ? record.data : JSON.stringify(record.data);
-    if (
-      opts.maxDataBytes !== undefined &&
-      raw !== undefined &&
-      Buffer.byteLength(raw, "utf8") > opts.maxDataBytes
-    ) {
+    if (opts.maxDataBytes !== undefined && totalBytes > opts.maxDataBytes) {
       const prev = previewText(raw, PREVIEW_MAX_CHARS);
       return {
         view: {
           ...base,
           preview: prev.text,
           truncated: true,
+          totalBytes,
+          readHint: recordReadHint(record.id, totalBytes, opts.maxDataBytes),
         },
         oversizedData: raw,
       };
@@ -174,14 +183,18 @@ export function formatRecord(
     return { view: { ...base, data: record.data } };
   }
 
-  const raw = typeof record.data === "string" ? record.data : JSON.stringify(record.data);
-  if (raw === undefined) return { view: base };
   const prev = previewText(raw, PREVIEW_MAX_CHARS);
   return {
     view: {
       ...base,
       preview: prev.text,
-      ...(prev.truncated ? { truncated: true } : {}),
+      ...(prev.truncated
+        ? {
+            truncated: true,
+            totalBytes,
+            readHint: recordReadHint(record.id, totalBytes, SUMMARY_DEFAULT_MAX_BYTES),
+          }
+        : {}),
     },
   };
 }

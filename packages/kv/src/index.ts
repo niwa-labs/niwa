@@ -287,6 +287,7 @@ export function kv(options: KvOptions = {}): Plugin {
                   truncated: true as const,
                   totalBytes,
                   preview: previewText(row.valueJson).text,
+                  readHint: `kv.get({ namespace: ${JSON.stringify(namespace)}, key: ${JSON.stringify(key)}, detail: "full" }) or chunked kv.get({ namespace: ${JSON.stringify(namespace)}, key: ${JSON.stringify(key)}, field: "value", offsetBytes: 0 })`,
                 },
               };
             }
