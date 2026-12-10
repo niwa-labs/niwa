@@ -101,6 +101,7 @@ import type {
   DeliveryReceipt,
   Harness,
   HarnessBinding,
+  HarnessModel,
   InputOutcome,
   KindOptions,
   McpServerSpec,
@@ -232,6 +233,7 @@ import {
   SESSION_LIST_DEFAULT,
   SESSION_START_FIELDS,
   sessionOpenQuestions,
+  sessionOverview,
   sessionRead,
   sessionResume,
   harnessGet,
@@ -276,6 +278,10 @@ const DEFAULT_RUNNING_LIMIT = 20;
 const DEFAULT_HARNESS_LIST_LIMIT = 10;
 const DEFAULT_HARNESS_MODELS_LIMIT = 10;
 const DEFAULT_BOX_PROFILES_LIMIT = 10;
+const DEFAULT_OVERVIEW_MODELS_LIMIT = 10;
+const DEFAULT_OVERVIEW_MODEL_TIMEOUT_MS = 3_000;
+const DEFAULT_OVERVIEW_RUNNING_LIMIT = 10;
+const MAX_OVERVIEW_ERROR_CHARS = 160;
 const DEFAULT_DELEGATION_LIMIT = 20;
 const DEFAULT_OPEN_QUESTIONS_LIMIT = 20;
 const MAX_STOP_RECEIPTS = 64;
@@ -299,6 +305,36 @@ const StopReceiptCursorKeySchema = z.object({
 });
 
 const recency = (entry: SessionEntry): number => entry.lastActivityAt ?? entry.startedAt ?? 0;
+
+function sortModels(models: readonly HarnessModel[]): HarnessModel[] {
+  return [...models].sort((a, b) => {
+    const byDefault = Number(b.default === true) - Number(a.default === true);
+    if (byDefault !== 0) return byDefault;
+    const byProvider = (a.provider ?? "").localeCompare(b.provider ?? "");
+    if (byProvider !== 0) return byProvider;
+    return a.id.localeCompare(b.id);
+  });
+}
+
+function projectModel(model: HarnessModel, includeExtended: boolean): HarnessModel {
+  return {
+    id: model.id,
+    ...(includeExtended && model.name !== undefined && model.name !== model.id ? { name: model.name } : {}),
+    ...(model.provider !== undefined && model.provider !== model.id ? { provider: model.provider } : {}),
+    ...(includeExtended && model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
+    ...(model.reasoning === true ? { reasoning: true } : {}),
+    ...(model.default === true ? { default: true } : {}),
+  };
+}
+
+function shortOverviewError(error: unknown): string {
+  const raw = error instanceof Error ? error.message : String(error);
+  const oneLine = raw.replace(/\s+/g, " ").trim();
+  if (oneLine.length === 0) return "model discovery failed";
+  return oneLine.length <= MAX_OVERVIEW_ERROR_CHARS
+    ? oneLine
+    : `${oneLine.slice(0, MAX_OVERVIEW_ERROR_CHARS - 1)}…`;
+}
 
 function compactUsageTotals(
   usage: SessionEntry["usage"],
@@ -2009,6 +2045,64 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       }),
     );
 
+    const inflightModels = new Map<string, Promise<readonly HarnessModel[]>>();
+
+    const loadLiveModels = (
+      harnessId: string,
+      listModels: () => Promise<readonly HarnessModel[]>,
+    ): Promise<readonly HarnessModel[]> => {
+      const existing = inflightModels.get(harnessId);
+      if (existing !== undefined) return existing;
+      const pending = Promise.resolve()
+        .then(() => listModels())
+        .finally(() => {
+          if (inflightModels.get(harnessId) === pending) inflightModels.delete(harnessId);
+        });
+      // Prevent unhandled rejection if a caller times out or aborts before listModels settles.
+      pending.catch(() => undefined);
+      inflightModels.set(harnessId, pending);
+      return pending;
+    };
+
+    const fetchModelsWithTimeout = async (
+      harnessId: string,
+      listModels: () => Promise<readonly HarnessModel[]>,
+      timeoutMs: number,
+      signal?: AbortSignal,
+    ): Promise<{ models: readonly HarnessModel[] } | { error: string }> => {
+      signal?.throwIfAborted();
+      const pending = loadLiveModels(harnessId, listModels);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let onAbort: (() => void) | undefined;
+      try {
+        const models = await new Promise<readonly HarnessModel[]>((resolve, reject) => {
+          if (signal?.aborted) {
+            reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+            return;
+          }
+          timer = setTimeout(() => {
+            reject(new Error(`timed out after ${String(timeoutMs)}ms`));
+          }, timeoutMs);
+          if (signal !== undefined) {
+            onAbort = () => {
+              reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+            };
+            signal.addEventListener("abort", onAbort, { once: true });
+          }
+          pending.then(resolve, reject);
+        });
+        return { models };
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        return { error: shortOverviewError(error) };
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+        if (signal !== undefined && onAbort !== undefined) {
+          signal.removeEventListener("abort", onAbort);
+        }
+      }
+    };
+
     api.action(
       action(harnessModels, {
         recovery: "repeat",
@@ -2035,37 +2129,25 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           const source: "live" | "configured" = binding.control?.listModels !== undefined ? "live" : "configured";
           const rawModels =
             binding.control?.listModels !== undefined
-              ? [...(await binding.control.listModels())]
+              ? [...(await loadLiveModels(binding.instance.id, () => binding.control!.listModels!()))]
               : binding.instance.model !== undefined
                 ? [{ id: binding.instance.model, default: true }]
                 : [];
 
           const wantProvider = input.provider?.toLowerCase();
           const wantQuery = input.query?.toLowerCase();
-          const filtered = rawModels
-            .filter((model) => wantProvider === undefined || (model.provider ?? "").toLowerCase() === wantProvider)
-            .filter(
-              (model) =>
-                wantQuery === undefined ||
-                model.id.toLowerCase().includes(wantQuery) ||
-                (model.name ?? "").toLowerCase().includes(wantQuery),
-            )
-            .sort((a, b) => {
-              const byDefault = Number(b.default === true) - Number(a.default === true);
-              if (byDefault !== 0) return byDefault;
-              const byProvider = (a.provider ?? "").localeCompare(b.provider ?? "");
-              if (byProvider !== 0) return byProvider;
-              return a.id.localeCompare(b.id);
-            });
+          const filtered = sortModels(
+            rawModels
+              .filter((model) => wantProvider === undefined || (model.provider ?? "").toLowerCase() === wantProvider)
+              .filter(
+                (model) =>
+                  wantQuery === undefined ||
+                  model.id.toLowerCase().includes(wantQuery) ||
+                  (model.name ?? "").toLowerCase().includes(wantQuery),
+              ),
+          );
 
-          const slice = filtered.slice(offset, offset + limit).map((model) => ({
-            id: model.id,
-            ...(model.name !== undefined && model.name !== model.id ? { name: model.name } : {}),
-            ...(model.provider !== undefined && model.provider !== model.id ? { provider: model.provider } : {}),
-            ...(model.contextWindow === undefined ? {} : { contextWindow: model.contextWindow }),
-            ...(model.reasoning === true ? { reasoning: true } : {}),
-            ...(model.default === true ? { default: true } : {}),
-          }));
+          const slice = filtered.slice(offset, offset + limit).map((model) => projectModel(model, true));
           const hasMore = offset + limit < filtered.length;
           const nextCursor = hasMore
             ? encodeCursor({ a: "harness.models", f: filterHash, k: { offset: offset + limit } })
@@ -2077,6 +2159,204 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             source,
             ...(hasMore ? { hasMore: true as const } : {}),
             ...(nextCursor === undefined ? {} : { nextCursor }),
+          };
+        },
+      }),
+    );
+
+    api.action(
+      action(sessionOverview, {
+        recovery: "repeat",
+        effect: "read",
+        world: "local",
+        idempotent: true,
+        run: async (input, ctx) => {
+          const fullDetail = input.detail === "full";
+          const includeModels = input.includeModels ?? true;
+          const modelsPerHarness = input.modelsPerHarness ?? DEFAULT_OVERVIEW_MODELS_LIMIT;
+          const modelTimeoutMs = input.modelTimeoutMs ?? DEFAULT_OVERVIEW_MODEL_TIMEOUT_MS;
+
+          const selectedSet = input.harnesses === undefined ? undefined : new Set(input.harnesses);
+          if (selectedSet !== undefined) {
+            const known = new Set(bindings.map((b) => String(b.instance.id)));
+            const unknown = [...selectedSet].filter((name) => !known.has(name));
+            if (unknown.length > 0) {
+              const available = [...known].sort().join(", ");
+              throw new ValidationError(
+                `unknown harness${unknown.length === 1 ? "" : "es"}: ${unknown.join(", ")}${available.length > 0 ? ` (available: ${available})` : ""}`,
+              );
+            }
+          }
+
+          const selectedBindings = [...bindings]
+            .filter((b) => selectedSet === undefined || selectedSet.has(String(b.instance.id)))
+            .sort((a, b) => a.instance.id.localeCompare(b.instance.id));
+
+          const harnesses = await Promise.all(
+            selectedBindings.map(async (binding) => {
+              const controlSide = binding.instance.sides.control;
+              const readingSide = binding.instance.sides.reading;
+              const nonEmptyBlock = binding.options !== undefined && binding.options.schema !== NoOptions;
+              const toolsSummary: Array<"niwa-only" | "allow"> = [];
+              if (controlSide?.tools?.niwaOnly === true) toolsSummary.push("niwa-only");
+              if (controlSide?.tools?.allow === true) toolsSummary.push("allow");
+              const attachmentsSummary: Array<"image" | "file"> = [];
+              if (controlSide?.attachments?.image === true) attachmentsSummary.push("image");
+              if (controlSide?.attachments?.file === true) attachmentsSummary.push("file");
+
+              const defaultMode =
+                controlSide !== undefined && controlSide.launch.modes.length > 0
+                  ? modeOf(undefined, undefined, controlSide.launch)
+                  : undefined;
+
+              let modelFields: {
+                models?: HarnessModel[];
+                modelsSource?: "live" | "configured";
+                modelsTotal?: number;
+                modelsError?: string;
+              } = {};
+
+              if (includeModels && binding.control !== undefined) {
+                if (binding.control.listModels !== undefined) {
+                  const outcome = await fetchModelsWithTimeout(
+                    binding.instance.id,
+                    () => binding.control!.listModels!(),
+                    modelTimeoutMs,
+                    ctx?.signal,
+                  );
+                  if ("error" in outcome) {
+                    modelFields = { modelsError: outcome.error };
+                  } else {
+                    const sorted = sortModels(outcome.models);
+                    const slice = sorted.slice(0, modelsPerHarness).map((model) => projectModel(model, fullDetail));
+                    modelFields = {
+                      models: slice,
+                      modelsSource: "live",
+                      ...(sorted.length > slice.length ? { modelsTotal: sorted.length } : {}),
+                    };
+                  }
+                } else {
+                  const configured =
+                    binding.instance.model !== undefined ? [{ id: binding.instance.model, default: true }] : [];
+                  modelFields = {
+                    models: configured,
+                    modelsSource: "configured",
+                  };
+                }
+              }
+
+              return {
+                name: binding.instance.id,
+                kind: binding.instance.kind,
+                ...(primaryByKind.get(binding.instance.kind) === binding.instance.id ? { primary: true as const } : {}),
+                ...(binding.instance.model === undefined ? {} : { model: binding.instance.model }),
+                ...(binding.instance.effort === undefined ? {} : { effort: binding.instance.effort }),
+                ...(defaultMode === undefined ? {} : { mode: defaultMode }),
+                ...(binding.options !== undefined && (nonEmptyBlock || fullDetail) ? { block: binding.options.block } : {}),
+                ...(fullDetail ? { root: binding.instance.home } : {}),
+                ...(readingSide?.list || readingSide?.read ? { reading: true as const } : {}),
+                ...(controlSide === undefined
+                  ? {}
+                  : {
+                      control: {
+                        start: controlSide.start,
+                        resume: controlSide.resume,
+                        send: controlSide.send,
+                        interrupt: controlSide.interrupt,
+                        structuredOutput: controlSide.structuredOutput,
+                        model: controlSide.launch.model,
+                        ...(controlSide.launch.effort.length > 0 ? { effort: [...controlSide.launch.effort] } : {}),
+                        ...(controlSide.launch.modes.length > 0 ? { modes: [...controlSide.launch.modes] } : {}),
+                        ...(toolsSummary.length > 0 ? { tools: toolsSummary } : {}),
+                        ...(attachmentsSummary.length > 0 ? { attachments: attachmentsSummary } : {}),
+                        ...(controlSide.delegation === true ? { delegation: true as const } : {}),
+                      },
+                    }),
+                sandbox: {
+                  inner: binding.confinement?.inner ?? ("none" as const),
+                  supportsHarnessBox: binding.confinement !== undefined && binding.confinement.inner !== "none",
+                  ...(fullDetail && binding.confinement?.scope !== undefined ? { scope: binding.confinement.scope } : {}),
+                  ...(fullDetail && binding.confinement?.note !== undefined ? { note: binding.confinement.note } : {}),
+                },
+                ...modelFields,
+              };
+            }),
+          );
+
+          const allProfiles = boxes.describe().slice().sort((a, b) => a.name.localeCompare(b.name));
+          const hostProfiles: string[] = [];
+          const hostOverrides: string[] = [];
+          const builtInProfiles: string[] = [];
+          const sensitiveProfiles: string[] = [];
+          for (const entry of allProfiles) {
+            if (entry.source === "host") hostProfiles.push(entry.name);
+            else if (entry.source === "host-override") hostOverrides.push(entry.name);
+            else builtInProfiles.push(entry.name);
+            if (entry.sensitive) sensitiveProfiles.push(entry.name);
+          }
+
+          const filteredByHarness = Object.entries(boxByHarness).filter(
+            ([name]) => selectedSet === undefined || selectedSet.has(name),
+          );
+          const defaultByHarness =
+            filteredByHarness.length === 0
+              ? undefined
+              : Object.fromEntries(filteredByHarness.map(([name, value]) => [name, cloneBoxDefault(value)]));
+
+          const managed = api.db.open ? dbListSessions(api.db.client, bootedAt) : [];
+          const scopedManaged =
+            selectedSet === undefined
+              ? managed
+              : managed.filter((entry) => selectedSet.has(sessionOf(entry.ref).harness));
+          const runningEntries = scopedManaged
+            .filter((entry) => entry.state === "running")
+            .sort((a, b) => recency(b) - recency(a) || a.ref.localeCompare(b.ref));
+          const idleCount = scopedManaged.filter((entry) => entry.state === "idle").length;
+          const active = runningEntries
+            .slice(0, DEFAULT_OVERVIEW_RUNNING_LIMIT)
+            .flatMap((entry) =>
+              entry.id === undefined
+                ? []
+                : [
+                    {
+                      id: entry.id,
+                      harness: sessionOf(entry.ref).harness,
+                      ...(entry.model === undefined ? {} : { model: entry.model }),
+                      ...(entry.cwd === undefined ? {} : { cwd: entry.cwd }),
+                      ...(entry.run === undefined ? {} : { run: entry.run }),
+                    },
+                  ],
+            );
+
+          return {
+            harnesses,
+            box: {
+              adapter: defaultAdapterName(),
+              defaultBox: cloneBoxDefault(boxDefault),
+              ...(defaultByHarness === undefined ? {} : { defaultByHarness }),
+              builtins: ["project", "toolchains"] as Array<"project" | "toolchains">,
+              profiles: {
+                ...(hostProfiles.length > 0 ? { host: hostProfiles } : {}),
+                ...(hostOverrides.length > 0 ? { hostOverride: hostOverrides } : {}),
+                builtIn: builtInProfiles,
+                ...(sensitiveProfiles.length > 0 ? { sensitive: sensitiveProfiles } : {}),
+              },
+              ...(fullDetail
+                ? {
+                    profileDetails: allProfiles.map((entry) => ({
+                      name: entry.name,
+                      source: entry.source,
+                      ...(entry.sensitive ? { sensitive: true } : {}),
+                      ...(entry.use.length > 0 ? { use: [...entry.use] } : {}),
+                    })),
+                  }
+                : {}),
+            },
+            sessions: {
+              running: runningEntries.length,
+              idle: idleCount,
+              ...(active.length > 0 ? { active } : {}),
+            },
           };
         },
       }),
@@ -4800,7 +5080,7 @@ ${message}`,
         },
       }),
     );
-  }, { version: "1", summary: "Start, control, read, and search agent sessions" });
+  }, { version: "1", summary: "Discover harnesses, models, and boxes (session.overview); start, control, read, and search agent sessions" });
 
   return Object.assign(made, { bind, events, pool: poolView });
 }
@@ -5073,6 +5353,7 @@ export {
   sessionInterrupt,
   sessionList,
   sessionOpenQuestions,
+  sessionOverview,
   sessionRead,
   sessionResume,
   harnessGet,

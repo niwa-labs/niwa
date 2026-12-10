@@ -122,7 +122,7 @@ const HarnessItem = z.object({
 
 export const harnessList = actionRef("harness.list", {
   description:
-    "List configured agent harnesses with kind, default model, effort, and option block name. Pass includeCapabilities/includeOptions or use harness.get for full schemas.",
+    "List configured agent harnesses with kind, default model, effort, and option block name. Use session.overview for harnesses, models, and box profiles in one call, or harness.get for full schemas.",
   input: z.object({
     kind: z.string().min(1).optional().describe("Filter by harness kind (e.g. \"claude-code\", \"codex\", \"pi\")"),
     name: z.string().min(1).optional().describe("Filter by harness installation name or prefix"),
@@ -172,15 +172,55 @@ export const harnessModels = actionRef("harness.models", {
   }),
 });
 
+const OverviewControlSchema = z.object({
+  start: z.boolean(),
+  resume: z.boolean(),
+  send: z.boolean(),
+  interrupt: z.boolean(),
+  structuredOutput: z.boolean(),
+  model: z.boolean(),
+  effort: z.array(z.string()).optional(),
+  modes: z.array(SessionModeSchema).optional(),
+  tools: z.array(z.enum(["niwa-only", "allow"])).optional(),
+  attachments: z.array(z.enum(["image", "file"])).optional(),
+  delegation: z.literal(true).optional(),
+});
+
+const OverviewHarnessSchema = z.object({
+  name: HarnessIdSchema,
+  kind: HarnessKindSchema,
+  primary: z.literal(true).optional(),
+  model: z.string().min(1).optional(),
+  effort: z.string().min(1).optional(),
+  mode: SessionModeSchema.optional(),
+  block: OptionsBlockNameSchema.optional(),
+  root: z.string().min(1).optional(),
+  reading: z.literal(true).optional(),
+  control: OverviewControlSchema.optional(),
+  sandbox: HarnessSandboxSchema,
+  models: z.array(HarnessModelSchema).optional(),
+  modelsSource: z.enum(["live", "configured"]).optional(),
+  modelsTotal: z.number().int().nonnegative().optional(),
+  modelsError: z.string().min(1).optional(),
+});
+
+const OverviewActiveSessionSchema = z.object({
+  id: NiwaSessionIdSchema,
+  harness: z.string().min(1),
+  model: z.string().optional(),
+  cwd: z.string().optional(),
+  run: z.string().optional(),
+});
+
 const TurnOperation = z.string().min(1);
 
 /** The fields of `session.start`: every other key of its input is an options block. */
 const SessionStartFields = z.object({
-  harness: z.string().min(1).describe("Harness installation id from harness.list"),
+  harness: z.string().min(1).describe("Harness installation id from session.overview or harness.list"),
   prompt: PromptInputSchema.describe("Initial prompt string or { sections } (\"\" starts idle)"),
   attachments: z.array(PromptAttachmentSchema).readonly().optional().describe("Image or file attachments for first turn"),
   effects: TurnEffectsSchema.optional().describe("Retry/turn effects for tracked turns"),
-  model: z.string().min(1).optional().describe("Model id override (see harness.models)"),
+  model: z.string().min(1).optional().describe("Model id override (see session.overview or harness.models)"),
   effort: z.string().min(1).optional().describe("Reasoning effort level supported by harness"),
   mode: SessionModeSchema.optional().describe("Permission mode (\"ask\", \"auto\", or \"full\")"),
   context: ContextModeSchema.optional().describe("Context mode (\"isolated\" default, \"project\", or \"owner\")"),
@@ -200,7 +240,7 @@ export const SESSION_START_FIELDS: readonly string[] = Object.keys(SessionStartF
 
 export const sessionStart = actionRef("session.start", {
   description:
-    "Launch a managed agent session on a harness and optionally send its first turn (pass waitMs to wait for result, or wait via session.turn-wait). Discover harnesses via harness.list and boxes via session.box-profiles.",
+    "Launch a managed agent session on a harness and optionally send its first turn (pass waitMs to wait for result, or wait via session.turn-wait). Discover harnesses, models, and boxes in one call via session.overview (or harness.list / session.box-profiles).",
   input: withBlocks(SessionStartFields),
   target: (input) => input.harness,
   output: z.object({
@@ -253,6 +293,63 @@ export const BoxProfileSummarySchema = z.object({
   source: z.enum(["built-in", "host", "host-override"]),
   sensitive: z.boolean().optional(),
   use: z.array(z.string()).optional(),
+});
+
+const OverviewBoxSchema = z.object({
+  adapter: z.string().min(1),
+  defaultBox: SessionBoxDefaultSchema,
+  defaultByHarness: z.record(z.string(), SessionBoxDefaultSchema).optional(),
+  builtins: z.array(z.enum(["project", "toolchains"])),
+  profiles: z.object({
+    host: z.array(z.string().min(1)).optional(),
+    hostOverride: z.array(z.string().min(1)).optional(),
+    builtIn: z.array(z.string().min(1)),
+    sensitive: z.array(z.string().min(1)).optional(),
+  }),
+  profileDetails: z.array(BoxProfileSummarySchema).optional(),
+});
+
+export const sessionOverview = actionRef("session.overview", {
+  description:
+    "Get a compact launch overview in one call: configured harnesses with capabilities and available models, sandbox box profiles, and active sessions. Call this first before session.start.",
+  input: z.object({
+    harnesses: z
+      .array(z.string().min(1))
+      .min(1)
+      .optional()
+      .describe("Filter to specific harness installation ids (omit for all)"),
+    includeModels: z
+      .boolean()
+      .optional()
+      .describe("Query available models per harness (default true; false skips live model probes)"),
+    modelsPerHarness: z
+      .number()
+      .int()
+      .positive()
+      .max(50)
+      .optional()
+      .describe("Max models returned per harness (default 10, max 50)"),
+    modelTimeoutMs: z
+      .number()
+      .int()
+      .positive()
+      .max(30_000)
+      .optional()
+      .describe("Per-harness timeout in ms for live model discovery (default 3000)"),
+    detail: z
+      .enum(["summary", "full"])
+      .optional()
+      .describe("Pass \"full\" for model display names/context windows, harness roots, and box profile use rules"),
+  }),
+  output: z.object({
+    harnesses: z.array(OverviewHarnessSchema),
+    box: OverviewBoxSchema,
+    sessions: z.object({
+      running: z.number().int().nonnegative(),
+      idle: z.number().int().nonnegative(),
+      active: z.array(OverviewActiveSessionSchema).optional(),
+    }),
+  }),
 });
 
 export const sessionBoxProfiles = actionRef("session.box-profiles", {

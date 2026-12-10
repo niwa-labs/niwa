@@ -65,6 +65,7 @@ export {
   sessionInterrupt,
   sessionList,
   sessionOpenQuestions,
+  sessionOverview,
   sessionRead,
   sessionResume,
   sessionRunning,
