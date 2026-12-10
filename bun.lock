@@ -180,6 +180,20 @@
         "zod": "^4.6.7",
       },
     },
+    "packages/harness-agy": {
+      "name": "@niwa-labs/harness-agy",
+      "version": "0.5.0",
+      "dependencies": {
+        "@niwa-labs/acp": "workspace:*",
+        "@niwa-labs/core": "workspace:*",
+        "@niwa-labs/harness": "workspace:*",
+        "@niwa-labs/sandbox": "workspace:*",
+        "zod": "^4.6.7",
+      },
+      "devDependencies": {
+        "@niwa-labs/testing": "workspace:*",
+      },
+    },
     "packages/harness-claude": {
       "name": "@niwa-labs/harness-claude",
       "version": "0.5.0",
@@ -409,6 +423,7 @@
         "@niwa-labs/flow-eval": "workspace:*",
         "@niwa-labs/git": "workspace:*",
         "@niwa-labs/harness": "workspace:*",
+        "@niwa-labs/harness-agy": "workspace:*",
         "@niwa-labs/harness-claude": "workspace:*",
         "@niwa-labs/harness-codex": "workspace:*",
         "@niwa-labs/harness-deepseek": "workspace:*",
@@ -980,6 +995,8 @@
     "@niwa-labs/git": ["@niwa-labs/git@workspace:packages/git"],
 
     "@niwa-labs/harness": ["@niwa-labs/harness@workspace:packages/harness"],
+
+    "@niwa-labs/harness-agy": ["@niwa-labs/harness-agy@workspace:packages/harness-agy"],
 
     "@niwa-labs/harness-claude": ["@niwa-labs/harness-claude@workspace:packages/harness-claude"],
 

@@ -186,7 +186,7 @@ export type SessionRecordKind = SessionRecord["kind"];
 export interface SessionStorageGroup {
   /** Canonical realpath of the sessions storage root on disk. */
   readonly root: string;
-  /** Storage format family ("claude", "codex", "minimax", "pi", "grok", "opencode", "zcode", "deepseek"). */
+  /** Storage format family ("agy", "claude", "codex", "minimax", "pi", "grok", "opencode", "zcode", "deepseek"). */
   readonly format: string;
   /** Higher rank means strict superset reader for the same root+format (e.g. ncode=1 with perSessionStores over mcode=0). */
   readonly supersetRank?: number;
