@@ -9,7 +9,7 @@ description: >-
   talk to Rin, or when handling occ-, att-, cor-, rule-, case-, or edit- IDs.
 license: MIT
 metadata:
-  version: "0.5.0"
+  version: "0.6.0"
   category: developer-tools
 ---
 

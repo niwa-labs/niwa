@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.6.0 — 2026-12-10
+
+- Add a progressive MCP tool catalog with BM25 search (`tool_search`),
+  unified dispatch (`tool_call`), dynamic domain instructions built from
+  active plugins, and automatic direct exposure for narrow grants and pi;
+  compact MCP schemas and omit internal service actions from public
+  discovery.
+- Compact host, session, history, workflow, and entity action responses
+  with strict default page limits, cursor pagination, explicit read-full
+  continuation pointers, short stateless transcript locators with
+  shared-home deduplication, and honest byte-budgeted session digests.
+- Add the Antigravity CLI (`agy`) harness adapter over native ACP with
+  session control, cold resume, mid-turn steering, permissions,
+  attachments, MCP-backed structured answers, local transcript reading,
+  and automatic session detection for `niwa agent attach`.
+- Split the bundled agent skill into modular domain skills laid out for
+  `npx skills add`, let plugins declare their associated skill in MCP
+  instructions and search results, and make `niwa skill install` select
+  skills matching the plugins enabled on the running host.
+- Classify harness bookkeeping records as metadata across history
+  readers, preserve pre-compaction history when replaying durable Ncode
+  compaction events, make compaction summaries collapsible in Cockpit,
+  and paginate all host plugins in text-mode `niwa status`.
+
 ## 0.5.0 — 2026-12-09
 
 - Back core host services and built-in plugins with indexed SQLite tables
