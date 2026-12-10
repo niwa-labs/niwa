@@ -153,14 +153,16 @@ export function renderValue(value: unknown, format: Format): string {
 export function renderStatus(status: z.infer<typeof StatusOutput>): string {
   const counts = (summary: Record<string, number>): string =>
     Object.entries(summary).map(([name, count]) => `${name}=${String(count)}`).join(" ");
-  return [
+  const lines = [
     `up  pid ${String(status.pid)}  ${status.home}  journal seq ${String(status.seq)}`,
     ...status.plugins.map((plugin) => {
       const version = plugin.version ?? "1";
       const suffix = plugin.summary === undefined ? "" : counts(plugin.summary);
       return `${plugin.name}${version === "1" ? "" : `@${version}`}  ${suffix}`.trimEnd();
     }),
-  ].join("\n");
+  ];
+  if (status.nextCursor !== undefined) lines.push(`nextCursor: ${status.nextCursor}`);
+  return lines.join("\n");
 }
 
 /** The kinds of subject a line names, in the order it names them. */

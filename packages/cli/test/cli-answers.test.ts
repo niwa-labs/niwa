@@ -107,4 +107,19 @@ test("json format is compact without indentation and paged trace/causes render c
   );
   expect(compactDescribe).toContain("note.add");
   expect(compactDescribe).toContain("flow.* (2)");
+
+  const pagedStatus = renderAnswer(
+    {
+      pid: 42,
+      home: "/tmp/niwa",
+      seq: 10,
+      pluginCount: 25,
+      plugins: [{ name: "alpha" }],
+      nextCursor: "cur_status_2",
+      hasMore: true,
+    },
+    "text",
+  );
+  expect(pagedStatus).toContain("alpha");
+  expect(pagedStatus).toContain("nextCursor: cur_status_2");
 });

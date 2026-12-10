@@ -419,6 +419,33 @@ async function runAction(
     undefined,
     { fillCwd: action.effect !== "read" },
   );
+  if (
+    action.name === STATUS_ACTION &&
+    format === "text" &&
+    input["limit"] === undefined &&
+    input["cursor"] === undefined
+  ) {
+    const first = StatusOutput.safeParse(await api.call(action.name, { ...input, limit: 100 }));
+    if (first.success) {
+      const plugins = [...first.data.plugins];
+      let cursor = first.data.nextCursor;
+      while (cursor !== undefined) {
+        const next = StatusOutput.safeParse(await api.call(action.name, { ...input, limit: 100, cursor }));
+        if (!next.success) break;
+        plugins.push(...next.data.plugins);
+        cursor = next.data.nextCursor;
+      }
+      return {
+        output: renderStatus({
+          ...first.data,
+          plugins,
+          nextCursor: undefined,
+          hasMore: undefined,
+        }),
+        code: 0,
+      };
+    }
+  }
   const result = await api.call(action.name, input);
   return { output: renderAnswer(result, format, action.name), code: 0 };
 }
