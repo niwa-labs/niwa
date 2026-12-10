@@ -47,12 +47,39 @@ test("empty niwa.causes and niwa.trace render distinct direction-accurate messag
 test("a value that only looks like a read is printed as the value it is", () => {
   const looksLikeRead = { records: [{ id: "r1", seq: "seven", type: 3 }], next: 1 };
   const out = renderAnswer(looksLikeRead, "text");
-  expect(out).toBe("records: id: r1\nseq: seven\ntype: 3\nnext: 1");
+  expect(out).toBe("records:\n  - id: r1\n    seq: seven\n    type: 3\nnext: 1");
 });
 
 test("a value that only looks like a description is printed as the value it is", () => {
   const out = renderAnswer({ actions: ["a"], types: ["b"] }, "text");
   expect(out).toBe("actions: a\ntypes: b");
+});
+
+test("nested objects, empty collections, and scalar arrays render cleanly in text mode", () => {
+  const out = renderAnswer(
+    {
+      items: [
+        { id: "wf-1", tags: ["fast", "local"], builtin: { plugin: "pstack", name: "eval" } },
+        { id: "wf-2", tags: [], meta: {} },
+      ],
+      total: 2,
+    },
+    "text",
+  );
+  expect(out).toBe(
+    [
+      "items:",
+      "  - id: wf-1",
+      "    tags: fast, local",
+      "    builtin:",
+      "      plugin: pstack",
+      "      name: eval",
+      "  - id: wf-2",
+      "    tags: []",
+      "    meta: {}",
+      "total: 2",
+    ].join("\n"),
+  );
 });
 
 test("a description is printed as the list of actions and types", () => {

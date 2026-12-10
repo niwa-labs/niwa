@@ -124,6 +124,91 @@ export function renderDescription(description: DescriptionAnswer): string {
   return lines.join("\n");
 }
 
+function isInlineScalar(value: unknown): boolean {
+  if (value === null || typeof value === "number" || typeof value === "boolean") return true;
+  return typeof value === "string" && !value.includes("\n");
+}
+
+function formatScalar(value: unknown): string {
+  if (value === null) return "null";
+  if (typeof value === "string") return shortForm(value);
+  return String(value);
+}
+
+function renderMultiline(text: string, pad: string): string {
+  return `\n${text
+    .split("\n")
+    .map((line) => `${pad}  ${line}`)
+    .join("\n")}`;
+}
+
+function renderEntry(key: string, value: unknown, depth: number, prefix: string): string {
+  const pad = "  ".repeat(depth);
+  if (value === null) return `${prefix}${key}: null`;
+  if (typeof value === "string") {
+    const formatted = shortForm(value);
+    return formatted.includes("\n")
+      ? `${prefix}${key}:${renderMultiline(formatted, pad)}`
+      : `${prefix}${key}: ${formatted}`;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return `${prefix}${key}: ${String(value)}`;
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) return `${prefix}${key}: []`;
+    if (value.every(isInlineScalar)) return `${prefix}${key}: ${value.map(formatScalar).join(", ")}`;
+    return `${prefix}${key}:\n${renderNode(value, depth + 1)}`;
+  }
+  if (typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>).filter(([, item]) => item !== undefined);
+    if (entries.length === 0) return `${prefix}${key}: {}`;
+    return `${prefix}${key}:\n${renderNode(value, depth + 1)}`;
+  }
+  return `${prefix}${key}: ${String(value)}`;
+}
+
+function renderNode(value: unknown, depth: number): string {
+  const pad = "  ".repeat(depth);
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string") return shortForm(value);
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  if (Array.isArray(value)) {
+    if (value.length === 0) return "[]";
+    if (value.every(isInlineScalar)) return value.map(formatScalar).join(", ");
+    return value
+      .map((item) => {
+        if (item === null || typeof item === "number" || typeof item === "boolean") {
+          return `${pad}- ${formatScalar(item)}`;
+        }
+        if (typeof item === "string") {
+          const formatted = shortForm(item);
+          return formatted.includes("\n")
+            ? `${pad}-${renderMultiline(formatted, pad)}`
+            : `${pad}- ${formatted}`;
+        }
+        if (Array.isArray(item)) {
+          if (item.length === 0) return `${pad}- []`;
+          if (item.every(isInlineScalar)) return `${pad}- ${item.map(formatScalar).join(", ")}`;
+          return `${pad}-\n${renderNode(item, depth + 1)}`;
+        }
+        const entries = Object.entries(item as Record<string, unknown>).filter(([, v]) => v !== undefined);
+        if (entries.length === 0) return `${pad}- {}`;
+        const [firstKey, firstVal] = entries[0]!;
+        const firstLine = renderEntry(firstKey, firstVal, depth + 1, `${pad}- `);
+        if (entries.length === 1) return firstLine;
+        const restLines = entries.slice(1).map(([k, v]) => renderEntry(k, v, depth + 1, `${pad}  `));
+        return [firstLine, ...restLines].join("\n");
+      })
+      .join("\n");
+  }
+  if (typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>).filter(([, item]) => item !== undefined);
+    if (entries.length === 0) return "{}";
+    return entries.map(([key, item]) => renderEntry(key, item, depth, pad)).join("\n");
+  }
+  return String(value);
+}
+
 /**
  * The value of a command, in the format that was asked for.
  *
@@ -132,33 +217,24 @@ export function renderDescription(description: DescriptionAnswer): string {
  */
 export function renderValue(value: unknown, format: Format): string {
   if (format === "json") return JSON.stringify(value ?? null);
-  if (value === null || value === undefined) return "";
-  if (typeof value === "string") return shortForm(value);
-  if (typeof value === "number" || typeof value === "boolean") return String(value);
-  if (Array.isArray(value)) {
-    return value.map((item) => renderValue(item, format)).join("\n");
-  }
-  if (typeof value === "object") {
-    const holder = value as Record<string, unknown>;
-    const lines: string[] = [];
-    for (const [key, item] of Object.entries(holder)) {
-      lines.push(`${key}: ${renderValue(item, format)}`);
-    }
-    return lines.join("\n");
-  }
-  return String(value);
+  return renderNode(value, 0);
 }
 
 /** The status of the host: one line for the host, one for each plugin that counts something. */
 export function renderStatus(status: z.infer<typeof StatusOutput>): string {
   const counts = (summary: Record<string, number>): string =>
     Object.entries(summary).map(([name, count]) => `${name}=${String(count)}`).join(" ");
+  const labels = status.plugins.map((plugin) => {
+    const version = plugin.version ?? "1";
+    return version === "1" ? plugin.name : `${plugin.name}@${version}`;
+  });
+  const width = labels.reduce((max, label) => Math.max(max, label.length), 0);
   const lines = [
     `up  pid ${String(status.pid)}  ${status.home}  journal seq ${String(status.seq)}`,
-    ...status.plugins.map((plugin) => {
-      const version = plugin.version ?? "1";
+    ...status.plugins.map((plugin, index) => {
+      const label = labels[index]!;
       const suffix = plugin.summary === undefined ? "" : counts(plugin.summary);
-      return `${plugin.name}${version === "1" ? "" : `@${version}`}  ${suffix}`.trimEnd();
+      return suffix === "" ? label : `${label.padEnd(width)}  ${suffix}`;
     }),
   ];
   if (status.nextCursor !== undefined) lines.push(`nextCursor: ${status.nextCursor}`);

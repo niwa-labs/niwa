@@ -7,8 +7,16 @@
  * A tool never carries the caller: the caller is the MCP session.
  */
 
-import { compactJsonSchema, toolNameOf } from "@niwa-labs/core";
+import {
+  compactJsonSchema,
+  isFlowAction,
+  isHarnessStartAction,
+  isInternalAction,
+  toolNameOf,
+} from "@niwa-labs/core";
 import type { ActionDescription, ActionName, Description, JsonSchema, JsonValue } from "@niwa-labs/core";
+
+export { isFlowAction, isHarnessStartAction, isInternalAction };
 
 /** What a tool tells its client about its effect: only what the action declares. */
 export interface ToolHints {
@@ -40,23 +48,6 @@ export function hintsOf(action: ActionDescription): ToolHints {
     ...(destructive === undefined ? {} : { destructiveHint: destructive }),
     ...(action.idempotent === undefined ? {} : { idempotentHint: action.idempotent }),
   };
-}
-
-/** Whether an action is internal/service-only and must never be exposed or invoked over MCP. */
-export function isInternalAction(action: Pick<ActionDescription, "name" | "internal">): boolean {
-  if (action.internal === true) return true;
-  const name = String(action.name);
-  return name.startsWith("box.") || name.includes(".internal.") || name.endsWith("._record");
-}
-
-/** Whether an action belongs to the generated `flow.<id>` family. */
-export function isFlowAction(name: string): boolean {
-  return name.startsWith("flow.");
-}
-
-/** Whether an action belongs to the generated `session.start.<harness>` family. */
-export function isHarnessStartAction(name: string): boolean {
-  return name.startsWith("session.start.");
 }
 
 /** One resolved action entry in an MCP catalog. */

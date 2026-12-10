@@ -11,7 +11,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { createNiwa } from "@niwa-labs/host";
 import { plugin } from "@niwa-labs/plugin";
-import { record, seq, Address } from "@niwa-labs/core";
+import { action, record, seq, Address } from "@niwa-labs/core";
 import type { StoredRecord } from "@niwa-labs/core";
 import { answeredBy, RequestAnswered, RequestCreated, requestAsk, question, requests } from "@niwa-labs/requests";
 import { eventually, spawnHost, tempHome, connectAsOwner, opt } from "@niwa-labs/testing";
@@ -268,15 +268,44 @@ test("niwa help lists the commands the host declares", async () => {
   let host: ReturnType<typeof spawnHost> | undefined;
 
   try {
+    // Offline help and --help work cleanly even before any host starts.
+    const offlineHelp = await cli(home.path, ["--help"]);
+    expect(offlineHelp.code).toBe(0);
+    expect(offlineHelp.out).toContain("serve [-d] <file>");
+    expect(offlineHelp.out).toContain("No host answers");
+
+    const offlineMcpHelp = await cli(home.path, ["mcp", "--help"]);
+    expect(offlineMcpHelp.code).toBe(0);
+    expect(offlineMcpHelp.out).toContain("--catalog");
+
     host = spawnHost(HOST_SCRIPT, home.path);
     await host.ready();
 
-    // The help is read from the host: the commands are the actions it declares.
+    // The help is read from the host: the commands are the public actions it declares, without internal noise.
     const helped = await cli(home.path, ["help"]);
     expect(helped.code).toBe(0);
     expect(helped.out).toContain("surface.greet");
     expect(helped.out).toContain("niwa.records.read");
     expect(helped.out).toContain("niwa.trace");
+    expect(helped.out).not.toContain("niwa.host.stop");
+    expect(helped.out).not.toContain("niwa.cockpit.catalog");
+
+    // Per-action help works via both `niwa help <action>` and `niwa <action> --help`.
+    const actionHelp = await cli(home.path, ["surface.greet", "--help"]);
+    expect(actionHelp.code).toBe(0);
+    expect(actionHelp.out).toContain("usage: niwa surface.greet [options]");
+    expect(actionHelp.out).toContain("--text <string>");
+
+    // Passing `-h` as the value of a string flag calls the action instead of showing help.
+    const literalDashH = await cli(home.path, ["surface.greet", "--text", "-h"]);
+    expect(literalDashH.code).toBe(0);
+    expect(literalDashH.out).toContain("ok: true");
+
+    // Domain help lists actions owned by that plugin.
+    const domainHelp = await cli(home.path, ["help", "surface"]);
+    expect(domainHelp.code).toBe(0);
+    expect(domainHelp.out).toContain("surface.greet");
+    expect(domainHelp.out).not.toContain("niwa.records.read");
   } finally {
     await host?.kill().catch(() => {});
     await home.cleanup();
@@ -599,3 +628,70 @@ test("niwa mcp is an MCP server over stdio: it initializes and lists the tools o
     await home.cleanup();
   }
 }, 60_000);
+
+test("CLI help hides generated flow.* and session.start.* actions while keeping direct calls working", async () => {
+  const home = await tempHome();
+  const host = createNiwa({ home: home.path });
+  try {
+    host.use(
+      plugin(
+        "demo",
+        (api) => {
+          api.action(
+            action("demo.ping", {
+              description: "Ping demo plugin.",
+              input: z.object({}),
+              output: z.object({ ok: z.boolean() }),
+              recovery: "repeat",
+              effect: "read",
+              run: () => ({ ok: true }),
+            }),
+          );
+          api.action(
+            action("flow.wf-1d5087", {
+              description: "Remove old worktrees.",
+              input: z.object({}),
+              output: z.object({ cleaned: z.number() }),
+              recovery: "repeat",
+              effect: "write",
+              run: () => ({ cleaned: 2 }),
+            }),
+          );
+          api.action(
+            action("session.start.agy", {
+              description: "Start agy session.",
+              input: z.object({}),
+              output: z.object({ ok: z.boolean() }),
+              recovery: "repeat",
+              effect: "write",
+              run: () => ({ ok: true }),
+            }),
+          );
+        },
+        { summary: "Demo plugin actions" },
+      ),
+    );
+    await host.serve();
+
+    for (const args of [[], ["help"], ["--help"], ["help", "--all"], ["help", "demo"]]) {
+      const res = await cli(home.path, args);
+      const text = args.length === 0 ? res.err : res.out;
+      expect(res.code).toBe(args.length === 0 ? 2 : 0);
+      expect(text).toContain("demo.ping");
+      expect(text).not.toContain("flow.wf-1d5087");
+      expect(text).not.toContain("session.start.agy");
+    }
+
+    // Explicit direct call and explicit --help for flow.<id> still work.
+    const called = await cli(home.path, ["--json", "flow.wf-1d5087"]);
+    expect(called.code).toBe(0);
+    expect(JSON.parse(called.out)).toEqual({ cleaned: 2 });
+
+    const flowHelp = await cli(home.path, ["flow.wf-1d5087", "--help"]);
+    expect(flowHelp.code).toBe(0);
+    expect(flowHelp.out).toContain("Remove old worktrees.");
+  } finally {
+    await host.close();
+    await home.cleanup();
+  }
+}, 40_000);

@@ -27,6 +27,7 @@ import type { z } from "zod";
 import type {
   Action,
   ActionContext,
+  ActionDescription,
   ActionName,
   ActionRef,
   ActionTarget,
@@ -363,4 +364,26 @@ export function actionRef<I, O, In = I>(
     ...(spec.internal === true ? { internal: true } : {}),
     ...(spec.target === undefined ? {} : { target: spec.target }),
   };
+}
+
+/** Whether an action is internal/service-only and hidden from default MCP, CLI, and `niwa.describe` listings. */
+export function isInternalAction(action: Pick<ActionDescription, "name" | "internal">): boolean {
+  if (action.internal === true) return true;
+  const name = String(action.name);
+  return name.startsWith("box.") || name.includes(".internal.") || name.endsWith("._record");
+}
+
+/** Whether an action belongs to the generated `flow.<id>` family. */
+export function isFlowAction(name: string): boolean {
+  return name.startsWith("flow.");
+}
+
+/** Whether an action belongs to the generated `session.start.<harness>` family. */
+export function isHarnessStartAction(name: string): boolean {
+  return name.startsWith("session.start.");
+}
+
+/** Whether an action belongs to a generated dynamic family (`flow.*` or `session.start.*`). */
+export function isGeneratedAction(name: string): boolean {
+  return isFlowAction(name) || isHarnessStartAction(name);
 }

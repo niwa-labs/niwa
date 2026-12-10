@@ -14,7 +14,7 @@
 
 import { homedir } from "node:os";
 
-import { homeOf, run, runInsert, runSkill, usageAt } from "@niwa-labs/cli";
+import { builtinHelp, helpAt, homeOf, run, runInsert, runSkill, usageAt, wantsHelp } from "@niwa-labs/cli";
 import type { RunSkillOptions } from "@niwa-labs/cli";
 import { connect, tokenOf } from "@niwa-labs/client";
 
@@ -90,6 +90,20 @@ if (command === undefined) {
   process.exit(2);
 }
 
+if (command === "--help" || command === "-h") {
+  const home = homeOf(flags, process.env);
+  const result = await helpAt(home, [], tokenOf(home));
+  (result.code === 0 ? console.log : console.error)(result.output);
+  process.exit(result.code);
+}
+
+if (command === "help") {
+  const home = homeOf(flags, process.env);
+  const result = await helpAt(home, rest.slice(1), tokenOf(home));
+  (result.code === 0 ? console.log : console.error)(result.output);
+  process.exit(result.code);
+}
+
 // `niwa skill` prints, lists, and installs the skills niwa ships. Printing and explicit `--skill`
 // installs work offline; `list` and `install` without `--skill` probe the running host to detect
 // enabled plugin skills.
@@ -99,6 +113,10 @@ if (command === undefined) {
 // the cockpit. Like serve they run until they are stopped.
 if (command === "skill") {
   const skillArgs = rest.slice(1);
+  if (wantsHelp(skillArgs)) {
+    console.log(builtinHelp("skill") ?? "");
+    process.exit(0);
+  }
   const sub = skillArgs[0];
   const needsHostProbe = sub === "list" || (sub === "install" && !hasExplicitSkillFlag(skillArgs.slice(1)));
   const runtime = needsHostProbe ? await resolveEnabledSkills(homeOf(flags, process.env)) : undefined;
@@ -106,25 +124,45 @@ if (command === "skill") {
   (result.code === 0 ? console.log : console.error)(result.output);
   process.exit(result.code);
 } else if (command === "insert") {
+  const insertArgs = rest.slice(1);
+  if (wantsHelp(insertArgs)) {
+    console.log(builtinHelp("insert") ?? "");
+    process.exit(0);
+  }
   // `niwa insert report`: an insert inside a harness reports an event, given as JSON on stdin.
-  const result = await runInsert(rest.slice(1), homeOf(flags, process.env));
+  const result = await runInsert(insertArgs, homeOf(flags, process.env));
   if (result.output !== "") (result.code === 0 ? console.log : console.error)(result.output);
   process.exit(result.code);
 } else if (command === "mcp") {
-  const catalog = catalogModeOf(rest.slice(1), process.env);
+  const mcpArgs = rest.slice(1);
+  if (wantsHelp(mcpArgs)) {
+    console.log(builtinHelp("mcp") ?? "");
+    process.exit(0);
+  }
+  const catalog = catalogModeOf(mcpArgs, process.env);
   if (catalog === undefined) {
     console.error(MCP_USAGE);
     process.exit(2);
   }
   await runMcp(homeOf(flags, process.env), process.env, catalog);
 } else if (command === "web") {
-  const port = portOf(rest.slice(1));
+  const webArgs = rest.slice(1);
+  if (wantsHelp(webArgs)) {
+    console.log(builtinHelp("web") ?? "");
+    process.exit(0);
+  }
+  const port = portOf(webArgs);
   if (port === undefined) {
     console.error("usage: niwa web [--port N]  (N between 0 and 65535)");
     process.exit(2);
   }
   await runWeb(homeOf(flags, process.env), port, process.env);
 } else if (command === "serve") {
+  const serveArgs = rest.slice(1);
+  if (wantsHelp(serveArgs)) {
+    console.log(builtinHelp("serve") ?? "");
+    process.exit(0);
+  }
   const detach = rest[1] === "-d";
   const file = rest[detach ? 2 : 1];
   if (file === undefined) {

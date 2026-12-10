@@ -41,12 +41,16 @@ import {
 } from "@niwa-labs/client";
 import type { ActionDescription, Description, Token } from "@niwa-labs/core";
 import type { NiwaApi } from "@niwa-labs/client";
-import { AGENT_USAGE, runAgentCommand } from "./agent.ts";
-import { LOG_USAGE, LogUsage, log } from "./log.ts";
-import { SKILL_USAGE } from "./skill/command.ts";
+import { runAgentCommand } from "./agent.ts";
 import {
-  fieldsOf,
-  recordLine,
+  builtinHelp,
+  renderActionHelp,
+  renderHelpTopic,
+  renderOverview,
+  wantsHelp,
+} from "./help.ts";
+import { LogUsage, log } from "./log.ts";
+import {
   renderCauses,
   renderDescription,
   renderRecords,
@@ -58,6 +62,16 @@ import {
 
 export { AGENT_USAGE, callerSession, runAgentCommand } from "./agent.ts";
 export type { AgentCommandContext, AgentCommandResult, CallerSession } from "./agent.ts";
+export {
+  INLINE_ACTIONS_LIMIT,
+  builtinHelp,
+  publicCliActions,
+  renderActionHelp,
+  renderAllActions,
+  renderHelpTopic,
+  renderOverview,
+  wantsHelp,
+} from "./help.ts";
 export { INSERT_REPORT, INSERT_USAGE, runInsert } from "./insert.ts";
 export { log } from "./log.ts";
 export { logLine } from "./render.ts";
@@ -316,6 +330,20 @@ export class CliError extends Error {
  */
 export async function run(args: CliArgs, out: (text: string) => void): Promise<CliResult> {
   const format: Format = args.json ? "json" : "text";
+  if (args.command === "--help" || args.command === "-h") {
+    return helpAt(args.home, [], args.token);
+  }
+  if (args.command === "help") {
+    return helpAt(args.home, args.args, args.token);
+  }
+  if (wantsHelp(args.args)) {
+    if (args.command === "log" || args.command === "agent" || args.command === "stop") {
+      return { output: builtinHelp(args.command) ?? "", code: 0 };
+    }
+    if (args.command === "status") {
+      return helpAt(args.home, ["status"], args.token);
+    }
+  }
   let api: NiwaApi;
   try {
     api = await connect({ home: args.home, id: CLI_CLIENT_ID, ...(args.token === undefined ? {} : { token: args.token }) });
@@ -347,6 +375,12 @@ export async function run(args: CliArgs, out: (text: string) => void): Promise<C
         `there is no action "${args.command}" and no such command. ` +
           `Run "niwa help" to see what there is.`,
       );
+    }
+    if (wantsHelp(args.args, action)) {
+      return {
+        output: renderActionHelp(action, COMMAND_ALIASES[args.command] === undefined ? undefined : args.command),
+        code: 0,
+      };
     }
     const result = await runAction(cachedApi, action, args, format);
     if (action.name !== STOP_ACTION) return result;
@@ -505,7 +539,9 @@ async function runBuiltin(
 ): Promise<CliResult> {
   switch (args.command) {
     case "help": {
-      return { output: await usage(api), code: 0 };
+      const description = await api.describe();
+      const shown = renderHelpTopic(description, args.args, COMMAND_ALIASES);
+      return { output: shown.output, code: shown.ok ? 0 : 1 };
     }
     case "log": {
       try {
@@ -529,51 +565,15 @@ async function runBuiltin(
 /**
  * What the CLI says when it is asked what it can do.
  *
- * The commands are the actions the host declares, so the list is read from the host: the CLI
- * keeps no list of its own. Without a host there is no list to show, and the usage says so.
+ * The commands are derived from the host's live description (excluding internal and generated
+ * action families). Without a host, the built-in commands are still shown with an offline note.
  */
 export async function usage(api?: NiwaApi): Promise<string> {
   const description = api === undefined ? undefined : await api.describe();
-  const commands =
-    description === undefined
-      ? [
-          `  ${LOG_USAGE}`,
-          `  ${SKILL_USAGE}`,
-          "  niwa help                       what niwa is: its actions and its record types",
-        ]
-      : [
-          ...description.actions.map((action) => `  ${commandLine(action)}`),
-          "  niwa status                      whether the host is up, and what its plugins hold",
-          "  niwa stop                        stop the host gracefully",
-          "  niwa web [--port N]              the web cockpit of the host: prints its address and login link",
-          "  niwa mcp                         the MCP server of the host, over stdio",
-          "  niwa serve [-d] <composition.ts> run a host from a file that exports plugins; -d in the background",
-          `  ${AGENT_USAGE}`,
-          "      attach the native session this runs in to an agent (the default one without a name) and print its briefing",
-          `  ${LOG_USAGE}`,
-          `  ${SKILL_USAGE}`,
-          "  niwa help                       what niwa is: its actions and its record types",
-        ];
-  return [
-    "usage: niwa [--home <dir>] <command> [--field value ...]",
-    "",
-    description === undefined
-      ? "No host answers at this home, so its actions are not listed. The commands niwa has of its own:"
-      : "The commands are the actions the host declares:",
-    "",
-    ...commands,
-    "",
-    "The home of the host: --home, else NIWA_HOME, else ~/.niwa.",
-    "--json, before the command, asks for the machine form.",
-    "--field value gives one field of the action; after the command, --json '{...}' (or --json - for stdin)",
-    "gives the whole input as JSON.",
-    "An action that takes a box (proc.run, session.start) takes --allow <item> to add to the host's default and",
-    "--only <item> to replace it, once per item: a profile (bun), project, toolchains, read:<path>, write:<path>, net:<host>.",
-    "workflow.start runs a script now; workflow.install subscribes one: niwa then starts a run for every matching record.",
-  ].join("\n");
+  return renderOverview(description);
 }
 
-/** The usage for a run with no command: the host's own list when a host answers, else the part niwa knows. */
+/** The usage for a run with no command: the host's own overview when a host answers, else offline commands. */
 export async function usageAt(home: string, token?: Token): Promise<string> {
   try {
     const api = await connect({ home, id: CLI_CLIENT_ID, ...(token === undefined ? {} : { token }) });
@@ -588,13 +588,37 @@ export async function usageAt(home: string, token?: Token): Promise<string> {
 }
 
 /**
- * One command, as a person reads it: the action, and the fields it takes.
- *
- * The fields come from the action's own schema, so the line is true whatever the action is.
+ * Resolve `niwa help [args...]` (and `--help` / `-h`), falling back to offline help when the host
+ * is down and the request is either top-level help or a built-in CLI command.
  */
-function commandLine(action: ActionDescription): string {
-  const fields = fieldsOf(action.input);
-  const shown = fields.length === 0 ? "" : ` --${fields.join(" --")}`;
-  return `${action.name}${shown}`;
+export async function helpAt(home: string, args: readonly string[] = [], token?: Token): Promise<CliResult> {
+  if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
+    return { output: builtinHelp("help") ?? renderOverview(), code: 0 };
+  }
+  const singleTopic = args.length === 1 ? args[0]! : undefined;
+  const offlineBuiltin =
+    singleTopic !== undefined && singleTopic.toLowerCase() !== "status" ? builtinHelp(singleTopic) : undefined;
+  if (offlineBuiltin !== undefined && singleTopic !== undefined && !singleTopic.includes(".")) {
+    return { output: offlineBuiltin, code: 0 };
+  }
+
+  let api: NiwaApi | undefined;
+  try {
+    api = await connect({ home, id: CLI_CLIENT_ID, ...(token === undefined ? {} : { token }) });
+  } catch (error) {
+    if (!isHostDown(error)) throw error;
+    if (args.length === 0) return { output: renderOverview(), code: 0 };
+    const fallback = singleTopic === undefined ? undefined : builtinHelp(singleTopic);
+    if (fallback !== undefined) return { output: fallback, code: 0 };
+    return { output: `no host is serving ${home} (start it with "niwa serve <composition>")`, code: HOST_DOWN };
+  }
+
+  try {
+    const description = await api.describe();
+    const shown = renderHelpTopic(description, args, COMMAND_ALIASES);
+    return { output: shown.output, code: shown.ok ? 0 : 1 };
+  } finally {
+    await api.close().catch(() => undefined);
+  }
 }
 

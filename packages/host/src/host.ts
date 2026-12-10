@@ -23,6 +23,9 @@ import {
   DEFAULT_PAGE_LIMIT,
   encodeCursor,
   hashCursorFilter,
+  isFlowAction,
+  isHarnessStartAction,
+  isInternalAction,
   packPageWithinBytes,
   realClock,
   SUMMARY_DEFAULT_MAX_BYTES,
@@ -2352,24 +2355,23 @@ class Niwa implements Host {
     // Hide internal actions unless `includeInternal: true` or explicitly requested by name.
     const visibleInternal = permitted.filter(
       ({ action: entry }) =>
-        entry.internal !== true || input.includeInternal === true || explicitNames?.has(entry.name) === true,
+        !isInternalAction(entry) || input.includeInternal === true || explicitNames?.has(entry.name) === true,
     );
 
     // Hide generated families (`flow.*`, `session.start.*`) by default while reporting their counts.
     const showGenerated =
       input.includeGenerated === true ||
       explicitNames !== undefined ||
-      input.prefix?.startsWith("flow.") === true ||
-      input.prefix?.startsWith("session.start.") === true;
+      (input.prefix !== undefined && (isFlowAction(input.prefix) || isHarnessStartAction(input.prefix)));
 
     const generatedCounts = { "flow.": 0, "session.start.": 0 };
     const afterGenerated = visibleInternal.filter(({ action: entry }) => {
       if (showGenerated) return true;
-      if (entry.name.startsWith("flow.")) {
+      if (isFlowAction(entry.name)) {
         generatedCounts["flow."] += 1;
         return false;
       }
-      if (entry.name.startsWith("session.start.")) {
+      if (isHarnessStartAction(entry.name)) {
         generatedCounts["session.start."] += 1;
         return false;
       }
@@ -2609,7 +2611,7 @@ class Niwa implements Host {
     const rights = caller === undefined || this.doors === undefined ? "unlimited" : this.access.rightsOf(caller);
     const activePlugins = new Set<PluginName>();
     for (const entry of actions) {
-      if (entry.internal === true || entry.plugin === undefined) continue;
+      if (isInternalAction(entry) || entry.plugin === undefined) continue;
       if (canCallAction(rights, entry)) activePlugins.add(entry.plugin);
     }
     const out: PluginDescription[] = [];
