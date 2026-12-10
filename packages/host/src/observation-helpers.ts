@@ -10,6 +10,7 @@ import {
   DEFAULT_PAGE_LIMIT,
   encodeCursor,
   hashCursorFilter,
+  isOwnerGrant,
   matches,
   matchesQuery,
   packPageWithinBytes,
@@ -80,7 +81,7 @@ export function canCallAction(
   rights: Grant | "unlimited",
   action: Pick<ActionDescription, "name" | "effect">,
 ): boolean {
-  if (rights === "unlimited") return true;
+  if (rights === "unlimited" || isOwnerGrant(rights)) return true;
   return rights.rules.some(
     (entry) =>
       entry.verb === "call" &&

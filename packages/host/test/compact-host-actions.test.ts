@@ -702,3 +702,46 @@ test("plugin.releases returns compact summaries by default, full details via id/
     await home.cleanup();
   }
 });
+
+test("socket-connected owner sees irreversible actions and their plugins in niwa.describe", async () => {
+  const home = await tempHome();
+  const host = createNiwa({ home: home.path });
+  host.use(
+    plugin(
+      "danger",
+      (api) => {
+        api.action(
+          action("danger.merge", {
+            description: "Merge a pull request.",
+            effect: "irreversible",
+            recovery: "do-not-repeat",
+            input: z.object({}),
+            output: z.object({ ok: z.boolean() }),
+            run: () => ({ ok: true }),
+          }),
+        );
+      },
+      { summary: "Irreversible merge operations" },
+    ),
+  );
+  await host.serve();
+  const owner = await connectAsOwner(home.path);
+  try {
+    const overview = (await owner.call(DESCRIBE_ACTION, {})) as {
+      plugins?: Array<{ name: string; summary?: string }>;
+    };
+    expect(overview.plugins?.some((p) => p.name === "danger")).toBe(true);
+
+    const actionsRes = (await owner.call(DESCRIBE_ACTION, {
+      section: "actions",
+      prefix: "danger.",
+    })) as { actions: Array<{ name: string; effect: string }> };
+    expect(actionsRes.actions).toEqual([
+      expect.objectContaining({ name: "danger.merge", effect: "irreversible" }),
+    ]);
+  } finally {
+    await owner.close();
+    await host.close();
+    await home.cleanup();
+  }
+});
