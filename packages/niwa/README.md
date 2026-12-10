@@ -78,8 +78,9 @@ composition, see the
 
 - `bin/niwa.ts` is the command. Actions of the host are commands (`niwa <action> --field value`);
   `niwa serve` runs a host from a composition file, `niwa mcp` serves MCP over stdio, `niwa web`
-  serves the web surface, `niwa skill` installs the skill, and `niwa insert report` is what the
-  inserts inside a harness run to report an event.
+  serves the web surface, `niwa skill` lists and installs modular agent skills (`niwa skill install --harness all`
+  matches enabled host plugins, or install directly via `npx skills add niwa-labs/niwa`), and
+  `niwa insert report` is what the inserts inside a harness run to report an event.
 - `src/index.ts` re-exports the foundation, the base plugins and the harness kinds, so a program
   that runs a host imports from one place. Use `agy()` to register Antigravity CLI
   (`@niwa-labs/harness-agy`) over its Agent Client Protocol.

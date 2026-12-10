@@ -49,7 +49,7 @@ function command(args: string[], options: { cwd: string; stdin?: Uint8Array; cle
 function copySources(release: string): void {
   // Preserve workspace layout and runtime assets, including new files in the working checkout.
   const files = command(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard",
-    "--", "package.json", "bun.lock", "bunfig.toml", "packages"], { cwd: root });
+    "--", "package.json", "bun.lock", "bunfig.toml", "packages", "skills"], { cwd: root });
   for (const file of new Set(files.split("\0").filter(Boolean))) {
     const source = join(root, file);
     const state = lstatSync(source, { throwIfNoEntry: false });

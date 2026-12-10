@@ -61,9 +61,9 @@ export type { AgentCommandContext, AgentCommandResult, CallerSession } from "./a
 export { INSERT_REPORT, INSERT_USAGE, runInsert } from "./insert.ts";
 export { log } from "./log.ts";
 export { logLine } from "./render.ts";
-export { installedText, skillText } from "./skill/install.ts";
+export { SKILL_NAME, installedText, listShippedSkills, skillFile, skillText } from "./skill/install.ts";
 export { SKILL_USAGE, runSkill } from "./skill/command.ts";
-export type { SkillContext, SkillKind, SkillRoots } from "./skill/command.ts";
+export type { RunSkillOptions, SkillContext, SkillKind, SkillRoots } from "./skill/command.ts";
 
 /** What one run of the CLI did. */
 export interface CliResult {

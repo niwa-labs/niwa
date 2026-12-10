@@ -1,0 +1,98 @@
+---
+name: niwa
+description: >-
+  Operate Niwa, the owner's local agent host, over MCP or CLI to launch, resume, steer, read, and
+  search coding-agent sessions across harnesses (Claude Code, Codex, Antigravity agy, pi, mcode,
+  ncode, opencode, zcode), ask the owner typed questions, manage tracked tasks, and send addressed
+  messages. Activate whenever Niwa MCP tools (tool_search, tool_call, session_start, task_create,
+  request_ask, submit_answer, task_finish) are present and needed, when the user mentions niwa,
+  Cockpit, or a Niwa ID (s-, task-, req-, msg-, run-, wf-, sub-), or when your prompt states Niwa
+  started you. Do not activate for work your own tools or native subagents can finish in this turn.
+license: MIT
+metadata:
+  version: "0.5.0"
+  category: developer-tools
+---
+
+# niwa
+
+`niwa` is the owner's local agent host: one background process owning an append-only journal and exposing typed `<group>.<action>` actions. `niwa skill` prints this base guide (`niwa skill list` shows companion domain skills; `niwa skill install --harness all` installs enabled skills). Where a skill and the live host disagree, the host's schema wins.
+
+## Reach it
+
+- **MCP (direct mode).** When your session has `<= 20` explicit `visible` public actions (or `catalog: "direct"`), actions appear directly as tools with `.` and `-` written as `_` (`session.turn-wait` -> `session_turn_wait`).
+- **MCP (progressive discovery).** Otherwise you see `tool_search` and `tool_call`, plus `submit_answer` when your session owes an open structured answer and `task_finish` when you hold an assigned open task (both carry live schemas for what you owe):
+  - `tool_search` (`{ query?, plugin?, limit?, offset? }`, default `limit: 10`, max `30`) ranks visible actions by keyword or `plugin` domain and returns `{ tools, total, nextOffset?, skills? }`. Load any unread companion skill listed in `skills`.
+  - `tool_call` (`{ name, arguments? }`) invokes any visible action by `"group.action"` or `"group_action"`.
+- **CLI.** `niwa <group>.<action> --field value ...` (e.g. `niwa task.get --id task-3f9a21`). Object/array fields take JSON (`--visible '{"actions":["task.*"]}'`). Flags match exact schema field names (`--input` for `input`; `box` also accepts `--allow <item>` and `--only <item>`). After the action, `--json '{...}'` passes full input (`--json -` reads stdin). Put `--json` *before* the command for machine JSON output: `niwa --json harness.list`.
+- **Mandate.** You see only the actions your starter made visible. Never route around that boundary through another surface.
+- **Compact responses.** Reads and lists return compact summaries with bounded pages (`limit: 10` or `20`). Follow `nextCursor` via `cursor` with identical filters, pass `detail: "full"` when omitted fields matter, and read truncated fields in UTF-8 slices with `offsetBytes` / `maxBytes` (or `beforeBytes` for backward log tails).
+
+## First moves
+
+Once per session, before your first real call:
+
+1. `niwa status` (`niwa.host.status`; `--detail full` for plugin counts) — verify the host is up and check active plugins.
+2. Read exact schemas instead of guessing field names: use `tool_search` on MCP, or `niwa --json niwa.describe --names '["session.start"]'` on CLI (1–5 `names` include input/output schemas automatically; with `--prefix session.`, add `--schemas input`).
+3. `harness.list` (default `limit: 10`), then `harness.get --name <id>` (and `harness.models --harness <id>` before overriding `model`) — inspect configured harness installations (`agy`, `claude-code`, `codex`, `pi`, `mcode`, `ncode`, `opencode`, `zcode`, etc.), capabilities, sandbox support, and option blocks.
+
+## Use niwa, or do it yourself
+
+Use `niwa` when the work:
+- needs another harness or model (independent review, second opinion, parallel execution);
+- needs an asynchronous or durable owner decision (`request.ask`);
+- must remain visible to the owner or outlive your session (`task.*`);
+- must survive host restarts or run on triggers (`workflow.*` — see `niwa-workflows`);
+- needs transcripts from other local sessions (`session.list`, `session.read`, `session.search`).
+
+Do it yourself when your own tools or native subagents can finish the job in this session. Keep your private scratch checklist out of `task.create`.
+
+## Sessions
+
+1. **Launch.** Pick an installation `name` from `harness.list` and call `session.start` with `harness` and a self-contained `prompt` (goal, files, constraints, expected output — the child sees none of your context; `""` starts idle). Optional: `cwd`, `model`, `effort`, `mode` (`"ask" | "auto" | "full"`), `context` (`"isolated"` default, `"project"`, `"owner"`), `visible: { actions: [...] }`, `tools` (`"all" | "niwa-only" | { allow }`), `schema`, and `operation` (retry key).
+2. **Sandbox (`box`).** Sessions run in the host's default box (`project` + `toolchains` + harness profile; inspect via `session.box-profiles`). Pass `box: { allow: ["bun", { write: "../out" }] }` to add within your `box.*` grants, `box: { only: [{ read: "." }] }` to restrict, `"harness"`, or `false` (needs `box.plain`). Sandbox setup refuses overlapping paths where an allowed directory contains a path another profile closes; pick non-overlapping paths.
+3. **Wait on turns.** `session.start` returns `{ session: "s-...", ref, receipt, handle? }` without blocking. Wait on `handle` (`{ session, operation, turn? }`) via `session.turn-wait` (default `timeoutMs: 30000` outside workflows; `"timed-out"` leaves the turn running so the same `handle` can wait again). Wait on up to 100 handles with `session.turn-wait-many` (`{ handles, until: "first" | "all", timeoutMs }`), returning `{ done, pending, timedOut? }` by input index without disturbing any turn.
+4. **Continue & end.** Reuse `s-...` to preserve context: `session.send` (`message`, plus `track: true` or `schema` for a `handle`; `into: "turn"` steers an active turn), `session.turn` (sends `prompt` and waits by default), `session.ask` (returns `{ value }` validated against `schema`), or `session.resume` (cold-launches if exited, optional `prompt`). Stop active work with `session.interrupt`; close with `session.end` (`{ session, reason }`).
+5. **Answer child permissions.** Permission prompts and questions from sessions you started route to you. List pending items with `request.open` and settle them via `request.answer` (`{ id, answer }`); unanswered requests leave the child waiting.
+6. **List, read & search (including unmanaged sessions across `agy`, `claude-code`, `codex`, `pi`, `mcode`, etc.).**
+   - `session.list` (default `limit: 20`, newest activity first; filter by `harness`, `cwd`, `state`, `managedOnly`, `run`, `since`; paginate with `cursor`). Use `session.get` for one managed `s-...` (`detail: "full"` includes healthy MCP servers and belongings) and `session.running` (`all: true` includes unmanaged).
+   - `session.read`: defaults to `mode: "digest"` (`budget: 4000` tokens, max `40000`; or `mode: "brief"`). Pass `mode: "full"` for raw records (default `limit: 20`, max `250`; `locators: "edges"` default, `"all"`, or `"none"`), `from` to read forward, `window: { limit, before? }` to slice backward, or follow a truncated entry's `readFull` hint (`atLocator`, `groupIndex`, `field`, `offsetBytes`, `maxBytes`).
+   - `session.search`: case-insensitive keyword search (`{ session, query, kind?, limit?, cursor? }`, default `limit: 10`, max `200`) returning snippets and `locator`s.
+
+## Requests (ask the owner)
+
+Call `request.ask` with `to: { kind: "owner" }`, `question` (stable slug, e.g. `"deploy.confirm"`), `input` (`kind`: `"choice" | "multi" | "confirm" | "text" | "form"`, `title`, optional `detail`, `area`, `options`), and optional `deadline` (epoch ms) or `answerPolicy: "owner-only"`.
+
+- Put self-contained context and your recommended option in `title`/`detail`; prefer `choice` over free `text`; group related fields into one `form`. Check repo, session history, and memory before asking.
+- Over CLI/MCP, `request.ask` returns `{ id: "req-...", status: "open" }` immediately. Inspect later with `request.get` (`{ id }`) or `request.list` (defaults to `"open"`, `limit: 20`; pass `status` or `allStatuses: true` for history); cancel via `request.cancel`. To block durably across restarts, ask inside a workflow (`niwa-workflows`).
+- Cancelled, expired, or unanswered is neither yes nor no: take the safe path or stop and report.
+
+## Tasks
+
+- **Assigning:** `task.create` (`{ kind, description, text, askedBy, responsible, reportTo, result? }`) issues `task-...`. Track with `task.get` / `task.list` (defaults to `"open"`, `limit: 20`; `allStatuses: true` for history) and read or await completion with `task.result` (`{ task }`, chunk large payloads via `field: "result"`, `offsetBytes`, `maxBytes`).
+- **Assigned to you (`task-...` in prompt):** Read full instructions via `task.get` (or list owed schemas via `task.assigned`), post milestone progress with `task.report` (`{ task, text, data? }`), and close with **exactly one** of `task.finish` (`{ task, result }` matching schema, or MCP `task_finish`) or `task.fail` (`{ task, reason }`). Never leave an assigned task silent.
+
+## Messages
+
+`message.send` (`{ to, body, task?, replyTo?, includeBody? }`) delivers one-way updates, results, or notices that need no reply (if you need an answer, use `request.ask`). Inspect history with `message.list` (default `limit: 20`; filter by `task`, `to`, `from`, `kind`, `afterSeq`) and `message.get` (`{ id }`, optional `detail: "full"` or chunked `field: "text" | "data"` with `offsetBytes`/`maxBytes`).
+
+## IDs
+
+Niwa formats IDs as `<prefix>-<hex>`: `s-` session, `task-` task, `req-` request, `msg-` message, `run-` workflow run, `wf-` workflow, `sub-` workflow subscription (plus plugin IDs such as `note-`, `com-`, `dec-`, `occ-`, `att-`, `cor-`, `rule-`, `case-`, `edit-`). Never invent an ID. `get` actions accept unambiguous fragments, but always quote full IDs when reporting. Unmanaged sessions use `"<harness> <native>"` or `{ harness, native }`.
+
+## When it does not work
+
+- **Host down** (`niwa status` exits `3` or MCP fails to connect): tell the owner. Do not launch `niwa serve` yourself; continue with local work you can finish directly.
+- **Action missing from tools:** outside your `visible` grant. Ask your starter for the action by name; do not work around it.
+- **Grant refusal (`denied`):** names the missing masks. Do not retry or vary parameters; narrow `visible`/`uses`/`box` to what you hold or request the grant.
+- **Cut-off call / `unknown` outcome:** check `get` or `list` (or retry with the same `operation` key on `repeat-with-key` actions) before repeating `do-not-repeat` calls.
+- **`input-invalid`:** inspect the live schema via `tool_search` or `niwa.describe --names` and fix the reported fields.
+- **Harness capability refusal** (unsupported `model`, `effort`, `mode`, `structuredOutput`, or `resume`): pick another installation from `harness.list` / `harness.get`.
+
+## Domain skills
+
+Load the matching companion skill when working in these domains:
+- **`niwa-workflows`** — durable TypeScript workflow scripts (`workflow.*`, `ask()`, `session()`, `turns`, `phase()`, event subscriptions).
+- **`niwa-rin`** — attaching to and operating the owner's personal agent Rin (`niwa agent attach rin`, `rin.*`).
+- **`niwa-memory`** — persistent agent notes, curated pages, consent-aware context, commitments, and delegation (`memory.*`, `commitment.*`, `delegate.*`).
+- **`niwa-forge`** — GitLab & GitHub repository watching, pull requests/MRs, CI pipelines, jobs, logs, and review comments (`forge.*`).

@@ -15,7 +15,8 @@
 import { homedir } from "node:os";
 
 import { homeOf, run, runInsert, runSkill, usageAt } from "@niwa-labs/cli";
-import { tokenOf } from "@niwa-labs/client";
+import type { RunSkillOptions } from "@niwa-labs/cli";
+import { connect, tokenOf } from "@niwa-labs/client";
 
 import { MCP_USAGE, catalogModeOf, runMcp } from "../src/mcp.ts";
 import { serveComposition, serveDetached } from "../src/serve.ts";
@@ -55,6 +56,31 @@ function splitFlags(args: string[]): { flags: string[]; rest: string[] } {
   return { flags, rest: [] };
 }
 
+function hasExplicitSkillFlag(args: readonly string[]): boolean {
+  return args.some((arg) => arg === "--skill" || arg.startsWith("--skill="));
+}
+
+async function resolveEnabledSkills(niwaHome: string): Promise<RunSkillOptions> {
+  const token = tokenOf(niwaHome);
+  let api: Awaited<ReturnType<typeof connect>> | undefined;
+  try {
+    api = await connect({ home: niwaHome, id: "cli-skill", ...(token === undefined ? {} : { token }) });
+    const description = await api.describe();
+    const enabledSkills = [
+      ...new Set(
+        (description.plugins ?? [])
+          .map((plugin) => plugin.skill)
+          .filter((skill): skill is string => typeof skill === "string" && skill.length > 0),
+      ),
+    ];
+    return { hostReachable: true, enabledSkills };
+  } catch {
+    return { hostReachable: false };
+  } finally {
+    await api?.close().catch(() => undefined);
+  }
+}
+
 const { flags, rest } = splitFlags(argv);
 const command = rest[0];
 
@@ -64,13 +90,19 @@ if (command === undefined) {
   process.exit(2);
 }
 
-// `niwa skill` prints and installs the skill niwa ships: a file of niwa's own, so it needs no host.
+// `niwa skill` prints, lists, and installs the skills niwa ships. Printing and explicit `--skill`
+// installs work offline; `list` and `install` without `--skill` probe the running host to detect
+// enabled plugin skills.
 //
 // `niwa serve` starts a host instead of talking to one: it has no host to connect to yet.
 // `niwa mcp` and `niwa web` are the other two programs of a home: the MCP server over stdio, and
 // the cockpit. Like serve they run until they are stopped.
 if (command === "skill") {
-  const result = runSkill(rest.slice(1), { home: homedir(), cwd: process.cwd() }, KINDS_WITH_SKILLS);
+  const skillArgs = rest.slice(1);
+  const sub = skillArgs[0];
+  const needsHostProbe = sub === "list" || (sub === "install" && !hasExplicitSkillFlag(skillArgs.slice(1)));
+  const runtime = needsHostProbe ? await resolveEnabledSkills(homeOf(flags, process.env)) : undefined;
+  const result = runSkill(skillArgs, { home: homedir(), cwd: process.cwd() }, KINDS_WITH_SKILLS, runtime);
   (result.code === 0 ? console.log : console.error)(result.output);
   process.exit(result.code);
 } else if (command === "insert") {

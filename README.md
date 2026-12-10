@@ -65,6 +65,14 @@ followed by the word mcp. For a custom home, add the home option and the
 absolute data directory before mcp. Keep the host running while the client uses
 its actions.
 
+### Install agent skills
+
+Install the modular Niwa skills directly from the repository with
+`npx skills add niwa-labs/niwa`, or install only the skills matching the plugins
+enabled on your running host with `niwa skill install --harness all` (pass
+`--skill all` to install every shipped skill offline, or run `niwa skill list`
+to inspect available and enabled skills).
+
 ### Run a workflow
 
 A workflow script exports one definition with a name, a description, an input
