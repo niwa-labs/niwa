@@ -274,7 +274,13 @@ afterEach(async () => {
 const controls: Array<ReturnType<typeof codexControl>> = [];
 
 function control(extra: Partial<CodexControlOptions> = {}) {
-  const made = codexControl({ harness: "codex-fake", binary: join(dir, "codex"), turnTimeoutMs: 10_000, ...extra });
+  const made = codexControl({
+    harness: "codex-fake",
+    binary: join(dir, "codex"),
+    home: join(dir, "codex-home"),
+    turnTimeoutMs: 10_000,
+    ...extra,
+  });
   controls.push(made);
   return made;
 }
@@ -925,11 +931,14 @@ test("a session is given its server and its switched-off tools in the config of 
         args: ["/tmp/home", "--stdio"],
         env: { NIWA_VISIBLE: "task.create" },
         enabled_tools: ["task_create"],
+        enabled: true,
       },
-      "fixture.empty": { command: "fixture", args: [], enabled_tools: [] },
-      "fixture-unfiltered": { command: "fixture", args: [] },
+      "fixture.empty": { command: "fixture", args: [], enabled_tools: [], enabled: true },
+      "fixture-unfiltered": { command: "fixture", args: [], enabled: true },
     },
     "features.shell_tool": false,
+    "features.apps": false,
+    "features.plugins": false,
     web_search: "disabled",
   });
 
@@ -951,7 +960,9 @@ test("a resumed session is given its server and its switched-off tools too", asy
   });
 
   expect(await threadConfig("thread/resume")).toEqual({
-    mcp_servers: { niwa: { command: "niwa", args: [], enabled_tools: ["session_open_questions"] } },
+    mcp_servers: { niwa: { command: "niwa", args: [], enabled_tools: ["session_open_questions"], enabled: true } },
+    "features.apps": false,
+    "features.plugins": false,
     web_search: "disabled",
   });
 
@@ -972,7 +983,11 @@ test("a working mode is the approval policy and the sandbox of the thread: ask r
     const asked = (await requests()).filter((frame) => frame.method === "thread/start").at(-1);
     expect(asked?.params).toMatchObject(params);
     // Only auto opens the network, in the config that Codex's sandbox reads.
-    expect(asked?.params.config).toEqual(mode === "auto" ? { "sandbox_workspace_write.network_access": true } : undefined);
+    expect(asked?.params.config).toEqual(
+      mode === "auto"
+        ? { "features.apps": false, "features.plugins": false, "sandbox_workspace_write.network_access": true }
+        : { "features.apps": false, "features.plugins": false },
+    );
   }
   // None chosen: the default of every harness is auto.
   const unchosen = await codex.start({ prompt: promptFromText("") });
@@ -1032,7 +1047,7 @@ test("exact tool requests fail before starting or resuming an app-server", async
 
 test("a thread with nothing to set is given no config at all", async () => {
   process.env.FAKE_MODE = "hold";
-  const codex = control({ mode: "full" });
+  const codex = control({ mode: "full", context: "owner" });
   await codex.start({ prompt: promptFromText("") });
 
   const asked = (await requests()).filter((frame) => frame.method === "thread/start");
@@ -1413,7 +1428,7 @@ describe("a posture that turns the inner sandbox off", () => {
       const thread = await lastOf("thread/start");
       expect(thread?.params).toMatchObject({ approvalPolicy: policy, sandbox: "danger-full-access" });
       // No network config of the workspace-write sandbox: there is none.
-      expect(thread?.params.config).toBeUndefined();
+      expect(thread?.params.config).toEqual({ "features.apps": false, "features.plugins": false });
       expect((await lastOf("turn/start"))?.params.sandboxPolicy).toEqual({ type: "externalSandbox", networkAccess: "enabled" });
     }
     await codex.dispose();
@@ -1436,7 +1451,7 @@ describe("a posture that turns the inner sandbox off", () => {
     await codex.stop(id);
     await codex.resume(id, { prompt: promptFromText("again"), env: { FAKE_DIR: dir }, box, posture: BOXED_POSTURE("edits-auto"), mode: "auto" });
     expect((await lastOf("thread/resume"))?.params).toMatchObject({ approvalPolicy: "on-request", sandbox: "danger-full-access" });
-    expect((await lastOf("thread/resume"))?.params.config).toBeUndefined();
+    expect((await lastOf("thread/resume"))?.params.config).toEqual({ "features.apps": false, "features.plugins": false });
     expect((await lastOf("turn/start"))?.params.sandboxPolicy).toMatchObject({ type: "externalSandbox" });
     await codex.dispose();
   });

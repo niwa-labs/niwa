@@ -10,7 +10,9 @@
  * complete is an error, never a success.
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 
 import { z } from "zod";
 
@@ -20,6 +22,7 @@ import type {
   AskAnswer,
   AskOptions,
   AttachmentCapabilities,
+  ContextMode,
   DeliveryReceipt,
   HarnessModel,
   LifeEvent,
@@ -47,6 +50,8 @@ import type {
   Dispatch,
 } from "@niwa-labs/harness";
 import {
+  ContextModeSchema,
+  DEFAULT_CONTEXT_MODE,
   InputNotSent,
   InputPossiblySent,
   LifeEventHub,
@@ -171,6 +176,12 @@ export interface CodexControlOptions {
   readonly effort?: string;
   /** The working mode of sessions, when the caller does not choose one per start. Default: `auto`. */
   readonly mode?: SessionMode;
+  /**
+   * How much ambient configuration a session inherits when a call does not say. Outside `owner`,
+   * ambient MCP servers, Codex plugins, and ChatGPT apps are switched off so only servers niwa
+   * passes run. Default: `isolated`.
+   */
+  readonly context?: ContextMode;
   /** How long one JSON-RPC call waits for its answer, in milliseconds. */
   readonly callTimeoutMs?: number;
   /** How long a turn waits for its end, in milliseconds. */
@@ -288,6 +299,8 @@ class LiveSession {
   effort: string | undefined;
   /** The config the thread was started with; a held thread cannot take another one. */
   config: Record<string, unknown> | undefined;
+  /** The context mode the thread was started with; a held thread cannot switch it. */
+  context: ContextMode | undefined;
   /** The host-authorized developer instructions installed on this thread; a held thread cannot change them. */
   systemAppend: string | undefined;
   /** What the box says to every turn of the thread, when the posture turned Codex's own sandbox off. */
@@ -418,6 +431,8 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
   const stopGraceMs = options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS;
   const defaultModel = options.model;
   const defaultEffort = options.effort;
+  const defaultContext: ContextMode =
+    options.context === undefined ? DEFAULT_CONTEXT_MODE : ContextModeSchema.parse(options.context);
   const harnessId = HarnessIdSchema.parse(options.harness);
 
   /** The sessions by thread id; `owned` also holds those still starting. */
@@ -431,6 +446,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
   const systemAppends = new SystemAppendStore();
   const rememberedEffort = new Map<string, string>();
   const rememberedCwd = new Map<string, string>();
+  const rememberedContext = new Map<string, ContextMode>();
   let cachedModels: readonly HarnessModel[] | undefined;
   let disposed = false;
 
@@ -1118,7 +1134,9 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
     const text = resumeOptions?.prompt === undefined ? "" : promptText(resumeOptions.prompt);
     const attachments = resumeOptions?.prompt?.attachments;
     codexTurnInput(harnessId, "resume", text, attachments);
-    const config = codexConfig(
+    const requestedContext =
+      resumeOptions?.context === undefined ? undefined : ContextModeSchema.parse(resumeOptions.context);
+    const callerConfig = codexCallerConfig(
       harnessId,
       "resume",
       resumeOptions?.servers,
@@ -1134,9 +1152,12 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
         if (resumeOptions?.tools !== undefined || resumeOptions?.box !== undefined) {
           throw new Unsupported(harnessId, "control", "resume", LIVE_PROCESS_REFUSAL);
         }
+        if (requestedContext !== undefined && requestedContext !== (held.context ?? defaultContext)) {
+          throw new Unsupported(harnessId, "control", "resume", "a running session cannot change its context mode");
+        }
         // The thread was given its config when it started, and it cannot take another one.
         // The same config is no change at all; a different one is refused, never dropped.
-        if (config !== undefined && !sameConfig(config, held.config)) {
+        if (callerConfig !== undefined && !sameConfig(callerConfig, held.config)) {
           throw new Unsupported(
             harnessId,
             "control",
@@ -1153,9 +1174,16 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
       const model = resumeOptions?.model ?? defaultModel;
       const effort = resumeOptions?.effort ?? rememberedEffort.get(id.native) ?? defaultEffort;
       const mode = modeOf(resumeOptions?.mode, options.mode, CODEX_LAUNCH);
+      const context = requestedContext ?? rememberedContext.get(id.native) ?? defaultContext;
       requireLaunch(harnessId, CODEX_LAUNCH, { model, effort, mode });
       const systemAppend = systemAppends.resolveColdResume(id.native, resumeOptions);
       const spawnCwd = resumeOptions?.cwd ?? rememberedCwd.get(id.native);
+      const threadConfig = codexThreadConfig(
+        callerConfig,
+        context,
+        codexHomeOf(options.home, resumeOptions ?? {}),
+        spawnCwd,
+      );
       const spawned = await spawnSession(spawnCwd, resumeOptions ?? {}, "resume");
       spawned.reverse = resumeOptions?.reverse;
       const outer = outerBoxOf(resumeOptions ?? {});
@@ -1164,7 +1192,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
         const resumed = await call(spawned, "thread/resume", {
           ...threadParams(
             model,
-            config,
+            threadConfig,
             mode,
             outer,
             resumeOptions?.posture,
@@ -1188,9 +1216,11 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
       }
 
       spawned.nativeId = id.native;
-      spawned.config = config;
+      spawned.config = callerConfig;
+      spawned.context = context;
       spawned.systemAppend = systemAppend;
       systemAppends.remember(id.native, systemAppend);
+      rememberedContext.set(id.native, context);
       if (resumeOptions?.cwd !== undefined) rememberedCwd.set(id.native, resumeOptions.cwd);
       const effectiveEffort = effort === "" ? undefined : effort;
       spawned.effort = effectiveEffort;
@@ -1213,16 +1243,24 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
       const model = startOptions.model ?? defaultModel;
       const effort = startOptions.effort ?? defaultEffort;
       const mode = modeOf(startOptions.mode, options.mode, CODEX_LAUNCH);
+      const context = startOptions.context === undefined ? defaultContext : ContextModeSchema.parse(startOptions.context);
       const systemAppend = normalizeSystemAppend(startOptions.systemAppend);
       const text = promptText(startOptions.prompt);
       const attachments = startOptions.prompt.attachments;
       requireLaunch(harnessId, CODEX_LAUNCH, { model, effort, mode });
       codexTurnInput(harnessId, "start", text, attachments);
-      const config = codexConfig(
+      const callerConfig = codexCallerConfig(
         harnessId,
         "start",
         startOptions.servers,
         startOptions.visible,
+      );
+      const threadCwd = startOptions.cwd ?? process.cwd();
+      const threadConfig = codexThreadConfig(
+        callerConfig,
+        context,
+        codexHomeOf(options.home, startOptions),
+        threadCwd,
       );
       const session = await spawnSession(startOptions.cwd, startOptions);
       session.reverse = startOptions.reverse;
@@ -1230,8 +1268,8 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
       session.outerBox = outer;
       try {
         const started = await call(session, "thread/start", {
-          ...threadParams(model, config, mode, outer, startOptions.posture, systemAppend),
-          cwd: startOptions.cwd ?? process.cwd(),
+          ...threadParams(model, threadConfig, mode, outer, startOptions.posture, systemAppend),
+          cwd: threadCwd,
         });
         if (!started.ok) throw unavailable("start", started.error ?? "the CLI did not start a thread");
         const threadId = idOf(asRecord(started.result).thread);
@@ -1240,7 +1278,8 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
         if (disposed || session.ended) throw unavailable("start", session.failure ?? "the session did not outlive its start");
         reportModel(session, started.result);
         session.nativeId = threadId;
-        session.config = config;
+        session.config = callerConfig;
+        session.context = context;
         session.systemAppend = systemAppend;
         session.effort = effort === "" ? undefined : effort;
         sessions.set(threadId, session);
@@ -1261,6 +1300,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
         throw error;
       }
       systemAppends.remember(session.nativeId, systemAppend);
+      rememberedContext.set(session.nativeId, context);
       if (session.effort !== undefined) rememberedEffort.set(session.nativeId, session.effort);
       else rememberedEffort.delete(session.nativeId);
       if (startOptions.cwd !== undefined) rememberedCwd.set(session.nativeId, startOptions.cwd);
@@ -1278,6 +1318,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
         // nobody holds the id of could not be stopped later.
         sessions.delete(session.nativeId);
         systemAppends.delete(session.nativeId);
+        rememberedContext.delete(session.nativeId);
         rememberedEffort.delete(session.nativeId);
         rememberedCwd.delete(session.nativeId);
         await stopSession(session);
@@ -1420,6 +1461,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
       disposed = true;
       sessions.clear();
       systemAppends.clear();
+      rememberedContext.clear();
       rememberedEffort.clear();
       rememberedCwd.clear();
       // A process still being created becomes a session of this side before the stop reaches it.
@@ -1516,12 +1558,14 @@ function sameConfig(
 }
 
 /**
- * The Codex config of a thread, in the dialect Codex speaks.
+ * The Codex config requested by the caller (servers niwa supplies and built-in tools to switch
+ * off), before ambient isolation overrides are layered in.
  *
  * Codex merges the JSON overrides as if they were given with `-c`. Server names are keys
- * of a table: a name that contains a dot must stay a single key.
+ * of a table: a name that contains a dot must stay a single key. Every supplied server sets
+ * `enabled: true` so a disabled entry of the same name in user `config.toml` cannot silence it.
  */
-function codexConfig(
+function codexCallerConfig(
   harness: HarnessId,
   ability: "start" | "resume",
   servers: readonly McpServerSpec[] | undefined,
@@ -1535,6 +1579,7 @@ function codexConfig(
       args: [...server.args],
       ...(Object.keys(server.env).length === 0 ? {} : { env: { ...server.env } }),
       ...(server.tools === undefined ? {} : { enabled_tools: [...new Set(server.tools)].sort() }),
+      enabled: true,
     }]));
   }
 
@@ -1558,6 +1603,107 @@ function codexConfig(
   }
 
   return Object.keys(config).length === 0 ? undefined : config;
+}
+
+const MAX_CONFIG_ANCESTORS = 32;
+
+/** The CODEX_HOME the spawned `codex app-server` will read its user `config.toml` from. */
+function codexHomeOf(
+  configuredHome: string | undefined,
+  plan: Pick<StartOptions, "env" | "box">,
+): string {
+  if (configuredHome !== undefined && configuredHome !== "") return configuredHome;
+  const fromEnv = plan.env?.["CODEX_HOME"] ?? plan.box?.spec.env?.["CODEX_HOME"] ?? process.env["CODEX_HOME"];
+  if (fromEnv !== undefined && fromEnv !== "") return fromEnv;
+  return join(homedir(), ".codex");
+}
+
+/**
+ * Enabled ambient MCP server names configured in Codex's TOML layers (system, user `CODEX_HOME`,
+ * and ancestor `.codex/config.toml` files up from `cwd`). Unreadable or malformed files are
+ * ignored so discovery never blocks a launch.
+ */
+function ambientMcpServers(codexHome: string, cwd: string | undefined): string[] {
+  const layers: string[] = [];
+  if (process.platform !== "win32") layers.push("/etc/codex/config.toml");
+  layers.push(join(codexHome, "config.toml"));
+
+  if (cwd !== undefined && cwd !== "") {
+    const userHome = resolve(homedir());
+    const ancestors: string[] = [];
+    let current = resolve(cwd);
+    for (let depth = 0; depth < MAX_CONFIG_ANCESTORS; depth += 1) {
+      if (current === userHome) break;
+      ancestors.push(join(current, ".codex", "config.toml"));
+      if (existsSync(join(current, ".git"))) break;
+      const parent = dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+    ancestors.reverse();
+    layers.push(...ancestors);
+  }
+
+  const enabled = new Map<string, boolean>();
+  const seen = new Set<string>();
+  const applyTable = (table: unknown): void => {
+    if (typeof table !== "object" || table === null || Array.isArray(table)) return;
+    for (const [name, raw] of Object.entries(table)) {
+      const entry = asRecord(raw);
+      if (typeof entry["enabled"] === "boolean") enabled.set(name, entry["enabled"]);
+      else if (!enabled.has(name)) enabled.set(name, true);
+    }
+  };
+
+  for (const path of layers) {
+    if (seen.has(path)) continue;
+    seen.add(path);
+    if (!existsSync(path)) continue;
+    try {
+      const parsed = asRecord(Bun.TOML.parse(readFileSync(path, "utf8")));
+      applyTable(parsed["mcp_servers"]);
+      const profileName = parsed["profile"];
+      if (typeof profileName === "string" && profileName !== "") {
+        const profile = asRecord(asRecord(parsed["profiles"])[profileName]);
+        applyTable(profile["mcp_servers"]);
+      }
+    } catch {
+      // Malformed or unreadable ambient config is Codex's own concern; skip it here.
+    }
+  }
+
+  return [...enabled.entries()]
+    .filter(([, isEnabled]) => isEnabled)
+    .map(([name]) => name)
+    .sort();
+}
+
+/**
+ * The effective `config` sent to `thread/start` and `thread/resume`. Outside `owner` context,
+ * Codex deep-merges `config.toml` servers unless each enabled ambient server is explicitly marked
+ * `enabled: false`; built-in Codex plugins and ChatGPT app connectors are disabled via
+ * `features.plugins` and `features.apps`.
+ */
+function codexThreadConfig(
+  callerConfig: Record<string, unknown> | undefined,
+  context: ContextMode,
+  codexHome: string,
+  cwd: string | undefined,
+): Record<string, unknown> | undefined {
+  if (context === "owner") return callerConfig;
+  const out: Record<string, unknown> = { ...(callerConfig ?? {}) };
+  const callerServers = asRecord(callerConfig?.["mcp_servers"]);
+  const mcpServers: Record<string, unknown> = {};
+  for (const name of ambientMcpServers(codexHome, cwd)) {
+    if (!Object.hasOwn(callerServers, name)) mcpServers[name] = { enabled: false };
+  }
+  for (const [name, spec] of Object.entries(callerServers)) {
+    mcpServers[name] = spec;
+  }
+  if (Object.keys(mcpServers).length > 0) out["mcp_servers"] = mcpServers;
+  out["features.apps"] = false;
+  out["features.plugins"] = false;
+  return out;
 }
 
 /** How a question goes to Codex: the turn's text, the schema it is decoded under, and its shape. */
