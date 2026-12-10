@@ -15,6 +15,12 @@ test("Codex, pi and Claude Code are told by their own variables", () => {
   expect(callerSession({ CLAUDE_CODE_SESSION_ID: "cc-1", CLAUDE_PID: "not a pid" })).toEqual({ kind: "claude-code", native: "cc-1", from: "CLAUDE_CODE_SESSION_ID" });
 });
 
+test("Antigravity is detected by its conversation ID", () => {
+  expect(callerSession({ ANTIGRAVITY_CONVERSATION_ID: "agy-1" })).toEqual({
+    kind: "agy", native: "agy-1", from: "ANTIGRAVITY_CONVERSATION_ID",
+  });
+});
+
 test("no variable, or an empty one, tells nothing", () => {
   expect(callerSession({})).toBeUndefined();
   expect(callerSession({ CODEX_THREAD_ID: " " })).toBeUndefined();

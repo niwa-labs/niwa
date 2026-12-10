@@ -23,6 +23,7 @@ const SESSION_VARIABLES = [
   { variable: "CODEX_THREAD_ID", kind: "codex" },
   { variable: "PI_SESSION_ID", kind: "pi" },
   { variable: "CLAUDE_CODE_SESSION_ID", kind: "claude-code" },
+  { variable: "ANTIGRAVITY_CONVERSATION_ID", kind: "agy" },
 ] as const;
 
 /** The session a command runs in, as its environment names it. */

@@ -11,7 +11,8 @@ version from the first.
 
 ## What it does
 
-- Starts, resumes, messages and interrupts sessions in Claude Code, the Claude
+- Starts, resumes, messages and interrupts sessions in Antigravity CLI
+  (`agy` via [`@niwa-labs/harness-agy`](packages/harness-agy)), Claude Code, the Claude
   Agent SDK, Codex, MiniMax Code, Ncode, OpenCode v2, pi and ZCode. Each kind
   declares what it supports, and one kind can have several installations.
 - Reads the transcript of any session, in full, as a digest or as a short

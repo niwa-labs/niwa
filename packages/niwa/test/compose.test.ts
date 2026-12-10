@@ -32,8 +32,8 @@ test("niwa web takes no port, --port N or --port=N, and refuses anything else", 
   expect(portOf(["--port", "1", "2"])).toBeUndefined();
 });
 
-test("the kinds that read skills are the seven harness kinds that have a place for them", () => {
-  expect(niwa.KINDS_WITH_SKILLS.map((skills) => skills.kind)).toEqual(["claude-code", "codex", "mcode", "ncode", "opencode", "pi", "zcode"]);
+test("the kinds that read skills declare their installation roots", () => {
+  expect(niwa.KINDS_WITH_SKILLS.map((skills) => skills.kind)).toEqual(["agy", "claude-code", "codex", "mcode", "ncode", "opencode", "pi", "zcode"]);
 });
 
 test("the package re-exports the foundation, the plugins and the kinds", () => {

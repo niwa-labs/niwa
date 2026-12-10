@@ -3,6 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { CapabilityExceeded } from "@niwa-labs/harness";
 
 import {
+  agyKind,
   claudeCodeKind,
   claudeSdkKind,
   codexKind,
@@ -17,6 +18,7 @@ import {
 
 describe("All harness kinds accept and validate instance-level default effort", () => {
   const cases = [
+    { name: "agy", kind: agyKind, valid: "high" },
     { name: "claude-code", kind: claudeCodeKind, valid: "high" },
     { name: "claude-sdk", kind: claudeSdkKind, valid: "high" },
     { name: "codex", kind: codexKind, valid: "high" },

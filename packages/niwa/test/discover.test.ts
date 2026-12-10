@@ -21,6 +21,7 @@ import type { StoredRecord } from "@niwa-labs/core";
 import { discover } from "@niwa-labs/harness";
 import { HARNESS_DISCOVER_ACTION, HarnessProposed, harnessDiscovery } from "@niwa-labs/sessions";
 import type { HarnessDiscoverOutput } from "@niwa-labs/sessions";
+import { agyKind } from "@niwa-labs/harness-agy";
 import { claudeCodeKind, claudeSdkKind } from "@niwa-labs/harness-claude";
 
 import { mcodeKind } from "@niwa-labs/harness-mcode";
@@ -288,3 +289,26 @@ test("a binary that says too much is stopped at the cap", async () => {
 async function recordsOf(niwa: ReturnType<typeof createNiwa>): Promise<StoredRecord[]> {
   return niwa.records.read({ types: [HarnessProposed.name] });
 }
+
+test("Antigravity discovery uses agy on PATH and recognizes its binary and home overrides", async () => {
+  const root = await tempDir("discover-agy");
+  try {
+    const bin = join(root, "bin");
+    const path = await fakeBinary(bin, "agy", "1.5.27");
+    const override = await fakeBinary(join(root, "custom"), "antigravity", "1.5.28");
+    const home = join(root, ".gemini", "antigravity-cli");
+    const alternate = join(root, "custom-home");
+    await mkdir(home, { recursive: true });
+    await mkdir(alternate);
+    const first = await discover([agyKind], { PATH: bin, HOME: root });
+    expect(first.missing).toEqual([]);
+    expect(first.proposals[0]).toMatchObject({ kind: "agy", binary: { path, version: "1.5.27" }, home });
+    const second = await discover([agyKind], { PATH: bin, HOME: root, AGY_BIN: override, AGY_HOME: alternate });
+    expect(second.missing).toEqual([]);
+    expect(second.proposals[0]).toMatchObject({
+      kind: "agy", binary: { path: override, version: "1.5.28" }, home: alternate,
+    });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

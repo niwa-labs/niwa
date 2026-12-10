@@ -54,6 +54,7 @@ import {
   claudeSdkKind,
   claudeSdkSides,
 } from "@niwa-labs/harness-claude";
+import { AGY_HARNESS, FAKE_AGY, agy, agyKind, agySides, writeAgyFixtures } from "@niwa-labs/harness-agy";
 import { mcode, mcodeKind, mcodeSides } from "@niwa-labs/harness-mcode";
 import { ncode, ncodeKind, ncodeSides } from "@niwa-labs/harness-ncode";
 import { CODEX_HARNESS, codex, codexKind, codexSides, writeCodexFixtures } from "@niwa-labs/harness-codex";
@@ -115,7 +116,7 @@ function checkSides(
 
 /** The kind that bound an installation. */
 function definitionOf(binding: HarnessBinding): HarnessKindDefinition {
-  const found = [claudeCodeKind, claudeSdkKind, codexKind, grokKind, mcodeKind, ncodeKind, piKind, zcodeKind].find((kind) => kind.kind === binding.instance.kind);
+  const found = [agyKind, claudeCodeKind, claudeSdkKind, codexKind, grokKind, mcodeKind, ncodeKind, piKind, zcodeKind].find((kind) => kind.kind === binding.instance.kind);
   if (found === undefined) throw new Error(`no kind "${binding.instance.kind}"`);
   return found;
 }
@@ -266,6 +267,14 @@ test("the zcode kind serves the reading side and the control side", () => {
   checkSides(kind, controlOf(zcodeSides));
 });
 
+test("the agy kind serves reading and control with MCP-backed ask", () => {
+  const kind = agy();
+  expect(String(kind.instance.kind)).toBe("agy");
+  checkSides(kind, controlOf(agySides));
+  expect(agySides.control).toMatchObject({ ask: true, structuredOutput: false });
+  expect(kind.control?.attachIdle).toBeUndefined();
+});
+
 test("the grok kind serves the reading side and the control side", () => {
   const kind = grok();
   expect(String(kind.instance.kind)).toBe("grok");
@@ -352,6 +361,25 @@ test("the reading side of the grok kind passes the conformance suite", async () 
       };
     },
     writeGrokFixtures,
+  )();
+  const failed = report.results.filter((result) => !result.passed);
+  expect(failed.map((result) => `${result.name}: ${result.detail ?? ""}`)).toEqual([]);
+  expect(report.passed).toBe(true);
+});
+
+test("the reading side of the agy kind passes the conformance suite", async () => {
+  const report = await readingConformance(
+    "agy",
+    (home) => {
+      const kind = agy({ id: AGY_HARNESS, home });
+      const reading = kind.reading;
+      if (reading === undefined) throw new Error("the kind has no reading side");
+      return {
+        instance: installation(kind.instance.kind, controlOf(agySides), AGY_HARNESS, home),
+        reading,
+      };
+    },
+    writeAgyFixtures,
   )();
   const failed = report.results.filter((result) => !result.passed);
   expect(failed.map((result) => `${result.name}: ${result.detail ?? ""}`)).toEqual([]);
@@ -505,6 +533,32 @@ test("the control side of the grok kind passes the conformance suite", async () 
     const report = await controlConformance("grok", {
       instance: installation(kind.instance.kind, controlOf(grokSides), HARNESS, fake.dir),
       control,
+      declared: definitionOf(kind).capabilities,
+      dispatched: async () => (await framesOf(fake.log)).length,
+    })();
+    const failed = report.results.filter((result) => !result.passed);
+    expect(failed.map((result) => `${result.name}: ${result.detail ?? ""}`)).toEqual([]);
+    expect(report.passed).toBe(true);
+  } finally {
+    await stopFake(fake, control);
+  }
+});
+
+test("the control side of the agy kind passes the conformance suite", async () => {
+  const fake = await fakeAgent(FAKE_AGY);
+  const kind = agy({
+    id: HARNESS,
+    home: fake.dir,
+    model: "gemini-test-high",
+    control: { binary: fake.path, permissions: "deny" },
+  });
+  const control = kind.control;
+  if (control === undefined) throw new Error("the kind has no control side");
+
+  try {
+    const report = await controlConformance("agy", {
+      instance: installation(kind.instance.kind, controlOf(agySides), HARNESS, fake.dir),
+      control: { ...control, start: (plan) => control.start({ cwd: fake.dir, ...plan }) },
       declared: definitionOf(kind).capabilities,
       dispatched: async () => (await framesOf(fake.log)).length,
     })();

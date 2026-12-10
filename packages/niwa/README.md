@@ -81,7 +81,8 @@ composition, see the
   serves the web surface, `niwa skill` installs the skill, and `niwa insert report` is what the
   inserts inside a harness run to report an event.
 - `src/index.ts` re-exports the foundation, the base plugins and the harness kinds, so a program
-  that runs a host imports from one place.
+  that runs a host imports from one place. Use `agy()` to register Antigravity CLI
+  (`@niwa-labs/harness-agy`) over its Agent Client Protocol.
 - `NIWA_CLI` is the absolute path of the bin. Inserts installed from here (`installInsert`,
   `insertEnv`, `cliReporter`) report through it, so they work where `niwa` is not on the PATH.
 - `examples/` are programs and workflow scripts that show one thing each. They are type-checked

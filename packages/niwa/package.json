@@ -25,6 +25,7 @@
     "@niwa-labs/flow-eval": "workspace:*",
     "@niwa-labs/git": "workspace:*",
     "@niwa-labs/harness": "workspace:*",
+    "@niwa-labs/harness-agy": "workspace:*",
     "@niwa-labs/harness-claude": "workspace:*",
     "@niwa-labs/harness-codex": "workspace:*",
     "@niwa-labs/harness-deepseek": "workspace:*",

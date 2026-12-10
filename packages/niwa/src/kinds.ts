@@ -7,6 +7,7 @@
  *
  * The kinds:
  *
+ * - `agy` — Antigravity CLI, over `agy acp` (Agent Client Protocol);
  * - `claude-code` — Claude Code, over the Agent Client Protocol, with an insert side;
  * - `claude-sdk` — the Claude Agent SDK, over the SDK itself;
  * - `codex` — Codex, over `codex app-server`;
@@ -18,6 +19,9 @@
  * - `pi` — pi, read from its files, with an insert side and no control side;
  * - `zcode` — ZCode, read from its SQLite database and driven over `zcode app-server`.
  */
+
+export { AGY_OPTIONS, agy, agyKind, agySides } from "@niwa-labs/harness-agy";
+export type { AgyControlOptions, AgyInstanceOptions, AgyOptions, AgyReadingOptions, AgySessionOptions } from "@niwa-labs/harness-agy";
 
 export { CLAUDE_OPTIONS, claudeCode, claudeCodeKind, claudeCodeSides } from "@niwa-labs/harness-claude";
 export type { ClaudeCodeInstanceOptions, ClaudeCodeOptions, ClaudeCodeReadingOptions } from "@niwa-labs/harness-claude";

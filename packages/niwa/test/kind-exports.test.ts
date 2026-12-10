@@ -16,6 +16,7 @@ const KINDS = {
   "claude-sdk": { kind: "claudeSdkKind", shorthand: "claudeSdk", sides: "claudeSdkSides" },
   codex: { kind: "codexKind", shorthand: "codex", sides: "codexSides" },
   deepseek: { kind: "deepseekKind", shorthand: "deepseek", sides: "deepseekSides" },
+  agy: { kind: "agyKind", shorthand: "agy", sides: "agySides" },
   grok: { kind: "grokKind", shorthand: "grok", sides: "grokSides" },
   mcode: { kind: "mcodeKind", shorthand: "mcode", sides: "mcodeSides" },
   ncode: { kind: "ncodeKind", shorthand: "ncode", sides: "ncodeSides" },

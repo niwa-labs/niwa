@@ -50,7 +50,7 @@ test("install writes the stamped file, one line per path, and the stamp is the l
 });
 
 test("kinds that read the shared root give one file", () => {
-  const out = run("install", "--harness", "codex,pi,zcode,mcode,ncode");
+  const out = run("install", "--harness", "agy,codex,pi,zcode,mcode,ncode");
   expect(out).toEqual({ output: sharedFile(), code: 0 });
   expect(existsSync(claudeFile())).toBe(false);
 });
@@ -114,7 +114,7 @@ test("a file with no stamp is not niwa's: it is modified", () => {
 
 test("status reports each path once with the kinds that read it; absent when nothing is there", () => {
   expect(run("status").output.split("\n").sort()).toEqual(
-    [`absent ${claudeFile()} (claude-code)`, `absent ${sharedFile()} (codex, mcode, ncode, opencode, pi, zcode)`].sort(),
+    [`absent ${claudeFile()} (claude-code)`, `absent ${sharedFile()} (agy, codex, mcode, ncode, opencode, pi, zcode)`].sort(),
   );
   run("install", "--harness", "all");
   expect(run("status").output).toContain(`current ${claudeFile()} (claude-code)`);

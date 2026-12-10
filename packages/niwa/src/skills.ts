@@ -4,6 +4,7 @@
  */
 
 import type { KindSkills } from "@niwa-labs/harness";
+import { agySkills } from "@niwa-labs/harness-agy";
 import { claudeCodeSkills } from "@niwa-labs/harness-claude";
 import { codexSkills } from "@niwa-labs/harness-codex";
 import { mcodeSkills } from "@niwa-labs/harness-mcode";
@@ -13,6 +14,7 @@ import { piSkills } from "@niwa-labs/harness-pi";
 import { zcodeSkills } from "@niwa-labs/harness-zcode";
 
 export const KINDS_WITH_SKILLS: readonly KindSkills[] = [
+  agySkills,
   claudeCodeSkills,
   codexSkills,
   mcodeSkills,

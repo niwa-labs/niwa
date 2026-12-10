@@ -19,6 +19,7 @@ import { join } from "node:path";
 import { harnessId } from "@niwa-labs/harness";
 import type { SessionInfo, SessionRecord, SessionReading } from "@niwa-labs/harness";
 
+import { AgyReading } from "@niwa-labs/harness-agy";
 import { ClaudeCodeReading } from "@niwa-labs/harness-claude";
 import { CodexReading } from "@niwa-labs/harness-codex";
 import { McodeReading } from "@niwa-labs/harness-mcode";
@@ -27,7 +28,7 @@ import { ZcodeReading } from "@niwa-labs/harness-zcode";
 import { live } from "@niwa-labs/testing";
 
 /** The kinds of record the reading sides speak about; anything else comes back as "unknown". */
-const KNOWN_KINDS = ["user", "assistant", "tool-call", "tool-result", "checklist", "permission", "compaction", "nested"];
+const KNOWN_KINDS = ["user", "assistant", "thinking", "tool-call", "tool-result", "checklist", "permission", "compaction", "nested"];
 
 /** How many of the oldest sessions of a kind the check reads before it gives up on finding one. */
 const CANDIDATES = 25;
@@ -56,6 +57,11 @@ interface Kind {
 
 /** The kinds of this machine, each with the home it lives in. */
 const KINDS: readonly Kind[] = [
+  {
+    id: "agy",
+    home: join(homedir(), ".gemini", "antigravity-cli"),
+    reading: () => new AgyReading(harnessId("agy"), { home: join(homedir(), ".gemini", "antigravity-cli") }),
+  },
   {
     id: "claude-code",
     home: join(homedir(), ".claude"),
@@ -156,6 +162,9 @@ async function checkKind(kind: Kind): Promise<void> {
 
       // An unfamiliar record keeps its raw data: the harness's own record, whole.
       unknownSeen += 1;
+      if (kind.id === "agy" && !record.incomplete && !record.metadata) {
+        failures.push(`unexpected Antigravity record at ${record.locator} of ${info.id.native}`);
+      }
       if (record.raw === undefined) {
         failures.push(`the unknown record at ${record.locator} of ${info.id.native} kept no raw data`);
         continue;
