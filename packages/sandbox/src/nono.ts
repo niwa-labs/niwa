@@ -187,7 +187,7 @@ const LINUX_READS = [
   "/etc/resolv.conf", "/run/systemd/resolve", "/etc/hosts", "/etc/nsswitch.conf", "/etc/gai.conf", "/etc/group", "/etc/ssl",
   "/etc/pki", "/etc/ca-certificates", "/var/lib/ca-certificates", "/etc/crypto-policies", "/etc/fonts", "/etc/ld.so.cache",
   "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/localtime", "/etc/timezone", "/etc/locale.conf", "/etc/locale.gen",
-  "/etc/alternatives", "/etc/os-release", "/etc/passwd", "/etc/services", "/etc/mime.types", "/etc/manpath.config",
+  "/etc/alternatives", "/etc/os-release", "/etc/debian_version", "/etc/passwd", "/etc/services", "/etc/mime.types", "/etc/manpath.config",
   "/etc/man_db.conf", "/var/cache/man", "/run/systemd/userdb", "/usr/share", "/usr/share/locale", "/usr/share/locale-langpack",
   "/usr/share/zoneinfo", "/usr/share/terminfo", "/usr/share/ca-certificates", "/lib/terminfo", "/etc/terminfo", "/dev/null",
   "/dev/zero", "/dev/random", "/dev/urandom", "/dev/full", "/dev/tty", "/dev/console", "/dev/stdin", "/dev/stdout",
@@ -229,33 +229,78 @@ function systemReads(platform: NodeJS.Platform): readonly string[] {
   return [...(platform === "darwin" ? MACOS_READS : LINUX_READS), ...systemWrites(platform)];
 }
 
+const PROFILE_SHOW_TIMEOUT_MS = 10_000;
+
 /**
  * Does nono, resolving the profile at `path`, grant no more than the adapter says it does? A group a
  * later nono adds to its default would otherwise open places nothing here knows of, and a nono whose
  * answer cannot be read is not taken at its word either.
  */
-function resolvesAsSaid(binary: string, path: string, platform: NodeJS.Platform): boolean {
-  let grants: unknown;
+async function resolvesAsSaid(binary: string, path: string, platform: NodeJS.Platform): Promise<boolean> {
+  let child: ReturnType<typeof Bun.spawn<"ignore", "pipe", "ignore">>;
   try {
-    const shown = Bun.spawnSync([binary, "profile", "show", path, "--format", "manifest"], {
+    child = Bun.spawn([binary, "profile", "show", path, "--format", "manifest"], {
       cwd: TRUSTED_DIRECTORY,
       env: { ...launcherEnv() },
       stdin: "ignore",
       stdout: "pipe",
       stderr: "ignore",
-      timeout: 10_000,
     });
-    grants = (JSON.parse(shown.stdout.toString()) as { filesystem?: { grants?: unknown } }).filesystem?.grants;
   } catch {
     return false;
   }
+
+  let grants: unknown;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const output = new Response(child.stdout).text();
+  output.catch(() => undefined);
+  try {
+    const shown = await Promise.race([
+      Promise.all([output, child.exited]).then(([stdout, exitCode]) => ({ stdout, exitCode })),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // Child already exited.
+          }
+          resolve(null);
+        }, PROFILE_SHOW_TIMEOUT_MS);
+        timer.unref?.();
+      }),
+    ]);
+    if (timedOut || shown === null) {
+      await child.exited.catch(() => undefined);
+      return false;
+    }
+    if (shown.exitCode !== 0) return false;
+    grants = (JSON.parse(shown.stdout) as { filesystem?: { grants?: unknown } }).filesystem?.grants;
+  } catch {
+    return false;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+
   if (!Array.isArray(grants)) return false;
-  const reads = systemReads(platform).map(expanded);
-  const writes = systemWrites(platform).map(expanded);
+  const isProcSelf = (place: string) => covers("/proc/self", place) || covers("/dev/fd", place);
+  const reads = systemReads(platform)
+    .filter((root) => platform !== "linux" || !isProcSelf(root))
+    .map(expanded);
+  const writes = systemWrites(platform)
+    .filter((root) => platform !== "linux" || !isProcSelf(root))
+    .map(expanded);
+  if (platform === "linux" && Number.isInteger(child.pid) && child.pid > 0) {
+    // On Linux, nono canonicalizes `/proc/self`, `/proc/self/fd`, and `/dev/fd` to its own PID.
+    reads.push(expanded(`/proc/${child.pid}`), "/proc/self", "/dev/fd");
+    writes.push(expanded(`/proc/${child.pid}/fd`), "/proc/self/fd", "/dev/fd");
+  }
   const within = (roots: readonly string[], place: string) => roots.some((root) => covers(root, place));
   return grants.every((grant: { access?: unknown; path?: unknown }) => {
-    if (typeof grant.path !== "string") return false;
-    const place = expanded(grant.path);
+    if (typeof grant.path !== "string" || !isAbsolute(grant.path)) return false;
+    const normalized = homeExpanded(grant.path);
+    const place = platform === "linux" && isProcSelf(normalized) ? normalized : expanded(grant.path);
     if (grant.access === "read") return within(reads, place);
     if (grant.access === "write" || grant.access === "readwrite") return within(writes, place);
     return false;
@@ -465,7 +510,7 @@ export function nono(options: NonoOptions = {}): Sandbox<NonoManifest> {
         try {
           const wrapper = await wrapped(manifest(boxSpec({ cwd: dir })));
           cleanup = wrapper.cleanup;
-          if (!resolvesAsSaid(binary, wrapper.profile, platform)) return false;
+          if (!(await resolvesAsSaid(binary, wrapper.profile, platform))) return false;
           return await probe("nono", wrapper.command, dir, launcherEnv(), TRUSTED_DIRECTORY);
         } finally {
           await cleanup?.();

@@ -195,6 +195,68 @@ test("a nono that resolves the profile to more than is named is not available", 
   expect(await (await answering("silent", "none")).available()).toBe(false);
 });
 
+test("nono on Linux accepts /etc/debian_version and its own /proc/<pid> grants, and rejects other PIDs or unexpected paths", async () => {
+  const dir = await tempDir("nono-linux-resolves");
+  const stub = async (name: string, body: string, platform: NodeJS.Platform = "linux") => {
+    const path = join(dir, name);
+    await writeFile(
+      path,
+      `#!/bin/sh\nif [ "$1" = profile ]; then\n${body}\nexit 0\nfi\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n`,
+    );
+    await chmod(path, 0o755);
+    return nono({ binary: path, platform });
+  };
+
+  const linuxOk = await stub(
+    "linux-ok",
+    `printf '{"filesystem":{"grants":[{"access":"read","path":"/etc/debian_version","type":"file"},{"access":"read","path":"/proc/%s","type":"directory"},{"access":"read","path":"/proc/%s/fd","type":"directory"},{"access":"readwrite","path":"/proc/%s/fd","type":"directory"}]}}\\n' "$$" "$$" "$$"`,
+  );
+  expect(await linuxOk.available()).toBe(true);
+
+  const otherPid = await stub(
+    "other-pid",
+    `printf '{"filesystem":{"grants":[{"access":"read","path":"/proc/1","type":"directory"}]}}\\n'`,
+  );
+  expect(await otherPid.available()).toBe(false);
+
+  const parentPid = await stub(
+    "parent-pid",
+    `printf '{"filesystem":{"grants":[{"access":"read","path":"/proc/${process.pid}","type":"directory"}]}}\\n'`,
+  );
+  expect(await parentPid.available()).toBe(false);
+
+  const otherPidFd = await stub(
+    "other-pid-fd",
+    `printf '{"filesystem":{"grants":[{"access":"readwrite","path":"/proc/1/fd","type":"directory"}]}}\\n'`,
+  );
+  expect(await otherPidFd.available()).toBe(false);
+
+  const writeOwnProc = await stub(
+    "write-own-proc",
+    `printf '{"filesystem":{"grants":[{"access":"readwrite","path":"/proc/%s","type":"directory"}]}}\\n' "$$"`,
+  );
+  expect(await writeOwnProc.available()).toBe(false);
+
+  const traversal = await stub(
+    "proc-traversal",
+    `printf '{"filesystem":{"grants":[{"access":"read","path":"/proc/self/../1","type":"directory"}]}}\\n'`,
+  );
+  expect(await traversal.available()).toBe(false);
+
+  const shadow = await stub(
+    "shadow",
+    `printf '{"filesystem":{"grants":[{"access":"read","path":"/etc/shadow","type":"file"}]}}\\n'`,
+  );
+  expect(await shadow.available()).toBe(false);
+
+  const darwinProc = await stub(
+    "darwin-proc",
+    `printf '{"filesystem":{"grants":[{"access":"read","path":"/proc/%s","type":"directory"}]}}\\n' "$$"`,
+    "darwin",
+  );
+  expect(await darwinProc.available()).toBe(false);
+});
+
 test("nono's policy is the spec's places and the system's, with reads an allow-list", () => {
   const home = homedir();
   for (const platform of ["darwin", "linux"] as const) {

@@ -196,7 +196,8 @@ export async function probe(
   home: string,
 ): Promise<boolean> {
   try {
-    const stage = insideBox(sandbox, launcher, { cwd, env: {} }, ["/usr/bin/true"]);
+    const trueProgram = existsSync("/usr/bin/true") ? "/usr/bin/true" : "/bin/true";
+    const stage = insideBox(sandbox, launcher, { cwd, env: {} }, [trueProgram]);
     const child = Bun.spawn([...wrapper, ...stage.command], { cwd: home, env: { ...launcher }, stdin: "ignore", stdout: "ignore", stderr: "ignore" });
     return (await child.exited) === 0;
   } catch {
