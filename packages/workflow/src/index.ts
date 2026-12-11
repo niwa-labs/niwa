@@ -79,8 +79,8 @@ import type {
 } from "@niwa-labs/core";
 import { BUILTIN_WORKFLOW, COCKPIT_MODULE, PENDING_EXTERNAL, PendingExternalAnswerSchema, SCRIPT_PACKAGE, SIGNAL_HANDLER, plugin } from "@niwa-labs/plugin";
 import type { ServiceContext, Subscriber } from "@niwa-labs/plugin";
-import { requireBox } from "@niwa-labs/sandbox";
-import type { BoxSandboxName } from "@niwa-labs/sandbox";
+import { ALWAYS_CLOSED, SandboxUnavailable, realPlace, requireBox } from "@niwa-labs/sandbox";
+import type { BoxSandboxName, Sandbox } from "@niwa-labs/sandbox";
 import { scriptOn } from "@niwa-labs/script";
 import { SessionEventObserved } from "@niwa-labs/sessions/records";
 
@@ -111,8 +111,8 @@ import {
 import { sessionAgent } from "./agent.ts";
 import type { HarnessLaunch } from "./agent.ts";
 import { catalogueFor, catalogueWith } from "./catalogue.ts";
-import { isUse, scriptChecker, scriptPhases, scriptReads, scriptUses, useName, withDeclaration } from "./check.ts";
-import type { CheckError, CheckReport } from "./check.ts";
+import { checkUserScriptSecurity, isUse, scriptChecker, scriptPhases, scriptReads, scriptUses, useName, withDeclaration } from "./check.ts";
+import type { CheckError, CheckReport, UserScriptPolicy } from "./check.ts";
 import {
   WORKFLOW_MIGRATIONS,
   WorkflowDb,
@@ -203,6 +203,9 @@ import { installationIdsOf, installationsOf, profileOf, profileRulesOf, standing
 import type { Installation } from "./subscriptions.ts";
 import { WorkflowRunner } from "./workflow-runner.ts";
 
+/** Host-level sandboxing policy for workflow script processes. */
+export type WorkflowBoxPolicy = boolean | "user-only";
+
 /** What the module is given. */
 export interface WorkflowOptions {
   /** The action every agent call goes to. Default: `session.start.<harness>`. A test points it at a stub. */
@@ -219,10 +222,23 @@ export interface WorkflowOptions {
   emits?: readonly RecordType<any>[];
   /** The record types a script may start on (`on`). */
   triggers?: ReadonlyArray<RecordType<any> | string>;
-  /** Run the script processes in an empty box when a start or an installation does not say. Default: false. */
-  box?: boolean;
-  /** The sandbox of a box. Default: `srt`. */
-  sandbox?: BoxSandboxName;
+  /**
+   * Run workflow script processes in an empty sandbox:
+   * - `false` (default): unboxed unless the caller passes `box: true`;
+   * - `true`: sandbox all workflows (non-builtin workflows cannot opt out with `box: false`);
+   * - `"user-only"`: built-in plugin workflows may run unboxed; all non-builtin (user/agent-authored)
+   *   workflows must run strictly boxed and fail closed when no sandbox adapter is available.
+   */
+  box?: WorkflowBoxPolicy;
+  /**
+   * Static security policy for non-builtin (user-authored) workflow scripts.
+   * Defaults to `"strict"` when `box === "user-only"`, otherwise `"standard"`.
+   */
+  userScriptPolicy?: UserScriptPolicy;
+  /** The sandbox adapter of a box. Default: `srt`. */
+  sandbox?: BoxSandboxName | Sandbox;
+  /** Additional host paths always closed to boxed workflow script processes (in addition to host keys and `ALWAYS_CLOSED`). */
+  closed?: readonly string[];
   /**
    * How long (in milliseconds) a waiting `child.ts` process stays warm in memory before cold-parking
    * to 0 MB RAM. Default: `15_000`.
@@ -391,26 +407,127 @@ export function workflow(opts: WorkflowOptions = {}) {
 
       for (const harnessAction of harnessActions.values()) api.action(harnessAction);
 
+      type WorkflowOrigin = "builtin" | "user";
+      const boxPolicy: WorkflowBoxPolicy = opts.box ?? false;
+      const userScriptPolicy: UserScriptPolicy = opts.userScriptPolicy ?? (boxPolicy === "user-only" ? "strict" : "standard");
+      const strictUserScripts = userScriptPolicy === "strict";
+      const configuredSandbox: BoxSandboxName | Sandbox = opts.sandbox ?? "srt";
+      const configuredSandboxName = typeof configuredSandbox === "string" ? configuredSandbox : configuredSandbox.name;
+
+      /** Whether host policy mandates sandboxing for `origin`. */
+      const requiresBox = (origin: WorkflowOrigin): boolean =>
+        boxPolicy === true || (boxPolicy === "user-only" && origin === "user");
+
+      /** Default boxing for `origin` when a caller omits `box`. */
+      const defaultBoxFor = (origin: WorkflowOrigin): boolean => requiresBox(origin);
+
+      /** Whether `describe` (top-level module loading) must execute boxed for `origin`. */
+      const describeRequiresBox = (origin: WorkflowOrigin, runBoxed: boolean): boolean =>
+        runBoxed || requiresBox(origin) || (origin === "user" && strictUserScripts);
+
       const boxFor = (boxed: boolean | undefined): ScriptBox | undefined =>
         boxed === true
           ? {
-              sandbox: opts.sandbox ?? "srt",
-              closed: [join(api.home(), OWNER_TOKEN_FILE), join(api.home(), HOST_KEY_FILE)],
+              sandbox: configuredSandbox,
+              closed: [
+                ...new Set([
+                  ...ALWAYS_CLOSED.map((path) => realPlace(path)),
+                  join(api.home(), OWNER_TOKEN_FILE),
+                  join(api.home(), HOST_KEY_FILE),
+                  ...(opts.closed ?? []).map((path) => realPlace(path)),
+                ]),
+              ],
               read: [workflowsDir(api.home()), ...scriptPackages().roots],
             }
           : undefined;
 
-      const boxOf = async (asked: boolean | undefined): Promise<boolean> => {
-        const boxed = asked ?? opts.box ?? false;
-        if (boxed) await requireBox({ sandbox: opts.sandbox ?? "srt", spec: { cwd: process.cwd() } });
-        return boxed;
+      /** Verify that the configured sandbox adapter is available; fail closed with `sandbox-required`. */
+      const ensureBoxAvailable = async (context: string): Promise<void> => {
+        try {
+          await requireBox({ sandbox: configuredSandbox, spec: { cwd: process.cwd() } });
+        } catch (error) {
+          if (error instanceof SandboxUnavailable) {
+            throw new RunRefusal(
+              "sandbox-required",
+              `${context} requires sandbox "${configuredSandboxName}", which is not available on this host: ${error.message}`,
+            );
+          }
+          throw error;
+        }
+      };
+
+      /** Resolve caller-requested box flag against server-side origin policy (rejecting disallowed `box: false`). */
+      const resolveBoxFlag = (asked: boolean | undefined, origin: WorkflowOrigin, context: string): boolean => {
+        if (asked === false && requiresBox(origin)) {
+          throw new RunRefusal(
+            "sandbox-required",
+            `${context} must run inside a sandbox under host policy box=${JSON.stringify(boxPolicy)}; box: false is not allowed`,
+          );
+        }
+        return asked ?? defaultBoxFor(origin);
+      };
+
+      /** Determine server-side workflow origin strictly from journal records and stored built-in copies. */
+      const originOfWorkflow = (workflowId: WorkflowId | undefined, version?: WorkflowVersion, file?: string): WorkflowOrigin => {
+        if (workflowId === undefined) return "user";
+        const wf = workflowsOf(journal()).find((one) => one.id === workflowId);
+        if (wf?.builtin === undefined) return "user";
+        if (version !== undefined) {
+          if (!wf.versions.some((v) => v.version === version)) return "user";
+          if (file !== undefined && storedEntry(api.home(), workflowId, version) !== file) return "user";
+        } else if (file !== undefined) {
+          return "user";
+        }
+        return "builtin";
+      };
+
+      const originOfInstallation = (installation: Installation): WorkflowOrigin => {
+        if (installation.workflow !== undefined) {
+          return originOfWorkflow(installation.workflow, installation.version, installation.file);
+        }
+        return installation.builtin !== undefined ? "builtin" : "user";
+      };
+
+      const originOfRun = (req: { workflow?: WorkflowId; version?: WorkflowVersion; installation?: InstallationId; file: string }): WorkflowOrigin => {
+        if (req.workflow !== undefined) {
+          return originOfWorkflow(req.workflow, req.version, req.file);
+        }
+        if (req.installation !== undefined) {
+          const inst = installationsOf(journal()).find((one) => one.id === req.installation);
+          if (inst !== undefined) return originOfInstallation(inst);
+        }
+        return "user";
+      };
+
+      const effectiveRunBox = (req: { box?: boolean; workflow?: WorkflowId; version?: WorkflowVersion; installation?: InstallationId; file: string }): boolean =>
+        req.box === true || requiresBox(originOfRun(req));
+
+      const requireRunBox = async (req: RunRecordState["requested"]): Promise<ScriptBox | undefined> => {
+        if (!effectiveRunBox(req)) return undefined;
+        await ensureBoxAvailable(`workflow run ${req.run}`);
+        return boxFor(true);
+      };
+
+      const checkRunPolicy = async (
+        req: RunRecordState["requested"],
+        source: { file: string; text: string },
+      ): Promise<string | undefined> => {
+        if (!strictUserScripts || originOfRun(req) === "builtin") return undefined;
+        const issues = await checkUserScriptSecurity(source);
+        if (issues.length === 0) return undefined;
+        return `security: ${issues.map((e) => `${e.file}:${String(e.line)}:${String(e.column)} ${e.message}`).join("; ")}`;
       };
 
       const describe = describer({
-        known: (version, boxed) =>
-          boxed === (opts.box ?? false) && api.journal?.() !== undefined
-            ? (wfDb.declaredByVersion(version) ?? declaredBy(journal(), version))
-            : undefined,
+        known: (version, boxed) => {
+          if (api.journal?.() === undefined) return undefined;
+          const reader = journal();
+          const registered = workflowsOf(reader).find((wf) => wf.versions.some((v) => v.version === version));
+          if (registered === undefined) return undefined;
+          const expectedBox = defaultBoxFor(registered.builtin !== undefined ? "builtin" : "user");
+          if (boxed !== expectedBox) return undefined;
+          return wfDb.declaredByVersion(version) ?? declaredBy(reader, version);
+        },
       });
 
       const emitTypesOf = (described: Described | undefined): Map<string, RecordType<unknown>> =>
@@ -428,22 +545,33 @@ export function workflow(opts: WorkflowOptions = {}) {
         caller: Caller,
         source: { file: string; text: string },
         boxed: boolean,
-        options: { includeInternal?: boolean } = {},
+        options: { includeInternal?: boolean; origin?: WorkflowOrigin } = {},
       ): Promise<CheckReport> => {
+        const origin: WorkflowOrigin = options.origin ?? (options.includeInternal ? "builtin" : "user");
+        const policy: UserScriptPolicy = origin === "builtin" ? "standard" : userScriptPolicy;
         const text = await checkScript(source, {
           ...(await catalogueWith(callFn, api.rights(caller), options)),
           triggers: triggersNow(),
           records: recordSchema,
           versions: recordVersion,
+          userScriptPolicy: policy,
         });
-        return withDeclaration(text, describe, boxFor(boxed));
+        if (!text.readable) {
+          // Purely static refusal: never load or execute disallowed/unreadable scripts in `describe`.
+          return withDeclaration(text, describe, undefined);
+        }
+        const describeBoxed = describeRequiresBox(origin, boxed);
+        if (describeBoxed) {
+          await ensureBoxAvailable("workflow script inspection");
+        }
+        return withDeclaration(text, describe, boxFor(describeBoxed));
       };
 
       const checked = (
         ctx: ActionContext,
         source: { file: string; text: string },
         boxed: boolean,
-        options: { includeInternal?: boolean } = {},
+        options: { includeInternal?: boolean; origin?: WorkflowOrigin } = {},
       ): Promise<CheckReport> => checkedWith((target, input) => ctx.step(target, input), ctx.caller, source, boxed, options);
 
       const journal = (): JournalReader => {
@@ -713,15 +841,16 @@ export function workflow(opts: WorkflowOptions = {}) {
         if (syncedStore().has(run)) return run;
 
         const script = hashScriptClosure(file);
-        const boxed = await boxOf(input.box);
+        const origin = originOfWorkflow(input.workflow, input.version, file);
+        const boxed = resolveBoxFlag(input.box, origin, origin === "user" ? "user workflow run" : "workflow run");
         let accepted: unknown = input.args ?? null;
         let contract: ContractHash | undefined;
         let phases: CheckReport["phases"];
         if (script !== undefined) {
-          const isBuiltinWorkflow =
-            input.workflow !== undefined && workflowsOf(journal()).find((one) => one.id === input.workflow)?.builtin !== undefined;
+          const isBuiltinWorkflow = origin === "builtin";
           const report = await checkedWith(rctx.stepCall, rctx.caller, { file, text: script.text }, boxed, {
             includeInternal: isBuiltinWorkflow,
+            origin,
           });
           if (!report.ok) throw new ScriptCheckFailed(report.errors);
           const on = await scriptOn({ file, text: script.text });
@@ -732,6 +861,7 @@ export function workflow(opts: WorkflowOptions = {}) {
           contract = report.contract;
           phases = report.phases;
         }
+        if (boxed) await ensureBoxAvailable(origin === "user" ? "user workflow run" : "workflow run");
         const born = await grantOfRun(rctx.caller, script?.text, file, accepted, input.allow?.rules);
         if (born !== undefined) api.issueToken("run", run, { grant: born, parent: rctx.caller });
         await rctx.emit(RunRequested, {
@@ -762,6 +892,8 @@ export function workflow(opts: WorkflowOptions = {}) {
         store,
         parkAfterMs: opts.parkAfterMs ?? DEFAULT_PARK_AFTER_MS,
         boxFor,
+        requireRunBox,
+        checkRunPolicy,
         describe,
         emitTypesOf,
         recordType: (name) => emits.get(name) ?? api.recordType(name),
@@ -808,6 +940,7 @@ export function workflow(opts: WorkflowOptions = {}) {
           const effectiveDeadline = deadlineOf(journal(), oldRun);
           const existingHold = activeHold(journal(), oldRun);
           const nextLabel = label ?? facts.label;
+          const nextBoxed = effectiveRunBox(facts);
           const requestedPayload = {
             run: nextRun,
             file: facts.file,
@@ -816,7 +949,7 @@ export function workflow(opts: WorkflowOptions = {}) {
             ...(facts.contract === undefined ? {} : { contract: facts.contract }),
             ...(oldState?.requested.phases === undefined ? {} : { phases: oldState.requested.phases }),
             ...(nextLabel === undefined ? {} : { label: nextLabel }),
-            ...(facts.box === true ? { box: true } : {}),
+            ...(nextBoxed ? { box: true } : {}),
             continuedFrom: oldRun,
             ...(facts.workflow === undefined ? {} : { workflow: facts.workflow }),
             ...(facts.version === undefined ? {} : { version: facts.version }),
@@ -950,13 +1083,15 @@ export function workflow(opts: WorkflowOptions = {}) {
         if (closure === undefined) {
           throw new RunRefusal("script-unreadable", `the script "${target.file}" cannot be read`);
         }
-        const boxed = await boxOf(facts.box);
-        const isBuiltinWorkflow =
-          facts.workflow !== undefined && workflowsOf(journal()).find((one) => one.id === facts.workflow)?.builtin !== undefined;
+        const origin = originOfWorkflow(target.workflow, target.version, target.file);
+        const boxed = facts.box === true || requiresBox(origin);
+        const isBuiltinWorkflow = origin === "builtin";
         const report = await checked(ctx, { file: target.file, text: closure.text }, boxed, {
           includeInternal: isBuiltinWorkflow,
+          origin,
         });
         if (!report.ok) throw new ScriptCheckFailed(report.errors);
+        if (boxed) await ensureBoxAvailable(origin === "user" ? "user workflow revision" : "workflow revision");
         const on = await scriptOn({ file: target.file, text: closure.text });
         const records = on !== undefined && "subscriptions" in on;
         const issues = inputIssues(report.input, records, facts.args);
@@ -1161,6 +1296,7 @@ export function workflow(opts: WorkflowOptions = {}) {
               state: input.state ?? null,
               workflow: input.workflow ?? null,
               directory: input.directory ?? null,
+              timer: input.timer ?? null,
               since: input.since ?? null,
             });
             const after =
@@ -1181,10 +1317,12 @@ export function workflow(opts: WorkflowOptions = {}) {
                   requestedAt: state?.requestedAt ?? 0,
                   workflow: state?.requested.workflow,
                   directory: state?.requested.directory,
+                  ...(input.timer === undefined ? {} : { timer: triggerTimerOf(reader, folded, state) }),
                 };
               })
               .filter((item) => input.workflow === undefined || item.workflow === input.workflow)
               .filter((item) => input.directory === undefined || item.directory === input.directory)
+              .filter((item) => input.timer === undefined || item.timer === input.timer)
               .filter((item) => input.since === undefined || item.requestedAt >= input.since)
               .filter((item) => input.state === undefined || statusOf(reader, item.run, folded).state === input.state)
               .sort((a, b) => b.requestedAt - a.requestedAt || (b.run < a.run ? -1 : b.run > a.run ? 1 : 0));
@@ -1264,7 +1402,7 @@ export function workflow(opts: WorkflowOptions = {}) {
             const file = resolveFile(opts.root, input.file);
             const script = hashScriptClosure(file);
             if (script === undefined) throw new RunRefusal("script-unreadable", `the script "${file}" cannot be read`);
-            const report = await checked(ctx, { file, text: script.text }, opts.box ?? false);
+            const report = await checked(ctx, { file, text: script.text }, defaultBoxFor("user"), { origin: "user" });
             const includeSchemas = input.includeSchemas ?? true;
             const limit = input.limit ?? 10;
             const section = input.section ?? "errors";
@@ -1486,6 +1624,9 @@ export function workflow(opts: WorkflowOptions = {}) {
 
             // 1. Explicit choice answers a paused run in place (same `run`).
             if (input.choice !== undefined) {
+              if (input.choice !== "cancel" && effectiveRunBox(facts)) {
+                await ensureBoxAvailable(`workflow.resume (${run})`);
+              }
               const resolved = await runner.resolvePause(run, input.choice);
               return { run, finished: resolved.finished };
             }
@@ -1516,6 +1657,9 @@ export function workflow(opts: WorkflowOptions = {}) {
             }
 
             // 3. Unedited, non-finished run without `from`: continue the SAME run.
+            if (effectiveRunBox(facts)) {
+              await ensureBoxAvailable(`workflow.resume (${run})`);
+            }
             if (state?.paused !== undefined) {
               const resolved = await runner.resolvePause(run, "retry");
               return { run, finished: resolved.finished };
@@ -1627,7 +1771,12 @@ export function workflow(opts: WorkflowOptions = {}) {
       const birth = action("workflow.subscription.birth", {
         description: "Issue the id of the run that a record starts under an installation, and give the run its grant.",
         input: z.object({ installation: z.number().int(), record: z.string().optional() }),
-        output: z.object({ run: RunId.optional(), refused: z.string().optional(), phases: WorkflowPhases.optional() }),
+        output: z.object({
+          run: RunId.optional(),
+          refused: z.string().optional(),
+          phases: WorkflowPhases.optional(),
+          box: z.boolean().optional(),
+        }),
         recovery: "repeat",
         effect: "record",
         world: "niwa",
@@ -1645,6 +1794,21 @@ export function workflow(opts: WorkflowOptions = {}) {
           const script = hashScriptClosure(found.file);
           if (script?.hash !== found.hash || (found.version !== undefined && versionOf(found.file) !== found.version)) {
             throw new RunRefusal("script-changed", `the installed script "${found.file}" is not the one that was installed: install it again`);
+          }
+          const origin = originOfInstallation(found);
+          if (strictUserScripts && origin === "user") {
+            const issues = await checkUserScriptSecurity({ file: found.file, text: script.text });
+            if (issues.length > 0) {
+              return { refused: `security: ${issues.map((e) => e.message).join("; ")}` };
+            }
+          }
+          const boxed = found.box === true || requiresBox(origin);
+          if (boxed) {
+            try {
+              await ensureBoxAvailable(`subscription ${found.id}`);
+            } catch (error) {
+              return { refused: error instanceof Error ? error.message : String(error) };
+            }
           }
           const templates = found.uses.filter((use) => isRuleTemplate(use));
           let filled: RuleSpec[] = [];
@@ -1670,15 +1834,16 @@ export function workflow(opts: WorkflowOptions = {}) {
             const rules = withinInstaller(installer, specsOf(profile).filter(notEmit));
             api.issueToken("run", run, { grant: grant([...rules, ...filled, emitRule]), parent: installer });
           }
-          return { run, ...(phases === undefined ? {} : { phases }) };
+          return { run, ...(phases === undefined ? {} : { phases }), ...(boxed ? { box: true } : {}) };
         },
       });
 
       const startRun =
         (installation: Installation): Handler<unknown> =>
         async (_data, ctx, stored) => {
-          const { run, phases } = await ctx.call(birth, { installation: installation.seq, record: stored.id });
+          const { run, phases, box } = await ctx.call(birth, { installation: installation.seq, record: stored.id });
           if (run === undefined) return;
+          const boxed = box === true || installation.box === true || requiresBox(originOfInstallation(installation));
           await ctx.emit(
             RunRequested,
             {
@@ -1688,7 +1853,7 @@ export function workflow(opts: WorkflowOptions = {}) {
               hash: installation.hash,
               contract: installation.contract,
               ...(phases === undefined ? {} : { phases }),
-              ...(installation.box === true ? { box: true } : {}),
+              ...(boxed ? { box: true } : {}),
               ...(installation.workflow === undefined ? {} : { workflow: installation.workflow }),
               ...(installation.version === undefined ? {} : { version: installation.version }),
               installation: installation.id,
@@ -1728,11 +1893,17 @@ export function workflow(opts: WorkflowOptions = {}) {
         const file = registered === undefined ? resolveFile(opts.root, input.file ?? "") : storedOf(registered.id, registered.latest.version);
         const script = hashScriptClosure(file);
         if (script === undefined) throw new RunRefusal("script-unreadable", `the script "${file}" cannot be read`);
-        const boxed = await boxOf(input.box);
+        const origin: WorkflowOrigin =
+          input.builtin !== undefined || (registered !== undefined && originOfWorkflow(registered.id, registered.latest.version, file) === "builtin")
+            ? "builtin"
+            : "user";
+        const boxed = resolveBoxFlag(input.box, origin, origin === "user" ? "user workflow installation" : "workflow installation");
         const report = await checked(ctx, { file, text: script.text }, boxed, {
-          includeInternal: input.builtin !== undefined || registered?.builtin !== undefined,
+          includeInternal: origin === "builtin",
+          origin,
         });
         if (!report.ok || report.contract === undefined) throw new ScriptCheckFailed(report.errors);
+        if (boxed) await ensureBoxAvailable(origin === "user" ? "user workflow installation" : "workflow installation");
         const contract = report.contract;
         const on = await scriptOn({ file, text: script.text });
         if (on === undefined || "bad" in on || on.subscriptions.length === 0) {
@@ -2003,9 +2174,10 @@ export function workflow(opts: WorkflowOptions = {}) {
           dependents.map((dependent) => {
             const file = storedEntry(api.home(), dependent.id, dependent.latest.version);
             const script = file === undefined ? undefined : hashScriptClosure(file);
+            const origin: WorkflowOrigin = dependent.builtin !== undefined ? "builtin" : "user";
             return file === undefined || script === undefined
               ? undefined
-              : checked(ctx, { file, text: script.text }, opts.box ?? false, { includeInternal: dependent.builtin !== undefined });
+              : checked(ctx, { file, text: script.text }, defaultBoxFor(origin), { includeInternal: origin === "builtin", origin });
           }),
         );
         const rechecked: Array<{ id: WorkflowId; version: WorkflowVersion; ok: boolean }> = [];
@@ -2043,8 +2215,11 @@ export function workflow(opts: WorkflowOptions = {}) {
         const script = hashScriptClosure(file);
         const version = versionOf(file);
         if (script === undefined || version === undefined) throw new RunRefusal("script-unreadable", `the script "${file}" cannot be read`);
-        const report = await checked(ctx, { file, text: script.text }, opts.box ?? false, {
+        const origin: WorkflowOrigin = builtin !== undefined ? "builtin" : "user";
+        const boxed = defaultBoxFor(origin);
+        const report = await checked(ctx, { file, text: script.text }, boxed, {
           includeInternal: builtin !== undefined,
+          origin,
         });
         if (!report.ok || report.contract === undefined) throw new ScriptCheckFailed(report.errors);
         const described = EntityDescription.safeParse(builtin?.description ?? report.description);
@@ -2055,7 +2230,9 @@ export function workflow(opts: WorkflowOptions = {}) {
           );
         }
         const description = described.data;
-        const declared = await describe(file, boxFor(opts.box ?? false));
+        const describeBoxed = describeRequiresBox(origin, boxed);
+        if (describeBoxed) await ensureBoxAvailable("workflow.register");
+        const declared = await describe(file, boxFor(describeBoxed));
         const name = "described" in declared ? declared.described.name : undefined;
         const holder = name === undefined ? undefined : workflowsOf(journal()).find((one) => one.id !== existing?.id && one.latest.name === name);
         if (holder !== undefined) {
@@ -2907,6 +3084,50 @@ function fromMatchesRecordedRun(state: RunRecordState, from: string): boolean {
   return false;
 }
 
+function timerNameFromRecordData(data: unknown): string | undefined {
+  if (typeof data !== "object" || data === null || Array.isArray(data)) return undefined;
+  const timer = (data as { timer?: unknown }).timer;
+  return typeof timer === "string" && timer.length > 0 ? timer : undefined;
+}
+
+/**
+ * Extract the triggering timer name (`timer.fired` -> `data.timer`) for a workflow run,
+ * inspecting the run's trigger payload (`args: { id, type: "timer.fired", data: { timer } }`),
+ * the referenced/cause journal record, and `continuedFrom` / `resumedFrom` ancestors.
+ */
+function triggerTimerOf(reader: JournalReader, store: RunStore, initial: RunRecordState | undefined): string | undefined {
+  const visited = new Set<string>();
+  for (let current = initial; current !== undefined && !visited.has(current.run); ) {
+    visited.add(current.run);
+    const args = current.requested.args;
+    if (typeof args === "object" && args !== null && !Array.isArray(args)) {
+      const rec = args as { id?: unknown; type?: unknown; data?: unknown };
+      if (rec.type === "timer.fired") {
+        const direct = timerNameFromRecordData(rec.data);
+        if (direct !== undefined) return direct;
+      }
+      if (typeof rec.id === "string" && rec.id.length > 0) {
+        const row = reader.get(recordId(rec.id));
+        if (row?.type === "timer.fired") {
+          const fromRow = timerNameFromRecordData(row.data);
+          if (fromRow !== undefined) return fromRow;
+        }
+      }
+    }
+    const reqRow = reader.get(current.requestedRecordId);
+    if (reqRow?.cause !== null && reqRow?.cause !== undefined) {
+      const causeRow = reader.get(reqRow.cause);
+      if (causeRow?.type === "timer.fired") {
+        const fromCause = timerNameFromRecordData(causeRow.data);
+        if (fromCause !== undefined) return fromCause;
+      }
+    }
+    const prior = current.requested.continuedFrom ?? current.requested.resumedFrom;
+    current = prior === undefined ? undefined : store.get(prior);
+  }
+  return undefined;
+}
+
 function depthOf(store: RunStore, run: string): number {
   let depth = 0;
   for (let at = store.parentOf(run); at !== undefined && depth < 1_000; at = store.parentOf(at)) depth += 1;
@@ -3036,7 +3257,7 @@ export {
 export { WorkflowInspection, WorkflowStep } from "./inspect.ts";
 export { Measures, StatsFold, StatsInput, StatsOutput, UsageTotalsSchema, VersionStats, workflowStats } from "./stats.ts";
 export type { UsageTotals } from "./stats.ts";
-export type { CheckError, CheckReport } from "./check.ts";
+export type { CheckError, CheckReport, UserScriptPolicy } from "./check.ts";
 export { RunStore, runStoreOf } from "./run-store.ts";
 export type { RunRecordState, StepAttemptState } from "./run-store.ts";
 export {

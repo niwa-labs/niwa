@@ -36,6 +36,25 @@ import type { AgentOptions, ScriptRequest } from "./language.ts";
 
 const [mode, scriptUrl, argsJson] = process.argv.slice(2);
 
+/** Minimal environment allowlist enforced inside boxed script processes as defense-in-depth. */
+const BOXED_ENV_ALLOWLIST = new Set([
+  "PATH",
+  "HOME",
+  "LANG",
+  "LC_ALL",
+  "TZ",
+  "NIWA_WORKFLOW_RUN",
+  "NIWA_WORKFLOW_BOX",
+]);
+
+if (process.env.NIWA_WORKFLOW_BOX === "boxed") {
+  for (const key of Object.keys(process.env)) {
+    if (!BOXED_ENV_ALLOWLIST.has(key)) {
+      delete process.env[key];
+    }
+  }
+}
+
 let calls = 0;
 let outsideOrdinal = 0;
 const pending = new Map<number, { resolve(value: unknown): void; reject(error: Error): void; branch?: Branch | undefined; parked?: boolean; clock?: boolean }>();

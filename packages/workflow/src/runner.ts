@@ -20,7 +20,7 @@ import { z } from "zod";
 
 import { StepCancelled, TOKEN_ENV } from "@niwa-labs/core";
 import { spawnAgent } from "@niwa-labs/sandbox";
-import type { AgentProcess, BoxSandboxName } from "@niwa-labs/sandbox";
+import type { AgentProcess, BoxSandboxName, Sandbox } from "@niwa-labs/sandbox";
 
 import { isPausing } from "./bridge.ts";
 import { readableRoots } from "./installation.ts";
@@ -42,7 +42,7 @@ export const DEFAULT_PARK_AFTER_MS = 15_000;
  * outside the process, no network, and an environment of only what the bridge needs.
  */
 export interface ScriptBox {
-  readonly sandbox: BoxSandboxName;
+  readonly sandbox: BoxSandboxName | Sandbox;
   /** The host's keys: a box never reads them, whatever else it may read. */
   readonly closed: readonly string[];
   /** What the box may read besides the script and the packages niwa runs with. */
@@ -196,7 +196,12 @@ export async function spawnScriptChild(mode: "run" | "describe", file: string, e
           cwd: dirname(path),
           box: {
             sandbox: box.sandbox,
-            spec: { cwd: dirname(path), read: [...readableRoots(), ...(box.read ?? [])], closed: [...box.closed] },
+            spec: {
+              cwd: dirname(path),
+              read: [...readableRoots(), ...(box.read ?? [])],
+              closed: [...box.closed],
+              env: { PATH: "/usr/bin:/bin" },
+            },
             mark: run,
           },
         }),

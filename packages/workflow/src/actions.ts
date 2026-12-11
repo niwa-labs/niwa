@@ -143,6 +143,7 @@ export const RunsInput = z.object({
   state: RunState.optional().describe('Filter by state ("running", "paused", or "finished")'),
   workflow: z.string().min(1).optional().describe("Filter by registered workflow id (wf-...)"),
   directory: z.string().min(1).optional().describe("Filter by project directory path"),
+  timer: z.string().min(1).optional().describe("Filter by triggering timer name (from timer.fired)"),
   since: z.number().int().nonnegative().optional().describe("Only runs requested at or after epoch ms"),
   limit: z.number().int().min(1).max(200).optional().describe("Max runs per page (default 20, max 200)"),
   cursor: CursorField,
@@ -363,7 +364,7 @@ export const workflowInspect = actionRef("workflow.inspect", {
 
 export const workflowRuns = actionRef("workflow.runs", {
   description:
-    "List workflow runs with state, phase progress, and pause/request info, newest first (default limit 20; filter by state, workflow, or directory).",
+    "List workflow runs with state, phase progress, and pause/request info, newest first (default limit 20; filter by state, workflow, directory, or timer).",
   input: RunsInput,
   output: RunsOutput,
 });

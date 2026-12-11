@@ -105,7 +105,7 @@ import { ReplaySettleOrder } from "./replay-order.ts";
 import { decide, fromMatchesKey } from "./revise.ts";
 import type { CurrentCall, RecordedCall, RevisionReport } from "./revise.ts";
 import { DEFAULT_PARK_AFTER_MS, hasLiveChild, parkRun, runScript, stopRunAndWait } from "./runner.ts";
-import type { CallRequest, ScriptBox } from "./runner.ts";
+import type { CallRequest, RunnerResult, ScriptBox } from "./runner.ts";
 import { RunStore, stepInputHash, stopHolds } from "./run-store.ts";
 import type { RunRecordState, StepAttemptState } from "./run-store.ts";
 import type { StoredVersion } from "./store.ts";
@@ -132,6 +132,8 @@ export interface WorkflowRunnerDeps {
   readonly store: RunStore;
   readonly parkAfterMs?: number;
   readonly boxFor: (boxed: boolean | undefined) => ScriptBox | undefined;
+  readonly requireRunBox?: (requested: RunRecordState["requested"]) => Promise<ScriptBox | undefined>;
+  readonly checkRunPolicy?: (requested: RunRecordState["requested"], source: { file: string; text: string }) => Promise<string | undefined>;
   readonly describe: (file: string, box: ScriptBox | undefined, run?: string) => Promise<DescribeResult>;
   readonly emitTypesOf: (described: Described | undefined) => Map<string, RecordType<unknown>>;
   readonly recordType: (name: string) => RecordType<unknown> | undefined;
@@ -2372,7 +2374,35 @@ export class WorkflowRunner {
     }
 
     const closure = hashScriptClosure(file);
-    const read = closure === undefined ? undefined : await this.deps.describe(file, this.deps.boxFor(state.requested.box), `describe:${run}`);
+    // 1b. Enforce static user-script security policy and origin-aware sandbox policy BEFORE describing or spawning child.ts
+    // (covers cold restarts, replays, and runs queued before a stricter host policy took effect).
+    if (closure !== undefined && this.deps.checkRunPolicy !== undefined) {
+      const policyProblem = await this.deps.checkRunPolicy(state.requested, { file, text: closure.text });
+      if (policyProblem !== undefined) {
+        await this.emitPaused(run, policyProblem, undefined, 0, ["cancel"]);
+        await this.finalizeAmend(run, false);
+        return;
+      }
+    }
+    let runBox: ScriptBox | undefined;
+    try {
+      runBox = this.deps.requireRunBox !== undefined ? await this.deps.requireRunBox(state.requested) : this.deps.boxFor(state.requested.box);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      await this.emitPaused(run, reason.includes("sandbox-required") ? reason : `sandbox-required: ${reason}`, undefined, 0, ["retry", "cancel"]);
+      await this.finalizeAmend(run, false);
+      return;
+    }
+
+    let read: DescribeResult | undefined;
+    try {
+      read = closure === undefined ? undefined : await this.deps.describe(file, runBox, `describe:${run}`);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      await this.emitPaused(run, `sandbox-required: ${reason}`, undefined, 0, ["retry", "cancel"]);
+      await this.finalizeAmend(run, false);
+      return;
+    }
     const described = read !== undefined && "described" in read && read.described.problems.length === 0 ? read.described : undefined;
     const phases = state.requested.phases ?? described?.phases;
     const contract = described === undefined ? undefined : contractOf(described);
@@ -2393,7 +2423,7 @@ export class WorkflowRunner {
         ...((changed.length > 0 ? state.requested.contract : contract) === undefined
           ? {}
           : { contract: changed.length > 0 ? state.requested.contract : contract }),
-        ...(state.requested.box === true ? { box: true } : {}),
+        ...(runBox !== undefined || state.requested.box === true ? { box: true } : {}),
         ...(phases === undefined ? {} : { phases }),
         ...(state.requested.resumedFrom === undefined ? {} : { resumedFrom: state.requested.resumedFrom }),
         ...(state.requested.continuedFrom === undefined ? {} : { continuedFrom: state.requested.continuedFrom }),
@@ -4074,8 +4104,11 @@ export class WorkflowRunner {
       file,
       args,
       run,
-      this.deps.boxFor(state.requested.box),
-    ).finally(() => {
+      runBox,
+    ).catch((error: unknown): RunnerResult => {
+      const message = error instanceof Error ? error.message : String(error);
+      return { ok: false, error: message, ...(error instanceof Error ? { errorName: error.name } : {}) };
+    }).finally(() => {
       replayOrder.open();
       if (this.inFlightAborts.get(run) === abortMap) this.inFlightAborts.delete(run);
       return notes.catch(() => undefined);

@@ -1,6 +1,6 @@
 /** The cockpit module of the workflow plugin: its runs on the home page, the list of runs and the page of one run. */
 
-import { definePlugin, PageLink, useViewer } from "@niwa-labs/cockpit-sdk";
+import { definePlugin, PageLink, useViewer, type PageProps } from "@niwa-labs/cockpit-sdk";
 
 import { RunPage } from "./run-page.tsx";
 import { LaunchPage } from "./launch.tsx";
@@ -10,8 +10,9 @@ import { RunEntityChip } from "./run-chip.tsx";
 import { Runs } from "./runs.tsx";
 import { RunCodePage, WorkflowCodePage } from "./source-view.tsx";
 
-function RunsPage() {
+function RunsPage({ search }: PageProps) {
   const viewer = useViewer();
+  const timer = search.timer?.trim() || undefined;
   return (
     <div className="desk-page">
       <header className="desk-heading">
@@ -25,7 +26,7 @@ function RunsPage() {
           )}
         </div>
       </header>
-      <Runs />
+      <Runs timer={timer} />
     </div>
   );
 }

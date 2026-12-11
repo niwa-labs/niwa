@@ -1,6 +1,6 @@
 /** The runs of the host, in blocks by the directory they were started for. */
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useCall, useHost, useViewer, PageLink } from "@niwa-labs/cockpit-sdk";
 import { Badge, IdChip, MiniPhaseTrack, StateRing, cn, formatAgo, type WorkState } from "@niwa-labs/ui-kit";
 
@@ -66,31 +66,71 @@ export function RunBlock({ group, showCode = false }: { group: RunGroup; showCod
 }
 
 /** The runs grouped by directory. Reads again when a record of a workflow run arrives. */
-export function Runs({ limit = 50, className }: { limit?: number; className?: string }) {
+export function Runs({ limit = 50, timer, className }: { limit?: number; timer?: string; className?: string }) {
   const viewer = useViewer();
   const host = useHost();
-  const runs = useCall(workflowRuns, { limit }, { refreshOn: { types: ["workflow.run.*", "workflow.phase.*", "workflow.step.resolved"] } });
+  const query = timer === undefined ? { limit } : { limit, timer };
+  const runs = useCall(workflowRuns, query, { refreshOn: { types: ["workflow.run.*", "workflow.phase.*", "workflow.step.resolved"] } });
   const [extra, setExtra] = useState<RunEntry[]>([]);
   const [extraCursor, setExtraCursor] = useState<string | undefined>(undefined);
   const [hasLoadedMore, setHasLoadedMore] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
   const [loadMoreError, setLoadMoreError] = useState<string | undefined>(undefined);
 
-  if (runs.isPending) return <p className="text-sm text-muted-foreground">Loading runs…</p>;
-  if (runs.isError) return <p role="alert" className="text-sm text-destructive">The runs could not be read: {runs.error.message}</p>;
+  useEffect(() => {
+    setExtra([]);
+    setExtraCursor(undefined);
+    setHasLoadedMore(false);
+    setLoadMoreError(undefined);
+  }, [timer]);
+
+  const filterBanner = timer === undefined ? null : (
+    <div data-slot="runs-timer-filter" className="flex flex-wrap items-center gap-2 text-sm">
+      <Badge variant="secondary">Таймер: {timer}</Badge>
+      <PageLink to="/runs" className="text-xs text-primary hover:underline">
+        Сбросить фильтр
+      </PageLink>
+    </div>
+  );
+
+  if (runs.isPending) {
+    return (
+      <div data-slot="runs" className={cn("flex min-w-0 flex-col gap-3", className)}>
+        {filterBanner}
+        <p className="text-sm text-muted-foreground">Loading runs…</p>
+      </div>
+    );
+  }
+  if (runs.isError) {
+    return (
+      <div data-slot="runs" className={cn("flex min-w-0 flex-col gap-3", className)}>
+        {filterBanner}
+        <p role="alert" className="text-sm text-destructive">The runs could not be read: {runs.error.message}</p>
+      </div>
+    );
+  }
 
   const seen = new Set(runs.data.entries.map((entry) => entry.run));
   const combined = [...runs.data.entries, ...extra.filter((entry) => !seen.has(entry.run))];
   const nextCursor = hasLoadedMore ? extraCursor : runs.data.nextCursor;
   const groups = groupByDirectory(combined);
-  if (groups.length === 0) return <p className="text-sm text-muted-foreground">No runs yet.</p>;
+  if (groups.length === 0) {
+    return (
+      <div data-slot="runs" className={cn("flex min-w-0 flex-col gap-3", className)}>
+        {filterBanner}
+        <p className="text-sm text-muted-foreground">
+          {timer === undefined ? "No runs yet." : `Запусков по таймеру «${timer}» пока нет.`}
+        </p>
+      </div>
+    );
+  }
 
   const loadMore = async () => {
     if (!nextCursor || loadingMore) return;
     setLoadingMore(true);
     setLoadMoreError(undefined);
     try {
-      const page = await host.call(workflowRuns, { limit, cursor: nextCursor });
+      const page = await host.call(workflowRuns, { ...query, cursor: nextCursor });
       setExtra((prev) => [...prev, ...page.entries]);
       setExtraCursor(page.nextCursor);
       setHasLoadedMore(true);
@@ -103,6 +143,7 @@ export function Runs({ limit = 50, className }: { limit?: number; className?: st
 
   return (
     <div data-slot="runs" className={cn("flex min-w-0 flex-col gap-3", className)}>
+      {filterBanner}
       {groups.map((group) => (
         <RunBlock key={group.directory ?? ""} group={group} showCode={viewer.owner} />
       ))}

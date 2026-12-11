@@ -62,9 +62,406 @@ export interface CheckError {
   file: string;
   line: number;
   column: number;
-  /** The code of the type checker (`TS2339`), `workflow` for a script that is not `export default workflow({ ... }, fn)`, `uses` for a mask of `uses` that names no action or an `ask()` call on a harness `uses` does not list, `emit` for a record the script may not write, `on` for an `on` the host cannot serve, `wait` for a filter of a wait no record of its type can hold or a type it names by reference that the host does not know or writes at another version, `read` for such a type of a read, `schema` for an `input`, `output` or record of `emits` that is not a JSON Schema, `phases` for phases that are not a list of `{ title, detail? }` with titles of their own, written in the declaration, or `describe` for a module that could not be read. */
+  /** The code of the type checker (`TS2339`), `workflow` for a script that is not `export default workflow({ ... }, fn)`, `uses` for a mask of `uses` that names no action or an `ask()` call on a harness `uses` does not list, `emit` for a record the script may not write, `on` for an `on` the host cannot serve, `wait` for a filter of a wait no record of its type can hold or a type it names by reference that the host does not know or writes at another version, `read` for such a type of a read, `schema` for an `input`, `output` or record of `emits` that is not a JSON Schema, `phases` for phases that are not a list of `{ title, detail? }` with titles of their own, written in the declaration, `security` for imports or host-escape constructs disallowed in user scripts under strict policy, or `describe` for a module that could not be read. */
   code: string;
   message: string;
+}
+
+/** Static security policy applied to non-builtin (user-authored) workflow scripts. */
+export type UserScriptPolicy = "standard" | "strict";
+
+/** Exact module specifiers permitted in user-authored scripts under strict policy. */
+const ALLOWED_USER_EXACT_IMPORTS = new Set([
+  "zod",
+  "@niwa-labs/flow",
+  "@niwa-labs/flow-code",
+  "@niwa-labs/flow-eval",
+  "@niwa-labs/script",
+]);
+
+/** Pattern for `@niwa-labs/<package>/records` and `@niwa-labs/<package>/flow` imports. */
+const ALLOWED_USER_SUBPATH_IMPORT = /^@niwa-labs\/[a-z0-9][a-z0-9._-]*\/(?:records|flow)$/;
+
+/** Whether a static module specifier is allowed in user-authored scripts under strict policy. */
+export function isAllowedUserImport(specifier: string): boolean {
+  if (ALLOWED_USER_EXACT_IMPORTS.has(specifier)) return true;
+  return ALLOWED_USER_SUBPATH_IMPORT.test(specifier) && !specifier.includes("..");
+}
+
+/** Host globals and dynamic code-evaluation primitives disallowed in strict user scripts. */
+const FORBIDDEN_USER_GLOBALS = new Set([
+  "Bun",
+  "process",
+  "Deno",
+  "require",
+  "eval",
+  "Function",
+  "AsyncFunction",
+  "GeneratorFunction",
+  "AsyncGeneratorFunction",
+  "fetch",
+  "WebSocket",
+  "XMLHttpRequest",
+  "EventSource",
+  "Worker",
+  "SharedWorker",
+  "globalThis",
+  "global",
+  "window",
+  "self",
+]);
+
+/**
+ * Static AST guard for user-authored scripts under `userScriptPolicy: "strict"`.
+ * Rejects disallowed module specifiers (anything outside `zod` and allowlisted `@niwa-labs/*`
+ * workflow/record/flow packages), dynamic `import()`, `import.meta`, `import = require(...)`,
+ * `.constructor` escapes, and unbound references to host globals (`Bun`, `process`, `Deno`,
+ * `require`, `eval`, `Function`, `fetch`, `WebSocket`, `globalThis`, `global`, `window`, `self`, etc.).
+ */
+export function userScriptSecurityErrors(ts: typeof Ts, source: Ts.SourceFile, file: string): CheckError[] {
+  const errors: CheckError[] = [];
+  const push = (node: Ts.Node, message: string): void => {
+    errors.push({ file, ...placeOf(ts, source, node), code: "security", message });
+  };
+
+  const hasDeclare = (node: Ts.Node): boolean =>
+    ts.canHaveModifiers(node) && (ts.getModifiers(node)?.some((mod) => mod.kind === ts.SyntaxKind.DeclareKeyword) ?? false);
+
+  const collectBindingNames = (name: Ts.BindingName, out: Set<string>): void => {
+    if (ts.isIdentifier(name)) {
+      out.add(name.text);
+      return;
+    }
+    for (const element of name.elements) {
+      if (ts.isBindingElement(element)) collectBindingNames(element.name, out);
+    }
+  };
+
+  const visitBindingDefaults = (name: Ts.BindingName, scope: ReadonlySet<string>): void => {
+    if (ts.isIdentifier(name)) return;
+    for (const element of name.elements) {
+      if (!ts.isBindingElement(element)) continue;
+      if (element.propertyName !== undefined && ts.isComputedPropertyName(element.propertyName)) {
+        visit(element.propertyName.expression, scope);
+      }
+      if (element.initializer !== undefined) visit(element.initializer, scope);
+      visitBindingDefaults(element.name, scope);
+    }
+  };
+
+  const collectImportBindings = (clause: Ts.ImportClause, out: Set<string>): void => {
+    if (clause.isTypeOnly) return;
+    if (clause.name !== undefined) out.add(clause.name.text);
+    const named = clause.namedBindings;
+    if (named === undefined) return;
+    if (ts.isNamespaceImport(named)) {
+      out.add(named.name.text);
+    } else {
+      for (const spec of named.elements) {
+        if (!spec.isTypeOnly) out.add(spec.name.text);
+      }
+    }
+  };
+
+  const visitVariableDeclList = (list: Ts.VariableDeclarationList, scope: Set<string>): void => {
+    for (const decl of list.declarations) {
+      if (decl.initializer !== undefined) visit(decl.initializer, scope);
+      visitBindingDefaults(decl.name, scope);
+      collectBindingNames(decl.name, scope);
+    }
+  };
+
+  const visitBlockStatements = (statements: readonly Ts.Statement[], parentScope: ReadonlySet<string>): void => {
+    const scope = new Set(parentScope);
+    // Pre-register hoisted non-ambient function/class/import declarations in this scope.
+    for (const stmt of statements) {
+      if (hasDeclare(stmt)) continue;
+      if (ts.isFunctionDeclaration(stmt) && stmt.body !== undefined && stmt.name !== undefined) {
+        scope.add(stmt.name.text);
+      } else if (ts.isClassDeclaration(stmt) && stmt.name !== undefined) {
+        scope.add(stmt.name.text);
+      } else if (ts.isImportDeclaration(stmt) && stmt.importClause !== undefined) {
+        const spec = ts.isStringLiteral(stmt.moduleSpecifier) ? stmt.moduleSpecifier.text : undefined;
+        if (spec !== undefined && isAllowedUserImport(spec)) collectImportBindings(stmt.importClause, scope);
+      }
+    }
+    for (const stmt of statements) {
+      if (ts.isVariableStatement(stmt)) {
+        if (hasDeclare(stmt)) continue;
+        visitVariableDeclList(stmt.declarationList, scope);
+        continue;
+      }
+      visit(stmt, scope);
+    }
+  };
+
+  const isUnboundForbidden = (node: Ts.Node, scope: ReadonlySet<string>): Ts.Identifier | undefined => {
+    if (!ts.isIdentifier(node)) return undefined;
+    return !scope.has(node.text) && FORBIDDEN_USER_GLOBALS.has(node.text) ? node : undefined;
+  };
+
+  const visitFunctionLike = (
+    node: Ts.FunctionLikeDeclarationBase & { body?: Ts.ConciseBody | undefined; name?: Ts.PropertyName | undefined },
+    scope: ReadonlySet<string>,
+  ): void => {
+    if (node.name !== undefined && ts.isComputedPropertyName(node.name)) {
+      visit(node.name.expression, scope);
+    }
+    const fnScope = new Set(scope);
+    if ((ts.isFunctionExpression(node) || ts.isFunctionDeclaration(node)) && node.name !== undefined) {
+      fnScope.add(node.name.text);
+    }
+    for (const param of node.parameters) {
+      if (param.initializer !== undefined) visit(param.initializer, fnScope);
+      visitBindingDefaults(param.name, fnScope);
+      collectBindingNames(param.name, fnScope);
+    }
+    if (node.body !== undefined) {
+      if (ts.isBlock(node.body)) visitBlockStatements(node.body.statements, fnScope);
+      else visit(node.body, fnScope);
+    }
+  };
+
+  const visit = (node: Ts.Node, scope: ReadonlySet<string>): void => {
+    if (
+      ts.isTypeNode(node) ||
+      ts.isInterfaceDeclaration(node) ||
+      ts.isTypeAliasDeclaration(node) ||
+      ts.isTypeParameterDeclaration(node)
+    ) {
+      return;
+    }
+    if (hasDeclare(node)) return;
+
+    if (ts.isImportDeclaration(node)) {
+      const spec = ts.isStringLiteral(node.moduleSpecifier) ? node.moduleSpecifier.text : node.moduleSpecifier.getText(source);
+      if (!isAllowedUserImport(spec)) {
+        push(
+          node.moduleSpecifier,
+          `import "${spec}" is not allowed in user scripts: only "zod" and allowlisted @niwa-labs/* workflow/record/flow packages may be imported`,
+        );
+      }
+      return;
+    }
+
+    if (ts.isExportDeclaration(node)) {
+      if (node.moduleSpecifier !== undefined) {
+        const spec = ts.isStringLiteral(node.moduleSpecifier) ? node.moduleSpecifier.text : node.moduleSpecifier.getText(source);
+        if (!isAllowedUserImport(spec)) {
+          push(
+            node.moduleSpecifier,
+            `re-export from "${spec}" is not allowed in user scripts: only "zod" and allowlisted @niwa-labs/* workflow/record/flow packages may be imported`,
+          );
+        }
+        return;
+      }
+      if (node.exportClause !== undefined && ts.isNamedExports(node.exportClause)) {
+        for (const element of node.exportClause.elements) {
+          const local = element.propertyName ?? element.name;
+          if (!scope.has(local.text) && FORBIDDEN_USER_GLOBALS.has(local.text)) {
+            push(local, `exporting host global "${local.text}" is not allowed in user scripts`);
+          }
+        }
+      }
+      return;
+    }
+
+    if (ts.isImportEqualsDeclaration(node)) {
+      push(node, "import ... = require(...) is not allowed in user scripts");
+      return;
+    }
+
+    if (ts.isMetaProperty(node) && node.keywordToken === ts.SyntaxKind.ImportKeyword) {
+      push(node, "import.meta is not allowed in user scripts");
+      return;
+    }
+
+    if (ts.isBlock(node) || ts.isModuleBlock(node)) {
+      visitBlockStatements(node.statements, scope);
+      return;
+    }
+
+    if (ts.isCaseClause(node)) {
+      visit(node.expression, scope);
+      visitBlockStatements(node.statements, scope);
+      return;
+    }
+
+    if (ts.isDefaultClause(node)) {
+      visitBlockStatements(node.statements, scope);
+      return;
+    }
+
+    if (ts.isVariableStatement(node)) {
+      visitVariableDeclList(node.declarationList, new Set(scope));
+      return;
+    }
+
+    if (
+      ts.isFunctionDeclaration(node) ||
+      ts.isFunctionExpression(node) ||
+      ts.isArrowFunction(node) ||
+      ts.isMethodDeclaration(node) ||
+      ts.isGetAccessorDeclaration(node) ||
+      ts.isSetAccessorDeclaration(node) ||
+      ts.isConstructorDeclaration(node)
+    ) {
+      visitFunctionLike(node, scope);
+      return;
+    }
+
+    if (ts.isClassDeclaration(node) || ts.isClassExpression(node)) {
+      const clsScope = new Set(scope);
+      if (node.name !== undefined) clsScope.add(node.name.text);
+      for (const clause of node.heritageClauses ?? []) {
+        if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue;
+        for (const heritage of clause.types) visit(heritage.expression, scope);
+      }
+      for (const member of node.members) {
+        if (ts.isPropertyDeclaration(member)) {
+          if (ts.isComputedPropertyName(member.name)) visit(member.name.expression, clsScope);
+          if (member.initializer !== undefined) visit(member.initializer, clsScope);
+        } else if (ts.isClassStaticBlockDeclaration(member)) {
+          visitBlockStatements(member.body.statements, clsScope);
+        } else {
+          visit(member, clsScope);
+        }
+      }
+      return;
+    }
+
+    if (ts.isCatchClause(node)) {
+      const catchScope = new Set(scope);
+      if (node.variableDeclaration !== undefined) {
+        visitBindingDefaults(node.variableDeclaration.name, catchScope);
+        collectBindingNames(node.variableDeclaration.name, catchScope);
+      }
+      visitBlockStatements(node.block.statements, catchScope);
+      return;
+    }
+
+    if (ts.isForStatement(node)) {
+      const loopScope = new Set(scope);
+      if (node.initializer !== undefined) {
+        if (ts.isVariableDeclarationList(node.initializer)) visitVariableDeclList(node.initializer, loopScope);
+        else visit(node.initializer, loopScope);
+      }
+      if (node.condition !== undefined) visit(node.condition, loopScope);
+      if (node.incrementor !== undefined) visit(node.incrementor, loopScope);
+      visit(node.statement, loopScope);
+      return;
+    }
+
+    if (ts.isForInStatement(node) || ts.isForOfStatement(node)) {
+      const loopScope = new Set(scope);
+      if (ts.isVariableDeclarationList(node.initializer)) visitVariableDeclList(node.initializer, loopScope);
+      else visit(node.initializer, loopScope);
+      visit(node.expression, loopScope);
+      visit(node.statement, loopScope);
+      return;
+    }
+
+    if (ts.isCallExpression(node)) {
+      if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+        push(node, "dynamic import() is not allowed in user scripts");
+        for (const arg of node.arguments) visit(arg, scope);
+        return;
+      }
+      const forbidden = isUnboundForbidden(bare(ts, node.expression), scope);
+      if (forbidden !== undefined) {
+        push(node, `calling "${forbidden.text}(...)" is not allowed in user scripts`);
+        for (const arg of node.arguments) visit(arg, scope);
+        return;
+      }
+    }
+
+    if (ts.isNewExpression(node)) {
+      const forbidden = isUnboundForbidden(bare(ts, node.expression), scope);
+      if (forbidden !== undefined) {
+        push(node, `constructing "new ${forbidden.text}(...)" is not allowed in user scripts`);
+        for (const arg of node.arguments ?? []) visit(arg, scope);
+        return;
+      }
+    }
+
+    if (ts.isPropertyAccessExpression(node)) {
+      if (node.name.text === "constructor") {
+        push(node.name, 'accessing ".constructor" is not allowed in user scripts');
+        visit(node.expression, scope);
+        return;
+      }
+      const forbidden = isUnboundForbidden(bare(ts, node.expression), scope);
+      if (forbidden !== undefined) {
+        push(node, `accessing "${forbidden.text}.${node.name.text}" is not allowed in user scripts`);
+        return;
+      }
+      visit(node.expression, scope);
+      return;
+    }
+
+    if (ts.isElementAccessExpression(node)) {
+      const key = textOf(ts, node.argumentExpression);
+      if (key === "constructor" || key === "__proto__") {
+        push(node.argumentExpression, `accessing [${JSON.stringify(key)}] is not allowed in user scripts`);
+      }
+      visit(node.expression, scope);
+      visit(node.argumentExpression, scope);
+      return;
+    }
+
+    if (ts.isPropertyAssignment(node)) {
+      if (ts.isComputedPropertyName(node.name)) visit(node.name.expression, scope);
+      visit(node.initializer, scope);
+      return;
+    }
+
+    if (ts.isShorthandPropertyAssignment(node)) {
+      const forbidden = isUnboundForbidden(node.name, scope);
+      if (forbidden !== undefined) {
+        push(node.name, `accessing host global "${forbidden.text}" is not allowed in user scripts`);
+      }
+      if (node.objectAssignmentInitializer !== undefined) visit(node.objectAssignmentInitializer, scope);
+      return;
+    }
+
+    if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node) || ts.isTypeAssertionExpression(node)) {
+      visit(node.expression, scope);
+      return;
+    }
+
+    if (ts.isLabeledStatement(node)) {
+      visit(node.statement, scope);
+      return;
+    }
+
+    if (ts.isBreakStatement(node) || ts.isContinueStatement(node)) return;
+
+    if (ts.isEnumDeclaration(node)) {
+      for (const member of node.members) {
+        if (member.initializer !== undefined) visit(member.initializer, scope);
+      }
+      return;
+    }
+
+    if (ts.isIdentifier(node)) {
+      if (!scope.has(node.text) && FORBIDDEN_USER_GLOBALS.has(node.text)) {
+        push(node, `accessing host global "${node.text}" is not allowed in user scripts`);
+      }
+      return;
+    }
+
+    ts.forEachChild(node, (child) => visit(child, scope));
+  };
+
+  visitBlockStatements(source.statements, new Set());
+  return errors;
+}
+
+/** Run the static user-script security guard on script source without executing any code. */
+export async function checkUserScriptSecurity(source: ScriptSource): Promise<CheckError[]> {
+  const ts = (await import("typescript")).default;
+  const parsed = ts.createSourceFile(source.file, source.text, ts.ScriptTarget.ESNext, true);
+  return userScriptSecurityErrors(ts, parsed, source.file);
 }
 
 /** Where the generated typing lives for the checker: a name no real file has. */
@@ -431,6 +828,8 @@ export interface Catalogue {
   records?: (type: string) => JsonSchema | undefined;
   /** The version of a record type the host knows, by its name: what a script that names the type by reference must name. */
   versions?: (type: string) => number | undefined;
+  /** Static security policy for non-builtin user scripts (`"strict"` blocks disallowed imports and host escapes). */
+  userScriptPolicy?: UserScriptPolicy;
 }
 
 /** Which of the described actions are irreversible: a mask of `uses` does not grant them. */
@@ -480,7 +879,7 @@ export function scriptChecker(): (source: ScriptSource, catalogue: Catalogue) =>
   const answers = new Map<string, TextCheck>();
   return async (source, catalogue) => {
     const file = resolve(source.file);
-    const key = `${file}:${sha256(source.text)}:${sha256(JSON.stringify([catalogue.actions, catalogue.callable, catalogue.rights ?? "unlimited", catalogue.triggers ?? [], [...(catalogue.blocks ?? [])]]))}`;
+    const key = `${file}:${sha256(source.text)}:${sha256(JSON.stringify([catalogue.actions, catalogue.callable, catalogue.rights ?? "unlimited", catalogue.triggers ?? [], [...(catalogue.blocks ?? [])], catalogue.userScriptPolicy ?? "standard"]))}`;
     let kept = answers.get(key);
     if (kept === undefined) {
       kept = await check({ file, text: source.text }, catalogue);
@@ -827,6 +1226,20 @@ async function check(source: ScriptSource, catalogue: Catalogue): Promise<TextCh
   const declaration = declarationOf(ts, parsed);
   const places = placesOf(ts, parsed);
   const errors: CheckError[] = [];
+  if (catalogue.userScriptPolicy === "strict") {
+    const securityErrors = userScriptSecurityErrors(ts, parsed, source.file);
+    if (securityErrors.length > 0) {
+      // Stop immediately before TypeScript module resolution or `describe` so forbidden files are never read or executed.
+      return {
+        file: source.file,
+        ok: false,
+        errors: securityErrors,
+        warnings: [],
+        readable: false,
+        places,
+      };
+    }
+  }
   if (declaration === undefined || "opaque" in declaration) {
     errors.push({
       file: source.file,
