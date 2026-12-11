@@ -86,7 +86,8 @@ export const GUIDE_CHAPTERS: readonly GuideChapter[] = [
     title: "Event-triggered scripts (on: and workflow.install)",
     content: `- \`on\` lists trigger record types as literals: \`on: ["wf.build.done", { type: "wf.review.requested", filter: { repo: "app" } }]\`. Only \`wf.*\` script-emitted types and host-configured trigger types are accepted in \`on\`.
 - A script with \`on\` takes no \`input\`; its handler receives \`(trigger: NiwaTrigger, niwa)\` where \`trigger\` is \`{ id, type, data }\`.
-- \`workflow.install({ id | file, description })\` subscribes matching records under profile \`wf:<sub-…>\` narrowed from the installer's grant. Records committed before installation are ignored.`,
+- \`workflow.install({ id | file, description })\` subscribes matching records under profile \`wf:<sub-…>\` narrowed from the installer's grant. Records committed before installation are ignored.
+- Scheduled scripts: create a dynamic one-shot or recurring timer via \`timer.create\` (\`at\`, \`every\`, \`daily\`, or 5-field \`cron\` with optional IANA \`timeZone\` and JSON \`payload\`), subscribe via \`on: [{ type: "timer.fired", filter: { timer: "<name>" } }]\` (or filter on \`payload.*\`), and install with \`workflow.install\`. \`trigger.data\` carries \`{ timer, due, at, payload?, fireCount?, owner? }\`; clean up with \`timer.remove\` and \`workflow.uninstall\`.`,
   },
   {
     id: "events",

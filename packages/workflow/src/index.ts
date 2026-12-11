@@ -345,6 +345,10 @@ export function workflow(opts: WorkflowOptions = {}) {
           if (!type.name.startsWith(SCRIPT_TYPES)) triggers.set(type.name, type);
         }
       }
+      const timerFired = api.recordType("timer.fired");
+      if (timerFired !== undefined && !triggers.has(timerFired.name)) {
+        triggers.set(timerFired.name, timerFired);
+      }
 
       let offered: { packages: OfferedPackage[]; roots: string[]; refused: string[] } | undefined;
       const scriptPackages = (): { packages: OfferedPackage[]; roots: string[]; refused: string[] } => {
