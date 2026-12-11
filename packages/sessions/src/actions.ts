@@ -234,6 +234,10 @@ const SessionStartFields = z.object({
   operation: z.string().min(1).max(200).optional().describe("Idempotency key for safe retries"),
   schema: JsonSchemaValue.optional().describe("JSON Schema validating the first turn's answer"),
   stuckAfter: z.number().int().positive().optional().describe("Inactivity threshold in ms before marking turn stuck"),
+  persistent: z
+    .boolean()
+    .optional()
+    .describe("Keep session alive past the calling workflow run (parents its grant to the run's installer/parent instead of the ephemeral run)"),
   waitMs: TurnTimeout.describe("Wait up to this many ms for the first turn to settle and return result (ignored on empty prompt; timeout leaves turn running)"),
   detail: z.enum(["summary", "full"]).optional().describe("Include full launch metadata and duplicate handle fields"),
 });

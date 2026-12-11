@@ -244,6 +244,11 @@ export interface WorkflowOptions {
    * to 0 MB RAM. Default: `15_000`.
    */
   parkAfterMs?: number;
+  /**
+   * Whether to auto-register the built-in `scheduled-prompt` workflow when `timers`, `kv`, and
+   * `sessions` are loaded. Default: `true`.
+   */
+  scheduledPrompts?: boolean;
 }
 
 /** Where a run came from: the workflow and version it runs, the installation that started it. */
@@ -281,6 +286,20 @@ const BuiltinRetired = z.object({ uninstalled: z.array(z.string()) });
 
 /** How long `workflow.wait` waits when it is not told, in milliseconds. */
 const DEFAULT_WAIT_MS = 60_000;
+
+/** The built-in workflow that runs freeform scheduled prompts on `timer.fired`. */
+const SCHEDULED_PROMPT_SCRIPT = fileURLToPath(new URL("./builtins/scheduled-prompt.ts", import.meta.url));
+
+/** Actions required on the host before auto-offering the built-in `scheduled-prompt` workflow. */
+const SCHEDULED_PROMPT_ACTIONS = [
+  "kv.get",
+  "kv.set",
+  "session.start",
+  "session.resume",
+  "session.turn-send",
+  "session.turn-wait",
+  "session.end",
+] as const;
 
 /** The plugin of the module. */
 export function workflow(opts: WorkflowOptions = {}) {
@@ -350,6 +369,19 @@ export function workflow(opts: WorkflowOptions = {}) {
           );
         }
       }
+      const timerFired = api.recordType("timer.fired");
+      if (
+        opts.scheduledPrompts !== false &&
+        timerFired !== undefined &&
+        SCHEDULED_PROMPT_ACTIONS.every((name) => api.actionMeta(name) !== undefined)
+      ) {
+        api.offer(BUILTIN_WORKFLOW, {
+          name: "scheduled-prompt",
+          file: SCHEDULED_PROMPT_SCRIPT,
+          description: "Run scheduled agent prompts triggered by dynamic timers",
+          triggers: [timerFired],
+        });
+      }
       for (const { plugin: by, value } of api.offers(BUILTIN_WORKFLOW)) {
         for (const entry of value.triggers ?? []) {
           const type = typeof entry === "string" ? api.recordType(entry) : entry;
@@ -361,7 +393,6 @@ export function workflow(opts: WorkflowOptions = {}) {
           if (!type.name.startsWith(SCRIPT_TYPES)) triggers.set(type.name, type);
         }
       }
-      const timerFired = api.recordType("timer.fired");
       if (timerFired !== undefined && !triggers.has(timerFired.name)) {
         triggers.set(timerFired.name, timerFired);
       }

@@ -54,6 +54,7 @@ import {
   closedPlacesOf,
   effectPossibleAfter,
   grant,
+  isOwnerGrant,
   owner,
   narrow,
   rule,
@@ -67,7 +68,7 @@ import { CORE_TYPES } from "@niwa-labs/core";
 import { COCKPIT_MODULE, SIGNAL_HANDLER, plugin, bindingOf } from "@niwa-labs/plugin";
 import { bindSignalOffers, createSignalBus } from "@niwa-labs/signal";
 import { fileURLToPath } from "node:url";
-import type { ActionContext, ArtifactRef, Caller, Grant, JournalReader, JsonValue, StoredRecord, Timestamp, Token } from "@niwa-labs/core";
+import type { ActionContext, ArtifactRef, Caller, Grant, JournalReader, JsonValue, Principal, StoredRecord, Timestamp, Token } from "@niwa-labs/core";
 import type { Plugin, CallerBinding } from "@niwa-labs/plugin";
 import {
   AskAnswerValidationError,
@@ -1235,8 +1236,91 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     const ownerRunOf = (ref: SessionRef): string | undefined =>
       api.db.open ? dbGetSession(api.db.client, ref, bootedAt)?.run : undefined;
 
+    /**
+     * Walk past ephemeral `run` principals to the durable ancestor caller (installer, owner, or host)
+     * that should parent a persistent session's grant so it outlives the creating run while still
+     * cascading closure when the installer's grant is revoked.
+     */
+    const persistentGrantParentOf = (caller: Caller): Caller => {
+      if (caller.kind !== "client" || caller.principal?.kind !== "run") return caller;
+      const journal = api.journal?.();
+      if (journal === undefined) return { kind: "host" };
+      let current: Principal = caller.principal;
+      const seen = new Set<string>();
+      while (current.kind === "run") {
+        const key = `${current.kind}:${current.id}`;
+        if (seen.has(key)) break;
+        seen.add(key);
+        const granted = journal
+          .find({ type: AccessGranted.name, field: "principal.id", equals: current.id })
+          .flatMap((row) => {
+            const parsed = AccessGranted.schema.safeParse(row.data);
+            return parsed.success && parsed.data.principal.kind === "run" ? [parsed.data] : [];
+          })
+          .at(-1);
+        if (granted === undefined || granted.parent === undefined) return { kind: "host" };
+        current = granted.parent.principal;
+      }
+      return callerOf(current);
+    };
+
+    /**
+     * Whether a workflow run may control an unowned (`ownerRun === undefined`) session without
+     * escalating privileges: allowed when the run holds unrestricted/owner rights, or when the
+     * target session is a managed session whose grant, harness tools, and box rules are contained
+     * within the run's own rights.
+     */
+    const isUnownedTargetAuthorized = (ref: SessionRef, caller: Caller): boolean => {
+      const rights = api.rights(caller);
+      if (rights === "unlimited" || isOwnerGrant(rights)) return true;
+      const target = lastLaunchOf(ref);
+      if (target === undefined) return false;
+      // A non-owner workflow run may only control unowned sessions parented to the same durable
+      // principal (e.g., its own installer's persistent sessions), never sessions belonging to
+      // the owner, host, or another client.
+      const callerParent = persistentGrantParentOf(caller);
+      if (!isOwnerCaller(callerParent)) {
+        const callerPrincipal = callerParent.kind === "client" ? callerParent.principal : undefined;
+        const targetPrincipal = target.parent?.kind === "client" ? target.parent.principal : undefined;
+        if (
+          callerPrincipal === undefined ||
+          targetPrincipal === undefined ||
+          callerPrincipal.kind !== targetPrincipal.kind ||
+          callerPrincipal.id !== targetPrincipal.id
+        ) {
+          return false;
+        }
+      }
+      const ownNames = new Set<string>([SUBMIT_ANSWER_ACTION, sessionOpenQuestions.name, accessMine]);
+      const targetRules = specsOf(target.rules).filter((spec) => {
+        const entry = rule(spec);
+        return entry.verb !== "call" || !ownNames.has(String(entry.name));
+      });
+      if (targetRules.length > 0 && "refused" in api.narrow(caller, targetRules)) return false;
+      const owned = startedOf(ref);
+      const callerTools = toolsOfGrant(rights);
+      if (callerTools !== undefined) {
+        const targetTools = owned?.tools ?? toolsOfGrant(target.rules);
+        if (targetTools === undefined || targetTools === "all") return false;
+        if (targetTools !== "niwa-only" && targetTools.allow.some((tool) => !callerTools.allow.includes(tool))) {
+          return false;
+        }
+      }
+      if (owned !== undefined) {
+        const inheritedBox = owned.parentSession !== undefined ? owned.boxAccess : undefined;
+        const req = owned.box === false || owned.box === "harness" ? owned.box : owned.box ?? inheritedBox;
+        if (req === false && heldRule(rights, PLAIN_CHILD_RULE) === undefined) return false;
+        const choice = resolveBoxChoice(sessionOf(ref).harness, req, inheritedBox);
+        if (choice.mode === "harness" && heldRule(rights, HARNESS_BOX_RULE) === undefined) return false;
+      }
+      const boxRules = boxOfSession(ref)?.view.rules ?? [];
+      if (boxRules.some((needed) => heldRule(rights, needed) === undefined)) return false;
+      return true;
+    };
+
     // Control of another session lets a caller speak through its grant and box.
-    // A run can direct its own sessions; a helper can direct itself and its descendants.
+    // A run can direct its own sessions, or an unowned session within its own rights; a helper can
+    // direct itself and its descendants.
     const authorizeControl = (ref: SessionRef, caller: Caller): void => {
       if (caller.kind !== "client" || caller.principal?.kind === "owner") return;
       const principal = caller.principal;
@@ -1244,6 +1328,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const run = principal?.kind === "run" ? runIdOfPrincipal(principal.id) : own === undefined ? undefined : ownerRunOf(own);
       const targetRun = ownerRunOf(ref);
       if (run === undefined && targetRun === undefined) return;
+      if (run !== undefined && targetRun === undefined && principal?.kind === "run") {
+        if (isUnownedTargetAuthorized(ref, caller)) return;
+      }
       if (run !== undefined && run === targetRun) {
         if (principal?.kind === "run") return;
         const seen = new Set<SessionRef>();
@@ -3168,7 +3255,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       api.db.open ? dbGetSession(api.db.client, ref, bootedAt)?.model : undefined;
 
     /** The box a session was last launched in: its mark and what its manifest says of the box. */
-    const boxOfSession = (ref: SessionRef): { mark: string; view: BoxView } | undefined => {
+    const boxOfSession = (ref: SessionRef): { mark: string; view: z.output<typeof SessionBoxManifest.schema> } | undefined => {
       try {
         const journal = api.journal?.();
         if (journal === undefined) return undefined;
@@ -3495,17 +3582,19 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         if (parent?.run !== undefined && parentSession !== undefined && ended(parentSession)) {
           throw new SessionRefusal("ended-parent", "the session that asked for a helper has ended");
         }
-        const run = principal?.kind === "run" ? runIdOfPrincipal(principal.id) : parentSession === undefined ? undefined : ownerRunOf(parentSession);
+        const callingRun = principal?.kind === "run" ? runIdOfPrincipal(principal.id) : parentSession === undefined ? undefined : ownerRunOf(parentSession);
+        const persistent = input.persistent === true && principal?.kind === "run";
+        const run = persistent ? undefined : callingRun;
         if (parent?.run !== undefined &&
           input.cwd !== undefined && (parent.cwd === undefined || realpathSync(input.cwd) !== realpathSync(parent.cwd))) {
           throw new SessionRefusal("different-project", "a helper starts in its parent's working directory");
         }
         const rights = api.rights(ctx.caller);
-        const inherited = run !== undefined && input.visible?.actions === undefined && rights !== "unlimited"
+        const inherited = callingRun !== undefined && input.visible?.actions === undefined && rights !== "unlimited"
           ? specsOf(rights).filter((spec) => ![sessionOpenQuestions.name, accessMine].some((own) => String(rule(spec).name) === own))
           : undefined;
         const requested = {
-          actions: input.visible?.actions ?? (run === undefined ? undefined : [...(inherited ?? []), SUBMIT_ANSWER_ACTION]),
+          actions: input.visible?.actions ?? (callingRun === undefined ? undefined : [...(inherited ?? []), SUBMIT_ANSWER_ACTION]),
           disabledTools: [...new Set([...(parent?.disabledTools ?? []), ...(input.visible?.disabledTools ?? [])])],
         };
         const visible = visibleFor(input.harness, callsOf(requested));
@@ -3581,7 +3670,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         const launchMeta = {
           run, parentSession, ...(retry === undefined ? {} : { retry }),
           disabledTools: [...visible.disabledTools], boxAccess,
-          tools: run === undefined && parent === undefined ? input.tools : tools,
+          tools: callingRun === undefined && parent === undefined ? input.tools : tools,
           context: effectiveContext,
         };
         // A harness at its ceiling takes the start once one of its turns ends.
@@ -3598,7 +3687,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               (parent?.run !== undefined && parentSession !== undefined && ended(parentSession))) {
             throw new SessionRefusal("grant-changed", "the parent grant changed while the session was starting");
           }
-          token = tokenFor(mark, current, ctx.caller);
+          const grantParent = persistent ? persistentGrantParentOf(ctx.caller) : ctx.caller;
+          token = tokenFor(mark, current, grantParent);
           servers = serversOf(visible.actions, mark, token);
         } catch (error) {
           slot.release();
@@ -4063,10 +4153,14 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         launch = withPreparedBox(launch, contextPlan);
         check?.();
         checkActiveControl(ref, caller);
+        const tokenParent =
+          ownerRun === undefined && issuer.kind === "client" && issuer.principal?.kind === "run"
+            ? (restored?.parent ?? persistentGrantParentOf(issuer))
+            : issuer;
         const token =
           reuseMark && explicitVisible === undefined && !narrowedByIssuer && !upgradingForAsk
-            ? api.issueToken("session", mark, { parent: issuer })
-            : tokenFor(mark, rules, issuer);
+            ? api.issueToken("session", mark, { parent: tokenParent })
+            : tokenFor(mark, rules, tokenParent);
         if (!reuseMark) issuedFreshMark = mark;
         const servers = launches ? serversOf(visible.actions, mark, token) : undefined;
         // Record newly minted mark before the harness takes it on so its MCP server finds the session.

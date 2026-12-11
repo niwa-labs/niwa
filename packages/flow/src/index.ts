@@ -13,3 +13,16 @@ export type { GridCell } from "./loop.ts";
 export { GateFailed, blindLabel, decidePanel, gate, panel, tally, verify } from "./judge.ts";
 export type { Band, PanelJudge, Require } from "./judge.ts";
 export { humanGate, settle } from "./wait.ts";
+export {
+  DEFAULT_SCHEDULED_SESSIONS_NAMESPACE,
+  resolveScheduledSession,
+  runScheduledTurn,
+} from "./schedule.ts";
+export type {
+  ResolveScheduledSessionOptions,
+  ResolvedScheduledSession,
+  ScheduledFreeformTurnResult,
+  ScheduledSessionMode,
+  ScheduledTurnBaseOptions,
+  ScheduledTypedTurnResult,
+} from "./schedule.ts";

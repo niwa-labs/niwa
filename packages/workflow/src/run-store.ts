@@ -982,6 +982,13 @@ export class RunStore {
     for (const [key, res] of state.resources) {
       if (!matched(key)) continue;
       if (res.kind === "session") {
+        const step = state.steps.get(key);
+        const isPersistentStart =
+          step?.action === "session.start" &&
+          step.input !== null &&
+          typeof step.input === "object" &&
+          (step.input as { persistent?: unknown }).persistent === true;
+        if (isPersistentStart) continue;
         const s = this.sessions.get(res.ref);
         if (s === undefined || (!s.ended && s.ownerRun === run)) {
           sessions.add(res.ref);
@@ -999,6 +1006,12 @@ export class RunStore {
     // Also collect sessions/marks of in-flight steps under `prefixes` whose StepSettled hasn't arrived yet.
     for (const attempt of state.attempts) {
       if (!matched(attempt.key)) continue;
+      const isPersistentStart =
+        attempt.action === "session.start" &&
+        attempt.input !== null &&
+        typeof attempt.input === "object" &&
+        (attempt.input as { persistent?: unknown }).persistent === true;
+      if (isPersistentStart) continue;
       const byOp = this.sessionByOperation(attempt.operationId);
       if (byOp !== undefined && (!byOp.ended && (byOp.ownerRun === undefined || byOp.ownerRun === run))) {
         sessions.add(byOp.ref);
