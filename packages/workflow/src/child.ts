@@ -394,6 +394,17 @@ async function openSession(options: AgentOptions): Promise<ScriptSession> {
   };
   const interruptTurn = (opts?: CallOptions): Promise<{ interrupted: boolean }> =>
     callOf("session.interrupt", { session: id }, opts) as Promise<{ interrupted: boolean }>;
+  const compactSession = (
+    opts?: CallOptions & { customInstructions?: string },
+  ): Promise<{ compacted: boolean; summary?: string; tokensBefore?: number; tokensAfter?: number }> =>
+    callOf(
+      "session.compact",
+      {
+        session: id,
+        ...(opts?.customInstructions === undefined ? {} : { customInstructions: opts.customInstructions }),
+      },
+      opts,
+    ) as Promise<{ compacted: boolean; summary?: string; tokensBefore?: number; tokensAfter?: number }>;
   const openKey = optKey(options);
   return {
     id,
@@ -405,6 +416,7 @@ async function openSession(options: AgentOptions): Promise<ScriptSession> {
     send: sendTurn as ScriptSession["send"],
     startTurn: sendTurn as ScriptSession["startTurn"],
     interrupt: interruptTurn,
+    compact: compactSession,
     end: endSession,
     async [Symbol.asyncDispose]() {
       if (ending !== undefined) {
@@ -453,6 +465,10 @@ globals.session = (options: AgentOptions) => {
     interrupt: async (opts?: CallOptions) => {
       const session = await open();
       return session.interrupt(opts);
+    },
+    compact: async (opts?: CallOptions & { customInstructions?: string }) => {
+      const session = await open();
+      return session.compact(opts);
     },
     end: endLazy,
     async [Symbol.asyncDispose]() {

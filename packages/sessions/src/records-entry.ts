@@ -59,6 +59,7 @@ export {
   SessionTurnHandle,
   TurnSettledResult,
   sessionBelong,
+  sessionCompact,
   sessionGet,
   sessionEnd,
   sessionHandoff,

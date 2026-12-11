@@ -56,7 +56,7 @@ const Prompt = z.object({
 const OwnedSession = SessionStarted.schema.and(z.object({ parentSession: z.string().optional() }));
 const SessionTarget = z.object({ session: SessionRefInput });
 const SESSION_TARGET_ACTIONS = new Set([
-  "session.ask", "session.ask-and-wait", "session.end", "session.interrupt", "session.resume", "session.send",
+  "session.ask", "session.ask-and-wait", "session.compact", "session.end", "session.interrupt", "session.resume", "session.send",
   "session.turn-send", "session.turn-wait",
 ]);
 const Question = z.object({ title: z.string() });

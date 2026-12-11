@@ -70,6 +70,7 @@ export const ControlDeclarationSchema = z
     tools: ToolsDeclarationSchema,
     attachments: AttachmentsDeclarationSchema.optional(),
     delegation: SupportSchema.optional(),
+    compact: SupportSchema.optional(),
   })
   .strict();
 
@@ -156,6 +157,7 @@ export function sidesOf(declared: KindCapabilities): SideCapabilities {
                   },
                 }),
             ...(control.delegation === undefined ? {} : { delegation: on(control.delegation) }),
+            ...(control.compact === undefined ? {} : { compact: on(control.compact) }),
           },
         }
       : {}),
@@ -198,7 +200,7 @@ export function excessOf(
   check("reading", sides.reading, declared.reading);
   check("insert", sides.insert, declared.insert);
   if (sides.control !== undefined) {
-    const { launch, tools, attachments, delegation, ...abilities } = sides.control;
+    const { launch, tools, attachments, delegation, compact, ...abilities } = sides.control;
     check("control", abilities, declared.control);
     if (tools !== undefined) check("control.tools", tools, declared.control.tools);
     if (attachments !== undefined) {
@@ -211,6 +213,9 @@ export function excessOf(
     }
     if (delegation === true && declared.control.delegation?.supported !== true) {
       excess.push("control.delegation");
+    }
+    if (compact === true && declared.control.compact?.supported !== true) {
+      excess.push("control.compact");
     }
     if (launch.model && !declared.control.launch.model.supported) excess.push("control.launch.model");
     for (const level of launch.effort) {

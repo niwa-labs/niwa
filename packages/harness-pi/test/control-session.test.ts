@@ -84,6 +84,15 @@ process.stdin.on("data", (chunk) => {
     } else if (frame.type === "abort") {
       if (held !== undefined) finish(true);
       send({ type: "response", id: frame.id, command: "abort", success: true });
+    } else if (frame.type === "compact") {
+      appendFileSync(dir + "/compacts.log", JSON.stringify(frame) + "\\n");
+      const summary = frame.customInstructions ? "Summary: " + frame.customInstructions : "Compacted context";
+      const result = { summary, firstKeptEntryId: "e-1", tokensBefore: 12000, estimatedTokensAfter: 2400 };
+      if (process.env.FAKE_COMPACT_EVENTS !== "0") {
+        send({ type: "compaction_start", reason: "manual" });
+        send({ type: "compaction_end", reason: "manual", result, aborted: false, willRetry: false });
+      }
+      send({ type: "response", id: frame.id, command: "compact", success: true, data: result });
     }
   }
 });
@@ -101,7 +110,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await Promise.all(controls.splice(0).map((control) => control.dispose()));
-  for (const name of ["FAKE_DIR", "FAKE_PROMPT", "FAKE_SESSION", "FAKE_FLOOD"]) delete process.env[name];
+  for (const name of ["FAKE_DIR", "FAKE_PROMPT", "FAKE_SESSION", "FAKE_FLOOD", "FAKE_COMPACT_EVENTS"]) delete process.env[name];
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -589,4 +598,48 @@ test("cold resume finds session files written under the canonical realpath of a 
   const pi = side({ cwd: dir, home: dir });
   await pi.resume(idOf("s1"), { cwd: linkDir });
   expect(await pi.state(idOf("s1"))).toBe("idle");
+});
+
+test("compact sends RPC compact with customInstructions, emits compaction life event, and refuses while busy", async () => {
+  const pi = side({ cwd: dir, home: dir });
+  const { session } = await pi.start({ prompt: promptFromText("") });
+  const events: LifeEvent[] = [];
+  const watching = (async () => {
+    for await (const event of pi.life(session)) {
+      events.push(event);
+    }
+  })();
+
+  const result = await pi.compact(session, { customInstructions: "Keep user preferences" });
+  expect(result).toEqual({
+    summary: "Summary: Keep user preferences",
+    tokensBefore: 12000,
+    tokensAfter: 2400,
+  });
+  await eventually(() => events.some((e) => e.kind === "compaction"));
+  const compactEvent = events.find((e) => e.kind === "compaction");
+  expect(compactEvent).toMatchObject({
+    kind: "compaction",
+    trigger: "manual",
+    summary: "Summary: Keep user preferences",
+    tokensBefore: 12000,
+    tokensAfter: 2400,
+  });
+
+  const logged = (await readFile(join(dir, "compacts.log"), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { type: string; customInstructions?: string });
+  expect(logged).toHaveLength(1);
+  expect(logged[0]).toMatchObject({ type: "compact", customInstructions: "Keep user preferences" });
+
+  await pi.close(session);
+  await watching;
+
+  process.env.FAKE_PROMPT = "hold";
+  const busyPi = side({ cwd: dir, home: dir });
+  const started = await busyPi.start({ prompt: promptFromText("still thinking") });
+  await eventually(async () => (await busyPi.state(started.session)) === "running");
+  await expect(busyPi.compact(started.session)).rejects.toBeInstanceOf(Unavailable);
+  await busyPi.close(started.session);
 });

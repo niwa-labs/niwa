@@ -722,6 +722,26 @@ export const sessionInterrupt = actionRef("session.interrupt", {
   output: z.object({ interrupted: z.boolean() }),
 });
 
+export const sessionCompact = actionRef("session.compact", {
+  description:
+    "Compact the conversation context of an idle session when supported by its harness (useful while prompt cache is warm).",
+  input: z.object({
+    session: SessionRefInput.describe("Session id (s-...) or { harness, native } ref"),
+    customInstructions: z
+      .string()
+      .min(1)
+      .max(4000)
+      .optional()
+      .describe("Optional guidance for what the compaction summary should preserve"),
+  }),
+  output: z.object({
+    compacted: z.boolean(),
+    summary: z.string().optional(),
+    tokensBefore: z.number().int().nonnegative().optional(),
+    tokensAfter: z.number().int().nonnegative().optional(),
+  }),
+});
+
 export const sessionEnd = actionRef("session.end", {
   description: "End a session, interrupting any active turn, releasing its process, and recording the reason.",
   input: z.object({

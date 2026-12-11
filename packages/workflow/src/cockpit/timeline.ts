@@ -19,6 +19,7 @@ const operation = {
   close: "Закрытие сессии",
   ask: "Запрос к сессии",
   interrupt: "Прерывание сессии",
+  compact: "Сжатие контекста",
   resume: "Возобновление сессии",
   start: "Запуск сессии",
 } as const;
@@ -34,6 +35,7 @@ function operationOf(action: string): keyof typeof operation | undefined {
     case "session.ask":
     case "session.ask-and-wait": return "ask";
     case "session.interrupt": return "interrupt";
+    case "session.compact": return "compact";
     case "session.resume": return "resume";
   }
 }

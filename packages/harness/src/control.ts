@@ -442,6 +442,19 @@ export interface StartedSession {
   readonly mode?: SessionMode;
 }
 
+/** Options for an explicit context compaction request on a session. */
+export interface CompactOptions {
+  /** Optional guidance passed to the harness summarizer for what to preserve. */
+  readonly customInstructions?: string;
+}
+
+/** Outcome of an explicit context compaction request. */
+export interface CompactResult {
+  readonly summary?: string;
+  readonly tokensBefore?: number;
+  readonly tokensAfter?: number;
+}
+
 /** An operation the harness cannot do is refused by name, never emulated (capabilities.ts). */
 export interface SessionControl {
   /** Instruction channels this adapter can install and the point at which it can name a session. */
@@ -482,6 +495,12 @@ export interface SessionControl {
 
   /** Interrupts a running turn. Only on explicit request, and only where the harness can. */
   interrupt(id: SessionId): Promise<void>;
+
+  /**
+   * Explicitly compacts the session's conversation context when the harness supports it.
+   * Refuses if a turn is running or the harness does not support manual compaction.
+   */
+  compact?(id: SessionId, options?: CompactOptions): Promise<CompactResult>;
 
   /**
    * Asks a session and returns a value that passed the schema.

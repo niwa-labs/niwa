@@ -637,6 +637,8 @@ export type { BundledProgram } from "./bundled.ts";
 export type {
   AskAnswer,
   AskOptions,
+  CompactOptions,
+  CompactResult,
   CompactionTrigger,
   ContextChannels,
   ContextMode,

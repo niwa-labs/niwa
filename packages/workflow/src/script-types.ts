@@ -56,6 +56,7 @@ interface NiwaSession {
   startTurn(prompt: NiwaPrompt, options?: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; schema?: undefined }): Promise<NiwaTurn<string>>;
   startTurn<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; schema?: S }): Promise<NiwaTurn<string | import("zod").z.output<S>>>;
   interrupt(options?: NiwaCallOptions): Promise<{ interrupted: boolean }>;
+  compact(options?: NiwaCallOptions & { customInstructions?: string }): Promise<{ compacted: boolean; summary?: string; tokensBefore?: number; tokensAfter?: number }>;
   end(options?: NiwaCallOptions): Promise<void>;
   [Symbol.asyncDispose](): Promise<void>;
 }
@@ -92,7 +93,7 @@ type NiwaBoxItem = string | { read: string } | { write: string } | { net: string
 /** What ask({ box }) takes: items added to the host's default (allow), or put instead of it (only). Beyond the default takes the run's box.* rules. */
 type NiwaSessionBox = false | { allow: NiwaBoxItem[] } | { only: NiwaBoxItem[] };
 type NiwaAskSessionOptions = NiwaSessionOptions & { effects?: never };
-declare function session(options: NiwaSessionOptions): Pick<NiwaSession, "ask" | "turn" | "send" | "startTurn" | "interrupt" | "end" | typeof Symbol.asyncDispose> & PromiseLike<NiwaSession>;
+declare function session(options: NiwaSessionOptions): Pick<NiwaSession, "ask" | "turn" | "send" | "startTurn" | "interrupt" | "compact" | "end" | typeof Symbol.asyncDispose> & PromiseLike<NiwaSession>;
 declare const sessions: {
   open(options: NiwaSessionOptions): Promise<NiwaSession>;
 };

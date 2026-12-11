@@ -14,6 +14,7 @@ import type { ContextMode, Prompt, PromptAttachment, SessionMode } from "@niwa-l
 import {
   SessionTurnHandle,
   sessionAsk,
+  sessionCompact,
   sessionEnd,
   sessionInterrupt,
   sessionStart,
@@ -125,6 +126,14 @@ export class SessionHandle implements AsyncDisposable {
   /** Interrupt the currently running turn. */
   async interrupt(): Promise<{ interrupted: boolean }> {
     return await this.#caller.call(sessionInterrupt, { session: this.id });
+  }
+
+  /** Compact the session's conversation context when the session is idle and supported by its harness. */
+  async compact(options?: { readonly customInstructions?: string }): Promise<z.output<typeof sessionCompact.output>> {
+    return await this.#caller.call(sessionCompact, {
+      session: this.id,
+      ...(options?.customInstructions === undefined ? {} : { customInstructions: options.customInstructions }),
+    });
   }
 
   /** Logically end this session idempotently. Safe to call multiple times or after `await using`. */

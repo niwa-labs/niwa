@@ -82,6 +82,10 @@ export interface ScriptSession {
   startTurn<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; schema?: S }): Promise<ScriptTurn<string | import("zod").z.output<S>>>;
   /** Interrupt the active turn of this session. */
   interrupt(options?: CallOptions): Promise<{ interrupted: boolean }>;
+  /** Compact the session's conversation context while idle (e.g., while prompt cache is warm). */
+  compact(
+    options?: CallOptions & { customInstructions?: string },
+  ): Promise<{ compacted: boolean; summary?: string; tokensBefore?: number; tokensAfter?: number }>;
   /** End this session (idempotent on repeated calls and cache replay). */
   end(options?: CallOptions): Promise<void>;
   /** Supports `await using s = await sessions.open(...)` (idempotent on cache replay). */

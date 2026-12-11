@@ -76,6 +76,8 @@ import {
 import type {
   AskAnswer,
   AskOptions,
+  CompactOptions,
+  CompactResult,
   CompactionTrigger,
   DeliveryReceipt,
   HarnessId,
@@ -301,6 +303,7 @@ export const PI_CONTROL_CAPABILITIES = {
   resume: true,
   send: true,
   interrupt: true,
+  compact: true,
   ask: true,
   structuredOutput: false,
 } as const;
@@ -368,6 +371,8 @@ export interface PiControlOptions {
   readonly home?: string;
   /** How long one request waits for its answer, in milliseconds. */
   readonly callTimeoutMs?: number;
+  /** How long an explicit compaction request waits for its answer, in milliseconds. */
+  readonly compactTimeoutMs?: number;
   /** How long a turn waits for its end, in milliseconds. */
   readonly turnTimeoutMs?: number;
   /** How long a graceful stop waits before the hard kill, in milliseconds. */
@@ -392,6 +397,7 @@ export interface PiSessionControl extends SessionControl {
 }
 
 const DEFAULT_CALL_TIMEOUT_MS = 60_000;
+const DEFAULT_COMPACT_TIMEOUT_MS = 180_000;
 const DEFAULT_STOP_GRACE_MS = 2_000;
 const DEFAULT_SETTLE_MS = 250;
 /** The most bytes one line of the wire may hold. */
@@ -1203,6 +1209,56 @@ export class PiControl implements PiSessionControl {
     });
   }
 
+  async compact(id: SessionId, options?: CompactOptions): Promise<CompactResult> {
+    this.#requireOpen("compact");
+    const session = this.#require(id, "compact");
+    return await this.#exclusive(session, async () => {
+      if (session.ended || session.stopping) {
+        throw new Unavailable(this.#harness, "control", "compact", this.#deathReason(session));
+      }
+      if (session.busy || session.starting !== undefined || session.queue.length > 0) {
+        throw new Unavailable(
+          this.#harness,
+          "control",
+          "compact",
+          "cannot compact while a turn is running or queued",
+        );
+      }
+      const timeoutMs =
+        this.#options.compactTimeoutMs ?? this.#options.callTimeoutMs ?? DEFAULT_COMPACT_TIMEOUT_MS;
+      const customInstructions = options?.customInstructions?.trim();
+      const fields =
+        customInstructions !== undefined && customInstructions.length > 0
+          ? { customInstructions }
+          : undefined;
+      const response = await this.#callWithTimeout(session, "compact", timeoutMs, fields);
+      if (response.command !== "compact") {
+        throw new Unavailable(
+          this.#harness,
+          "control",
+          "compact",
+          `pi answered "${response.command}" to the command "compact"`,
+        );
+      }
+      const tokensBefore =
+        Number.isFinite(response.data.tokensBefore) && response.data.tokensBefore >= 0
+          ? Math.round(response.data.tokensBefore)
+          : undefined;
+      const tokensAfter =
+        response.data.estimatedTokensAfter !== undefined &&
+        Number.isFinite(response.data.estimatedTokensAfter) &&
+        response.data.estimatedTokensAfter >= 0
+          ? Math.round(response.data.estimatedTokensAfter)
+          : undefined;
+      const summary = response.data.summary.trim().length > 0 ? response.data.summary : undefined;
+      return {
+        ...(summary === undefined ? {} : { summary }),
+        ...(tokensBefore === undefined ? {} : { tokensBefore }),
+        ...(tokensAfter === undefined ? {} : { tokensAfter }),
+      };
+    });
+  }
+
   async ask<T>(_id: SessionId, _options: AskOptions<T>): Promise<AskAnswer<T>> {
     throw new Unsupported(
       this.#harness,
@@ -1297,7 +1353,7 @@ export class PiControl implements PiSessionControl {
   // -- the owner ------------------------------------------------------------
 
   /** A disposed side starts and opens nothing. */
-  #requireOpen(ability: "start" | "resume"): void {
+  #requireOpen(ability: "start" | "resume" | "compact"): void {
     if (this.#disposed) {
       throw new Unavailable(this.#harness, "control", ability, "the control side is disposed");
     }
@@ -1956,6 +2012,20 @@ export class PiControl implements PiSessionControl {
     command: C,
     ...args: {} extends PiCommandFields<C> ? [fields?: PiCommandFields<C>] : [fields: PiCommandFields<C>]
   ): Promise<SuccessResponse & { turnAtReply: number }> {
+    return await this.#callWithTimeout(
+      session,
+      command,
+      this.#options.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS,
+      args[0],
+    );
+  }
+
+  async #callWithTimeout<C extends PiCommandName & ResponseCommand>(
+    session: LiveSession,
+    command: C,
+    timeoutMs: number,
+    fields?: PiCommandFields<C>,
+  ): Promise<SuccessResponse & { turnAtReply: number }> {
     if (session.ended) {
       throw new Unavailable(this.#harness, "control", command, "the pi process is gone");
     }
@@ -1965,12 +2035,12 @@ export class PiControl implements PiSessionControl {
       session.pending.set(id, resolve);
     });
     // What is written is checked against the commands pi has, so a frame that pi would not take does not leave.
-    this.#write(session, PiCommandSchema.parse({ ...args[0], type: command, id }));
+    this.#write(session, PiCommandSchema.parse({ ...fields, type: command, id }));
     let settled: Settled;
     try {
       settled = await withTimeout(
         answered,
-        this.#options.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS,
+        timeoutMs,
         `pi: the command "${command}" took too long`,
       );
     } catch (error) {

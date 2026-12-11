@@ -46,6 +46,7 @@ import {
   TurnWaitResult,
   UnreadableSchema,
   sessionBelong,
+  sessionCompact,
   sessionEnd,
   sessionGet,
   sessionHandoff,
@@ -73,6 +74,7 @@ export {
   TurnSettledResult,
   UnreadableSchema,
   sessionBelong,
+  sessionCompact,
   sessionEnd,
   sessionGet,
   sessionHandoff,
@@ -184,6 +186,7 @@ const OverviewControlSchema = z.object({
   tools: z.array(z.enum(["niwa-only", "allow"])).optional(),
   attachments: z.array(z.enum(["image", "file"])).optional(),
   delegation: z.literal(true).optional(),
+  compact: z.literal(true).optional(),
 });
 
 const OverviewHarnessSchema = z.object({

@@ -225,6 +225,7 @@ import {
   sessionTurnWait,
   sessionTurnWaitMany,
   sessionBelong,
+  sessionCompact,
   sessionGet,
   sessionEnd,
   sessionHandoff,
@@ -956,6 +957,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     // The tracked sends whose outcome is not written yet, by session, each with the operation it was made under.
     const pendingTracked = new Map<SessionRef, Set<{ done: Promise<void>; operation: string }>>();
     const interruptsRunning = new Map<SessionRef, Promise<{ interrupted: boolean }>>();
+    const compactsRunning = new Map<SessionRef, Promise<z.output<typeof sessionCompact.output>>>();
+    const recentManualEmptyCompact = new Map<SessionRef, number>();
     const waitForInterrupt = async (ref: SessionRef) => {
       // A refused interrupt leaves the turn free to settle normally.
       await interruptsRunning.get(ref)?.catch(() => undefined);
@@ -1606,6 +1609,12 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 if (summary !== undefined) {
                   const existing = api.journal?.()?.find({ type: SessionCompacted.name, field: "session", equals: ref }) ?? [];
                   if (existing.some((row) => SessionCompacted.schema.safeParse(row.data).data?.summary === summary)) {
+                    break;
+                  }
+                } else {
+                  const manualAt = recentManualEmptyCompact.get(ref);
+                  if (manualAt !== undefined && Date.now() - manualAt < 2_000) {
+                    recentManualEmptyCompact.delete(ref);
                     break;
                   }
                 }
@@ -2289,6 +2298,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                         ...(toolsSummary.length > 0 ? { tools: toolsSummary } : {}),
                         ...(attachmentsSummary.length > 0 ? { attachments: attachmentsSummary } : {}),
                         ...(controlSide.delegation === true ? { delegation: true as const } : {}),
+                        ...(controlSide.compact === true ? { compact: true as const } : {}),
                       },
                     }),
                 sandbox: {
@@ -4864,6 +4874,91 @@ ${message}`,
     );
 
     api.action(
+      action(sessionCompact, {
+        // Compaction mutates session history once: if cut off it may already have run.
+        recovery: "do-not-repeat",
+        effect: "write",
+        world: "local",
+        run: async (input, ctx) => {
+          const { ref, id, control } = controlOf(input.session, "compact", ctx.caller);
+          checkActiveControl(ref, ctx.caller);
+          if (ended(ref)) {
+            throw new SessionRefusal("ended-session", "the session has ended");
+          }
+          if (control.compact === undefined) {
+            throw new Unsupported(id.harness, "control", "compact", "the control side does not implement compact");
+          }
+          const running = compactsRunning.get(ref);
+          if (running !== undefined) return await running;
+          const runCompact = async (): Promise<z.output<typeof sessionCompact.output>> => {
+            const releaseCompact = pool.acquireTurn(ref);
+            try {
+              checkActiveControl(ref, ctx.caller);
+              if (ended(ref)) {
+                throw new SessionRefusal("ended-session", "the session has ended");
+              }
+              await ensureAttached(ref, ctx.caller, ctx);
+              if (ended(ref)) {
+                throw new SessionRefusal("ended-session", "the session has ended");
+              }
+              if ((await control.state(id)) === "running") {
+                throw new SessionRefusal("session-busy", "cannot compact a session while a turn is running");
+              }
+              const beforeSeq = Number(api.journal?.()?.tail({}, 1)[0]?.seq ?? 0);
+              const result = await control.compact!(
+                id,
+                input.customInstructions === undefined
+                  ? undefined
+                  : { customInstructions: input.customInstructions },
+              );
+              const summary =
+                result.summary !== undefined && result.summary.trim().length > 0
+                  ? result.summary
+                  : undefined;
+              await Promise.resolve();
+              const afterExisting =
+                api.journal?.()?.find({ type: SessionCompacted.name, field: "session", equals: ref }) ?? [];
+              const alreadyRecorded = afterExisting.some(
+                (row) =>
+                  Number(row.seq) > beforeSeq ||
+                  (summary !== undefined &&
+                    SessionCompacted.schema.safeParse(row.data).data?.summary === summary),
+              );
+              if (!alreadyRecorded) {
+                if (summary === undefined) {
+                  recentManualEmptyCompact.set(ref, Date.now());
+                }
+                await ctx.emit(SessionCompacted, {
+                  session: ref,
+                  ...(summary === undefined ? {} : { summary }),
+                  trigger: "manual",
+                  ...(result.tokensBefore === undefined ? {} : { tokensBefore: result.tokensBefore }),
+                  ...(result.tokensAfter === undefined ? {} : { tokensAfter: result.tokensAfter }),
+                });
+              }
+              pool.touch(ref);
+              return {
+                compacted: true,
+                ...(summary === undefined ? {} : { summary }),
+                ...(result.tokensBefore === undefined ? {} : { tokensBefore: result.tokensBefore }),
+                ...(result.tokensAfter === undefined ? {} : { tokensAfter: result.tokensAfter }),
+              };
+            } finally {
+              releaseCompact();
+            }
+          };
+          const outcome = runCompact();
+          compactsRunning.set(ref, outcome);
+          try {
+            return await outcome;
+          } finally {
+            compactsRunning.delete(ref);
+          }
+        },
+      }),
+    );
+
+    api.action(
       action(sessionEnd, {
         // Ending a session that ended already leaves it as it is: it may be made again.
         recovery: "repeat",
@@ -5180,7 +5275,7 @@ function optionsOf(bindings: readonly HarnessBinding[], harness: string): KindOp
 }
 
 /** An ability of the control side, as an installation declares it. */
-type ControlAbility = "start" | "resume" | "send" | "interrupt" | "ask";
+type ControlAbility = "start" | "resume" | "send" | "interrupt" | "ask" | "compact";
 
 /** The installation of a harness, as the bindings know it. */
 function instanceOf(bindings: readonly HarnessBinding[], harness: string): Harness {
@@ -5377,6 +5472,7 @@ export {
   SessionTurnHandle,
   TurnSettledResult,
   sessionBelong,
+  sessionCompact,
   sessionGet,
   sessionEnd,
   sessionHandoff,
