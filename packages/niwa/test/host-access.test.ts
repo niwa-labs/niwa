@@ -58,8 +58,9 @@ test("a client that is not the owner does not stop the host or read its status o
   const other = await limited("other");
   await expect(other.call(actionName("niwa.host.stop"), {})).rejects.toThrow("only the owner");
   await expect(other.call(actionName("niwa.host.status"), {})).rejects.toThrow("only the owner");
-  await expect(other.call(actionName("timer.list"), {})).rejects.toThrow("only the owner");
-  await expect(other.call(actionName("timer.get"), { name: "nobody" })).rejects.toThrow("only the owner");
+  await expect(other.call(actionName("timer.list"), { section: "sleeps" })).rejects.toThrow("only the owner");
+  expect(await other.call(actionName("timer.list"), {})).toEqual({ sleeps: [], timers: [] });
+  await expect(other.call(actionName("timer.get"), { name: "nobody" })).rejects.toThrow('no timer "nobody"');
   await expect(owner.call(actionName("timer.get"), { name: "nobody" })).rejects.toThrow('no timer "nobody"');
   expect(await owner.call(actionName("timer.list"), {})).toEqual({ sleeps: [], timers: [] });
   expect(await owner.call(actionName("niwa.host.status"), {})).toMatchObject({ plugins: expect.any(Array) });

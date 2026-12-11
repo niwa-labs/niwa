@@ -69,9 +69,9 @@ interface TimerBase {
 /**
  * One timer: when it fires, and what it does with the dues it missed.
  *
- * A timer has exactly one schedule: a period (`every`), a moment (`at`) or a time of day
- * (`daily`). A timer with none would never fire and a timer with two is not a choice anybody can
- * make, so neither is a definition.
+ * A timer has exactly one schedule: a period (`every`), a moment (`at`), a time of day
+ * (`daily`), or a 5-field cron expression (`cron`). A timer with none would never fire and a
+ * timer with two is not a choice anybody can make, so neither is a definition.
  */
 export type TimerDef = TimerBase &
   (
@@ -80,18 +80,34 @@ export type TimerDef = TimerBase &
         readonly every: number;
         readonly at?: never;
         readonly daily?: never;
+        readonly cron?: never;
+        readonly timeZone?: never;
       }
     | {
         /** The moment, in milliseconds since the epoch. The timer fires once. */
         readonly at: number;
         readonly every?: never;
         readonly daily?: never;
+        readonly cron?: never;
+        readonly timeZone?: never;
       }
     | {
-        /** The time of day, "HH:MM" in local time. The timer fires every day at that time. */
+        /** The time of day, "HH:MM" in local time or in `timeZone`. The timer fires every day at that time. */
         readonly daily: string;
+        /** Optional IANA time zone (defaults to host local time). */
+        readonly timeZone?: string;
         readonly every?: never;
         readonly at?: never;
+        readonly cron?: never;
+      }
+    | {
+        /** A standard 5-field cron expression (`minute hour dom month dow`). */
+        readonly cron: string;
+        /** Optional IANA time zone (defaults to host local time). */
+        readonly timeZone?: string;
+        readonly every?: never;
+        readonly at?: never;
+        readonly daily?: never;
       }
   );
 

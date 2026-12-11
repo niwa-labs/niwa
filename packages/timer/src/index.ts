@@ -1,16 +1,17 @@
 /**
- * The timer module: wake at a moment or with a period.
+ * The timer module: wake at a moment, on a period, at a daily clock time, or on a 5-field cron schedule.
  *
- * A timer is a declaration, not a thread. `timer.every(60000)` and `timer.at(date)` say when
- * something should happen; the module turns that into records. A firing is an external input:
- * it starts its own chain, and the root of that chain is the firing itself.
+ * A timer is a declaration, not a thread. `timer.every(60000)`, `timer.at(date)`, `timer.daily("21:00")`,
+ * and `timer.cron("0 9 * * 1-5")` say when static timers should fire, and `timer.create` / `timer.update` /
+ * `timer.pause` / `timer.resume` / `timer.remove` manage dynamic timers persisted in the journal.
+ * A firing is an external input: it starts its own chain, and the root of that chain is the firing itself.
  *
  * **A trigger is a filter over the firing type.** `timer.fired("daily-digest")` is not a new
  * record type: it is "timer.fired" narrowed to the firings of one timer (`{ timer: "daily-digest" }`).
  * A handler of a trigger is woken by exactly those firings and by no others, so two plugins can
  * watch two timers of the same host without seeing each other's. A trigger made with a schedule
- * (`timer.daily("21:00")`) carries it: the plugin whose handler subscribes to it offers the timer, so
- * subscribing is all it takes for the timer to be scheduled.
+ * (`timer.daily("21:00")`, `timer.cron("0 9 * * 1-5")`) carries it: the plugin whose handler subscribes
+ * to it offers the timer, so subscribing is all it takes for the timer to be scheduled.
  *
  * **A firing is written once.** The id of a firing is `fire-<hash>` in the common id format, the
  * hash of the timer and the moment it was due, never of the moment it was written. The same due
@@ -28,34 +29,32 @@
  * - `"skip"`: the missed dues are gone. The timer fires the next time it is due, and nothing is
  *   said about what was missed.
  *
- * Both rules say "once" in the sense that matters: a due time produces at most one firing, and a
- * timer that was down for an hour does not wake up an hour later with an hour of firings queued
- * behind it.
- *
  * The next due of every timer is kept in the `timer_schedules` table, so the host knows after a
- * restart which dues it missed.
+ * restart which dues it missed. Dynamic timer definitions and lifecycle changes are event-sourced
+ * from `timer.created`, `timer.updated`, `timer.paused`, `timer.removed`, and `timer.fired`.
  *
  * **A sleep is a wait, and a wait is durable.** `sleep(ms)` inside a handler says when the code
  * may go on: the moment is read through the clock of the host, the wait is a step of the
- * invocation, and the wake that ends it is a record in the journal. A host that is restarted in
- * the middle of a sleep finds the handler waiting, and it wakes once — at the moment that was
- * asked for, or at once when the moment passed while the host was down.
+ * invocation, and the wake that ends it is a record in the journal.
  */
 
+import { createHash } from "node:crypto";
+import { fileURLToPath } from "node:url";
 import {
   DEFAULT_PAGE_LIMIT,
   DeniedError,
   EntityDescription,
   IdIndex,
   IntegrityError,
+  OWNER,
   UnknownId,
   ValidationError,
   action,
-  actionRef,
   decodeCursor,
   encodeCursor,
   hashCursorFilter,
   idSchema,
+  principalId,
   recordId,
   seq,
   shortRun,
@@ -63,33 +62,115 @@ import {
   timestamp,
 } from "@niwa-labs/core";
 import type {
+  Caller,
   Id,
   JournalReader,
+  Principal,
   RecordId,
   RecordType,
   StoredRecord,
   Timestamp,
 } from "@niwa-labs/core";
-import { fileURLToPath } from "node:url";
+import { eq } from "drizzle-orm";
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
-import { COCKPIT_MODULE, TIMER_OFFER, plugin, trigger } from "@niwa-labs/plugin";
-import type { MissedRule, Plugin, PluginDb, PluginMigration, ServiceContext, TimerDef, TimerOffer, Trigger } from "@niwa-labs/plugin";
+import { COCKPIT_MODULE, TIMER_OFFER, plugin } from "@niwa-labs/plugin";
+import type { MissedRule, Plugin, PluginDb, PluginMigration, ServiceContext, TimerDef, TimerOffer } from "@niwa-labs/plugin";
 import { z } from "zod";
 
-import { PendingSleep, SleepRequested, TimerEntity, TimerFired, TimerId, TimerSchedule, TimerSlept, readSleepKey, sleepKey, timerFiredQuery, timerGet, timerId, timerList, timerSleepRequest } from "./records.ts";
+import { nextCronDue, nextTimeOfDayInZone, parseCron, parseTimeOfDay, validateTimeZone } from "./cron.ts";
+import type { ParsedCron } from "./cron.ts";
+import {
+  PendingSleep,
+  SleepRequested,
+  TimerCreated,
+  TimerEntity,
+  TimerFired,
+  TimerId,
+  TimerMissedRule,
+  TimerPaused,
+  TimerPayload,
+  TimerRemoved,
+  TimerSchedule,
+  TimerSlept,
+  TimerUpdated,
+  clockOf,
+  cron,
+  readSleepKey,
+  sleepKey,
+  timerCreate,
+  timerFiredQuery,
+  timerGet,
+  timerId,
+  timerList,
+  timerPause,
+  timerRemove,
+  timerResume,
+  timerSleepRequest,
+  timerTriggerOf,
+  timerUpdate,
+} from "./records.ts";
 import type {
+  ScheduledTimerTrigger,
   SleepKey,
   SleepRequestedData,
+  TimerCreatedData,
   TimerFiredData,
+  TimerOptions,
+  TimerPausedData,
+  TimerRemovedData,
   TimerSleptData,
+  TimerTrigger,
+  TimerUpdatedData,
+  ZonedTimerOptions,
 } from "./records.ts";
 
-export { PendingSleep, SleepRequested, TimerEntity, TimerFired, TimerId, TimerSchedule, TimerSlept, clockOf, readSleepKey, sleepKey, timerFiredQuery, timerGet, timerId, timerList, timerSleepRequest } from "./records.ts";
+export {
+  PendingSleep,
+  SleepRequested,
+  TimerCreated,
+  TimerEntity,
+  TimerFired,
+  TimerId,
+  TimerMissedRule,
+  TimerPaused,
+  TimerPayload,
+  TimerRemoved,
+  TimerSchedule,
+  TimerSlept,
+  TimerUpdated,
+  clockOf,
+  cron,
+  nextCronDue,
+  nextTimeOfDayInZone,
+  parseCron,
+  readSleepKey,
+  sleepKey,
+  timerCreate,
+  timerFiredQuery,
+  timerGet,
+  timerId,
+  timerList,
+  timerPause,
+  timerRemove,
+  timerResume,
+  timerSleepRequest,
+  timerUpdate,
+  validateTimeZone,
+};
 export type {
+  ParsedCron,
+  ScheduledTimerTrigger,
   SleepKey,
   SleepRequestedData,
+  TimerCreatedData,
   TimerFiredData,
+  TimerOptions,
+  TimerPausedData,
+  TimerRemovedData,
   TimerSleptData,
+  TimerTrigger,
+  TimerUpdatedData,
+  ZonedTimerOptions,
 };
 // The definition of a timer and the point plugins offer one at (`TIMER_OFFER`) are the plugin layer's: a plugin that
 // needs a timer offers it without importing this module.
@@ -98,28 +179,25 @@ export type { MissedRule, TimerDef };
 /** How long a write that failed waits before it is tried again. */
 const RETRY_MS = 1000;
 
+/** Default guardrails for dynamically created timers. */
+const DEFAULT_MIN_INTERVAL_MS = 60_000;
+const DEFAULT_MAX_DYNAMIC_TIMERS = 500;
+const DEFAULT_MAX_TIMERS_PER_OWNER = 50;
+const DEFAULT_MAX_PAYLOAD_BYTES = 16_384;
+
 /** The rule a timer uses when it says nothing: one firing for all the missed dues. */
 export const DEFAULT_MISSED: MissedRule = "once";
 
-/**
- * A trigger: the firings of one timer.
- *
- * It is the type "timer.fired" with the filter `{ timer }`. A handler registered for it is woken by
- * the firings of that timer and by no others, and the timers plugin is named as the one that writes them.
- */
-export interface TimerTrigger extends Trigger<TimerFiredData> {
-  /** The id of the timer this trigger watches. */
-  readonly timer: TimerId;
-  /** The schedule of the timer, when the trigger declares one. */
-  readonly def?: TimerDef;
-}
-
-/**
- * A trigger that carries the schedule of its timer: what `every`, `at` and `daily` make. A plugin
- * that subscribes to it offers the timer (`TIMER_OFFER`), so the timers plugin schedules it.
- */
-export interface ScheduledTimerTrigger extends TimerTrigger {
-  readonly def: TimerDef;
+/** Guardrail options for dynamically created timers. Static host-boot timers are unaffected. */
+export interface TimersOptions {
+  /** Minimum period in milliseconds for dynamic `every` timers (default: 60_000). */
+  readonly minIntervalMs?: number;
+  /** Maximum active dynamic timers across the host (default: 500). */
+  readonly maxDynamicTimers?: number;
+  /** Maximum active dynamic timers per owner principal (default: 50). */
+  readonly maxTimersPerOwner?: number;
+  /** Maximum UTF-8 byte length of a dynamic timer's serialized JSON `payload` (default: 16_384). */
+  readonly maxPayloadBytes?: number;
 }
 
 /**
@@ -129,13 +207,7 @@ export interface ScheduledTimerTrigger extends TimerTrigger {
  * default — but two triggers of two timers are two handlers, so each carries its own name.
  */
 export function timerFired(id: string): TimerTrigger {
-  return triggerOf(timerId(id), undefined);
-}
-
-/** What a timer's author may add to the schedule: the id the timer is named by, and a description of it. */
-export interface TimerOptions {
-  readonly id?: string;
-  readonly description?: string;
+  return timerTriggerOf(timerId(id), undefined);
 }
 
 /**
@@ -147,7 +219,7 @@ export interface TimerOptions {
 export function every(ms: number, options: TimerOptions = {}): ScheduledTimerTrigger {
   requirePeriod(ms);
   const key = timerId(options.id ?? `every:${ms}`);
-  return triggerOf(key, { id: key, every: ms, ...describedBy(options) });
+  return timerTriggerOf(key, { id: key, every: ms, ...describedBy(options) });
 }
 
 /**
@@ -158,36 +230,30 @@ export function every(ms: number, options: TimerOptions = {}): ScheduledTimerTri
 export function at(moment: number | Date, options: TimerOptions = {}): ScheduledTimerTrigger {
   const due = timestamp(moment instanceof Date ? moment.getTime() : moment);
   const key = timerId(options.id ?? `at:${due}`);
-  return triggerOf(key, { id: key, at: due, ...describedBy(options) });
+  return timerTriggerOf(key, { id: key, at: due, ...describedBy(options) });
 }
 
 /**
- * The trigger of a timer that fires every day at a time of day, "HH:MM" in local time.
+ * The trigger of a timer that fires every day at a time of day, `"HH:MM"` in local time or an optional IANA `timeZone`.
  *
- * The id of the timer is the time by default: `daily:21:00`.
+ * The id of the timer is `daily:21:00` (or `daily:21:00@Europe/Moscow` when a time zone is given) by default.
  */
-export function daily(time: string, options: TimerOptions = {}): ScheduledTimerTrigger {
+export function daily(time: string, options: ZonedTimerOptions = {}): ScheduledTimerTrigger {
   const clock = parseTimeOfDay(time);
-  const key = timerId(options.id ?? `daily:${clock}`);
-  return triggerOf(key, { id: key, daily: clock, ...describedBy(options) });
+  const tz = options.timeZone === undefined ? undefined : validateTimeZone(options.timeZone);
+  const defaultId = tz === undefined ? `daily:${clock}` : `daily:${clock}@${tz}`;
+  const key = timerId(options.id ?? defaultId);
+  return timerTriggerOf(key, {
+    id: key,
+    daily: clock,
+    ...(tz === undefined ? {} : { timeZone: tz }),
+    ...describedBy(options),
+  });
 }
 
 /** The description a timer's options carry, as the part of a definition it is. */
 function describedBy(options: TimerOptions): { readonly description?: string } {
   return options.description === undefined ? {} : { description: options.description };
-}
-
-/** A trigger over one timer, with the schedule it declares and the offer of it. */
-function triggerOf(id: TimerId, def: TimerDef): ScheduledTimerTrigger;
-function triggerOf(id: TimerId, def: undefined): TimerTrigger;
-function triggerOf(id: TimerId, def: TimerDef | undefined): TimerTrigger {
-  const base = trigger(TimerFired, {
-    name: `timer.fired:${id}`,
-    filter: timerFiredQuery(id).filter ?? {},
-    provider: "timers",
-    ...(def === undefined ? {} : { offer: { key: TIMER_OFFER, value: def } }),
-  });
-  return { ...base, timer: id, ...(def === undefined ? {} : { def }) };
 }
 
 /** The id of a firing: `fire-<hash>`. */
@@ -221,13 +287,15 @@ export function sleptId(key: SleepKey): RecordId {
 /**
  * The timers of niwa, as one name.
  *
- * `timer.daily("21:00")`, `timer.every(60000)` and `timer.at(date)` are the triggers a handler
- * can be written for; `timer.fired(id)` is the trigger of a timer that was declared elsewhere.
+ * `timer.daily("21:00")`, `timer.cron("0 9 * * 1-5")`, `timer.every(60000)` and `timer.at(date)` are
+ * the triggers a handler can be written for; `timer.fired(id)` is the trigger of a timer that was declared elsewhere.
  */
 export const timer = {
   /** A timer that fires once, at a moment. */
   at,
-  /** A timer that fires every day at a time of day, "HH:MM" in local time. */
+  /** A timer that fires on a 5-field cron schedule, optionally in an IANA time zone. */
+  cron,
+  /** A timer that fires every day at a time of day, "HH:MM" in local time or an optional IANA time zone. */
   daily,
   /** A timer that fires every period. */
   every,
@@ -301,33 +369,101 @@ function scheduleKey(def: TimerDef): string {
   return stableJson(scheduleOf(def));
 }
 
+/** Dynamic timer state folded from the journal. */
+interface DynamicTimerRecord {
+  readonly name: TimerId;
+  description?: EntityDescription;
+  schedule: TimerSchedule;
+  missed: MissedRule;
+  maxFires?: number;
+  expiresAt?: number;
+  payload?: TimerPayload;
+  readonly owner?: Principal;
+  paused: boolean;
+  fireCount: number;
+  createdAt: number;
+  updatedAt: number;
+  /** Moment of the latest resume, used on restart to prevent replaying pre-pause saved dues. */
+  resumedAt?: number;
+}
+
 /** One timer, as the scheduler keeps it. */
 interface Scheduled {
   readonly id: TimerId;
-  readonly def: TimerDef;
-  readonly description: EntityDescription;
-  readonly autoDescription: boolean;
-  readonly missed: MissedRule;
-  /** The next moment the timer is due. Meaningless once the timer is done. */
+  readonly source: "static" | "dynamic";
+  def: TimerDef;
+  parsedCron?: ParsedCron;
+  description: EntityDescription;
+  autoDescription: boolean;
+  missed: MissedRule;
+  paused: boolean;
+  maxFires?: number;
+  expiresAt?: number;
+  payload?: TimerPayload;
+  readonly owner?: Principal;
+  /** The next moment the timer is due. Meaningless once done or paused. */
   due: Timestamp;
-  /** True when the timer has fired and will not fire again. */
+  /** True when the timer has completed and will not fire again. */
   done: boolean;
   /** True while the firing of the due is being written. */
   firing: boolean;
   /** A failed write is not tried again before this moment. */
   retryAt: number;
+  /** Monotonic generation incremented when schedule/resume changes `due` while a firing may be in-flight. */
+  generation: number;
+  /** True once removed so in-flight firing callbacks never re-persist or re-arm it. */
+  removed: boolean;
+}
+
+interface LiveScheduler {
+  now(): Timestamp;
+  upsert(record: DynamicTimerRecord, recomputeDue: boolean): void;
+  pause(name: TimerId): void;
+  resume(record: DynamicTimerRecord): void;
+  remove(name: TimerId): void;
+  stateOf(name: TimerId): { readonly due: number; readonly done: boolean; readonly paused: boolean } | undefined;
+}
+
+function requirePositiveInt(name: string, value: number): number {
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new TypeError(`${name} must be a positive integer, got ${String(value)}`);
+  }
+  return value;
+}
+
+function isOwnerCaller(caller: Caller): boolean {
+  return caller.kind !== "client" || caller.principal?.kind === "owner";
+}
+
+function callerPrincipal(caller: Caller): Principal {
+  if (caller.kind !== "client" || caller.principal?.kind === "owner") return OWNER;
+  if (caller.principal !== undefined) return caller.principal;
+  return { kind: "client", id: principalId(String(caller.id)) };
+}
+
+function samePrincipal(a: Principal | undefined, b: Principal | undefined): boolean {
+  return a !== undefined && b !== undefined && a.kind === b.kind && a.id === b.id;
 }
 
 /**
  * The timers of one host, as a plugin.
  *
- * The plugin declares the firing type and runs one service: the scheduler. The service starts
- * when the host starts serving and stops when it closes or the plugin is unloaded.
+ * The plugin declares the firing, sleep, and dynamic timer lifecycle record types and runs one
+ * service: the scheduler. The service starts when the host starts serving and stops when it closes
+ * or the plugin is unloaded.
  *
  * The timers are given as plain definitions or as the triggers that declare them; a trigger
  * carries its schedule with it.
  */
-export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plugin {
+export function timers(
+  defs: readonly (TimerDef | ScheduledTimerTrigger)[] = [],
+  options: TimersOptions = {},
+): Plugin {
+  const minIntervalMs = requirePositiveInt("minIntervalMs", options.minIntervalMs ?? DEFAULT_MIN_INTERVAL_MS);
+  const maxDynamicTimers = requirePositiveInt("maxDynamicTimers", options.maxDynamicTimers ?? DEFAULT_MAX_DYNAMIC_TIMERS);
+  const maxTimersPerOwner = requirePositiveInt("maxTimersPerOwner", options.maxTimersPerOwner ?? DEFAULT_MAX_TIMERS_PER_OWNER);
+  const maxPayloadBytes = requirePositiveInt("maxPayloadBytes", options.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES);
+
   const listed = defs.map((def) => build(defOf(def)));
   const ids = new Set<TimerId>();
   for (const { id } of listed) {
@@ -336,9 +472,9 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
   }
   return plugin("timers", (api) => {
     api.offer(COCKPIT_MODULE, { id: "timers", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
-    api.declare(TimerFired, SleepRequested, TimerSlept);
+    api.declare(TimerFired, SleepRequested, TimerSlept, TimerCreated, TimerUpdated, TimerPaused, TimerRemoved);
     /**
-     * The timers of the host: the listed ones, then the ones the plugins offer (`TIMER_OFFER`). A listed
+     * The static timers of the host: the listed ones, then the ones the plugins offer (`TIMER_OFFER`). A listed
      * timer wins over an offered one of the same id: the owner's list is how a plugin's schedule is changed.
      * Read when the host serves, so the plugins that offer may be installed in any order.
      */
@@ -358,8 +494,8 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
       return all;
     };
     api.db.migrate(TIMER_MIGRATIONS);
-    /** The ids of the firings the journal holds, so a firing asked for again gets the id it has. */
-    const ledger = new FiringLedger(() => api.journal?.());
+    /** Unified catch-up ledger for firings and dynamic timer lifecycle records. */
+    const ledger = new TimerLedger(() => api.journal?.());
     const firingIds = new IdIndex("firing", () => ledger.issued());
     /**
      * The sleeps that are asked for while the host serves, by the key of the sleeping place.
@@ -368,33 +504,59 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
      * the scan the service makes when it starts.
      */
     let askSleep: ((data: SleepRequestedData) => void) | undefined;
+    /** Bridge from actions into the live scheduler while the service is running. */
+    let live: LiveScheduler | undefined;
+
     api.service((ctx) => {
       const journal = api.journal?.();
       let stopped = false;
       const saved = savedBy(api.db);
-      const running: Scheduled[] = scheduleOfHost().map((entry) => {
-        const kept = saved.get(entry.id);
+      const running = new Map<TimerId, Scheduled>();
+
+      for (const base of scheduleOfHost()) {
+        const kept = saved.get(base.id);
         const state =
-          kept === undefined || kept.schedule !== scheduleKey(entry.def)
-            ? { due: firstDue(entry, ctx.now()), done: false }
-            : settle(entry, kept, journal, firingIds);
-        return { ...entry, due: timestamp(state.due), done: state.done };
-      });
+          kept === undefined || kept.schedule !== scheduleKey(base.def)
+            ? initialState(base, ctx.now(), 0)
+            : settle(base, kept, journal, firingIds, 0);
+        running.set(base.id, { ...base, due: timestamp(state.due), done: state.done });
+      }
+
+      for (const dyn of ledger.dynamicEntries()) {
+        if (running.has(dyn.name)) {
+          console.error(`niwa: dynamic timer "${dyn.name}" is shadowed by a static timer of the same id`);
+          continue;
+        }
+        const built = buildDynamic(dyn);
+        const kept = saved.get(built.id);
+        const staleAfterResume = kept !== undefined && dyn.resumedAt !== undefined && kept.due <= dyn.resumedAt;
+        let state: { due: number; done: boolean };
+        if (built.maxFires !== undefined && dyn.fireCount >= built.maxFires) {
+          state = { due: kept?.due ?? ctx.now(), done: true };
+        } else if (staleAfterResume) {
+          const baseNow = timestamp(Math.max(ctx.now(), dyn.resumedAt!));
+          state = resumedState(built, baseNow, dyn.fireCount);
+        } else if (kept === undefined || kept.schedule !== scheduleKey(built.def)) {
+          state = initialState(built, ctx.now(), dyn.fireCount);
+        } else {
+          state = settle(built, kept, journal, firingIds, dyn.fireCount);
+        }
+        running.set(built.id, { ...built, due: timestamp(state.due), done: state.done });
+      }
+
+      // Clean up any timer_schedules rows left behind by removed dynamic timers.
+      for (const removedId of ledger.removedNames()) {
+        if (!running.has(removedId as TimerId)) {
+          forget(api.db, removedId);
+        }
+      }
+
       // The sleeps that are over, by the key of the sleeping place, and the wakes that are
       // armed for the ones that are not.
       const ended = new Set<SleepKey>();
       // The wakes whose record is being written: not over until the write is confirmed.
       const writing = new Set<SleepKey>();
       const wakes = new Map<SleepKey, () => void>();
-      /**
-       * End one sleep: the wake is written for the sleeping place, and the handler that waits
-       * for it goes on.
-       *
-       * A wake that was written before is not written again: the id is a function of the
-       * sleeping place, so a host that restarts and finds the sleep still waiting writes the
-       * same record. The sleep is over only when the write is confirmed: a write that failed is
-       * tried again after a delay, so the handler is not left asleep.
-       */
       const wake = async (key: SleepKey): Promise<void> => {
         if (stopped || ended.has(key) || writing.has(key)) return;
         writing.add(key);
@@ -402,7 +564,6 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
           await ctx.emit(TimerSlept, { key }, { id: sleptId(key) });
           ended.add(key);
         } catch (error) {
-          // Written in the meantime: the sleep is over.
           if (error instanceof IntegrityError) {
             ended.add(key);
             return;
@@ -418,12 +579,6 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
           writing.delete(key);
         }
       };
-      /**
-       * Arm the wake of one sleep: the clock of the host carries it.
-       *
-       * A moment that has passed is fired at once: the sleep is over, and the handler that
-       * waits for it goes on now.
-       */
       const armSleep = (key: SleepKey, at: number): void => {
         wakes.get(key)?.();
         wakes.delete(key);
@@ -431,30 +586,18 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
           void wake(key);
           return;
         }
-        // The promise is returned, so a clock that is moved by hand waits for the wake to be
-        // written instead of running past it.
         const cancel = ctx.schedule(at, () => {
           wakes.delete(key);
           return wake(key);
         });
         wakes.set(key, cancel);
       };
-      /**
-       * A sleep that is asked for: it is armed, unless it is over already.
-       *
-       * The wake of a sleep that was asked for twice is armed once: the key is the sleeping
-       * place, so the second request is the same sleep.
-       */
       askSleep = (data: SleepRequestedData): void => {
         const key = readSleepKey(data.key);
         if (key === undefined) return skipped("a sleep request", data.key);
         if (stopped || ended.has(key)) return;
         armSleep(key, data.at);
       };
-      /**
-       * The sleeps the journal holds that are not over: they are the sleeps of a host that was
-       * down, and they are woken when their moment comes — or at once when it passed.
-       */
       const scan = (): void => {
         for (const row of journal?.since(seq(0), [TimerSlept.name]) ?? []) {
           const key = readSleepKey((row.data as TimerSleptData).key);
@@ -474,11 +617,7 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
       };
       scan();
 
-      // The first tick settles what the host missed while it was down: the dues that are in the
-      // past are the ones the rule of the timer decides about.
       let first = true;
-      // The wake that is armed for the next due: it is the clock of the host, so a host whose
-      // clock is moved by hand wakes when the clock says the due has come.
       let cancel: (() => void) | undefined;
       /** Arm the wake for the nearest due that is still to come. */
       const arm = (): void => {
@@ -486,9 +625,9 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
         cancel = undefined;
         if (stopped) return;
         let next: number | undefined;
-        for (const entry of running) {
-          // A timer whose firing is being written is armed again when the write is over.
-          if (entry.done || entry.firing) continue;
+        for (const entry of running.values()) {
+          // A timer whose firing is being written, or that is done/paused/removed, is not armed.
+          if (entry.done || entry.paused || entry.firing || entry.removed) continue;
           const at = Math.max(entry.due, entry.retryAt);
           if (next === undefined || at < next) next = at;
         }
@@ -502,48 +641,72 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
        * One tick: the dues that are due are fired, and the next wake is armed.
        *
        * The firings are written in parallel: a slow write must not hold up the other timers.
-       * The promise it returns settles when those writes are done, so a clock that moves by
-       * hand waits for them instead of running past them.
-       *
        * A timer goes on to its next due only when its firing is confirmed in the journal: a write
        * that failed leaves the due where it was, and it is tried again after a delay.
        */
       const tick = (): Promise<void> => {
         const now = ctx.now();
         const written: Array<Promise<void>> = [];
-        for (const entry of running) {
-          if (entry.done || entry.firing || entry.due > now || entry.retryAt > now) continue;
+        for (const entry of [...running.values()]) {
+          if (entry.done || entry.paused || entry.firing || entry.removed || entry.due > now || entry.retryAt > now) continue;
           const due = entry.due;
-          // The next due is computed from now, so a timer that was late does not queue up the
-          // dues it missed: it fires once and continues from there.
+
+          if (entry.source === "dynamic") {
+            if (entry.expiresAt !== undefined && due > entry.expiresAt) {
+              entry.done = true;
+              entry.retryAt = 0;
+              remember(api.db, [entry]);
+              continue;
+            }
+            const currentCount = ledger.fireCountOf(entry.id);
+            if (entry.maxFires !== undefined && currentCount >= entry.maxFires) {
+              entry.done = true;
+              entry.retryAt = 0;
+              remember(api.db, [entry]);
+              continue;
+            }
+          }
+
           const following = nextDue(entry, now);
           const advance = (): void => {
-            entry.due = following ?? due;
-            // A timer that fires once is done when it has fired. Its due stays a real moment:
-            // a state that holds "no due" would have to be written as null, and the journal
-            // would not read it back as the number it was.
-            entry.done = following === undefined;
+            if (entry.removed) return;
+            const countAfter = entry.source === "dynamic" ? ledger.fireCountOf(entry.id) : 0;
+            const exhausted =
+              following === undefined ||
+              (entry.source === "dynamic" && entry.maxFires !== undefined && countAfter >= entry.maxFires) ||
+              (entry.source === "dynamic" && entry.expiresAt !== undefined && following > entry.expiresAt);
+            entry.due = exhausted ? due : following;
+            entry.done = exhausted;
             entry.retryAt = 0;
             remember(api.db, [entry]);
           };
-          // The rule of the timer decides about the dues that passed while the host was down; a
-          // due that is the moment of the start has not passed.
+
           if (first && entry.missed === "skip" && due < now) {
             advance();
             continue;
           }
-          // The schedule is remembered after the firing is written: a host that dies in between
-          // fires the same due again on its next start, with the same id, and that is one record.
+
+          const gen = entry.generation;
+          const nextFireCount = entry.source === "dynamic" ? ledger.fireCountOf(entry.id) + 1 : undefined;
           entry.firing = true;
           written.push(
-            fire(ctx, entry, due, now, journal, firingIds, () => stopped).then((confirmed) => {
+            fire(ctx, entry, due, now, nextFireCount, journal, firingIds, () => stopped || entry.removed).then((confirmed) => {
               entry.firing = false;
-              if (stopped) return;
-              // The timer is armed again whatever happens to its state: a timer that is not armed
-              // is a timer that is gone.
+              if (stopped || entry.removed) return;
               try {
-                if (confirmed) advance();
-                else entry.retryAt = ctx.now() + RETRY_MS;
+                if (confirmed) {
+                  if (entry.generation === gen) {
+                    advance();
+                  } else if (entry.source === "dynamic") {
+                    const countAfter = ledger.fireCountOf(entry.id);
+                    if (entry.maxFires !== undefined && countAfter >= entry.maxFires) {
+                      entry.done = true;
+                      remember(api.db, [entry]);
+                    }
+                  }
+                } else {
+                  entry.retryAt = ctx.now() + RETRY_MS;
+                }
               } finally {
                 arm();
               }
@@ -554,9 +717,110 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
         arm();
         return Promise.all(written).then(() => undefined);
       };
-      remember(api.db, running);
-      // The first tick happens at once: a timer that was due while the host was down must not
-      // wait for the first wake to come.
+
+      live = {
+        now: () => ctx.now(),
+        upsert(record: DynamicTimerRecord, recomputeDue: boolean): void {
+          if (stopped) return;
+          const now = ctx.now();
+          const built = buildDynamic(record);
+          const existing = running.get(record.name);
+          if (existing === undefined) {
+            const state = initialState(built, now, record.fireCount);
+            const created: Scheduled = { ...built, due: timestamp(state.due), done: state.done };
+            running.set(record.name, created);
+            remember(api.db, [created]);
+            if (!created.done && !created.paused && created.due <= now) {
+              void tick();
+            } else {
+              arm();
+            }
+            return;
+          }
+          existing.def = built.def;
+          existing.parsedCron = built.parsedCron;
+          existing.description = built.description;
+          existing.autoDescription = built.autoDescription;
+          existing.missed = built.missed;
+          existing.paused = built.paused;
+          existing.maxFires = built.maxFires;
+          existing.expiresAt = built.expiresAt;
+          existing.payload = built.payload;
+
+          if (recomputeDue) {
+            const state = initialState(existing, now, record.fireCount);
+            existing.due = timestamp(state.due);
+            existing.done = state.done;
+            existing.retryAt = 0;
+            existing.generation += 1;
+            remember(api.db, [existing]);
+          } else {
+            // Limits may have tightened or relaxed without changing schedule.
+            const maxReached = existing.maxFires !== undefined && record.fireCount >= existing.maxFires;
+            if (maxReached) {
+              existing.done = true;
+              remember(api.db, [existing]);
+            } else if (existing.done) {
+              const state = resumedState(existing, now, record.fireCount);
+              if (!state.done) {
+                existing.due = timestamp(state.due);
+                existing.done = false;
+                existing.retryAt = 0;
+                existing.generation += 1;
+                remember(api.db, [existing]);
+              }
+            } else if (existing.expiresAt !== undefined && existing.due > existing.expiresAt) {
+              existing.done = true;
+              remember(api.db, [existing]);
+            }
+          }
+          if (!existing.done && !existing.paused && existing.due <= now) {
+            void tick();
+          } else {
+            arm();
+          }
+        },
+        pause(name: TimerId): void {
+          if (stopped) return;
+          const entry = running.get(name);
+          if (entry === undefined) return;
+          entry.paused = true;
+          arm();
+        },
+        resume(record: DynamicTimerRecord): void {
+          if (stopped) return;
+          const now = ctx.now();
+          let entry = running.get(record.name);
+          if (entry === undefined) {
+            entry = buildDynamic(record);
+            running.set(record.name, entry);
+          }
+          entry.paused = false;
+          entry.retryAt = 0;
+          entry.generation += 1;
+          const state = resumedState(entry, now, record.fireCount);
+          entry.due = timestamp(state.due);
+          entry.done = state.done;
+          remember(api.db, [entry]);
+          arm();
+        },
+        remove(name: TimerId): void {
+          const entry = running.get(name);
+          if (entry !== undefined) {
+            entry.removed = true;
+            running.delete(name);
+          }
+          forget(api.db, name);
+          if (!stopped) arm();
+        },
+        stateOf(name: TimerId): { readonly due: number; readonly done: boolean; readonly paused: boolean } | undefined {
+          const entry = running.get(name);
+          if (entry === undefined) return undefined;
+          return { due: entry.due, done: entry.done, paused: entry.paused };
+        },
+      };
+
+      remember(api.db, [...running.values()]);
       void tick().catch((error: unknown) => {
         console.error(
           `niwa: the timer scheduler failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -564,15 +828,16 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
       });
       return () => {
         stopped = true;
+        live = undefined;
         cancel?.();
         for (const cancelWake of wakes.values()) cancelWake();
         wakes.clear();
       };
     });
+
     /** The sleeps that are not over: the records that asked for them, by the sleeping place. */
     const pendingSleeps = (): Array<{ key: string; at: number; row: StoredRecord }> => {
       const journal = api.journal?.();
-      // A record whose key cannot be one is no sleep: the scan of the service reports it.
       const ended = new Set(journal?.since(seq(0), [TimerSlept.name]).map((row) => (row.data as TimerSleptData).key));
       const pending = new Map<string, { key: string; at: number; row: StoredRecord }>();
       for (const row of journal?.since(seq(0), [SleepRequested.name]) ?? []) {
@@ -607,21 +872,166 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
       };
     };
     api.summarize(() => ({ sleeps: pendingSleeps().length }));
-    /** A timer as its owner sees it: what it is, when it is next due, the last firing of it. */
-    const entityOf = (entry: Scheduled, detail: "summary" | "full" = "summary"): TimerEntity => {
-      const saved = savedBy(api.db).get(entry.id);
+
+    /** A timer as its caller sees it: schedule, next due, last firing, and dynamic metadata when applicable. */
+    const entityOf = (
+      entry: Scheduled,
+      detail: "summary" | "full" = "summary",
+      opts: { readonly includePayload?: boolean; readonly saved?: ReadonlyMap<string, ScheduleEntry> } = {},
+    ): TimerEntity => {
+      const liveState = live?.stateOf(entry.id);
+      const saved = liveState === undefined ? (opts.saved ?? savedBy(api.db)).get(entry.id) : undefined;
+      const paused = liveState?.paused ?? entry.paused;
+      const done = liveState?.done ?? (saved === undefined ? true : saved.done);
+      const due = liveState?.due ?? saved?.due;
+      const nextDue = paused || done || due === undefined ? null : due;
       const last = ledger.latestOf(entry.id);
       const full = detail === "full";
       const lastFiring = last === undefined ? null : idSchema("firing").parse(last);
+
+      if (entry.source === "static") {
+        return {
+          name: entry.id,
+          ...(full || !entry.autoDescription ? { description: entry.description } : {}),
+          schedule: scheduleOf(entry.def),
+          ...(full || entry.missed !== "once" ? { missed: entry.missed } : {}),
+          nextDue,
+          ...(full || lastFiring !== null ? { lastFiring } : {}),
+          ...(full ? { source: "static" as const } : {}),
+        };
+      }
+
+      const fireCount = ledger.fireCountOf(entry.id);
+      const includePayload = full || opts.includePayload === true;
       return {
         name: entry.id,
         ...(full || !entry.autoDescription ? { description: entry.description } : {}),
         schedule: scheduleOf(entry.def),
         ...(full || entry.missed !== "once" ? { missed: entry.missed } : {}),
-        nextDue: saved === undefined || saved.done ? null : saved.due,
+        nextDue,
         ...(full || lastFiring !== null ? { lastFiring } : {}),
+        source: "dynamic" as const,
+        ...(paused ? { paused: true as const } : {}),
+        fireCount,
+        ...(entry.maxFires === undefined ? {} : { maxFires: entry.maxFires }),
+        ...(entry.expiresAt === undefined ? {} : { expiresAt: entry.expiresAt }),
+        ...(entry.owner === undefined ? {} : { owner: entry.owner }),
+        ...(includePayload && entry.payload !== undefined ? { payload: entry.payload } : {}),
       };
     };
+
+    const allStaticIds = (): Set<string> => new Set(scheduleOfHost().map((entry) => String(entry.id)));
+
+    const allDynamicEntries = (): Scheduled[] => {
+      const statics = allStaticIds();
+      return ledger
+        .dynamicEntries()
+        .filter((dyn) => !statics.has(String(dyn.name)))
+        .map(buildDynamic);
+    };
+
+    const visibleTimersFor = (caller: Caller): Scheduled[] => {
+      if (isOwnerCaller(caller)) {
+        return [...scheduleOfHost(), ...allDynamicEntries()];
+      }
+      const who = callerPrincipal(caller);
+      return allDynamicEntries().filter((entry) => samePrincipal(entry.owner, who));
+    };
+
+    const findMutableDynamic = (name: string, caller: Caller): DynamicTimerRecord => {
+      const isStatic = scheduleOfHost().some((entry) => String(entry.id) === name);
+      if (isStatic) {
+        if (isOwnerCaller(caller)) {
+          throw new ValidationError("static timers cannot be modified at runtime");
+        }
+        throw new DeniedError("only the owner or creator may modify a timer");
+      }
+      const dyn = ledger.dynamicByName(name);
+      if (dyn === undefined) throw new UnknownId(name, "timer");
+      if (!isOwnerCaller(caller) && !samePrincipal(dyn.owner, callerPrincipal(caller))) {
+        throw new DeniedError("only the owner or creator may modify this timer");
+      }
+      return dyn;
+    };
+
+    const validateDynamicSchedule = (schedule: TimerSchedule): TimerSchedule => {
+      switch (schedule.kind) {
+        case "every": {
+          if (!Number.isInteger(schedule.ms) || schedule.ms <= 0) {
+            throw new ValidationError(`a timer period must be a positive whole number of milliseconds, got ${String(schedule.ms)}`);
+          }
+          if (schedule.ms < minIntervalMs) {
+            throw new ValidationError(
+              `dynamic timer interval ${String(schedule.ms)}ms is below minimum ${String(minIntervalMs)}ms`,
+            );
+          }
+          return { kind: "every", ms: schedule.ms };
+        }
+        case "at": {
+          try {
+            return { kind: "at", at: timestamp(schedule.at) };
+          } catch (error) {
+            throw new ValidationError(error instanceof Error ? error.message : String(error));
+          }
+        }
+        case "daily": {
+          try {
+            const time = parseTimeOfDay(schedule.time);
+            const tz = schedule.timeZone === undefined ? undefined : validateTimeZone(schedule.timeZone);
+            return { kind: "daily", time, ...(tz === undefined ? {} : { timeZone: tz }) };
+          } catch (error) {
+            throw new ValidationError(error instanceof Error ? error.message : String(error));
+          }
+        }
+        case "cron": {
+          try {
+            const parsed = parseCron(schedule.expr);
+            const tz = schedule.timeZone === undefined ? undefined : validateTimeZone(schedule.timeZone);
+            return { kind: "cron", expr: parsed.expr, ...(tz === undefined ? {} : { timeZone: tz }) };
+          } catch (error) {
+            throw new ValidationError(error instanceof Error ? error.message : String(error));
+          }
+        }
+      }
+    };
+
+    const validatePayloadSize = (payload: TimerPayload | undefined): void => {
+      if (payload === undefined) return;
+      let serialized: string;
+      try {
+        serialized = JSON.stringify(payload);
+      } catch {
+        throw new ValidationError("timer payload must be JSON-serializable");
+      }
+      if (typeof serialized !== "string") {
+        throw new ValidationError("timer payload must be a JSON object");
+      }
+      const bytes = Buffer.byteLength(serialized, "utf8");
+      if (bytes > maxPayloadBytes) {
+        throw new ValidationError(
+          `timer payload size (${String(bytes)} bytes) exceeds maximum of ${String(maxPayloadBytes)} bytes`,
+        );
+      }
+    };
+
+    const generateTimerName = (operationId: string): TimerId => {
+      const taken = new Set<string>([
+        ...scheduleOfHost().map((entry) => String(entry.id)),
+        ...ledger.dynamicEntries().map((dyn) => String(dyn.name)),
+      ]);
+      const digest = createHash("sha256").update(`timer\0${operationId}`).digest("hex");
+      for (let len = 6; len <= 8; len += 1) {
+        const candidate = `tmr-${digest.slice(0, len)}`;
+        if (!taken.has(candidate)) return timerId(candidate);
+      }
+      for (let suffix = 1; ; suffix += 1) {
+        const candidate = `tmr-${digest.slice(0, 8)}-${String(suffix)}`;
+        if (!taken.has(candidate)) return timerId(candidate);
+      }
+    };
+
+    const currentNow = (): Timestamp => live?.now() ?? timestamp(Date.now());
+
     const compareTimers = (a: TimerEntity, b: TimerEntity): number => {
       const aDue = a.nextDue ?? Number.POSITIVE_INFINITY;
       const bDue = b.nextDue ?? Number.POSITIVE_INFINITY;
@@ -630,10 +1040,7 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
     };
     const TIMER_CURSOR_KEY = z.tuple([z.number().nullable(), z.string().min(1)]);
     const SLEEP_CURSOR_KEY = z.tuple([z.number(), z.string().min(1)]);
-    // The timers and the sleeps name the runs that asked: they are the owner's to see.
-    const onlyOwner = (caller: { kind: string; principal?: { kind: string } }): void => {
-      if (caller.kind === "client" && caller.principal?.kind !== "owner") throw new DeniedError("only the owner sees the pending sleeps and timers");
-    };
+
     api.action(
       action(timerList, {
         // A read changes nothing: it may be made again.
@@ -641,15 +1048,19 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
         effect: "read",
         world: "niwa",
         run: (input, ctx) => {
-          onlyOwner(ctx.caller);
+          const ownerCaller = isOwnerCaller(ctx.caller);
           const section = input.section ?? "all";
+          if (!ownerCaller && section === "sleeps") {
+            throw new DeniedError("only the owner sees the pending sleeps");
+          }
           const detail = input.detail ?? "summary";
           const pageLimit = input.limit ?? DEFAULT_PAGE_LIMIT;
-          const allTimers = scheduleOfHost()
+          const saved = live === undefined ? savedBy(api.db) : undefined;
+          const allTimers = visibleTimersFor(ctx.caller)
             .filter((entry) => input.name === undefined || String(entry.id).startsWith(input.name))
-            .map((entry) => entityOf(entry, detail))
+            .map((entry) => entityOf(entry, detail, { saved }))
             .sort(compareTimers);
-          const allSleeps = pendingSleeps().map(sleepOf);
+          const allSleeps = ownerCaller ? pendingSleeps().map(sleepOf) : [];
 
           if (section === "timers") {
             const filterHash = hashCursorFilter({ section, name: input.name ?? null, detail });
@@ -735,19 +1146,254 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
         },
       }),
     );
+
     api.action(
       action(timerGet, {
         recovery: "repeat",
         effect: "read",
         world: "niwa",
         run: ({ name, detail }, ctx) => {
-          onlyOwner(ctx.caller);
-          const entry = scheduleOfHost().find((one) => one.id === name);
+          const entry = visibleTimersFor(ctx.caller).find((one) => String(one.id) === name);
           if (entry === undefined) throw new UnknownId(name, "timer");
-          return entityOf(entry, detail ?? "summary");
+          return entityOf(entry, detail ?? "summary", { includePayload: true });
         },
       }),
     );
+
+    api.action(
+      action(timerCreate, {
+        recovery: "repeat-with-key",
+        effect: "record",
+        world: "niwa",
+        run: async (input, ctx) => {
+          const now = currentNow();
+          const owner = callerPrincipal(ctx.caller);
+          const schedule = validateDynamicSchedule(input.schedule);
+          validatePayloadSize(input.payload);
+
+          if (input.maxFires !== undefined && (!Number.isInteger(input.maxFires) || input.maxFires <= 0)) {
+            throw new ValidationError(`maxFires must be a positive integer, got ${String(input.maxFires)}`);
+          }
+          let expiresAt: Timestamp | undefined;
+          if (input.expiresAt !== undefined) {
+            try {
+              expiresAt = timestamp(input.expiresAt);
+            } catch (error) {
+              throw new ValidationError(error instanceof Error ? error.message : String(error));
+            }
+            if (expiresAt < now) {
+              throw new ValidationError("expiresAt is already in the past");
+            }
+          }
+
+          const name = input.name ?? generateTimerName(String(ctx.operationId));
+          const activeDynamic = ledger.dynamicEntries();
+          if (
+            scheduleOfHost().some((entry) => entry.id === name) ||
+            ledger.dynamicByName(name) !== undefined
+          ) {
+            throw new ValidationError(`timer "${name}" already exists`);
+          }
+
+          if (activeDynamic.length >= maxDynamicTimers) {
+            throw new ValidationError(
+              `maximum number of dynamic timers (${String(maxDynamicTimers)}) reached`,
+            );
+          }
+          const ownedCount = activeDynamic.filter((entry) => samePrincipal(entry.owner, owner)).length;
+          if (ownedCount >= maxTimersPerOwner) {
+            throw new ValidationError(
+              `maximum number of dynamic timers per owner (${String(maxTimersPerOwner)}) reached`,
+            );
+          }
+
+          const preview = buildDynamic({
+            name,
+            description: input.description,
+            schedule,
+            missed: input.missed ?? DEFAULT_MISSED,
+            maxFires: input.maxFires,
+            expiresAt,
+            payload: input.payload,
+            owner,
+            paused: false,
+            fireCount: 0,
+            createdAt: now,
+            updatedAt: now,
+          });
+          const due = firstDue(preview, now);
+          if (due === undefined) {
+            throw new ValidationError("schedule has no upcoming firing within 5 years");
+          }
+          if (expiresAt !== undefined && due > expiresAt) {
+            throw new ValidationError("first scheduled firing exceeds expiresAt");
+          }
+
+          const recordData: TimerCreatedData = {
+            name,
+            ...(input.description === undefined ? {} : { description: input.description }),
+            schedule,
+            ...(input.missed === undefined ? {} : { missed: input.missed }),
+            ...(input.maxFires === undefined ? {} : { maxFires: input.maxFires }),
+            ...(expiresAt === undefined ? {} : { expiresAt }),
+            ...(input.payload === undefined ? {} : { payload: input.payload }),
+            owner,
+            at: now,
+          };
+          await ctx.emit(TimerCreated, recordData);
+          const created = ledger.dynamicByName(name)!;
+          live?.upsert(created, true);
+          return entityOf(buildDynamic(created), "summary", { includePayload: true });
+        },
+      }),
+    );
+
+    api.action(
+      action(timerUpdate, {
+        recovery: "repeat",
+        effect: "record",
+        world: "niwa",
+        idempotent: true,
+        run: async (input, ctx) => {
+          const existing = findMutableDynamic(input.name, ctx.caller);
+          const now = currentNow();
+
+          const nextSchedule =
+            input.schedule === undefined ? existing.schedule : validateDynamicSchedule(input.schedule);
+          const nextPayload =
+            input.payload === undefined ? existing.payload : input.payload === null ? undefined : input.payload;
+          validatePayloadSize(nextPayload);
+
+          if (
+            input.maxFires !== undefined &&
+            input.maxFires !== null &&
+            (!Number.isInteger(input.maxFires) || input.maxFires <= 0)
+          ) {
+            throw new ValidationError(`maxFires must be a positive integer, got ${String(input.maxFires)}`);
+          }
+          let nextExpiresAt: number | undefined = existing.expiresAt;
+          if (input.expiresAt !== undefined) {
+            if (input.expiresAt === null) {
+              nextExpiresAt = undefined;
+            } else {
+              try {
+                nextExpiresAt = timestamp(input.expiresAt);
+              } catch (error) {
+                throw new ValidationError(error instanceof Error ? error.message : String(error));
+              }
+              if (nextExpiresAt < now) {
+                throw new ValidationError("expiresAt is already in the past");
+              }
+            }
+          }
+
+          const nextMaxFires =
+            input.maxFires === undefined ? existing.maxFires : input.maxFires === null ? undefined : input.maxFires;
+          const nextDescription =
+            input.description === undefined
+              ? existing.description
+              : input.description === null
+                ? undefined
+                : input.description;
+          const nextMissed = input.missed ?? existing.missed;
+
+          if (input.schedule !== undefined) {
+            const preview = buildDynamic({
+              ...existing,
+              description: nextDescription,
+              schedule: nextSchedule,
+              missed: nextMissed,
+              maxFires: nextMaxFires,
+              expiresAt: nextExpiresAt,
+              payload: nextPayload,
+            });
+            const due = firstDue(preview, now);
+            if (due === undefined) {
+              throw new ValidationError("schedule has no upcoming firing within 5 years");
+            }
+            if (nextExpiresAt !== undefined && due > nextExpiresAt) {
+              throw new ValidationError("first scheduled firing exceeds expiresAt");
+            }
+          }
+
+          const recordData: TimerUpdatedData = {
+            name: existing.name,
+            ...(input.description === undefined ? {} : { description: input.description }),
+            ...(input.schedule === undefined ? {} : { schedule: nextSchedule }),
+            ...(input.missed === undefined ? {} : { missed: input.missed }),
+            ...(input.maxFires === undefined ? {} : { maxFires: input.maxFires }),
+            ...(input.expiresAt === undefined ? {} : { expiresAt: nextExpiresAt ?? null }),
+            ...(input.payload === undefined ? {} : { payload: input.payload }),
+            at: now,
+          };
+          await ctx.emit(TimerUpdated, recordData);
+          const updated = ledger.dynamicByName(existing.name)!;
+          live?.upsert(updated, input.schedule !== undefined);
+          return entityOf(buildDynamic(updated), "summary", { includePayload: true });
+        },
+      }),
+    );
+
+    api.action(
+      action(timerPause, {
+        recovery: "repeat",
+        effect: "record",
+        world: "niwa",
+        idempotent: true,
+        run: async ({ name }, ctx) => {
+          const existing = findMutableDynamic(name, ctx.caller);
+          if (!existing.paused) {
+            const now = currentNow();
+            await ctx.emit(TimerPaused, { name: existing.name, paused: true, at: now });
+          }
+          const paused = ledger.dynamicByName(existing.name)!;
+          live?.pause(existing.name);
+          return entityOf(buildDynamic(paused), "summary", { includePayload: true });
+        },
+      }),
+    );
+
+    api.action(
+      action(timerResume, {
+        recovery: "repeat",
+        effect: "record",
+        world: "niwa",
+        idempotent: true,
+        run: async ({ name }, ctx) => {
+          const existing = findMutableDynamic(name, ctx.caller);
+          if (existing.paused) {
+            const now = currentNow();
+            await ctx.emit(TimerPaused, { name: existing.name, paused: false, at: now });
+            const resumed = ledger.dynamicByName(existing.name)!;
+            live?.resume(resumed);
+            return entityOf(buildDynamic(resumed), "summary", { includePayload: true });
+          }
+          return entityOf(buildDynamic(existing), "summary", { includePayload: true });
+        },
+      }),
+    );
+
+    api.action(
+      action(timerRemove, {
+        recovery: "repeat",
+        effect: "record",
+        world: "niwa",
+        destructive: true,
+        run: async ({ name }, ctx) => {
+          const existing = findMutableDynamic(name, ctx.caller);
+          const now = currentNow();
+          await ctx.emit(TimerRemoved, { name: existing.name, at: now });
+          ledger.dynamicEntries(); // catch up immediately
+          if (live !== undefined) {
+            live.remove(existing.name);
+          } else {
+            forget(api.db, existing.name);
+          }
+          return { name: existing.name, removed: true as const };
+        },
+      }),
+    );
+
     // A sleep is asked for by this action, as a step of the handler that sleeps: the request is a
     // record of the timers, written once.
     api.action(
@@ -772,14 +1418,63 @@ export function timers(defs: readonly (TimerDef | ScheduledTimerTrigger)[]): Plu
 /** The schedule of a timer, as data. */
 function scheduleOf(def: TimerDef): TimerSchedule {
   if (def.every !== undefined) return { kind: "every", ms: def.every };
-  if (def.daily !== undefined) return { kind: "daily", time: def.daily };
+  if (def.daily !== undefined) {
+    return {
+      kind: "daily",
+      time: def.daily,
+      ...(def.timeZone === undefined ? {} : { timeZone: def.timeZone }),
+    };
+  }
+  if (def.cron !== undefined) {
+    return {
+      kind: "cron",
+      expr: def.cron,
+      ...(def.timeZone === undefined ? {} : { timeZone: def.timeZone }),
+    };
+  }
   return { kind: "at", at: def.at };
 }
 
-/** How a timer says when it fires, for a person who gave it no description. */
+/** Convert a dynamic `TimerSchedule` back into a `TimerDef`. */
+function defFromDynamic(dyn: DynamicTimerRecord): TimerDef {
+  const base = {
+    id: dyn.name,
+    ...(dyn.description === undefined ? {} : { description: dyn.description }),
+    missed: dyn.missed,
+  };
+  switch (dyn.schedule.kind) {
+    case "every":
+      return { ...base, every: dyn.schedule.ms };
+    case "at":
+      return { ...base, at: dyn.schedule.at };
+    case "daily":
+      return {
+        ...base,
+        daily: dyn.schedule.time,
+        ...(dyn.schedule.timeZone === undefined ? {} : { timeZone: dyn.schedule.timeZone }),
+      };
+    case "cron":
+      return {
+        ...base,
+        cron: dyn.schedule.expr,
+        ...(dyn.schedule.timeZone === undefined ? {} : { timeZone: dyn.schedule.timeZone }),
+      };
+  }
+}
+
+/** How a timer says when it fires, for a person who gave it no description (always within EntityDescription bounds). */
 function scheduleText(def: TimerDef): string {
   if (def.every !== undefined) return `every ${String(def.every)}ms`;
-  if (def.daily !== undefined) return `daily ${def.daily}`;
+  if (def.daily !== undefined) {
+    const withTz = def.timeZone === undefined ? `daily ${def.daily}` : `daily ${def.daily} ${def.timeZone}`;
+    return withTz.length <= 60 ? withTz : `daily ${def.daily}`;
+  }
+  if (def.cron !== undefined) {
+    const withTz = def.timeZone === undefined ? `cron ${def.cron}` : `cron ${def.cron} ${def.timeZone}`;
+    if (withTz.length <= 60) return withTz;
+    const withoutTz = `cron ${def.cron}`;
+    return withoutTz.length <= 60 ? withoutTz : "cron schedule";
+  }
   return `at ${new Date(def.at).toISOString()}`;
 }
 
@@ -788,29 +1483,74 @@ function defOf(def: TimerOffer): TimerDef {
   return "timer" in def ? def.def : def;
 }
 
-/** One timer, with its rule checked. */
+/** One static timer, with its rule checked. */
 function build(def: TimerDef): Scheduled {
   const id = timerId(def.id);
-  const count = [def.every !== undefined, def.at !== undefined, def.daily !== undefined].filter(
-    Boolean,
-  ).length;
+  const count = [
+    def.every !== undefined,
+    def.at !== undefined,
+    def.daily !== undefined,
+    def.cron !== undefined,
+  ].filter(Boolean).length;
   if (count === 0) {
-    throw new Error(`timer "${id}" says neither "every", "at" nor "daily": it would never fire`);
+    throw new Error(`timer "${id}" says neither "every", "at", "daily" nor "cron": it would never fire`);
   }
   if (count > 1) {
     throw new Error(`timer "${id}" has more than one schedule: one timer has one schedule`);
   }
+  let parsedCron: ParsedCron | undefined;
+  let normalizedDef: TimerDef = def;
   if (def.every !== undefined) requirePeriod(def.every);
   if (def.at !== undefined) timestamp(def.at);
-  if (def.daily !== undefined) parseTimeOfDay(def.daily);
-  const autoDescription = def.description === undefined;
-  const description = EntityDescription.safeParse(def.description ?? scheduleText(def));
-  if (!description.success) throw new TypeError(`timer "${id}" has a bad description: ${description.error.issues[0]?.message ?? "invalid"}`);
-  const missed = def.missed ?? DEFAULT_MISSED;
+  if (def.daily !== undefined) {
+    parseTimeOfDay(def.daily);
+    if (def.timeZone !== undefined) validateTimeZone(def.timeZone);
+  }
+  if (def.cron !== undefined) {
+    parsedCron = parseCron(def.cron);
+    if (def.timeZone !== undefined) validateTimeZone(def.timeZone);
+    normalizedDef = { ...def, cron: parsedCron.expr };
+  }
+  const autoDescription = normalizedDef.description === undefined;
+  const description = EntityDescription.safeParse(normalizedDef.description ?? scheduleText(normalizedDef));
+  if (!description.success) {
+    throw new TypeError(`timer "${id}" has a bad description: ${description.error.issues[0]?.message ?? "invalid"}`);
+  }
+  const missed = normalizedDef.missed ?? DEFAULT_MISSED;
   if (missed !== "once" && missed !== "skip") {
     throw new Error(`timer "${id}" has an unknown missed rule "${String(missed)}"`);
   }
-  return { id, def, description: description.data, autoDescription, missed, due: timestamp(0), done: false, firing: false, retryAt: 0 };
+  return {
+    id,
+    source: "static",
+    def: normalizedDef,
+    parsedCron,
+    description: description.data,
+    autoDescription,
+    missed,
+    paused: false,
+    due: timestamp(0),
+    done: false,
+    firing: false,
+    retryAt: 0,
+    generation: 0,
+    removed: false,
+  };
+}
+
+/** One dynamic timer built from a folded journal record. */
+function buildDynamic(dyn: DynamicTimerRecord): Scheduled {
+  const def = defFromDynamic(dyn);
+  const base = build(def);
+  return {
+    ...base,
+    source: "dynamic",
+    paused: dyn.paused,
+    maxFires: dyn.maxFires,
+    expiresAt: dyn.expiresAt,
+    payload: dyn.payload,
+    owner: dyn.owner,
+  };
 }
 
 /** A period is a positive whole number of milliseconds: the moments it makes are timestamps. */
@@ -822,24 +1562,49 @@ function requirePeriod(ms: number): void {
   }
 }
 
-/** A time of day is "HH:MM" in local time. */
-function parseTimeOfDay(time: string): string {
-  if (typeof time !== "string" || !/^\d{2}:\d{2}$/.test(time)) {
-    throw new TypeError(`a time of day must be "HH:MM", got ${JSON.stringify(time)}`);
-  }
-  const [hours, minutes] = time.split(":").map(Number);
-  if (hours === undefined || minutes === undefined || hours > 23 || minutes > 59) {
-    throw new TypeError(`a time of day must be "HH:MM" in 24 hours, got ${JSON.stringify(time)}`);
-  }
-  return time;
-}
-
 /** The first moment a timer is due, when the plugin does not know one yet. */
-function firstDue(entry: Scheduled, now: Timestamp): Timestamp {
+function firstDue(entry: Scheduled, now: Timestamp): Timestamp | undefined {
   const { def } = entry;
   if (def.every !== undefined) return timestamp(now + def.every);
-  if (def.daily !== undefined) return nextTimeOfDay(def.daily, now);
+  if (def.daily !== undefined) return timestamp(nextTimeOfDayInZone(def.daily, now, def.timeZone));
+  if (def.cron !== undefined) {
+    const parsed = entry.parsedCron ?? parseCron(def.cron);
+    const due = nextCronDue(parsed, now, def.timeZone);
+    return due === undefined ? undefined : timestamp(due);
+  }
   return timestamp(def.at as number);
+}
+
+/** Initial `{ due, done }` for a newly scheduled or unpersisted timer. */
+function initialState(entry: Scheduled, now: Timestamp, fireCount: number): { due: number; done: boolean } {
+  if (entry.source === "dynamic" && entry.maxFires !== undefined && fireCount >= entry.maxFires) {
+    return { due: now, done: true };
+  }
+  const due = firstDue(entry, now);
+  if (due === undefined) return { due: now, done: true };
+  if (entry.source === "dynamic" && entry.expiresAt !== undefined && due > entry.expiresAt) {
+    return { due: now, done: true };
+  }
+  return { due, done: false };
+}
+
+/** Next `{ due, done }` when resuming a paused timer from `now`, strictly avoiding missed pause bursts. */
+function resumedState(entry: Scheduled, now: Timestamp, fireCount: number): { due: number; done: boolean } {
+  if (entry.source === "dynamic" && entry.maxFires !== undefined && fireCount >= entry.maxFires) {
+    return { due: now, done: true };
+  }
+  let due: Timestamp | undefined;
+  if (entry.def.at !== undefined) {
+    // A one-shot timer whose moment passed while paused does not burst on resume.
+    due = entry.def.at > now ? timestamp(entry.def.at) : undefined;
+  } else {
+    due = nextDue(entry, now);
+  }
+  if (due === undefined) return { due: now, done: true };
+  if (entry.source === "dynamic" && entry.expiresAt !== undefined && due > entry.expiresAt) {
+    return { due: now, done: true };
+  }
+  return { due, done: false };
 }
 
 /**
@@ -848,28 +1613,36 @@ function firstDue(entry: Scheduled, now: Timestamp): Timestamp {
  * The schedule is remembered after the firing is written, so a host that died in between left a
  * schedule pointing at a due the journal already holds. That due is settled: the timer goes on
  * exactly as the tick that wrote the firing would have, from the moment the firing carries.
- * Each step follows one firing of the journal, so the walk is as long as the firings the
- * schedule did not remember, not as the downtime.
  */
 function settle(
   entry: Scheduled,
   saved: ScheduleEntry,
   journal: JournalReader | undefined,
   ids: IdIndex<"firing">,
+  fireCount: number,
 ): Pick<ScheduleEntry, "due" | "done"> {
   let { due, done } = { due: saved.due, done: saved.done };
+  if (entry.source === "dynamic" && entry.maxFires !== undefined && fireCount >= entry.maxFires) {
+    return { due, done: true };
+  }
   while (!done) {
     const firing = journal?.get(recordId(firingId(ids, entry.id, timestamp(due))));
     if (firing === undefined) break;
     const at = (firing.data as TimerFiredData).at;
     const following = nextDue(entry, timestamp(at));
-    if (following === undefined) {
+    if (
+      following === undefined ||
+      (entry.source === "dynamic" && entry.expiresAt !== undefined && following > entry.expiresAt)
+    ) {
       done = true;
     } else if (following > due) {
       due = following;
     } else {
       break;
     }
+  }
+  if (!done && entry.source === "dynamic" && entry.expiresAt !== undefined && due > entry.expiresAt) {
+    done = true;
   }
   return { due, done };
 }
@@ -882,27 +1655,18 @@ function settle(
 function nextDue(entry: Scheduled, now: Timestamp): Timestamp | undefined {
   const { def } = entry;
   if (def.every !== undefined) return timestamp(now + def.every);
-  if (def.daily !== undefined) return nextTimeOfDay(def.daily, now);
-  return undefined;
-}
-
-/** The next moment of a time of day, after `from`. */
-function nextTimeOfDay(time: string, from: Timestamp): Timestamp {
-  const [hours, minutes] = time.split(":").map(Number);
-  const day = new Date(from);
-  day.setHours(hours ?? 0, minutes ?? 0, 0, 0);
-  if (day.getTime() <= from) {
-    day.setDate(day.getDate() + 1);
-    // The hour is set again: on the day a clock change skipped it, the first setting landed on
-    // the next hour, and the next day has its own.
-    day.setHours(hours ?? 0, minutes ?? 0, 0, 0);
+  if (def.daily !== undefined) return timestamp(nextTimeOfDayInZone(def.daily, now, def.timeZone));
+  if (def.cron !== undefined) {
+    const parsed = entry.parsedCron ?? parseCron(def.cron);
+    const due = nextCronDue(parsed, now, def.timeZone);
+    return due === undefined ? undefined : timestamp(due);
   }
-  return timestamp(day.getTime());
+  return undefined;
 }
 
 /** What the plugin remembers about its timers. */
 function remember(db: PluginDb, running: readonly Scheduled[]): void {
-  if (running.length === 0) return;
+  if (running.length === 0 || !db.open) return;
   db.transaction((tx) => {
     for (const entry of running) {
       const row = {
@@ -922,22 +1686,35 @@ function remember(db: PluginDb, running: readonly Scheduled[]): void {
   });
 }
 
+/** Remove a deleted dynamic timer's persisted row from `timer_schedules`. */
+function forget(db: PluginDb, id: string): void {
+  if (!db.open) return;
+  db.client.delete(timerSchedules).where(eq(timerSchedules.id, id)).run();
+}
+
 /** A stored record that cannot be what it says it is: it is left out, and the log says so. */
 function skipped(what: string, key: unknown): void {
   console.error(`niwa: ${what} with the sleep key ${JSON.stringify(key)} is skipped: a sleep key is a non-empty string without whitespace`);
 }
 
+const LEDGER_RECORD_TYPES = [
+  TimerFired.name,
+  TimerCreated.name,
+  TimerUpdated.name,
+  TimerPaused.name,
+  TimerRemoved.name,
+];
+
 /**
- * The firings the journal holds, read once and then followed: the ids they were issued, and the
- * latest firing of each timer.
- *
- * Each question reads only the firings written since the last one, so a firing costs what it is,
- * not the history behind it.
+ * Unified catch-up ledger over the journal: tracks issued firing IDs, latest firing per timer,
+ * and active dynamic timer state + fire counts in O(delta) per call.
  */
-class FiringLedger {
+class TimerLedger {
   private cursor = seq(0);
   private readonly entries: Array<{ id: string; seed: string }> = [];
   private readonly latest = new Map<string, { id: string; due: number }>();
+  private readonly dynamics = new Map<string, DynamicTimerRecord>();
+  private readonly removed = new Set<string>();
 
   constructor(private readonly journal: () => JournalReader | undefined) {}
 
@@ -953,6 +1730,30 @@ class FiringLedger {
     return this.latest.get(timer)?.id;
   }
 
+  /** Active dynamic timers currently defined in the journal. */
+  dynamicEntries(): readonly DynamicTimerRecord[] {
+    this.catchUp();
+    return [...this.dynamics.values()];
+  }
+
+  /** Lookup one active dynamic timer by name. */
+  dynamicByName(name: string): DynamicTimerRecord | undefined {
+    this.catchUp();
+    return this.dynamics.get(name);
+  }
+
+  /** Current firing count for an active dynamic timer. */
+  fireCountOf(name: string): number {
+    this.catchUp();
+    return this.dynamics.get(name)?.fireCount ?? 0;
+  }
+
+  /** Names of dynamic timers removed in the journal and not recreated. */
+  removedNames(): ReadonlySet<string> {
+    this.catchUp();
+    return this.removed;
+  }
+
   private catchUp(): void {
     const journal = this.journal();
     if (journal === undefined) return;
@@ -960,13 +1761,98 @@ class FiringLedger {
       this.cursor = seq(0);
       this.entries.length = 0;
       this.latest.clear();
+      this.dynamics.clear();
+      this.removed.clear();
     }
-    for (const row of journal.since(this.cursor, [TimerFired.name])) {
-      const data = row.data as TimerFiredData;
-      const id = String(row.id);
-      this.entries.push({ id, seed: firingSeed(data.timer, data.due) });
-      const last = this.latest.get(data.timer);
-      if (last === undefined || data.due > last.due) this.latest.set(data.timer, { id, due: data.due });
+    for (const row of journal.since(this.cursor, LEDGER_RECORD_TYPES)) {
+      switch (row.type) {
+        case TimerFired.name: {
+          const data = row.data as TimerFiredData;
+          const id = String(row.id);
+          this.entries.push({ id, seed: firingSeed(data.timer, data.due) });
+          const last = this.latest.get(data.timer);
+          if (last === undefined || data.due > last.due) this.latest.set(data.timer, { id, due: data.due });
+          const dyn = this.dynamics.get(data.timer);
+          if (dyn !== undefined) dyn.fireCount += 1;
+          break;
+        }
+        case TimerCreated.name: {
+          const parsed = TimerCreated.schema.safeParse(row.data);
+          if (!parsed.success) break;
+          const d = parsed.data;
+          const dyn: DynamicTimerRecord = {
+            name: d.name,
+            description: d.description,
+            schedule: d.schedule,
+            missed: d.missed ?? DEFAULT_MISSED,
+            maxFires: d.maxFires,
+            expiresAt: d.expiresAt,
+            payload: d.payload,
+            owner: d.owner,
+            paused: false,
+            fireCount: 0,
+            createdAt: d.at,
+            updatedAt: d.at,
+          };
+          // Validate defensively so a malformed journal record cannot break catch-up.
+          try {
+            buildDynamic(dyn);
+            this.dynamics.set(d.name, dyn);
+            this.removed.delete(d.name);
+            this.latest.delete(d.name);
+          } catch (error) {
+            console.error(
+              `niwa: skipping malformed timer.created "${d.name}": ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+          break;
+        }
+        case TimerUpdated.name: {
+          const parsed = TimerUpdated.schema.safeParse(row.data);
+          if (!parsed.success) break;
+          const d = parsed.data;
+          const existing = this.dynamics.get(d.name);
+          if (existing === undefined) break;
+          const next: DynamicTimerRecord = {
+            ...existing,
+            ...(d.description === undefined ? {} : { description: d.description === null ? undefined : d.description }),
+            ...(d.schedule === undefined ? {} : { schedule: d.schedule }),
+            ...(d.missed === undefined ? {} : { missed: d.missed }),
+            ...(d.maxFires === undefined ? {} : { maxFires: d.maxFires === null ? undefined : d.maxFires }),
+            ...(d.expiresAt === undefined ? {} : { expiresAt: d.expiresAt === null ? undefined : d.expiresAt }),
+            ...(d.payload === undefined ? {} : { payload: d.payload === null ? undefined : d.payload }),
+            updatedAt: d.at,
+          };
+          try {
+            buildDynamic(next);
+            this.dynamics.set(d.name, next);
+          } catch (error) {
+            console.error(
+              `niwa: skipping malformed timer.updated "${d.name}": ${error instanceof Error ? error.message : String(error)}`,
+            );
+          }
+          break;
+        }
+        case TimerPaused.name: {
+          const parsed = TimerPaused.schema.safeParse(row.data);
+          if (!parsed.success) break;
+          const d = parsed.data;
+          const existing = this.dynamics.get(d.name);
+          if (existing === undefined) break;
+          existing.paused = d.paused;
+          existing.updatedAt = d.at;
+          if (!d.paused) existing.resumedAt = d.at;
+          break;
+        }
+        case TimerRemoved.name: {
+          const parsed = TimerRemoved.schema.safeParse(row.data);
+          if (!parsed.success) break;
+          this.dynamics.delete(parsed.data.name);
+          this.latest.delete(parsed.data.name);
+          this.removed.add(parsed.data.name);
+          break;
+        }
+      }
       this.cursor = row.seq;
     }
   }
@@ -983,6 +1869,7 @@ async function fire(
   entry: Scheduled,
   due: Timestamp,
   at: Timestamp,
+  fireCount: number | undefined,
   journal: JournalReader | undefined,
   ids: IdIndex<"firing">,
   stopped: () => boolean,
@@ -991,8 +1878,19 @@ async function fire(
   // The firing carries the moment it was written, so a second write of it is not the same
   // content: the one that is already in the journal is the firing, and it is not written again.
   if (journal?.get(id) !== undefined) return true;
+  const data: TimerFiredData =
+    entry.source === "static"
+      ? { timer: entry.id, due, at }
+      : {
+          timer: entry.id,
+          due,
+          at,
+          ...(entry.payload === undefined ? {} : { payload: entry.payload }),
+          ...(fireCount === undefined ? {} : { fireCount }),
+          ...(entry.owner === undefined ? {} : { owner: entry.owner }),
+        };
   try {
-    await ctx.emit(TimerFired, { timer: entry.id, due, at }, { id });
+    await ctx.emit(TimerFired, data, { id });
     return true;
   } catch (error) {
     if (error instanceof IntegrityError) return true; // written in the meantime
