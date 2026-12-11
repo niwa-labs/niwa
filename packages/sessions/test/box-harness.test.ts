@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 
 import { grant, principalOf } from "@niwa-labs/core";
 import type { Harness, HarnessConfinement, LifeEvent, ResumeOptions, SessionControl, SessionId, SessionState, StartOptions, StartedSession } from "@niwa-labs/harness";
 import { approvalOf, harnessId, harnessKind, machineId, sessionId } from "@niwa-labs/harness";
-import { HARNESS_BOX_RULE } from "@niwa-labs/sandbox";
-import { connect, createNiwa, openBoxes, tempHome } from "@niwa-labs/testing";
+import { HARNESS_BOX_RULE, realPlace } from "@niwa-labs/sandbox";
+import { connect, createNiwa, openBoxes, tempDir, tempHome } from "@niwa-labs/testing";
 
 import {
   SessionStarted,
@@ -273,6 +275,47 @@ describe("box: 'harness' and per-harness box defaults", () => {
     } finally {
       await niwa.close();
       home.cleanup();
+    }
+  });
+
+  test("outer box populates box.extraDirs only from explicit non-cwd directories", async () => {
+    const home = await tempHome();
+    const project = realPlace(await tempDir("extra-dirs-project"));
+    const cwdSub = join(project, "sub");
+    const exchangeWrite = realPlace(await tempDir("extra-dirs-write"));
+    const sharedRead = realPlace(await tempDir("extra-dirs-read"));
+    const extraFile = join(sharedRead, "notes.txt");
+    await mkdir(cwdSub, { recursive: true });
+    await writeFile(extraFile, "hello");
+
+    const agy = new RecordingControl("agy");
+    const niwa = createNiwa({ home: home.path });
+    niwa.use(
+      sessions({
+        sandbox: openBoxes(),
+        harnesses: [bindingFor("agy", agy, optionalSandboxConfinement)],
+      }),
+    );
+    await niwa.serve();
+    try {
+      await niwa.call(sessionStart, {
+        harness: "agy",
+        prompt: "",
+        cwd: project,
+        box: {
+          allow: [
+            { write: exchangeWrite },
+            { read: sharedRead },
+            { read: extraFile },
+            { write: cwdSub },
+          ],
+        },
+      });
+      expect(agy.starts).toHaveLength(1);
+      expect(agy.starts[0]?.box?.extraDirs).toEqual([exchangeWrite, sharedRead]);
+    } finally {
+      await niwa.close();
+      await home.cleanup();
     }
   });
 });

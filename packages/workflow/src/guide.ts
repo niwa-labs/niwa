@@ -69,6 +69,7 @@ export const GUIDE_CHAPTERS: readonly GuideChapter[] = [
 - \`ask({ harness, visible, model, effort, mode, cwd, worktree, box, schema }, prompt)\` starts a \`session.start.<harness>\` session, runs one structured turn, and closes it. Harness-specific options go in the block named after its kind (e.g. \`claude: { advisor: false }\`).
 - \`worktree: true\` or \`{ repo, base, description }\` runs in a fresh git worktree; clean worktrees are removed automatically, dirty/ahead worktrees stay and attach \`worktree: { id, path, branch, changed: true }\` to an object answer.
 - \`box\` accepts \`{ allow }\`, \`{ only }\`, \`"harness"\` (needs \`"box.harness"\`), or \`false\` (needs \`"box.plain"\`). Beyond defaults, declare \`"box.use@..."\`, \`"box.read@..."\`, \`"box.write@..."\`, or \`"box.net@..."\` in \`uses\`.
+- Keep workflow scratch/exchange directories in a project directory or \`/tmp\`, never inside a harness's private artifact/brain directory.
 - Multi-turn conversations: \`const s = session({ harness, label })\`, \`await s.ask(prompt, { schema, label })\`, \`const turn = await s.send(prompt)\`, \`await turn.wait({ timeout })\`, \`turns.first\`/\`turns.all\`, and \`await s.end()\`. Include \`session.start.<harness>\`, \`session.ask\`, \`session.end\`, and \`session.turn-*\` in \`uses\`.
 - \`agent("rin").tell(text, { label })\` messages a named agent (needs \`agent.tell\`).
 - \`uses\` restricts the run's grant (narrowed from caller rights); \`workflow.check\` verifies every call against \`uses\`.`,

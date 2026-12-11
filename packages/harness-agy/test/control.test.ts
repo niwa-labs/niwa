@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
@@ -9,7 +9,7 @@ import { OptionIdSchema } from "@niwa-labs/core";
 import { InputNotSent, Unavailable, Unsupported, modelName, promptFromText } from "@niwa-labs/harness";
 import type { LifeEvent, SessionId, StartOptions } from "@niwa-labs/harness";
 import { BoxRefused, SandboxUnavailable, nono, realPlace } from "@niwa-labs/sandbox";
-import { eventually, tempDir } from "@niwa-labs/testing";
+import { eventually, tempDir, unconfined } from "@niwa-labs/testing";
 
 import { AGY_HARNESS, AgyAcpSession, FAKE_AGY, agyControl, boxedPosture, harnessBoxPosture } from "../src/index.ts";
 import type { AgyControlOptions, AgySessionControl } from "../src/index.ts";
@@ -421,4 +421,121 @@ test("ACP setup failures and failed turns carry stderr", async () => {
   expect((await watch(control, session)).find((event) => event.kind === "turn-ended")).toMatchObject({
     outcome: "failed", diagnostic: "prompt rejected", stderr: "turn diagnostic",
   });
+});
+
+test("refuses cwd, addDirs, and box extraDirs inside <agyHome>/brain before launch while allowing sibling paths", async () => {
+  const control = controlOf();
+  const brain = join(root, "brain");
+  const foreignConv = join(brain, "conv-foreign", "scratch");
+  const brainSibling = join(root, "brain-other");
+  const linkToBrain = join(root, "link-to-brain");
+  await mkdir(foreignConv, { recursive: true });
+  await mkdir(brainSibling, { recursive: true });
+  await symlink(foreignConv, linkToBrain);
+
+  const expectBrainRefusal = async (promise: Promise<unknown>) => {
+    let caught: unknown;
+    try {
+      await promise;
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeInstanceOf(Unsupported);
+    expect((caught as Error).message).toMatch(/private artifact directory/);
+    expect((caught as Error).message).toMatch(/write_file/);
+    expect((caught as Error).message).toMatch(/\/tmp/);
+  };
+
+  await expectBrainRefusal(control.start({ cwd: brain, prompt: promptFromText("") }));
+  await expectBrainRefusal(control.start({ cwd: foreignConv, prompt: promptFromText("") }));
+  await expectBrainRefusal(control.start({ cwd: linkToBrain, prompt: promptFromText("") }));
+  await expectBrainRefusal(
+    start(control, { prompt: promptFromText(""), blocks: { agy: { addDirs: [foreignConv] } } }),
+  );
+  await expectBrainRefusal(
+    start(control, { prompt: promptFromText(""), blocks: { agy: { addDirs: ["brain/conv-foreign/scratch"] } } }),
+  );
+  await expectBrainRefusal(
+    start(control, { prompt: promptFromText(""), blocks: { agy: { addDirs: [linkToBrain] } } }),
+  );
+  await expectBrainRefusal(
+    start(control, {
+      prompt: promptFromText(""),
+      box: { sandbox: unconfined(), spec: { cwd: root }, extraDirs: [foreignConv] },
+    }),
+  );
+  expect(await frames()).toEqual([]);
+
+  // Sibling path outside `<agyHome>/brain` starts cleanly, and resume still rejects new brain cwd or addDirs.
+  const { session } = await control.start({ cwd: brainSibling, prompt: promptFromText("") });
+  await expectBrainRefusal(control.resume(session, { cwd: foreignConv }));
+  await expectBrainRefusal(control.resume(session, { blocks: { agy: { addDirs: [foreignConv] } } }));
+  await control.close(session);
+
+  // Cold resume of a recorded session without supplying a new `cwd` does not regress.
+  const db = new Database(join(root, "conversation_summaries.db"));
+  try {
+    db.run("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, last_modified_time TEXT)");
+    db.run("INSERT INTO conversation_summaries VALUES (?, '', ?, '')", [
+      session.native,
+      JSON.stringify([pathToFileURL(foreignConv).href]),
+    ]);
+  } finally {
+    db.close();
+  }
+  const fresh = controlOf();
+  await fresh.resume(session, { prompt: promptFromText("") });
+  await fresh.close(session);
+});
+
+test("forwards deduplicated non-cwd box extraDirs to agy --add-dir on start and cold resume", async () => {
+  const control = controlOf();
+  const project = join(root, "project");
+  const sub = join(project, "sub");
+  const extraA = join(root, "exchange-a");
+  const extraB = join(root, "exchange-b");
+  await Promise.all([
+    mkdir(sub, { recursive: true }),
+    mkdir(extraA, { recursive: true }),
+    mkdir(extraB, { recursive: true }),
+  ]);
+
+  const sandbox = unconfined();
+  const { session } = await control.start({
+    cwd: project,
+    prompt: promptFromText(""),
+    blocks: { agy: { addDirs: ["sub", extraA] } },
+    box: {
+      sandbox,
+      spec: { cwd: project, write: [project, extraA, extraB] },
+      extraDirs: [project, sub, extraA, extraB, extraB],
+    },
+  });
+  await control.close(session);
+
+  const startArgv = (await frames()).filter((frame) => frame.method === "test/launch").at(-1)?.argv ?? [];
+  const addDirFlags = (argv: readonly string[]): string[] => {
+    const out: string[] = [];
+    for (let i = 0; i < argv.length - 1; i += 1) {
+      if (argv[i] === "--add-dir") out.push(argv[i + 1]!);
+    }
+    return out;
+  };
+  expect(addDirFlags(startArgv)).toEqual(["sub", extraA, realPlace(extraB)]);
+
+  // Cold resume picks up new box.extraDirs without duplicating earlier box dirs.
+  const extraC = join(root, "exchange-c");
+  await mkdir(extraC, { recursive: true });
+  await control.resume(session, {
+    prompt: promptFromText(""),
+    box: {
+      sandbox,
+      spec: { cwd: project, write: [project, extraC] },
+      extraDirs: [extraC],
+    },
+  });
+  await control.close(session);
+
+  const resumeArgv = (await frames()).filter((frame) => frame.method === "test/launch").at(-1)?.argv ?? [];
+  expect(addDirFlags(resumeArgv)).toEqual(["sub", extraA, realPlace(extraC)]);
 });

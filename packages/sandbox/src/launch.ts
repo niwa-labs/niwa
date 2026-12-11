@@ -36,6 +36,8 @@ export interface BoxRequest {
   readonly mark?: string;
   /** The policy described to the agent before launch. Refuse any drift at the funnel. */
   readonly expected?: { readonly cwd: string; readonly policy?: BoxPolicy; readonly temp?: string };
+  /** Extra non-cwd directories explicitly granted by the box request (for harnesses that register workspace roots). */
+  readonly extraDirs?: readonly string[];
 }
 
 /** Why a resume that reuses a running process cannot take new tools or a new box. */

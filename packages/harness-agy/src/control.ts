@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
@@ -232,6 +232,44 @@ export function agyControl(
 
   const unavailable = (ability: string, detail: string) => new Unavailable(harness, "control", ability, detail);
   const unsupported = (ability: string, detail: string) => new Unsupported(harness, "control", ability, detail);
+  const brainDir = realPlace(join(home, "brain"));
+
+  function isInsideDir(candidate: string, parent: string): boolean {
+    const rel = relative(parent, candidate);
+    return rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+  }
+
+  function rejectAgyBrainPath(ability: "start" | "resume", label: string, resolvedPath: string): void {
+    if (!isInsideDir(resolvedPath, brainDir)) return;
+    throw unsupported(
+      ability,
+      `${label} "${resolvedPath}" lies inside Antigravity's private artifact directory "${brainDir}", where child agy sessions cannot write files via write_file; use a project directory or /tmp instead`,
+    );
+  }
+
+  function resolveEffectiveAddDirs(
+    ability: "start" | "resume",
+    cwd: string,
+    explicit: readonly string[] | undefined,
+    boxExtra: readonly string[] | undefined,
+  ): string[] | undefined {
+    const seen = new Set<string>([cwd]);
+    const out: string[] = [];
+    for (const dir of explicit ?? []) {
+      const resolved = realPlace(resolve(cwd, dir));
+      rejectAgyBrainPath(ability, "addDirs", resolved);
+      seen.add(resolved);
+      out.push(dir);
+    }
+    for (const dir of boxExtra ?? []) {
+      const resolved = realPlace(resolve(cwd, dir));
+      rejectAgyBrainPath(ability, "box", resolved);
+      if (isInsideDir(resolved, cwd) || seen.has(resolved)) continue;
+      seen.add(resolved);
+      out.push(resolved);
+    }
+    return out.length > 0 ? out : undefined;
+  }
 
   async function attachmentBlocks(
     ability: "start" | "resume" | "send",
@@ -476,10 +514,12 @@ export function agyControl(
     const opening = (async () => {
       let session: Session | undefined;
       try {
+        const mergedAddDirs = resolveEffectiveAddDirs(ability, cwd, customization.addDirs, plan.box?.extraDirs);
         const wire = await openAgy({
           ...transportOptions, cwd, mode, env: { ...options.env, ...plan.env }, box: plan.box, posture: plan.posture,
           customization: {
             ...customization,
+            ...(mergedAddDirs === undefined ? {} : { addDirs: mergedAddDirs }),
             includeDefaultCustomizations: customization.includeDefaultCustomizations ?? (plan.context === "isolated" ? false : undefined),
           },
           onRequest: (request) => { if (session) void answerPermission(session, request); },
@@ -511,7 +551,7 @@ export function agyControl(
         if (error instanceof AgyRequestFailed) {
           throw inputFailure(harness, ability, "unsent", error.message, { stderr: error.stderr });
         }
-        if (error instanceof BoxRefused || error instanceof SandboxUnavailable || error instanceof Unavailable) throw error;
+        if (error instanceof BoxRefused || error instanceof SandboxUnavailable || error instanceof Unavailable || error instanceof Unsupported) throw error;
         throw unavailable(ability, error instanceof Error ? error.message : "could not start Antigravity ACP");
       }
     })();
@@ -646,9 +686,12 @@ export function agyControl(
       const mode = modeOf(plan.mode, options.mode, AGY_LAUNCH);
       const effort = plan.effort ?? instance.effort ?? options.effort;
       const customization = validate("start", plan, mode, effort);
+      const cwd = realPlace(plan.cwd ?? process.cwd());
+      rejectAgyBrainPath("start", "cwd", cwd);
+      resolveEffectiveAddDirs("start", cwd, customization.addDirs, plan.box?.extraDirs);
       const attachments = await attachmentBlocks("start", plan.prompt.attachments);
       if (disposed) throw unavailable("start", "the control side is closed");
-      const session = await open("start", realPlace(plan.cwd ?? process.cwd()), mode, plan, customization, plan.model ?? instance.model, effort);
+      const session = await open("start", cwd, mode, plan, customization, plan.model ?? instance.model, effort);
       const id = sessionId(harness, session.wire.nativeId);
       try {
         await plan.named?.(id);
@@ -666,6 +709,22 @@ export function agyControl(
     async resume(id, plan = {}) {
       if (id.harness !== harness) throw unavailable("resume", "the session belongs to another harness");
       const customization = validate("resume", plan, plan.mode, plan.effort);
+      if (plan.cwd !== undefined) rejectAgyBrainPath("resume", "cwd", realPlace(plan.cwd));
+      const baseCwdForDirs = plan.cwd !== undefined
+        ? realPlace(plan.cwd)
+        : remembered.get(id.native)?.cwd ?? persistedAgyCwd(home, id.native);
+      for (const dir of customization.addDirs ?? []) {
+        const resolved = baseCwdForDirs !== undefined
+          ? realPlace(resolve(baseCwdForDirs, dir))
+          : (isAbsolute(dir) ? realPlace(dir) : undefined);
+        if (resolved !== undefined) rejectAgyBrainPath("resume", "addDirs", resolved);
+      }
+      for (const dir of plan.box?.extraDirs ?? []) {
+        const resolved = baseCwdForDirs !== undefined
+          ? realPlace(resolve(baseCwdForDirs, dir))
+          : (isAbsolute(dir) ? realPlace(dir) : undefined);
+        if (resolved !== undefined) rejectAgyBrainPath("resume", "box", resolved);
+      }
       const attachments = await attachmentBlocks("resume", plan.prompt?.attachments);
       while (resuming.has(id.native)) await resuming.get(id.native)?.catch(() => undefined);
       if (disposed) throw unavailable("resume", "the control side is closed");

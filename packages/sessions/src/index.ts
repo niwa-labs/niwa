@@ -25,9 +25,9 @@
 
 import type { PluginApi, DrizzleDb } from "@niwa-labs/plugin";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative, sep } from "node:path";
 
 import { z } from "zod";
 
@@ -124,7 +124,7 @@ import type {
   TurnFailure,
   VisibleActions,
 } from "@niwa-labs/harness";
-import { BoxRefused, HARNESS_BOX, HARNESS_BOX_RULE, PLAIN_CHILD_RULE, UNBOXED, admit, boxManifest, confinementOf, denialHints, onBoxManifest, requireSandbox, sandbox as sandboxHost, sandboxOf } from "@niwa-labs/sandbox";
+import { BoxRefused, HARNESS_BOX, HARNESS_BOX_RULE, PLAIN_CHILD_RULE, UNBOXED, admit, boxManifest, confinementOf, denialHints, onBoxManifest, realPlace, requireSandbox, sandbox as sandboxHost, sandboxOf } from "@niwa-labs/sandbox";
 import type { BoxAccess, BoxProfile, BoxAccessInput, BoxPlan, BoxRequest, BoxView, Confinement, DenialHint, SandboxHost, SessionBoxDefault, SessionBoxDefaultInput, SessionBoxInput } from "@niwa-labs/sandbox";
 import { heldRule, inheritedLaunch, isLaunchRule, toolsOfGrant, toolsOfSession } from "./box.ts";
 import { plainWorkflow } from "./plain-child.ts";
@@ -548,6 +548,24 @@ const UNKNOWN_RAW_CHARS = 16_384;
 function keptRaw(raw: JsonValue): JsonValue {
   const text = JSON.stringify(raw);
   return text.length <= UNKNOWN_RAW_CHARS ? raw : { truncated: true, chars: text.length, head: text.slice(0, UNKNOWN_RAW_CHARS) };
+}
+
+/** Explicit non-cwd directories opened by a box request (for harnesses that register workspace roots). */
+function extraBoxDirs(plan: BoxPlan): string[] {
+  const realCwd = realPlace(plan.cwd);
+  const seen = new Set<string>();
+  const dirs: string[] = [];
+  for (const need of plan.paths) {
+    if (need.from !== "call" && need.from !== "host") continue;
+    const resolved = realPlace(need.path);
+    const rel = relative(realCwd, resolved);
+    if (rel === "" || (rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel))) continue;
+    if (statSync(resolved, { throwIfNoEntry: false })?.isFile() === true) continue;
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    dirs.push(resolved);
+  }
+  return dirs;
 }
 
 /**
@@ -2674,7 +2692,18 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         // The kind says what its own sandbox becomes in this box; a launch that would nest one never starts.
         const confinement = confinementOf(adapter, admitted.manifest, temp);
         const posture = postureOf(harness, mode, confinement);
-        return { tools, posture, boxed: { box: { sandbox: adapter, spec: admitted.spec }, plan, rules: admitted.rules, temp, posture } };
+        const extraDirs = extraBoxDirs(plan);
+        return {
+          tools,
+          posture,
+          boxed: {
+            box: { sandbox: adapter, spec: admitted.spec, ...(extraDirs.length > 0 ? { extraDirs } : {}) },
+            plan,
+            rules: admitted.rules,
+            temp,
+            posture,
+          },
+        };
       } catch (error) {
         rmSync(temp, { recursive: true, force: true });
         if (error instanceof BoxRefused) throw new SessionRefusal("box-refused", error.message);

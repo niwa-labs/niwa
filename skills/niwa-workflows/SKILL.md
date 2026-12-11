@@ -113,6 +113,9 @@ globals or action signatures:
 - **Keep replay deterministic.** Use `await now()` and `await random()` instead of `Date.now()` and
   `Math.random()`. Perform zero direct filesystem, child-process, or network I/O in the script body
   — call host actions instead.
+- **Keep scratch/exchange dirs out of harness private dirs.** Place workflow scratch or
+  file-exchange directories in a project directory or `/tmp`, never inside a harness's private
+  artifact/brain directory.
 - **Keep `uses` minimal and literal.** List only string-literal action masks the script calls
   (`uses: ["task.*", "niwa.records.read"]`). Include `niwa.records.read` for `wait()` and
   `read.records()`, `agent.tell` for `agent(...).tell()`, `session.start.<harness>` / `session.ask`
