@@ -38,6 +38,26 @@ export function timerId(value: string): TimerId {
 /** Policy for dues missed while the host was down. */
 export const TimerMissedRule = z.enum(["once", "skip"]);
 
+/** Explicit lifecycle status of a timer. */
+export const TimerStatus = z.enum(["active", "paused", "error_paused", "completed", "expired"]);
+export type TimerStatus = z.infer<typeof TimerStatus>;
+
+/** Overlap handling when a scheduled firing arrives while an earlier triggered workflow run is unfinished. */
+export const TimerOverlap = z.enum(["parallel", "skip"]);
+export type TimerOverlap = z.infer<typeof TimerOverlap>;
+
+/** Whether a firing came from the schedule or an explicit manual `timer.trigger` call. */
+export const TimerTriggerSource = z.enum(["scheduled", "manual"]);
+export type TimerTriggerSource = z.infer<typeof TimerTriggerSource>;
+
+/** Why a scheduled firing was skipped instead of emitting `timer.fired`. */
+export const TimerSkipReason = z.enum(["overlap", "paused", "error_paused"]);
+export type TimerSkipReason = z.infer<typeof TimerSkipReason>;
+
+/** Why a dynamic timer was paused. */
+export const TimerPauseReason = z.enum(["manual", "error_paused"]);
+export type TimerPauseReason = z.infer<typeof TimerPauseReason>;
+
 /** Structured JSON object payload attached to a dynamic timer and delivered in `timer.fired`. */
 export const TimerPayload = z.record(z.string(), z.unknown());
 export type TimerPayload = Record<string, unknown>;
@@ -47,7 +67,7 @@ export type TimerPayload = Record<string, unknown>;
  *
  * `timer` is the id of the timer, `due` the moment it was due (milliseconds since the epoch),
  * and `at` the moment the firing was written. Dynamic timers may additionally carry `payload`,
- * `fireCount`, and `owner`.
+ * `fireCount`, `owner`, `triggerSource`, and `requestKey`.
  */
 export const TimerFired = record(
   "timer.fired",
@@ -60,15 +80,39 @@ export const TimerFired = record(
     at: z.number(),
     /** Optional structured JSON object payload attached to a dynamic timer. */
     payload: TimerPayload.optional(),
-    /** 1-based firing sequence number for dynamic timers. */
+    /** 1-based firing sequence number for scheduled firings of dynamic timers. */
     fireCount: z.number().int().positive().optional(),
     /** Principal that owns a dynamic timer. */
     owner: principalSchema.optional(),
+    /** Source of this firing (`"manual"` for `timer.trigger`; omitted or `"scheduled"` for scheduled ticks). */
+    triggerSource: TimerTriggerSource.optional(),
+    /** Optional caller-provided idempotency key for manual triggers. */
+    requestKey: z.string().min(1).optional(),
   }),
 );
 
 /** The data of a firing: which timer, when it was due, when it was written, and optional dynamic metadata. */
 export type TimerFiredData = z.infer<typeof TimerFired.schema>;
+
+/**
+ * A scheduled firing was skipped (for example, because `overlap: "skip"` detected an unfinished run).
+ */
+export const TimerSkipped = record(
+  "timer.skipped",
+  z.object({
+    /** The id of the timer whose scheduled due was skipped. */
+    timer: z.string(),
+    /** The scheduled due timestamp that was skipped, in milliseconds since the epoch. */
+    due: z.number(),
+    /** When the skip record was written, in milliseconds since the epoch. */
+    at: z.number(),
+    /** Why the firing was skipped. */
+    reason: TimerSkipReason,
+    /** The unfinished workflow run that caused an `"overlap"` skip, when applicable. */
+    activeRun: z.string().min(1).optional(),
+  }),
+);
+export type TimerSkippedData = z.infer<typeof TimerSkipped.schema>;
 
 /** The firings of one timer: the query a trigger, a wait and a read of the history share. */
 export function timerFiredQuery(timer: TimerId): TypeQuery<TimerFiredData> {
@@ -247,6 +291,8 @@ export const TimerCreated = record(
     description: EntityDescription.optional(),
     schedule: TimerSchedule,
     missed: TimerMissedRule.optional(),
+    overlap: TimerOverlap.optional(),
+    autoPauseAfter: z.number().int().positive().optional(),
     maxFires: z.number().int().positive().optional(),
     expiresAt: z.number().optional(),
     payload: TimerPayload.optional(),
@@ -264,6 +310,8 @@ export const TimerUpdated = record(
     description: EntityDescription.nullable().optional(),
     schedule: TimerSchedule.optional(),
     missed: TimerMissedRule.optional(),
+    overlap: TimerOverlap.optional(),
+    autoPauseAfter: z.number().int().positive().nullable().optional(),
     maxFires: z.number().int().positive().nullable().optional(),
     expiresAt: z.number().nullable().optional(),
     payload: TimerPayload.nullable().optional(),
@@ -278,6 +326,7 @@ export const TimerPaused = record(
   z.object({
     name: TimerId,
     paused: z.boolean(),
+    reason: TimerPauseReason.optional(),
     at: z.number(),
   }),
 );
@@ -313,13 +362,25 @@ export const TimerEntity = z.object({
   missed: TimerMissedRule.optional(),
   /** The next moment the timer is due, in milliseconds since the epoch; null when it is done or paused. */
   nextDue: z.number().nullable(),
+  /** Explicit lifecycle status of the timer. */
+  status: TimerStatus,
   /** The firing with the latest due (omitted in summary when never fired; explicit `null` with `detail: "full"`). */
   lastFiring: idSchema("firing").nullable().optional(),
   /** Whether the timer is statically configured at host boot or created dynamically at runtime. */
   source: z.enum(["static", "dynamic"]).optional(),
-  /** Present and true when a dynamic timer is currently paused. */
+  /** Monotonic schedule generation starting at 1, incremented on schedule updates or recreation after removal. */
+  generation: z.number().int().positive().optional(),
+  /** Present and true when a dynamic timer is currently paused (manually or due to consecutive errors). */
   paused: z.literal(true).optional(),
-  /** Total number of times this dynamic timer has fired. */
+  /** Overlap handling for scheduled firings when an earlier workflow run is still unfinished. */
+  overlap: TimerOverlap.optional(),
+  /** Consecutive failed workflow runs threshold before auto-pausing as `"error_paused"`. */
+  autoPauseAfter: z.number().int().positive().optional(),
+  /** Current count of consecutive failed workflow runs triggered by this timer. */
+  consecutiveFailures: z.number().int().nonnegative().optional(),
+  /** Error summary from the most recent failed workflow run triggered by this timer. */
+  lastError: z.string().optional(),
+  /** Total number of scheduled firings for this dynamic timer. */
   fireCount: z.number().int().nonnegative().optional(),
   /** Maximum number of firings before auto-stopping. */
   maxFires: z.number().int().positive().optional(),
@@ -342,6 +403,7 @@ export const timerList = actionRef("timer.list", {
       .optional()
       .describe('Select "timers" or "sleeps" (omit for overview)'),
     name: z.string().min(1).optional().describe("Filter timers by name prefix"),
+    status: TimerStatus.optional().describe("Filter timers by lifecycle status"),
     detail: z
       .enum(["summary", "full"])
       .optional()
@@ -359,12 +421,28 @@ export const timerList = actionRef("timer.list", {
 
 /** One timer by its name. */
 export const timerGet = actionRef("timer.get", {
-  description: "Read a named timer's schedule, next due timestamp, payload, and last firing record.",
+  description: "Read a named timer's schedule, status, next due timestamp, payload, and last firing record.",
   input: z.object({
     name: z.string().min(1).describe("Timer name from timer.list"),
     detail: z.enum(["summary", "full"]).optional().describe("Include missed policy, source, and null lastFiring"),
   }),
   output: TimerEntity,
+});
+
+/** Preview upcoming fire timestamps for a schedule without creating a timer. */
+export const timerPreview = actionRef("timer.preview", {
+  description: "Preview upcoming fire timestamps for a timer schedule using the host's DST-safe scheduler.",
+  input: z.object({
+    schedule: TimerSchedule.describe("Schedule: every { ms }, at { at }, daily { time, timeZone? }, or cron { expr, timeZone? }"),
+    from: z.number().int().optional().describe("Starting epoch ms (defaults to current host clock)"),
+    count: z.number().int().min(1).max(20).optional().describe("Number of upcoming fire times to compute (1-20, default 5)"),
+    expiresAt: z.number().int().optional().describe("Optional expiration epoch ms bound"),
+    maxFires: z.number().int().positive().optional().describe("Optional firing count cap"),
+  }),
+  output: z.object({
+    times: z.array(z.number()),
+    exhausted: z.boolean(),
+  }),
 });
 
 /** Create a dynamic one-shot or recurring timer at runtime. */
@@ -376,6 +454,8 @@ export const timerCreate = actionRef("timer.create", {
     description: EntityDescription.optional().describe("Short single-line description (3-60 chars)"),
     schedule: TimerSchedule.describe("Schedule: every { ms }, at { at }, daily { time, timeZone? }, or cron { expr, timeZone? }"),
     missed: TimerMissedRule.optional().describe('Policy for dues missed while host was down: "once" (default) or "skip"'),
+    overlap: TimerOverlap.optional().describe('Overlap handling when a previous triggered workflow run is still active: "parallel" (default) or "skip"'),
+    autoPauseAfter: z.number().int().positive().optional().describe("Optional consecutive failed workflow runs threshold before auto-pausing as error_paused"),
     maxFires: z.number().int().positive().optional().describe("Optional maximum number of firings before auto-stopping"),
     expiresAt: z.number().int().optional().describe("Optional epoch ms deadline after which no new firings are scheduled"),
     payload: TimerPayload.optional().describe("Optional JSON object payload delivered in each timer.fired record"),
@@ -385,17 +465,35 @@ export const timerCreate = actionRef("timer.create", {
 
 /** Modify an existing dynamic timer. */
 export const timerUpdate = actionRef("timer.update", {
-  description: "Update a dynamic timer's schedule, description, missed policy, maxFires, expiresAt, or payload.",
+  description: "Update a dynamic timer's schedule, description, missed/overlap policy, autoPauseAfter, maxFires, expiresAt, or payload.",
   input: z.object({
     name: z.string().min(1).describe("Dynamic timer name to update"),
     description: EntityDescription.nullable().optional().describe("Updated description, or null to revert to automatic description"),
     schedule: TimerSchedule.optional().describe("Updated schedule"),
     missed: TimerMissedRule.optional().describe('Updated missed-due policy ("once" or "skip")'),
+    overlap: TimerOverlap.optional().describe('Updated overlap policy ("parallel" or "skip")'),
+    autoPauseAfter: z.number().int().positive().nullable().optional().describe("Updated consecutive-failure auto-pause threshold, or null to clear"),
     maxFires: z.number().int().positive().nullable().optional().describe("Updated firing cap, or null to clear"),
     expiresAt: z.number().int().nullable().optional().describe("Updated expiration epoch ms, or null to clear"),
     payload: TimerPayload.nullable().optional().describe("Updated JSON object payload, or null to clear"),
   }),
   output: TimerEntity,
+});
+
+/** Manually trigger a dynamic timer immediately without shifting its schedule or scheduled fire count. */
+export const timerTrigger = actionRef("timer.trigger", {
+  description: "Manually emit timer.fired for a dynamic timer immediately without shifting nextDue or scheduled fireCount.",
+  input: z.object({
+    name: z.string().min(1).describe("Dynamic timer name to trigger immediately"),
+    requestKey: z.string().min(1).max(200).optional().describe("Optional idempotency key; repeating returns the original firing with duplicate: true"),
+    allowPaused: z.boolean().optional().describe("Allow manually triggering a paused or error_paused timer (default true)"),
+  }),
+  output: z.object({
+    firing: idSchema("firing"),
+    due: z.number(),
+    at: z.number(),
+    duplicate: z.boolean().optional(),
+  }),
 });
 
 /** Pause an active dynamic timer. */

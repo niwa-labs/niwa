@@ -57,6 +57,7 @@ test("a firing has the common id, the hash of its timer and its due, and timer.l
       description: "the morning round" as TimerEntity["description"],
       schedule: { kind: "daily", time: "03:17" },
       nextDue: new Date(2024, 0, 4, 3, 17, 0, 0).getTime(),
+      status: "active",
       lastFiring: lastMorning as TimerEntity["lastFiring"],
     });
     expect("missed" in morning!).toBe(false);
@@ -66,12 +67,14 @@ test("a firing has the common id, the hash of its timer and its due, and timer.l
       name: timerId("every:864000000"),
       schedule: { kind: "every", ms: 10 * DAY_MS },
       nextDue: start + 10 * DAY_MS,
+      status: "active",
     });
     expect(listed[2]).toEqual({
       name: timerId("once-later"),
       schedule: { kind: "at", at: start + 100 * DAY_MS },
       missed: "skip",
       nextDue: start + 100 * DAY_MS,
+      status: "active",
     });
 
     // detail: "full" restores missed: "once", auto-description, and explicit lastFiring: null
@@ -142,6 +145,7 @@ test("a timer that is done has no next due, and the id of its last firing stays"
     await clock.advance(2000);
     const got = (await niwa.call(GET, { name: "once" })) as TimerEntity;
     expect(got.nextDue).toBeNull();
+    expect(got.status).toBe("completed");
     expect(got.lastFiring).toBe(issueId("firing", seedOf("once", start + 1000), []));
   } finally {
     await niwa.close();

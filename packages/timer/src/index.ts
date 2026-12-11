@@ -56,6 +56,7 @@ import {
   idSchema,
   principalId,
   recordId,
+  recordTypeName,
   seq,
   shortRun,
   stableJson,
@@ -77,8 +78,20 @@ import { COCKPIT_MODULE, TIMER_OFFER, plugin } from "@niwa-labs/plugin";
 import type { MissedRule, Plugin, PluginDb, PluginMigration, ServiceContext, TimerDef, TimerOffer } from "@niwa-labs/plugin";
 import { z } from "zod";
 
-import { nextCronDue, nextTimeOfDayInZone, parseCron, parseTimeOfDay, validateTimeZone } from "./cron.ts";
-import type { ParsedCron } from "./cron.ts";
+import {
+  nextCronDue,
+  nextTimeOfDayInZone,
+  parseCron,
+  parseTimeOfDay,
+  previewSchedule,
+  validateTimeZone,
+} from "./cron.ts";
+import type {
+  ParsedCron,
+  PreviewScheduleInput,
+  PreviewScheduleOptions,
+  PreviewScheduleResult,
+} from "./cron.ts";
 import {
   PendingSleep,
   SleepRequested,
@@ -87,11 +100,17 @@ import {
   TimerFired,
   TimerId,
   TimerMissedRule,
+  TimerOverlap,
+  TimerPauseReason,
   TimerPaused,
   TimerPayload,
   TimerRemoved,
   TimerSchedule,
+  TimerSkipReason,
+  TimerSkipped,
   TimerSlept,
+  TimerStatus,
+  TimerTriggerSource,
   TimerUpdated,
   clockOf,
   cron,
@@ -103,9 +122,11 @@ import {
   timerId,
   timerList,
   timerPause,
+  timerPreview,
   timerRemove,
   timerResume,
   timerSleepRequest,
+  timerTrigger,
   timerTriggerOf,
   timerUpdate,
 } from "./records.ts";
@@ -118,6 +139,7 @@ import type {
   TimerOptions,
   TimerPausedData,
   TimerRemovedData,
+  TimerSkippedData,
   TimerSleptData,
   TimerTrigger,
   TimerUpdatedData,
@@ -132,17 +154,24 @@ export {
   TimerFired,
   TimerId,
   TimerMissedRule,
+  TimerOverlap,
+  TimerPauseReason,
   TimerPaused,
   TimerPayload,
   TimerRemoved,
   TimerSchedule,
+  TimerSkipReason,
+  TimerSkipped,
   TimerSlept,
+  TimerStatus,
+  TimerTriggerSource,
   TimerUpdated,
   clockOf,
   cron,
   nextCronDue,
   nextTimeOfDayInZone,
   parseCron,
+  previewSchedule,
   readSleepKey,
   sleepKey,
   timerCreate,
@@ -151,14 +180,19 @@ export {
   timerId,
   timerList,
   timerPause,
+  timerPreview,
   timerRemove,
   timerResume,
   timerSleepRequest,
+  timerTrigger,
   timerUpdate,
   validateTimeZone,
 };
 export type {
   ParsedCron,
+  PreviewScheduleInput,
+  PreviewScheduleOptions,
+  PreviewScheduleResult,
   ScheduledTimerTrigger,
   SleepKey,
   SleepRequestedData,
@@ -167,6 +201,7 @@ export type {
   TimerOptions,
   TimerPausedData,
   TimerRemovedData,
+  TimerSkippedData,
   TimerSleptData,
   TimerTrigger,
   TimerUpdatedData,
@@ -187,6 +222,15 @@ const DEFAULT_MAX_PAYLOAD_BYTES = 16_384;
 
 /** The rule a timer uses when it says nothing: one firing for all the missed dues. */
 export const DEFAULT_MISSED: MissedRule = "once";
+
+/** Default overlap policy for dynamic timers when an earlier triggered workflow run is still unfinished. */
+export const DEFAULT_OVERLAP: TimerOverlap = "parallel";
+
+/** Raw workflow record type names observed directly in the journal without importing `@niwa-labs/workflow`. */
+const WF_RUN_REQUESTED = recordTypeName("workflow.run.requested");
+const WF_RUN_STARTED = recordTypeName("workflow.run.started");
+const WF_RUN_FINISHED = recordTypeName("workflow.run.finished");
+const WF_RUN_SUPERSEDED = recordTypeName("workflow.run.superseded");
 
 /** Guardrail options for dynamically created timers. Static host-boot timers are unaffected. */
 export interface TimersOptions {
@@ -262,6 +306,21 @@ export type FiringId = Id<"firing">;
 /** What a firing is born from: the timer and the moment it was due. */
 function firingSeed(timer: string, due: number): RecordId {
   return recordId(`timer:${timer}:${due}`);
+}
+
+/** Deterministic seed for an idempotent manual firing keyed by `(timer, incarnation, requestKey)`. */
+function manualKeySeed(timer: string, incarnation: number, requestKey: string): RecordId {
+  return recordId(`timer-manual:${timer}:i${String(incarnation)}:key:${requestKey}`);
+}
+
+/** Deterministic seed for a manual firing without an explicit caller `requestKey`. */
+function manualOpSeed(timer: string, operationId: string): RecordId {
+  return recordId(`timer-manual:${timer}:op:${operationId}`);
+}
+
+/** Deterministic record id for one skipped scheduled due. */
+function skippedId(timer: string, due: number): RecordId {
+  return recordId(`timer:skipped:${timer}:${due}`);
 }
 
 /**
@@ -375,12 +434,19 @@ interface DynamicTimerRecord {
   description?: EntityDescription;
   schedule: TimerSchedule;
   missed: MissedRule;
+  overlap: TimerOverlap;
+  autoPauseAfter?: number;
   maxFires?: number;
   expiresAt?: number;
   payload?: TimerPayload;
   readonly owner?: Principal;
   paused: boolean;
+  errorPaused: boolean;
+  consecutiveFailures: number;
+  lastError?: string;
   fireCount: number;
+  generation: number;
+  incarnation: number;
   createdAt: number;
   updatedAt: number;
   /** Moment of the latest resume, used on restart to prevent replaying pre-pause saved dues. */
@@ -396,7 +462,13 @@ interface Scheduled {
   description: EntityDescription;
   autoDescription: boolean;
   missed: MissedRule;
+  overlap: TimerOverlap;
+  autoPauseAfter?: number;
   paused: boolean;
+  errorPaused: boolean;
+  consecutiveFailures: number;
+  lastError?: string;
+  generation: number;
   maxFires?: number;
   expiresAt?: number;
   payload?: TimerPayload;
@@ -405,12 +477,12 @@ interface Scheduled {
   due: Timestamp;
   /** True when the timer has completed and will not fire again. */
   done: boolean;
-  /** True while the firing of the due is being written. */
+  /** True while the firing or skip of the due is being written. */
   firing: boolean;
   /** A failed write is not tried again before this moment. */
   retryAt: number;
-  /** Monotonic generation incremented when schedule/resume changes `due` while a firing may be in-flight. */
-  generation: number;
+  /** Monotonic in-memory version incremented when schedule/resume changes `due` while a write may be in-flight. */
+  armVersion: number;
   /** True once removed so in-flight firing callbacks never re-persist or re-arm it. */
   removed: boolean;
 }
@@ -418,10 +490,12 @@ interface Scheduled {
 interface LiveScheduler {
   now(): Timestamp;
   upsert(record: DynamicTimerRecord, recomputeDue: boolean): void;
-  pause(name: TimerId): void;
+  pause(name: TimerId, errorPaused?: boolean): void;
   resume(record: DynamicTimerRecord): void;
   remove(name: TimerId): void;
-  stateOf(name: TimerId): { readonly due: number; readonly done: boolean; readonly paused: boolean } | undefined;
+  stateOf(
+    name: TimerId,
+  ): { readonly due: number; readonly done: boolean; readonly paused: boolean; readonly errorPaused: boolean } | undefined;
 }
 
 function requirePositiveInt(name: string, value: number): number {
@@ -472,7 +546,16 @@ export function timers(
   }
   return plugin("timers", (api) => {
     api.offer(COCKPIT_MODULE, { id: "timers", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
-    api.declare(TimerFired, SleepRequested, TimerSlept, TimerCreated, TimerUpdated, TimerPaused, TimerRemoved);
+    api.declare(
+      TimerFired,
+      TimerSkipped,
+      SleepRequested,
+      TimerSlept,
+      TimerCreated,
+      TimerUpdated,
+      TimerPaused,
+      TimerRemoved,
+    );
     /**
      * The static timers of the host: the listed ones, then the ones the plugins offer (`TIMER_OFFER`). A listed
      * timer wins over an offered one of the same id: the owner's list is how a plugin's schedule is changed.
@@ -686,7 +769,30 @@ export function timers(
             continue;
           }
 
-          const gen = entry.generation;
+          const ver = entry.armVersion;
+          const activeRun = entry.source === "dynamic" && entry.overlap === "skip" ? ledger.activeRunOf(entry.id) : undefined;
+          if (activeRun !== undefined) {
+            entry.firing = true;
+            written.push(
+              emitSkipped(ctx, entry, due, now, "overlap", activeRun, journal, () => stopped || entry.removed).then(
+                (confirmed) => {
+                  entry.firing = false;
+                  if (stopped || entry.removed) return;
+                  try {
+                    if (confirmed) {
+                      if (entry.armVersion === ver) advance();
+                    } else {
+                      entry.retryAt = ctx.now() + RETRY_MS;
+                    }
+                  } finally {
+                    arm();
+                  }
+                },
+              ),
+            );
+            continue;
+          }
+
           const nextFireCount = entry.source === "dynamic" ? ledger.fireCountOf(entry.id) + 1 : undefined;
           entry.firing = true;
           written.push(
@@ -695,7 +801,7 @@ export function timers(
               if (stopped || entry.removed) return;
               try {
                 if (confirmed) {
-                  if (entry.generation === gen) {
+                  if (entry.armVersion === ver) {
                     advance();
                   } else if (entry.source === "dynamic") {
                     const countAfter = ledger.fireCountOf(entry.id);
@@ -717,6 +823,69 @@ export function timers(
         arm();
         return Promise.all(written).then(() => undefined);
       };
+
+      const pendingAutoPause = new Set<string>();
+      const triggerAutoPause = async (name: TimerId): Promise<void> => {
+        if (stopped || pendingAutoPause.has(name)) return;
+        const dyn = ledger.dynamicByName(name);
+        if (
+          dyn === undefined ||
+          dyn.autoPauseAfter === undefined ||
+          dyn.consecutiveFailures < dyn.autoPauseAfter ||
+          dyn.errorPaused
+        ) {
+          return;
+        }
+        pendingAutoPause.add(name);
+        const runningEntry = running.get(name);
+        if (runningEntry !== undefined) {
+          runningEntry.paused = true;
+          runningEntry.errorPaused = true;
+          arm();
+        }
+        try {
+          await api.emit(TimerPaused, {
+            name: dyn.name,
+            paused: true,
+            reason: "error_paused",
+            at: ctx.now(),
+          });
+        } catch (error) {
+          if (!stopped) {
+            console.error(
+              `niwa: failed to auto-pause timer "${name}" after consecutive errors: ${
+                error instanceof Error ? error.message : String(error)
+              }`,
+            );
+          }
+        } finally {
+          pendingAutoPause.delete(name);
+        }
+      };
+
+      const unsubCommit = api.onCommit((records) => {
+        if (stopped) return;
+        let sawFinished = false;
+        for (const row of records) {
+          if (row.type === WF_RUN_FINISHED) {
+            sawFinished = true;
+            break;
+          }
+        }
+        if (!sawFinished) return;
+        for (const name of ledger.timersNeedingAutoPause()) {
+          if (stopped || pendingAutoPause.has(name)) continue;
+          const runningEntry = running.get(name);
+          if (runningEntry !== undefined) {
+            runningEntry.paused = true;
+            runningEntry.errorPaused = true;
+            arm();
+          }
+          queueMicrotask(() => {
+            void triggerAutoPause(name);
+          });
+        }
+      });
 
       live = {
         now: () => ctx.now(),
@@ -742,7 +911,13 @@ export function timers(
           existing.description = built.description;
           existing.autoDescription = built.autoDescription;
           existing.missed = built.missed;
+          existing.overlap = built.overlap;
+          existing.autoPauseAfter = built.autoPauseAfter;
           existing.paused = built.paused;
+          existing.errorPaused = built.errorPaused;
+          existing.consecutiveFailures = built.consecutiveFailures;
+          existing.lastError = built.lastError;
+          existing.generation = built.generation;
           existing.maxFires = built.maxFires;
           existing.expiresAt = built.expiresAt;
           existing.payload = built.payload;
@@ -752,7 +927,7 @@ export function timers(
             existing.due = timestamp(state.due);
             existing.done = state.done;
             existing.retryAt = 0;
-            existing.generation += 1;
+            existing.armVersion += 1;
             remember(api.db, [existing]);
           } else {
             // Limits may have tightened or relaxed without changing schedule.
@@ -766,7 +941,7 @@ export function timers(
                 existing.due = timestamp(state.due);
                 existing.done = false;
                 existing.retryAt = 0;
-                existing.generation += 1;
+                existing.armVersion += 1;
                 remember(api.db, [existing]);
               }
             } else if (existing.expiresAt !== undefined && existing.due > existing.expiresAt) {
@@ -780,11 +955,12 @@ export function timers(
             arm();
           }
         },
-        pause(name: TimerId): void {
+        pause(name: TimerId, errorPaused = false): void {
           if (stopped) return;
           const entry = running.get(name);
           if (entry === undefined) return;
           entry.paused = true;
+          if (errorPaused) entry.errorPaused = true;
           arm();
         },
         resume(record: DynamicTimerRecord): void {
@@ -796,8 +972,11 @@ export function timers(
             running.set(record.name, entry);
           }
           entry.paused = false;
+          entry.errorPaused = false;
+          entry.consecutiveFailures = 0;
+          entry.lastError = undefined;
           entry.retryAt = 0;
-          entry.generation += 1;
+          entry.armVersion += 1;
           const state = resumedState(entry, now, record.fireCount);
           entry.due = timestamp(state.due);
           entry.done = state.done;
@@ -813,12 +992,24 @@ export function timers(
           forget(api.db, name);
           if (!stopped) arm();
         },
-        stateOf(name: TimerId): { readonly due: number; readonly done: boolean; readonly paused: boolean } | undefined {
+        stateOf(
+          name: TimerId,
+        ): { readonly due: number; readonly done: boolean; readonly paused: boolean; readonly errorPaused: boolean } | undefined {
           const entry = running.get(name);
           if (entry === undefined) return undefined;
-          return { due: entry.due, done: entry.done, paused: entry.paused };
+          return { due: entry.due, done: entry.done, paused: entry.paused, errorPaused: entry.errorPaused };
         },
       };
+
+      // Catch up any timer that hit `autoPauseAfter` right before a previous crash.
+      for (const name of ledger.timersNeedingAutoPause()) {
+        const runningEntry = running.get(name);
+        if (runningEntry !== undefined) {
+          runningEntry.paused = true;
+          runningEntry.errorPaused = true;
+        }
+        void triggerAutoPause(name);
+      }
 
       remember(api.db, [...running.values()]);
       void tick().catch((error: unknown) => {
@@ -828,6 +1019,7 @@ export function timers(
       });
       return () => {
         stopped = true;
+        unsubCommit();
         live = undefined;
         cancel?.();
         for (const cancelWake of wakes.values()) cancelWake();
@@ -873,7 +1065,7 @@ export function timers(
     };
     api.summarize(() => ({ sleeps: pendingSleeps().length }));
 
-    /** A timer as its caller sees it: schedule, next due, last firing, and dynamic metadata when applicable. */
+    /** A timer as its caller sees it: schedule, status, next due, last firing, and dynamic metadata when applicable. */
     const entityOf = (
       entry: Scheduled,
       detail: "summary" | "full" = "summary",
@@ -882,6 +1074,7 @@ export function timers(
       const liveState = live?.stateOf(entry.id);
       const saved = liveState === undefined ? (opts.saved ?? savedBy(api.db)).get(entry.id) : undefined;
       const paused = liveState?.paused ?? entry.paused;
+      const errorPaused = liveState?.errorPaused ?? entry.errorPaused;
       const done = liveState?.done ?? (saved === undefined ? true : saved.done);
       const due = liveState?.due ?? saved?.due;
       const nextDue = paused || done || due === undefined ? null : due;
@@ -890,18 +1083,41 @@ export function timers(
       const lastFiring = last === undefined ? null : idSchema("firing").parse(last);
 
       if (entry.source === "static") {
+        const status = deriveStatus({
+          source: "static",
+          paused: false,
+          errorPaused: false,
+          done,
+          due,
+          isOneShot: entry.def.at !== undefined,
+          fireCount: 0,
+          lastFiring,
+        });
         return {
           name: entry.id,
           ...(full || !entry.autoDescription ? { description: entry.description } : {}),
           schedule: scheduleOf(entry.def),
           ...(full || entry.missed !== "once" ? { missed: entry.missed } : {}),
           nextDue,
+          status,
           ...(full || lastFiring !== null ? { lastFiring } : {}),
-          ...(full ? { source: "static" as const } : {}),
+          ...(full ? { source: "static" as const, generation: 1 } : {}),
         };
       }
 
       const fireCount = ledger.fireCountOf(entry.id);
+      const status = deriveStatus({
+        source: "dynamic",
+        paused,
+        errorPaused,
+        done,
+        due,
+        isOneShot: entry.def.at !== undefined,
+        fireCount,
+        lastFiring,
+        maxFires: entry.maxFires,
+        expiresAt: entry.expiresAt,
+      });
       const includePayload = full || opts.includePayload === true;
       return {
         name: entry.id,
@@ -909,9 +1125,15 @@ export function timers(
         schedule: scheduleOf(entry.def),
         ...(full || entry.missed !== "once" ? { missed: entry.missed } : {}),
         nextDue,
+        status,
         ...(full || lastFiring !== null ? { lastFiring } : {}),
         source: "dynamic" as const,
+        generation: entry.generation,
         ...(paused ? { paused: true as const } : {}),
+        overlap: entry.overlap,
+        ...(entry.autoPauseAfter === undefined ? {} : { autoPauseAfter: entry.autoPauseAfter }),
+        consecutiveFailures: entry.consecutiveFailures,
+        ...(entry.lastError === undefined ? {} : { lastError: entry.lastError }),
         fireCount,
         ...(entry.maxFires === undefined ? {} : { maxFires: entry.maxFires }),
         ...(entry.expiresAt === undefined ? {} : { expiresAt: entry.expiresAt }),
@@ -1059,11 +1281,17 @@ export function timers(
           const allTimers = visibleTimersFor(ctx.caller)
             .filter((entry) => input.name === undefined || String(entry.id).startsWith(input.name))
             .map((entry) => entityOf(entry, detail, { saved }))
+            .filter((item) => input.status === undefined || item.status === input.status)
             .sort(compareTimers);
           const allSleeps = ownerCaller ? pendingSleeps().map(sleepOf) : [];
 
           if (section === "timers") {
-            const filterHash = hashCursorFilter({ section, name: input.name ?? null, detail });
+            const filterHash = hashCursorFilter({
+              section,
+              name: input.name ?? null,
+              status: input.status ?? null,
+              detail,
+            });
             const after =
               input.cursor === undefined
                 ? undefined
@@ -1161,6 +1389,28 @@ export function timers(
     );
 
     api.action(
+      action(timerPreview, {
+        recovery: "repeat",
+        effect: "read",
+        world: "niwa",
+        run: (input) => {
+          const from = input.from ?? currentNow();
+          const count = input.count ?? 5;
+          try {
+            return previewSchedule(input.schedule, {
+              from,
+              count,
+              ...(input.expiresAt === undefined ? {} : { expiresAt: input.expiresAt }),
+              ...(input.maxFires === undefined ? {} : { maxFires: input.maxFires }),
+            });
+          } catch (error) {
+            throw new ValidationError(error instanceof Error ? error.message : String(error));
+          }
+        },
+      }),
+    );
+
+    api.action(
       action(timerCreate, {
         recovery: "repeat-with-key",
         effect: "record",
@@ -1173,6 +1423,12 @@ export function timers(
 
           if (input.maxFires !== undefined && (!Number.isInteger(input.maxFires) || input.maxFires <= 0)) {
             throw new ValidationError(`maxFires must be a positive integer, got ${String(input.maxFires)}`);
+          }
+          if (
+            input.autoPauseAfter !== undefined &&
+            (!Number.isInteger(input.autoPauseAfter) || input.autoPauseAfter <= 0)
+          ) {
+            throw new ValidationError(`autoPauseAfter must be a positive integer, got ${String(input.autoPauseAfter)}`);
           }
           let expiresAt: Timestamp | undefined;
           if (input.expiresAt !== undefined) {
@@ -1212,12 +1468,18 @@ export function timers(
             description: input.description,
             schedule,
             missed: input.missed ?? DEFAULT_MISSED,
+            overlap: input.overlap ?? DEFAULT_OVERLAP,
+            autoPauseAfter: input.autoPauseAfter,
             maxFires: input.maxFires,
             expiresAt,
             payload: input.payload,
             owner,
             paused: false,
+            errorPaused: false,
+            consecutiveFailures: 0,
             fireCount: 0,
+            generation: 1,
+            incarnation: 1,
             createdAt: now,
             updatedAt: now,
           });
@@ -1234,6 +1496,8 @@ export function timers(
             ...(input.description === undefined ? {} : { description: input.description }),
             schedule,
             ...(input.missed === undefined ? {} : { missed: input.missed }),
+            ...(input.overlap === undefined ? {} : { overlap: input.overlap }),
+            ...(input.autoPauseAfter === undefined ? {} : { autoPauseAfter: input.autoPauseAfter }),
             ...(input.maxFires === undefined ? {} : { maxFires: input.maxFires }),
             ...(expiresAt === undefined ? {} : { expiresAt }),
             ...(input.payload === undefined ? {} : { payload: input.payload }),
@@ -1271,6 +1535,13 @@ export function timers(
           ) {
             throw new ValidationError(`maxFires must be a positive integer, got ${String(input.maxFires)}`);
           }
+          if (
+            input.autoPauseAfter !== undefined &&
+            input.autoPauseAfter !== null &&
+            (!Number.isInteger(input.autoPauseAfter) || input.autoPauseAfter <= 0)
+          ) {
+            throw new ValidationError(`autoPauseAfter must be a positive integer, got ${String(input.autoPauseAfter)}`);
+          }
           let nextExpiresAt: number | undefined = existing.expiresAt;
           if (input.expiresAt !== undefined) {
             if (input.expiresAt === null) {
@@ -1289,6 +1560,12 @@ export function timers(
 
           const nextMaxFires =
             input.maxFires === undefined ? existing.maxFires : input.maxFires === null ? undefined : input.maxFires;
+          const nextAutoPauseAfter =
+            input.autoPauseAfter === undefined
+              ? existing.autoPauseAfter
+              : input.autoPauseAfter === null
+                ? undefined
+                : input.autoPauseAfter;
           const nextDescription =
             input.description === undefined
               ? existing.description
@@ -1296,6 +1573,9 @@ export function timers(
                 ? undefined
                 : input.description;
           const nextMissed = input.missed ?? existing.missed;
+          const nextOverlap = input.overlap ?? existing.overlap;
+          const scheduleChanged =
+            input.schedule !== undefined && stableJson(nextSchedule) !== stableJson(existing.schedule);
 
           if (input.schedule !== undefined) {
             const preview = buildDynamic({
@@ -1303,6 +1583,8 @@ export function timers(
               description: nextDescription,
               schedule: nextSchedule,
               missed: nextMissed,
+              overlap: nextOverlap,
+              autoPauseAfter: nextAutoPauseAfter,
               maxFires: nextMaxFires,
               expiresAt: nextExpiresAt,
               payload: nextPayload,
@@ -1321,6 +1603,8 @@ export function timers(
             ...(input.description === undefined ? {} : { description: input.description }),
             ...(input.schedule === undefined ? {} : { schedule: nextSchedule }),
             ...(input.missed === undefined ? {} : { missed: input.missed }),
+            ...(input.overlap === undefined ? {} : { overlap: input.overlap }),
+            ...(input.autoPauseAfter === undefined ? {} : { autoPauseAfter: input.autoPauseAfter }),
             ...(input.maxFires === undefined ? {} : { maxFires: input.maxFires }),
             ...(input.expiresAt === undefined ? {} : { expiresAt: nextExpiresAt ?? null }),
             ...(input.payload === undefined ? {} : { payload: input.payload }),
@@ -1328,8 +1612,85 @@ export function timers(
           };
           await ctx.emit(TimerUpdated, recordData);
           const updated = ledger.dynamicByName(existing.name)!;
-          live?.upsert(updated, input.schedule !== undefined);
+          live?.upsert(updated, scheduleChanged);
           return entityOf(buildDynamic(updated), "summary", { includePayload: true });
+        },
+      }),
+    );
+
+    api.action(
+      action(timerTrigger, {
+        recovery: "repeat-with-key",
+        effect: "record",
+        world: "niwa",
+        run: async (input, ctx) => {
+          const existing = findMutableDynamic(input.name, ctx.caller);
+          const allowPaused = input.allowPaused ?? true;
+          const currentlyPaused = live?.stateOf(existing.name)?.paused ?? existing.paused;
+          if (!allowPaused && currentlyPaused) {
+            throw new ValidationError(`timer "${existing.name}" is paused`);
+          }
+
+          if (input.requestKey !== undefined) {
+            const previous = ledger.manualFiringOf(existing.name, input.requestKey);
+            if (previous !== undefined) {
+              return {
+                firing: idSchema("firing").parse(previous.id),
+                due: previous.due,
+                at: previous.at,
+                duplicate: true,
+              };
+            }
+          }
+
+          const now = currentNow();
+          const seed =
+            input.requestKey !== undefined
+              ? manualKeySeed(existing.name, existing.incarnation, input.requestKey)
+              : manualOpSeed(existing.name, String(ctx.operationId));
+          const firing = firingIds.issue(seed);
+          const id = recordId(firing);
+
+          const data: TimerFiredData = {
+            timer: existing.name,
+            due: now,
+            at: now,
+            ...(existing.payload === undefined ? {} : { payload: existing.payload }),
+            ...(existing.owner === undefined ? {} : { owner: existing.owner }),
+            triggerSource: "manual",
+            ...(input.requestKey === undefined ? {} : { requestKey: input.requestKey }),
+          };
+
+          try {
+            await api.emit(TimerFired, data, { id });
+          } catch (error) {
+            if (error instanceof IntegrityError) {
+              const committed = api.journal?.()?.get(id);
+              if (committed !== undefined) {
+                const prev = committed.data as TimerFiredData;
+                return {
+                  firing,
+                  due: prev.due,
+                  at: prev.at,
+                  duplicate: true,
+                };
+              }
+              if (input.requestKey !== undefined) {
+                const previous = ledger.manualFiringOf(existing.name, input.requestKey);
+                if (previous !== undefined) {
+                  return {
+                    firing: idSchema("firing").parse(previous.id),
+                    due: previous.due,
+                    at: previous.at,
+                    duplicate: true,
+                  };
+                }
+              }
+            }
+            throw error;
+          }
+
+          return { firing, due: now, at: now };
         },
       }),
     );
@@ -1344,10 +1705,10 @@ export function timers(
           const existing = findMutableDynamic(name, ctx.caller);
           if (!existing.paused) {
             const now = currentNow();
-            await ctx.emit(TimerPaused, { name: existing.name, paused: true, at: now });
+            await ctx.emit(TimerPaused, { name: existing.name, paused: true, reason: "manual", at: now });
           }
           const paused = ledger.dynamicByName(existing.name)!;
-          live?.pause(existing.name);
+          live?.pause(existing.name, paused.errorPaused);
           return entityOf(buildDynamic(paused), "summary", { includePayload: true });
         },
       }),
@@ -1361,7 +1722,8 @@ export function timers(
         idempotent: true,
         run: async ({ name }, ctx) => {
           const existing = findMutableDynamic(name, ctx.caller);
-          if (existing.paused) {
+          const currentlyPaused = existing.paused || live?.stateOf(existing.name)?.paused === true;
+          if (currentlyPaused) {
             const now = currentNow();
             await ctx.emit(TimerPaused, { name: existing.name, paused: false, at: now });
             const resumed = ledger.dynamicByName(existing.name)!;
@@ -1528,12 +1890,16 @@ function build(def: TimerDef): Scheduled {
     description: description.data,
     autoDescription,
     missed,
+    overlap: DEFAULT_OVERLAP,
     paused: false,
+    errorPaused: false,
+    consecutiveFailures: 0,
+    generation: 1,
     due: timestamp(0),
     done: false,
     firing: false,
     retryAt: 0,
-    generation: 0,
+    armVersion: 0,
     removed: false,
   };
 }
@@ -1545,12 +1911,46 @@ function buildDynamic(dyn: DynamicTimerRecord): Scheduled {
   return {
     ...base,
     source: "dynamic",
+    overlap: dyn.overlap,
+    autoPauseAfter: dyn.autoPauseAfter,
     paused: dyn.paused,
+    errorPaused: dyn.errorPaused,
+    consecutiveFailures: dyn.consecutiveFailures,
+    lastError: dyn.lastError,
+    generation: dyn.generation,
     maxFires: dyn.maxFires,
     expiresAt: dyn.expiresAt,
     payload: dyn.payload,
     owner: dyn.owner,
   };
+}
+
+/** Derive the explicit `TimerStatus` from live/persisted scheduler state and lifecycle limits. */
+function deriveStatus(opts: {
+  readonly source: "static" | "dynamic";
+  readonly paused: boolean;
+  readonly errorPaused: boolean;
+  readonly done: boolean;
+  readonly due: number | undefined;
+  readonly isOneShot: boolean;
+  readonly fireCount: number;
+  readonly lastFiring: string | null;
+  readonly maxFires?: number;
+  readonly expiresAt?: number;
+}): TimerStatus {
+  if (opts.paused) return opts.errorPaused ? "error_paused" : "paused";
+  if (!opts.done && opts.due !== undefined) return "active";
+  if (opts.source === "dynamic" && opts.maxFires !== undefined && opts.fireCount >= opts.maxFires) {
+    return "completed";
+  }
+  if (opts.isOneShot) {
+    const fired = opts.source === "dynamic" ? opts.fireCount > 0 : opts.lastFiring !== null;
+    return fired ? "completed" : "expired";
+  }
+  if (opts.source === "dynamic" && opts.expiresAt !== undefined) {
+    return "expired";
+  }
+  return "completed";
 }
 
 /** A period is a positive whole number of milliseconds: the moments it makes are timestamps. */
@@ -1627,8 +2027,10 @@ function settle(
   }
   while (!done) {
     const firing = journal?.get(recordId(firingId(ids, entry.id, timestamp(due))));
-    if (firing === undefined) break;
-    const at = (firing.data as TimerFiredData).at;
+    const skipRec = firing === undefined ? journal?.get(skippedId(entry.id, due)) : undefined;
+    const settledRow = firing ?? skipRec;
+    if (settledRow === undefined) break;
+    const at = (settledRow.data as { at: number }).at;
     const following = nextDue(entry, timestamp(at));
     if (
       following === undefined ||
@@ -1703,11 +2105,39 @@ const LEDGER_RECORD_TYPES = [
   TimerUpdated.name,
   TimerPaused.name,
   TimerRemoved.name,
+  WF_RUN_REQUESTED,
+  WF_RUN_STARTED,
+  WF_RUN_FINISHED,
+  WF_RUN_SUPERSEDED,
 ];
+
+interface FiringLink {
+  readonly timer: string;
+  readonly incarnation: number;
+}
+
+interface ManualFiringReceipt {
+  readonly id: string;
+  readonly due: number;
+  readonly at: number;
+}
+
+function extractOutcomeError(outcome: Record<string, unknown>, runId: string): string {
+  const rawError = outcome.error;
+  if (typeof rawError === "string" && rawError.trim().length > 0) return rawError.trim();
+  if (rawError !== null && typeof rawError === "object") {
+    const msg = (rawError as { message?: unknown }).message;
+    if (typeof msg === "string" && msg.trim().length > 0) return msg.trim();
+  }
+  const msg = outcome.message;
+  if (typeof msg === "string" && msg.trim().length > 0) return msg.trim();
+  return `workflow run ${runId} failed`;
+}
 
 /**
  * Unified catch-up ledger over the journal: tracks issued firing IDs, latest firing per timer,
- * and active dynamic timer state + fire counts in O(delta) per call.
+ * active dynamic timer state, schedule generation, manual idempotency keys, and triggered
+ * workflow run lifecycle (active overlap + consecutive failure counts) in O(delta) per call.
  */
 class TimerLedger {
   private cursor = seq(0);
@@ -1715,6 +2145,13 @@ class TimerLedger {
   private readonly latest = new Map<string, { id: string; due: number }>();
   private readonly dynamics = new Map<string, DynamicTimerRecord>();
   private readonly removed = new Set<string>();
+  private readonly generations = new Map<string, number>();
+  private readonly incarnations = new Map<string, number>();
+  private readonly manualKeys = new Map<string, Map<string, ManualFiringReceipt>>();
+  private readonly firingToTimer = new Map<string, FiringLink>();
+  private readonly runToTimer = new Map<string, FiringLink>();
+  private readonly activeRuns = new Map<string, Set<string>>();
+  private readonly finishedRuns = new Set<string>();
 
   constructor(private readonly journal: () => JournalReader | undefined) {}
 
@@ -1742,16 +2179,102 @@ class TimerLedger {
     return this.dynamics.get(name);
   }
 
-  /** Current firing count for an active dynamic timer. */
+  /** Current scheduled firing count for an active dynamic timer. */
   fireCountOf(name: string): number {
     this.catchUp();
     return this.dynamics.get(name)?.fireCount ?? 0;
+  }
+
+  /** Lookup an earlier manual firing receipt by `(timer, requestKey)` in the current incarnation. */
+  manualFiringOf(timer: string, requestKey: string): ManualFiringReceipt | undefined {
+    this.catchUp();
+    return this.manualKeys.get(timer)?.get(requestKey);
+  }
+
+  /** One unfinished workflow run triggered by `timer` in its current incarnation, if any. */
+  activeRunOf(timer: string): string | undefined {
+    this.catchUp();
+    const runs = this.activeRuns.get(timer);
+    if (runs === undefined || runs.size === 0) return undefined;
+    return runs.values().next().value;
+  }
+
+  /** Dynamic timers that have reached `autoPauseAfter` consecutive failures and are not yet `error_paused`. */
+  timersNeedingAutoPause(): TimerId[] {
+    this.catchUp();
+    const due: TimerId[] = [];
+    for (const dyn of this.dynamics.values()) {
+      if (
+        dyn.autoPauseAfter !== undefined &&
+        dyn.consecutiveFailures >= dyn.autoPauseAfter &&
+        !dyn.errorPaused
+      ) {
+        due.push(dyn.name);
+      }
+    }
+    return due;
   }
 
   /** Names of dynamic timers removed in the journal and not recreated. */
   removedNames(): ReadonlySet<string> {
     this.catchUp();
     return this.removed;
+  }
+
+  private resolveTimerLinkForRun(row: StoredRecord, data: Record<string, unknown>): FiringLink | undefined {
+    if (typeof data.trigger === "string") {
+      const byTrigger = this.firingToTimer.get(data.trigger);
+      if (byTrigger !== undefined) return byTrigger;
+    }
+    const args = data.args;
+    if (args !== null && typeof args === "object" && !Array.isArray(args)) {
+      const a = args as { id?: unknown; type?: unknown; data?: unknown };
+      if (typeof a.id === "string") {
+        const byArgId = this.firingToTimer.get(a.id);
+        if (byArgId !== undefined) return byArgId;
+      }
+      if (a.type === TimerFired.name && a.data !== null && typeof a.data === "object") {
+        const timerName = (a.data as { timer?: unknown }).timer;
+        if (typeof timerName === "string") {
+          const dyn = this.dynamics.get(timerName);
+          if (dyn !== undefined) return { timer: timerName, incarnation: dyn.incarnation };
+        }
+      }
+    }
+    if (row.cause !== null) {
+      const byCause = this.firingToTimer.get(String(row.cause));
+      if (byCause !== undefined) return byCause;
+    }
+    const byRoot = this.firingToTimer.get(String(row.root));
+    if (byRoot !== undefined) return byRoot;
+    if (typeof data.resumedFrom === "string") {
+      const byPrev = this.runToTimer.get(data.resumedFrom);
+      if (byPrev !== undefined) return byPrev;
+    }
+    if (typeof data.continuedFrom === "string") {
+      const byCont = this.runToTimer.get(data.continuedFrom);
+      if (byCont !== undefined) return byCont;
+    }
+    return undefined;
+  }
+
+  private addActiveRun(link: FiringLink, runId: string): void {
+    if (this.finishedRuns.has(runId)) return;
+    const dyn = this.dynamics.get(link.timer);
+    if (dyn === undefined || dyn.incarnation !== link.incarnation) return;
+    let runs = this.activeRuns.get(link.timer);
+    if (runs === undefined) {
+      runs = new Set();
+      this.activeRuns.set(link.timer, runs);
+    }
+    runs.add(runId);
+  }
+
+  private removeActiveRun(timer: string, runId: string): void {
+    const runs = this.activeRuns.get(timer);
+    if (runs === undefined) return;
+    runs.delete(runId);
+    if (runs.size === 0) this.activeRuns.delete(timer);
   }
 
   private catchUp(): void {
@@ -1763,43 +2286,85 @@ class TimerLedger {
       this.latest.clear();
       this.dynamics.clear();
       this.removed.clear();
+      this.generations.clear();
+      this.incarnations.clear();
+      this.manualKeys.clear();
+      this.firingToTimer.clear();
+      this.runToTimer.clear();
+      this.activeRuns.clear();
+      this.finishedRuns.clear();
     }
     for (const row of journal.since(this.cursor, LEDGER_RECORD_TYPES)) {
       switch (row.type) {
         case TimerFired.name: {
           const data = row.data as TimerFiredData;
           const id = String(row.id);
-          this.entries.push({ id, seed: firingSeed(data.timer, data.due) });
-          const last = this.latest.get(data.timer);
-          if (last === undefined || data.due > last.due) this.latest.set(data.timer, { id, due: data.due });
           const dyn = this.dynamics.get(data.timer);
-          if (dyn !== undefined) dyn.fireCount += 1;
+          const isManual = data.triggerSource === "manual";
+          let seed: string;
+          if (isManual) {
+            if (typeof data.requestKey === "string" && data.requestKey.length > 0) {
+              const inc = dyn?.incarnation ?? this.incarnations.get(data.timer) ?? 1;
+              seed = manualKeySeed(data.timer, inc, data.requestKey);
+              let keys = this.manualKeys.get(data.timer);
+              if (keys === undefined) {
+                keys = new Map();
+                this.manualKeys.set(data.timer, keys);
+              }
+              if (!keys.has(data.requestKey)) {
+                keys.set(data.requestKey, { id, due: data.due, at: data.at });
+              }
+            } else {
+              seed = id;
+            }
+          } else {
+            seed = firingSeed(data.timer, data.due);
+            if (dyn !== undefined) dyn.fireCount += 1;
+          }
+          this.entries.push({ id, seed });
+          const last = this.latest.get(data.timer);
+          if (last === undefined || data.due >= last.due) this.latest.set(data.timer, { id, due: data.due });
+          if (dyn !== undefined) {
+            this.firingToTimer.set(id, { timer: data.timer, incarnation: dyn.incarnation });
+          }
           break;
         }
         case TimerCreated.name: {
           const parsed = TimerCreated.schema.safeParse(row.data);
           if (!parsed.success) break;
           const d = parsed.data;
+          const generation = (this.generations.get(d.name) ?? 0) + 1;
+          const incarnation = (this.incarnations.get(d.name) ?? 0) + 1;
           const dyn: DynamicTimerRecord = {
             name: d.name,
             description: d.description,
             schedule: d.schedule,
             missed: d.missed ?? DEFAULT_MISSED,
+            overlap: d.overlap ?? DEFAULT_OVERLAP,
+            autoPauseAfter: d.autoPauseAfter,
             maxFires: d.maxFires,
             expiresAt: d.expiresAt,
             payload: d.payload,
             owner: d.owner,
             paused: false,
+            errorPaused: false,
+            consecutiveFailures: 0,
             fireCount: 0,
+            generation,
+            incarnation,
             createdAt: d.at,
             updatedAt: d.at,
           };
           // Validate defensively so a malformed journal record cannot break catch-up.
           try {
             buildDynamic(dyn);
+            this.generations.set(d.name, generation);
+            this.incarnations.set(d.name, incarnation);
             this.dynamics.set(d.name, dyn);
             this.removed.delete(d.name);
             this.latest.delete(d.name);
+            this.manualKeys.delete(d.name);
+            this.activeRuns.delete(d.name);
           } catch (error) {
             console.error(
               `niwa: skipping malformed timer.created "${d.name}": ${error instanceof Error ? error.message : String(error)}`,
@@ -1813,18 +2378,27 @@ class TimerLedger {
           const d = parsed.data;
           const existing = this.dynamics.get(d.name);
           if (existing === undefined) break;
+          const scheduleChanged =
+            d.schedule !== undefined && stableJson(d.schedule) !== stableJson(existing.schedule);
+          const nextGeneration = scheduleChanged ? existing.generation + 1 : existing.generation;
           const next: DynamicTimerRecord = {
             ...existing,
             ...(d.description === undefined ? {} : { description: d.description === null ? undefined : d.description }),
             ...(d.schedule === undefined ? {} : { schedule: d.schedule }),
             ...(d.missed === undefined ? {} : { missed: d.missed }),
+            ...(d.overlap === undefined ? {} : { overlap: d.overlap }),
+            ...(d.autoPauseAfter === undefined
+              ? {}
+              : { autoPauseAfter: d.autoPauseAfter === null ? undefined : d.autoPauseAfter }),
             ...(d.maxFires === undefined ? {} : { maxFires: d.maxFires === null ? undefined : d.maxFires }),
             ...(d.expiresAt === undefined ? {} : { expiresAt: d.expiresAt === null ? undefined : d.expiresAt }),
             ...(d.payload === undefined ? {} : { payload: d.payload === null ? undefined : d.payload }),
+            generation: nextGeneration,
             updatedAt: d.at,
           };
           try {
             buildDynamic(next);
+            this.generations.set(d.name, nextGeneration);
             this.dynamics.set(d.name, next);
           } catch (error) {
             console.error(
@@ -1841,7 +2415,15 @@ class TimerLedger {
           if (existing === undefined) break;
           existing.paused = d.paused;
           existing.updatedAt = d.at;
-          if (!d.paused) existing.resumedAt = d.at;
+          if (d.paused) {
+            if (d.reason === "error_paused") existing.errorPaused = true;
+            else if (d.reason === "manual") existing.errorPaused = false;
+          } else {
+            existing.errorPaused = false;
+            existing.consecutiveFailures = 0;
+            existing.lastError = undefined;
+            existing.resumedAt = d.at;
+          }
           break;
         }
         case TimerRemoved.name: {
@@ -1849,12 +2431,103 @@ class TimerLedger {
           if (!parsed.success) break;
           this.dynamics.delete(parsed.data.name);
           this.latest.delete(parsed.data.name);
+          this.manualKeys.delete(parsed.data.name);
+          this.activeRuns.delete(parsed.data.name);
           this.removed.add(parsed.data.name);
+          break;
+        }
+        case WF_RUN_REQUESTED:
+        case WF_RUN_STARTED: {
+          if (row.data === null || typeof row.data !== "object" || Array.isArray(row.data)) break;
+          const data = row.data as Record<string, unknown>;
+          const runId = typeof data.run === "string" && data.run.length > 0 ? data.run : undefined;
+          if (runId === undefined) break;
+          let link = this.runToTimer.get(runId);
+          if (link === undefined) {
+            link = this.resolveTimerLinkForRun(row, data);
+            if (link !== undefined) this.runToTimer.set(runId, link);
+          }
+          if (link !== undefined) this.addActiveRun(link, runId);
+          break;
+        }
+        case WF_RUN_SUPERSEDED: {
+          if (row.data === null || typeof row.data !== "object" || Array.isArray(row.data)) break;
+          const data = row.data as Record<string, unknown>;
+          const runId = typeof data.run === "string" && data.run.length > 0 ? data.run : undefined;
+          const by = typeof data.by === "string" && data.by.length > 0 ? data.by : undefined;
+          if (runId === undefined) break;
+          const link = this.runToTimer.get(runId);
+          if (link !== undefined) {
+            this.removeActiveRun(link.timer, runId);
+            if (by !== undefined && !this.runToTimer.has(by)) {
+              this.runToTimer.set(by, link);
+            }
+          }
+          break;
+        }
+        case WF_RUN_FINISHED: {
+          if (row.data === null || typeof row.data !== "object" || Array.isArray(row.data)) break;
+          const data = row.data as Record<string, unknown>;
+          const runId = typeof data.run === "string" && data.run.length > 0 ? data.run : undefined;
+          if (runId === undefined || this.finishedRuns.has(runId)) break;
+          this.finishedRuns.add(runId);
+          const link = this.runToTimer.get(runId);
+          if (link === undefined) break;
+          this.removeActiveRun(link.timer, runId);
+          const dyn = this.dynamics.get(link.timer);
+          if (dyn === undefined || dyn.incarnation !== link.incarnation) break;
+          const outcome = data.outcome;
+          if (outcome === null || typeof outcome !== "object" || Array.isArray(outcome)) break;
+          const status = (outcome as { status?: unknown }).status;
+          if (status === "done" || status === "completed" || status === "ok") {
+            dyn.consecutiveFailures = 0;
+            dyn.lastError = undefined;
+          } else if (status === "failed" || status === "errored" || status === "error") {
+            dyn.consecutiveFailures += 1;
+            dyn.lastError = extractOutcomeError(outcome as Record<string, unknown>, runId);
+          }
           break;
         }
       }
       this.cursor = row.seq;
     }
+  }
+}
+
+/**
+ * Write a `timer.skipped` record for a due skipped due to overlap or pause policy.
+ */
+async function emitSkipped(
+  ctx: ServiceContext,
+  entry: Scheduled,
+  due: Timestamp,
+  at: Timestamp,
+  reason: TimerSkipReason,
+  activeRun: string | undefined,
+  journal: JournalReader | undefined,
+  stopped: () => boolean,
+): Promise<boolean> {
+  const id = skippedId(entry.id, due);
+  if (journal?.get(id) !== undefined) return true;
+  const data: TimerSkippedData = {
+    timer: entry.id,
+    due,
+    at,
+    reason,
+    ...(activeRun === undefined ? {} : { activeRun }),
+  };
+  try {
+    await ctx.emit(TimerSkipped, data, { id });
+    return true;
+  } catch (error) {
+    if (error instanceof IntegrityError) return true;
+    if (stopped()) return false;
+    console.error(
+      `niwa: the timer "${entry.id}" could not write its skip record, it is tried again: ${
+        error instanceof Error ? error.message : String(error)
+      }`,
+    );
+    return false;
   }
 }
 

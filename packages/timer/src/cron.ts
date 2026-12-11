@@ -521,3 +521,125 @@ export function nextCronDue(
 
   return undefined;
 }
+
+/** Schedule shape accepted by `previewSchedule` (matches `TimerSchedule` in `records.ts`). */
+export type PreviewScheduleInput =
+  | { readonly kind: "every"; readonly ms: number }
+  | { readonly kind: "at"; readonly at: number }
+  | { readonly kind: "daily"; readonly time: string; readonly timeZone?: string }
+  | { readonly kind: "cron"; readonly expr: string; readonly timeZone?: string };
+
+/** Options for computing upcoming fire timestamps with `previewSchedule`. */
+export interface PreviewScheduleOptions {
+  /** Starting epoch ms (defaults to `Date.now()`). */
+  readonly from?: number;
+  /** Maximum number of upcoming fire timestamps to compute (defaults to 5). */
+  readonly count?: number;
+  /** Optional expiration epoch ms deadline; no occurrence strictly after `expiresAt` is returned. */
+  readonly expiresAt?: number;
+  /** Optional firing cap; at most `maxFires` total occurrences are returned. */
+  readonly maxFires?: number;
+}
+
+/** Result of `previewSchedule`: upcoming timestamps in ascending order and whether the schedule ends after them. */
+export interface PreviewScheduleResult {
+  readonly times: number[];
+  readonly exhausted: boolean;
+}
+
+/**
+ * Compute upcoming fire timestamps for any `TimerSchedule` using the exact same DST-safe
+ * scheduling logic as live timers.
+ */
+export function previewSchedule(
+  schedule: PreviewScheduleInput,
+  opts: PreviewScheduleOptions = {},
+): PreviewScheduleResult {
+  const from = opts.from ?? Date.now();
+  if (!Number.isFinite(from)) {
+    throw new TypeError(`from must be a finite number, got ${String(from)}`);
+  }
+  const count = opts.count ?? 5;
+  if (!Number.isInteger(count) || count <= 0) {
+    throw new RangeError(`count must be a positive integer, got ${String(count)}`);
+  }
+  const expiresAt = opts.expiresAt;
+  if (expiresAt !== undefined && !Number.isFinite(expiresAt)) {
+    throw new TypeError(`expiresAt must be a finite number, got ${String(expiresAt)}`);
+  }
+  const maxFires = opts.maxFires;
+  if (maxFires !== undefined && (!Number.isInteger(maxFires) || maxFires <= 0)) {
+    throw new RangeError(`maxFires must be a positive integer, got ${String(maxFires)}`);
+  }
+
+  let parsedCron: ParsedCron | undefined;
+  switch (schedule.kind) {
+    case "every":
+      if (!Number.isInteger(schedule.ms) || schedule.ms <= 0) {
+        throw new TypeError(
+          `a timer period must be a positive whole number of milliseconds, got ${String(schedule.ms)}`,
+        );
+      }
+      break;
+    case "at":
+      if (!Number.isInteger(schedule.at) || schedule.at < 0) {
+        throw new TypeError(`timestamp must be a non-negative integer of milliseconds, got ${String(schedule.at)}`);
+      }
+      break;
+    case "daily":
+      parseTimeOfDay(schedule.time);
+      if (schedule.timeZone !== undefined) validateTimeZone(schedule.timeZone);
+      break;
+    case "cron":
+      parsedCron = parseCron(schedule.expr);
+      if (schedule.timeZone !== undefined) validateTimeZone(schedule.timeZone);
+      break;
+  }
+
+  if (schedule.kind === "at") {
+    const due = schedule.at;
+    if (due < from || (expiresAt !== undefined && due > expiresAt)) {
+      return { times: [], exhausted: true };
+    }
+    return { times: [due], exhausted: true };
+  }
+
+  const limit = maxFires === undefined ? count : Math.min(count, maxFires);
+  const nextAfter = (cursor: number): number | undefined => {
+    switch (schedule.kind) {
+      case "every":
+        return cursor + schedule.ms;
+      case "daily":
+        return nextTimeOfDayInZone(schedule.time, cursor, schedule.timeZone);
+      case "cron":
+        return nextCronDue(parsedCron!, cursor, schedule.timeZone);
+    }
+  };
+
+  const times: number[] = [];
+  let cursor = from;
+  let exhausted = false;
+
+  while (times.length < limit) {
+    const next = nextAfter(cursor);
+    if (next === undefined || (expiresAt !== undefined && next > expiresAt)) {
+      exhausted = true;
+      break;
+    }
+    times.push(next);
+    cursor = next;
+  }
+
+  if (!exhausted) {
+    if (maxFires !== undefined && times.length >= maxFires) {
+      exhausted = true;
+    } else {
+      const peek = nextAfter(cursor);
+      if (peek === undefined || (expiresAt !== undefined && peek > expiresAt)) {
+        exhausted = true;
+      }
+    }
+  }
+
+  return { times, exhausted };
+}
