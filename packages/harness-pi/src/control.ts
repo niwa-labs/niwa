@@ -401,7 +401,7 @@ const DEFAULT_COMPACT_TIMEOUT_MS = 180_000;
 const DEFAULT_STOP_GRACE_MS = 2_000;
 const DEFAULT_SETTLE_MS = 250;
 /** The most bytes one line of the wire may hold. */
-const MAX_LINE_BYTES = 16 * 1024 * 1024;
+const MAX_LINE_BYTES = 64 * 1024 * 1024;
 /** How much of stderr is kept to explain a death. */
 const STDERR_TAIL_CHARS = 2_000;
 

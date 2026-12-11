@@ -5135,14 +5135,6 @@ ${message}`,
           const releaseAsk = pool.acquireTurn(ref);
           try {
             const nativeStructured = supports(instance, "control", "structuredOutput");
-            if (!nativeStructured && askPrompt.attachments !== undefined && askPrompt.attachments.length > 0) {
-              throw new Unsupported(
-                id.harness,
-                "control",
-                "ask",
-                "attachments on session.ask require native structured output; use session.turn-send with schema instead",
-              );
-            }
             await ensureAttached(ref, ctx.caller, ctx, { context: input.context, requireSubmitAnswer: !nativeStructured });
             if (nativeStructured) {
               await ctx.emit(SessionAskStarted, { session: ref, operation: ctx.operationId, schema: input.schema });
@@ -5196,7 +5188,8 @@ ${message}`,
               schema,
               jsonSchema: input.schema,
               pending: pendingAsks,
-              deliver: async (message) => (await send({ session: ref, message }, ctx)).receipt,
+              deliver: async (message, attachments) =>
+                (await send({ session: ref, message, ...(attachments === undefined ? {} : { attachments }) }, ctx)).receipt,
             });
             return { value };
           } finally {

@@ -26,7 +26,7 @@ import type { Question } from "@niwa-labs/core";
 import { WorktreeOption } from "@niwa-labs/git/records";
 import { blocksOf, promptFromText } from "@niwa-labs/harness";
 import type { OptionBlocks } from "@niwa-labs/harness";
-import type { CallOptions, Duration, ScriptRetryEffect, ScriptSession, SessionPrompt } from "@niwa-labs/script";
+import type { CallOptions, Duration, ScriptPromptAttachment, ScriptRetryEffect, ScriptSession, SessionPrompt } from "@niwa-labs/script";
 import { sessionTurnSend, sessionTurnWait, sessionTurnWaitMany } from "@niwa-labs/sessions/records";
 
 import { choiceQuestion, confirmQuestion, textQuestion } from "./ask.ts";
@@ -316,6 +316,16 @@ globals.agent = function (name: string) {
   return { tell: (text: string, opts?: CallOptions) => callOf("agent.tell", { agent: name, text }, opts) };
 };
 
+function mergePromptAttachments(
+  fromPrompt: readonly ScriptPromptAttachment[] | undefined,
+  fromOpts: readonly ScriptPromptAttachment[] | undefined,
+): readonly ScriptPromptAttachment[] | undefined {
+  if ((fromPrompt === undefined || fromPrompt.length === 0) && (fromOpts === undefined || fromOpts.length === 0)) {
+    return undefined;
+  }
+  return [...(fromPrompt ?? []), ...(fromOpts ?? [])];
+}
+
 async function openSession(options: AgentOptions): Promise<ScriptSession> {
   if (!options || typeof options !== "object" || options.schema !== undefined) {
     throw new TypeError("session(options) takes launch options; pass the answer schema to its ask method");
@@ -331,24 +341,34 @@ async function openSession(options: AgentOptions): Promise<ScriptSession> {
     previous = next;
     return next;
   };
-  const askTurn = (prompt: SessionPrompt, opts: { schema?: z.ZodType; key?: string; label?: string } = {}) =>
+  const askTurn = (
+    prompt: SessionPrompt,
+    opts: { schema?: z.ZodType; key?: string; label?: string; attachments?: readonly ScriptPromptAttachment[] } = {},
+  ) =>
     // A harness has one conversation. Order concurrent calls into it.
     order(async () => {
       const schema = opts.schema ?? z.object({ answer: z.string() });
-      const content = typeof prompt === "string" ? promptFromText(prompt) : prompt;
+      const base = typeof prompt === "string" ? promptFromText(prompt) : prompt;
+      const attachments = mergePromptAttachments(base.attachments, opts.attachments);
+      const content = attachments === undefined ? base : { ...base, attachments };
       const output = (await callOf("session.ask", { session: id, prompt: content, schema: answerSchema(schema) }, opts)) as { value: unknown };
       return schema.parseAsync(output.value);
     });
-  const sendTurn = (prompt: SessionPrompt, opts: CallOptions & { schema?: z.ZodType; effects?: readonly ScriptRetryEffect[] } = {}) =>
+  const sendTurn = (
+    prompt: SessionPrompt,
+    opts: CallOptions & { schema?: z.ZodType; effects?: readonly ScriptRetryEffect[]; attachments?: readonly ScriptPromptAttachment[] } = {},
+  ) =>
     order(async () => {
       const schema = opts.schema;
       const message = typeof prompt === "string" ? prompt : prompt.sections.map((part) => part.text).join("\n\n");
+      const attachments = mergePromptAttachments(typeof prompt === "string" ? undefined : prompt.attachments, opts.attachments);
       const { handle } = sessionTurnSend.output.parse(
         await callOf(
           sessionTurnSend.name,
           {
             session: id,
             message,
+            ...(attachments === undefined ? {} : { attachments }),
             ...(opts.effects === undefined ? {} : { effects: opts.effects }),
             ...(schema === undefined ? {} : { schema: answerSchema(schema) }),
           },
@@ -439,11 +459,17 @@ globals.session = (options: AgentOptions) => {
     if (ended) throw new Error("this workflow session has ended");
     return (opened ??= openSession(options));
   };
-  const askOrTurn = async (prompt: SessionPrompt, opts?: { key?: string; label?: string; schema?: z.ZodType }) => {
+  const askOrTurn = async (
+    prompt: SessionPrompt,
+    opts?: { key?: string; label?: string; schema?: z.ZodType; attachments?: readonly ScriptPromptAttachment[] },
+  ) => {
     const session = await open();
     return opts?.schema === undefined ? session.ask(prompt, opts) : session.ask(prompt, { ...opts, schema: opts.schema });
   };
-  const sendOrStartTurn = async (prompt: SessionPrompt, opts?: CallOptions & { schema?: z.ZodType; effects?: readonly ScriptRetryEffect[] }) => {
+  const sendOrStartTurn = async (
+    prompt: SessionPrompt,
+    opts?: CallOptions & { schema?: z.ZodType; effects?: readonly ScriptRetryEffect[]; attachments?: readonly ScriptPromptAttachment[] },
+  ) => {
     const session = await open();
     return opts === undefined ? session.send(prompt) : session.send(prompt, opts);
   };

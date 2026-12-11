@@ -61,7 +61,7 @@ process.stdin.on("data", (chunk) => {
     buffer = buffer.slice(nl + 1);
     if (frame.type === "get_state") {
       send({ type: "response", id: frame.id, command: "get_state", success: true, data: { sessionId: process.env.FAKE_SESSION ?? "s1" } });
-      if (process.env.FAKE_FLOOD) for (let i = 0; i < 17; i += 1) process.stdout.write("x".repeat(1024 * 1024));
+      if (process.env.FAKE_FLOOD) for (let i = 0; i < 65; i += 1) process.stdout.write("x".repeat(1024 * 1024));
     } else if (frame.type === "prompt") {
       appendFileSync(dir + "/prompts.log", JSON.stringify(frame) + "\\n");
       const answer = (disposition) => send({ type: "response", id: frame.id, command: "prompt", success: true, data: { disposition } });
@@ -79,7 +79,10 @@ process.stdin.on("data", (chunk) => {
       } else {
         answer("started");
         send({ type: "agent_start" });
-        send({ type: "agent_end", messages: [], willRetry: false });
+        const messages = process.env.FAKE_BIG_FRAME
+          ? [{ role: "user", content: [{ type: "image", data: "A".repeat(20 * 1024 * 1024), mimeType: "image/png" }] }]
+          : [];
+        send({ type: "agent_end", messages, willRetry: false });
       }
     } else if (frame.type === "abort") {
       if (held !== undefined) finish(true);
@@ -110,7 +113,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await Promise.all(controls.splice(0).map((control) => control.dispose()));
-  for (const name of ["FAKE_DIR", "FAKE_PROMPT", "FAKE_SESSION", "FAKE_FLOOD", "FAKE_COMPACT_EVENTS"]) delete process.env[name];
+  for (const name of ["FAKE_DIR", "FAKE_PROMPT", "FAKE_SESSION", "FAKE_FLOOD", "FAKE_BIG_FRAME", "FAKE_COMPACT_EVENTS"]) delete process.env[name];
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -417,6 +420,26 @@ test("every process is told it is niwa's, and which installation it belongs to, 
   const [started, resumed] = await spawns();
   expect(started).toMatchObject({ session: "1", instance: HARNESS });
   expect(resumed).toMatchObject({ session: "1", instance: HARNESS });
+});
+
+test("an agent_end wire line larger than 16 MiB settles without severing the session", async () => {
+  process.env.FAKE_BIG_FRAME = "1";
+  const pi = side();
+  const { session } = await pi.start({ prompt: promptFromText("") });
+  const ended = new Promise<void>((resolve, reject) => {
+    void (async () => {
+      for await (const event of pi.life(session)) {
+        if (event.kind === "turn-ended") {
+          resolve();
+          return;
+        }
+      }
+      reject(new Error("life stream ended before turn-ended"));
+    })();
+  });
+  await pi.send(session, "inspect screenshots");
+  await ended;
+  expect(await pi.state(session)).toBe("idle");
 });
 
 test("a line of the wire that never ends loses the session and ends its process", async () => {

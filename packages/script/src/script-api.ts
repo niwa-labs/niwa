@@ -24,7 +24,21 @@ export interface AskWorktree {
   changed: boolean;
 }
 
-export type SessionPrompt = string | { sections: { id: string; tier: "constant" | "stable" | "volatile"; text: string }[] };
+export interface ScriptPromptAttachment {
+  readonly kind: "image" | "file";
+  readonly source:
+    | { readonly base64: string; readonly mime: string }
+    | { readonly artifact: { readonly digest: string; readonly size: number; readonly type: string } }
+    | { readonly path: string };
+  readonly name?: string;
+}
+
+export type SessionPrompt =
+  | string
+  | {
+      sections: { id: string; tier: "constant" | "stable" | "volatile"; text: string }[];
+      attachments?: readonly ScriptPromptAttachment[];
+    };
 /** A receipt for one message. A harness command may be handled without starting a turn. */
 export interface ScriptTurn<T> {
   readonly session: string;
@@ -68,18 +82,18 @@ export interface ScriptSession {
   readonly ref: string;
   readonly address: { kind: "session"; harness: string; id: string };
   readonly worktree?: Omit<AskWorktree, "changed">;
-  ask<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: { schema: S; key?: string; label?: string }): Promise<import("zod").z.output<S>>;
-  ask(prompt: SessionPrompt, options?: { key?: string; label?: string }): Promise<{ answer: string }>;
+  ask<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: { schema: S; key?: string; label?: string; attachments?: readonly ScriptPromptAttachment[] }): Promise<import("zod").z.output<S>>;
+  ask(prompt: SessionPrompt, options?: { key?: string; label?: string; attachments?: readonly ScriptPromptAttachment[] }): Promise<{ answer: string }>;
   /** Send one prompt and wait for its answer (step-by-step alias of `ask`). */
-  turn<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: { schema: S; key?: string; label?: string }): Promise<import("zod").z.output<S>>;
-  turn(prompt: SessionPrompt, options?: { key?: string; label?: string }): Promise<{ answer: string }>;
-  send<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; schema: S }): Promise<ScriptTurn<import("zod").z.output<S>>>;
-  send(prompt: SessionPrompt, options?: CallOptions & { effects?: readonly ScriptRetryEffect[]; schema?: undefined }): Promise<ScriptTurn<string>>;
-  send<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; schema?: S }): Promise<ScriptTurn<string | import("zod").z.output<S>>>;
+  turn<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: { schema: S; key?: string; label?: string; attachments?: readonly ScriptPromptAttachment[] }): Promise<import("zod").z.output<S>>;
+  turn(prompt: SessionPrompt, options?: { key?: string; label?: string; attachments?: readonly ScriptPromptAttachment[] }): Promise<{ answer: string }>;
+  send<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; attachments?: readonly ScriptPromptAttachment[]; schema: S }): Promise<ScriptTurn<import("zod").z.output<S>>>;
+  send(prompt: SessionPrompt, options?: CallOptions & { effects?: readonly ScriptRetryEffect[]; attachments?: readonly ScriptPromptAttachment[]; schema?: undefined }): Promise<ScriptTurn<string>>;
+  send<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; attachments?: readonly ScriptPromptAttachment[]; schema?: S }): Promise<ScriptTurn<string | import("zod").z.output<S>>>;
   /** Start a tracked turn without blocking; wait later via `turn.wait()` or `wait.any({ kind: "turn", turn })`. */
-  startTurn<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; schema: S }): Promise<ScriptTurn<import("zod").z.output<S>>>;
-  startTurn(prompt: SessionPrompt, options?: CallOptions & { effects?: readonly ScriptRetryEffect[]; schema?: undefined }): Promise<ScriptTurn<string>>;
-  startTurn<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; schema?: S }): Promise<ScriptTurn<string | import("zod").z.output<S>>>;
+  startTurn<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; attachments?: readonly ScriptPromptAttachment[]; schema: S }): Promise<ScriptTurn<import("zod").z.output<S>>>;
+  startTurn(prompt: SessionPrompt, options?: CallOptions & { effects?: readonly ScriptRetryEffect[]; attachments?: readonly ScriptPromptAttachment[]; schema?: undefined }): Promise<ScriptTurn<string>>;
+  startTurn<S extends import("zod").z.ZodType>(prompt: SessionPrompt, options: CallOptions & { effects?: readonly ScriptRetryEffect[]; attachments?: readonly ScriptPromptAttachment[]; schema?: S }): Promise<ScriptTurn<string | import("zod").z.output<S>>>;
   /** Interrupt the active turn of this session. */
   interrupt(options?: CallOptions): Promise<{ interrupted: boolean }>;
   /** Compact the session's conversation context while idle (e.g., while prompt cache is warm). */

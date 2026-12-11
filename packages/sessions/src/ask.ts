@@ -19,7 +19,7 @@ import { z } from "zod";
 import { JsonSchemaValue, ValidationError, action, toJsonSchema } from "@niwa-labs/core";
 import type { Action, ActionContext, Caller } from "@niwa-labs/core";
 import { PromptSchema } from "@niwa-labs/harness";
-import type { DeliveryReceipt } from "@niwa-labs/harness";
+import type { DeliveryReceipt, PromptAttachment } from "@niwa-labs/harness";
 
 import type { SessionRef } from "./identity.ts";
 import { SessionRefusal } from "./refusal.ts";
@@ -443,13 +443,14 @@ export async function askNonNative(
     /** In-memory pending structured-answer registry. */
     readonly pending: PendingTurnAsks;
     /** Deliver the formatted prompt directly into the session's turn/send pipeline. */
-    readonly deliver: (message: string) => Promise<DeliveryReceipt>;
+    readonly deliver: (message: string, attachments?: readonly PromptAttachment[]) => Promise<DeliveryReceipt>;
   },
 ): Promise<unknown> {
   const parsedPrompt = PromptSchema.safeParse(args.prompt);
-  if (parsedPrompt.success && parsedPrompt.data.attachments !== undefined && parsedPrompt.data.attachments.length > 0) {
-    throw new Error("non-native session.ask cannot deliver prompt attachments");
-  }
+  const attachments =
+    parsedPrompt.success && parsedPrompt.data.attachments !== undefined && parsedPrompt.data.attachments.length > 0
+      ? parsedPrompt.data.attachments
+      : undefined;
   ctx.signal?.throwIfAborted();
   const jsonSchema = args.jsonSchema ?? JsonSchemaValue.parse(toJsonSchema(args.schema, "input"));
   const slot = args.pending.register({
@@ -466,7 +467,7 @@ export async function askNonNative(
       prompt: args.prompt,
       schema: jsonSchema,
     });
-    const receipt = await args.deliver(message);
+    const receipt = await args.deliver(message, attachments);
     slot.markDelivered(receipt);
   } catch (error) {
     slot.fail(error instanceof Error ? error : new Error(String(error)));

@@ -31,7 +31,20 @@ declare namespace z {
   type input<T> = import("zod").z.input<T>;
   type output<T> = import("zod").z.output<T>;
 }
-type NiwaPrompt = string | { sections: { id: string; tier: "constant" | "stable" | "volatile"; text: string }[] };
+type NiwaPromptAttachment = {
+  readonly kind: "image" | "file";
+  readonly source:
+    | { readonly base64: string; readonly mime: string }
+    | { readonly artifact: { readonly digest: string; readonly size: number; readonly type: string } }
+    | { readonly path: string };
+  readonly name?: string;
+};
+type NiwaPrompt =
+  | string
+  | {
+      sections: { id: string; tier: "constant" | "stable" | "volatile"; text: string }[];
+      attachments?: readonly NiwaPromptAttachment[];
+    };
 interface NiwaTurn<T> {
   readonly session: string;
   readonly operation: string;
@@ -45,16 +58,16 @@ interface NiwaSession {
   readonly ref: string;
   readonly address: { kind: "session"; harness: string; id: string };
   readonly worktree?: Omit<NiwaSessionWorktree, "changed">;
-  ask<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: { schema: S; key?: string; label?: string }): Promise<import("zod").z.output<S>>;
-  ask(prompt: NiwaPrompt, options?: { key?: string; label?: string }): Promise<{ answer: string }>;
-  turn<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: { schema: S; key?: string; label?: string }): Promise<import("zod").z.output<S>>;
-  turn(prompt: NiwaPrompt, options?: { key?: string; label?: string }): Promise<{ answer: string }>;
-  send<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; schema: S }): Promise<NiwaTurn<import("zod").z.output<S>>>;
-  send(prompt: NiwaPrompt, options?: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; schema?: undefined }): Promise<NiwaTurn<string>>;
-  send<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; schema?: S }): Promise<NiwaTurn<string | import("zod").z.output<S>>>;
-  startTurn<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; schema: S }): Promise<NiwaTurn<import("zod").z.output<S>>>;
-  startTurn(prompt: NiwaPrompt, options?: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; schema?: undefined }): Promise<NiwaTurn<string>>;
-  startTurn<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; schema?: S }): Promise<NiwaTurn<string | import("zod").z.output<S>>>;
+  ask<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: { schema: S; key?: string; label?: string; attachments?: readonly NiwaPromptAttachment[] }): Promise<import("zod").z.output<S>>;
+  ask(prompt: NiwaPrompt, options?: { key?: string; label?: string; attachments?: readonly NiwaPromptAttachment[] }): Promise<{ answer: string }>;
+  turn<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: { schema: S; key?: string; label?: string; attachments?: readonly NiwaPromptAttachment[] }): Promise<import("zod").z.output<S>>;
+  turn(prompt: NiwaPrompt, options?: { key?: string; label?: string; attachments?: readonly NiwaPromptAttachment[] }): Promise<{ answer: string }>;
+  send<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; attachments?: readonly NiwaPromptAttachment[]; schema: S }): Promise<NiwaTurn<import("zod").z.output<S>>>;
+  send(prompt: NiwaPrompt, options?: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; attachments?: readonly NiwaPromptAttachment[]; schema?: undefined }): Promise<NiwaTurn<string>>;
+  send<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; attachments?: readonly NiwaPromptAttachment[]; schema?: S }): Promise<NiwaTurn<string | import("zod").z.output<S>>>;
+  startTurn<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; attachments?: readonly NiwaPromptAttachment[]; schema: S }): Promise<NiwaTurn<import("zod").z.output<S>>>;
+  startTurn(prompt: NiwaPrompt, options?: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; attachments?: readonly NiwaPromptAttachment[]; schema?: undefined }): Promise<NiwaTurn<string>>;
+  startTurn<S extends import("zod").z.ZodType>(prompt: NiwaPrompt, options: NiwaCallOptions & { effects?: readonly NiwaRetryEffect[]; attachments?: readonly NiwaPromptAttachment[]; schema?: S }): Promise<NiwaTurn<string | import("zod").z.output<S>>>;
   interrupt(options?: NiwaCallOptions): Promise<{ interrupted: boolean }>;
   compact(options?: NiwaCallOptions & { customInstructions?: string }): Promise<{ compacted: boolean; summary?: string; tokensBefore?: number; tokensAfter?: number }>;
   end(options?: NiwaCallOptions): Promise<void>;

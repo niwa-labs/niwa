@@ -29,6 +29,7 @@ import type {
 import { connect, connectAsOwner, createNiwa, eventually, openBoxes, requests, tempHome } from "@niwa-labs/testing";
 
 import {
+  SUBMIT_ANSWER_ACTION,
   SessionCompacted,
   harnessModels,
   insertPlugin,
@@ -384,7 +385,7 @@ describe("Core review security and correctness regressions", () => {
     }
   });
 
-  test("P1-3: session.ask validates attachments, preserves them across native retries, and refuses non-native attachments", async () => {
+  test("P1-3: session.ask validates attachments, preserves them across native retries, and delivers them on non-native initial turns", async () => {
     const home = await tempHome();
     const nativeControl = new ReviewControl(sessionId(RICH, "ask-native"));
     nativeControl.askResults = [{ ok: "wrong-type" }, { ok: true }];
@@ -438,14 +439,40 @@ describe("Core review security and correctness regressions", () => {
       expect(nativeControl.asks[0]?.options.prompt.attachments).toEqual(expected);
       expect(nativeControl.asks[1]?.options.prompt.attachments).toEqual(expected);
 
-      // Non-native ask refuses attachments cleanly (never silently drops them).
+      // Non-native ask still refuses unsupported attachment kinds before sending.
       await expect(
         host.call(sessionAsk, {
           session: nonNativeSession.session,
-          prompt: { sections: [{ id: "q", tier: "volatile", text: "describe" }], attachments: [imageAtt] },
+          prompt: { sections: [{ id: "q", tier: "volatile", text: "check" }], attachments: [fileAtt] },
           schema: SCHEMA,
         }),
-      ).rejects.toThrow(/attachments on session\.ask require native structured output/);
+      ).rejects.toThrow(/does not support control\.ask: attachments \[file\]/);
+      expect(nonNativeControl.sends).toHaveLength(0);
+
+      // Non-native ask resolves artifact attachments and delivers them on the initial turn.
+      const pendingNonNative = host.call(sessionAsk, {
+        session: nonNativeSession.session,
+        prompt: { sections: [{ id: "q", tier: "volatile", text: "describe" }], attachments: [imageAtt] },
+        schema: SCHEMA,
+      });
+      void pendingNonNative.catch(() => {});
+
+      await eventually(() => nonNativeControl.sends.length === 1);
+      expect(nonNativeControl.sends[0]?.options?.attachments).toEqual(expected);
+      const questionMatch = /Question id: (\S+)/.exec(nonNativeControl.sends[0]!.message);
+      const questionId = questionMatch?.[1];
+      expect(questionId).toBeDefined();
+
+      // Schema validation retry happens via submit-answer without re-sending attachments.
+      await expect(
+        host.call(actionName(SUBMIT_ANSWER_ACTION), { question: questionId!, value: { ok: "nope" } }),
+      ).rejects.toThrow(/not valid/);
+      expect(nonNativeControl.sends).toHaveLength(1);
+
+      expect(
+        await host.call(actionName(SUBMIT_ANSWER_ACTION), { question: questionId!, value: { ok: true } }),
+      ).toEqual({ accepted: true });
+      expect(await pendingNonNative).toEqual({ value: { ok: true } });
     } finally {
       await host.close();
       await home.cleanup();

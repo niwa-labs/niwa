@@ -17,7 +17,9 @@ import type {
   DeliveryReceipt,
   Harness,
   LifeEvent,
+  PromptAttachment,
   ResumeOptions,
+  SendOptions,
   SessionControl,
   SessionId,
   SessionState,
@@ -37,7 +39,7 @@ class PlainControl implements SessionControl {
   readonly starts: StartOptions[] = [];
   readonly resumes: Array<{ session: string; options: ResumeOptions | undefined }> = [];
   readonly closes: string[] = [];
-  readonly sent: Array<{ session: string; message: string }> = [];
+  readonly sent: Array<{ session: string; message: string; options: SendOptions | undefined }> = [];
   readonly interrupted: string[] = [];
   nextReceipt?: DeliveryReceipt;
   private counter = 0;
@@ -70,8 +72,8 @@ class PlainControl implements SessionControl {
     this.states.set(native, state);
   }
 
-  async send(id: SessionId, message: string): Promise<DeliveryReceipt> {
-    this.sent.push({ session: id.native, message });
+  async send(id: SessionId, message: string, options?: SendOptions): Promise<DeliveryReceipt> {
+    this.sent.push({ session: id.native, message, options });
     if (this.nextReceipt !== undefined) {
       const receipt = this.nextReceipt;
       this.nextReceipt = undefined;
@@ -164,12 +166,24 @@ function extractQuestionId(message: string): string {
   return match[1];
 }
 
-async function served() {
+async function served(options?: { attachments?: { image: boolean; file: boolean } }) {
   const home = await tempHome();
   const control = new PlainControl();
   const niwa = createNiwa({ home: home.path });
+  const harnessInstance: Harness =
+    options?.attachments === undefined
+      ? installation
+      : {
+          ...installation,
+          sides: {
+            control: {
+              ...installation.sides.control!,
+              attachments: options.attachments,
+            },
+          },
+        };
   const sessionsPlugin = sessions({
-    harnesses: [{ instance: installation, control }],
+    harnesses: [{ instance: harnessInstance, control }],
     niwaMcp: { command: "niwa", args: ["mcp"] },
   });
   niwa.use(requests({ bind: sessionsPlugin.bind(() => owner) }));
@@ -784,4 +798,105 @@ test("cold resume by a limited run preserves submit-answer on a non-native sessi
     await sessionClient.call(actionName(SUBMIT_ANSWER_ACTION), { question: id, value: { answer: "resumed-run" } }),
   ).toEqual({ accepted: true });
   expect(await asked).toEqual({ value: { answer: "resumed-run" } });
+});
+
+test("non-native session.ask delivers resolved artifact image attachments on turn 1 and omits them on schema retries", async () => {
+  const { niwa, home, control } = await served({ attachments: { image: true, file: false } });
+  const runToken = niwa.issueToken(principalOf("run", "run-vision"), {
+    grant: grant(["call:session.start", "call:session.ask", "call:session.send"]),
+  });
+  const runClient = await connect({ home, token: runToken });
+  cleanups.push(() => runClient.close());
+
+  const started = await runClient.call<{ harness: string; prompt: string; visible: { actions: string[] } }, { session: string; ref: string }>(
+    actionName("session.start"),
+    { harness: HARNESS, prompt: "", visible: { actions: [SUBMIT_ANSWER_ACTION] } },
+  );
+  const env = control.starts[0]?.servers?.[0]?.env;
+  const sessionClient = await connect({ home, token: token(env!.NIWA_ID!) });
+  cleanups.push(() => sessionClient.close());
+
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x10, 0x20]);
+  const stored = niwa.artifacts.put(pngBytes, "image/png");
+  const artifactImage: PromptAttachment = { kind: "image", source: { artifact: stored }, name: "capture.png" };
+
+  // Non-owner run callers still cannot use host filesystem paths.
+  await expect(
+    runClient.call(actionName("session.ask"), {
+      session: started.session,
+      prompt: {
+        sections: [{ id: "q", tier: "volatile", text: "read host path" }],
+        attachments: [{ kind: "image", source: { path: "/etc/hosts" } }],
+      },
+      schema: SCHEMA,
+    }),
+  ).rejects.toThrow(/non-owner callers must pass attachments via base64 or artifact/);
+
+  // Unsupported file attachments are refused before sending.
+  await expect(
+    runClient.call(actionName("session.ask"), {
+      session: started.session,
+      prompt: {
+        sections: [{ id: "q", tier: "volatile", text: "read file" }],
+        attachments: [{ kind: "file", source: { base64: "aGk=", mime: "text/plain" } }],
+      },
+      schema: SCHEMA,
+    }),
+  ).rejects.toThrow(/does not support control\.ask: attachments \[file\]/);
+  expect(control.sent).toHaveLength(0);
+
+  // Supported artifact image resolves to base64 and is delivered on turn 1.
+  const asked = runClient.call<unknown, { value: unknown }>(actionName("session.ask"), {
+    session: started.session,
+    prompt: { sections: [{ id: "q", tier: "volatile", text: "describe capture" }], attachments: [artifactImage] },
+    schema: SCHEMA,
+  });
+  void asked.catch(() => {});
+
+  await eventually(() => control.sent.length === 1);
+  expect(control.sent[0]?.options?.attachments).toEqual([
+    { kind: "image", source: { base64: pngBytes.toString("base64"), mime: "image/png" }, name: "capture.png" },
+  ]);
+  const q1 = extractQuestionId(control.sent[0]!.message);
+
+  // Invalid submit-answer retries within the same turn without re-sending the image.
+  await expect(sessionClient.call(actionName(SUBMIT_ANSWER_ACTION), { question: q1, value: { answer: 123 } })).rejects.toThrow(/not valid/);
+  expect(control.sent).toHaveLength(1);
+
+  expect(await sessionClient.call(actionName(SUBMIT_ANSWER_ACTION), { question: q1, value: { answer: "saw capture" } })).toEqual({
+    accepted: true,
+  });
+  expect(await asked).toEqual({ value: { answer: "saw capture" } });
+
+  // Follow-up plain ask sends no attachments.
+  const followUp = runClient.call<unknown, { value: unknown }>(actionName("session.ask"), {
+    session: started.session,
+    prompt: "plain follow-up",
+    schema: SCHEMA,
+  });
+  void followUp.catch(() => {});
+
+  await eventually(() => control.sent.length === 2);
+  expect(control.sent[1]?.options).toBeUndefined();
+  const q2 = extractQuestionId(control.sent[1]!.message);
+  expect(await sessionClient.call(actionName(SUBMIT_ANSWER_ACTION), { question: q2, value: { answer: "plain" } })).toEqual({
+    accepted: true,
+  });
+  expect(await followUp).toEqual({ value: { answer: "plain" } });
+});
+
+test("non-native session.ask refuses attachments when harness does not declare attachment capability", async () => {
+  const { niwa, control, startSession } = await served();
+  const s = await startSession();
+  await expect(
+    call(niwa, "session.ask", {
+      session: s.session,
+      prompt: {
+        sections: [{ id: "q", tier: "volatile", text: "describe" }],
+        attachments: [{ kind: "image", source: { base64: "AA==", mime: "image/png" } }],
+      },
+      schema: SCHEMA,
+    }),
+  ).rejects.toThrow(/does not support control\.ask: attachments \[image\]/);
+  expect(control.sent).toHaveLength(0);
 });
