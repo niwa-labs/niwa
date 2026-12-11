@@ -47,6 +47,7 @@ export interface SrtSettings {
     readonly allowWrite: readonly SrtPath[];
     readonly denyWrite: readonly SrtPath[];
   };
+  readonly enableWeakerNestedSandbox?: boolean;
 }
 
 export interface SrtManifest extends SandboxManifest {
@@ -101,6 +102,8 @@ export interface SrtOptions {
   readonly command?: readonly string[];
   /** The platform srt runs on. Default: this one. */
   readonly platform?: NodeJS.Platform;
+  /** Bind-mount the existing `/proc` instead of mounting a fresh one inside unprivileged containers. Default: `false`. */
+  readonly enableWeakerNestedSandbox?: boolean;
 }
 
 const literally = (paths: readonly string[]): SrtPath[] => paths.map((path) => ({ path, literal: true }));
@@ -139,6 +142,7 @@ function srtPolicy(spec: BoxSpec): BoxPolicy {
 export function srt(options: SrtOptions = {}): Sandbox<SrtManifest> {
   const command = options.command ?? packagedCommand();
   const platform = options.platform ?? process.platform;
+  const enableWeakerNestedSandbox = options.enableWeakerNestedSandbox === true;
   let probed: Promise<boolean> | undefined;
 
   // Relative paths are read from the box's working directory, where srt is run, not from the host's.
@@ -172,6 +176,7 @@ export function srt(options: SrtOptions = {}): Sandbox<SrtManifest> {
       settings: {
         network: { allowedDomains: spec.net, deniedDomains: [], allowUnixSockets: spec.sockets },
         filesystem: { denyRead: literally(spec.closed), allowWrite: literally(spec.write), denyWrite: literally(spec.closed) },
+        ...(enableWeakerNestedSandbox ? { enableWeakerNestedSandbox: true } : {}),
       },
     };
   };

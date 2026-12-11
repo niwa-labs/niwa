@@ -76,6 +76,20 @@ test("srt settings are the spec's write, net, closed places and sockets", () => 
   expect(user.settings.filesystem.denyRead).toEqual([{ path: "~/.ssh", literal: true }]);
   expect(user.settings.filesystem.denyWrite).toEqual([{ path: "~/.ssh", literal: true }]);
   expect(user.settings.network.allowedDomains).toEqual([]);
+  expect("enableWeakerNestedSandbox" in manifest.settings).toBe(false);
+});
+
+test("srt omits enableWeakerNestedSandbox by default and writes it when requested", () => {
+  const bare = boxSpec({ cwd: "/work/repo" });
+  expect("enableWeakerNestedSandbox" in srt().manifest(bare).settings).toBe(false);
+  expect("enableWeakerNestedSandbox" in srt({ enableWeakerNestedSandbox: false }).manifest(bare).settings).toBe(false);
+
+  const weaker = srt({ enableWeakerNestedSandbox: true, command: ["/opt/srt"] });
+  expect(weaker.manifest(bare).settings.enableWeakerNestedSandbox).toBe(true);
+
+  const plan = weaker.reproduce(bare, ["true"], "/tmp/repro");
+  expect(plan.files).toHaveLength(1);
+  expect(JSON.parse(plan.files[0]!.content)).toMatchObject({ enableWeakerNestedSandbox: true });
 });
 
 test("srt gets a PATH to find its shell, visible in the manifest; a listed PATH wins", () => {
