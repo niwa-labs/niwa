@@ -9,7 +9,7 @@ description: >-
   tool in Niwa, or whenever working with app.* actions, window.niwa, /a/..., or Cockpit /apps.
 license: MIT
 metadata:
-  version: "0.6.0"
+  version: "0.7.0"
   category: developer-tools
 ---
 

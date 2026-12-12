@@ -8,7 +8,7 @@ description: >-
   reviewing, testing, or landing PRs/MRs and CI pipelines through Niwa.
 license: MIT
 metadata:
-  version: "0.6.0"
+  version: "0.7.0"
   category: developer-tools
 ---
 

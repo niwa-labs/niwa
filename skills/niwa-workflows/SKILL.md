@@ -9,7 +9,7 @@ description: >-
   steps, or setting up journal event triggers and dynamic timers (timer.*, tmr-...).
 license: MIT
 metadata:
-  version: "0.6.0"
+  version: "0.7.0"
   category: developer-tools
 ---
 

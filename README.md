@@ -6,7 +6,7 @@ durable journal. The command line, the web Cockpit, a stdio MCP server and an
 optional Telegram bot all talk to that same host. Plugins add actions, record
 types, workflows and Cockpit pages.
 
-Version 0.6.0 is the current release. The [changelog](CHANGELOG.md) lists every
+Version 0.7.0 is the current release. The [changelog](CHANGELOG.md) lists every
 version from the first.
 
 ## What it does

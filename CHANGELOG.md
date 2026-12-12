@@ -1,5 +1,54 @@
 # Changelog
 
+## 0.7.0 — 2026-12-12
+
+- Serve Niwa Apps from `niwa web` under `/a/...` with active-version redirects,
+  on-the-fly `.ts`/`.tsx` bundling against shared React and `@niwa-labs/ui-kit`
+  modules, an auto-injected `window.niwa` client bridge and `/a/_/niwa.css`
+  theme tokens, persistent per-app file storage under `/api/apps/<id>/files`,
+  live `/api/sessions/<id>/stream` SSE, metadata-only `kv.changed` journal
+  records on KV action writes, reserved `/a` Cockpit routing, and the bundled
+  `niwa-apps` agent skill with TypeScript bridge declarations.
+- Add dynamic one-shot, recurring, and 5-field cron timers with IANA time
+  zones, runtime CRUD and pause/resume controls, firing caps, expiration
+  deadlines, owner-scoped quotas, and automatic `timer.fired` workflow trigger
+  registration; extend timers with DST-safe `timer.preview`, idempotent manual
+  `timer.trigger`, overlap skipping (`timer.skipped`), consecutive-failure
+  auto-pause (`error_paused`), and an interactive Cockpit `/timers` UI with
+  status filters, inline schedule forms, and live next-run previews.
+- Add `runScheduledTurn` and `resolveScheduledSession` helpers in
+  `@niwa-labs/flow` supporting fresh, KV-backed dedicated, and target session
+  modes with optional Zod output schemas, persistent session launches with
+  privilege-checked cross-run control in `@niwa-labs/sessions`, and the
+  built-in `scheduled-prompt` workflow triggered by `timer.fired` with optional
+  message delivery.
+- Add `box: "user-only"` origin-aware workflow sandboxing so verified plugin
+  built-ins can run unboxed while user-authored scripts always run boxed with a
+  minimal environment and fail closed without a sandbox; enforce a static AST
+  guard blocking disallowed imports and host globals before inspection or
+  execution, and add a timer filter to `workflow.runs` and Cockpit `/runs`.
+- Add `session.overview` for single-call launch discovery (harnesses,
+  capabilities, coalesced bounded model lists with per-harness timeouts,
+  sandbox profiles, and active session counts), optional `waitMs` inline turn
+  waiting on `session.start`, `session.resume`, and `session.send`, and
+  explicit `session.compact` support with `pi` RPC compaction and workflow
+  handle helpers.
+- Forward prompt attachments in non-native `session.ask` and across workflow
+  session methods (`ask`, `turn`, `send`, `startTurn`), and raise `pi`'s RPC
+  wire line limit to 64 MiB for multi-image payloads.
+- Isolate ambient Codex `config.toml` MCP servers, plugins, and ChatGPT apps
+  outside `owner` context while keeping Niwa-supplied MCP servers enabled;
+  reject Antigravity CLI (`agy`) private `brain` artifact paths and forward
+  explicit outer-box extra directories via `--add-dir`; fix `nono` Linux
+  availability probing and add opt-in `enableWeakerNestedSandbox` support to
+  the `srt` sandbox adapter for unprivileged containers.
+- Replace top-level CLI help with a compact command and domain overview with
+  `-h`/`--help` scoped help, hide internal and generated actions consistently
+  across host, MCP, and CLI discovery, indent nested text output, emit exact
+  sizes and explicit `readHint` retrieval pointers on every truncated action
+  payload, and prevent Cockpit `SessionSandboxBadge` crashes on large sandbox
+  manifest records.
+
 ## 0.6.0 — 2026-12-10
 
 - Add a progressive MCP tool catalog with BM25 search (`tool_search`),

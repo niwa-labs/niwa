@@ -289,7 +289,7 @@ export class AgyAcpSession {
   async initialize(): Promise<void> {
     const result = await this.#request("initialize", {
       protocolVersion: AGY_ACP_VERSION,
-      clientInfo: { name: "niwa", version: "0.6.0" },
+      clientInfo: { name: "niwa", version: "0.7.0" },
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
     }, this.options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS);
     if (result["protocolVersion"] !== AGY_ACP_VERSION) {
