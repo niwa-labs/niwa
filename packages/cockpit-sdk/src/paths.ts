@@ -32,7 +32,7 @@ export function pathProblem(pattern: string): string | undefined {
 
 /**
  * The first segments of the addresses that are not a module's to give: the cockpit's own page, the endpoints of the web server
- * that serves it (`/api`, `/feed`, `/trace/<id>` and the rest) and the files it serves (`/assets`, `/modules`). A page of a
+ * that serves it (`/api`, `/feed`, `/trace/<id>` and the rest) and the files it serves (`/assets`, `/modules`, `/a`). A page of a
  * module at one of them would work when the cockpit navigates to it and fail when the address is opened directly, where the
  * server answers with the endpoint or the file. The home page, `/`, is the cockpit's too.
  */
@@ -41,6 +41,7 @@ export const RESERVED_SEGMENTS: readonly string[] = [
   "api",
   "assets",
   "modules",
+  "a",
   "login",
   "events",
   "feed",

@@ -40,9 +40,11 @@ describe("the first segments reserved for the cockpit and its server", () => {
   test("are exactly the pages of the cockpit and the endpoints the web surface answers", () => {
     // The web surface's tests pin the endpoints; its journal is the cockpit's own page.
     expect([...RESERVED_SEGMENTS].sort()).toEqual(
-      ["journal", "api", "assets", "modules", "login", "events", "feed", "resolve", "answer", "trace", "trace-data"].sort(),
+      ["journal", "api", "assets", "modules", "a", "login", "events", "feed", "resolve", "answer", "trace", "trace-data"].sort(),
     );
-    for (const pattern of ["/", "/journal", "/Feed", "/api/$x", "/trace-data/$id"]) expect(isReserved(pattern), pattern).toBe(true);
-    for (const pattern of ["/runs", "/feeds", "/apidocs/$x", "/x/feed"]) expect(isReserved(pattern), pattern).toBe(false);
+    for (const pattern of ["/", "/journal", "/Feed", "/api/$x", "/trace-data/$id", "/a", "/a/$id", "/A/demo"])
+      expect(isReserved(pattern), pattern).toBe(true);
+    for (const pattern of ["/runs", "/feeds", "/apidocs/$x", "/x/feed", "/apps", "/apps/$appId"])
+      expect(isReserved(pattern), pattern).toBe(false);
   });
 });
