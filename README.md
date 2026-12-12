@@ -11,15 +11,18 @@ version from the first.
 
 ## What it does
 
-- Starts, resumes, messages and interrupts sessions in Antigravity CLI
-  (`agy` via [`@niwa-labs/harness-agy`](packages/harness-agy)), Claude Code, the Claude
-  Agent SDK, Codex, MiniMax Code, Ncode, OpenCode v2, pi and ZCode. Each kind
-  declares what it supports, and one kind can have several installations.
+- Starts, resumes, messages and interrupts sessions in Antigravity CLI, Claude
+  Code, the Claude Agent SDK, Codex, DeepSeek, Grok Build, MiniMax Code, Ncode,
+  OpenCode v2, pi and ZCode. Each kind declares what it supports, and one kind
+  can have several installations.
 - Reads the transcript of any session, in full, as a digest or as a short
   brief, and searches across all of them.
 - Runs workflows written as TypeScript scripts. A run survives restarts, pauses
   on request, can be extended or cancelled, and resumes from the part of the
   script that did not change.
+- Serves interactive web apps directly from the web surface and inside Cockpit,
+  with an injected client bridge, TypeScript/React bundling, persistent state
+  and files, and sandboxed app workflows shared with agents.
 - Confines every session and command in a sandbox built from the profile of its
   installation, with explicit filesystem and network rules.
 - Asks you typed questions, routes messages between agents, and tracks tasks
@@ -109,6 +112,34 @@ kind, or give an empty list to clear them. Other installations keep their own
 profiles. The [OpenCode guide](packages/harness-opencode/README.md) walks
 through a complete provider setup.
 
+## Niwa Apps
+
+Niwa serves interactive web apps directly from `niwa web` under `/a/...` and
+inside Cockpit under `/apps`. An app is a versioned static bundle of plain HTML
+or TypeScript/React, so it never needs its own server or port: authentication,
+action dispatch, live updates, storage and sandboxed backend logic all run
+through the host.
+
+- **Client bridge and bundling.** Every HTML page receives an auto-injected
+  `window.niwa` bridge to call permitted plugin actions and subscribe to live
+  journal records and session streams. TypeScript and React modules bundle on
+  the fly against Cockpit's shared React and
+  [`@niwa-labs/ui-kit`](packages/ui-kit) modules, with shared light and dark
+  theme tokens.
+- **Persistent state and files.** Each app keeps persistent key-value state
+  under its own `kv` namespace, emitting live `kv.changed` records when the app
+  or an agent updates it, alongside persistent binary file storage. State and
+  files stay intact across republishes and rollbacks.
+- **Shared app workflows.** Top-level `workflows/*.ts` scripts in an app bundle
+  are checked before activation and registered automatically as `flow.<wf-id>`
+  workflows. The app runs them through the bridge, and connected agents share
+  the same workflow tools.
+- **Plugin and skill.** Load `@niwa-labs/apps` from
+  [Niwa Plugins](https://github.com/niwa-labs/niwa-plugins) to enable app
+  lifecycle actions and the `/apps` Cockpit surface, and install the shipped
+  [`niwa-apps`](skills/niwa-apps/SKILL.md) skill so agents can build, publish
+  and inspect apps directly.
+
 ## Niwa and Ncode
 
 Niwa coordinates workflows and tool access. Ncode runs coding sessions over
@@ -180,8 +211,8 @@ composition and workflow scripts. [Telegram](packages/telegram/README.md) and
 ## Companion repositories
 
 - [Niwa Plugins](https://github.com/niwa-labs/niwa-plugins) provides optional
-  modules such as GitLab integration, activity monitoring, evidence, plans and
-  agent memory. A host can load them individually.
+  modules such as Niwa Apps, GitLab integration, activity monitoring, evidence,
+  plans and agent memory. A host can load them individually.
 - [Rin](https://github.com/niwa-labs/niwa-rin) is an optional agent and Cockpit
   page. She composes the memory, commitments and delegation plugins on top of
   the standard host.
