@@ -42,7 +42,7 @@ const sharedFile = (name = "niwa") => join(home, ".agents", "skills", name, "SKI
 
 test("`niwa skill` prints the base skill and `niwa skill <name>` prints every shipped skill", () => {
   const shipped = listShippedSkills();
-  expect(shipped).toEqual(["niwa", "niwa-forge", "niwa-memory", "niwa-rin", "niwa-workflows"]);
+  expect(shipped).toEqual(["niwa", "niwa-apps", "niwa-forge", "niwa-memory", "niwa-rin", "niwa-workflows"]);
 
   const base = run();
   expect(base.code).toBe(0);
@@ -65,6 +65,7 @@ test("`niwa skill list` marks enabled vs available when host is reachable and ba
   expect(online.code).toBe(0);
   expect(online.output.split("\n")).toEqual([
     "niwa (enabled)",
+    "niwa-apps (available)",
     "niwa-forge (enabled)",
     "niwa-memory (available)",
     "niwa-rin (available)",
@@ -100,6 +101,7 @@ test("install selects plugin-enabled skills when host is up, base + note offline
     claudeFile("niwa-workflows"),
   ]);
   expect(readFileSync(claudeFile("niwa-workflows"), "utf8")).toBe(installedText("niwa-workflows"));
+  expect(existsSync(claudeFile("niwa-apps"))).toBe(false);
   expect(existsSync(claudeFile("niwa-forge"))).toBe(false);
   expect(existsSync(claudeFile("niwa-rin"))).toBe(false);
 
@@ -327,6 +329,7 @@ test("the CLI binary works offline and resolves enabled plugin skills from a run
     expect(listed.exitCode).toBe(0);
     expect(listed.stdout.trim().split("\n")).toEqual([
       "niwa (enabled)",
+      "niwa-apps (available)",
       "niwa-forge (enabled)",
       "niwa-memory (available)",
       "niwa-rin (available)",
@@ -340,6 +343,7 @@ test("the CLI binary works offline and resolves enabled plugin skills from a run
       sharedFile("niwa-forge"),
       sharedFile("niwa-workflows"),
     ]);
+    expect(existsSync(sharedFile("niwa-apps"))).toBe(false);
     expect(existsSync(sharedFile("niwa-memory"))).toBe(false);
     expect(existsSync(sharedFile("niwa-rin"))).toBe(false);
   } finally {
