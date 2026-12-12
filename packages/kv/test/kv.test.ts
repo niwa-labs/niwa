@@ -5,11 +5,13 @@ import { afterEach, expect, test } from "bun:test";
 import { z } from "zod";
 
 import { action, actionName, record } from "@niwa-labs/core";
+import type { StoredRecord } from "@niwa-labs/core";
 import { plugin } from "@niwa-labs/plugin";
-import { createNiwa, tempHome } from "@niwa-labs/testing";
+import { connectAsOwner, createNiwa, tempHome } from "@niwa-labs/testing";
 import type { Host } from "@niwa-labs/testing";
 
-import { kv, KvConflictError, kvDelete, kvGet, kvList, kvService, kvSet } from "../src/index.ts";
+import { KV_TYPES, KvChanged, KvChangedSchema, kv, KvConflictError, kvDelete, kvGet, kvList, kvService, kvSet } from "../src/index.ts";
+import { KvChanged as KvChangedFromRecords } from "../src/records.ts";
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -300,4 +302,232 @@ test("another plugin can use synchronous kvService(api) atomically inside api.db
   expect(await host.call(actionName("counter.bump"), {})).toEqual({ next: 2 });
   expect((await host.call(kvGet, { namespace: "counter", key: "n" })).entry).toMatchObject({ value: 2, version: 2 });
   expect(committed).toEqual([1, 2]);
+});
+
+test("kv.set and kv.delete emit kv.changed atomically without values, while conflicts and missing deletes emit nothing", async () => {
+  expect(KvChanged).toBe(KvChangedFromRecords);
+  expect(KV_TYPES).toEqual([KvChanged]);
+  expect(KvChanged.name).toBe("kv.changed");
+  expect(KvChangedSchema.parse({ namespace: "app:demo", key: "items", version: 1 })).toEqual({
+    namespace: "app:demo",
+    key: "items",
+    version: 1,
+  });
+
+  const home = await tempHome();
+  const host = createNiwa({ home: home.path });
+  const observed: Array<{ record: StoredRecord; rowVersion: number | null }> = [];
+
+  host.use(
+    kv(),
+    plugin("kv-observer", (api) => {
+      api.onCommit((records) => {
+        const store = kvService(api);
+        for (const r of records) {
+          if (r.type !== KvChanged.name) continue;
+          const data = r.data as { namespace: string; key: string };
+          const row = store.get(data.namespace, data.key);
+          observed.push({ record: r, rowVersion: row?.version ?? null });
+        }
+      });
+    }),
+  );
+
+  await host.serve();
+  const owner = await connectAsOwner(home.path);
+  cleanups.push(async () => {
+    await owner.close().catch(() => {});
+    await host.close().catch(() => {});
+    await home.cleanup();
+  });
+
+  // kv.set emits kv.changed without leaking value, preserves caller attribution, and commits atomically with kv_entries.
+  const secretValue = { token: "super-secret-do-not-journal", items: [1, 2, 3] };
+  await owner.call(
+    kvSet,
+    { namespace: "app:board", key: "state", value: secretValue, expectedVersion: 0 },
+    { operation: "op-kv-set-1" },
+  );
+  expect(observed).toHaveLength(1);
+  expect(observed[0]!.rowVersion).toBe(1);
+  expect(observed[0]!.record.data).toEqual({ namespace: "app:board", key: "state", version: 1 });
+  expect(Object.keys(observed[0]!.record.data as Record<string, unknown>).sort()).toEqual(["key", "namespace", "version"]);
+  expect(JSON.stringify(observed[0]!.record)).not.toContain("super-secret-do-not-journal");
+  expect(observed[0]!.record.actor).toMatchObject({
+    kind: "client",
+    principal: { kind: "owner" },
+    issuedBy: "kv",
+  });
+
+  // Operation replay deduplicates without emitting another kv.changed.
+  await owner.call(
+    kvSet,
+    { namespace: "app:board", key: "state", value: secretValue, expectedVersion: 0 },
+    { operation: "op-kv-set-1" },
+  );
+  expect(observed).toHaveLength(1);
+
+  // Direct client emit of kv.changed is refused (providerOnly: "kv").
+  await expect(
+    owner.emit(KvChanged, { namespace: "app:board", key: "spoof", version: 1 }),
+  ).rejects.toThrow(/only the "kv" plugin|closed/i);
+  expect(observed).toHaveLength(1);
+
+  // Update increments version in kv.changed.
+  await host.call(kvSet, { namespace: "app:board", key: "state", value: { updated: true }, expectedVersion: 1 });
+  expect(observed).toHaveLength(2);
+  expect(observed[1]!.rowVersion).toBe(2);
+  expect(observed[1]!.record.data).toEqual({ namespace: "app:board", key: "state", version: 2 });
+
+  // Conflicts and invalid values do NOT emit kv.changed.
+  await expect(
+    host.call(kvSet, { namespace: "app:board", key: "state", value: { nope: true }, expectedVersion: 0 }),
+  ).rejects.toThrow(KvConflictError);
+  await expect(
+    host.call(kvSet, { namespace: "app:board", key: "state", value: { nope: true }, expectedVersion: 1 }),
+  ).rejects.toThrow(KvConflictError);
+  await expect(
+    host.call(kvSet, { namespace: "app:board", key: "bad", value: undefined }),
+  ).rejects.toThrow(/JSON-serializable/);
+  await expect(
+    host.call(kvDelete, { namespace: "app:board", key: "state", expectedVersion: 1 }),
+  ).rejects.toThrow(KvConflictError);
+  expect(observed).toHaveLength(2);
+
+  // Deleting a missing key returns deleted: false and emits no kv.changed.
+  expect(await host.call(kvDelete, { namespace: "app:board", key: "missing" })).toEqual({
+    deleted: false,
+    previousVersion: null,
+  });
+  expect(observed).toHaveLength(2);
+
+  // Deleting an existing key emits kv.changed with deleted: true and its previousVersion.
+  expect(await host.call(kvDelete, { namespace: "app:board", key: "state", expectedVersion: 2 })).toEqual({
+    deleted: true,
+    previousVersion: 2,
+  });
+  expect(observed).toHaveLength(3);
+  expect(observed[2]!.rowVersion).toBeNull();
+  expect(observed[2]!.record.data).toEqual({
+    namespace: "app:board",
+    key: "state",
+    version: 2,
+    deleted: true,
+  });
+  expect(Object.keys(observed[2]!.record.data as Record<string, unknown>).sort()).toEqual([
+    "deleted",
+    "key",
+    "namespace",
+    "version",
+  ]);
+
+  // Deleting the same key again emits nothing.
+  expect(await host.call(kvDelete, { namespace: "app:board", key: "state" })).toEqual({
+    deleted: false,
+    previousVersion: null,
+  });
+  expect(observed).toHaveLength(3);
+
+  // Journal persistence matches exactly the 3 emitted kv.changed records, and namespace filtering works.
+  await host.call(kvSet, { namespace: "app:other", key: "state", value: 42 });
+  const persisted = await owner.records.read({
+    types: [KvChanged.name],
+    filter: { namespace: "app:board" },
+  });
+  expect(persisted.map((r) => r.data)).toEqual([
+    { namespace: "app:board", key: "state", version: 1 },
+    { namespace: "app:board", key: "state", version: 2 },
+    { namespace: "app:board", key: "state", version: 2, deleted: true },
+  ]);
+});
+
+test("kv.set and kv.delete roll back kv_entries if emitting kv.changed fails in the same SQLite transaction", async () => {
+  const { host } = await makeHost();
+  await host.call(kvSet, { namespace: "app:tx", key: "keep", value: "v1" });
+
+  // Simulate a journal insert failure for kv.changed to prove row write/delete shares the exact SQLite transaction.
+  host.db.sqlite.run(`
+    CREATE TRIGGER fail_kv_changed_emit
+    BEFORE INSERT ON records
+    WHEN NEW.type = 'kv.changed'
+    BEGIN
+      SELECT RAISE(ABORT, 'simulated journal failure');
+    END;
+  `);
+
+  await expect(host.call(kvSet, { namespace: "app:tx", key: "new-key", value: "should-rollback" })).rejects.toThrow(
+    /simulated journal failure/,
+  );
+  expect((await host.call(kvGet, { namespace: "app:tx", key: "new-key" })).entry).toBeNull();
+
+  await expect(host.call(kvSet, { namespace: "app:tx", key: "keep", value: "v2", expectedVersion: 1 })).rejects.toThrow(
+    /simulated journal failure/,
+  );
+  expect((await host.call(kvGet, { namespace: "app:tx", key: "keep" })).entry).toMatchObject({
+    value: "v1",
+    version: 1,
+  });
+
+  await expect(host.call(kvDelete, { namespace: "app:tx", key: "keep" })).rejects.toThrow(
+    /simulated journal failure/,
+  );
+  expect((await host.call(kvGet, { namespace: "app:tx", key: "keep" })).entry).toMatchObject({
+    value: "v1",
+    version: 1,
+  });
+});
+
+test("internal KvService.set and KvService.delete do not emit kv.changed", async () => {
+  const home = await tempHome();
+  const host = createNiwa({ home: home.path, database: ":memory:" });
+  const emitted: StoredRecord[] = [];
+
+  host.use(
+    kv(),
+    plugin("internal-writer", (api) => {
+      api.onCommit((records) => {
+        for (const r of records) {
+          if (r.type === KvChanged.name) emitted.push(r);
+        }
+      });
+
+      api.action(
+        action("internal.mutate", {
+          description: "Write and delete via internal KvService both standalone and inside a transaction.",
+          input: z.object({}),
+          output: z.object({ ok: z.literal(true) }),
+          recovery: "repeat",
+          effect: "record",
+          world: "niwa",
+          run: (_input, ctx) => {
+            const store = kvService(api);
+            store.set("internal", "standalone", { a: 1 });
+            store.delete("internal", "standalone");
+            ctx.db.transaction((tx) => {
+              store.set("internal", "transactional", { b: 2 }, { tx });
+              store.set("internal", "transactional", { b: 3 }, { expectedVersion: 1, tx });
+              store.delete("internal", "transactional", { expectedVersion: 2, tx });
+            });
+            store.set("internal", "persisted", { c: 4 });
+            return { ok: true as const };
+          },
+        }),
+      );
+    }),
+  );
+
+  await host.serve();
+  cleanups.push(async () => {
+    await host.close().catch(() => {});
+    await home.cleanup();
+  });
+
+  await host.call(actionName("internal.mutate"), {});
+  expect((await host.call(kvGet, { namespace: "internal", key: "persisted" })).entry).toMatchObject({
+    value: { c: 4 },
+    version: 1,
+  });
+  expect((await host.call(kvGet, { namespace: "internal", key: "standalone" })).entry).toBeNull();
+  expect((await host.call(kvGet, { namespace: "internal", key: "transactional" })).entry).toBeNull();
+  expect(emitted).toEqual([]);
 });

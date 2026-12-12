@@ -1,8 +1,8 @@
-// Public contracts of @niwa-labs/kv: action references, schemas, conflict error,
+// Public contracts of @niwa-labs/kv: record types, action references, schemas, conflict error,
 // and the synchronous in-process transactional KvService offer.
 
 import { z } from "zod";
-import { FieldChunkSchema, SUMMARY_HARD_MAX_BYTES, actionRef } from "@niwa-labs/core";
+import { FieldChunkSchema, SUMMARY_HARD_MAX_BYTES, actionRef, record } from "@niwa-labs/core";
 import type { DrizzleDb } from "@niwa-labs/core";
 import { offerKey } from "@niwa-labs/plugin";
 import type { PluginApi } from "@niwa-labs/plugin";
@@ -43,6 +43,21 @@ export const KvListEntrySchema = z.object({
   value: z.unknown().optional(),
 });
 export type KvListEntry = z.infer<typeof KvListEntrySchema>;
+
+/** Payload of a `kv.changed` record (metadata only — never includes the entry value). */
+export const KvChangedSchema = z.object({
+  namespace: z.string().min(1),
+  key: z.string().min(1),
+  version: z.number().int().min(1),
+  deleted: z.literal(true).optional(),
+});
+export type KvChangedData = z.infer<typeof KvChangedSchema>;
+
+/** Emitted when an entry is written or deleted via `kv.set` or `kv.delete` (never by internal `KvService`). */
+export const KvChanged = record("kv.changed", KvChangedSchema, { providerOnly: "kv" });
+
+/** All record types declared by `@niwa-labs/kv`. */
+export const KV_TYPES = [KvChanged] as const;
 
 /** Raised when an optimistic `expectedVersion` check fails on `kv.set` or `kv.delete`. */
 export class KvConflictError extends Error {

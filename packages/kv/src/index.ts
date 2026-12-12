@@ -23,6 +23,7 @@ import type { DrizzleDb, Plugin, PluginDb, PluginMigration, SyncResult } from "@
 
 import {
   KV_SERVICE,
+  KvChanged,
   KvConflictError,
   kvDelete,
   kvGet,
@@ -249,6 +250,7 @@ export function kv(options: KvOptions = {}): Plugin {
     "kv",
     (api) => {
       api.db.migrate(KV_MIGRATIONS);
+      api.declare(KvChanged);
       const service = createKvService(api.db, clock);
       api.offer(KV_SERVICE, service);
 
@@ -307,8 +309,16 @@ export function kv(options: KvOptions = {}): Plugin {
           recovery: "repeat",
           effect: "record",
           world: "niwa",
-          run: ({ namespace, key, value, expectedVersion, includeValue }) => {
-            const entry = service.set(namespace, key, value, { expectedVersion });
+          run: ({ namespace, key, value, expectedVersion, includeValue }, ctx) => {
+            const entry = ctx.db.transaction((tx) => {
+              const written = service.set(namespace, key, value, { expectedVersion, tx });
+              tx.emit(KvChanged, {
+                namespace: written.namespace,
+                key: written.key,
+                version: written.version,
+              });
+              return written;
+            });
             return {
               key: entry.key,
               version: entry.version,
@@ -325,7 +335,19 @@ export function kv(options: KvOptions = {}): Plugin {
           effect: "record",
           world: "niwa",
           destructive: true,
-          run: ({ namespace, key, expectedVersion }) => service.delete(namespace, key, { expectedVersion }),
+          run: ({ namespace, key, expectedVersion }, ctx) =>
+            ctx.db.transaction((tx) => {
+              const result = service.delete(namespace, key, { expectedVersion, tx });
+              if (result.deleted && result.previousVersion !== null) {
+                tx.emit(KvChanged, {
+                  namespace,
+                  key,
+                  version: result.previousVersion,
+                  deleted: true,
+                });
+              }
+              return result;
+            }),
         }),
       );
 
