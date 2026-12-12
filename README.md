@@ -17,14 +17,15 @@ version from the first.
   can have several installations.
 - Reads the transcript of any session, in full, as a digest or as a short
   brief, and searches across all of them.
-- Runs workflows written as TypeScript scripts. A run survives restarts, pauses
-  on request, can be extended or cancelled, and resumes from the part of the
-  script that did not change.
+- Runs workflows written as TypeScript scripts and schedules one-shot,
+  recurring or cron timers. A run survives restarts, pauses on request, can be
+  revised or cancelled, and resumes from the part of the script that did not
+  change.
 - Serves interactive web apps directly from the web surface and inside Cockpit,
   with an injected client bridge, TypeScript/React bundling, persistent state
   and files, and sandboxed app workflows shared with agents.
-- Confines every session and command in a sandbox built from the profile of its
-  installation, with explicit filesystem and network rules.
+- Confines sessions, commands and user-authored workflows in sandboxes built
+  from explicit filesystem and network profiles.
 - Asks you typed questions, routes messages between agents, and tracks tasks
   from assignment to result.
 - Controls what each run and each agent may do through grants. An irreversible
@@ -70,21 +71,24 @@ its actions.
 
 ### Install agent skills
 
-Install the modular Niwa skills directly from the repository with
-`npx skills add niwa-labs/niwa`, or install only the skills matching the plugins
-enabled on your running host with `niwa skill install --harness all` (pass
-`--skill all` to install every shipped skill offline, or run `niwa skill list`
-to inspect available and enabled skills).
+Niwa ships modular skills under [`skills/`](skills/) covering core operations
+(`niwa`), workflows (`niwa-workflows`), web apps (`niwa-apps`), memory and
+commitments (`niwa-memory`), Git forges (`niwa-forge`) and Rin (`niwa-rin`).
+Install them from the repository with `npx skills add niwa-labs/niwa`, or
+install only the skills matching plugins enabled on your running host with
+`niwa skill install --harness all` (use `--skill all` offline or
+`niwa skill list` to inspect availability).
 
 ### Run a workflow
 
 A workflow script exports one definition with a name, a description, an input
-schema, an output schema and an async body. The runner supplies the globals the
-body needs, including the schema builder, a logger and a sleep function. The
-check command validates a script. The start command runs it and can wait for
-the result. The runs command lists past runs. A run and its timer wake-ups stay
-in the journal, so you can follow them in the Cockpit or read them back with
-the log command.
+schema, an output schema and an async body. The runner supplies the globals and
+host client the body needs, including the schema builder, sessions, durable
+waits and sleep. The check command validates types, grants and script policy
+before execution. The start command runs a script and can wait for its result,
+install subscribes a script to journal events or timer firings, and runs lists
+past runs. Runs and timer wake-ups stay in the journal, so you can follow them
+in Cockpit or read them back with the log command.
 
 ### Install the command outside the checkout
 
@@ -174,13 +178,18 @@ changes.
 
 ## Sandboxes and credentials
 
-Sessions run in a box by default. A box gets the filesystem and network access
-that its installation's profile lists and nothing else. Socket and Git
-metadata access covers only the session being launched. On macOS, Claude Code
-can sign in from the local Keychain inside a box, and Claude startup failures
-come back with a reason. A workflow that holds an explicit launch grant can
-start a session without a box. Niwa checks the isolation of that workflow and
-its parent runs before it does.
+Sessions run in a box by default, using either Niwa's outer sandbox or the
+harness's own OS sandbox. A box gets only the filesystem and network access
+listed in its installation's profile; socket and Git metadata access covers
+only the session being launched. On macOS, sandboxed Claude Code sessions can
+sign in from the local Keychain. A workflow with an explicit launch grant can
+start an unboxed session after Niwa verifies the isolation of that workflow and
+its parent runs.
+
+Workflow scripts can likewise run boxed, including an origin-aware policy that
+lets verified plugin built-ins run unboxed while confining user-authored
+scripts to a minimal sandbox and checking them statically against disallowed
+imports and host globals before execution.
 
 ## What the standard host includes
 
@@ -188,19 +197,19 @@ its parent runs before it does.
   harnesses, read native transcripts, and give long-lived agents addresses and
   inboxes. See [sessions](packages/sessions/README.md),
   [history](packages/history/README.md) and [agents](packages/agent/README.md).
-- **Workflows and timers.** Check and run workflows, wait on records or
-  scheduled wake-ups, wait on several turns at once, and resume a run from its
-  journal. See [workflows](packages/workflow/README.md) and
-  [timers](packages/timer/README.md).
+- **Workflows and timers.** Check, run and revise workflows, manage one-shot,
+  recurring and cron timers with scheduled agent turns, wait on records or
+  multiple turns at once, and resume runs from the journal. See
+  [workflows](packages/workflow/README.md) and [timers](packages/timer/README.md).
 - **Messages, requests and tasks.** Route messages, ask for typed decisions, and
   track assignments and outcomes. See [messages](packages/messages/README.md),
   [requests](packages/requests/README.md) and [tasks](packages/tasks/README.md).
 - **Git, processes and sandboxes.** Track repositories and worktrees, run
   commands, and configure access for boxed work. See [Git](packages/git/README.md),
   [proc](packages/proc/README.md) and [sandbox](packages/sandbox/README.md).
-- **Cockpit.** The web interface shows sessions with live transcripts that load
-  earlier messages as you scroll, workflow runs with a timeline of each step's
-  current attempt and the sessions it started, open requests and tasks. See
+- **Cockpit.** The web interface shows sessions with live transcripts, workflow
+  runs with per-step attempt timelines, interactive timers, open requests and
+  tasks, and serves published Niwa Apps alongside Cockpit. See
   [Cockpit](packages/cockpit/README.md).
 
 The [umbrella package](packages/niwa/README.md) documents the command line
