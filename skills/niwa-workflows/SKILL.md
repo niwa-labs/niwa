@@ -6,7 +6,7 @@ description: >-
   workflow.inspect, workflow.wait, workflow.runs, workflow.stats, workflow.resume, workflow.revise,
   workflow.install). Activate when writing or debugging a multi-step Niwa workflow script, managing
   a run-..., wf-..., or sub-... entity, orchestrating ask(), session(), turns.first/all, or phase()
-  steps, or setting up journal event triggers.
+  steps, or setting up journal event triggers and dynamic timers (timer.*, tmr-...).
 license: MIT
 metadata:
   version: "0.6.0"
@@ -67,7 +67,7 @@ globals or action signatures:
   - Pass `step` for one step attempt, `historical: true` for superseded attempts, `includePrompt` /
     `includeArgs` / `includeResult` for full payloads, or `field` (`"prompt" | "args" | "result"`)
     with `offsetBytes` / `maxBytes` (`1024`–`65536`) to read large fields in UTF-8 chunks.
-- **History & metrics:** `workflow.runs` (`{ state?, workflow?, directory?, since?, limit?, cursor? }`,
+- **History & metrics:** `workflow.runs` (`{ state?, workflow?, timer?, directory?, since?, limit?, cursor? }`,
   default `limit: 20`) lists runs (`"running" | "paused" | "finished"`). `workflow.stats`
   (`{ id?, compare?, since?, subjectKind?, section?, includeCaveats?, limit?, cursor? }`) reports
   outcomes, clean rate, latency percentiles, token/USD spend, and `section` breakdowns
@@ -101,6 +101,22 @@ globals or action signatures:
 - Inspect subscriptions via `workflow.installation.list` and `workflow.installation.get`; remove
   with `workflow.uninstall` (`{ id: "sub-..." }`).
 
+## Scheduled timers and scheduled turns
+
+- **Dynamic timers (`timer.*`):** When the `timers` plugin loads before `workflow`, `timer.fired` is
+  automatically registered as a workflow trigger. Schedule one-shot (`at`), interval (`every`),
+  `daily`, or 5-field `cron` timers with `timer.create` (optional IANA `timeZone`, `missed` /
+  `overlap` policies, `autoPauseAfter`, `maxFires`, `expiresAt`, and `payload`), preview upcoming
+  fire times with `timer.preview`, trigger manually with `timer.trigger`, and filter triggered runs
+  via `workflow.runs({ timer })`.
+- **Built-in `scheduled-prompt`:** When `timers`, `kv`, and `sessions` are installed, Niwa registers
+  a built-in workflow on `timer.fired` for timers carrying
+  `payload: { kind: "niwa.scheduled-prompt", prompt, sessionMode?: "fresh" | "dedicated" | "target", targetSession?, sessionKey?, compactBeforeTurn?, notifyTo?, ... }`,
+  delivering recurring agent prompts without a custom script.
+- **SDK helpers (`@niwa-labs/flow`):** Custom timer-driven scripts can import `runScheduledTurn` and
+  `resolveScheduledSession` from `@niwa-labs/flow` to run fresh, KV-backed dedicated, or target
+  session turns (freeform string by default, or typed Zod output when `schema` is supplied).
+
 ## Script rules that break most often
 
 - **Label durable steps.** Pass an explicit short `{ label }` (or `{ key }`, or first-arg key on
@@ -110,25 +126,34 @@ globals or action signatures:
   `phases: [{ title: "Review" }, { title: "Fix", detail?: "..." }]` in the `workflow(...)` header
   and call `phase("Review")` in the body. Phases belong to the active branch (`parallel` branches
   track phases independently); steps take no `phase` option.
-- **Keep replay deterministic.** Use `await now()` and `await random()` instead of `Date.now()` and
-  `Math.random()`. Perform zero direct filesystem, child-process, or network I/O in the script body
-  — call host actions instead.
+- **Keep replay deterministic and sandbox-safe.** Use `await now()` and `await random()` instead of
+  `Date.now()` and `Math.random()`. Perform zero direct filesystem, child-process, or network I/O in
+  the script body — call host actions instead. Under origin-aware sandboxing (`box: "user-only"`)
+  and strict user-script policy (`userScriptPolicy: "strict"`), non-builtin scripts always run boxed
+  and fail `workflow.check` statically on disallowed imports (only `zod`, `@niwa-labs/flow`,
+  `@niwa-labs/flow-code`, `@niwa-labs/flow-eval`, `@niwa-labs/script`, and
+  `@niwa-labs/<pkg>/records` or `/flow` are permitted), dynamic `import()` / `import.meta` /
+  `.constructor`, or host globals (`Bun`, `process`, `fetch`, `require`, `eval`, `Function`,
+  `globalThis`, etc.).
 - **Keep scratch/exchange dirs out of harness private dirs.** Place workflow scratch or
   file-exchange directories in a project directory or `/tmp`, never inside a harness's private
   artifact/brain directory.
 - **Keep `uses` minimal and literal.** List only string-literal action masks the script calls
   (`uses: ["task.*", "niwa.records.read"]`). Include `niwa.records.read` for `wait()` and
   `read.records()`, `agent.tell` for `agent(...).tell()`, `session.start.<harness>` / `session.ask`
-  / `session.end` / `session.turn-*` for sessions, and `box.*` rules (`box.harness`, `box.plain`,
-  `box.use@...`, `box.write@...`) for non-default boxes. (`ask.confirm`/`choice`/`text`,
-  `requests.*`, `emit`, `sleep`, `now`, and `random` need nothing in `uses`.)
+  / `session.compact` / `session.end` / `session.turn-*` for sessions, and `box.*` rules
+  (`box.harness`, `box.plain`, `box.use@...`, `box.write@...`) for non-default boxes.
+  (`ask.confirm`/`choice`/`text`, `requests.*`, `emit`, `sleep`, `now`, and `random` need nothing in
+  `uses`.)
 - **Pick the right agent primitive:**
   - *Single structured turn:*
     `await ask({ harness, schema, label, cwd?, worktree?, box?, visible?, model?, effort?, mode? }, prompt)`
     runs one turn and closes the session. Always pass a `schema` when branching on the answer.
   - *Multi-turn session:* `const s = session({ harness, box, label })`, run
-    `await s.ask(prompt, { schema, label })` or `const turn = await s.send(prompt)`, and finish
-    with `await s.end()`.
+    `await s.ask(prompt, { schema, attachments?, label })`, `await s.turn(...)`, or
+    `const turn = await s.send(prompt, { attachments?, ... })` / `s.startTurn(...)`, compact an idle
+    session while prompt caches are warm via `await s.compact({ customInstructions?, label? })`, and
+    finish with `await s.end()`.
   - *Parallel turns across sessions:* start turns (`const a = await s1.send(p1)`), then
     `await turns.first([a, b], { timeout })` or `await turns.all([a, b], { timeout })` for one
     group deadline returning `{ done, pending, timedOut }` without disturbing pending turns
