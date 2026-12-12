@@ -78,7 +78,7 @@ function RunSessions({ sessions }: { sessions: readonly InspectedSession[] }) {
                 </span>
               )}
               <time className="ml-auto shrink-0 text-xs text-muted-foreground tabular-nums" dateTime={startedAt}>
-                {formatAgo(startedAt)}
+                {formatAgo(startedAt, undefined, "ru")}
               </time>
             </li>
           );

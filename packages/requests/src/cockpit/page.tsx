@@ -102,7 +102,7 @@ export function RequestsPage({ home = false }: { home?: boolean } = {}) {
         ) : (
           <>
             {questions.length === 0 ? (
-              <p>Запросов без ответа нет.</p>
+              <p className="desk-empty">Запросов без ответа нет.</p>
             ) : (
               <div data-slot="requests" className="divide-y">
                 {questions.map((request) => <RequestCard key={request.id} request={request} onSent={reread} />)}

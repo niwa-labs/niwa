@@ -117,6 +117,33 @@ run("the cockpit app in a browser", () => {
     return page;
   }
 
+  test("navigation switches pages by keyboard, remembers preferences and fits a phone", async () => {
+    const page = await open("/runs");
+    try {
+      await page.getByRole("button", { name: "Свернуть навигацию" }).click();
+      await page.getByRole("button", { name: "Включить светлую тему" }).click();
+      await page.reload();
+      await page.getByRole("button", { name: "Развернуть навигацию" }).waitFor();
+      expect(await page.locator("html").getAttribute("data-theme")).toBe("light");
+      await page.keyboard.press("Control+k");
+      const search = page.getByRole("combobox", { name: "Найти раздел" });
+      await search.fill("таймеры");
+      await search.press("Enter");
+      await page.waitForURL("**/timers");
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.getByRole("button", { name: "Открыть навигацию" }).click();
+      const drawer = page.getByRole("dialog", { name: "Навигация" });
+      expect(await drawer.locator('[aria-current="page"]').textContent()).toBe("Таймеры");
+      await drawer.getByRole("link", { name: "Сессии", exact: true }).click();
+      await page.waitForURL("**/sessions");
+      expect(await drawer.isVisible()).toBe(false);
+      expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+      expect(await violations(page)).toEqual([]);
+    } finally {
+      await page.context().close();
+    }
+  }, 60_000);
+
   test("the desk shows the four states, filters both projects and opens the workflow catalogue", async () => {
     const page = await open();
     await page.waitForSelector(".desk-strip button[data-kind=decision]");
@@ -161,13 +188,14 @@ run("the cockpit app in a browser", () => {
         if (action !== "workflow.inspect" || input.run !== address.split("/").at(-1)) return route.continue();
         const response = await route.fetch();
         const inspection = await response.json();
-        const phase = inspection.phases.find((phase: { title: string }) => phase.title === "Plan");
+        const seed = inspection.steps.find((step: { phase?: string }) => step.phase === "Plan");
+        inspection.sessions ??= [];
         const at = inspection.origin.requestedAt;
         for (const [index, boxed] of [true, false, undefined].entries()) {
           const id = "s-abcd0" + index;
           inspection.sessions.push({ id, ref: "fixture agent-" + index, startedAt: at, boxed });
-          phase.steps.push({
-            ...phase.steps[0],
+          inspection.steps.push({
+            ...seed,
             id: "fixture-start-" + index,
             key: "fixture-" + index,
             label: "Agent " + index,
@@ -219,7 +247,7 @@ run("the cockpit app in a browser", () => {
         }
       });
       await page.goto(web.url + "/?project=%2Fwork%2Falpha");
-      const navigation = page.getByRole("navigation", { name: "Pages" });
+      const navigation = page.getByRole("navigation", { name: "Разделы" });
       const runs = page.locator('[data-slot="runs-tile"]');
       const session = page.getByRole("complementary", { name: "Сводка" }).getByRole("link", { name: /Рабочая сессия/ });
       await session.click();
@@ -261,7 +289,7 @@ run("the cockpit app in a browser", () => {
     // The directory is written in its block.
     expect(await page.textContent('[data-directory="/work/alpha"] header')).toContain("/work/alpha");
     // The navigation has the pages the modules added.
-    const links = await page.$$eval('nav[aria-label="Pages"] a', (nodes) => nodes.map((node) => node.textContent));
+    const links = await page.$$eval('nav[aria-label="Разделы"] a', (nodes) => nodes.map((node) => node.textContent));
     expect(links).toEqual(expect.arrayContaining(["Пульт", "Сценарии", "Запуски", "Сессии", "Запросы", "Задачи"]));
     expect(await violations(page)).toEqual([]);
     await page.context().close();
@@ -327,8 +355,14 @@ run("the cockpit app in a browser", () => {
     expect((await host.call(workflowInspect, { run })).origin.requestedAt).toBe(before);
     await recompute.click();
     await page.waitForSelector('[data-slot="guard-notice"][data-phase="pending"]');
-    await eventually(async () => (await host.call(workflowInspect, { run })).origin.requestedAt !== before, 15_000, "the run should have been asked for again");
-    expect((await host.call(workflowWait, { run, timeoutMs: 10_000 })).outcome).toMatchObject({ status: "done", result: "done" });
+    const replacement = page.locator('[data-slot="run-superseded"] a');
+    await replacement.waitFor({ timeout: 15_000 });
+    const next = (await replacement.textContent())!;
+    expect(next).not.toBe(run);
+    expect((await host.call(workflowInspect, { run })).status?.supersededBy).toBe(next);
+    const replay = await host.call(workflowWait, { run: next, timeoutMs: 10_000, includeResult: true });
+    expect(replay.resumedFrom).toBe(run);
+    expect(replay.outcome).toMatchObject({ status: "done", result: "done" });
     await page.context().close();
   }, 60_000);
 
@@ -566,8 +600,8 @@ run("the cockpit app in a browser", () => {
         if (action !== "workflow.inspect" || input.run !== run) return route.continue();
         const response = await route.fetch();
         const inspection = await response.json();
-        const current = inspection.phases.find((phase: { title: string }) => phase.title === "Check");
-        const step = current.steps.find((step: { waitEvent?: string }) => step.waitEvent === "timer.slept");
+        const step = inspection.steps.find((s: { phase?: string; waitEvent?: string }) =>
+          s.phase === "Check" && s.waitEvent === "timer.slept");
         if (step) {
           step.action = "fixture.work";
           delete step.waitEvent;
@@ -615,7 +649,7 @@ run("the cockpit app in a browser", () => {
   }, 60_000);
 
   for (const terminal of ["done", "cancelled"] as const) {
-    test(`a ${terminal} run drops cached activity and fetches its final track`, async () => {
+    test(`a ${terminal} run drops cached activity and shows its final track on opening`, async () => {
       const directory = "/work/" + terminal;
       const file = join(workDir, terminal + "-track.js");
       await writeFile(file, `export default workflow({ phases: [{ title: "Track" }], output: z.boolean() }, async () => {
@@ -639,7 +673,8 @@ run("the cockpit app in a browser", () => {
             inspection.status.requests = [];
           }
           const at = inspection.origin.requestedAt;
-          inspection.phases[0].steps = [{
+          inspection.steps = [{
+            phase: "Track",
             id: "fixture-step",
             key: "fixture",
             label: finished ? "Final agent step" : "Active agent step",
@@ -657,7 +692,7 @@ run("the cockpit app in a browser", () => {
         if (terminal === "done") {
           const owner = await connectAsOwner(workDir);
           try {
-            await eventually(async () => (await owner.call(workflowInspect, { run })).status.requests.length === 1);
+            await eventually(async () => (await owner.call(workflowInspect, { run })).status?.requests?.length === 1);
             const request = (await owner.call(workflowInspect, { run })).status.requests[0]!;
             await owner.call(requestAnswer, { id: request, answer: { ids: ["yes"] } });
           } finally {
@@ -670,8 +705,12 @@ run("the cockpit app in a browser", () => {
         expect(await row.locator("[data-activity]").count()).toBe(0);
         expect(await row.getByText("Active agent step").count()).toBe(0);
 
+        // The dashboard uses the terminal summary. Opening the detail fetches the complete track.
+        await row.locator('a[href="/runs/' + run + '"]').first().click();
         releaseInspection();
-        await row.getByText("Final agent step").waitFor();
+        const detail = page.getByRole("complementary", { name: "Запуск" });
+        await detail.getByText("Final agent step").first().waitFor();
+        expect(await detail.getByText("Active agent step").count()).toBe(0);
         expect(await row.locator("[data-activity]").count()).toBe(0);
       } finally {
         releaseInspection();

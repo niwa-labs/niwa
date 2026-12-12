@@ -61,6 +61,7 @@ export default defineConfig({
     sourcemap: false,
     rollupOptions: {
       input: {
+        fonts: fileURLToPath(new URL("./src/fonts.css", import.meta.url)),
         index: fileURLToPath(new URL("./index.html", import.meta.url)),
         ...Object.fromEntries(SHARED_MODULES.map((one) => [entryName(one.name), `${PREFIX}${entryName(one.name)}`])),
       },

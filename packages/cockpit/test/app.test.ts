@@ -167,6 +167,13 @@ test("packing builds the app and ships it, with the entry that serves it and not
 test("the production app carries permission and attribution for its bundled code and assets", async () => {
   const output = await buildCockpit({ outDir: folder() });
   const report = readFileSync(join(output, NOTICE_ASSET), "utf8");
+  const app = await cockpitApp({ root: output });
+  expect(app.fontStylesheet).toMatch(/^\/assets\/fonts-.*\.css$/);
+  const fonts = readFileSync(join(output, app.fontStylesheet!), "utf8");
+  for (const family of ["golos-text", "jetbrains-mono"]) {
+    expect(report).toContain("@fontsource-variable/" + family);
+    expect(fonts).toContain(family + "-cyrillic-wght-normal");
+  }
   expect(report).toContain("## react - ");
   expect(report).toContain("Copyright (c) Meta Platforms, Inc. and affiliates.");
   expect(report).toMatch(/## tailwindcss - .+ \(MIT\)/);

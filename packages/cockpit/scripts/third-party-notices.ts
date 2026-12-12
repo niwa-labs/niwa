@@ -62,6 +62,10 @@ export function thirdPartyNotices(): Plugin {
         const tailwindRoot = dirname(require.resolve("tailwindcss/package.json"));
         const { version: tailwindVersion } = manifestAt(tailwindRoot);
         notices.set(`tailwindcss - ${tailwindVersion} (MIT)`, readFileSync(join(tailwindRoot, "LICENSE"), "utf8"));
+        for (const name of ["@fontsource-variable/golos-text", "@fontsource-variable/jetbrains-mono"]) {
+          const root = dirname(require.resolve(name + "/package.json"));
+          notices.set(name + " - " + manifestAt(root).version + " (OFL-1.1)", readFileSync(join(root, "LICENSE"), "utf8"));
+        }
         notices.set("Apache License, Version 2.0", upstreamNotice("apache-2.0.txt"));
 
         for (const [root, files] of packages) {

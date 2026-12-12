@@ -3,7 +3,7 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { createMemoryHistory } from "@tanstack/react-router";
-import { act } from "react";
+import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
 import { definePlugin, PageLink } from "@niwa-labs/cockpit-sdk";
@@ -280,4 +280,33 @@ test("the journal filters by author, family, time and nested record data", async
   expect(oldHour.getAttribute("aria-pressed")).toBe("true");
   expect(rows()).toHaveLength(1);
   expect(rows()[0]).toContain("daily");
+});
+
+test("grouped pages, legacy modules and live shortcuts share one navigation", async () => {
+  const pages = definePlugin({
+    id: "pages",
+    setup(ctx) {
+      ctx.pages.add({ path: "/legacy", title: "Legacy", nav: {}, component: Fine });
+      ctx.pages.add({ path: "/apps/$id", title: "Detail", component: Fine });
+      ctx.pages.add({ path: "/apps", title: "Apps", component: Fine, nav: {
+        group: "workspace",
+        shortcuts: function Pins({ onChange }) {
+          useEffect(() => onChange([
+            { path: "/apps/notes", label: "Notes" },
+            { path: "/apps/notes", label: "Duplicate" },
+            { path: "/journal", label: "Other section" },
+            { path: "/apps/no-title", label: " " },
+          ]), [onChange]);
+          return null;
+        },
+      } });
+    },
+  });
+  const { container } = await open("/apps/notes", stubs({ pages }, seen()));
+  const nav = container.querySelector("nav")!;
+  expect(container.querySelectorAll("nav")).toHaveLength(1);
+  expect(nav.querySelector('section[aria-label="Расширения"] a')?.textContent).toBe("Legacy");
+  expect(nav.querySelectorAll('[aria-current="page"]')).toHaveLength(1);
+  expect(nav.querySelector('[aria-current="page"]')?.textContent).toBe("Notes");
+  expect([...nav.querySelectorAll("a")].map(link => link.textContent)).toEqual(["Пульт", "Apps", "Notes", "Legacy", "Журнал"]);
 });

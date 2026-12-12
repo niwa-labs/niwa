@@ -1,0 +1,62 @@
+:root {
+  color-scheme: light;
+  --font-sans: "Golos Text Variable", "Golos Text", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, Menlo, monospace;
+  --radius: 0.75rem;
+  --background: #fbfaf7;
+  --foreground: #191d1a;
+  --card: #ffffff;
+  --card-foreground: #191d1a;
+  --popover: #ffffff;
+  --popover-foreground: #191d1a;
+  --sidebar: #f3f3ed;
+  --primary: #416347;
+  --primary-foreground: #ffffff;
+  --secondary: #eeefe8;
+  --secondary-foreground: #394137;
+  --muted: #f2f2eb;
+  --muted-foreground: #60675e;
+  --accent: #dfeadc;
+  --accent-foreground: #284f32;
+  --destructive: #ab3832;
+  --border: #dedfd6;
+  --input: #b8bfb4;
+  --ring: #42774f;
+  --state-running: #296993;
+  --state-waiting: #8a5708;
+  --state-decision: #975027;
+  --state-done: #28714f;
+  --state-failed: #ab3832;
+  --state-idle: #656f66;
+  --workflow-trace: color-mix(in srgb, var(--foreground) 22%, transparent);
+  --workflow-trace-strong: color-mix(in srgb, var(--foreground) 54%, transparent);
+}
+
+:root[data-theme="dark"], .dark {
+  color-scheme: dark;
+  --background: #0e1110;
+  --foreground: #f1f3ed;
+  --card: #161b19;
+  --card-foreground: #f1f3ed;
+  --popover: #1b221f;
+  --popover-foreground: #f1f3ed;
+  --sidebar: #121614;
+  --primary: #68d7b1;
+  --primary-foreground: #09271d;
+  --secondary: #242d29;
+  --secondary-foreground: #dce6df;
+  --muted: #1d2421;
+  --muted-foreground: #a0ada5;
+  --accent: #203b31;
+  --accent-foreground: #96e5c7;
+  --destructive: #ff998d;
+  --border: #2b342f;
+  --input: #45554d;
+  --ring: #68d7b1;
+  --state-running: #82bfed;
+  --state-waiting: #e4be75;
+  --state-decision: #f5a67a;
+  --state-done: #71d5ab;
+  --state-failed: #ff998d;
+  --state-idle: #a0ada5;
+}

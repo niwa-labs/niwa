@@ -165,7 +165,7 @@ export default definePlugin({
     ctx.pages.add({
       path: "/messages",
       title: "Сообщения",
-      nav: { order: 32 },
+      nav: { group: "coordination", order: 32 },
       commandHeading: true,
       component: Messages,
       commands: [{ action: "message.send", label: "Написать сообщение", preset: { body: { type: "update" } } }],

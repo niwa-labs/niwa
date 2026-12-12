@@ -44,7 +44,7 @@ export type RegisteredContribution<P extends object = object> = SlotContribution
 
 export type RegisteredEntity = EntitySpec & { kind: string; plugin: string };
 
-export type NavItem = { path: string; label: string; order: number; plugin: string; icon: NavEntry["icon"] };
+export type NavItem = Pick<NavEntry, "group" | "shortcuts"> & { path: string; label: string; order: number; plugin: string; icon: NavEntry["icon"] };
 
 export interface EntityRegistry {
   kinds(): readonly RegisteredEntity[];
@@ -304,6 +304,8 @@ function build(base: Owned, drafts: readonly PluginDraft[]): Built {
       order: page.nav!.order ?? 0,
       plugin: page.plugin,
       icon: page.nav!.icon,
+      group: page.nav!.group,
+      shortcuts: page.nav!.shortcuts,
     }));
 
   const entityRegistry: EntityRegistry = {

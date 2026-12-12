@@ -52,7 +52,12 @@ export type PageProps<P extends string = string> = {
   inHomePanel?: boolean;
 };
 
+export type NavShortcut = { path: string; label: string };
 export type NavEntry = {
+  /** Optional placement. Unclassified pages stay accessible under extensions. */
+  group?: "workspace" | "execution" | "coordination" | "project" | "system" | undefined;
+  /** A mounted provider may publish live child links under this page. */
+  shortcuts?: ComponentType<{ onChange: (links: readonly NavShortcut[]) => void }> | undefined;
   /** The label in the navigation; the page title by default. */
   label?: string | undefined;
   /** Lower comes first. */

@@ -34,7 +34,7 @@ function RunRow({ entry, showCode }: { entry: RunEntry; showCode: boolean }) {
         <IdChip id={entry.run} short />
         {requests > 0 && <Badge variant="secondary">Ожидают ответа: {requests}</Badge>}
         <time className="tabular-nums" dateTime={entry.requestedAt}>
-          {formatAgo(entry.requestedAt)}
+          {formatAgo(entry.requestedAt, undefined, "ru")}
         </time>
       </div>
     </li>
@@ -97,7 +97,7 @@ export function Runs({ limit = 50, timer, className }: { limit?: number; timer?:
     return (
       <div data-slot="runs" className={cn("flex min-w-0 flex-col gap-3", className)}>
         {filterBanner}
-        <p className="text-sm text-muted-foreground">Loading runs…</p>
+        <p className="text-sm text-muted-foreground">Загружаю запуски…</p>
       </div>
     );
   }
@@ -105,7 +105,7 @@ export function Runs({ limit = 50, timer, className }: { limit?: number; timer?:
     return (
       <div data-slot="runs" className={cn("flex min-w-0 flex-col gap-3", className)}>
         {filterBanner}
-        <p role="alert" className="text-sm text-destructive">The runs could not be read: {runs.error.message}</p>
+        <p role="alert" className="text-sm text-destructive">Не удалось прочитать запуски. {runs.error.message}</p>
       </div>
     );
   }
@@ -118,8 +118,8 @@ export function Runs({ limit = 50, timer, className }: { limit?: number; timer?:
     return (
       <div data-slot="runs" className={cn("flex min-w-0 flex-col gap-3", className)}>
         {filterBanner}
-        <p className="text-sm text-muted-foreground">
-          {timer === undefined ? "No runs yet." : `Запусков по таймеру «${timer}» пока нет.`}
+        <p className="desk-empty">
+          {timer === undefined ? "Запусков пока нет." : `Запусков по таймеру «${timer}» пока нет.`}
         </p>
       </div>
     );

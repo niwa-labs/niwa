@@ -12,7 +12,7 @@ export default definePlugin({
       path: "/requests",
       title: "Запросы",
       commandHeading: true,
-      nav: { order: 30 },
+      nav: { group: "coordination", order: 30 },
       commands: [{ action: "request.ask", label: "Задать вопрос", preset: { to: { kind: "owner" } } }],
       component: () => <RequestsPage />,
     });

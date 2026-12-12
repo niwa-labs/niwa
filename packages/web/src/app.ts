@@ -17,6 +17,8 @@ import type { CatalogAnswer, NiwaApi } from "@niwa-labs/client";
 export interface WebApp {
   /** The folder of the built app: its `index.html` and the files that page names. */
   readonly root: string;
+  /** Optional, versioned stylesheet shared with embedded and standalone apps. */
+  readonly fontStylesheet?: string;
   /**
    * The shared modules, by the name a client module imports them by, each with the address the app serves it at. They go
    * into the import map of the page, and a client module is built with these names left as imports.

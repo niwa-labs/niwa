@@ -150,7 +150,7 @@ async function setupGateway(options: {
       `<!doctype html><html><head><title>Cockpit</title><script type="module" src="/assets/app.js"></script></head><body><div id="root"></div></body></html>`,
     );
     await writeFile(join(siteDir, "assets", "app.js"), `console.log("cockpit");`);
-    cockpitApp = { root: siteDir, imports: APP_IMPORTS };
+    cockpitApp = { root: siteDir, imports: APP_IMPORTS, fontStylesheet: "/assets/fonts-fixture.css" };
   }
 
   const web: WebServer = await serveWebPages({
@@ -205,6 +205,7 @@ test("/a/_/niwa.js compiles cleanly and /a/_/niwa.css serves Cockpit theme token
   expect(css.headers.get("cache-control")).toBe("no-cache");
   expect(css.headers.get("x-frame-options")).toBe("SAMEORIGIN");
   const cssText = await css.text();
+  expect(cssText).toStartWith('@import "/assets/fonts-fixture.css";');
   expect(cssText).toContain("--background:");
   expect(cssText).toContain("--foreground:");
   expect(cssText).toContain("--state-running:");

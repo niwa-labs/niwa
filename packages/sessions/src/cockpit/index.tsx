@@ -10,7 +10,7 @@ export default definePlugin({
     ctx.pages.add({
       path: "/sessions",
       title: "Сессии",
-      nav: { order: 20 },
+      nav: { group: "execution", order: 20 },
       commandHeading: true,
       commands: [{ action: "session.start", label: "Начать сессию" }],
       component: SessionsPage,

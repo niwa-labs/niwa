@@ -22,6 +22,8 @@ export { SHARED_MODULES } from "./shared-modules.ts";
 /** The cockpit app, as the web surface takes it: where it was built, and the modules its client modules share. */
 export type CockpitApp = {
   readonly root: string;
+  /** Optional, versioned stylesheet shared with embedded and standalone apps. */
+  readonly fontStylesheet?: string;
   readonly imports: Readonly<Record<string, string>>;
 };
 
@@ -195,5 +197,6 @@ export async function cockpitApp(
   }
   const imports = importsOf(root);
   if (imports === undefined) throw new Error(`the cockpit app at ${root} was not built: run "bun run build" in the cockpit package`);
-  return { root, imports };
+  const fonts = manifestOf(root)?.["src/fonts.css"]?.file;
+  return { root, imports, ...(fonts ? { fontStylesheet: "/" + fonts } : {}) };
 }

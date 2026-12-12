@@ -100,7 +100,7 @@ function SessionRow({ entry }: { entry: SessionEntry }) {
         })()}
         {entry.lastActivityAt !== undefined && (
           <time className="tabular-nums" dateTime={new Date(entry.lastActivityAt).toISOString()}>
-            {formatAgo(entry.lastActivityAt)}
+            {formatAgo(entry.lastActivityAt, undefined, "ru")}
           </time>
         )}
       </div>
@@ -151,7 +151,7 @@ function SessionResults({ managedOnly }: { managedOnly: boolean }) {
       ) : sessions.isError ? (
         <p role="alert" className="text-sm text-destructive">Не удалось прочитать сессии: {sessions.error.message}</p>
       ) : sessions.data.sessions.length === 0 ? (
-        <p className="text-sm text-muted-foreground">Сессий пока нет.</p>
+        <p className="desk-empty">Сессий пока нет.</p>
       ) : (
         <>
           <ul data-slot="sessions" aria-label={managedOnly ? "Сессии Niwa" : "Вся история с диска"} className="m-0 list-none divide-y rounded-lg border bg-card px-3 text-card-foreground">

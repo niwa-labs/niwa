@@ -28,26 +28,31 @@ export function RunSummary({ project }: HomeTileProps) {
   const runs = useRuns();
   const visible = runs.data?.entries.filter((r) => !project || r.directory === project);
   return (
-    <div className="desk-strip">
-      {groups.map(([key, title]) => {
-        const count = visible?.filter((r) => bucket(r) === key).length;
-        return (
-          <button
-            key={key}
-            data-kind={key}
-            disabled={!count}
-            onClick={() => document.getElementById("group-" + key)?.scrollIntoView({ block: "start" })}
-          >
-            <span>{title}</span>
-            <b>{count ?? "—"}</b>
-            <span className="desk-meter" aria-hidden>
-              {Array.from({ length: Math.min(count ?? 0, 24) }, (_, i) => (
-                <i key={i} />
-              ))}
-            </span>
-          </button>
-        );
-      })}
+    <div>
+      <div className="desk-strip">
+        {groups.map(([key, title]) => {
+          const count = visible?.filter((r) => bucket(r) === key).length;
+          return (
+            <button
+              key={key}
+              data-kind={key}
+              disabled={!count}
+              onClick={() => document.getElementById("group-" + key)?.scrollIntoView({ block: "start" })}
+            >
+              <span>{title}</span>
+              <b>{count ?? "—"}</b>
+              <span className="desk-meter" aria-hidden>
+                <i style={{ width: visible?.length ? ((count ?? 0) / visible.length * 100) + "%" : "0%" }} />
+              </span>
+            </button>
+          );
+        })}
+      </div>
+      {runs.data && runs.data.total > runs.data.entries.length && (
+        <p className="mt-2 text-sm text-muted-foreground">
+          Сводка по последним {runs.data.entries.length} из {runs.data.total} запусков · <PageLink to="/runs">Все запуски →</PageLink>
+        </p>
+      )}
     </div>
   );
 }
@@ -80,7 +85,18 @@ export function DashboardRuns({ project, reportProjects }: HomeTileProps) {
       ) : !visible ? (
         <p>Загружаю запуски…</p>
       ) : (
-        !visible.length && <p>Пока нет запусков</p>
+        !visible.length && (
+          <div className="desk-empty desk-first-run">
+            <svg viewBox="0 0 144 54" fill="none" stroke="currentColor" aria-hidden="true">
+              <path d="M12 27H30C47 27 44 10 60 10H84C100 10 97 27 114 27H132M30 27C47 27 44 44 60 44H84C100 44 97 27 114 27" />
+              {[ [12, 27], [72, 10], [72, 44], [132, 27] ].map(([x, y]) =>
+                <circle key={x + "-" + y} cx={x} cy={y} r="5" fill="var(--card)" />)}
+              <circle cx="12" cy="27" r="2" fill="currentColor" />
+            </svg>
+            <h3>{project ? "В этом проекте пока нет запусков" : "Пока нет запусков"}</h3>
+            <p>Здесь появятся этапы сценариев и запросы, которые требуют решения.</p>
+          </div>
+        )
       )}
       {groups.map(([key, title]) => {
         const entries = visible?.filter((r) => bucket(r) === key);
@@ -102,7 +118,8 @@ export function DashboardRuns({ project, reportProjects }: HomeTileProps) {
                 >
                   <div className="desk-tools">
                     <PageLink to={"/runs/" + r.run}>{r.name}</PageLink>
-                    <IsolationMark boxed={r.boxed} subject="Сценарий" />
+                    {/* The compact RunEntry omits false. Session isolation, unlike this flag, can be unknown. */}
+                    <IsolationMark boxed={r.boxed === true} subject="Сценарий" />
                     <small title={r.directory}>
                       {r.directory?.split("/").filter(Boolean).at(-1)} ·{" "}
                       {new Date(r.requestedAt).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" })}

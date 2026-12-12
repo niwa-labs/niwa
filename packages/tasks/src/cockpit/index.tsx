@@ -11,7 +11,7 @@ export default definePlugin({
       path: "/tasks",
       title: "Задачи",
       commandHeading: true,
-      nav: { order: 40 },
+      nav: { group: "coordination", order: 40 },
       commands: [
         {
           action: "task.create",

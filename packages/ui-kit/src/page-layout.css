@@ -1,14 +1,14 @@
 .desk-page {
   display: flex;
   flex-direction: column;
-  gap: 1.25rem;
+  gap: 1.5rem;
   min-width: 0;
 }
 .desk-page h1 {
-  font-size: clamp(27px, 2.45vw, 36px);
+  font-size: clamp(26px, 2.3vw, 34px);
   line-height: 1.1;
-  font-weight: 720;
-  letter-spacing: -0.034em;
+  font-weight: 630;
+  letter-spacing: -0.035em;
   overflow-wrap: anywhere;
 }
 .desk-heading,
@@ -24,15 +24,14 @@
 }
 .desk-section {
   min-width: 0;
-  border-top: 2px solid var(--border);
-  padding-top: 0.75rem;
-  margin-bottom: 0.65rem;
+  border-top: 1px solid var(--border);
+  padding-top: 1.25rem;
 }
 .desk-section h2 {
-  font-size: 20px;
-  font-weight: 680;
-  letter-spacing: -0.035em;
-  margin: 0 0 0.65rem;
+  font-size: 18px;
+  font-weight: 610;
+  letter-spacing: -0.02em;
+  margin: 0 0 0.85rem;
 }
 .desk-section header h2 {
   margin: 0 auto 0 0;
@@ -122,11 +121,11 @@
 }
 .nw-tag {
   display: inline-flex;
-  padding: 1px 7px;
-  border-radius: 4px;
+  padding: 2px 8px;
+  border-radius: 6px;
   background: var(--muted);
   color: var(--muted-foreground);
-  font: 500 11px/1.6 system-ui;
+  font: 520 12px/1.5 var(--font-sans);
 }
 .nw-tag[data-tone="green"],
 .nw-number {
@@ -156,7 +155,7 @@
   flex-wrap: wrap;
 }
 .nw-field-heading strong {
-  font: 600 14px/1.4 system-ui;
+  font: 600 14px/1.4 var(--font-sans);
 }
 .nw-field-heading small,
 .nw-field-rule {
@@ -181,3 +180,50 @@
   border-left: 1px solid var(--border);
   margin-top: 5px;
 }
+
+.desk-heading > *, .desk-tools > * { min-width: 0; max-width: 100%; }
+.desk-heading small { display: block; margin-top: 6px; color: var(--muted-foreground); }
+.desk-section > header { margin-bottom: 14px; }
+.desk-empty {
+  padding: clamp(20px, 3vw, 36px);
+  text-align: center;
+  font-size: 14px;
+  color: var(--muted-foreground);
+  background: var(--card);
+  border: 1px dashed var(--input);
+  border-radius: var(--radius);
+  overflow-wrap: anywhere;
+}
+.desk-empty > h2 { color: var(--foreground); font-size: 17px; font-weight: 600; }
+.desk-empty > p { max-width: 56ch; margin-inline: auto; }
+
+/* Panels can sit in a standalone page, a plugin column or a narrow detail view. */
+.desk-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  gap: 12px;
+  padding: clamp(16px, 1.6vw, 22px);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--card);
+  overflow-wrap: anywhere;
+}
+.desk-pane > :is(h2,h3), .desk-page > section > h3:first-child {
+  font-size: 17px;
+  font-weight: 590;
+  line-height: 1.35;
+  letter-spacing: -.015em;
+  color: var(--foreground);
+}
+.desk-split {
+  display: grid;
+  align-items: start;
+  gap: 20px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr));
+}
+.desk-stack { display: flex; flex-direction: column; min-width: 0; gap: 16px; }
+.desk-page .desk-stack > details { margin: 0; }
+.desk-pane > summary { font-weight: 550; font-size: 15px; }
+.desk-pane[open] > summary { margin-bottom: 12px; }
+.desk-pane > ul { border: 0; padding-inline: 0; }

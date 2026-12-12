@@ -428,7 +428,7 @@ function Timers() {
             </Tabs>
 
             {filtered.length === 0 ? (
-              <p className="py-2 text-sm text-muted-foreground">
+              <p className="desk-empty">
                 {timerRows.length === 0 ? "Таймеров пока нет." : "Нет таймеров в выбранной категории."}
               </p>
             ) : (
@@ -452,7 +452,7 @@ function Timers() {
 
       <PageSection title="Последние срабатывания и пробуждения">
         {events.length === 0 ? (
-          <p>Срабатываний и пробуждений пока нет.</p>
+          <p className="desk-empty">Срабатываний и пробуждений пока нет.</p>
         ) : (
           <ul className="divide-y">
             {events.toReversed().map((record) => {
@@ -529,7 +529,7 @@ export default definePlugin({
   id: "timers",
   setup(ctx) {
     if (!ctx.viewer.can(timerList)) return;
-    ctx.pages.add({ path: "/timers", title: "Таймеры", nav: { order: 37 }, commandHeading: true, component: Timers });
+    ctx.pages.add({ path: "/timers", title: "Таймеры", nav: { group: "execution", order: 37 }, commandHeading: true, component: Timers });
     ctx.slots.register("home.tile", { key: "timers", order: 30, component: TimerTile });
   },
 });

@@ -583,7 +583,9 @@ export async function userAppResponse(context: AppGatewayContext, request: Reque
     });
   }
   if (pathname === "/a/_/niwa.css") {
-    return new Response(NIWA_THEME_CSS, {
+    const fonts = context.app?.fontStylesheet;
+    const css = fonts ? `@import ${JSON.stringify(fonts)};\n${NIWA_THEME_CSS}` : NIWA_THEME_CSS;
+    return new Response(css, {
       headers: {
         "content-type": "text/css; charset=utf-8",
         "cache-control": "no-cache",

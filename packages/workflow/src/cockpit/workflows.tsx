@@ -83,7 +83,7 @@ export function WorkflowCatalogue({ search }: PageProps<"/workflows">) {
           ) : !list.data ? (
             <p>Загружаю сценарии…</p>
           ) : !list.data.items.length ? (
-            <p>Сценариев ещё нет. Зарегистрируйте файл сценария.</p>
+            <p className="desk-empty">Сценариев ещё нет. Зарегистрируйте файл сценария.</p>
           ) : (
             <div className="desk-catalogue">
               {matches?.map((w) => (

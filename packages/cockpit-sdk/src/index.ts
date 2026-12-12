@@ -18,6 +18,7 @@ export {
   type HomeTileProps,
   type EntitySpec,
   type NavEntry,
+  type NavShortcut,
   type PageProps,
   type PageSpec,
   type PluginContext,

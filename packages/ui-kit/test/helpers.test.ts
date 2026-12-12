@@ -56,6 +56,13 @@ describe("how long ago", () => {
   const now = Date.parse("2026-11-21T12:00:00Z");
   const at = (offsetMs: number): number => now - offsetMs;
 
+  test("the cockpit uses compact Russian timestamps", () => {
+    expect(formatAgo(at(10_000), now, "ru")).toBe("только что");
+    expect(formatAgo(at(5 * 60_000), now, "ru")).toBe("5 мин назад");
+    expect(formatAgo(at(3 * 3_600_000), now, "ru")).toBe("3 ч назад");
+    expect(formatAgo(at(2 * 86_400_000), now, "ru")).toBe("2 дн. назад");
+  });
+
   test("a moment is told in the largest unit that fits", () => {
     expect(formatAgo(at(10_000), now)).toBe("just now");
     expect(formatAgo(at(5 * 60_000), now)).toBe("5m ago");

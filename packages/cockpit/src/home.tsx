@@ -4,7 +4,6 @@ import {
   SlotPart,
   useSlot,
   useNavigate,
-  useStreamStatus,
   type HomeTileProps,
   type RegisteredContribution,
 } from "@niwa-labs/cockpit-sdk";
@@ -58,7 +57,6 @@ export function Home({ project = "", panel }: {
     };
   }, [panelAddress]);
   const [sources, setSources] = useState<Record<string, readonly string[]>>({});
-  const { seq } = useStreamStatus();
   const report = useCallback((key: string, dirs: readonly string[]) => {
     setSources((old) => (old[key] === dirs ? old : { ...old, [key]: dirs }));
   }, []);
@@ -66,7 +64,7 @@ export function Home({ project = "", panel }: {
   const overview = project ? "/?project=" + encodeURIComponent(project) : "/";
   return (
     <div data-slot="home" className="desk-page">
-      <PageHeading title="Ход запусков" meta={<a href="/journal">Журнал · {seq}</a>}>
+      <PageHeading title="Ход запусков">
         {(directories.length > 0 || project) && (
           <label>
             Проект{" "}
@@ -113,7 +111,7 @@ export function Home({ project = "", panel }: {
           </aside>
         )}
       </div>
-      {!main.length && !side.length && !panel && <p>Подключённые плагины пока не добавили разделов на пульт.</p>}
+      {!main.length && !side.length && !panel && <p className="desk-empty">Подключённые плагины пока не добавили разделов на пульт.</p>}
     </div>
   );
 }
