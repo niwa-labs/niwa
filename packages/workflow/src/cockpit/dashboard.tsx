@@ -15,6 +15,12 @@ const groups = [
   ["waiting", "Ожидают события"],
   ["finished", "Завершились"],
 ] as const;
+const metricPaths = {
+  decision: "M5 4h14a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-9l-6 4v-4a2 2 0 0 1-1-2V6a2 2 0 0 1 2-2ZM12 8v3m0 3h.01",
+  running: "M2 12h5l4-9 4 18 3-9h4",
+  waiting: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0ZM12 7v5l3 2",
+  finished: "M5 21V4m0 1c6-5 9 4 15-1v10c-6 5-9-4-15 1",
+};
 function bucket(run: RunEntry) {
   if (run.state === "finished") return "finished";
   if (run.requests || run.manualPause || run.state === "paused") return "decision";
@@ -30,6 +36,15 @@ export function RunSummary({ project }: HomeTileProps) {
   return (
     <div>
       <div className="desk-strip">
+        <svg className="desk-flow" viewBox="0 0 1100 130" preserveAspectRatio="none" fill="none" aria-hidden>
+          {Array.from({ length: 19 }, (_, i) => (
+            <path
+              key={i}
+              stroke="currentColor"
+              d={`M0 ${118 - i * 2} C240 ${124 - i * 6} 310 ${-40 + i * 8} 555 ${64 + i * 3} S865 ${132 - i * 8} 1100 ${14 + i * 4}`}
+            />
+          ))}
+        </svg>
         {groups.map(([key, title]) => {
           const count = visible?.filter((r) => bucket(r) === key).length;
           return (
@@ -39,7 +54,12 @@ export function RunSummary({ project }: HomeTileProps) {
               disabled={!count}
               onClick={() => document.getElementById("group-" + key)?.scrollIntoView({ block: "start" })}
             >
-              <span>{title}</span>
+              <span>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                  <path d={metricPaths[key]} />
+                </svg>
+                {title}
+              </span>
               <b>{count ?? "—"}</b>
               <span className="desk-meter" aria-hidden>
                 <i style={{ width: visible?.length ? ((count ?? 0) / visible.length * 100) + "%" : "0%" }} />
@@ -70,15 +90,18 @@ export function DashboardRuns({ project, reportProjects }: HomeTileProps) {
     <section className="desk-section" data-slot="runs-tile">
       <header className="desk-tools">
         <h2>Сценарии</h2>
+        <PageLink to="/workflows">Каталог сценариев</PageLink>
         {viewer.can("workflow.start") && (
           <PageLink
             className="desk-primary"
             to={"/workflows/launch" + (project ? "?project=" + encodeURIComponent(project) : "")}
           >
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden>
+              <path d="M4 3.2a1 1 0 0 1 1.5-.86l8 4.8a1 1 0 0 1 0 1.72l-8 4.8A1 1 0 0 1 4 12.8Z" />
+            </svg>
             Запустить сценарий
           </PageLink>
         )}
-        <PageLink to="/workflows">Каталог сценариев</PageLink>
       </header>
       {runs.error ? (
         <p role="alert">{runs.error.message}</p>
@@ -113,6 +136,7 @@ export function DashboardRuns({ project, reportProjects }: HomeTileProps) {
                 <article
                   data-slot="run-row"
                   data-kind={key}
+                  data-result={r.about?.startsWith("failed: ") ? "failed" : runSummary(r) === "Выполнен" ? "success" : undefined}
                   key={r.run}
                   className="desk-run compact-run"
                 >

@@ -18,7 +18,7 @@ export default definePlugin({
     });
     ctx.pages.add({ path: "/requests/$id", panel: true, title: "Запрос", component: RequestDetail });
     if (ctx.viewer.can("request.open"))
-      ctx.slots.register("home.tile", { key: "questions", order: 10, component: RequestsTile });
+      ctx.slots.register("home.tile", { key: "questions", order: -10, component: RequestsTile });
     ctx.entities.register("request", {
       label: "Запрос",
       prefix: "req",

@@ -271,15 +271,17 @@
 }
 .desk-shell .desk-primary {
   color: var(--primary-foreground);
-  background: var(--primary);
-  font-weight: 570;
+  background: var(--button-fill);
+  gap: 7px;
+  box-shadow: inset 0 1px #ffffff38, 0 3px 12px color-mix(in srgb, var(--brand-deep) 19%, transparent);
+  font-weight: 590;
   border-color: transparent;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   text-decoration: none;
 }
-.desk-shell .desk-primary:hover { text-decoration: none; filter: brightness(.94); }
+.desk-shell .desk-primary:hover { text-decoration: none; filter: brightness(1.06); }
 .desk-shell button:disabled {
   cursor: default;
   opacity: 0.7;
@@ -418,6 +420,7 @@
 .desk-tools[role=group] button[aria-pressed=true] {
   background: var(--accent);
   border-color: transparent;
+  box-shadow: none;
   color: var(--accent-foreground);
 }
 .desk-page :is(.desk-tools, .desk-controls) button:not([data-slot], .nw-copy, .desk-primary):hover {
@@ -431,29 +434,105 @@
 }
 .desk-section tbody tr:hover { background: var(--muted); }
 .desk-section:has(> table) { overflow-x: auto; }
-.desk-card:hover, [data-slot="app-card"]:hover, [data-slot="pinned-apps-tile"] a:hover { border-color: var(--input); }
+.desk-card, .desk-run, [data-slot="run-block"], [data-slot="sessions"], [data-slot="app-card"] {
+  box-shadow: var(--elevation);
+  transition: border-color .16s ease;
+}
+.desk-card:hover, .desk-run:hover, [data-slot="app-card"]:hover, [data-slot="pinned-apps-tile"] a:hover {
+  border-color: color-mix(in srgb, var(--brand) 44%, var(--border));
+}
 .desk-card > small { margin-block: 10px 4px; }
 .desk-card > p { font-size: 14px; }
 .desk-page > .desk-section:first-of-type:not(:has(> table)) { padding-top: 0; border-top: 0; }
 .desk-page > .desk-section > [data-slot="requests"] { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding-inline: 18px; }
-[data-slot="run-block"] > header { background: var(--muted); padding: 14px 18px; border-radius: var(--radius) var(--radius) 0 0; }
+[data-slot="run-block"] > header { background: linear-gradient(100deg, var(--accent), var(--muted)); padding: 14px 18px; border-radius: var(--radius) var(--radius) 0 0; }
 [data-slot="run-block"] > ul, [data-slot="sessions"] { padding-inline: 18px; }
-[data-slot="run-block"] li[data-slot="run-row"], [data-slot="sessions"] > li { padding-block: 14px; gap: 6px; }
+[data-slot="run-block"] li[data-slot="run-row"], [data-slot="sessions"] > li { padding-block: 16px; gap: 8px; }
 [data-slot="run-block"] h3 { font-size: 16px; }
+.desk-page [data-slot="empty-sessions"] {
+  padding: 40px 18px;
+  background: radial-gradient(ellipse at 50% 0, color-mix(in srgb, var(--brand) 10%, transparent), transparent 68%), var(--card);
+  border: 1px solid var(--border);
+}
+[data-slot="empty-sessions"] svg { color: var(--primary); margin: 0 auto 15px; }
+[data-slot="empty-sessions"] h2 { margin-bottom: 6px; }
 .desk-page .nw-search { display: flex; }
 .desk-page .nw-search input { background: var(--card); }
 .desk-page .nw-tabs { gap: 6px; border-bottom: 0; padding: 0; }
 .nw-tabs a { border-radius: var(--radius-sm); font-size: 14px; }
 .nw-tabs a:hover { background: var(--muted); text-decoration: none; }
 .desk-page [data-slot="app-card"] { padding: 20px; gap: 16px; overflow-wrap: anywhere; }
+.desk-app-mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  background: linear-gradient(140deg, var(--accent), color-mix(in srgb, var(--brand) 16%, var(--card)));
+  color: var(--primary);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--brand) 20%, transparent);
+  font-size: 21px;
+}
+[data-slot="app-card"] > header { align-items: center; gap: 12px; flex-wrap: wrap; }
+[data-slot="app-card"] > header > div { min-width: min(120px, 100%); }
+[data-slot="app-card"] > p { line-height: 1.55; }
+[data-slot="app-card"][data-pinned=true] {
+  background: radial-gradient(ellipse at 10% 0, color-mix(in srgb, var(--brand) 12%, transparent), transparent 70%), var(--card);
+}
+[data-slot="app-card"][data-pinned=true] .desk-app-mark {
+  background: var(--button-fill);
+  color: var(--primary-foreground);
+}
 .desk-page [data-slot="app-card"] > header a { color: var(--foreground); }
-.desk-app-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: auto; }
+.desk-app-actions { padding-top: 14px; border-top: 1px solid var(--border); display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .desk-app-actions > :is(a, button) { min-height: 32px; font-size: 13px; }
 .desk-app-actions > a[target] { padding-inline: 10px; font-size: 16px; }
 .desk-app-actions button[aria-expanded=true] { color: var(--primary); background: var(--accent); }
 .desk-page [data-slot="app-card"][data-pinned=true] { border-color: color-mix(in srgb, var(--primary) 36%, var(--border)); }
 [data-slot="apps-gallery-page"] .nw-search { min-width: 0; flex: 0 1 320px; margin: 0 0 0 auto; }
 [data-slot="apps-gallery-page"] .nw-search input { width: 100%; }
+[data-slot="rin-page"] h1::before {
+  content: "✦";
+  color: var(--brand);
+  margin-right: 10px;
+}
+.desk-pane:has(> [data-slot="rin-talk"]) {
+  background: linear-gradient(125deg, var(--accent), var(--card) 63%);
+  border-color: color-mix(in srgb, var(--brand) 40%, var(--border));
+}
+[data-slot="rin-talk"] {
+  background: var(--background);
+  padding: 12px;
+  border-radius: var(--radius);
+  border: 1px solid var(--input);
+  justify-content: flex-end;
+}
+[data-slot="rin-talk"]:focus-within { border-color: var(--ring); }
+.desk-shell .desk-page [data-slot="rin-talk"] textarea {
+  background: transparent;
+  flex-basis: 100%;
+  border: none;
+  min-height: 86px;
+  padding: 2px;
+  outline: none;
+}
+.desk-stack[data-slot="rin-reference"] {
+  gap: 0;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: var(--elevation);
+  padding-inline: 20px;
+}
+[data-slot="rin-reference"] > .desk-pane {
+  background: none;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 18px 0;
+}
+[data-slot="rin-reference"] > .desk-pane + .desk-pane { border-top: 1px solid var(--border); }
 [data-slot="coverage-check"] { max-width: 46rem; }
 .desk-page [data-slot="coverage-check"] :is(select,input) { height: auto; }
 [data-slot="home"] .desk-group .desk-disclose { margin: 0; }

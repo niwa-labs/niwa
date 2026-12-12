@@ -50,7 +50,7 @@ export function Statistics({ id, versions = [] }: { id?: string; versions?: stri
   const times = [
     { label: "Агенты", value: m.time?.agentMs ?? 0, color: "var(--state-running)" },
     { label: "Ответы человека", value: m.time?.humanMs ?? 0, color: "var(--state-waiting)" },
-    { label: "Таймеры", value: m.time?.timerMs ?? 0, color: "var(--state-done)" },
+    { label: "Таймеры", value: m.time?.timerMs ?? 0, color: "var(--cyan)" },
     { label: "Прочее", value: m.time?.otherMs ?? 0, color: "var(--muted-foreground)" },
   ];
   const statVersions = stats.scope === "workflow" ? (stats.versions ?? []) : [];

@@ -7,7 +7,7 @@
 .desk-page h1 {
   font-size: clamp(26px, 2.3vw, 34px);
   line-height: 1.1;
-  font-weight: 630;
+  font-weight: 660;
   letter-spacing: -0.035em;
   overflow-wrap: anywhere;
 }
@@ -28,7 +28,7 @@
   padding-top: 1.25rem;
 }
 .desk-section h2 {
-  font-size: 18px;
+  font-size: 19px;
   font-weight: 610;
   letter-spacing: -0.02em;
   margin: 0 0 0.85rem;
@@ -129,7 +129,7 @@
 }
 .nw-tag[data-tone="green"],
 .nw-number {
-  color: var(--state-done);
+  color: var(--primary);
 }
 .nw-tag[data-tone="blue"] {
   color: var(--state-running);
@@ -190,6 +190,7 @@
   font-size: 14px;
   color: var(--muted-foreground);
   background: var(--card);
+  box-shadow: var(--elevation);
   border: 1px dashed var(--input);
   border-radius: var(--radius);
   overflow-wrap: anywhere;
@@ -207,6 +208,7 @@
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--card);
+  box-shadow: var(--elevation);
   overflow-wrap: anywhere;
 }
 .desk-pane > :is(h2,h3), .desk-page > section > h3:first-child {

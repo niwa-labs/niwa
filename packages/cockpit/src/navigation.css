@@ -19,7 +19,7 @@
   display: flex;
   flex-direction: column;
   width: var(--rail);
-  background: var(--sidebar);
+  background: radial-gradient(ellipse 290px 220px at 10% 0, color-mix(in srgb, var(--brand-deep) 10%, transparent), transparent), var(--sidebar);
   border-right: 1px solid var(--border);
 }
 .desk-masthead, .desk-bar, .desk-footer {
@@ -33,12 +33,16 @@
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  font-size: 24px;
+  background: linear-gradient(165deg, var(--brand-top), var(--brand) 44%, var(--brand-deep) 85%);
+  background-clip: text;
+  color: transparent;
+  font-size: 27px;
   font-weight: 690;
   letter-spacing: -.05em;
   margin-right: auto;
 }
-.desk-brand span { color: var(--primary); font: 27px/1 system-ui; }
+.desk-brand span { color: var(--brand); font: 29px/1 system-ui; filter: drop-shadow(0 0 8px color-mix(in srgb, var(--brand) 36%, transparent)); }
+@media (forced-colors: active) { .desk-brand { color: LinkText; } }
 .desk-sidebar nav {
   flex: 1;
   overflow-y: auto;
@@ -48,8 +52,12 @@
   scrollbar-color: var(--input) transparent;
   padding: 8px 12px 24px;
 }
-.desk-sidebar section + section { margin-top: 20px; }
+.desk-sidebar section + section { margin-top: 17px; }
+.desk-sidebar h2::after { content: ""; height: 1px; flex: 1; background: var(--border); }
 .desk-sidebar h2 {
+  display: flex;
+  align-items: center;
+  gap: 12px;
   font-size: 11px;
   font-weight: 560;
   text-transform: uppercase;
@@ -84,8 +92,9 @@
   color: var(--foreground);
 }
 .desk-sidebar nav a[aria-current], .desk-switcher [aria-selected="true"] {
-  background: var(--accent);
-  font-weight: 550;
+  background: linear-gradient(100deg, color-mix(in srgb, var(--brand) 14%, var(--accent)), var(--accent));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--brand) 24%, transparent), 0 3px 14px color-mix(in srgb, var(--brand) 7%, transparent);
+  font-weight: 600;
   color: var(--accent-foreground);
 }
 .desk-sidebar nav a[aria-current] svg { color: var(--primary); }
@@ -94,7 +103,8 @@
   top: 0;
   z-index: 8;
   padding-inline: calc(var(--gutter) - 8px);
-  background: var(--background);
+  background: color-mix(in srgb, var(--background) 85%, transparent);
+  backdrop-filter: blur(18px);
   border-bottom: 1px solid var(--border);
   color: var(--muted-foreground);
   font-size: 14px;
@@ -126,6 +136,8 @@
 .desk-find kbd {
   margin-left: auto;
   background: var(--muted);
+  border: 1px solid var(--border);
+  color: var(--secondary-foreground);
   padding: 2px 6px;
   font: 11px var(--font-mono);
   border-radius: 5px;
@@ -152,7 +164,7 @@
 .desk-body > main {
   width: min(100%, 1540px);
   margin-inline: auto;
-  padding: 32px var(--gutter) 48px;
+  padding: 28px var(--gutter) 48px;
   min-width: 0;
   flex: 1;
 }
@@ -171,7 +183,7 @@
 .desk-drawer, .desk-switcher { padding: 0; color: var(--foreground); background: var(--popover); }
 .desk-drawer { margin: 0; width: min(86vw, 300px); height: 100dvh; max-height: none; }
 .desk-drawer .desk-sidebar { position: static; width: 100%; height: 100%; }
-.desk-drawer::backdrop, .desk-switcher::backdrop { background: #070d0a80; backdrop-filter: blur(3px); }
+.desk-drawer::backdrop, .desk-switcher::backdrop { background: #030a1aa6; backdrop-filter: blur(3px); }
 .desk-switcher {
   margin: min(13vh, 108px) auto auto;
   width: min(92vw, 540px);

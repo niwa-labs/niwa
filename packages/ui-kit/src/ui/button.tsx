@@ -34,5 +34,5 @@ export const buttonVariants = cva(
 export type ButtonProps = ButtonPrimitive.Props & VariantProps<typeof buttonVariants>;
 
 export function Button({ className, variant = "default", size = "default", ...props }: ButtonProps) {
-  return <ButtonPrimitive data-slot="button" className={cn(buttonVariants({ variant, size, className }))} {...props} />;
+  return <ButtonPrimitive data-slot="button" data-variant={variant} className={cn(buttonVariants({ variant, size, className }))} {...props} />;
 }

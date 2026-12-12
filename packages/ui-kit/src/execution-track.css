@@ -839,11 +839,11 @@
   border: 1.5px solid var(--workflow-trace-strong, var(--border));
   background: transparent;
 }
-.nw-mini [data-state="done"] {
+.nw-mini i[data-state="done"] {
   border-color: var(--state-done);
   background: var(--state-done);
 }
-.nw-mini [data-state="current"] {
+.nw-mini i[data-state="current"] {
   border-color: var(--state-running);
   background: var(--state-running);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--state-running) 24%, transparent);
@@ -1032,7 +1032,7 @@
   min-width: 2px;
   max-width: 100%;
   border-radius: 9999px;
-  background: var(--state-done);
+  background: var(--cyan);
 }
 .nw-branch[data-activity="working"] .nw-duration i {
   background: var(--state-running);
@@ -1055,7 +1055,7 @@
   --motion-color: var(--state-waiting);
 }
 .nw-activity[data-activity="timer"] {
-  --motion-color: var(--state-done);
+  --motion-color: var(--cyan);
 }
 .nw-activity[data-activity="paused"] {
   --motion-color: var(--state-waiting);

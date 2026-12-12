@@ -707,7 +707,7 @@ export function HorizontalPhaseTrack({ phases }: { phases: readonly ExecutionPha
           : undefined;
   return (
     <div className="nw-track-shell" data-slot="horizontal-phase-track" data-fade={fade}>
-      <ol ref={scrollerRef} className="nw-track nw-track-horizontal" aria-label="Фазы">
+      <ol ref={scrollerRef} className="nw-track nw-track-horizontal" data-detail="false" aria-label="Фазы">
         {phases.map((phase, index) => {
           const total = phase.steps.length;
           const settled = settledCount(phase.steps);

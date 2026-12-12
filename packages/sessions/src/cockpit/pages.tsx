@@ -151,7 +151,14 @@ function SessionResults({ managedOnly }: { managedOnly: boolean }) {
       ) : sessions.isError ? (
         <p role="alert" className="text-sm text-destructive">Не удалось прочитать сессии: {sessions.error.message}</p>
       ) : sessions.data.sessions.length === 0 ? (
-        <p className="desk-empty">Сессий пока нет.</p>
+        <div className="desk-empty" data-slot="empty-sessions">
+          <svg width="66" height="46" viewBox="0 0 66 46" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+            <rect x="8" y="4" width="50" height="38" rx="8" fill="var(--accent)" />
+            <path d="M9 15h48 M15 10h1m4 0h1m4 0h1 M19 22l6 5-6 5m12 0h12" />
+          </svg>
+          <h2>Сессий пока нет.</h2>
+          <p>{managedOnly ? "Здесь появятся диалоги с агентами, запущенные в Niwa." : "На диске пока нет доступной истории диалогов."}</p>
+        </div>
       ) : (
         <>
           <ul data-slot="sessions" aria-label={managedOnly ? "Сессии Niwa" : "Вся история с диска"} className="m-0 list-none divide-y rounded-lg border bg-card px-3 text-card-foreground">
