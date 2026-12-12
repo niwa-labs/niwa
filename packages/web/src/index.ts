@@ -52,10 +52,12 @@ import type { NiwaApi } from "@niwa-labs/client";
 
 import { ASSETS_PREFIX, assetFile, catalogueOf, MODULES_PREFIX, ModuleBuilds, pageOf, typeOf } from "./app.ts";
 import type { WebApp } from "./app.ts";
+import { AppGateway, APPS_PREFIX, appFilesResponse, userAppResponse } from "./apps.ts";
 import { followFeed, readFeed } from "./feed.ts";
 import { isDenied } from "./denial.ts";
 import { viewerOf } from "./viewer.ts";
 import { LOGIN_PATH, WebLogin } from "./login.ts";
+import { sessionStreamResponse } from "./session-stream.ts";
 import { runSource, workflowSource } from "./source.ts";
 import { chainOf } from "./trace.ts";
 import type { Chain } from "./trace.ts";
@@ -129,6 +131,7 @@ interface Calls {
 
 /** What a route needs beyond the request: the host, the login, the open streams and what the surface serves. */
 interface Context {
+  readonly home: string;
   readonly api: NiwaApi;
   readonly login: WebLogin;
   readonly streams: Set<() => void>;
@@ -136,6 +139,7 @@ interface Context {
   readonly pages: WebPages;
   readonly app: WebApp | undefined;
   readonly builds: ModuleBuilds;
+  readonly apps: AppGateway;
   readonly speaksForOwner: boolean;
   /** The only host name this instance answers to: the one its cookie is kept under. */
   readonly hostname: string;
@@ -160,6 +164,7 @@ export async function serveWeb(options: WebOptions): Promise<WebServer> {
   const tokenSource = options.speaksFor === undefined ? undefined : () => readOwnerToken(options.home);
   const api = await connect({ home: options.home, id: WEB_CLIENT_ID, ...(tokenSource === undefined ? {} : { token: tokenSource }) });
   const context: Context = {
+    home: options.home,
     api,
     login: new WebLogin(),
     streams: new Set<() => void>(),
@@ -167,6 +172,7 @@ export async function serveWeb(options: WebOptions): Promise<WebServer> {
     pages: options.pages,
     app: options.app,
     builds: new ModuleBuilds(),
+    apps: new AppGateway(),
     speaksForOwner: options.speaksFor === "owner",
     hostname: instanceHostname(),
   };
@@ -183,7 +189,7 @@ export async function serveWeb(options: WebOptions): Promise<WebServer> {
   };
   let server: Bun.Server<undefined>;
   try {
-    server = Bun.serve({ hostname: "127.0.0.1", port: options.port ?? 0, fetch: handle });
+    server = Bun.serve({ hostname: "127.0.0.1", port: options.port ?? 0, idleTimeout: 60, fetch: handle });
   } catch (error) {
     await api.close();
     throw error;
@@ -193,7 +199,7 @@ export async function serveWeb(options: WebOptions): Promise<WebServer> {
   // so no other process is the one that answers a browser that has this instance's cookie.
   let other: Bun.Server<undefined> | undefined;
   try {
-    other = Bun.serve({ hostname: "::1", port, fetch: handle });
+    other = Bun.serve({ hostname: "::1", port, idleTimeout: 60, fetch: handle });
   } catch {
     // No IPv6 loopback here, or the port is taken on it: the browser falls back to the address that is served.
   }
@@ -256,6 +262,18 @@ async function route(context: Context, request: Request): Promise<Response> {
   }
   const origin = request.headers.get("origin");
   if (origin !== null && origin !== url.origin) return text(403, "a request from another origin is refused");
+
+  if (path === "/a" || path.startsWith(APPS_PREFIX)) {
+    return userAppResponse(context, request, url);
+  }
+  const filesResponse = await appFilesResponse(context, request, url);
+  if (filesResponse !== undefined) return filesResponse;
+  const sessionResponse = await sessionStreamResponse(
+    { api, streams, sseType: SSE_TYPE, securityHeaders: SECURITY_HEADERS },
+    request,
+    url,
+  );
+  if (sessionResponse !== undefined) return sessionResponse;
 
   const tracePrefix = ["/trace/", "/trace-data/"].find((prefix) => path.startsWith(prefix));
   const allowed = tracePrefix === undefined ? METHODS[path] : "GET";
@@ -640,7 +658,7 @@ const BASE_HEADERS = {
  */
 function appPolicy(inlineScript?: string): string {
   const scripts = inlineScript === undefined ? "'self'" : `'self' ${inlineScript}`;
-  return `default-src 'none'; script-src ${scripts}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
+  return `default-src 'none'; script-src ${scripts}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`;
 }
 
 /** Headers for every response: no storage, no sniffing, no framing, only this origin's requests. */
