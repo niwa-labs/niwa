@@ -10,7 +10,7 @@
 
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { open, readFile, stat } from "node:fs/promises";
+import { open, readdir, readFile, stat } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 
@@ -27,6 +27,7 @@ import type {
   SessionInfo,
   SessionReading,
   SessionRecord,
+  SessionSourceFingerprint,
 } from "@niwa-labs/harness";
 import {
   EMPTY,
@@ -36,6 +37,7 @@ import {
   canonicalStorageRoot,
   failedCoverage,
   firstMessageTitle,
+  mapWithConcurrency,
   titleFromText,
   unavailableCoverage,
 } from "@niwa-labs/harness";
@@ -433,6 +435,7 @@ export class McodeReading implements SessionReading {
   readonly #sessionsRoot: string;
   readonly #durablePath: string;
   readonly #runtimeStatePath: string;
+  #durableSessionsCache?: { readonly stamp: string; readonly ids: readonly string[] };
 
   constructor(options: McodeReadingOptions) {
     this.#harness = options.harness;
@@ -484,6 +487,137 @@ export class McodeReading implements SessionReading {
     };
   }
 
+  /** Fast source fingerprint probe without reading journals, ledgers, or per-session SQLite rows. */
+  async probe(): Promise<SessionSourceFingerprint[]> {
+    const [foundDirs, perSessionMap, durableProbe] = await Promise.all([
+      this.#discoverAll(),
+      this.#perSessionStores ? this.#probePerSessionStores() : Promise.resolve(new Map<string, { path: string; mtimeMs: number; size: number }>()),
+      this.#probeSharedDurable(),
+    ]);
+    const fingerprints: SessionSourceFingerprint[] = [];
+    const seen = new Set<string>();
+
+    const dirResults = await mapWithConcurrency(foundDirs, 32, async (found): Promise<SessionSourceFingerprint | null> => {
+      const [manifestStat, logStat, ledgerStat] = await Promise.all([
+        stat(found.manifestPath).catch(() => undefined),
+        stat(found.logPath).catch(() => undefined),
+        stat(found.ledgerPath).catch(() => undefined),
+      ]);
+      const nativeRaw = nativeIdFromDirName(found.dirName) ?? (await this.#manifestOf(found))?.sessionId ?? null;
+      if (nativeRaw === null || nativeRaw.length === 0) return null;
+      const parsed = NativeSessionIdSchema.safeParse(nativeRaw);
+      if (!parsed.success) return null;
+      const seg = nativeRaw.replace(/[<>:"/\\|?*\x00-\x1f]/gu, "-").replace(/^\.+/u, "").slice(0, 180) || "snapshot";
+      const ps = perSessionMap.get(seg);
+      const mtimeMs = Math.max(
+        0,
+        Math.trunc(
+          Math.max(
+            manifestStat?.mtimeMs ?? 0,
+            logStat?.mtimeMs ?? 0,
+            ledgerStat?.mtimeMs ?? 0,
+            ps?.mtimeMs ?? 0,
+          ),
+        ),
+      );
+      const size = (manifestStat?.size ?? 0) + (logStat?.size ?? 0) + (ledgerStat?.size ?? 0) + (ps?.size ?? 0);
+      return {
+        native: parsed.data,
+        sourcePath: ps?.path ?? found.logPath,
+        mtimeMs,
+        size,
+      };
+    });
+
+    for (const fp of dirResults) {
+      if (fp === null || seen.has(fp.native)) continue;
+      seen.add(fp.native);
+      fingerprints.push(fp);
+    }
+
+    for (const nativeRaw of durableProbe.ids) {
+      if (seen.has(nativeRaw)) continue;
+      const parsed = NativeSessionIdSchema.safeParse(nativeRaw);
+      if (!parsed.success) continue;
+      seen.add(nativeRaw);
+      fingerprints.push({
+        native: parsed.data,
+        sourcePath: `${this.#durablePath}#${nativeRaw}`,
+        mtimeMs: durableProbe.mtimeMs,
+        size: durableProbe.size,
+      });
+    }
+
+    if (this.#perSessionStores) {
+      for (const [segment, ps] of perSessionMap) {
+        if (seen.has(segment)) continue;
+        const parsed = NativeSessionIdSchema.safeParse(segment);
+        if (!parsed.success) continue;
+        seen.add(segment);
+        fingerprints.push({
+          native: parsed.data,
+          sourcePath: ps.path,
+          mtimeMs: ps.mtimeMs,
+          size: ps.size,
+        });
+      }
+    }
+
+    return fingerprints;
+  }
+
+  async #probeSharedDurable(): Promise<{ readonly ids: readonly string[]; readonly mtimeMs: number; readonly size: number }> {
+    const [dbStat, walStat] = await Promise.all([
+      stat(this.#durablePath).catch(() => undefined),
+      stat(`${this.#durablePath}-wal`).catch(() => undefined),
+    ]);
+    if (dbStat === undefined) return { ids: [], mtimeMs: 0, size: 0 };
+    const mtimeMs = Math.max(0, Math.trunc(Math.max(dbStat.mtimeMs, walStat?.mtimeMs ?? 0)));
+    const size = dbStat.size + (walStat?.size ?? 0);
+    const stamp = `${String(mtimeMs)}:${String(size)}`;
+    if (this.#durableSessionsCache?.stamp === stamp) {
+      return { ids: this.#durableSessionsCache.ids, mtimeMs, size };
+    }
+    const ids = durableSessions(this.#durablePath);
+    this.#durableSessionsCache = { stamp, ids };
+    return { ids, mtimeMs, size };
+  }
+
+  async #probePerSessionStores(): Promise<Map<string, { path: string; mtimeMs: number; size: number }>> {
+    const out = new Map<string, { path: string; mtimeMs: number; size: number }>();
+    const root = join(this.#home, "durable-history", "sessions");
+    const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
+    const dirs = entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+    const probed = await mapWithConcurrency(dirs, 32, async (segment) => {
+      const dir = join(root, segment);
+      const files = await readdir(dir).catch(() => []);
+      let generation = 0;
+      for (const name of files) {
+        const match = /^sessions\.g([1-9]\d*)\.db$/.exec(name);
+        if (match === null) continue;
+        const value = Number(match[1]);
+        if (Number.isSafeInteger(value) && value > generation) generation = value;
+      }
+      if (generation === 0) return null;
+      const path = join(dir, `sessions.g${String(generation)}.db`);
+      const [dbStat, walStat] = await Promise.all([
+        stat(path).catch(() => undefined),
+        stat(`${path}-wal`).catch(() => undefined),
+      ]);
+      if (dbStat === undefined) return null;
+      return {
+        segment,
+        path,
+        mtimeMs: Math.max(0, Math.trunc(Math.max(dbStat.mtimeMs, walStat?.mtimeMs ?? 0))),
+        size: dbStat.size + (walStat?.size ?? 0),
+      };
+    });
+    for (const item of probed) {
+      if (item !== null) out.set(item.segment, { path: item.path, mtimeMs: item.mtimeMs, size: item.size });
+    }
+    return out;
+  }
+
   /** The sessions on disk, newest first. */
   async *list(filter?: McodeSessionFilter): AsyncIterable<SessionInfo> {
     const limit = filter?.limit;
@@ -494,13 +628,31 @@ export class McodeReading implements SessionReading {
     const titles = openRuntimeTitles(this.#runtimeStatePath);
     let yielded = 0;
     try {
-      for await (const found of this.#discover()) {
-        const info = await this.#infoOf(found, titles, wanted, filter);
-        if (info === null) continue;
-        listed.add(info.id.native);
-        yield info;
-        yielded += 1;
-        if (limit !== undefined && yielded >= limit) return;
+      const allFound = await this.#discoverAll();
+      // Fast pre-filter by directory-encoded native id when `wanted` is given, keeping fallback for truncated dir names.
+      if (limit === undefined) {
+        const resolved = await mapWithConcurrency(allFound, 16, async (found) => {
+          const quickNative = nativeIdFromDirName(found.dirName);
+          if (wanted !== undefined && quickNative !== null && !wanted.has(quickNative)) return null;
+          return await this.#infoOf(found, titles, wanted, filter);
+        });
+        for (const info of resolved) {
+          if (info === null) continue;
+          listed.add(info.id.native);
+          yield info;
+          yielded += 1;
+        }
+      } else {
+        for (const found of allFound) {
+          const quickNative = nativeIdFromDirName(found.dirName);
+          if (wanted !== undefined && quickNative !== null && !wanted.has(quickNative)) continue;
+          const info = await this.#infoOf(found, titles, wanted, filter);
+          if (info === null) continue;
+          listed.add(info.id.native);
+          yield info;
+          yielded += 1;
+          if (yielded >= limit) return;
+        }
       }
       // Sessions the durable history holds and no session directory names: all that is known of
       // them is the id and what they say, so a filter on the directory or the time leaves them out.
@@ -871,25 +1023,39 @@ export class McodeReading implements SessionReading {
     return durableHasSession(this.#durablePath, native);
   }
 
-  async *#discover(): AsyncGenerator<FoundSession> {
+  async #discoverAll(): Promise<FoundSession[]> {
     const root = this.#sessionsRoot;
-    for (const year of await subdirsOf(root, /^\d{4}$/)) {
-      for (const month of await subdirsOf(join(root, year), /^\d{2}$/)) {
-        for (const day of await subdirsOf(join(root, year, month), /^\d{2}$/)) {
-          const dayPath = join(root, year, month, day);
-          for (const dirName of await subdirsOf(dayPath)) {
-            if (!isSessionDir(dirName)) continue;
-            const dir = join(dayPath, dirName);
-            yield {
-              dirName,
-              logPath: logPathOf(dir),
-              manifestPath: manifestPathOf(dir),
-              ledgerPath: ledgerPathOf(dir),
-            };
-          }
-        }
+    const years = await subdirsOf(root, /^\d{4}$/);
+    const dayDirs: string[] = [];
+    const perYear = await mapWithConcurrency(years, 8, async (year) => {
+      const months = await subdirsOf(join(root, year), /^\d{2}$/);
+      const perMonth = await mapWithConcurrency(months, 8, async (month) => {
+        const days = await subdirsOf(join(root, year, month), /^\d{2}$/);
+        return days.map((day) => join(root, year, month, day));
+      });
+      return perMonth.flat();
+    });
+    for (const batch of perYear) dayDirs.push(...batch);
+    const perDay = await mapWithConcurrency(dayDirs, 16, async (dayPath): Promise<FoundSession[]> => {
+      const dirs = await subdirsOf(dayPath);
+      const found: FoundSession[] = [];
+      for (const dirName of dirs) {
+        if (!isSessionDir(dirName)) continue;
+        const dir = join(dayPath, dirName);
+        found.push({
+          dirName,
+          logPath: logPathOf(dir),
+          manifestPath: manifestPathOf(dir),
+          ledgerPath: ledgerPathOf(dir),
+        });
       }
-    }
+      return found;
+    });
+    return perDay.flat();
+  }
+
+  async *#discover(): AsyncGenerator<FoundSession> {
+    yield* await this.#discoverAll();
   }
 
   /** The id is the manifest's, the directory name is the fallback; `null` when neither names one. */

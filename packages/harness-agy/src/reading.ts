@@ -8,12 +8,12 @@ import { z } from "zod";
 
 import { jsonOf, timestamp } from "@niwa-labs/core";
 import {
-  EMPTY, LocatorSchema, NOT_SCANNED, canonicalStorageRoot, failedCoverage,
-  firstMessageTitle, insertedRanges, openReadonlySqlite, sessionId, titleFromText, unavailableCoverage,
+  EMPTY, LocatorSchema, NOT_SCANNED, NativeSessionIdSchema, canonicalStorageRoot, failedCoverage,
+  firstMessageTitle, insertedRanges, mapWithConcurrency, openReadonlySqlite, sessionId, titleFromText, unavailableCoverage,
 } from "@niwa-labs/harness";
 import type {
   ChecklistItem, Coverage, HarnessId, ImageMark, InsertionOrigin, Locator, SessionFilter,
-  SessionId, SessionInfo, SessionReading, SessionRecord,
+  SessionId, SessionInfo, SessionReading, SessionRecord, SessionSourceFingerprint,
 } from "@niwa-labs/harness";
 import { realPlace } from "@niwa-labs/sandbox";
 
@@ -387,21 +387,67 @@ export class AgyReading implements SessionReading {
     return entry;
   }
 
+  async probe(): Promise<SessionSourceFingerprint[]> {
+    const entries = await readdir(this.#brain, { withFileTypes: true }).catch(() => []);
+    const candidates = entries.filter((entry) => entry.isDirectory());
+    const index = summaries(this.#home, candidates.map(({ name }) => name));
+    const probed = await mapWithConcurrency(candidates, 32, async ({ name }): Promise<SessionSourceFingerprint | null> => {
+      const found = await this.#locate(name).catch(() => undefined);
+      if (!found) return null;
+      const { path, info } = found;
+      const row = index.get(name);
+      const dbTitle = typeof row?.title === "string" ? titleFromText(row.title) : undefined;
+      const auxStamp = row
+        ? `${typeof row.title === "string" ? row.title : ""}\u0000${typeof row.workspace_uris === "string" ? row.workspace_uris : ""}\u0000${typeof row.last_modified_time === "string" ? row.last_modified_time : ""}`
+        : "";
+      const native = NativeSessionIdSchema.parse(name);
+      if (dbTitle !== undefined) {
+        const cwd = cwdOf(row?.workspace_uris);
+        const updatedMs = Math.max(info.mtimeMs, msOf(row?.last_modified_time) ?? 0);
+        const startedMs = info.birthtimeMs || info.mtimeMs;
+        return {
+          native,
+          sourcePath: path,
+          mtimeMs: Math.trunc(info.mtimeMs),
+          size: info.size,
+          auxStamp,
+          info: {
+            id: sessionId(this.#harness, name),
+            ...(cwd === undefined ? {} : { cwd }),
+            title: dbTitle,
+            startedAt: timestamp(Math.trunc(startedMs)),
+            updatedAt: timestamp(Math.trunc(updatedMs)),
+          },
+        };
+      }
+      return {
+        native,
+        sourcePath: path,
+        mtimeMs: Math.trunc(info.mtimeMs),
+        size: info.size,
+        ...(auxStamp === "" ? {} : { auxStamp }),
+      };
+    });
+    const out: SessionSourceFingerprint[] = [];
+    for (const item of probed) if (item !== null) out.push(item);
+    return out;
+  }
+
   async *list(filter?: SessionFilter): AsyncIterable<SessionInfo> {
     const natives = filter?.natives === undefined ? undefined : new Set(filter.natives);
     const entries = await readdir(this.#brain, { withFileTypes: true }).catch(() => []);
     const candidates = entries.filter((entry) => entry.isDirectory() && (!natives || natives.has(entry.name)));
     const index = summaries(this.#home, candidates.map(({ name }) => name));
     const cwdFilter = filter?.cwd === undefined ? undefined : realPlace(filter.cwd);
-    for (const { name } of candidates) {
+    const items = await mapWithConcurrency(candidates, 24, async ({ name }): Promise<SessionInfo | null> => {
       const found = await this.#locate(name).catch(() => undefined);
-      if (!found) continue;
+      if (!found) return null;
       const { path, info } = found;
       const row = index.get(name);
       const cwd = cwdOf(row?.workspace_uris);
-      if (cwdFilter !== undefined && cwd !== cwdFilter) continue;
+      if (cwdFilter !== undefined && cwd !== cwdFilter) return null;
       const updatedMs = Math.max(info.mtimeMs, msOf(row?.last_modified_time) ?? 0);
-      if (filter?.since !== undefined && updatedMs < filter.since) continue;
+      if (filter?.since !== undefined && updatedMs < filter.since) return null;
       const id = sessionId(this.#harness, name);
       const dbTitle = typeof row?.title === "string" ? titleFromText(row.title) : undefined;
       const fallback = dbTitle === undefined
@@ -409,12 +455,13 @@ export class AgyReading implements SessionReading {
         : undefined;
       const startedMs = fallback?.startedMs ?? (info.birthtimeMs || info.mtimeMs);
       const title = dbTitle ?? fallback?.title;
-      yield {
+      return {
         id, cwd, title,
         startedAt: timestamp(Math.trunc(startedMs)),
         updatedAt: timestamp(Math.trunc(updatedMs)),
       };
-    }
+    });
+    for (const item of items) if (item !== null) yield item;
   }
 
   async #firstLine(path: string, position?: Position): Promise<Line | undefined> {

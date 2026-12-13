@@ -49,6 +49,7 @@ import type {
   SessionInfo,
   SessionReading,
   SessionRecord,
+  SessionSourceFingerprint,
 } from "@niwa-labs/harness";
 import {
   EMPTY,
@@ -59,6 +60,7 @@ import {
   canonicalStorageRoot,
   failedCoverage,
   insertedRanges,
+  mapWithConcurrency,
   titleFromText,
   unavailableCoverage,
 } from "@niwa-labs/harness";
@@ -415,14 +417,32 @@ export class CodexReading implements SessionReading {
     return { root: canonicalStorageRoot(this.sessionsRoot), format: "codex" };
   }
 
+  /** Fast source fingerprint probe without reading or decompressing rollout bodies. */
+  async probe(): Promise<SessionSourceFingerprint[]> {
+    const [names, rollouts] = await Promise.all([this.#threadNames(), this.#discover()]);
+    return await mapWithConcurrency(rollouts, 32, async (rollout): Promise<SessionSourceFingerprint> => {
+      const st = await stat(rollout.path).catch(() => undefined);
+      const mtimeMs = st !== undefined && Number.isFinite(st.mtimeMs) && st.mtimeMs >= 0 ? Math.trunc(st.mtimeMs) : 0;
+      const size = st?.size ?? 0;
+      const threadName = names.get(rollout.native);
+      return {
+        native: rollout.native,
+        sourcePath: rollout.path,
+        mtimeMs,
+        size,
+        ...(threadName === undefined ? {} : { auxStamp: threadName }),
+      };
+    });
+  }
+
   /** The sessions of the installation, oldest first. */
   async *list(filter?: SessionFilter): AsyncIterable<SessionInfo> {
-    const names = await this.#threadNames();
+    const [names, allRollouts] = await Promise.all([this.#threadNames(), this.#discover()]);
     const wanted = filter?.natives === undefined ? undefined : new Set(filter.natives);
-    for (const rollout of await this.#discover()) {
-      // A session that is not wanted is left out before anything of it is read.
-      if (wanted !== undefined && !wanted.has(rollout.native)) continue;
-      const info = await this.#infoOf(rollout, names);
+    // A session that is not wanted is left out before anything of it is read.
+    const selected = wanted === undefined ? allRollouts : allRollouts.filter((rollout) => wanted.has(rollout.native));
+    const infos = await mapWithConcurrency(selected, 16, async (rollout) => await this.#infoOf(rollout, names));
+    for (const info of infos) {
       if (filter?.cwd !== undefined && info.cwd !== filter.cwd) continue;
       if (filter?.since !== undefined) {
         const seen = info.updatedAt ?? info.startedAt;
@@ -564,6 +584,7 @@ export class CodexReading implements SessionReading {
       } catch {
         return;
       }
+      const childDirs: string[] = [];
       for (const entry of entries) {
         const path = join(dir, entry.name);
         const name = nativeIdOfFileName(entry.name);
@@ -577,7 +598,10 @@ export class CodexReading implements SessionReading {
           }
           continue;
         }
-        if (entry.isDirectory()) await walk(path);
+        if (entry.isDirectory()) childDirs.push(path);
+      }
+      if (childDirs.length > 0) {
+        await mapWithConcurrency(childDirs, 16, walk);
       }
     };
     await walk(this.sessionsRoot);

@@ -15,7 +15,7 @@
  * An older message that was never completed (its process was killed) is whole as it stands.
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 
 import type { Database } from "bun:sqlite";
 import { z } from "zod";
@@ -40,6 +40,7 @@ import type {
   SessionInfo,
   SessionReading,
   SessionRecord,
+  SessionSourceFingerprint,
 } from "@niwa-labs/harness";
 
 import { isHumanMessage, isRunning, millisOf, modelOf, readMessage, readPart, resultOf } from "./format.ts";
@@ -406,6 +407,7 @@ export function persistedModelOf(home: string, native: string): string | undefin
 export class ZcodeReading implements SessionReading {
   readonly #harness: HarnessId;
   readonly #path: string;
+  #probeCache?: { readonly stamp: string; readonly items: readonly SessionSourceFingerprint[] };
 
   constructor(options: ZcodeReadingOptions) {
     this.#harness = options.harness;
@@ -416,6 +418,56 @@ export class ZcodeReading implements SessionReading {
 
   storageGroup() {
     return { root: canonicalStorageRoot(this.#path), format: "zcode" };
+  }
+
+  /** Fast SQLite sessions-table probe with pre-resolved metadata and DB/WAL stat memoization. */
+  async probe(): Promise<readonly SessionSourceFingerprint[]> {
+    const dbStat = statSync(this.#path, { throwIfNoEntry: false });
+    if (dbStat === undefined) {
+      this.#probeCache = undefined;
+      return [];
+    }
+    const walStat = statSync(`${this.#path}-wal`, { throwIfNoEntry: false });
+    const stamp = `${String(Math.trunc(dbStat.mtimeMs))}:${String(dbStat.size)}:${String(Math.trunc(walStat?.mtimeMs ?? 0))}:${String(walStat?.size ?? 0)}`;
+    if (this.#probeCache?.stamp === stamp) return this.#probeCache.items;
+    const db = open(this.#path);
+    try {
+      const rows = db
+        .query(
+          "select id, directory, title, title_source as source, time_created as created, time_updated as updated from session where time_deleted is null order by time_updated desc",
+        )
+        .all() as Array<{
+        id: string;
+        directory: string;
+        title: string;
+        source: string;
+        created: number;
+        updated: number;
+      }>;
+      const items: SessionSourceFingerprint[] = rows.map((row) => {
+        const native = NativeSessionIdSchema.parse(row.id);
+        const title = row.source === "default" ? "" : row.title.replace(/\s+/g, " ").trim();
+        const info: SessionInfo = {
+          id: { harness: this.#harness, native },
+          ...(title === "" ? {} : { title }),
+          cwd: row.directory,
+          startedAt: timestamp(row.created),
+          updatedAt: timestamp(row.updated),
+        };
+        return {
+          native,
+          sourcePath: `${this.#path}#${row.id}`,
+          mtimeMs: Math.max(0, Math.trunc(row.updated)),
+          size: Math.max(0, Math.trunc(row.updated)),
+          auxStamp: `${title}\u0000${row.directory}`,
+          info,
+        };
+      });
+      this.#probeCache = { stamp, items };
+      return items;
+    } finally {
+      db.close();
+    }
   }
 
   /** The sessions of the database, last changed first. */

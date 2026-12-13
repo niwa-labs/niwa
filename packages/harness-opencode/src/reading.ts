@@ -27,6 +27,7 @@
  * and so is everything after them.
  */
 
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -60,6 +61,7 @@ import type {
   SessionInfo,
   SessionReading,
   SessionRecord,
+  SessionSourceFingerprint,
 } from "@niwa-labs/harness";
 
 import { HistoryUnavailable, OpenCodeHistory } from "./history.ts";
@@ -339,6 +341,7 @@ export class OpenCodeReading implements SessionReading {
   readonly #callTimeoutMs: number;
   readonly #storageRoot: string;
   readonly #storageFormat: string;
+  #probeCache?: { readonly stamp: string; readonly items: readonly SessionSourceFingerprint[] };
 
   constructor(options: OpenCodeReadingOptions) {
     this.#harness = HarnessIdSchema.parse(options.harness);
@@ -404,6 +407,59 @@ export class OpenCodeReading implements SessionReading {
       }
       cursor = page.cursor.next ?? undefined;
     } while (cursor !== undefined);
+  }
+
+  /** Fast SQLite sessions-table probe with pre-resolved metadata for local OpenCode databases. */
+  async probe(): Promise<readonly SessionSourceFingerprint[]> {
+    const transport = this.#transport;
+    if (!(transport instanceof OpenCodeHistory)) {
+      const items: SessionSourceFingerprint[] = [];
+      for await (const info of this.list()) {
+        const updated = info.updatedAt ?? info.startedAt ?? 0;
+        items.push({
+          native: info.id.native,
+          sourcePath: `${this.#storageRoot}/${info.id.native}`,
+          mtimeMs: Math.max(0, Math.trunc(updated)),
+          size: Math.max(0, Math.trunc(updated)),
+          info,
+        });
+      }
+      return items;
+    }
+    const dbStat = statSync(this.#storageRoot, { throwIfNoEntry: false });
+    if (dbStat === undefined) {
+      this.#probeCache = undefined;
+      return [];
+    }
+    const walStat = statSync(`${this.#storageRoot}-wal`, { throwIfNoEntry: false });
+    const stamp = `${String(Math.trunc(dbStat.mtimeMs))}:${String(dbStat.size)}:${String(Math.trunc(walStat?.mtimeMs ?? 0))}:${String(walStat?.size ?? 0)}`;
+    if (this.#probeCache?.stamp === stamp) return this.#probeCache.items;
+    try {
+      const rows = transport.list(undefined, undefined);
+      const items: SessionSourceFingerprint[] = rows.map((row) => {
+        const native = NativeSessionIdSchema.parse(row.id);
+        const title = row.title?.replace(/\s+/g, " ").trim();
+        const info: SessionInfo = {
+          id: { harness: this.#harness, native },
+          ...(title === undefined || title === "" ? {} : { title }),
+          cwd: row.directory,
+          startedAt: timestamp(row.time_created),
+          updatedAt: timestamp(row.time_updated),
+        };
+        return {
+          native,
+          sourcePath: `${this.#storageRoot}/${row.id}`,
+          mtimeMs: Math.max(0, Math.trunc(row.time_updated)),
+          size: Math.max(0, Math.trunc(row.time_updated)),
+          auxStamp: `${title ?? ""}\u0000${row.directory}`,
+          info,
+        };
+      });
+      this.#probeCache = { stamp, items };
+      return items;
+    } catch {
+      return [];
+    }
   }
 
   async *list(filter?: SessionFilter): AsyncIterable<SessionInfo> {

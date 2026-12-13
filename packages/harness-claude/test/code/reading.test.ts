@@ -446,3 +446,19 @@ test("PowerShell and EnterPlanMode tool calls are categorized as shell and plan"
     { kind: "tool-call", callId: "ep-1", name: "EnterPlanMode", category: "plan" },
   ]);
 });
+
+test("probe returns source fingerprints that change when session logs grow", async () => {
+  const path = logPath();
+  writeFileSync(path, user("hello"));
+  const r = reading();
+  const first = await r.probe();
+  expect(first).toHaveLength(1);
+  expect(first[0]?.native).toBe(ID.native);
+  expect(first[0]?.sourcePath).toBe(path);
+  expect(first[0]?.size).toBeGreaterThan(0);
+
+  writeFileSync(path, user("hello") + assistant([{ type: "text", text: "world" }]));
+  const second = await r.probe();
+  expect(second).toHaveLength(1);
+  expect(second[0]?.size).toBeGreaterThan(first[0]!.size);
+});

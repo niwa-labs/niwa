@@ -596,3 +596,17 @@ test("Codex configuration updates and ambient context tool outputs are metadata,
     output: "delegated reply",
   });
 });
+
+test("probe fingerprints rollouts and reflects thread title changes via auxStamp", async () => {
+  const path = rollout(NATIVE, meta(NATIVE) + record(1, "response_item", { type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }));
+  const r = reading();
+  const before = await r.probe();
+  expect(before).toHaveLength(1);
+  expect(before[0]?.native).toBe(ID.native);
+  expect(before[0]?.sourcePath).toBe(path);
+  expect(before[0]?.auxStamp).toBeUndefined();
+
+  writeFileSync(join(home, "session_index.jsonl"), `${JSON.stringify({ id: NATIVE, thread_name: "Renamed thread" })}\n`);
+  const after = await r.probe();
+  expect(after[0]?.auxStamp).toBe("Renamed thread");
+});

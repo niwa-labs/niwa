@@ -22,9 +22,11 @@ import {
   EMPTY,
   LocatorSchema,
   NOT_SCANNED,
+  NativeSessionIdSchema,
   canonicalStorageRoot,
   failedCoverage,
   insertedRanges,
+  mapWithConcurrency,
   sessionId,
   titleFromText,
   unavailableCoverage,
@@ -40,6 +42,7 @@ import type {
   SessionInfo,
   SessionReading,
   SessionRecord,
+  SessionSourceFingerprint,
 } from "@niwa-labs/harness";
 import { realPlace } from "@niwa-labs/sandbox";
 
@@ -511,26 +514,54 @@ export class GrokReading implements SessionReading {
     return best;
   }
 
+  async probe(): Promise<SessionSourceFingerprint[]> {
+    const locations = await this.#scanLocations();
+    const probed = await mapWithConcurrency(locations, 32, async (loc): Promise<SessionSourceFingerprint | null> => {
+      const [updatesStat, summaryStat] = await Promise.all([
+        stat(loc.updatesPath).catch(() => undefined),
+        stat(loc.summaryPath).catch(() => undefined),
+      ]);
+      if (updatesStat === undefined && summaryStat === undefined) return null;
+      const parsed = NativeSessionIdSchema.safeParse(loc.native);
+      if (!parsed.success) return null;
+      const mtimeMs = Math.max(0, Math.trunc(Math.max(updatesStat?.mtimeMs ?? 0, summaryStat?.mtimeMs ?? 0)));
+      const size = (updatesStat?.size ?? 0) + (summaryStat?.size ?? 0);
+      return {
+        native: parsed.data,
+        sourcePath: updatesStat !== undefined ? loc.updatesPath : loc.summaryPath,
+        mtimeMs,
+        size,
+      };
+    });
+    const seen = new Map<string, SessionSourceFingerprint>();
+    for (const item of probed) {
+      if (item === null) continue;
+      const prev = seen.get(item.native);
+      if (prev === undefined || item.mtimeMs > prev.mtimeMs) seen.set(item.native, item);
+    }
+    return [...seen.values()];
+  }
+
   async *list(filter?: SessionFilter): AsyncIterable<SessionInfo> {
     const wantedNatives = filter?.natives ? new Set(filter.natives) : undefined;
     const wantedCwd = filter?.cwd === undefined ? undefined : realPlace(filter.cwd);
     const locations = await this.#scanLocations();
-    const seen = new Set<string>();
-
-    for (const loc of locations) {
-      if (wantedNatives !== undefined && !wantedNatives.has(loc.native)) continue;
-      const updatesStat = await stat(loc.updatesPath).catch(() => undefined);
-      const summaryStat = await stat(loc.summaryPath).catch(() => undefined);
-      if (updatesStat === undefined && summaryStat === undefined) continue;
+    const candidates = wantedNatives === undefined
+      ? locations
+      : locations.filter((loc) => wantedNatives.has(loc.native));
+    const scanned = await mapWithConcurrency(candidates, 24, async (loc): Promise<{ native: string; info: SessionInfo } | null> => {
+      const [updatesStat, summaryStat] = await Promise.all([
+        stat(loc.updatesPath).catch(() => undefined),
+        stat(loc.summaryPath).catch(() => undefined),
+      ]);
+      if (updatesStat === undefined && summaryStat === undefined) return null;
 
       const summary = summaryStat !== undefined ? await readSummary(loc.summaryPath) : undefined;
       const native = summary?.id ?? loc.native;
-      if (wantedNatives !== undefined && !wantedNatives.has(native)) continue;
-      if (seen.has(native)) continue;
-      seen.add(native);
+      if (wantedNatives !== undefined && !wantedNatives.has(native)) return null;
 
       const cwd = summary?.cwd ?? loc.cwdFromDir;
-      if (wantedCwd !== undefined && realPlace(cwd) !== wantedCwd) continue;
+      if (wantedCwd !== undefined && realPlace(cwd) !== wantedCwd) return null;
 
       const updatedMs =
         summary?.updatedAt ??
@@ -542,15 +573,24 @@ export class GrokReading implements SessionReading {
           summaryStat?.birthtimeMs || summaryStat?.mtimeMs || updatedMs,
         );
 
-      if (filter?.since !== undefined && updatedMs < filter.since) continue;
+      if (filter?.since !== undefined && updatedMs < filter.since) return null;
 
-      yield {
-        id: sessionId(this.#harness, native),
-        ...(summary?.title === undefined ? {} : { title: summary.title }),
-        cwd,
-        ...(startedMs > 0 ? { startedAt: timestamp(Math.trunc(startedMs)) } : {}),
-        ...(updatedMs > 0 ? { updatedAt: timestamp(Math.trunc(updatedMs)) } : {}),
+      return {
+        native,
+        info: {
+          id: sessionId(this.#harness, native),
+          ...(summary?.title === undefined ? {} : { title: summary.title }),
+          cwd,
+          ...(startedMs > 0 ? { startedAt: timestamp(Math.trunc(startedMs)) } : {}),
+          ...(updatedMs > 0 ? { updatedAt: timestamp(Math.trunc(updatedMs)) } : {}),
+        },
       };
+    });
+    const seen = new Set<string>();
+    for (const entry of scanned) {
+      if (entry === null || seen.has(entry.native)) continue;
+      seen.add(entry.native);
+      yield entry.info;
     }
   }
 

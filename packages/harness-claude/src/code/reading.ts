@@ -26,6 +26,7 @@ import type {
   SessionInfo,
   SessionReading,
   SessionRecord,
+  SessionSourceFingerprint,
   InsertionOrigin,
   ToolShape,
 } from "@niwa-labs/harness";
@@ -37,6 +38,7 @@ import {
   canonicalStorageRoot,
   failedCoverage,
   insertedRanges,
+  mapWithConcurrency,
   takeImages,
   titleFromText,
   unavailableCoverage,
@@ -259,13 +261,34 @@ export class ClaudeCodeReading implements SessionReading {
     return { root: canonicalStorageRoot(this.#projectsRoot), format: "claude" };
   }
 
+  /** Fast source fingerprint probe without opening or parsing JSONL transcript files. */
+  async probe(): Promise<SessionSourceFingerprint[]> {
+    const found = await this.#discoverAll();
+    const probed = await mapWithConcurrency(found, 32, async (entry): Promise<SessionSourceFingerprint | null> => {
+      if (entry.native.length === 0) return null;
+      const st = await stat(entry.path).catch(() => undefined);
+      const mtimeMs = st !== undefined && Number.isFinite(st.mtimeMs) && st.mtimeMs >= 0 ? Math.trunc(st.mtimeMs) : 0;
+      const size = st?.size ?? 0;
+      return {
+        native: NativeSessionIdSchema.parse(entry.native),
+        sourcePath: entry.path,
+        mtimeMs,
+        size,
+      };
+    });
+    const out: SessionSourceFingerprint[] = [];
+    for (const item of probed) if (item !== null) out.push(item);
+    return out;
+  }
+
   /** The sessions on disk. */
   async *list(filter?: SessionFilter): AsyncIterable<SessionInfo> {
     const wanted = filter?.natives === undefined ? undefined : new Set(filter.natives);
-    for await (const found of this.#discover()) {
-      // A session that is not wanted is left out before its log is opened.
-      if (wanted !== undefined && !wanted.has(found.native)) continue;
-      const info = await this.#infoOf(found);
+    const all = await this.#discoverAll();
+    // A session that is not wanted is left out before its log is opened.
+    const candidates = wanted === undefined ? all : all.filter((found) => wanted.has(found.native));
+    const infos = await mapWithConcurrency(candidates, 24, async (found) => await this.#infoOf(found));
+    for (const info of infos) {
       if (info === null) continue;
       if (filter?.cwd !== undefined && info.cwd !== filter.cwd) continue;
       if (filter?.since !== undefined && (info.updatedAt === undefined || info.updatedAt < filter.since)) {
@@ -358,38 +381,53 @@ export class ClaudeCodeReading implements SessionReading {
     }
   }
 
-  /** Every log under the root: the sessions of the projects, and the logs of their subagents. */
-  async *#discover(): AsyncGenerator<FoundLog> {
-    for (const projectDir of await dirNamesOf(this.#projectsRoot)) {
+  /** Every log under the root, discovered with bounded concurrency while keeping deterministic order. */
+  async #discoverAll(): Promise<FoundLog[]> {
+    const projectDirs = await dirNamesOf(this.#projectsRoot);
+    const perProject = await mapWithConcurrency(projectDirs, 16, async (projectDir): Promise<FoundLog[]> => {
       const dir = join(this.#projectsRoot, projectDir);
-      // The entries are read by name, not by what they are: a log that cannot be opened is
-      // still a session that is there, and a session that is gone is a different fact.
-      for (const name of await entryNamesOf(dir)) {
-        const sessionId = sessionIdOfFile(name);
-        if (sessionId === null) continue;
-        yield {
-          path: sessionLogOf(dir, sessionId),
+      const [entries, subdirs] = await Promise.all([entryNamesOf(dir), dirNamesOf(dir)]);
+      const logs: FoundLog[] = [];
+      for (const name of entries) {
+        const sid = sessionIdOfFile(name);
+        if (sid === null) continue;
+        logs.push({
+          path: sessionLogOf(dir, sid),
           projectDir: dir,
-          native: sessionId,
+          native: sid,
           parent: undefined,
-        };
+        });
       }
-      for (const name of await dirNamesOf(dir)) {
-        const sessionId = sessionIdOfFile(`${name}.jsonl`);
-        if (sessionId === null) continue;
-        const subagentsDir = subagentsDirOf(dir, sessionId);
-        for (const file of await fileNamesOf(subagentsDir)) {
+      const subSessions = subdirs
+        .map((name) => sessionIdOfFile(`${name}.jsonl`))
+        .filter((sid): sid is string => sid !== null);
+      const perSub = await mapWithConcurrency(subSessions, 16, async (sid): Promise<FoundLog[]> => {
+        const subagentsDir = subagentsDirOf(dir, sid);
+        const files = await fileNamesOf(subagentsDir);
+        const nested: FoundLog[] = [];
+        for (const file of files) {
           const agentId = agentIdOfFile(file);
           if (agentId === null) continue;
-          yield {
-            path: subagentLogOf(dir, sessionId, agentId),
+          nested.push({
+            path: subagentLogOf(dir, sid, agentId),
             projectDir: dir,
             native: nativeIdOfSubagent(agentId),
-            parent: sessionId,
-          };
+            parent: sid,
+          });
         }
-      }
-    }
+        return nested;
+      });
+      for (const nested of perSub) logs.push(...nested);
+      return logs;
+    });
+    const out: FoundLog[] = [];
+    for (const batch of perProject) out.push(...batch);
+    return out;
+  }
+
+  /** Every log under the root: the sessions of the projects, and the logs of their subagents. */
+  async *#discover(): AsyncGenerator<FoundLog> {
+    yield* await this.#discoverAll();
   }
 
   /** What is known about a session: its id, its working directory, its title and its times. */

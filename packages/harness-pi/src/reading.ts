@@ -44,9 +44,11 @@ import {
   EMPTY,
   LocatorSchema,
   NOT_SCANNED,
+  NativeSessionIdSchema,
   TitleCache,
   canonicalStorageRoot,
   failedCoverage,
+  mapWithConcurrency,
   sessionId,
   takeImages,
   titleFromText,
@@ -65,6 +67,7 @@ import type {
   SessionInfo,
   SessionReading,
   SessionRecord,
+  SessionSourceFingerprint,
   TitleKey,
 } from "@niwa-labs/harness";
 
@@ -1021,37 +1024,76 @@ export function piReading(options: PiReadingOptions): SessionReading {
       return { root: canonicalStorageRoot(root), format: "pi" };
     },
 
+    async probe(): Promise<SessionSourceFingerprint[]> {
+      const projects = await projectsOf();
+      const perProject = await mapWithConcurrency(projects, 16, async (project) => {
+        const [names, runs] = await Promise.all([filesOfProject(project), runSessionsOf(project)]);
+        const files: { path: string; native: string | null }[] = [];
+        for (const name of names.sort()) {
+          const native = nativeIdOfFileName(name);
+          if (native !== null) files.push({ path: join(root, project, name), native });
+        }
+        for (const path of runs) files.push({ path, native: null });
+        return await mapWithConcurrency(files, 32, async (file): Promise<SessionSourceFingerprint | null> => {
+          const info = await stat(file.path).catch(() => null);
+          if (info === null) return null;
+          const native = file.native ?? (await readHeader(file.path).catch(() => null))?.id ?? null;
+          if (native === null) return null;
+          return {
+            native: NativeSessionIdSchema.parse(native),
+            sourcePath: file.path,
+            mtimeMs: Math.max(0, Math.trunc(info.mtimeMs)),
+            size: info.size,
+          };
+        });
+      });
+      const deduped = new Map<string, SessionSourceFingerprint>();
+      for (const batch of perProject) {
+        for (const item of batch) {
+          if (item === null) continue;
+          const earlier = deduped.get(item.native);
+          if (earlier === undefined || earlier.mtimeMs < item.mtimeMs) {
+            deduped.set(item.native, item);
+          }
+        }
+      }
+      return [...deduped.values()];
+    },
+
     async *list(filter?: SessionFilter): AsyncIterable<SessionInfo> {
       const wanted = filter?.natives === undefined ? undefined : new Set(filter.natives);
       // One id names one session: of several files with the same id, the one written last.
       const found = new Map<string, SessionInfo>();
-      for (const project of await projectsOf()) {
+      const projects = await projectsOf();
+      const perProject = await mapWithConcurrency(projects, 16, async (project) => {
         // The sessions of the project itself, and the sessions of the runs of subagents that
         // were spawned inside them.
+        const [names, runs] = await Promise.all([filesOfProject(project), runSessionsOf(project)]);
         const files: { path: string; native: string | null }[] = [];
-        for (const name of (await filesOfProject(project)).sort()) {
-          files.push({ path: join(root, project, name), native: nativeIdOfFileName(name) });
+        for (const name of names.sort()) {
+          const native = nativeIdOfFileName(name);
+          if (native !== null) files.push({ path: join(root, project, name), native });
         }
-        for (const path of await runSessionsOf(project)) {
+        for (const path of runs) {
           files.push({ path, native: null });
         }
 
-        for (const file of files) {
+        return await mapWithConcurrency(files, 24, async (file): Promise<{ native: string; listed: SessionInfo; updatedAt: number } | null> => {
           // A session that is not wanted is left out before its file is opened.
-          if (wanted !== undefined && file.native !== null && !wanted.has(file.native)) continue;
+          if (wanted !== undefined && file.native !== null && !wanted.has(file.native)) return null;
           const info = await stat(file.path).catch(() => null);
-          if (info === null) continue;
+          if (info === null) return null;
           const updatedAt = Math.max(0, Math.floor(info.mtimeMs));
-          if (filter?.since !== undefined && updatedAt < filter.since) continue;
+          if (filter?.since !== undefined && updatedAt < filter.since) return null;
           const meta = await readMeta(file.path).catch(() => null);
           const header = meta?.header ?? null;
           // A session of a run takes pi's own id from its header; the file of a session of a
           // project takes it from the name of the file.
           const native = file.native ?? header?.id ?? null;
-          if (native === null) continue;
-          if (wanted !== undefined && !wanted.has(native)) continue;
+          if (native === null) return null;
+          if (wanted !== undefined && !wanted.has(native)) return null;
           const cwd = header?.cwd;
-          if (filter?.cwd !== undefined && cwd !== filter.cwd) continue;
+          if (filter?.cwd !== undefined && cwd !== filter.cwd) return null;
           const startedAt =
             atOf(header?.timestamp) ??
             (file.native === null ? undefined : startedAtOfFileName(basename(file.path)));
@@ -1066,8 +1108,14 @@ export function piReading(options: PiReadingOptions): SessionReading {
             ...(startedAt === undefined ? {} : { startedAt: timestamp(startedAt) }),
             updatedAt: timestamp(updatedAt),
           };
-          const earlier = found.get(native);
-          if (earlier === undefined || (earlier.updatedAt ?? 0) < updatedAt) found.set(native, listed);
+          return { native, listed, updatedAt };
+        });
+      });
+      for (const batch of perProject) {
+        for (const item of batch) {
+          if (item === null) continue;
+          const earlier = found.get(item.native);
+          if (earlier === undefined || (earlier.updatedAt ?? 0) < item.updatedAt) found.set(item.native, item.listed);
         }
       }
       yield* found.values();
