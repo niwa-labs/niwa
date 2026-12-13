@@ -11,7 +11,19 @@ import { AccessGranted, CORE_TYPES, keyUnder, runIdOfPrincipal, seq, stableJson 
 import type { Address, Answer, Effect, JournalReader, JsonValue, Principal, RecordId, RecordTypeName, Recovery, Seq, StoredRecord } from "@niwa-labs/core";
 import { RequestAnswered, RequestCancelledRecord, RequestCreated, RequestExpiredRecord } from "@niwa-labs/requests/records";
 import type { RequestId } from "@niwa-labs/requests/records";
-import { SessionEnded, SessionMarked, SessionStartReserved, SessionStarted, SessionTransferred, SessionTurnSettled, SessionTurnStarted } from "@niwa-labs/sessions/records";
+import {
+  SessionEnded,
+  SessionMarked,
+  SessionOperationCancelled,
+  SessionOperationReady,
+  SessionOperationUncertain,
+  SessionStartReserved,
+  SessionStarted,
+  SessionTransferred,
+  SessionTurnSettled,
+  SessionTurnStarted,
+} from "@niwa-labs/sessions/records";
+import type { OperationMilestone } from "@niwa-labs/sessions/records";
 import type { z } from "zod";
 
 import type { WorkflowPhases } from "./language.ts";
@@ -182,6 +194,18 @@ export interface SessionRecordState {
   startedSeq: Seq;
 }
 
+/** Folded ready/terminal milestone signal for a durable host session operation. */
+export interface ReadyOperationState {
+  readonly op: string;
+  readonly milestone: OperationMilestone;
+  readonly resultRef: string;
+  readonly digest: string;
+  readonly outcome?: "ok" | "error" | "cancelled" | "uncertain";
+  readonly at: number;
+  readonly seq: Seq;
+  readonly rev: number;
+}
+
 /** The record types folded by `RunStore`. */
 export const RUN_STORE_TYPES: readonly RecordTypeName[] = [
   RunRequested.name,
@@ -215,12 +239,16 @@ export const RUN_STORE_TYPES: readonly RecordTypeName[] = [
   SessionEnded.name,
   SessionTurnStarted.name,
   SessionTurnSettled.name,
+  SessionOperationReady.name,
+  SessionOperationCancelled.name,
+  SessionOperationUncertain.name,
   CORE_TYPES.accessGranted,
 ];
 
 const CHUNK = 5000;
 
 const turnKey = (session: string, operation: string): string => `${session}\0${operation}`;
+const opMilestoneKey = (op: string, milestone: OperationMilestone): string => `${op}\0${milestone}`;
 
 /** Synchronous, deterministic fold of all workflow runs and their linked resources. */
 export class RunStore {
@@ -235,8 +263,13 @@ export class RunStore {
   private readonly sessions = new Map<string, SessionRecordState>();
   private readonly sessionRefById = new Map<string, string>();
   private readonly reservedMarks = new Map<string, { mark: string; run?: string; operation: string }>();
+  private readonly reservedStartOps = new Set<string>();
   private readonly sessionMarks = new Map<string, Set<string>>();
   private readonly settledTurns = new Map<string, z.infer<typeof SessionTurnSettled.schema>["result"]>();
+  private readonly readyOpsByMilestone = new Map<string, ReadyOperationState>();
+  private readonly readyOpsTerminal = new Map<string, ReadyOperationState>();
+  private readonly operationCancelled = new Map<string, { reason: string; at: number; seq: Seq }>();
+  private readonly operationUncertain = new Map<string, { reason: string; at: number; seq: Seq }>();
 
   get lastSeq(): Seq {
     return this.cursor;
@@ -717,12 +750,49 @@ export class RunStore {
 
       case SessionStartReserved.name: {
         const parsed = SessionStartReserved.schema.safeParse(row.data);
-        if (!parsed.success || parsed.data.mark === undefined) return;
+        if (!parsed.success) return;
+        this.reservedStartOps.add(parsed.data.operation);
+        if (parsed.data.mark === undefined) return;
         this.reservedMarks.set(parsed.data.mark, {
           mark: parsed.data.mark,
           ...(parsed.data.run === undefined ? {} : { run: parsed.data.run }),
           operation: parsed.data.operation,
         });
+        return;
+      }
+
+      case SessionOperationReady.name: {
+        const parsed = SessionOperationReady.schema.safeParse(row.data);
+        if (!parsed.success) return;
+        const data = parsed.data;
+        const entry: ReadyOperationState = {
+          op: data.op,
+          milestone: data.milestone,
+          resultRef: data.resultRef,
+          digest: data.digest,
+          ...(data.outcome === undefined ? {} : { outcome: data.outcome }),
+          at,
+          seq: row.seq,
+          rev: data.rev,
+        };
+        this.readyOpsByMilestone.set(opMilestoneKey(data.op, data.milestone), entry);
+        if (data.outcome === "error" || data.outcome === "cancelled" || data.outcome === "uncertain") {
+          this.readyOpsTerminal.set(data.op, entry);
+        }
+        return;
+      }
+
+      case SessionOperationCancelled.name: {
+        const parsed = SessionOperationCancelled.schema.safeParse(row.data);
+        if (!parsed.success) return;
+        this.operationCancelled.set(parsed.data.op, { reason: parsed.data.reason, at, seq: row.seq });
+        return;
+      }
+
+      case SessionOperationUncertain.name: {
+        const parsed = SessionOperationUncertain.schema.safeParse(row.data);
+        if (!parsed.success) return;
+        this.operationUncertain.set(parsed.data.op, { reason: parsed.data.reason, at, seq: row.seq });
         return;
       }
 
@@ -794,6 +864,93 @@ export class RunStore {
       seen.add(next);
       current = next;
     }
+  }
+
+  /**
+   * Direct verified `continueAsNew` successor of `run`: requires both
+   * `RunSuperseded(run, by, reason: "continued-as-new")` and `RunRequested(by, continuedFrom: run)`
+   * with matching script, installation, workflow, parent, and policy allow version.
+   */
+  verifiedContinuationOf(run: string): RunId | undefined {
+    const state = this.runs.get(run);
+    const nextId = state?.continuedTo;
+    if (state === undefined || nextId === undefined) return undefined;
+    const next = this.runs.get(nextId);
+    if (next === undefined || next.continuedFrom !== run) return undefined;
+    if (next.requested.file !== state.requested.file) return undefined;
+    if (next.requested.installation !== state.requested.installation) return undefined;
+    if (next.requested.workflow !== state.requested.workflow) return undefined;
+    if (next.requested.parent?.run !== state.requested.parent?.run) return undefined;
+    if (next.requested.allow?.version !== state.requested.allow?.version) return undefined;
+    return nextId;
+  }
+
+  /** Follow a verified `continuedFrom` lineage chain to its latest run id. */
+  verifiedContinuationTip(run: RunId): RunId {
+    let current = run;
+    const seen = new Set<string>([current]);
+    for (;;) {
+      const next = this.verifiedContinuationOf(current);
+      if (next === undefined || seen.has(next)) return current;
+      seen.add(next);
+      current = next;
+    }
+  }
+
+  /** Whether `run` (following verified `continuedFrom` / supersession lineage) has terminated without a live successor. */
+  isLineageTerminated(run: RunId): boolean {
+    const tip = this.verifiedContinuationTip(run);
+    const state = this.runs.get(tip);
+    if (state === undefined) return false;
+    if (state.finished === undefined) return false;
+    if (state.finished.outcome.status === "superseded") {
+      const latest = this.followSuperseded(tip);
+      const latestState = this.runs.get(latest);
+      return latestState === undefined || latestState.finished !== undefined;
+    }
+    return true;
+  }
+
+  /** Folded `SessionOperationReady` milestone or terminal outcome for `op`, if already committed. */
+  readyOperation(op: string, milestone?: OperationMilestone): ReadyOperationState | undefined {
+    if (milestone !== undefined) {
+      const exact = this.readyOpsByMilestone.get(opMilestoneKey(op, milestone));
+      if (exact !== undefined) return exact;
+    }
+    return this.readyOpsTerminal.get(op);
+  }
+
+  /** Folded `SessionOperationCancelled` fact for `op`, if already committed. */
+  cancelledOperation(op: string): { reason: string; at: number; seq: Seq } | undefined {
+    return this.operationCancelled.get(op);
+  }
+
+  /** Folded `SessionOperationUncertain` fact for `op`, if already committed. */
+  uncertainOperation(op: string): { reason: string; at: number; seq: Seq } | undefined {
+    return this.operationUncertain.get(op);
+  }
+
+  /** Whether `SessionStartReserved` was recorded under `operationPrefix` (exact or child step). */
+  hasStartReservationForOperation(operationPrefix: string): boolean {
+    if (this.reservedStartOps.has(operationPrefix)) return true;
+    const prefix = `${operationPrefix}/`;
+    for (const op of this.reservedStartOps) {
+      if (op.startsWith(prefix)) return true;
+    }
+    return false;
+  }
+
+  /** All `session_operation` step attempts recorded on `run` (including settled/stopped ones, for reconciliation). */
+  sessionOperationAttemptsOf(run: string): Array<{ step: StepAttemptState; wait: Extract<StepWaitSpec, { kind: "session_operation" }> }> {
+    const state = this.runs.get(run);
+    if (state === undefined) return [];
+    const out: Array<{ step: StepAttemptState; wait: Extract<StepWaitSpec, { kind: "session_operation" }> }> = [];
+    for (const attempt of state.attempts) {
+      if (attempt.wait?.kind === "session_operation") {
+        out.push({ step: attempt, wait: attempt.wait });
+      }
+    }
+    return out;
   }
 
   parentOf(run: string): string | undefined {

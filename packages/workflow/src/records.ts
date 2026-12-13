@@ -315,6 +315,14 @@ export const StepWaitSpec = z.discriminatedUnion("kind", [
     wakeAt: z.number().int().optional(),
   }),
   z.object({
+    kind: z.literal("session_operation"),
+    op: z.string().min(1),
+    digest: z.string().min(1),
+    action: z.string().min(1),
+    until: z.enum(["receipt", "answer", "settled", "startResult"]),
+    deadline: z.number().int().optional(),
+  }),
+  z.object({
     kind: z.literal("any"),
     groupId: z.string().min(1),
     sources: z.array(WaitAnySourceSpec).min(1),

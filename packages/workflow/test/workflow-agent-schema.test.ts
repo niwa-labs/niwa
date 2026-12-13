@@ -522,9 +522,12 @@ test("session.send infers the type of its turn wait and parses the exact answer 
   await host.call(RESUME, { run });
   await eventually(async () => (await host.records.read()).filter(row => row.type === "workflow.run.finished").length === 2);
   expect((await statusOf(host, run)).outcome).toMatchObject({ status: "done", result });
-  const settlements = (await host.records.read()).filter(row => row.type === "session.input.settled");
+  const records = await host.records.read();
+  const settlements = records.filter(row => row.type === "session.input.settled");
   expect(settlements).toHaveLength(2);
-  expect(settlements.some(row => (row.data as { operation: string }).operation.length > 200)).toBe(true);
+  // A >200-char workflow step label produces a >200-char workflow operationId and settles cleanly via the session operation bridge.
+  const startedSteps = records.filter(row => row.type === "workflow.step.started");
+  expect(startedSteps.some(row => (row.data as { operationId?: string }).operationId !== undefined && (row.data as { operationId: string }).operationId.length > 200)).toBe(true);
 }, 30_000);
 
 test("the workflow type checker requires narrowing an answer from a conditional schema", async () => {

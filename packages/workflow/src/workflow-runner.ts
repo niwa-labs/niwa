@@ -55,22 +55,55 @@ import type {
   StoredRecord,
   Verb,
 } from "@niwa-labs/core";
+import { gitWorktreeCreate, gitWorktreeGet, gitWorktreeRemove } from "@niwa-labs/git/records";
 import type { PluginApi, ServiceContext } from "@niwa-labs/plugin";
 import { QuestionName, RequestAnswered, RequestCancelledRecord, RequestExpiredRecord, requestAsk, requestCancel, requestCreate } from "@niwa-labs/requests/records";
 import {
+  SessionOperationCancelled,
+  SessionOperationQueued,
+  SessionOperationReady,
+  SessionOperationUncertain,
   SessionStartReserved,
   SessionStarted,
   SessionTurnSettled,
+  harnessGet,
+  sessionAsk,
   sessionEnd,
   sessionHandoff,
+  sessionStart,
   sessionTurnWait,
   sessionTurnWaitMany,
 } from "@niwa-labs/sessions/records";
-import type { SessionEventObservedPayload } from "@niwa-labs/sessions/records";
+import type { OperationInspectResult, SessionEventObservedPayload } from "@niwa-labs/sessions/records";
 import { scriptOn } from "@niwa-labs/script";
 import { z } from "zod";
 
+import {
+  assertOwnBlock,
+  buildAgentStartInput,
+  buildAgentWorktreeInput,
+  delegatedAgentSubstep,
+  sessionAgentMetaOf,
+  validateAgentInput,
+} from "./agent.ts";
+import type { AgentWorktree, SessionAgentMeta } from "./agent.ts";
 import { valueOf } from "./ask.ts";
+import {
+  agentPhaseKey,
+  agentPhaseOpId,
+  classifySessionOperation,
+  deriveWorkflowSessionOpId,
+  inspectResultToStepOutcome,
+  inspectSessionOperation,
+  isLoweredAgentCompositeStep,
+  isSessionOperationPortAvailable,
+  prepareSessionOperation,
+  rebuildPrepareInputForRecovery,
+  sessionOperationDigest,
+  stopRunSessionOperations,
+  stopSessionOperation,
+} from "./session-operation.ts";
+import type { ClassifiedSessionOperation, SessionOperationWaitSpec } from "./session-operation.ts";
 import { AskCancelled, AskExpired, REQUEST_WAIT_NAME, SLEEP_NAME, WAIT_ANY_NAME, WAIT_NAME, ofVersions, pausesRun, visibleOf } from "./bridge.ts";
 import type { ScopeOpenAnswer } from "./bridge.ts";
 import { WorkflowDb } from "./db.ts";
@@ -203,6 +236,13 @@ interface TurnsWaitEntry {
   readonly attempt: number;
   readonly handles: ReadonlyArray<{ session: string; ref: string; operation: string; turn?: number }>;
   readonly until: "first" | "all";
+}
+
+interface SessionOpWaitEntry {
+  readonly run: RunId;
+  readonly key: string;
+  readonly attempt: number;
+  readonly wait: SessionOperationWaitSpec;
 }
 
 interface WaitAnyGroupEntry {
@@ -415,6 +455,10 @@ export class WorkflowRunner {
   private readonly turnWaiters = new Map<string, Set<TurnWaitEntry>>();
   /** Indexed group session-turn waits: `${sessionRef}\0${operation}` -> Set<TurnsWaitEntry>. */
   private readonly turnsWaiters = new Map<string, Set<TurnsWaitEntry>>();
+  /** Indexed durable host session-operation waits: `op` -> Set<SessionOpWaitEntry>. */
+  private readonly sessionOpWaiters = new Map<string, Set<SessionOpWaitEntry>>();
+  /** In-flight settlement guard for session operations: `${run}\0${key}#${attempt}`. */
+  private readonly settlingSessionOps = new Set<string>();
   /** Active multi-channel `wait.any` groups keyed by `${run}\0${key}`. */
   private readonly waitAnyGroups = new Map<string, WaitAnyGroupEntry>();
   /** Indexed `wait.any` event/message listeners keyed by record type name. */
@@ -457,6 +501,9 @@ export class WorkflowRunner {
     }
     for (const set of this.anyTurnWaiters.values()) {
       for (const l of set) if (l.group.run === run) count += 1;
+    }
+    for (const set of this.sessionOpWaiters.values()) {
+      for (const entry of set) if (entry.run === run) count += 1;
     }
     return count;
   }
@@ -620,6 +667,12 @@ export class WorkflowRunner {
       }
       if (set.size === 0) this.turnsWaiters.delete(tKey);
     }
+    for (const [op, set] of [...this.sessionOpWaiters]) {
+      for (const entry of [...set]) {
+        if (entry.run === run) set.delete(entry);
+      }
+      if (set.size === 0) this.sessionOpWaiters.delete(op);
+    }
   }
 
   /**
@@ -645,9 +698,29 @@ export class WorkflowRunner {
     const toRecover: RunId[] = [];
     const toWake: RunId[] = [];
     const editedOnBoot: Array<{ run: RunId; reason: string }> = [];
+    const toStopOps: Array<{ run: RunId; op: string; reason: string }> = [];
 
     for (const state of this.deps.store.all()) {
-      if (state.finished !== undefined) continue;
+      if (state.finished !== undefined) {
+        if (state.finished.outcome.status !== "superseded" && this.deps.store.isLineageTerminated(state.run)) {
+          const reason =
+            state.finished.outcome.status === "cancelled"
+              ? `the run ${state.run} that started it was cancelled`
+              : `the run ${state.run} finished`;
+          for (const { step, wait } of this.deps.store.sessionOperationAttemptsOf(state.run)) {
+            if (step.outcome?.status !== "completed") {
+              toStopOps.push({ run: state.run, op: wait.op, reason });
+            }
+          }
+        }
+        continue;
+      }
+      // Also reconcile stopped steps on active runs whose session operations may not have stopped before crash.
+      for (const { step, wait } of this.deps.store.sessionOperationAttemptsOf(state.run)) {
+        if (step.cancelledByStop !== undefined && step.outcome?.status !== "completed") {
+          toStopOps.push({ run: state.run, op: wait.op, reason: step.cancelledByStop.reason });
+        }
+      }
       this.deps.watchDeadline(state.run);
       if (state.paused !== undefined) continue;
 
@@ -685,9 +758,15 @@ export class WorkflowRunner {
       // Otherwise: waiting run with open waits armed — 0 child spawns!
     }
 
-    if (editedOnBoot.length > 0 || toRecover.length > 0 || toWake.length > 0) {
+    if (toStopOps.length > 0 || editedOnBoot.length > 0 || toRecover.length > 0 || toWake.length > 0) {
       queueMicrotask(() => {
         if (this.closed) return;
+        const stopped = new Set<string>();
+        for (const { run, op, reason } of toStopOps) {
+          if (stopped.has(op)) continue;
+          stopped.add(op);
+          void stopSessionOperation(this.deps.api, op, reason, run);
+        }
         for (const { run, reason } of editedOnBoot) {
           void this.emitPaused(run, reason, undefined, 0, ["cancel"]);
         }
@@ -730,6 +809,8 @@ export class WorkflowRunner {
       this.childRunWaiters.clear();
       this.turnWaiters.clear();
       this.turnsWaiters.clear();
+      this.sessionOpWaiters.clear();
+      this.settlingSessionOps.clear();
       for (const group of this.waitAnyGroups.values()) {
         for (const fn of group.cleanups) fn();
       }
@@ -861,6 +942,11 @@ export class WorkflowRunner {
           return true;
         }
         this.registerTurnsWait({ run, key, attempt, handles, until: wait.until }, wait.wakeAt);
+        return false;
+      }
+      case "session_operation": {
+        this.registerSessionOpWait({ run, key, attempt, wait });
+        queueMicrotask(() => void this.reconcileSessionOpOnBoot(run, key, attempt, wait));
         return false;
       }
       case "any": {
@@ -1183,6 +1269,39 @@ export class WorkflowRunner {
           }
           break;
         }
+        case SessionOperationReady.name: {
+          const parsed = SessionOperationReady.schema.safeParse(row.data);
+          if (parsed.success) {
+            const { op, milestone, outcome } = parsed.data;
+            const waiters = this.sessionOpWaiters.get(op);
+            if (waiters !== undefined && waiters.size > 0) {
+              const isTerminal = outcome === "error" || outcome === "cancelled" || outcome === "uncertain";
+              for (const entry of [...waiters]) {
+                if (entry.wait.until === milestone || isTerminal) {
+                  this.unregisterSessionOpWait(entry);
+                  this.clearTimer(this.slotKey(entry.run, entry.key));
+                  reactions.push(() => void this.settleSessionOpWait(entry.run, entry.key, entry.attempt, entry.wait));
+                }
+              }
+            }
+          }
+          break;
+        }
+        case SessionOperationCancelled.name:
+        case SessionOperationUncertain.name: {
+          const op = (row.data as { op?: unknown }).op;
+          if (typeof op === "string") {
+            const waiters = this.sessionOpWaiters.get(op);
+            if (waiters !== undefined && waiters.size > 0) {
+              for (const entry of [...waiters]) {
+                this.unregisterSessionOpWait(entry);
+                this.clearTimer(this.slotKey(entry.run, entry.key));
+                reactions.push(() => void this.settleSessionOpWait(entry.run, entry.key, entry.attempt, entry.wait));
+              }
+            }
+          }
+          break;
+        }
         case SessionStartReserved.name: {
           const parsed = SessionStartReserved.schema.safeParse(row.data);
           if (parsed.success && parsed.data.run !== undefined && parsed.data.mark !== undefined) {
@@ -1361,6 +1480,461 @@ export class WorkflowRunner {
         if (set.size === 0) this.turnsWaiters.delete(tKey);
       }
     }
+  }
+
+  private registerSessionOpWait(entry: SessionOpWaitEntry): void {
+    let set = this.sessionOpWaiters.get(entry.wait.op);
+    if (set === undefined) {
+      set = new Set();
+      this.sessionOpWaiters.set(entry.wait.op, set);
+    }
+    set.add(entry);
+    if (entry.wait.deadline !== undefined) {
+      this.armTimer(this.slotKey(entry.run, entry.key), entry.wait.deadline, () => {
+        this.unregisterSessionOpWait(entry);
+        void this.expireSessionOpWait(entry.run, entry.key, entry.attempt, entry.wait);
+      });
+    }
+  }
+
+  private unregisterSessionOpWait(entry: SessionOpWaitEntry): void {
+    const set = this.sessionOpWaiters.get(entry.wait.op);
+    if (set !== undefined) {
+      set.delete(entry);
+      if (set.size === 0) this.sessionOpWaiters.delete(entry.wait.op);
+    }
+  }
+
+  private async expireSessionOpWait(run: RunId, key: string, attempt: number, wait: SessionOperationWaitSpec): Promise<void> {
+    if (this.closed) return;
+    const state = this.deps.store.get(run);
+    const step = state?.steps.get(key);
+    if (state === undefined || state.finished !== undefined || step === undefined || step.attempt !== attempt || step.outcome !== undefined || step.cancelledByStop !== undefined) {
+      return;
+    }
+    await stopSessionOperation(this.deps.api, wait.op, "workflow deadline exceeded", run);
+    await this.settleWait(run, key, attempt, {
+      status: "failed",
+      error: `session operation "${wait.action}" exceeded its workflow deadline`,
+      errorName: "DeadlineExceeded",
+      effectPossible: true,
+    });
+  }
+
+  /**
+   * Startup recovery for an open `session_operation` wait (0 child spawns).
+   * - If `sessions` has no record (`missing`, crash between `StepStarted` and `prepare`), repeats `prepare`.
+   * - If already ready/terminal, settles immediately and wakes the run.
+   * - If still pending/queued/cooling, keeps the run cold-parked until `SessionOperationReady`.
+   */
+  private async reconcileSessionOpOnBoot(
+    run: RunId,
+    key: string,
+    attempt: number,
+    wait: SessionOperationWaitSpec,
+  ): Promise<void> {
+    if (this.closed) return;
+    const state = this.deps.store.get(run);
+    if (state === undefined || state.finished !== undefined || state.paused !== undefined) return;
+    const step = state.steps.get(key);
+    if (step === undefined || step.attempt !== attempt || step.outcome !== undefined || step.cancelledByStop !== undefined) return;
+
+    if (!isSessionOperationPortAvailable(this.deps.api)) return;
+
+    if (wait.deadline !== undefined && wait.deadline <= this.clockNow()) {
+      await this.expireSessionOpWait(run, key, attempt, wait);
+      return;
+    }
+
+    // If a composite step already persisted its ask phase result before crashing in cleanup, finish cleanup directly.
+    if (isLoweredAgentCompositeStep(step)) {
+      const askSub = state.steps.get(agentPhaseKey(key, attempt, "ask"));
+      if (askSub?.outcome?.status === "completed") {
+        await this.settleSessionOpWait(run, key, attempt, wait);
+        return;
+      }
+    }
+
+    let inspected: OperationInspectResult;
+    try {
+      inspected = await inspectSessionOperation(this.deps.api, wait.op, wait.until);
+    } catch {
+      return;
+    }
+
+    if (this.closed) return;
+
+    if (inspected.status === "missing") {
+      const rebuilt = rebuildPrepareInputForRecovery(state, step, wait, this.deps.api.artifacts);
+      if (rebuilt === undefined) {
+        await this.settleWait(run, key, attempt, {
+          status: "unknown",
+          reason: `unable to reconstruct input for session operation "${wait.op}" after restart`,
+        });
+        return;
+      }
+      try {
+        const prepared = await prepareSessionOperation(this.deps.api, {
+          op: wait.op,
+          action: wait.action,
+          input: rebuilt.input,
+          digest: wait.digest,
+          until: wait.until,
+          ...(wait.deadline === undefined ? {} : { deadline: wait.deadline }),
+          run,
+          step: key,
+          ...(rebuilt.grantAction === undefined ? {} : { grantAction: rebuilt.grantAction }),
+          ...(rebuilt.grantTarget === undefined ? {} : { grantTarget: rebuilt.grantTarget }),
+          ...(state.requested.label ?? state.requested.workflow ? { originLabel: state.requested.label ?? state.requested.workflow } : {}),
+        });
+        if (prepared.ready) {
+          await this.settleSessionOpWait(run, key, attempt, wait);
+          return;
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const denied = error instanceof DeniedError;
+        await this.settleWait(
+          run,
+          key,
+          attempt,
+          denied
+            ? { status: "denied", reason: error.reason }
+            : { status: "failed", error: message, errorName: error instanceof Error ? error.name : undefined, effectPossible: false },
+        );
+        return;
+      }
+      // Re-check once after re-prepare in case it completed synchronously or raced with commit.
+      const again = await inspectSessionOperation(this.deps.api, wait.op, wait.until).catch(() => undefined);
+      if (again !== undefined && again.status !== "pending" && again.status !== "missing") {
+        await this.settleSessionOpWait(run, key, attempt, wait);
+      }
+      return;
+    }
+
+    if (inspected.status !== "pending") {
+      await this.settleSessionOpWait(run, key, attempt, wait);
+    }
+  }
+
+  /** Settle a `session_operation` wait once `sessions` reports milestone completion or terminal failure. */
+  private async settleSessionOpWait(
+    run: RunId,
+    key: string,
+    attempt: number,
+    wait: SessionOperationWaitSpec,
+  ): Promise<void> {
+    if (this.closed) return;
+    const guardKey = `${run}\0${key}#${String(attempt)}`;
+    if (this.settlingSessionOps.has(guardKey)) return;
+    this.settlingSessionOps.add(guardKey);
+    try {
+      const state = this.deps.store.get(run);
+      if (state === undefined || state.finished !== undefined) return;
+      const step = state.steps.get(key);
+      if (step === undefined || step.attempt !== attempt || step.outcome !== undefined || step.cancelledByStop !== undefined) {
+        return;
+      }
+
+      // If lowered composite already checkpointed its ask answer before a crash, jump straight to cleanup finalization.
+      if (isLoweredAgentCompositeStep(step)) {
+        const askSub = state.steps.get(agentPhaseKey(key, attempt, "ask"));
+        if (askSub?.outcome?.status === "completed") {
+          const cachedVal = storedStepValue(askSub.outcome, this.deps.api.artifacts);
+          await this.finalizeAgentCompositeAfterAsk(run, state, step, wait, {
+            status: "ready",
+            op: wait.op,
+            milestone: "answer",
+            resultRef: "cached",
+            digest: wait.digest,
+            result: cachedVal,
+          });
+          return;
+        }
+      }
+
+      const inspected = await inspectSessionOperation(this.deps.api, wait.op, wait.until, true);
+      if (this.closed) return;
+
+      if (inspected.status === "pending") {
+        // Earlier milestone or re-queued after reconciliation: re-arm listener.
+        this.registerSessionOpWait({ run, key, attempt, wait });
+        return;
+      }
+
+      if (inspected.status === "missing") {
+        const cancelled = this.deps.store.cancelledOperation(wait.op);
+        if (cancelled !== undefined) {
+          await this.settleWait(run, key, attempt, { status: "cancelled", reason: cancelled.reason });
+          return;
+        }
+        const uncertain = this.deps.store.uncertainOperation(wait.op);
+        if (uncertain !== undefined) {
+          await this.settleWait(run, key, attempt, { status: "unknown", reason: uncertain.reason });
+          return;
+        }
+        this.registerSessionOpWait({ run, key, attempt, wait });
+        return;
+      }
+
+      if (isLoweredAgentCompositeStep(step)) {
+        await this.finalizeAgentCompositeAfterAsk(run, state, step, wait, inspected);
+        return;
+      }
+
+      const converted = inspectResultToStepOutcome(inspected, step.action, this.deps.api.artifacts);
+      if (converted === undefined) {
+        this.registerSessionOpWait({ run, key, attempt, wait });
+        return;
+      }
+
+      const rawSession =
+        step.input !== null && typeof step.input === "object" && "session" in step.input
+          ? (step.input as { session?: unknown }).session
+          : undefined;
+      const targetRef =
+        converted.resource?.kind === "session"
+          ? converted.resource.ref
+          : typeof rawSession === "string"
+            ? (this.deps.store.sessionByRefOrId(rawSession)?.ref ?? rawSession)
+            : typeof rawSession === "object" && rawSession !== null && "harness" in rawSession && "native" in rawSession
+              ? `${String((rawSession as { harness: unknown }).harness)} ${String((rawSession as { native: unknown }).native)}`
+              : this.deps.store.sessionByOperation(step.operationId, true)?.ref;
+      const mutated =
+        converted.outcome.status === "completed"
+          ? this.isStepMutating({
+              action: step.action,
+              ...(step.effect === undefined ? {} : { effect: step.effect }),
+              ...(targetRef === undefined ? {} : { sessionRef: targetRef }),
+              hasPrompt: true,
+            })
+          : undefined;
+
+      await this.settleWait(run, key, attempt, converted.outcome, converted.resource, mutated);
+    } finally {
+      this.settlingSessionOps.delete(guardKey);
+    }
+  }
+
+  /**
+   * Finish phases 3b–5 of a lowered `session.start.<harness>` composite after its parkable `session.ask`
+   * operation completes, fails, or cancels: checkpoint answer -> `session.end` -> optional worktree inspect/remove.
+   */
+  private async finalizeAgentCompositeAfterAsk(
+    run: RunId,
+    state: RunRecordState,
+    step: StepAttemptState,
+    wait: SessionOperationWaitSpec,
+    inspected: Exclude<OperationInspectResult, { status: "pending" | "missing" }>,
+  ): Promise<void> {
+    const { key, attempt } = step;
+    const principal = principalOf("run", run);
+    const rootOp = step.operationId as OperationId;
+
+    const startSub = state.steps.get(agentPhaseKey(key, attempt, "start"));
+    const startVal =
+      startSub?.outcome?.status === "completed"
+        ? (storedStepValue(startSub.outcome, this.deps.api.artifacts) as { session?: string; ref?: string } | undefined)
+        : undefined;
+    const sessionId =
+      startVal?.session ?? (step.resource?.kind === "session" ? step.resource.id : undefined);
+    const sessionRef =
+      startVal?.ref ?? (step.resource?.kind === "session" ? step.resource.ref : undefined);
+
+    const wtSub = state.steps.get(agentPhaseKey(key, attempt, "worktree"));
+    const worktree =
+      wtSub?.outcome?.status === "completed"
+        ? (storedStepValue(wtSub.outcome, this.deps.api.artifacts) as { id: string; path: string; branch: string } | undefined)
+        : undefined;
+
+    if (inspected.status !== "ready") {
+      // Close session only if run is still active (otherwise closeRunResources closes it with exact run reason).
+      const currentRun = this.deps.store.get(run);
+      const currentStep = currentRun?.steps.get(key);
+      if (
+        sessionId !== undefined &&
+        currentRun !== undefined &&
+        currentRun.finished === undefined &&
+        currentStep?.cancelledByStop === undefined
+      ) {
+        const endReason =
+          inspected.status === "cancelled"
+            ? inspected.reason
+            : inspected.status === "uncertain"
+              ? "workflow question uncertain"
+              : "workflow question failed";
+        await this.deps.api
+          .call(delegatedAgentSubstep(sessionEnd, principal), { session: sessionId, reason: endReason }, { operationId: agentPhaseOpId(rootOp, "end") })
+          .catch(() => undefined);
+      }
+      const converted = inspectResultToStepOutcome(inspected, step.action, this.deps.api.artifacts);
+      if (converted !== undefined) {
+        await this.settleWait(run, key, attempt, converted.outcome, step.resource);
+      }
+      return;
+    }
+
+    // Durable checkpoint of the ask answer before running cleanup phases.
+    const askKey = agentPhaseKey(key, attempt, "ask");
+    const askSub = state.steps.get(askKey);
+    const askResultObj =
+      askSub?.outcome?.status === "completed"
+        ? (storedStepValue(askSub.outcome, this.deps.api.artifacts) as { value?: unknown } | undefined)
+        : (inspected.result as { value?: unknown } | undefined);
+    if (askSub?.outcome === undefined) {
+      const askOp = agentPhaseOpId(rootOp, "ask");
+      if (askSub === undefined) {
+        await this.emitStepStarted({
+          run,
+          key: askKey,
+          attempt: 1,
+          action: sessionAsk.name,
+          input: jsonOf({ session: sessionId ?? null }),
+          inputHash: stepInputHash(sessionAsk.name, jsonOf({ session: sessionId ?? null })),
+          operationId: askOp,
+          effect: "write",
+          recovery: "repeat-with-key",
+          ...(step.phase === undefined ? {} : { phase: step.phase }),
+          ...(step.branch === undefined ? {} : { branch: step.branch }),
+        });
+      }
+      await this.emitStepSettled(run, askKey, 1, outcomeToRecord(askResultObj ?? { value: null }, this.deps.api.artifacts));
+    }
+
+    const answerValue =
+      askResultObj !== null && typeof askResultObj === "object" && "value" in askResultObj
+        ? askResultObj.value
+        : inspected.result;
+
+    // Phase 4: close the single-turn session cleanly.
+    const endKey = agentPhaseKey(key, attempt, "end");
+    const endSub = this.deps.store.get(run)?.steps.get(endKey);
+    if (sessionId !== undefined && endSub?.outcome?.status !== "completed") {
+      const endOp = agentPhaseOpId(rootOp, "end");
+      if (endSub === undefined) {
+        await this.emitStepStarted({
+          run,
+          key: endKey,
+          attempt: 1,
+          action: sessionEnd.name,
+          input: jsonOf({ session: sessionId, reason: "workflow question finished" }),
+          inputHash: stepInputHash(sessionEnd.name, jsonOf({ session: sessionId, reason: "workflow question finished" })),
+          operationId: endOp,
+          effect: "write",
+          recovery: "repeat",
+          ...(step.phase === undefined ? {} : { phase: step.phase }),
+          ...(step.branch === undefined ? {} : { branch: step.branch }),
+        });
+      }
+      await this.deps.api
+        .call(
+          delegatedAgentSubstep(sessionEnd, principal),
+          { session: sessionId, reason: "workflow question finished" },
+          { operationId: endOp },
+        )
+        .catch(() => ({ ended: false }));
+      await this.emitStepSettled(run, endKey, 1, { status: "completed", value: { ended: true } });
+    }
+
+    // Phase 5: optional worktree inspect & cleanup/retain.
+    let finalResult: unknown = answerValue;
+    if (worktree !== undefined) {
+      const wtGetKey = agentPhaseKey(key, attempt, "wt-get");
+      const wtGetSub = this.deps.store.get(run)?.steps.get(wtGetKey);
+      let changed: boolean;
+      if (wtGetSub?.outcome?.status === "completed") {
+        const stored = storedStepValue(wtGetSub.outcome, this.deps.api.artifacts) as { dirty?: boolean; aheadOfBase?: number } | undefined;
+        changed = Boolean(stored?.dirty) || (stored?.aheadOfBase ?? 0) > 0;
+      } else {
+        const wtGetOp = agentPhaseOpId(rootOp, "wt-get");
+        if (wtGetSub === undefined) {
+          await this.emitStepStarted({
+            run,
+            key: wtGetKey,
+            attempt: 1,
+            action: gitWorktreeGet.name,
+            input: jsonOf({ id: worktree.id }),
+            inputHash: stepInputHash(gitWorktreeGet.name, jsonOf({ id: worktree.id })),
+            operationId: wtGetOp,
+            effect: "read",
+            recovery: "repeat",
+            ...(step.phase === undefined ? {} : { phase: step.phase }),
+            ...(step.branch === undefined ? {} : { branch: step.branch }),
+          });
+        }
+        try {
+          const now = await this.deps.api.call(
+            delegatedAgentSubstep(gitWorktreeGet, principal),
+            { id: worktree.id },
+            { operationId: wtGetOp },
+          );
+          await this.emitStepSettled(run, wtGetKey, 1, outcomeToRecord(now, this.deps.api.artifacts));
+          changed = now.dirty || now.aheadOfBase > 0;
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          await this.settleWait(run, key, attempt, {
+            status: "failed",
+            error: message,
+            errorName: error instanceof Error ? error.name : undefined,
+            effectPossible: true,
+          }, step.resource);
+          return;
+        }
+      }
+
+      if (!changed) {
+        const wtRmKey = agentPhaseKey(key, attempt, "wt-rm");
+        const wtRmSub = this.deps.store.get(run)?.steps.get(wtRmKey);
+        if (wtRmSub?.outcome?.status !== "completed") {
+          const wtRmOp = agentPhaseOpId(rootOp, "wt-rm");
+          if (wtRmSub === undefined) {
+            await this.emitStepStarted({
+              run,
+              key: wtRmKey,
+              attempt: 1,
+              action: gitWorktreeRemove.name,
+              input: jsonOf({ id: worktree.id }),
+              inputHash: stepInputHash(gitWorktreeRemove.name, jsonOf({ id: worktree.id })),
+              operationId: wtRmOp,
+              effect: "write",
+              recovery: "repeat",
+              ...(step.phase === undefined ? {} : { phase: step.phase }),
+              ...(step.branch === undefined ? {} : { branch: step.branch }),
+            });
+          }
+          try {
+            const removed = await this.deps.api.call(
+              delegatedAgentSubstep(gitWorktreeRemove, principal),
+              { id: worktree.id },
+              { operationId: wtRmOp },
+            );
+            await this.emitStepSettled(run, wtRmKey, 1, outcomeToRecord(removed, this.deps.api.artifacts));
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            await this.settleWait(run, key, attempt, {
+              status: "failed",
+              error: message,
+              errorName: error instanceof Error ? error.name : undefined,
+              effectPossible: true,
+            }, step.resource);
+            return;
+          }
+        }
+        finalResult = answerValue;
+      } else {
+        const kept: AgentWorktree = { ...worktree, changed };
+        finalResult = { ...(answerValue as object), worktree: kept };
+      }
+    }
+
+    const mutated = this.isStepMutating({
+      action: step.action,
+      effect: "write",
+      ...(sessionRef === undefined ? {} : { sessionRef }),
+      isAgent: true,
+      hasPrompt: true,
+    });
+    await this.settleWait(run, key, attempt, outcomeToRecord(finalResult, this.deps.api.artifacts), step.resource, mutated);
   }
 
   private buildTurnsResult(
@@ -1969,6 +2543,8 @@ export class WorkflowRunner {
     const { oldRun, newRun } = amend;
     const reason = `superseded by ${newRun}`;
 
+    // 0. Stop any unfinished session operations belonging to oldRun.
+    await stopRunSessionOperations(this.deps.api, this.deps.store, oldRun, reason, { respectContinuation: false });
     // 1. End un-adopted live sessions of oldRun.
     for (const session of this.deps.store.liveSessionsOf(oldRun)) {
       if (amend.adoptedSessions.has(session.ref)) continue;
@@ -2064,6 +2640,9 @@ export class WorkflowRunner {
         if (!stopHolds(rule, step.key)) continue;
         this.clearTimer(this.slotKey(run, step.key));
         this.removeWaitIndexFor(run, step.key);
+        if (step.wait?.kind === "session_operation" && step.outcome === undefined) {
+          await stopSessionOperation(this.deps.api, step.wait.op, reason, run);
+        }
         if (step.outcome === undefined) {
           await this.emitStepSettled(run, step.key, step.attempt, { status: "cancelled", reason });
           const warm = this.warmWaiters.get(this.slotKey(run, step.key));
@@ -2131,6 +2710,12 @@ export class WorkflowRunner {
         if (entry.run === run && entry.key === key) set.delete(entry);
       }
       if (set.size === 0) this.turnsWaiters.delete(tKey);
+    }
+    for (const [op, set] of [...this.sessionOpWaiters]) {
+      for (const entry of [...set]) {
+        if (entry.run === run && entry.key === key) set.delete(entry);
+      }
+      if (set.size === 0) this.sessionOpWaiters.delete(op);
     }
     this.unregisterWaitAnyGroup(run, key);
   }
@@ -2202,10 +2787,11 @@ export class WorkflowRunner {
     return { finished: false };
   }
 
-  /** Idempotently end live sessions, cancel open requests, and close the run's grant. */
+  /** Idempotently end live sessions, cancel open requests, stop pending operations, and close the run's grant. */
   async closeRunResources(run: RunId, reason: string): Promise<void> {
     if (this.cleanedUp.has(run)) return;
     this.cleanedUp.add(run);
+    await stopRunSessionOperations(this.deps.api, this.deps.store, run, reason, { respectContinuation: true });
     for (const session of this.deps.store.liveSessionsOf(run)) {
       await this.deps.api.call(sessionEnd, { session: session.ref, reason, workflowCleanup: true }).catch(() => undefined);
     }
@@ -2594,15 +3180,28 @@ export class WorkflowRunner {
       return now;
     };
 
-    const registerWarmWait = (key: string, markWaiting: () => void): Promise<unknown> => {
+    const registerWarmWait = (key: string, markWaiting: () => void, attempt?: number): Promise<unknown> => {
       markWaiting();
       return new Promise<unknown>((resolve, reject) => {
-        this.warmWaiters.set(this.slotKey(run, key), { run, key, resolve, reject });
+        const wrappedReject = (error: Error): void => {
+          if (error instanceof DeniedError) {
+            lastDeniedStep = { key, attempt: attempt ?? (this.deps.store.get(run)?.steps.get(key)?.attempt ?? 1) };
+          } else if (!(error instanceof StepCancelled) && !(error instanceof AskCancelled) && !(error instanceof AskExpired)) {
+            const stepAttempt = attempt ?? (this.deps.store.get(run)?.steps.get(key)?.attempt ?? 1);
+            const curStep = this.deps.store.get(run)?.steps.get(key);
+            if (curStep?.wait?.kind === "session_operation") {
+              stepFailed = true;
+              pausedStep ??= { key, attempt: stepAttempt, reason: error.message, choices: ["retry", "skip", "cancel"] };
+            }
+          }
+          reject(error);
+        };
+        this.warmWaiters.set(this.slotKey(run, key), { run, key, resolve, reject: wrappedReject });
       });
     };
 
     /** Replay an already-settled outcome in deterministic `ReplaySettleOrder`. */
-    const replayOutcome = (key: string, outcome: StepOutcome, action?: string): Promise<unknown> =>
+    const replayOutcome = (key: string, outcome: StepOutcome, action?: string, attempt?: number): Promise<unknown> =>
       replayOrder.settle(key, () => {
         switch (outcome.status) {
           case "completed":
@@ -2612,18 +3211,26 @@ export class WorkflowRunner {
           case "cancelled":
             if (action === requestAsk.name || action === REQUEST_WAIT_NAME) throw new AskCancelled(outcome.reason);
             throw new StepCancelled(key, outcome.reason);
-          case "denied":
+          case "denied": {
+            const stepAttempt = attempt ?? (this.deps.store.get(run)?.steps.get(key)?.attempt ?? 1);
+            lastDeniedStep = { key, attempt: stepAttempt };
             throw pausesRun(reconstructDenied(outcome));
+          }
           case "failed": {
             if (outcome.errorName === AskCancelled.name) throw new AskCancelled(outcome.error);
             if (outcome.errorName === AskExpired.name) throw new AskExpired(outcome.error);
             const err = makeNamedError(outcome.error, outcome.errorName);
+            const stepAttempt = attempt ?? (this.deps.store.get(run)?.steps.get(key)?.attempt ?? 1);
             stepFailed = true;
+            pausedStep ??= { key, attempt: stepAttempt, reason: outcome.error, choices: ["retry", "skip", "cancel"] };
             throw pausesRun(err);
           }
           case "unknown": {
-            const err = new Error(outcome.reason ?? "step outcome unknown");
+            const reason = outcome.reason ?? "step outcome unknown";
+            const err = new Error(reason);
+            const stepAttempt = attempt ?? (this.deps.store.get(run)?.steps.get(key)?.attempt ?? 1);
             stepFailed = true;
+            pausedStep ??= { key, attempt: stepAttempt, reason, choices: ["retry", "skip", "cancel"] };
             throw pausesRun(err);
           }
         }
@@ -2662,7 +3269,7 @@ export class WorkflowRunner {
             existing.resolution?.choice === "retry" &&
             (existing.outcome.status === "failed" || existing.outcome.status === "unknown" || existing.outcome.status === "denied");
           if (!retrying) {
-            return { hit: true, promise: replayOutcome(key, existing.outcome, existing.action) };
+            return { hit: true, promise: replayOutcome(key, existing.outcome, existing.action, existing.attempt) };
           }
           replayOrder.skip(key);
           return { hit: false, attempt: existing.attempt + 1, prior: existing, recompute: false };
@@ -2670,7 +3277,7 @@ export class WorkflowRunner {
         // Open parkable wait on THIS run: re-attach warm waiter without starting duplicate!
         if (existing.wait !== undefined) {
           replayOrder.skip(key);
-          return { hit: true, promise: registerWarmWait(key, markWaiting) };
+          return { hit: true, promise: registerWarmWait(key, markWaiting, existing.attempt) };
         }
         // Cut-off repeat step after crash: re-execute with same attempt & operationId.
         replayOrder.skip(key);
@@ -2814,6 +3421,32 @@ export class WorkflowRunner {
       // Special parkable action: `session.turn-wait-many`.
       if (name === sessionTurnWaitMany.name) {
         return executeSessionTurnWaitMany(req, input, jsonInput, attempt, operationId, cached.recompute);
+      }
+
+      // Built-in `session.start.<harness>` composite lowering (never triggered by custom stubs or user actions).
+      const builtinAgentMeta = (() => {
+        const direct = sessionAgentMetaOf(target);
+        if (direct !== undefined) return direct;
+        if (name.startsWith("session.start.")) {
+          const harness = name.slice("session.start.".length);
+          const matched = harness.length > 0 ? this.deps.actionFor(harness) : undefined;
+          if (matched !== undefined && String(matched.name) === name) {
+            return sessionAgentMetaOf(matched);
+          }
+        }
+        return undefined;
+      })();
+      if (builtinAgentMeta !== undefined && isSessionOperationPortAvailable(this.deps.api)) {
+        return executeAgentComposite(req, builtinAgentMeta, name, input, jsonInput, attempt, operationId, opts.reason);
+      }
+
+      // Direct parkable turn-bearing session operations (`session.start` w/ prompt, `session.send`,
+      // `session.resume` w/ prompt, `session.turn-send`, `session.turn`, `session.ask`, `session.ask-and-wait`, `session.compact`).
+      const classifiedSessionOp = isSessionOperationPortAvailable(this.deps.api)
+        ? classifySessionOperation(name, input)
+        : undefined;
+      if (classifiedSessionOp !== undefined) {
+        return executeSessionOperationCall(req, name, input, jsonInput, attempt, operationId, classifiedSessionOp, effect, recovery, opts.reason);
       }
 
       // Authorize & check visible before starting.
@@ -3043,6 +3676,528 @@ export class WorkflowRunner {
           ...(errorName === undefined ? {} : { errorName }),
           effectPossible: effectPossibleAfter(error),
         });
+        stepFailed = true;
+        pausedStep ??= { key, attempt, reason: message, choices: ["retry", "skip", "cancel"] };
+        throw pausesRun(error);
+      } finally {
+        if (abortMap.get(key) === controller) abortMap.delete(key);
+      }
+    };
+
+    const executeSessionOperationCall = async (
+      req: CallRequest,
+      name: string,
+      input: unknown,
+      jsonInput: JsonValue,
+      attempt: number,
+      operationId: OperationId,
+      classified: ClassifiedSessionOperation,
+      effect: Effect | undefined,
+      recovery: Recovery | undefined,
+      reason: string | undefined,
+    ): Promise<unknown> => {
+      const { key, phase, branch, markWaiting } = req;
+      // Authorize (including hold, visibility, and ask rules) before writing any wait descriptor.
+      try {
+        await authorizeStep(key, "call", name, {
+          input,
+          ...(reason === undefined ? {} : { reason }),
+        });
+        checkVisible(name, input);
+      } catch (error) {
+        if (error instanceof DeniedError) {
+          await this.emitStepStarted({
+            run,
+            key,
+            attempt,
+            action: name,
+            input: jsonInput,
+            inputHash: stepInputHash(name, jsonInput),
+            operationId,
+            ...(effect === undefined ? {} : { effect }),
+            ...(recovery === undefined ? {} : { recovery }),
+            ...(phase === undefined ? {} : { phase }),
+            ...(branch === undefined ? {} : { branch }),
+          });
+          await this.emitStepSettled(run, key, attempt, {
+            status: "denied",
+            reason: error.reason,
+            ...(error.denied === undefined
+              ? {}
+              : {
+                  denied: {
+                    grant: String(error.denied.grant),
+                    missing: error.denied.missing,
+                    ...(error.denied.record === undefined ? {} : { record: String(error.denied.record) }),
+                  },
+                }),
+          });
+          lastDeniedStep = { key, attempt };
+          throw pausesRun(error);
+        }
+        throw error;
+      }
+
+      const op = deriveWorkflowSessionOpId(run, key, operationId);
+      const digest = sessionOperationDigest(name, input);
+      const curRunState = this.deps.store.get(run);
+      const deadline = curRunState?.deadline;
+      const waitSpec: SessionOperationWaitSpec = {
+        kind: "session_operation",
+        op,
+        digest,
+        action: name,
+        until: classified.until,
+        ...(deadline === undefined ? {} : { deadline }),
+      };
+
+      // Write order: place durable wait descriptor in the FIRST `StepStarted` before preparing intent.
+      await this.emitStepStarted({
+        run,
+        key,
+        attempt,
+        action: name,
+        input: jsonInput,
+        inputHash: stepInputHash(name, jsonInput),
+        operationId,
+        ...(effect === undefined ? {} : { effect }),
+        ...(recovery === undefined ? {} : { recovery }),
+        ...(phase === undefined ? {} : { phase }),
+        ...(branch === undefined ? {} : { branch }),
+        wait: waitSpec,
+      });
+
+      // Reset per-session live event observation before starting a live turn on an existing session.
+      if (input !== null && typeof input === "object" && "session" in input) {
+        const rawSess = (input as { session?: unknown }).session;
+        const resolved =
+          typeof rawSess === "string"
+            ? (this.deps.store.sessionByRefOrId(rawSess)?.ref ?? rawSess)
+            : typeof rawSess === "object" && rawSess !== null && "harness" in rawSess && "native" in rawSess
+              ? `${String((rawSess as { harness: unknown }).harness)} ${String((rawSess as { native: unknown }).native)}`
+              : undefined;
+        if (resolved !== undefined) this.resetSessionObservation(resolved);
+      }
+
+      const originLabel = curRunState?.requested.label ?? curRunState?.requested.workflow;
+      let prepared: Awaited<ReturnType<typeof prepareSessionOperation>>;
+      try {
+        prepared = await prepareSessionOperation(this.deps.api, {
+          op,
+          action: name,
+          input: input ?? {},
+          digest,
+          until: classified.until,
+          ...(deadline === undefined ? {} : { deadline }),
+          run,
+          step: key,
+          ...(classified.grantTarget === undefined ? {} : { grantTarget: classified.grantTarget }),
+          ...(originLabel === undefined ? {} : { originLabel }),
+        });
+      } catch (error) {
+        if (error instanceof DeniedError) {
+          await this.emitStepSettled(run, key, attempt, {
+            status: "denied",
+            reason: error.reason,
+          });
+          lastDeniedStep = { key, attempt };
+          throw pausesRun(error);
+        }
+        const message = error instanceof Error ? error.message : String(error);
+        const errorName = error instanceof Error ? error.name : undefined;
+        await this.emitStepSettled(run, key, attempt, {
+          status: "failed",
+          error: message,
+          ...(errorName === undefined ? {} : { errorName }),
+          effectPossible: false,
+        });
+        stepFailed = true;
+        pausedStep ??= { key, attempt, reason: message, choices: ["retry", "skip", "cancel"] };
+        throw pausesRun(error);
+      }
+
+      const waitPromise = registerWarmWait(key, markWaiting, attempt);
+      this.registerSessionOpWait({ run, key, attempt, wait: waitSpec });
+
+      // Re-check immediately after registering listener to close lost-wake races.
+      if (
+        prepared.ready ||
+        this.deps.store.readyOperation(op, classified.until) !== undefined ||
+        this.deps.store.cancelledOperation(op) !== undefined ||
+        this.deps.store.uncertainOperation(op) !== undefined
+      ) {
+        void this.settleSessionOpWait(run, key, attempt, waitSpec);
+      }
+      return waitPromise;
+    };
+
+    /**
+     * Lower a built-in `session.start.<harness>` composite into durable substeps:
+     * optional worktree -> idle session.start -> parkable session.ask -> session.end -> worktree cleanup.
+     * No non-repeatable outer frame spans a quota wait.
+     */
+    const executeAgentComposite = async (
+      req: CallRequest,
+      agentMeta: SessionAgentMeta,
+      name: string,
+      rawInput: unknown,
+      jsonInput: JsonValue,
+      attempt: number,
+      operationId: OperationId,
+      reason: string | undefined,
+    ): Promise<unknown> => {
+      const { key, phase, branch, markWaiting } = req;
+
+      // 1. Authorize the wrapper action (`session.start.<harness>`) as the run principal + check visibility.
+      try {
+        await authorizeStep(key, "call", name, {
+          input: rawInput,
+          ...(reason === undefined ? {} : { reason }),
+        });
+        checkVisible(name, rawInput);
+      } catch (error) {
+        if (error instanceof DeniedError) {
+          await this.emitStepStarted({
+            run,
+            key,
+            attempt,
+            action: name,
+            input: jsonInput,
+            inputHash: stepInputHash(name, jsonInput),
+            operationId,
+            effect: "write",
+            recovery: "do-not-repeat",
+            ...(phase === undefined ? {} : { phase }),
+            ...(branch === undefined ? {} : { branch }),
+          });
+          await this.emitStepSettled(run, key, attempt, {
+            status: "denied",
+            reason: error.reason,
+            ...(error.denied === undefined
+              ? {}
+              : {
+                  denied: {
+                    grant: String(error.denied.grant),
+                    missing: error.denied.missing,
+                    ...(error.denied.record === undefined ? {} : { record: String(error.denied.record) }),
+                  },
+                }),
+          });
+          lastDeniedStep = { key, attempt };
+          throw pausesRun(error);
+        }
+        throw error;
+      }
+
+      // 2. Validate agent input schema, static invariants, and own harness option block before side effects.
+      let parsedInput: z.output<SessionAgentMeta["inputSchema"]>;
+      let answerSchema: JsonSchemaValue;
+      let blocks: ReturnType<typeof validateAgentInput>["blocks"];
+      try {
+        parsedInput = agentMeta.inputSchema.parse(rawInput);
+        const validated = validateAgentInput(agentMeta.harness, parsedInput);
+        answerSchema = validated.answerSchema;
+        blocks = validated.blocks;
+        const blockNames = Object.keys(blocks);
+        if (blockNames.length > 0) {
+          const { block: own } = await this.deps.api.call(harnessGet, { name: agentMeta.harness });
+          assertOwnBlock(agentMeta.harness, blockNames, own);
+        }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const errorName = error instanceof Error ? error.name : undefined;
+        await this.emitStepStarted({
+          run,
+          key,
+          attempt,
+          action: name,
+          input: jsonInput,
+          inputHash: stepInputHash(name, jsonInput),
+          operationId,
+          effect: "write",
+          recovery: "do-not-repeat",
+          ...(phase === undefined ? {} : { phase }),
+          ...(branch === undefined ? {} : { branch }),
+        });
+        await this.emitStepSettled(run, key, attempt, {
+          status: "failed",
+          error: message,
+          ...(errorName === undefined ? {} : { errorName }),
+          effectPossible: false,
+        });
+        stepFailed = true;
+        pausedStep ??= { key, attempt, reason: message, choices: ["retry", "skip", "cancel"] };
+        throw pausesRun(error);
+      }
+
+      const controller = new AbortController();
+      abortMap.set(key, controller);
+      try {
+        // Phase 1: optional worktree creation (recovers via Git reservation identity on replay).
+        let worktree: { id: string; path: string; branch: string } | undefined;
+        const wtInput = buildAgentWorktreeInput(parsedInput);
+        if (wtInput !== undefined) {
+          const wtKey = agentPhaseKey(key, attempt, "worktree");
+          const wtOp = agentPhaseOpId(operationId, "worktree");
+          const existingWt = this.deps.store.get(run)?.steps.get(wtKey);
+          if (existingWt?.outcome?.status === "completed") {
+            worktree = storedStepValue(existingWt.outcome, this.deps.api.artifacts) as { id: string; path: string; branch: string };
+          } else {
+            if (existingWt === undefined) {
+              await this.emitStepStarted({
+                run,
+                key: wtKey,
+                attempt: 1,
+                action: gitWorktreeCreate.name,
+                input: jsonOf(wtInput),
+                inputHash: stepInputHash(gitWorktreeCreate.name, jsonOf(wtInput)),
+                operationId: wtOp,
+                effect: "write",
+                recovery: "repeat",
+                ...(phase === undefined ? {} : { phase }),
+                ...(branch === undefined ? {} : { branch }),
+              });
+            }
+            const created = await this.deps.api.call(
+              delegatedAgentSubstep(gitWorktreeCreate, principal),
+              wtInput,
+              { operationId: wtOp, signal: controller.signal },
+            );
+            worktree = { id: created.id, path: created.path, branch: created.branch };
+            await this.emitStepSettled(run, wtKey, 1, outcomeToRecord(worktree, this.deps.api.artifacts));
+          }
+        }
+
+        // Phase 2: idle session.start (`prompt: ""` consumes zero quota slots).
+        const startKey = agentPhaseKey(key, attempt, "start");
+        const startOp = agentPhaseOpId(operationId, "start");
+        const existingStart = this.deps.store.get(run)?.steps.get(startKey);
+        let started: z.output<typeof sessionStart.output>;
+        if (existingStart?.outcome?.status === "completed") {
+          started = storedStepValue(existingStart.outcome, this.deps.api.artifacts) as z.output<typeof sessionStart.output>;
+        } else {
+          // Crash recovery: do not replay an unknown session create.
+          const recoveredSession = this.deps.store.sessionByOperation(startOp, true);
+          if (recoveredSession !== undefined) {
+            started = { session: recoveredSession.id as z.output<typeof sessionStart.output>["session"], ref: recoveredSession.ref };
+            if (existingStart === undefined) {
+              await this.emitStepStarted({
+                run,
+                key: startKey,
+                attempt: 1,
+                action: "workflow.agent.start",
+                input: jsonOf({ harness: agentMeta.harness, prompt: "" }),
+                inputHash: stepInputHash("workflow.agent.start", jsonOf({ harness: agentMeta.harness, prompt: "" })),
+                operationId: startOp,
+                effect: "write",
+                recovery: "do-not-repeat",
+                ...(phase === undefined ? {} : { phase }),
+                ...(branch === undefined ? {} : { branch }),
+              });
+            }
+            await this.emitStepSettled(run, startKey, 1, outcomeToRecord(started, this.deps.api.artifacts), {
+              kind: "session",
+              id: started.session,
+              ref: started.ref,
+            });
+          } else if (existingStart !== undefined && this.deps.store.hasStartReservationForOperation(startOp)) {
+            const unknownReason = `session create for step "${key}" (${name}) was interrupted after reservation`;
+            await this.emitStepStarted({
+              run,
+              key,
+              attempt,
+              action: name,
+              input: jsonInput,
+              inputHash: stepInputHash(name, jsonInput),
+              operationId,
+              effect: "write",
+              recovery: "do-not-repeat",
+              ...(phase === undefined ? {} : { phase }),
+              ...(branch === undefined ? {} : { branch }),
+            });
+            await this.emitStepSettled(run, key, attempt, { status: "unknown", reason: unknownReason });
+            stepFailed = true;
+            pausedStep ??= { key, attempt, reason: unknownReason, choices: ["retry", "skip", "cancel"] };
+            throw pausesRun(new Error(unknownReason));
+          } else {
+            const cwd = worktree?.path ?? parsedInput.cwd;
+            const startInput = buildAgentStartInput(agentMeta.harness, parsedInput, cwd, blocks);
+            if (existingStart === undefined) {
+              await this.emitStepStarted({
+                run,
+                key: startKey,
+                attempt: 1,
+                action: "workflow.agent.start",
+                input: jsonOf(startInput),
+                inputHash: stepInputHash("workflow.agent.start", jsonOf(startInput)),
+                operationId: startOp,
+                effect: "write",
+                recovery: "do-not-repeat",
+                ...(phase === undefined ? {} : { phase }),
+                ...(branch === undefined ? {} : { branch }),
+              });
+            }
+            started = await this.deps.api.call(
+              delegatedAgentSubstep(sessionStart, principal),
+              startInput,
+              { operationId: startOp, signal: controller.signal },
+            );
+            await this.emitStepSettled(run, startKey, 1, outcomeToRecord(started, this.deps.api.artifacts), {
+              kind: "session",
+              id: started.session,
+              ref: started.ref,
+            });
+          }
+        }
+
+        const sessionResource: StepResource = { kind: "session", id: started.session, ref: started.ref };
+
+        // Prompt-less branch: return the open session (and worktree if created) without quota wait.
+        if (parsedInput.prompt === undefined) {
+          const openResult = worktree === undefined ? started : { ...started, worktree };
+          await this.emitStepStarted({
+            run,
+            key,
+            attempt,
+            action: name,
+            input: jsonInput,
+            inputHash: stepInputHash(name, jsonInput),
+            operationId,
+            effect: "write",
+            recovery: "do-not-repeat",
+            ...(phase === undefined ? {} : { phase }),
+            ...(branch === undefined ? {} : { branch }),
+            resource: sessionResource,
+          });
+          await this.emitStepSettled(run, key, attempt, outcomeToRecord(openResult, this.deps.api.artifacts), sessionResource, undefined, false);
+          return openResult;
+        }
+
+        // Phase 3 (quota-gated, parkable): submit durable `session.ask` via runner port and cold-park.
+        const askInput = {
+          session: started.session,
+          prompt: parsedInput.prompt,
+          schema: answerSchema,
+        };
+        const askOp = deriveWorkflowSessionOpId(run, key, operationId, "ask");
+        const askDigest = sessionOperationDigest(sessionAsk.name, askInput);
+        const curRunState = this.deps.store.get(run);
+        const deadline = curRunState?.deadline;
+        const waitSpec: SessionOperationWaitSpec = {
+          kind: "session_operation",
+          op: askOp,
+          digest: askDigest,
+          action: sessionAsk.name,
+          until: "answer",
+          ...(deadline === undefined ? {} : { deadline }),
+        };
+
+        this.resetSessionObservation(started.ref);
+
+        // Root wrapper step starts WITH the parkable wait descriptor (no non-repeatable outer frame spans the wait).
+        await this.emitStepStarted({
+          run,
+          key,
+          attempt,
+          action: name,
+          input: jsonInput,
+          inputHash: stepInputHash(name, jsonInput),
+          operationId,
+          effect: "write",
+          recovery: "do-not-repeat",
+          ...(phase === undefined ? {} : { phase }),
+          ...(branch === undefined ? {} : { branch }),
+          wait: waitSpec,
+          resource: sessionResource,
+        });
+
+        const originLabel = curRunState?.requested.label ?? curRunState?.requested.workflow;
+        const prepared = await prepareSessionOperation(this.deps.api, {
+          op: askOp,
+          action: sessionAsk.name,
+          input: askInput,
+          digest: askDigest,
+          until: "answer",
+          ...(deadline === undefined ? {} : { deadline }),
+          run,
+          step: key,
+          grantAction: name,
+          grantTarget: agentMeta.harness,
+          ...(originLabel === undefined ? {} : { originLabel }),
+        });
+
+        const waitPromise = registerWarmWait(key, markWaiting, attempt);
+        this.registerSessionOpWait({ run, key, attempt, wait: waitSpec });
+
+        if (
+          prepared.ready ||
+          this.deps.store.readyOperation(askOp, "answer") !== undefined ||
+          this.deps.store.cancelledOperation(askOp) !== undefined ||
+          this.deps.store.uncertainOperation(askOp) !== undefined
+        ) {
+          void this.settleSessionOpWait(run, key, attempt, waitSpec);
+        }
+        return waitPromise;
+      } catch (error) {
+        if (this.closed) throw error;
+        if (controller.signal.aborted) {
+          const why = controller.signal.reason;
+          if (why instanceof StepCancelled) {
+            if (this.deps.store.get(run)?.steps.get(key)?.outcome === undefined) {
+              await this.emitStepSettled(run, key, attempt, { status: "cancelled", reason: why.reason });
+            }
+            throw why;
+          }
+          throw error;
+        }
+        if (error instanceof DeniedError) {
+          if (this.deps.store.get(run)?.steps.get(key) === undefined) {
+            await this.emitStepStarted({
+              run,
+              key,
+              attempt,
+              action: name,
+              input: jsonInput,
+              inputHash: stepInputHash(name, jsonInput),
+              operationId,
+              effect: "write",
+              recovery: "do-not-repeat",
+              ...(phase === undefined ? {} : { phase }),
+              ...(branch === undefined ? {} : { branch }),
+            });
+          }
+          if (this.deps.store.get(run)?.steps.get(key)?.outcome === undefined) {
+            await this.emitStepSettled(run, key, attempt, { status: "denied", reason: error.reason });
+          }
+          lastDeniedStep = { key, attempt };
+          throw pausesRun(error);
+        }
+        if (error instanceof CatchableError) throw error;
+        const message = error instanceof Error ? error.message : String(error);
+        const errorName = error instanceof Error ? error.name : undefined;
+        if (this.deps.store.get(run)?.steps.get(key) === undefined) {
+          await this.emitStepStarted({
+            run,
+            key,
+            attempt,
+            action: name,
+            input: jsonInput,
+            inputHash: stepInputHash(name, jsonInput),
+            operationId,
+            effect: "write",
+            recovery: "do-not-repeat",
+            ...(phase === undefined ? {} : { phase }),
+            ...(branch === undefined ? {} : { branch }),
+          });
+        }
+        if (this.deps.store.get(run)?.steps.get(key)?.outcome === undefined) {
+          await this.emitStepSettled(run, key, attempt, {
+            status: "failed",
+            error: message,
+            ...(errorName === undefined ? {} : { errorName }),
+            effectPossible: effectPossibleAfter(error),
+          });
+        }
         stepFailed = true;
         pausedStep ??= { key, attempt, reason: message, choices: ["retry", "skip", "cancel"] };
         throw pausesRun(error);
@@ -4246,14 +5401,22 @@ export class WorkflowRunner {
       const data = r.data as { session?: unknown } | null;
       return data?.session === sessionRef;
     });
-    if (row === undefined) return false;
-    const data = row.data as {
-      track?: unknown;
-      outcome?: { status?: unknown; receipt?: { turn?: unknown } };
-    } | null;
-    if (data?.track === undefined || data.outcome?.status !== "accepted") return false;
-    if (expectedTurn !== undefined && data.outcome.receipt?.turn !== expectedTurn) return false;
-    return true;
+    if (row !== undefined) {
+      const data = row.data as {
+        track?: unknown;
+        outcome?: { status?: unknown; receipt?: { turn?: unknown } };
+      } | null;
+      if (data?.track === undefined || data.outcome?.status !== "accepted") return false;
+      if (expectedTurn !== undefined && data.outcome.receipt?.turn !== expectedTurn) return false;
+      return true;
+    }
+    if (expectedTurn !== undefined) return false;
+    // Recognize pending durable queued handles (e.g. from `session.turn-submit`) before `SessionTurnStarted`.
+    const queued = this.journal().find({ type: SessionOperationQueued.name, field: "op", equals: operation });
+    return queued.some((r) => {
+      const data = r.data as { session?: unknown } | null;
+      return data?.session === sessionRef;
+    });
   }
 }
 

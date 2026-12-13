@@ -53,6 +53,23 @@ export function waitingFor(journal: JournalReader, run: string, requests: readon
         const first = wait.handles[0];
         return first === undefined ? "session turn" : `session ${first.session}`;
       }
+      case "session_operation": {
+        const given = (input !== null && typeof input === "object" && !Array.isArray(input) ? input : {}) as {
+          session?: unknown;
+        };
+        const sessionTarget =
+          resource?.kind === "session"
+            ? folded.sessionByRefOrId(resource.ref)
+            : typeof given.session === "string"
+              ? folded.sessionByRefOrId(given.session)
+              : (folded.sessionByOperation(active.operationId) ?? folded.sessionByOperation(wait.op));
+        if (sessionTarget !== undefined) {
+          const harness = sessionTarget.ref.slice(0, sessionTarget.ref.indexOf(" "));
+          const turn = sessionTarget.lastTurn === undefined ? "" : ` turn ${String(sessionTarget.lastTurn)}`;
+          return `session ${harness} ${sessionTarget.id}${turn}`;
+        }
+        return `session operation ${wait.action}`;
+      }
       case "any":
         return `wait.any ${labelOf(key)} (${wait.sources.map((s) => s.kind).join("|")})`;
     }

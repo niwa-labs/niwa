@@ -524,6 +524,15 @@ function waitColumnsFromSpec(wait: StepWaitSpec): {
         sinceSeq: null,
         targetId: wait.handles[0]?.session ?? null,
       };
+    case "session_operation":
+      return {
+        kind: "session_operation",
+        wakeAt: wait.deadline ?? null,
+        eventType: null,
+        filterJson: null,
+        sinceSeq: null,
+        targetId: wait.op,
+      };
     case "any":
       return {
         kind: "any",
