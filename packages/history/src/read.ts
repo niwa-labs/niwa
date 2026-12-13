@@ -4,6 +4,7 @@
  * The transcript is never written into the journal.
  */
 
+import { createHash } from "node:crypto";
 import { z } from "zod";
 
 import {
@@ -20,6 +21,7 @@ import type { DigestMode, FileIndex, ReadField, ReadFullHint } from "@niwa-labs/
 import {
   LocatorSchema,
   failedCoverage,
+  harnessId,
   requireAbility,
   sameLocatorPosition,
   sessionId,
@@ -29,7 +31,19 @@ import {
 import type { Coverage, Harness, HarnessId, Locator, SessionId, SessionReading, SessionRecord } from "@niwa-labs/harness";
 
 import { DEFAULT_FULL_LIMIT, DEFAULT_LIST_LIMIT, DEFAULT_READ_BUDGET, DEFAULT_READ_MAX_BYTES } from "./records.ts";
-import type { DigestReadSchema, ReadLocators, SearchMatch, SearchQuery, SessionListing, SessionRecordSchema } from "./records.ts";
+import type {
+  DigestReadSchema,
+  HistoryRangeEntry,
+  HistoryRangeRef,
+  HistoryRangeRole,
+  HistoryReadRangeInput,
+  HistoryReadRangeOutput,
+  ReadLocators,
+  SearchMatch,
+  SearchQuery,
+  SessionListing,
+  SessionRecordSchema,
+} from "./records.ts";
 import { HistoryIndex } from "./index-db.ts";
 import type { CrossSessionSearchInput, CrossSessionSearchOptions, CrossSessionSearchResult } from "./index-db.ts";
 import { searchTranscript } from "./search.ts";
@@ -830,5 +844,451 @@ async function readRecordWindow(
       ...(hasEarlier && firstLocator !== undefined ? { before: firstLocator } : {}),
     },
     ...(omittedUnknown > 0 ? { omittedUnknown } : {}),
+  };
+}
+
+const EMPTY_SHA256 = createHash("sha256").update("").digest("hex");
+
+function sha256Hex(value: string | Uint8Array): string {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+function clampRangeReason(reason: string): string {
+  const cleaned = reason.replace(/\s+/g, " ").trim();
+  if (cleaned.length === 0) return "transcript range could not be verified";
+  return cleaned.length <= 240 ? cleaned : cleaned.slice(0, 240).trim();
+}
+
+/** Resolve `{ harness, native }` or `"<harness> <native>"` to a `SessionId`. */
+export function resolveRangeRef(ref: HistoryRangeRef): SessionId {
+  if (typeof ref !== "string") return ref;
+  const space = ref.indexOf(" ");
+  if (space <= 0 || space === ref.length - 1) {
+    throw new ValidationError('ref must be { harness, native } or "<harness> <native>"');
+  }
+  const harness = ref.slice(0, space);
+  const native = ref.slice(space + 1);
+  if (/\s/.test(harness) || native.trim().length === 0) {
+    throw new ValidationError('ref must be { harness, native } or "<harness> <native>"');
+  }
+  return sessionId(harnessId(harness), native);
+}
+
+function rangeRoleOf(kind: SessionRecord["kind"]): HistoryRangeRole {
+  switch (kind) {
+    case "user":
+      return "user";
+    case "assistant":
+    case "thinking":
+      return "assistant";
+    case "tool-call":
+    case "tool-result":
+      return "tool";
+    case "compaction":
+    case "checklist":
+    case "permission":
+    case "nested":
+      return "system";
+    case "unknown":
+      return "unknown";
+  }
+}
+
+function canonicalEntryText(record: SessionRecord): string {
+  switch (record.kind) {
+    case "user":
+    case "assistant":
+    case "thinking":
+      return record.text;
+    case "tool-call": {
+      const serialized =
+        typeof record.input === "string" ? record.input : (JSON.stringify(record.input ?? null) ?? "");
+      return `${record.name}: ${serialized}`;
+    }
+    case "tool-result":
+      return typeof record.output === "string" ? record.output : (JSON.stringify(record.output ?? null) ?? "");
+    case "compaction":
+      return record.summary;
+    case "checklist":
+      return JSON.stringify(record.items) ?? "[]";
+    case "permission":
+      return record.tool === undefined ? record.outcome : `${record.tool}: ${record.outcome}`;
+    case "nested":
+      return `${record.child.harness} ${record.child.native}`;
+    case "unknown":
+      return "";
+  }
+}
+
+interface NormalizedRangeEntry {
+  readonly stableId: string;
+  readonly ord: number;
+  readonly role: HistoryRangeRole;
+  readonly kind: SessionRecord["kind"];
+  readonly locator: Locator;
+  readonly groupIndex: number;
+  readonly at: number | null;
+  readonly text: string;
+  readonly byteLength: number;
+  readonly digest: string;
+  readonly complete: boolean;
+}
+
+function rollingPrefixDigest(entries: readonly NormalizedRangeEntry[], count: number): string {
+  const limit = Math.max(0, Math.min(count, entries.length));
+  if (limit === 0) return EMPTY_SHA256;
+  const hash = createHash("sha256");
+  for (let i = 0; i < limit; i += 1) {
+    const e = entries[i]!;
+    hash.update(JSON.stringify([e.ord, e.stableId, e.kind, e.complete, e.digest]));
+    hash.update("\n");
+  }
+  return hash.digest("hex");
+}
+
+function isUtf8Boundary(buf: Uint8Array, offset: number): boolean {
+  if (offset === 0 || offset === buf.byteLength) return true;
+  if (offset < 0 || offset > buf.byteLength) return false;
+  return (buf[offset]! & 0xc0) !== 0x80;
+}
+
+const RangeCursorKeySchema = z.object({
+  nextOrd: z.int().nonnegative(),
+  through: z.int().nonnegative(),
+  incarnation: z.string().min(1),
+});
+
+/**
+ * Read a deterministic, digest-anchored ordinal range `[after, through)` or single-entry UTF-8
+ * byte slice `[startByte, endByte)` of a session transcript without modifying `history.read`.
+ */
+export async function readTranscriptRange(
+  binding: ReadingBinding | undefined,
+  id: SessionId,
+  rawInput: Partial<HistoryReadRangeInput> & Pick<HistoryReadRangeInput, "ref">,
+): Promise<HistoryReadRangeOutput> {
+  const after = rawInput.after ?? 0;
+  const limit = rawInput.limit ?? 50;
+  const maxBytes = rawInput.maxBytes ?? 32_768;
+  const includeThinking = rawInput.includeThinking ?? false;
+  const includeUnknown = rawInput.includeUnknown ?? false;
+
+  if (rawInput.entryOrd === undefined && (rawInput.startByte !== undefined || rawInput.endByte !== undefined)) {
+    throw new ValidationError("startByte and endByte require entryOrd");
+  }
+  if (rawInput.entryOrd !== undefined && rawInput.cursor !== undefined) {
+    throw new ValidationError("entryOrd cannot be combined with cursor");
+  }
+  if (rawInput.startByte !== undefined && rawInput.endByte !== undefined && rawInput.endByte <= rawInput.startByte) {
+    throw new ValidationError("endByte must be strictly greater than startByte");
+  }
+  if (rawInput.through !== undefined && rawInput.through < after) {
+    throw new ValidationError("through must be greater than or equal to after");
+  }
+
+  if (binding === undefined || binding.reading === undefined) {
+    const reason = `harness "${id.harness}" has no reading side`;
+    return {
+      incarnation: "unavailable",
+      after,
+      through: 0,
+      totalEntries: 0,
+      afterDigest: EMPTY_SHA256,
+      prefixDigest: EMPTY_SHA256,
+      quality: "limited",
+      reason,
+      coverage: unavailableCoverage(reason),
+      entries: [],
+    };
+  }
+  requireAbility(binding.instance, "reading", "read");
+
+  const normalized: NormalizedRangeEntry[] = [];
+  let lastLocator: Locator | undefined;
+  let groupIndex = 0;
+  let coverage: Coverage;
+  let readFailedReason: string | undefined;
+
+  try {
+    for await (const record of binding.reading.read(id)) {
+      if (lastLocator !== undefined && sameLocatorPosition(binding.reading, lastLocator, record.locator)) {
+        groupIndex += 1;
+      } else {
+        lastLocator = record.locator;
+        groupIndex = 0;
+      }
+      if (!shouldKeepRecord(record, includeUnknown, includeThinking)) continue;
+
+      const text = canonicalEntryText(record);
+      const byteLength = Buffer.byteLength(text, "utf8");
+      const ord = normalized.length;
+      const stableId = `rec_${sha256Hex(JSON.stringify([id.harness, id.native, record.locator, groupIndex, record.kind])).slice(0, 20)}`;
+      normalized.push({
+        stableId,
+        ord,
+        role: rangeRoleOf(record.kind),
+        kind: record.kind,
+        locator: record.locator,
+        groupIndex,
+        at: record.at ?? null,
+        text,
+        byteLength,
+        digest: sha256Hex(text),
+        complete: record.incomplete !== true,
+      });
+    }
+    coverage = await binding.reading.coverage(id);
+  } catch (error) {
+    readFailedReason = error instanceof Error ? error.message : String(error);
+    coverage = failedCoverage(readFailedReason);
+  }
+
+  const totalEntries = normalized.length;
+  const incarnation =
+    totalEntries === 0
+      ? readFailedReason !== undefined
+        ? "unavailable"
+        : `inc_${sha256Hex(JSON.stringify([id.harness, id.native, "empty"])).slice(0, 24)}`
+      : `inc_${sha256Hex(JSON.stringify([id.harness, id.native, normalized[0]!.stableId, normalized[0]!.kind, normalized[0]!.digest])).slice(0, 24)}`;
+
+  let completeThrough = 0;
+  while (completeThrough < totalEntries && normalized[completeThrough]!.complete) {
+    completeThrough += 1;
+  }
+
+  let quality: "verified" | "limited" = "verified";
+  let reason: string | undefined;
+  let incarnationChanged: boolean | undefined;
+
+  if (coverage.status === "failed" || coverage.status === "unavailable") {
+    quality = "limited";
+    reason = clampRangeReason(coverage.reason);
+  }
+  if (rawInput.incarnation !== undefined && rawInput.incarnation !== incarnation) {
+    incarnationChanged = true;
+    quality = "limited";
+    reason ??= "transcript incarnation changed";
+  }
+
+  const filterHash = hashCursorFilter({
+    harness: id.harness,
+    native: id.native,
+    after,
+    through: rawInput.through ?? null,
+    incarnation: rawInput.incarnation ?? null,
+    includeThinking,
+    includeUnknown,
+  });
+
+  // Single-entry UTF-8 byte-slice verification mode.
+  if (rawInput.entryOrd !== undefined) {
+    const entry = normalized[rawInput.entryOrd];
+    const snapshotThrough = rawInput.through !== undefined ? Math.min(rawInput.through, totalEntries) : completeThrough;
+    const afterDigest = rollingPrefixDigest(normalized, Math.min(after, totalEntries));
+    const prefixDigest = rollingPrefixDigest(normalized, snapshotThrough);
+    if (entry === undefined) {
+      return {
+        incarnation,
+        ...(incarnationChanged ? { incarnationChanged } : {}),
+        after,
+        through: snapshotThrough,
+        totalEntries,
+        afterDigest,
+        prefixDigest,
+        quality: "limited",
+        reason: reason ?? "requested entry ordinal is out of bounds",
+        ...optionalCoverage(coverage),
+        entries: [],
+      };
+    }
+    const buf = Buffer.from(entry.text, "utf8");
+    const totalBytes = buf.byteLength;
+    const startByte = rawInput.startByte ?? 0;
+    const requestedEnd = rawInput.endByte ?? totalBytes;
+    if (totalBytes === 0 && startByte === 0 && rawInput.endByte === undefined) {
+      return {
+        incarnation,
+        ...(incarnationChanged ? { incarnationChanged } : {}),
+        after,
+        through: snapshotThrough,
+        totalEntries,
+        afterDigest,
+        prefixDigest,
+        quality,
+        ...(reason === undefined ? {} : { reason }),
+        ...optionalCoverage(coverage),
+        entries: [{ ...entry }],
+      };
+    }
+    if (startByte < 0 || startByte >= totalBytes || requestedEnd > totalBytes || requestedEnd <= startByte) {
+      return {
+        incarnation,
+        ...(incarnationChanged ? { incarnationChanged } : {}),
+        after,
+        through: snapshotThrough,
+        totalEntries,
+        afterDigest,
+        prefixDigest,
+        quality: "limited",
+        reason: reason ?? "requested byte range is out of bounds",
+        ...optionalCoverage(coverage),
+        entries: [],
+      };
+    }
+    if (!isUtf8Boundary(buf, startByte) || !isUtf8Boundary(buf, requestedEnd)) {
+      return {
+        incarnation,
+        ...(incarnationChanged ? { incarnationChanged } : {}),
+        after,
+        through: snapshotThrough,
+        totalEntries,
+        afterDigest,
+        prefixDigest,
+        quality: "limited",
+        reason: reason ?? "byte offsets fall inside a multi-byte UTF-8 character",
+        ...optionalCoverage(coverage),
+        entries: [],
+      };
+    }
+
+    let actualEnd = requestedEnd;
+    let truncated = false;
+    if (requestedEnd - startByte > maxBytes) {
+      truncated = true;
+      actualEnd = startByte + maxBytes;
+      while (actualEnd > startByte && !isUtf8Boundary(buf, actualEnd)) {
+        actualEnd -= 1;
+      }
+      if (actualEnd <= startByte) {
+        return {
+          incarnation,
+          ...(incarnationChanged ? { incarnationChanged } : {}),
+          after,
+          through: snapshotThrough,
+          totalEntries,
+          afterDigest,
+          prefixDigest,
+          quality: "limited",
+          reason: reason ?? "maxBytes is too small for the UTF-8 character at startByte",
+          ...optionalCoverage(coverage),
+          entries: [],
+        };
+      }
+    }
+    const sliceBuf = buf.subarray(startByte, actualEnd);
+    const slicedEntry: HistoryRangeEntry = {
+      ...entry,
+      text: sliceBuf.toString("utf8"),
+      slice: {
+        startByte,
+        endByte: actualEnd,
+        totalBytes,
+        digest: sha256Hex(sliceBuf),
+      },
+      ...(truncated
+        ? {
+            truncated: true as const,
+            totalBytes,
+            readHint: `history.readRange({ ref: ${JSON.stringify(`${id.harness} ${id.native}`)}, entryOrd: ${String(entry.ord)}, startByte: ${String(actualEnd)}, endByte: ${String(requestedEnd)} })`,
+          }
+        : {}),
+    };
+    return {
+      incarnation,
+      ...(incarnationChanged ? { incarnationChanged } : {}),
+      after,
+      through: snapshotThrough,
+      totalEntries,
+      afterDigest,
+      prefixDigest,
+      quality,
+      ...(reason === undefined ? {} : { reason }),
+      ...optionalCoverage(coverage),
+      entries: [slicedEntry],
+    };
+  }
+
+  // Range snapshot mode `[startOrd, snapshotThrough)`.
+  let startOrd = after;
+  let snapshotThrough = rawInput.through ?? completeThrough;
+
+  if (rawInput.cursor !== undefined) {
+    const cursorKey = decodeCursor(rawInput.cursor, {
+      action: "history.readRange",
+      filterHash,
+      keySchema: RangeCursorKeySchema,
+    }).key;
+    startOrd = cursorKey.nextOrd;
+    snapshotThrough = cursorKey.through;
+    if (cursorKey.incarnation !== incarnation) {
+      incarnationChanged = true;
+      quality = "limited";
+      reason ??= "transcript incarnation changed during pagination";
+    }
+  }
+
+  if (snapshotThrough > totalEntries) {
+    snapshotThrough = totalEntries;
+    quality = "limited";
+    reason ??= "requested range exceeds available transcript entries";
+  }
+  if (after > totalEntries) {
+    quality = "limited";
+    reason ??= "requested after ordinal exceeds available transcript entries";
+  }
+
+  const afterDigest = rollingPrefixDigest(normalized, Math.min(after, totalEntries));
+  const prefixDigest = rollingPrefixDigest(normalized, snapshotThrough);
+
+  const entries: HistoryRangeEntry[] = [];
+  let usedBytes = 0;
+  let nextOrd = startOrd;
+
+  for (let ord = startOrd; ord < snapshotThrough && entries.length < limit; ord += 1) {
+    const item = normalized[ord]!;
+    if (entries.length > 0 && usedBytes + item.byteLength > maxBytes) {
+      break;
+    }
+    if (entries.length === 0 && item.byteLength > maxBytes) {
+      const chunk = sliceFieldUtf8({ field: "text", content: item.text, offsetBytes: 0, maxBytes });
+      const nextByte = chunk.nextOffsetBytes ?? Buffer.byteLength(chunk.text, "utf8");
+      entries.push({
+        ...item,
+        text: chunk.text,
+        truncated: true as const,
+        totalBytes: item.byteLength,
+        readHint: `history.readRange({ ref: ${JSON.stringify(`${id.harness} ${id.native}`)}, entryOrd: ${String(item.ord)}, startByte: ${String(nextByte)}, endByte: ${String(item.byteLength)} })`,
+      });
+      usedBytes += Buffer.byteLength(chunk.text, "utf8");
+      nextOrd = ord + 1;
+      break;
+    }
+    entries.push({ ...item });
+    usedBytes += item.byteLength;
+    nextOrd = ord + 1;
+  }
+
+  const hasMore = nextOrd < snapshotThrough;
+  const nextCursor = hasMore
+    ? encodeCursor({
+        a: "history.readRange",
+        f: filterHash,
+        k: { nextOrd, through: snapshotThrough, incarnation },
+      })
+    : undefined;
+
+  return {
+    incarnation,
+    ...(incarnationChanged ? { incarnationChanged } : {}),
+    after,
+    through: snapshotThrough,
+    totalEntries,
+    afterDigest,
+    prefixDigest,
+    quality,
+    ...(reason === undefined ? {} : { reason }),
+    ...optionalCoverage(coverage),
+    entries,
+    ...(nextCursor === undefined ? {} : { nextCursor }),
   };
 }

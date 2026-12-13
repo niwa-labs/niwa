@@ -20,7 +20,7 @@ import { z } from "zod";
 
 import { acquireHistoryIndex } from "./index-db.ts";
 import type { HistoryIndex } from "./index-db.ts";
-import { listSessions, readTranscript, searchSession, searchSessions } from "./read.ts";
+import { listSessions, readTranscript, readTranscriptRange, resolveRangeRef, searchSession, searchSessions } from "./read.ts";
 import type { ReadingBinding } from "./read.ts";
 import {
   GUESSED_SIGNALS,
@@ -32,6 +32,7 @@ import {
   SessionProgress,
   historyList,
   historyRead,
+  historyReadRange,
   historySearch,
   historySignal,
   historyUnwatch,
@@ -296,6 +297,22 @@ export function history(options: HistoryOptions): Plugin {
         effect: "read",
         world: "local",
         run: async (input) => await readTranscript(bindings.find((candidate) => candidate.instance.id === input.session.harness), input.session, input),
+      }),
+    );
+
+    api.action(
+      action(historyReadRange, {
+        recovery: "repeat",
+        effect: "read",
+        world: "local",
+        run: async (input) => {
+          const id = resolveRangeRef(input.ref);
+          return await readTranscriptRange(
+            bindings.find((candidate) => candidate.instance.id === id.harness),
+            id,
+            input,
+          );
+        },
       }),
     );
 

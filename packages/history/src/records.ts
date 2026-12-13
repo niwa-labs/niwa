@@ -401,3 +401,81 @@ export const historyRead = actionRef("history.read", {
   input: readInput(SessionIdSchema.describe("Native session ref ({ harness, native })")),
   output: ReadAnswerSchema,
 });
+
+/** Reference accepted by `history.readRange`: `{ harness, native }` or `"<harness> <native>"`. */
+export const HistoryRangeRefSchema = z.union([SessionIdSchema, z.string().min(1).max(256)]);
+export type HistoryRangeRef = z.output<typeof HistoryRangeRefSchema>;
+
+/** Normalized speaker/actor role of an entry returned by `history.readRange`. */
+export const HistoryRangeRoleSchema = z.enum(["user", "assistant", "tool", "system", "unknown"]);
+export type HistoryRangeRole = z.output<typeof HistoryRangeRoleSchema>;
+
+/** Exact UTF-8 byte-slice verification metadata when reading a single entry range. */
+export const HistoryRangeSliceSchema = z.strictObject({
+  startByte: z.int().nonnegative(),
+  endByte: z.int().positive(),
+  totalBytes: z.int().nonnegative(),
+  digest: z.string().regex(/^[a-f0-9]{64}$/),
+});
+export type HistoryRangeSlice = z.output<typeof HistoryRangeSliceSchema>;
+
+/** One deterministic normalized transcript entry in a verified snapshot range. */
+export const HistoryRangeEntrySchema = z.strictObject({
+  stableId: z.string().min(1).max(256),
+  ord: z.int().nonnegative(),
+  role: HistoryRangeRoleSchema,
+  kind: SessionRecordKindSchema,
+  locator: LocatorSchema,
+  groupIndex: z.int().nonnegative(),
+  at: z.int().nonnegative().nullable(),
+  text: z.string(),
+  byteLength: z.int().nonnegative(),
+  digest: z.string().regex(/^[a-f0-9]{64}$/),
+  complete: z.boolean(),
+  truncated: z.literal(true).optional(),
+  totalBytes: z.int().nonnegative().optional(),
+  readHint: z.string().min(1).optional(),
+  slice: HistoryRangeSliceSchema.optional(),
+});
+export type HistoryRangeEntry = z.output<typeof HistoryRangeEntrySchema>;
+
+/** Input to `history.readRange`: snapshot range `[after, through)` or single-entry UTF-8 byte slice. */
+export const HistoryReadRangeInputSchema = z.strictObject({
+  ref: HistoryRangeRefSchema.describe("Session ref as { harness, native } or \"<harness> <native>\""),
+  incarnation: z.string().min(1).max(256).optional().describe("Expected transcript incarnation fingerprint"),
+  after: z.int().nonnegative().default(0).describe("Inclusive start ordinal (0-based)"),
+  through: z.int().nonnegative().optional().describe("Exclusive upper ordinal bound (defaults to complete prefix)"),
+  cursor: z.string().min(1).max(2048).optional().describe("Pagination cursor from previous nextCursor"),
+  limit: z.int().positive().max(200).default(50).describe("Max entries per page (default 50, max 200)"),
+  maxBytes: z.int().min(MIN_READ_MAX_BYTES).max(MAX_READ_MAX_BYTES).default(32_768).describe("Max UTF-8 text bytes per page"),
+  includeThinking: z.boolean().default(false).describe("Include thinking entries (default false)"),
+  includeUnknown: z.boolean().default(false).describe("Include unknown entries (default false)"),
+  entryOrd: z.int().nonnegative().optional().describe("Exact entry ordinal for UTF-8 byte-range citation read"),
+  startByte: z.int().nonnegative().optional().describe("Inclusive UTF-8 start byte offset for entryOrd"),
+  endByte: z.int().positive().optional().describe("Exclusive UTF-8 end byte offset for entryOrd"),
+});
+export type HistoryReadRangeInput = z.output<typeof HistoryReadRangeInputSchema>;
+
+/** Output of `history.readRange`: anchored incarnation, prefix digests, ordered entries, and coverage quality. */
+export const HistoryReadRangeOutputSchema = z.strictObject({
+  incarnation: z.string().min(1).max(256),
+  incarnationChanged: z.boolean().optional(),
+  after: z.int().nonnegative(),
+  through: z.int().nonnegative(),
+  totalEntries: z.int().nonnegative(),
+  afterDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  prefixDigest: z.string().regex(/^[a-f0-9]{64}$/),
+  quality: z.enum(["verified", "limited"]),
+  reason: z.string().min(1).max(240).optional(),
+  coverage: CoverageSchema.optional(),
+  entries: z.array(HistoryRangeEntrySchema),
+  nextCursor: z.string().min(1).max(2048).optional(),
+});
+export type HistoryReadRangeOutput = z.output<typeof HistoryReadRangeOutputSchema>;
+
+export const historyReadRange = actionRef("history.readRange", {
+  description:
+    "Read a stable, digest-anchored ordinal range or UTF-8 byte slice of a session transcript with incarnation detection and completeness metadata.",
+  input: HistoryReadRangeInputSchema,
+  output: HistoryReadRangeOutputSchema,
+});

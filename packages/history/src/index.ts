@@ -3,7 +3,7 @@
 
 export { describeCoverage, isEmpty } from "./coverage.ts";
 export { matchText, matchTextDetailed, recordText, searchReadField, searchReadHint, searchRecords, searchTranscript } from "./search.ts";
-export { groupReadableBindings, listSessions, readTranscript, searchSession, searchSessions } from "./read.ts";
+export { groupReadableBindings, listSessions, readTranscript, readTranscriptRange, resolveRangeRef, searchSession, searchSessions } from "./read.ts";
 export type { PublishedSessionRecord, ReadAnswer, ReadQuery, ReadingBinding, StorageBindingGroup } from "./read.ts";
 export { HistoryIndex, acquireHistoryIndex, buildFtsMatchQuery, cacheKeyOfBinding, descriptorOfGroup } from "./index-db.ts";
 export type {
@@ -13,7 +13,17 @@ export type {
   CrossSessionSearchOptions,
   CrossSessionSearchResult,
 } from "./index-db.ts";
-export type { SearchMatch, SearchQuery, SessionListing } from "./records.ts";
+export type {
+  HistoryRangeEntry,
+  HistoryRangeRef,
+  HistoryRangeRole,
+  HistoryRangeSlice,
+  HistoryReadRangeInput,
+  HistoryReadRangeOutput,
+  SearchMatch,
+  SearchQuery,
+  SessionListing,
+} from "./records.ts";
 export { history } from "./plugin.ts";
 export type { HistoryOptions } from "./plugin.ts";
 export { HISTORY_MIGRATIONS, HistoryStore, historyOwnedSessionsTable, historyWatchesTable } from "./store.ts";
