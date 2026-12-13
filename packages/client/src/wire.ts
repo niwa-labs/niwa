@@ -12,6 +12,7 @@
 import { z } from "zod";
 
 import {
+  FaultSchema,
   principalSchema,
   actionName,
   grantId,
@@ -230,6 +231,8 @@ export const hostMessageSchema = z.union([
       denied: deniedSchema.optional(),
       /** Structured diagnostic leads attached to a failure (for example, sandbox denials). */
       hints: z.array(diagnosticHintSchema).max(8).optional(),
+      /** Structured domain fault details carried by a `CallError`. */
+      details: FaultSchema.optional(),
       refusal: z.strictObject({
         code: z.string(), reason: z.string(), entity: z.string(), recordType: recordTypeNameSchema, audit: storedRecordSchema,
       }).optional(),

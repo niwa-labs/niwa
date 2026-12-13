@@ -115,13 +115,22 @@ export interface NiwaBridge {
 /** Error raised by `niwa.call` and bridge helpers when the host or web gateway refuses a request. */
 export class NiwaCallError extends Error {
   override readonly name = "NiwaCallError";
+  readonly details?: unknown;
+  readonly code?: string;
 
   constructor(
     readonly status: number,
     message: string,
     readonly action?: string,
+    details?: unknown,
   ) {
     super(message);
+    if (details !== undefined) {
+      this.details = details;
+      if (typeof details === "object" && details !== null && "code" in details && typeof (details as { code?: unknown }).code === "string") {
+        this.code = (details as { code: string }).code;
+      }
+    }
   }
 }
 
@@ -460,6 +469,18 @@ export function createNiwaBridge(env: BridgeEnv = {}): { readonly niwa: NiwaBrid
     const response = await doFetch(`${base}${path}`, { credentials: "same-origin", ...init });
     if (!response.ok) {
       const body = (await response.text().catch(() => "")).trim();
+      const contentType = response.headers.get("content-type") ?? "";
+      if (body !== "" && contentType.includes("application/json")) {
+        try {
+          const parsed = JSON.parse(body) as { error?: unknown; details?: unknown };
+          if (typeof parsed === "object" && parsed !== null && ("details" in parsed || typeof parsed.error === "string")) {
+            const msg = typeof parsed.error === "string" && parsed.error.trim() !== "" ? parsed.error : `HTTP ${response.status}`;
+            throw new NiwaCallError(response.status, msg, action, parsed.details);
+          }
+        } catch (error) {
+          if (error instanceof NiwaCallError) throw error;
+        }
+      }
       throw new NiwaCallError(response.status, body === "" ? `HTTP ${response.status}` : body, action);
     }
     return response;

@@ -28,3 +28,22 @@ test("diagnosticHintSchema rejects unknown fields or empty op/why", () => {
   expect(diagnosticHintSchema.safeParse({ op: "read", why: "" }).success).toBe(false);
   expect(diagnosticHintSchema.safeParse({ op: "read", why: "not-granted", extra: 1 }).success).toBe(false);
 });
+
+test("wire error frames carry structured Fault details intact", () => {
+  const details = {
+    code: "REVISION" as const,
+    retryable: true,
+    currentRev: 4,
+    message: "session state changed",
+  };
+  const frame = {
+    id: 9,
+    ok: false as const,
+    error: details.message,
+    code: details.code,
+    details,
+  };
+
+  const decoded = decodeHostMessage(JSON.parse(encode(frame)));
+  expect(decoded).toEqual(frame);
+});

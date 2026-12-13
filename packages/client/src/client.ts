@@ -13,7 +13,7 @@ import type { z } from "zod";
 import { expandHome } from "./home.ts";
 import { MAX_QUEUED_FRAMES, channelName, frameFor } from "./live.ts";
 import { RetryPause } from "./pause.ts";
-import { RecordRefused, RecordQuerySchema, resolveQuery, seq, targetName } from "@niwa-labs/core";
+import { CallError, RecordRefused, RecordQuerySchema, resolveQuery, seq, targetName } from "@niwa-labs/core";
 import type {
   ActionTarget,
   CallOptions,
@@ -390,7 +390,9 @@ class WireConnection {
     }
     const error = decoded.refusal
       ? new RecordRefused(decoded.refusal.code, decoded.refusal.reason, decoded.refusal.entity, decoded.refusal.recordType, decoded.refusal.audit, false)
-      : new HostError(decoded.error, decoded.code, decoded.denied, decoded.hints);
+      : decoded.details !== undefined
+        ? new CallError(decoded.details)
+        : new HostError(decoded.error, decoded.code, decoded.denied, decoded.hints);
     if (decoded.id === this.helloId || this.subscriptionIds.has(decoded.id)) {
       // The host will not talk to this client, or refused the subscription: retrying would spin.
       this.die(error, true);

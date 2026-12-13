@@ -45,9 +45,9 @@ import { randomBytes } from "node:crypto";
 
 import { z } from "zod";
 
-import { actionName, RecordQuerySchema, recordId, seq } from "@niwa-labs/core";
+import { actionName, CallError, RecordQuerySchema, recordId, seq } from "@niwa-labs/core";
 import { readOwnerToken, connect, RECORDS_READ_ACTION } from "@niwa-labs/client";
-import type { ActionName, Description, RecordQuery, SpeaksFor } from "@niwa-labs/core";
+import type { ActionName, Description, FaultCode, RecordQuery, SpeaksFor } from "@niwa-labs/core";
 import type { NiwaApi } from "@niwa-labs/client";
 
 import { ASSETS_PREFIX, assetFile, catalogueOf, MODULES_PREFIX, ModuleBuilds, pageOf, typeOf } from "./app.ts";
@@ -746,11 +746,33 @@ function text(status: number, body: string): Response {
   });
 }
 
+function faultStatus(code: FaultCode): number {
+  switch (code) {
+    case "FORBIDDEN":
+      return 403;
+    case "NOT_FOUND":
+      return 404;
+    case "INVALID":
+    case "SCOPE":
+      return 400;
+    case "UNAVAILABLE":
+      return 503;
+    case "LIMIT":
+      return 429;
+    default:
+      return 409;
+  }
+}
+
 /**
  * The answer to a call the host did not carry out: 403 when the grant of this connection refused it, so a page can tell a
- * missing permission from a state that does not allow the call, which is 409.
+ * missing permission from a state that does not allow the call, which is 409. Structured `CallError` responses travel as JSON
+ * with `{ error, details }` so app bridges preserve `Fault` metadata.
  */
 function refused(error: unknown, message: string): Response {
+  if (error instanceof CallError) {
+    return json(faultStatus(error.code), { error: error.message, details: error.details });
+  }
   return text(isDenied(error) ? 403 : 409, message);
 }
 

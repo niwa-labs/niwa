@@ -630,3 +630,30 @@ test("standalone UI navigation updates history query param and assigns URLs dire
 
   destroy();
 });
+
+test("call() decodes structured Fault JSON payloads onto NiwaCallError", async () => {
+  const details = { code: "REVISION", retryable: true, currentRev: 5, message: "session state changed" };
+  const mockFetch = (async () =>
+    new Response(JSON.stringify({ error: details.message, details }), {
+      status: 409,
+      headers: { "content-type": "application/json; charset=utf-8" },
+    })) as unknown as typeof fetch;
+
+  const { niwa, destroy } = createNiwaBridge({
+    app: { id: "notes", version: VER_1, title: "Notes", workflows: {} },
+    fetch: mockFetch,
+    autoReload: false,
+    reportErrors: false,
+  });
+
+  await expect(niwa.call("session.message.send", {})).rejects.toMatchObject({
+    name: "NiwaCallError",
+    status: 409,
+    action: "session.message.send",
+    message: "session state changed",
+    code: "REVISION",
+    details,
+  });
+
+  destroy();
+});

@@ -86,14 +86,23 @@ export interface HostClient {
 /** A call the host or the web server refused or could not complete. */
 export class HostCallError extends Error {
   override readonly name = "HostCallError";
+  readonly details?: unknown;
+  readonly code?: string;
   constructor(
     /** The HTTP status: 400 bad input, 401 not logged in, 403 not allowed, 409 refused by the host. */
     readonly status: number,
     message: string,
     /** The action, for a failed call. */
     readonly action?: string,
+    details?: unknown,
   ) {
     super(message);
+    if (details !== undefined) {
+      this.details = details;
+      if (typeof details === "object" && details !== null && "code" in details && typeof (details as { code?: unknown }).code === "string") {
+        this.code = (details as { code: string }).code;
+      }
+    }
   }
 }
 
@@ -156,6 +165,18 @@ export function httpHostClient(options: HttpHostClientOptions = {}): HostClient 
     const response = await doFetch(`${base}${path}`, { credentials: "same-origin", ...init });
     if (!response.ok) {
       const text = (await response.text().catch(() => "")).trim();
+      const contentType = response.headers.get("content-type") ?? "";
+      if (text !== "" && contentType.includes("application/json")) {
+        try {
+          const parsed = JSON.parse(text) as { error?: unknown; details?: unknown };
+          if (typeof parsed === "object" && parsed !== null && ("details" in parsed || typeof parsed.error === "string")) {
+            const msg = typeof parsed.error === "string" && parsed.error.trim() !== "" ? parsed.error : `HTTP ${response.status}`;
+            throw new HostCallError(response.status, msg, action, parsed.details);
+          }
+        } catch (error) {
+          if (error instanceof HostCallError) throw error;
+        }
+      }
       throw new HostCallError(response.status, text === "" ? `HTTP ${response.status}` : text, action);
     }
     return response;

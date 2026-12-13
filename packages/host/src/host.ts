@@ -32,6 +32,7 @@ import {
   SUMMARY_HARD_MAX_BYTES,
   toJsonSchema,
   PluginInstallFailed,
+  CallError,
   CatchableError,
   effectPossibleAfter,
   LostOwnership,
@@ -4432,16 +4433,18 @@ function hintsOfError(error: unknown) {
 /** Tell the client that the request failed, and why. */
 function refuse(connection: Connection, id: number, error: unknown): void {
   const hints = hintsOfError(error);
+  const details = error instanceof CallError ? error.details : undefined;
   connection.send({
     id,
     ok: false,
     error: error instanceof Error ? error.message : String(error),
-    code: error instanceof NotSent ? error.code : error instanceof Error ? error.name : undefined,
+    code: error instanceof CallError ? error.code : error instanceof NotSent ? error.code : error instanceof Error ? error.name : undefined,
     ...(error instanceof RecordRefused ? {refusal: {
       code: error.code, reason: error.reason, entity: error.entity, recordType: error.recordType, audit: error.audit,
     }} : {}),
     ...(error instanceof DeniedError && error.denied !== undefined ? { denied: error.denied } : {}),
     ...(hints === undefined ? {} : { hints }),
+    ...(details === undefined ? {} : { details }),
   });
 }
 

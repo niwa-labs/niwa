@@ -3,12 +3,15 @@
 import { expect, test } from "bun:test";
 
 import {
+  CallError,
   CatchableError,
   DeniedError,
+  FaultSchema,
   IntegrityError,
   NotSent,
   RecordRefused,
   StepCancelled,
+  effectPossibleAfter,
   recordId,
   recordTypeName,
 } from "../src/index.ts";
@@ -59,4 +62,33 @@ test("plain errors stamped with global symbols are not spoofed as core errors", 
     [Symbol.for("@niwa-labs/core/DeniedError")]: true,
   });
   expect(spoofed instanceof DeniedError).toBe(false);
+});
+
+test("CallError validates strict Fault details and sets effectPossible semantics", () => {
+  const rev = new CallError({
+    code: "REVISION",
+    retryable: true,
+    currentRev: 3,
+    message: "stale target revision",
+  });
+  expect(rev instanceof CallError).toBe(true);
+  expect(rev.code).toBe("REVISION");
+  expect(rev.message).toBe("stale target revision");
+  expect(rev.details).toEqual({
+    code: "REVISION",
+    retryable: true,
+    currentRev: 3,
+    message: "stale target revision",
+  });
+  expect(effectPossibleAfter(rev)).toBe(false);
+
+  const uncertain = new CallError({
+    code: "UNKNOWN_DELIVERY",
+    retryable: false,
+    message: "delivery status unknown",
+  });
+  expect(effectPossibleAfter(uncertain)).toBe(true);
+
+  expect(FaultSchema.safeParse({ code: "REVISION", retryable: true, message: "ok", extra: 1 }).success).toBe(false);
+  expect(FaultSchema.safeParse({ code: "REVISION", retryable: true, currentRev: 0, message: "ok" }).success).toBe(false);
 });

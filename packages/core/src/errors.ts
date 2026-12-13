@@ -7,6 +7,7 @@
  * (`new WriterBusy(message)`); the message belongs to the caller, the class supplies a default.
  */
 
+import { z } from "zod";
 import type { ActionName, RecordId, RecordTypeName, StoredRecord } from "./types.ts";
 
 /** Another living process holds the journal: a dead one is taken over, a living one is reported. */
@@ -330,5 +331,55 @@ export class UnknownId extends Error {
   constructor(text: string, what: string) {
     super(`no ${what} "${text}"`);
     this.text = text;
+  }
+}
+
+/** Structured fault codes carried by `CallError.details`. */
+export const FaultCodeSchema = z.enum([
+  "FORBIDDEN",
+  "NOT_FOUND",
+  "SCOPE",
+  "INVALID",
+  "REVISION",
+  "CURSOR_STALE",
+  "BUSY",
+  "UNAVAILABLE",
+  "IDEMPOTENCY",
+  "STALE",
+  "DEPENDENCY",
+  "PROTECTED",
+  "LIMIT",
+  "UNKNOWN_DELIVERY",
+]);
+export type FaultCode = z.output<typeof FaultCodeSchema>;
+
+/** Structured error payload carried by `CallError.details` across host, socket, and web bridges. */
+export const FaultSchema = z.strictObject({
+  code: FaultCodeSchema,
+  retryable: z.boolean(),
+  currentRev: z.int().positive().optional(),
+  ids: z.array(z.string().min(1).max(256)).max(64).optional(),
+  message: z.string().trim().min(1).max(240),
+});
+export type Fault = z.output<typeof FaultSchema>;
+
+/**
+ * Structured action failure carrying a strict `Fault` payload in `details`.
+ *
+ * Defaults to `effectPossible: false` (except `UNKNOWN_DELIVERY`, which defaults to `true`) so
+ * callers and host operation recovery can distinguish pre-effect refusals from uncertain delivery.
+ */
+export class CallError extends Error {
+  override name = "CallError";
+  readonly code: FaultCode;
+  readonly details: Fault;
+  readonly effectPossible: boolean;
+
+  constructor(details: Fault, options?: { readonly effectPossible?: boolean }) {
+    const parsed = FaultSchema.parse(details);
+    super(parsed.message);
+    this.code = parsed.code;
+    this.details = parsed;
+    this.effectPossible = options?.effectPossible ?? parsed.code === "UNKNOWN_DELIVERY";
   }
 }
