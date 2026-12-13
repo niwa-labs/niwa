@@ -3,6 +3,8 @@
 import { definePlugin } from "@niwa-labs/cockpit-sdk";
 
 import { SessionPage, SessionsPage, SessionsTile } from "./pages.tsx";
+import { PoolStatus, PoolsTile } from "./pool-status.tsx";
+import { PoolsPage } from "./pools.tsx";
 
 export default definePlugin({
   id: "sessions",
@@ -21,6 +23,16 @@ export default definePlugin({
       homePanel: "fit",
       component: SessionPage,
     });
+    if (ctx.viewer.can("session.pool.summary")) {
+      ctx.pages.add({
+        path: "/pools",
+        title: "Подписки и повторы",
+        nav: { group: "execution", order: 21 },
+        component: PoolsPage,
+      });
+      ctx.slots.register("shell.status", { key: "pools", order: 20, component: PoolStatus });
+      ctx.slots.register("home.tile", { key: "pools", order: 6, component: PoolsTile });
+    }
     if (ctx.viewer.can("session.list"))
       ctx.slots.register("home.tile", { key: "sessions", order: 5, component: SessionsTile });
     ctx.entities.register("session", {

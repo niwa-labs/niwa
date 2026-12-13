@@ -1,164 +1,246 @@
 /**
- * The ceiling of a harness: how many of its sessions may run a turn at once on this host.
+ * Host capacity admission facade over the durable `OperationsLedger` and `QuotaPolicy`.
  *
- * A session holds a slot while it runs a turn: from the moment a start, a send or an ask into it is
- * let through until its turn ends or the session detaches/ends. A session that sleeps between turns
- * holds nothing, and neither does one this host does not follow or a turn from an earlier host process.
- * A session counts once however many calls go into it, and a call into a session that holds a slot
- * already is let through: it joins that session's queue, not the harness's. Running state is read
- * from the indexed Drizzle `sessions` table (`isRunning`) with zero journal scans; only calls on
- * their way to the harness are tracked in memory until the turn transition commits.
+ * Replaces legacy in-memory `HarnessCaps` with multi-scope subscription pool + nested lane +
+ * legacy `caps` admission, FIFO fairness, fail-fast `tryAdmit` (`BUSY` / `LIMIT` with
+ * `retryAfterMs`), and `AbortSignal` cancellation.
  *
- * A call over the ceiling waits until a slot is free, in the order nothing promises.
+ * Keeps a clean `Slot` handle contract (`beginDispatch`, `reached`, `release`, `fail`, `lease`)
+ * so every turn-bearing operation (`session.start` with non-empty prompt, `session.resume` with
+ * prompt, `session.send`, `session.turn-send`, `session.turn`, `session.turn-submit`,
+ * `session.ask`, provider-backed `session.compact`, and `session.message.send`) routes through
+ * ONE admission path while empty starts, `interrupt`, and `end` consume zero capacity.
  */
 
+import { CallError } from "@niwa-labs/core";
 import type { DeliveryReceipt } from "@niwa-labs/harness";
 
+import type { OriginKind } from "./contracts.ts";
 import type { SessionRef } from "./identity.ts";
+import type { OperationsLedger, ReservedLease, StoredOperationPolicy, TryAdmitResult } from "./operations.ts";
+import type { QuotaPolicy, RouteSnapshot } from "./quota.ts";
 
-/** How long a waiting call sleeps before it looks again when nothing notifies it. */
-const LOOK_AGAIN_MS = 1000;
-
-/** A slot that was let through: told the session its call reached, and let go when the call is over. */
+/** One admitted capacity lease held across dispatch and execution until definitive terminal evidence. */
 export interface Slot {
-  /** The call reached a session: a turn that the receipt says began or waits holds the slot until it ends. */
-  reached(ref: SessionRef, receipt: DeliveryReceipt | undefined): void;
-  /** The call is over, or began no turn: the slot is free. */
-  release(): void;
+  /** Underlying durable reservation lease (absent only for borrowed live-steering/nested-ask slots). */
+  readonly lease?: ReservedLease;
+  /** Resolved immutable route snapshot for this attempt. */
+  readonly route?: RouteSnapshot;
+  /** CAS pre-dispatch transition (`reserved -> dispatching`), rechecking cancellation, grants, and gates. */
+  beginDispatch?(opts?: { readonly signal?: AbortSignal; readonly checkAuthority?: () => void }): void;
+  /** The call reached a session: binds provisional session ref and transitions `dispatching -> running`. */
+  reached(ref: SessionRef, receipt: DeliveryReceipt | undefined, adapterId?: string): void;
+  /** The call completed or failed before starting a running turn: release the reservation / charge. */
+  release(reason?: string): void;
 }
 
-export interface CapsDeps {
-  readonly untilCommit: (ms: number) => Promise<void>;
-  /** The sessions this host follows now. */
-  readonly followed: () => Iterable<SessionRef>;
-  /** The harness a session is of. */
-  readonly harnessOf: (ref: SessionRef) => string;
-  /** Indexed check (Drizzle `sessions` table): is `ref` currently running a turn in this host process? */
-  readonly isRunning: (ref: SessionRef) => boolean;
-  /** Monotonic per-session life generation incremented whenever a turn starts/ends or the session detaches/ends. */
-  readonly turnVersion: (ref: SessionRef) => number;
+/** No-op borrowed slot used ONLY when a nested fallback send borrows an already-held ask or live-steer lease. */
+export const BORROWED_SLOT: Slot = {
+  reached() {},
+  release() {},
+};
+
+export interface AdmissionRequest {
+  readonly op?: string;
+  readonly actor: string;
+  readonly clientKey?: string;
+  readonly digest?: string;
+  readonly action: string;
+  readonly harness: string;
+  readonly model?: string;
+  readonly bindingDefaultModel?: string;
+  readonly session?: SessionRef;
+  readonly originKind?: OriginKind;
+  readonly originLabel?: string;
+  readonly run?: string;
+  readonly step?: string;
+  readonly deadline?: number;
+  readonly inputPayload?: unknown;
+  readonly grantRef?: string;
+  readonly policy?: StoredOperationPolicy;
+  readonly signal?: AbortSignal;
 }
 
-const FREE: Slot = { reached() {}, release() {} };
+/**
+ * Unified admission controller over `OperationsLedger` + `QuotaPolicy`.
+ */
+export class Admission {
+  readonly #ledger: OperationsLedger;
+  readonly #policy: QuotaPolicy;
 
-/** The ceilings of the harnesses that have one, and the slots their sessions hold. */
-export class HarnessCaps {
-  /** The starts let through that have not named a session yet, by harness. */
-  readonly #going = new Map<string, number>();
-  /** The calls into a session that are going now, by session. */
-  readonly #into = new Map<SessionRef, number>();
-  /** The sessions a call reached whose turn transition has not committed yet, with the life version at admit time. */
-  readonly #reached = new Map<SessionRef, number>();
-  /** Wakes the calls that wait when a slot is let go or a turn settles. */
-  #wake: () => void = () => {};
-  #woken = new Promise<void>((resolve) => {
-    this.#wake = resolve;
-  });
-
-  constructor(
-    private readonly caps: Readonly<Record<string, number>>,
-    private readonly deps: CapsDeps,
-  ) {
-    for (const [harness, cap] of Object.entries(caps)) {
-      if (!Number.isInteger(cap) || cap < 1) {
-        throw new TypeError(`the ceiling of harness "${harness}" must be a whole number of at least 1, got ${String(cap)}`);
-      }
-    }
+  constructor(ledger: OperationsLedger, policy: QuotaPolicy) {
+    this.#ledger = ledger;
+    this.#policy = policy;
   }
 
-  /** Configured ceiling for a harness, if any. */
+  /** Configured legacy per-harness ceiling, if any. */
   capOf(harness: string): number | undefined {
-    return this.caps[harness];
+    return this.#policy.capOf(harness);
   }
 
-  /** Wake any callers waiting for a slot (e.g. when a turn ends or a session detaches/ends). */
+  /** Resolve `(harness, model?)` into an immutable `RouteSnapshot`. */
+  resolve(harness: string, model?: string, bindingDefaultModel?: string): RouteSnapshot {
+    return this.#policy.resolve(harness, model, bindingDefaultModel);
+  }
+
+  /** Wake the FIFO scheduler when a turn settles, detaches, or a session ends. */
   notify(): void {
-    const wake = this.#wake;
-    this.#woken = new Promise<void>((resolve) => {
-      this.#wake = resolve;
+    this.#ledger.drain();
+  }
+
+  /**
+   * Non-blocking fail-fast admission (`session.message.send` and interactive immediate callers).
+   * Atomically reserves all required scopes or returns `BUSY` / `LIMIT` (with `retryAfterMs` when known).
+   */
+  tryAdmit(req: {
+    readonly actor: string;
+    readonly action: string;
+    readonly harness: string;
+    readonly model?: string;
+    readonly bindingDefaultModel?: string;
+    readonly session?: SessionRef;
+    readonly originKind?: OriginKind;
+    readonly signal?: AbortSignal;
+  }): { readonly ok: true; readonly slot: Slot } | Exclude<TryAdmitResult, { readonly ok: true }> {
+    const route = this.#policy.resolve(req.harness, req.model, req.bindingDefaultModel);
+    const result = this.#ledger.tryAdmit({
+      actor: req.actor,
+      action: req.action,
+      route,
+      ...(req.session === undefined ? {} : { session: req.session }),
+      ...(req.originKind === undefined ? {} : { originKind: req.originKind }),
+      ...(req.signal === undefined ? {} : { signal: req.signal }),
     });
-    wake();
+    if (!result.ok) return result;
+    return { ok: true, slot: this.#wrapLease(result.lease, req.signal) };
   }
 
   /**
-   * Non-blocking slot admission: returns a Slot immediately if a slot is available (or no ceiling
-   * is configured), or `undefined` without waiting if the harness is currently at capacity.
+   * Abort-safe blocking FIFO admission for direct SDK/action calls.
+   * Waits until all required scopes (pool, nested lane, legacy cap, smoothing gates) are atomically reserved.
    */
-  tryAdmit(harness: string, into?: SessionRef): Slot | undefined {
-    const cap = this.caps[harness];
-    if (cap === undefined) return FREE;
-    const busy = this.#busy(harness);
-    if (!((into !== undefined && busy.sessions.has(into)) || busy.count < cap)) return undefined;
-    return this.#takeSlot(harness, into);
+  async admit(req: AdmissionRequest): Promise<Slot> {
+    const route = this.#policy.resolve(req.harness, req.model, req.bindingDefaultModel);
+    const lease = await this.#ledger.admit({
+      ...(req.op === undefined ? {} : { op: req.op }),
+      actor: req.actor,
+      ...(req.clientKey === undefined ? {} : { clientKey: req.clientKey }),
+      ...(req.digest === undefined ? {} : { digest: req.digest }),
+      action: req.action,
+      ...(req.inputPayload === undefined ? {} : { inputPayload: req.inputPayload }),
+      ...(req.grantRef === undefined ? {} : { grantRef: req.grantRef }),
+      ...(req.originKind === undefined ? {} : { originKind: req.originKind }),
+      ...(req.originLabel === undefined ? {} : { originLabel: req.originLabel }),
+      ...(req.run === undefined ? {} : { run: req.run }),
+      ...(req.step === undefined ? {} : { step: req.step }),
+      ...(req.session === undefined ? {} : { session: req.session }),
+      route,
+      ...(req.deadline === undefined ? {} : { deadline: req.deadline }),
+      ...(req.policy === undefined ? {} : { policy: req.policy }),
+      ...(req.signal === undefined ? {} : { signal: req.signal }),
+    });
+    return this.#wrapLease(lease, req.signal);
   }
 
   /**
-   * Waits for a slot of the harness and takes it: for a new session, or for the session `into`. A harness with no
-   * ceiling, and a session that holds a slot already, are let through at once.
+   * Check whether a live steer (`into: "turn"`) may safely borrow the running attempt's exact lease
+   * on the same route (never bypasses for a merely busy session or mismatched route!).
    */
-  async admit(harness: string, into?: SessionRef): Promise<Slot> {
-    const cap = this.caps[harness];
-    if (cap === undefined) return FREE;
-    for (;;) {
-      const busy = this.#busy(harness);
-      if ((into !== undefined && busy.sessions.has(into)) || busy.count < cap) break;
-      const woken = this.#woken;
-      await Promise.race([this.deps.untilCommit(LOOK_AGAIN_MS), woken]);
-    }
-    return this.#takeSlot(harness, into);
+  borrowIfSteerable(session: SessionRef, harness: string, model?: string): Slot | undefined {
+    const route = this.#policy.resolve(harness, model);
+    const running = this.#ledger.canBorrowRunningAttempt(session, route);
+    if (running === undefined) return undefined;
+    return BORROWED_SLOT;
   }
 
-  #takeSlot(harness: string, into?: SessionRef): Slot {
-    // Any turn transition after this version belongs to the turn this call may begin.
-    const admittedVersion = into === undefined ? 0 : this.deps.turnVersion(into);
-    if (into === undefined) this.#going.set(harness, (this.#going.get(harness) ?? 0) + 1);
-    else this.#into.set(into, (this.#into.get(into) ?? 0) + 1);
-    let held = true;
-    const leave = (): void => {
-      if (!held) return;
-      held = false;
-      if (into === undefined) this.#going.set(harness, (this.#going.get(harness) ?? 1) - 1);
-      else {
-        const left = (this.#into.get(into) ?? 1) - 1;
-        if (left > 0) this.#into.set(into, left);
-        else this.#into.delete(into);
-      }
-    };
+  /** Wrap an already-reserved (or already-dispatched) `ReservedLease` in a `Slot`. */
+  wrapLease(lease: ReservedLease, signal?: AbortSignal, alreadyDispatched = false): Slot {
+    return this.#wrapLease(lease, signal, alreadyDispatched);
+  }
+
+  #wrapLease(lease: ReservedLease, defaultSignal?: AbortSignal, alreadyDispatched = false): Slot {
+    let dispatched = alreadyDispatched;
+    let settled = false;
+    let runningBound = false;
+
     return {
-      reached: (ref, receipt) => {
-        // A message that joined a running turn began none of its own.
-        if (receipt !== undefined && receipt.status !== "delivered") {
-          if (this.deps.turnVersion(ref) <= admittedVersion) {
-            this.#reached.set(ref, admittedVersion);
-          }
+      lease,
+      route: lease.route,
+      beginDispatch: (opts) => {
+        if (dispatched || settled) return;
+        const outcome = this.#ledger.beginDispatch(lease, {
+          signal: opts?.signal ?? defaultSignal,
+          checkAuthority: opts?.checkAuthority,
+        });
+        if (outcome.status === "dispatched") {
+          dispatched = true;
+          return;
         }
-        leave();
-        this.notify();
+        settled = true;
+        if (outcome.status === "cancelled") {
+          const err = new Error(outcome.reason);
+          err.name = "AbortError";
+          throw err;
+        }
+        throw new CallError({
+          code: outcome.status === "expired" ? "LIMIT" : "BUSY",
+          retryable: outcome.status === "requeued",
+          message: outcome.reason,
+        });
       },
-      release: () => {
-        leave();
-        this.notify();
+      reached: (ref, receipt, adapterId) => {
+        if (settled) return;
+        if (!dispatched) {
+          // Ensure pre-dispatch CAS committed even for callers that call `reached()` directly.
+          const outcome = this.#ledger.beginDispatch(lease, { signal: defaultSignal });
+          if (outcome.status !== "dispatched") {
+            settled = true;
+            return;
+          }
+          dispatched = true;
+        }
+        // A message handled immediately without starting a turn, or joined into an already running
+        // turn, releases its charge immediately; a started/queued turn keeps its charge until follow() settles it!
+        if (receipt === undefined || receipt.status === "handled" || receipt.status === "delivered") {
+          settled = true;
+          this.#ledger.recordSuccess({ op: lease.op, attempt: lease.attempt, session: ref });
+          return;
+        }
+        runningBound = true;
+        this.#ledger.markRunning({
+          op: lease.op,
+          attempt: lease.attempt,
+          session: ref,
+          ...(adapterId === undefined ? {} : { adapterId }),
+          receiptPayload: receipt,
+        });
+      },
+      release: (reason) => {
+        if (settled || runningBound) return;
+        settled = true;
+        if (!dispatched) {
+          this.#ledger.releaseBeforeDelivery(lease.op, lease.attempt, reason ?? "released-before-delivery");
+        } else {
+          this.#ledger.recordSuccess({ op: lease.op, attempt: lease.attempt });
+        }
       },
     };
   }
+}
 
-  /** The slots of a harness that are held now, and the sessions that hold them. */
-  #busy(harness: string): { count: number; sessions: Set<SessionRef> } {
-    const sessions = new Set<SessionRef>();
-    for (const ref of new Set([...this.deps.followed(), ...this.#reached.keys(), ...this.#into.keys()])) {
-      if (this.deps.harnessOf(ref) !== harness) continue;
-      if (this.#into.has(ref) || this.#running(ref)) sessions.add(ref);
-    }
-    return { count: sessions.size + (this.#going.get(harness) ?? 0), sessions };
-  }
-
-  /** Does the session run a turn: its indexed DB row is running, or a call reached it and its transition has not committed yet. */
-  #running(ref: SessionRef): boolean {
-    const reached = this.#reached.get(ref);
-    if (reached !== undefined) {
-      if (this.deps.turnVersion(ref) > reached) this.#reached.delete(ref);
-      else return true;
-    }
-    return this.deps.isRunning(ref);
-  }
+/**
+ * Throw a structured `CallError` matching Section 2.2 fail-fast refusal rules (`BUSY` / `LIMIT`,
+ * attaching `retryAfterMs` ONLY when a concrete deadline bound is known).
+ */
+export function failFastError(
+  refusal: Exclude<TryAdmitResult, { readonly ok: true }>,
+  currentRev?: number,
+): CallError {
+  return new CallError({
+    code: refusal.code,
+    retryable: refusal.retryable,
+    ...(currentRev === undefined ? {} : { currentRev }),
+    ...(refusal.retryAfterMs === undefined ? {} : { retryAfterMs: refusal.retryAfterMs }),
+    message: refusal.reason,
+  });
 }

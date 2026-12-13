@@ -158,11 +158,38 @@ export type TurnFailureKind = z.output<typeof TurnFailureKindSchema>;
 
 const CODE_MAX_LEN = 120;
 
+/** Machine-readable provider limit metadata attached to a turn failure. */
+export const TurnFailureLimitSchema = z.object({
+  class: z.enum(["quota", "burst", "overload", "unknown"]),
+  scope: z.enum(["account", "model", "request"]),
+  resetAtMs: z.number().int().nonnegative().optional(),
+  observedAtMs: z.number().int().nonnegative(),
+  source: z.string().min(1).max(CODE_MAX_LEN),
+  limitId: z.string().min(1).max(CODE_MAX_LEN).optional(),
+  remaining: z.number().nonnegative().nullable().optional(),
+  unit: z.string().min(1).max(64).optional(),
+  confidence: z.enum(["verified", "hint", "unverified"]).optional(),
+});
+export type TurnFailureLimit = z.output<typeof TurnFailureLimitSchema>;
+
+/** Delivery safety provenance reported alongside a failed turn or dispatch. */
+export const TurnFailureDeliverySchema = z.enum([
+  "not-sent",
+  "rejected",
+  "checkpoint",
+  "interrupted",
+  "unknown",
+]);
+export type TurnFailureDelivery = z.output<typeof TurnFailureDeliverySchema>;
+
 /** A machine-readable failure reported by a harness for a turn. */
 export const TurnFailureSchema = z.object({
   kind: TurnFailureKindSchema,
   retryAfterMs: z.number().int().nonnegative().optional(),
   code: z.string().min(1).max(CODE_MAX_LEN).optional(),
+  retryable: z.boolean().optional(),
+  limit: TurnFailureLimitSchema.optional(),
+  delivery: TurnFailureDeliverySchema.optional(),
 });
 export type TurnFailure = z.output<typeof TurnFailureSchema>;
 
@@ -862,4 +889,438 @@ export const sessionMessageStatus = actionRef("session.message.status", {
   description: "Read the stored delivery status and receipt of an owner session.message.send request by id.",
   input: SessionMessageStatusInputSchema,
   output: SessionMessageSchema,
+});
+
+// ---------------------------------------------------------------------------
+// Host subscription pools, durable operations & resilience contracts
+// ---------------------------------------------------------------------------
+
+/** Lifecycle state of one durable host-managed session operation. */
+export const OperationStateSchema = z.enum([
+  "prepared",
+  "queued",
+  "reserved",
+  "dispatching",
+  "running",
+  "retry_due",
+  "cancelling",
+  "uncertain",
+  "succeeded",
+  "failed",
+  "cancelled",
+  "expired",
+]);
+export type OperationState = z.output<typeof OperationStateSchema>;
+
+/** Wait milestone at which a workflow or caller wakes on an operation. */
+export const OperationMilestoneSchema = z.enum(["receipt", "answer", "settled", "startResult"]);
+export type OperationMilestone = z.output<typeof OperationMilestoneSchema>;
+
+/** Gate state of a subscription pool, nested lane, or sibling smoothing scope. */
+export const PoolGateSchema = z.enum(["open", "gated", "half-open", "held"]);
+export type PoolGate = z.output<typeof PoolGateSchema>;
+
+/** Generic verified origin category of an operation (never consumer-specific). */
+export const OriginKindSchema = z.enum(["owner", "workflow", "session", "agent", "host", "handler", "client"]);
+export type OriginKind = z.output<typeof OriginKindSchema>;
+
+/** Host execution resilience retry classification. */
+export const RetryClassSchema = z.enum(["transient", "overloaded", "rate-limit", "quota", "none"]);
+export type RetryClass = z.output<typeof RetryClassSchema>;
+
+/** Lifecycle transition emitted on `SessionRetryChanged`. */
+export const RetryStateSchema = z.enum([
+  "scheduled",
+  "eligible",
+  "admitted",
+  "exhausted",
+  "cancelled",
+  "reconciled",
+]);
+export type RetryState = z.output<typeof RetryStateSchema>;
+
+/** Observation kind reported by provider adapters or rate-limit snapshots. */
+export const ProviderObservationKindSchema = z.enum([
+  "quota",
+  "burst",
+  "overload",
+  "transient",
+  "recovered",
+  "unknown",
+]);
+export type ProviderObservationKind = z.output<typeof ProviderObservationKindSchema>;
+
+/** Evidence confidence for provider rate/quota observations. */
+export const ObservationConfidenceSchema = z.enum(["verified", "hint", "unverified"]);
+export type ObservationConfidence = z.output<typeof ObservationConfidenceSchema>;
+
+/** Latest sanitized provider observation attached to a pool or lane view. */
+export const PoolObservationSchema = z.object({
+  kind: ProviderObservationKindSchema,
+  source: z.string().min(1).max(120).optional(),
+  confidence: ObservationConfidenceSchema,
+  observedAt: z.number().int().nonnegative(),
+  resetAtMs: z.number().int().nonnegative().optional(),
+  remaining: z.number().nonnegative().nullable().optional(),
+  unit: z.string().min(1).max(64).optional(),
+  marginMs: z.number().int().nonnegative().optional(),
+});
+export type PoolObservation = z.output<typeof PoolObservationSchema>;
+
+/** One nested lane within a subscription pool. */
+export const PoolLaneItemSchema = z.object({
+  id: z.string().min(1),
+  scope: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  cap: z.number().int().positive().optional(),
+  active: z.number().int().nonnegative(),
+  queued: z.number().int().nonnegative(),
+  eligible: z.number().int().nonnegative(),
+  blocked: z.number().int().nonnegative(),
+  gate: PoolGateSchema,
+  untilMs: z.number().int().nonnegative().optional(),
+  source: z.string().min(1).optional(),
+  observation: PoolObservationSchema.optional(),
+});
+export type PoolLaneItem = z.output<typeof PoolLaneItemSchema>;
+
+/** One active overload/transient sibling protection gate scoped to an upstream route family. */
+export const PoolProtectionItemSchema = z.object({
+  scope: z.string().min(1),
+  kind: z.enum(["overload", "transient"]),
+  family: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  gate: PoolGateSchema,
+  untilMs: z.number().int().nonnegative().optional(),
+  affectedSessions: z.number().int().nonnegative(),
+});
+export type PoolProtectionItem = z.output<typeof PoolProtectionItemSchema>;
+
+/** One top-level subscription pool (or isolated compatibility scope) row returned by `session.pool.list`. */
+export const PoolListItemSchema = z.object({
+  id: z.string().min(1),
+  scope: z.string().min(1),
+  generation: z.number().int().nonnegative(),
+  cap: z.number().int().positive().optional(),
+  active: z.number().int().nonnegative(),
+  queued: z.number().int().nonnegative(),
+  eligible: z.number().int().nonnegative(),
+  blocked: z.number().int().nonnegative(),
+  gate: PoolGateSchema,
+  untilMs: z.number().int().nonnegative().optional(),
+  source: z.string().min(1).optional(),
+  lanes: z.array(PoolLaneItemSchema),
+  protections: z.array(PoolProtectionItemSchema).optional(),
+  observation: PoolObservationSchema.optional(),
+});
+export type PoolListItem = z.output<typeof PoolListItemSchema>;
+
+/** Host-wide aggregate pool and retry totals returned by `session.pool.summary`. */
+export const PoolSummarySchema = z.object({
+  asOf: z.number().int().nonnegative(),
+  rev: z.number().int().nonnegative(),
+  activeFinite: z.number().int().nonnegative(),
+  capFinite: z.number().int().nonnegative(),
+  activeUnbounded: z.number().int().nonnegative(),
+  coolingAccounts: z.number().int().nonnegative(),
+  retrying: z.number().int().nonnegative(),
+  uncertain: z.number().int().nonnegative(),
+  queued: z.number().int().nonnegative().optional(),
+});
+export type PoolSummary = z.output<typeof PoolSummarySchema>;
+
+/** One viewer-authorized operation row returned by `session.pool.operations` (no prompts, tool bodies, or secrets). */
+export const OperationRowSchema = z.object({
+  operation: z.string().min(1),
+  revision: z.number().int().positive(),
+  originKind: OriginKindSchema,
+  originLabel: z.string().min(1).optional(),
+  session: z.string().min(1).optional(),
+  run: z.string().min(1).optional(),
+  pool: z.string().min(1),
+  lane: z.string().min(1).optional(),
+  state: OperationStateSchema,
+  ticket: z.number().int().positive().optional(),
+  blockedBy: z.string().min(1).optional(),
+  attempt: z.number().int().nonnegative(),
+  retryOrdinal: z.number().int().nonnegative().optional(),
+  failureKind: TurnFailureKindSchema.optional(),
+  safeCode: z.string().min(1).optional(),
+  delivery: TurnFailureDeliverySchema.optional(),
+  localDue: z.number().int().nonnegative().optional(),
+  effectiveDue: z.number().int().nonnegative().optional(),
+  since: z.number().int().nonnegative(),
+  canResolve: z.boolean(),
+});
+export type OperationRow = z.output<typeof OperationRowSchema>;
+
+/** Sanitized tool-fact coverage classification for `SessionToolDelta`. */
+export const ToolDeltaCoverageSchema = z.enum(["full", "partial", "turn-only", "none"]);
+export type ToolDeltaCoverage = z.output<typeof ToolDeltaCoverageSchema>;
+
+/** One model response round emitted in `SessionToolDelta` (no prompt/response text). */
+export const ToolDeltaRoundSchema = z.object({
+  roundId: z.string().min(1),
+  at: z.number().int().nonnegative(),
+  ordinal: z.number().int().positive(),
+  final: z.boolean(),
+});
+export type ToolDeltaRound = z.output<typeof ToolDeltaRoundSchema>;
+
+/** One sanitized tool invocation fact emitted in `SessionToolDelta` (no args or output). */
+export const ToolDeltaEntrySchema = z.object({
+  callId: z.string().min(1),
+  roundId: z.string().min(1).optional(),
+  tool: z.string().regex(/^[A-Za-z0-9_.:\-]{1,64}$/),
+  started: z.number().int().nonnegative(),
+  ended: z.number().int().nonnegative().optional(),
+  status: z.enum(["pending", "done", "failed"]),
+});
+export type ToolDeltaEntry = z.output<typeof ToolDeltaEntrySchema>;
+
+export const POOL_LIST_DEFAULT = 50;
+export const POOL_LIST_MAX = 100;
+export const POOL_OPERATIONS_DEFAULT = 50;
+export const POOL_OPERATIONS_MAX = 100;
+
+/** Record types that invalidate host pool & operation views in Cockpit. */
+export const POOL_REFRESH_RECORD_TYPES = [
+  "session.pool.changed",
+  "session.retry.changed",
+  "session.admission.changed",
+  "session.operation.queued",
+  "session.operation.ready",
+  "session.operation.cancelled",
+  "session.operation.uncertain",
+  "session.pool.controlled",
+] as const;
+
+export const sessionPoolList = actionRef("session.pool.list", {
+  description: "List host subscription pools, nested lanes, active/queued counts, cooldown gates, and provider observations.",
+  input: z.object({
+    cursor: z.string().min(1).optional().describe("Pagination cursor from previous next"),
+    limit: z.number().int().positive().max(POOL_LIST_MAX).optional().describe("Max pools per page (default 50, max 100)"),
+  }),
+  output: z.object({
+    asOf: z.number().int().nonnegative(),
+    rev: z.number().int().nonnegative(),
+    items: z.array(PoolListItemSchema),
+    next: z.string().min(1).optional(),
+  }),
+});
+
+export const sessionPoolResolve = actionRef("session.pool.resolve", {
+  description: "Resolve the host subscription pool, optional lane, and current gate availability for a (harness, model?) pair.",
+  input: z.object({
+    harness: z.string().min(1).describe("Harness installation id"),
+    model: z.string().min(1).optional().describe("Optional model id or alias"),
+  }),
+  output: z.object({
+    pool: z.string().min(1),
+    lane: z.string().min(1).optional(),
+    available: z.boolean(),
+    reason: z.string().min(1).optional(),
+    untilMs: z.number().int().nonnegative().optional(),
+  }),
+});
+
+export const sessionPoolSummary = actionRef("session.pool.summary", {
+  description: "Read aggregate host-wide subscription slot counts, cooling accounts, active retries, and uncertain deliveries.",
+  input: z.object({}),
+  output: PoolSummarySchema,
+});
+
+export const PoolOperationsTabSchema = z.enum(["queue", "retrying", "active", "resolve"]);
+export type PoolOperationsTab = z.output<typeof PoolOperationsTabSchema>;
+
+export const sessionPoolOperations = actionRef("session.pool.operations", {
+  description: "List viewer-authorized queued, retrying, active, and uncertain session operations across host consumers.",
+  input: z.object({
+    pool: z.string().min(1).optional().describe("Filter by subscription pool id"),
+    lane: z.string().min(1).optional().describe("Filter by nested lane id"),
+    state: OperationStateSchema.optional().describe("Filter by operation lifecycle state"),
+    origin: OriginKindSchema.optional().describe("Filter by verified origin kind"),
+    tab: PoolOperationsTabSchema.optional().describe("Convenience tab filter (queue, retrying, active, resolve)"),
+    cursor: z.string().min(1).optional().describe("Signed filter/revision cursor from previous next"),
+    limit: z.number().int().positive().max(POOL_OPERATIONS_MAX).optional().describe("Max rows per page (default 50, max 100)"),
+  }),
+  output: z.object({
+    asOf: z.number().int().nonnegative(),
+    rev: z.number().int().nonnegative(),
+    items: z.array(OperationRowSchema),
+    next: z.string().min(1).optional(),
+  }),
+});
+
+export const PoolProbeOutcomeSchema = z.enum(["too-early", "held", "in-flight", "no-work", "claimed"]);
+export type PoolProbeOutcome = z.output<typeof PoolProbeOutcomeSchema>;
+
+export const sessionPoolProbe = actionRef("session.pool.probe", {
+  description: "Ask the host scheduler to evaluate the next eligible FIFO operation under an elapsed gate's half-open fence.",
+  input: z.object({
+    scope: z.string().min(1).describe("Quota scope id (e.g. pool:anthropic-main)"),
+    expectedGeneration: z.number().int().nonnegative().describe("Expected scope gate generation for CAS protection"),
+    key: z.string().min(1).max(128).describe("Actor-scoped idempotency key"),
+    reason: z.string().trim().min(1).max(240).describe("Audit reason for requesting the probe"),
+  }),
+  output: z.object({
+    state: PoolProbeOutcomeSchema,
+    eligibleAt: z.number().int().nonnegative().optional(),
+    generation: z.number().int().nonnegative(),
+  }),
+});
+
+export const sessionPoolRelease = actionRef("session.pool.release", {
+  description: "Release an operator hold on a scope after verified remediation, transitioning to half-open while preserving timed floors.",
+  input: z.object({
+    scope: z.string().min(1).describe("Quota scope id"),
+    expectedGeneration: z.number().int().nonnegative().describe("Expected scope gate generation for CAS protection"),
+    key: z.string().min(1).max(128).describe("Actor-scoped idempotency key"),
+    reason: z.string().trim().min(1).max(240).describe("Audit reason for releasing the operator hold"),
+    evidenceRef: z.string().trim().min(1).max(256).describe("Verified remediation evidence reference"),
+  }),
+  output: z.object({
+    state: PoolGateSchema,
+    generation: z.number().int().nonnegative(),
+  }),
+});
+
+export const sessionOperationGet = actionRef("session.operation.get", {
+  description: "Read the current lifecycle state, attempt count, next due time, and handle of one session operation.",
+  input: z.object({
+    session: SessionRefInput.optional().describe("Optional session id or ref"),
+    operation: z.string().min(1).max(256).describe("Operation id"),
+  }),
+  output: z.object({
+    operation: z.string().min(1),
+    revision: z.number().int().positive(),
+    state: OperationStateSchema,
+    attempt: z.number().int().nonnegative(),
+    due: z.number().int().nonnegative().optional(),
+    reason: z.string().min(1).optional(),
+    handle: SessionTurnHandle.optional(),
+  }),
+});
+
+export const sessionOperationCancel = actionRef("session.operation.cancel", {
+  description: "Cancel a queued, waiting, or active session operation with a durable tombstone.",
+  input: z.object({
+    session: SessionRefInput.optional().describe("Optional session id or ref"),
+    operation: z.string().min(1).max(256).describe("Operation id"),
+    reason: z.string().trim().min(1).max(240).describe("Cancellation reason"),
+  }),
+  output: z.object({
+    state: OperationStateSchema,
+  }),
+});
+
+export const OperationResolveDecisionSchema = z.enum(["attach", "absent", "abandon"]);
+export type OperationResolveDecision = z.output<typeof OperationResolveDecisionSchema>;
+
+export const sessionOperationResolve = actionRef("session.operation.resolve", {
+  description: "Owner-only audited resolution of an uncertain delivery operation (attach verified receipt, certify absence to requeue, or abandon).",
+  input: z.object({
+    operation: z.string().min(1).max(256).describe("Uncertain operation id"),
+    key: z.string().min(1).max(128).describe("Actor-scoped idempotency key"),
+    reason: z.string().trim().min(1).max(240).describe("Audit reason for resolution"),
+    expectedRev: z.number().int().positive().describe("Expected operation revision for CAS protection"),
+    evidenceRef: z.string().trim().min(1).max(256).describe("Verified receipt, absence proof, or stop evidence ref"),
+    decision: OperationResolveDecisionSchema.describe("Resolution decision: attach, absent, or abandon"),
+  }),
+  output: z.object({
+    state: OperationStateSchema,
+    revision: z.number().int().positive(),
+  }),
+});
+
+export const sessionOperationPrepare = actionRef("session.operation.prepare", {
+  description: "Internal workflow runner port: idempotently prepare a durable session operation intent without blocking.",
+  input: z.object({
+    op: z.string().min(1).max(256),
+    action: z.string().min(1),
+    input: z.unknown(),
+    digest: z.string().min(1).max(128),
+    until: OperationMilestoneSchema,
+    deadline: z.number().int().nonnegative().optional(),
+    run: z.string().min(1).optional(),
+    step: z.string().min(1).optional(),
+    grantAction: z.string().min(1).optional(),
+    grantTarget: z.string().min(1).optional(),
+    originKind: OriginKindSchema.optional(),
+    originLabel: z.string().min(1).optional(),
+  }),
+  output: z.object({
+    op: z.string().min(1),
+    state: OperationStateSchema,
+    ready: z.boolean(),
+    milestone: OperationMilestoneSchema.optional(),
+    resultRef: z.string().min(1).optional(),
+    digest: z.string().min(1),
+  }),
+});
+
+export const OperationInspectResultSchema = z.discriminatedUnion("status", [
+  z.object({
+    status: z.literal("pending"),
+    op: z.string().min(1),
+    state: OperationStateSchema,
+    due: z.number().int().nonnegative().optional(),
+  }),
+  z.object({
+    status: z.literal("ready"),
+    op: z.string().min(1),
+    milestone: OperationMilestoneSchema,
+    resultRef: z.string().min(1),
+    digest: z.string().min(1),
+    result: z.unknown(),
+  }),
+  z.object({
+    status: z.literal("failed"),
+    op: z.string().min(1),
+    state: OperationStateSchema,
+    code: z.string().min(1),
+    message: z.string().min(1),
+    retryable: z.boolean().optional(),
+    retryAfterMs: z.number().int().nonnegative().optional(),
+    effectPossible: z.boolean().optional(),
+  }),
+  z.object({
+    status: z.literal("cancelled"),
+    op: z.string().min(1),
+    reason: z.string().min(1),
+  }),
+  z.object({
+    status: z.literal("uncertain"),
+    op: z.string().min(1),
+    reason: z.string().min(1),
+  }),
+  z.object({
+    status: z.literal("missing"),
+    op: z.string().min(1),
+  }),
+]);
+export type OperationInspectResult = z.output<typeof OperationInspectResultSchema>;
+
+export const sessionOperationInspect = actionRef("session.operation.inspect", {
+  description: "Internal workflow runner port: inspect durable milestone/result or pending state of a prepared session operation.",
+  input: z.object({
+    op: z.string().min(1).max(256),
+    until: OperationMilestoneSchema.optional(),
+    ack: z.boolean().optional(),
+  }),
+  output: OperationInspectResultSchema,
+});
+
+export const sessionOperationStop = actionRef("session.operation.stop", {
+  description: "Internal workflow runner port: cancel or tombstone a run-owned session operation.",
+  input: z.object({
+    op: z.string().min(1).max(256),
+    reason: z.string().trim().min(1).max(240),
+    run: z.string().min(1).optional(),
+  }),
+  output: z.object({
+    op: z.string().min(1),
+    state: OperationStateSchema,
+    stopped: z.boolean(),
+  }),
 });

@@ -6,7 +6,7 @@
  * - Tracks active turn refcounts (`acquireTurn` / `releaseTurn`) and NEVER evicts a session with
  *   an active turn.
  * - Evicts idle warm processes after `idleTimeoutMs` (default 5 minutes; 0 disables idle timers)
- *   and via LRU when a per-harness `maxWarm` / slot cap is reached.
+ *   and via LRU when a per-harness `maxWarm` cap is reached (independent of provider quota/concurrency limits).
  * - Evicts idle warm processes pinned to a removed worktree `cwd` without touching active turns.
  * - Idle eviction closes only the OS process (leaving the logical session open and resumable with
  *   its stable grant intact); logical `session.end` releases the pool entry immediately.
@@ -39,8 +39,6 @@ export interface SessionPoolDeps {
   readonly onBeforeEvict?: (ref: SessionRef, reason: string) => void;
   /** Called after an idle process is closed by the pool (when no follower handled the detach). */
   readonly onEvicted?: (ref: SessionRef, reason: string) => void;
-  /** Optional fallback concurrency cap per harness when `maxWarm` is not explicitly configured. */
-  readonly capOf?: (harness: string) => number | undefined;
 }
 
 export interface PoolRegisterInput {
@@ -262,8 +260,9 @@ export class SessionProcessPool implements SessionProcessPoolView {
   }
 
   /**
-   * Ensure room for one new warm process on `harness` when a `maxWarm` or concurrency slot cap is set.
+   * Ensure room for one new warm process on `harness` when `maxWarm` is configured.
    * Evicts least-recently-used idle sessions first; NEVER evicts sessions with active turns.
+   * Warm process eviction is completely decoupled from provider API concurrency/quota caps.
    */
   async makeRoom(harness: string, excludeRef?: SessionRef): Promise<number> {
     if (this.#disposed) return 0;
@@ -362,7 +361,7 @@ export class SessionProcessPool implements SessionProcessPoolView {
   #limitFor(harness: string): number | undefined {
     if (typeof this.#maxWarm === "number") return this.#maxWarm;
     if (this.#maxWarm !== undefined && this.#maxWarm[harness] !== undefined) return this.#maxWarm[harness];
-    return this.#deps.capOf?.(harness);
+    return undefined;
   }
 
   #removeEntry(entry: PoolEntry): void {

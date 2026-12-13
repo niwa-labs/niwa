@@ -135,7 +135,7 @@ import { heldRule, inheritedLaunch, isLaunchRule, toolsOfGrant, toolsOfSession }
 import { plainWorkflow } from "./plain-child.ts";
 import { SessionRefusal } from "./refusal.ts";
 import { REVERSE_TYPES, installReverse } from "./reverse.ts";
-import { PendingTurnAsks, askNonNative, submitAnswerAction, SUBMIT_ANSWER_ACTION } from "./ask.ts";
+import { AskTurnEndedError, PendingTurnAsks, askNonNative, submitAnswerAction, SUBMIT_ANSWER_ACTION } from "./ask.ts";
 import { hasTurn, launchContext, SessionEnvironmentInput, SessionEnvironmentPrepared, SessionEnvironmentReady, withTurnContext } from "./environment.ts";
 import type { EnvironmentContextOptions, PreparedContext } from "./environment.ts";
 import { SessionCatalog } from "./catalog.ts";
@@ -179,13 +179,27 @@ import {
   dbUpdateContext,
   dbUpdateMessageStatus,
   dbUpdateModel,
+  sessionOperationTable,
+  sessionPayloadRefTable,
+  sessionRetryPlanTable,
 } from "./db.ts";
 import type { SessionMessageRow, StoredSessionRecord } from "./db.ts";
-import { SESSION_RETRY, SessionRetryCancelled, SessionRetryScheduled, SessionRetryStopped, sessionRetryContinue } from "./retry.ts";
+import { and, eq, inArray } from "drizzle-orm";
+import { SESSION_RETRY, SessionRetryCancelled, SessionRetryScheduled, SessionRetryStopped, TurnEffectsSchema, sessionRetryAdopt } from "./retry.ts";
+import type { SessionRetryProvider } from "./retry.ts";
+import { QuotaPolicy } from "./quota.ts";
+import type { Quotas, RouteSnapshot } from "./quota.ts";
 import { SessionRefSchema, sessionOf, sessionRef } from "./identity.ts";
 import type { NiwaSessionId, SessionRef } from "./identity.ts";
-import { HarnessCaps } from "./caps.ts";
+import { Admission, BORROWED_SLOT, failFastError } from "./caps.ts";
 import type { Slot } from "./caps.ts";
+import { OperationsLedger, UNRESOLVED_STATES } from "./operations.ts";
+import type { ReservedLease, StoredOperationPolicy } from "./operations.ts";
+import { PoolViews } from "./pool-views.ts";
+import { normalizeDispatchError } from "./resilience.ts";
+import type { ExtendedTurnFailure } from "./resilience.ts";
+import { ToolFactsCollector } from "./tool-facts.ts";
+import type { OriginKind } from "./contracts.ts";
 import { SessionProcessPool } from "./pool.ts";
 import type { SessionPoolOptions, SessionProcessPoolView } from "./pool.ts";
 import { SessionHandle, attachSession, openSession } from "./handle.ts";
@@ -213,8 +227,13 @@ import {
   SessionMcpStatus,
   SessionMessageChanged,
   SessionModel,
+  SessionOperationCancelled,
+  SessionOperationReady,
+  SessionOperationUncertain,
+  SessionRetryChanged,
   SessionStarted,
   SessionSubagent,
+  SessionToolDelta,
   SessionTransferred,
   SessionTurnEnded,
   SessionTurnResult,
@@ -243,8 +262,45 @@ import {
   sessionDelegationTranscript,
   sessionTurn,
   sessionTurnSend,
+  sessionTurnSubmit,
   sessionTurnWait,
   sessionTurnWaitMany,
+  sessionPoolList,
+  sessionPoolResolve,
+  sessionPoolSummary,
+  sessionPoolOperations,
+  sessionPoolProbe,
+  sessionPoolRelease,
+  sessionOperationGet,
+  sessionOperationCancel,
+  sessionOperationResolve,
+  sessionOperationPrepare,
+  sessionOperationInspect,
+  sessionOperationStop,
+  POOL_LIST_DEFAULT,
+  POOL_LIST_MAX,
+  POOL_OPERATIONS_DEFAULT,
+  POOL_OPERATIONS_MAX,
+  POOL_REFRESH_RECORD_TYPES,
+  OperationInspectResultSchema,
+  OperationMilestoneSchema,
+  OperationResolveDecisionSchema,
+  OperationRowSchema,
+  OperationStateSchema,
+  OriginKindSchema,
+  PoolGateSchema,
+  PoolLaneItemSchema,
+  PoolListItemSchema,
+  PoolObservationSchema,
+  PoolOperationsTabSchema,
+  PoolProbeOutcomeSchema,
+  PoolProtectionItemSchema,
+  PoolSummarySchema,
+  RetryClassSchema,
+  RetryStateSchema,
+  ToolDeltaCoverageSchema,
+  ToolDeltaEntrySchema,
+  ToolDeltaRoundSchema,
   sessionBelong,
   sessionCompact,
   sessionGet,
@@ -519,6 +575,11 @@ export interface SessionsOptions {
    */
   readonly boxByHarness?: Readonly<Record<string, SessionBoxDefault>>;
   /**
+   * Host-wide subscription pools, nested lanes, and `(harness, model?)` routing rules.
+   * When present together with `caps`, `caps[h]` adds an intersecting per-harness ceiling.
+   */
+  readonly quotas?: Quotas;
+  /**
    * The ceiling of a harness, by its id: how many of its sessions may run a turn at once on this host.
    * A start or a send over it waits until a turn ends; a sleeping session holds no slot. Absent, a
    * harness has none.
@@ -603,6 +664,11 @@ function extraBoxDirs(plan: BoxPlan): string[] {
  */
 export function sessions(options: SessionsOptions = {}): SessionsPlugin {
   const bindings = resolveBindings(options);
+  const quotaPolicy = new QuotaPolicy({
+    ...(options.quotas === undefined ? {} : { quotas: options.quotas }),
+    ...(options.caps === undefined ? {} : { caps: options.caps }),
+    bindings,
+  });
   // The session a mark names, once the plugin is installed: what the binding of a session's own client reads.
   let sessionOfClientMark: ((mark: string) => SessionRef | undefined) | undefined;
   // Active host process pool reference, bound during plugin setup.
@@ -865,7 +931,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     const turnVersions = new Map<SessionRef, number>();
     const bumpTurnVersion = (ref: SessionRef): void => {
       turnVersions.set(ref, (turnVersions.get(ref) ?? 0) + 1);
-      caps.notify();
+      admission.notify();
     };
     const mirrorExternalRecords = (client: DrizzleDb, rows: readonly StoredRecord[]): void => {
       for (const row of rows) {
@@ -986,17 +1052,162 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       }
     };
     const sessionIds = new IdIndex("session", () => (api.db.open ? dbListSessionIds(api.db.client) : []));
-    const caps = new HarnessCaps(options.caps ?? {}, {
-      untilCommit: (ms) => api.untilCommit(ms),
-      followed: () => followed.keys(),
-      harnessOf: (ref) => sessionOf(ref).harness,
-      isRunning: (ref) => (api.db.open ? dbIsSessionRunning(api.db.client, ref, bootedAt) : false),
-      turnVersion: (ref) => turnVersions.get(ref) ?? 0,
-    });
     // The last record before this host served: turns that began by then ran in processes of another host.
     let servedAfter = seq(0);
     const openingSeq = () => api.journal?.()?.openingSeq ?? servedAfter;
     let retryNow = Date.now;
+    let hostSchedule: ((at: number, fn: () => void | Promise<void>) => () => void) | undefined;
+    const retryOfferOf = (): SessionRetryProvider | undefined => {
+      const offers = api.offers(SESSION_RETRY);
+      if (offers.length > 1) {
+        throw new Error(`at most one SESSION_RETRY offer may be installed, found ${String(offers.length)}`);
+      }
+      return offers[0]?.value;
+    };
+    const actorKeyOf = (caller: Caller): string => {
+      if (caller.kind === "host") return "host";
+      if (caller.kind === "handler") return `handler:${caller.handler}`;
+      if (caller.kind === "client") {
+        if (caller.principal?.kind === "owner") return "owner";
+        if (caller.principal !== undefined) return `${caller.principal.kind}:${caller.principal.id}`;
+        return `client:${caller.id}`;
+      }
+      return "unknown";
+    };
+    const originKindOf = (caller: Caller): OriginKind => {
+      if (caller.kind === "host") return "host";
+      if (caller.kind === "handler") return "handler";
+      if (caller.kind === "client") {
+        if (caller.principal?.kind === "owner") return "owner";
+        if (caller.principal?.kind === "run") return "workflow";
+        if (caller.principal?.kind === "session") return "session";
+        return "client";
+      }
+      return "client";
+    };
+    const callerRunOf = (caller: Caller): string | undefined => {
+      if (caller.kind !== "client") return undefined;
+      if (caller.principal?.kind === "run") return runIdOfPrincipal(caller.principal.id);
+      if (caller.principal?.kind === "session") {
+        const own = sessionOfMark(caller.principal.id);
+        return own === undefined ? undefined : ownerRunOf(own);
+      }
+      return undefined;
+    };
+    const canControlSession = (ref: SessionRef, caller: Caller): boolean => {
+      try {
+        authorizeControl(ref, caller);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    const legacyRunningSessions = (): ReadonlyArray<{ readonly session: SessionRef; readonly route: RouteSnapshot }> => {
+      if (!api.db.open) return [];
+      const rows = dbListSessions(api.db.client, bootedAt);
+      const out: Array<{ session: SessionRef; route: RouteSnapshot }> = [];
+      for (const row of rows) {
+        if (row.state !== "running") continue;
+        try {
+          const parsed = sessionOf(row.ref);
+          const binding = bindings.find((b) => b.instance.id === parsed.harness);
+          out.push({
+            session: row.ref,
+            route: quotaPolicy.resolve(parsed.harness, row.model, binding?.instance.model),
+          });
+        } catch {
+          // Ignore unconfigured harnesses during legacy reconciliation.
+        }
+      }
+      return out;
+    };
+    // Active operation/attempt bindings per `(session, turn)` for `follow()` settlement & tool telemetry.
+    const activeTurnOps = new Map<string, { readonly op: string; readonly attempt: number }>();
+    const pendingTurnOps = new Map<SessionRef, Array<{ readonly op: string; readonly attempt: number }>>();
+    const bindTurnOp = (ref: SessionRef, turn: number | undefined, lease: ReservedLease | undefined): void => {
+      if (lease === undefined) return;
+      if (turn !== undefined) {
+        activeTurnOps.set(`${ref}\0${String(turn)}`, { op: lease.op, attempt: lease.attempt });
+      } else {
+        const list = pendingTurnOps.get(ref) ?? [];
+        list.push({ op: lease.op, attempt: lease.attempt });
+        pendingTurnOps.set(ref, list);
+      }
+    };
+    let driveBackgroundOperationImpl: ((lease: ReservedLease) => Promise<void>) | undefined;
+    const ledger = new OperationsLedger({
+      db: () => (api.db.open ? api.db.client : undefined),
+      transaction: (fn) => api.db.transaction((tx) => fn(tx.client)),
+      policy: quotaPolicy,
+      now: () => retryNow(),
+      emitRecord: async (type, data, id) => {
+        await api.emit(type, data, { id }).catch(() => undefined);
+      },
+      legacyRunningSessions,
+      retryOffer: retryOfferOf,
+      onDispatchReady: (leases) => {
+        for (const lease of leases) {
+          queueMicrotask(() => {
+            void driveBackgroundOperationImpl?.(lease);
+          });
+        }
+      },
+    });
+    const admission = new Admission(ledger, quotaPolicy);
+    const toolFacts = new ToolFactsCollector({
+      db: () => (api.db.open ? api.db.client : undefined),
+      transaction: (fn) => api.db.transaction((tx) => fn(tx.client)),
+      now: () => retryNow(),
+      emitDelta: async (delta) => {
+        await api.emit(SessionToolDelta, delta, { id: delta.id }).catch(() => undefined);
+      },
+    });
+    const poolViews = new PoolViews({
+      db: () => (api.db.open ? api.db.client : undefined),
+      ledger,
+      policy: quotaPolicy,
+      now: () => retryNow(),
+      isOwner: (caller) => isOwnerCaller(caller),
+      actorOf: actorKeyOf,
+      callerRunOf,
+      canControlSession,
+      legacyRunningSessions,
+    });
+    const sleepOnHostClock = async (untilMs: number, signal?: AbortSignal): Promise<void> => {
+      const now = retryNow();
+      if (untilMs <= now) return;
+      signal?.throwIfAborted();
+      await new Promise<void>((resolve, reject) => {
+        let done = false;
+        let cancelTimer: (() => void) | undefined;
+        const finish = (err?: Error): void => {
+          if (done) return;
+          done = true;
+          cancelTimer?.();
+          signal?.removeEventListener("abort", onAbort);
+          if (err !== undefined) reject(err);
+          else resolve();
+        };
+        const onAbort = (): void => {
+          const reason = signal?.reason;
+          const err = reason instanceof Error ? reason : new Error(typeof reason === "string" ? reason : "aborted");
+          err.name = "AbortError";
+          finish(err);
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        if (hostSchedule !== undefined) {
+          cancelTimer = hostSchedule(untilMs, () => finish());
+        } else {
+          const timer = setTimeout(() => finish(), Math.max(0, untilMs - retryNow()));
+          timer.unref?.();
+          cancelTimer = () => clearTimeout(timer);
+        }
+      });
+    };
     // The tracked sends whose outcome is not written yet, by session, each with the operation it was made under.
     const pendingTracked = new Map<SessionRef, Set<{ done: Promise<void>; operation: string }>>();
     const interruptsRunning = new Map<SessionRef, Promise<{ interrupted: boolean }>>();
@@ -1039,7 +1250,6 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     };
     const pool = new SessionProcessPool(options.pool, {
       withSessionLock,
-      capOf: (harness) => caps.capOf(harness),
       onBeforeEvict: (ref, reason) => {
         evictionReasons.set(ref, reason);
       },
@@ -1095,13 +1305,13 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 ops.delete(operation);
                 continue;
               }
-              const sent = inputOf(ref, operation);
-              if (sent === undefined) {
-                ops.delete(operation);
+              const result = settledOfPendingHandle(ref, operation, journal);
+              if (result === undefined) {
+                if (inputOf(ref, operation) === undefined && ledger.findOperationForHandle(ref, operation) === undefined) {
+                  ops.delete(operation);
+                }
                 continue;
               }
-              const result = settledOf(ref, sent, journal);
-              if (result === undefined) continue;
               ops.delete(operation);
               const id = `turn-settled:${createHash("sha256").update(stableJson([ref, operation])).digest("hex")}`;
               await api.emit(SessionTurnSettled, { session: ref, operation, result }, { id }).catch(() => undefined);
@@ -1115,10 +1325,17 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     type SendOutput = z.output<typeof sessionSend.output>;
     const sendsRunning = new Map<string, { digest: string; answer: Promise<SendOutput> }>();
     api.service((service) => {
+      // Reject >1 SESSION_RETRY policy offers at startup (0 or 1 allowed).
+      retryOfferOf();
       pool.reopen();
       retryNow = service.now;
+      hostSchedule = service.schedule;
+      ledger.attachService(service);
       servedAfter = api.journal?.()?.last() ?? seq(0);
       openTracked.clear();
+      if (api.db.open) {
+        void ledger.recover().catch(() => undefined);
+      }
       const journal = api.journal?.();
       if (journal !== undefined) {
         const already = new Set<string>();
@@ -1135,6 +1352,22 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           const set = openTracked.get(session) ?? new Set<string>();
           set.add(operation);
           openTracked.set(session, set);
+        }
+        if (api.db.open) {
+          const submitRows = api.db.client
+            .select({ session: sessionOperationTable.session, clientKey: sessionOperationTable.clientKey })
+            .from(sessionOperationTable)
+            .where(eq(sessionOperationTable.action, sessionTurnSubmit.name))
+            .all();
+          for (const row of submitRows) {
+            if (row.session === null) continue;
+            const logicalOp = row.clientKey.includes("\0") ? row.clientKey.split("\0")[1]! : row.clientKey;
+            if (already.has(`${row.session}\0${logicalOp}`)) continue;
+            const ref = row.session as SessionRef;
+            const set = openTracked.get(ref) ?? new Set<string>();
+            set.add(logicalOp);
+            openTracked.set(ref, set);
+          }
         }
         if (openTracked.size > 0) void settleTrackedFor(openTracked.keys());
       }
@@ -1186,7 +1419,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             row.type === SessionRetryCancelled.name ||
             row.type === SessionRetryStopped.name ||
             row.type === SessionDetached.name ||
-            row.type === SessionEnded.name
+            row.type === SessionEnded.name ||
+            row.type === SessionOperationReady.name ||
+            row.type === SessionOperationCancelled.name ||
+            row.type === SessionOperationUncertain.name ||
+            row.type === SessionRetryChanged.name
           ) {
             const session = SessionRefSchema.safeParse((row.data as { session?: unknown }).session);
             if (session.success && openTracked.has(session.data)) toCheck.add(session.data);
@@ -1205,6 +1442,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       });
       return () => {
         stopCommit();
+        hostSchedule = undefined;
+        ledger.dispose();
+        toolFacts.dispose();
       };
     });
 
@@ -1222,7 +1462,21 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     };
     const pendingAsks = new PendingTurnAsks();
     const followGenerations = new Map<SessionRef, number>();
-    api.action(submitAnswerAction(pendingAsks, (mark) => sessionOfMark(mark)));
+    api.action(
+      submitAnswerAction(
+        pendingAsks,
+        (mark) => sessionOfMark(mark),
+        (question) => {
+          const found = ledger.readQuestionAnswer(question);
+          if (found === undefined) return undefined;
+          const opRow = ledger.getOperation(found.op);
+          return {
+            answered: found.answer !== undefined,
+            ...(opRow?.session == null ? {} : { session: opRow.session as SessionRef }),
+          };
+        },
+      ),
+    );
 
     /**
      * The control sides this plugin holds are stopped when the host stops.
@@ -1530,6 +1784,12 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 const turn = beginning(ref, event.turn);
                 if (turn === undefined) break;
                 activeTurn = turn;
+                if (!activeTurnOps.has(`${ref}\0${String(turn)}`)) {
+                  const nextPending = pendingTurnOps.get(ref)?.shift();
+                  if (nextPending !== undefined) {
+                    activeTurnOps.set(`${ref}\0${String(turn)}`, nextPending);
+                  }
+                }
                 turnLease?.();
                 turnLease = pool.acquireTurn(ref);
                 releasePendingStartLease(ref);
@@ -1610,7 +1870,147 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                     answer = await event.readAnswer().catch(() => undefined);
                   }
                 }
-                const retry = tracked !== undefined && !discarded && failure !== undefined ? planRetry(ref, turn, tracked, failure) : undefined;
+                const boundOp = activeTurnOps.get(`${ref}\0${String(turn)}`) ?? pendingTurnOps.get(ref)?.shift();
+                activeTurnOps.delete(`${ref}\0${String(turn)}`);
+                const telemetryOpId = boundOp?.op ?? owner?.operation ?? `turn:${ref}:${String(turn)}`;
+                const telemetryAttempt = boundOp?.attempt ?? 1;
+                const extFailure = failure as ExtendedTurnFailure | undefined;
+                toolFacts.settleAttempt({
+                  session: ref,
+                  op: telemetryOpId,
+                  attempt: telemetryAttempt,
+                  turn,
+                  outcome: how,
+                  rejectedBeforeModel:
+                    extFailure !== undefined && (extFailure.delivery === "not-sent" || extFailure.delivery === "rejected"),
+                });
+                let retry: ScheduledRetry | undefined;
+                if (boundOp !== undefined) {
+                  const opRow = ledger.getOperation(boundOp.op);
+                  const opPolicy = opRow === undefined ? undefined : (JSON.parse(opRow.policy) as StoredOperationPolicy);
+                  if (how === "completed") {
+                    const milestone = (opRow?.untilMilestone as "receipt" | "answer" | "settled" | "startResult" | null) ?? undefined;
+                    const isTurnSubmit = opRow?.action === sessionTurnSubmit.name;
+                    const backgroundAwaitsSettled =
+                      !isTurnSubmit && opPolicy?.driverMode === "background" && milestone === "settled";
+                    if (!backgroundAwaitsSettled) {
+                      let settledPayload: z.output<typeof TurnSettledResult> | undefined;
+                      if (isTurnSubmit && tracked !== undefined) {
+                        const usageObj = usage === undefined ? {} : { usage };
+                        if (answer === undefined || answer.trim() === "") {
+                          settledPayload = { status: "no-answer" };
+                        } else if (tracked.schema === undefined) {
+                          settledPayload = { status: "completed", value: answer, ...usageObj };
+                        } else {
+                          const text = answer.trim();
+                          const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(text);
+                          try {
+                            const parsedJson = JSON.parse(fenced?.[1] ?? text);
+                            const parsedSchema = z.fromJSONSchema(tracked.schema).safeParse(parsedJson);
+                            settledPayload = parsedSchema.success
+                              ? { status: "completed", value: z.json().parse(parsedSchema.data), ...usageObj }
+                              : { status: "invalid-answer" };
+                          } catch {
+                            settledPayload = { status: "invalid-answer" };
+                          }
+                        }
+                      }
+                      ledger.recordSuccess({
+                        op: boundOp.op,
+                        attempt: boundOp.attempt,
+                        session: ref,
+                        ...(settledPayload === undefined
+                          ? {}
+                          : { milestone: "settled" as const, resultPayload: settledPayload }),
+                      });
+                      if (isTurnSubmit) {
+                        void ledger.flushOutbox();
+                      }
+                    }
+                  } else if (how === "interrupted") {
+                    ledger.confirmCancelled(boundOp.op, "turn interrupted");
+                  } else if (how === "failed" && extFailure !== undefined) {
+                    const hasTools =
+                      api.db.open &&
+                      api.db.sqlite
+                        .query<{ c: number }, [string, string, number]>(
+                          "SELECT count(*) as c FROM session_tool_fact WHERE session = ? AND op = ? AND n = ?",
+                        )
+                        .get(ref, boundOp.op, boundOp.attempt)?.c !== 0;
+                    const effectiveDelivery =
+                      extFailure.delivery ??
+                      (!hasTools && opPolicy?.autoRetry === false ? "rejected" : "unknown");
+                    const decision = ledger.recordFailure({
+                      op: boundOp.op,
+                      attempt: boundOp.attempt,
+                      failure: extFailure,
+                      delivery: effectiveDelivery,
+                      hasCommittedSideEffects: hasTools,
+                      sourceId: `${boundOp.op}:${String(boundOp.attempt)}:turn:${String(turn)}`,
+                      ...(diagnostic === undefined ? {} : { errorMessage: diagnostic }),
+                    });
+                    if (
+                      (decision.disposition === "retry_resend" || decision.disposition === "retry_checkpoint") &&
+                      decision.nextDue !== undefined &&
+                      tracked !== undefined &&
+                      !discarded
+                    ) {
+                      const nextAttempt = (tracked.lineage?.attempt ?? 1) + 1;
+                      if (nextAttempt <= 10) {
+                        retry = {
+                          session: ref,
+                          logicalTurn,
+                          previousTurn: turn,
+                          attempt: nextAttempt,
+                          operation: `session-retry:${createHash("sha256").update(stableJson([ref, logicalTurn, nextAttempt])).digest("hex")}`,
+                          dueAt: decision.nextDue,
+                          failure: extFailure,
+                        };
+                      }
+                    }
+                  } else if (how === "unknown") {
+                    const hasTools =
+                      api.db.open &&
+                      api.db.sqlite
+                        .query<{ c: number }, [string, string, number]>(
+                          "SELECT count(*) as c FROM session_tool_fact WHERE session = ? AND op = ? AND n = ?",
+                        )
+                        .get(ref, boundOp.op, boundOp.attempt)?.c !== 0;
+                    const treatUncertain = opPolicy?.autoRetry === true || opPolicy?.driverMode === "background" || hasTools;
+                    ledger.recordFailure({
+                      op: boundOp.op,
+                      attempt: boundOp.attempt,
+                      failure: extFailure ?? { kind: "harness", delivery: treatUncertain ? "unknown" : "rejected" },
+                      delivery: treatUncertain ? "unknown" : "rejected",
+                      hasCommittedSideEffects: treatUncertain,
+                      ...(diagnostic === undefined ? {} : { errorMessage: diagnostic }),
+                    });
+                  } else {
+                    ledger.recordFailure({
+                      op: boundOp.op,
+                      attempt: boundOp.attempt,
+                      failure: extFailure ?? { kind: "harness", delivery: "rejected" },
+                      delivery: "rejected",
+                      ...(diagnostic === undefined ? {} : { errorMessage: diagnostic }),
+                    });
+                  }
+                } else if (extFailure !== undefined) {
+                  // Unmanaged turn observation: protect siblings without creating delivery authority.
+                  try {
+                    const binding = bindings.find((b) => b.instance.id === id.harness);
+                    const route = quotaPolicy.resolve(id.harness, routeModelOf(ref), binding?.instance.model);
+                    ledger.recordPassiveObservation({
+                      route,
+                      failure: extFailure,
+                      attemptRef: `${ref}#turn:${String(turn)}`,
+                    });
+                  } catch {
+                    // Ignore unmapped passive observations in strict mode.
+                  }
+                  if (tracked !== undefined && !discarded) {
+                    retry = planRetry(ref, turn, tracked, extFailure);
+                  }
+                }
                 api.db.transaction((tx) => {
                   let at: number;
                   if (tracked !== undefined) {
@@ -1633,7 +2033,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                     const rec = markSynced(tx.emit(SessionTurnEnded, data));
                     at = rec.at;
                   } else {
-                    at = Date.now();
+                    at = retryNow();
                   }
                   if (!discarded) {
                     dbRecordTurnEnded(tx.client, {
@@ -1650,7 +2050,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                   }
                 });
                 if (!discarded) bumpTurnVersion(ref);
-                pendingAsks.failTurn(ref, turn, how);
+                pendingAsks.failTurn(ref, turn, how, failure);
                 observeEvent(ref, id, event, turn);
                 releasePendingStartLease(ref);
                 if (activeTurn === turn) {
@@ -1671,6 +2071,25 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               case "checklist":
               case "permission":
               case "nested": {
+                // Capture deduplicated sanitized tool & round facts BEFORE the activity throttle!
+                if (event.kind === "tool-call" || event.kind === "tool-result" || event.kind === "assistant") {
+                  const boundOp =
+                    activeTurn === undefined
+                      ? pendingTurnOps.get(ref)?.[0]
+                      : activeTurnOps.get(`${ref}\0${String(activeTurn)}`) ?? pendingTurnOps.get(ref)?.[0];
+                  const fallbackOp =
+                    boundOp?.op ??
+                    (activeTurn === undefined
+                      ? `session:${ref}`
+                      : turnOwner(ref, activeTurn)?.operation ?? `turn:${ref}:${String(activeTurn)}`);
+                  toolFacts.observe({
+                    session: ref,
+                    op: fallbackOp,
+                    attempt: boundOp?.attempt ?? 1,
+                    ...(activeTurn === undefined ? {} : { turn: activeTurn }),
+                    event,
+                  });
+                }
                 if ((event.kind === "activity" || event.kind === "tool-call" || event.kind === "tool-result") && event.permission !== undefined) {
                   pending = event.permission;
                 }
@@ -1794,6 +2213,44 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             failDetached();
             const detachReason = evictionReasons.get(ref) ?? "the control side closed the session";
             evictionReasons.delete(ref);
+            const danglingOps: Array<{ op: string; attempt: number }> = [];
+            if (activeTurn !== undefined) {
+              const danglingOp = activeTurnOps.get(`${ref}\0${String(activeTurn)}`);
+              activeTurnOps.delete(`${ref}\0${String(activeTurn)}`);
+              if (danglingOp !== undefined) danglingOps.push(danglingOp);
+            }
+            const queuedDangling = pendingTurnOps.get(ref);
+            if (queuedDangling !== undefined && queuedDangling.length > 0) {
+              danglingOps.push(...queuedDangling);
+              pendingTurnOps.delete(ref);
+            }
+            for (const danglingOp of danglingOps) {
+              if (ending.has(ref) || ended(ref)) {
+                ledger.confirmCancelled(danglingOp.op, "session ended");
+              } else {
+                const opRow = ledger.getOperation(danglingOp.op);
+                const opPolicy = opRow === undefined ? undefined : (JSON.parse(opRow.policy) as StoredOperationPolicy);
+                const hasTools =
+                  api.db.open &&
+                  api.db.sqlite
+                    .query<{ c: number }, [string, string, number]>(
+                      "SELECT count(*) as c FROM session_tool_fact WHERE session = ? AND op = ? AND n = ?",
+                    )
+                    .get(ref, danglingOp.op, danglingOp.attempt)?.c !== 0;
+                const treatUncertain =
+                  opPolicy?.autoRetry === true || opPolicy?.driverMode === "background" || hasTools;
+                ledger.recordFailure({
+                  op: danglingOp.op,
+                  attempt: danglingOp.attempt,
+                  failure: treatUncertain
+                    ? { kind: "transient", delivery: "unknown" }
+                    : { kind: "harness", delivery: "rejected" },
+                  delivery: treatUncertain ? "unknown" : "rejected",
+                  hasCommittedSideEffects: treatUncertain,
+                  errorMessage: detachReason,
+                });
+              }
+            }
             if (!ending.has(ref) && !ended(ref) && api.db.open) {
               const currentMark = lastLaunchOf(ref)?.mark;
               api.db.transaction((tx) => {
@@ -3213,7 +3670,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       if (track.retry === undefined || attempt >= track.retry.maxAttempts || ending.has(ref) || ended(ref)) return undefined;
       const logicalTurn = track.lineage?.logicalTurn ?? turn;
       if (retryCancelled(ref, logicalTurn) || retryRows(ref).some((row) => row.previousTurn === turn)) return undefined;
-      const delay = api.offers(SESSION_RETRY)[0]?.value.delay(failure, attempt);
+      const decision = api.offers(SESSION_RETRY)[0]?.value.delay(failure, attempt);
+      const delay = typeof decision === "number" ? decision : decision !== undefined && decision !== "stop" ? decision.delayMs : undefined;
       if (delay === undefined || delay < 0) return undefined;
       const dueAt = retryNow() + delay;
       if (!Number.isSafeInteger(dueAt)) return undefined;
@@ -3354,6 +3812,57 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     /** The model the harness last named for a session: `undefined` until it names one. */
     const modelOf = (ref: SessionRef): ModelName | undefined =>
       api.db.open ? dbGetSession(api.db.client, ref, bootedAt)?.model : undefined;
+
+    /** Requested launch model cached for deterministic quota routing before the harness emits `SessionModel`. */
+    const requestedModels = new Map<SessionRef, string>();
+    const rememberRequestedModel = (ref: SessionRef, model: string | undefined): void => {
+      if (model === undefined || model.trim().length === 0) return;
+      requestedModels.set(ref, model);
+      if (api.db.open) {
+        const key = `route-model:${ref}`;
+        api.db.transaction((tx) => {
+          tx.client
+            .insert(sessionPayloadRefTable)
+            .values({
+              ref: key,
+              kind: "route-model",
+              digest: key,
+              bodyJson: JSON.stringify({ model }),
+              created: retryNow(),
+            })
+            .onConflictDoUpdate({
+              target: sessionPayloadRefTable.ref,
+              set: { bodyJson: JSON.stringify({ model }) },
+            })
+            .run();
+        });
+      }
+    };
+    const routeModelOf = (ref: SessionRef): string | undefined => {
+      const observed = modelOf(ref);
+      if (observed !== undefined) return observed;
+      const cached = requestedModels.get(ref);
+      if (cached !== undefined) return cached;
+      if (api.db.open) {
+        const row = api.db.client
+          .select({ bodyJson: sessionPayloadRefTable.bodyJson })
+          .from(sessionPayloadRefTable)
+          .where(eq(sessionPayloadRefTable.ref, `route-model:${ref}`))
+          .get();
+        if (row !== undefined) {
+          try {
+            const parsed = JSON.parse(row.bodyJson) as { model?: unknown };
+            if (typeof parsed.model === "string" && parsed.model.length > 0) {
+              requestedModels.set(ref, parsed.model);
+              return parsed.model;
+            }
+          } catch {
+            // Ignore malformed payload ref.
+          }
+        }
+      }
+      return undefined;
+    };
 
     /** The box a session was last launched in: its mark and what its manifest says of the box. */
     const boxOfSession = (ref: SessionRef): { mark: string; view: z.output<typeof SessionBoxManifest.schema> } | undefined => {
@@ -3632,6 +4141,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       ctx: ActionContext,
       operation: string,
       digest: string,
+      borrowedSlot?: Slot,
     ): Promise<z.output<typeof sessionStart.output>> => {
       let observedStart = false;
       let resolvedCwd: string | undefined = input.cwd;
@@ -3639,8 +4149,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       try {
         const control = controlFor(bindings, input.harness, "start");
         const retry = input.effects?.[0];
-        if (retry !== undefined && api.offers(SESSION_RETRY).length !== 1) {
-          throw new SessionRefusal("retry-unavailable", "retry requires one installed retry provider");
+        if (api.offers(SESSION_RETRY).length > 1) {
+          throw new SessionRefusal("retry-unavailable", "at most one retry policy provider may be installed");
         }
         // The first turn is a tracked turn when the harness takes the prompt: check the schema before anything is made.
         if (input.schema !== undefined) z.fromJSONSchema(input.schema);
@@ -3774,8 +4284,23 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           tools: callingRun === undefined && parent === undefined ? input.tools : tools,
           context: effectiveContext,
         };
-        // A harness at its ceiling takes the start once one of its turns ends.
-        const slot = await caps.admit(instance.id);
+        // Gate ONLY turn-bearing starts (empty-prompt idle start consumes zero capacity!).
+        const slot = realInput
+          ? (borrowedSlot ??
+            (await admission.admit({
+              actor: actorKeyOf(ctx.caller),
+              action: sessionStart.name,
+              harness: instance.id,
+              ...(input.model === undefined ? {} : { model: input.model }),
+              ...(instance.model === undefined ? {} : { bindingDefaultModel: instance.model }),
+              originKind: originKindOf(ctx.caller),
+              ...(run === undefined ? {} : { run }),
+              inputPayload: { harness: instance.id, model: input.model ?? instance.model },
+              grantRef: actorKeyOf(ctx.caller),
+              policy: { driverMode: "caller", ...(retry === undefined ? {} : { effect: retry }), autoRetry: retry !== undefined },
+              signal: ctx.signal,
+            })))
+          : undefined;
         // Written before the harness is asked: from here on a retry never asks it again.
         let token: Token;
         let servers: readonly McpServerSpec[] | undefined;
@@ -3788,18 +4313,19 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               (parent?.run !== undefined && parentSession !== undefined && ended(parentSession))) {
             throw new SessionRefusal("grant-changed", "the parent grant changed while the session was starting");
           }
+          slot?.beginDispatch?.({ signal: ctx.signal });
           const grantParent = persistent ? persistentGrantParentOf(ctx.caller) : ctx.caller;
           token = tokenFor(mark, current, grantParent);
           servers = serversOf(visible.actions, mark, token);
         } catch (error) {
-          slot.release();
+          slot?.release("start-pre-dispatch-failed");
           if (boxed !== undefined) rmSync(boxed.temp, { recursive: true, force: true });
           throw error;
         }
-        // Evict LRU idle warm processes on this harness if maxWarm / cap is reached.
+        // Evict LRU idle warm processes on this harness when `maxWarm` is reached (independent of provider caps).
         await pool.makeRoom(instance.id);
         await ctx.emit(SessionStartReserved, { operation, digest, mark, ...launchMeta, ...(cwd === undefined ? {} : { cwd }) }).catch((error: unknown) => {
-          slot.release();
+          slot?.release("start-reserve-emit-failed");
           throw error;
         });
         const asking = launchEnvironment.first(ctx, contextPlan, operation, realInput, text =>
@@ -3825,7 +4351,18 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           })), (started) => started.first !== undefined,
         );
         const { session: id, first, mode } = await asking.catch(async (error: unknown) => {
-          slot.release();
+          const normalizedFail = normalizeDispatchError(error, retryNow());
+          if (slot?.lease !== undefined && normalizedFail !== undefined) {
+            ledger.recordFailure({
+              op: slot.lease.op,
+              attempt: slot.lease.attempt,
+              failure: normalizedFail,
+              delivery: normalizedFail.delivery ?? (effectPossibleAfter(error) ? "unknown" : "not-sent"),
+              errorMessage: error instanceof Error ? error.message : String(error),
+            });
+          } else {
+            slot?.release("start-failed");
+          }
           // Nothing reached the harness: the reservation is let go, and a retry asks again.
           // Either way the reason is journaled, with the harness's stderr as an artifact, so it is never lost.
           const view = boxViews.get(mark);
@@ -3849,11 +4386,15 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           });
           throw error;
         });
-        slot.reached(sessionRef(id), first);
+        slot?.reached(sessionRef(id), first);
+        if (first !== undefined && first.status !== "handled" && first.status !== "delivered") {
+          bindTurnOp(sessionRef(id), first.turn, slot?.lease);
+        }
         // The harness named the session: only now is there a session at all. Its first turn
         // may be running already; the side keeps the signs of that turn for the first stream
         // of life, and that stream is the one followed here, so none of them is lost.
         const ref = sessionRef(id);
+        rememberRequestedModel(ref, input.model);
         const issued = sessionIds.issue(ctx.operationId);
         const effectiveMode = mode ?? input.mode;
         const environmentRevision = contextPlan?.revision;
@@ -4143,12 +4684,31 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       let resumeMark: string | undefined;
       let issuedFreshMark: string | undefined;
       try {
-        slot = admitSlot && prompt !== undefined ? await caps.admit(id.harness, ref) : undefined;
+        const resumeHasTurn = prompt !== undefined && hasTurn(prompt);
+        const resumeBinding = bindings.find((b) => b.instance.id === id.harness);
+        slot =
+          admitSlot && resumeHasTurn
+            ? await admission.admit({
+                actor: actorKeyOf(caller),
+                action: sessionResume.name,
+                harness: id.harness,
+                ...(routeModelOf(ref) === undefined ? {} : { model: routeModelOf(ref) }),
+                ...(resumeBinding?.instance.model === undefined ? {} : { bindingDefaultModel: resumeBinding.instance.model }),
+                session: ref,
+                originKind: originKindOf(caller),
+                ...(callerRunOf(caller) === undefined ? {} : { run: callerRunOf(caller) }),
+                inputPayload: { session: ref, prompt: rawPrompt },
+                grantRef: actorKeyOf(caller),
+                policy: { driverMode: "caller", autoRetry: false },
+                signal: ctx.signal,
+              })
+            : undefined;
         check?.();
         checkActiveControl(ref, caller);
         if (ended(ref)) {
           throw new SessionRefusal("ended-session", "the session has ended");
         }
+        slot?.beginDispatch?.({ signal: ctx.signal });
         const restored = lastLaunchOf(ref);
         const owned = startedOf(ref);
         const ownerRun = ownerRunOf(ref);
@@ -4369,6 +4929,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           }
         }
         slot?.reached(ref, receipt ?? { status: "started" });
+        if (realPrompt && receipt !== undefined && receipt.status !== "handled" && receipt.status !== "delivered") {
+          bindTurnOp(ref, receipt.turn, slot?.lease);
+        }
         pool.register({
           ref,
           id,
@@ -4565,7 +5128,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
 
     const send = async (
       input: z.output<typeof sessionSend.input>, ctx: ActionContext,
-      retrying?: { track: TrackedSend; check(): void },
+      retrying?: { track: TrackedSend; check(): void; borrowedSlot?: Slot },
     ): Promise<SendOutput> => {
       const { ref, id, control } = controlOf(input.session, "send", ctx.caller);
       requireAttachments(id.harness, "send", instanceOf(bindings, id.harness).sides.control?.attachments, input.attachments);
@@ -4573,8 +5136,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const wantsTrack = input.track === true || input.schema !== undefined || input.waitMs !== undefined;
       const retry = input.effects === undefined && input.into === undefined && wantsTrack
         ? startedOf(ref)?.retry : input.effects?.[0];
-      if (retrying === undefined && retry !== undefined && (api.offers(SESSION_RETRY).length !== 1 || input.into !== undefined)) {
-        throw new SessionRefusal("retry-unavailable", "retry requires one installed retry provider and a new tracked turn");
+      if (api.offers(SESSION_RETRY).length > 1) {
+        throw new SessionRefusal("retry-unavailable", "at most one retry policy provider may be installed");
+      }
+      if (retrying === undefined && retry !== undefined && input.into !== undefined) {
+        throw new SessionRefusal("retry-unavailable", "retry requires a new tracked turn, not live steering");
       }
       if (retrying === undefined && input.operation?.startsWith("session-retry:")) {
         throw new SessionRefusal("operation-conflict", "this operation prefix is reserved for sessions");
@@ -4594,12 +5160,48 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       if (input.schema !== undefined) z.fromJSONSchema(input.schema);
       const message = input.schema === undefined ? input.message
         : `${input.message}\n\nReturn only JSON that matches this JSON Schema:\n${stableJson(input.schema)}`;
+      const admitForSend = async (): Promise<Slot> => {
+        if (retrying?.borrowedSlot !== undefined) return retrying.borrowedSlot;
+        const bindingDefault = bindings.find((b) => b.instance.id === id.harness)?.instance.model;
+        if (input.into === "turn") {
+          const steerable = admission.borrowIfSteerable(ref, id.harness, routeModelOf(ref));
+          if (steerable !== undefined) return steerable;
+        }
+        return await admission.admit({
+          actor: actorKeyOf(ctx.caller),
+          ...(operation !== undefined && retry !== undefined ? { clientKey: `${ref}\0${operation}` } : {}),
+          action: sessionSend.name,
+          harness: id.harness,
+          ...(routeModelOf(ref) === undefined ? {} : { model: routeModelOf(ref) }),
+          ...(bindingDefault === undefined ? {} : { bindingDefaultModel: bindingDefault }),
+          session: ref,
+          originKind: originKindOf(ctx.caller),
+          ...(callerRunOf(ctx.caller) === undefined ? {} : { run: callerRunOf(ctx.caller) }),
+          inputPayload: {
+            kind: "send-retry",
+            session: ref,
+            message: input.message,
+            ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
+            ...(input.schema === undefined ? {} : { schema: input.schema }),
+            ...(input.effects === undefined ? {} : { effects: input.effects }),
+            ...(operation === undefined ? {} : { logicalOperation: operation }),
+          },
+          grantRef: actorKeyOf(ctx.caller),
+          policy: {
+            driverMode: "caller",
+            ...(retry === undefined ? {} : { effect: retry }),
+            autoRetry: track !== undefined && retry !== undefined,
+          },
+          signal: ctx.signal,
+        });
+      };
       const deliver = async (slot: Slot): Promise<DeliveryReceipt> => {
         try {
           if (retrying !== undefined) await waitForInterrupt(ref);
           retrying?.check();
           checkActiveControl(ref, ctx.caller);
           if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
+          slot.beginDispatch?.({ signal: ctx.signal });
           const hasAttachments = resolvedAttachments !== undefined && resolvedAttachments.length > 0;
           const sendOptions: SendOptions | undefined =
             input.into === undefined && !hasAttachments
@@ -4618,10 +5220,25 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
 ${message}`,
                 sendOptions);
             }, input.into === undefined);
-          slot.reached(ref, receipt);
-          return receipt.turn === undefined ? receipt : { ...receipt, turn: numbered(ref, receipt.turn) };
+          const numberedReceipt = receipt.turn === undefined ? receipt : { ...receipt, turn: numbered(ref, receipt.turn) };
+          slot.reached(ref, numberedReceipt);
+          if (numberedReceipt.status !== "handled" && numberedReceipt.status !== "delivered") {
+            bindTurnOp(ref, numberedReceipt.turn, slot.lease);
+          }
+          return numberedReceipt;
         } catch (error) {
-          slot.release();
+          const normalizedFail = normalizeDispatchError(error, retryNow());
+          if (slot.lease !== undefined && normalizedFail !== undefined) {
+            ledger.recordFailure({
+              op: slot.lease.op,
+              attempt: slot.lease.attempt,
+              failure: normalizedFail,
+              delivery: normalizedFail.delivery ?? (effectPossibleAfter(error) ? "unknown" : "not-sent"),
+              errorMessage: error instanceof Error ? error.message : String(error),
+            });
+          } else {
+            slot.release("send-failed");
+          }
           throw error;
         }
       };
@@ -4630,7 +5247,7 @@ ${message}`,
         try {
           checkActiveControl(ref, ctx.caller);
           await ensureAttached(ref, ctx.caller, ctx, { check: retrying?.check });
-          return answerOf(await deliver(await caps.admit(id.harness, ref)));
+          return answerOf(await deliver(await admitForSend()));
         } finally {
           releaseDispatch();
         }
@@ -4667,14 +5284,14 @@ ${message}`,
           checkActiveControl(ref, ctx.caller);
           await ensureAttached(ref, ctx.caller, ctx, { check: retrying?.check });
           // Wait for capacity before writing an intent that would otherwise mean possibly sent.
-          const slot = await caps.admit(id.harness, ref);
+          const slot = await admitForSend();
           try {
             if (retrying !== undefined) await waitForInterrupt(ref);
             retrying?.check();
             checkActiveControl(ref, ctx.caller);
             await ctx.emit(SessionInputSending, { session: ref, operation, digest });
           } catch (error) {
-            slot.release();
+            slot.release("pre-sending-failed");
             throw error;
           }
           const pending = pendingTracked.get(ref) ?? new Set<{ done: Promise<void>; operation: string }>();
@@ -4718,65 +5335,8 @@ ${message}`,
       }
     };
 
-    api.action(action(sessionRetryContinue, {
-      recovery: "repeat-with-key",
-      effect: "write",
-      world: "local",
-      run: async ({ session: ref, operation }, ctx) => {
-        if (ctx.caller.kind !== "handler" || ctx.caller.handler !== "retry/continue") {
-          throw new SessionRefusal("retry-unavailable", "only the retry handler can dispatch a scheduled continuation");
-        }
-        const retry = retryRows(ref).find((row) => row.operation === operation);
-        // The registered handler only reaches this action after replaying its durable wake.
-        if (retry === undefined || retryStopped(retry) !== undefined || retryCancelled(ref, retry.logicalTurn)) {
-          return { dispatched: false };
-        }
-        const previous = inputOf(ref, operation);
-        if (previous?.outcome?.status === "accepted") return { dispatched: true };
-        const track = trackedTurn(ref, retry.previousTurn);
-        const stop = async (reason: z.output<typeof SessionRetryStopped.schema>["reason"]) => {
-          if (retryStopped(retry) === undefined && !retryCancelled(ref, retry.logicalTurn) && !ended(ref)) {
-            const { dueAt: _dueAt, failure: _failure, ...link } = retry;
-            await ctx.emit(SessionRetryStopped, { ...link, reason });
-          }
-          return { dispatched: false };
-        };
-        const ownerRun = ownerRunOf(ref);
-        const closed = () => {
-          if (ending.has(ref) || ended(ref)) return true;
-          if (ownerRun !== undefined) return runGrantClosed(ownerRun);
-          const currentMark = lastLaunchOf(ref)?.mark;
-          return currentMark !== undefined && sessionGrantClosed(currentMark) && !sessionGrantClosedInternally(currentMark);
-        };
-        const newer = () => (api.journal?.()?.find({ type: SessionTurnStarted.name, field: "session", equals: ref }) ?? [])
-          .some((row) => SessionTurnStarted.schema.parse(row.data).turn > retry.previousTurn) ||
-          acceptedTurns(ref).some(({ turn }) => turn > retry.previousTurn);
-        if (closed()) return stop("interrupted");
-        if (newer()) return stop("superseded");
-        if (track === undefined || previous !== undefined) return stop("dispatch-failed");
-        const check = () => {
-          ctx.signal?.throwIfAborted();
-          if (closed() || retryCancelled(ref, retry.logicalTurn) || retryStopped(retry) !== undefined || newer()) {
-            throw new SessionRefusal("retry-unavailable", "the session changed before retry dispatch");
-          }
-        };
-        try {
-          const { id, control } = controlOf(ref, "send", ctx.caller);
-          const state = await control.state(id);
-          await waitForInterrupt(ref);
-          check();
-          if (state === "running") return stop("superseded");
-          await ensureAttached(ref, ctx.caller, ctx, { check });
-          const { receipt } = await send({ session: ref, message: "Продолжай", operation, schema: track.schema }, ctx, {
-            track: { ...track, lineage: { logicalTurn: retry.logicalTurn, attempt: retry.attempt } },
-            check,
-          });
-          return receipt.turn === undefined ? stop("dispatch-failed") : { dispatched: true };
-        } catch {
-          return stop(closed() ? "interrupted" : newer() ? "superseded" : "dispatch-failed");
-        }
-      },
-    }));
+    // Retry dispatch is strictly owned internally by the host `OperationsLedger` scheduler;
+    // the legacy `retry/continue` caller gate and publicly callable retry dispatch are removed.
 
     const sendTracked = async (input: z.output<typeof sessionTurnSend.input>, ctx: ActionContext) => {
       const { receipt, handle } = await send({ ...input, track: true }, ctx);
@@ -4803,7 +5363,7 @@ ${message}`,
       const result = journal.find({ type: SessionTurnResult.name, field: "session", equals: ref })
         .map((row) => SessionTurnResult.schema.parse(row.data)).find((row) => row.turn === turn);
       if (result !== undefined) {
-        const retry = sent.track?.retry === undefined ? undefined : retryRows(ref, journal).find((row) => row.previousTurn === turn);
+        const retry = retryRows(ref, journal).find((row) => row.previousTurn === turn);
         if (retry !== undefined) {
           const stopped = retryStopped(retry, journal);
           if (stopped?.reason === "interrupted") return { status: "ended", how: "interrupted" };
@@ -4845,6 +5405,67 @@ ${message}`,
       return undefined;
     };
 
+    const settledOfPendingHandle = (
+      ref: SessionRef,
+      operation: string,
+      journal: JournalReader,
+    ): z.output<typeof TurnSettledResult> | undefined => {
+      const journalSettled = settledResultOf(journal, ref, operation);
+      if (journalSettled !== undefined) return journalSettled;
+      const pendingOp = ledger.findOperationForHandle(ref, operation);
+      if (pendingOp !== undefined) {
+        if (
+          pendingOp.state === "prepared" ||
+          pendingOp.state === "queued" ||
+          pendingOp.state === "reserved" ||
+          pendingOp.state === "dispatching" ||
+          pendingOp.state === "retry_due" ||
+          pendingOp.state === "cancelling" ||
+          (pendingOp.state === "running" && pendingOp.action === sessionTurnSubmit.name)
+        ) {
+          return undefined;
+        }
+        if (pendingOp.state === "succeeded") {
+          const inspected = ledger.inspect(pendingOp.op, "settled");
+          if (inspected.status === "ready") {
+            const parsed = TurnSettledResult.safeParse(inspected.result);
+            if (parsed.success) return parsed.data;
+          }
+        }
+        if (pendingOp.state === "cancelled") {
+          return {
+            status: "ended",
+            how: "interrupted",
+            ...(pendingOp.reason === null ? {} : { diagnostic: pendingOp.reason }),
+          };
+        }
+        if (pendingOp.state === "uncertain") {
+          return {
+            status: "ended",
+            how: "unknown",
+            diagnostic: pendingOp.reason ?? "delivery outcome uncertain",
+          };
+        }
+        const sentForTerminal = inputOf(ref, operation);
+        if (sentForTerminal?.track !== undefined && sentForTerminal.outcome?.status === "accepted") {
+          const viaSent = settledOf(ref, sentForTerminal, journal);
+          if (viaSent !== undefined) return viaSent;
+        }
+        if (pendingOp.state === "failed" || pendingOp.state === "expired") {
+          return {
+            status: "ended",
+            how: "failed",
+            ...(pendingOp.reason === null ? {} : { diagnostic: pendingOp.reason }),
+          };
+        }
+      }
+      const sent = inputOf(ref, operation);
+      if (sent?.track !== undefined && sent.outcome?.status === "accepted") {
+        return settledOf(ref, sent, journal);
+      }
+      return undefined;
+    };
+
     const waitForTurn = async (
       input: z.output<typeof sessionTurnWait.input>,
       ctx: ActionContext,
@@ -4852,12 +5473,17 @@ ${message}`,
       const ref = refOf(input.session);
       authorizeControl(ref, ctx.caller);
       const sent = inputOf(ref, input.operation);
-      if (sent?.track === undefined || sent.outcome?.status !== "accepted") {
+      const pendingOp = sent?.track !== undefined && sent.outcome?.status === "accepted"
+        ? undefined
+        : ledger.findOperationForHandle(ref, input.operation);
+      if ((sent?.track === undefined || sent.outcome?.status !== "accepted") && pendingOp === undefined) {
         throw new SessionRefusal("unknown-turn", "there is no accepted tracked send under this operation in this session");
       }
-      const turn = sent.outcome.receipt.turn;
-      if (input.turn !== undefined && input.turn !== turn) {
-        throw new SessionRefusal("turn-mismatch", "the turn does not match the tracked send's receipt");
+      if (sent?.outcome?.status === "accepted") {
+        const turn = sent.outcome.receipt.turn;
+        if (input.turn !== undefined && input.turn !== turn) {
+          throw new SessionRefusal("turn-mismatch", "the turn does not match the tracked send's receipt");
+        }
       }
 
       const deadline = performance.now() + (input.timeoutMs ?? 30_000);
@@ -4865,7 +5491,7 @@ ${message}`,
         ctx.signal?.throwIfAborted();
         const journal = api.journal?.();
         if (journal === undefined) return { status: "ended", how: "unknown" };
-        const settled = settledResultOf(journal, ref, input.operation) ?? settledOf(ref, sent, journal);
+        const settled = settledOfPendingHandle(ref, input.operation, journal);
         if (settled !== undefined) return settled;
         const left = Math.ceil(deadline - performance.now());
         if (left <= 0) return { status: "timed-out" };
@@ -4887,16 +5513,19 @@ ${message}`,
         const ref = refOf(handle.session);
         authorizeControl(ref, ctx.caller);
         const sent = inputOf(ref, handle.operation);
-        if (sent?.track === undefined || sent.outcome?.status !== "accepted") {
+        const pendingOp = sent?.track !== undefined && sent.outcome?.status === "accepted"
+          ? undefined
+          : ledger.findOperationForHandle(ref, handle.operation);
+        if ((sent?.track === undefined || sent.outcome?.status !== "accepted") && pendingOp === undefined) {
           throw new SessionRefusal(
             "unknown-turn",
             `there is no accepted tracked send under operation "${handle.operation}" in this session (handle ${String(index)})`,
           );
         }
-        if (handle.turn !== undefined && handle.turn !== sent.outcome.receipt.turn) {
+        if (sent?.outcome?.status === "accepted" && handle.turn !== undefined && handle.turn !== sent.outcome.receipt.turn) {
           throw new SessionRefusal("turn-mismatch", `the turn does not match the tracked send's receipt (handle ${String(index)})`);
         }
-        return { index, handle, ref, sent };
+        return { index, handle, ref };
       });
       const deadline = performance.now() + (input.timeoutMs ?? 30_000);
       for (;;) {
@@ -4907,7 +5536,7 @@ ${message}`,
         for (const wait of waits) {
           const settled = journal === undefined
             ? { status: "ended", how: "unknown" } as const
-            : settledResultOf(journal, wait.ref, wait.handle.operation) ?? settledOf(wait.ref, wait.sent, journal);
+            : settledOfPendingHandle(wait.ref, wait.handle.operation, journal);
           if (settled === undefined) pending.push({ index: wait.index });
           else done.push({ index: wait.index, result: settled });
         }
@@ -5255,14 +5884,27 @@ ${message}`,
                   message: "session state changed; refresh target before sending",
                 });
               }
-              const slot = caps.tryAdmit(evaluation.id.harness, ref);
-              if (slot === undefined) {
-                throw new CallError({
-                  code: "BUSY",
-                  retryable: true,
-                  currentRev,
-                  message: "harness concurrency limit reached; retry shortly",
-                });
+              const msgBinding = bindings.find((b) => b.instance.id === evaluation.id.harness);
+              const msgModel = started.model ?? routeModelOf(ref);
+              const admitted = admission.tryAdmit({
+                actor: principal,
+                action: sessionMessageSend.name,
+                harness: evaluation.id.harness,
+                ...(msgModel === undefined ? {} : { model: msgModel }),
+                ...(msgBinding?.instance.model === undefined ? {} : { bindingDefaultModel: msgBinding.instance.model }),
+                session: ref,
+                originKind: "owner",
+                signal: ctx.signal,
+              });
+              if (!admitted.ok) {
+                throw failFastError(admitted, currentRev);
+              }
+              const slot = admitted.slot;
+              try {
+                slot.beginDispatch?.({ signal: ctx.signal });
+              } catch (err) {
+                slot.release("message-send-dispatch-aborted");
+                throw err;
               }
 
               const requestId = `smsg-${randomBytes(12).toString("hex")}`;
@@ -5304,9 +5946,14 @@ ${message}`,
                 );
                 const settledAt = Date.now();
                 if (outcome.status === "accepted") {
-                  slot.reached(ref, outcome.receipt);
                   const effectiveTurn =
                     outcome.receipt.turn === undefined ? undefined : numbered(ref, outcome.receipt.turn);
+                  const numberedReceipt =
+                    effectiveTurn === undefined ? outcome.receipt : { ...outcome.receipt, turn: effectiveTurn };
+                  slot.reached(ref, numberedReceipt);
+                  if (numberedReceipt.status !== "handled" && numberedReceipt.status !== "delivered") {
+                    bindTurnOp(ref, numberedReceipt.turn, slot.lease);
+                  }
                   const receiptStr =
                     effectiveTurn !== undefined ? `turn:${String(effectiveTurn)}` : outcome.receipt.status;
                   ctx.db.transaction((tx) => {
@@ -5523,6 +6170,22 @@ ${message}`,
                 type: SessionRetryCancelled, data: { session: ref, logicalTurn },
               })));
             }
+            // Cancel any pending/queued/retrying host operations targeting this session (never consumes capacity).
+            if (api.db.open) {
+              const pendingOps = api.db.client
+                .select({ op: sessionOperationTable.op })
+                .from(sessionOperationTable)
+                .where(
+                  and(
+                    eq(sessionOperationTable.session, ref),
+                    inArray(sessionOperationTable.state, ["prepared", "queued", "reserved", "retry_due"]),
+                  ),
+                )
+                .all();
+              for (const row of pendingOps) {
+                ledger.cancel(row.op, actorKeyOf(ctx.caller), "session interrupted");
+              }
+            }
             return { interrupted: true };
           };
           const outcome = interrupt();
@@ -5536,88 +6199,135 @@ ${message}`,
       }),
     );
 
+    const runCompactImpl = async (
+      input: z.output<typeof sessionCompact.input>,
+      ctx: ActionContext,
+      borrowedSlot?: Slot,
+    ): Promise<z.output<typeof sessionCompact.output>> => {
+      const { ref, id, control } = controlOf(input.session, "compact", ctx.caller);
+      checkActiveControl(ref, ctx.caller);
+      if (ended(ref)) {
+        throw new SessionRefusal("ended-session", "the session has ended");
+      }
+      if (control.compact === undefined) {
+        throw new Unsupported(id.harness, "control", "compact", "the control side does not implement compact");
+      }
+      const running = compactsRunning.get(ref);
+      if (running !== undefined) return await running;
+      const runCompact = async (): Promise<z.output<typeof sessionCompact.output>> => {
+        const releaseCompact = pool.acquireTurn(ref);
+        let slot: Slot | undefined;
+        let succeeded = false;
+        try {
+          checkActiveControl(ref, ctx.caller);
+          if (ended(ref)) {
+            throw new SessionRefusal("ended-session", "the session has ended");
+          }
+          await ensureAttached(ref, ctx.caller, ctx);
+          if (ended(ref)) {
+            throw new SessionRefusal("ended-session", "the session has ended");
+          }
+          if ((await control.state(id)) === "running") {
+            throw new SessionRefusal("session-busy", "cannot compact a session while a turn is running");
+          }
+          const bindingDefault = bindings.find((b) => b.instance.id === id.harness)?.instance.model;
+          slot =
+            borrowedSlot ??
+            (await admission.admit({
+              actor: actorKeyOf(ctx.caller),
+              action: sessionCompact.name,
+              harness: id.harness,
+              ...(routeModelOf(ref) === undefined ? {} : { model: routeModelOf(ref) }),
+              ...(bindingDefault === undefined ? {} : { bindingDefaultModel: bindingDefault }),
+              session: ref,
+              originKind: originKindOf(ctx.caller),
+              ...(callerRunOf(ctx.caller) === undefined ? {} : { run: callerRunOf(ctx.caller) }),
+              inputPayload: { session: ref },
+              grantRef: actorKeyOf(ctx.caller),
+              policy: { driverMode: "caller", autoRetry: false },
+              signal: ctx.signal,
+            }));
+          slot.beginDispatch?.({ signal: ctx.signal });
+          const beforeSeq = Number(api.journal?.()?.tail({}, 1)[0]?.seq ?? 0);
+          const result = await control.compact!(
+            id,
+            input.customInstructions === undefined
+              ? undefined
+              : { customInstructions: input.customInstructions },
+          );
+          const summary =
+            result.summary !== undefined && result.summary.trim().length > 0
+              ? result.summary
+              : undefined;
+          await Promise.resolve();
+          const afterExisting =
+            api.journal?.()?.find({ type: SessionCompacted.name, field: "session", equals: ref }) ?? [];
+          const alreadyRecorded = afterExisting.some(
+            (row) =>
+              Number(row.seq) > beforeSeq ||
+              (summary !== undefined &&
+                SessionCompacted.schema.safeParse(row.data).data?.summary === summary),
+          );
+          if (!alreadyRecorded) {
+            if (summary === undefined) {
+              recentManualEmptyCompact.set(ref, Date.now());
+            }
+            await ctx.emit(SessionCompacted, {
+              session: ref,
+              ...(summary === undefined ? {} : { summary }),
+              trigger: "manual",
+              ...(result.tokensBefore === undefined ? {} : { tokensBefore: result.tokensBefore }),
+              ...(result.tokensAfter === undefined ? {} : { tokensAfter: result.tokensAfter }),
+            });
+          }
+          pool.touch(ref);
+          succeeded = true;
+          if (slot.lease !== undefined) {
+            ledger.recordSuccess({ op: slot.lease.op, attempt: slot.lease.attempt, session: ref });
+          }
+          return {
+            compacted: true,
+            ...(summary === undefined ? {} : { summary }),
+            ...(result.tokensBefore === undefined ? {} : { tokensBefore: result.tokensBefore }),
+            ...(result.tokensAfter === undefined ? {} : { tokensAfter: result.tokensAfter }),
+          };
+        } catch (error) {
+          if (slot?.lease !== undefined) {
+            const normalizedFail = normalizeDispatchError(error, retryNow());
+            if (normalizedFail !== undefined) {
+              ledger.recordFailure({
+                op: slot.lease.op,
+                attempt: slot.lease.attempt,
+                failure: normalizedFail,
+                delivery: normalizedFail.delivery ?? (effectPossibleAfter(error) ? "unknown" : "not-sent"),
+                errorMessage: error instanceof Error ? error.message : String(error),
+              });
+            } else {
+              slot.release("compact-failed");
+            }
+          }
+          throw error;
+        } finally {
+          if (!succeeded) slot?.release("compact-aborted");
+          releaseCompact();
+        }
+      };
+      const outcome = runCompact();
+      compactsRunning.set(ref, outcome);
+      try {
+        return await outcome;
+      } finally {
+        compactsRunning.delete(ref);
+      }
+    };
+
     api.action(
       action(sessionCompact, {
         // Compaction mutates session history once: if cut off it may already have run.
         recovery: "do-not-repeat",
         effect: "write",
         world: "local",
-        run: async (input, ctx) => {
-          const { ref, id, control } = controlOf(input.session, "compact", ctx.caller);
-          checkActiveControl(ref, ctx.caller);
-          if (ended(ref)) {
-            throw new SessionRefusal("ended-session", "the session has ended");
-          }
-          if (control.compact === undefined) {
-            throw new Unsupported(id.harness, "control", "compact", "the control side does not implement compact");
-          }
-          const running = compactsRunning.get(ref);
-          if (running !== undefined) return await running;
-          const runCompact = async (): Promise<z.output<typeof sessionCompact.output>> => {
-            const releaseCompact = pool.acquireTurn(ref);
-            try {
-              checkActiveControl(ref, ctx.caller);
-              if (ended(ref)) {
-                throw new SessionRefusal("ended-session", "the session has ended");
-              }
-              await ensureAttached(ref, ctx.caller, ctx);
-              if (ended(ref)) {
-                throw new SessionRefusal("ended-session", "the session has ended");
-              }
-              if ((await control.state(id)) === "running") {
-                throw new SessionRefusal("session-busy", "cannot compact a session while a turn is running");
-              }
-              const beforeSeq = Number(api.journal?.()?.tail({}, 1)[0]?.seq ?? 0);
-              const result = await control.compact!(
-                id,
-                input.customInstructions === undefined
-                  ? undefined
-                  : { customInstructions: input.customInstructions },
-              );
-              const summary =
-                result.summary !== undefined && result.summary.trim().length > 0
-                  ? result.summary
-                  : undefined;
-              await Promise.resolve();
-              const afterExisting =
-                api.journal?.()?.find({ type: SessionCompacted.name, field: "session", equals: ref }) ?? [];
-              const alreadyRecorded = afterExisting.some(
-                (row) =>
-                  Number(row.seq) > beforeSeq ||
-                  (summary !== undefined &&
-                    SessionCompacted.schema.safeParse(row.data).data?.summary === summary),
-              );
-              if (!alreadyRecorded) {
-                if (summary === undefined) {
-                  recentManualEmptyCompact.set(ref, Date.now());
-                }
-                await ctx.emit(SessionCompacted, {
-                  session: ref,
-                  ...(summary === undefined ? {} : { summary }),
-                  trigger: "manual",
-                  ...(result.tokensBefore === undefined ? {} : { tokensBefore: result.tokensBefore }),
-                  ...(result.tokensAfter === undefined ? {} : { tokensAfter: result.tokensAfter }),
-                });
-              }
-              pool.touch(ref);
-              return {
-                compacted: true,
-                ...(summary === undefined ? {} : { summary }),
-                ...(result.tokensBefore === undefined ? {} : { tokensBefore: result.tokensBefore }),
-                ...(result.tokensAfter === undefined ? {} : { tokensAfter: result.tokensAfter }),
-              };
-            } finally {
-              releaseCompact();
-            }
-          };
-          const outcome = runCompact();
-          compactsRunning.set(ref, outcome);
-          try {
-            return await outcome;
-          } finally {
-            compactsRunning.delete(ref);
-          }
-        },
+        run: (input, ctx) => runCompactImpl(input, ctx),
       }),
     );
 
@@ -5659,6 +6369,21 @@ ${message}`,
                   const rec = markSynced(tx.emit(SessionEnded, { session: ref, reason: input.reason }));
                   dbRecordEnded(tx.client, ref, input.reason, rec.at);
                 });
+                if (api.db.open) {
+                  const unresolved = api.db.client
+                    .select({ op: sessionOperationTable.op })
+                    .from(sessionOperationTable)
+                    .where(
+                      and(
+                        eq(sessionOperationTable.session, ref),
+                        inArray(sessionOperationTable.state, [...UNRESOLVED_STATES]),
+                      ),
+                    )
+                    .all();
+                  for (const row of unresolved) {
+                    ledger.confirmCancelled(row.op, `session ended: ${input.reason}`);
+                  }
+                }
                 bumpTurnVersion(ref);
                 endedHere = true;
               } finally {
@@ -5777,6 +6502,265 @@ ${message}`,
       }),
     );
 
+    const runAskImpl = async (
+      input: z.output<typeof sessionAsk.input>,
+      ctx: ActionContext,
+      externalOp?: { readonly op: string; readonly borrowedSlot?: Slot },
+    ): Promise<z.output<typeof sessionAsk.output>> => {
+      const { ref, id, control } = controlOf(input.session, "ask", ctx.caller);
+      checkActiveControl(ref, ctx.caller);
+      const instance = instanceOf(bindings, id.harness);
+      requireAttachments(id.harness, "ask", instance.sides.control?.attachments, input.prompt.attachments);
+      const resolvedAskAttachments = resolveAttachments(input.prompt.attachments, ctx.caller);
+      const askPrompt: Prompt =
+        resolvedAskAttachments === undefined
+          ? input.prompt
+          : { ...input.prompt, attachments: resolvedAskAttachments };
+      const schema = z.fromJSONSchema(input.schema);
+      const releaseAsk = pool.acquireTurn(ref);
+      const askOpId = externalOp?.op ?? `ask-op-${ctx.operationId}`;
+      const bindingDefault = bindings.find((b) => b.instance.id === id.harness)?.instance.model;
+      try {
+        const nativeStructured = supports(instance, "control", "structuredOutput");
+        await ensureAttached(ref, ctx.caller, ctx, { context: input.context, requireSubmitAnswer: !nativeStructured });
+        const existingAnswer = ledger.readQuestionAnswer(askOpId);
+        if (existingAnswer?.answer !== undefined) {
+          const parsedExisting = schema.safeParse(existingAnswer.answer);
+          if (parsedExisting.success) return { value: parsedExisting.data };
+        }
+
+        if (nativeStructured) {
+          await ctx.emit(SessionAskStarted, { session: ref, operation: ctx.operationId, schema: input.schema });
+          ledger.upsertQuestion({
+            op: askOpId,
+            nonce: `ask-${randomUUID()}`,
+            schema: input.schema,
+            prompt: askPrompt,
+            mode: "native",
+          });
+          const maxValidationRepairs = ASK_RETRIES;
+          let validationRepairs = 0;
+          let prompt = askPrompt;
+          let validation: AskAnswerValidationError | ValidationError | undefined;
+          let firstTurn = true;
+          for (;;) {
+            ctx.signal?.throwIfAborted();
+            const slot =
+              externalOp?.borrowedSlot !== undefined
+                ? externalOp.borrowedSlot
+                : await admission.admit({
+                    op: firstTurn ? askOpId : undefined,
+                    actor: actorKeyOf(ctx.caller),
+                    action: sessionAsk.name,
+                    harness: id.harness,
+                    ...(routeModelOf(ref) === undefined ? {} : { model: routeModelOf(ref) }),
+                    ...(bindingDefault === undefined ? {} : { bindingDefaultModel: bindingDefault }),
+                    session: ref,
+                    originKind: originKindOf(ctx.caller),
+                    ...(callerRunOf(ctx.caller) === undefined ? {} : { run: callerRunOf(ctx.caller) }),
+                    inputPayload: { session: ref, mode: "native", validationRepairs },
+                    grantRef: actorKeyOf(ctx.caller),
+                    policy: { driverMode: "caller", autoRetry: true },
+                    signal: ctx.signal,
+                  });
+            firstTurn = false;
+            let settledInLoop = false;
+            try {
+              ctx.signal?.throwIfAborted();
+              if (validation && (closing.has(ref) || ended(ref) ||
+                interruptsRunning.has(ref) || interrupting.has(ref))) throw validation;
+              checkActiveControl(ref, ctx.caller);
+              if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
+              slot.beginDispatch?.({ signal: ctx.signal });
+              const answer = await launchEnvironment.input(ctx, ref, ctx.operationId, hasTurn(prompt), text => {
+                checkActiveControl(ref, ctx.caller);
+                if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
+                return control.ask(id, {
+                  schema,
+                  prompt: withTurnContext(prompt, text),
+                  ...blocksOfSession(startedOf(ref)),
+                });
+              });
+              const parsed = schema.safeParse(answer.value);
+              if (parsed.success) {
+                // Persist native answer durably BEFORE resolving the promise!
+                ledger.recordQuestionAnswer(askOpId, parsed.data);
+                if (externalOp === undefined && slot.lease !== undefined) {
+                  ledger.recordSuccess({
+                    op: slot.lease.op,
+                    attempt: slot.lease.attempt,
+                    session: ref,
+                    milestone: "answer",
+                    resultPayload: { value: parsed.data },
+                  });
+                  settledInLoop = true;
+                }
+                return { value: parsed.data };
+              }
+              validation = new ValidationError(`the answer of the session "${ref}" does not pass its schema`, parsed.error.issues);
+              if (externalOp === undefined && slot.lease !== undefined) {
+                ledger.recordSuccess({ op: slot.lease.op, attempt: slot.lease.attempt, session: ref });
+                settledInLoop = true;
+              }
+            } catch (error) {
+              if (error instanceof AskAnswerValidationError && error !== validation) {
+                validation = error;
+                if (externalOp === undefined && slot.lease !== undefined) {
+                  ledger.recordSuccess({ op: slot.lease.op, attempt: slot.lease.attempt, session: ref });
+                  settledInLoop = true;
+                }
+              } else {
+                // Check unified host resilience policy for transport/rate-limit/quota failures (independent of validation budget!).
+                const normalizedFail = normalizeDispatchError(error, retryNow());
+                if (externalOp === undefined && slot.lease !== undefined && normalizedFail !== undefined) {
+                  const dec = ledger.recordFailure({
+                    op: slot.lease.op,
+                    attempt: slot.lease.attempt,
+                    failure: normalizedFail,
+                    delivery: normalizedFail.delivery ?? (effectPossibleAfter(error) ? "unknown" : "not-sent"),
+                    errorMessage: error instanceof Error ? error.message : String(error),
+                  });
+                  settledInLoop = true;
+                  if (
+                    (dec.disposition === "retry_resend" || dec.disposition === "retry_checkpoint") &&
+                    dec.nextDue !== undefined
+                  ) {
+                    await sleepOnHostClock(dec.nextDue, ctx.signal);
+                    await ensureAttached(ref, ctx.caller, ctx, { context: input.context });
+                    continue;
+                  }
+                }
+                throw error;
+              }
+            } finally {
+              if (externalOp === undefined && !settledInLoop) slot.release("ask-native-turn-end");
+            }
+            if (validationRepairs >= maxValidationRepairs) throw validation;
+            validationRepairs += 1;
+            ledger.incrementValidationRepair(askOpId);
+            prompt = {
+              sections: [...askPrompt.sections, {
+                id: "answer-schema-retry",
+                tier: "volatile",
+                text: "Your previous answer did not match the requested schema. Repeat the answer to the original request using the work already completed. Correct these validation issues:\n" +
+                  JSON.stringify(validation!.issues, null, 2),
+              }],
+              ...(askPrompt.attachments === undefined ? {} : { attachments: askPrompt.attachments }),
+            };
+          }
+        }
+
+        // Emulated non-native `submit-answer` path: unified under the same host admission + retry ledger!
+        let firstEmulated = true;
+        for (;;) {
+          ctx.signal?.throwIfAborted();
+          const slot =
+            externalOp?.borrowedSlot !== undefined
+              ? externalOp.borrowedSlot
+              : await admission.admit({
+                  op: firstEmulated ? askOpId : undefined,
+                  actor: actorKeyOf(ctx.caller),
+                  action: sessionAsk.name,
+                  harness: id.harness,
+                  ...(routeModelOf(ref) === undefined ? {} : { model: routeModelOf(ref) }),
+                  ...(bindingDefault === undefined ? {} : { bindingDefaultModel: bindingDefault }),
+                  session: ref,
+                  originKind: originKindOf(ctx.caller),
+                  ...(callerRunOf(ctx.caller) === undefined ? {} : { run: callerRunOf(ctx.caller) }),
+                  inputPayload: { session: ref, mode: "emulated" },
+                  grantRef: actorKeyOf(ctx.caller),
+                  policy: { driverMode: "caller", autoRetry: true },
+                  signal: ctx.signal,
+                });
+          firstEmulated = false;
+          const nonce = `ask-${randomUUID()}`;
+          ledger.upsertQuestion({
+            op: slot.lease?.op ?? askOpId,
+            nonce,
+            schema: input.schema,
+            prompt: askPrompt,
+            mode: "emulated",
+          });
+          let settledEmulated = false;
+          try {
+            slot.beginDispatch?.({ signal: ctx.signal });
+            const value = await askNonNative(ctx, {
+              id: nonce,
+              session: ref,
+              prompt: askPrompt,
+              schema,
+              jsonSchema: input.schema,
+              pending: pendingAsks,
+              onAnswered: (questionId, answerVal) => {
+                // Persist answer durably BEFORE acknowledging `submit-answer`!
+                ledger.recordQuestionAnswer(questionId, answerVal);
+              },
+              deliver: async (message, attachments) => {
+                const sent = await send(
+                  { session: ref, message, operation: `ask:${nonce}`, ...(attachments === undefined ? {} : { attachments }) },
+                  ctx,
+                  { track: {}, check: () => {}, borrowedSlot: BORROWED_SLOT },
+                );
+                if (
+                  externalOp === undefined &&
+                  slot.lease !== undefined &&
+                  sent.receipt.status !== "handled" &&
+                  sent.receipt.status !== "delivered"
+                ) {
+                  ledger.markRunning({
+                    op: slot.lease.op,
+                    attempt: slot.lease.attempt,
+                    session: ref,
+                    receiptPayload: sent.receipt,
+                  });
+                }
+                return sent.receipt;
+              },
+            });
+            if (externalOp === undefined && slot.lease !== undefined) {
+              ledger.recordSuccess({
+                op: slot.lease.op,
+                attempt: slot.lease.attempt,
+                session: ref,
+                milestone: "answer",
+                resultPayload: { value },
+              });
+              settledEmulated = true;
+            }
+            return { value };
+          } catch (error) {
+            const turnFailure: ExtendedTurnFailure | undefined =
+              error instanceof AskTurnEndedError && error.failure !== undefined
+                ? (error.failure as ExtendedTurnFailure)
+                : normalizeDispatchError(error, retryNow());
+            if (externalOp === undefined && slot.lease !== undefined && turnFailure !== undefined) {
+              const dec = ledger.recordFailure({
+                op: slot.lease.op,
+                attempt: slot.lease.attempt,
+                failure: turnFailure,
+                delivery: turnFailure.delivery ?? (effectPossibleAfter(error) ? "unknown" : "not-sent"),
+                errorMessage: error instanceof Error ? error.message : String(error),
+              });
+              settledEmulated = true;
+              if (
+                (dec.disposition === "retry_resend" || dec.disposition === "retry_checkpoint") &&
+                dec.nextDue !== undefined
+              ) {
+                await sleepOnHostClock(dec.nextDue, ctx.signal);
+                await ensureAttached(ref, ctx.caller, ctx, { context: input.context, requireSubmitAnswer: true });
+                continue;
+              }
+            }
+            throw error;
+          } finally {
+            if (externalOp === undefined && !settledEmulated) slot.release("ask-emulated-end");
+          }
+        }
+      } finally {
+        releaseAsk();
+      }
+    };
+
     api.action(
       action(sessionAsk, {
         // The session is asked: an ask that was cut off may have reached the harness, so
@@ -5784,80 +6768,893 @@ ${message}`,
         recovery: "do-not-repeat",
         effect: "write",
         world: "local",
-        run: async (input, ctx) => {
-          const { ref, id, control } = controlOf(input.session, "ask", ctx.caller);
-          checkActiveControl(ref, ctx.caller);
-          const instance = instanceOf(bindings, id.harness);
-          requireAttachments(id.harness, "ask", instance.sides.control?.attachments, input.prompt.attachments);
-          const resolvedAskAttachments = resolveAttachments(input.prompt.attachments, ctx.caller);
-          const askPrompt: Prompt =
-            resolvedAskAttachments === undefined
-              ? input.prompt
-              : { ...input.prompt, attachments: resolvedAskAttachments };
-          const schema = z.fromJSONSchema(input.schema);
-          const releaseAsk = pool.acquireTurn(ref);
+        run: (input, ctx) => runAskImpl(input, ctx),
+      }),
+    );
+
+    // -----------------------------------------------------------------------
+    // Background operation driver (session.turn-submit, workflow prepare, host retries)
+    // -----------------------------------------------------------------------
+
+    const makeBackgroundCtx = (caller: Caller, operationId: string, signal?: AbortSignal): ActionContext => {
+      const stepFn = (async (target: unknown, input: unknown, opts?: unknown) =>
+        await api.call(target as never, input as never, opts as never)) as ActionContext["step"];
+      stepFn.outcome = (async (target: unknown, input: unknown, opts?: unknown) => {
+        try {
+          const value = await api.call(target as never, input as never, opts as never);
+          return { status: "completed" as const, value };
+        } catch (error) {
+          return {
+            status: "failed" as const,
+            error: {
+              code: error instanceof Error && "code" in error ? String((error as { code: unknown }).code) : "Error",
+              message: error instanceof Error ? error.message : String(error),
+              effectPossible: effectPossibleAfter(error),
+            },
+          };
+        }
+      }) as unknown as ActionContext["step"]["outcome"];
+      return {
+        db: api.db as unknown as ActionContext["db"],
+        operationId: operationId as ActionContext["operationId"],
+        ...(signal === undefined ? {} : { signal }),
+        caller,
+        emit: (type, data) => api.emit(type, data),
+        emitAll: (entries) => api.emitAll(entries),
+        step: stepFn,
+      };
+    };
+
+    const callerForStoredOp = (opRow: typeof sessionOperationTable.$inferSelect): Caller => {
+      if (opRow.run !== null) {
+        return callerOf(principalOf("run", opRow.run));
+      }
+      if (opRow.actor === "owner") {
+        return callerOf(principalOf("owner", "owner"));
+      }
+      if (opRow.actor.startsWith("session:")) {
+        const mark = opRow.actor.slice("session:".length);
+        return callerOf(principalOf("session", mark));
+      }
+      return { kind: "host" };
+    };
+
+    const verifyRunAuthority = (opRow: typeof sessionOperationTable.$inferSelect, policy: StoredOperationPolicy, caller: Caller): void => {
+      if (opRow.run === null) return;
+      if (runGrantClosed(opRow.run)) {
+        throw new CallError({ code: "FORBIDDEN", retryable: false, message: `run "${opRow.run}" grant is closed` });
+      }
+      const rights = api.rights(caller);
+      if (rights === "unlimited") return;
+      const requiredAction = policy.grantAction ?? opRow.action;
+      const allowed = rights.rules.some((r) => {
+        if (r.verb !== "call") return false;
+        const name = String(r.name);
+        if (name === "*" || name === requiredAction) return true;
+        if (name.endsWith(".*") && requiredAction.startsWith(name.slice(0, -1))) return true;
+        return false;
+      });
+      if (!allowed) {
+        throw new CallError({
+          code: "FORBIDDEN",
+          retryable: false,
+          message: `run "${opRow.run}" grant no longer authorizes "${requiredAction}"`,
+        });
+      }
+    };
+
+    const drivingOps = new Set<string>();
+    const driveBackgroundOperation = async (lease: ReservedLease): Promise<void> => {
+      const driveKey = `${lease.op}#${String(lease.attempt)}`;
+      if (drivingOps.has(driveKey)) return;
+      drivingOps.add(driveKey);
+      try {
+        const db = api.db.open ? api.db.client : undefined;
+        if (db === undefined) return;
+        const opRow = ledger.getOperation(lease.op);
+        if (opRow === undefined || opRow.state !== "reserved") return;
+        const policy = JSON.parse(opRow.policy) as StoredOperationPolicy;
+        const payload = ledger.readPayload<Record<string, unknown>>(db, opRow.inputRef);
+        const caller = callerForStoredOp(opRow);
+        const bgCtx = makeBackgroundCtx(caller, `${lease.op}-a${String(lease.attempt)}`);
+
+        // Host-owned retry continuation for a previously tracked send/turn-submit!
+        if (payload?.kind === "send-retry" && opRow.attempt > 1) {
+          const ref = opRow.session as SessionRef;
+          const retryEntry = retryRows(ref).findLast((r) => retryStopped(r) === undefined && !retryCancelled(ref, r.logicalTurn));
+          const dispatchRes = ledger.beginDispatch(lease, {
+            checkAuthority: () => {
+              verifyRunAuthority(opRow, policy, caller);
+              checkActiveControl(ref, caller);
+              if (ending.has(ref) || ended(ref)) {
+                throw new SessionRefusal("ended-session", "the session has ended");
+              }
+            },
+          });
+          if (dispatchRes.status !== "dispatched") return;
+          const retryOpId =
+            retryEntry?.operation ??
+            `session-retry:${createHash("sha256").update(stableJson([ref, opRow.op, lease.attempt])).digest("hex")}`;
+          const borrowed = admission.wrapLease(lease, undefined, true);
           try {
-            const nativeStructured = supports(instance, "control", "structuredOutput");
-            await ensureAttached(ref, ctx.caller, ctx, { context: input.context, requireSubmitAnswer: !nativeStructured });
-            if (nativeStructured) {
-              await ctx.emit(SessionAskStarted, { session: ref, operation: ctx.operationId, schema: input.schema });
-              const maxRetries = ASK_RETRIES;
-              let prompt = askPrompt;
-              let validation: AskAnswerValidationError | ValidationError | undefined;
-              for (let retry = 0; ; retry++) {
-                ctx.signal?.throwIfAborted();
-                const slot = await caps.admit(id.harness, ref);
-                try {
-                  ctx.signal?.throwIfAborted();
-                  if (validation && (closing.has(ref) || ended(ref) ||
-                    interruptsRunning.has(ref) || interrupting.has(ref))) throw validation;
-                  checkActiveControl(ref, ctx.caller);
-                  if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
-                  const answer = await launchEnvironment.input(ctx, ref, ctx.operationId, hasTurn(prompt), text => {
-                    checkActiveControl(ref, ctx.caller);
-                    if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
-                    return control.ask(id, {
-                      schema,
-                      prompt: withTurnContext(prompt, text),
-                      ...blocksOfSession(startedOf(ref)),
-                    });
-                  });
-                  const parsed = schema.safeParse(answer.value);
-                  if (parsed.success) return { value: parsed.data };
-                  validation = new ValidationError(`the answer of the session "${ref}" does not pass its schema`, parsed.error.issues);
-                } catch (error) {
-                  if (!(error instanceof AskAnswerValidationError) || error === validation) throw error;
-                  validation = error;
-                } finally {
-                  slot.release();
-                }
-                if (retry === maxRetries) throw validation;
-                prompt = {
-                  sections: [...askPrompt.sections, {
-                    id: "answer-schema-retry",
-                    tier: "volatile",
-                    text: "Your previous answer did not match the requested schema. Repeat the answer to the original request using the work already completed. Correct these validation issues:\n" +
-                      JSON.stringify(validation.issues, null, 2),
-                  }],
-                  ...(askPrompt.attachments === undefined ? {} : { attachments: askPrompt.attachments }),
-                };
+            await ensureAttached(ref, caller, bgCtx);
+            const sentOut = await send(
+              {
+                session: ref,
+                message: String(payload.message ?? ""),
+                operation: retryOpId,
+                ...(payload.attachments === undefined ? {} : { attachments: payload.attachments as PromptAttachment[] }),
+                ...(payload.schema === undefined ? {} : { schema: payload.schema as z.output<typeof JsonSchemaValue> }),
+                ...(payload.effects === undefined ? {} : { effects: payload.effects as z.output<typeof TurnEffectsSchema> }),
+                track: true,
+              },
+              bgCtx,
+              {
+                track: {
+                  ...(payload.schema === undefined ? {} : { schema: payload.schema as z.output<typeof JsonSchemaValue> }),
+                  ...(policy.effect === undefined ? {} : { retry: policy.effect }),
+                  ...(retryEntry === undefined
+                    ? {}
+                    : { lineage: { logicalTurn: retryEntry.logicalTurn, attempt: retryEntry.attempt } }),
+                },
+                check: () => {
+                  if (ending.has(ref) || ended(ref)) throw new SessionRefusal("ended-session", "the session ended");
+                },
+                borrowedSlot: borrowed,
+              },
+            );
+            if (sentOut.receipt.status === "handled" || sentOut.receipt.status === "delivered") {
+              ledger.recordSuccess({ op: lease.op, attempt: lease.attempt, session: ref, resultPayload: sentOut });
+            } else {
+              ledger.markRunning({
+                op: lease.op,
+                attempt: lease.attempt,
+                session: ref,
+                receiptPayload: sentOut,
+              });
+              bindTurnOp(ref, sentOut.receipt.turn, lease);
+            }
+          } catch (error) {
+            const normalizedFail = normalizeDispatchError(error, retryNow());
+            if (normalizedFail !== undefined) {
+              ledger.recordFailure({
+                op: lease.op,
+                attempt: lease.attempt,
+                failure: normalizedFail,
+                delivery: normalizedFail.delivery ?? (effectPossibleAfter(error) ? "unknown" : "not-sent"),
+                errorMessage: error instanceof Error ? error.message : String(error),
+              });
+            } else {
+              ledger.recordFailure({
+                op: lease.op,
+                attempt: lease.attempt,
+                failure: { kind: "harness", delivery: effectPossibleAfter(error) ? "unknown" : "not-sent" },
+                delivery: effectPossibleAfter(error) ? "unknown" : "not-sent",
+                errorMessage: error instanceof Error ? error.message : String(error),
+              });
+            }
+          }
+          return;
+        }
+
+        // `session.turn-submit` durable queued turn delivery!
+        if (opRow.action === sessionTurnSubmit.name && payload !== undefined) {
+          const ref = opRow.session as SessionRef;
+          const dispatchRes = ledger.beginDispatch(lease, {
+            checkAuthority: () => {
+              verifyRunAuthority(opRow, policy, caller);
+              checkActiveControl(ref, caller);
+              if (ending.has(ref) || ended(ref)) {
+                throw new SessionRefusal("ended-session", "the session has ended");
+              }
+            },
+          });
+          if (dispatchRes.status !== "dispatched") return;
+          const borrowed = admission.wrapLease(lease, undefined, true);
+          try {
+            await ensureAttached(ref, caller, bgCtx);
+            const logicalOp = String(payload.operation ?? opRow.clientKey);
+            const submitOp =
+              lease.attempt === 1
+                ? logicalOp
+                : `session-retry:${createHash("sha256").update(stableJson([ref, logicalOp, lease.attempt])).digest("hex")}`;
+            const sentOut = await send(
+              {
+                session: ref,
+                message: String(payload.message ?? ""),
+                operation: submitOp,
+                ...(payload.attachments === undefined ? {} : { attachments: payload.attachments as PromptAttachment[] }),
+                ...(payload.schema === undefined ? {} : { schema: payload.schema as z.output<typeof JsonSchemaValue> }),
+                ...(payload.effects === undefined ? {} : { effects: payload.effects as z.output<typeof TurnEffectsSchema> }),
+                track: true,
+              },
+              bgCtx,
+              {
+                track: {
+                  ...(payload.schema === undefined ? {} : { schema: payload.schema as z.output<typeof JsonSchemaValue> }),
+                  ...(policy.effect === undefined ? {} : { retry: policy.effect }),
+                  ...(lease.attempt > 1 ? { lineage: { logicalTurn: 1, attempt: lease.attempt } } : {}),
+                },
+                check: () => {
+                  if (ending.has(ref) || ended(ref)) throw new SessionRefusal("ended-session", "the session ended");
+                },
+                borrowedSlot: borrowed,
+              },
+            );
+            if (sentOut.receipt.status === "handled" || sentOut.receipt.status === "delivered") {
+              ledger.recordSuccess({
+                op: lease.op,
+                attempt: lease.attempt,
+                session: ref,
+                milestone: "settled",
+                resultPayload: { status: "handled" },
+              });
+              await ledger.flushOutbox();
+            }
+          } catch (error) {
+            const normalizedFail = normalizeDispatchError(error, retryNow());
+            ledger.recordFailure({
+              op: lease.op,
+              attempt: lease.attempt,
+              failure: normalizedFail ?? { kind: "harness", delivery: effectPossibleAfter(error) ? "unknown" : "not-sent" },
+              delivery: normalizedFail?.delivery ?? (effectPossibleAfter(error) ? "unknown" : "not-sent"),
+              errorMessage: error instanceof Error ? error.message : String(error),
+            });
+          }
+          return;
+        }
+
+        // Prepared workflow runner operations (`session.operation.prepare`)!
+        const dispatchRes = ledger.beginDispatch(lease, {
+          checkAuthority: () => {
+            verifyRunAuthority(opRow, policy, caller);
+          },
+        });
+        if (dispatchRes.status !== "dispatched") return;
+        const milestone = (opRow.untilMilestone as "receipt" | "answer" | "settled" | "startResult" | null) ?? "settled";
+        const borrowed = admission.wrapLease(lease, undefined, true);
+        try {
+          if (opRow.action === sessionStart.name) {
+            const parsedInput = sessionStart.input.parse(payload);
+            const startOp = `${lease.op}-s${String(lease.attempt)}`;
+            const startDigest = createHash("sha256").update(stableJson(parsedInput)).digest("hex");
+            const out = await starting(parsedInput, bgCtx, startOp, startDigest, borrowed);
+            if (parsedInput.waitMs !== undefined && out.handle !== undefined) {
+              const waited = await waitForTurn({ ...out.handle, timeoutMs: parsedInput.waitMs }, bgCtx);
+              const finalOut = { ...out, result: waited };
+              ledger.recordSuccess({ op: lease.op, attempt: lease.attempt, session: out.ref as SessionRef, milestone, resultPayload: finalOut });
+            } else {
+              ledger.recordSuccess({ op: lease.op, attempt: lease.attempt, session: out.ref as SessionRef, milestone, resultPayload: out });
+            }
+          } else if (opRow.action === sessionResume.name) {
+            const parsedInput = sessionResume.input.parse(payload);
+            const { ref, id, control } = controlOf(parsedInput.session, "resume", caller);
+            const out = await withSessionLock(ref, () =>
+              attachLocked({
+                ref,
+                id,
+                control,
+                caller,
+                ctx: bgCtx,
+                ...(parsedInput.prompt === undefined ? {} : { prompt: parsedInput.prompt, rawPrompt: parsedInput.prompt }),
+                ...(parsedInput.effort === undefined ? {} : { effort: parsedInput.effort }),
+                ...(parsedInput.context === undefined ? {} : { context: parsedInput.context }),
+                ...(parsedInput.visible === undefined ? {} : { visible: parsedInput.visible }),
+                admitSlot: false,
+              }),
+            );
+            if (parsedInput.waitMs !== undefined && out.handle !== undefined) {
+              const waited = await waitForTurn({ ...out.handle, timeoutMs: parsedInput.waitMs }, bgCtx);
+              ledger.recordSuccess({ op: lease.op, attempt: lease.attempt, session: ref, milestone, resultPayload: { ...out, result: waited } });
+            } else {
+              ledger.recordSuccess({ op: lease.op, attempt: lease.attempt, session: ref, milestone, resultPayload: out });
+            }
+          } else if (opRow.action === sessionSend.name || opRow.action === sessionTurnSend.name) {
+            const parsedInput = sessionSend.input.parse(payload);
+            const out = await send(
+              { ...parsedInput, ...(opRow.action === sessionTurnSend.name ? { track: true } : {}) },
+              bgCtx,
+              {
+                track: {
+                  ...(parsedInput.schema === undefined ? {} : { schema: parsedInput.schema }),
+                  ...(parsedInput.effects?.[0] === undefined ? {} : { retry: parsedInput.effects[0] }),
+                },
+                check: () => {},
+                borrowedSlot: borrowed,
+              },
+            );
+            if (milestone === "settled" && out.handle !== undefined) {
+              const waited = await waitForTurn({ ...out.handle, timeoutMs: parsedInput.waitMs }, bgCtx);
+              const curOp = ledger.getOperation(lease.op);
+              if (curOp !== undefined && curOp.state === "running") {
+                ledger.recordSuccess({ op: lease.op, attempt: lease.attempt, session: out.handle.session as SessionRef, milestone, resultPayload: { ...out, result: waited } });
+              }
+            } else {
+              const sessionRefVal = (out.handle?.session ?? opRow.session) as SessionRef | undefined;
+              const curOp = ledger.getOperation(lease.op);
+              if (curOp !== undefined && (curOp.state === "running" || curOp.state === "dispatching")) {
+                ledger.recordSuccess({ op: lease.op, attempt: lease.attempt, ...(sessionRefVal === undefined ? {} : { session: sessionRefVal }), milestone, resultPayload: out });
               }
             }
-            // The harness cannot answer natively: register a turn-bound structured-answer slot,
-            // deliver the prompt directly through the session send pipeline, and resolve via `submit-answer`.
-            const value = await askNonNative(ctx, {
-              session: ref,
-              prompt: askPrompt,
-              schema,
-              jsonSchema: input.schema,
-              pending: pendingAsks,
-              deliver: async (message, attachments) =>
-                (await send({ session: ref, message, ...(attachments === undefined ? {} : { attachments }) }, ctx)).receipt,
-            });
-            return { value };
-          } finally {
-            releaseAsk();
+          } else if (opRow.action === sessionTurn.name || opRow.action === sessionAskAndWait.name) {
+            const parsedTurn =
+              opRow.action === sessionTurn.name
+                ? sessionTurn.input.parse(payload)
+                : (() => {
+                    const p = sessionAskAndWait.input.parse(payload);
+                    return {
+                      session: p.session,
+                      prompt: promptFrom(p.message),
+                      ...(p.attachments === undefined ? {} : { attachments: p.attachments }),
+                      ...(p.into === undefined ? {} : { into: p.into }),
+                      ...(p.schema === undefined ? {} : { schema: p.schema }),
+                      ...(p.operation === undefined ? {} : { operation: p.operation }),
+                      ...(p.effects === undefined ? {} : { effects: p.effects }),
+                      wait: true,
+                      timeoutMs: p.timeoutMs,
+                    };
+                  })();
+            const messageText = parsedTurn.prompt.sections.map((s) => s.text).join("\n");
+            const mergedAtt = mergeAttachments(parsedTurn.prompt.attachments, parsedTurn.attachments);
+            const sentOut = await send(
+              {
+                session: parsedTurn.session,
+                message: messageText,
+                ...(mergedAtt === undefined ? {} : { attachments: mergedAtt }),
+                ...(parsedTurn.into === undefined ? {} : { into: parsedTurn.into }),
+                ...(parsedTurn.schema === undefined ? {} : { schema: parsedTurn.schema }),
+                ...(parsedTurn.operation === undefined ? {} : { operation: parsedTurn.operation }),
+                ...(parsedTurn.effects === undefined ? {} : { effects: parsedTurn.effects }),
+                track: true,
+              },
+              bgCtx,
+              {
+                track: {
+                  ...(parsedTurn.schema === undefined ? {} : { schema: parsedTurn.schema }),
+                  ...(parsedTurn.effects?.[0] === undefined ? {} : { retry: parsedTurn.effects[0] }),
+                },
+                check: () => {},
+                borrowedSlot: borrowed,
+              },
+            );
+            const handle = sentOut.handle!;
+            if (parsedTurn.wait === false || milestone === "receipt") {
+              const curOp = ledger.getOperation(lease.op);
+              if (curOp !== undefined && (curOp.state === "running" || curOp.state === "dispatching")) {
+                ledger.recordSuccess({ op: lease.op, attempt: lease.attempt, session: handle.session as SessionRef, milestone, resultPayload: { receipt: sentOut.receipt, handle } });
+              }
+            } else {
+              const waited = await waitForTurn({ ...handle, timeoutMs: parsedTurn.timeoutMs }, bgCtx);
+              const curOp = ledger.getOperation(lease.op);
+              if (curOp !== undefined && curOp.state === "running") {
+                const resultPayload =
+                  opRow.action === sessionAskAndWait.name
+                    ? { handle, result: waited }
+                    : { receipt: sentOut.receipt, handle, result: waited };
+                ledger.recordSuccess({ op: lease.op, attempt: lease.attempt, session: handle.session as SessionRef, milestone, resultPayload });
+              }
+            }
+          } else if (opRow.action === sessionAsk.name) {
+            const parsedInput = sessionAsk.input.parse(payload);
+            const out = await runAskImpl(parsedInput, bgCtx, { op: lease.op, borrowedSlot: borrowed });
+            ledger.recordSuccess({ op: lease.op, attempt: lease.attempt, ...(opRow.session === null ? {} : { session: opRow.session as SessionRef }), milestone: "answer", resultPayload: out });
+          } else if (opRow.action === sessionCompact.name) {
+            const parsedInput = sessionCompact.input.parse(payload);
+            const out = await runCompactImpl(parsedInput, bgCtx, borrowed);
+            ledger.recordSuccess({ op: lease.op, attempt: lease.attempt, ...(opRow.session === null ? {} : { session: opRow.session as SessionRef }), milestone, resultPayload: out });
+          } else {
+            throw new CallError({ code: "INVALID", retryable: false, message: `unsupported prepared session action "${opRow.action}"` });
           }
+        } catch (error) {
+          const normalizedFail = normalizeDispatchError(error, retryNow());
+          ledger.recordFailure({
+            op: lease.op,
+            attempt: lease.attempt,
+            failure: normalizedFail ?? { kind: "harness", delivery: effectPossibleAfter(error) ? "unknown" : "not-sent" },
+            delivery: normalizedFail?.delivery ?? (effectPossibleAfter(error) ? "unknown" : "not-sent"),
+            errorMessage: error instanceof Error ? error.message : String(error),
+          });
+        }
+      } finally {
+        drivingOps.delete(driveKey);
+      }
+    };
+    driveBackgroundOperationImpl = driveBackgroundOperation;
+
+    // -----------------------------------------------------------------------
+    // New Host Pool, Operation, Turn-Submit & Internal Runner Actions
+    // -----------------------------------------------------------------------
+
+    const requirePoolViewer = (caller: Caller, actionNameStr: string): void => {
+      if (isOwnerCaller(caller) || caller.kind === "handler") return;
+      const rights = api.rights(caller);
+      if (rights === "unlimited") return;
+      const ok = rights.rules.some(
+        (r) => r.verb === "call" && (String(r.name) === "*" || String(r.name) === actionNameStr || String(r.name) === "session.pool.*"),
+      );
+      if (!ok) {
+        throw new CallError({ code: "FORBIDDEN", retryable: false, message: `caller lacks grant for ${actionNameStr}` });
+      }
+    };
+
+    const requireOwnerControl = (caller: Caller, actionNameStr: string): void => {
+      if (isOwnerCaller(caller) || caller.kind === "handler") return;
+      throw new CallError({ code: "FORBIDDEN", retryable: false, message: `only the host owner may invoke ${actionNameStr}` });
+    };
+
+    const requireInternalRunner = (caller: Caller, actionNameStr: string): void => {
+      if (caller.kind === "host" || caller.kind === "handler") return;
+      throw new CallError({ code: "FORBIDDEN", retryable: false, message: `${actionNameStr} is restricted to the internal host runner` });
+    };
+
+    api.action(
+      action(sessionTurnSubmit, {
+        recovery: "repeat-with-key",
+        effect: "write",
+        world: "local",
+        run: async (input, ctx) => {
+          const { ref, id } = controlOf(input.session, "send", ctx.caller);
+          checkActiveControl(ref, ctx.caller);
+          if (ended(ref)) {
+            throw new SessionRefusal("ended-session", "the session has ended");
+          }
+          requireAttachments(id.harness, "send", instanceOf(bindings, id.harness).sides.control?.attachments, input.attachments);
+          resolveAttachments(input.attachments, ctx.caller);
+          if (input.schema !== undefined) z.fromJSONSchema(input.schema);
+          if (input.operation.startsWith("session-retry:")) {
+            throw new SessionRefusal("operation-conflict", "this operation prefix is reserved for sessions");
+          }
+          const bindingDefault = bindings.find((b) => b.instance.id === id.harness)?.instance.model;
+          const route = quotaPolicy.resolve(id.harness, routeModelOf(ref), bindingDefault);
+          const actor = actorKeyOf(ctx.caller);
+          const digest = createHash("sha256")
+            .update(stableJson([ref, input.operation, input.message, input.attachments ?? null, input.schema ?? null, input.effects ?? null]))
+            .digest("hex");
+          const effect = input.effects?.[0];
+          const runId = callerRunOf(ctx.caller);
+          const opId = `tsub:${createHash("sha256").update(stableJson([ref, input.operation])).digest("hex").slice(0, 24)}`;
+
+          ledger.enqueue({
+            op: opId,
+            actor,
+            clientKey: `${ref}\0${input.operation}`,
+            digest,
+            action: sessionTurnSubmit.name,
+            inputPayload: {
+              session: ref,
+              operation: input.operation,
+              message: input.message,
+              ...(input.attachments === undefined ? {} : { attachments: input.attachments }),
+              ...(input.schema === undefined ? {} : { schema: input.schema }),
+              ...(input.effects === undefined ? {} : { effects: input.effects }),
+            },
+            grantRef: actor,
+            originKind: originKindOf(ctx.caller),
+            untilMilestone: "settled",
+            ...(runId === undefined ? {} : { run: runId }),
+            session: ref,
+            route,
+            policy: {
+              driverMode: "background",
+              ...(effect === undefined ? {} : { effect }),
+              autoRetry: true,
+            },
+          });
+          const trackedSet = openTracked.get(ref) ?? new Set<string>();
+          trackedSet.add(input.operation);
+          openTracked.set(ref, trackedSet);
+          await ledger.flushOutbox();
+          // Return durable `{ handle }` immediately BEFORE a turn number exists (never fabricate a receipt).
+          return { handle: { session: ref, operation: input.operation } };
+        },
+      }),
+    );
+
+    api.action(
+      action(sessionPoolSummary, {
+        recovery: "repeat",
+        effect: "read",
+        world: "niwa",
+        run: async (_input, ctx) => {
+          requirePoolViewer(ctx.caller, sessionPoolSummary.name);
+          return poolViews.summary();
+        },
+      }),
+    );
+
+    api.action(
+      action(sessionPoolList, {
+        recovery: "repeat",
+        effect: "read",
+        world: "niwa",
+        run: async (input, ctx) => {
+          requirePoolViewer(ctx.caller, sessionPoolList.name);
+          return poolViews.listPools(input);
+        },
+      }),
+    );
+
+    api.action(
+      action(sessionPoolResolve, {
+        recovery: "repeat",
+        effect: "read",
+        world: "niwa",
+        run: async (input, ctx) => {
+          requirePoolViewer(ctx.caller, sessionPoolResolve.name);
+          const binding = bindings.find((b) => b.instance.id === input.harness);
+          return poolViews.resolvePool(input.harness, input.model, binding?.instance.model);
+        },
+      }),
+    );
+
+    api.action(
+      action(sessionPoolOperations, {
+        recovery: "repeat",
+        effect: "read",
+        world: "niwa",
+        run: async (input, ctx) => {
+          requirePoolViewer(ctx.caller, sessionPoolOperations.name);
+          return poolViews.listOperations(input, ctx.caller);
+        },
+      }),
+    );
+
+    api.action(
+      action(sessionPoolProbe, {
+        recovery: "repeat-with-key",
+        effect: "write",
+        world: "niwa",
+        run: async (input, ctx) => {
+          requireOwnerControl(ctx.caller, sessionPoolProbe.name);
+          const res = ledger.probeScope({
+            actor: actorKeyOf(ctx.caller),
+            scope: input.scope,
+            expectedGeneration: input.expectedGeneration,
+            key: input.key,
+            reason: input.reason,
+          });
+          await ledger.flushOutbox();
+          return res;
+        },
+      }),
+    );
+
+    api.action(
+      action(sessionPoolRelease, {
+        recovery: "repeat-with-key",
+        effect: "write",
+        world: "niwa",
+        run: async (input, ctx) => {
+          requireOwnerControl(ctx.caller, sessionPoolRelease.name);
+          const res = ledger.releaseScopeHold({
+            actor: actorKeyOf(ctx.caller),
+            scope: input.scope,
+            expectedGeneration: input.expectedGeneration,
+            key: input.key,
+            reason: input.reason,
+            evidenceRef: input.evidenceRef,
+          });
+          await ledger.flushOutbox();
+          return res;
+        },
+      }),
+    );
+
+    const resolveOpForCaller = (
+      input: { readonly session?: z.output<typeof SessionRefInput>; readonly operation: string },
+      caller: Caller,
+    ) => {
+      const ref = input.session === undefined ? undefined : refOf(input.session);
+      const row =
+        ref !== undefined
+          ? ledger.findOperationForHandle(ref, input.operation)
+          : ledger.getOperation(input.operation);
+      if (row === undefined) {
+        throw new CallError({ code: "NOT_FOUND", retryable: false, message: `operation "${input.operation}" not found` });
+      }
+      if (!isOwnerCaller(caller) && caller.kind !== "handler") {
+        const actor = actorKeyOf(caller);
+        const run = callerRunOf(caller);
+        const ownsOp = row.actor === actor || (run !== undefined && row.run === run);
+        const controls = row.session !== null && canControlSession(row.session as SessionRef, caller);
+        if (!ownsOp && !controls) {
+          throw new CallError({ code: "FORBIDDEN", retryable: false, message: `caller cannot access operation "${input.operation}"` });
+        }
+      }
+      return row;
+    };
+
+    api.action(
+      action(sessionOperationGet, {
+        recovery: "repeat",
+        effect: "read",
+        world: "niwa",
+        run: async (input, ctx) => {
+          const row = resolveOpForCaller(input, ctx.caller);
+          const handle =
+            row.session === null
+              ? undefined
+              : { session: row.session, operation: row.clientKey.includes("\0") ? row.clientKey.split("\0")[1]! : row.op };
+          return {
+            operation: row.op,
+            revision: row.rev,
+            state: row.state as z.output<typeof OperationStateSchema>,
+            attempt: row.attempt,
+            ...(row.due === null ? {} : { due: row.due }),
+            ...(row.reason === null ? {} : { reason: row.reason }),
+            ...(handle === undefined ? {} : { handle }),
+          };
+        },
+      }),
+    );
+
+    api.action(
+      action(sessionOperationCancel, {
+        recovery: "repeat",
+        effect: "write",
+        world: "local",
+        run: async (input, ctx) => {
+          const row = resolveOpForCaller(input, ctx.caller);
+          const res = ledger.cancel(row.op, actorKeyOf(ctx.caller), input.reason);
+          if (res.state === "cancelling" && row.session !== null) {
+            const ref = row.session as SessionRef;
+            const id = sessionOf(ref);
+            const control = bindings.find((b) => b.instance.id === id.harness)?.control;
+            if (control !== undefined && instanceOf(bindings, id.harness).sides.control?.interrupt === true) {
+              await control.interrupt(id).catch(() => undefined);
+            }
+            ledger.confirmCancelled(row.op, input.reason);
+            await ledger.flushOutbox();
+            return { state: "cancelled" as const };
+          }
+          await ledger.flushOutbox();
+          return { state: res.state };
+        },
+      }),
+    );
+
+    api.action(
+      action(sessionOperationResolve, {
+        recovery: "repeat-with-key",
+        effect: "write",
+        world: "niwa",
+        run: async (input, ctx) => {
+          requireOwnerControl(ctx.caller, sessionOperationResolve.name);
+          const res = ledger.resolveUncertain({
+            actor: actorKeyOf(ctx.caller),
+            operation: input.operation,
+            key: input.key,
+            reason: input.reason,
+            expectedRev: input.expectedRev,
+            evidenceRef: input.evidenceRef,
+            decision: input.decision,
+          });
+          await ledger.flushOutbox();
+          return res;
+        },
+      }),
+    );
+
+    // Internal workflow runner port (`session.operation.{prepare,inspect,stop}` — never MCP-visible).
+    const resolvePreparedRoute = (actionNameStr: string, rawInput: unknown): { route: RouteSnapshot; session?: SessionRef } => {
+      const obj = (typeof rawInput === "object" && rawInput !== null ? rawInput : {}) as Record<string, unknown>;
+      if (actionNameStr === sessionStart.name) {
+        const harness = typeof obj.harness === "string" ? obj.harness : "";
+        const model = typeof obj.model === "string" ? obj.model : undefined;
+        const binding = bindings.find((b) => b.instance.id === harness);
+        return { route: quotaPolicy.resolve(harness, model, binding?.instance.model) };
+      }
+      const ref = refOf(obj.session as z.output<typeof SessionRefInput>);
+      const id = sessionOf(ref);
+      const binding = bindings.find((b) => b.instance.id === id.harness);
+      return {
+        session: ref,
+        route: quotaPolicy.resolve(id.harness, routeModelOf(ref), binding?.instance.model),
+      };
+    };
+
+    api.action(
+      action(sessionOperationPrepare, {
+        recovery: "repeat",
+        effect: "write",
+        world: "niwa",
+        run: async (input, ctx) => {
+          requireInternalRunner(ctx.caller, sessionOperationPrepare.name);
+          const { route, session } = resolvePreparedRoute(input.action, input.input);
+          const actor = input.run !== undefined ? `run:${input.run}` : actorKeyOf(ctx.caller);
+          const enqueued = ledger.enqueue({
+            op: input.op,
+            actor,
+            clientKey: input.op,
+            digest: input.digest,
+            action: input.action,
+            inputPayload: input.input,
+            grantRef: actor,
+            originKind: input.originKind ?? (input.run !== undefined ? "workflow" : "host"),
+            ...(input.originLabel === undefined ? {} : { originLabel: input.originLabel }),
+            untilMilestone: input.until,
+            ...(input.run === undefined ? {} : { run: input.run }),
+            ...(input.step === undefined ? {} : { step: input.step }),
+            ...(session === undefined ? {} : { session }),
+            route,
+            ...(input.deadline === undefined ? {} : { deadline: input.deadline }),
+            policy: {
+              driverMode: "background",
+              autoRetry: true,
+              ...(input.grantAction === undefined ? {} : { grantAction: input.grantAction }),
+              ...(input.grantTarget === undefined ? {} : { grantTarget: input.grantTarget }),
+            },
+          });
+          await ledger.flushOutbox();
+          return {
+            op: enqueued.op,
+            state: enqueued.state,
+            ready: enqueued.readyMilestone !== undefined,
+            ...(enqueued.readyMilestone === undefined
+              ? {}
+              : {
+                  milestone: enqueued.readyMilestone.milestone,
+                  resultRef: enqueued.readyMilestone.resultRef,
+                }),
+            digest: enqueued.readyMilestone?.digest ?? input.digest,
+          };
+        },
+      }),
+    );
+
+    api.action(
+      action(sessionOperationInspect, {
+        recovery: "repeat",
+        effect: "read",
+        world: "niwa",
+        run: async (input, ctx) => {
+          requireInternalRunner(ctx.caller, sessionOperationInspect.name);
+          return ledger.inspect(input.op, input.until, input.ack === true);
+        },
+      }),
+    );
+
+    api.action(
+      action(sessionOperationStop, {
+        recovery: "repeat",
+        effect: "write",
+        world: "local",
+        run: async (input, ctx) => {
+          requireInternalRunner(ctx.caller, sessionOperationStop.name);
+          const row = ledger.getOperation(input.op);
+          if (row !== undefined && input.run !== undefined && row.run !== null && row.run !== input.run) {
+            throw new CallError({ code: "FORBIDDEN", retryable: false, message: `operation "${input.op}" does not belong to run "${input.run}"` });
+          }
+          const actor = input.run !== undefined ? `run:${input.run}` : actorKeyOf(ctx.caller);
+          const res = ledger.cancel(input.op, actor, input.reason);
+          if (res.state === "cancelling" && row?.session != null) {
+            const ref = row.session as SessionRef;
+            const id = sessionOf(ref);
+            const control = bindings.find((b) => b.instance.id === id.harness)?.control;
+            if (control !== undefined && instanceOf(bindings, id.harness).sides.control?.interrupt === true) {
+              await control.interrupt(id).catch(() => undefined);
+            }
+            ledger.confirmCancelled(input.op, input.reason);
+            await ledger.flushOutbox();
+            return { op: input.op, state: "cancelled" as const, stopped: true };
+          }
+          await ledger.flushOutbox();
+          return { op: input.op, state: res.state, stopped: res.stopped };
+        },
+      }),
+    );
+
+    // Internal migration port for `@niwa-labs/retry` v1 `retry_pending` adoption (Section 7.2).
+    api.action(
+      action(sessionRetryAdopt, {
+        recovery: "repeat",
+        effect: "write",
+        world: "niwa",
+        run: async (input, ctx) => {
+          requireInternalRunner(ctx.caller, sessionRetryAdopt.name);
+          const adopted: string[] = [];
+          const skipped: Array<{
+            key: string;
+            reason: "already-accepted" | "superseded" | "cancelled" | "stopped" | "ambiguous" | "not-found";
+          }> = [];
+          for (const entry of input.entries) {
+            const ref = entry.session;
+            const scheduled = retryRows(ref).find((r) => r.operation === entry.operation);
+            if (scheduled === undefined) {
+              skipped.push({ key: entry.key, reason: "not-found" });
+              continue;
+            }
+            if (retryCancelled(ref, scheduled.logicalTurn) || ended(ref)) {
+              skipped.push({ key: entry.key, reason: "cancelled" });
+              continue;
+            }
+            if (retryStopped(scheduled) !== undefined) {
+              skipped.push({ key: entry.key, reason: "stopped" });
+              continue;
+            }
+            const priorSend = inputOf(ref, entry.operation);
+            if (priorSend?.outcome?.status === "accepted") {
+              skipped.push({ key: entry.key, reason: "already-accepted" });
+              continue;
+            }
+            if (priorSend !== undefined) {
+              skipped.push({ key: entry.key, reason: "ambiguous" });
+              continue;
+            }
+            const newer =
+              (api.journal?.()?.find({ type: SessionTurnStarted.name, field: "session", equals: ref }) ?? []).some(
+                (row) => SessionTurnStarted.schema.parse(row.data).turn > scheduled.previousTurn,
+              ) || acceptedTurns(ref).some(({ turn }) => turn > scheduled.previousTurn);
+            if (newer) {
+              skipped.push({ key: entry.key, reason: "superseded" });
+              continue;
+            }
+            const id = sessionOf(ref);
+            const binding = bindings.find((b) => b.instance.id === id.harness);
+            const route = quotaPolicy.resolve(id.harness, routeModelOf(ref), binding?.instance.model);
+            const track = trackedTurn(ref, scheduled.previousTurn);
+            const dueAt = entry.dueAt ?? scheduled.dueAt;
+            const opId = `adopt:${createHash("sha256").update(stableJson([ref, entry.operation])).digest("hex").slice(0, 24)}`;
+            const digest = createHash("sha256").update(stableJson([ref, entry.operation, scheduled.logicalTurn, scheduled.attempt])).digest("hex");
+            const enqueued = ledger.enqueue({
+              op: opId,
+              actor: "host",
+              clientKey: `adopt:${ref}:${entry.operation}`,
+              digest,
+              action: sessionSend.name,
+              inputPayload: {
+                kind: "send-retry",
+                session: ref,
+                message: "Continue from previous interrupted attempt",
+                ...(track?.schema === undefined ? {} : { schema: track.schema }),
+                ...(track?.retry === undefined ? {} : { effects: [track.retry] }),
+              },
+              grantRef: "host",
+              originKind: "host",
+              session: ref,
+              route,
+              policy: {
+                driverMode: "background",
+                ...(track?.retry === undefined ? {} : { effect: track.retry }),
+                autoRetry: true,
+              },
+            });
+            // If dueAt is in the future, move the newly adopted op into `retry_due` preserving exact dueAt!
+            if (dueAt > retryNow() && api.db.open && !enqueued.existing) {
+              api.db.transaction((tx) => {
+                tx.client
+                  .update(sessionOperationTable)
+                  .set({ state: "retry_due", phase: "waiting-retry", due: dueAt, attempt: scheduled.attempt - 1 })
+                  .where(eq(sessionOperationTable.op, opId))
+                  .run();
+                tx.sqlite.query("DELETE FROM session_queue WHERE op = ?").run(opId);
+                tx.client
+                  .insert(sessionRetryPlanTable)
+                  .values({
+                    op: opId,
+                    failedAttempt: Math.max(1, scheduled.attempt - 1),
+                    class: "rate-limit",
+                    ordinal: scheduled.attempt - 1,
+                    disposition: "retry_resend",
+                    evidenceRef: `adopt:${entry.key}`,
+                    resumeRef: null,
+                    observedAt: retryNow(),
+                    jitterMs: 0,
+                    floorMs: dueAt,
+                    localDue: dueAt,
+                    scopeGenerations: "{}",
+                    state: "scheduled",
+                    nextAttempt: null,
+                  })
+                  .onConflictDoNothing()
+                  .run();
+              });
+              ledger.drain();
+            }
+            adopted.push(entry.key);
+          }
+          await ledger.flushOutbox();
+          return { adopted, skipped };
         },
       }),
     );
@@ -6098,20 +7895,31 @@ export {
   BelongingSource,
   SessionCompacted,
   SessionActivity,
+  SessionAdmissionChanged,
   SessionAdvisor,
   SessionAskStarted,
   SessionBelongs,
   SessionBoxManifest,
   SessionDetached,
+  SessionDispatchDue,
   SessionEnded,
   SessionMarked,
   SessionMcpStatus,
   SessionMessageChanged,
   SessionModel,
+  SessionOperationCancelled,
+  SessionOperationQueued,
+  SessionOperationReady,
+  SessionOperationUncertain,
+  SessionPoolChanged,
+  SessionPoolControlled,
+  SessionProviderObserved,
+  SessionRetryChanged,
   SessionStartFailed,
   SessionStartUnsent,
   SessionStarted,
   SessionSubagent,
+  SessionToolDelta,
   SessionTransferred,
   SessionTurnEnded,
   SessionTurnResult,
@@ -6123,6 +7931,44 @@ export {
   DeliveryReceiptSchema,
 } from "./records.ts";
 export type { DeliveryReceipt, SessionSendInput, SessionSendOutput } from "./records.ts";
+export {
+  DEFAULT_BURST_BASE_MS,
+  DEFAULT_BURST_MAX_MS,
+  QuotaConfigError,
+  QuotaPolicy,
+  QuotaRouteError,
+  capScopeId,
+  harnessScopeId,
+  laneScopeId,
+  modelFamilyOf,
+  poolScopeId,
+  smoothingScopeId,
+} from "./quota.ts";
+export type {
+  BindingRoute,
+  Limit,
+  PoolConfig,
+  PoolResilienceConfig,
+  PoolRoute,
+  QuotaDiagnostic,
+  QuotaScopeKind,
+  QuotaScopeSpec,
+  Quotas,
+  Route,
+  RouteSnapshot,
+  SessionLimits,
+} from "./quota.ts";
+export {
+  RetryEffectSchema,
+  SESSION_RETRY,
+  SessionRetryCancelled,
+  SessionRetryScheduled,
+  SessionRetryStopped,
+  TurnEffectsSchema,
+  sessionRetryAdopt,
+  sessionRetryContinue,
+} from "./retry.ts";
+export type { SessionRetryContext, SessionRetryDecision, SessionRetryProvider } from "./retry.ts";
 export {
   PendingTurnAsks,
   SUBMIT_ANSWER_ACTION,
@@ -6146,8 +7992,45 @@ export {
   sessionDelegationTranscript,
   sessionTurn,
   sessionTurnSend,
+  sessionTurnSubmit,
   sessionTurnWait,
   sessionTurnWaitMany,
+  sessionPoolList,
+  sessionPoolResolve,
+  sessionPoolSummary,
+  sessionPoolOperations,
+  sessionPoolProbe,
+  sessionPoolRelease,
+  sessionOperationGet,
+  sessionOperationCancel,
+  sessionOperationResolve,
+  sessionOperationPrepare,
+  sessionOperationInspect,
+  sessionOperationStop,
+  POOL_LIST_DEFAULT,
+  POOL_LIST_MAX,
+  POOL_OPERATIONS_DEFAULT,
+  POOL_OPERATIONS_MAX,
+  POOL_REFRESH_RECORD_TYPES,
+  OperationInspectResultSchema,
+  OperationMilestoneSchema,
+  OperationResolveDecisionSchema,
+  OperationRowSchema,
+  OperationStateSchema,
+  OriginKindSchema,
+  PoolGateSchema,
+  PoolLaneItemSchema,
+  PoolListItemSchema,
+  PoolObservationSchema,
+  PoolOperationsTabSchema,
+  PoolProbeOutcomeSchema,
+  PoolProtectionItemSchema,
+  PoolSummarySchema,
+  RetryClassSchema,
+  RetryStateSchema,
+  ToolDeltaCoverageSchema,
+  ToolDeltaEntrySchema,
+  ToolDeltaRoundSchema,
   SessionTurnHandle,
   TurnSettledResult,
   sessionBelong,

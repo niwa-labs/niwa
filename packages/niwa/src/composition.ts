@@ -22,7 +22,7 @@ import type { BoxAccess, BoxProfile, SandboxHost, SessionBoxDefault } from "@niw
 import { boxRules, proc } from "@niwa-labs/proc";
 import { requests } from "@niwa-labs/requests";
 import { insertPlugin, sessions } from "@niwa-labs/sessions";
-import type { EnvironmentContextOptions } from "@niwa-labs/sessions";
+import type { EnvironmentContextOptions, Quotas, SessionsOptions } from "@niwa-labs/sessions";
 import { tasks } from "@niwa-labs/tasks";
 import { timers } from "@niwa-labs/timer";
 import { workflow } from "@niwa-labs/workflow";
@@ -59,6 +59,12 @@ export interface DefaultCompositionOptions {
   readonly agents?: AgentOptions;
   /** Enable the sessions launch environment context for this host. */
   readonly environmentContext?: EnvironmentContextOptions;
+  /** Host-wide subscription pools, nested lanes, and `(harness, model?)` routing rules forwarded to `sessions()`. */
+  readonly quotas?: Quotas;
+  /** Per-harness concurrency ceilings forwarded unchanged to `sessions()`. */
+  readonly caps?: SessionsOptions["caps"];
+  /** Warm process pool settings (`maxWarm`, idle eviction timeout, clock) forwarded unchanged to `sessions()`. */
+  readonly pool?: SessionsOptions["pool"];
   /** Options for `@niwa-labs/git` (worktree cleanup schedule and declarative `roots` checkout registry). */
   readonly git?: GitOptions;
   readonly workflow?: WorkflowOptions;
@@ -83,6 +89,9 @@ export function defaultComposition(options: DefaultCompositionOptions): Plugin[]
     environmentContext: options.environmentContext,
     sandbox: boxes,
     grantsFor: worktreeGrantsFor,
+    ...(options.quotas === undefined ? {} : { quotas: options.quotas }),
+    ...(options.caps === undefined ? {} : { caps: options.caps }),
+    ...(options.pool === undefined ? {} : { pool: options.pool }),
     ...(options.box?.sessions === undefined ? {} : { box: options.box.sessions }),
     ...(options.box?.sessionsByHarness === undefined ? {} : { boxByHarness: options.box.sessionsByHarness }),
     // The server declares what it reads in a box itself: a host needs no `niwa-mcp` profile for it.

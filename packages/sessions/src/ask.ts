@@ -19,10 +19,25 @@ import { z } from "zod";
 import { JsonSchemaValue, ValidationError, action, toJsonSchema } from "@niwa-labs/core";
 import type { Action, ActionContext, Caller } from "@niwa-labs/core";
 import { PromptSchema } from "@niwa-labs/harness";
-import type { DeliveryReceipt, PromptAttachment } from "@niwa-labs/harness";
+import type { DeliveryReceipt, PromptAttachment, TurnFailure } from "@niwa-labs/harness";
 
 import type { SessionRef } from "./identity.ts";
 import { SessionRefusal } from "./refusal.ts";
+
+/** Error raised when a non-native `session.ask` turn ends before submitting a valid answer. */
+export class AskTurnEndedError extends Error {
+  override name = "AskTurnEndedError";
+  readonly how: string;
+  readonly turn: number;
+  readonly failure?: TurnFailure;
+
+  constructor(session: SessionRef, turn: number, how: string, failure?: TurnFailure) {
+    super(`turn ${turn} of session "${session}" ended (${how}) without submitting a valid answer`);
+    this.how = how;
+    this.turn = turn;
+    this.failure = failure;
+  }
+}
 
 /** The name of the action a session calls when the harness cannot answer natively. */
 export const SUBMIT_ANSWER_ACTION = "submit-answer";
@@ -84,6 +99,7 @@ interface PendingSlot {
   readonly deliveryDone: PromiseWithResolvers<void>;
   readonly resolve: (value: unknown) => void;
   readonly reject: (error: Error) => void;
+  readonly onAnswered?: (value: unknown) => void;
   readonly cleanup: () => void;
 }
 
@@ -160,6 +176,7 @@ export class PendingTurnAsks {
     readonly schema: z.ZodType<unknown>;
     readonly jsonSchema: JsonSchemaValue;
     readonly signal?: AbortSignal;
+    readonly onAnswered?: (value: unknown) => void;
   }): PendingAskHandle {
     const id = args.id ?? `ask-${randomUUID()}`;
     if (args.signal?.aborted) {
@@ -192,6 +209,7 @@ export class PendingTurnAsks {
       deliveryDone,
       resolve: deferred.resolve,
       reject: deferred.reject,
+      ...(args.onAnswered === undefined ? {} : { onAnswered: args.onAnswered }),
       cleanup: () => {
         args.signal?.removeEventListener("abort", onAbort);
         this.active.delete(id);
@@ -250,12 +268,13 @@ export class PendingTurnAsks {
     };
   }
 
-  /** Validate caller identity and payload, resolving the active slot once valid. */
+  /** Validate caller identity and payload, persisting durably before resolving the active slot once valid. */
   submit(args: {
     readonly question: string;
     readonly value: unknown;
     readonly caller: Caller;
     readonly sessionOfMark: (mark: string) => SessionRef | undefined;
+    readonly lookupDurableQuestion?: (question: string) => { readonly answered: boolean; readonly session?: SessionRef } | undefined;
   }): { accepted: true } {
     const slot = this.active.get(args.question);
     if (slot === undefined) {
@@ -265,6 +284,16 @@ export class PendingTurnAsks {
         throw new SessionRefusal(
           "stale-question",
           `question "${args.question}" is already ${prev.status} and no longer accepts answers`,
+        );
+      }
+      const durable = args.lookupDurableQuestion?.(args.question);
+      if (durable !== undefined) {
+        if (durable.session !== undefined) {
+          authorizeAnswerer(args.caller, durable.session, args.question, args.sessionOfMark);
+        }
+        throw new SessionRefusal(
+          "stale-question",
+          `question "${args.question}" is already ${durable.answered ? "answered" : "closed"} and no longer accepts answers`,
         );
       }
       throw new SessionRefusal(
@@ -280,6 +309,9 @@ export class PendingTurnAsks {
     if (!parsed.ok) {
       throw new ValidationError(parsed.message, parsed.issues);
     }
+
+    // Persist validated answer durably BEFORE acknowledging `submit-answer` or resolving the waiter.
+    slot.onAnswered?.(parsed.value);
 
     slot.settled = true;
     slot.cleanup();
@@ -328,14 +360,11 @@ export class PendingTurnAsks {
   }
 
   /** Clean up and reject any pending slot bound to `turn` of `session` when that turn ends unanswered. */
-  failTurn(session: SessionRef, turn: number, how: string): void {
+  failTurn(session: SessionRef, turn: number, how: string, failure?: TurnFailure): void {
     for (const slot of [...this.active.values()]) {
       if (slot.session !== session || !slot.delivered) continue;
       if (slot.turn === turn || (slot.turn === undefined && slot.steeredIntoRunningTurn)) {
-        this.closeSlot(
-          slot,
-          new Error(`turn ${turn} of session "${session}" ended (${how}) without submitting a valid answer`),
-        );
+        this.closeSlot(slot, new AskTurnEndedError(session, turn, how, failure));
       }
     }
   }
@@ -432,6 +461,8 @@ function parseAnswerValue(
 export async function askNonNative(
   ctx: ActionContext,
   args: {
+    /** Optional deterministic question id / nonce for durable persistence. */
+    readonly id?: string;
     /** The session that may answer. */
     readonly session: SessionRef;
     /** What is asked: the prompt of the session. */
@@ -442,6 +473,8 @@ export async function askNonNative(
     readonly jsonSchema?: JsonSchemaValue;
     /** In-memory pending structured-answer registry. */
     readonly pending: PendingTurnAsks;
+    /** Optional hook invoked synchronously to durably persist a valid answer before acknowledging `submit-answer`. */
+    readonly onAnswered?: (questionId: string, value: unknown) => void;
     /** Deliver the formatted prompt directly into the session's turn/send pipeline. */
     readonly deliver: (message: string, attachments?: readonly PromptAttachment[]) => Promise<DeliveryReceipt>;
   },
@@ -454,10 +487,12 @@ export async function askNonNative(
   ctx.signal?.throwIfAborted();
   const jsonSchema = args.jsonSchema ?? JsonSchemaValue.parse(toJsonSchema(args.schema, "input"));
   const slot = args.pending.register({
+    ...(args.id === undefined ? {} : { id: args.id }),
     session: args.session,
     schema: args.schema,
     jsonSchema,
     signal: ctx.signal,
+    ...(args.onAnswered === undefined ? {} : { onAnswered: (value) => args.onAnswered!(slot.id, value) }),
   });
   // Avoid unhandled rejections if abort or delivery failure rejects before we await `slot.promise`.
   void slot.promise.catch(() => {});
@@ -482,6 +517,7 @@ export async function askNonNative(
 export function submitAnswerAction(
   pending: PendingTurnAsks,
   sessionOfMark: (mark: string) => SessionRef | undefined,
+  lookupDurableQuestion?: (question: string) => { readonly answered: boolean; readonly session?: SessionRef } | undefined,
 ): Action<{ question: string; value: unknown }, { accepted: boolean }> {
   return action(SUBMIT_ANSWER_ACTION, {
     description: "Submit the structured JSON answer matching an active question id prompted in this session.",
@@ -499,6 +535,7 @@ export function submitAnswerAction(
         value: input.value,
         caller: ctx.caller,
         sessionOfMark,
+        lookupDurableQuestion,
       });
     },
   });

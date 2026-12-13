@@ -162,6 +162,287 @@ export const sessionMessagesTable = sqliteTable(
   ],
 );
 
+// ---------------------------------------------------------------------------
+// Host subscription pools, durable operations, resilience & telemetry tables
+// ---------------------------------------------------------------------------
+
+/** Durable state of one subscription pool, lane, cap, or sibling smoothing scope. */
+export const sessionQuotaScopeTable = sqliteTable(
+  "session_quota_scope",
+  {
+    scope: text("scope").primaryKey(),
+    pool: text("pool").notNull(),
+    epoch: integer("epoch").notNull(),
+    kind: text("kind").notNull(),
+    gate: text("gate").notNull(),
+    untilMs: integer("until_ms"),
+    generation: integer("generation").notNull().default(0),
+    probeOp: text("probe_op"),
+    streak: integer("streak").notNull().default(0),
+    source: text("source"),
+    observedAt: integer("observed_at"),
+    observation: text("observation"),
+    rev: integer("rev").notNull().default(1),
+  },
+  (table) => [index("idx_session_quota_scope_until").on(table.untilMs)],
+);
+
+/** Protected content-addressed payload refs for operation inputs, results, schemas, prompts, resume tokens, and evidence. */
+export const sessionPayloadRefTable = sqliteTable("session_payload_ref", {
+  ref: text("ref").primaryKey(),
+  kind: text("kind").notNull(),
+  digest: text("digest").notNull(),
+  bodyJson: text("body_json").notNull(),
+  created: integer("created").notNull(),
+  pinned: integer("pinned").notNull().default(1),
+});
+
+/** Durable logical operation ledger surviving attempts, cooldowns, retries, and host restarts. */
+export const sessionOperationTable = sqliteTable(
+  "session_operation",
+  {
+    op: text("op").primaryKey(),
+    actor: text("actor").notNull(),
+    clientKey: text("client_key").notNull(),
+    digest: text("digest").notNull(),
+    action: text("action").notNull(),
+    inputRef: text("input_ref").notNull(),
+    grantRef: text("grant_ref").notNull(),
+    originKind: text("origin_kind").notNull().default("host"),
+    originLabel: text("origin_label"),
+    untilMilestone: text("until_milestone"),
+    run: text("run"),
+    step: text("step"),
+    session: text("session"),
+    route: text("route").notNull(),
+    state: text("state").notNull(),
+    phase: text("phase").notNull(),
+    created: integer("created").notNull(),
+    deadline: integer("deadline"),
+    due: integer("due"),
+    attempt: integer("attempt").notNull().default(0),
+    validation: integer("validation").notNull().default(0),
+    policy: text("policy").notNull(),
+    sessionOrder: integer("session_order").notNull().default(0),
+    cancelAt: integer("cancel_at"),
+    reason: text("reason"),
+    rev: integer("rev").notNull().default(1),
+  },
+  (table) => [
+    uniqueIndex("idx_session_operation_actor_key").on(table.actor, table.clientKey),
+    index("idx_session_operation_state_due").on(table.state, table.due),
+    index("idx_session_operation_session").on(table.session, table.created, table.op),
+    index("idx_session_operation_run_step").on(table.run, table.step),
+  ],
+);
+
+/** Host-wide FIFO admission queue tickets. */
+export const sessionQueueTable = sqliteTable(
+  "session_queue",
+  {
+    ticket: integer("ticket").primaryKey({ autoIncrement: true }),
+    op: text("op").notNull(),
+    sessionOrder: integer("session_order").notNull(),
+    eligibleAt: integer("eligible_at").notNull(),
+    routeHash: text("route_hash").notNull(),
+  },
+  (table) => [
+    uniqueIndex("idx_session_queue_op").on(table.op),
+    index("idx_session_queue_eligible").on(table.eligibleAt, table.ticket),
+  ],
+);
+
+/** Per-attempt execution ledger for one logical operation. */
+export const sessionAttemptTable = sqliteTable(
+  "session_attempt",
+  {
+    op: text("op").notNull(),
+    n: integer("n").notNull(),
+    fence: integer("fence").notNull(),
+    state: text("state").notNull(),
+    route: text("route").notNull(),
+    adapterId: text("adapter_id"),
+    sentAt: integer("sent_at"),
+    receiptRef: text("receipt_ref"),
+    failure: text("failure"),
+    delivery: text("delivery"),
+    ended: integer("ended"),
+  },
+  (table) => [primaryKey({ columns: [table.op, table.n] })],
+);
+
+/** Active capacity charges per `(op, attempt, scope)`. Deleted atomically on terminal transition. */
+export const sessionChargeTable = sqliteTable(
+  "session_charge",
+  {
+    op: text("op").notNull(),
+    n: integer("n").notNull(),
+    scope: text("scope").notNull(),
+    fence: integer("fence").notNull(),
+    expires: integer("expires"),
+  },
+  (table) => [
+    primaryKey({ columns: [table.op, table.n, table.scope] }),
+    index("idx_session_charge_scope_op").on(table.scope, table.op),
+  ],
+);
+
+/** Committed milestone results for workflow/caller inspection and replay retention. */
+export const sessionResultTable = sqliteTable(
+  "session_result",
+  {
+    op: text("op").notNull(),
+    milestone: text("milestone").notNull(),
+    digest: text("digest").notNull(),
+    resultRef: text("result_ref").notNull(),
+    at: integer("at").notNull(),
+    ackAt: integer("ack_at"),
+  },
+  (table) => [primaryKey({ columns: [table.op, table.milestone] })],
+);
+
+/** Durable structured-ask state shared across native `control.ask` and emulated `submit-answer`. */
+export const sessionQuestionTable = sqliteTable(
+  "session_question",
+  {
+    op: text("op").primaryKey(),
+    nonce: text("nonce").notNull(),
+    schemaRef: text("schema_ref").notNull(),
+    promptRef: text("prompt_ref").notNull(),
+    mode: text("mode").notNull(),
+    answerRef: text("answer_ref"),
+  },
+  (table) => [uniqueIndex("idx_session_question_nonce").on(table.nonce)],
+);
+
+/** Deduplication table for provider rate/quota observations per attempt and source id. */
+export const sessionLimitSeenTable = sqliteTable("session_limit_seen", {
+  sourceId: text("source_id").primaryKey(),
+  op: text("op").notNull(),
+  n: integer("n").notNull(),
+  observedAt: integer("observed_at").notNull(),
+  payloadHash: text("payload_hash").notNull(),
+});
+
+/** Sanitized tool invocation facts (zero raw args or outputs). */
+export const sessionToolFactTable = sqliteTable(
+  "session_tool_fact",
+  {
+    session: text("session").notNull(),
+    op: text("op").notNull(),
+    n: integer("n").notNull(),
+    callId: text("call_id").notNull(),
+    roundId: text("round_id"),
+    tool: text("tool").notNull(),
+    started: integer("started").notNull(),
+    ended: integer("ended"),
+    status: text("status").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.session, table.op, table.n, table.callId] }),
+    index("idx_session_tool_fact_op").on(table.op, table.n, table.started),
+  ],
+);
+
+/** Sanitized model response round facts per attempt. */
+export const sessionRoundFactTable = sqliteTable(
+  "session_round_fact",
+  {
+    session: text("session").notNull(),
+    op: text("op").notNull(),
+    n: integer("n").notNull(),
+    roundId: text("round_id").notNull(),
+    at: integer("at").notNull(),
+    ordinal: integer("ordinal").notNull(),
+    final: integer("final").notNull().default(0),
+    coverage: text("coverage").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.session, table.op, table.n, table.roundId] })],
+);
+
+/** Durable cancellation tombstones (including cancel-before-prepare). */
+export const sessionStopTable = sqliteTable("session_stop", {
+  op: text("op").primaryKey(),
+  actor: text("actor").notNull(),
+  reason: text("reason").notNull(),
+  at: integer("at").notNull(),
+  grantRef: text("grant_ref").notNull(),
+});
+
+/** Immutable retry plan per failed attempt; partial unique index enforces at most one pending plan per op. */
+export const sessionRetryPlanTable = sqliteTable(
+  "session_retry_plan",
+  {
+    op: text("op").notNull(),
+    failedAttempt: integer("failed_attempt").notNull(),
+    class: text("class").notNull(),
+    ordinal: integer("ordinal").notNull(),
+    disposition: text("disposition").notNull(),
+    evidenceRef: text("evidence_ref").notNull(),
+    resumeRef: text("resume_ref"),
+    observedAt: integer("observed_at").notNull(),
+    jitterMs: integer("jitter_ms").notNull(),
+    floorMs: integer("floor_ms"),
+    localDue: integer("local_due"),
+    scopeGenerations: text("scope_generations").notNull(),
+    state: text("state").notNull(),
+    nextAttempt: integer("next_attempt"),
+  },
+  (table) => [
+    primaryKey({ columns: [table.op, table.failedAttempt] }),
+    index("idx_session_retry_plan_due").on(table.state, table.localDue),
+  ],
+);
+
+/** Rolling 10s sibling failure evidence window for overload smoothing and opt-in transient breaker. */
+export const sessionSiblingFailureTable = sqliteTable(
+  "session_sibling_failure",
+  {
+    scope: text("scope").notNull(),
+    class: text("class").notNull(),
+    op: text("op").notNull(),
+    n: integer("n").notNull(),
+    session: text("session").notNull(),
+    at: integer("at").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.scope, table.class, table.op, table.n] }),
+    index("idx_session_sibling_failure_window").on(table.scope, table.class, table.at),
+  ],
+);
+
+/** Idempotent audit ledger for privileged pool probe, release, and operation resolution controls. */
+export const sessionPoolControlTable = sqliteTable(
+  "session_pool_control",
+  {
+    actor: text("actor").notNull(),
+    key: text("key").notNull(),
+    digest: text("digest").notNull(),
+    scope: text("scope").notNull(),
+    generation: integer("generation").notNull(),
+    verb: text("verb").notNull(),
+    reason: text("reason").notNull(),
+    evidenceRef: text("evidence_ref"),
+    result: text("result").notNull(),
+    at: integer("at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.actor, table.key] })],
+);
+
+/** Transactional outbox bridging SQLite state transitions and journal record appends. */
+export const sessionQuotaOutboxTable = sqliteTable(
+  "session_quota_outbox",
+  {
+    id: text("id").primaryKey(),
+    aggregate: text("aggregate").notNull(),
+    rev: integer("rev").notNull(),
+    type: text("type").notNull(),
+    payload: text("payload").notNull(),
+    sentAt: integer("sent_at"),
+  },
+  (table) => [index("idx_session_quota_outbox_sent").on(table.sentAt, table.id)],
+);
+
 /** Additive migrations owned by `@niwa-labs/sessions`. */
 export const SESSIONS_MIGRATIONS: readonly PluginMigration[] = [
   {
@@ -270,6 +551,220 @@ CREATE TABLE IF NOT EXISTS session_messages (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_session_messages_principal_key ON session_messages (principal, idem_key);
 CREATE INDEX        IF NOT EXISTS idx_session_messages_session       ON session_messages (session_ref);
+`,
+  },
+  {
+    version: 3,
+    name: "create_session_pools_and_operations_tables",
+    sql: `
+CREATE TABLE IF NOT EXISTS session_quota_scope (
+  scope       TEXT    PRIMARY KEY,
+  pool        TEXT    NOT NULL,
+  epoch       INTEGER NOT NULL,
+  kind        TEXT    NOT NULL,
+  gate        TEXT    NOT NULL,
+  until_ms    INTEGER,
+  generation  INTEGER NOT NULL DEFAULT 0,
+  probe_op    TEXT,
+  streak      INTEGER NOT NULL DEFAULT 0,
+  source      TEXT,
+  observed_at INTEGER,
+  observation TEXT    CHECK(observation IS NULL OR json_valid(observation)),
+  rev         INTEGER NOT NULL DEFAULT 1
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_session_quota_scope_until ON session_quota_scope (until_ms);
+
+CREATE TABLE IF NOT EXISTS session_payload_ref (
+  ref       TEXT    PRIMARY KEY,
+  kind      TEXT    NOT NULL,
+  digest    TEXT    NOT NULL,
+  body_json TEXT    NOT NULL CHECK(json_valid(body_json)),
+  created   INTEGER NOT NULL,
+  pinned    INTEGER NOT NULL DEFAULT 1
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS session_operation (
+  op              TEXT    PRIMARY KEY,
+  actor           TEXT    NOT NULL,
+  client_key      TEXT    NOT NULL,
+  digest          TEXT    NOT NULL,
+  action          TEXT    NOT NULL,
+  input_ref       TEXT    NOT NULL,
+  grant_ref       TEXT    NOT NULL,
+  origin_kind     TEXT    NOT NULL DEFAULT 'host',
+  origin_label    TEXT,
+  until_milestone TEXT,
+  run             TEXT,
+  step            TEXT,
+  session         TEXT,
+  route           TEXT    NOT NULL CHECK(json_valid(route)),
+  state           TEXT    NOT NULL,
+  phase           TEXT    NOT NULL,
+  created         INTEGER NOT NULL,
+  deadline        INTEGER,
+  due             INTEGER,
+  attempt         INTEGER NOT NULL DEFAULT 0,
+  validation      INTEGER NOT NULL DEFAULT 0,
+  policy          TEXT    NOT NULL CHECK(json_valid(policy)),
+  session_order   INTEGER NOT NULL DEFAULT 0,
+  cancel_at       INTEGER,
+  reason          TEXT,
+  rev             INTEGER NOT NULL DEFAULT 1,
+  UNIQUE(actor, client_key)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_session_operation_state_due ON session_operation (state, due);
+CREATE INDEX IF NOT EXISTS idx_session_operation_session   ON session_operation (session, created, op);
+CREATE INDEX IF NOT EXISTS idx_session_operation_run_step  ON session_operation (run, step);
+
+CREATE TABLE IF NOT EXISTS session_queue (
+  ticket        INTEGER PRIMARY KEY AUTOINCREMENT,
+  op            TEXT    NOT NULL UNIQUE,
+  session_order INTEGER NOT NULL,
+  eligible_at   INTEGER NOT NULL,
+  route_hash    TEXT    NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_session_queue_eligible ON session_queue (eligible_at, ticket);
+
+CREATE TABLE IF NOT EXISTS session_attempt (
+  op          TEXT    NOT NULL,
+  n           INTEGER NOT NULL,
+  fence       INTEGER NOT NULL,
+  state       TEXT    NOT NULL,
+  route       TEXT    NOT NULL CHECK(json_valid(route)),
+  adapter_id  TEXT,
+  sent_at     INTEGER,
+  receipt_ref TEXT,
+  failure     TEXT    CHECK(failure IS NULL OR json_valid(failure)),
+  delivery    TEXT,
+  ended       INTEGER,
+  PRIMARY KEY (op, n)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS session_charge (
+  op      TEXT    NOT NULL,
+  n       INTEGER NOT NULL,
+  scope   TEXT    NOT NULL,
+  fence   INTEGER NOT NULL,
+  expires INTEGER,
+  PRIMARY KEY (op, n, scope)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_session_charge_scope_op ON session_charge (scope, op);
+
+CREATE TABLE IF NOT EXISTS session_result (
+  op         TEXT    NOT NULL,
+  milestone  TEXT    NOT NULL,
+  digest     TEXT    NOT NULL,
+  result_ref TEXT    NOT NULL,
+  at         INTEGER NOT NULL,
+  ack_at     INTEGER,
+  PRIMARY KEY (op, milestone)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS session_question (
+  op         TEXT PRIMARY KEY,
+  nonce      TEXT NOT NULL UNIQUE,
+  schema_ref TEXT NOT NULL,
+  prompt_ref TEXT NOT NULL,
+  mode       TEXT NOT NULL,
+  answer_ref TEXT
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS session_limit_seen (
+  source_id    TEXT    PRIMARY KEY,
+  op           TEXT    NOT NULL,
+  n            INTEGER NOT NULL,
+  observed_at  INTEGER NOT NULL,
+  payload_hash TEXT    NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS session_tool_fact (
+  session  TEXT    NOT NULL,
+  op       TEXT    NOT NULL,
+  n        INTEGER NOT NULL,
+  call_id  TEXT    NOT NULL,
+  round_id TEXT,
+  tool     TEXT    NOT NULL,
+  started  INTEGER NOT NULL,
+  ended    INTEGER,
+  status   TEXT    NOT NULL,
+  PRIMARY KEY (session, op, n, call_id)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_session_tool_fact_op ON session_tool_fact (op, n, started);
+
+CREATE TABLE IF NOT EXISTS session_round_fact (
+  session  TEXT    NOT NULL,
+  op       TEXT    NOT NULL,
+  n        INTEGER NOT NULL,
+  round_id TEXT    NOT NULL,
+  at       INTEGER NOT NULL,
+  ordinal  INTEGER NOT NULL,
+  final    INTEGER NOT NULL DEFAULT 0,
+  coverage TEXT    NOT NULL,
+  PRIMARY KEY (session, op, n, round_id)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS session_stop (
+  op        TEXT    PRIMARY KEY,
+  actor     TEXT    NOT NULL,
+  reason    TEXT    NOT NULL,
+  at        INTEGER NOT NULL,
+  grant_ref TEXT    NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS session_retry_plan (
+  op                TEXT    NOT NULL,
+  failed_attempt    INTEGER NOT NULL,
+  class             TEXT    NOT NULL,
+  ordinal           INTEGER NOT NULL,
+  disposition       TEXT    NOT NULL,
+  evidence_ref      TEXT    NOT NULL,
+  resume_ref        TEXT,
+  observed_at       INTEGER NOT NULL,
+  jitter_ms         INTEGER NOT NULL,
+  floor_ms          INTEGER,
+  local_due         INTEGER,
+  scope_generations TEXT    NOT NULL CHECK(json_valid(scope_generations)),
+  state             TEXT    NOT NULL,
+  next_attempt      INTEGER,
+  PRIMARY KEY (op, failed_attempt)
+) STRICT;
+CREATE INDEX        IF NOT EXISTS idx_session_retry_plan_due     ON session_retry_plan (state, local_due);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_session_retry_plan_pending ON session_retry_plan (op) WHERE state IN ('scheduled', 'eligible');
+
+CREATE TABLE IF NOT EXISTS session_sibling_failure (
+  scope   TEXT    NOT NULL,
+  class   TEXT    NOT NULL,
+  op      TEXT    NOT NULL,
+  n       INTEGER NOT NULL,
+  session TEXT    NOT NULL,
+  at      INTEGER NOT NULL,
+  PRIMARY KEY (scope, class, op, n)
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_session_sibling_failure_window ON session_sibling_failure (scope, class, at);
+
+CREATE TABLE IF NOT EXISTS session_pool_control (
+  actor        TEXT    NOT NULL,
+  key          TEXT    NOT NULL,
+  digest       TEXT    NOT NULL,
+  scope        TEXT    NOT NULL,
+  generation   INTEGER NOT NULL,
+  verb         TEXT    NOT NULL,
+  reason       TEXT    NOT NULL,
+  evidence_ref TEXT,
+  result       TEXT    NOT NULL CHECK(json_valid(result)),
+  at           INTEGER NOT NULL,
+  PRIMARY KEY (actor, key)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS session_quota_outbox (
+  id        TEXT    PRIMARY KEY,
+  aggregate TEXT    NOT NULL,
+  rev       INTEGER NOT NULL,
+  type      TEXT    NOT NULL,
+  payload   TEXT    NOT NULL CHECK(json_valid(payload)),
+  sent_at   INTEGER
+) STRICT;
+CREATE INDEX IF NOT EXISTS idx_session_quota_outbox_sent ON session_quota_outbox (sent_at, id);
 `,
   },
 ];

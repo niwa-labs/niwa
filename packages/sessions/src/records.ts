@@ -33,7 +33,20 @@ import { BoxAccessSchema, BoxManifestSchema, DenialHintSchema, MAX_HINTS, Sessio
 
 import { RetryEffectSchema, SessionRetryCancelled, SessionRetryScheduled, SessionRetryStopped } from "./retry.ts";
 import { NiwaSessionIdSchema, SessionRefSchema } from "./identity.ts";
-import { SessionMessageStatusSchema } from "./contracts.ts";
+import {
+  ObservationConfidenceSchema,
+  OperationMilestoneSchema,
+  OperationStateSchema,
+  OriginKindSchema,
+  PoolGateSchema,
+  ProviderObservationKindSchema,
+  RetryClassSchema,
+  RetryStateSchema,
+  SessionMessageStatusSchema,
+  ToolDeltaCoverageSchema,
+  ToolDeltaEntrySchema,
+  ToolDeltaRoundSchema,
+} from "./contracts.ts";
 import type { DeliveryReceipt } from "@niwa-labs/harness";
 
 // What became of a message sent into a session: the harness defines it, and the modules that
@@ -570,6 +583,181 @@ export const SessionMessageChanged = record(
   { providerOnly: "sessions" },
 );
 
+const HostEventEnvelope = {
+  v: z.literal(1),
+  id: z.string().min(1),
+  at: z.number().int().nonnegative(),
+  rev: z.number().int().positive(),
+};
+
+/** Durable operation enqueued into the host FIFO admission queue. */
+export const SessionOperationQueued = record(
+  "session.operation.queued",
+  z.object({
+    ...HostEventEnvelope,
+    op: z.string().min(1),
+    session: SessionRefSchema.optional(),
+    action: z.string().min(1),
+    routeLabel: z.string().min(1),
+    ticket: z.number().int().positive(),
+  }),
+  { providerOnly: "sessions" },
+);
+
+/** Durable operation reached a milestone (or terminal outcome) ready for caller/workflow wake. */
+export const SessionOperationReady = record(
+  "session.operation.ready",
+  z.object({
+    ...HostEventEnvelope,
+    op: z.string().min(1),
+    milestone: OperationMilestoneSchema,
+    resultRef: z.string().min(1),
+    digest: z.string().min(1),
+    outcome: z.enum(["ok", "error", "cancelled", "uncertain"]).optional(),
+  }),
+  { providerOnly: "sessions" },
+);
+
+/** Generic admission transition for an operation (safe for owning caller without pool projection grant). */
+export const SessionAdmissionChanged = record(
+  "session.admission.changed",
+  z.object({
+    ...HostEventEnvelope,
+    op: z.string().min(1),
+    attempt: z.number().int().nonnegative(),
+    state: OperationStateSchema,
+    scopeIds: z.array(z.string().min(1)),
+    reason: z.string().min(1).optional(),
+    eligibleAt: z.number().int().nonnegative().optional(),
+    fence: z.number().int().nonnegative(),
+  }),
+  { providerOnly: "sessions" },
+);
+
+/** Subscription pool, lane, or smoothing scope gate/capacity transition. */
+export const SessionPoolChanged = record(
+  "session.pool.changed",
+  z.object({
+    ...HostEventEnvelope,
+    pool: z.string().min(1),
+    scope: z.string().min(1),
+    gate: PoolGateSchema,
+    untilMs: z.number().int().nonnegative().optional(),
+    source: z.string().min(1).optional(),
+    generation: z.number().int().nonnegative(),
+    active: z.number().int().nonnegative(),
+    queued: z.number().int().nonnegative(),
+    cap: z.number().int().positive().optional(),
+    asOf: z.number().int().nonnegative(),
+  }),
+  { providerOnly: "sessions" },
+);
+
+/** Sanitized provider quota/rate-limit/overload observation for a scope (never raw bodies or credentials). */
+export const SessionProviderObserved = record(
+  "session.provider.observed",
+  z.object({
+    ...HostEventEnvelope,
+    pool: z.string().min(1),
+    scope: z.string().min(1),
+    attemptRef: z.string().min(1),
+    kind: ProviderObservationKindSchema,
+    observedAt: z.number().int().nonnegative(),
+    resetAtMs: z.number().int().nonnegative().optional(),
+    remaining: z.number().nonnegative().nullable().optional(),
+    unit: z.string().min(1).optional(),
+    confidence: ObservationConfidenceSchema,
+  }),
+  { providerOnly: "sessions" },
+);
+
+/** Durable cancellation of an operation. */
+export const SessionOperationCancelled = record(
+  "session.operation.cancelled",
+  z.object({
+    ...HostEventEnvelope,
+    op: z.string().min(1),
+    attempt: z.number().int().nonnegative(),
+    reason: z.string().min(1),
+    session: SessionRefSchema.optional(),
+  }),
+  { providerOnly: "sessions" },
+);
+
+/** Delivery outcome became ambiguous and requires reconciliation or audited owner resolution. */
+export const SessionOperationUncertain = record(
+  "session.operation.uncertain",
+  z.object({
+    ...HostEventEnvelope,
+    op: z.string().min(1),
+    attempt: z.number().int().nonnegative(),
+    reason: z.string().min(1),
+    session: SessionRefSchema.optional(),
+  }),
+  { providerOnly: "sessions" },
+);
+
+/** Bounded sanitized tool-call and response-round telemetry delta (zero raw arguments or outputs). */
+export const SessionToolDelta = record(
+  "session.tool.delta",
+  z.object({
+    ...HostEventEnvelope,
+    session: SessionRefSchema,
+    op: z.string().min(1),
+    attempt: z.number().int().positive(),
+    turn: z.number().int().positive().optional(),
+    coverage: ToolDeltaCoverageSchema,
+    rounds: z.array(ToolDeltaRoundSchema).max(64),
+    entries: z.array(ToolDeltaEntrySchema).max(64),
+  }),
+  { providerOnly: "sessions" },
+);
+
+/** Internal host scheduler due trigger for driving a reserved or retry-due operation. */
+export const SessionDispatchDue = record(
+  "session.dispatch.due",
+  z.object({
+    ...HostEventEnvelope,
+    op: z.string().min(1),
+    generation: z.number().int().nonnegative(),
+    due: z.number().int().nonnegative(),
+  }),
+  { providerOnly: "sessions" },
+);
+
+/** Host retry lifecycle transition emitted on scheduled, eligible, admitted, exhausted, cancelled, and reconciled. */
+export const SessionRetryChanged = record(
+  "session.retry.changed",
+  z.object({
+    ...HostEventEnvelope,
+    op: z.string().min(1),
+    attempt: z.number().int().nonnegative(),
+    class: RetryClassSchema,
+    state: RetryStateSchema,
+    ordinal: z.number().int().nonnegative(),
+    nextDue: z.number().int().nonnegative().optional(),
+    scope: z.string().min(1).optional(),
+    generation: z.number().int().nonnegative().optional(),
+    originKind: OriginKindSchema,
+  }),
+  { providerOnly: "sessions" },
+);
+
+/** Restricted audit record emitted for privileged pool probe, release, and operation resolution actions. */
+export const SessionPoolControlled = record(
+  "session.pool.controlled",
+  z.object({
+    ...HostEventEnvelope,
+    scope: z.string().min(1),
+    generation: z.number().int().nonnegative(),
+    verb: z.enum(["probe", "release", "resolve"]),
+    actorRef: z.string().min(1),
+    evidenceRef: z.string().min(1).optional(),
+    outcome: z.string().min(1),
+  }),
+  { providerOnly: "sessions" },
+);
+
 /** The record types this module declares, in the order they are declared. */
 export const SESSION_TYPES = [
   SessionStarted,
@@ -601,4 +789,15 @@ export const SESSION_TYPES = [
   SessionStartNamed,
   SessionStartUnsent,
   SessionStartFailed,
+  SessionOperationQueued,
+  SessionOperationReady,
+  SessionAdmissionChanged,
+  SessionPoolChanged,
+  SessionProviderObserved,
+  SessionOperationCancelled,
+  SessionOperationUncertain,
+  SessionToolDelta,
+  SessionDispatchDue,
+  SessionRetryChanged,
+  SessionPoolControlled,
 ] as const;
