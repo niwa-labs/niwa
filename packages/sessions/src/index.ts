@@ -24,15 +24,17 @@
  */
 
 import type { PluginApi, DrizzleDb } from "@niwa-labs/plugin";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { mkdtempSync, realpathSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { basename, isAbsolute, join, relative, sep } from "node:path";
 
 import { z } from "zod";
 
 import {
   AccessClosed,
+  AmbiguousId,
+  CallError,
   runIdOfPrincipal,
   AccessGranted,
   Address,
@@ -68,7 +70,7 @@ import { CORE_TYPES } from "@niwa-labs/core";
 import { COCKPIT_MODULE, HISTORY_ACCELERATOR, SIGNAL_HANDLER, plugin, bindingOf } from "@niwa-labs/plugin";
 import { bindSignalOffers, createSignalBus } from "@niwa-labs/signal";
 import { fileURLToPath } from "node:url";
-import type { ActionContext, ArtifactRef, Caller, Grant, JournalReader, JsonValue, Principal, StoredRecord, Timestamp, Token } from "@niwa-labs/core";
+import type { ActionContext, ArtifactRef, Caller, FaultCode, Grant, JournalReader, JsonValue, Principal, StoredRecord, Timestamp, Token } from "@niwa-labs/core";
 import type { HistoryAcceleratorOffer, Plugin, CallerBinding } from "@niwa-labs/plugin";
 import {
   AskAnswerValidationError,
@@ -122,6 +124,7 @@ import type {
   SessionInfo,
   SessionMode,
   SessionReading,
+  SessionState,
   ToolAllowance,
   TurnFailure,
   VisibleActions,
@@ -143,13 +146,20 @@ import {
   sessionTurnsTable,
   sessionMarksTable,
   sessionBelongingsTable,
+  sessionMessageStateTable,
+  sessionMessagesTable,
   dbBelongingsFor,
+  dbBumpMessageRev,
   dbCountRunning,
   dbDeactivateMarks,
+  dbGetMessageById,
+  dbGetMessageByKey,
+  dbGetMessageRev,
   dbGetSession,
   dbGetSessionById,
   dbHasBelonging,
   dbHasTurn,
+  dbInsertMessage,
   dbInsertSession,
   dbIsSessionRunning,
   dbListSessionIds,
@@ -167,8 +177,10 @@ import {
   dbSessionOfMark,
   dbTouchLife,
   dbUpdateContext,
+  dbUpdateMessageStatus,
   dbUpdateModel,
 } from "./db.ts";
+import type { SessionMessageRow, StoredSessionRecord } from "./db.ts";
 import { SESSION_RETRY, SessionRetryCancelled, SessionRetryScheduled, SessionRetryStopped, sessionRetryContinue } from "./retry.ts";
 import { SessionRefSchema, sessionOf, sessionRef } from "./identity.ts";
 import type { NiwaSessionId, SessionRef } from "./identity.ts";
@@ -199,6 +211,7 @@ import {
   SessionEnded,
   SessionMarked,
   SessionMcpStatus,
+  SessionMessageChanged,
   SessionModel,
   SessionStarted,
   SessionSubagent,
@@ -213,6 +226,12 @@ import {
 import {
   BoxProfileSummarySchema,
   SessionEntrySchema,
+  SessionMessageSchema,
+  SessionMessageSendInputSchema,
+  SessionMessageStatusInputSchema,
+  SessionMessageStatusSchema,
+  SessionMessageTargetInputSchema,
+  SessionMessageTargetOutputSchema,
   SessionRefInput,
   SessionTurnHandle,
   sessionAsk,
@@ -233,6 +252,9 @@ import {
   sessionHandoff,
   sessionInterrupt,
   sessionList,
+  sessionMessageSend,
+  sessionMessageStatus,
+  sessionMessageTarget,
   SESSION_LIST_DEFAULT,
   SESSION_START_FIELDS,
   sessionOpenQuestions,
@@ -249,6 +271,7 @@ import {
 } from "./actions.ts";
 import { VisibleActionsInputSchema, visibleActionsOf } from "./visible.ts";
 import type { VisibleActionsInput } from "./visible.ts";
+import type { SessionMessage } from "./contracts.ts";
 import { TurnSettledResult } from "./actions.ts";
 import { Compacted } from "./insert-plugin.ts";
 import { SessionEventBus } from "./events.ts";
@@ -4910,6 +4933,474 @@ ${message}`,
       },
     }));
 
+    const bootNonce = randomUUID();
+    const MESSAGE_TARGET_PREFIX = "smt:v1:";
+    const MESSAGE_MANAGED_SOURCE_RE = /^smt:v1:id:(s-[A-Za-z0-9_-]+):([a-f0-9]{16})$/;
+    const activeMessageSends = new Set<SessionRef>();
+    const messageSendsRunning = new Map<string, { readonly payloadHash: string; readonly promise: Promise<SessionMessage> }>();
+
+    const clampShort = (text: string | undefined, fallback: string): string => {
+      const normalized = (text ?? "").replace(/\s+/g, " ").trim();
+      if (normalized.length === 0) return fallback;
+      const clipped = normalized.length <= 240 ? normalized : normalized.slice(0, 240).trim();
+      return clipped.length === 0 ? fallback : clipped;
+    };
+
+    const messagePrincipalKeyOf = (caller: Caller): string => {
+      if (isOwnerCaller(caller)) return "owner";
+      if (caller.kind !== "client") return caller.kind;
+      if (caller.principal !== undefined) return `${caller.principal.kind}:${caller.principal.id}`;
+      return `client:${caller.id}`;
+    };
+
+    const hasActiveSend = (ref: SessionRef): boolean => {
+      if (activeMessageSends.has(ref)) return true;
+      const prefix = `${JSON.stringify([ref]).slice(0, -1)},`;
+      for (const key of sendsRunning.keys()) {
+        if (key.startsWith(prefix)) return true;
+      }
+      return false;
+    };
+
+    const incarnationOf = (ref: SessionRef, started: StoredSessionRecord | undefined): string => {
+      if (started === undefined) {
+        return createHash("sha256").update(JSON.stringify(["external", ref])).digest("hex").slice(0, 16);
+      }
+      const live = followed.has(ref) && pool.has(ref);
+      const gen = followGenerations.get(ref) ?? 0;
+      const mark = started.grantMark ?? "";
+      return createHash("sha256")
+        .update(JSON.stringify([live ? bootNonce : "inactive", ref, started.id, mark, gen]))
+        .digest("hex")
+        .slice(0, 16);
+    };
+
+    const messageTargetSourceOf = (ref: SessionRef, started: StoredSessionRecord | undefined): string => {
+      const inc = incarnationOf(ref, started);
+      if (started !== undefined) {
+        return `${MESSAGE_TARGET_PREFIX}id:${started.id}:${inc}`;
+      }
+      const id = sessionOf(ref);
+      const encoded = `${MESSAGE_TARGET_PREFIX}ext:${encodeURIComponent(id.harness)}:${encodeURIComponent(id.native)}:${inc}`;
+      if (encoded.length <= 256) return encoded;
+      const refHash = createHash("sha256").update(ref).digest("hex").slice(0, 32);
+      return `${MESSAGE_TARGET_PREFIX}ext-h:${refHash}:${inc}`;
+    };
+
+    const parseMessageTargetSource = (
+      source: string,
+    ): { readonly kind: "managed"; readonly id: NiwaSessionId; readonly incarnation: string } | { readonly kind: "external" } | undefined => {
+      if (!source.startsWith(MESSAGE_TARGET_PREFIX)) return undefined;
+      if (source.startsWith(`${MESSAGE_TARGET_PREFIX}ext:`) || source.startsWith(`${MESSAGE_TARGET_PREFIX}ext-h:`)) {
+        return { kind: "external" };
+      }
+      const match = MESSAGE_MANAGED_SOURCE_RE.exec(source);
+      if (match === null) return undefined;
+      return { kind: "managed", id: match[1] as NiwaSessionId, incarnation: match[2]! };
+    };
+
+    const labelOfMessageTarget = (
+      ref: SessionRef,
+      started: StoredSessionRecord | undefined,
+      externalInfo: SessionInfo | undefined,
+    ): string => {
+      const id = sessionOf(ref);
+      if (started !== undefined) {
+        const dir = started.cwd === undefined ? "" : basename(started.cwd).trim();
+        const raw = dir.length > 0 ? `${dir} · ${id.harness} · ${started.id}` : `${id.harness} · ${started.id}`;
+        return clampShort(raw, started.id);
+      }
+      const title = externalInfo?.title?.trim();
+      const raw = title && title.length > 0 ? `${title} · ${id.harness}` : `${id.harness} · ${id.native}`;
+      return clampShort(raw, id.harness);
+    };
+
+    const resolveSessionForMessageTarget = async (
+      sessionInput: string,
+    ): Promise<{ readonly ref: SessionRef; readonly started: StoredSessionRecord | undefined; readonly externalInfo: SessionInfo | undefined }> => {
+      if (sessionInput.includes(" ")) {
+        let ref: SessionRef;
+        let id: SessionId;
+        try {
+          ref = SessionRefSchema.parse(sessionInput);
+          id = sessionOf(ref);
+        } catch {
+          throw new CallError({ code: "INVALID", retryable: false, message: "invalid session reference" });
+        }
+        const started = startedOf(ref);
+        if (started !== undefined) return { ref, started, externalInfo: undefined };
+        const binding = bindings.find((one) => one.instance.id === id.harness);
+        if (binding?.reading !== undefined && supports(binding.instance, "reading", "list")) {
+          try {
+            for await (const info of binding.reading.list({ natives: [id.native] })) {
+              if (info.id.native === id.native) {
+                return { ref, started: undefined, externalInfo: info };
+              }
+            }
+          } catch {
+            // Unreadable disk history is treated as not found here.
+          }
+        }
+        throw new CallError({ code: "NOT_FOUND", retryable: false, message: "session not found" });
+      }
+      let resolvedId: NiwaSessionId;
+      try {
+        resolvedId = sessionIds.require(sessionInput);
+      } catch (error) {
+        if (error instanceof AmbiguousId) {
+          throw new CallError({ code: "INVALID", retryable: false, message: "session identifier is ambiguous" });
+        }
+        throw new CallError({ code: "NOT_FOUND", retryable: false, message: "session not found" });
+      }
+      const started = api.db.open ? dbGetSessionById(api.db.client, resolvedId, bootedAt) : undefined;
+      if (started === undefined) {
+        throw new CallError({ code: "NOT_FOUND", retryable: false, message: "session not found" });
+      }
+      return { ref: started.ref, started, externalInfo: undefined };
+    };
+
+    const evaluateMessageTarget = async (
+      ref: SessionRef,
+      started: StoredSessionRecord | undefined,
+      caller: Caller,
+    ): Promise<
+      | { readonly canMessage: true; readonly id: SessionId; readonly control: SessionControl }
+      | { readonly canMessage: false; readonly faultCode: FaultCode; readonly retryable: boolean; readonly message: string }
+    > => {
+      if (!isOwnerCaller(caller)) {
+        return { canMessage: false, faultCode: "FORBIDDEN", retryable: false, message: "only the owner may send session messages" };
+      }
+      if (started === undefined) {
+        return { canMessage: false, faultCode: "UNAVAILABLE", retryable: false, message: "external session cannot receive messages" };
+      }
+      if (started.state === "ended" || ending.has(ref)) {
+        return { canMessage: false, faultCode: "UNAVAILABLE", retryable: false, message: "session has ended" };
+      }
+      if (started.run !== undefined) {
+        return { canMessage: false, faultCode: "UNAVAILABLE", retryable: false, message: "workflow-owned session cannot receive direct messages" };
+      }
+      if (started.parentSession !== undefined) {
+        return { canMessage: false, faultCode: "UNAVAILABLE", retryable: false, message: "child or subagent session cannot receive direct messages" };
+      }
+      const id = sessionOf(ref);
+      const binding = bindings.find((one) => one.instance.id === id.harness);
+      if (binding?.control === undefined || !supports(binding.instance, "control", "send")) {
+        return { canMessage: false, faultCode: "UNAVAILABLE", retryable: false, message: "session harness does not support live messages" };
+      }
+      if (attaching.has(ref) || resuming.has(ref) || launchingContext.has(ref)) {
+        return { canMessage: false, faultCode: "BUSY", retryable: true, message: "session launch or attach is in progress" };
+      }
+      if (!followed.has(ref) || !pool.has(ref)) {
+        return { canMessage: false, faultCode: "UNAVAILABLE", retryable: false, message: "session has no live open channel and requires resume" };
+      }
+      const currentMark = started.grantMark ?? lastLaunchOf(ref)?.mark;
+      if (currentMark !== undefined && sessionGrantClosed(currentMark)) {
+        return { canMessage: false, faultCode: "UNAVAILABLE", retryable: false, message: "session grant is closed and requires resume" };
+      }
+      if (started.state === "running" || started.activeTurn !== undefined) {
+        return { canMessage: false, faultCode: "BUSY", retryable: true, message: "session is currently running a turn" };
+      }
+      if (started.state !== "idle") {
+        return { canMessage: false, faultCode: "UNAVAILABLE", retryable: false, message: "session is not in an idle state" };
+      }
+      if (
+        !pool.isIdle(ref) ||
+        (pendingTracked.get(ref)?.size ?? 0) > 0 ||
+        compactsRunning.has(ref) ||
+        interruptsRunning.has(ref) ||
+        hasActiveSend(ref)
+      ) {
+        return { canMessage: false, faultCode: "BUSY", retryable: true, message: "session is busy with an active operation" };
+      }
+      let liveState: SessionState;
+      try {
+        liveState = await binding.control.state(id);
+      } catch {
+        return { canMessage: false, faultCode: "UNAVAILABLE", retryable: false, message: "session channel state could not be verified" };
+      }
+      if (liveState === "running") {
+        return { canMessage: false, faultCode: "BUSY", retryable: true, message: "session has an active turn in progress" };
+      }
+      if (liveState !== "idle") {
+        return { canMessage: false, faultCode: "UNAVAILABLE", retryable: false, message: "session has no active idle channel and requires resume" };
+      }
+      return { canMessage: true, id, control: binding.control };
+    };
+
+    const normalizeStoredMessage = (row: SessionMessageRow): SessionMessage => {
+      const inFlightKey = `${row.principal}\0${row.idemKey}`;
+      if (row.status === "queued" && !messageSendsRunning.has(inFlightKey) && api.db.open) {
+        const reason = "delivery status uncertain after host restart; check session history";
+        api.db.transaction((tx) => {
+          dbUpdateMessageStatus(tx.client, row.id, {
+            status: "possibly-sent",
+            receipt: null,
+            reason,
+            at: Date.now(),
+          });
+        });
+        return { id: row.id, source: row.source, status: "possibly-sent", receipt: null, reason };
+      }
+      return {
+        id: row.id,
+        source: row.source,
+        status: SessionMessageStatusSchema.parse(row.status),
+        receipt: row.receipt,
+        reason: row.reason,
+      };
+    };
+
+    api.action(
+      action(sessionMessageTarget, {
+        recovery: "repeat",
+        effect: "read",
+        world: "niwa",
+        run: async (input, ctx) => {
+          const { ref, started, externalInfo } = await resolveSessionForMessageTarget(input.session);
+          const messageRev = api.db.open ? dbGetMessageRev(api.db.client, ref) : 1;
+          const source = messageTargetSourceOf(ref, started);
+          const label = labelOfMessageTarget(ref, started, externalInfo);
+          const evaluation = await evaluateMessageTarget(ref, started, ctx.caller);
+          return {
+            source,
+            label,
+            canMessage: evaluation.canMessage,
+            messageRev,
+          };
+        },
+      }),
+    );
+
+    api.action(
+      action(sessionMessageSend, {
+        recovery: "repeat-with-key",
+        effect: "write",
+        world: "local",
+        run: async (input, ctx) => {
+          if (!isOwnerCaller(ctx.caller)) {
+            throw new CallError({ code: "FORBIDDEN", retryable: false, message: "only the owner may send session messages" });
+          }
+          const principal = messagePrincipalKeyOf(ctx.caller);
+          const scope = input.scope ?? "";
+          const payloadHash = createHash("sha256")
+            .update(stableJson({ scope: input.scope ?? null, source: input.source, messageRev: input.messageRev, text: input.text }))
+            .digest("hex");
+          const idemConflict = () =>
+            new CallError({
+              code: "IDEMPOTENCY",
+              retryable: false,
+              message: "idempotency key was already used with a different payload",
+            });
+
+          const inFlightKey = `${principal}\0${input.key}`;
+          const running = messageSendsRunning.get(inFlightKey);
+          if (running !== undefined) {
+            if (running.payloadHash !== payloadHash) throw idemConflict();
+            return await running.promise;
+          }
+          const existing = api.db.open ? dbGetMessageByKey(api.db.client, principal, input.key) : undefined;
+          if (existing !== undefined) {
+            if (existing.payloadHash !== payloadHash) throw idemConflict();
+            return normalizeStoredMessage(existing);
+          }
+
+          const parsedTarget = parseMessageTargetSource(input.source);
+          if (parsedTarget === undefined) {
+            throw new CallError({ code: "NOT_FOUND", retryable: false, message: "unknown session message target" });
+          }
+          if (parsedTarget.kind === "external") {
+            throw new CallError({ code: "UNAVAILABLE", retryable: false, message: "external session cannot receive messages" });
+          }
+          const resolvedSession = api.db.open ? dbGetSessionById(api.db.client, parsedTarget.id, bootedAt) : undefined;
+          if (resolvedSession === undefined) {
+            throw new CallError({ code: "NOT_FOUND", retryable: false, message: "session message target not found" });
+          }
+          const ref = resolvedSession.ref;
+
+          const runSend = async (): Promise<SessionMessage> =>
+            await withSessionLock(ref, async () => {
+              const lockedExisting = api.db.open ? dbGetMessageByKey(api.db.client, principal, input.key) : undefined;
+              if (lockedExisting !== undefined) {
+                if (lockedExisting.payloadHash !== payloadHash) throw idemConflict();
+                return normalizeStoredMessage(lockedExisting);
+              }
+              const started = startedOf(ref);
+              if (started === undefined) {
+                throw new CallError({ code: "NOT_FOUND", retryable: false, message: "session message target not found" });
+              }
+              const currentRev = api.db.open ? dbGetMessageRev(api.db.client, ref) : 1;
+              const currentInc = incarnationOf(ref, started);
+              if (currentInc !== parsedTarget.incarnation) {
+                throw new CallError({
+                  code: "UNAVAILABLE",
+                  retryable: false,
+                  currentRev,
+                  message: "session incarnation changed; refresh target before sending",
+                });
+              }
+              const evaluation = await evaluateMessageTarget(ref, started, ctx.caller);
+              if (!evaluation.canMessage) {
+                throw new CallError({
+                  code: evaluation.faultCode,
+                  retryable: evaluation.retryable,
+                  currentRev,
+                  message: evaluation.message,
+                });
+              }
+              if (input.messageRev !== currentRev) {
+                throw new CallError({
+                  code: "REVISION",
+                  retryable: true,
+                  currentRev,
+                  message: "session state changed; refresh target before sending",
+                });
+              }
+              const slot = caps.tryAdmit(evaluation.id.harness, ref);
+              if (slot === undefined) {
+                throw new CallError({
+                  code: "BUSY",
+                  retryable: true,
+                  currentRev,
+                  message: "harness concurrency limit reached; retry shortly",
+                });
+              }
+
+              const requestId = `smsg-${randomBytes(12).toString("hex")}`;
+              const startedAt = Date.now();
+              ctx.db.transaction((tx) => {
+                dbInsertMessage(tx.client, {
+                  id: requestId,
+                  scope,
+                  principal,
+                  idemKey: input.key,
+                  payloadHash,
+                  source: input.source,
+                  sessionRef: ref,
+                  messageRev: currentRev,
+                  status: "queued",
+                  receipt: null,
+                  reason: null,
+                  at: startedAt,
+                });
+              });
+
+              activeMessageSends.add(ref);
+              const releaseDispatch = pool.acquireTurn(ref);
+              try {
+                // Live idle dispatch ONLY: never calls ensureAttached (no cold resume) and never passes `into: "turn"` (no steer).
+                const outcome = await outcomeOf(
+                  launchEnvironment.input(
+                    ctx,
+                    ref,
+                    requestId,
+                    true,
+                    (prefix) =>
+                      evaluation.control.send(
+                        evaluation.id,
+                        prefix === undefined ? input.text : `${prefix}\n\n${input.text}`,
+                      ),
+                    true,
+                  ),
+                );
+                const settledAt = Date.now();
+                if (outcome.status === "accepted") {
+                  slot.reached(ref, outcome.receipt);
+                  const effectiveTurn =
+                    outcome.receipt.turn === undefined ? undefined : numbered(ref, outcome.receipt.turn);
+                  const receiptStr =
+                    effectiveTurn !== undefined ? `turn:${String(effectiveTurn)}` : outcome.receipt.status;
+                  ctx.db.transaction((tx) => {
+                    dbUpdateMessageStatus(tx.client, requestId, {
+                      status: "accepted",
+                      receipt: receiptStr,
+                      reason: null,
+                      at: settledAt,
+                    });
+                    dbBumpMessageRev(tx.client, ref, settledAt);
+                    tx.emit(SessionMessageChanged, { requestId, status: "accepted" });
+                  });
+                  return {
+                    id: requestId,
+                    source: input.source,
+                    status: "accepted",
+                    receipt: receiptStr,
+                    reason: null,
+                  };
+                }
+                slot.release();
+                if (outcome.status === "unsent") {
+                  const reason = clampShort(outcome.reason, "message was not sent");
+                  ctx.db.transaction((tx) => {
+                    dbUpdateMessageStatus(tx.client, requestId, {
+                      status: "not-sent",
+                      receipt: null,
+                      reason,
+                      at: settledAt,
+                    });
+                    tx.emit(SessionMessageChanged, { requestId, status: "not-sent" });
+                  });
+                  return {
+                    id: requestId,
+                    source: input.source,
+                    status: "not-sent",
+                    receipt: null,
+                    reason,
+                  };
+                }
+                const reason = clampShort(outcome.reason, "delivery outcome uncertain; check session history");
+                ctx.db.transaction((tx) => {
+                  dbUpdateMessageStatus(tx.client, requestId, {
+                    status: "possibly-sent",
+                    receipt: null,
+                    reason,
+                    at: settledAt,
+                  });
+                  dbBumpMessageRev(tx.client, ref, settledAt);
+                  tx.emit(SessionMessageChanged, { requestId, status: "possibly-sent" });
+                });
+                return {
+                  id: requestId,
+                  source: input.source,
+                  status: "possibly-sent",
+                  receipt: null,
+                  reason,
+                };
+              } finally {
+                releaseDispatch();
+                activeMessageSends.delete(ref);
+              }
+            });
+
+          const promise = runSend();
+          messageSendsRunning.set(inFlightKey, { payloadHash, promise });
+          try {
+            return await promise;
+          } finally {
+            messageSendsRunning.delete(inFlightKey);
+          }
+        },
+      }),
+    );
+
+    api.action(
+      action(sessionMessageStatus, {
+        recovery: "repeat",
+        effect: "read",
+        world: "niwa",
+        run: async (input, ctx) => {
+          if (!isOwnerCaller(ctx.caller)) {
+            throw new CallError({ code: "FORBIDDEN", retryable: false, message: "only the owner may inspect session message status" });
+          }
+          const principal = messagePrincipalKeyOf(ctx.caller);
+          const row = api.db.open ? dbGetMessageById(api.db.client, input.id) : undefined;
+          if (row === undefined || row.principal !== principal || (input.scope !== undefined && row.scope !== input.scope)) {
+            throw new CallError({ code: "NOT_FOUND", retryable: false, message: "session message not found" });
+          }
+          return normalizeStoredMessage(row);
+        },
+      }),
+    );
+
     const runTurn = async (
       input: z.output<typeof sessionTurn.input>,
       ctx: ActionContext,
@@ -5589,6 +6080,8 @@ export {
   sessionTurnsTable,
   sessionMarksTable,
   sessionBelongingsTable,
+  sessionMessageStateTable,
+  sessionMessagesTable,
   SESSIONS_MIGRATIONS,
 } from "./db.ts";
 export { SessionRefusal } from "./refusal.ts";
@@ -5613,6 +6106,7 @@ export {
   SessionEnded,
   SessionMarked,
   SessionMcpStatus,
+  SessionMessageChanged,
   SessionModel,
   SessionStartFailed,
   SessionStartUnsent,
@@ -5663,6 +6157,15 @@ export {
   sessionHandoff,
   sessionInterrupt,
   sessionList,
+  sessionMessageSend,
+  sessionMessageStatus,
+  sessionMessageTarget,
+  SessionMessageSchema,
+  SessionMessageSendInputSchema,
+  SessionMessageStatusInputSchema,
+  SessionMessageStatusSchema,
+  SessionMessageTargetInputSchema,
+  SessionMessageTargetOutputSchema,
   sessionOpenQuestions,
   sessionOverview,
   sessionRead,

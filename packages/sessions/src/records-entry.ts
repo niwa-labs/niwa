@@ -21,6 +21,7 @@ export {
   SessionEnded,
   SessionMarked,
   SessionMcpStatus,
+  SessionMessageChanged,
   SessionModel,
   SessionStarted,
   SessionStartReserved,
@@ -40,6 +41,12 @@ export {
   BoxProfileSummarySchema,
   OpenQuestionSchema,
   SessionEntrySchema,
+  SessionMessageSchema,
+  SessionMessageSendInputSchema,
+  SessionMessageStatusInputSchema,
+  SessionMessageStatusSchema,
+  SessionMessageTargetInputSchema,
+  SessionMessageTargetOutputSchema,
   SessionRefInput,
   UnreadableSchema,
   harnessGet,
@@ -65,6 +72,9 @@ export {
   sessionHandoff,
   sessionInterrupt,
   sessionList,
+  sessionMessageSend,
+  sessionMessageStatus,
+  sessionMessageTarget,
   sessionOpenQuestions,
   sessionOverview,
   sessionRead,
@@ -120,8 +130,11 @@ export {
   sessionTurnsTable,
   sessionMarksTable,
   sessionBelongingsTable,
+  sessionMessageStateTable,
+  sessionMessagesTable,
   SESSIONS_MIGRATIONS,
 } from "./db.ts";
+export type { SessionMessage, SessionMessageStatus } from "./contracts.ts";
 
 export { EnvironmentSnapshot, SESSION_ENVIRONMENT_CONTEXT, SessionEnvironmentInput, SessionEnvironmentPrepared, SessionEnvironmentReady } from "./environment.ts";
 export type { EnvironmentContextOptions, EnvironmentContextProvider, EnvironmentSection } from "./environment.ts";

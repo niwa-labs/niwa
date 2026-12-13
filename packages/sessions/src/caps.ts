@@ -81,6 +81,18 @@ export class HarnessCaps {
   }
 
   /**
+   * Non-blocking slot admission: returns a Slot immediately if a slot is available (or no ceiling
+   * is configured), or `undefined` without waiting if the harness is currently at capacity.
+   */
+  tryAdmit(harness: string, into?: SessionRef): Slot | undefined {
+    const cap = this.caps[harness];
+    if (cap === undefined) return FREE;
+    const busy = this.#busy(harness);
+    if (!((into !== undefined && busy.sessions.has(into)) || busy.count < cap)) return undefined;
+    return this.#takeSlot(harness, into);
+  }
+
+  /**
    * Waits for a slot of the harness and takes it: for a new session, or for the session `into`. A harness with no
    * ceiling, and a session that holds a slot already, are let through at once.
    */
@@ -93,6 +105,10 @@ export class HarnessCaps {
       const woken = this.#woken;
       await Promise.race([this.deps.untilCommit(LOOK_AGAIN_MS), woken]);
     }
+    return this.#takeSlot(harness, into);
+  }
+
+  #takeSlot(harness: string, into?: SessionRef): Slot {
     // Any turn transition after this version belongs to the turn this call may begin.
     const admittedVersion = into === undefined ? 0 : this.deps.turnVersion(into);
     if (into === undefined) this.#going.set(harness, (this.#going.get(harness) ?? 0) + 1);

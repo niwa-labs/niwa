@@ -31,6 +31,7 @@ import type { NiwaSessionId, SessionRef } from "./identity.ts";
 import { sessionOf } from "./identity.ts";
 import type { LifeState } from "./life.ts";
 import type { BelongingSource, TurnEnding } from "./records.ts";
+import type { SessionMessageStatus } from "./contracts.ts";
 import type { RetryEffectSchema } from "./retry.ts";
 import type { z } from "zod";
 
@@ -130,6 +131,37 @@ export const sessionBelongingsTable = sqliteTable(
   ],
 );
 
+/** Monotonic `messageRev` state per session for `session.message.target` / `session.message.send`. */
+export const sessionMessageStateTable = sqliteTable("session_message_state", {
+  sessionRef: text("session_ref").primaryKey(),
+  rev: integer("rev").notNull().default(1),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+/** Idempotency and delivery status records for `session.message.send` (never stores message text). */
+export const sessionMessagesTable = sqliteTable(
+  "session_messages",
+  {
+    id: text("id").primaryKey(),
+    scope: text("scope").notNull(),
+    principal: text("principal").notNull(),
+    idemKey: text("idem_key").notNull(),
+    payloadHash: text("payload_hash").notNull(),
+    source: text("source").notNull(),
+    sessionRef: text("session_ref").notNull(),
+    messageRev: integer("message_rev").notNull(),
+    status: text("status").notNull(),
+    receipt: text("receipt"),
+    reason: text("reason"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("idx_session_messages_principal_key").on(table.principal, table.idemKey),
+    index("idx_session_messages_session").on(table.sessionRef),
+  ],
+);
+
 /** Additive migrations owned by `@niwa-labs/sessions`. */
 export const SESSIONS_MIGRATIONS: readonly PluginMigration[] = [
   {
@@ -211,10 +243,40 @@ CREATE TABLE IF NOT EXISTS session_belongings (
 CREATE INDEX IF NOT EXISTS idx_session_belongings_session ON session_belongings (session_ref);
 `,
   },
+  {
+    version: 2,
+    name: "create_session_messages_tables",
+    sql: `
+CREATE TABLE IF NOT EXISTS session_message_state (
+  session_ref TEXT    PRIMARY KEY,
+  rev         INTEGER NOT NULL DEFAULT 1,
+  updated_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS session_messages (
+  id           TEXT    PRIMARY KEY,
+  scope        TEXT    NOT NULL,
+  principal    TEXT    NOT NULL,
+  idem_key     TEXT    NOT NULL,
+  payload_hash TEXT    NOT NULL,
+  source       TEXT    NOT NULL,
+  session_ref  TEXT    NOT NULL,
+  message_rev  INTEGER NOT NULL,
+  status       TEXT    NOT NULL,
+  receipt      TEXT,
+  reason       TEXT,
+  created_at   INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_session_messages_principal_key ON session_messages (principal, idem_key);
+CREATE INDEX        IF NOT EXISTS idx_session_messages_session       ON session_messages (session_ref);
+`,
+  },
 ];
 
 export type SessionRow = typeof sessionsTable.$inferSelect;
 export type SessionTurnRow = typeof sessionTurnsTable.$inferSelect;
+export type SessionMessageRow = typeof sessionMessagesTable.$inferSelect;
 
 export interface StoredSessionRecord {
   readonly ref: SessionRef;
@@ -393,6 +455,11 @@ export function dbInsertSession(client: DrizzleDb, input: UpsertSessionInput): v
 
 /** Record a session mark binding (`session_marks` + `sessions.grant_mark`). */
 export function dbRecordMark(client: DrizzleDb, ref: SessionRef, mark: string, at: number): void {
+  const prev = client
+    .select({ grantMark: sessionsTable.grantMark })
+    .from(sessionsTable)
+    .where(eq(sessionsTable.ref, ref))
+    .get();
   client
     .insert(sessionMarksTable)
     .values({ mark, sessionRef: ref, createdAt: at, active: 1 })
@@ -406,6 +473,9 @@ export function dbRecordMark(client: DrizzleDb, ref: SessionRef, mark: string, a
     .set({ grantMark: mark })
     .where(eq(sessionsTable.ref, ref))
     .run();
+  if (prev !== undefined && prev.grantMark !== null && prev.grantMark !== mark) {
+    dbBumpMessageRev(client, ref, at);
+  }
 }
 
 /** Mark one or all marks of a session inactive in `session_marks`. */
@@ -474,6 +544,7 @@ export function dbRecordTurnStarted(client: DrizzleDb, ref: SessionRef, turn: nu
       },
     })
     .run();
+  dbBumpMessageRev(client, ref, at);
 }
 
 /** Record `session.turn-ended` (and optional result) in `sessions` and `session_turns`. */
@@ -563,6 +634,7 @@ export function dbRecordTurnEnded(
     })
     .where(eq(sessionsTable.ref, args.ref))
     .run();
+  dbBumpMessageRev(client, args.ref, args.at);
 }
 
 interface StoredUsageBaseline {
@@ -707,6 +779,7 @@ export function dbRecordDetached(client: DrizzleDb, ref: SessionRef, at: number)
     })
     .where(eq(sessionsTable.ref, ref))
     .run();
+  dbBumpMessageRev(client, ref, at);
 }
 
 /** Record logical session end (`state = "ended"`), deactivating session marks. */
@@ -723,11 +796,13 @@ export function dbRecordEnded(client: DrizzleDb, ref: SessionRef, reason: string
     .where(eq(sessionsTable.ref, ref))
     .run();
   dbDeactivateMarks(client, ref);
+  dbBumpMessageRev(client, ref, at);
 }
 
 /** Record run ownership transfer (`session.transferred`). */
-export function dbRecordTransferred(client: DrizzleDb, ref: SessionRef, toRun: string): void {
+export function dbRecordTransferred(client: DrizzleDb, ref: SessionRef, toRun: string, at = Date.now()): void {
   client.update(sessionsTable).set({ run: toRun }).where(eq(sessionsTable.ref, ref)).run();
+  dbBumpMessageRev(client, ref, at);
 }
 
 /** Record a session belonging (idempotent on `(session_ref, stableJson(to))`). Returns true if already known. */
@@ -884,4 +959,107 @@ export function dbTurnsOfSession(client: DrizzleDb, ref: SessionRef): SessionTur
     .from(sessionTurnsTable)
     .where(eq(sessionTurnsTable.sessionRef, ref))
     .all();
+}
+
+/** Read current positive `messageRev` for a session (defaults to 1). */
+export function dbGetMessageRev(client: DrizzleDb, ref: SessionRef): number {
+  const row = client
+    .select({ rev: sessionMessageStateTable.rev })
+    .from(sessionMessageStateTable)
+    .where(eq(sessionMessageStateTable.sessionRef, ref))
+    .get();
+  return row === undefined || row.rev < 1 ? 1 : row.rev;
+}
+
+/** Monotonically advance `messageRev` for a session and return the new revision. */
+export function dbBumpMessageRev(client: DrizzleDb, ref: SessionRef, at: number): number {
+  const current = dbGetMessageRev(client, ref);
+  const next = current + 1;
+  client
+    .insert(sessionMessageStateTable)
+    .values({ sessionRef: ref, rev: next, updatedAt: at })
+    .onConflictDoUpdate({
+      target: sessionMessageStateTable.sessionRef,
+      set: { rev: next, updatedAt: at },
+    })
+    .run();
+  return next;
+}
+
+/** Look up a stored `session.message.send` record by `(principal, idemKey)`. */
+export function dbGetMessageByKey(
+  client: DrizzleDb,
+  principal: string,
+  idemKey: string,
+): SessionMessageRow | undefined {
+  return client
+    .select()
+    .from(sessionMessagesTable)
+    .where(and(eq(sessionMessagesTable.principal, principal), eq(sessionMessagesTable.idemKey, idemKey)))
+    .get();
+}
+
+/** Look up a stored `session.message.send` record by its request id. */
+export function dbGetMessageById(client: DrizzleDb, id: string): SessionMessageRow | undefined {
+  return client.select().from(sessionMessagesTable).where(eq(sessionMessagesTable.id, id)).get();
+}
+
+export interface InsertSessionMessageInput {
+  readonly id: string;
+  readonly scope: string;
+  readonly principal: string;
+  readonly idemKey: string;
+  readonly payloadHash: string;
+  readonly source: string;
+  readonly sessionRef: SessionRef;
+  readonly messageRev: number;
+  readonly status: SessionMessageStatus;
+  readonly receipt: string | null;
+  readonly reason: string | null;
+  readonly at: number;
+}
+
+/** Insert a new `session.message.send` delivery row (metadata + payload hash only). */
+export function dbInsertMessage(client: DrizzleDb, input: InsertSessionMessageInput): void {
+  client
+    .insert(sessionMessagesTable)
+    .values({
+      id: input.id,
+      scope: input.scope,
+      principal: input.principal,
+      idemKey: input.idemKey,
+      payloadHash: input.payloadHash,
+      source: input.source,
+      sessionRef: input.sessionRef,
+      messageRev: input.messageRev,
+      status: input.status,
+      receipt: input.receipt,
+      reason: input.reason,
+      createdAt: input.at,
+      updatedAt: input.at,
+    })
+    .run();
+}
+
+/** Update the delivery status, receipt, and reason of an existing `session.message.send` row. */
+export function dbUpdateMessageStatus(
+  client: DrizzleDb,
+  id: string,
+  update: {
+    readonly status: SessionMessageStatus;
+    readonly receipt: string | null;
+    readonly reason: string | null;
+    readonly at: number;
+  },
+): void {
+  client
+    .update(sessionMessagesTable)
+    .set({
+      status: update.status,
+      receipt: update.receipt,
+      reason: update.reason,
+      updatedAt: update.at,
+    })
+    .where(eq(sessionMessagesTable.id, id))
+    .run();
 }

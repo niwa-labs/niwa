@@ -800,3 +800,66 @@ export const sessionOpenQuestions = actionRef("session.open-questions", {
     nextCursor: z.string().min(1).optional(),
   }),
 });
+
+const MessageId = z.string().min(1).max(256);
+const MessageShort = z.string().trim().min(1).max(240);
+const MessageRev = z.int().positive();
+
+/** Delivery status of a direct `session.message.send` request. */
+export const SessionMessageStatusSchema = z.enum(["queued", "accepted", "not-sent", "possibly-sent"]);
+export type SessionMessageStatus = z.output<typeof SessionMessageStatusSchema>;
+
+/** Stored delivery state of a `session.message.send` request. */
+export const SessionMessageSchema = z.strictObject({
+  id: MessageId,
+  source: MessageId,
+  status: SessionMessageStatusSchema,
+  receipt: MessageId.nullable(),
+  reason: MessageShort.nullable(),
+});
+export type SessionMessage = z.output<typeof SessionMessageSchema>;
+
+export const SessionMessageTargetInputSchema = z.strictObject({
+  scope: MessageId.optional(),
+  session: MessageId,
+});
+
+export const SessionMessageTargetOutputSchema = z.strictObject({
+  source: MessageId,
+  label: MessageShort,
+  canMessage: z.boolean(),
+  messageRev: MessageRev,
+});
+
+export const SessionMessageSendInputSchema = z.strictObject({
+  scope: MessageId.optional(),
+  key: z.string().uuid(),
+  source: MessageId,
+  messageRev: MessageRev,
+  text: z.string().trim().min(1).max(4000),
+});
+
+export const SessionMessageStatusInputSchema = z.strictObject({
+  scope: MessageId.optional(),
+  id: MessageId,
+});
+
+export const sessionMessageTarget = actionRef("session.message.target", {
+  description:
+    "Resolve a stable incarnation-bound message target and current idle messageability for an existing session.",
+  input: SessionMessageTargetInputSchema,
+  output: SessionMessageTargetOutputSchema,
+});
+
+export const sessionMessageSend = actionRef("session.message.send", {
+  description:
+    "Send a one-shot owner message to an open, idle, interactive session target with strict idempotency and revision checks (never steers or cold-resumes).",
+  input: SessionMessageSendInputSchema,
+  output: SessionMessageSchema,
+});
+
+export const sessionMessageStatus = actionRef("session.message.status", {
+  description: "Read the stored delivery status and receipt of an owner session.message.send request by id.",
+  input: SessionMessageStatusInputSchema,
+  output: SessionMessageSchema,
+});

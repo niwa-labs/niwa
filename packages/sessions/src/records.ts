@@ -33,6 +33,7 @@ import { BoxAccessSchema, BoxManifestSchema, DenialHintSchema, MAX_HINTS, Sessio
 
 import { RetryEffectSchema, SessionRetryCancelled, SessionRetryScheduled, SessionRetryStopped } from "./retry.ts";
 import { NiwaSessionIdSchema, SessionRefSchema } from "./identity.ts";
+import { SessionMessageStatusSchema } from "./contracts.ts";
 import type { DeliveryReceipt } from "@niwa-labs/harness";
 
 // What became of a message sent into a session: the harness defines it, and the modules that
@@ -559,6 +560,16 @@ export const SessionAskStarted = record(
   { providerOnly: "sessions" },
 );
 
+/** Metadata-only delivery transition for `session.message.send` (never carries message text). */
+export const SessionMessageChanged = record(
+  "session.message.changed",
+  z.strictObject({
+    requestId: z.string().min(1).max(256),
+    status: SessionMessageStatusSchema,
+  }),
+  { providerOnly: "sessions" },
+);
+
 /** The record types this module declares, in the order they are declared. */
 export const SESSION_TYPES = [
   SessionStarted,
@@ -580,6 +591,7 @@ export const SESSION_TYPES = [
   SessionInputSending,
   SessionInputSettled,
   SessionAskStarted,
+  SessionMessageChanged,
   SessionTurnResult,
   SessionTurnSettled,
   SessionRetryScheduled,
