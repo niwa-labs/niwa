@@ -9,14 +9,18 @@
  * end. The plugin reads those records by their names, so it imports nothing of the sessions module.
  */
 
+import { join } from "node:path";
+
 import { action, actionRef, recordTypeName } from "@niwa-labs/core";
-import { plugin } from "@niwa-labs/plugin";
-import type { Plugin, PluginApi, Subscriber } from "@niwa-labs/plugin";
+import { HISTORY_ACCELERATOR, plugin } from "@niwa-labs/plugin";
+import type { HistoryAcceleratorOffer, Plugin, PluginApi, Subscriber } from "@niwa-labs/plugin";
 import { HarnessInstanceRegistry, harnessId, requireAbility, sessionId } from "@niwa-labs/harness";
 import type { SessionId } from "@niwa-labs/harness";
 import { z } from "zod";
 
-import { listSessions, readTranscript, searchSession } from "./read.ts";
+import { acquireHistoryIndex } from "./index-db.ts";
+import type { HistoryIndex } from "./index-db.ts";
+import { listSessions, readTranscript, searchSession, searchSessions } from "./read.ts";
 import type { ReadingBinding } from "./read.ts";
 import {
   GUESSED_SIGNALS,
@@ -47,6 +51,8 @@ export interface HistoryOptions {
   readonly harnesses: readonly ReadingBinding[] | HarnessInstanceRegistry;
   readonly timing?: WatchTiming;
   readonly clock?: WatchClock;
+  /** Optional explicit SQLite cache/FTS5 path (defaults to `<home>/history-index.db` or `:memory:`). */
+  readonly indexPath?: string;
 }
 
 function bindingsOf(options: HistoryOptions): ReadingBinding[] {
@@ -93,6 +99,23 @@ export function history(options: HistoryOptions): Plugin {
     api.db.migrate(HISTORY_MIGRATIONS);
     const store = new HistoryStore(api.db);
     const bindings = bindingsOf(options);
+    let indexHandle: { readonly index: HistoryIndex; readonly release: () => Promise<void> } | undefined;
+    const getIndex = (): HistoryIndex => {
+      if (indexHandle !== undefined && indexHandle.index.open) return indexHandle.index;
+      let dbPath = options.indexPath;
+      if (dbPath === undefined) {
+        try {
+          const homeDir = typeof api.home === "function" ? api.home() : undefined;
+          dbPath = typeof homeDir === "string" && homeDir.length > 0 ? join(homeDir, "history-index.db") : ":memory:";
+        } catch {
+          dbPath = ":memory:";
+        }
+      }
+      indexHandle = acquireHistoryIndex(dbPath);
+      return indexHandle.index;
+    };
+    const getAccelerators = (): readonly HistoryAcceleratorOffer[] =>
+      typeof api.offers === "function" ? api.offers(HISTORY_ACCELERATOR).map((entry) => entry.value) : [];
     /** The watches that are on: the signal that stops one, and the task that settles when it has stopped writing. */
     const watches = new Map<string, { readonly controller: AbortController; finished: Promise<void> }>();
     const clock = options.clock ?? SYSTEM_CLOCK;
@@ -282,7 +305,7 @@ export function history(options: HistoryOptions): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "local",
-        run: async (input) => await listSessions(bindings, input),
+        run: async (input) => await listSessions(bindings, input, getIndex()),
       }),
     );
 
@@ -291,12 +314,20 @@ export function history(options: HistoryOptions): Plugin {
         recovery: "repeat",
         effect: "read",
         world: "local",
-        run: async (input) =>
-          await searchSession(
-            bindings.find((candidate) => candidate.instance.id === input.session.harness),
-            input.session,
-            input,
-          ),
+        run: async (input) => {
+          if (input.session !== undefined) {
+            return await searchSession(
+              bindings.find((candidate) => candidate.instance.id === input.session!.harness),
+              input.session,
+              input,
+            );
+          }
+          return await searchSessions(bindings, input, {
+            index: getIndex(),
+            accelerators: getAccelerators(),
+            actionName: "history.search",
+          });
+        },
       }),
     );
 
@@ -430,9 +461,12 @@ export function history(options: HistoryOptions): Plugin {
           // An installation that is gone has nothing to watch with.
         }
       }
-      return () => {
+      return async () => {
         for (const { controller } of watches.values()) controller.abort();
         watches.clear();
+        const handle = indexHandle;
+        indexHandle = undefined;
+        if (handle !== undefined) await handle.release();
       };
     });
   }, { version: "1", summary: "Unmanaged harness session transcripts, search, and watches" });

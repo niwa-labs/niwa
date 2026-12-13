@@ -28,13 +28,10 @@ import {
 } from "@niwa-labs/harness";
 import type { Coverage, Harness, HarnessId, Locator, SessionId, SessionReading, SessionRecord } from "@niwa-labs/harness";
 
-import {
-  DEFAULT_FULL_LIMIT,
-  DEFAULT_LIST_LIMIT,
-  DEFAULT_READ_BUDGET,
-  DEFAULT_READ_MAX_BYTES,
-} from "./records.ts";
+import { DEFAULT_FULL_LIMIT, DEFAULT_LIST_LIMIT, DEFAULT_READ_BUDGET, DEFAULT_READ_MAX_BYTES } from "./records.ts";
 import type { DigestReadSchema, ReadLocators, SearchMatch, SearchQuery, SessionListing, SessionRecordSchema } from "./records.ts";
+import { HistoryIndex } from "./index-db.ts";
+import type { CrossSessionSearchInput, CrossSessionSearchOptions, CrossSessionSearchResult } from "./index-db.ts";
 import { searchTranscript } from "./search.ts";
 
 /** One installation as the reading needs it: the installation, and its reading side when it has one. */
@@ -222,7 +219,8 @@ function compareListingOrder(
 
 /**
  * The sessions the reading sides list, newest first, deduplicating shared-home installations when
- * no explicit `harness` filter is passed.
+ * no explicit `harness` filter is passed. Scans storage groups in parallel and uses `index` when
+ * provided to skip re-parsing unchanged files.
  */
 export async function listSessions(
   bindings: readonly ReadingBinding[],
@@ -233,6 +231,7 @@ export async function listSessions(
     limit?: number | undefined;
     cursor?: string | undefined;
   },
+  index?: HistoryIndex,
 ): Promise<{
   sessions: SessionListing[];
   hasMore?: true;
@@ -264,31 +263,70 @@ export async function listSessions(
         };
 
   if (input.harness !== undefined) {
-    for (const binding of bindings) {
-      if (binding.instance.id !== input.harness) continue;
-      if (binding.reading === undefined || !supports(binding.instance, "reading", "list")) continue;
-      try {
-        for await (const info of binding.reading.list(sessionFilter)) {
-          if (input.since !== undefined && (info.updatedAt === undefined || info.updatedAt < input.since)) continue;
-          listed.push({
-            session: info.id,
-            ...(info.title === undefined ? {} : { title: info.title }),
-            ...(info.cwd === undefined ? {} : { cwd: info.cwd }),
-            ...(info.startedAt === undefined ? {} : { startedAt: info.startedAt }),
-            ...(info.updatedAt === undefined ? {} : { updatedAt: info.updatedAt }),
-          });
+    const selected = bindings.filter(
+      (binding) =>
+        binding.instance.id === input.harness &&
+        binding.reading !== undefined &&
+        supports(binding.instance, "reading", "list"),
+    );
+    const scanned = await Promise.all(
+      selected.map(async (binding) => {
+        const items: SessionListing[] = [];
+        try {
+          if (index !== undefined) {
+            const infos = await index.listForBinding(
+              binding,
+              {
+                ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+                ...(input.since === undefined ? {} : { since: input.since }),
+              },
+              binding.instance.id,
+            );
+            for (const info of infos) {
+              items.push({
+                session: info.id,
+                ...(info.title === undefined ? {} : { title: info.title }),
+                ...(info.cwd === undefined ? {} : { cwd: info.cwd }),
+                ...(info.startedAt === undefined ? {} : { startedAt: info.startedAt }),
+                ...(info.updatedAt === undefined ? {} : { updatedAt: info.updatedAt }),
+              });
+            }
+          } else {
+            for await (const info of binding.reading!.list(sessionFilter)) {
+              if (input.since !== undefined && (info.updatedAt === undefined || info.updatedAt < input.since)) continue;
+              items.push({
+                session: info.id,
+                ...(info.title === undefined ? {} : { title: info.title }),
+                ...(info.cwd === undefined ? {} : { cwd: info.cwd }),
+                ...(info.startedAt === undefined ? {} : { startedAt: info.startedAt }),
+                ...(info.updatedAt === undefined ? {} : { updatedAt: info.updatedAt }),
+              });
+            }
+          }
+          return { items, error: undefined };
+        } catch (error) {
+          return {
+            items,
+            error: { harness: binding.instance.id, reason: error instanceof Error ? error.message : String(error) },
+          };
         }
-      } catch (error) {
-        unreadable.push({ harness: binding.instance.id, reason: error instanceof Error ? error.message : String(error) });
-      }
+      }),
+    );
+    for (const entry of scanned) {
+      listed.push(...entry.items);
+      if (entry.error !== undefined) unreadable.push(entry.error);
     }
   } else {
     const groups = groupReadableBindings(bindings);
-    for (const group of groups) {
-      const seenNative = new Set<string>();
-      try {
-        for await (const info of group.reader.reading!.list(sessionFilter)) {
-          if (input.since !== undefined && (info.updatedAt === undefined || info.updatedAt < input.since)) continue;
+    if (index !== undefined) {
+      const scanned = await index.listStorageGroups(groups, {
+        ...(input.cwd === undefined ? {} : { cwd: input.cwd }),
+        ...(input.since === undefined ? {} : { since: input.since }),
+      });
+      unreadable.push(...scanned.unreadable);
+      for (const { group, items } of scanned.groups) {
+        const seenNative = new Set<string>();
+        for (const info of items) {
           if (seenNative.has(info.id.native)) continue;
           seenNative.add(info.id.native);
           listed.push({
@@ -299,8 +337,37 @@ export async function listSessions(
             ...(info.updatedAt === undefined ? {} : { updatedAt: info.updatedAt }),
           });
         }
-      } catch (error) {
-        unreadable.push({ harness: group.reader.instance.id, reason: error instanceof Error ? error.message : String(error) });
+      }
+    } else {
+      const scanned = await Promise.all(
+        groups.map(async (group) => {
+          const items: SessionListing[] = [];
+          const seenNative = new Set<string>();
+          try {
+            for await (const info of group.reader.reading!.list(sessionFilter)) {
+              if (input.since !== undefined && (info.updatedAt === undefined || info.updatedAt < input.since)) continue;
+              if (seenNative.has(info.id.native)) continue;
+              seenNative.add(info.id.native);
+              items.push({
+                session: sessionId(group.canonical.instance.id, info.id.native),
+                ...(info.title === undefined ? {} : { title: info.title }),
+                ...(info.cwd === undefined ? {} : { cwd: info.cwd }),
+                ...(info.startedAt === undefined ? {} : { startedAt: info.startedAt }),
+                ...(info.updatedAt === undefined ? {} : { updatedAt: info.updatedAt }),
+              });
+            }
+            return { items, error: undefined };
+          } catch (error) {
+            return {
+              items,
+              error: { harness: group.reader.instance.id, reason: error instanceof Error ? error.message : String(error) },
+            };
+          }
+        }),
+      );
+      for (const entry of scanned) {
+        listed.push(...entry.items);
+        if (entry.error !== undefined) unreadable.push(entry.error);
       }
     }
   }
@@ -342,6 +409,42 @@ export async function listSessions(
     ...(nextCursor === undefined ? {} : { nextCursor }),
     ...(unreadable.length === 0 ? {} : { unreadable }),
   };
+}
+
+/**
+ * Search across all readable sessions (or one harness installation when `input.harness` is set)
+ * using the incremental SQLite FTS5 index merged with any healthy search accelerators.
+ */
+export async function searchSessions(
+  bindings: readonly ReadingBinding[],
+  input: CrossSessionSearchInput,
+  options: CrossSessionSearchOptions & { readonly index?: HistoryIndex } = {},
+): Promise<CrossSessionSearchResult & { readonly coverage?: Coverage }> {
+  let groups: StorageBindingGroup[];
+  if (input.harness !== undefined) {
+    const binding = bindings.find((candidate) => candidate.instance.id === input.harness);
+    if (
+      binding === undefined ||
+      binding.reading === undefined ||
+      !supports(binding.instance, "reading", "list") ||
+      !supports(binding.instance, "reading", "read")
+    ) {
+      return { matches: [], coverage: unavailableCoverage(`harness "${input.harness}" has no readable session history`) };
+    }
+    const sg = binding.reading.storageGroup?.();
+    const key = sg === undefined ? `solo:${binding.instance.id}` : `${sg.format}:${sg.root}`;
+    groups = [{ key, reader: binding, canonical: binding, bindings: [binding] }];
+  } else {
+    groups = groupReadableBindings(bindings).filter((group) => supports(group.reader.instance, "reading", "read"));
+  }
+
+  const owned = options.index === undefined ? new HistoryIndex(":memory:") : undefined;
+  const index = options.index ?? owned!;
+  try {
+    return await index.searchCrossSession(groups, input, options);
+  } finally {
+    if (owned !== undefined) await owned.close();
+  }
 }
 
 /** A window of a digest or a brief from `from`. */

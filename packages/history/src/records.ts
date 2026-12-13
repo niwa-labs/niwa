@@ -64,6 +64,14 @@ export type SearchQuery = z.infer<typeof SearchQuerySchema>;
 
 /** One record that matched. */
 export const SearchMatchSchema = z.object({
+  /** The session this match belongs to; present in cross-session search and omitted in single-session search. */
+  session: SessionIdSchema.optional(),
+  /** Readable session title when known (cross-session search). */
+  title: z.string().optional(),
+  /** Canonical working directory of the session when known (cross-session search). */
+  cwd: z.string().optional(),
+  /** Epoch ms timestamp of the record or session when known (cross-session search). */
+  at: z.number().int().nonnegative().optional(),
   /** The number of the record in the transcript, counted from 0 over every record. */
   index: z.number().int().nonnegative(),
   /** The kind of the record. */
@@ -363,15 +371,27 @@ export const historyList = actionRef("history.list", {
 
 export const historySearch = actionRef("history.search", {
   description:
-    "Search a local harness session transcript for case-insensitive keyword matches with snippets and locators (default limit 10, max 200).",
+    "Search local harness session transcripts for case-insensitive keyword matches with snippets and locators (default limit 10, max 200). Pass session to search one transcript, or omit session to search across all sessions (optionally filtered by harness, cwd, since, or kind).",
   input: SearchQuerySchema.extend({
-    session: SessionIdSchema.describe("Native session ref ({ harness, native })"),
-  }).refine((input) => input.offset === undefined || input.cursor === undefined, "offset and cursor cannot be combined"),
+    session: SessionIdSchema.optional().describe("Native session ref ({ harness, native }); omit to search across all sessions"),
+    harness: HarnessIdSchema.optional().describe("Filter cross-session search to one harness installation id"),
+    cwd: z.string().min(1).optional().describe("Filter cross-session search by working directory path"),
+    since: z.number().int().nonnegative().optional().describe("Filter cross-session search to sessions active at or after epoch ms"),
+  })
+    .refine((input) => input.offset === undefined || input.cursor === undefined, "offset and cursor cannot be combined")
+    .refine(
+      (input) =>
+        input.session === undefined ||
+        (input.harness === undefined && input.cwd === undefined && input.since === undefined),
+      "harness, cwd, and since apply only to cross-session search (omit session)",
+    ),
   output: z.object({
     matches: z.array(SearchMatchSchema),
     hasMore: z.literal(true).optional(),
     nextCursor: z.string().min(1).optional(),
     coverage: CoverageSchema.optional(),
+    unreadable: z.array(z.object({ harness: HarnessIdSchema, reason: z.string() })).optional(),
+    pendingIndex: z.number().int().positive().optional(),
   }),
 });
 

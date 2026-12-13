@@ -630,6 +630,12 @@ export const SearchQuerySchema = z.object({
 });
 
 export const SearchMatchSchema = z.object({
+  session: SessionIdSchema.optional(),
+  ref: z.string().min(1).optional(),
+  sessionId: NiwaSessionIdSchema.optional(),
+  title: z.string().optional(),
+  cwd: z.string().optional(),
+  at: z.number().int().nonnegative().optional(),
   index: z.number().int().nonnegative(),
   kind: z.string().min(1),
   locator: z.string().min(1),
@@ -641,15 +647,27 @@ export const SearchMatchSchema = z.object({
 
 export const sessionSearch = actionRef("session.search", {
   description:
-    "Search a session transcript for case-insensitive keyword matches with snippets and locators (default limit 10, max 200).",
+    "Search session transcripts for case-insensitive keyword matches with snippets and locators (default limit 10, max 200). Pass session to search one session, or omit session to search across all sessions (optionally filtered by harness, cwd, since, or kind).",
   input: SearchQuerySchema.extend({
-    session: SessionRefInput.describe("Session id (s-...) or { harness, native } ref"),
-  }).refine((input) => input.offset === undefined || input.cursor === undefined, "offset and cursor cannot be combined"),
+    session: SessionRefInput.optional().describe("Session id (s-...) or { harness, native } ref; omit to search across all sessions"),
+    harness: z.string().min(1).optional().describe("Filter cross-session search to one harness installation id"),
+    cwd: z.string().min(1).optional().describe("Filter cross-session search by working directory path"),
+    since: z.number().int().nonnegative().optional().describe("Filter cross-session search to sessions active at or after epoch ms"),
+  })
+    .refine((input) => input.offset === undefined || input.cursor === undefined, "offset and cursor cannot be combined")
+    .refine(
+      (input) =>
+        input.session === undefined ||
+        (input.harness === undefined && input.cwd === undefined && input.since === undefined),
+      "harness, cwd, and since apply only to cross-session search (omit session)",
+    ),
   output: z.object({
     matches: z.array(SearchMatchSchema),
     hasMore: z.literal(true).optional(),
     nextCursor: z.string().min(1).optional(),
     coverage: CoverageSchema.optional(),
+    unreadable: z.array(UnreadableSchema).optional(),
+    pendingIndex: z.number().int().positive().optional(),
   }),
 });
 

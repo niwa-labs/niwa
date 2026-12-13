@@ -2,9 +2,17 @@
 // The schemas of what these are given and answer with are in `@niwa-labs/history/records`.
 
 export { describeCoverage, isEmpty } from "./coverage.ts";
-export { matchText, recordText, searchRecords, searchTranscript } from "./search.ts";
-export { groupReadableBindings, listSessions, readTranscript, searchSession } from "./read.ts";
+export { matchText, matchTextDetailed, recordText, searchReadField, searchReadHint, searchRecords, searchTranscript } from "./search.ts";
+export { groupReadableBindings, listSessions, readTranscript, searchSession, searchSessions } from "./read.ts";
 export type { PublishedSessionRecord, ReadAnswer, ReadQuery, ReadingBinding, StorageBindingGroup } from "./read.ts";
+export { HistoryIndex, acquireHistoryIndex, buildFtsMatchQuery, cacheKeyOfBinding, descriptorOfGroup } from "./index-db.ts";
+export type {
+  CrossSessionAttribution,
+  CrossSessionMatch,
+  CrossSessionSearchInput,
+  CrossSessionSearchOptions,
+  CrossSessionSearchResult,
+} from "./index-db.ts";
 export type { SearchMatch, SearchQuery, SessionListing } from "./records.ts";
 export { history } from "./plugin.ts";
 export type { HistoryOptions } from "./plugin.ts";

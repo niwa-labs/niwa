@@ -65,11 +65,11 @@ import {
   toolNameOf,
 } from "@niwa-labs/core";
 import { CORE_TYPES } from "@niwa-labs/core";
-import { COCKPIT_MODULE, SIGNAL_HANDLER, plugin, bindingOf } from "@niwa-labs/plugin";
+import { COCKPIT_MODULE, HISTORY_ACCELERATOR, SIGNAL_HANDLER, plugin, bindingOf } from "@niwa-labs/plugin";
 import { bindSignalOffers, createSignalBus } from "@niwa-labs/signal";
 import { fileURLToPath } from "node:url";
 import type { ActionContext, ArtifactRef, Caller, Grant, JournalReader, JsonValue, Principal, StoredRecord, Timestamp, Token } from "@niwa-labs/core";
-import type { Plugin, CallerBinding } from "@niwa-labs/plugin";
+import type { HistoryAcceleratorOffer, Plugin, CallerBinding } from "@niwa-labs/plugin";
 import {
   AskAnswerValidationError,
   DEFAULT_CONTEXT_MODE,
@@ -96,7 +96,8 @@ import {
   sessionId,
   supports,
 } from "@niwa-labs/harness";
-import { groupReadableBindings, readTranscript, searchSession } from "@niwa-labs/history";
+import { acquireHistoryIndex, groupReadableBindings, readTranscript, searchSession, searchSessions } from "@niwa-labs/history";
+import type { HistoryIndex } from "@niwa-labs/history";
 import type {
   ContextMode,
   DeliveryReceipt,
@@ -762,6 +763,21 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     const reverse = installReverse(api);
     const signalBus = createSignalBus();
     let hasEventSignalHandlers = false;
+    let historyIndexHandle: { readonly index: HistoryIndex; readonly release: () => Promise<void> } | undefined;
+    const getHistoryIndex = (): HistoryIndex => {
+      if (historyIndexHandle !== undefined && historyIndexHandle.index.open) return historyIndexHandle.index;
+      let dbPath = ":memory:";
+      try {
+        const homeDir = typeof api.home === "function" ? api.home() : undefined;
+        if (typeof homeDir === "string" && homeDir.length > 0) dbPath = join(homeDir, "history-index.db");
+      } catch {
+        dbPath = ":memory:";
+      }
+      historyIndexHandle = acquireHistoryIndex(dbPath);
+      return historyIndexHandle.index;
+    };
+    const getHistoryAccelerators = (): readonly HistoryAcceleratorOffer[] =>
+      typeof api.offers === "function" ? api.offers(HISTORY_ACCELERATOR).map((entry) => entry.value) : [];
     api.service(() => {
       events.reopen();
       const offered = api.offers(SIGNAL_HANDLER);
@@ -772,6 +788,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         events.close();
         await unbind();
         await signalBus.dispose();
+        const handle = historyIndexHandle;
+        historyIndexHandle = undefined;
+        if (handle !== undefined) await handle.release();
       };
     });
     const observeLaunch = (payload: SessionLaunchObservedPayload): void => {
@@ -1828,7 +1847,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       }
 
       if (harness !== undefined) {
-        const { listed, unreadable } = await listFromSides(bindings, harness, cwd, sideLimit);
+        const { listed, unreadable } = await listFromSides(bindings, harness, cwd, sideLimit, getHistoryIndex());
         for (const info of listed) {
           catalog.remember({
             ref: sessionRef(info.id),
@@ -1861,7 +1880,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         if (list === undefined) managedByGroupNative.set(composite, [entry]);
         else list.push(entry);
       }
-      const { groups: scannedGroups, unreadable } = await listFromStorageGroups(groups, cwd, sideLimit);
+      const { groups: scannedGroups, unreadable } = await listFromStorageGroups(groups, cwd, sideLimit, getHistoryIndex());
       for (const { group, items } of scannedGroups) {
         const seenNative = new Set<string>();
         for (const info of items) {
@@ -2024,14 +2043,73 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         effect: "read",
         world: "local",
         run: async (input) => {
-          const id = sessionOf(refOf(input.session));
-          return await searchSession(
-            bindings.find((candidate) => candidate.instance.id === id.harness),
-            id,
-            input,
-            "session.search",
-            input.session,
-          );
+          if (input.session !== undefined) {
+            const id = sessionOf(refOf(input.session));
+            return await searchSession(
+              bindings.find((candidate) => candidate.instance.id === id.harness),
+              id,
+              input,
+              "session.search",
+              input.session,
+            );
+          }
+
+          // Cross-session search across all readable harnesses (or one filtered harness),
+          // enriching matches with managed Niwa session ids and canonical refs when present.
+          const managed = api.db.open
+            ? dbListSessions(api.db.client, bootedAt, { harness: input.harness, cwd: input.cwd })
+            : [];
+          const groups = groupReadableBindings(bindings);
+          const groupKeyByHarness = new Map<string, string>();
+          for (const group of groups) {
+            for (const member of group.bindings) groupKeyByHarness.set(member.instance.id, group.key);
+          }
+          const managedByGroupNative = new Map<string, SessionEntry>();
+          for (const entry of managed) {
+            const parsed = sessionOf(entry.ref);
+            const gk = groupKeyByHarness.get(parsed.harness);
+            if (gk !== undefined) {
+              const composite = `${gk}\u0000${parsed.native}`;
+              if (!managedByGroupNative.has(composite)) managedByGroupNative.set(composite, entry);
+            }
+          }
+
+          const result = await searchSessions(bindings, input, {
+            index: getHistoryIndex(),
+            accelerators: getHistoryAccelerators(),
+            actionName: "session.search",
+            attribute: (storageKey, defaultHarness, native) => {
+              const managedEntry = managedByGroupNative.get(`${storageKey}\u0000${native}`);
+              if (managedEntry !== undefined) {
+                const parsed = sessionOf(managedEntry.ref);
+                return {
+                  session: parsed,
+                  ref: managedEntry.ref,
+                  ...(managedEntry.id === undefined ? {} : { sessionId: managedEntry.id }),
+                  readHintSession: managedEntry.id ?? managedEntry.ref,
+                };
+              }
+              const id = sessionId(defaultHarness, native);
+              const ref = sessionRef(id);
+              return {
+                session: id,
+                ref,
+                readHintSession: ref,
+              };
+            },
+          });
+
+          return {
+            matches: result.matches.map((match) => ({
+              ...match,
+              ...(match.sessionId === undefined ? {} : { sessionId: match.sessionId as NiwaSessionId }),
+            })),
+            ...(result.hasMore ? { hasMore: true as const } : {}),
+            ...(result.nextCursor === undefined ? {} : { nextCursor: result.nextCursor }),
+            ...(result.coverage === undefined ? {} : { coverage: result.coverage }),
+            ...(result.unreadable === undefined ? {} : { unreadable: result.unreadable }),
+            ...(result.pendingIndex === undefined ? {} : { pendingIndex: result.pendingIndex }),
+          };
         },
       }),
     );
@@ -5395,10 +5473,17 @@ async function listFromStorageGroups(
   groups: ReturnType<typeof groupReadableBindings>,
   cwd: string | undefined,
   limit?: number,
+  index?: HistoryIndex,
 ): Promise<{
   groups: Array<{ group: ReturnType<typeof groupReadableBindings>[number]; items: SessionInfo[] }>;
   unreadable: { harness: string; reason: string }[];
 }> {
+  if (index !== undefined) {
+    return await index.listStorageGroups(groups, {
+      ...(cwd === undefined ? {} : { cwd }),
+      ...(limit === undefined ? {} : { limit }),
+    });
+  }
   const filter =
     cwd === undefined && limit === undefined
       ? undefined
@@ -5442,6 +5527,7 @@ async function listFromSides(
   harness: string | undefined,
   cwd: string | undefined,
   limit?: number,
+  index?: HistoryIndex,
 ): Promise<{ listed: SessionInfo[]; unreadable: { harness: string; reason: string }[] }> {
   const listed: SessionInfo[] = [];
   const unreadable: { harness: string; reason: string }[] = [];
@@ -5462,9 +5548,21 @@ async function listFromSides(
     selected.map(async (binding) => {
       const items: SessionInfo[] = [];
       try {
-        for await (const info of binding.reading!.list(filter)) {
-          items.push(info);
-          if (limit !== undefined && items.length >= limit) break;
+        if (index !== undefined) {
+          const cached = await index.listForBinding(
+            binding,
+            {
+              ...(cwd === undefined ? {} : { cwd }),
+              ...(limit === undefined ? {} : { limit }),
+            },
+            binding.instance.id,
+          );
+          items.push(...cached);
+        } else {
+          for await (const info of binding.reading!.list(filter)) {
+            items.push(info);
+            if (limit !== undefined && items.length >= limit) break;
+          }
         }
         return { items, error: undefined };
       } catch (error) {

@@ -42,7 +42,10 @@ export function matchText(text: string, query: string): string | undefined {
   return matched?.snippet;
 }
 
-function matchTextDetailed(text: string, query: string): { readonly snippet: string; readonly truncated: boolean } | undefined {
+export function matchTextDetailed(
+  text: string,
+  query: string,
+): { readonly snippet: string; readonly truncated: boolean } | undefined {
   const words = wordsOf(query);
   if (words.length === 0) return undefined;
   const flat = text.replace(/\s+/g, " ").trim();
@@ -112,7 +115,7 @@ export interface SearchPageResult {
   readonly coverage?: Coverage;
 }
 
-function searchReadField(record: SessionRecord): "text" | "input" | "output" | "summary" | "raw" {
+export function searchReadField(record: SessionRecord): "text" | "input" | "output" | "summary" | "raw" {
   switch (record.kind) {
     case "user":
     case "assistant":
@@ -129,9 +132,9 @@ function searchReadField(record: SessionRecord): "text" | "input" | "output" | "
   }
 }
 
-function searchReadHint(
+export function searchReadHint(
   actionName: string,
-  locator: SessionRecord["locator"],
+  locator: SessionRecord["locator"] | string,
   groupIndex: number,
   field: "text" | "input" | "output" | "summary" | "raw",
   sessionRef?: unknown,
