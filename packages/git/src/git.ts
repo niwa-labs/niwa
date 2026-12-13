@@ -9,7 +9,7 @@ import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, realpathSync
 import { basename, dirname, join } from "node:path";
 
 /** What a git command answered. */
-interface GitResult {
+export interface GitResult {
   readonly code: number;
   readonly stdout: string;
   readonly stderr: string;
@@ -30,6 +30,22 @@ export async function gitRun(dir: string, args: readonly string[], input?: strin
     child.exited,
   ]);
   return { code, stdout, stderr };
+}
+
+/** Run git synchronously in a directory; used during synchronous startup config reconciliation. */
+export function gitRunSync(dir: string, args: readonly string[], input?: string): GitResult {
+  const result = Bun.spawnSync(["git", "-C", dir, ...args], {
+    stdin: input === undefined ? "ignore" : new TextEncoder().encode(input),
+    stdout: "pipe",
+    stderr: "pipe",
+    // A prompt for credentials or an editor would hang the host.
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_EDITOR: "true" },
+  });
+  return {
+    code: result.exitCode,
+    stdout: result.stdout.toString(),
+    stderr: result.stderr.toString(),
+  };
 }
 
 /** Run git and give its output; a failure is an error with what git said. */

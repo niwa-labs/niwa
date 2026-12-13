@@ -53,17 +53,39 @@ import { BUILTIN_WORKFLOW, TIMER_OFFER, plugin } from "@niwa-labs/plugin";
 import type { Plugin, Subscriber } from "@niwa-labs/plugin";
 
 import {
+  RootsConfig,
   gitCleanupConfig,
   gitHeadObserve,
+  gitRootGet,
+  gitRootList,
+  gitRootMatch,
+  gitRootRegister,
+  gitRootResolve,
+  gitRootUnregister,
   gitWorktreeCreate,
   gitWorktreeGet,
   gitWorktreeList,
   gitWorktreeRemove,
+  rootPathTarget,
 } from "./actions.ts";
 import type { WorktreeEntity, WorktreeListItem, WorktreeStateFilter } from "./actions.ts";
 import { aheadOf, branchOf, commitOf, commonDirOf, copyIncluded, currentBase, gitOut, gitRun, headOf, isDirty, repoOf, topOf, verifiedRemote } from "./git.ts";
 import { registeredWorktree, verifyCheckout } from "./registration.ts";
 export { registeredWorktree } from "./registration.ts";
+import {
+  RootRefusal,
+  authorizeRootRead,
+  authorizeRootWrite,
+  isExactRootMatch,
+  matchCwd,
+  newRootId,
+  reconcileRootsConfig,
+  verifyRootAsync,
+  worktreesOf,
+} from "./roots.ts";
+import type { VerifiedRoot } from "./roots.ts";
+export { RootRefusal, worktreesOf } from "./roots.ts";
+export type { RootRefusalCode } from "./roots.ts";
 import { tryResolveWorktreeGrants } from "./sandbox.ts";
 export {
   GitMetadataRefusal,
@@ -73,10 +95,21 @@ export {
   worktreeGrantsFor,
 } from "./sandbox.ts";
 export type { GitSandboxRefusalCode, WorktreeTarget } from "./sandbox.ts";
-import { CheckoutVerified, HeadMoved, RemoteUpdated, WorktreeCreated, WorktreeRemovalClaimed, WorktreeRemoved, WorktreeReserved } from "./record-types.ts";
+import {
+  CheckoutVerified,
+  GitRootRegistered,
+  GitRootUnregistered,
+  GitRootUpdated,
+  HeadMoved,
+  RemoteUpdated,
+  WorktreeCreated,
+  WorktreeRemovalClaimed,
+  WorktreeRemoved,
+  WorktreeReserved,
+} from "./record-types.ts";
 import type { RemovalMatch, Worktree, WorktreeId } from "./record-types.ts";
-import { GIT_MIGRATIONS, GitStore, gitSessionCwdsTable, gitWorktreesTable } from "./store.ts";
-import type { WorktreeEntry } from "./store.ts";
+import { GIT_MIGRATIONS, GitStore, gitRootsTable, gitSessionCwdsTable, gitWorktreesTable, toRootRecord } from "./store.ts";
+import type { StoredRootRow, WorktreeEntry } from "./store.ts";
 
 const DAY_MS = 86_400_000;
 
@@ -308,6 +341,8 @@ export interface CleanupOptions {
 export interface GitOptions {
   /** The daily cleanup of old worktrees, a built-in workflow: on unless it is `false`. */
   readonly cleanup?: CleanupOptions | false;
+  /** Declarative list of config-managed root checkouts reconciled atomically on startup. */
+  readonly roots?: RootsConfig;
 }
 
 /** Run async `fn` across `items` with bounded concurrency, preserving order. */
@@ -348,6 +383,7 @@ export function git(options: GitOptions = {}): Plugin {
   if (cleanup !== undefined && (!Number.isInteger(cleanup.days) || cleanup.days < 0)) {
     throw new TypeError(`git({ cleanup }): days is a whole number of days, not ${String(cleanup.days)}`);
   }
+  const configuredRoots = options.roots === undefined ? undefined : RootsConfig.parse(options.roots);
 
   return plugin(
     "git",
@@ -368,9 +404,39 @@ export function git(options: GitOptions = {}): Plugin {
     api.db.migrate(GIT_MIGRATIONS);
     const worktrees = new GitStore(api.db);
     const store = () => join(api.home(), "worktrees");
+    let cachedWorktreesRoot: string | undefined;
+    const resolveWorktreesRoot = (): string => {
+      const root = worktreesOf(api.home());
+      cachedWorktreesRoot = root;
+      return root;
+    };
+    const worktreesRootFromCache = (): string => {
+      cachedWorktreesRoot ??= join(api.home(), "worktrees");
+      return cachedWorktreesRoot;
+    };
     const observeReceipts = new Map<string, ReadonlyArray<{ worktree: WorktreeId; head: string }>>();
 
-    api.declare(CheckoutVerified, WorktreeReserved, WorktreeCreated, WorktreeRemovalClaimed, WorktreeRemoved, HeadMoved, RemoteUpdated);
+    api.declare(
+      CheckoutVerified,
+      WorktreeReserved,
+      WorktreeCreated,
+      WorktreeRemovalClaimed,
+      WorktreeRemoved,
+      HeadMoved,
+      RemoteUpdated,
+      GitRootRegistered,
+      GitRootUpdated,
+      GitRootUnregistered,
+    );
+
+    if (configuredRoots !== undefined) {
+      api.service((svc) => {
+        reconcileRootsConfig(api, worktrees, configuredRoots, svc.now(), (root) => {
+          cachedWorktreesRoot = root;
+        });
+        return () => {};
+      });
+    }
 
     api.action(
       action(gitWorktreeCreate, {
@@ -411,16 +477,23 @@ export function git(options: GitOptions = {}): Plugin {
             }
           }
           ctx.db.transaction((tx) => {
+            if (earlier === undefined) {
+              const matchedRoot = worktrees.activeRootByLocal(tx.client, reserved.repo);
+              if (matchedRoot !== undefined) {
+                reserved = { ...reserved, rootId: matchedRoot.id };
+              }
+            }
             const record = tx.emit(WorktreeReserved, reserved);
             worktrees.recordReserved(tx.client, reserved, record);
           });
-          const { source, ...worktree } = reserved;
+          const { source, rootId, ...worktree } = reserved;
+          cachedWorktreesRoot = dirname(worktree.path);
           await checkout(worktree, earlier !== undefined);
           await copyIncluded(source ?? worktree.repo, worktree.path);
           await verifyCheckout(api, worktree, `${ctx.operationId}/emit/2`);
           ctx.db.transaction((tx) => {
             const record = tx.emit(WorktreeCreated, worktree);
-            worktrees.recordCreated(tx.client, worktree, record);
+            worktrees.recordCreated(tx.client, worktree, record, rootId);
           });
           const sandbox = input.includeSandbox === true ? tryResolveWorktreeGrants(worktree) : undefined;
           return { ...worktree, ...(sandbox === undefined ? {} : { sandbox }) };
@@ -875,6 +948,227 @@ export function git(options: GitOptions = {}): Plugin {
       }),
     );
 
+    // --- Explicit root checkout registry (`git.root.*`) ---
+
+    api.action(
+      action(gitRootRegister, {
+        recovery: "repeat",
+        effect: "write",
+        world: "local",
+        async run(input, ctx) {
+          const rights = api.rights?.(ctx.caller) ?? "unlimited";
+          authorizeRootWrite("git.root.register", ctx.caller, rights, rootPathTarget(input.local), ctx.answered);
+
+          const home = api.home();
+          const worktreesRoot = resolveWorktreesRoot();
+          const verified = await verifyRootAsync(input, {
+            home,
+            worktreesRoot,
+            secretsDir: api.secrets?.dir,
+            recheckTarget: (realLocal) => {
+              authorizeRootWrite("git.root.register", ctx.caller, rights, rootPathTarget(realLocal), ctx.answered);
+            },
+          });
+
+          return ctx.db.transaction((tx) => {
+            const conflicts = worktrees.findActiveRootConflicts(tx.client, {
+              local: verified.local,
+              commonDir: verified.commonDir,
+              name: verified.name,
+            });
+            if (conflicts.length === 1 && isExactRootMatch(conflicts[0]!, verified)) {
+              const existing = conflicts[0]!;
+              return { root: toRootRecord(existing), local: existing.local, worktreesRoot };
+            }
+            if (conflicts.length > 0) {
+              throw new RootRefusal(
+                "CONFLICT",
+                "an active root with this path, repository, or name is already registered",
+              );
+            }
+            const id = newRootId();
+            const now = Date.now();
+            worktrees.insertRoot(tx.client, {
+              id,
+              rev: 1,
+              name: verified.name,
+              local: verified.local,
+              commonDir: verified.commonDir,
+              remoteHost: verified.remote.host,
+              remotePath: verified.remote.path,
+              base: verified.base,
+              source: "action",
+              createdAt: now,
+              updatedAt: now,
+            });
+            tx.emit(GitRootRegistered, { id, rev: 1, source: "action" });
+            return {
+              root: {
+                id,
+                rev: 1,
+                name: verified.name,
+                remote: verified.remote,
+                base: verified.base,
+                source: "action" as const,
+              },
+              local: verified.local,
+              worktreesRoot,
+            };
+          });
+        },
+      }),
+    );
+
+    api.action(
+      action(gitRootList, {
+        recovery: "repeat",
+        effect: "read",
+        world: "niwa",
+        run(input) {
+          return worktrees.activeRootsPage(input.limit, input.cursor);
+        },
+      }),
+    );
+
+    api.action(
+      action(gitRootGet, {
+        recovery: "repeat",
+        effect: "read",
+        world: "niwa",
+        run(input, ctx) {
+          const rights = api.rights?.(ctx.caller) ?? "unlimited";
+          authorizeRootRead("git.root.get", ctx.caller, rights, input.id, ctx.answered);
+          const row = worktrees.activeRootById(input.id);
+          if (row === undefined) {
+            throw new RootRefusal("NOT_FOUND", "root not found");
+          }
+          return {
+            root: toRootRecord(row),
+            local: row.local,
+            worktreesRoot: worktreesRootFromCache(),
+          };
+        },
+      }),
+    );
+
+    api.action(
+      action(gitRootResolve, {
+        recovery: "repeat",
+        effect: "read",
+        world: "local",
+        async run(input, ctx) {
+          const rights = api.rights?.(ctx.caller) ?? "unlimited";
+          authorizeRootRead("git.root.resolve", ctx.caller, rights, input.id, ctx.answered);
+
+          const before = worktrees.activeRootById(input.id);
+          if (before === undefined) {
+            throw new RootRefusal("NOT_FOUND", "root not found");
+          }
+          if (before.rev !== input.rev) {
+            throw new RootRefusal("REVISION", "root revision mismatch");
+          }
+
+          const home = api.home();
+          const worktreesRoot = resolveWorktreesRoot();
+          let verified: VerifiedRoot;
+          try {
+            verified = await verifyRootAsync(
+              {
+                local: before.local,
+                name: before.name,
+                remote: { host: before.remoteHost, path: before.remotePath },
+                base: before.base,
+              },
+              { home, worktreesRoot, secretsDir: api.secrets?.dir },
+            );
+          } catch (error) {
+            if (error instanceof RootRefusal && error.code === "FORBIDDEN") throw error;
+            throw new RootRefusal(
+              "ROOT_CHANGED",
+              "registered root no longer matches its recorded checkout, remote, or base",
+            );
+          }
+
+          if (
+            verified.local !== before.local ||
+            verified.commonDir !== before.commonDir ||
+            verified.remote.host !== before.remoteHost ||
+            verified.remote.path !== before.remotePath ||
+            verified.base !== before.base
+          ) {
+            throw new RootRefusal(
+              "ROOT_CHANGED",
+              "registered root no longer matches its recorded checkout, remote, or base",
+            );
+          }
+
+          const after = worktrees.activeRootById(input.id);
+          if (after === undefined) {
+            throw new RootRefusal("NOT_FOUND", "root was unregistered during resolution");
+          }
+          if (after.rev !== input.rev) {
+            throw new RootRefusal("REVISION", "root revision changed during resolution");
+          }
+
+          return { root: toRootRecord(after), local: after.local, worktreesRoot };
+        },
+      }),
+    );
+
+    api.action(
+      action(gitRootUnregister, {
+        recovery: "repeat",
+        effect: "write",
+        world: "niwa",
+        run(input, ctx) {
+          const rights = api.rights?.(ctx.caller) ?? "unlimited";
+          authorizeRootWrite("git.root.unregister", ctx.caller, rights, input.id, ctx.answered);
+
+          return ctx.db.transaction((tx) => {
+            const row = worktrees.rootById(input.id, tx.client);
+            if (row === undefined) {
+              throw new RootRefusal("NOT_FOUND", "root not found");
+            }
+            if (row.removedAt !== null) {
+              if (row.source === "action" && row.rev === input.rev + 1) {
+                return { id: row.id, rev: row.rev, removed: true as const };
+              }
+              throw new RootRefusal("NOT_FOUND", "root not found");
+            }
+            if (row.source === "config") {
+              throw new RootRefusal("CONFIG_OWNED", "config-owned roots cannot be unregistered via action");
+            }
+            if (row.rev !== input.rev) {
+              throw new RootRefusal("REVISION", "root revision mismatch");
+            }
+            const nextRev = row.rev + 1;
+            const now = Date.now();
+            const updated = worktrees.markRootRemoved(tx.client, row.id, row.rev, nextRev, now);
+            if (!updated) {
+              throw new RootRefusal("REVISION", "root revision mismatch");
+            }
+            tx.emit(GitRootUnregistered, { id: row.id, rev: nextRev, source: "action" });
+            return { id: row.id, rev: nextRev, removed: true as const };
+          });
+        },
+      }),
+    );
+
+    api.action(
+      action(gitRootMatch, {
+        recovery: "repeat",
+        effect: "read",
+        world: "niwa",
+        run(input) {
+          const activeRoots = worktrees.activeRoots();
+          const activeWorktrees = worktrees.activeWorktreePaths();
+          const worktreesRoot =
+            activeRoots.length === 0 && activeWorktrees.length === 0 ? undefined : worktreesRootFromCache();
+          return matchCwd(input.cwd, activeRoots, activeWorktrees, worktreesRoot);
+        },
+      }),
+    );
+
   },
     { summary: "Managed Git worktrees, branches, and head tracking" },
   );
@@ -896,11 +1190,23 @@ function orphanDirs(store: string): string[] {
 
 export {
   CreatedWorktree,
+  RootByIdInput,
+  RootItem,
+  RootPageInput,
+  RootPinInput,
+  RootRegisterInput,
+  RootsConfig,
   SessionWorktree,
   WorktreeListItem,
   WorktreeStateFilter,
   gitCleanupConfig,
   gitHeadObserve,
+  gitRootGet,
+  gitRootList,
+  gitRootMatch,
+  gitRootRegister,
+  gitRootResolve,
+  gitRootUnregister,
   WorktreeEntity,
   WorktreeOption,
   WorktreeState,
@@ -913,8 +1219,20 @@ export type { WorktreeOptionGiven } from "./actions.ts";
 export {
   CommitId,
   GIT_TYPES,
+  GitRootRegistered,
+  GitRootUnregistered,
+  GitRootUpdated,
   HeadMoved,
   RemoteUpdated,
+  RootBase,
+  RootEventPayload,
+  RootId,
+  RootLocal,
+  RootName,
+  RootRecord,
+  RootRemote,
+  RootRev,
+  RootSource,
   Worktree,
   WorktreeCreated,
   WorktreeId,
@@ -923,5 +1241,5 @@ export {
   WorktreeRemoved,
   WorktreeReserved,
 } from "./record-types.ts";
-export { GIT_MIGRATIONS, GitStore, gitSessionCwdsTable, gitWorktreesTable } from "./store.ts";
-export type { WorktreeEntry } from "./store.ts";
+export { GIT_MIGRATIONS, GitStore, gitRootsTable, gitSessionCwdsTable, gitWorktreesTable, toRootRecord } from "./store.ts";
+export type { StoredRootRow, WorktreeEntry } from "./store.ts";

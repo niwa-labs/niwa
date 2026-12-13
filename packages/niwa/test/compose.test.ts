@@ -129,3 +129,59 @@ test("niwa's MCP server declares what it reads in a box as an inline profile, wh
   const checkout = (niwa.niwaMcpProfile({ NIWA_CLIENT_BIN: "/opt/niwa/bin/niwa" }) as { read: string[] }).read;
   expect(checkout.map((path) => path.split("/").at(-1))).toEqual(["packages", "node_modules"]);
 });
+
+test("defaultComposition forwards git.roots into @niwa-labs/git and serves git.root.* actions", async () => {
+  const home = await tempHome();
+  try {
+    const repo = join(home.path, "repo");
+    mkdirSync(repo);
+    const run = (...args: string[]) => {
+      const res = Bun.spawnSync(["git", "-C", repo, ...args], {
+        stdout: "pipe",
+        stderr: "pipe",
+        env: {
+          ...process.env,
+          GIT_CONFIG_GLOBAL: "/dev/null",
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_AUTHOR_NAME: "niwa test",
+          GIT_AUTHOR_EMAIL: "test@niwa.invalid",
+          GIT_COMMITTER_NAME: "niwa test",
+          GIT_COMMITTER_EMAIL: "test@niwa.invalid",
+        },
+      });
+      if (res.exitCode !== 0) throw new Error(res.stderr.toString());
+    };
+    run("init", "-q", "-b", "main");
+    await Bun.write(join(repo, "README.md"), "hello\n");
+    run("add", ".");
+    run("commit", "-q", "-m", "init");
+    run("remote", "add", "origin", "https://forge.example/team/demo.git");
+
+    const hostHome = join(home.path, "niwa");
+    const plugins = niwa.defaultComposition({
+      home: hostHome,
+      harnesses: new niwa.HarnessInstanceRegistry(),
+      git: { cleanup: false, roots: [{ local: repo, name: "demo", base: "main" }] },
+    });
+    const host = createNiwa({ home: hostHome });
+    host.use(...plugins);
+    await host.serve();
+    try {
+      const listed = await host.call(niwa.gitRootList, {});
+      expect(listed.items).toHaveLength(1);
+      expect(listed.items[0]).toMatchObject({
+        name: "demo",
+        base: "main",
+        source: "config",
+        remote: { host: "forge.example", path: "team/demo" },
+      });
+      const got = await host.call(niwa.gitRootGet, { id: listed.items[0]!.id });
+      expect(got.local).toBe(realpathSync(repo));
+      expect(got.worktreesRoot).toBe(niwa.worktreesOf(hostHome));
+    } finally {
+      await host.close();
+    }
+  } finally {
+    await home.cleanup();
+  }
+}, 60_000);

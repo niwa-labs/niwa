@@ -14,6 +14,83 @@ import { z } from "zod";
 export const WorktreeId = idSchema("worktree");
 export type WorktreeId = Id<"worktree">;
 
+/** The id of a registered root checkout: `root-<32 lowercase hex>`. */
+export const RootId = z.string().regex(/^root-[0-9a-f]{32}$/);
+export type RootId = z.infer<typeof RootId>;
+
+/** Monotonically increasing positive revision number for a registered root checkout. */
+export const RootRev = z.int().positive();
+
+/** Canonical absolute local path for a root checkout, working directory, or worktrees store. */
+export const RootLocal = z
+  .string()
+  .min(2)
+  .max(4096)
+  .regex(/^(?:\/|[a-zA-Z]:[\\/])/)
+  .refine((v) => !/[\x00-\x1f]/.test(v));
+
+/** Human-readable unique (case-insensitive) name of a registered root checkout. */
+export const RootName = z
+  .string()
+  .trim()
+  .min(1)
+  .max(48)
+  .regex(/^[^/\\\x00-\x1f]+$/);
+
+/** Local base branch name verified for a registered root checkout. */
+export const RootBase = z
+  .string()
+  .min(1)
+  .max(255)
+  .regex(/^[^\s\x00-\x1f]+$/);
+
+/** Normalized server remote pair `{ host, path }` without credentials or `.git` suffix. */
+export const RootRemote = z.strictObject({
+  host: z
+    .string()
+    .min(1)
+    .max(255)
+    .regex(/^[^\s/@\\]+$/),
+  path: z
+    .string()
+    .min(1)
+    .max(1024)
+    .regex(/^[^\s/\\]+(?:\/[^\s/\\]+)*$/),
+});
+export type RootRemote = z.infer<typeof RootRemote>;
+
+/** Ownership source of a registered root checkout. */
+export const RootSource = z.enum(["action", "config"]);
+export type RootSource = z.infer<typeof RootSource>;
+
+/** Public representation of a registered root checkout without local filesystem paths. */
+export const RootRecord = z.strictObject({
+  id: RootId,
+  rev: RootRev,
+  name: RootName,
+  remote: RootRemote,
+  base: RootBase,
+  source: RootSource,
+});
+export type RootRecord = z.infer<typeof RootRecord>;
+
+/** Journal payload emitted when a root checkout is registered, updated, or unregistered. */
+export const RootEventPayload = z.strictObject({
+  id: RootId,
+  rev: RootRev,
+  source: RootSource,
+});
+export type RootEventPayload = z.infer<typeof RootEventPayload>;
+
+/** A root checkout was explicitly registered. */
+export const GitRootRegistered = record("git.root.registered", RootEventPayload);
+
+/** A config-managed root checkout updated its name or base branch while keeping its identity. */
+export const GitRootUpdated = record("git.root.updated", RootEventPayload);
+
+/** A root checkout registration was removed (tombstoned without touching Git files). */
+export const GitRootUnregistered = record("git.root.unregistered", RootEventPayload);
+
 /** A full commit id. */
 export const CommitId = z.string().regex(/^[0-9a-f]{40,64}$/, "a full commit id");
 
@@ -46,6 +123,8 @@ export const WorktreeReserved = record(
   Worktree.extend({
     /** The checkout asked for, when it differs from the repository that owns it. */
     source: z.string().min(1).optional(),
+    /** The active registered root checkout that owned the canonical repository when reserved. */
+    rootId: RootId.optional(),
   }),
 );
 
@@ -145,4 +224,15 @@ export const RemoteUpdated = record(
 );
 
 /** Every record type of the git module. */
-export const GIT_TYPES = [WorktreeReserved, CheckoutVerified, WorktreeCreated, WorktreeRemovalClaimed, WorktreeRemoved, HeadMoved, RemoteUpdated] as const;
+export const GIT_TYPES = [
+  WorktreeReserved,
+  CheckoutVerified,
+  WorktreeCreated,
+  WorktreeRemovalClaimed,
+  WorktreeRemoved,
+  HeadMoved,
+  RemoteUpdated,
+  GitRootRegistered,
+  GitRootUpdated,
+  GitRootUnregistered,
+] as const;

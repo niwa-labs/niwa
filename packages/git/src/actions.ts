@@ -8,9 +8,23 @@
 
 import { z } from "zod";
 
-import { EntityDescription, IdText, SessionRefSchema, actionRef } from "@niwa-labs/core";
+import { EntityDescription, IdText, SessionRefSchema, actionRef, isCallTarget } from "@niwa-labs/core";
 
-import { CommitId, RemovalMatch, Worktree, WorktreeId, WorktreeRemote, WorktreeSandboxGrants } from "./record-types.ts";
+import {
+  CommitId,
+  RemovalMatch,
+  RootBase,
+  RootId,
+  RootLocal,
+  RootName,
+  RootRecord,
+  RootRemote,
+  RootRev,
+  Worktree,
+  WorktreeId,
+  WorktreeRemote,
+  WorktreeSandboxGrants,
+} from "./record-types.ts";
 
 /** What a worktree is made from for `session.start`, `session()` and `ask()`: `true`, or the parts to choose. */
 export const WorktreeOption = z.union([
@@ -157,4 +171,120 @@ export const gitCleanupConfig = actionRef("git.cleanup.config", {
   input: z.object({}),
   output: z.object({ days: z.number().int().min(0) }),
   internal: true,
+});
+
+/** Encode an absolute path as a safe grant call target without touching the filesystem. */
+export function rootPathTarget(path: string): string | undefined {
+  const normalized = path.replaceAll("\\", "/");
+  const isPosix = normalized.startsWith("/");
+  const rawSegments = normalized.split("/");
+  const segments: string[] = [];
+  for (const segment of rawSegments) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") return undefined;
+    segments.push(segment);
+  }
+  if (segments.length === 0) return undefined;
+  const escaped = (char: string): string =>
+    [...new TextEncoder().encode(char)]
+      .map((byte) => `%${byte.toString(16).toUpperCase().padStart(2, "0")}`)
+      .join("");
+  const joined = `${isPosix ? "/" : ""}${segments.join("/")}`.replace(/[\s*@:{}%]/g, escaped);
+  return isCallTarget(joined) ? joined : undefined;
+}
+
+/** Input to explicitly register a local main Git checkout as a root project. */
+export const RootRegisterInput = z.strictObject({
+  local: RootLocal,
+  name: RootName.optional(),
+  remote: RootRemote.optional(),
+  base: RootBase.optional(),
+});
+export type RootRegisterInput = z.input<typeof RootRegisterInput>;
+
+/** Declarative list of config-managed root checkouts accepted by `git({ roots })`. */
+export const RootsConfig = z.array(RootRegisterInput);
+export type RootsConfig = z.input<typeof RootsConfig>;
+
+/** Registered root checkout together with its canonical local path and managed worktrees directory. */
+export const RootItem = z.strictObject({
+  root: RootRecord,
+  local: RootLocal,
+  worktreesRoot: RootLocal,
+});
+export type RootItem = z.infer<typeof RootItem>;
+
+/** Pagination input for listing active registered root checkouts. */
+export const RootPageInput = z.strictObject({
+  limit: z.int().min(1).max(100).default(50),
+  cursor: RootId.optional(),
+});
+
+/** Lookup input identifying one registered root checkout by ID. */
+export const RootByIdInput = z.strictObject({
+  id: RootId,
+});
+
+/** Revision-pinned input identifying one registered root checkout by `(id, rev)`. */
+export const RootPinInput = z.strictObject({
+  id: RootId,
+  rev: RootRev,
+});
+
+export const gitRootRegister = actionRef("git.root.register", {
+  description:
+    "Explicitly register a verified local main Git checkout with its remote and base branch (no directory scanning).",
+  input: RootRegisterInput,
+  output: RootItem,
+  target: (input) => rootPathTarget(input.local),
+});
+
+export const gitRootList = actionRef("git.root.list", {
+  description:
+    "List active registered root checkouts from SQLite in ascending ID order without filesystem or Git access.",
+  input: RootPageInput,
+  output: z.strictObject({
+    items: z.array(RootRecord).max(100),
+    nextCursor: RootId.nullable(),
+  }),
+});
+
+export const gitRootGet = actionRef("git.root.get", {
+  description:
+    "Read one active registered root checkout binding and local paths from SQLite without filesystem or Git access.",
+  input: RootByIdInput,
+  output: RootItem,
+  target: (input) => input.id,
+});
+
+export const gitRootResolve = actionRef("git.root.resolve", {
+  description:
+    "Re-verify one pinned active root checkout against live local Git state without mutating the registry.",
+  input: RootPinInput,
+  output: RootItem,
+  target: (input) => input.id,
+});
+
+export const gitRootUnregister = actionRef("git.root.unregister", {
+  description:
+    "Tombstone an action-owned root checkout registration by pinned revision without touching Git files or worktrees.",
+  input: RootPinInput,
+  output: z.strictObject({
+    id: RootId,
+    rev: RootRev,
+    removed: z.literal(true),
+  }),
+  target: (input) => input.id,
+});
+
+export const gitRootMatch = actionRef("git.root.match", {
+  description:
+    "Match a normalized absolute cwd against active registered roots and active child worktree paths in SQLite only.",
+  input: z.strictObject({
+    cwd: RootLocal,
+  }),
+  output: z.strictObject({
+    root: RootRecord.nullable(),
+    worktree: z.string().min(1).nullable(),
+  }),
 });

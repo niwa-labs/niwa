@@ -59,6 +59,7 @@ export interface DefaultCompositionOptions {
   readonly agents?: AgentOptions;
   /** Enable the sessions launch environment context for this host. */
   readonly environmentContext?: EnvironmentContextOptions;
+  /** Options for `@niwa-labs/git` (worktree cleanup schedule and declarative `roots` checkout registry). */
   readonly git?: GitOptions;
   readonly workflow?: WorkflowOptions;
   /**

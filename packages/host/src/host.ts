@@ -4438,7 +4438,7 @@ function refuse(connection: Connection, id: number, error: unknown): void {
     id,
     ok: false,
     error: error instanceof Error ? error.message : String(error),
-    code: error instanceof CallError ? error.code : error instanceof NotSent ? error.code : error instanceof Error ? error.name : undefined,
+    code: error instanceof CallError || error instanceof NotSent || error instanceof CatchableError ? error.code : error instanceof Error ? error.name : undefined,
     ...(error instanceof RecordRefused ? {refusal: {
       code: error.code, reason: error.reason, entity: error.entity, recordType: error.recordType, audit: error.audit,
     }} : {}),

@@ -6,7 +6,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, inArray, ne } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 import {
@@ -21,8 +21,24 @@ import type { IssuedId, RecordId, StoredRecord } from "@niwa-labs/core";
 import { shortIdCondition } from "@niwa-labs/plugin";
 import type { DrizzleDb, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 
-import { WorktreeId, WorktreeReserved } from "./record-types.ts";
-import type { Worktree, WorktreeRemote } from "./record-types.ts";
+import { RootId, RootSource, WorktreeId, WorktreeReserved } from "./record-types.ts";
+import type { RootRecord, Worktree, WorktreeRemote } from "./record-types.ts";
+
+/** Drizzle table holding explicitly registered main Git root checkouts (active and tombstoned). */
+export const gitRootsTable = sqliteTable("git_roots", {
+  id: text("id").primaryKey().notNull(),
+  rev: integer("rev").notNull(),
+  name: text("name").notNull(),
+  local: text("local").notNull(),
+  commonDir: text("common_dir").notNull(),
+  remoteHost: text("remote_host").notNull(),
+  remotePath: text("remote_path").notNull(),
+  base: text("base").notNull(),
+  source: text("source").notNull(),
+  createdAt: integer("created_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+  removedAt: integer("removed_at"),
+});
 
 /** Drizzle table holding managed git worktrees, their last observed head, and verified remote. */
 export const gitWorktreesTable = sqliteTable(
@@ -41,11 +57,13 @@ export const gitWorktreesTable = sqliteTable(
     createdSeq: integer("created_seq").notNull().default(0),
     lastHead: text("last_head"),
     lastRemoteJson: text("last_remote_json"),
+    rootId: text("root_id"),
   },
   (table) => [
     index("idx_git_worktrees_status").on(table.status, table.createdSeq),
     index("idx_git_worktrees_seed_record_id").on(table.seedRecordId),
     index("idx_git_worktrees_path").on(table.path),
+    index("git_worktrees_root").on(table.rootId),
   ],
 );
 
@@ -86,9 +104,87 @@ CREATE TABLE IF NOT EXISTS git_session_cwds (
 );
 `,
   },
+  {
+    version: 2,
+    name: "create_git_roots",
+    sql: `
+CREATE TABLE IF NOT EXISTS git_roots (
+  id          TEXT    PRIMARY KEY NOT NULL,
+  rev         INTEGER NOT NULL CHECK(rev > 0),
+  name        TEXT    NOT NULL,
+  local       TEXT    NOT NULL,
+  common_dir  TEXT    NOT NULL,
+  remote_host TEXT    NOT NULL,
+  remote_path TEXT    NOT NULL,
+  base        TEXT    NOT NULL,
+  source      TEXT    NOT NULL CHECK(source IN ('config', 'action')),
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL,
+  removed_at  INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS git_root_local  ON git_roots(local)               WHERE removed_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS git_root_common ON git_roots(common_dir)          WHERE removed_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS git_root_name   ON git_roots(name COLLATE NOCASE) WHERE removed_at IS NULL;
+`,
+    up: ({ sqlite }) => {
+      const cols = sqlite
+        .query<{ name: string }, []>("PRAGMA table_info(git_worktrees)")
+        .all();
+      if (!cols.some((col) => col.name === "root_id")) {
+        sqlite.exec("ALTER TABLE git_worktrees ADD COLUMN root_id TEXT REFERENCES git_roots(id);");
+      }
+      sqlite.exec("CREATE INDEX IF NOT EXISTS git_worktrees_root ON git_worktrees(root_id);");
+    },
+  },
 ];
 
 type WorktreeRow = typeof gitWorktreesTable.$inferSelect;
+type RootRow = typeof gitRootsTable.$inferSelect;
+
+/** Materialized root row stored in `git_roots`. */
+export interface StoredRootRow {
+  readonly id: RootId;
+  readonly rev: number;
+  readonly name: string;
+  readonly local: string;
+  readonly commonDir: string;
+  readonly remoteHost: string;
+  readonly remotePath: string;
+  readonly base: string;
+  readonly source: RootSource;
+  readonly createdAt: number;
+  readonly updatedAt: number;
+  readonly removedAt: number | null;
+}
+
+/** Public `RootRecord` projection of a stored `git_roots` row without filesystem paths. */
+export function toRootRecord(row: StoredRootRow): RootRecord {
+  return {
+    id: row.id,
+    rev: row.rev,
+    name: row.name,
+    remote: { host: row.remoteHost, path: row.remotePath },
+    base: row.base,
+    source: row.source,
+  };
+}
+
+function decodeRoot(row: RootRow): StoredRootRow {
+  return {
+    id: RootId.parse(row.id),
+    rev: row.rev,
+    name: row.name,
+    local: row.local,
+    commonDir: row.commonDir,
+    remoteHost: row.remoteHost,
+    remotePath: row.remotePath,
+    base: row.base,
+    source: RootSource.parse(row.source),
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    removedAt: row.removedAt,
+  };
+}
 
 /** Materialized worktree state as the git actions read it. */
 export interface WorktreeEntry {
@@ -98,6 +194,7 @@ export interface WorktreeEntry {
   readonly removed: boolean;
   readonly lastHead?: string;
   readonly lastRemote?: WorktreeRemote;
+  readonly rootId?: RootId;
 }
 
 function candidateWorktreeIds(seed: RecordId): string[] {
@@ -126,6 +223,7 @@ function decodeEntry(row: WorktreeRow): WorktreeEntry {
     removed: row.status === "removed",
     ...(row.lastHead === null ? {} : { lastHead: row.lastHead }),
     ...(row.lastRemoteJson === null ? {} : { lastRemote: JSON.parse(row.lastRemoteJson) as WorktreeRemote }),
+    ...(row.rootId === null ? {} : { rootId: RootId.parse(row.rootId) }),
   };
 }
 
@@ -245,12 +343,13 @@ export class GitStore {
         createdSeq: record.seq,
         lastHead: null,
         lastRemoteJson: null,
+        rootId: d.rootId ?? null,
       })
       .onConflictDoNothing({ target: gitWorktreesTable.id })
       .run();
   }
 
-  recordCreated(client: DrizzleDb, d: Worktree, record: Pick<StoredRecord, "id" | "at" | "seq">): void {
+  recordCreated(client: DrizzleDb, d: Worktree, record: Pick<StoredRecord, "id" | "at" | "seq">, rootId?: RootId): void {
     client
       .insert(gitWorktreesTable)
       .values({
@@ -267,6 +366,7 @@ export class GitStore {
         createdSeq: record.seq,
         lastHead: null,
         lastRemoteJson: null,
+        rootId: rootId ?? null,
       })
       .onConflictDoUpdate({
         target: gitWorktreesTable.id,
@@ -280,6 +380,7 @@ export class GitStore {
           baseSha: d.baseSha,
           createdAt: record.at,
           createdSeq: record.seq,
+          ...(rootId === undefined ? {} : { rootId }),
         },
       })
       .run();
@@ -323,5 +424,183 @@ export class GitStore {
   recordSessionEnded(session: string): void {
     if (!this.db.open) return;
     this.db.client.delete(gitSessionCwdsTable).where(eq(gitSessionCwdsTable.session, session)).run();
+  }
+
+  // --- Root registry persistence (SQLite only) ---
+
+  /** Paginate active registered roots in ascending ID order. */
+  activeRootsPage(limit: number, cursor?: RootId): { items: RootRecord[]; nextCursor: RootId | null } {
+    if (!this.db.open) return { items: [], nextCursor: null };
+    const where =
+      cursor === undefined
+        ? isNull(gitRootsTable.removedAt)
+        : and(isNull(gitRootsTable.removedAt), gt(gitRootsTable.id, cursor));
+    const rows = this.db.client
+      .select()
+      .from(gitRootsTable)
+      .where(where)
+      .orderBy(asc(gitRootsTable.id))
+      .limit(limit + 1)
+      .all()
+      .map(decodeRoot);
+    const hasMore = rows.length > limit;
+    const page = hasMore ? rows.slice(0, limit) : rows;
+    const nextCursor = hasMore && page.length > 0 ? page.at(-1)!.id : null;
+    return { items: page.map(toRootRecord), nextCursor };
+  }
+
+  /** Lookup one active registered root by ID. */
+  activeRootById(id: RootId, client?: DrizzleDb): StoredRootRow | undefined {
+    const db = client ?? (this.db.open ? this.db.client : undefined);
+    if (db === undefined) return undefined;
+    const row = db
+      .select()
+      .from(gitRootsTable)
+      .where(and(eq(gitRootsTable.id, id), isNull(gitRootsTable.removedAt)))
+      .limit(1)
+      .get();
+    return row === undefined ? undefined : decodeRoot(row);
+  }
+
+  /** Lookup one registered root by ID, including tombstones. */
+  rootById(id: RootId, client?: DrizzleDb): StoredRootRow | undefined {
+    const db = client ?? (this.db.open ? this.db.client : undefined);
+    if (db === undefined) return undefined;
+    const row = db.select().from(gitRootsTable).where(eq(gitRootsTable.id, id)).limit(1).get();
+    return row === undefined ? undefined : decodeRoot(row);
+  }
+
+  /** Lookup an active root by its canonical local path inside a transaction. */
+  activeRootByLocal(client: DrizzleDb, local: string): StoredRootRow | undefined {
+    const row = client
+      .select()
+      .from(gitRootsTable)
+      .where(and(eq(gitRootsTable.local, local), isNull(gitRootsTable.removedAt)))
+      .limit(1)
+      .get();
+    return row === undefined ? undefined : decodeRoot(row);
+  }
+
+  /** List all active registered roots ordered by ID ascending. */
+  activeRoots(client?: DrizzleDb): StoredRootRow[] {
+    const db = client ?? (this.db.open ? this.db.client : undefined);
+    if (db === undefined) return [];
+    return db
+      .select()
+      .from(gitRootsTable)
+      .where(isNull(gitRootsTable.removedAt))
+      .orderBy(asc(gitRootsTable.id))
+      .all()
+      .map(decodeRoot);
+  }
+
+  /** List active child worktree paths and optional linked root IDs from SQLite only. */
+  activeWorktreePaths(): Array<{ readonly id: WorktreeId; readonly path: string; readonly repo: string; readonly rootId: RootId | null }> {
+    if (!this.db.open) return [];
+    return this.db.client
+      .select({
+        id: gitWorktreesTable.id,
+        path: gitWorktreesTable.path,
+        repo: gitWorktreesTable.repo,
+        rootId: gitWorktreesTable.rootId,
+      })
+      .from(gitWorktreesTable)
+      .where(eq(gitWorktreesTable.status, "active"))
+      .orderBy(asc(gitWorktreesTable.id))
+      .all()
+      .map((row) => ({
+        id: WorktreeId.parse(row.id),
+        path: row.path,
+        repo: row.repo,
+        rootId: row.rootId === null ? null : RootId.parse(row.rootId),
+      }));
+  }
+
+  /** Find any active root rows colliding on local path, common Git dir, or case-insensitive name. */
+  findActiveRootConflicts(
+    client: DrizzleDb,
+    candidate: { readonly local: string; readonly commonDir: string; readonly name: string },
+  ): StoredRootRow[] {
+    return client
+      .select()
+      .from(gitRootsTable)
+      .where(
+        and(
+          isNull(gitRootsTable.removedAt),
+          or(
+            eq(gitRootsTable.local, candidate.local),
+            eq(gitRootsTable.commonDir, candidate.commonDir),
+            sql`${gitRootsTable.name} = ${candidate.name} COLLATE NOCASE`,
+          ),
+        ),
+      )
+      .all()
+      .map(decodeRoot);
+  }
+
+  /** Insert a new active root row inside an atomic transaction. */
+  insertRoot(client: DrizzleDb, row: Omit<StoredRootRow, "removedAt">): void {
+    client
+      .insert(gitRootsTable)
+      .values({
+        id: row.id,
+        rev: row.rev,
+        name: row.name,
+        local: row.local,
+        commonDir: row.commonDir,
+        remoteHost: row.remoteHost,
+        remotePath: row.remotePath,
+        base: row.base,
+        source: row.source,
+        createdAt: row.createdAt,
+        updatedAt: row.updatedAt,
+        removedAt: null,
+      })
+      .run();
+  }
+
+  /** Temporarily rename an active root inside a transaction to allow atomic config name swaps. */
+  renameRootTemp(client: DrizzleDb, id: RootId, tempName: string): void {
+    client
+      .update(gitRootsTable)
+      .set({ name: tempName })
+      .where(and(eq(gitRootsTable.id, id), isNull(gitRootsTable.removedAt)))
+      .run();
+  }
+
+  /** Update an active config-managed root's name/base and bump its revision with CAS check. */
+  updateRootMeta(
+    client: DrizzleDb,
+    id: RootId,
+    expectedRev: number,
+    next: { readonly name: string; readonly base: string; readonly rev: number; readonly updatedAt: number },
+  ): boolean {
+    const updated = client
+      .update(gitRootsTable)
+      .set({
+        name: next.name,
+        base: next.base,
+        rev: next.rev,
+        updatedAt: next.updatedAt,
+      })
+      .where(and(eq(gitRootsTable.id, id), eq(gitRootsTable.rev, expectedRev), isNull(gitRootsTable.removedAt)))
+      .returning({ id: gitRootsTable.id })
+      .all();
+    return updated.length === 1;
+  }
+
+  /** Tombstone an active root row with CAS on `(id, rev)` and bump its revision. */
+  markRootRemoved(client: DrizzleDb, id: RootId, expectedRev: number, nextRev: number, now: number): boolean {
+    const updated = client
+      .update(gitRootsTable)
+      .set({
+        rev: nextRev,
+        updatedAt: now,
+        removedAt: now,
+      })
+      .where(and(eq(gitRootsTable.id, id), eq(gitRootsTable.rev, expectedRev), isNull(gitRootsTable.removedAt)))
+      .returning({ id: gitRootsTable.id })
+      .all();
+    return updated.length === 1;
   }
 }
