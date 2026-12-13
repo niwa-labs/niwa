@@ -193,12 +193,41 @@ export interface SessionStorageGroup {
 }
 
 /**
+ * Lightweight on-disk source fingerprint for one session, produced without parsing transcript
+ * contents. Used by `@niwa-labs/history` to skip re-reading unchanged sessions when updating its
+ * persistent SQLite metadata cache and full-text search index.
+ */
+export interface SessionSourceFingerprint {
+  /** Native session id as this reading side names it. */
+  readonly native: NativeSessionId;
+  /** Canonical backing file path or logical storage key (e.g. `<dbPath>#<id>`). */
+  readonly sourcePath: string;
+  /** Last modification time of the backing source in epoch ms (integer). */
+  readonly mtimeMs: number;
+  /** Byte size or monotonic revision of the backing source. */
+  readonly size: number;
+  /** Optional version stamp for auxiliary metadata (e.g. thread title index) that invalidates metadata only. */
+  readonly auxStamp?: string;
+  /**
+   * Optional pre-resolved metadata when the backend (e.g. a single SQLite sessions table) already
+   * retrieves complete `SessionInfo` during probing at zero extra cost.
+   */
+  readonly info?: SessionInfo;
+}
+
+/**
  * The reading side of a harness. An undeclared ability is refused by name and an installation that
  * cannot serve one says so (capabilities.ts).
  */
 export interface SessionReading {
   /** Lists sessions from the harness's files; the harness need not be running. */
   list(filter?: SessionFilter): AsyncIterable<SessionInfo>;
+
+  /**
+   * Optional fast source probe returning lightweight `(native, sourcePath, mtimeMs, size)`
+   * fingerprints without parsing transcript bodies. Callers fall back to `list()` when omitted.
+   */
+  probe?(): Promise<readonly SessionSourceFingerprint[]> | AsyncIterable<SessionSourceFingerprint>;
 
   /** Reads a session; `from` is a locator taken from an earlier record of the same session. */
   read(id: SessionId, from?: Locator): AsyncIterable<SessionRecord>;
@@ -220,6 +249,28 @@ export interface SessionReading {
 
   /** Physical storage group descriptor for deduplicating shared-home installations. */
   storageGroup?(): SessionStorageGroup | undefined;
+}
+
+/** Run an async mapper over `items` with bounded concurrency, preserving input order. */
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  const out = new Array<R>(items.length);
+  let next = 0;
+  await Promise.all(
+    Array.from({ length: limit }, async () => {
+      while (next < items.length) {
+        const index = next;
+        next += 1;
+        out[index] = await fn(items[index]!, index);
+      }
+    }),
+  );
+  return out;
 }
 
 /** Compare two locators using the reading adapter's canonical equivalence when available. */

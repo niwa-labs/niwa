@@ -289,3 +289,108 @@ export interface SignalHandlerOffer<P = any, R = any> {
  * a separate signals plugin to be installed.
  */
 export const SIGNAL_HANDLER: OfferKey<SignalHandlerOffer> = offerKey("signal.handler", "host");
+
+/** Descriptor of one readable harness storage group passed to a history search accelerator. */
+export interface HistoryStorageDescriptor {
+  /** Canonical storage group key (`${format}:${root}` or `solo:${harness}`). */
+  readonly key: string;
+  /** Storage format family (e.g. "claude", "codex", "pi", "grok", "opencode", "zcode", "agy", "minimax"). */
+  readonly format: string;
+  /** Canonical realpath of the storage root on disk. */
+  readonly root: string;
+  /** Canonical harness installation id attributed to unmanaged sessions in this group. */
+  readonly canonicalHarness: string;
+  /** All readable harness installation ids sharing this storage group. */
+  readonly harnesses: readonly string[];
+}
+
+/** One hit returned by an optional cross-session history search accelerator. */
+export interface HistoryAcceleratorHit {
+  /** Storage group key matching one of the queried `HistoryStorageDescriptor.key` values. */
+  readonly storageKey: string;
+  /** Native session id as Niwa's reading side names it. */
+  readonly native: string;
+  /** Backing source file path, when known. */
+  readonly sourcePath?: string;
+  /** Record kind (e.g. "user", "assistant", "tool-call", "tool-result", or "message"). */
+  readonly kind: string;
+  /** 0-based record or line index when known. */
+  readonly index?: number;
+  /** Native locator if known; omitted when the accelerator does not produce Niwa locators. */
+  readonly locator?: string;
+  /** Snippet text around the match (or raw matched text before snippet clipping). */
+  readonly snippet: string;
+  /** Full matched text when available (used for exact byte accounting and snippet generation). */
+  readonly content?: string;
+  /** True when the accelerator itself truncated `content`/`snippet`. */
+  readonly truncated?: boolean;
+  /** Relevance score (higher is more relevant). */
+  readonly score?: number;
+  /** Session title when known. */
+  readonly title?: string;
+  /** Session working directory when known. */
+  readonly cwd?: string;
+  /** Match/message timestamp in epoch ms when known. */
+  readonly at?: number;
+}
+
+/** Coverage claim returned by an accelerator for a cross-session search request. */
+export interface HistoryAcceleratorCoverage {
+  /**
+   * Storage group keys where this accelerator is healthy and authoritative for all (or a well-defined
+   * subset of) sessions. Any group or source not covered here falls back to Niwa's native FTS5 index.
+   */
+  readonly groups: ReadonlyMap<
+    string,
+    {
+      /**
+       * Optional per-source coverage predicate. Return `false` for files the accelerator does not
+       * index (e.g. compressed archives or sessions modified after the accelerator's last index
+       * timestamp) so Niwa's native FTS5 indexes and merges them seamlessly.
+       */
+      readonly coversSource?: (sourcePath: string, mtimeMs?: number) => boolean;
+    }
+  >;
+}
+
+/** Query passed to an optional cross-session history search accelerator. */
+export interface HistoryAcceleratorSearchRequest {
+  readonly query: string;
+  readonly groups: readonly HistoryStorageDescriptor[];
+  readonly cwd?: string;
+  readonly since?: number;
+  readonly kind?: readonly string[];
+  readonly limit: number;
+  readonly offset: number;
+}
+
+/** Response returned by an optional cross-session history search accelerator. */
+export interface HistoryAcceleratorSearchResult {
+  readonly hits: readonly HistoryAcceleratorHit[];
+  readonly hasMore?: boolean;
+}
+
+/**
+ * Optional accelerator plugin offer for cross-session history search (`api.offer(HISTORY_ACCELERATOR, ...)`).
+ *
+ * Read at runtime by `@niwa-labs/history` and `@niwa-labs/sessions` via `api.offers(HISTORY_ACCELERATOR)`.
+ * Uncovered storage groups, unsupported sources, or accelerator failures degrade transparently to
+ * Niwa's built-in SQLite + FTS5 index so search works uniformly across all harnesses.
+ */
+export interface HistoryAcceleratorOffer {
+  /** Short accelerator identifier (e.g. "cass"). */
+  readonly id: string;
+  /**
+   * Determine which of `groups` this accelerator currently covers healthily.
+   * Must be fast and never throw; return an empty map when unavailable or stale.
+   */
+  coverage(groups: readonly HistoryStorageDescriptor[]): Promise<HistoryAcceleratorCoverage>;
+  /** Execute a cross-session full-text search across the covered `groups`. */
+  search(request: HistoryAcceleratorSearchRequest): Promise<HistoryAcceleratorSearchResult>;
+}
+
+/**
+ * Where an optional search accelerator plugin (such as `@niwa-labs/cass`) registers itself.
+ * Reader is `"host"` so it may be installed in any order relative to `history` and `sessions`.
+ */
+export const HISTORY_ACCELERATOR: OfferKey<HistoryAcceleratorOffer> = offerKey("history.accelerator", "host");
