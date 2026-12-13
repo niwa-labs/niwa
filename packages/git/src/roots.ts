@@ -220,7 +220,7 @@ export function authorizeRootRead(
 export interface VerifiedRoot {
   readonly local: string;
   readonly commonDir: string;
-  readonly remote: RootRemote;
+  readonly remote: RootRemote | null;
   readonly base: string;
   readonly name: string;
 }
@@ -442,8 +442,8 @@ function parseTrackingBranchesForRemote(raw: string, remoteName: string): string
   return out;
 }
 
-/** Derive and validate the root name (explicit or last segment of `remote.path`). */
-function resolveRootName(explicitName: string | undefined, remote: RootRemote): string {
+/** Derive and validate the root name (explicit, last segment of `remote.path`, or directory basename for local-only repos). */
+function resolveRootName(explicitName: string | undefined, remote: RootRemote | null, localReal: string): string {
   if (explicitName !== undefined) {
     const parsed = RootName.safeParse(explicitName);
     if (!parsed.success) {
@@ -451,12 +451,28 @@ function resolveRootName(explicitName: string | undefined, remote: RootRemote): 
     }
     return parsed.data;
   }
-  const derived = remote.path.split("/").at(-1) ?? "";
+  const derived = remote !== null ? (remote.path.split("/").at(-1) ?? "") : basename(localReal);
   const parsed = RootName.safeParse(derived);
   if (!parsed.success) {
-    throw new RootRefusal("INVALID_ROOT", "default root name from remote path is invalid; specify name explicitly");
+    throw new RootRefusal(
+      "INVALID_ROOT",
+      remote !== null
+        ? "default root name from remote path is invalid; specify name explicitly"
+        : "default root name from local directory is invalid; specify name explicitly",
+    );
   }
   return parsed.data;
+}
+
+/** Parse `git for-each-ref --format=%(refname) refs/heads` into local branch names. */
+function parseLocalBranches(raw: string): string[] {
+  const prefix = "refs/heads/";
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith(prefix))
+    .map((line) => line.slice(prefix.length))
+    .filter((branch) => branch !== "");
 }
 
 const REV_PARSE_CHECKOUT_ARGS = [
@@ -532,6 +548,22 @@ export async function verifyRootAsync(
     return candidate;
   };
 
+  if (remoteNames.length === 0 && input.remote === undefined) {
+    let resolvedBase: string;
+    if (input.base !== undefined) {
+      resolvedBase = await validateAndVerifyBase(input.base);
+    } else {
+      const localRefs = await gitRun(localReal, ["for-each-ref", "--format=%(refname)", "refs/heads"]);
+      const localBranches = localRefs.code === 0 ? parseLocalBranches(localRefs.stdout) : [];
+      if (localBranches.length !== 1) {
+        throw new RootRefusal("BASE_INVALID", "cannot determine default base branch unambiguously; specify base explicitly");
+      }
+      resolvedBase = await validateAndVerifyBase(localBranches[0]!);
+    }
+    const name = resolveRootName(input.name, null, localReal);
+    return { local: localReal, commonDir, remote: null, base: resolvedBase, name };
+  }
+
   let selectedRemote: VerifiedRemoteCandidate;
   let resolvedBase: string;
 
@@ -598,7 +630,7 @@ export async function verifyRootAsync(
   }
 
   const remote: RootRemote = { host: selectedRemote.host, path: selectedRemote.path };
-  const name = resolveRootName(input.name, remote);
+  const name = resolveRootName(input.name, remote, localReal);
   return { local: localReal, commonDir, remote, base: resolvedBase, name };
 }
 
@@ -663,6 +695,22 @@ export function verifyRootSync(
     }
     return candidate;
   };
+
+  if (remoteNames.length === 0 && input.remote === undefined) {
+    let resolvedBase: string;
+    if (input.base !== undefined) {
+      resolvedBase = validateAndVerifyBase(input.base);
+    } else {
+      const localRefs = gitRunSync(localReal, ["for-each-ref", "--format=%(refname)", "refs/heads"]);
+      const localBranches = localRefs.code === 0 ? parseLocalBranches(localRefs.stdout) : [];
+      if (localBranches.length !== 1) {
+        throw new RootRefusal("BASE_INVALID", "cannot determine default base branch unambiguously; specify base explicitly");
+      }
+      resolvedBase = validateAndVerifyBase(localBranches[0]!);
+    }
+    const name = resolveRootName(input.name, null, localReal);
+    return { local: localReal, commonDir, remote: null, base: resolvedBase, name };
+  }
 
   let selectedRemote: VerifiedRemoteCandidate;
   let resolvedBase: string;
@@ -729,7 +777,7 @@ export function verifyRootSync(
   }
 
   const remote: RootRemote = { host: selectedRemote.host, path: selectedRemote.path };
-  const name = resolveRootName(input.name, remote);
+  const name = resolveRootName(input.name, remote, localReal);
   return { local: localReal, commonDir, remote, base: resolvedBase, name };
 }
 
@@ -738,8 +786,8 @@ export function isExactRootMatch(row: StoredRootRow, verified: VerifiedRoot): bo
   return (
     row.local === verified.local &&
     row.commonDir === verified.commonDir &&
-    row.remoteHost === verified.remote.host &&
-    row.remotePath === verified.remote.path &&
+    row.remoteHost === (verified.remote?.host ?? "") &&
+    row.remotePath === (verified.remote?.path ?? "") &&
     row.base === verified.base &&
     row.name === verified.name
   );
@@ -854,8 +902,8 @@ export function reconcileRootsConfig(
         configIdentityKey({
           local: item.local,
           commonDir: item.commonDir,
-          remoteHost: item.remote.host,
-          remotePath: item.remote.path,
+          remoteHost: item.remote?.host ?? "",
+          remotePath: item.remote?.path ?? "",
         }),
       );
       if (existing !== undefined) {
@@ -913,8 +961,8 @@ export function reconcileRootsConfig(
         name: item.name,
         local: item.local,
         commonDir: item.commonDir,
-        remoteHost: item.remote.host,
-        remotePath: item.remote.path,
+        remoteHost: item.remote?.host ?? "",
+        remotePath: item.remote?.path ?? "",
         base: item.base,
         source: "config",
         createdAt: now,

@@ -994,8 +994,8 @@ export function git(options: GitOptions = {}): Plugin {
               name: verified.name,
               local: verified.local,
               commonDir: verified.commonDir,
-              remoteHost: verified.remote.host,
-              remotePath: verified.remote.path,
+              remoteHost: verified.remote?.host ?? "",
+              remotePath: verified.remote?.path ?? "",
               base: verified.base,
               source: "action",
               createdAt: now,
@@ -1070,13 +1070,17 @@ export function git(options: GitOptions = {}): Plugin {
 
           const home = api.home();
           const worktreesRoot = resolveWorktreesRoot();
+          const storedRemote =
+            before.remoteHost === "" && before.remotePath === ""
+              ? undefined
+              : { host: before.remoteHost, path: before.remotePath };
           let verified: VerifiedRoot;
           try {
             verified = await verifyRootAsync(
               {
                 local: before.local,
                 name: before.name,
-                remote: { host: before.remoteHost, path: before.remotePath },
+                ...(storedRemote === undefined ? {} : { remote: storedRemote }),
                 base: before.base,
               },
               { home, worktreesRoot, secretsDir: api.secrets?.dir },
@@ -1092,8 +1096,8 @@ export function git(options: GitOptions = {}): Plugin {
           if (
             verified.local !== before.local ||
             verified.commonDir !== before.commonDir ||
-            verified.remote.host !== before.remoteHost ||
-            verified.remote.path !== before.remotePath ||
+            (verified.remote?.host ?? "") !== before.remoteHost ||
+            (verified.remote?.path ?? "") !== before.remotePath ||
             verified.base !== before.base
           ) {
             throw new RootRefusal(

@@ -68,7 +68,7 @@ export const RootRecord = z.strictObject({
   id: RootId,
   rev: RootRev,
   name: RootName,
-  remote: RootRemote,
+  remote: RootRemote.nullable(),
   base: RootBase,
   source: RootSource,
 });

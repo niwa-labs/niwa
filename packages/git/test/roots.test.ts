@@ -201,9 +201,11 @@ test("rejects invalid paths, bare repos, subdirectories, linked worktrees, bad r
   await expectRootRefusal(host.call(gitRootRegister, { local: managedChild.path }), "INVALID_ROOT");
   await expectRootRefusal(host.call(gitRootRegister, { local: worktreesOf(home) }), "INVALID_ROOT");
 
-  // Remote verification: missing remote, mismatched remote, ambiguous multiple remotes, never leaking tokens.
+  // Remote verification: unverified configured remote, mismatched remote, ambiguous multiple remotes, never leaking tokens.
+  const badRemoteRepo = await makeRepo();
+  gitIn(badRemoteRepo, "remote", "add", "origin", "/tmp/local-only-remote.git");
+  await expectRootRefusal(host.call(gitRootRegister, { local: badRemoteRepo, base: "main" }), "INVALID_ROOT");
   const noRemoteRepo = await makeRepo();
-  await expectRootRefusal(host.call(gitRootRegister, { local: noRemoteRepo, base: "main" }), "INVALID_ROOT");
   await expectRootRefusal(
     host.call(gitRootRegister, { local: noRemoteRepo, remote: { host: "forge.example", path: "org/app" }, base: "main" }),
     "REMOTE_MISMATCH",
@@ -710,4 +712,72 @@ test("performs zero FS/Git calls on empty startup, git.root.list, git.root.get, 
     existsSpy.mockRestore();
     readdirSpy.mockRestore();
   }
+});
+
+test("supports remote-less local repositories via action and startup config with remote: null and drift detection", async () => {
+  const localOnly = await makeRepo();
+  const multiBranchLocal = await makeRepo();
+  gitIn(multiBranchLocal, "branch", "develop");
+
+  const homeTmp = await tempHome();
+  held.homes.push(homeTmp);
+  const homePath = homeTmp.path;
+
+  const boot1 = await startGitHost(
+    {
+      roots: [{ local: multiBranchLocal, name: "multi-local", base: "main" }],
+    },
+    homePath,
+  );
+
+  // Config-managed local-only repo registers with remote: null.
+  const cfgItem = (await boot1.host.call(gitRootList, {})).items.find((r) => r.name === "multi-local")!;
+  expect(cfgItem.remote).toBeNull();
+  expect(cfgItem.base).toBe("main");
+  expect(cfgItem.source).toBe("config");
+
+  // Action-registered local-only repo derives name from basename and sole local branch automatically.
+  const reg = await boot1.host.call(gitRootRegister, { local: localOnly });
+  expect(reg.root.remote).toBeNull();
+  expect(reg.root.base).toBe("main");
+  expect(reg.root.name).toBe(localOnly.split("/").at(-1)!);
+  expect(await boot1.host.call(gitRootRegister, { local: localOnly })).toEqual(reg);
+  expect((await boot1.host.call(gitRootGet, { id: reg.root.id })).root.remote).toBeNull();
+  expect(await boot1.host.call(gitRootMatch, { cwd: `${localOnly}/src` })).toEqual({ root: reg.root, worktree: null });
+  expect((await boot1.host.call(gitRootResolve, { id: reg.root.id, rev: reg.root.rev })).root.remote).toBeNull();
+
+  // Local-only repo with multiple branches requires explicit base when registering without base.
+  const ambiguousLocal = await makeRepo();
+  gitIn(ambiguousLocal, "branch", "extra");
+  await expectRootRefusal(boot1.host.call(gitRootRegister, { local: ambiguousLocal }), "BASE_INVALID");
+
+  // Adding a remote to a registered local-only root triggers ROOT_CHANGED on resolve.
+  gitIn(localOnly, "remote", "add", "origin", "https://forge.example/team/promoted.git");
+  await expectRootRefusal(boot1.host.call(gitRootResolve, { id: reg.root.id, rev: reg.root.rev }), "ROOT_CHANGED");
+
+  await boot1.host.close();
+
+  // Rebooting with the same config preserves the config-managed local-only root ID.
+  const boot2 = await startGitHost(
+    {
+      roots: [{ local: multiBranchLocal, name: "multi-local", base: "main" }],
+    },
+    homePath,
+  );
+  const cfgAfterReboot = (await boot2.host.call(gitRootList, {})).items.find((r) => r.name === "multi-local")!;
+  expect(cfgAfterReboot).toEqual(cfgItem);
+  await boot2.host.close();
+
+  // Adding a remote to the config-managed local-only root replaces its identity cleanly on next boot.
+  gitIn(multiBranchLocal, "remote", "add", "origin", "https://forge.example/team/multi-local.git");
+  const boot3 = await startGitHost(
+    {
+      roots: [{ local: multiBranchLocal, name: "multi-local", base: "main" }],
+    },
+    homePath,
+  );
+  const promoted = (await boot3.host.call(gitRootList, {})).items.find((r) => r.name === "multi-local")!;
+  expect(promoted.id).not.toBe(cfgItem.id);
+  expect(promoted.remote).toEqual({ host: "forge.example", path: "team/multi-local" });
+  await boot3.host.close();
 });

@@ -163,7 +163,7 @@ export function toRootRecord(row: StoredRootRow): RootRecord {
     id: row.id,
     rev: row.rev,
     name: row.name,
-    remote: { host: row.remoteHost, path: row.remotePath },
+    remote: row.remoteHost === "" && row.remotePath === "" ? null : { host: row.remoteHost, path: row.remotePath },
     base: row.base,
     source: row.source,
   };
