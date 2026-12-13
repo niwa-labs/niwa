@@ -15,7 +15,16 @@ import type { JsonValue } from "@niwa-labs/core";
 import { classifyHttpStatus, classifyStructuredError, turnFailure } from "@niwa-labs/harness";
 import type { McpServerState, SubagentPhase, ToolCategory, TurnFailure, TurnUsage } from "@niwa-labs/harness";
 
-import type { RequestId, ServerNotification, ThreadItem, ThreadTokenUsage, TokenUsageBreakdown } from "./protocol/generated/app-server.ts";
+import type {
+  RateLimitReachedType,
+  RateLimitSnapshot,
+  RequestId,
+  ServerNotification,
+  ThreadItem,
+  ThreadTokenUsage,
+  TokenUsageBreakdown,
+} from "./protocol/generated/app-server.ts";
+import { RateLimitReachedTypeSchema } from "./protocol/generated/app-server.ts";
 import { codexToolShape } from "./tools.ts";
 
 /** A turn as it ended: Codex's id of it when it gave one, the status Codex gave it, the reason when it gave one, and its structured failure when it failed or stopped. */
@@ -108,6 +117,34 @@ export interface SubagentSign {
   readonly status?: string;
 }
 
+/** Normalized rate-limit window from Codex `account/rateLimits/updated` (`resetsAtSec` stays in protocol Unix seconds). */
+export interface CodexRateLimitWindow {
+  readonly usedPercent: number;
+  readonly resetsAtSec?: number;
+  readonly windowDurationMins?: number;
+}
+
+/** Normalized spend-control limit from Codex `account/rateLimits/updated` (`resetsAtSec` stays in protocol Unix seconds). */
+export interface CodexSpendControlLimit {
+  readonly limit: string;
+  readonly used: string;
+  readonly remainingPercent: number;
+  readonly resetsAtSec: number;
+}
+
+/** Typed internal representation of Codex `account/rateLimits/updated` payload. */
+export interface CodexRateLimitSnapshot {
+  readonly limitId?: string;
+  readonly limitName?: string;
+  readonly normalModelSlug?: string;
+  readonly planType?: string;
+  readonly primary?: CodexRateLimitWindow;
+  readonly secondary?: CodexRateLimitWindow;
+  readonly individualLimit?: CodexSpendControlLimit;
+  readonly spendControlReached?: boolean;
+  readonly rateLimitReachedType?: RateLimitReachedType;
+}
+
 /** What the control side does with a notification. */
 export type Incoming =
   | { readonly kind: "turn-started"; readonly turnId: string }
@@ -151,6 +188,20 @@ export type Incoming =
       readonly status: McpServerState;
       readonly error?: string;
       readonly reason?: string;
+    }
+  /** Account rate-limit snapshot (`account/rateLimits/updated`). */
+  | {
+      readonly kind: "rate-limits";
+      readonly detail: string;
+      readonly snapshot: CodexRateLimitSnapshot;
+      readonly emittedAtMs?: number;
+    }
+  /** Account auth or plan change (`account/updated`, `account/login/completed`, `account/gatewayOAuth/changed`). */
+  | {
+      readonly kind: "auth-changed";
+      readonly detail: string;
+      readonly authMode?: string | null;
+      readonly planType?: string | null;
     }
   /** Codex answered a request of its own, or stopped waiting for it: nobody waits for an answer any more. */
   | { readonly kind: "request-resolved"; readonly detail: string; readonly requestId: RequestId }
@@ -268,6 +319,66 @@ function collabSubagentSigns(
     });
   }
   return events;
+}
+
+function nonEmptyText(value: string | null | undefined): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed === "" ? undefined : trimmed;
+}
+
+function normalizeRateLimitWindow(
+  window: { readonly usedPercent: number; readonly resetsAt?: number | null; readonly windowDurationMins?: number | null } | null | undefined,
+): CodexRateLimitWindow | undefined {
+  if (window == null || !Number.isFinite(window.usedPercent)) return undefined;
+  const resetsAtSec =
+    typeof window.resetsAt === "number" && Number.isFinite(window.resetsAt) ? window.resetsAt : undefined;
+  const windowDurationMins =
+    typeof window.windowDurationMins === "number" && Number.isFinite(window.windowDurationMins) && window.windowDurationMins > 0
+      ? Math.trunc(window.windowDurationMins)
+      : undefined;
+  return {
+    usedPercent: window.usedPercent,
+    ...(resetsAtSec === undefined ? {} : { resetsAtSec }),
+    ...(windowDurationMins === undefined ? {} : { windowDurationMins }),
+  };
+}
+
+function normalizeSpendControlLimit(
+  individual: { readonly limit: string; readonly used: string; readonly remainingPercent: number; readonly resetsAt: number } | null | undefined,
+): CodexSpendControlLimit | undefined {
+  if (individual == null || !Number.isFinite(individual.remainingPercent) || !Number.isFinite(individual.resetsAt)) {
+    return undefined;
+  }
+  return {
+    limit: individual.limit,
+    used: individual.used,
+    remainingPercent: individual.remainingPercent,
+    resetsAtSec: individual.resetsAt,
+  };
+}
+
+function normalizeRateLimitSnapshot(raw: RateLimitSnapshot): CodexRateLimitSnapshot {
+  const limitId = nonEmptyText(raw.limitId);
+  const limitName = nonEmptyText(raw.limitName);
+  const normalModelSlug = nonEmptyText(raw.normalModelSlug);
+  const planType = nonEmptyText(raw.planType);
+  const primary = normalizeRateLimitWindow(raw.primary);
+  const secondary = normalizeRateLimitWindow(raw.secondary);
+  const individualLimit = normalizeSpendControlLimit(raw.individualLimit);
+  const spendControlReached = typeof raw.spendControlReached === "boolean" ? raw.spendControlReached : undefined;
+  const rateLimitReachedType = raw.rateLimitReachedType ?? undefined;
+  return {
+    ...(limitId === undefined ? {} : { limitId }),
+    ...(limitName === undefined ? {} : { limitName }),
+    ...(normalModelSlug === undefined ? {} : { normalModelSlug }),
+    ...(planType === undefined ? {} : { planType }),
+    ...(primary === undefined ? {} : { primary }),
+    ...(secondary === undefined ? {} : { secondary }),
+    ...(individualLimit === undefined ? {} : { individualLimit }),
+    ...(spendControlReached === undefined ? {} : { spendControlReached }),
+    ...(rateLimitReachedType === undefined ? {} : { rateLimitReachedType }),
+  };
 }
 
 function compactText(value: string | undefined): string | undefined {
@@ -557,14 +668,30 @@ export function incomingOf(notification: ServerNotification): Incoming {
     case "thread/project/updated":
       return IGNORED;
 
+    // Account rate-limit and authentication updates tracked by the control side (never noisy signs of life).
+    case "account/rateLimits/updated":
+      return {
+        kind: "rate-limits",
+        detail: notification.method,
+        snapshot: normalizeRateLimitSnapshot(notification.params.rateLimits),
+        ...(notification.emittedAtMs === undefined ? {} : { emittedAtMs: notification.emittedAtMs }),
+      };
+    case "account/updated":
+      return {
+        kind: "auth-changed",
+        detail: notification.method,
+        authMode: notification.params.authMode ?? null,
+        planType: notification.params.planType ?? null,
+      };
+    case "account/gatewayOAuth/changed":
+      return { kind: "auth-changed", detail: notification.method };
+    case "account/login/completed":
+      return notification.params.success ? { kind: "auth-changed", detail: notification.method } : IGNORED;
+
     // The installation, the account and the machine, not the session: a sign of life of the
     // process at most, and an idle session gets them as well.
     case "skills/changed":
     case "mcpServer/oauthLogin/completed":
-    case "account/updated":
-    case "account/gatewayOAuth/changed":
-    case "account/rateLimits/updated":
-    case "account/login/completed":
     case "app/list/updated":
     case "remoteControl/status/changed":
     case "externalAgentConfig/import/progress":
@@ -625,6 +752,42 @@ const DriftedTokenUsageSchema = z.looseObject({
     total: DriftedBreakdownSchema.optional(),
     modelContextWindow: z.number().nullish(),
   }),
+});
+
+const DriftedRateLimitWindowSchema = z.looseObject({
+  usedPercent: z.number(),
+  resetsAt: z.number().nullish(),
+  windowDurationMins: z.number().nullish(),
+});
+
+const DriftedSpendControlLimitSchema = z.looseObject({
+  limit: z.string(),
+  used: z.string(),
+  remainingPercent: z.number(),
+  resetsAt: z.number(),
+});
+
+const DriftedRateLimitsSchema = z.looseObject({
+  rateLimits: z.looseObject({
+    limitId: z.string().nullish(),
+    limitName: z.string().nullish(),
+    normalModelSlug: z.string().nullish(),
+    planType: z.string().nullish(),
+    primary: DriftedRateLimitWindowSchema.nullish(),
+    secondary: DriftedRateLimitWindowSchema.nullish(),
+    individualLimit: DriftedSpendControlLimitSchema.nullish(),
+    spendControlReached: z.boolean().nullish(),
+    rateLimitReachedType: z.string().nullish(),
+  }),
+});
+
+const DriftedAccountUpdatedSchema = z.looseObject({
+  authMode: z.string().nullish(),
+  planType: z.string().nullish(),
+});
+
+const DriftedAccountLoginSchema = z.looseObject({
+  success: z.boolean().optional(),
 });
 
 /** What the control side keeps of an item: the agent's words, and the paths of a change of files. */
@@ -711,6 +874,52 @@ export function incomingOfDrifted(method: string, params: JsonValue | undefined)
     case "serverRequest/resolved": {
       const resolved = DriftedResolvedSchema.safeParse(params);
       return resolved.success ? { kind: "request-resolved", detail: method, requestId: resolved.data.requestId } : undefined;
+    }
+    case "account/rateLimits/updated": {
+      const parsed = DriftedRateLimitsSchema.safeParse(params);
+      if (!parsed.success) return undefined;
+      const raw = parsed.data.rateLimits;
+      const reachedType =
+        raw.rateLimitReachedType != null
+          ? RateLimitReachedTypeSchema.safeParse(raw.rateLimitReachedType).data
+          : undefined;
+      const limitId = nonEmptyText(raw.limitId);
+      const limitName = nonEmptyText(raw.limitName);
+      const normalModelSlug = nonEmptyText(raw.normalModelSlug);
+      const planType = nonEmptyText(raw.planType);
+      const primary = normalizeRateLimitWindow(raw.primary);
+      const secondary = normalizeRateLimitWindow(raw.secondary);
+      const individualLimit = normalizeSpendControlLimit(raw.individualLimit);
+      const spendControlReached = typeof raw.spendControlReached === "boolean" ? raw.spendControlReached : undefined;
+      return {
+        kind: "rate-limits",
+        detail: method,
+        snapshot: {
+          ...(limitId === undefined ? {} : { limitId }),
+          ...(limitName === undefined ? {} : { limitName }),
+          ...(normalModelSlug === undefined ? {} : { normalModelSlug }),
+          ...(planType === undefined ? {} : { planType }),
+          ...(primary === undefined ? {} : { primary }),
+          ...(secondary === undefined ? {} : { secondary }),
+          ...(individualLimit === undefined ? {} : { individualLimit }),
+          ...(spendControlReached === undefined ? {} : { spendControlReached }),
+          ...(reachedType === undefined ? {} : { rateLimitReachedType: reachedType }),
+        },
+      };
+    }
+    case "account/updated": {
+      const parsed = DriftedAccountUpdatedSchema.safeParse(params);
+      return {
+        kind: "auth-changed",
+        detail: method,
+        ...(parsed.success ? { authMode: parsed.data.authMode ?? null, planType: parsed.data.planType ?? null } : {}),
+      };
+    }
+    case "account/gatewayOAuth/changed":
+      return { kind: "auth-changed", detail: method };
+    case "account/login/completed": {
+      const parsed = DriftedAccountLoginSchema.safeParse(params);
+      return parsed.success && parsed.data.success === false ? IGNORED : { kind: "auth-changed", detail: method };
     }
     default:
       return undefined;

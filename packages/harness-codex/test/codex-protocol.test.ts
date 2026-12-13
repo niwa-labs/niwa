@@ -211,8 +211,71 @@ test("the work of the turn is a sign of life; the account and the installation a
       scope: "cumulative",
     },
   });
-  expect(incomingOfCaptured("account/rateLimits/updated")).toEqual({ kind: "ignored" });
+  expect(incomingOfCaptured("account/rateLimits/updated")).toEqual({
+    kind: "rate-limits",
+    detail: "account/rateLimits/updated",
+    emittedAtMs: 1795130681743,
+    snapshot: {
+      limitId: "codex",
+      planType: "plus",
+      primary: {
+        usedPercent: 15,
+        resetsAtSec: 1795347625,
+        windowDurationMins: 10080,
+      },
+    },
+  });
+  expect(incomingOfCaptured("account/updated")).toEqual({
+    kind: "auth-changed",
+    detail: "account/updated",
+    authMode: "chatgpt",
+    planType: "plus",
+  });
   expect(incomingOfCaptured("remoteControl/status/changed")).toEqual({ kind: "ignored" });
+});
+
+test("account/login/completed and drifted account/rateLimits/updated map cleanly", () => {
+  const loginOk = readFrame(
+    line({
+      method: "account/login/completed",
+      params: { success: true, loginId: "login-1", error: null },
+    }),
+  );
+  expect(incomingOf(notificationOf(loginOk))).toEqual({
+    kind: "auth-changed",
+    detail: "account/login/completed",
+  });
+
+  const loginFail = readFrame(
+    line({
+      method: "account/login/completed",
+      params: { success: false, loginId: "login-2", error: "cancelled" },
+    }),
+  );
+  expect(incomingOf(notificationOf(loginFail))).toEqual({ kind: "ignored" });
+
+  expect(
+    incomingOfDrifted("account/rateLimits/updated", {
+      rateLimits: {
+        limitId: "codex_extra",
+        normalModelSlug: "gpt-5-codex",
+        primary: { usedPercent: 100, resetsAt: 1795347625, futureField: true },
+        spendControlReached: false,
+        rateLimitReachedType: "rate_limit_reached",
+        unknownFutureKey: 42,
+      },
+    }),
+  ).toEqual({
+    kind: "rate-limits",
+    detail: "account/rateLimits/updated",
+    snapshot: {
+      limitId: "codex_extra",
+      normalModelSlug: "gpt-5-codex",
+      primary: { usedPercent: 100, resetsAtSec: 1795347625 },
+      spendControlReached: false,
+      rateLimitReachedType: "rate_limit_reached",
+    },
+  });
 });
 
 test("thread/compacted and collabAgentToolCall map to compacted and subagent incoming events", () => {

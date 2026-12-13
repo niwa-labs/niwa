@@ -189,6 +189,14 @@ export const AssistantEventSchema = z.object({
   at: z.number().int().nonnegative().optional(),
   text: z.string(),
   model: z.string().optional(),
+  /** Identifier of the model response round that produced this message, when exposed. */
+  roundId: z.string().min(1).optional(),
+  /** Protocol/provider response identifier for this message, when exposed. */
+  responseId: z.string().min(1).optional(),
+  /** 1-based ordinal of the model response round within the turn, when known. */
+  roundOrdinal: z.number().int().positive().optional(),
+  /** Whether this assistant message marks the final response of its turn, when known. */
+  final: z.boolean().optional(),
 });
 export type AssistantEvent = z.output<typeof AssistantEventSchema>;
 
@@ -213,6 +221,12 @@ export const ToolCallEventSchema = z.object({
   at: z.number().int().nonnegative().optional(),
   /** The harness's id of the call, so its result can be paired with it, when exposed. */
   callId: z.string().min(1).optional(),
+  /** Identifier of the model response round that issued this tool call, when exposed. */
+  roundId: z.string().min(1).optional(),
+  /** Protocol/provider response identifier that issued this tool call, when exposed. */
+  responseId: z.string().min(1).optional(),
+  /** 1-based ordinal of the model response round within the turn, when known. */
+  roundOrdinal: z.number().int().positive().optional(),
   /** The harness's own name of the tool. */
   name: z.string().min(1),
   /** What the call does, in the words every harness shares. */
@@ -242,6 +256,12 @@ export const ToolResultEventSchema = z.object({
   kind: z.literal("tool-result"),
   at: z.number().int().nonnegative().optional(),
   callId: z.string().min(1).optional(),
+  /** Identifier of the model response round that owned this tool call, when exposed. */
+  roundId: z.string().min(1).optional(),
+  /** Protocol/provider response identifier that owned this tool call, when exposed. */
+  responseId: z.string().min(1).optional(),
+  /** 1-based ordinal of the model response round within the turn, when known. */
+  roundOrdinal: z.number().int().positive().optional(),
   name: z.string().optional(),
   category: ToolCategorySchema.optional(),
   output: JsonValueSchema.optional(),

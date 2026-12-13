@@ -113,6 +113,15 @@ export const Worktree = z.object({
 });
 export type Worktree = z.infer<typeof Worktree>;
 
+/** Durable holder key identifying one independent pin on a managed worktree. */
+export const WorktreePinHolder = z
+  .string()
+  .trim()
+  .min(1)
+  .max(200)
+  .refine((v) => !/[\x00-\x1f]/.test(v), "a worktree pin holder must not contain control characters");
+export type WorktreePinHolder = z.infer<typeof WorktreePinHolder>;
+
 /**
  * What a worktree is going to be made from, written before its checkout is: a create cut off after the checkout
  * and made again takes the checkout it made from the same repository, base commit, branch and directory, not from
@@ -125,6 +134,8 @@ export const WorktreeReserved = record(
     source: z.string().min(1).optional(),
     /** The active registered root checkout that owned the canonical repository when reserved. */
     rootId: RootId.optional(),
+    /** Optional durable holder key pinned atomically as part of managed creation. */
+    holder: WorktreePinHolder.optional(),
   }),
 );
 
@@ -223,11 +234,33 @@ export const RemoteUpdated = record(
   }),
 );
 
+/** A durable holder pinned a managed worktree against automated removal. */
+export const WorktreePinned = record(
+  "git.worktree.pinned",
+  z.strictObject({
+    id: WorktreeId,
+    holder: WorktreePinHolder,
+    owner: z.string().min(1),
+  }),
+);
+
+/** A durable holder released its pin on a managed worktree. */
+export const WorktreeUnpinned = record(
+  "git.worktree.unpinned",
+  z.strictObject({
+    id: WorktreeId,
+    holder: WorktreePinHolder,
+    owner: z.string().min(1),
+  }),
+);
+
 /** Every record type of the git module. */
 export const GIT_TYPES = [
   WorktreeReserved,
   CheckoutVerified,
   WorktreeCreated,
+  WorktreePinned,
+  WorktreeUnpinned,
   WorktreeRemovalClaimed,
   WorktreeRemoved,
   HeadMoved,

@@ -15,58 +15,164 @@ export const TurnFailureKindSchema = z.enum([
 export type TurnFailureKind = z.output<typeof TurnFailureKindSchema>;
 
 const CODE_MAX_LEN = 120;
+const LIMIT_ID_MAX_LEN = 120;
+const LIMIT_SOURCE_MAX_LEN = 80;
+const LIMIT_SOURCE_PATTERN = /^[a-z0-9][a-z0-9._:/-]{0,79}$/i;
+
+/** Category of provider/upstream limit evidence attached to a turn failure. */
+export const TurnFailureLimitClassSchema = z.enum(["quota", "burst", "overload", "unknown"]);
+export type TurnFailureLimitClass = z.output<typeof TurnFailureLimitClassSchema>;
+
+/** Scope to which provider/upstream limit evidence applies. */
+export const TurnFailureLimitScopeSchema = z.enum(["account", "model", "request"]);
+export type TurnFailureLimitScope = z.output<typeof TurnFailureLimitScopeSchema>;
+
+/** Confidence level of provider/upstream limit evidence. */
+export const TurnFailureLimitConfidenceSchema = z.enum(["verified", "hint", "unverified"]);
+export type TurnFailureLimitConfidence = z.output<typeof TurnFailureLimitConfidenceSchema>;
+
+/** Allowlisted symbolic limit evidence metadata (never raw provider bodies). */
+export const TurnFailureLimitSchema = z.object({
+  class: TurnFailureLimitClassSchema,
+  scope: TurnFailureLimitScopeSchema,
+  resetAtMs: z.number().int().nonnegative().optional(),
+  observedAtMs: z.number().int().nonnegative(),
+  source: z
+    .string()
+    .min(1)
+    .max(LIMIT_SOURCE_MAX_LEN)
+    .regex(LIMIT_SOURCE_PATTERN, "limit source must be a compact symbolic identifier"),
+  limitId: z.string().min(1).max(LIMIT_ID_MAX_LEN).optional(),
+  remaining: z.number().nonnegative().nullable().optional(),
+  unit: z.string().min(1).max(64).optional(),
+  confidence: TurnFailureLimitConfidenceSchema.optional(),
+});
+export type TurnFailureLimit = z.output<typeof TurnFailureLimitSchema>;
+
+/** Delivery progress provenance when a turn fails, used to determine safe resend/continuation. */
+export const TurnFailureDeliverySchema = z.enum([
+  "not-sent",
+  "rejected",
+  "checkpoint",
+  "interrupted",
+  "unknown",
+]);
+export type TurnFailureDelivery = z.output<typeof TurnFailureDeliverySchema>;
 
 /** A machine-readable failure reported by a harness for a turn. */
 export const TurnFailureSchema = z.object({
   kind: TurnFailureKindSchema,
   retryAfterMs: z.number().int().nonnegative().optional(),
   code: z.string().min(1).max(CODE_MAX_LEN).optional(),
+  retryable: z.boolean().optional(),
+  limit: TurnFailureLimitSchema.optional(),
+  delivery: TurnFailureDeliverySchema.optional(),
 });
 export type TurnFailure = z.output<typeof TurnFailureSchema>;
+
+function sanitizeLimit(raw: TurnFailureLimit | undefined): TurnFailureLimit | undefined {
+  if (raw === undefined) return undefined;
+  if (!Number.isFinite(raw.observedAtMs) || raw.observedAtMs < 0) return undefined;
+  const source = raw.source.trim();
+  if (!LIMIT_SOURCE_PATTERN.test(source)) return undefined;
+  const observedAtMs = Math.round(raw.observedAtMs);
+  const resetAtMs =
+    raw.resetAtMs !== undefined && Number.isFinite(raw.resetAtMs) && raw.resetAtMs >= 0
+      ? Math.round(raw.resetAtMs)
+      : undefined;
+  const trimmedLimitId = raw.limitId?.trim();
+  const limitId = trimmedLimitId ? trimmedLimitId.slice(0, LIMIT_ID_MAX_LEN) : undefined;
+  const remaining =
+    raw.remaining === null
+      ? null
+      : raw.remaining !== undefined && Number.isFinite(raw.remaining) && raw.remaining >= 0
+        ? raw.remaining
+        : undefined;
+  const trimmedUnit = raw.unit?.trim();
+  const unit = trimmedUnit ? trimmedUnit.slice(0, 64) : undefined;
+  return {
+    class: raw.class,
+    scope: raw.scope,
+    ...(resetAtMs === undefined ? {} : { resetAtMs }),
+    observedAtMs,
+    source,
+    ...(limitId === undefined ? {} : { limitId }),
+    ...(remaining === undefined ? {} : { remaining }),
+    ...(unit === undefined ? {} : { unit }),
+    ...(raw.confidence === undefined ? {} : { confidence: raw.confidence }),
+  };
+}
 
 /** Build a normalized TurnFailure without carrying NaN delays or empty/overlong codes. */
 export function turnFailure(
   kind: TurnFailureKind,
-  options?: { readonly retryAfterMs?: number; readonly code?: string },
+  options?: {
+    readonly retryAfterMs?: number;
+    readonly code?: string;
+    readonly retryable?: boolean;
+    readonly limit?: TurnFailureLimit;
+    readonly delivery?: TurnFailureDelivery;
+  },
 ): TurnFailure {
   const rawDelay = options?.retryAfterMs;
   const retryAfterMs =
     rawDelay !== undefined && Number.isFinite(rawDelay) ? Math.max(0, Math.round(rawDelay)) : undefined;
   const trimmedCode = options?.code?.trim();
   const code = trimmedCode ? trimmedCode.slice(0, CODE_MAX_LEN) : undefined;
+  const limit = sanitizeLimit(options?.limit);
+  const delivery = options?.delivery;
   return {
     kind,
     ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
     ...(code === undefined ? {} : { code }),
+    ...(options?.retryable === undefined ? {} : { retryable: options.retryable }),
+    ...(limit === undefined ? {} : { limit }),
+    ...(delivery === undefined ? {} : { delivery }),
   };
 }
 
 /** Classify a numeric HTTP status code into a structured TurnFailure. */
 export function classifyHttpStatus(
   status: number,
-  options?: { readonly retryable?: boolean; readonly retryAfterMs?: number; readonly code?: string },
+  options?: {
+    readonly retryable?: boolean;
+    readonly retryAfterMs?: number;
+    readonly code?: string;
+    readonly limit?: TurnFailureLimit;
+    readonly delivery?: TurnFailureDelivery;
+  },
 ): TurnFailure | undefined {
   if (!Number.isInteger(status) || status < 100 || status > 599) return undefined;
   const code = options?.code ?? `http:${status}`;
+  const delivery = options?.delivery;
+  const limit = options?.limit;
   if (status === 429) {
     return options?.retryable === false
-      ? turnFailure("provider", { code })
-      : turnFailure("rate-limit", { retryAfterMs: options?.retryAfterMs, code });
+      ? turnFailure("provider", { code, ...(limit === undefined ? {} : { limit }), ...(delivery === undefined ? {} : { delivery }) })
+      : turnFailure("rate-limit", { retryAfterMs: options?.retryAfterMs, code, ...(limit === undefined ? {} : { limit }), ...(delivery === undefined ? {} : { delivery }) });
   }
-  if (status === 401 || status === 403) return turnFailure("auth", { code });
-  if (status === 402) return turnFailure("quota", { code });
-  if (status === 413) return turnFailure("context-limit", { code });
+  if (status === 401 || status === 403) return turnFailure("auth", { code, ...(delivery === undefined ? {} : { delivery }) });
+  if (status === 402) {
+    const hasVerifiedReset = limit?.resetAtMs !== undefined;
+    return turnFailure("quota", {
+      code,
+      ...(hasVerifiedReset && options?.retryAfterMs !== undefined ? { retryAfterMs: options.retryAfterMs } : {}),
+      ...(limit === undefined ? {} : { limit }),
+      ...(delivery === undefined ? {} : { delivery }),
+    });
+  }
+  if (status === 413) return turnFailure("context-limit", { code, ...(delivery === undefined ? {} : { delivery }) });
   if (status === 503 || status === 529) {
     return options?.retryable === false
-      ? turnFailure("provider", { code })
-      : turnFailure("overloaded", { retryAfterMs: options?.retryAfterMs, code });
+      ? turnFailure("provider", { code, ...(limit === undefined ? {} : { limit }), ...(delivery === undefined ? {} : { delivery }) })
+      : turnFailure("overloaded", { retryAfterMs: options?.retryAfterMs, code, ...(limit === undefined ? {} : { limit }), ...(delivery === undefined ? {} : { delivery }) });
   }
   if (status === 500 || status === 502 || status === 504) {
     return options?.retryable === false
-      ? turnFailure("provider", { code })
-      : turnFailure("transient", { retryAfterMs: options?.retryAfterMs, code });
+      ? turnFailure("provider", { code, ...(delivery === undefined ? {} : { delivery }) })
+      : turnFailure("transient", { retryAfterMs: options?.retryAfterMs, code, ...(delivery === undefined ? {} : { delivery }) });
   }
-  if (status >= 400) return turnFailure("provider", { code });
+  if (status >= 400) return turnFailure("provider", { code, ...(delivery === undefined ? {} : { delivery }) });
   return undefined;
 }
 

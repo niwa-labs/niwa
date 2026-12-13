@@ -5,8 +5,8 @@
 
 import { z } from "zod";
 
-import type { Harness, HarnessId, HarnessKind, HarnessBinary } from "./instance.ts";
-import { harnessId, harnessKind, machineId } from "./instance.ts";
+import type { Harness, HarnessId, HarnessKind, HarnessBinary, QuotaPoolId } from "./instance.ts";
+import { QuotaPoolIdSchema, harnessId, harnessKind, machineId } from "./instance.ts";
 import type { HarnessInsert } from "./insert.ts";
 import type { SessionControl } from "./control.ts";
 import type { SessionReading } from "./reading.ts";
@@ -40,6 +40,11 @@ export interface InstanceOptions {
    * Absent, the harness's own default stands. A kind that does not declare this level refuses it.
    */
   readonly effort?: string;
+  /**
+   * Optional host-configured default subscription quota pool id for this installation.
+   * Kept internal to the host and never exposed on MCP or session inputs.
+   */
+  readonly quotaPool?: string;
   /** The program of the installation, as it was found on the machine. */
   readonly binary?: HarnessBinary;
   /**
@@ -77,6 +82,8 @@ export interface InstanceSides {
  */
 export interface HarnessBinding extends InstanceSides {
   readonly instance: Harness;
+  /** Optional host-configured default subscription quota pool id copied from `InstanceOptions`. */
+  readonly quotaPool?: QuotaPoolId;
   /** The options block a session of this installation's kind takes at its start. */
   readonly options?: KindOptions;
   /**
@@ -230,6 +237,8 @@ export function defineHarnessKind<Options extends InstanceOptions>(spec: Harness
           throw new CapabilityExceeded(id, kind, [`control.launch.effort (asked for "${options.effort}")`]);
         }
       }
+      const quotaPool =
+        options.quotaPool === undefined ? undefined : QuotaPoolIdSchema.parse(options.quotaPool);
       const home = options.home ?? spec.home(options);
       const profileOverride = BoxProfileOverrideSchema.optional().parse(options.boxProfile);
       const bound = spec.bind({ ...options, id, home });
@@ -244,10 +253,12 @@ export function defineHarnessKind<Options extends InstanceOptions>(spec: Harness
         home,
         ...(options.model === undefined ? {} : { model: options.model }),
         ...(options.effort === undefined ? {} : { effort: options.effort }),
+        ...(quotaPool === undefined ? {} : { quotaPool }),
         sides: claimed,
       };
       return {
         instance,
+        ...(quotaPool === undefined ? {} : { quotaPool }),
         ...(bound.reading === undefined ? {} : { reading: bound.reading }),
         ...(bound.control === undefined ? {} : { control: bound.control }),
         ...(bound.insert === undefined ? {} : { insert: bound.insert }),
@@ -332,8 +343,23 @@ export class HarnessInstanceRegistry {
 
   /** Returns the unregister. An instance without its sides is taken too: it is known, and serves nothing. */
   register(entry: HarnessBinding | Harness): () => void {
-    const binding: HarnessBinding = "instance" in entry ? entry : { instance: entry };
-    const { instance } = binding;
+    const raw: HarnessBinding = "instance" in entry ? entry : { instance: entry };
+    const bindingPool = raw.quotaPool === undefined ? undefined : QuotaPoolIdSchema.parse(raw.quotaPool);
+    const instancePool = raw.instance.quotaPool === undefined ? undefined : QuotaPoolIdSchema.parse(raw.instance.quotaPool);
+    if (bindingPool !== undefined && instancePool !== undefined && bindingPool !== instancePool) {
+      throw new Error(
+        `harness instance "${raw.instance.id}" declares conflicting quotaPool defaults ("${bindingPool}" vs "${instancePool}")`,
+      );
+    }
+    const resolvedPool = bindingPool ?? instancePool;
+    const instance: Harness =
+      resolvedPool !== undefined && raw.instance.quotaPool === undefined
+        ? { ...raw.instance, quotaPool: resolvedPool }
+        : raw.instance;
+    const binding: HarnessBinding =
+      resolvedPool !== undefined && (raw.quotaPool === undefined || instance !== raw.instance)
+        ? { ...raw, instance, quotaPool: resolvedPool }
+        : raw;
     if (this.entries.has(instance.id)) {
       throw new Error(`harness instance "${instance.id}" is already registered`);
     }
@@ -387,6 +413,7 @@ export {
   HarnessSchema,
   HarnessSidesSchema,
   MachineIdSchema,
+  QuotaPoolIdSchema,
   harnessId,
   harnessKind,
   machineId,
@@ -398,6 +425,7 @@ export type {
   HarnessKind,
   HarnessSides,
   MachineId,
+  QuotaPoolId,
 } from "./instance.ts";
 
 export { approvalOf, mcpBoxProfiles, nativePosture, resolvePosture, writeLaunchFiles } from "./confinement.ts";
@@ -632,7 +660,23 @@ export { UsageAccumulator, UsageTotalsSchema } from "./usage.ts";
 export type { UsageTotals } from "./usage.ts";
 export { DEFAULT_MAX_ATTACHMENT_BYTES, readBoundedImageFile, readSafeAttachmentFile, sniffImageMime } from "./attachments.ts";
 export type { ReadBoundedImageOptions, ReadSafeAttachmentOptions, SafeAttachmentFile, SafeImageMime } from "./attachments.ts";
-export { classifyHttpStatus, classifyStructuredError, turnFailure } from "./failure.ts";
+export {
+  TurnFailureDeliverySchema,
+  TurnFailureLimitClassSchema,
+  TurnFailureLimitConfidenceSchema,
+  TurnFailureLimitSchema,
+  TurnFailureLimitScopeSchema,
+  classifyHttpStatus,
+  classifyStructuredError,
+  turnFailure,
+} from "./failure.ts";
+export type {
+  TurnFailureDelivery,
+  TurnFailureLimit,
+  TurnFailureLimitClass,
+  TurnFailureLimitConfidence,
+  TurnFailureLimitScope,
+} from "./failure.ts";
 export { openReadonlySqlite } from "./sqlite.ts";
 export { BundledProgramSchema, findBundled, manifestVersion } from "./bundled.ts";
 export type { BundledProgram } from "./bundled.ts";

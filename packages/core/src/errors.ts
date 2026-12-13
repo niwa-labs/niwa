@@ -358,6 +358,7 @@ export const FaultSchema = z.strictObject({
   code: FaultCodeSchema,
   retryable: z.boolean(),
   currentRev: z.int().positive().optional(),
+  retryAfterMs: z.int().nonnegative().optional(),
   ids: z.array(z.string().min(1).max(256)).max(64).optional(),
   message: z.string().trim().min(1).max(240),
 });

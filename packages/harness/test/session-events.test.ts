@@ -154,4 +154,67 @@ describe("unified SessionEvent superset", () => {
     });
     expect(offlineSummary).toEqual(liveSummary);
   });
+
+  test("tool-call, tool-result, and assistant events accept optional round and response metadata", () => {
+    const call = SessionEventSchema.parse({
+      kind: "tool-call",
+      at: 100,
+      callId: "call-1",
+      roundId: "resp-1",
+      responseId: "msg_01",
+      roundOrdinal: 1,
+      name: "Read",
+      category: "read",
+    });
+    expect(call).toMatchObject({ roundId: "resp-1", responseId: "msg_01", roundOrdinal: 1 });
+
+    const result = SessionEventSchema.parse({
+      kind: "tool-result",
+      at: 110,
+      callId: "call-1",
+      roundId: "resp-1",
+      responseId: "msg_01",
+      roundOrdinal: 1,
+      ok: true,
+    });
+    expect(result).toMatchObject({ roundId: "resp-1", responseId: "msg_01", roundOrdinal: 1 });
+
+    const assistant = SessionEventSchema.parse({
+      kind: "assistant",
+      at: 120,
+      text: "Done.",
+      roundId: "resp-2",
+      responseId: "msg_02",
+      roundOrdinal: 2,
+      final: true,
+    });
+    expect(assistant).toMatchObject({ roundId: "resp-2", responseId: "msg_02", roundOrdinal: 2, final: true });
+
+    const stored = StoredSessionEventSchema.parse({
+      kind: "tool-call",
+      callId: "call-1",
+      roundId: "resp-1",
+      responseId: "msg_01",
+      roundOrdinal: 1,
+      name: "Read",
+      category: "read",
+      locator: "line:1",
+    });
+    expect(stored).toMatchObject({ roundId: "resp-1", responseId: "msg_01", roundOrdinal: 1 });
+
+    expect(
+      SessionEventSchema.safeParse({
+        kind: "tool-call",
+        name: "Read",
+        category: "read",
+        roundOrdinal: 0,
+      }).success,
+    ).toBe(false);
+    expect(
+      SessionEventSchema.safeParse({
+        kind: "tool-result",
+        roundId: "",
+      }).success,
+    ).toBe(false);
+  });
 });

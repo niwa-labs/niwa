@@ -17,6 +17,7 @@ interface Listed {
   ageDays?: number;
   dirty?: boolean;
   aheadOfBase?: number;
+  pinned?: boolean;
 }
 
 export default workflow(
@@ -41,18 +42,19 @@ export default workflow(
     const old = items.filter(
       (item) =>
         item.state === "ok" &&
+        item.pinned !== true &&
         (item.ageDays ?? 0) >= days &&
         item.dirty === false &&
         item.aheadOfBase === 0,
     );
     const removed: string[] = [];
     for (const item of old) {
-      // Removed without force: one that changed since the list is refused, and kept.
+      // Removed without force: one that changed or was pinned since the list is refused, and kept.
       try {
         await niwa.git.worktree.remove({ id: item.id }, { key: `remove-${item.id}` });
         removed.push(item.id);
       } catch (error) {
-        // A refusal keeps it: it is not clean any more. Anything else is a failure.
+        // A refusal keeps it: it is pinned or not clean any more. Anything else is a failure.
         if (!(error instanceof Error) || error.name !== "WorktreeRefusal") throw error;
       }
     }

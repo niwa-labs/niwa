@@ -39,6 +39,12 @@ export type HarnessBinary = z.output<typeof HarnessBinarySchema>;
 export const HarnessSidesSchema = SideCapabilitiesSchema;
 export type HarnessSides = z.output<typeof HarnessSidesSchema>;
 
+/** The id of a subscription quota pool: "openai-main", "anthropic-main". */
+export const QuotaPoolIdSchema = z
+  .string()
+  .regex(/^\S+$/, "a quota pool id must be non-empty and contain no whitespace");
+export type QuotaPoolId = z.output<typeof QuotaPoolIdSchema>;
+
 /** A harness instance, as it is declared. */
 export const HarnessSchema = z.object({
   id: HarnessIdSchema,
@@ -51,6 +57,8 @@ export const HarnessSchema = z.object({
   model: z.string().min(1).optional(),
   /** The default reasoning effort each of its sessions runs unless the start names another; absent, the harness's own. */
   effort: z.string().min(1).optional(),
+  /** Optional host-configured default subscription quota pool id for this installation. */
+  quotaPool: QuotaPoolIdSchema.optional(),
   sides: HarnessSidesSchema,
 });
 export type Harness = z.output<typeof HarnessSchema>;

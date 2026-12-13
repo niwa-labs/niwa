@@ -45,10 +45,11 @@ import {
   encodeCursor,
   hashCursorFilter,
   idSchema,
+  match as matchGrant,
   recordId,
   stableJson,
 } from "@niwa-labs/core";
-import type { ActionContext, RecordId, SessionRef } from "@niwa-labs/core";
+import type { ActionContext, AskScope, Caller, Grant, RecordId, SessionRef } from "@niwa-labs/core";
 import { BUILTIN_WORKFLOW, TIMER_OFFER, plugin } from "@niwa-labs/plugin";
 import type { Plugin, Subscriber } from "@niwa-labs/plugin";
 
@@ -65,7 +66,9 @@ import {
   gitWorktreeCreate,
   gitWorktreeGet,
   gitWorktreeList,
+  gitWorktreePin,
   gitWorktreeRemove,
+  gitWorktreeUnpin,
   rootPathTarget,
 } from "./actions.ts";
 import type { WorktreeEntity, WorktreeListItem, WorktreeStateFilter } from "./actions.ts";
@@ -103,13 +106,23 @@ import {
   HeadMoved,
   RemoteUpdated,
   WorktreeCreated,
+  WorktreePinned,
   WorktreeRemovalClaimed,
   WorktreeRemoved,
   WorktreeReserved,
+  WorktreeUnpinned,
 } from "./record-types.ts";
 import type { RemovalMatch, Worktree, WorktreeId } from "./record-types.ts";
-import { GIT_MIGRATIONS, GitStore, gitRootsTable, gitSessionCwdsTable, gitWorktreesTable, toRootRecord } from "./store.ts";
-import type { StoredRootRow, WorktreeEntry } from "./store.ts";
+import {
+  GIT_MIGRATIONS,
+  GitStore,
+  gitRootsTable,
+  gitSessionCwdsTable,
+  gitWorktreePinsTable,
+  gitWorktreesTable,
+  toRootRecord,
+} from "./store.ts";
+import type { StoredRootRow, StoredWorktreePin, WorktreeEntry } from "./store.ts";
 
 const DAY_MS = 86_400_000;
 
@@ -122,7 +135,9 @@ export type WorktreeRefusalCode =
   | "ahead"
   | "orphan"
   | "unverifiable"
-  | "changed";
+  | "changed"
+  | "pinned"
+  | "forbidden";
 
 /**
  * A refusal of the git module: the code says which, the message says why. It is the caller's to
@@ -137,6 +152,53 @@ export class WorktreeRefusal extends CatchableError {
     super(message);
     this.code = code;
   }
+}
+
+/** Stable owner scope string recorded on durable worktree pins. */
+function pinOwnerOf(caller: Caller): string {
+  if (caller.kind === "host") return "host";
+  if (caller.kind === "handler") return `handler:${caller.handler}`;
+  if (caller.principal !== undefined) return `${caller.principal.kind}:${caller.principal.id}`;
+  return `client:${caller.id}`;
+}
+
+/** Whether `caller` has owner or host-level authority over worktree pins. */
+function isPinOwnerCaller(caller: Caller, rights: Grant | "unlimited"): boolean {
+  return (
+    rights === "unlimited" ||
+    caller.kind === "host" ||
+    caller.kind === "handler" ||
+    (caller.kind === "client" && caller.principal?.kind === "owner")
+  );
+}
+
+/** Enforce owner or explicit non-wildcard grant for `git.worktree.pin` / `git.worktree.unpin`. */
+function authorizeWorktreePin(
+  actionName: "git.worktree.pin" | "git.worktree.unpin",
+  caller: Caller,
+  rights: Grant | "unlimited",
+  id: WorktreeId,
+  answered: AskScope | undefined,
+): void {
+  if (rights === "unlimited" || isPinOwnerCaller(caller, rights)) return;
+  const matched = matchGrant(rights, "call", actionName, id, { irreversible: true });
+  if (matched === undefined || (matched.ask && answered === undefined)) {
+    throw new WorktreeRefusal("forbidden", `${actionName} requires the owner or an explicit grant for this action`);
+  }
+}
+
+/**
+ * Whether `caller` may release or re-assert an existing holder pin owned by `existingOwner`.
+ * Owners/handlers may manage any pin; explicitly granted workflow runs may manage run-owned pins
+ * across continuation epochs (`continueAsNew`); other principals may only manage their own pins.
+ */
+function canManageExistingPin(caller: Caller, rights: Grant | "unlimited", existingOwner: string): boolean {
+  if (isPinOwnerCaller(caller, rights)) return true;
+  if (pinOwnerOf(caller) === existingOwner) return true;
+  if (caller.kind === "client" && caller.principal?.kind === "run" && existingOwner.startsWith("run:")) {
+    return true;
+  }
+  return false;
 }
 
 /** The record an action writes first: the seed of what it makes, the same when the step is made again. */
@@ -420,6 +482,8 @@ export function git(options: GitOptions = {}): Plugin {
       CheckoutVerified,
       WorktreeReserved,
       WorktreeCreated,
+      WorktreePinned,
+      WorktreeUnpinned,
       WorktreeRemovalClaimed,
       WorktreeRemoved,
       HeadMoved,
@@ -428,6 +492,19 @@ export function git(options: GitOptions = {}): Plugin {
       GitRootUpdated,
       GitRootUnregistered,
     );
+
+    // Observations, pins, and removals of a worktree read its state and record their result one at a time.
+    const turns = new Map<string, Promise<unknown>>();
+    const worktreeTurn = async <T>(worktree: string, act: () => Promise<T>): Promise<T> => {
+      const turn = (turns.get(worktree) ?? Promise.resolve()).then(act);
+      const done = turn.catch(() => undefined);
+      turns.set(worktree, done);
+      try {
+        return await turn;
+      } finally {
+        if (turns.get(worktree) === done) turns.delete(worktree);
+      }
+    };
 
     if (configuredRoots !== undefined) {
       api.service((svc) => {
@@ -448,10 +525,19 @@ export function git(options: GitOptions = {}): Plugin {
         async run(input, ctx) {
           const birth = birthOf(ctx);
           const id = worktrees.issueId(birth);
+          const rights = api.rights?.(ctx.caller) ?? "unlimited";
+          if (input.holder !== undefined) {
+            authorizeWorktreePin("git.worktree.pin", ctx.caller, rights, id, ctx.answered);
+          }
           const known = worktrees.get(id);
           if (known !== undefined) {
             const sandbox = input.includeSandbox === true ? tryResolveWorktreeGrants(known.worktree) : undefined;
-            return { ...known.worktree, ...(sandbox === undefined ? {} : { sandbox }) };
+            const pinned = worktrees.pinCount(known.worktree.id) > 0;
+            return {
+              ...known.worktree,
+              ...(sandbox === undefined ? {} : { sandbox }),
+              ...(pinned ? { pinned: true as const } : {}),
+            };
           }
           // What an earlier attempt reserved is what this one makes: the base is not read again.
           const earlier = journal()?.get(birth);
@@ -465,17 +551,30 @@ export function git(options: GitOptions = {}): Plugin {
             const baseSha = await commitOf(source, base);
             if (baseSha === undefined) throw new WorktreeRefusal("unknown-base", `"${base}" names no commit of ${repo}`);
             const path = join(real(api.home()), "worktrees", id);
-            reserved = { id, description: input.description, repo, path, branch: id, base, baseSha, ...(repo === source ? {} : { source }) };
+            reserved = {
+              id,
+              description: input.description,
+              repo,
+              path,
+              branch: id,
+              base,
+              baseSha,
+              ...(repo === source ? {} : { source }),
+              ...(input.holder === undefined ? {} : { holder: input.holder }),
+            };
           } else {
             reserved = WorktreeReserved.schema.parse(earlier.data);
             const top = await topOf(resolve(input.repo));
             if (top === undefined || reserved.id !== id || reserved.branch !== id ||
                 reserved.path !== join(real(api.home()), "worktrees", id) ||
                 reserved.repo !== real((await repoOf(real(top))) ?? top) ||
-                (reserved.source ?? reserved.repo) !== real(top)) {
+                (reserved.source ?? reserved.repo) !== real(top) ||
+                (input.holder !== undefined && reserved.holder !== undefined && reserved.holder !== input.holder)) {
               throw new WorktreeRefusal("changed", "the reserved checkout differs from the requested repository");
             }
           }
+          const effectiveHolder = reserved.holder ?? input.holder;
+          const pinOwner = effectiveHolder === undefined ? undefined : pinOwnerOf(ctx.caller);
           ctx.db.transaction((tx) => {
             if (earlier === undefined) {
               const matchedRoot = worktrees.activeRootByLocal(tx.client, reserved.repo);
@@ -485,8 +584,16 @@ export function git(options: GitOptions = {}): Plugin {
             }
             const record = tx.emit(WorktreeReserved, reserved);
             worktrees.recordReserved(tx.client, reserved, record);
+            if (effectiveHolder !== undefined && pinOwner !== undefined) {
+              worktrees.addPin(tx.client, {
+                worktreeId: id,
+                holder: effectiveHolder,
+                owner: pinOwner,
+                createdAt: Date.now(),
+              });
+            }
           });
-          const { source, rootId, ...worktree } = reserved;
+          const { source, rootId, holder: _reservedHolder, ...worktree } = reserved;
           cachedWorktreesRoot = dirname(worktree.path);
           await checkout(worktree, earlier !== undefined);
           await copyIncluded(source ?? worktree.repo, worktree.path);
@@ -494,9 +601,23 @@ export function git(options: GitOptions = {}): Plugin {
           ctx.db.transaction((tx) => {
             const record = tx.emit(WorktreeCreated, worktree);
             worktrees.recordCreated(tx.client, worktree, record, rootId);
+            if (effectiveHolder !== undefined && pinOwner !== undefined) {
+              worktrees.addPin(tx.client, {
+                worktreeId: worktree.id,
+                holder: effectiveHolder,
+                owner: pinOwner,
+                createdAt: Date.now(),
+              });
+              tx.emit(WorktreePinned, { id: worktree.id, holder: effectiveHolder, owner: pinOwner });
+            }
           });
           const sandbox = input.includeSandbox === true ? tryResolveWorktreeGrants(worktree) : undefined;
-          return { ...worktree, ...(sandbox === undefined ? {} : { sandbox }) };
+          const pinned = effectiveHolder !== undefined || worktrees.pinCount(worktree.id) > 0;
+          return {
+            ...worktree,
+            ...(sandbox === undefined ? {} : { sandbox }),
+            ...(pinned ? { pinned: true as const } : {}),
+          };
         },
       }),
     );
@@ -523,6 +644,7 @@ export function git(options: GitOptions = {}): Plugin {
                 }).key;
 
           const allLive = worktrees.liveNewestFirst();
+          const pinnedIds = worktrees.pinnedWorktreeIds();
           const named = new Set<string>(allLive.map((entry) => entry.worktree.id));
           const filteredLive =
             repoFilter === undefined
@@ -578,6 +700,7 @@ export function git(options: GitOptions = {}): Plugin {
             const { worktree, at } = candidate.entry;
             const ageDays = Math.floor(Math.max(0, (now - at) / DAY_MS) * 100) / 100;
             const branchField = worktree.branch === worktree.id ? {} : { branch: worktree.branch };
+            const pinnedField = pinnedIds.has(worktree.id) ? { pinned: true as const } : {};
             if (!existsSync(worktree.path)) {
               const inspected = await inspect(worktree);
               return {
@@ -593,6 +716,7 @@ export function git(options: GitOptions = {}): Plugin {
                   ageDays,
                   aheadOfBase: inspected.standing.aheadOfBase,
                   ...(inspected.standing.remote === undefined ? {} : { remote: inspected.standing.remote }),
+                  ...pinnedField,
                 },
               };
             }
@@ -613,6 +737,7 @@ export function git(options: GitOptions = {}): Plugin {
                   ageDays,
                   aheadOfBase: inspected.standing.aheadOfBase,
                   ...(inspected.standing.remote === undefined ? {} : { remote: inspected.standing.remote }),
+                  ...pinnedField,
                 },
               };
             }
@@ -631,6 +756,7 @@ export function git(options: GitOptions = {}): Plugin {
                 aheadOfBase: inspected.standing.aheadOfBase,
                 ...(inspected.standing.head === undefined ? {} : { head: inspected.standing.head }),
                 ...(inspected.standing.remote === undefined ? {} : { remote: inspected.standing.remote }),
+                ...pinnedField,
               },
             };
           };
@@ -677,23 +803,101 @@ export function git(options: GitOptions = {}): Plugin {
           const entry = worktrees.get(id);
           if (entry === undefined || entry.removed) throw new WorktreeRefusal("orphan", `the worktree "${id}" was removed`);
           const sandbox = input.includeSandbox === true ? tryResolveWorktreeGrants(entry.worktree) : undefined;
-          return { ...entry.worktree, ...(await standing(entry.worktree)), ...(sandbox === undefined ? {} : { sandbox }) };
+          const pinCount = worktrees.pinCount(entry.worktree.id);
+          return {
+            ...entry.worktree,
+            ...(await standing(entry.worktree)),
+            ...(sandbox === undefined ? {} : { sandbox }),
+            ...(pinCount > 0 ? { pinned: true as const, pinCount } : {}),
+          };
         },
       }),
     );
 
-    // Observations and removals of a worktree read its state and record their result one at a time.
-    const turns = new Map<string, Promise<unknown>>();
-    const worktreeTurn = async <T>(worktree: string, act: () => Promise<T>): Promise<T> => {
-      const turn = (turns.get(worktree) ?? Promise.resolve()).then(act);
-      const done = turn.catch(() => undefined);
-      turns.set(worktree, done);
-      try {
-        return await turn;
-      } finally {
-        if (turns.get(worktree) === done) turns.delete(worktree);
-      }
-    };
+    api.action(
+      action(gitWorktreePin, {
+        recovery: "repeat",
+        effect: "write",
+        world: "niwa",
+        async run(input, ctx) {
+          const id = worktrees.requireId(input.id);
+          const rights = api.rights?.(ctx.caller) ?? "unlimited";
+          authorizeWorktreePin("git.worktree.pin", ctx.caller, rights, id, ctx.answered);
+          return worktreeTurn(id, async () =>
+            ctx.db.transaction((tx) => {
+              const entry = worktrees.get(id, tx.client);
+              if (entry === undefined || entry.removed) {
+                throw new WorktreeRefusal("orphan", `the worktree "${id}" was removed`);
+              }
+              const existing = worktrees.getPin(id, input.holder, tx.client);
+              if (existing !== undefined) {
+                if (!canManageExistingPin(ctx.caller, rights, existing.owner)) {
+                  throw new WorktreeRefusal(
+                    "forbidden",
+                    `holder "${input.holder}" on worktree "${id}" belongs to another owner`,
+                  );
+                }
+                return {
+                  id,
+                  holder: input.holder,
+                  pinned: true as const,
+                  pinCount: worktrees.pinCount(id, tx.client),
+                };
+              }
+              const owner = pinOwnerOf(ctx.caller);
+              worktrees.addPin(tx.client, { worktreeId: id, holder: input.holder, owner, createdAt: Date.now() });
+              tx.emit(WorktreePinned, { id, holder: input.holder, owner });
+              return {
+                id,
+                holder: input.holder,
+                pinned: true as const,
+                pinCount: worktrees.pinCount(id, tx.client),
+              };
+            }),
+          );
+        },
+      }),
+    );
+
+    api.action(
+      action(gitWorktreeUnpin, {
+        recovery: "repeat",
+        effect: "write",
+        world: "niwa",
+        async run(input, ctx) {
+          const id = worktrees.requireId(input.id);
+          const rights = api.rights?.(ctx.caller) ?? "unlimited";
+          authorizeWorktreePin("git.worktree.unpin", ctx.caller, rights, id, ctx.answered);
+          return worktreeTurn(id, async () =>
+            ctx.db.transaction((tx) => {
+              const existing = worktrees.getPin(id, input.holder, tx.client);
+              if (existing === undefined) {
+                return {
+                  id,
+                  holder: input.holder,
+                  unpinned: false,
+                  pinCount: worktrees.pinCount(id, tx.client),
+                };
+              }
+              if (!canManageExistingPin(ctx.caller, rights, existing.owner)) {
+                throw new WorktreeRefusal(
+                  "forbidden",
+                  `holder "${input.holder}" on worktree "${id}" belongs to another owner`,
+                );
+              }
+              worktrees.removePin(tx.client, id, input.holder);
+              tx.emit(WorktreeUnpinned, { id, holder: input.holder, owner: pinOwnerOf(ctx.caller) });
+              return {
+                id,
+                holder: input.holder,
+                unpinned: true,
+                pinCount: worktrees.pinCount(id, tx.client),
+              };
+            }),
+          );
+        },
+      }),
+    );
 
     api.action(
       action(gitHeadObserve, {
@@ -856,19 +1060,27 @@ export function git(options: GitOptions = {}): Plugin {
     const removeEntry = async (
       entry: WorktreeEntry,
       force: boolean,
-      emit: (data: { id: WorktreeId; forced: boolean }) => Promise<unknown>,
+      emit: (data: { id: WorktreeId; forced: boolean }) => Promise<void>,
     ): Promise<void> => {
       const { worktree } = entry;
+      const pinCount = worktrees.pinCount(worktree.id);
+      if (pinCount > 0 && !force) {
+        throw new WorktreeRefusal("pinned", `the worktree "${worktree.id}" is pinned by ${String(pinCount)} active holder(s)`);
+      }
       const seen = await inspect(worktree);
       const refusal = refusalOf(worktree.id, seen);
       if (refusal !== undefined && !force) throw refusal;
       await dismantle({ ...worktree, repo: seen.repo }, force, seen);
-      await emit({ id: idSchema("worktree").parse(worktree.id), forced: refusal !== undefined });
+      await emit({ id: idSchema("worktree").parse(worktree.id), forced: refusal !== undefined || pinCount > 0 });
     };
 
     /** Remove the expected checkout without deleting the branch or any reachable commits. */
     const removeMatchingCheckout = async (worktree: Worktree, onlyIf: RemovalMatch, ctx: ActionContext): Promise<void> => {
       const { id, repo, branch, path } = worktree;
+      const pinCount = worktrees.pinCount(id);
+      if (pinCount > 0) {
+        throw new WorktreeRefusal("pinned", `the worktree "${id}" is pinned by ${String(pinCount)} active holder(s)`);
+      }
       if (repo !== onlyIf.repo || branch !== onlyIf.branch || path !== onlyIf.path) {
         throw new WorktreeRefusal("changed", `the worktree "${id}" no longer matches the saved checkout`);
       }
@@ -900,6 +1112,10 @@ export function git(options: GitOptions = {}): Plugin {
       }
       if (existsSync(path)) throw new WorktreeRefusal("changed", `the worktree "${id}" is still present`);
       ctx.db.transaction((tx) => {
+        const activePins = worktrees.pinCount(id, tx.client);
+        if (activePins > 0) {
+          throw new WorktreeRefusal("pinned", `the worktree "${id}" is pinned by ${String(activePins)} active holder(s)`);
+        }
         tx.emit(WorktreeRemoved, { id, forced: false, branchKept: true });
         worktrees.recordRemoved(tx.client, id);
       });
@@ -928,6 +1144,14 @@ export function git(options: GitOptions = {}): Plugin {
             if (entry !== undefined && !entry.removed) {
               await removeEntry(entry, force, async (data) => {
                 ctx.db.transaction((tx) => {
+                  const activePins = worktrees.pinCount(data.id, tx.client);
+                  if (activePins > 0 && !force) {
+                    throw new WorktreeRefusal(
+                      "pinned",
+                      `the worktree "${data.id}" is pinned by ${String(activePins)} active holder(s)`,
+                    );
+                  }
+                  if (force) worktrees.clearPins(tx.client, data.id);
                   tx.emit(WorktreeRemoved, data);
                   worktrees.recordRemoved(tx.client, data.id);
                 });
@@ -1213,11 +1437,15 @@ export {
   gitRootUnregister,
   WorktreeEntity,
   WorktreeOption,
+  WorktreePinResult,
   WorktreeState,
+  WorktreeUnpinResult,
   gitWorktreeCreate,
   gitWorktreeGet,
   gitWorktreeList,
+  gitWorktreePin,
   gitWorktreeRemove,
+  gitWorktreeUnpin,
 } from "./actions.ts";
 export type { WorktreeOptionGiven } from "./actions.ts";
 export {
@@ -1240,10 +1468,21 @@ export {
   Worktree,
   WorktreeCreated,
   WorktreeId,
+  WorktreePinHolder,
+  WorktreePinned,
   WorktreeRemote,
   WorktreeRemovalClaimed,
   WorktreeRemoved,
   WorktreeReserved,
+  WorktreeUnpinned,
 } from "./record-types.ts";
-export { GIT_MIGRATIONS, GitStore, gitRootsTable, gitSessionCwdsTable, gitWorktreesTable, toRootRecord } from "./store.ts";
-export type { StoredRootRow, WorktreeEntry } from "./store.ts";
+export {
+  GIT_MIGRATIONS,
+  GitStore,
+  gitRootsTable,
+  gitSessionCwdsTable,
+  gitWorktreePinsTable,
+  gitWorktreesTable,
+  toRootRecord,
+} from "./store.ts";
+export type { StoredRootRow, StoredWorktreePin, WorktreeEntry } from "./store.ts";

@@ -85,7 +85,7 @@ function readDshFields(raw: unknown, depth = 0, out: DshStructuredFields = {}): 
   }
   for (const key of ["providerRetryAfterMs", "retryAfterMs"] as const) {
     const value = raw[key];
-    if (out.retryAfterMs === undefined && typeof value === "number" && Number.isFinite(value)) {
+    if (out.retryAfterMs === undefined && typeof value === "number" && Number.isFinite(value) && value >= 0) {
       out.retryAfterMs = value;
     }
   }
@@ -152,11 +152,7 @@ function classifyTurnFailedMessage(message: string): TurnFailure | undefined {
   // Exact `dsh-llm-deepseek` non-JSON HTTP error envelope: `DeepSeek Messages request failed (429)`.
   const statusMatch = /^DeepSeek Messages request failed \((\d{3})\)(?:$|[\s:.,;])/i.exec(detail);
   if (statusMatch?.[1] !== undefined) {
-    const status = Number(statusMatch[1]);
-    if (status >= 500 && status <= 599) {
-      return turnFailure("overloaded", { code: `http:${status}` });
-    }
-    return classifyHttpStatus(status);
+    return classifyHttpStatus(Number(statusMatch[1]));
   }
 
   // Exact `dsh-llm-deepseek` / `dsh-llm-deepseek-account` diagnostic messages.
@@ -183,7 +179,7 @@ function classifyTurnFailedMessage(message: string): TurnFailure | undefined {
   if (/\bauthentication[\s_-]+fails?\b/i.test(detail) || /\binvalid[\s_-]+api[\s_-]+key\b/i.test(detail)) {
     return turnFailure("auth", { code: "AUTH" });
   }
-  if (/\brate[\s_-]+limit(?:ed|[\s_-]+(?:reached|exceeded))?\b/i.test(detail) || /\btoo many requests\b/i.test(detail)) {
+  if (/\brate[\s_-]+limit(?:ed|[\s_-]+(?:reached|exceeded))\b/i.test(detail) || /\btoo many requests\b/i.test(detail)) {
     return turnFailure("rate-limit", { code: "RATE_LIMIT" });
   }
   if (

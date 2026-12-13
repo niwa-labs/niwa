@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
 
 import {
+  TurnFailureDeliverySchema,
   TurnFailureKindSchema,
+  TurnFailureLimitSchema,
   TurnFailureSchema,
   classifyHttpStatus,
   classifyStructuredError,
@@ -232,4 +234,125 @@ test("classifyStructuredError never classifies free-text message alone", () => {
   expect(classifyStructuredError(null)).toBeUndefined();
   expect(classifyStructuredError("HTTP 429")).toBeUndefined();
   expect(classifyStructuredError(["rate_limit_exceeded"])).toBeUndefined();
+});
+
+test("TurnFailureSchema validates additive limit and delivery metadata and rejects raw-body sources", () => {
+  const validLimit = {
+    class: "quota" as const,
+    scope: "account" as const,
+    resetAtMs: 1_795_347_625_000,
+    observedAtMs: 1_795_130_681_743,
+    source: "codex:rate-limits",
+    limitId: "codex",
+    remaining: 0,
+    unit: "percent",
+    confidence: "verified" as const,
+  };
+  expect(TurnFailureLimitSchema.parse(validLimit)).toEqual(validLimit);
+  expect(
+    TurnFailureSchema.parse({
+      kind: "rate-limit",
+      retryAfterMs: 60_000,
+      code: "rateLimitExceeded",
+      limit: validLimit,
+      delivery: "rejected",
+    }),
+  ).toEqual({
+    kind: "rate-limit",
+    retryAfterMs: 60_000,
+    code: "rateLimitExceeded",
+    limit: validLimit,
+    delivery: "rejected",
+  });
+
+  for (const delivery of ["not-sent", "rejected", "checkpoint", "interrupted", "unknown"] as const) {
+    expect(TurnFailureDeliverySchema.safeParse(delivery).success).toBe(true);
+  }
+  expect(TurnFailureDeliverySchema.safeParse("delivered").success).toBe(false);
+
+  // Reject free-text / raw provider body strings in allowlisted source field.
+  expect(
+    TurnFailureLimitSchema.safeParse({
+      class: "quota",
+      scope: "account",
+      observedAtMs: 1000,
+      source: "raw error body with spaces",
+    }).success,
+  ).toBe(false);
+  expect(
+    TurnFailureLimitSchema.safeParse({
+      class: "quota",
+      scope: "account",
+      observedAtMs: 1000,
+      resetAtMs: -1,
+      source: "codex:rate-limits",
+    }).success,
+  ).toBe(false);
+  expect(
+    TurnFailureLimitSchema.safeParse({
+      class: "quota",
+      scope: "account",
+      observedAtMs: 1.5,
+      source: "codex:rate-limits",
+    }).success,
+  ).toBe(false);
+
+  // turnFailure sanitizes invalid limit sources / NaN resets cleanly while preserving valid metadata.
+  expect(
+    turnFailure("rate-limit", {
+      code: "rateLimitExceeded",
+      retryAfterMs: 5000,
+      limit: {
+        class: "quota",
+        scope: "model",
+        resetAtMs: 10_000,
+        observedAtMs: 5_000,
+        source: "codex:rate-limits",
+        limitId: "  bucket-1  ",
+        confidence: "verified",
+      },
+      delivery: "not-sent",
+    }),
+  ).toEqual({
+    kind: "rate-limit",
+    retryAfterMs: 5000,
+    code: "rateLimitExceeded",
+    limit: {
+      class: "quota",
+      scope: "model",
+      resetAtMs: 10_000,
+      observedAtMs: 5_000,
+      source: "codex:rate-limits",
+      limitId: "bucket-1",
+      confidence: "verified",
+    },
+    delivery: "not-sent",
+  });
+
+  expect(
+    turnFailure("rate-limit", {
+      limit: {
+        class: "burst",
+        scope: "request",
+        observedAtMs: 5_000,
+        source: "not a valid source token",
+      },
+    }),
+  ).toEqual({ kind: "rate-limit" });
+
+  // Structured 402 preserves independently verified reset metadata when supplied, never invents one otherwise.
+  expect(classifyHttpStatus(402, { retryAfterMs: 30_000 })).toEqual({ kind: "quota", code: "http:402" });
+  expect(
+    classifyHttpStatus(402, {
+      retryAfterMs: 30_000,
+      limit: validLimit,
+      delivery: "rejected",
+    }),
+  ).toEqual({
+    kind: "quota",
+    retryAfterMs: 30_000,
+    code: "http:402",
+    limit: validLimit,
+    delivery: "rejected",
+  });
 });

@@ -42,7 +42,10 @@ describe("deepseekRpcFailure", () => {
     ["HTTP 402 fallback", "Internal error: turn failed: DeepSeek Messages request failed (402)", { kind: "quota", code: "http:402" }],
     ["HTTP 403 fallback", "Internal error: turn failed: DeepSeek Messages request failed (403)", { kind: "auth", code: "http:403" }],
     ["HTTP 503 fallback", "Internal error: turn failed: DeepSeek Messages request failed (503)", { kind: "overloaded", code: "http:503" }],
-    ["HTTP 500 fallback", "Internal error: turn failed: DeepSeek Messages request failed (500)", { kind: "overloaded", code: "http:500" }],
+    ["HTTP 529 fallback", "Internal error: turn failed: DeepSeek Messages request failed (529)", { kind: "overloaded", code: "http:529" }],
+    ["HTTP 500 fallback", "Internal error: turn failed: DeepSeek Messages request failed (500)", { kind: "transient", code: "http:500" }],
+    ["HTTP 502 fallback", "Internal error: turn failed: DeepSeek Messages request failed (502)", { kind: "transient", code: "http:502" }],
+    ["HTTP 504 fallback", "Internal error: turn failed: DeepSeek Messages request failed (504)", { kind: "transient", code: "http:504" }],
     ["account sign-in required", "Internal error: turn failed: Sign in to DeepSeek to use the account provider.", { kind: "auth", code: "ACCOUNT_SIGN_IN_REQUIRED" }],
     ["content refused", "Internal error: turn failed: DeepSeek refused to answer under its content safety review: policy", { kind: "provider", code: "CONTENT_REFUSED" }],
     ["stream closed", "Internal error: turn failed: DeepSeek Messages stream ended before message_stop", { kind: "overloaded", code: "STREAM_CLOSED" }],
@@ -50,12 +53,40 @@ describe("deepseekRpcFailure", () => {
     ["insufficient balance", "Internal error: turn failed: Insufficient Balance", { kind: "quota", code: "QUOTA" }],
     ["authentication fails", "Internal error: turn failed: Authentication Fails, Your api key is invalid", { kind: "auth", code: "AUTH" }],
     ["rate limit reached", "Internal error: turn failed: Rate limit reached for requests", { kind: "rate-limit", code: "RATE_LIMIT" }],
+    ["rate limit message with number never guesses sleep", "Internal error: turn failed: Rate limit reached, retry in 90 seconds", { kind: "rate-limit", code: "RATE_LIMIT" }],
+    ["quota message with date never guesses reset", "Internal error: turn failed: Insufficient Balance; resets at 2027-01-01T00:00:00Z", { kind: "quota", code: "QUOTA" }],
     ["context length exceeded", "Internal error: turn failed: This model's maximum context length is 131072 tokens.", { kind: "context-limit", code: "CONTEXT_WINDOW_EXCEEDED" }],
     ["server busy", "Internal error: turn failed: Server is busy, please try again later", { kind: "overloaded", code: "SERVER" }],
     ["plain internal error stays harness", "Internal error", { kind: "harness", code: "acp:-32603" }],
     ["arbitrary turn failed stays harness", "Internal error: turn failed: boom", { kind: "harness", code: "acp:-32603" }],
+    ["bare rate limit noun in config error stays harness", "Internal error: turn failed: failed to read rate limit config", { kind: "harness", code: "acp:-32603" }],
   ] as const)("classifies dsh-acp -32603 message envelope: %s", (_label, error, expected) => {
-    expect(deepseekRpcFailure({ ok: false, code: -32603, error, dispatch: "uncertain" })).toEqual(expected);
+    const result = deepseekRpcFailure({ ok: false, code: -32603, error, dispatch: "uncertain" });
+    expect(result).toEqual(expected);
+    expect(result.retryAfterMs).toBeUndefined();
+    expect(result.limit).toBeUndefined();
+  });
+
+  test("ignores negative structured retryAfterMs and keeps unknown data conservative", () => {
+    expect(
+      deepseekRpcFailure({
+        ok: false,
+        code: -32603,
+        error: "Internal error",
+        data: { code: "RATE_LIMIT", providerRetryAfterMs: -500 },
+        dispatch: "uncertain",
+      }),
+    ).toEqual({ kind: "rate-limit", code: "RATE_LIMIT" });
+
+    expect(
+      deepseekRpcFailure({
+        ok: false,
+        code: -32603,
+        error: "Internal error: turn failed: Rate limit reached for requests",
+        data: { note: "unclassified structured payload" },
+        dispatch: "uncertain",
+      }),
+    ).toEqual({ kind: "harness", code: "acp:-32603" });
   });
 });
 

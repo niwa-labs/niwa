@@ -89,6 +89,37 @@ test("CallError validates strict Fault details and sets effectPossible semantics
   });
   expect(effectPossibleAfter(uncertain)).toBe(true);
 
+  const limited = new CallError({
+    code: "LIMIT",
+    retryable: true,
+    retryAfterMs: 12_500,
+    message: "account cooling down",
+  });
+  expect(limited.code).toBe("LIMIT");
+  expect(limited.details).toEqual({
+    code: "LIMIT",
+    retryable: true,
+    retryAfterMs: 12_500,
+    message: "account cooling down",
+  });
+  expect(effectPossibleAfter(limited)).toBe(false);
+  expect(FaultSchema.parse(JSON.parse(JSON.stringify(limited.details)))).toEqual(limited.details);
+
+  const zeroDelay = new CallError({
+    code: "BUSY",
+    retryable: true,
+    retryAfterMs: 0,
+    message: "pool busy",
+  });
+  expect(zeroDelay.details.retryAfterMs).toBe(0);
+  expect(FaultSchema.parse(JSON.parse(JSON.stringify(zeroDelay.details)))).toEqual(zeroDelay.details);
+
   expect(FaultSchema.safeParse({ code: "REVISION", retryable: true, message: "ok", extra: 1 }).success).toBe(false);
   expect(FaultSchema.safeParse({ code: "REVISION", retryable: true, currentRev: 0, message: "ok" }).success).toBe(false);
+  expect(FaultSchema.safeParse({ code: "LIMIT", retryable: true, retryAfterMs: -1, message: "ok" }).success).toBe(false);
+  expect(FaultSchema.safeParse({ code: "LIMIT", retryable: true, retryAfterMs: 1.5, message: "ok" }).success).toBe(false);
+  expect(FaultSchema.safeParse({ code: "LIMIT", retryable: true, retryAfterMs: Number.NaN, message: "ok" }).success).toBe(false);
+  expect(
+    FaultSchema.safeParse({ code: "LIMIT", retryable: true, retryAfterMs: Number.POSITIVE_INFINITY, message: "ok" }).success,
+  ).toBe(false);
 });

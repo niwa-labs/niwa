@@ -22,6 +22,7 @@ import {
   RootRev,
   Worktree,
   WorktreeId,
+  WorktreePinHolder,
   WorktreeRemote,
   WorktreeSandboxGrants,
 } from "./record-types.ts";
@@ -48,17 +49,20 @@ export type SessionWorktree = z.infer<typeof SessionWorktree>;
 export const CreatedWorktree = Worktree.extend({
   /** Plain sandbox path grants resolved from the checkout's verified Git metadata; included only when `includeSandbox: true`. */
   sandbox: WorktreeSandboxGrants.optional(),
+  /** Present and `true` when the worktree holds one or more active durable pins. */
+  pinned: z.literal(true).optional(),
 });
 export type CreatedWorktree = z.infer<typeof CreatedWorktree>;
 
 export const gitWorktreeCreate = actionRef("git.worktree.create", {
   description:
-    "Create an isolated Git worktree and branch managed by Niwa, copying .worktreeinclude files. Pass includeSandbox for sandbox path rules.",
+    "Create an isolated Git worktree and branch managed by Niwa, copying .worktreeinclude files. Pass includeSandbox for sandbox path rules, or holder to pin atomically on creation.",
   input: z.strictObject({
     repo: z.string().min(1).describe("Path to local Git repository or subdirectory"),
     base: z.string().min(1).optional().describe("Starting branch or commit (defaults to current branch/HEAD)"),
     description: EntityDescription.describe("One-line purpose summary (3-60 chars)"),
     includeSandbox: z.boolean().optional().describe("Include resolved .git read/write sandbox paths"),
+    holder: WorktreePinHolder.optional().describe("Durable pin holder key acquired atomically on creation"),
   }),
   output: CreatedWorktree,
 });
@@ -90,6 +94,8 @@ export const WorktreeListItem = z.object({
   head: CommitId.optional(),
   /** The verified remote of its base; absent when none is. */
   remote: WorktreeRemote.optional(),
+  /** Present and `true` when one or more durable holder pins protect this worktree from automated removal. */
+  pinned: z.literal(true).optional(),
 });
 export type WorktreeListItem = z.infer<typeof WorktreeListItem>;
 
@@ -121,6 +127,10 @@ export const WorktreeEntity = Worktree.extend({
   remote: WorktreeRemote.optional(),
   /** Plain sandbox path grants resolved from the checkout's verified Git metadata; included only when `includeSandbox: true`. */
   sandbox: WorktreeSandboxGrants.optional(),
+  /** Present and `true` when one or more durable holder pins protect this worktree from automated removal. */
+  pinned: z.literal(true).optional(),
+  /** Count of active durable holder pins; present when pinned. */
+  pinCount: z.number().int().positive().optional(),
 });
 export type WorktreeEntity = z.infer<typeof WorktreeEntity>;
 
@@ -134,9 +144,47 @@ export const gitWorktreeGet = actionRef("git.worktree.get", {
   output: WorktreeEntity,
 });
 
+export const WorktreePinResult = z.strictObject({
+  id: WorktreeId,
+  holder: WorktreePinHolder,
+  pinned: z.literal(true),
+  pinCount: z.number().int().positive(),
+});
+export type WorktreePinResult = z.infer<typeof WorktreePinResult>;
+
+export const WorktreeUnpinResult = z.strictObject({
+  id: WorktreeId,
+  holder: WorktreePinHolder,
+  unpinned: z.boolean(),
+  pinCount: z.number().int().nonnegative(),
+});
+export type WorktreeUnpinResult = z.infer<typeof WorktreeUnpinResult>;
+
+export const gitWorktreePin = actionRef("git.worktree.pin", {
+  description:
+    "Pin a managed Git worktree under a durable holder key so automated cleanup and unforced removal refuse to delete it.",
+  input: z.strictObject({
+    id: IdText.describe("Worktree id (wt-...) or unique fragment"),
+    holder: WorktreePinHolder.describe("Durable holder key owning this pin"),
+  }),
+  output: WorktreePinResult,
+  target: (input) => input.id,
+});
+
+export const gitWorktreeUnpin = actionRef("git.worktree.unpin", {
+  description:
+    "Release a durable holder pin from a managed Git worktree. Automated removal stays blocked until all holders unpin.",
+  input: z.strictObject({
+    id: IdText.describe("Worktree id (wt-...) or unique fragment"),
+    holder: WorktreePinHolder.describe("Durable holder key to release"),
+  }),
+  output: WorktreeUnpinResult,
+  target: (input) => input.id,
+});
+
 export const gitWorktreeRemove = actionRef("git.worktree.remove", {
   description:
-    "Remove a clean, merged Git worktree and its branch. Refuses dirty or unmerged checkouts unless force=true; pass onlyIf for guarded cleanup.",
+    "Remove a clean, merged, unpinned Git worktree and its branch. Refuses dirty, unmerged, or pinned checkouts unless force=true; pass onlyIf for guarded cleanup.",
   input: z
     .strictObject({
       id: z.string().min(1).describe("Worktree id (wt-...) to remove"),

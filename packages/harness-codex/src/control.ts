@@ -45,6 +45,10 @@ import type {
   SessionId,
   ReverseHandler,
   ToolsMode,
+  TurnFailure,
+  TurnFailureLimit,
+  TurnFailureLimitClass,
+  TurnFailureLimitScope,
   TurnOutcome,
   TurnUsage,
   Dispatch,
@@ -61,6 +65,7 @@ import {
   DEFAULT_TURN_TIMEOUT_MS,
   describeToolsMode,
   modelName,
+  turnFailure,
   unknownVariantSigns,
   modeOf,
   requireAttachments,
@@ -75,7 +80,7 @@ import { LIVE_PROCESS_REFUSAL, sandboxOf, signalProcessGroup, spawnAgent, stopPr
 import type { AgentProcess, BoxRequest } from "@niwa-labs/sandbox";
 
 import { incomingOf, incomingOfDrifted } from "./incoming.ts";
-import type { EndedTurn, Incoming } from "./incoming.ts";
+import type { CodexRateLimitSnapshot, EndedTurn, Incoming } from "./incoming.ts";
 import { CODEX_PROTOCOL, readFrame } from "./protocol/index.ts";
 import type { UnknownFrame } from "./protocol/index.ts";
 import type { RequestId, ServerRequest } from "./protocol/generated/app-server.ts";
@@ -268,6 +273,271 @@ interface QueuedTurn {
   readonly ask?: { resolve: (answer: string) => void; reject: (error: unknown) => void };
 }
 
+/** Allowlisted source identifier for Codex `account/rateLimits/updated` evidence. */
+export const CODEX_RATE_LIMIT_SOURCE = "codex:rate-limits";
+
+/** Lower bound for plausible Unix-second reset timestamps (2020-01-01T00:00:00Z). */
+const MIN_UNIX_RESET_SECONDS = 1_577_836_800;
+/** Upper bound for plausible Unix-second reset timestamps (2100-01-01T00:00:00Z); rejects ms passed as seconds. */
+const MAX_UNIX_RESET_SECONDS = 4_102_444_800;
+/** Maximum future horizon accepted for a provider reset window (35 days, covers weekly and monthly windows). */
+const DEFAULT_MAX_RESET_HORIZON_MS = 35 * 24 * 60 * 60 * 1000;
+/** Maximum age before a cached rate-limit snapshot is treated as stale (10 minutes). */
+const DEFAULT_MAX_CACHE_STALE_MS = 10 * 60 * 1000;
+
+/**
+ * Convert a Codex `resetsAt` timestamp in Unix seconds to epoch milliseconds exactly once.
+ * Rejects non-finite, non-integer, implausible (including ms-scaled or relative values),
+ * already-past, or unreasonably distant timestamps.
+ */
+export function unixSecondsToResetMs(
+  seconds: number | undefined,
+  nowMs: number,
+  maxHorizonMs = DEFAULT_MAX_RESET_HORIZON_MS,
+): number | undefined {
+  if (seconds === undefined || !Number.isFinite(seconds) || !Number.isSafeInteger(seconds)) return undefined;
+  if (!Number.isFinite(nowMs) || nowMs < 0) return undefined;
+  if (seconds < MIN_UNIX_RESET_SECONDS || seconds > MAX_UNIX_RESET_SECONDS) return undefined;
+  const resetAtMs = seconds * 1000;
+  if (resetAtMs <= nowMs) return undefined;
+  if (resetAtMs - nowMs > maxHorizonMs) return undefined;
+  return resetAtMs;
+}
+
+interface CachedRateLimitBucket {
+  readonly authEpoch: number;
+  readonly limitId?: string;
+  readonly normalModelSlug?: string;
+  readonly limitClass: TurnFailureLimitClass;
+  readonly scope: TurnFailureLimitScope;
+  readonly resetAtMs?: number;
+  readonly hadTimedWindow: boolean;
+  readonly observedAtMs: number;
+  readonly emittedAtMs?: number;
+}
+
+export interface CodexRateLimitCacheOptions {
+  readonly maxStaleMs?: number;
+  readonly maxHorizonMs?: number;
+}
+
+export interface ResolvedCodexRateLimit {
+  readonly retryAfterMs?: number;
+  readonly limit: TurnFailureLimit;
+}
+
+function normalizeModelSlug(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim().toLowerCase();
+  return trimmed === "" ? undefined : trimmed;
+}
+
+/**
+ * Per-connection cache of exhausted Codex `account/rateLimits/updated` buckets, partitioned by
+ * authenticated account epoch, `limitId`, and optional `normalModelSlug`.
+ */
+export class CodexRateLimitCache {
+  private authEpoch = 0;
+  private readonly buckets = new Map<string, CachedRateLimitBucket>();
+  private readonly maxStaleMs: number;
+  private readonly maxHorizonMs: number;
+
+  constructor(options: CodexRateLimitCacheOptions = {}) {
+    this.maxStaleMs = options.maxStaleMs ?? DEFAULT_MAX_CACHE_STALE_MS;
+    this.maxHorizonMs = options.maxHorizonMs ?? DEFAULT_MAX_RESET_HORIZON_MS;
+  }
+
+  get epoch(): number {
+    return this.authEpoch;
+  }
+
+  /** Advance the authenticated account epoch and drop all previously cached buckets. */
+  clearOnAuthChange(): void {
+    this.authEpoch += 1;
+    this.buckets.clear();
+  }
+
+  /** Record a live `account/rateLimits/updated` snapshot for the current connection and auth epoch. */
+  record(snapshot: CodexRateLimitSnapshot, observedAtMs: number, emittedAtMs?: number): void {
+    if (!Number.isFinite(observedAtMs) || observedAtMs < 0) return;
+    const validEmittedAtMs =
+      emittedAtMs !== undefined && Number.isFinite(emittedAtMs) && emittedAtMs >= 0
+        ? Math.round(emittedAtMs)
+        : undefined;
+    if (validEmittedAtMs !== undefined && observedAtMs - validEmittedAtMs > this.maxStaleMs) {
+      return;
+    }
+
+    const limitId = snapshot.limitId?.trim() || undefined;
+    const normalModelSlug = normalizeModelSlug(snapshot.normalModelSlug);
+    const key = `${limitId ?? ""}::${normalModelSlug ?? ""}`;
+    const existing = this.buckets.get(key);
+    if (
+      existing !== undefined &&
+      existing.authEpoch === this.authEpoch &&
+      validEmittedAtMs !== undefined &&
+      existing.emittedAtMs !== undefined &&
+      validEmittedAtMs < existing.emittedAtMs
+    ) {
+      return;
+    }
+
+    const primaryExhausted = snapshot.primary !== undefined && snapshot.primary.usedPercent >= 100;
+    const secondaryExhausted = snapshot.secondary !== undefined && snapshot.secondary.usedPercent >= 100;
+    const individualExhausted =
+      snapshot.individualLimit !== undefined && snapshot.individualLimit.remainingPercent <= 0;
+    const spendControlReached = snapshot.spendControlReached === true;
+    const reachedType = snapshot.rateLimitReachedType;
+
+    const exhausted =
+      primaryExhausted ||
+      secondaryExhausted ||
+      individualExhausted ||
+      spendControlReached ||
+      reachedType !== undefined;
+
+    if (!exhausted) {
+      this.buckets.delete(key);
+      return;
+    }
+
+    // Only exhausted windows/limits may contribute reset deadlines; healthy windows are never read.
+    const resets: number[] = [];
+    if (primaryExhausted) {
+      const resetMs = unixSecondsToResetMs(snapshot.primary?.resetsAtSec, observedAtMs, this.maxHorizonMs);
+      if (resetMs !== undefined) resets.push(resetMs);
+    }
+    if (secondaryExhausted) {
+      const resetMs = unixSecondsToResetMs(snapshot.secondary?.resetsAtSec, observedAtMs, this.maxHorizonMs);
+      if (resetMs !== undefined) resets.push(resetMs);
+    }
+    if (individualExhausted) {
+      const resetMs = unixSecondsToResetMs(snapshot.individualLimit?.resetsAtSec, observedAtMs, this.maxHorizonMs);
+      if (resetMs !== undefined) resets.push(resetMs);
+    }
+
+    let latestResetMs = resets.length > 0 ? Math.max(...resets) : undefined;
+    const workspaceLimitReached = reachedType !== undefined && reachedType !== "rate_limit_reached";
+    const accountEvidence = spendControlReached || individualExhausted || workspaceLimitReached;
+    const hasExplicitLimitFlag = spendControlReached || reachedType !== undefined;
+
+    // A bucket whose only exhaustion signal was an invalid/past window reset must not poison fallback.
+    if (latestResetMs === undefined && !hasExplicitLimitFlag) {
+      this.buckets.delete(key);
+      return;
+    }
+
+    // Accept a matching late update to extend an active exhaustion deadline within the same epoch.
+    if (
+      existing !== undefined &&
+      existing.authEpoch === this.authEpoch &&
+      existing.resetAtMs !== undefined &&
+      existing.resetAtMs > observedAtMs
+    ) {
+      latestResetMs =
+        latestResetMs === undefined ? existing.resetAtMs : Math.max(existing.resetAtMs, latestResetMs);
+    }
+
+    const scope: TurnFailureLimitScope =
+      accountEvidence ? "account" : normalModelSlug !== undefined ? "model" : "account";
+    const limitClass: TurnFailureLimitClass =
+      latestResetMs !== undefined || accountEvidence
+        ? "quota"
+        : reachedType === "rate_limit_reached"
+          ? "burst"
+          : "unknown";
+
+    this.buckets.set(key, {
+      authEpoch: this.authEpoch,
+      ...(limitId === undefined ? {} : { limitId }),
+      ...(normalModelSlug === undefined ? {} : { normalModelSlug }),
+      limitClass,
+      scope,
+      ...(latestResetMs === undefined ? {} : { resetAtMs: latestResetMs }),
+      hadTimedWindow: latestResetMs !== undefined,
+      observedAtMs: Math.round(observedAtMs),
+      ...(validEmittedAtMs === undefined ? {} : { emittedAtMs: validEmittedAtMs }),
+    });
+  }
+
+  /**
+   * Resolve unambiguous exhausted limit evidence applicable to `model` at `nowMs`.
+   * Returns `undefined` when no fresh applicable bucket exists or competing buckets are ambiguous.
+   */
+  resolve(model: string | undefined, nowMs: number): ResolvedCodexRateLimit | undefined {
+    if (!Number.isFinite(nowMs) || nowMs < 0) return undefined;
+    const normModel = normalizeModelSlug(model);
+    const modelMatched: CachedRateLimitBucket[] = [];
+    const accountWide: CachedRateLimitBucket[] = [];
+
+    for (const entry of this.buckets.values()) {
+      if (entry.authEpoch !== this.authEpoch) continue;
+      if (nowMs - entry.observedAtMs > this.maxStaleMs) continue;
+      if (entry.hadTimedWindow && (entry.resetAtMs === undefined || entry.resetAtMs <= nowMs)) continue;
+      if (entry.normalModelSlug !== undefined) {
+        if (normModel !== undefined && entry.normalModelSlug === normModel) {
+          modelMatched.push(entry);
+        }
+      } else {
+        accountWide.push(entry);
+      }
+    }
+
+    // Ambiguous competing buckets fall back to unenriched classification.
+    if (modelMatched.length > 1 || accountWide.length > 1) return undefined;
+
+    const candidates = [...modelMatched, ...accountWide];
+    if (candidates.length === 0) return undefined;
+
+    let chosen = candidates[0]!;
+    if (candidates.length === 2) {
+      const [first, second] = candidates as [CachedRateLimitBucket, CachedRateLimitBucket];
+      if (first.resetAtMs !== undefined && second.resetAtMs !== undefined) {
+        chosen = second.resetAtMs >= first.resetAtMs ? second : first;
+      } else if (second.resetAtMs !== undefined) {
+        chosen = second;
+      } else if (first.resetAtMs === undefined && second.scope === "account") {
+        chosen = second;
+      }
+    }
+
+    const retryAfterMs =
+      chosen.resetAtMs === undefined ? undefined : Math.max(0, chosen.resetAtMs - Math.round(nowMs));
+    const limit: TurnFailureLimit = {
+      class: chosen.limitClass,
+      scope: chosen.scope,
+      ...(chosen.resetAtMs === undefined ? {} : { resetAtMs: chosen.resetAtMs }),
+      observedAtMs: chosen.observedAtMs,
+      source: CODEX_RATE_LIMIT_SOURCE,
+      ...(chosen.limitId === undefined ? {} : { limitId: chosen.limitId }),
+      confidence: "verified",
+    };
+    return {
+      ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+      limit,
+    };
+  }
+
+  /** Enrich a Codex `rate-limit` or `quota` TurnFailure with verified cached reset/limit metadata. */
+  enrichFailure(failure: TurnFailure, model: string | undefined, nowMs: number): TurnFailure {
+    if (failure.kind !== "rate-limit" && failure.kind !== "quota") return failure;
+    const resolved = this.resolve(model, nowMs);
+    if (resolved === undefined) return failure;
+    const retryAfterMs =
+      resolved.retryAfterMs !== undefined
+        ? failure.retryAfterMs !== undefined
+          ? Math.max(failure.retryAfterMs, resolved.retryAfterMs)
+          : resolved.retryAfterMs
+        : failure.retryAfterMs;
+    return turnFailure(failure.kind, {
+      ...(failure.code === undefined ? {} : { code: failure.code }),
+      ...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+      limit: resolved.limit,
+      ...(failure.delivery === undefined ? {} : { delivery: failure.delivery }),
+    });
+  }
+}
+
 /** How many file-change items are remembered, to tell what an approval of one is about. */
 const FILE_CHANGES_KEPT = 64;
 
@@ -293,6 +563,8 @@ class LiveSession {
   model: ModelName | undefined;
   /** Latest token usage reported for the running turn. */
   turnUsage: TurnUsage | undefined;
+  /** Per-connection cache of exhausted Codex rate-limit buckets, cleared on auth change. */
+  readonly rateLimits = new CodexRateLimitCache();
   /** The turns that wait for the turn after the running one, in the order they came. */
   readonly queue: QueuedTurn[] = [];
   /** The effort the session was started with: it goes with every turn, and never changes. */
@@ -672,6 +944,10 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
         session.busy = false;
         session.cancelAsking();
         const outcome = outcomeOfTurn(incoming.turn);
+        const failure =
+          outcome === "failed" && incoming.turn.failure !== undefined
+            ? session.rateLimits.enrichFailure(incoming.turn.failure, session.model, at)
+            : incoming.turn.failure;
         const stderr = outcome === "failed" ? session.stderrTail.trim() : "";
         const rawUsage = session.turnUsage;
         session.turnUsage = undefined;
@@ -690,7 +966,7 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
           outcome,
           answer: session.text,
           ...(outcome === "failed" && incoming.turn.message ? { diagnostic: incoming.turn.message } : {}),
-          ...(outcome === "failed" && incoming.turn.failure !== undefined ? { failure: incoming.turn.failure } : {}),
+          ...(outcome === "failed" && failure !== undefined ? { failure } : {}),
           ...(usage === undefined ? {} : { usage }),
           ...(stderr !== "" ? { stderr } : {}),
         });
@@ -768,6 +1044,12 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
           publishNotification(session, { kind: "model", model: session.model });
         }
         break;
+      case "rate-limits":
+        session.rateLimits.record(incoming.snapshot, at, incoming.emittedAtMs);
+        return;
+      case "auth-changed":
+        session.rateLimits.clearOnAuthChange();
+        return;
       case "request-resolved":
         // Codex answered the request itself (the turn was interrupted, a policy decided): nobody waits.
         session.cancelAsking(incoming.requestId);

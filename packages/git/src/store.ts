@@ -7,7 +7,7 @@
 
 import { createHash } from "node:crypto";
 import { and, asc, desc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
-import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 import {
   ID_HASH_MAX,
@@ -73,6 +73,23 @@ export const gitSessionCwdsTable = sqliteTable("git_session_cwds", {
   cwd: text("cwd").notNull(),
 });
 
+/** Drizzle table holding durable worktree pin holders that protect worktrees from automated removal. */
+export const gitWorktreePinsTable = sqliteTable(
+  "git_worktree_pins",
+  {
+    worktreeId: text("worktree_id")
+      .notNull()
+      .references(() => gitWorktreesTable.id, { onDelete: "cascade" }),
+    holder: text("holder").notNull(),
+    owner: text("owner").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.worktreeId, table.holder] }),
+    index("idx_git_worktree_pins_holder").on(table.holder),
+  ],
+);
+
 /** Additive migrations owned by `@niwa-labs/git`. */
 export const GIT_MIGRATIONS: readonly PluginMigration[] = [
   {
@@ -136,10 +153,42 @@ CREATE UNIQUE INDEX IF NOT EXISTS git_root_name   ON git_roots(name COLLATE NOCA
       sqlite.exec("CREATE INDEX IF NOT EXISTS git_worktrees_root ON git_worktrees(root_id);");
     },
   },
+  {
+    version: 3,
+    name: "create_git_worktree_pins",
+    sql: `
+CREATE TABLE IF NOT EXISTS git_worktree_pins (
+  worktree_id TEXT    NOT NULL REFERENCES git_worktrees(id) ON DELETE CASCADE,
+  holder      TEXT    NOT NULL,
+  owner       TEXT    NOT NULL,
+  created_at  INTEGER NOT NULL,
+  PRIMARY KEY (worktree_id, holder)
+);
+CREATE INDEX IF NOT EXISTS idx_git_worktree_pins_holder ON git_worktree_pins(holder);
+`,
+  },
 ];
 
 type WorktreeRow = typeof gitWorktreesTable.$inferSelect;
 type RootRow = typeof gitRootsTable.$inferSelect;
+type WorktreePinRow = typeof gitWorktreePinsTable.$inferSelect;
+
+/** Materialized durable worktree pin row stored in `git_worktree_pins`. */
+export interface StoredWorktreePin {
+  readonly worktreeId: WorktreeId;
+  readonly holder: string;
+  readonly owner: string;
+  readonly createdAt: number;
+}
+
+function decodePin(row: WorktreePinRow): StoredWorktreePin {
+  return {
+    worktreeId: WorktreeId.parse(row.worktreeId),
+    holder: row.holder,
+    owner: row.owner,
+    createdAt: row.createdAt,
+  };
+}
 
 /** Materialized root row stored in `git_roots`. */
 export interface StoredRootRow {
@@ -280,9 +329,10 @@ export class GitStore {
   }
 
   /** Lookup one created (active or removed) worktree by id; reserved-only rows return undefined. */
-  get(id: string): WorktreeEntry | undefined {
-    if (!this.db.open) return undefined;
-    const row = this.db.client
+  get(id: string, client?: DrizzleDb): WorktreeEntry | undefined {
+    const db = client ?? (this.db.open ? this.db.client : undefined);
+    if (db === undefined) return undefined;
+    const row = db
       .select()
       .from(gitWorktreesTable)
       .where(and(eq(gitWorktreesTable.id, id), ne(gitWorktreesTable.status, "reserved")))
@@ -424,6 +474,91 @@ export class GitStore {
   recordSessionEnded(session: string): void {
     if (!this.db.open) return;
     this.db.client.delete(gitSessionCwdsTable).where(eq(gitSessionCwdsTable.session, session)).run();
+  }
+
+  // --- Durable worktree pins (`git_worktree_pins`) ---
+
+  /** Lookup one durable pin by `(worktreeId, holder)`. */
+  getPin(worktreeId: string, holder: string, client?: DrizzleDb): StoredWorktreePin | undefined {
+    const db = client ?? (this.db.open ? this.db.client : undefined);
+    if (db === undefined) return undefined;
+    const row = db
+      .select()
+      .from(gitWorktreePinsTable)
+      .where(and(eq(gitWorktreePinsTable.worktreeId, worktreeId), eq(gitWorktreePinsTable.holder, holder)))
+      .limit(1)
+      .get();
+    return row === undefined ? undefined : decodePin(row);
+  }
+
+  /** Count active durable pins on one worktree. */
+  pinCount(worktreeId: string, client?: DrizzleDb): number {
+    const db = client ?? (this.db.open ? this.db.client : undefined);
+    if (db === undefined) return 0;
+    const row = db
+      .select({ count: sql<number>`count(*)` })
+      .from(gitWorktreePinsTable)
+      .where(eq(gitWorktreePinsTable.worktreeId, worktreeId))
+      .get();
+    return Number(row?.count ?? 0);
+  }
+
+  /** List all durable pins held on one worktree. */
+  listPins(worktreeId: string, client?: DrizzleDb): StoredWorktreePin[] {
+    const db = client ?? (this.db.open ? this.db.client : undefined);
+    if (db === undefined) return [];
+    return db
+      .select()
+      .from(gitWorktreePinsTable)
+      .where(eq(gitWorktreePinsTable.worktreeId, worktreeId))
+      .orderBy(asc(gitWorktreePinsTable.createdAt), asc(gitWorktreePinsTable.holder))
+      .all()
+      .map(decodePin);
+  }
+
+  /** Set of all worktree IDs that currently have at least one active durable pin. */
+  pinnedWorktreeIds(client?: DrizzleDb): Set<string> {
+    const db = client ?? (this.db.open ? this.db.client : undefined);
+    if (db === undefined) return new Set();
+    const rows = db
+      .selectDistinct({ worktreeId: gitWorktreePinsTable.worktreeId })
+      .from(gitWorktreePinsTable)
+      .all();
+    return new Set(rows.map((row) => row.worktreeId));
+  }
+
+  /** Insert a durable worktree pin idempotently; returns `true` when newly inserted. */
+  addPin(
+    client: DrizzleDb,
+    pin: { readonly worktreeId: string; readonly holder: string; readonly owner: string; readonly createdAt: number },
+  ): boolean {
+    const inserted = client
+      .insert(gitWorktreePinsTable)
+      .values({
+        worktreeId: pin.worktreeId,
+        holder: pin.holder,
+        owner: pin.owner,
+        createdAt: pin.createdAt,
+      })
+      .onConflictDoNothing({ target: [gitWorktreePinsTable.worktreeId, gitWorktreePinsTable.holder] })
+      .returning({ holder: gitWorktreePinsTable.holder })
+      .all();
+    return inserted.length === 1;
+  }
+
+  /** Remove one durable pin by `(worktreeId, holder)`; returns `true` when a row was deleted. */
+  removePin(client: DrizzleDb, worktreeId: string, holder: string): boolean {
+    const deleted = client
+      .delete(gitWorktreePinsTable)
+      .where(and(eq(gitWorktreePinsTable.worktreeId, worktreeId), eq(gitWorktreePinsTable.holder, holder)))
+      .returning({ holder: gitWorktreePinsTable.holder })
+      .all();
+    return deleted.length === 1;
+  }
+
+  /** Remove all pins held on one worktree (used when an owner explicitly forces removal). */
+  clearPins(client: DrizzleDb, worktreeId: string): void {
+    client.delete(gitWorktreePinsTable).where(eq(gitWorktreePinsTable.worktreeId, worktreeId)).run();
   }
 
   // --- Root registry persistence (SQLite only) ---
