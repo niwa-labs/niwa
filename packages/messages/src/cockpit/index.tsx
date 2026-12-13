@@ -1,10 +1,10 @@
-import { definePlugin, EntityLink, PageCommands, PageLink, useCall, type PageProps } from "@niwa-labs/cockpit-sdk";
+import { definePlugin, EntityLink, PageLink, useCall, useAction, useViewer, type PageProps } from "@niwa-labs/cockpit-sdk";
 import type { Address } from "@niwa-labs/core";
-import { Badge, Button, CopyValue, DataValue, PageSection, SchemaView } from "@niwa-labs/ui-kit";
+import { Badge, Button, ChatComposer, ChatMessage, Input, CopyValue, DataValue, PageSection, SchemaView } from "@niwa-labs/ui-kit";
 import { useState } from "react";
 import type { z } from "zod";
 
-import { MessageKind, messageGetRef, messageListRef } from "../actions.ts";
+import { MessageKind, messageSendRef, messageGetRef, messageListRef } from "../actions.ts";
 import type { MessageView } from "../actions.ts";
 import { resultValue } from "../text.ts";
 
@@ -44,7 +44,7 @@ function Messages() {
     <>
       <label className="flex w-full max-w-lg flex-col gap-1 text-sm">
         Поиск по тексту, участнику или задаче
-        <input
+        <Input
           type="search"
           className="w-full rounded-md border bg-background px-3 py-2"
           value={filter}
@@ -105,6 +105,7 @@ function Messages() {
 }
 
 function Message({ params }: PageProps<"/messages/$id">) {
+  const viewer = useViewer();
   const message = useCall(messageGetRef, { id: params.id }, { refreshOn });
   if (message.isPending) return <p role="status">Загружаю сообщение…</p>;
   if (message.isError) return <p role="alert">Не удалось загрузить сообщение.</p>;
@@ -125,24 +126,17 @@ function Message({ params }: PageProps<"/messages/$id">) {
   ) ? undefined : body.data;
   const question = "question" in body ? body.question : undefined;
   return (
-    <article className="desk-page">
+    <article className="desk-page" data-slot="message-page">
       <header className="min-w-0 flex flex-col gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <h2 className="text-2xl font-semibold">{labels[body.type]}</h2>
           <CopyValue value={data.id} name="Скопировать номер сообщения" />
         </div>
-        {data.from.kind !== "owner" && (
-          <PageCommands commands={[{ action: "message.send", label: "Ответить", preset: {
-            to: data.from,
-            ...(data.task && { task: data.task }),
-            body: { type: "answer", ...(question && { question }) },
-          } }]} />
-        )}
       </header>
       {largeResult ? (
         <p>Полный результат доступен в карточке связанной задачи.</p>
       ) : result === undefined ? (
-        <p className="whitespace-pre-wrap wrap-anywhere">{bodyText}</p>
+        <ChatMessage mine={data.from.kind === "owner"} author={<Participant value={data.from} />} text={bodyText} />
       ) : <PageSection title="Итог"><DataValue value={result} /></PageSection>}
       <PageSection title="О сообщении">
         <dl className="nw-fields">
@@ -155,7 +149,26 @@ function Message({ params }: PageProps<"/messages/$id">) {
       </PageSection>
       {"result" in body && body.result !== undefined && <PageSection title="Ожидаемый результат"><SchemaView schema={body.result} /></PageSection>}
       {attachment !== undefined && <PageSection title="Приложение"><DataValue value={attachment} /></PageSection>}
+      {data.from.kind !== "owner" && viewer.can(messageSendRef.name) && (
+        <Reply key={data.id} message={data} question={question} />
+      )}
     </article>
+  );
+}
+
+function Reply({ message, question }: { message: MessageView; question: string | undefined }) {
+  const send = useAction<unknown, { id: string }, z.input<typeof messageSendRef.input>>(messageSendRef);
+  return (
+    <ChatComposer
+      placeholder={"Ответить · " + who(message.from)}
+      sendLabel="Ответить"
+      toolbar={send.data && <PageLink to={"/messages/" + send.data.id}>Ответ отправлен ↗</PageLink>}
+      onSend={text => send.mutateAsync({
+        to: message.from,
+        ...(message.task && { task: message.task }),
+        body: { type: "answer", text, ...(question && { question }) },
+      })}
+    />
   );
 }
 

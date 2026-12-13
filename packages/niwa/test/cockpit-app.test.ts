@@ -411,6 +411,125 @@ run("the cockpit app in a browser", () => {
     await page.context().close();
   }, 60_000);
 
+  test("the session composer respects composition, sends, steers, interrupts and resumes", async () => {
+    const page = await open("/sessions");
+    const id = "s-abc123";
+    const calls: unknown[] = [];
+    let state = "idle";
+    try {
+      await page.route("**/api/call", async route => {
+        const { action, input } = route.request().postDataJSON();
+        if (action === "session.get") return route.fulfill({ json: { state } });
+        if (action === "session.read") return route.fulfill({ json: { records: [
+          { kind: "thinking", text: "Смотрю файлы" },
+          { kind: "assistant", text: "**Готово**" },
+        ] } });
+        if (!["session.send", "session.interrupt", "session.resume"].includes(action)) return route.continue();
+        calls.push([action, input]);
+        state = action === "session.interrupt" ? "ended" : "running";
+        await route.fulfill({ json: { interrupted: true, resumed: true, receipt: { status: "started" } } });
+      });
+      await page.goto(web.url + "/sessions/" + id);
+      await page.getByRole("button", { name: "Ход мыслей" }).click();
+      await page.getByText("Смотрю файлы").waitFor();
+      const input = page.getByPlaceholder("Написать агенту");
+      await input.fill("Раз");
+      await input.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+      await input.press("Shift+Enter");
+      await input.pressSequentially("2");
+      expect(await input.inputValue()).toBe("Раз\n2");
+      expect(calls).toEqual([]);
+      await input.press("Enter");
+      const steer = page.getByPlaceholder("Уточнить задачу в текущем ходе");
+      await steer.fill("Уточнение");
+      await steer.press("Enter");
+      await eventually(async () => calls.length === 2, 3000, "steering the running turn");
+      await page.getByRole("button", { name: "Прервать ход" }).click();
+      const resume = page.getByPlaceholder("Продолжить сессию");
+      await resume.fill("Продолжай");
+      await resume.press("Enter");
+      await steer.waitFor();
+      expect(calls).toEqual([
+        ["session.send", { session: id, message: "Раз\n2" }],
+        ["session.send", { session: id, message: "Уточнение", into: "turn" }],
+        ["session.interrupt", { session: id }],
+        ["session.resume", { session: id, prompt: "Продолжай" }],
+      ]);
+    } finally {
+      await page.context().close();
+    }
+  }, 30_000);
+
+  test("inline answers keep the task and question and never reply to the owner", async () => {
+    const page = await open("/messages");
+    page.setDefaultTimeout(4500);
+    const from = { kind: "agent", id: "rin" };
+    const answers: unknown[] = [];
+    try {
+      await page.route("**/api/call", async route => {
+        const { action, input } = route.request().postDataJSON();
+        if (action === "message.get") return route.fulfill({ json: {
+          id: input.id, from: input.id === "msg-123abc" ? from : { kind: "owner" },
+          to: { kind: "owner" }, task: "task-abc123",
+          body: { type: "question", text: "**Проверить?**", question: "q1", data: { scope: "niwa" } },
+        } });
+        if (action !== "message.send") return route.continue();
+        answers.push(input);
+        await route.fulfill({ json: { id: "msg-123def" } });
+      });
+      await page.goto(web.url + "/messages/msg-123abc");
+      await page.locator('[data-streamdown="strong"]').filter({ hasText: "Проверить?" }).waitFor();
+      await page.locator("main").getByText("niwa", { exact: true }).waitFor();
+      const input = page.getByPlaceholder("Ответить · rin");
+      await input.fill("Да");
+      await input.press("Enter");
+      await page.getByText("Ответ отправлен", { exact: false }).click();
+      await page.getByText("msg-123def", { exact: true }).waitFor();
+      expect(await page.locator(".nw-composer").count()).toBe(0);
+      expect(answers).toEqual([{ to: from, task: "task-abc123", body: { type: "answer", question: "q1", text: "Да" } }]);
+    } finally {
+      await page.context().close();
+    }
+  }, 30_000);
+
+  test("loading earlier turns keeps the first visible message in place", async () => {
+    const page = await open("/sessions");
+    const id = "s-abc789";
+    const records = Array.from({ length: 240 }, (_, n) => ({
+      kind: "assistant", text: "Сообщение " + n, locator: "turn-" + n,
+    }));
+    try {
+      page.setDefaultTimeout(5000);
+      await page.route("**/api/call", async route => {
+        const { action, input } = route.request().postDataJSON();
+        if (action === "session.get") return route.fulfill({ json: { state: "idle" } });
+        if (action !== "session.read") return route.continue();
+        const older = input.window.before === "turn-200";
+        await route.fulfill({ json: {
+          records: older ? records.slice(0, 200) : records.slice(200),
+          page: { hasEarlier: !older },
+        } });
+      });
+      await page.goto(web.url + "/sessions/" + id);
+      const log = page.getByRole("log");
+      await log.getByText("Сообщение 239", { exact: true }).waitFor();
+      await eventually(() => log.evaluate(e => e.scrollHeight - e.scrollTop - e.clientHeight < 2), 5000, "starts pinned");
+      await log.hover();
+      await page.mouse.wheel(0, -20000);
+      const anchor = log.locator('[data-transcript-key="turn-200"]');
+      await log.locator('[data-transcript-key="turn-199"]').waitFor({ state: "attached" });
+      await eventually(async () => {
+        const offset = await anchor.evaluate(e => e.getBoundingClientRect().top - e.closest('[role="log"]')!.getBoundingClientRect().top);
+        return Math.abs(offset - 48) < 2;
+      }, 5000, "prepend preserves the offset below the earlier button");
+      expect(await log.locator("[data-transcript-key]").count()).toBeLessThan(80);
+      await page.getByRole("button", { name: "К новым" }).click();
+      await log.getByText("Сообщение 239", { exact: true }).waitFor();
+    } finally {
+      await page.context().close();
+    }
+  }, 30_000);
+
   test("the session transcript scrolls over expanded tool output and follows new messages at the bottom", async () => {
     const page = await open("/sessions");
     const id = sessionRef(sessionId(harnessId("fixture"), "scroll"));
@@ -493,7 +612,7 @@ run("the cockpit app in a browser", () => {
       await eventually(async () => (await scroll()).top > up.top + 60, 5_000, "wheel down should scroll the chat");
       const down = await scroll();
       expect(down.pageTop).toBe(start.pageTop);
-      await page.getByRole("button", { name: "Scroll to the latest" }).click();
+      await page.getByRole("button", { name: "К новым" }).click();
       await eventually(atBottom, 5_000, "the latest button should return to the bottom");
 
       records.push({ kind: "user", text: "New message at the bottom" });

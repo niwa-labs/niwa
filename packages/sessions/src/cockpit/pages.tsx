@@ -1,25 +1,26 @@
 /** The sessions of the host and the transcript of one of them. */
 
-import { EntityLink, PageLink, useAction, useCall, type PageProps } from "@niwa-labs/cockpit-sdk";
+import { EntityLink, PageLink, useAction, useCall, useViewer, useHost, type PageProps, type Wire } from "@niwa-labs/cockpit-sdk";
 import {
   FileRef,
-  Markdown,
-  Message,
-  MessageAvatar,
-  MessageBubble,
-  MessageContent,
-  MessageHeader,
+  Alert,
+  ChatMessage,
+  ChatComposer,
+  ChatStatus,
+  ChatReasoning,
+  ChatViewport,
   PageSection,
   StateRing,
   ToolCall,
-  Transcript,
   formatAgo,
   type WorkState,
 } from "@niwa-labs/ui-kit";
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { HomeTileProps } from "@niwa-labs/cockpit-sdk";
-import { sessionGet, sessionList, sessionRead, type SessionEntry, type SessionRecord, type UsageTotals } from "../contracts.ts";
+import type { z } from "zod";
+import type { sessionResume, sessionSend } from "../actions.ts";
+import { sessionInterrupt, sessionGet, sessionList, sessionRead, type SessionEntry, type SessionRecord, type UsageTotals } from "../contracts.ts";
 import { SessionSandboxBadge } from "@niwa-labs/cockpit-sdk";
 import { itemsOf, type TranscriptItem } from "./transcript.ts";
 
@@ -42,7 +43,7 @@ function formatSessionUsage(usage: UsageTotals): { label: string; title: string 
   const cachedRead = usage.cachedRead ?? 0;
   const thought = usage.thought ?? 0;
   const costUsd = usage.costUsd ?? 0;
-  const parts = [`${formatTokens(total)} tok`];
+  const parts = [`${formatTokens(total)} ток.`];
   if (costUsd > 0) parts.push(formatCostUsd(costUsd));
   const detail = [`вход ${formatTokens(input)}`, `выход ${formatTokens(output)}`];
   if (cachedRead > 0) detail.push(`кэш ${formatTokens(cachedRead)}`);
@@ -76,7 +77,7 @@ function SessionRow({ entry }: { entry: SessionEntry }) {
         {entry.id && <EntityLink entity={{ kind: "session", id: entry.id }} short />}
         {entry.run && <EntityLink entity={{ kind: "run", id: entry.run }} short />}
         {entry.model && entry.model !== title && <span className="min-w-0 wrap-anywhere">{entry.model}</span>}
-        {entry.effort && <span data-slot="session-effort">effort: {entry.effort}</span>}
+        {entry.effort && <span data-slot="session-effort">Усилие: {entry.effort}</span>}
         {(() => {
           const broken = entry.mcpServers?.filter((m) => m.status === "failed" || m.status === "needs-auth") ?? [];
           if (broken.length === 0) return null;
@@ -245,32 +246,17 @@ function Item({ item, active }: { item: TranscriptItem; active: boolean }) {
     );
   }
   if (item.kind === "note" && item.collapsible) {
-    return (
-      <details className="px-4 py-1 text-xs text-muted-foreground">
-        <summary className="cursor-pointer font-medium">{item.label}</summary>
-        <div className="mt-1 whitespace-pre-wrap wrap-anywhere">{item.text}</div>
-      </details>
-    );
+    return <ChatReasoning label={item.label} text={item.text} />;
   }
   if (item.kind === "note") {
     return (
       <div className="px-4 py-1 text-xs text-muted-foreground">
         <span className="font-medium">{item.label}</span>
-        {item.text === "" ? null : <span className="ml-2 line-clamp-3 whitespace-pre-wrap">{item.text}</span>}
+        {item.text === "" ? null : <span className="ml-2 whitespace-pre-wrap">{item.text}</span>}
       </div>
     );
   }
-  return (
-    <div className="px-4 py-2">
-      <Message align={item.role === "user" ? "end" : "start"}>
-        {item.role === "assistant" ? <MessageAvatar className="size-7 text-xs">AI</MessageAvatar> : null}
-        <MessageContent>
-          {item.role === "assistant" && item.model !== undefined ? <MessageHeader>{item.model}</MessageHeader> : null}
-          <MessageBubble>{item.role === "user" ? <p className="whitespace-pre-wrap">{item.text}</p> : <Markdown text={item.text} />}</MessageBubble>
-        </MessageContent>
-      </Message>
-    </div>
-  );
+  return <ChatMessage mine={item.role === "user"} author={item.role === "user" ? "Вы" : item.model ?? "Агент"} text={item.text} />;
 }
 
 export function SessionPage({ params }: PageProps<"/sessions/$sessionId">) {
@@ -278,12 +264,52 @@ export function SessionPage({ params }: PageProps<"/sessions/$sessionId">) {
 }
 
 function SessionTranscript({ id }: { id: string }) {
+  const viewer = useViewer();
+  const host = useHost();
+  const interrupt = useAction(sessionInterrupt);
+  const [managed, setManaged] = useState(id);
+  const [receipt, setReceipt] = useState("");
+  const inspect = /^s-[0-9a-z-]+$/i.test(managed) && viewer.can("session.get");
   const read = useCall(sessionRead, { session: id, mode: "full", locators: "all", maxBytes: 65536, window: { limit: 200 } }, { refreshOn: { types: ["session.*"] } });
-  const session = useCall(sessionGet, { id }, {
-    enabled: /^s-[0-9a-z-]+$/i.test(id),
+  const session = useCall(sessionGet, { id: managed }, {
+    enabled: inspect,
     refreshOn: { types: ["session.turn-started", "session.turn-ended", "session.ended", "session.mcp-status"] },
   });
+  const state = session.data?.state ?? "unknown";
+  const running = state === "running";
+  const resume = state === "ended" || state === "unknown";
+  const canSend = !(inspect && session.isPending) && viewer.can(resume ? "session.resume" : "session.send");
+  const canStop = running && viewer.can("session.interrupt");
+  function refresh() {
+    void read.refetch();
+    if (inspect) void session.refetch();
+  }
+  async function send(text: string) {
+    setReceipt("");
+    // Keep host-only harness modules out of the browser. Type-check both wire inputs against the actions.
+    if (resume) {
+      const result = await host.call("session.resume", {
+        session: managed, prompt: text,
+      } satisfies z.input<typeof sessionResume.input>) as Wire<Pick<z.output<typeof sessionResume.output>, "session" | "receipt">>;
+      if (result.session) setManaged(result.session);
+      setReceipt(result.receipt?.status === "queued" ? "В очереди" : "Сессия продолжена");
+    } else {
+      const result = await host.call("session.send", {
+        session: managed, message: text, ...(running ? { into: "turn" as const } : {}),
+      } satisfies z.input<typeof sessionSend.input>) as Wire<Pick<z.output<typeof sessionSend.output>, "receipt">>;
+      setReceipt(result.receipt.status === "queued" ? "В очереди" : "Отправлено");
+    }
+    refresh();
+  }
+  async function stop() {
+    setReceipt("");
+    const result = await interrupt.mutateAsync({ session: managed });
+    refresh();
+    if (!result.interrupted) throw new Error("Ход не прерван. Проверьте состояние сессии.");
+    setReceipt("Ход прерван");
+  }
   const earlier = useAction(sessionRead);
+  const [historyError, setHistoryError] = useState("");
   const loading = useRef(false);
   const [history, setHistory] = useState<{ records: SessionRecord[]; hasEarlier: boolean }>();
   const tail = read.data;
@@ -309,6 +335,7 @@ function SessionTranscript({ id }: { id: string }) {
   async function loadEarlier() {
     if (!canLoad || !before || loading.current) return;
     loading.current = true;
+    setHistoryError("");
     try {
       const page = await earlier.mutateAsync({ session: id, mode: "full", locators: "all", maxBytes: 65536, window: { limit: 200, before } });
       if (page.coverage?.status === "unavailable") throw new Error(page.coverage.reason);
@@ -317,24 +344,24 @@ function SessionTranscript({ id }: { id: string }) {
         records: [...pageRecords, ...(current?.records ?? [])],
         hasEarlier: !!page.page?.hasEarlier && !!(page.page?.before ?? pageRecords[0]?.locator) && (page.page?.before ?? pageRecords[0]?.locator) !== before,
       }));
-    } catch {
-      // A subsequent scroll to the top retries the same window.
+    } catch (error) {
+      setHistoryError(error instanceof Error ? error.message : String(error));
     } finally {
       loading.current = false;
     }
   }
   return (
     <div data-slot="session-page" className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <header className="flex min-w-0 items-center gap-2 border-b px-4 py-3">
+      <header className="flex min-w-0 flex-wrap items-center gap-2 border-b px-3 py-2">
         <PageLink to="/sessions" className="text-sm text-muted-foreground hover:underline">
-          Sessions
+          Сессии
         </PageLink>
         <span className="text-muted-foreground">/</span>
         <EntityLink entity={{ kind: "session", id }} />
         {session.data?.run && <EntityLink entity={{ kind: "run", id: session.data.run }} short />}
         {session.data?.effort && (
           <span data-slot="session-effort" className="shrink-0 text-xs text-muted-foreground">
-            effort: {session.data.effort}
+            Усилие: {session.data.effort}
           </span>
         )}
         {session.data?.usage && (() => {
@@ -362,20 +389,30 @@ function SessionTranscript({ id }: { id: string }) {
       })()}
       {read.data?.coverage && "reason" in read.data.coverage && read.data.coverage.reason && <p role="alert">{read.data.coverage.reason}</p>}
       {read.isPending ? (
-        <p className="p-4 text-sm text-muted-foreground">Loading the transcript…</p>
+        <p className="flex-1 p-4 text-sm text-muted-foreground">Загружаю диалог…</p>
       ) : read.isError ? (
-        <p role="alert" className="p-4 text-sm text-destructive">The transcript could not be read: {read.error.message}</p>
+        <p role="alert" className="flex-1 p-4 text-sm text-destructive">Не удалось прочитать диалог. {read.error.message}</p>
       ) : (
-        <Transcript
+        <ChatViewport
           items={items}
           onReachStart={canLoad ? loadEarlier : undefined}
+          onLoadEarlier={canLoad ? loadEarlier : undefined}
+          loadingEarlier={earlier.isPending}
           preserveScrollAnchor={!!(history || tail?.page?.hasEarlier)}
           itemKey={(item) => item.key}
           renderItem={(item) => <Item item={item} active={item.key === activeKey} />}
-          empty="Nothing has been said in this session yet."
+          empty="В этой сессии пока нет сообщений."
         />
       )}
-      {earlier.isError && <p role="alert">Не удалось загрузить историю. Прокрутите вверх, чтобы повторить.</p>}
+      {historyError && <Alert>Не удалось загрузить историю. {historyError}</Alert>}
+      {running && <ChatStatus>Агент работает</ChatStatus>}
+      {(canSend || canStop) && <ChatComposer
+        placeholder={resume ? "Продолжить сессию" : running ? "Уточнить задачу в текущем ходе" : "Написать агенту"}
+        sendLabel={resume ? "Продолжить сессию" : running ? "Направить в текущий ход" : "Отправить"}
+        toolbar={receipt && <small role="status">{receipt}</small>}
+        onSend={canSend ? send : undefined}
+        onStop={canStop ? stop : undefined}
+      />}
     </div>
   );
 }

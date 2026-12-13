@@ -6,7 +6,7 @@
   min-height: 100dvh;
   font: 15px/1.5 var(--font-sans);
 }
-.desk-shell:has(.desk-body > main > [data-slot="session-page"]) {
+.desk-shell:has(.desk-body > main > :is([data-slot="session-page"], [data-slot="rin-page"])) {
   display: flex;
   flex-direction: column;
   height: 100dvh;
@@ -168,7 +168,7 @@
   min-width: 0;
   flex: 1;
 }
-.desk-body > main:has(> [data-slot="session-page"]) { padding-block: 12px; }
+.desk-body > main:has(> :is([data-slot="session-page"], [data-slot="rin-page"])) { padding-block: 12px; }
 .desk-body > main:has(> [data-slot="app-frame-page"]) { padding: 12px; max-width: none; width: 100%; }
 .desk-footer {
   min-height: 42px;

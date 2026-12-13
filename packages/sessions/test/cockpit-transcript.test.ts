@@ -49,11 +49,11 @@ test("chat hides marked metadata and injected text, while preserving the message
   ].map((entry) => rec(entry));
   expect(itemsOf(records)).toMatchObject([
     { kind: "turn", role: "user", text: "before after", key: "loc" },
-    { kind: "turn", role: "user", text: "[image]" },
+    { kind: "turn", role: "user", text: "[изображение]" },
     { kind: "turn", role: "user", text: "# AGENTS.md instructions copied for review" },
     { kind: "tool", name: "exec", input: { cmd: "bun test" }, output: "ok" },
     { kind: "turn", role: "assistant", text: "Done" },
-    { kind: "note", label: "Unrecognised record" },
+    { kind: "note", label: "Неизвестная запись" },
   ]);
 });
 
@@ -90,11 +90,11 @@ test("notes name the nested session, keep a sealed thought sealed, and make non-
     rec({ kind: "unknown" }),
   ]);
   expect(items.map((item) => (item.kind === "note" ? [item.label, item.text, item.collapsible] : item.kind))).toEqual([
-    ["Thinking", "Kept sealed by the harness.", false],
-    ["Compacted", "so far", true],
-    ["Compacted", "", false],
-    ["Nested session", "claude/abc", undefined],
-    ["Unrecognised record", "", undefined],
+    ["Ход мыслей", "Содержимое скрыто агентом.", false],
+    ["Сводка контекста", "so far", true],
+    ["Сводка контекста", "", false],
+    ["Вложенная сессия", "claude/abc", undefined],
+    ["Неизвестная запись", "", undefined],
   ]);
 });
 
@@ -112,7 +112,7 @@ test("a checklist is drawn as how far it is, and a permission as its tool and ou
     rec({ kind: "permission", tool: "Bash", outcome: "denied" }),
   ]);
   expect(items.map((item) => (item.kind === "note" ? [item.label, item.text] : item.kind))).toEqual([
-    ["Checklist", "1 of 2 done"],
-    ["Permission", "Bash: denied"],
+    ["План", "Выполнено 1 из 2"],
+    ["Разрешение", "Bash: отклонено"],
   ]);
 });

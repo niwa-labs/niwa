@@ -52,7 +52,7 @@ export function itemsOf(records: readonly SessionRecord[]): TranscriptItem[] {
       case "user": {
         const text = userText(record);
         if (text.trim() !== "" || !record.inserted?.length || record.images?.length) {
-          items.push({ kind: "turn", key, role: "user", text: text.trim() === "" && record.images?.length ? "[image]" : text });
+          items.push({ kind: "turn", key, role: "user", text: text.trim() === "" && record.images?.length ? "[изображение]" : text });
         }
         return;
       }
@@ -60,7 +60,7 @@ export function itemsOf(records: readonly SessionRecord[]): TranscriptItem[] {
         items.push({ kind: "turn", key, role: "assistant", text: assistantText(record.text), model: record.model });
         return;
       case "thinking":
-        items.push({ kind: "note", key, label: "Thinking", collapsible: !record.redacted && !!record.text, text: record.redacted ? "Kept sealed by the harness." : record.text });
+        items.push({ kind: "note", key, label: "Ход мыслей", collapsible: !record.redacted && !!record.text, text: record.redacted ? "Содержимое скрыто агентом." : record.text });
         return;
       case "tool-call": {
         const tool: Extract<TranscriptItem, { kind: "tool" }> = { kind: "tool", key, name: record.name, category: record.category, target: record.target, paths: record.paths, input: record.input, output: undefined, state: "running" };
@@ -72,7 +72,7 @@ export function itemsOf(records: readonly SessionRecord[]): TranscriptItem[] {
         const call = open.get(record.callId);
         const state = record.ok === false ? "failed" : "done";
         if (call === undefined) {
-          items.push({ kind: "tool", key, name: record.name ?? "tool", input: undefined, output: record.output, state });
+          items.push({ kind: "tool", key, name: record.name ?? "Инструмент", input: undefined, output: record.output, state });
           return;
         }
         call.output = record.output;
@@ -81,20 +81,20 @@ export function itemsOf(records: readonly SessionRecord[]): TranscriptItem[] {
       }
       case "checklist": {
         const done = record.items.filter((item) => item.state === "done").length;
-        items.push({ kind: "note", key, label: "Checklist", text: `${String(done)} of ${String(record.items.length)} done` });
+        items.push({ kind: "note", key, label: "План", text: `Выполнено ${done} из ${record.items.length}` });
         return;
       }
       case "permission":
-        items.push({ kind: "note", key, label: "Permission", text: `${record.tool ?? "a tool"}: ${record.outcome}` });
+        items.push({ kind: "note", key, label: "Разрешение", text: `${record.tool ?? "Инструмент"}: ${record.outcome === "denied" ? "отклонено" : record.outcome === "allowed" ? "разрешено" : "без ответа"}` });
         return;
       case "compaction":
-        items.push({ kind: "note", key, label: "Compacted", collapsible: record.summary.trim() !== "", text: record.summary });
+        items.push({ kind: "note", key, label: "Сводка контекста", collapsible: record.summary.trim() !== "", text: record.summary });
         return;
       case "nested":
-        items.push({ kind: "note", key, label: "Nested session", text: `${record.child.harness}/${record.child.native}` });
+        items.push({ kind: "note", key, label: "Вложенная сессия", text: `${record.child.harness}/${record.child.native}` });
         return;
       case "unknown":
-        if (!record.metadata) items.push({ kind: "note", key, label: "Unrecognised record", text: "" });
+        if (!record.metadata) items.push({ kind: "note", key, label: "Неизвестная запись", text: "" });
         return;
     }
   });

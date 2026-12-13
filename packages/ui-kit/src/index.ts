@@ -101,3 +101,6 @@ export { CopyValue, FileRef, DataValue, fieldLabel } from "./ui/data-value.tsx";
 export { SchemaView } from "./ui/schema-view.tsx";
 
 export { stepPause, StepPauseLabel } from "./agent/step-pause.tsx";
+export { Alert, Card, Card as Panel, CopyButton, Disclosure, EmptyState, Input, Separator, Textarea } from "./ui/foundation.tsx";
+export { ChatComposer, ChatMessage, ChatReasoning, ChatStatus, ChatSuggestions, ChatDay, type ChatComposerProps } from "./agent/chat.tsx";
+export { Transcript as ChatViewport, type TranscriptProps as ChatViewportProps } from "./agent/transcript.tsx";

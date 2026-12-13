@@ -19,11 +19,6 @@ export default definePlugin({
       path: "/sessions/$sessionId",
       title: "Сессия",
       homePanel: "fit",
-      commands: ({ params }) => [
-        { action: "session.send", label: "Отправить сообщение", preset: { session: params.sessionId } },
-        { action: "session.resume", label: "Продолжить сессию", preset: { session: params.sessionId } },
-        { action: "session.interrupt", label: "Прервать ход", preset: { session: params.sessionId } },
-      ],
       component: SessionPage,
     });
     if (ctx.viewer.can("session.list"))
