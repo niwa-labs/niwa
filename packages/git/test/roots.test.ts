@@ -751,6 +751,17 @@ test("supports remote-less local repositories via action and startup config with
   gitIn(ambiguousLocal, "branch", "extra");
   await expectRootRefusal(boot1.host.call(gitRootRegister, { local: ambiguousLocal }), "BASE_INVALID");
 
+  // Unborn local-only repo accepts its exact initial HEAD branch and rejects mismatched branch names.
+  const unbornLocal = realpathSync(await tempDir("git-root-unborn"));
+  gitIn(unbornLocal, "init", "-q", "-b", "master");
+  await expectRootRefusal(boot1.host.call(gitRootRegister, { local: unbornLocal, base: "main" }), "BASE_INVALID");
+  const unbornReg = await boot1.host.call(gitRootRegister, { local: unbornLocal });
+  expect(unbornReg.root.remote).toBeNull();
+  expect(unbornReg.root.base).toBe("master");
+  expect((await boot1.host.call(gitRootResolve, { id: unbornReg.root.id, rev: unbornReg.root.rev })).root.base).toBe(
+    "master",
+  );
+
   // Adding a remote to a registered local-only root triggers ROOT_CHANGED on resolve.
   gitIn(localOnly, "remote", "add", "origin", "https://forge.example/team/promoted.git");
   await expectRootRefusal(boot1.host.call(gitRootResolve, { id: reg.root.id, rev: reg.root.rev }), "ROOT_CHANGED");

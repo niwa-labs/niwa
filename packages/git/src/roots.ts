@@ -529,7 +529,10 @@ export async function verifyRootAsync(
     );
   };
 
-  const validateAndVerifyBase = async (candidate: string): Promise<string> => {
+  const validateAndVerifyBase = async (
+    candidate: string,
+    opts?: { readonly allowUnbornHead?: boolean },
+  ): Promise<string> => {
     if (!isLexicallySafeBranch(candidate)) {
       throw new RootRefusal("BASE_INVALID", "base branch name is invalid");
     }
@@ -543,6 +546,14 @@ export async function verifyRootAsync(
     const headSha = headCommit.code === 0 ? headCommit.stdout.trim() : "";
     const directSha = directCommit.code === 0 ? directCommit.stdout.trim() : "";
     if (headSha === "" || directSha !== headSha) {
+      if (opts?.allowUnbornHead) {
+        const localRefs = await gitRun(localReal, ["for-each-ref", "--format=%(refname)", "refs/heads"]);
+        const localBranches = localRefs.code === 0 ? parseLocalBranches(localRefs.stdout) : [];
+        const symHead = await gitRun(localReal, ["symbolic-ref", "-q", "HEAD"]);
+        if (localBranches.length === 0 && symHead.code === 0 && symHead.stdout.trim() === `refs/heads/${candidate}`) {
+          return candidate;
+        }
+      }
       throw new RootRefusal("BASE_INVALID", "base branch does not resolve to a local commit");
     }
     return candidate;
@@ -551,14 +562,22 @@ export async function verifyRootAsync(
   if (remoteNames.length === 0 && input.remote === undefined) {
     let resolvedBase: string;
     if (input.base !== undefined) {
-      resolvedBase = await validateAndVerifyBase(input.base);
+      resolvedBase = await validateAndVerifyBase(input.base, { allowUnbornHead: true });
     } else {
       const localRefs = await gitRun(localReal, ["for-each-ref", "--format=%(refname)", "refs/heads"]);
       const localBranches = localRefs.code === 0 ? parseLocalBranches(localRefs.stdout) : [];
-      if (localBranches.length !== 1) {
+      if (localBranches.length === 1) {
+        resolvedBase = await validateAndVerifyBase(localBranches[0]!);
+      } else if (localBranches.length === 0) {
+        const symHead = await gitRun(localReal, ["symbolic-ref", "-q", "HEAD"]);
+        const target = symHead.code === 0 ? symHead.stdout.trim() : "";
+        if (!target.startsWith("refs/heads/")) {
+          throw new RootRefusal("BASE_INVALID", "cannot determine default base branch unambiguously; specify base explicitly");
+        }
+        resolvedBase = await validateAndVerifyBase(target.slice("refs/heads/".length), { allowUnbornHead: true });
+      } else {
         throw new RootRefusal("BASE_INVALID", "cannot determine default base branch unambiguously; specify base explicitly");
       }
-      resolvedBase = await validateAndVerifyBase(localBranches[0]!);
     }
     const name = resolveRootName(input.name, null, localReal);
     return { local: localReal, commonDir, remote: null, base: resolvedBase, name };
@@ -677,7 +696,10 @@ export function verifyRootSync(
     );
   };
 
-  const validateAndVerifyBase = (candidate: string): string => {
+  const validateAndVerifyBase = (
+    candidate: string,
+    opts?: { readonly allowUnbornHead?: boolean },
+  ): string => {
     if (!isLexicallySafeBranch(candidate)) {
       throw new RootRefusal("BASE_INVALID", "base branch name is invalid");
     }
@@ -691,6 +713,14 @@ export function verifyRootSync(
     const headSha = headCommit.code === 0 ? headCommit.stdout.trim() : "";
     const directSha = directCommit.code === 0 ? directCommit.stdout.trim() : "";
     if (headSha === "" || directSha !== headSha) {
+      if (opts?.allowUnbornHead) {
+        const localRefs = gitRunSync(localReal, ["for-each-ref", "--format=%(refname)", "refs/heads"]);
+        const localBranches = localRefs.code === 0 ? parseLocalBranches(localRefs.stdout) : [];
+        const symHead = gitRunSync(localReal, ["symbolic-ref", "-q", "HEAD"]);
+        if (localBranches.length === 0 && symHead.code === 0 && symHead.stdout.trim() === `refs/heads/${candidate}`) {
+          return candidate;
+        }
+      }
       throw new RootRefusal("BASE_INVALID", "base branch does not resolve to a local commit");
     }
     return candidate;
@@ -699,14 +729,22 @@ export function verifyRootSync(
   if (remoteNames.length === 0 && input.remote === undefined) {
     let resolvedBase: string;
     if (input.base !== undefined) {
-      resolvedBase = validateAndVerifyBase(input.base);
+      resolvedBase = validateAndVerifyBase(input.base, { allowUnbornHead: true });
     } else {
       const localRefs = gitRunSync(localReal, ["for-each-ref", "--format=%(refname)", "refs/heads"]);
       const localBranches = localRefs.code === 0 ? parseLocalBranches(localRefs.stdout) : [];
-      if (localBranches.length !== 1) {
+      if (localBranches.length === 1) {
+        resolvedBase = validateAndVerifyBase(localBranches[0]!);
+      } else if (localBranches.length === 0) {
+        const symHead = gitRunSync(localReal, ["symbolic-ref", "-q", "HEAD"]);
+        const target = symHead.code === 0 ? symHead.stdout.trim() : "";
+        if (!target.startsWith("refs/heads/")) {
+          throw new RootRefusal("BASE_INVALID", "cannot determine default base branch unambiguously; specify base explicitly");
+        }
+        resolvedBase = validateAndVerifyBase(target.slice("refs/heads/".length), { allowUnbornHead: true });
+      } else {
         throw new RootRefusal("BASE_INVALID", "cannot determine default base branch unambiguously; specify base explicitly");
       }
-      resolvedBase = validateAndVerifyBase(localBranches[0]!);
     }
     const name = resolveRootName(input.name, null, localReal);
     return { local: localReal, commonDir, remote: null, base: resolvedBase, name };
