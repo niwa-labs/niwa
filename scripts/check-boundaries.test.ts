@@ -306,4 +306,73 @@ import { useState } from "react";`,
       expect(rules([web, pkg("@niwa-labs/ui-kit", "export {};")])).toEqual([]);
     });
   });
+
+  describe("@niwa-labs/continuity boundaries", () => {
+    test("registers continuity as an extra plugin in plugins repo with records-only plugin edges", () => {
+      const spec = GRAPH["@niwa-labs/continuity"];
+      expect(spec?.repo).toBe("plugins");
+      expect(spec?.zone).toBe("built");
+      expect(spec?.kind).toBe("plugin");
+      expect(spec?.entries).toEqual([".", "./records"]);
+
+      const ok = pkg(
+        "@niwa-labs/continuity",
+        `import { sessionList } from "@niwa-labs/sessions/records";
+import { historyReadRange } from "@niwa-labs/history/records";
+import { memoryPageGet } from "@niwa-labs/memory/records";
+import { timerSchedule } from "@niwa-labs/timer/records";`,
+        {
+          deps: {
+            "@niwa-labs/sessions": "*",
+            "@niwa-labs/history": "*",
+            "@niwa-labs/memory": "*",
+            "@niwa-labs/timer": "*",
+          },
+        },
+      );
+      expect(rules([ok])).toEqual([]);
+    });
+
+    test("forbids continuity from importing rin, pstack, agent, telegram, or plugin roots", () => {
+      const fromRin = pkg("@niwa-labs/continuity", `import "@niwa-labs/rin";`, { deps: { "@niwa-labs/rin": "*" } });
+      expect(rules([fromRin])).toContain("zone");
+      expect(rules([fromRin])).toContain("graph");
+
+      const fromPstack = pkg("@niwa-labs/continuity", `import "@niwa-labs/pstack";`, { deps: { "@niwa-labs/pstack": "*" } });
+      expect(rules([fromPstack])).toContain("zone");
+      expect(rules([fromPstack])).toContain("graph");
+
+      const fromAgent = pkg("@niwa-labs/continuity", `import "@niwa-labs/agent/records";`, {
+        deps: { "@niwa-labs/agent": "*" },
+      });
+      expect(rules([fromAgent])).toContain("graph");
+
+      const rootSession = pkg("@niwa-labs/continuity", `import { sessions } from "@niwa-labs/sessions";`, {
+        deps: { "@niwa-labs/sessions": "*" },
+      });
+      expect(rules([rootSession])).toContain("plugin-entry");
+    });
+
+    test("forbids core niwa packages and rin from importing continuity at compile time", () => {
+      const coreSession = pkg("@niwa-labs/sessions", `import "@niwa-labs/continuity/records";`, {
+        deps: { "@niwa-labs/continuity": "*" },
+      });
+      expect(rules([coreSession])).toContain("graph");
+
+      const coreHistory = pkg("@niwa-labs/history", `import "@niwa-labs/continuity/records";`, {
+        deps: { "@niwa-labs/continuity": "*" },
+      });
+      expect(rules([coreHistory])).toContain("graph");
+
+      const rinRecords = pkg("@niwa-labs/rin", `import "@niwa-labs/continuity/records";`, {
+        deps: { "@niwa-labs/continuity": "*" },
+      });
+      expect(rules([rinRecords])).toContain("graph");
+
+      const rinRoot = pkg("@niwa-labs/rin", `import "@niwa-labs/continuity";`, {
+        deps: { "@niwa-labs/continuity": "*" },
+      });
+      expect(rules([rinRoot])).toContain("graph");
+    });
+  });
 });
