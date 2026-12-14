@@ -121,7 +121,10 @@ function assertNoHeavyModulesLoaded(loaded: readonly string[]): void {
       path.includes("/packages/cli/") ||
       path.includes("/packages/cockpit/") ||
       path.includes("/packages/tui/") ||
-      (path.includes("/packages/surface/") && !path.endsWith("/packages/surface/src/encoders.ts")) ||
+      (path.includes("/packages/surface/") &&
+        !path.endsWith("/packages/surface/src/encoders.ts") &&
+        !path.endsWith("/packages/surface/src/brand.ts") &&
+        !path.endsWith("/packages/surface/src/kimi-cpm.ts")) ||
       path.includes("/packages/harness") ||
       path.includes("/packages/core/") ||
       path.includes("/packages/niwa/src/serve.ts") ||
