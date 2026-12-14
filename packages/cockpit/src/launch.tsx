@@ -2,7 +2,37 @@ import { target, useAction, useNavigation } from "@niwa-labs/ui";
 import { useRef, useState } from "react";
 import { useQueryAction } from "./workspace.tsx";
 export type Project = { name: string; id: string };
-type Profile = { name: string; model?: string; sandbox: unknown; block?: string };
+type Profile = {
+  name: string;
+  model?: string;
+  sandbox?: unknown;
+  block?: string;
+  control?: { start?: boolean };
+};
+function formatBoxAccess(
+  box: { defaultBox?: unknown; defaultByHarness?: Record<string, unknown> } | undefined,
+  current: Profile | undefined,
+): string {
+  const byHarness = current ? box?.defaultByHarness?.[current.name] : undefined;
+  const rawBox = byHarness ?? box?.defaultBox;
+  let hostBox = "По умолчанию";
+  if (typeof rawBox === "string" && rawBox.trim()) {
+    hostBox = rawBox;
+  } else if (rawBox && typeof rawBox === "object") {
+    const allow = (rawBox as { allow?: unknown }).allow;
+    if (Array.isArray(allow) && allow.length > 0) hostBox = allow.map(String).join(", ");
+  }
+  const sb = current?.sandbox;
+  let inner = "";
+  if (typeof sb === "string" && sb.trim()) {
+    inner = sb;
+  } else if (sb && typeof sb === "object") {
+    const rec = sb as { inner?: unknown; scope?: unknown };
+    const parts = [rec.inner, rec.scope].filter((v): v is string => typeof v === "string" && v.length > 0);
+    if (parts.length > 0) inner = parts.join(" · ");
+  }
+  return inner ? `${hostBox} (${inner})` : hostBox;
+}
 export function Launch({
   projects,
   initial,
@@ -22,9 +52,9 @@ export function Launch({
   const project = useQueryAction<{ local: string }>("git.root.get", { id: root }, !!root);
   const overview = useQueryAction<{
     harnesses: Profile[];
-    box: { defaultBox: string; defaultByHarness?: Record<string, string> };
-  }>("session.overview", { detail: "full" });
-  const profiles = overview.data?.harnesses ?? [];
+    box?: { defaultBox?: unknown; defaultByHarness?: Record<string, unknown> };
+  }>("session.overview", {});
+  const profiles = (overview.data?.harnesses ?? []).filter((p) => p.control?.start !== false);
   const current = profiles.find((p) => p.name === profile) ?? profiles[0];
   const harness = current?.name;
   const selected = model.trim() || current?.model;
@@ -38,7 +68,6 @@ export function Launch({
     projects.some((p) => p.id === root) &&
     !!project.data &&
     !!current &&
-    !current.block &&
     pool.data?.available &&
     !pool.stale &&
     !project.stale &&
@@ -99,16 +128,12 @@ export function Launch({
         {Object.entries({
           "Рабочее дерево": project.data?.local ?? "Не выбрано",
           Модель: selected ?? "По умолчанию",
-          Доступ:
-            current?.block ??
-            (overview.data?.box.defaultByHarness?.[harness ?? ""] ??
-              overview.data?.box.defaultBox ??
-              "Не определён") +
-              " · " +
-              JSON.stringify(current?.sandbox ?? "—"),
+          Доступ: overview.loading && !overview.data ? "Загрузка…" : formatBoxAccess(overview.data?.box, current),
           Пул: pool.data
             ? pool.data.pool + " · " + (pool.data.available ? "готов" : (pool.data.reason ?? "недоступен"))
-            : "Нет данных",
+            : pool.loading || overview.loading
+              ? "Проверка…"
+              : "Нет данных",
         }).map(([key, v]) => (
           <div key={key}>
             <dt>{key}</dt>

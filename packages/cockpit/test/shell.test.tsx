@@ -139,8 +139,16 @@ test("launch sheet preflights a project, submits once and opens the returned ses
     if (action === "git.root.get") return Response.json({ local: "worktree" });
     if (action === "session.overview")
       return Response.json({
-        harnesses: [{ name: "demo", model: "Pro", sandbox: "read" }],
-        box: { defaultBox: "base" },
+        harnesses: [
+          {
+            name: "demo",
+            model: "Pro",
+            block: "demo",
+            control: { start: true },
+            sandbox: { inner: "os-optional", scope: "shell-only" },
+          },
+        ],
+        box: { defaultBox: { allow: ["project", "git"] }, defaultByHarness: { demo: "harness" } },
       });
     if (action === "session.pool.resolve") return Response.json({ pool: "Main", available: true });
     if (action === "surface.resolve") return Response.json({ found: true, target: input.target });
