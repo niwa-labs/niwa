@@ -1,14 +1,22 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
+  Activity,
   ArrowLeft,
   Command,
+  Gauge,
+  GitPullRequest,
   Inbox as InboxIcon,
   Layers,
   LayoutGrid,
+  ListTree,
   Play,
   Search,
   Settings2,
+  Sparkles,
+  Star,
   Sunrise,
+  Users,
+  Workflow,
   X,
 } from "lucide-react";
 import {
@@ -35,6 +43,25 @@ import { HomeActivity, activityIndex } from "./progress.tsx";
 import { Journal } from "./journal.tsx";
 const names = { home: "Сейчас", inbox: "Входящие", work: "Работа", apps: "Приложения" };
 const icons = { home: Sunrise, inbox: InboxIcon, work: Layers, apps: LayoutGrid };
+const favoriteLabels: Record<string, string> = {
+  "rin.now": "Рин",
+  "swarm.missions": "Свормы",
+  "pstack.studio": "pstack",
+  "sessions.pools": "Подписки",
+  "forge.prs": "Pull Requests",
+  "continuity.overview": "Непрерывность",
+  progress: "Прогресс",
+};
+function favoriteIcon(id: string) {
+  if (id.startsWith("rin.")) return Sparkles;
+  if (id.startsWith("swarm.")) return Users;
+  if (id.startsWith("pstack.")) return Workflow;
+  if (id.startsWith("sessions.pools")) return Gauge;
+  if (id.startsWith("forge.")) return GitPullRequest;
+  if (id.startsWith("continuity.")) return Activity;
+  if (id === "progress") return ListTree;
+  return Star;
+}
 const tools = {
   "host.journal": "Журнал",
   "host.diagnostics": "Диагностика",
@@ -105,17 +132,19 @@ export function Shell({ cockpit: c, route }: { cockpit: Cockpit; route: ReturnTy
   const home = useGlance({ placement: "cockpit.home", scope }, page === "home" || dialog === "search");
   const progress = useGlance({ view: "progress", scope }, page === "home" || page === "work");
   const activities = activityIndex(progress.data, progress.stale);
-  const [expanded, expand] = useState(false);
+  const screens = catalog?.modules.flatMap((m) => m.screens) ?? [];
+  const favorite = (id: string) => (catalog?.views.includes(id) ? target.view(id) : target.screen(id));
+  const title = (id: string) => favoriteLabels[id] ?? screens.find((s) => s.id === id)?.title ?? id;
   const selectedKey = selected && formatTarget(selected);
-  useEffect(() => expand(false), [selectedKey]);
+  const activeFavorite =
+    selectedKey && (catalog?.favorites ?? []).find((id) => formatTarget(favorite(id)) === selectedKey);
+  const [expanded, expand] = useState(Boolean(activeFavorite));
+  useEffect(() => expand(Boolean(activeFavorite)), [selectedKey, activeFavorite]);
   const wide = !!selected && !pane && expanded;
   const queue = useGlance({ view: "inbox", scope, maxItems: 256 }, page === "inbox" || dialog === "search");
   const apps = useGlance({ view: "home", scope }, page === "apps");
   const work = useWork(scope, page === "work" || dialog === "search");
   const items = decisions(queue.data?.sections.flatMap((s) => (s.status === "unavailable" ? [] : s.items)) ?? []);
-  const screens = catalog?.modules.flatMap((m) => m.screens) ?? [];
-  const favorite = (id: string) => (catalog?.views.includes(id) ? target.view(id) : target.screen(id));
-  const title = (id: string) => screens.find((s) => s.id === id)?.title ?? id;
   function close() {
     show(null);
     search("");
@@ -233,12 +262,34 @@ export function Shell({ cockpit: c, route }: { cockpit: Cockpit; route: ReturnTy
           {pages.map((p) => {
             const Icon = icons[p];
             return (
-              <button key={p} aria-current={page === p ? "page" : undefined} onClick={() => route.tab(p)}>
+              <button
+                key={p}
+                aria-current={!activeFavorite && page === p ? "page" : undefined}
+                onClick={() => route.tab(p)}
+              >
                 <Icon size={18} />
                 {names[p]}
               </button>
             );
           })}
+          {!!catalog?.favorites.length && (
+            <div className="nav-studios" role="group" aria-label="Студии">
+              <span className="nav-section">Студии</span>
+              {catalog.favorites.map((id) => {
+                const Icon = favoriteIcon(id);
+                return (
+                  <button
+                    key={id}
+                    aria-current={activeFavorite === id ? "page" : undefined}
+                    onClick={() => open(favorite(id))}
+                  >
+                    <Icon size={16} />
+                    <span>{title(id)}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </nav>
         <main key={JSON.stringify([scope, page])} hidden={wide || (pane && !!selected)}>
           <div className="intro">
@@ -297,16 +348,6 @@ export function Shell({ cockpit: c, route }: { cockpit: Cockpit; route: ReturnTy
                     layout={pane ? "pane" : "full"}
                     onRetry={home.refetch}
                   />
-                )}
-                {!!catalog?.favorites.length && (
-                  <section className="favorites">
-                    <h3>Избранное</h3>
-                    {catalog.favorites.map((id) => (
-                      <button key={id} onClick={() => open(favorite(id))}>
-                        ★ {title(id)}
-                      </button>
-                    ))}
-                  </section>
                 )}
               </>
             )}

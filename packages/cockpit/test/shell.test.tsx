@@ -563,3 +563,57 @@ test("legacy journal fallback advertises live only once the stream opens", async
   web.stop();
   expect(web.connection.snapshot()).toBe("offline");
 });
+
+test("pinned studios render in the left navigation rail and open full-width", async () => {
+  const source = new EventTarget() as EventSource;
+  source.close = () => {};
+  const request = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), location.href).pathname;
+    if (path === "/api/viewer") return Response.json({ owner: true, id: "owner", actions: [] });
+    if (path === "/api/catalogue")
+      return Response.json({
+        modules: [],
+        views: ["progress"],
+        favorites: ["swarm.missions", "progress"],
+      });
+    const { action, input: body } = JSON.parse(String(init?.body ?? "{}"));
+    if (action === "surface.read")
+      return Response.json({
+        state: "ok",
+        value: { scope: { kind: "global" }, sections: [], view: body?.view ?? "home", asOf: 10 },
+        stamp: { rev: "initial" },
+      });
+    if (action === "git.root.list") return Response.json({ items: [] });
+    if (action === "surface.resolve") return Response.json({ found: true, target: body.target });
+    return Response.json({});
+  }) as unknown as typeof fetch;
+
+  const cockpit = await bootCockpit({
+    events: () => {
+      queueMicrotask(() => source.dispatchEvent(new Event("ready")));
+      return source;
+    },
+    fetch: request,
+  });
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => {
+      root.render(<CockpitApp cockpit={cockpit} />);
+    });
+    const nav = container.querySelector("nav")!;
+    expect(nav.textContent).toContain("Свормы");
+    expect(nav.textContent).toContain("Прогресс");
+    const swarmBtn = Array.from(nav.querySelectorAll("button")).find((b) => b.textContent?.includes("Свормы"))!;
+    await act(async () => swarmBtn.click());
+    expect(new URL(location.href).searchParams.get("target")).toBe("niwa://screen/swarm.missions");
+    expect(container.querySelector(".desk")?.getAttribute("data-expanded")).toBe("true");
+    expect(swarmBtn.getAttribute("aria-current")).toBe("page");
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    cockpit.stop();
+    history.replaceState(null, "", "/");
+  }
+});

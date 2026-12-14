@@ -170,6 +170,30 @@ body {
   color: var(--accent-foreground);
   font-weight: 600;
 }
+.nw .desk > nav .nav-studios {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+.nw .desk > nav .nav-section {
+  display: block;
+  padding: 0 12px 8px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted-foreground);
+  opacity: 0.72;
+}
+.nw .desk > nav .nav-studios button {
+  min-height: 36px;
+  font-size: 13.5px;
+}
+.nw .desk > nav .nav-studios button span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .desk > main,
 .desk > aside {
   padding: var(--gutter);
@@ -391,6 +415,36 @@ dialog::backdrop {
 }
 .nw[data-mode="pane"] .desk > nav button {
   width: auto;
+}
+.nw[data-mode="pane"] .desk > nav .nav-studios {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 0;
+  padding-top: 0;
+  padding-left: 8px;
+  margin-left: 6px;
+  border-top: 0;
+  border-left: 1px solid var(--border);
+}
+.nw[data-mode="pane"] .desk > nav .nav-section {
+  display: none;
+}
+@media (max-width: 960px) {
+  .nw .desk > nav .nav-studios {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-top: 0;
+    padding-top: 0;
+    padding-left: 8px;
+    margin-left: 6px;
+    border-top: 0;
+    border-left: 1px solid var(--border);
+  }
+  .nw .desk > nav .nav-section {
+    display: none;
+  }
 }
 .nw[data-mode="pane"] :is(.wordmark, .search span, .search kbd, .desk > nav svg) {
   display: none;
