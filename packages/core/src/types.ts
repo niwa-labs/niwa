@@ -183,12 +183,48 @@ export interface RecordDescription {
   schema: JsonSchema;
 }
 
+/** Selectable schema sections for targeted `describe()` queries. */
+export type DescribePart = "input" | "output" | "records";
+
+/** Optional filters for `describe()`: omit all fields for the full catalog. */
+export interface DescribeOptions {
+  /** Return only this exact action (empty `actions: []` if absent). */
+  readonly action?: string;
+  /** Return only actions, record types, and plugins belonging to this plugin. */
+  readonly plugin?: string;
+  /**
+   * Schema parts to include: `"input"` (`action.input`), `"output"` (`action.output`),
+   * and `"records"` (`types`). Omit for the full catalog.
+   */
+  readonly parts?: readonly DescribePart[];
+}
+
+/** One action from a targeted `describe({ parts })` query where unrequested schemas may be omitted. */
+export type PartialActionDescription = Omit<ActionDescription, "input" | "output"> & {
+  /** The schema of the input, as JSON Schema (omitted when `"input"` was not requested). */
+  input?: JsonSchema;
+  /** The schema of the output, as JSON Schema (omitted when `"output"` was not requested). */
+  output?: JsonSchema;
+};
+
 /** What niwa is: its actions and its record types, with their schemas. */
 export interface Description {
   actions: ActionDescription[];
   types: RecordDescription[];
   /** Active plugins visible to the caller that declare at least one public action and/or summary. */
   plugins?: PluginDescription[];
+  /** Stable content hash (SHA-256 hex digest) of the registered catalog. */
+  digest?: string;
+}
+
+/** Targeted `describe({ parts })` answer where unrequested schemas may be omitted. */
+export interface PartialDescription {
+  actions: PartialActionDescription[];
+  types: RecordDescription[];
+  /** Active plugins visible to the caller that declare at least one public action and/or summary. */
+  plugins?: PluginDescription[];
+  /** Stable content hash (SHA-256 hex digest) of the registered catalog. */
+  digest?: string;
 }
 
 /**

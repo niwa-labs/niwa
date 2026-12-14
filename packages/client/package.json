@@ -4,7 +4,8 @@
   "license": "MIT",
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./lite": "./src/lite.ts"
   },
   "dependencies": {
     "@niwa-labs/core": "workspace:*",

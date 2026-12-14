@@ -27,10 +27,10 @@ import {
 } from "@niwa-labs/core";
 import { token } from "./token.ts";
 import { channelName } from "./live.ts";
+import { lineDecoder, type LineDecoderOptions } from "./framing.ts";
 import type { ClientId, HandlerId, PluginName } from "@niwa-labs/core";
 
-/** The largest pending line the decoder accepts, in characters: a UTF-8 char takes up to 4 bytes. */
-const DEFAULT_MAX_LINE_LENGTH = 8 * 1024 * 1024;
+export { lineDecoder, type LineDecoderOptions };
 
 /** The path of the socket a host listens on: `${home}/niwa.sock`. One home, one host, one socket. */
 export function socketPath(home: string): string {
@@ -119,39 +119,59 @@ export const liveFrameSchema = z.strictObject({
 /** A record in a trace as it travels over the wire: the record, and the depth it was found at. */
 export const tracedRecordSchema = storedRecordSchema.extend({ depth: z.number().int().nonnegative() });
 
+/** Selectable schema parts on a wire `describe` request. */
+export const describePartSchema = z.enum(["input", "output", "records"]);
+
+const recordDescriptionSchema = z.strictObject({
+  name: recordTypeNameSchema,
+  version: z.number().int().positive(),
+  schema: JsonSchemaValue,
+});
+
+const pluginDescriptionSchema = z.strictObject({
+  name: pluginNameSchema,
+  summary: z.string().optional(),
+  skill: z.string().min(1).optional(),
+});
+
+const actionDescriptionBaseFields = {
+  name: actionNameSchema,
+  description: z.string(),
+  recovery: z.enum(["repeat", "repeat-with-key", "do-not-repeat"]),
+  effect: z.enum(["read", "record", "write", "irreversible"]),
+  world: z.enum(["niwa", "local", "external"]).optional(),
+  idempotent: z.boolean().optional(),
+  destructive: z.boolean().optional(),
+  internal: z.boolean().optional(),
+  plugin: pluginNameSchema.optional(),
+};
+
 /** The self-description as it travels: the actions and the record types with their JSON Schemas. */
 export const descriptionSchema = z.strictObject({
   actions: z.array(
     z.strictObject({
-      name: actionNameSchema,
-      description: z.string(),
-      recovery: z.enum(["repeat", "repeat-with-key", "do-not-repeat"]),
-      effect: z.enum(["read", "record", "write", "irreversible"]),
-      world: z.enum(["niwa", "local", "external"]).optional(),
-      idempotent: z.boolean().optional(),
-      destructive: z.boolean().optional(),
-      internal: z.boolean().optional(),
-      plugin: pluginNameSchema.optional(),
+      ...actionDescriptionBaseFields,
       input: JsonSchemaValue,
       output: JsonSchemaValue,
     }),
   ),
-  types: z.array(
+  types: z.array(recordDescriptionSchema),
+  plugins: z.array(pluginDescriptionSchema).optional(),
+  digest: z.string().min(1).optional(),
+});
+
+/** Targeted self-description where unrequested `input`/`output` schemas may be omitted. */
+export const partialDescriptionSchema = z.strictObject({
+  actions: z.array(
     z.strictObject({
-      name: recordTypeNameSchema,
-      version: z.number().int().positive(),
-      schema: JsonSchemaValue,
+      ...actionDescriptionBaseFields,
+      input: JsonSchemaValue.optional(),
+      output: JsonSchemaValue.optional(),
     }),
   ),
-  plugins: z
-    .array(
-      z.strictObject({
-        name: pluginNameSchema,
-        summary: z.string().optional(),
-        skill: z.string().min(1).optional(),
-      }),
-    )
-    .optional(),
+  types: z.array(recordDescriptionSchema),
+  plugins: z.array(pluginDescriptionSchema).optional(),
+  digest: z.string().min(1).optional(),
 });
 
 const emitFields = {
@@ -195,7 +215,13 @@ export const clientMessageSchema = z.discriminatedUnion("op", [
     query: RecordQuerySchema,
     limit: z.number().int().positive().optional(),
   }),
-  z.strictObject({ id: requestIdSchema, op: z.literal("describe") }),
+  z.strictObject({
+    id: requestIdSchema,
+    op: z.literal("describe"),
+    action: z.string().min(1).optional(),
+    plugin: z.string().min(1).optional(),
+    parts: z.array(describePartSchema).optional(),
+  }),
   z.strictObject({ id: requestIdSchema, op: z.literal("live.send"), channel: channelSchema, data: z.unknown().optional() }),
   z.strictObject({ id: requestIdSchema, op: z.literal("live.subscribe"), channel: channelSchema }),
   z.strictObject({ id: requestIdSchema, op: z.literal("trace"), record: recordIdSchema }),
@@ -251,68 +277,6 @@ export function encode(msg: WireMessage): string {
   const text = JSON.stringify(msg);
   if (text === undefined) throw new TypeError("a wire message must be a JSON value");
   return `${text}\n`;
-}
-
-/** What the decoder does with a line it could not use. */
-export interface LineDecoderOptions {
-  /** Called for a line that is not valid JSON. The line is dropped: the framing is intact. */
-  onError?: (error: Error, line: string) => void;
-  /** The largest pending line accepted, in characters. Default 8 MiB; past that the decoder gives up. */
-  maxLineLength?: number;
-}
-
-/**
- * A decoder: bytes in, messages out. Chunks arrive in whatever sizes the socket chose, so a
- * message can be split across several of them and several messages can arrive in one; the
- * decoder buffers what is left of a line and hands over one message per complete line.
- */
-export function lineDecoder(
-  onMessage: (m: unknown) => void,
-  opts?: LineDecoderOptions,
-): (chunk: Uint8Array | string) => void {
-  const maxLineLength = opts?.maxLineLength ?? DEFAULT_MAX_LINE_LENGTH;
-  const onError = opts?.onError;
-  const decoder = new TextDecoder();
-  let pending = "";
-  let scanned = 0; // the part of `pending` that is known to hold no newline
-  let stopped = false;
-
-  return (chunk: Uint8Array | string): void => {
-    if (stopped) return;
-    pending += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
-    let start = 0;
-    for (;;) {
-      const end = pending.indexOf("\n", Math.max(start, scanned));
-      if (end === -1) break;
-      const line = pending.slice(start, end);
-      start = end + 1;
-      if (line.length > maxLineLength) {
-        // The limit holds for a line however the socket cut it: a complete line is judged like its remainder.
-        stopped = true;
-        pending = "";
-        onError?.(new Error(`a wire line longer than ${maxLineLength} characters was refused`), line.slice(0, 200));
-        return;
-      }
-      const text = line.trim();
-      if (text.length === 0) continue; // a blank line is a keep-alive, not a message
-      let value: unknown;
-      try {
-        value = JSON.parse(text);
-      } catch (error) {
-        onError?.(error instanceof Error ? error : new Error("not valid JSON"), line);
-        continue;
-      }
-      onMessage(value);
-    }
-    pending = pending.slice(start);
-    scanned = pending.length;
-    if (pending.length > maxLineLength) {
-      stopped = true;
-      const head = pending.slice(0, 200);
-      pending = "";
-      onError?.(new Error(`a wire line longer than ${maxLineLength} characters was refused`), head);
-    }
-  };
 }
 
 /** Parse with a schema, refusing with a `ValidationError` that carries the schema's issues. */

@@ -87,6 +87,7 @@ import type {
   Caller,
   Effect,
   ClientId,
+  DescribeOptions,
   Description,
   EmitOptions,
   EmitBatch,
@@ -95,10 +96,13 @@ import type {
   HandlerContext,
   HandlerId,
   Journal,
+  JsonSchema,
   LiveFrame,
   NewRecord,
   OperationId,
   Outcome,
+  PartialActionDescription,
+  PartialDescription,
   PluginDescription,
   PluginName,
   PluginVersion,
@@ -120,7 +124,13 @@ import type {
   RecordQuery,
   ResolvedQuery,
 } from "@niwa-labs/core";
-import { describeAction, describeRecordType } from "./describe.ts";
+import {
+  buildActionDescription,
+  describeRecordType,
+  fingerprintAction,
+  fingerprintRecordType,
+  hashDigestParts,
+} from "./describe.ts";
 import {
   decide,
   permit,
@@ -665,8 +675,19 @@ class Niwa implements Host {
   private describedBase: { readonly actions: readonly ActionDescription[]; readonly types: readonly RecordDescription[] } | undefined;
   /** Cached full `describe()` answer, valid while dynamic catalog action references stay unchanged. */
   private describedFull: { readonly catalog: readonly AnyAction[]; readonly description: Description } | undefined;
+  /** Cached SHA-256 catalog digest of static registrations (computed without calling `toJsonSchema`). */
+  private describedDigestBase: string | undefined;
+  /** Cached SHA-256 catalog digest including dynamic catalog actions. */
+  private describedDigestFull: { readonly catalog: readonly AnyAction[]; readonly digest: string } | undefined;
   /** Per-action description cache so adding/removing one dynamic action avoids re-rendering the rest. */
   private readonly describedActions = new WeakMap<AnyAction, { readonly owner: PluginName | undefined; readonly description: ActionDescription }>();
+  /** Lazy per-action schema caches so targeted `describe({ action, parts: ["input"] })` skips unrequested schemas. */
+  private readonly describedActionInputs = new WeakMap<AnyAction, JsonSchema>();
+  private readonly describedActionOutputs = new WeakMap<AnyAction, JsonSchema>();
+  /** Per-record-type description cache. */
+  private readonly describedRecordTypes = new WeakMap<AnyType, RecordDescription>();
+  /** Per-action structural fingerprint cache for fast catalog digest calculation. */
+  private readonly actionFingerprints = new WeakMap<AnyAction, { readonly owner: PluginName | undefined; readonly text: string }>();
   private readonly handlers = new Map<HandlerId, Served>();
   /** Everything that watches the journal: the host's own subscriptions and the clients'. */
   private readonly feeds = new Set<Feed>();
@@ -2268,12 +2289,29 @@ class Niwa implements Host {
   ): z.output<typeof DescriptionOutput> {
     const section = input.section ?? "actions";
     const limit = input.limit ?? DEFAULT_PAGE_LIMIT;
+    const parts = input.parts;
     const explicitNames = input.names === undefined ? undefined : new Set(input.names);
+    const partsSchemaMode =
+      parts === undefined
+        ? undefined
+        : parts.includes("input") && parts.includes("output")
+          ? ("both" as const)
+          : parts.includes("input")
+            ? ("input" as const)
+            : parts.includes("output")
+              ? ("output" as const)
+              : ("none" as const);
     const schemasMode =
       input.schemas ??
-      (input.names !== undefined && input.names.length >= 1 && input.names.length <= 5 ? "both" : "none");
+      partsSchemaMode ??
+      (input.action !== undefined || (input.names !== undefined && input.names.length >= 1 && input.names.length <= 5)
+        ? "both"
+        : "none");
     const filterHash = hashCursorFilter({
       section,
+      action: input.action ?? null,
+      plugin: input.plugin ?? null,
+      parts: parts ?? null,
       names: input.names ?? null,
       prefix: input.prefix ?? null,
       schemas: schemasMode,
@@ -2289,10 +2327,15 @@ class Niwa implements Host {
             keySchema: z.string().min(1),
           }).key;
 
-    const maxBytes = input.names !== undefined ? SUMMARY_HARD_MAX_BYTES : SUMMARY_DEFAULT_MAX_BYTES;
+    const maxBytes =
+      input.action !== undefined || input.names !== undefined ? SUMMARY_HARD_MAX_BYTES : SUMMARY_DEFAULT_MAX_BYTES;
+    const digest = this.catalogDigest();
 
     if (section === "types") {
       let typeEntries = [...this.types.values()];
+      if (input.plugin !== undefined) {
+        typeEntries = typeEntries.filter((t) => this.typeOwners.get(t.name) === input.plugin);
+      }
       if (explicitNames !== undefined) {
         typeEntries = typeEntries.filter((t) => explicitNames.has(t.name));
       }
@@ -2306,12 +2349,12 @@ class Niwa implements Host {
       }
       const hasMoreByLimit = typeEntries.length > limit;
       const candidates = hasMoreByLimit ? typeEntries.slice(0, limit) : typeEntries;
-      const includeSchema = schemasMode !== "none";
+      const includeSchema = parts !== undefined ? parts.includes("records") || schemasMode !== "none" : schemasMode !== "none";
       const formatted = candidates.map((entry) => ({
         name: String(entry.name),
         version: entry.version,
         ...(entry.provider === undefined ? {} : { provider: entry.provider }),
-        ...(includeSchema ? { schema: compactJsonSchema(toJsonSchema(entry.schema, "input")) } : {}),
+        ...(includeSchema ? { schema: compactJsonSchema(this.describeOneRecordType(entry).schema) } : {}),
       }));
       const packed = packPageWithinBytes(
         formatted,
@@ -2319,6 +2362,7 @@ class Niwa implements Host {
         (items, more) => ({
           types: items,
           total,
+          digest,
           ...(more ? { hasMore: true, nextCursor: "x".repeat(64) } : {}),
         }),
         hasMoreByLimit,
@@ -2328,6 +2372,7 @@ class Niwa implements Host {
       return {
         types: packed.items,
         total,
+        digest,
         ...(hasMore && last !== undefined
           ? {
               hasMore: true as const,
@@ -2338,8 +2383,66 @@ class Niwa implements Host {
     }
 
     const rights = this.doors === undefined ? "unlimited" : this.access.rightsOf(caller);
+    const includeInputSchema = schemasMode === "input" || schemasMode === "both";
+    const includeOutputSchema = schemasMode === "output" || schemasMode === "both";
+    const includeRecordsPart = parts?.includes("records") === true;
+
+    const formatActionItem = (entry: AnyAction, plugin: PluginName) => ({
+      name: String(entry.name),
+      description: entry.description,
+      recovery: entry.recovery,
+      effect: entry.effect,
+      plugin: String(plugin),
+      ...(entry.world === undefined ? {} : { world: entry.world }),
+      ...(entry.idempotent === undefined ? {} : { idempotent: entry.idempotent }),
+      ...(entry.destructive === undefined ? {} : { destructive: entry.destructive }),
+      ...(entry.internal === true ? { internal: true } : {}),
+      ...(includeInputSchema ? { input: compactJsonSchema(this.describeActionInput(entry)) } : {}),
+      ...(includeOutputSchema ? { output: compactJsonSchema(this.describeActionOutput(entry)) } : {}),
+    });
+
+    const formatRecordItems = () => {
+      let typeEntries = [...this.types.values()];
+      if (input.plugin !== undefined) {
+        typeEntries = typeEntries.filter((t) => this.typeOwners.get(t.name) === input.plugin);
+      }
+      if (explicitNames !== undefined) {
+        typeEntries = typeEntries.filter((t) => explicitNames.has(t.name));
+      }
+      if (input.prefix !== undefined) {
+        typeEntries = typeEntries.filter((t) => t.name.startsWith(input.prefix!));
+      }
+      typeEntries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      return typeEntries.map((entry) => ({
+        name: String(entry.name),
+        version: entry.version,
+        ...(entry.provider === undefined ? {} : { provider: entry.provider }),
+        schema: compactJsonSchema(this.describeOneRecordType(entry).schema),
+      }));
+    };
+
+    // Targeted O(1) single-action path: skips enumerating and compiling all other actions.
+    if (input.action !== undefined) {
+      const target = this.lookupOwnedAction(input.action);
+      const matched =
+        target !== undefined &&
+        canCallAction(rights, target.action) &&
+        (input.plugin === undefined || target.plugin === input.plugin) &&
+        (explicitNames === undefined || explicitNames.has(target.action.name)) &&
+        (input.prefix === undefined || target.action.name.startsWith(input.prefix))
+          ? [formatActionItem(target.action, target.plugin)]
+          : [];
+      const types = includeRecordsPart ? formatRecordItems() : undefined;
+      return {
+        actions: matched,
+        ...(types === undefined ? {} : { types }),
+        total: matched.length,
+        digest,
+      };
+    }
+
     const catalogEntries = this.catalogued().filter((entry) => !this.actions.has(entry.action.name));
-    const allOwned: Array<{ readonly action: AnyAction; readonly plugin: PluginName }> = [
+    let allOwned: Array<{ readonly action: AnyAction; readonly plugin: PluginName }> = [
       ...[...this.actions.values()].map((entry) => ({
         action: entry,
         plugin: this.actionOwners.get(entry.name) ?? HOST_PLUGIN_NAME,
@@ -2349,6 +2452,10 @@ class Niwa implements Host {
         plugin: entry.installed.source.name,
       })),
     ];
+
+    if (input.plugin !== undefined) {
+      allOwned = allOwned.filter(({ plugin }) => plugin === input.plugin);
+    }
 
     // Filter by caller permissions first.
     const permitted = allOwned.filter(({ action: entry }) => canCallAction(rights, entry));
@@ -2399,23 +2506,7 @@ class Niwa implements Host {
     const hasMoreByLimit = afterCursor.length > limit;
     const candidates = hasMoreByLimit ? afterCursor.slice(0, limit) : afterCursor;
 
-    const formatted = candidates.map(({ action: entry, plugin }) => ({
-      name: String(entry.name),
-      description: entry.description,
-      recovery: entry.recovery,
-      effect: entry.effect,
-      plugin: String(plugin),
-      ...(entry.world === undefined ? {} : { world: entry.world }),
-      ...(entry.idempotent === undefined ? {} : { idempotent: entry.idempotent }),
-      ...(entry.destructive === undefined ? {} : { destructive: entry.destructive }),
-      ...(entry.internal === true ? { internal: true } : {}),
-      ...(schemasMode === "input" || schemasMode === "both"
-        ? { input: compactJsonSchema(toJsonSchema(entry.input, "input")) }
-        : {}),
-      ...(schemasMode === "output" || schemasMode === "both"
-        ? { output: compactJsonSchema(toJsonSchema(entry.output, "output")) }
-        : {}),
-    }));
+    const formatted = candidates.map(({ action: entry, plugin }) => formatActionItem(entry, plugin));
 
     const plugins =
       input.cursor === undefined && input.prefix === undefined && explicitNames === undefined
@@ -2426,15 +2517,18 @@ class Niwa implements Host {
             plugin,
           })))
         : undefined;
+    const types = includeRecordsPart ? formatRecordItems() : undefined;
 
     const packed = packPageWithinBytes(
       formatted,
       maxBytes,
       (items, more) => ({
         actions: items,
+        ...(types === undefined ? {} : { types }),
         ...(generatedFamilies.length === 0 ? {} : { generatedFamilies }),
         ...(plugins === undefined || plugins.length === 0 ? {} : { plugins }),
         total,
+        digest,
         ...(more ? { hasMore: true, nextCursor: "x".repeat(64) } : {}),
       }),
       hasMoreByLimit,
@@ -2444,9 +2538,11 @@ class Niwa implements Host {
     const last = packed.items.at(-1);
     return {
       actions: packed.items,
+      ...(types === undefined ? {} : { types }),
       ...(generatedFamilies.length === 0 ? {} : { generatedFamilies }),
       ...(plugins === undefined || plugins.length === 0 ? {} : { plugins }),
       total,
+      digest,
       ...(hasMore && last !== undefined
         ? {
             hasMore: true as const,
@@ -2594,14 +2690,119 @@ class Niwa implements Host {
   private invalidateDescription(): void {
     this.describedBase = undefined;
     this.describedFull = undefined;
+    this.describedDigestBase = undefined;
+    this.describedDigestFull = undefined;
+  }
+
+  /** Find a declared or dynamic catalog action by exact name with its owning plugin. */
+  private lookupOwnedAction(
+    name: string,
+    catalogEntries?: readonly { readonly action: AnyAction; readonly plugin: PluginName }[],
+  ): { readonly action: AnyAction; readonly plugin: PluginName } | undefined {
+    const declared = this.actions.get(name as ActionName);
+    if (declared !== undefined) {
+      return { action: declared, plugin: this.actionOwners.get(declared.name) ?? HOST_PLUGIN_NAME };
+    }
+    const catalog = catalogEntries ?? this.catalogActionEntries();
+    return catalog.find((entry) => entry.action.name === name);
+  }
+
+  private describeActionInput(entry: AnyAction): JsonSchema {
+    const fromFull = this.describedActions.get(entry)?.description.input;
+    if (fromFull !== undefined) return fromFull;
+    const cached = this.describedActionInputs.get(entry);
+    if (cached !== undefined) return cached;
+    const built = toJsonSchema(entry.input, "input");
+    this.describedActionInputs.set(entry, built);
+    return built;
+  }
+
+  private describeActionOutput(entry: AnyAction): JsonSchema {
+    const fromFull = this.describedActions.get(entry)?.description.output;
+    if (fromFull !== undefined) return fromFull;
+    const cached = this.describedActionOutputs.get(entry);
+    if (cached !== undefined) return cached;
+    const built = toJsonSchema(entry.output, "output");
+    this.describedActionOutputs.set(entry, built);
+    return built;
   }
 
   private describeOneAction(entry: AnyAction, owner?: PluginName): ActionDescription {
     const cached = this.describedActions.get(entry);
     if (cached !== undefined && cached.owner === owner) return cached.description;
-    const built = describeAction(entry, owner);
+    const built = buildActionDescription(entry, owner, {
+      input: this.describeActionInput(entry),
+      output: this.describeActionOutput(entry),
+    }) as ActionDescription;
     this.describedActions.set(entry, { owner, description: built });
     return built;
+  }
+
+  private describeActionWithParts(
+    entry: AnyAction,
+    owner: PluginName | undefined,
+    includeInput: boolean,
+    includeOutput: boolean,
+  ): PartialActionDescription {
+    if (includeInput && includeOutput) return this.describeOneAction(entry, owner);
+    return buildActionDescription(entry, owner, {
+      ...(includeInput ? { input: this.describeActionInput(entry) } : {}),
+      ...(includeOutput ? { output: this.describeActionOutput(entry) } : {}),
+    });
+  }
+
+  private describeOneRecordType(entry: AnyType): RecordDescription {
+    const cached = this.describedRecordTypes.get(entry);
+    if (cached !== undefined) return cached;
+    const built = describeRecordType(entry);
+    this.describedRecordTypes.set(entry, built);
+    return built;
+  }
+
+  private fingerprintOneAction(entry: AnyAction, owner?: PluginName): string {
+    const cached = this.actionFingerprints.get(entry);
+    if (cached !== undefined && cached.owner === owner) return cached.text;
+    const text = fingerprintAction(entry, owner);
+    this.actionFingerprints.set(entry, { owner, text });
+    return text;
+  }
+
+  /** Stable SHA-256 hex digest of the current catalog, computed without calling `toJsonSchema`. */
+  private catalogDigest(
+    catalogEntries?: readonly { readonly action: AnyAction; readonly plugin: PluginName }[],
+  ): string {
+    const entries = catalogEntries ?? this.catalogActionEntries();
+    const catalog = entries.map((entry) => entry.action);
+    const cachedFull = this.describedDigestFull;
+    if (cachedFull !== undefined && sameReferences(cachedFull.catalog, catalog)) {
+      return cachedFull.digest;
+    }
+    let base = this.describedDigestBase;
+    if (base === undefined) {
+      const parts: string[] = [];
+      for (const entry of this.actions.values()) {
+        parts.push(`a:${this.fingerprintOneAction(entry, this.actionOwners.get(entry.name) ?? HOST_PLUGIN_NAME)}`);
+      }
+      for (const type of this.types.values()) {
+        parts.push(`t:${fingerprintRecordType(type, this.typeOwners.get(type.name))}`);
+      }
+      for (const [name, installed] of this.plugins) {
+        parts.push(
+          `p:${JSON.stringify([name, installed.source.version ?? null, installed.source.summary ?? null, installed.source.skill ?? null])}`,
+        );
+      }
+      base = hashDigestParts(parts);
+      this.describedDigestBase = base;
+    }
+    const digest =
+      entries.length === 0
+        ? base
+        : hashDigestParts([
+            base,
+            ...entries.map((entry) => `c:${this.fingerprintOneAction(entry.action, entry.plugin)}`),
+          ]);
+    this.describedDigestFull = { catalog, digest };
+    return digest;
   }
 
   /** Plugins visible to `caller`: non-empty summary and at least one permitted public action. */
@@ -3851,47 +4052,121 @@ class Niwa implements Host {
     }
   }
 
-  /** What niwa is: the actions and record types the loaded plugins declared. */
-  async describe(): Promise<Description> {
-    const catalogEntries = this.catalogActionEntries();
-    const catalog = catalogEntries.map((entry) => entry.action);
-    const cached = this.describedFull;
-    if (cached !== undefined && sameReferences(cached.catalog, catalog)) {
-      return cached.description;
-    }
-    let base = this.describedBase;
-    if (base === undefined) {
-      base = {
-        actions: [...this.actions.values()].map((entry) =>
-          this.describeOneAction(entry, this.actionOwners.get(entry.name) ?? HOST_PLUGIN_NAME),
-        ),
-        types: [...this.types.values()].map(describeRecordType),
-      };
-      this.describedBase = base;
-    }
-    const actions =
-      catalogEntries.length === 0
-        ? [...base.actions]
-        : [...base.actions, ...catalogEntries.map((entry) => this.describeOneAction(entry.action, entry.plugin))];
-    const plugins = this.visiblePlugins(undefined, actions);
-    const description: Description = {
-      actions,
-      types: [...base.types],
-      plugins,
-    };
-    this.describedFull = { catalog, description };
-    return description;
+  /** What niwa is: the actions and record types the loaded plugins declared, with optional filters. */
+  async describe(): Promise<Description>;
+  async describe(opts: DescribeOptions & { readonly parts?: undefined }): Promise<Description>;
+  async describe(opts?: DescribeOptions): Promise<PartialDescription>;
+  async describe(opts?: DescribeOptions): Promise<Description | PartialDescription> {
+    return this.buildDescription(undefined, opts);
   }
 
-  /** Lightweight caller-scoped wire `describe` sharing cached action/type schemas. */
-  private async describeFor(caller: Caller): Promise<Description> {
-    const full = await this.describe();
-    const rights = this.doors === undefined ? "unlimited" : this.access.rightsOf(caller);
-    if (rights === "unlimited") return full;
+  /** Lightweight caller-scoped wire `describe` sharing cached action/type schemas and skipping unrequested parts. */
+  private async describeFor(caller: Caller, opts?: DescribeOptions): Promise<Description | PartialDescription> {
+    return this.buildDescription(caller, opts);
+  }
+
+  private async buildDescription(
+    caller: Caller | undefined,
+    opts?: DescribeOptions,
+  ): Promise<Description | PartialDescription> {
+    const catalogEntries = this.catalogActionEntries();
+    const isTargeted =
+      opts !== undefined &&
+      (opts.action !== undefined || opts.plugin !== undefined || opts.parts !== undefined);
+
+    if (!isTargeted) {
+      const catalog = catalogEntries.map((entry) => entry.action);
+      let full: Description;
+      const cached = this.describedFull;
+      if (cached !== undefined && sameReferences(cached.catalog, catalog)) {
+        full = cached.description;
+      } else {
+        let base = this.describedBase;
+        if (base === undefined) {
+          base = {
+            actions: [...this.actions.values()].map((entry) =>
+              this.describeOneAction(entry, this.actionOwners.get(entry.name) ?? HOST_PLUGIN_NAME),
+            ),
+            types: [...this.types.values()].map((type) => this.describeOneRecordType(type)),
+          };
+          this.describedBase = base;
+        }
+        const actions =
+          catalogEntries.length === 0
+            ? [...base.actions]
+            : [...base.actions, ...catalogEntries.map((entry) => this.describeOneAction(entry.action, entry.plugin))];
+        const plugins = this.visiblePlugins(undefined, actions);
+        full = {
+          actions,
+          types: [...base.types],
+          plugins,
+          digest: this.catalogDigest(catalogEntries),
+        };
+        this.describedFull = { catalog, description: full };
+      }
+      if (caller === undefined) return full;
+      const rights = this.doors === undefined ? "unlimited" : this.access.rightsOf(caller);
+      if (rights === "unlimited") return full;
+      return {
+        actions: full.actions,
+        types: full.types,
+        plugins: this.visiblePlugins(caller, full.actions),
+        digest: full.digest,
+      };
+    }
+
+    const includeInput = opts.parts === undefined || opts.parts.includes("input");
+    const includeOutput = opts.parts === undefined || opts.parts.includes("output");
+    const includeRecords = opts.parts === undefined || opts.parts.includes("records");
+
+    let selected: Array<{ readonly action: AnyAction; readonly plugin: PluginName }>;
+    if (opts.action !== undefined) {
+      const found = this.lookupOwnedAction(opts.action, catalogEntries);
+      selected =
+        found !== undefined && (opts.plugin === undefined || found.plugin === opts.plugin) ? [found] : [];
+    } else if (opts.plugin !== undefined) {
+      selected = [];
+      for (const entry of this.actions.values()) {
+        const owner = this.actionOwners.get(entry.name) ?? HOST_PLUGIN_NAME;
+        if (owner === opts.plugin) selected.push({ action: entry, plugin: owner });
+      }
+      for (const entry of catalogEntries) {
+        if (entry.plugin === opts.plugin) selected.push(entry);
+      }
+    } else {
+      selected = [
+        ...[...this.actions.values()].map((entry) => ({
+          action: entry,
+          plugin: this.actionOwners.get(entry.name) ?? HOST_PLUGIN_NAME,
+        })),
+        ...catalogEntries,
+      ];
+    }
+
+    const actions = selected.map(({ action: entry, plugin }) =>
+      this.describeActionWithParts(entry, plugin, includeInput, includeOutput),
+    );
+
+    let types: RecordDescription[];
+    if (!includeRecords) {
+      types = [];
+    } else if (opts.plugin !== undefined) {
+      types = [...this.types.values()]
+        .filter((type) => this.typeOwners.get(type.name) === opts.plugin)
+        .map((type) => this.describeOneRecordType(type));
+    } else if (this.describedBase !== undefined) {
+      types = [...this.describedBase.types];
+    } else {
+      types = [...this.types.values()].map((type) => this.describeOneRecordType(type));
+    }
+
+    const plugins = this.visiblePlugins(caller, actions);
+    const digest = this.catalogDigest(catalogEntries);
     return {
-      actions: full.actions,
-      types: full.types,
-      plugins: this.visiblePlugins(caller, full.actions),
+      actions,
+      types,
+      plugins,
+      digest,
     };
   }
 
@@ -4342,8 +4617,17 @@ class Niwa implements Host {
           await this.authorize(caller, "call", CAUSES_ACTION);
           return this.causes(message.record);
         });
-      case "describe":
-        return reply(connection, message.id, () => this.describeFor(caller));
+      case "describe": {
+        const filter =
+          message.action === undefined && message.plugin === undefined && message.parts === undefined
+            ? undefined
+            : {
+                ...(message.action === undefined ? {} : { action: message.action }),
+                ...(message.plugin === undefined ? {} : { plugin: message.plugin }),
+                ...(message.parts === undefined ? {} : { parts: message.parts }),
+              };
+        return reply(connection, message.id, () => this.describeFor(caller, filter));
+      }
       case "live.send": {
         const { channel, data } = message;
         return reply(connection, message.id, async () => {

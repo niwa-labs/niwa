@@ -93,6 +93,12 @@ export const StatusOutput = z.object({
 
 /** What `niwa.describe` accepts. */
 export const DescribeInput = z.strictObject({
+  action: z.string().min(1).optional().describe("Exact single action name to inspect (empty actions if absent)"),
+  plugin: z.string().min(1).optional().describe("Filter actions, types, and plugins to one plugin name"),
+  parts: z
+    .array(z.enum(["input", "output", "records"]))
+    .optional()
+    .describe('Schema parts to include ("input", "output", "records")'),
   names: z.array(z.string().min(1)).max(100).optional().describe("Exact action or record type names to inspect"),
   prefix: z.string().min(1).optional().describe('Name prefix filter (e.g. "workflow.")'),
   section: z
@@ -304,6 +310,7 @@ export const DescriptionOutput = z.object({
   total: z.number().int().nonnegative().optional(),
   hasMore: z.literal(true).optional(),
   nextCursor: z.string().min(1).optional(),
+  digest: z.string().min(1).optional(),
 });
 
 /** The description as an action answers with it: what a surface that only shows it reads. */

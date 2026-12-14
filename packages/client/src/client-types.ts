@@ -1,5 +1,5 @@
 // The API a client holds: the shape the host and a connected client share.
-import type { ActionTarget, CallOptions, Description, EmitBatch, EmitOptions, LiveFrame, RecordReadQuery, RecordId, RecordQuery, RecordType, StoredRecord, TracedRecord } from "@niwa-labs/core";
+import type { ActionTarget, CallOptions, DescribeOptions, Description, EmitBatch, EmitOptions, LiveFrame, PartialDescription, RecordReadQuery, RecordId, RecordQuery, RecordType, StoredRecord, TracedRecord } from "@niwa-labs/core";
 
 /** The frames of one channel, from the moment the host registered the listener. */
 export interface LiveSubscription extends AsyncIterableIterator<LiveFrame> {
@@ -45,8 +45,10 @@ export interface NiwaApi {
    * given as it is written down, and the schema does the rest.
    */
   call<I, O, In = I>(action: ActionTarget<I, O, In>, input: NoInfer<In>, opts?: CallOptions): Promise<O>;
-  /** What niwa is: its actions and its record types, with their schemas. */
+  /** What niwa is: its actions and its record types, with optional targeted filters. */
   describe(): Promise<Description>;
+  describe(opts: DescribeOptions & { readonly parts?: undefined }): Promise<Description>;
+  describe(opts?: DescribeOptions): Promise<PartialDescription>;
   /** The live stream: frames that are not recorded. */
   live: {
     /** Send a frame on a channel. A frame that nobody receives is simply lost. */

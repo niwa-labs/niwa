@@ -30,6 +30,18 @@ describe("check-boundaries", () => {
     expect(GRAPH["@niwa-labs/script"]?.entries).toEqual([".", "./api"]);
   });
 
+  test("the client package offers its lite entry for cli and niwa", () => {
+    expect(GRAPH["@niwa-labs/client"]?.entries).toEqual([".", "./lite"]);
+    const client = pkg("@niwa-labs/client", "export {};");
+    const cli = pkg("@niwa-labs/cli", `import { connectLite } from "@niwa-labs/client/lite";`, {
+      deps: { "@niwa-labs/client": "workspace:*" },
+    });
+    const niwa = pkg("@niwa-labs/niwa", `import { connectLite } from "@niwa-labs/client/lite";`, {
+      deps: { "@niwa-labs/client": "workspace:*" },
+    });
+    expect(rules([client, cli, niwa])).toEqual([]);
+  });
+
   test("accepts an import through a declared, exported entry", () => {
     const sessions = pkg("@niwa-labs/sessions", `import type { X } from "@niwa-labs/history/records";`, {
       deps: { "@niwa-labs/history": "workspace:*" },

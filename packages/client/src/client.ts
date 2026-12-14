@@ -20,10 +20,12 @@ import type {
   Action,
   ActionName,
   ClientId,
+  DescribeOptions,
   Description,
   EmitOptions,
   EmitBatch,
   LiveFrame,
+  PartialDescription,
   RecordReadQuery,
   RecordQuery,
   ResolvedQuery,
@@ -43,6 +45,7 @@ import {
   descriptionSchema,
   encode,
   lineDecoder,
+  partialDescriptionSchema,
   socketPath,
   storedRecordSchema,
   tracedRecordSchema,
@@ -942,10 +945,22 @@ class Client implements NiwaApi {
     }), opts?.signal)) as O;
   }
 
-  /** What niwa is: its actions and its record types, with their schemas. */
-  async describe(): Promise<Description> {
-    const value = await this.request((id) => ({ id, op: "describe" }));
-    return parseReturned(descriptionSchema, value, "the description");
+  /** What niwa is: its actions and its record types, with optional targeted filters. */
+  async describe(): Promise<Description>;
+  async describe(opts: DescribeOptions & { readonly parts?: undefined }): Promise<Description>;
+  async describe(opts?: DescribeOptions): Promise<PartialDescription>;
+  async describe(opts?: DescribeOptions): Promise<Description | PartialDescription> {
+    const value = await this.request((id) => ({
+      id,
+      op: "describe",
+      ...(opts?.action === undefined ? {} : { action: opts.action }),
+      ...(opts?.plugin === undefined ? {} : { plugin: opts.plugin }),
+      ...(opts?.parts === undefined ? {} : { parts: [...opts.parts] }),
+    }));
+    if (opts?.parts === undefined) {
+      return parseReturned(descriptionSchema, value, "the description");
+    }
+    return parseReturned(partialDescriptionSchema, value, "the description");
   }
 
   /** Everything that grew from a record: down through causes and links. */
