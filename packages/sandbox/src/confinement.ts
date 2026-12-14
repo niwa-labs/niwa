@@ -16,7 +16,7 @@ export type Confinement =
   | {
     readonly boxed: true;
     /** The sandbox that holds the box. */
-    readonly adapter: "srt" | "nono";
+    readonly adapter: "srt" | "nono" | "bwrap";
     /** What enforces it on this machine. */
     readonly mechanism: "seatbelt" | "landlock" | "bwrap";
     /** Whether a process inside may start a sandbox of its own: never on Seatbelt. */
@@ -68,15 +68,15 @@ export function confinementOf(
 ): Confinement {
   const policy = manifest.policy;
   const darwin = platform === "darwin";
-  const adapter = sandbox.name === "nono" ? "nono" : "srt";
-  const mechanism = darwin ? "seatbelt" : adapter === "nono" ? "landlock" : "bwrap";
+  const adapter = sandbox.name === "nono" ? "nono" : sandbox.name === "bwrap" ? "bwrap" : "srt";
+  const mechanism = adapter === "bwrap" ? "bwrap" : darwin ? "seatbelt" : adapter === "nono" ? "landlock" : "bwrap";
   const hosts = policy?.net ?? [];
   return {
     boxed: true,
     adapter,
     mechanism,
-    nesting: darwin ? "forbidden" : "possible",
-    readMode: policy !== undefined && "only" in policy.read ? "allow-list" : "deny-list",
+    nesting: adapter === "bwrap" ? "possible" : darwin ? "forbidden" : "possible",
+    readMode: policy !== undefined ? ("only" in policy.read ? "allow-list" : "deny-list") : adapter === "bwrap" ? "allow-list" : "deny-list",
     write: [...(policy?.write ?? [])],
     net: hosts.length === 0 ? "none" : hosts.includes("*") ? "open" : "hosts",
     scratch,

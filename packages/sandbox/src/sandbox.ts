@@ -1,7 +1,7 @@
 /**
  * The sandbox interface.
  *
- * One interface over two classes: the process class (srt, nono) is built; the microVM class
+ * One interface over two classes: the process class (srt, nono, bwrap) is built; the microVM class
  * (Gondolin, BoxLite) is not, and nothing here assumes a process: a launched box is only
  * what a caller needs to talk to it and wait for it.
  */
@@ -11,7 +11,7 @@ import type { BoxSpec, LoopbackListen } from "./spec.ts";
 import { covers, realPlace } from "./profile.ts";
 import { anchoredSpec } from "./paths.ts";
 
-export type SandboxName = "srt" | "nono" | "gondolin" | "boxlite";
+export type SandboxName = "srt" | "nono" | "bwrap" | "gondolin" | "boxlite";
 export type SandboxClass = "process" | "vm";
 
 /**

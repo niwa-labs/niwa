@@ -1,6 +1,6 @@
 /**
  * The sandbox module: `Sandbox { name, class, available, manifest,
- * launch }` over the `BoxSpec`. The process class is built (srt, nono); microVMs are not.
+ * launch }` over the `BoxSpec`. The process class is built (srt, nono, bwrap); microVMs are not.
  *
  * The `spawnAgent` funnel (`launch.ts`) is here too: the one place an agent process is born, boxed
  * or not.
@@ -60,6 +60,8 @@ export { srt } from "./srt.ts";
 export type { SrtManifest, SrtOptions, SrtSettings } from "./srt.ts";
 export { nono } from "./nono.ts";
 export type { NonoManifest, NonoOptions, NonoProfile } from "./nono.ts";
+export { bwrap } from "./bwrap.ts";
+export type { BwrapManifest, BwrapOptions } from "./bwrap.ts";
 export {
   LIVE_PROCESS_REFUSAL,
   homePath,

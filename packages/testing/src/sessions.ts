@@ -3,7 +3,7 @@
 // a token of its text, which belongs to a client.
 
 import { sandbox } from "@niwa-labs/sandbox";
-import type { LaunchedBox, Sandbox, SandboxHost } from "@niwa-labs/sandbox";
+import type { BoxSandboxName, LaunchedBox, Sandbox, SandboxHost } from "@niwa-labs/sandbox";
 
 export { token } from "@niwa-labs/client";
 export { requests } from "@niwa-labs/requests";
@@ -12,7 +12,7 @@ export { requests } from "@niwa-labs/requests";
  * A sandbox that confines nothing: the box is planned, admitted and recorded as it would be, and its
  * process runs as a plain child. For a test whose fake harness is not what it is about.
  */
-export function unconfined(name: "srt" | "nono" = "srt"): Sandbox {
+export function unconfined(name: BoxSandboxName = "srt"): Sandbox {
   return {
     name,
     class: "process",

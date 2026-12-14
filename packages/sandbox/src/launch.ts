@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import type { Readable } from "node:stream";
 
+import { bwrap } from "./bwrap.ts";
 import { nono } from "./nono.ts";
 import { markProcessClosed, markProcessTracked, trackDetachedPid, trackProcessClose } from "./process.ts";
 import { BoxRefused, keychainReadRefusal, listenRefusal, requireSandbox, socketBindRefusals } from "./sandbox.ts";
@@ -25,7 +26,7 @@ import type { BoxSpec, BoxSpecInput } from "./spec.ts";
 import { srt } from "./srt.ts";
 
 /** The sandboxes a launch may name: the process class. */
-export type BoxSandboxName = "srt" | "nono";
+export type BoxSandboxName = "srt" | "nono" | "bwrap";
 
 /** A box a session must run in: the sandbox and what it may reach. */
 export interface BoxRequest {
@@ -157,7 +158,7 @@ export function sandboxOf(named: BoxSandboxName | Sandbox): Sandbox {
   const name = named;
   let found = sandboxes.get(name);
   if (found === undefined) {
-    found = name === "srt" ? srt() : nono();
+    found = name === "srt" ? srt() : name === "bwrap" ? bwrap() : nono();
     sandboxes.set(name, found);
   }
   return found;
