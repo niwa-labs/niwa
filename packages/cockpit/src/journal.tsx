@@ -1,3 +1,4 @@
+import { NiwaSpinner } from "@niwa-labs/ui";
 import { NewItemsBuffer, target, useNavigation, useSnapshot } from "@niwa-labs/ui"
 import type { JournalRecord as StoredRecord, WebClient } from "./client.ts"
 import { CopyValue, DataValue } from "@niwa-labs/ui-kit";
@@ -326,7 +327,7 @@ function RecordPanel({ records, record, id, close }: {
       </dl>
       <details className="journal-panel-section journal-chain">
         <summary>Причины и следствия{chain.data && " · " + related}</summary>
-        {chain.isPending && <p role="status">Загружаем цепочку…</p>}
+        {chain.isPending && <p role="status"><NiwaSpinner aria-hidden /> Загружаем цепочку…</p>}
         {chain.isError && <p role="alert">Не удалось загрузить цепочку. <button type="button" className="journal-action" onClick={() => void chain.refetch()}>Повторить</button></p>}
         {chain.data === null && item && <p>Цепочка недоступна.</p>}
         {chain.data && (
@@ -337,7 +338,7 @@ function RecordPanel({ records, record, id, close }: {
           </>
         )}
       </details>
-      {!item && chain.isPending && <p role="status">Загружаем запись…</p>}
+      {!item && chain.isPending && <p role="status"><NiwaSpinner aria-hidden /> Загружаем запись…</p>}
       {!item && chain.isError && <p>Запись недоступна.</p>}
       {!item && chain.data === null && <p>Запись не найдена.</p>}
       {item && (

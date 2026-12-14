@@ -1,5 +1,6 @@
-import { ArrowUp, Brain, Sparkles, Square } from "lucide-react";
+import { ArrowUp, Brain, Square } from "lucide-react";
 import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { NiwaMark, NiwaSpinner } from "../ui/spinner.tsx";
 import { Button } from "../ui/button.tsx";
 import { Alert, CopyButton, Disclosure, Separator, Textarea } from "../ui/foundation.tsx";
 import { Markdown } from "./markdown.tsx";
@@ -9,7 +10,7 @@ export function ChatDay({ at }: { at: number }) {
 }
 
 export function ChatStatus({ children }: { children: ReactNode }) {
-  return <div className="nw-chat-status" role="status"><i aria-hidden />{children}</div>;
+  return <div className="nw-chat-status" role="status"><NiwaSpinner aria-hidden />{children}</div>;
 }
 
 export function ChatReasoning({ text, label = "Ход мыслей" }: { text: string; label?: string }) {
@@ -23,7 +24,7 @@ export function ChatMessage({ author, text, mine, at, status, streaming, actions
 }) {
   return (
     <article className="nw-chat-message" data-mine={!!mine}>
-      <header>{!mine && <Sparkles size={15} aria-hidden />}<strong>{author}</strong>
+      <header>{!mine && <NiwaMark width={17} height={17} />}<strong>{author}</strong>
         {at != null && <time dateTime={new Date(at).toISOString()} title={new Date(at).toLocaleString("ru")}>
           {new Date(at).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" })}
         </time>}

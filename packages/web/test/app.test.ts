@@ -146,7 +146,10 @@ test("the app's files are served with their types, and nothing outside the folde
   expect((await webFetch(`${web.url}/assets/..%2f..%2fsecret.txt`)).status).toBe(404);
   expect((await webFetch(`${web.url}/assets/%00`)).status).toBe(404);
   expect((await webFetch(`${web.url}/missing.ico`)).status).toBe(404);
-  expect((await webFetch(`${web.url}/favicon.ico`)).status).toBe(204);
+  const icon = await webFetch(`${web.url}/favicon.ico`);
+  expect(icon.status).toBe(200);
+  expect(icon.headers.get("content-type")).toBe("image/svg+xml");
+  expect(await icon.text()).toContain("#1CCDD2");
   expect((await webFetch(`${web.url}/favicon.ico`, { method: "POST" })).status).toBe(405);
   expect((await fetch(`${web.url}/favicon.ico`)).status).toBe(401);
   expect((await webFetch(`${web.url}/api/nothing`)).status).toBe(404);

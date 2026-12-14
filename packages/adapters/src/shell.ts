@@ -12,6 +12,7 @@
  *   measures and lower-priority items before truncating high-priority text.
  */
 
+import { niwaFrame, niwaSymbol } from "@niwa-labs/surface/encoders";
 import type { GlanceDoc, Item, Measure, ProgressSummary, SectionDoc, Severity } from "@niwa-labs/surface/contract";
 
 export type CallerMode = "agent" | "human";
@@ -360,6 +361,12 @@ export function formatGlanceSingleLine(doc: GlanceDoc, opts: SingleLineOptions =
   const sepStyled = useAnsi ? `${ANSI_DIM}${sepPlain}${ANSI_RESET}` : sepPlain;
 
   const segments: CandidateSegment[] = [];
+
+  if (useAnsi) {
+    const symbol = doc.sections.some((section) => section.status === "stale")
+      ? niwaFrame(Math.floor(now / 280)) : niwaSymbol;
+    segments.push({ plainText: symbol, styledText: ANSI_BLUE + symbol + ANSI_RESET, severity: "quiet", priority: 0 });
+  }
 
   // Optional compact project/branch scope prefix when in project scope.
   if (opts.includeScope !== false && doc.scope.kind === "project" && doc.scope.rootName) {

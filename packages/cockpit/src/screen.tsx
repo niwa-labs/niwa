@@ -1,3 +1,4 @@
+import { NiwaSpinner } from "@niwa-labs/ui";
 import { lazy, Suspense, useMemo } from "react";
 import { DataValue } from "@niwa-labs/ui-kit";
 import {
@@ -87,7 +88,7 @@ export function Screen({
       )}
     </>
   );
-  if (!info && result.loading) return <p role="status">Открываем…</p>;
+  if (!info && result.loading) return <p role="status"><NiwaSpinner aria-hidden /> Открываем…</p>;
   const layouts = module?.screens.find((s) => s.id === id)?.layouts;
   if (!View || !layouts?.includes(layout)) return fallback;
   const params = to.type === "screen" ? to.params : { ...to.ref, section: to.section, anchor: to.anchor };

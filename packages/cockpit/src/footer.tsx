@@ -1,3 +1,4 @@
+import { NiwaSpinner } from "@niwa-labs/ui";
 import { useSyncExternalStore } from "react";
 import { Activity, BookOpen, Moon, Sun } from "lucide-react";
 import { MeasureChip, useGlance, useTheme, useNavigation, target, type ScopeHint } from "@niwa-labs/ui";
@@ -22,7 +23,7 @@ export function Footer({ web, scope }: { web: WebClient; scope: ScopeHint }) {
   return (
     <footer className="shell-footer">
       <span role="status" data-connection={status}>
-        {status === "live" ? "●" : "○"} {labels[status]}
+        {status === "live" ? "●" : status === "offline" ? "○" : <NiwaSpinner aria-hidden />} {labels[status]}
       </span>
       <div className="footer-line">
         {stale && items.length > 0 && <span>△ Устарело</span>}

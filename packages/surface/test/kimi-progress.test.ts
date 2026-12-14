@@ -194,10 +194,14 @@ describe("progress view, audience redaction, and human vs agent compact encoders
       "sessions.tree",
       "sessions.running",
       "plan.active",
-      "continuity.streams",
     ]) {
       expect(select).toContain(expected);
     }
+    expect(select).not.toContain("continuity.streams");
+    expect(BUILTIN_VIEWS.progress.sections).toMatchObject([
+      { id: "active", title: "Active execution", maxItems: 12 },
+      { id: "streams", title: "Workstreams", maxItems: 6, select: ["continuity.streams"] },
+    ]);
   });
 
   test("encodeProgressHuman renders ASCII tree, bounded bars ONLY when bounded, Kimi header, bottleneck, and live unbounded activity", () => {

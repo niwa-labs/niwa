@@ -42,3 +42,6 @@ export {
   type ThemeInfo,
   type ViewerSummary,
 } from "@niwa-labs/surface/contract";
+
+export { NiwaMark, NiwaSpinner } from "@niwa-labs/ui-kit";
+export { niwaFavicon, niwaSymbol, niwaFrame } from "@niwa-labs/surface/contract";

@@ -291,7 +291,7 @@ export const BUILTIN_VIEWS: Readonly<Record<BuiltinViewId, ViewSpec>> = {
     sections: [
       {
         id: "active",
-        title: "Active progress",
+        title: "Active execution",
         select: [
           "swarm.missions",
           "workflows.runs",
@@ -300,9 +300,14 @@ export const BUILTIN_VIEWS: Readonly<Record<BuiltinViewId, ViewSpec>> = {
           "sessions.tree",
           "sessions.running",
           "plan.active",
-          "continuity.streams",
         ],
-        maxItems: 16,
+        maxItems: 12,
+      },
+      {
+        id: "streams",
+        title: "Workstreams",
+        select: ["continuity.streams"],
+        maxItems: 6,
       },
     ],
   }),

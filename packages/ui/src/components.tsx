@@ -1,4 +1,5 @@
 import { CriticalPathStrip, ProgressTree } from "./progress.tsx";
+import { NiwaSpinner } from "@niwa-labs/ui-kit";
 import { Component, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   formatTarget,
@@ -126,7 +127,7 @@ function QueryGlance(props: GlanceViewProps) {
       {result.data ? (
         <GlanceView {...props} doc={result.data} onRetry={result.refetch} />
       ) : result.loading ? (
-        <p role="status">Обновляем сводку…</p>
+        <p role="status"><NiwaSpinner aria-hidden /> Обновляем сводку…</p>
       ) : null}
     </>
   );
@@ -274,7 +275,7 @@ export function DiscussDraft({ draft, open = true, onSend, onClose }: DiscussDra
       {links.map((link) => (
         <code key={link}>{link}</code>
       ))}
-      <p role="status">{message}</p>
+      <p role="status">{busy && <NiwaSpinner aria-hidden />}{message}</p>
       <button disabled={busy || (!text.trim() && !links.length)} onClick={submit}>
         {canSend ? "Отправить" : "Скопировать с контекстом"}
       </button>

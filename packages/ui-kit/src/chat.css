@@ -38,11 +38,18 @@
 .nw-chat-day { margin: 0 16px; padding-block: 12px; white-space: nowrap; }
 .nw-chat-day > * { flex: 1; }
 .nw-chat-status { color: var(--primary); padding: 5px 16px; font-size: 13px; }
-.nw-chat-status i { border-radius: 100%; width: 7px; height: 7px; background: currentColor; }
+.niwa-spinner { display: inline-block; vertical-align: -.15em; flex-shrink: 0; }
 @media (prefers-reduced-motion: no-preference) {
-  .nw-chat-status i { animation: nw-chat-pulse 1.25s ease-in-out infinite alternate; }
+  .niwa-spinner > path:last-child {
+    transform-origin: center;
+    animation: niwa-seed 1.12s steps(2, end) infinite;
+  }
 }
-@keyframes nw-chat-pulse { to { opacity: .4; box-shadow: 0 0 0 5px var(--accent); } }
+@keyframes niwa-seed {
+  0%, 100% { transform: scale(0); }
+  25%, 75% { transform: scale(1); }
+  50% { transform: scale(1.7); }
+}
 
 .nw-composer {
   container-type: inline-size;

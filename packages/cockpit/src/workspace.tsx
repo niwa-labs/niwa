@@ -1,3 +1,4 @@
+import { NiwaSpinner } from "@niwa-labs/ui";
 import { ActivityDetails, type activityIndex } from "./progress.tsx";
 import { useState } from "react";
 import {
@@ -331,7 +332,7 @@ export function Gallery({ items }: { items: readonly Item[] }) {
   const next = result.data?.nextCursor;
   return (
     <>
-      {result.loading && !apps.size && <p role="status">Загружаем приложения…</p>}
+      {result.loading && !apps.size && <p role="status"><NiwaSpinner aria-hidden /> Загружаем приложения…</p>}
       {result.error && (
         <p role="alert">
           {result.error.message} <button onClick={result.refetch}>Повторить</button>

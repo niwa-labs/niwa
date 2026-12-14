@@ -1,3 +1,4 @@
+import { NiwaSpinner } from "@niwa-labs/ui";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { TooltipProvider } from "@niwa-labs/ui-kit";
@@ -58,7 +59,7 @@ export function CockpitApp({ cockpit: c }: { cockpit: Cockpit }) {
 }
 export async function mountCockpit(container: Element) {
   const root = createRoot(container);
-  root.render(<p role="status">Подключаемся к Niwa…</p>);
+  root.render(<p role="status"><NiwaSpinner aria-hidden /> Подключаемся к Niwa…</p>);
   try {
     const cockpit = await bootCockpit();
     root.render(<CockpitApp cockpit={cockpit} />);

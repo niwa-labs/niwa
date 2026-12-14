@@ -156,7 +156,7 @@ function buildSidebarLines(doc: GlanceDoc, webOrigin: string | undefined): strin
     doc.scope.kind === "project" && doc.scope.rootName
       ? escapeForTerminal(doc.scope.branch ? `${doc.scope.rootName}/${doc.scope.branch}` : doc.scope.rootName)
       : doc.scope.kind;
-  lines.push(`Niwa · ${scopeTitle}`);
+  lines.push(`◈ Niwa · ${scopeTitle}`);
   let shown = 0;
   for (const section of doc.sections) {
     if (section.status === "unavailable" && section.items.length === 0) {
@@ -202,7 +202,7 @@ export function createNiwaTuiController(
     connected: false,
     offlineHint: "niwa open 'niwa://view/repo'",
     footerLine: "",
-    sidebarLines: ["Niwa offline · run `niwa open 'niwa://view/repo'` or use MCP"],
+    sidebarLines: ["◈ Niwa offline · run `niwa open 'niwa://view/repo'` or use MCP"],
   };
 
   const ensureClient = async (): Promise<LiteClient | undefined> => {
@@ -286,7 +286,7 @@ export function createNiwaTuiController(
         connected: false,
         offlineHint: "niwa open 'niwa://view/repo'",
         footerLine: "",
-        sidebarLines: ["Niwa unavailable · use `niwa open 'niwa://view/repo'` or MCP"],
+        sidebarLines: ["◈ Niwa unavailable · use `niwa open 'niwa://view/repo'` or MCP"],
       };
       return current;
     }
@@ -345,7 +345,7 @@ export function createNiwaTuiController(
         connected: false,
         offlineHint: "niwa open 'niwa://view/repo'",
         footerLine: "",
-        sidebarLines: ["Niwa disconnected · run `niwa open 'niwa://view/repo'`"],
+        sidebarLines: ["◈ Niwa disconnected · run `niwa open 'niwa://view/repo'`"],
       };
       return current;
     }

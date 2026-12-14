@@ -1,3 +1,4 @@
+import { niwaSvg } from "@niwa-labs/surface/encoders";
 import { createHash } from "node:crypto";
 
 const TEMPLATE_HTML = `<!doctype html>
@@ -14,6 +15,7 @@ const TEMPLATE_HTML = `<!doctype html>
 :root[data-theme=light]{color-scheme:light}
 *{box-sizing:border-box}
 body{margin:0;padding:clamp(8px,2.4vw,20px);background:var(--color-background-secondary,var(--paper));color:var(--color-text-primary,light-dark(#101e36,#edf5ff));font:13px/1.5 "Golos Text",system-ui,sans-serif;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.brand{display:flex;align-items:center;gap:8px;max-width:780px;margin:0 auto 10px;font-weight:650;font-size:16px}
 main{max-width:780px;margin:auto;display:grid;gap:12px}
 .header,footer,.section-head,.facts{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
 h1,p{margin:0}
@@ -54,9 +56,9 @@ footer code{user-select:all;white-space:pre-wrap}
 </style>
 </head>
 <body>
+<header class="brand">${niwaSvg("mark", true)}Niwa</header>
 <main id="root" class="shell" data-build="__BUILD_HASH__">
   <div class="section">
-    <p class="title">Niwa</p>
     <p class="meta">Ожидаем сводку… Если хост не отвечает, откройте niwa glance.</p>
   </div>
 </main>

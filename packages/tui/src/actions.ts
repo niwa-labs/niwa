@@ -1,29 +1,41 @@
+import { buildCockpitUrl, discoverWebEndpointLite } from "@niwa-labs/adapters/lite";
 import type { LiteClient } from "@niwa-labs/client/lite";
 import { spawn } from "node:child_process";
 import { subjectId, uri, type Store, type Dialog } from "./state.ts";
 
-export async function openWeb(client: LiteClient, s: Store) {
-  if (!s.item) return;
-  const target = uri(s.item);
-  await client.call("surface.resolve", { target });
-  const endpoint = await client.call<{ available: boolean; url?: string; origin?: string }>("web.endpoint", {
-    target,
-  });
-  if (!endpoint.available || !endpoint.url) {
-    s.message = target;
+export async function endpointUrl(client: LiteClient, home: string, target?: string) {
+  const endpoint = await discoverWebEndpointLite(home, client, { target });
+  if (!endpoint) return;
+  const value = endpoint.url ?? (target ? buildCockpitUrl(endpoint.origin, target) : endpoint.origin);
+  if (!value) return;
+  return cockpitUrl(value, endpoint.origin);
+}
+export async function openWeb(client: LiteClient, s: Store, home: string) {
+  const target = s.item && uri(s.item);
+  if (target) await client.call("surface.resolve", { target });
+  const url = await endpointUrl(client, home, target);
+  if (!url) {
+    s.message = "Cockpit недоступен";
     return;
   }
-  const url = new URL(endpoint.url);
+  await launch(url);
+}
+export function cockpitUrl(value: string, origin?: string) {
+  const url = new URL(value);
   if (
     !["https:", "http:"].includes(url.protocol) ||
     url.username ||
     url.password ||
-    (endpoint.origin && endpoint.origin !== url.origin) ||
+    (origin && origin !== url.origin) ||
     (!/^(?:niwa-[a-f0-9]{16}[.])?localhost$/.test(url.hostname) &&
       !["127.0.0.1", "[::1]"].includes(url.hostname)) ||
+    url.searchParams.has("secret") ||
     url.pathname.startsWith("/login")
   )
     throw Error("Недоступный адрес Cockpit");
+  return url;
+}
+async function launch(url: URL) {
   await new Promise<void>((resolve, reject) => {
     const child = spawn(
       process.platform === "darwin" ? "open" : process.platform === "win32" ? "explorer.exe" : "xdg-open",
@@ -31,7 +43,7 @@ export async function openWeb(client: LiteClient, s: Store) {
       { stdio: "ignore" },
     );
     child.once("error", reject);
-    child.once("exit", (code) => (code === 0 ? resolve() : reject(Error(target))));
+    child.once("exit", (code) => (code === 0 ? resolve() : reject(Error("Не удалось открыть Cockpit"))));
   });
 }
 type Profile = { name: string; model?: string; block?: string; sandbox?: unknown; primary?: boolean };
@@ -39,13 +51,17 @@ async function preflight(client: LiteClient, s: Store) {
   const cwd = s.doc?.scope.worktree ?? s.doc?.scope.rootPath ?? s.scope.cwd;
   if (!cwd) throw Error("Нет рабочего дерева · g выбрать текущий проект");
   const config = await client.call<{ harnesses: Profile[] }>("session.overview", { detail: "full" });
-  const profile = config.harnesses.find((h) => h.primary && !h.block) ?? config.harnesses.find((h) => !h.block);
+  const profile =
+    config.harnesses.find((h) => h.primary && !h.block) ?? config.harnesses.find((h) => !h.block);
   if (!profile) throw Error("Нет доступного профиля");
   const { name: harness, model, sandbox } = profile;
-  const pool = await client.call<{ pool: string; available: boolean; reason?: string }>("session.pool.resolve", {
-    harness,
-    model,
-  });
+  const pool = await client.call<{ pool: string; available: boolean; reason?: string }>(
+    "session.pool.resolve",
+    {
+      harness,
+      model,
+    },
+  );
   if (!pool.available) throw Error(pool.pool + " · " + (pool.reason ?? "Пул занят"));
   return { cwd, harness, model, sandbox, pool: pool.pool };
 }
@@ -54,7 +70,8 @@ type Request = {
   status: string;
   input: { kind: string; title: string; detail?: string; options?: { id: string; label: string }[] };
 };
-const request = (client: LiteClient, id: string) => client.call<Request>("request.get", { id, detail: "full" });
+const request = (client: LiteClient, id: string) =>
+  client.call<Request>("request.get", { id, detail: "full" });
 export async function prepare(client: LiteClient, s: Store, launch: boolean): Promise<Dialog> {
   const common = { field: 0, values: [""], confirm: false };
   if (launch) {
@@ -99,9 +116,12 @@ export async function prepare(client: LiteClient, s: Store, launch: boolean): Pr
     };
   }
   if (item.subject.kind === "operation") {
-    const op = await client.call<{ revision: number; state: string; reason?: string }>("session.operation.get", {
-      operation: id,
-    });
+    const op = await client.call<{ revision: number; state: string; reason?: string }>(
+      "session.operation.get",
+      {
+        operation: id,
+      },
+    );
     if (op.state !== "uncertain" || !item.commands.includes("session.operation.resolve"))
       throw Error("Сверено · " + op.state);
     return {

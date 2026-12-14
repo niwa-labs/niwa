@@ -226,3 +226,10 @@ test("read-only tree uses literal text nodes, three levels, finite totals and lo
   expect(forecast.find((n) => n.className === "complete")?.style.width).toBe("100%");
   expect(sent.map((v) => v.method)).toEqual(["ui/initialize"]);
 });
+
+test("the brief header contains a self-contained, inert inline emblem", () => {
+  const header = html.match(/<header class="brand">.*?<\/header>/)?.[0] ?? "";
+  expect(header).toContain("<svg");
+  expect(header).toContain("#1CCDD2");
+  expect(header).not.toMatch(/<script|https?:|href=|<button|<form|on\w+=/i);
+});

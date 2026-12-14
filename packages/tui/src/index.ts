@@ -1,10 +1,11 @@
 import { connectLite } from "@niwa-labs/client/lite";
-import { escapeForTerminal, type SurfaceReadOutput } from "@niwa-labs/surface";
+import { escapeForTerminal } from "@niwa-labs/surface/encoders";
+import type { SurfaceReadOutput } from "@niwa-labs/surface";
 import { prepare, preview, execute, openWeb } from "./actions.ts";
 import { Connection } from "./rpc.ts";
 import { plain, render } from "./render.ts";
-import { Store, parseArgs } from "./state.ts";
-import { terminal } from "./terminal.ts";
+import { Store, parseArgs, surfaceView, mouseKey } from "./state.ts";
+import { frameWrite, terminal } from "./terminal.ts";
 
 export interface RunTuiOptions {
   readonly home: string;
@@ -21,13 +22,19 @@ export async function runTui(args: string[], opts: RunTuiOptions): Promise<numbe
       try {
         const response = await client.call<SurfaceReadOutput>("surface.read", {
           scope: settings.scope,
-          view: settings.view,
+          view: surfaceView(settings.view),
         });
         if (response.state !== "ok")
           throw Error(response.state === "unavailable" ? (response.reason ?? "Нет данных") : "Нет снимка");
         if (response.stamp.validUntil !== undefined && response.stamp.validUntil <= Date.now())
           throw Error("Срок доступа истёк");
-        process.stdout.write(plain(response.value));
+        const snapshot = response.value;
+        const section = settings.view === "work" ? "continue" : settings.view === "ops" ? "pools" : undefined;
+        process.stdout.write(
+          plain(
+            section ? { ...snapshot, sections: snapshot.sections.filter((s) => s.id === section) } : snapshot,
+          ),
+        );
         return 0;
       } finally {
         await client.close();
@@ -43,7 +50,12 @@ async function interactive(s: Store, opts: RunTuiOptions) {
   const output = process.stdout;
   let closed = false;
   function draw() {
-    if (!closed) output.write("\x1b[H\x1b[2J" + render(s, output.columns || 80, output.rows || 24));
+    if (closed) return;
+    try {
+      output.write(frameWrite(render(s, output.columns || 80, output.rows || 24)));
+    } catch {
+      tty.finish(1);
+    }
   }
   const rpc = new Connection(opts, s, draw);
   let finish!: (code: number) => void;
@@ -63,6 +75,7 @@ async function interactive(s: Store, opts: RunTuiOptions) {
     if (k === "escape") {
       s.dialog = undefined;
       s.detail = false;
+      s.agent = undefined;
       s.offset = 0;
       if (s.filtering) s.filter = "";
       s.filtering = false;
@@ -119,18 +132,43 @@ async function interactive(s: Store, opts: RunTuiOptions) {
       }
       return;
     }
+    if (k.startsWith("mouse:")) {
+      const tab = mouseKey(s, k);
+      if (tab) {
+        s.switchTab(tab);
+        rpc.reset();
+      }
+      return;
+    }
+    if (k === "v" && s.view === "missions") {
+      s.demo = !s.demo;
+      s.agent = undefined;
+      s.offset = 0;
+      s.detail = false;
+      return;
+    }
+    if (s.view === "missions" && !s.demo && (k === "[" || k === "]")) {
+      s.cycleMission(k === "]" ? 1 : -1);
+      void rpc.sample();
+      return;
+    }
+    if ((s.demo || s.agent) && ["j", "down", "k", "up"].includes(k)) {
+      s.moveAgent(k === "j" || k === "down" ? 1 : -1);
+      return;
+    }
+    if (s.demo && ["a", "n", "o"].includes(k)) return;
     if (k === "j" || k === "down") s.move(1);
     else if (k === "k" || k === "up") s.move(-1);
     else if (k === "enter") s.detail = true;
     else if (k === "left" || k === "right") {
       s.detail = true;
-      s.offset = Math.max(0, s.offset + (k === "right" ? 1 : -1) * Math.max(1, (output.rows || 24) - 7));
+      s.offset = Math.max(0, s.offset + (k === "right" ? 1 : -1) * Math.max(1, s.pageSize));
     } else if (k === "/") s.filtering = true;
     else if (k === "r") void rpc.refresh();
     else if (k === "g") {
       s.scope = s.scope.global ? { cwd: process.cwd() } : { global: true };
       rpc.reset();
-    } else if (/^[1-5]$/.test(k) || k === "next" || k === "previous") {
+    } else if (/^[1-6]$/.test(k) || k === "next" || k === "previous") {
       s.switchTab(k);
       rpc.reset();
     } else if (k === "o" || k === "a" || k === "n") {
@@ -138,7 +176,7 @@ async function interactive(s: Store, opts: RunTuiOptions) {
       if (!client || (!s.editable && k !== "o")) throw Error("Сначала сверьте снимок · r");
       s.busy = true;
       try {
-        if (k === "o") await openWeb(client, s);
+        if (k === "o") await openWeb(client, s, opts.home);
         else {
           const item = s.item;
           const next = await prepare(client, s, k === "n");
@@ -163,7 +201,11 @@ async function interactive(s: Store, opts: RunTuiOptions) {
       finish(code);
     },
   );
-  const tick = setInterval(draw, 1000),
+  const tick = setInterval(() => {
+      s.frame++;
+      draw();
+    }, 140),
+    sample = setInterval(() => void rpc.sample(), 3000),
     poll = setInterval(() => void rpc.refresh(), 15000);
   try {
     draw();
@@ -172,6 +214,7 @@ async function interactive(s: Store, opts: RunTuiOptions) {
   } finally {
     closed = true;
     clearInterval(tick);
+    clearInterval(sample);
     clearInterval(poll);
     tty.restore();
     rpc.close();

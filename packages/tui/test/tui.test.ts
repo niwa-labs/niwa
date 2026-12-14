@@ -53,7 +53,7 @@ test("untrusted content is plain, narrow rendering respects display columns", ()
     const frame = render(store(), width, 13);
     expect(frame).not.toContain("\x1b");
     for (const line of frame.split("\r\n")) expect(displayWidth(line)).toBeLessThan(width);
-    expect(frame.includes("│")).toBe(width >= 92);
+    expect(frame).toContain("╭─");
   }
 });
 test("split escape sequences, UTF-8 and reverse tab", async () => {
@@ -64,7 +64,18 @@ test("split escape sequences, UTF-8 and reverse tab", async () => {
   await Bun.sleep(65);
   expect(keys).toEqual(["down", "ж", "previous", "escape"]);
 });
-for (const event of ["q", "interrupt", "SIGTERM", "SIGINT", "exit", "end", "error", "uncaughtExceptionMonitor"]) {
+for (const event of [
+  "q",
+  "interrupt",
+  "SIGTERM",
+  "SIGINT",
+  "SIGHUP",
+  "output-error",
+  "exit",
+  "end",
+  "error",
+  "uncaughtExceptionMonitor",
+]) {
   test("restores TTY exactly once on " + event, () => {
     const raw: boolean[] = [];
     let output = "";
@@ -91,9 +102,14 @@ for (const event of ["q", "interrupt", "SIGTERM", "SIGINT", "exit", "end", "erro
     );
     if (event === "q" || event === "interrupt") input.emit("data", event === "q" ? "q" : "\x03");
     else if (event === "end" || event === "error") input.emit(event);
+    else if (event === "output-error") out.emit("error");
     else signals.emit(event);
     expect(raw).toEqual([true, false]);
-    expect(output).toEndWith("\x1b[?25h\x1b[?1049l");
+    expect(output).toContain("\x1b[?1000h\x1b[?1006h");
+    const reset = "\x1b[?1006l\x1b[?1000l\x1b[?2026l\x1b[0m\x1b[?25h\x1b[?1049l";
+    expect(output).toEndWith(reset);
+    tty.restore();
+    expect(output.split(reset)).toHaveLength(2);
     tty.restore();
     expect(raw).toHaveLength(2);
     expect(input.listenerCount("data")).toBe(0);
@@ -133,7 +149,10 @@ test("lost grants beat late snapshots and expired results disappear offline", as
   const s = store();
   let resolve!: (r: unknown) => void;
   let rpc = new Connection({ home: "." }, s, () => {});
-  rpc.client = { call: () => new Promise((r) => (resolve = r)), close: async () => {} } as unknown as LiteClient;
+  rpc.client = {
+    call: () => new Promise((r) => (resolve = r)),
+    close: async () => {},
+  } as unknown as LiteClient;
   const pending = rpc.refresh();
   rpc.invalidate({ topic: "surface", at: 1, revoked: true });
   resolve({ state: "ok", value: doc, stamp: {} });
@@ -178,11 +197,11 @@ const progressDoc: GlanceDoc = {
   sections: [{ ...doc.sections[0]!, items: [{ ...first, progress }] }],
 };
 
-test("tab 5 wraps both ways and keeps live branch activity in narrow and split layouts", () => {
+test("tab 6 wraps both ways and keeps live branch activity in narrow and split layouts", () => {
   const s = store();
-  for (const key of ["5", "next", "previous"]) {
+  for (const key of ["6", "next", "previous"]) {
     s.switchTab(key);
-    expect(s.view).toBe(key === "next" ? "inbox" : "progress");
+    expect(s.view).toBe(key === "next" ? "home" : "progress");
     expect(s.item).toBeUndefined();
   }
   s.accept(progressDoc);
@@ -190,10 +209,10 @@ test("tab 5 wraps both ways and keeps live branch activity in narrow and split l
     const result = render(s, width, 36);
     expect(result).not.toMatch(/[\x1b\u202e]/);
     for (const line of result.split("\r\n")) expect(displayWidth(line)).toBeLessThan(width);
-    for (const word of ["Прогресс", "C=3 turns", "├─ * 検査", "└─ Tests", "└─ Report", "2r", "6 calls"])
+    for (const word of ["Прогресс", "C=3 turns", "├─ ★ 検査", "└─ Tests", "└─ Report", "2r", "6 calls"])
       expect(result).toContain(word);
   }
-  s.switchTab("1");
+  s.switchTab("2");
   s.accept({ ...progressDoc, view: "inbox" });
   expect(render(s, 144, 31)).toContain("P=2×");
   expect(render(s, 58, 31)).not.toContain("C=3");
@@ -202,12 +221,12 @@ test("tab 5 wraps both ways and keeps live branch activity in narrow and split l
   expect(detail).toContain("Узкое место · Build @dev");
   expect(detail).toContain("read · @dev");
   s.options.color = true;
-  expect(render(s, 58, 31)).toContain("\x1b[1;38;2;");
+  expect(render(s, 58, 31, { COLORTERM: "truecolor" })).toContain("\x1b[1;");
 });
 test("only bounded branches show a bar, lower bounds never imply parallelism", () => {
   const lines = progressLines({ ...progress, unit: "lower-bound", parallelism: null });
   expect(lines[0]).toContain("P=—");
-  expect(lines.filter((l) => l.includes("["))).toEqual(["│  └─ Tests · done · [#####-----] 1/2"]);
+  expect(lines.filter((l) => l.includes("█"))).toEqual(["│     ██████░░░░░░ 1/2"]);
 });
 for (const snapshot of [doc, progressDoc])
   test("single plain " + snapshot.view + " over the actual lite protocol", async () => {
@@ -249,7 +268,8 @@ for (const snapshot of [doc, progressDoc])
       );
       const output = await new Response(child.stdout).text();
       expect(await child.exited, await new Response(child.stderr).text()).toBe(0);
-      if (snapshot.view === "progress") expect(output).toBe(encodeProgressHuman(snapshot, { ansi: false }) + "\n");
+      if (snapshot.view === "progress")
+        expect(output).toBe(encodeProgressHuman(snapshot, { ansi: false }) + "\n");
       else expect(output).toContain("Срочно");
       expect(output).not.toContain("\x1b");
       expect(calls).toEqual(["hello", "surface.read"]);
@@ -260,7 +280,11 @@ for (const snapshot of [doc, progressDoc])
   });
 test("pool reconciliation binds evidence and revision and requires advertised command", async () => {
   const s = store();
-  const operation = { ...first, subject: { kind: "operation", id: "op" }, commands: ["session.operation.resolve"] };
+  const operation = {
+    ...first,
+    subject: { kind: "operation", id: "op" },
+    commands: ["session.operation.resolve"],
+  };
   s.accept({ ...doc, sections: [{ ...doc.sections[0]!, items: [operation] }] });
   let submitted: unknown;
   const client = {
@@ -276,7 +300,12 @@ test("pool reconciliation binds evidence and revision and requires advertised co
   expect(submitted).toBeUndefined();
   d.confirm = true;
   await execute(client, s, d);
-  expect(submitted).toMatchObject({ operation: "op", expectedRev: 42, decision: "absent", evidenceRef: "proof" });
+  expect(submitted).toMatchObject({
+    operation: "op",
+    expectedRev: 42,
+    decision: "absent",
+    evidenceRef: "proof",
+  });
 });
 test("launch rechecks the exact displayed profile and pool before a single write", async () => {
   const s = store();
@@ -322,18 +351,21 @@ test("forecast cells stay distinct from facts, hold at the estimate and give way
     ],
   };
   const lines = progressLines(p);
-  expect(lines).toContain("[#####-----] 1/2");
-  expect(lines).toContain("[========--] ~6/6r · история");
-  expect(lines).toContain("! 18/~14 calls · +4 · история");
-  expect(lines.join("\n")).toContain("[=========-] ~31/31 calls");
-  expect(lines.join("\n")).toContain("[==========] ~2/3r");
+  expect(lines).toContain("██████░░░░░░ 1/2");
+  expect(lines).toContain("▒▒▒▒▒▒▒▒▒▒░░ ~6/6r · история");
+  expect(lines).toContain("! 18/~14 +4 calls · история");
+  expect(lines.join("\n")).toContain("▒▒▒▒▒▒▒▒▒▒▒░ ~31/31 calls");
+  expect(lines.join("\n")).toContain("████████████ ~2/3r");
   expect(lines.at(-1)).toBe("└─ Live · active · 2r · read");
-  const snapshot = { ...progressDoc, sections: [{ ...doc.sections[0]!, items: [{ ...first, progress: p }] }] };
+  const snapshot = {
+    ...progressDoc,
+    sections: [{ ...doc.sections[0]!, items: [{ ...first, progress: p }] }],
+  };
   const s = new Store(parseArgs(["progress", "--no-color"]));
   s.accept(snapshot);
   expect(render(s, 60, 30)).not.toMatch(/\x1b|99%|100%/);
   s.options.color = true;
-  expect(render(s, 60, 30)).toContain("\x1b[38;2;243;186;112m! 18/~14");
+  expect(render(s, 60, 30, { COLORTERM: "truecolor" })).toMatch(/\x1b\[1;[^m]+m! 18\/~14/);
   expect(plain(snapshot)).toContain("18/~14 calls");
   expect(plain(snapshot)).not.toContain("\x1b");
 });

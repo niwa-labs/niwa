@@ -1804,3 +1804,5 @@ export const SURFACE_EXPLAIN_ACTION: ActionRef<
   input: SurfaceExplainInputSchema,
   output: SurfaceExplainOutputSchema,
 });
+
+export { niwaFavicon, niwaSymbol, niwaFrame } from "./brand.ts";

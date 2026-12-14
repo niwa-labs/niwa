@@ -27,6 +27,20 @@ export class Keys {
     this.pending += chunk;
     while (this.pending) {
       if (this.pending[0] === "\x1b") {
+        const mouse = /^\x1b\[<(\d+);(\d+);(\d+)([Mm])/.exec(this.pending);
+        if (mouse) {
+          this.pending = this.pending.slice(mouse[0].length);
+          const button = Number(mouse[1]) & ~28;
+          if (mouse[4] === "M" && [0, 64, 65].includes(button))
+            this.emit("mouse:" + button + ":" + mouse[2] + ":" + mouse[3]);
+          continue;
+        }
+        if (/^\x1b\[<[\d;]*$/.test(this.pending) && this.pending.length < 48) {
+          this.timeout = setTimeout(() => {
+            this.pending = "";
+          }, 250);
+          return;
+        }
         const found = Object.keys(sequences).find((s) => this.pending.startsWith(s));
         if (found) {
           this.pending = this.pending.slice(found.length);

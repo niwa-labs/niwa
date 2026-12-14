@@ -1,3 +1,4 @@
+import { NiwaSpinner, NiwaMark } from "@niwa-labs/ui";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Activity,
@@ -219,7 +220,7 @@ export function Shell({ cockpit: c, route }: { cockpit: Cockpit; route: ReturnTy
     <div className="nw" data-mode={pane ? "pane" : "full"}>
       <header className="top">
         <div className="wordmark">
-          <span>n</span>Niwa
+          <NiwaMark width={32} height={32} />Niwa
         </div>
         <select
           aria-label="Проект"
@@ -318,7 +319,7 @@ export function Shell({ cockpit: c, route }: { cockpit: Cockpit; route: ReturnTy
               {active.error.message} <button onClick={active.refetch}>Повторить</button>
             </p>
           )}
-          {active?.loading && !active.data && <p role="status">Обновляем сводку…</p>}
+          {active?.loading && !active.data && <p role="status"><NiwaSpinner aria-hidden /> Обновляем сводку…</p>}
           <ScreenErrorBoundary>
             {page === "home" && (
               <>

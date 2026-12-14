@@ -1,3 +1,4 @@
+import { niwaSvg, niwaIconLink } from "@niwa-labs/surface/encoders";
 /**
  * apps.ts — Standalone Sandboxed Niwa App Host Page, server-side broker HTTP/SSE endpoints,
  * strict CSP/HTML sandbox assembler, and per-app binary file storage (`/api/apps/<id>/files`).
@@ -417,6 +418,7 @@ export function assembleSandboxedAppDocument(args: {
   const bootstrapMeta = escapeHtml(JSON.stringify({ nonce: args.nonce, theme: args.theme ?? "light" }));
   const trustedPrefix = [
     `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(csp)}">`,
+    niwaIconLink(),
     `<meta name="niwa-bootstrap" content="${bootstrapMeta}">`,
     `<style>${NIWA_THEME_CSS}</style>`,
     `<script>${args.bootstrapCode}</script>`,
@@ -605,6 +607,7 @@ function renderTrustedAppHostPage(args: {
   const headerHtml = args.embedded
     ? ""
     : `<header class="niwa-frame-bar" data-slot="app-host-bar">
+  ${niwaSvg("mark", true)}
   <a class="niwa-frame-back" href="/apps">← Приложения</a>
   <div class="niwa-frame-title">
     ${args.icon ? `<span class="niwa-frame-icon" aria-hidden="true">${escapeHtml(args.icon)}</span>` : ""}
@@ -624,6 +627,7 @@ function renderTrustedAppHostPage(args: {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+${niwaIconLink()}
 <title>${escapeHtml(args.title)} · Niwa App</title>
 <style>
 ${NIWA_THEME_CSS}

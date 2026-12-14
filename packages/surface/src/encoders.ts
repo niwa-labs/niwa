@@ -2,7 +2,7 @@
  * Safe, zero-Zod text encoders for `GlanceDoc` (`plain`, `ansi`, `tmux`, `zsh`,
  * `starship`, `md`, `encodeProgressHuman`, `encodeAgentCompact`) (§2.4 & Kimi Progress).
  *
- * ZERO runtime imports (zero Zod, zero core, zero React) so zero-Zod CLI fast paths
+ * Only pure CPM and artwork helpers at runtime (zero Zod, zero core, zero React) so zero-Zod CLI fast paths
  * (`niwa glance`, `niwa progress`, `niwa statusline`, `@niwa-labs/adapters`) can import
  * `@niwa-labs/surface/encoders` directly without pulling Zod into the module graph.
  *
@@ -110,10 +110,19 @@ export function truncateToWidth(text: string, maxColumns: number): string {
   return `${out}…`;
 }
 
-/** Zero-Zod target URI formatter for Markdown links (matches canonical `niwa://` formatting). */
-function safeTargetUri(t: Target): string {
+export { computeForecastPrefill, MAX_PROGRESS_DEPTH } from "./kimi-cpm.ts";
+
+/** Zero-Zod target URI formatter for canonical targets already validated by Surface. */
+export function safeTargetUri(t: Target): string {
   const enc = (s: string) =>
     encodeURIComponent(s).replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  const query = (params: Record<string, unknown>) => {
+    const keys = Object.keys(params).filter((k) => params[k] !== undefined).sort();
+    return keys.length ? "?" + keys.map((k) => {
+      const v = params[k];
+      return enc(k) + "=" + enc(typeof v === "string" ? v : JSON.stringify(v));
+    }).join("&") : "";
+  };
   if (t.type === "entity") {
     let base: string;
     if (t.ref.kind === "pr" && "repo" in t.ref && "number" in t.ref) {
@@ -127,14 +136,18 @@ function safeTargetUri(t: Target): string {
       const id = "id" in t.ref ? t.ref.id : "";
       base = `niwa://entity/${enc(t.ref.kind)}/${enc(id)}`;
     }
-    const q = t.section ? `?section=${enc(t.section)}` : "";
+    const parts = "parts" in t.ref ? t.ref.parts : undefined;
+    const q = query({
+      section: t.section,
+      ...Object.fromEntries(Object.entries(parts ?? {}).map(([k, v]) => ["p." + k, String(v)])),
+    });
     const h = t.anchor ? `#${enc(t.anchor)}` : "";
     return `${base}${q}${h}`;
   }
   if (t.type === "screen") {
-    return `niwa://screen/${enc(t.id)}`;
+    return `niwa://screen/${enc(t.id)}` + query(t.params ?? {});
   }
-  return `niwa://view/${enc(t.id)}`;
+  return `niwa://view/${enc(t.id)}` + query({ ...t.scope, global: t.scope?.global || undefined });
 }
 
 /** Format relative duration locally from an absolute epoch timestamp (`until` / `since`). */
@@ -833,3 +846,5 @@ export function encodeAgentCompact(
 
   return lines.join("\n");
 }
+
+export * from "./brand.ts";

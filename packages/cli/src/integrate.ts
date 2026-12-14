@@ -13,6 +13,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 
+import { niwaSvg } from "@niwa-labs/surface/encoders";
 import type { CliResult } from "./index.ts";
 
 export const INTEGRATE_USAGE =
@@ -51,6 +52,7 @@ export function buildMcpbManifest(opts?: { readonly niwaHome?: string }): Record
     : ["mcp", "--profile", "gui"];
   return {
     manifest_version: "0.3",
+    icon: "niwa.svg",
     name: "niwa",
     display_name: "Niwa",
     version: "0.7.0",
@@ -510,13 +512,19 @@ export function runIntegrate(args: readonly string[], context: IntegrateContext)
       const text = `${JSON.stringify(manifest, null, 2)}\n`;
       if (action === "print") return { output: text.trimEnd(), code: 0 };
       const targetPath = outPath ?? join(context.cwd, "niwa.mcpb.manifest.json");
+      const icon = join(dirname(targetPath), "niwa.svg");
+      const svg = niwaSvg() + "\n";
       if (action === "check") {
         const existing = readText(targetPath);
         if (existing === undefined) return { output: `absent ${targetPath}`, code: 0 };
-        return { output: `${existing === text ? "installed" : "stale"} ${targetPath}`, code: 0 };
+        return { output: `${existing === text && readText(icon) === svg ? "installed" : "stale"} ${targetPath}`, code: 0 };
       }
       if (action === "install") {
         mkdirSync(dirname(targetPath), { recursive: true });
+        if (resolve(icon) === resolve(targetPath) || (existsSync(icon) && readText(icon) !== svg)) {
+          return { output: `icon conflict ${icon}`, code: 1 };
+        }
+        if (!existsSync(icon)) writeFileSync(icon, svg, { flag: "wx" });
         writeFileSync(targetPath, text, "utf8");
         return { output: `installed ${targetPath}`, code: 0 };
       }

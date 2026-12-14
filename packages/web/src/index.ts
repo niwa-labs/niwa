@@ -1,3 +1,4 @@
+import { niwaSvg, niwaIconLink } from "@niwa-labs/surface/encoders";
 /**
  * index.ts — the web surface: a thin client of the core.
  *
@@ -402,7 +403,7 @@ async function route(context: Context, request: Request): Promise<Response> {
     case "/":
       return app === undefined ? html(pages.feed()) : appPage(app);
     case "/favicon.ico":
-      return new Response(null, { status: 204, headers: SECURITY_HEADERS });
+      return new Response(niwaSvg(), { headers: { ...SECURITY_HEADERS, "content-type": "image/svg+xml" } });
     case "/api/viewer":
       return json(200, await viewerOf(api, WEB_CLIENT_ID));
     case "/api/catalogue":
@@ -835,10 +836,12 @@ const SECURITY_HEADERS = { ...BASE_HEADERS, "content-security-policy": appPolicy
 const PAGE_HEADERS = {
   ...BASE_HEADERS,
   "content-security-policy":
-    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'",
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; connect-src 'self'; base-uri 'none'; form-action 'none'",
 } as const;
 
 function html(body: string): Response {
+  body = body.replace(/<head\b[^>]*>/i, (tag) => tag + niwaIconLink())
+    .replace(/<h1\b[^>]*>/i, (tag) => tag + niwaSvg("mark", true) + " ");
   return new Response(body, {
     headers: { "content-type": "text/html; charset=utf-8", ...PAGE_HEADERS },
   });

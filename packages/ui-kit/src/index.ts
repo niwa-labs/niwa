@@ -15,7 +15,7 @@ export {
   MessageGroup,
   MessageHeader,
 } from "./ui/message.tsx";
-export { Spinner } from "./ui/spinner.tsx";
+export { Spinner, NiwaMark, NiwaSpinner } from "./ui/spinner.tsx";
 export { Tabs, TabsContent, TabsList, TabsTrigger, tabsListVariants } from "./ui/tabs.tsx";
 export { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "./ui/tooltip.tsx";
 export {
