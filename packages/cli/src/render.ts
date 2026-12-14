@@ -10,18 +10,16 @@
  * pipe, and neither needs the other.
  */
 
-import type { z } from "zod";
-
 import { shortForm } from "@niwa-labs/core";
 import type {
   CausesAnswer,
   DescriptionAnswer,
   RecordAnswer,
-  StatusOutput,
   TracedRecordAnswer,
   TracedRecordsAnswer,
 } from "@niwa-labs/client";
 import type { JsonSchema } from "@niwa-labs/core";
+export { isStatusView, renderStatus, type StatusPluginView, type StatusView } from "./status.ts";
 
 /** How something is printed. */
 export type Format = "text" | "json";
@@ -218,27 +216,6 @@ function renderNode(value: unknown, depth: number): string {
 export function renderValue(value: unknown, format: Format): string {
   if (format === "json") return JSON.stringify(value ?? null);
   return renderNode(value, 0);
-}
-
-/** The status of the host: one line for the host, one for each plugin that counts something. */
-export function renderStatus(status: z.infer<typeof StatusOutput>): string {
-  const counts = (summary: Record<string, number>): string =>
-    Object.entries(summary).map(([name, count]) => `${name}=${String(count)}`).join(" ");
-  const labels = status.plugins.map((plugin) => {
-    const version = plugin.version ?? "1";
-    return version === "1" ? plugin.name : `${plugin.name}@${version}`;
-  });
-  const width = labels.reduce((max, label) => Math.max(max, label.length), 0);
-  const lines = [
-    `up  pid ${String(status.pid)}  ${status.home}  journal seq ${String(status.seq)}`,
-    ...status.plugins.map((plugin, index) => {
-      const label = labels[index]!;
-      const suffix = plugin.summary === undefined ? "" : counts(plugin.summary);
-      return suffix === "" ? label : `${label.padEnd(width)}  ${suffix}`;
-    }),
-  ];
-  if (status.nextCursor !== undefined) lines.push(`nextCursor: ${status.nextCursor}`);
-  return lines.join("\n");
 }
 
 /** The kinds of subject a line names, in the order it names them. */

@@ -15,8 +15,7 @@
  * not usable.
  */
 
-import { connect } from "@niwa-labs/client";
-import { actionName } from "@niwa-labs/core";
+import { connectLite } from "@niwa-labs/client/lite";
 import type { CliResult } from "./index.ts";
 
 /**
@@ -49,13 +48,14 @@ export async function runInsert(
     return { output: "niwa insert report: the event on stdin must be a JSON object", code: 2 };
   }
 
-  let api: Awaited<ReturnType<typeof connect>> | undefined;
+  let api: Awaited<ReturnType<typeof connectLite>> | undefined;
   try {
-    api = await connect({ home, id: "insert-report" });
-    await api.call(actionName(INSERT_REPORT), event as never);
+    api = await connectLite({ home, id: "insert-report" });
+    await api.call(INSERT_REPORT, event);
     return { output: "", code: 0 };
   } catch (error) {
-    const code = error instanceof Error && "code" in error ? String(error.code) : undefined;
+    const rawCode = error instanceof Error && "code" in error ? (error as { code?: unknown }).code : undefined;
+    const code = typeof rawCode === "string" && rawCode.length > 0 ? rawCode : undefined;
     return {
       output: `niwa insert report: ${error instanceof Error ? error.message : String(error)}`,
       code: 1,

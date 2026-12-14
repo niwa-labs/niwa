@@ -33,17 +33,23 @@ import {
   RecordsOutput,
   STATUS_ACTION,
   STOP_ACTION,
-  StatusOutput,
   TRACE_ACTION,
   TracedRecordSummaryOutput,
   TracedRecordsOutput,
   withWorkingDirectory,
 } from "@niwa-labs/client";
-import type { ActionDescription, Description, Token } from "@niwa-labs/core";
+import type {
+  DescribeOptions,
+  Description,
+  PartialActionDescription,
+  PartialDescription,
+  Token,
+} from "@niwa-labs/core";
 import type { NiwaApi } from "@niwa-labs/client";
 import { runAgentCommand } from "./agent.ts";
 import {
   builtinHelp,
+  publicCliActions,
   renderActionHelp,
   renderHelpTopic,
   renderOverview,
@@ -51,6 +57,7 @@ import {
 } from "./help.ts";
 import { LogUsage, log } from "./log.ts";
 import {
+  isStatusView,
   renderCauses,
   renderDescription,
   renderRecords,
@@ -74,7 +81,8 @@ export {
 } from "./help.ts";
 export { INSERT_REPORT, INSERT_USAGE, runInsert } from "./insert.ts";
 export { log } from "./log.ts";
-export { logLine } from "./render.ts";
+export { isStatusView, logLine, renderStatus } from "./render.ts";
+export type { StatusPluginView, StatusView } from "./render.ts";
 export { SKILL_NAME, installedText, listShippedSkills, skillFile, skillText } from "./skill/install.ts";
 export { SKILL_USAGE, runSkill } from "./skill/command.ts";
 export type { RunSkillOptions, SkillContext, SkillKind, SkillRoots } from "./skill/command.ts";
@@ -158,10 +166,10 @@ export function homeOf(argv: string[], env: Record<string, string | undefined>):
  * puts these instead. An item is a profile's name, `project`, `toolchains`, or `read:`, `write:` or
  * `net:` and a place.
  */
-export function inputOf(action: ActionDescription, args: string[]): Record<string, unknown> {
-  const properties = (action.input as { properties?: Record<string, unknown> }).properties;
+export function inputOf(action: PartialActionDescription, args: string[]): Record<string, unknown> {
+  const properties = (action.input as { properties?: Record<string, unknown> } | undefined)?.properties;
   // An input that takes keys besides its fields (the options block of a harness's kind) says what they hold.
-  const additional = (action.input as { additionalProperties?: unknown }).additionalProperties;
+  const additional = (action.input as { additionalProperties?: unknown } | undefined)?.additionalProperties;
   const others = typeof additional === "object" && additional !== null ? additional : undefined;
   const input: Record<string, unknown> = {};
 
@@ -319,6 +327,127 @@ export class CliError extends Error {
   }
 }
 
+/** Levenshtein edit distance between two short strings for command suggestions. */
+function editDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  if (a.length === 0) return b.length;
+  if (b.length === 0) return a.length;
+  const prev = Array.from({ length: b.length + 1 }, (_, i) => i);
+  const curr = new Array<number>(b.length + 1);
+  for (let i = 1; i <= a.length; i += 1) {
+    curr[0] = i;
+    for (let j = 1; j <= b.length; j += 1) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j]! + 1, curr[j - 1]! + 1, prev[j - 1]! + cost);
+    }
+    for (let j = 0; j <= b.length; j += 1) prev[j] = curr[j]!;
+  }
+  return prev[b.length]!;
+}
+
+/** Suggest the closest public command/action for a typo, or undefined when nothing is close. */
+function suggestCommand(command: string, description: PartialDescription): string | undefined {
+  const target = command.toLowerCase();
+  const candidates = [
+    ...BUILTIN,
+    ...Object.keys(COMMAND_ALIASES),
+    "web",
+    "mcp",
+    "skill",
+    "insert",
+    ...publicCliActions(description).map((entry) => String(entry.name)),
+  ];
+  const maxDistance = Math.max(2, Math.floor(target.length / 4));
+  let best: string | undefined;
+  let bestDist = maxDistance + 1;
+  for (const candidate of candidates) {
+    const dist = editDistance(target, candidate.toLowerCase());
+    if (dist > 0 && dist < bestDist) {
+      bestDist = dist;
+      best = candidate;
+    }
+  }
+  return best;
+}
+
+/**
+ * Run one command against an already-connected `NiwaApi`.
+ *
+ * Uses targeted `describe({ action, parts: ["input"] })` for action commands so general flag
+ * dispatch never compiles or transfers the full catalog; falls back to full `describe()` only
+ * when the action is absent (to compute suggestions) or when running `help` / `usage`.
+ */
+export async function runWithApi(
+  api: NiwaApi,
+  args: CliArgs,
+  out: (text: string) => void,
+): Promise<CliResult> {
+  const format: Format = args.json ? "json" : "text";
+  try {
+    let cachedDescription: Promise<Description> | undefined;
+    const describeWithCache = ((opts?: DescribeOptions): Promise<Description | PartialDescription> => {
+      if (opts === undefined) {
+        cachedDescription ??= api.describe();
+        return cachedDescription;
+      }
+      return api.describe(opts);
+    }) as NiwaApi["describe"];
+    const cachedApi: NiwaApi = new Proxy(api, {
+      get(target, prop) {
+        if (prop === "describe") return describeWithCache;
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    if (isBuiltin(args.command)) {
+      return await runBuiltin(cachedApi, args, out);
+    }
+    const wanted = COMMAND_ALIASES[args.command] ?? args.command;
+    let action: PartialActionDescription | undefined;
+    try {
+      const targeted = await api.describe({ action: wanted, parts: ["input"] });
+      action = targeted.actions.find((entry) => entry.name === wanted);
+    } catch {
+      const full = await describeWithCache();
+      action = full.actions.find((entry) => entry.name === wanted);
+    }
+    if (action === undefined) {
+      const full = await describeWithCache();
+      action = full.actions.find((entry) => entry.name === wanted);
+    }
+    if (action === undefined) {
+      const full = await describeWithCache();
+      const suggestion = suggestCommand(args.command, full);
+      const hint = suggestion === undefined ? "" : ` Did you mean "${suggestion}"?`;
+      throw new CliError(
+        `there is no action "${args.command}" and no such command.${hint} ` +
+          `Run "niwa help" to see what there is.`,
+      );
+    }
+    if (wantsHelp(args.args, action)) {
+      return {
+        output: renderActionHelp(action, COMMAND_ALIASES[args.command] === undefined ? undefined : args.command),
+        code: 0,
+      };
+    }
+    const result = await runAction(cachedApi, action, args, format);
+    if (action.name !== STOP_ACTION) return result;
+    // The host answers before it closes: the command ends when the journal is free again.
+    if (!(await untilDown(args))) {
+      return { output: `the host did not stop within ${String(STOP_WAIT_MS / 1000)} s`, code: STOP_TIMEOUT };
+    }
+    return format === "json" ? result : { output: "stopped", code: 0 };
+  } catch (error) {
+    if (error instanceof CliError) {
+      return { output: error.message, code: 1, errorCode: error.code };
+    }
+    const message = error instanceof Error ? error.message : String(error);
+    const rawCode = error instanceof Error && "code" in error ? (error as { code?: unknown }).code : undefined;
+    const code = typeof rawCode === "string" && rawCode.length > 0 ? rawCode : undefined;
+    return { output: message, code: 1, errorCode: code };
+  }
+}
+
 /**
  * Run one command of the CLI.
  *
@@ -329,7 +458,6 @@ export class CliError extends Error {
  * as they come, and the other commands answer at once.
  */
 export async function run(args: CliArgs, out: (text: string) => void): Promise<CliResult> {
-  const format: Format = args.json ? "json" : "text";
   if (args.command === "--help" || args.command === "-h") {
     return helpAt(args.home, [], args.token);
   }
@@ -352,50 +480,7 @@ export async function run(args: CliArgs, out: (text: string) => void): Promise<C
     return { output: `no host is serving ${args.home} (start it with "niwa serve <composition>")`, code: HOST_DOWN };
   }
   try {
-    let cachedDescription: Promise<Description> | undefined;
-    const describeOnce = (): Promise<Description> => {
-      cachedDescription ??= api.describe();
-      return cachedDescription;
-    };
-    const cachedApi: NiwaApi = new Proxy(api, {
-      get(target, prop) {
-        if (prop === "describe") return describeOnce;
-        const value = Reflect.get(target, prop, target);
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
-    if (isBuiltin(args.command)) {
-      return await runBuiltin(cachedApi, args, out);
-    }
-    const description = await describeOnce();
-    const wanted = COMMAND_ALIASES[args.command] ?? args.command;
-    const action = description.actions.find((entry) => entry.name === wanted);
-    if (action === undefined) {
-      throw new CliError(
-        `there is no action "${args.command}" and no such command. ` +
-          `Run "niwa help" to see what there is.`,
-      );
-    }
-    if (wantsHelp(args.args, action)) {
-      return {
-        output: renderActionHelp(action, COMMAND_ALIASES[args.command] === undefined ? undefined : args.command),
-        code: 0,
-      };
-    }
-    const result = await runAction(cachedApi, action, args, format);
-    if (action.name !== STOP_ACTION) return result;
-    // The host answers before it closes: the command ends when the journal is free again.
-    if (!(await untilDown(args))) {
-      return { output: `the host did not stop within ${String(STOP_WAIT_MS / 1000)} s`, code: STOP_TIMEOUT };
-    }
-    return format === "json" ? result : { output: "stopped", code: 0 };
-  } catch (error) {
-    if (error instanceof CliError) {
-      return { output: error.message, code: 1, errorCode: error.code };
-    }
-    const message = error instanceof Error ? error.message : String(error);
-    const code = error instanceof Error && "code" in error ? String(error.code) : undefined;
-    return { output: message, code: 1, errorCode: code };
+    return await runWithApi(api, args, out);
   } finally {
     await api.close().catch(() => undefined);
   }
@@ -443,7 +528,7 @@ function isBuiltin(command: string): command is Builtin {
  */
 async function runAction(
   api: NiwaApi,
-  action: ActionDescription,
+  action: PartialActionDescription,
   args: CliArgs,
   format: Format,
 ): Promise<CliResult> {
@@ -459,19 +544,19 @@ async function runAction(
     input["limit"] === undefined &&
     input["cursor"] === undefined
   ) {
-    const first = StatusOutput.safeParse(await api.call(action.name, { ...input, limit: 100 }));
-    if (first.success) {
-      const plugins = [...first.data.plugins];
-      let cursor = first.data.nextCursor;
+    const first = await api.call(action.name, { ...input, limit: 100 });
+    if (isStatusView(first)) {
+      const plugins = [...first.plugins];
+      let cursor = first.nextCursor;
       while (cursor !== undefined) {
-        const next = StatusOutput.safeParse(await api.call(action.name, { ...input, limit: 100, cursor }));
-        if (!next.success) break;
-        plugins.push(...next.data.plugins);
-        cursor = next.data.nextCursor;
+        const next = await api.call(action.name, { ...input, limit: 100, cursor });
+        if (!isStatusView(next)) break;
+        plugins.push(...next.plugins);
+        cursor = next.nextCursor;
       }
       return {
         output: renderStatus({
-          ...first.data,
+          ...first,
           plugins,
           nextCursor: undefined,
           hasMore: undefined,
@@ -503,8 +588,7 @@ export function renderAnswer(value: unknown, format: Format, action?: string): s
       if (description.success) return renderDescription(description.data);
     }
   }
-  const status = StatusOutput.safeParse(value);
-  if (status.success) return renderStatus(status.data);
+  if (isStatusView(value)) return renderStatus(value);
   const read = RecordsOutput.safeParse(value);
   if (read.success) {
     const lines = [renderRecords(read.data.records), `next: ${String(read.data.next)}`];
@@ -614,6 +698,26 @@ export async function helpAt(home: string, args: readonly string[] = [], token?:
   }
 
   try {
+    if (
+      singleTopic !== undefined &&
+      singleTopic !== "--all" &&
+      singleTopic !== "-a" &&
+      singleTopic !== "--help" &&
+      singleTopic !== "-h"
+    ) {
+      const lower = singleTopic.toLowerCase();
+      const aliased = COMMAND_ALIASES[lower];
+      const wanted = aliased ?? singleTopic;
+      try {
+        const targeted = await api.describe({ action: wanted, parts: ["input"] });
+        const found = targeted.actions.find((entry) => entry.name === wanted);
+        if (found !== undefined) {
+          return { output: renderActionHelp(found, aliased === undefined ? undefined : lower), code: 0 };
+        }
+      } catch {
+        // Older host rejected filtered wire `describe`: fall through to full `describe()`.
+      }
+    }
     const description = await api.describe();
     const shown = renderHelpTopic(description, args, COMMAND_ALIASES);
     return { output: shown.output, code: shown.ok ? 0 : 1 };

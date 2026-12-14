@@ -9,7 +9,12 @@
  */
 
 import { isFlowAction, isGeneratedAction, isHarnessStartAction, isInternalAction } from "@niwa-labs/core";
-import type { ActionDescription, Description, JsonSchema, PluginDescription } from "@niwa-labs/core";
+import type {
+  JsonSchema,
+  PartialActionDescription,
+  PartialDescription,
+  PluginDescription,
+} from "@niwa-labs/core";
 import { AGENT_USAGE } from "./agent.ts";
 import { INSERT_USAGE } from "./insert.ts";
 import { LOG_USAGE } from "./log.ts";
@@ -146,7 +151,7 @@ function camelCaseFlag(flag: string): string {
  *
  * When `action` declares an explicit `help` field in its input schema, `--help` is left to the action.
  */
-export function wantsHelp(args: readonly string[], action?: ActionDescription): boolean {
+export function wantsHelp(args: readonly string[], action?: PartialActionDescription): boolean {
   const properties = (action?.input as { properties?: Record<string, unknown> } | undefined)?.properties;
   if (properties !== undefined && Object.hasOwn(properties, "help")) return false;
   for (let index = 0; index < args.length; index += 1) {
@@ -192,7 +197,7 @@ function oneLine(text: string): string {
 }
 
 /** Public, non-generated actions sorted alphabetically by name. */
-export function publicCliActions(description: Description): ActionDescription[] {
+export function publicCliActions(description: PartialDescription): PartialActionDescription[] {
   return description.actions
     .filter((entry) => !isInternalAction(entry) && !isGeneratedAction(String(entry.name)))
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -200,19 +205,19 @@ export function publicCliActions(description: Description): ActionDescription[] 
 
 /** Group public actions by owning plugin name (sorted alphabetically). */
 function groupByDomain(
-  actions: readonly ActionDescription[],
+  actions: readonly PartialActionDescription[],
   plugins: readonly PluginDescription[] | undefined,
 ): Array<{
   readonly name: string;
   readonly summary?: string;
   readonly skill?: string;
-  readonly actions: ActionDescription[];
+  readonly actions: PartialActionDescription[];
 }> {
   const meta = new Map<string, PluginDescription>();
   for (const plugin of plugins ?? []) {
     meta.set(String(plugin.name), plugin);
   }
-  const byPlugin = new Map<string, ActionDescription[]>();
+  const byPlugin = new Map<string, PartialActionDescription[]>();
   for (const entry of actions) {
     const domain = entry.plugin === undefined ? "other" : String(entry.plugin);
     const list = byPlugin.get(domain);
@@ -232,13 +237,13 @@ function groupByDomain(
     });
 }
 
-function renderActionRows(actions: readonly ActionDescription[], indent = "  "): string[] {
+function renderActionRows(actions: readonly PartialActionDescription[], indent = "  "): string[] {
   const width = actions.reduce((max, entry) => Math.max(max, String(entry.name).length), 0);
   return actions.map((entry) => `${indent}${String(entry.name).padEnd(width)}  ${oneLine(entry.description)}`);
 }
 
 /** Concise top-level CLI usage (online or offline). */
-export function renderOverview(description?: Description): string {
+export function renderOverview(description?: PartialDescription): string {
   const cmdWidth = CORE_COMMANDS.reduce((max, entry) => Math.max(max, entry.command.length), 0);
   const lines: string[] = [
     "usage: niwa [--home <dir>] [--json] <command> [--field value ...]",
@@ -328,9 +333,9 @@ function fieldDescription(schema: unknown): string | undefined {
 }
 
 /** Detailed help for one action, showing all input flags, types, descriptions, and metadata. */
-export function renderActionHelp(action: ActionDescription, displayName?: string): string {
+export function renderActionHelp(action: PartialActionDescription, displayName?: string): string {
   const command = displayName ?? String(action.name);
-  const schema = action.input as JsonSchema & {
+  const schema = (action.input ?? {}) as JsonSchema & {
     properties?: Record<string, unknown>;
     required?: string[];
   };
@@ -376,7 +381,7 @@ export function renderActionHelp(action: ActionDescription, displayName?: string
 }
 
 /** Render all public non-generated actions grouped by domain (`niwa help --all`). */
-export function renderAllActions(description: Description): string {
+export function renderAllActions(description: PartialDescription): string {
   const actions = publicCliActions(description);
   if (actions.length === 0) return "No public actions are declared by this host.";
   const domains = groupByDomain(actions, description.plugins);
@@ -393,7 +398,7 @@ export function renderAllActions(description: Description): string {
 
 /** Render focused help for `niwa help [args...]` against a host description. */
 export function renderHelpTopic(
-  description: Description,
+  description: PartialDescription,
   args: readonly string[],
   aliases: Readonly<Record<string, string>>,
 ): { readonly ok: true; readonly output: string } | { readonly ok: false; readonly output: string } {
