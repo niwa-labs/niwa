@@ -77,6 +77,22 @@ export const ASSETS_PREFIX = "/assets/";
 /** Where trusted `UI_MODULE` bundles are served: `/modules/<id>/<hash>/index.js`. */
 export const MODULES_PREFIX = "/modules/";
 
+/** Normalize a URL mount prefix to `""` (root) or `"/prefix"` (leading slash, no trailing slash). */
+export function normalizeBasePath(raw?: string): string {
+  if (raw === undefined) return "";
+  const trimmed = raw.trim().replace(/^\/+|\/+$/g, "");
+  return trimmed === "" ? "" : `/${trimmed}`;
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
 /**
  * The file of the Cockpit app a path names, or undefined when outside `app.root` or missing.
  */
@@ -100,8 +116,14 @@ export async function assetFile(app: WebApp, path: string): Promise<string | und
 }
 
 /** The import map of the Cockpit page: the shared modules by name. */
-export function importMapOf(app: WebApp): string {
-  return JSON.stringify({ imports: app.imports });
+export function importMapOf(app: WebApp, basePath = ""): string {
+  const base = normalizeBasePath(basePath);
+  if (base === "") return JSON.stringify({ imports: app.imports });
+  const imports: Record<string, string> = {};
+  for (const [name, target] of Object.entries(app.imports)) {
+    imports[name] = target.startsWith("/") ? `${base}${target}` : target;
+  }
+  return JSON.stringify({ imports });
 }
 
 /** The SHA-256 hash a Content-Security-Policy names an inline script by. */
@@ -110,12 +132,21 @@ export function scriptHash(content: string): string {
 }
 
 /**
- * The Cockpit shell HTML with the import map injected first, plus the SHA-256 hash of the map script.
+ * The Cockpit shell HTML with the base meta and import map injected first, plus the SHA-256 hash of the map script.
  */
-export async function pageOf(app: WebApp): Promise<{ html: string; hash: string }> {
-  const template = await readFile(join(app.root, "index.html"), "utf8");
-  const map = importMapOf(app);
-  const tag = `<script type="importmap">${map}</script>`;
+export async function pageOf(app: WebApp, basePath = ""): Promise<{ html: string; hash: string }> {
+  const base = normalizeBasePath(basePath);
+  const rawTemplate = await readFile(join(app.root, "index.html"), "utf8");
+  const template =
+    base === ""
+      ? rawTemplate
+      : rawTemplate.replace(
+          /(\b(?:src|href)\s*=\s*)(["'])\/assets\//gi,
+          (_match, attr: string, quote: string) => `${attr}${quote}${base}/assets/`,
+        );
+  const map = importMapOf(app, base);
+  const meta = `<meta name="niwa-base" content="${escapeHtmlAttr(base)}">`;
+  const tag = `${meta}<script type="importmap">${map}</script>`;
   const html = /<head[^>]*>/i.test(template) ? template.replace(/<head[^>]*>/i, (head) => `${head}${tag}`) : `${tag}${template}`;
   return { html, hash: scriptHash(map) };
 }
@@ -157,13 +188,15 @@ const EMPTY_CATALOG: SurfaceCatalogOutput = {
 };
 
 /** The address of a module's code. */
-export function moduleAddress(id: string, hash: string): string {
-  return `${MODULES_PREFIX}${encodeURIComponent(id)}/${hash}/index.js`;
+export function moduleAddress(id: string, hash: string, basePath = ""): string {
+  const base = normalizeBasePath(basePath);
+  return `${base}${MODULES_PREFIX}${encodeURIComponent(id)}/${hash}/index.js`;
 }
 
 /** The address of a stylesheet of a module. */
-export function styleAddress(id: string, moduleHash: string, index: number, sheetHash: string): string {
-  return `${MODULES_PREFIX}${encodeURIComponent(id)}/${moduleHash}/style-${String(index)}-${sheetHash.slice(0, 12)}.css`;
+export function styleAddress(id: string, moduleHash: string, index: number, sheetHash: string, basePath = ""): string {
+  const base = normalizeBasePath(basePath);
+  return `${base}${MODULES_PREFIX}${encodeURIComponent(id)}/${moduleHash}/style-${String(index)}-${sheetHash.slice(0, 12)}.css`;
 }
 
 function normalizeHashHex(digest: string): string {
@@ -194,7 +227,8 @@ async function fetchSurfaceCatalog(api: NiwaApi): Promise<SurfaceCatalogOutput> 
 /**
  * Catalogue metadata when no Cockpit WebApp is attached (no modules are bundled or served).
  */
-export async function catalogueOf(api: NiwaApi): Promise<ServedCatalogue> {
+export async function catalogueOf(api: NiwaApi, basePath = ""): Promise<ServedCatalogue> {
+  const base = normalizeBasePath(basePath);
   const catalog = await fetchSurfaceCatalog(api);
   return {
     nav: catalog.nav,
@@ -210,14 +244,14 @@ export async function catalogueOf(api: NiwaApi): Promise<ServedCatalogue> {
         plugin: mod.plugin,
         package: mod.plugin,
         version: mod.digest,
-        entry: moduleAddress(mod.id, hash),
+        entry: moduleAddress(mod.id, hash, base),
         hash,
         digest: mod.digest,
         ...(styles.length === 0
           ? {}
           : {
               styles: styles.map((sheet, index) =>
-                styleAddress(mod.id, hash, index, createHash("sha256").update(sheet).digest("hex")),
+                styleAddress(mod.id, hash, index, createHash("sha256").update(sheet).digest("hex"), base),
               ),
             }),
         screens: mod.screens,
@@ -257,8 +291,9 @@ export class ModuleBuilds {
   readonly #builds = new Map<string, Promise<Built>>();
   readonly #sheets = new Map<string, Promise<Sheet>>();
 
-  async catalogue(api: NiwaApi, app: WebApp): Promise<ServedCatalogue> {
-    const { catalog, held } = await this.#hold(api, app);
+  async catalogue(api: NiwaApi, app: WebApp, basePath = ""): Promise<ServedCatalogue> {
+    const base = normalizeBasePath(basePath);
+    const { catalog, held } = await this.#hold(api, app, base);
     return {
       nav: catalog.nav,
       favorites: catalog.favorites,
@@ -270,7 +305,7 @@ export class ModuleBuilds {
   }
 
   async file(api: NiwaApi, app: WebApp, id: string, hash: string, file: ModuleFile): Promise<ModuleAnswer | undefined> {
-    const { held } = await this.#hold(api, app);
+    const { held } = await this.#hold(api, app, "");
     const match = held.find((mod) => mod.served.id === id && mod.served.hash === hash);
     if (match === undefined) return undefined;
     if (match.built === undefined) return { problem: match.problem ?? "the module could not be loaded" };
@@ -279,11 +314,11 @@ export class ModuleBuilds {
     return sheet === undefined || !sheet.hash.startsWith(file.sheet.hash) ? undefined : { css: sheet.text };
   }
 
-  async #hold(api: NiwaApi, app: WebApp): Promise<{ catalog: SurfaceCatalogOutput; held: HeldModule[] }> {
+  async #hold(api: NiwaApi, app: WebApp, basePath: string): Promise<{ catalog: SurfaceCatalogOutput; held: HeldModule[] }> {
     const catalog = await fetchSurfaceCatalog(api);
     const shared = Object.keys(app.imports).sort();
     const sharedKey = createHash("sha256").update(shared.join("\0")).digest("hex").slice(0, 12);
-    const held = await Promise.all(catalog.modules.map((mod) => this.#holdOne(mod, shared, sharedKey)));
+    const held = await Promise.all(catalog.modules.map((mod) => this.#holdOne(mod, shared, sharedKey, basePath)));
 
     const activeBuilds = new Set(catalog.modules.map((mod) => `${mod.id}/${mod.digest}/${sharedKey}`));
     const activeSheets = new Set(
@@ -294,7 +329,7 @@ export class ModuleBuilds {
     return { catalog, held };
   }
 
-  async #holdOne(mod: WireCatalogModule, shared: readonly string[], sharedKey: string): Promise<HeldModule> {
+  async #holdOne(mod: WireCatalogModule, shared: readonly string[], sharedKey: string, basePath: string): Promise<HeldModule> {
     const key = `${mod.id}/${mod.digest}/${sharedKey}`;
     let build = this.#builds.get(key);
     if (build === undefined) {
@@ -312,7 +347,7 @@ export class ModuleBuilds {
         plugin: mod.plugin,
         package: mod.plugin,
         version: mod.digest,
-        entry: moduleAddress(mod.id, fallbackHash),
+        entry: moduleAddress(mod.id, fallbackHash, basePath),
         hash: fallbackHash,
         digest: mod.digest,
         screens: mod.screens,
@@ -336,12 +371,12 @@ export class ModuleBuilds {
         plugin: mod.plugin,
         package: mod.plugin,
         version: mod.digest,
-        entry: moduleAddress(mod.id, built.hash),
+        entry: moduleAddress(mod.id, built.hash, basePath),
         hash: built.hash,
         digest: mod.digest,
         ...(sheets.length === 0
           ? {}
-          : { styles: sheets.map((sheet, index) => styleAddress(mod.id, built.hash, index, sheet.hash)) }),
+          : { styles: sheets.map((sheet, index) => styleAddress(mod.id, built.hash, index, sheet.hash, basePath)) }),
         screens: mod.screens,
         ...(mod.related === undefined ? {} : { related: mod.related }),
         ...(mod.records === undefined ? {} : { records: mod.records }),

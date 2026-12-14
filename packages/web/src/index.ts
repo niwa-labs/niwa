@@ -28,7 +28,7 @@ import {
   SurfaceResolveInputSchema,
 } from "@niwa-labs/surface/contract";
 
-import { ASSETS_PREFIX, assetFile, catalogueOf, MODULES_PREFIX, ModuleBuilds, pageOf, typeOf } from "./app.ts";
+import { ASSETS_PREFIX, assetFile, catalogueOf, MODULES_PREFIX, ModuleBuilds, normalizeBasePath, pageOf, typeOf } from "./app.ts";
 import type { ServedCatalogue, ServedModule, WebApp } from "./app.ts";
 import {
   AppBroker,
@@ -96,6 +96,7 @@ import type { Chain } from "./trace.ts";
 import { viewerOf } from "./viewer.ts";
 
 export { feedOf } from "./feed.ts";
+export { normalizeBasePath } from "./app.ts";
 export type { ServedCatalogue, ServedModule, WebApp } from "./app.ts";
 export type { Chain, ChainRecord } from "./trace.ts";
 export {
@@ -196,10 +197,63 @@ interface Calls {
   readonly body: z.ZodType<{ action: string; input?: unknown }>;
 }
 
-interface Context {
+/** Authenticated viewer identity supplied by an external host (e.g. reverse proxy or multi-user gateway). */
+export interface WebAuthViewer {
+  readonly id: string;
+  readonly kind: string;
+  readonly owner: boolean;
+  readonly actions?: readonly string[];
+}
+
+/** Result of external per-request authentication in `createWebHandler`. */
+export type WebAuthOutcome =
+  | {
+      readonly ok: true;
+      readonly viewer: WebAuthViewer;
+      readonly api?: NiwaApi;
+      readonly clientId?: string;
+      readonly speaksForOwner?: boolean;
+    }
+  | {
+      readonly ok: false;
+      readonly response: Response;
+    };
+
+/** Configuration for an embeddable, externally authenticated Niwa Web request handler. */
+export interface WebHandlerOptions {
+  /** The home of the running host: where apps and files live. */
   readonly home: string;
+  /** Default Niwa API client (caller owns its lifecycle unless `closeApi: true`). */
   readonly api: NiwaApi;
-  readonly login: WebLogin;
+  /** Close `api` when `handler.close()` is called (defaults to `false`). */
+  readonly closeApi?: boolean;
+  /** Optional URL mount prefix (e.g. `"/niwa"`). Defaults to `""` (root). */
+  readonly basePath?: string;
+  /** Optional public origin (e.g. `"https://example.com"`) accepted in CSRF `Origin` checks behind a reverse proxy. */
+  readonly publicOrigin?: string;
+  /** Speak for the owner when configured with `"owner"`. */
+  readonly speaksFor?: SpeaksFor;
+  /** Actions with custom input/output checks supplied by the umbrella composition. */
+  readonly ownerActions?: readonly OwnerAction[];
+  /** Fallback pages served when no Cockpit app is attached. */
+  readonly pages?: WebPages;
+  /** The built Cockpit app and its shared modules. */
+  readonly app?: WebApp;
+  /** Optional custom AppBroker rate/size/concurrency limits. */
+  readonly appBrokerLimits?: AppBrokerLimits;
+  /** External per-request authentication and authorization callback. */
+  readonly authenticate: (request: Request, innerPath: string, url: URL) => Promise<WebAuthOutcome> | WebAuthOutcome;
+}
+
+/** An embeddable HTTP/SSE request handler for the Niwa Web surface. */
+export interface WebHandler {
+  readonly basePath: string;
+  fetch(request: Request, server?: { timeout(req: Request, seconds: number): void }): Promise<Response>;
+  close(): Promise<void>;
+}
+
+interface SharedContext {
+  readonly home: string;
   readonly streams: Set<() => void>;
   readonly calls: Calls;
   readonly pages: WebPages;
@@ -207,8 +261,129 @@ interface Context {
   readonly builds: ModuleBuilds;
   readonly apps: AppHostAssets;
   readonly broker: AppBroker;
+  readonly basePath: string;
+}
+
+interface RequestContext {
+  readonly api: NiwaApi;
+  readonly clientId: string;
   readonly speaksForOwner: boolean;
-  readonly hostname: string;
+  readonly innerPath: string;
+  readonly innerUrl: URL;
+  readonly viewer?: WebAuthViewer;
+  readonly login?: WebLogin;
+}
+
+function escapeFallbackHtml(value: string): string {
+  return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
+}
+
+function defaultFallbackPage(title: string): string {
+  return `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>${escapeFallbackHtml(title)}</title></head>
+<body><h1>${escapeFallbackHtml(title)}</h1><p>The cockpit app is not attached; the API is served under /api.</p></body>
+</html>
+`;
+}
+
+const DEFAULT_PAGES: WebPages = {
+  feed: () => defaultFallbackPage("Niwa"),
+  trace: (id) => defaultFallbackPage(`Niwa: ${id}`),
+};
+
+function normalizeOrigin(raw?: string): string | undefined {
+  if (raw === undefined || raw.trim() === "") return undefined;
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return raw.trim().replace(/\/+$/, "");
+  }
+}
+
+/**
+ * Create an embeddable, multi-user-safe HTTP/SSE handler for the full Niwa Web surface.
+ * Supports mounting under a URL `basePath` (e.g. `"/niwa"`), reverse-proxy `publicOrigin` CSRF
+ * matching, and external per-request authentication + scoped `NiwaApi` / viewer isolation.
+ */
+export function createWebHandler(options: WebHandlerOptions): WebHandler {
+  const basePath = normalizeBasePath(options.basePath);
+  const allowedOrigin = normalizeOrigin(options.publicOrigin);
+  const shared: SharedContext = {
+    home: options.home,
+    streams: new Set<() => void>(),
+    calls: callsOf(options.ownerActions ?? []),
+    pages: options.pages ?? DEFAULT_PAGES,
+    app: options.app,
+    builds: new ModuleBuilds(),
+    apps: new AppHostAssets(),
+    broker: new AppBroker(options.appBrokerLimits),
+    basePath,
+  };
+
+  let closing: Promise<void> | undefined;
+  return {
+    basePath,
+    async fetch(request: Request, server?: { timeout(req: Request, seconds: number): void }): Promise<Response> {
+      try {
+        const url = new URL(request.url);
+        let innerPath = url.pathname;
+        if (basePath !== "") {
+          if (url.pathname === basePath) {
+            return new Response(null, {
+              status: 302,
+              headers: { location: `${basePath}/${url.search}`, ...SECURITY_HEADERS },
+            });
+          }
+          if (!url.pathname.startsWith(`${basePath}/`)) {
+            return text(404, "there is no such page");
+          }
+          innerPath = url.pathname.slice(basePath.length);
+        }
+        const innerUrl = new URL(url.href);
+        innerUrl.pathname = innerPath;
+
+        const auth = await options.authenticate(request, innerPath, innerUrl);
+        if (!auth.ok) return auth.response;
+
+        const origin = request.headers.get("origin");
+        if (origin !== null && origin !== url.origin && (allowedOrigin === undefined || origin !== allowedOrigin)) {
+          return text(403, "a request from another origin is refused");
+        }
+
+        const activeApi = auth.api ?? options.api;
+        const activeClientId = auth.clientId ?? auth.viewer.id;
+        const activeSpeaksForOwner = auth.speaksForOwner ?? (auth.viewer.owner && options.speaksFor === "owner");
+
+        const response = await dispatchRoute(
+          shared,
+          {
+            api: activeApi,
+            clientId: activeClientId,
+            speaksForOwner: activeSpeaksForOwner,
+            innerPath,
+            innerUrl,
+            viewer: auth.viewer,
+          },
+          request,
+        );
+        if (response.headers.get("content-type") === SSE_TYPE) server?.timeout(request, 0);
+        return response;
+      } catch (error) {
+        return isDenied(error) ? text(403, errorText(error)) : text(500, `the web surface failed: ${errorText(error)}`);
+      }
+    },
+    close(): Promise<void> {
+      closing ??= (async () => {
+        shared.broker.destroyAll("web handler shutting down");
+        for (const end of [...shared.streams]) end();
+        if (options.closeApi === true) {
+          await options.api.close();
+        }
+      })();
+      return closing;
+    },
+  };
 }
 
 /** A running web surface. */
@@ -229,10 +404,11 @@ export async function serveWeb(options: WebOptions): Promise<WebServer> {
   }
   const tokenSource = options.speaksFor === undefined ? undefined : () => readOwnerToken(options.home);
   const api = await connect({ home: options.home, id: WEB_CLIENT_ID, ...(tokenSource === undefined ? {} : { token: tokenSource }) });
-  const context: Context = {
+  const login = new WebLogin();
+  const hostname = instanceHostname();
+  const speaksForOwner = options.speaksFor === "owner";
+  const shared: SharedContext = {
     home: options.home,
-    api,
-    login: new WebLogin(),
     streams: new Set<() => void>(),
     calls: callsOf(options.ownerActions ?? []),
     pages: options.pages,
@@ -240,13 +416,31 @@ export async function serveWeb(options: WebOptions): Promise<WebServer> {
     builds: new ModuleBuilds(),
     apps: new AppHostAssets(),
     broker: new AppBroker(options.appBrokerLimits),
-    speaksForOwner: options.speaksFor === "owner",
-    hostname: instanceHostname(),
+    basePath: "",
   };
-  const { login, streams } = context;
+  const { streams } = shared;
   const handle = async (request: Request, listener: Bun.Server<undefined>): Promise<Response> => {
     try {
-      const response = await route(context, request);
+      const url = new URL(request.url);
+      if (url.hostname !== hostname) return text(403, "this host name is not served");
+      if (url.pathname !== LOGIN_PATH && !login.allows(request.headers.get("cookie"))) {
+        return text(401, "log in with the link the server printed when it started");
+      }
+      const origin = request.headers.get("origin");
+      if (origin !== null && origin !== url.origin) return text(403, "a request from another origin is refused");
+
+      const response = await dispatchRoute(
+        shared,
+        {
+          api,
+          clientId: WEB_CLIENT_ID,
+          speaksForOwner,
+          innerPath: url.pathname,
+          innerUrl: url,
+          login,
+        },
+        request,
+      );
       if (response.headers.get("content-type") === SSE_TYPE) listener.timeout(request, 0);
       return response;
     } catch (error) {
@@ -268,7 +462,7 @@ export async function serveWeb(options: WebOptions): Promise<WebServer> {
     // No IPv6 loopback here, or the port is taken on it.
   }
 
-  const origin = `http://${context.hostname}:${port}`;
+  const origin = `http://${hostname}:${port}`;
   const pid = process.pid;
   try {
     await writeWebEndpoint(options.home, {
@@ -290,7 +484,7 @@ export async function serveWeb(options: WebOptions): Promise<WebServer> {
     loginUrl: `${origin}${LOGIN_PATH}?secret=${login.secret}`,
     close(): Promise<void> {
       closing ??= (async () => {
-        context.broker.destroyAll("web server shutting down");
+        shared.broker.destroyAll("web server shutting down");
         for (const end of [...streams]) end();
         try {
           await removeWebEndpoint(options.home, origin, pid);
@@ -342,27 +536,22 @@ function allowHeader(rule: string | readonly string[]): string {
   return typeof rule === "string" ? rule : rule.join(", ");
 }
 
-/** The route of one request. */
-async function route(context: Context, request: Request): Promise<Response> {
-  const { api, login, streams, calls, pages, app, speaksForOwner } = context;
-  const url = new URL(request.url);
-  const path = url.pathname;
-  if (url.hostname !== context.hostname) return text(403, "this host name is not served");
-  if (path !== LOGIN_PATH && !login.allows(request.headers.get("cookie"))) {
-    return text(401, "log in with the link the server printed when it started");
-  }
-  const origin = request.headers.get("origin");
-  if (origin !== null && origin !== url.origin) return text(403, "a request from another origin is refused");
+/** Dispatch one authenticated request using inner (basePath-stripped) routing. */
+async function dispatchRoute(shared: SharedContext, resolved: RequestContext, request: Request): Promise<Response> {
+  const { streams, calls, pages, app, basePath } = shared;
+  const { api, clientId, speaksForOwner, innerPath: path, innerUrl: url, viewer, login } = resolved;
 
   const gatewayCtx = {
-    home: context.home,
+    home: shared.home,
     api,
     app,
-    apps: context.apps,
-    broker: context.broker,
+    apps: shared.apps,
+    broker: shared.broker,
     streams,
-    clientId: WEB_CLIENT_ID,
+    clientId,
     sseType: SSE_TYPE,
+    basePath,
+    ...(viewer === undefined ? {} : { viewer }),
   };
 
   if (path === APP_HOST_CLIENT_PATH) {
@@ -385,30 +574,53 @@ async function route(context: Context, request: Request): Promise<Response> {
   if (sessionResponse !== undefined) return sessionResponse;
 
   const tracePrefix = ["/trace/", "/trace-data/"].find((prefix) => path.startsWith(prefix));
-  const allowed = tracePrefix === undefined ? METHODS[path] : "GET";
+  const allowed =
+    tracePrefix !== undefined
+      ? "GET"
+      : path === LOGIN_PATH && login === undefined
+        ? undefined
+        : METHODS[path];
   if (allowed === undefined) {
     if (app === undefined || path.startsWith("/api/")) return text(404, "there is no such page");
     if (request.method !== "GET") return methodNotAllowed("GET");
-    return appResponse(context, app, request);
+    return appResponse(shared, api, app, path, request);
   }
   if (!methodAllowed(allowed, request.method)) return methodNotAllowed(allowHeader(allowed));
 
   if (tracePrefix !== undefined) return trace(api, pages, path.slice(tracePrefix.length), tracePrefix === "/trace/");
   switch (path) {
     case LOGIN_PATH: {
-      const cookie = login.exchange(url.searchParams.get("secret"));
+      const cookie = login!.exchange(url.searchParams.get("secret"));
       if (cookie === undefined) return text(401, "this login link is not valid, or it was used already");
       return new Response(null, { status: 302, headers: { location: "/", "set-cookie": cookie, ...SECURITY_HEADERS } });
     }
     case "/":
-      return app === undefined ? html(pages.feed()) : appPage(app);
+      return app === undefined ? html(pages.feed()) : appPage(app, basePath);
     case "/favicon.ico":
       return new Response(niwaSvg(), { headers: { ...SECURITY_HEADERS, "content-type": "image/svg+xml" } });
-    case "/api/viewer":
-      return json(200, await viewerOf(api, WEB_CLIENT_ID));
+    case "/api/viewer": {
+      if (viewer !== undefined) {
+        if (viewer.actions !== undefined) {
+          return json(200, {
+            id: viewer.id,
+            owner: viewer.owner,
+            actions: [...viewer.actions],
+            principal: { id: viewer.id, kind: viewer.kind },
+          });
+        }
+        const resolvedViewer = await viewerOf(api, clientId);
+        return json(200, {
+          id: viewer.id,
+          owner: viewer.owner,
+          actions: resolvedViewer.actions,
+          principal: { id: viewer.id, kind: viewer.kind },
+        });
+      }
+      return json(200, await viewerOf(api, clientId));
+    }
     case "/api/catalogue":
     case "/api/surface/catalog":
-      return json(200, app === undefined ? await catalogueOf(api) : await context.builds.catalogue(api, app));
+      return json(200, app === undefined ? await catalogueOf(api, basePath) : await shared.builds.catalogue(api, app, basePath));
     case "/api/surface/read":
       return surfaceReadRoute(api, request, url);
     case "/api/surface/resolve":
@@ -417,12 +629,12 @@ async function route(context: Context, request: Request): Promise<Response> {
       return surfaceExplainRoute(api, url);
     case "/api/live":
       return liveStreamResponse(
-        { api, clientId: WEB_CLIENT_ID, streams, sseType: SSE_TYPE, securityHeaders: SECURITY_HEADERS },
+        { api, clientId, streams, sseType: SSE_TYPE, securityHeaders: SECURITY_HEADERS },
         request,
         url,
       );
     case "/api/info":
-      return cockpitInfo(api, url.searchParams.get("action"));
+      return cockpitInfo(api, url.searchParams.get("action"), clientId, viewer?.actions);
     case "/api/source": {
       if (!speaksForOwner) return text(403, "The source is available to the owner only");
       const workflowId = url.searchParams.get("workflow")?.trim();
@@ -663,9 +875,14 @@ function isActionName(name: string): boolean {
   }
 }
 
-async function cockpitInfo(api: NiwaApi, action: string | null): Promise<Response> {
+async function cockpitInfo(
+  api: NiwaApi,
+  action: string | null,
+  clientId: string = WEB_CLIENT_ID,
+  viewerActions?: readonly string[],
+): Promise<Response> {
   const description = await api.describe();
-  const { actions } = await viewerOf(api, WEB_CLIENT_ID);
+  const actions = viewerActions !== undefined ? [...viewerActions] : (await viewerOf(api, clientId)).actions;
   if (action !== null) {
     if (!actions.includes(action)) return text(403, "this action is not available");
     const definition = description.actions.find((item) => String(item.name) === action);
@@ -854,8 +1071,8 @@ function methodNotAllowed(allowed: string): Response {
   });
 }
 
-async function appPage(app: WebApp): Promise<Response> {
-  const page = await pageOf(app);
+async function appPage(app: WebApp, basePath = ""): Promise<Response> {
+  const page = await pageOf(app, basePath);
   return new Response(page.html, {
     headers: { "content-type": "text/html; charset=utf-8", ...BASE_HEADERS, "content-security-policy": appPolicy(page.hash) },
   });
@@ -865,14 +1082,30 @@ const IMMUTABLE = "public, max-age=31536000, immutable";
 
 const MODULE_PATH = /^\/modules\/([^/]+)\/([0-9a-f]{64})\/(index\.js|style-(\d+)-([0-9a-f]{12})\.css)$/;
 
-async function appResponse(context: Context, app: WebApp, request: Request): Promise<Response> {
-  const { api } = context;
-  const path = new URL(request.url).pathname;
+async function appResponse(
+  shared: SharedContext,
+  api: NiwaApi,
+  app: WebApp,
+  path: string,
+  request: Request,
+): Promise<Response> {
+  const { basePath } = shared;
   if (path.startsWith(ASSETS_PREFIX)) {
     const file = await assetFile(app, path);
     if (file === undefined) return text(404, "there is no such file");
+    const contentType = typeOf(file);
+    if (basePath !== "" && contentType === "text/css; charset=utf-8") {
+      const rawCss = await Bun.file(file).text();
+      const css = rawCss.replace(
+        /url\(\s*(["']?)\/assets\//gi,
+        (_match, quote: string) => `url(${quote}${basePath}/assets/`,
+      );
+      return new Response(css, {
+        headers: { "content-type": contentType, ...SECURITY_HEADERS, "cache-control": IMMUTABLE },
+      });
+    }
     return new Response(Bun.file(file), {
-      headers: { "content-type": typeOf(file), ...SECURITY_HEADERS, "cache-control": IMMUTABLE },
+      headers: { "content-type": contentType, ...SECURITY_HEADERS, "cache-control": IMMUTABLE },
     });
   }
   if (path.startsWith(MODULES_PREFIX)) {
@@ -885,7 +1118,7 @@ async function appResponse(context: Context, app: WebApp, request: Request): Pro
     } catch {
       return text(404, "there is no such module");
     }
-    const answer = await context.builds.file(
+    const answer = await shared.builds.file(
       api,
       app,
       id,
@@ -900,7 +1133,7 @@ async function appResponse(context: Context, app: WebApp, request: Request): Pro
       : new Response(answer.css, { headers: { "content-type": typeOf("style.css"), ...headers } });
   }
   if (/\.[A-Za-z0-9]+$/.test(path) && !wantsPage(request)) return text(404, "there is no such file");
-  return appPage(app);
+  return appPage(app, basePath);
 }
 
 function wantsPage(request: Request): boolean {

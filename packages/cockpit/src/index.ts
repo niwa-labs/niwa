@@ -182,12 +182,23 @@ export function inCheckout(root: string = PACKAGE_ROOT): boolean {
  * @throws when the app cannot be built or found, or the one found does not name every shared module.
  */
 export async function cockpitApp(
-  options: { root?: string; rebuild?: boolean; packageRoot?: string; builds?: string; sources?: readonly string[]; builder?: Builder } = {},
+  options: {
+    root?: string;
+    rebuild?: boolean;
+    preferArtifact?: boolean;
+    packageRoot?: string;
+    builds?: string;
+    sources?: readonly string[];
+    builder?: Builder;
+  } = {},
 ): Promise<CockpitApp> {
   const packageRoot = options.packageRoot ?? PACKAGE_ROOT;
+  const artifact = join(packageRoot, "dist", "app");
   let root = options.root;
   if (root === undefined) {
-    if (inCheckout(packageRoot)) {
+    if (options.preferArtifact === true && options.rebuild !== true && importsOf(artifact) !== undefined) {
+      root = artifact;
+    } else if (inCheckout(packageRoot)) {
       root = await buildCockpit({
         fresh: options.rebuild === true,
         ...(options.builds === undefined ? {} : { builds: options.builds }),
@@ -195,7 +206,7 @@ export async function cockpitApp(
         ...(options.builder === undefined ? {} : { builder: options.builder }),
       });
     } else {
-      root = join(packageRoot, "dist", "app");
+      root = artifact;
     }
   }
   const imports = importsOf(root);

@@ -14,11 +14,18 @@ import {
   type ScopeHint,
 } from "@niwa-labs/ui";
 import type { SurfaceResolveOutput, SurfaceCatalogOutput } from "@niwa-labs/surface/contract";
+import { normalizeBasePath } from "./client.ts";
 
-export function moduleAsset(path: string, id: string) {
+export function moduleAsset(path: string, id: string, base = "") {
+  const prefix = normalizeBasePath(base);
+  let inner = path;
+  if (prefix !== "") {
+    if (!path.startsWith(prefix + "/")) throw Error("Некорректный адрес модуля");
+    inner = path.slice(prefix.length);
+  }
   if (
-    !/^\/modules\/[a-z0-9._-]+\/[a-z0-9_-]+\/[a-z0-9._-]+\.(js|css)$/i.test(path) ||
-    path.split("/")[2] !== id ||
+    !/^\/modules\/[a-z0-9._-]+\/[a-z0-9_-]+\/[a-z0-9._-]+\.(js|css)$/i.test(inner) ||
+    inner.split("/")[2] !== id ||
     id === ".." ||
     id === "."
   )
@@ -29,11 +36,12 @@ export async function loadScreen(
   module: SurfaceCatalogOutput["modules"][number],
   id: string,
   load: (url: string) => Promise<{ default: UiModuleBundle }> = (url) => import(/* @vite-ignore */ url),
+  base = "",
 ) {
   if (!module.screens.some((s) => s.id === id)) throw Error("Экран отсутствует");
-  const url = moduleAsset(module.entry, module.id);
+  const url = moduleAsset(module.entry, module.id, base);
   for (const path of module.styles ?? []) {
-    const href = moduleAsset(path, module.id);
+    const href = moduleAsset(path, module.id, base);
     if (!document.querySelector('link[href="' + href + '"]')) {
       const link = document.createElement("link");
       link.rel = "stylesheet";
@@ -52,12 +60,14 @@ export function Screen({
   catalog,
   item,
   scope,
+  base = "",
 }: {
   to: Target;
   layout: "full" | "pane";
   catalog: CockpitCatalog;
   item?: Item;
   scope: ScopeHint;
+  base?: string;
 }) {
   const client = useNiwa();
   const nav = useNavigation();
@@ -74,7 +84,7 @@ export function Screen({
   const screen = related ?? info?.screen;
   const module = catalog?.modules.find((m) => m.id === screen?.moduleId);
   const id = screen?.screenId;
-  const View = useMemo(() => (module && id ? lazy(() => loadScreen(module, id)) : null), [module, id]);
+  const View = useMemo(() => (module && id ? lazy(() => loadScreen(module, id, undefined, base)) : null), [module, id, base]);
   if (to.type === "view") return <GlanceView view={to.id} scope={to.scope ?? scope} layout={layout} />;
   const fallback = (
     <>

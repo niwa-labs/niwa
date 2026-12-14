@@ -24,7 +24,7 @@ import { actionName, recordTypeName, seq } from "@niwa-labs/core";
 import type { NiwaApi } from "@niwa-labs/client";
 import { RECORDS_READ_ACTION } from "@niwa-labs/client";
 
-import { typeOf } from "./app.ts";
+import { normalizeBasePath, typeOf } from "./app.ts";
 import type { WebApp } from "./app.ts";
 import {
   AppBroker,
@@ -142,6 +142,12 @@ const ActiveAppInfoSchema = z.object({
   policy: ActivePolicySchema.optional(),
 });
 
+export interface AppGatewayViewer {
+  readonly id: string;
+  readonly kind: string;
+  readonly owner: boolean;
+}
+
 export interface AppGatewayContext {
   readonly home: string;
   readonly api: NiwaApi;
@@ -151,6 +157,8 @@ export interface AppGatewayContext {
   readonly streams: Set<() => void>;
   readonly clientId: string;
   readonly sseType: string;
+  readonly basePath?: string;
+  readonly viewer?: AppGatewayViewer;
 }
 
 type CompiledBundle = { readonly code: string; readonly hash: string; readonly cspHash: string } | { readonly problem: string };
@@ -602,13 +610,22 @@ function renderTrustedAppHostPage(args: {
   readonly permissionsBadge: string;
   readonly sandboxSrcdoc: string;
   readonly hostConfig: Record<string, unknown>;
+  readonly basePath?: string;
+  readonly fontStylesheet?: string;
 }): string {
+  const basePath = normalizeBasePath(args.basePath);
+  const appsHref = `${basePath}/apps`;
+  const hostClientSrc = `${basePath}${APP_HOST_CLIENT_PATH}`;
+  const fontLink =
+    args.fontStylesheet !== undefined
+      ? `<link rel="stylesheet" href="${escapeHtml(args.fontStylesheet.startsWith("/") ? `${basePath}${args.fontStylesheet}` : args.fontStylesheet)}">\n`
+      : "";
   const shortDigest = args.digest.slice(0, 8);
   const headerHtml = args.embedded
     ? ""
     : `<header class="niwa-frame-bar" data-slot="app-host-bar">
   ${niwaSvg("mark", true)}
-  <a class="niwa-frame-back" href="/apps">← Приложения</a>
+  <a class="niwa-frame-back" href="${escapeHtml(appsHref)}">← Приложения</a>
   <div class="niwa-frame-title">
     ${args.icon ? `<span class="niwa-frame-icon" aria-hidden="true">${escapeHtml(args.icon)}</span>` : ""}
     <strong>${escapeHtml(args.title)}</strong>
@@ -618,7 +635,7 @@ function renderTrustedAppHostPage(args: {
   <span class="niwa-frame-pill ${args.readOnly ? "readonly" : ""}" data-slot="permissions-badge">${escapeHtml(args.permissionsBadge)}</span>
   <div class="niwa-frame-actions">
     <button id="niwa-reload-btn" type="button">Обновить</button>
-    <a class="niwa-frame-close" href="/apps">Закрыть</a>
+    <a class="niwa-frame-close" href="${escapeHtml(appsHref)}">Закрыть</a>
   </div>
 </header>`;
 
@@ -628,7 +645,7 @@ function renderTrustedAppHostPage(args: {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 ${niwaIconLink()}
-<title>${escapeHtml(args.title)} · Niwa App</title>
+${fontLink}<title>${escapeHtml(args.title)} · Niwa App</title>
 <style>
 ${NIWA_THEME_CSS}
 html, body { height: 100%; overflow: hidden; display: flex; flex-direction: column; }
@@ -705,7 +722,7 @@ ${headerHtml}
   ></iframe>
 </div>
 <script id="niwa-host-config" type="application/json">${safeInlineJson(args.hostConfig)}</script>
-<script src="${APP_HOST_CLIENT_PATH}"></script>
+<script src="${escapeHtml(hostClientSrc)}"></script>
 </body>
 </html>`;
 }
@@ -834,9 +851,17 @@ export async function userAppResponse(context: AppGatewayContext, request: Reque
     return hostText(400, `app document rejected by sandbox security validator: ${assembled.problems.join("; ")}`);
   }
 
+  const basePath = normalizeBasePath(context.basePath);
   const policy = resolveEffectivePolicy(activeInfo, manifest);
   const effectiveReadOnly = readOnly || policy.approvalStatus !== "approved";
-  const viewer = await viewerOf(context.api, context.clientId);
+  const viewer =
+    context.viewer !== undefined
+      ? { id: context.viewer.id, kind: context.viewer.kind, owner: context.viewer.owner }
+      : await viewerOf(context.api, context.clientId).then((resolvedViewer) => ({
+          id: resolvedViewer.principal?.id ?? resolvedViewer.id,
+          kind: resolvedViewer.principal?.kind ?? (resolvedViewer.owner ? "owner" : "client"),
+          owner: resolvedViewer.owner,
+        }));
   const generation = activeInfo?.generation ?? 1;
 
   const session = context.broker.createSession({
@@ -844,11 +869,7 @@ export async function userAppResponse(context: AppGatewayContext, request: Reque
     digest,
     generation,
     readOnly: effectiveReadOnly,
-    viewer: {
-      id: viewer.principal?.id ?? viewer.id,
-      kind: viewer.principal?.kind ?? (viewer.owner ? "owner" : "client"),
-      owner: viewer.owner,
-    },
+    viewer,
     policy,
   });
 
@@ -870,6 +891,8 @@ export async function userAppResponse(context: AppGatewayContext, request: Reque
     embedded,
     permissionsBadge: permissionsBadgeText(policy, effectiveReadOnly),
     sandboxSrcdoc: assembled.html,
+    basePath,
+    ...(context.app?.fontStylesheet === undefined ? {} : { fontStylesheet: context.app.fontStylesheet }),
     hostConfig: {
       appId: id,
       digest,
@@ -882,6 +905,7 @@ export async function userAppResponse(context: AppGatewayContext, request: Reque
       embedded,
       canFiles: policy.capabilities.files,
       canSessions: policy.capabilities.sessions || policy.fullAccessPlugins.includes("sessions"),
+      basePath,
     },
   });
 
@@ -971,6 +995,12 @@ export async function appBrokerResponse(
     if (!body.success) {
       return hostJson(400, { ok: false, error: { code: "invalid", message: "invalid broker RPC request" } });
     }
+    if (context.viewer !== undefined) {
+      const session = context.broker.getSession(body.data.session);
+      if (session !== undefined && session.viewer.id !== context.viewer.id) {
+        return hostJson(403, { ok: false, error: { code: "denied", message: "viewing session belongs to another viewer" } });
+      }
+    }
     const outcome = await context.broker.handleRpc(context.api, body.data.session, body.data.op, body.data.args, raw.bytes);
     return hostJson(200, outcome);
   }
@@ -987,6 +1017,12 @@ export async function appBrokerResponse(
     try {
       const parsed = BrokerCloseBodySchema.safeParse(JSON.parse(raw.text));
       if (parsed.success) {
+        if (context.viewer !== undefined) {
+          const session = context.broker.getSession(parsed.data.session);
+          if (session !== undefined && session.viewer.id !== context.viewer.id) {
+            return hostText(403, "viewing session belongs to another viewer");
+          }
+        }
         context.broker.destroySession(parsed.data.session, "closed by trusted parent");
       }
     } catch {
@@ -1006,6 +1042,9 @@ export async function appBrokerResponse(
     const session = context.broker.getSession(sessionId);
     if (session === undefined) {
       return hostText(403, "viewing session is expired or revoked");
+    }
+    if (context.viewer !== undefined && session.viewer.id !== context.viewer.id) {
+      return hostText(403, "viewing session belongs to another viewer");
     }
 
     const from = await currentJournalSeq(context.api);
@@ -1131,8 +1170,9 @@ interface StoredAppFile {
   readonly url: string;
 }
 
-function appFileUrl(id: string, name: string): string {
-  return `/api/apps/${encodeURIComponent(id)}/files/${encodeURIComponent(name)}`;
+function appFileUrl(id: string, name: string, basePath = ""): string {
+  const base = normalizeBasePath(basePath);
+  return `${base}/api/apps/${encodeURIComponent(id)}/files/${encodeURIComponent(name)}`;
 }
 
 function contentDispositionHeader(name: string, contentType: string): string {
@@ -1221,7 +1261,7 @@ export async function appFilesResponse(context: AppGatewayContext, request: Requ
             size: linkStat.size,
             contentType: typeOf(name),
             updatedAt: Math.trunc(linkStat.mtimeMs),
-            url: appFileUrl(id, name),
+            url: appFileUrl(id, name, context.basePath),
           });
         } catch {
           // Skip files that disappeared concurrently.
@@ -1286,7 +1326,7 @@ export async function appFilesResponse(context: AppGatewayContext, request: Requ
         size: info.size,
         contentType: typeOf(filename),
         updatedAt: Math.trunc(info.mtimeMs),
-        url: appFileUrl(id, filename),
+        url: appFileUrl(id, filename, context.basePath),
       };
       return hostJson(200, meta);
     }

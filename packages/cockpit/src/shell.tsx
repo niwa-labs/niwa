@@ -378,7 +378,7 @@ export function Shell({ cockpit: c, route }: { cockpit: Cockpit; route: ReturnTy
               </>
             )}
             {page === "work" && <Work work={work} activities={activities} />}
-            {page === "apps" && <Gallery items={apps.data?.sections.find((s) => s.id === "apps")?.items ?? []} />}
+            {page === "apps" && <Gallery items={apps.data?.sections.find((s) => s.id === "apps")?.items ?? []} base={web.base} />}
           </ScreenErrorBoundary>
         </main>
         {selected && (
@@ -429,6 +429,7 @@ export function Shell({ cockpit: c, route }: { cockpit: Cockpit; route: ReturnTy
                   item={chosen || undefined}
                   scope={scope}
                   layout={pane ? "pane" : "full"}
+                  base={web.base}
                 />
               )}
             </ScreenErrorBoundary>

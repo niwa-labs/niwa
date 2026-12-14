@@ -19,12 +19,18 @@ import {
   type NavigationController,
 } from "@niwa-labs/ui";
 import { useEffect, useState } from "react";
-import type { WebClient } from "./client.ts";
+import { normalizeBasePath, type WebClient } from "./client.ts";
 export const pages = ["home", "inbox", "work", "apps"] as const;
 export type Page = (typeof pages)[number];
-export function route(url: URL) {
+export function route(url: URL, base = "") {
+  const prefix = normalizeBasePath(base);
   const query = parseSearch(url.search);
-  const raw = query.tab ?? url.pathname.slice(1);
+  let pathname = url.pathname;
+  if (prefix !== "") {
+    if (pathname === prefix) pathname = "/";
+    else if (pathname.startsWith(prefix + "/")) pathname = pathname.slice(prefix.length);
+  }
+  const raw = query.tab ?? pathname.slice(1);
   const page = pages.find((p) => p === raw) ?? "home";
   const parsed = safeParseTarget(query.target ?? "");
   const selected = parsed.ok
@@ -43,13 +49,15 @@ export function route(url: URL) {
   };
 }
 export function useRoute(web: WebClient) {
-  const [state, set] = useState(() => route(new URL(location.href)));
+  const base = normalizeBasePath(web.base);
+  const rootPath = `${base}/`;
+  const [state, set] = useState(() => route(new URL(location.href), base));
   const [pinned, pin] = useState(false);
 
   const { page, scope, pane, selected } = state;
   function path(tab: Page, to: Target | null, root = scope.root) {
     return (
-      "/" +
+      rootPath +
       stringifySearch({ tab, mode: pane ? "pane" : undefined, ...scope, root, target: to && formatTarget(to) })
     );
   }
@@ -60,12 +68,12 @@ export function useRoute(web: WebClient) {
       "",
     );
     history.pushState({ niwa: true }, "", url);
-    set(route(new URL(location.href)));
+    set(route(new URL(location.href), base));
     if (pane || !new URL(location.href).searchParams.has("target")) window.scrollTo(0, 0);
   }
   useEffect(() => {
     const pop = () => {
-      set(route(new URL(location.href)));
+      set(route(new URL(location.href), base));
       requestAnimationFrame(() => {
         window.scrollTo(0, history.state?.y ?? 0);
         const drawer = document.querySelector(".desk>aside");
@@ -91,7 +99,7 @@ export function useRoute(web: WebClient) {
       if (history.state?.niwa) history.back();
       else {
         history.replaceState(null, "", path(page, null));
-        set(route(new URL(location.href)));
+        set(route(new URL(location.href), base));
       }
     },
   };
@@ -102,6 +110,6 @@ export function useRoute(web: WebClient) {
     nav,
     tab: (tab: Page) => push(path(tab, null)),
     project: (root: string) =>
-      push("/" + stringifySearch({ tab: page, root: root || undefined, mode: pane ? "pane" : undefined })),
+      push(rootPath + stringifySearch({ tab: page, root: root || undefined, mode: pane ? "pane" : undefined })),
   };
 }

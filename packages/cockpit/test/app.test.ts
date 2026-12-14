@@ -149,6 +149,37 @@ test("an installed package serves the app it was packed with, and builds nothing
   await expect(cockpitApp({ packageRoot: folder(), builder: never })).rejects.toThrow("was not built");
 });
 
+test("preferArtifact uses prebuilt dist/app without invoking Vite even when vite.config.ts exists", async () => {
+  const checkout = folder();
+  const artifact = join(checkout, "dist", "app");
+  writeFileSync(join(checkout, "vite.config.ts"), "export default {};\n");
+  await fakeBuilder().builder(artifact);
+
+  const never = async () => {
+    throw new Error("preferArtifact must not invoke Vite when dist/app is ready");
+  };
+  const app = await cockpitApp({ packageRoot: checkout, preferArtifact: true, builder: never });
+  expect(app.root).toBe(artifact);
+  expect(Object.keys(app.imports).sort()).toEqual(SHARED_MODULES.map((one) => one.name).sort());
+
+  // When dist/app is missing, preferArtifact falls back to building from sources in a checkout.
+  const emptyCheckout = folder();
+  const builds = folder();
+  const sources = folder();
+  writeFileSync(join(emptyCheckout, "vite.config.ts"), "export default {};\n");
+  writeFileSync(join(sources, "page.tsx"), "export {};\n");
+  const made = fakeBuilder();
+  const built = await cockpitApp({
+    packageRoot: emptyCheckout,
+    preferArtifact: true,
+    builds,
+    sources: [sources],
+    builder: made.builder,
+  });
+  expect(made.built).toHaveLength(1);
+  expect(built.root.startsWith(builds)).toBe(true);
+});
+
 test("packing builds the app and ships it, with the entry that serves it and nothing that builds it", () => {
   const manifest = JSON.parse(readFileSync(join(PACKAGE_ROOT, "package.json"), "utf8")) as { files: string[]; scripts: Record<string, string> };
   expect(manifest.scripts.prepack).toBe(manifest.scripts.build);

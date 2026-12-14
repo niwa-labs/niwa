@@ -1,4 +1,5 @@
 import { NiwaSpinner } from "@niwa-labs/ui";
+import { normalizeBasePath } from "./client.ts";
 import { ActivityDetails, type activityIndex } from "./progress.tsx";
 import { useState } from "react";
 import {
@@ -298,7 +299,7 @@ type App = {
   pendingApprovalCount?: number;
 };
 type AppPage = { apps: App[]; total: number; nextCursor?: string; hasMore?: boolean };
-export function appPath(id: string, digest?: string) {
+export function appPath(id: string, digest?: string, base = "") {
   if (
     !/^[a-z0-9][a-z0-9.-]{0,63}$/.test(id) ||
     id.includes("..") ||
@@ -306,10 +307,11 @@ export function appPath(id: string, digest?: string) {
     (digest !== undefined && !/^[0-9a-f]{64}$/.test(digest))
   )
     throw Error("Неверный адрес приложения");
-  return "/a/" + id + "/" + (digest ? digest + "/" : "");
+  const prefix = normalizeBasePath(base);
+  return prefix + "/a/" + id + "/" + (digest ? digest + "/" : "");
 }
 // Only the authenticated web wrapper runs here. It isolates app code in an opaque child.
-export function Gallery({ items }: { items: readonly Item[] }) {
+export function Gallery({ items, base = "" }: { items: readonly Item[]; base?: string }) {
   const [history, setHistory] = useState<string[]>([]);
   const result = useQueryAction<AppPage>("app.list", { limit: 24, cursor: history.at(-1) });
   const [selected, select] = useState("");
@@ -358,7 +360,7 @@ export function Gallery({ items }: { items: readonly Item[] }) {
             </small>
             <code title={a.version ?? a.head}>{a.version ?? a.head ?? "Версия неизвестна"}</code>
             <button onClick={() => select(a.id)}>Просмотр</button>{" "}
-            <a href={appPath(a.id)} target="_blank" rel="noopener noreferrer">
+            <a href={appPath(a.id, undefined, base)} target="_blank" rel="noopener noreferrer">
               Открыть ↗
             </a>
           </article>
@@ -398,7 +400,7 @@ export function Gallery({ items }: { items: readonly Item[] }) {
             title={selected}
             sandbox="allow-scripts allow-same-origin"
             referrerPolicy="no-referrer"
-            src={appPath(selected) + "?embed=1"}
+            src={appPath(selected, undefined, base) + "?embed=1"}
           />
         </>
       )}

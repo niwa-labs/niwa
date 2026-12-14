@@ -2,11 +2,11 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { act } from "react";
 import { target, type Item } from "@niwa-labs/ui";
-import { CockpitApp, bootCockpit } from "../src/boot.tsx";
+import { CockpitApp, bootCockpit, readBasePath } from "../src/boot.tsx";
 import { createWebClient } from "../src/client.ts";
 import { appPath, decisions } from "../src/workspace.tsx";
 import { moduleAsset, loadScreen } from "../src/screen.tsx";
-import { pages } from "../src/router.tsx";
+import { pages, route } from "../src/router.tsx";
 import { fetching, json } from "./support.ts";
 
 let createRoot: typeof import("react-dom/client").createRoot;
@@ -611,6 +611,143 @@ test("pinned studios render in the left navigation rail and open full-width", as
     expect(container.querySelector(".desk")?.getAttribute("data-expanded")).toBe("true");
     expect(swarmBtn.getAttribute("aria-current")).toBe("page");
   } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    cockpit.stop();
+    history.replaceState(null, "", "/");
+  }
+});
+
+test("basePath helpers read meta tag, strip prefix in router, and prefix app, module, API, and trace URLs", async () => {
+  const meta = document.createElement("meta");
+  meta.name = "niwa-base";
+  meta.content = "/niwa/";
+  document.head.append(meta);
+  try {
+    expect(readBasePath()).toBe("/niwa");
+    meta.content = "/";
+    expect(readBasePath()).toBe("");
+    meta.content = "/nested/sub/";
+    expect(readBasePath()).toBe("/nested/sub");
+  } finally {
+    meta.remove();
+  }
+  expect(readBasePath()).toBe("");
+
+  expect(route(new URL("https://example.com/niwa/apps"), "/niwa").page).toBe("apps");
+  expect(route(new URL("https://example.com/niwa"), "/niwa").page).toBe("home");
+  expect(route(new URL("https://example.com/niwa/journal"), "/niwa").selected).toEqual(target.screen("host.journal"));
+  expect(route(new URL("https://example.com/apps"), "").page).toBe("apps");
+
+  expect(appPath("demo", undefined, "/niwa")).toBe("/niwa/a/demo/");
+  const version = "a".repeat(64);
+  expect(appPath("demo", version, "/niwa/")).toBe(`/niwa/a/demo/${version}/`);
+
+  expect(moduleAsset("/niwa/modules/x/abcd/index.js", "x", "/niwa")).toBe("/niwa/modules/x/abcd/index.js");
+  expect(() => moduleAsset("/modules/x/abcd/index.js", "x", "/niwa")).toThrow();
+  expect(() => moduleAsset("/niwa/modules/other/abcd/index.js", "x", "/niwa")).toThrow();
+
+  const component = () => null;
+  const mod = {
+    id: "x",
+    plugin: "demo",
+    entry: "/niwa/modules/x/abcd/index.js",
+    digest: "abcd",
+    screens: [{ id: "x.one", layouts: ["full" as const], commands: [], params: {}, title: "One" }],
+  };
+  const loadedUrls: string[] = [];
+  const load = async (url: string) => {
+    loadedUrls.push(url);
+    return { default: { id: "x", screens: { "x.one": component } } };
+  };
+  expect((await loadScreen(mod, "x.one", load, "/niwa")).default).toBe(component);
+  expect(loadedUrls).toEqual(["/niwa/modules/x/abcd/index.js"]);
+
+  // Full CockpitApp booted with base "/niwa" prefixes API, SSE, history URLs, Gallery links, and trace fetches.
+  history.replaceState(null, "", "/niwa/");
+  const seenUrls: string[] = [];
+  const sseUrls: string[] = [];
+  const origFetch = globalThis.fetch;
+  const traceRequests: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    traceRequests.push(url);
+    return Response.json({ causes: [], trace: [] });
+  }) as unknown as typeof fetch;
+
+  const request = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    seenUrls.push(url);
+    if (url === "/niwa/api/viewer") return Response.json({ owner: true, id: "owner", actions: [] });
+    if (url === "/niwa/api/catalogue") return Response.json({ modules: [], views: [], favorites: [] });
+    if (url === "/niwa/api/info") return Response.json({ seq: 1 });
+    if (url.startsWith("/niwa/api/history")) {
+      return Response.json({
+        records: [
+          {
+            seq: 1,
+            id: "rec-trace-1",
+            stream: "default",
+            type: "task.created",
+            schema: 1,
+            root: "rec-trace-1",
+            cause: null,
+            at: 1_700_000_000_000,
+            actor: { kind: "host" },
+            data: { title: "Check basePath" },
+          },
+        ],
+      });
+    }
+    const { action } = JSON.parse(String(init?.body ?? "{}"));
+    if (action === "app.list") {
+      return Response.json({ apps: [{ id: "demo", title: "Demo", pinned: false }], total: 1 });
+    }
+    if (action === "surface.read") {
+      return Response.json({
+        state: "ok",
+        value: { view: "home", asOf: 1000, scope: { kind: "global" }, sections: [] },
+        stamp: { rev: "1" },
+      });
+    }
+    return Response.json({ items: [] });
+  }) as unknown as typeof fetch;
+
+  const cockpit = await bootCockpit({
+    base: "/niwa/",
+    fetch: request,
+    events: (url) => {
+      sseUrls.push(url);
+      const source = new EventTarget() as EventSource;
+      source.close = () => {};
+      queueMicrotask(() => source.dispatchEvent(new Event("ready")));
+      return source;
+    },
+  });
+  expect(cockpit.base).toBe("/niwa");
+  expect(cockpit.web.base).toBe("/niwa");
+  expect(sseUrls[0]).toBe("/niwa/api/live");
+  expect(seenUrls).toContain("/niwa/api/viewer");
+  expect(seenUrls).toContain("/niwa/api/catalogue");
+
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<CockpitApp cockpit={cockpit} />));
+    const appsBtn = Array.from(container.querySelectorAll("nav button")).find((b) => b.textContent?.includes("Приложения"))!;
+    await act(async () => appsBtn.click());
+    expect(new URL(location.href).pathname).toBe("/niwa/");
+    expect(new URL(location.href).searchParams.get("tab")).toBe("apps");
+    expect(container.querySelector(".gallery a")?.getAttribute("href")).toBe("/niwa/a/demo/");
+
+    const journalBtn = container.querySelector<HTMLButtonElement>('footer button[aria-label="Журнал"]')!;
+    await act(async () => journalBtn.click());
+    const row = container.querySelector<HTMLButtonElement>('button[data-slot="record"]')!;
+    await act(async () => row.click());
+    expect(traceRequests).toContain("/niwa/trace-data/rec-trace-1");
+  } finally {
+    globalThis.fetch = origFetch;
     await act(async () => root.unmount());
     container.remove();
     cockpit.stop();

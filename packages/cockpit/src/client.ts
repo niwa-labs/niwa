@@ -13,8 +13,21 @@ import { readPreference, savePreference } from "./preferences.ts";
 
 type Listener = (n: ChangeNotice) => void;
 export type TransportOptions = { fetch?: typeof fetch; base?: string; events?: (url: string) => EventSource };
+
+export function normalizeBasePath(raw?: string | null): string {
+  if (!raw) return "";
+  const trimmed = raw.trim().replace(/^\/+|\/+$/g, "");
+  return trimmed === "" ? "" : `/${trimmed}`;
+}
+
+export function readBasePath(doc: Document | null | undefined = typeof document !== "undefined" ? document : undefined): string {
+  const content = doc?.querySelector('meta[name="niwa-base"]')?.getAttribute("content");
+  return normalizeBasePath(content);
+}
+
 export function createWebClient(options: TransportOptions = {}) {
-  const base = (options.base ?? "").replace(/\/$/, "");
+  const rawBase = options.base?.trim() ?? "";
+  const base = /^https?:\/\//i.test(rawBase) ? rawBase.replace(/\/+$/, "") : normalizeBasePath(rawBase);
   const request = options.fetch ?? fetch;
   let rebind = () => {};
   const listeners = new Map<string, Set<Listener>>();
@@ -317,6 +330,7 @@ export function createWebClient(options: TransportOptions = {}) {
     report: unsupported,
   };
   return {
+    base,
     get closed() {
       return closed;
     },

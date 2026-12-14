@@ -4,9 +4,11 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { TooltipProvider } from "@niwa-labs/ui-kit";
 import { NiwaProvider } from "@niwa-labs/ui";
 import { useState, useEffect } from "react";
-import { createWebClient, type TransportOptions } from "./client.ts";
+import { createWebClient, readBasePath, type TransportOptions } from "./client.ts";
 import { Shell } from "./shell.tsx";
 import { useRoute } from "./router.tsx";
+
+export { readBasePath } from "./client.ts";
 
 export async function bootCockpit(options: TransportOptions = {}) {
   const web = createWebClient(options);
@@ -17,6 +19,7 @@ export async function bootCockpit(options: TransportOptions = {}) {
     if (web.closed) throw Error("Доступ отозван");
     const queries = new QueryClient();
     return {
+      base: web.base,
       web,
       viewer,
       catalog,
@@ -61,7 +64,8 @@ export async function mountCockpit(container: Element) {
   const root = createRoot(container);
   root.render(<p role="status"><NiwaSpinner aria-hidden /> Подключаемся к Niwa…</p>);
   try {
-    const cockpit = await bootCockpit();
+    const base = readBasePath();
+    const cockpit = await bootCockpit({ base });
     root.render(<CockpitApp cockpit={cockpit} />);
     return () => {
       root.unmount();

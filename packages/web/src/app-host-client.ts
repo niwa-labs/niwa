@@ -20,6 +20,7 @@ interface HostConfig {
   readonly embedded: boolean;
   readonly canFiles: boolean;
   readonly canSessions: boolean;
+  readonly basePath?: string;
 }
 
 interface DomElementLike {
@@ -145,6 +146,8 @@ function boot(): void {
     return;
   }
 
+  const base = (config.basePath ?? "").replace(/\/+$/, "");
+
   const draftBanner = doc.getElementById("niwa-draft-banner");
   const crashBanner = doc.getElementById("niwa-crash-banner");
   const discussPanel = doc.getElementById("niwa-discuss-panel");
@@ -184,13 +187,13 @@ function boot(): void {
     const payload = JSON.stringify({ session: config.viewSessionId });
     try {
       if (typeof nav?.sendBeacon === "function") {
-        nav.sendBeacon("/api/app-broker/close", new Blob([payload], { type: "application/json" }));
+        nav.sendBeacon(`${base}/api/app-broker/close`, new Blob([payload], { type: "application/json" }));
         return;
       }
     } catch {
       // Fall back to fetch below.
     }
-    void fetch("/api/app-broker/close", {
+    void fetch(`${base}/api/app-broker/close`, {
       method: "POST",
       credentials: "same-origin",
       headers: { "content-type": "application/json" },
@@ -248,7 +251,7 @@ function boot(): void {
     const cleanSub = currentInternalPath.replace(/^\/+/, "");
     const params = new URLSearchParams(win.location.search);
     const qs = params.toString();
-    const nextUrl = `/a/${encodeURIComponent(config.appId)}/${cleanSub}${qs ? `?${qs}` : ""}${win.location.hash}`;
+    const nextUrl = `${base}/a/${encodeURIComponent(config.appId)}/${cleanSub}${qs ? `?${qs}` : ""}${win.location.hash}`;
     win.location.replace(nextUrl);
   }
 
@@ -272,7 +275,7 @@ function boot(): void {
     op: string,
     args: unknown,
   ): Promise<{ ok: true; value: unknown } | { ok: false; error: { code: string; message: string; details?: unknown } }> {
-    const response = await fetch("/api/app-broker/rpc", {
+    const response = await fetch(`${base}/api/app-broker/rpc`, {
       method: "POST",
       credentials: "same-origin",
       headers: { "content-type": "application/json" },
@@ -296,9 +299,9 @@ function boot(): void {
     args: Record<string, unknown>,
   ): Promise<{ ok: true; value: unknown } | { ok: false; error: { code: string; message: string } }> {
     if (!config.canFiles) return { ok: false, error: { code: "denied", message: "app does not have file permission" } };
-    const base = `/api/apps/${encodeURIComponent(config.appId)}/files`;
+    const filesBase = `${base}/api/apps/${encodeURIComponent(config.appId)}/files`;
     if (op === "files.list") {
-      const res = await fetch(base, { credentials: "same-origin" });
+      const res = await fetch(filesBase, { credentials: "same-origin" });
       if (!res.ok) return { ok: false, error: { code: "unavailable", message: await res.text() } };
       const body = (await res.json()) as { files?: unknown[] };
       return { ok: true, value: { items: Array.isArray(body.files) ? body.files : [] } };
@@ -307,7 +310,7 @@ function boot(): void {
     if (!isSafeFilename(name)) return { ok: false, error: { code: "invalid", message: "invalid filename" } };
 
     if (op === "files.read") {
-      const res = await fetch(`${base}/${encodeURIComponent(name)}`, { credentials: "same-origin" });
+      const res = await fetch(`${filesBase}/${encodeURIComponent(name)}`, { credentials: "same-origin" });
       if (res.status === 404) return { ok: false, error: { code: "not_found", message: "file not found" } };
       if (!res.ok) return { ok: false, error: { code: "unavailable", message: await res.text() } };
       const buf = new Uint8Array(await res.arrayBuffer());
@@ -332,7 +335,7 @@ function boot(): void {
       if (bytes.byteLength > MAX_FILE_BYTES) {
         return { ok: false, error: { code: "invalid", message: "file exceeds 25 MiB limit" } };
       }
-      const res = await fetch(`${base}?name=${encodeURIComponent(name)}`, {
+      const res = await fetch(`${filesBase}?name=${encodeURIComponent(name)}`, {
         method: "POST",
         credentials: "same-origin",
         headers: {
@@ -346,7 +349,7 @@ function boot(): void {
     }
 
     if (op === "files.delete") {
-      const res = await fetch(`${base}/${encodeURIComponent(name)}`, {
+      const res = await fetch(`${filesBase}/${encodeURIComponent(name)}`, {
         method: "DELETE",
         credentials: "same-origin",
       });
@@ -359,7 +362,7 @@ function boot(): void {
 
   function openSessionStream(subId: string, sessionId: string): void {
     if (!config.canSessions || !ES) return;
-    const es = new ES(`/api/sessions/${encodeURIComponent(sessionId)}/stream`);
+    const es = new ES(`${base}/api/sessions/${encodeURIComponent(sessionId)}/stream`);
     sessionStreams.set(subId, es);
     es.addEventListener("record", (ev) => {
       try {
@@ -450,7 +453,7 @@ function boot(): void {
         if (config.embedded && win.parent && win.parent !== (win as unknown)) {
           win.parent.postMessage({ type: "niwa:app-navigate", target }, win.location.origin);
         } else {
-          win.location.assign(`/?target=${encodeURIComponent(target)}`);
+          win.location.assign(`${base}/?target=${encodeURIComponent(target)}`);
         }
       }
       postPort({ v: PROTOCOL_VERSION, kind: "res", id, ok: true, value: undefined });
@@ -468,7 +471,7 @@ function boot(): void {
         if (config.embedded && win.parent && win.parent !== (win as unknown)) {
           win.parent.postMessage({ type: "niwa:app-navigate", target: navResult.target }, win.location.origin);
         } else {
-          win.location.assign(`/?target=${encodeURIComponent(navResult.target)}`);
+          win.location.assign(`${base}/?target=${encodeURIComponent(navResult.target)}`);
         }
       }
       postPort({ v: PROTOCOL_VERSION, kind: "res", id, ok: true, value: undefined });
@@ -544,7 +547,7 @@ function boot(): void {
   let sseOpenedOnce = false;
   function connectBrokerEvents(): void {
     if (destroyed || !ES) return;
-    eventSource = new ES(`/api/app-broker/events?session=${encodeURIComponent(config.viewSessionId)}`);
+    eventSource = new ES(`${base}/api/app-broker/events?session=${encodeURIComponent(config.viewSessionId)}`);
     eventSource.onopen = () => {
       if (sseOpenedOnce && !config.readOnly && !crashLoopTripped) {
         void callBrokerRpc("_checkHead", {}).then((res) => {
@@ -643,7 +646,7 @@ function boot(): void {
   rollbackBtn?.addEventListener("click", () => {
     if (!config.previousVersion) return;
     rollbackBtn.disabled = true;
-    void fetch("/api/call", {
+    void fetch(`${base}/api/call`, {
       method: "POST",
       credentials: "same-origin",
       headers: { "content-type": "application/json" },

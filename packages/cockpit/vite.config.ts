@@ -63,6 +63,12 @@ export default defineConfig({
     thirdPartyNotices(),
   ],
   resolve: { dedupe: ["react", "react-dom", "@tanstack/react-query", "zod"] },
+  experimental: {
+    renderBuiltUrl(_filename, { hostType }) {
+      if (hostType === "css" || hostType === "js") return { relative: true };
+      return undefined;
+    },
+  },
   build: {
     outDir: "dist/app",
     emptyOutDir: true,

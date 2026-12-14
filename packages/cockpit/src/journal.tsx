@@ -1,6 +1,6 @@
 import { NiwaSpinner } from "@niwa-labs/ui";
 import { NewItemsBuffer, target, useNavigation, useSnapshot } from "@niwa-labs/ui"
-import type { JournalRecord as StoredRecord, WebClient } from "./client.ts"
+import { normalizeBasePath, type JournalRecord as StoredRecord, type WebClient } from "./client.ts"
 import { CopyValue, DataValue } from "@niwa-labs/ui-kit";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -269,11 +269,12 @@ function TraceList({ records, title, open }: { records: ChainRecord[]; title: st
   );
 }
 
-function RecordPanel({ records, record, id, close }: {
+function RecordPanel({ records, record, id, close, base = "" }: {
   records: readonly StoredRecord[];
   record: StoredRecord | undefined;
   id: string;
   close: () => void;
+  base?: string;
 }) {
   const nav=useNavigation()
   const panel = useRef<HTMLDialogElement>(null);
@@ -287,10 +288,11 @@ function RecordPanel({ records, record, id, close }: {
     if (panel.current) panel.current.scrollTop = 0;
   }, [currentId]);
 
+  const prefix = normalizeBasePath(base);
   const chain = useQuery({
-    queryKey: ["trace", currentId],
+    queryKey: ["trace", prefix, currentId],
     queryFn: async ({ signal }) => {
-      const response = await fetch("/trace-data/" + encodeURIComponent(currentId), { signal });
+      const response = await fetch(prefix + "/trace-data/" + encodeURIComponent(currentId), { signal });
       if (response.status === 404) return null;
       if (!response.ok) throw new Error("Не удалось загрузить цепочку");
       return (await response.json()) as Chain;
@@ -358,9 +360,9 @@ export function Journal({web,recordId}:{web:WebClient,recordId?:string}){
  },"surface")
  if(result.error)return <p role="alert">{result.error.message}<button onClick={result.refetch}>Повторить</button></p>
  if(!result.data)return <p>Загружаем журнал…</p>
- return <NewItemsBuffer items={result.data} identify={r=>r.id}>{records=><JournalRows records={records} recordId={recordId}/>}</NewItemsBuffer>
+ return <NewItemsBuffer items={result.data} identify={r=>r.id}>{records=><JournalRows records={records} recordId={recordId} base={web.base}/>}</NewItemsBuffer>
 }
-export function JournalRows({records,recordId}:{records:readonly StoredRecord[],recordId?:string}){
+export function JournalRows({records,recordId,base:basePath}:{records:readonly StoredRecord[],recordId?:string,base?:string}){
   const [family, setFamily] = useState("");
   const [author, setAuthor] = useState("");
   const [hour, setHour] = useState<number>();
@@ -448,7 +450,7 @@ export function JournalRows({records,recordId}:{records:readonly StoredRecord[],
           })}
         </ol>
       )}
-      {activeId && <RecordPanel key={activeId} id={activeId} records={records} record={selected ?? records.find((record) => record.id === activeId)}
+      {activeId && <RecordPanel key={activeId} id={activeId} records={records} record={selected ?? records.find((record) => record.id === activeId)} base={basePath}
         close={() => { select(undefined); closeId(recordId ?? ""); }} />}
     </article>
   );
