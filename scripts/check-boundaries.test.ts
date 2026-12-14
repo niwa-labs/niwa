@@ -448,4 +448,26 @@ import { useState } from "react";`,
       expect(uiKitPkg.manifest.name).toBe("@niwa-labs/ui-kit");
     });
   });
+
+  describe("@niwa-labs/decision boundaries", () => {
+    test("registers decision as a base plugin with records and flow entries and exposes it to workflow", () => {
+      const spec = GRAPH["@niwa-labs/decision"];
+      expect(spec?.repo).toBe("niwa");
+      expect(spec?.zone).toBe("built");
+      expect(spec?.kind).toBe("plugin");
+      expect(spec?.entries).toEqual([".", "./records", "./flow"]);
+      expect(GRAPH["@niwa-labs/workflow"]?.deps["@niwa-labs/decision"]).toBe("*");
+
+      const decisionPkg = pkg("@niwa-labs/decision", "export {};");
+      const wfOk = pkg("@niwa-labs/workflow", `import type { Result } from "@niwa-labs/decision/records";`, {
+        deps: { "@niwa-labs/decision": "workspace:*" },
+      });
+      expect(rules([wfOk, decisionPkg])).toEqual([]);
+
+      const wfRootForbidden = pkg("@niwa-labs/workflow", `import { decision } from "@niwa-labs/decision";`, {
+        deps: { "@niwa-labs/decision": "workspace:*" },
+      });
+      expect(rules([wfRootForbidden, decisionPkg])).toEqual(["plugin-entry"]);
+    });
+  });
 });

@@ -128,6 +128,19 @@
         "zod": "^4.6.7",
       },
     },
+    "packages/decision": {
+      "name": "@niwa-labs/decision",
+      "version": "0.8.1",
+      "dependencies": {
+        "@niwa-labs/core": "workspace:*",
+        "@niwa-labs/plugin": "workspace:*",
+        "@niwa-labs/script": "workspace:*",
+        "zod": "^4.6.7",
+      },
+      "devDependencies": {
+        "@niwa-labs/testing": "workspace:*",
+      },
+    },
     "packages/digest": {
       "name": "@niwa-labs/digest",
       "version": "0.8.1",
@@ -467,6 +480,7 @@
         "@niwa-labs/client": "workspace:*",
         "@niwa-labs/cockpit": "workspace:*",
         "@niwa-labs/core": "workspace:*",
+        "@niwa-labs/decision": "workspace:*",
         "@niwa-labs/digest": "workspace:*",
         "@niwa-labs/flow": "workspace:*",
         "@niwa-labs/flow-code": "workspace:*",
@@ -831,6 +845,7 @@
       "version": "0.8.1",
       "dependencies": {
         "@niwa-labs/core": "workspace:*",
+        "@niwa-labs/decision": "workspace:*",
         "@niwa-labs/flow": "workspace:*",
         "@niwa-labs/flow-code": "workspace:*",
         "@niwa-labs/flow-eval": "workspace:*",
@@ -1093,6 +1108,8 @@
     "@niwa-labs/cockpit": ["@niwa-labs/cockpit@workspace:packages/cockpit"],
 
     "@niwa-labs/core": ["@niwa-labs/core@workspace:packages/core"],
+
+    "@niwa-labs/decision": ["@niwa-labs/decision@workspace:packages/decision"],
 
     "@niwa-labs/digest": ["@niwa-labs/digest@workspace:packages/digest"],
 

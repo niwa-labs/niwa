@@ -11,6 +11,7 @@
   },
   "dependencies": {
     "@niwa-labs/core": "workspace:*",
+    "@niwa-labs/decision": "workspace:*",
     "@niwa-labs/flow": "workspace:*",
     "@niwa-labs/flow-code": "workspace:*",
     "@niwa-labs/flow-eval": "workspace:*",

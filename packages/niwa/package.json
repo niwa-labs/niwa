@@ -19,6 +19,7 @@
     "@niwa-labs/client": "workspace:*",
     "@niwa-labs/cockpit": "workspace:*",
     "@niwa-labs/core": "workspace:*",
+    "@niwa-labs/decision": "workspace:*",
     "@niwa-labs/digest": "workspace:*",
     "@niwa-labs/flow": "workspace:*",
     "@niwa-labs/flow-code": "workspace:*",

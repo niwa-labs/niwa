@@ -39,6 +39,54 @@ export {
 } from "@niwa-labs/surface";
 export type { SurfacesOptions } from "@niwa-labs/surface";
 export { chatId, telegram } from "@niwa-labs/telegram";
+export {
+  bind as bindDecision,
+  decision,
+  defineDecision,
+  llamaServerDecisionEngine,
+  runDecisionProbeBatch,
+  scriptedDecisionEngine,
+  systemOneDecisionEngine,
+} from "@niwa-labs/decision";
+export { decide } from "@niwa-labs/decision/flow";
+export type {
+  Answer as DecisionAnswer,
+  Answers as DecisionAnswers,
+  Bad as DecisionBad,
+  Batch as DecisionBatch,
+  Binding as DecisionBinding,
+  Branch as DecisionBranch,
+  DecisionName,
+  DecisionPluginOptions,
+  Endpoint as DecisionEndpoint,
+  Engine as DecisionEngine,
+  EngineConfig as DecisionEngineConfig,
+  Evidence as DecisionEvidence,
+  Failure as DecisionFailure,
+  Good as DecisionGood,
+  ImageRef as DecisionImageRef,
+  ImageResolver as DecisionImageResolver,
+  Input as DecisionInput,
+  LlamaServerEngineOptions,
+  Meta as DecisionMeta,
+  Observation as DecisionObservation,
+  Observations as DecisionObservations,
+  Option as DecisionOption,
+  PairList as DecisionPairList,
+  ProbeBatchOptions as DecisionProbeBatchOptions,
+  ProbeBatchReport as DecisionProbeBatchReport,
+  ProbeInventory as DecisionProbeInventory,
+  ProbeScenarioResult as DecisionProbeScenarioResult,
+  Provider as DecisionProvider,
+  Question as DecisionQuestion,
+  Questions as DecisionQuestions,
+  Result as DecisionResult,
+  ScriptedEngineOptions,
+  Spec as DecisionSpec,
+  SystemOneCodec,
+  SystemOneEngineOptions,
+  Timing as DecisionTiming,
+} from "@niwa-labs/decision";
 
 // Names two packages declare each: the contracts of core, and the first plugin that needs the name.
 export { SessionRefSchema } from "@niwa-labs/core";
