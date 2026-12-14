@@ -307,3 +307,18 @@ test("reserved server addresses are answered by the server, while /journal serve
   }
   expect(await (await webFetch(`${web.url}/journal`, opening)).text()).toContain('type="importmap"');
 });
+
+test("a missing UI module entry directory degrades to a 500 module problem without crashing the web server", async () => {
+  const { web, dir } = await setup();
+  const { rm } = await import("node:fs/promises");
+  await rm(dir, { recursive: true, force: true });
+  const catRes = await webFetch(`${web.url}/api/catalogue`);
+  expect(catRes.status).toBe(200);
+  const catalogue = (await catRes.json()) as Catalogue;
+  const demo = catalogue.modules.find((m) => m.id === "demo")!;
+  expect(demo).toBeDefined();
+  const modRes = await webFetch(`${web.url}${demo.entry}`);
+  expect(modRes.status).toBe(500);
+  // Server stays responsive after handling the missing module directory.
+  expect((await webFetch(`${web.url}/api/catalogue`)).status).toBe(200);
+});

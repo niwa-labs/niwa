@@ -410,19 +410,23 @@ async function loadOrBuildModule(entry: string, shared: readonly string[]): Prom
     }
   }
 
-  const result = await Bun.build({
-    throw: false,
-    entrypoints: [entry],
-    target: "browser",
-    format: "esm",
-    plugins: [sharedImports(shared)],
-    minify: true,
-    define: { "process.env.NODE_ENV": JSON.stringify("production") },
-    jsx: { runtime: "automatic", importSource: "react", development: false },
-  });
-  if (!result.success) return { problem: result.logs.map((log) => log.message).join("\n") };
-  const output = result.outputs.find((file) => file.kind === "entry-point") ?? result.outputs[0];
-  if (output === undefined) return { problem: "the build made no file" };
-  const code = await output.text();
-  return { code, hash: createHash("sha256").update(code).digest("hex") };
+  try {
+    const result = await Bun.build({
+      throw: false,
+      entrypoints: [entry],
+      target: "browser",
+      format: "esm",
+      plugins: [sharedImports(shared)],
+      minify: true,
+      define: { "process.env.NODE_ENV": JSON.stringify("production") },
+      jsx: { runtime: "automatic", importSource: "react", development: false },
+    });
+    if (!result.success) return { problem: result.logs.map((log) => log.message).join("\n") };
+    const output = result.outputs.find((file) => file.kind === "entry-point") ?? result.outputs[0];
+    if (output === undefined) return { problem: "the build made no file" };
+    const code = await output.text();
+    return { code, hash: createHash("sha256").update(code).digest("hex") };
+  } catch (error) {
+    return { problem: error instanceof Error ? error.message : String(error) };
+  }
 }
