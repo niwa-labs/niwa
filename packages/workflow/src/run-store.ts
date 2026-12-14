@@ -12,6 +12,7 @@ import type { Address, Answer, Effect, JournalReader, JsonValue, Principal, Reco
 import { RequestAnswered, RequestCancelledRecord, RequestCreated, RequestExpiredRecord } from "@niwa-labs/requests/records";
 import type { RequestId } from "@niwa-labs/requests/records";
 import {
+  SessionActivity,
   SessionEnded,
   SessionMarked,
   SessionOperationCancelled,
@@ -19,6 +20,7 @@ import {
   SessionOperationUncertain,
   SessionStartReserved,
   SessionStarted,
+  SessionToolDelta,
   SessionTransferred,
   SessionTurnSettled,
   SessionTurnStarted,
@@ -182,7 +184,7 @@ export interface RequestRecordState {
   seq: Seq;
 }
 
-/** Folded state of a session tracked for workflow ownership & waiting display. */
+/** Folded state of a session tracked for workflow ownership, waiting display, and Kimi progress metrics. */
 export interface SessionRecordState {
   readonly ref: string;
   readonly id: string;
@@ -190,6 +192,11 @@ export interface SessionRecordState {
   ownerRun?: string;
   ended: boolean;
   lastTurn?: number;
+  rounds: number;
+  toolCalls: number;
+  activeTool?: string;
+  readonly seenRounds: Set<string>;
+  readonly seenToolCalls: Set<string>;
   startedAt: number;
   startedSeq: Seq;
 }
@@ -239,6 +246,8 @@ export const RUN_STORE_TYPES: readonly RecordTypeName[] = [
   SessionEnded.name,
   SessionTurnStarted.name,
   SessionTurnSettled.name,
+  SessionActivity.name,
+  SessionToolDelta.name,
   SessionOperationReady.name,
   SessionOperationCancelled.name,
   SessionOperationUncertain.name,
@@ -710,6 +719,10 @@ export class RunStore {
           recordId: row.id,
           ...(data.run === undefined ? {} : { ownerRun: data.run }),
           ended: false,
+          rounds: 0,
+          toolCalls: 0,
+          seenRounds: new Set(),
+          seenToolCalls: new Set(),
           startedAt: at,
           startedSeq: row.seq,
         });
@@ -729,7 +742,10 @@ export class RunStore {
         const parsed = SessionEnded.schema.safeParse(row.data);
         if (!parsed.success) return;
         const session = this.sessions.get(parsed.data.session);
-        if (session !== undefined) session.ended = true;
+        if (session !== undefined) {
+          session.ended = true;
+          session.activeTool = undefined;
+        }
         return;
       }
 
@@ -737,7 +753,9 @@ export class RunStore {
         const parsed = SessionTurnStarted.schema.safeParse(row.data);
         if (!parsed.success) return;
         const session = this.sessions.get(parsed.data.session);
-        if (session !== undefined) session.lastTurn = parsed.data.turn;
+        if (session !== undefined) {
+          session.lastTurn = Math.max(session.lastTurn ?? 0, parsed.data.turn);
+        }
         return;
       }
 
@@ -745,6 +763,49 @@ export class RunStore {
         const parsed = SessionTurnSettled.schema.safeParse(row.data);
         if (!parsed.success) return;
         this.settledTurns.set(turnKey(parsed.data.session, parsed.data.operation), parsed.data.result);
+        const session = this.sessions.get(parsed.data.session);
+        if (session !== undefined) {
+          session.activeTool = undefined;
+        }
+        return;
+      }
+
+      case SessionActivity.name: {
+        const parsed = SessionActivity.schema.safeParse(row.data);
+        if (!parsed.success) return;
+        const session = this.sessions.get(parsed.data.session);
+        if (session !== undefined && !session.ended && parsed.data.tool !== undefined) {
+          session.activeTool = parsed.data.tool;
+        }
+        return;
+      }
+
+      case SessionToolDelta.name: {
+        const parsed = SessionToolDelta.schema.safeParse(row.data);
+        if (!parsed.success) return;
+        const data = parsed.data;
+        const session = this.sessions.get(data.session);
+        if (session === undefined) return;
+        if (data.turn !== undefined) {
+          session.lastTurn = Math.max(session.lastTurn ?? 0, data.turn);
+        }
+        for (const r of data.rounds) {
+          session.seenRounds.add(`${data.op}\0${String(data.attempt)}\0${r.roundId}`);
+        }
+        session.rounds = session.seenRounds.size;
+        let latestPendingTool: string | undefined;
+        let latestPendingStarted = -1;
+        for (const e of data.entries) {
+          session.seenToolCalls.add(`${data.op}\0${String(data.attempt)}\0${e.callId}`);
+          if (e.status === "pending" && e.started >= latestPendingStarted) {
+            latestPendingStarted = e.started;
+            latestPendingTool = e.tool;
+          }
+        }
+        session.toolCalls = session.seenToolCalls.size;
+        if (!session.ended && latestPendingTool !== undefined) {
+          session.activeTool = latestPendingTool;
+        }
         return;
       }
 
@@ -1017,6 +1078,15 @@ export class RunStore {
     const out: SessionRecordState[] = [];
     for (const session of this.sessions.values()) {
       if (session.ownerRun === run && !session.ended) out.push(session);
+    }
+    return out;
+  }
+
+  /** All sessions owned by `run` (including ended sessions, for realized progress metrics). */
+  sessionsOf(run: string): SessionRecordState[] {
+    const out: SessionRecordState[] = [];
+    for (const session of this.sessions.values()) {
+      if (session.ownerRun === run) out.push(session);
     }
     return out;
   }

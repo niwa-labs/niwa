@@ -1,11 +1,12 @@
-import { EntityLink, recordList, SlotItem, useProjection, type StoredRecord } from "@niwa-labs/cockpit-sdk";
+import { NewItemsBuffer, target, useNavigation, useSnapshot } from "@niwa-labs/ui"
+import type { JournalRecord as StoredRecord, WebClient } from "./client.ts"
 import { CopyValue, DataValue } from "@niwa-labs/ui-kit";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import "./journal.css";
 
 export const JOURNAL_LIMIT = 500;
-const RECENT = recordList({}, JOURNAL_LIMIT);
+
 const clock = new Intl.DateTimeFormat("ru", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 const hourClock = new Intl.DateTimeFormat("ru", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 const day = new Intl.DateTimeFormat("ru", { day: "numeric", month: "long", year: "numeric" });
@@ -151,7 +152,7 @@ function summaryOf({ data }: { data: unknown }): string | undefined {
   if (candidate === undefined) return usageText;
   const base = candidate.trim().replace(/\s+/g, " ");
   const line = usageText === undefined ? base : `${base} · ${usageText}`;
-  return line.length <= 145 ? line : line.slice(0, 144) + "…";
+  return line;
 }
 
 function searchData(data: unknown, needle: string): boolean {
@@ -273,6 +274,7 @@ function RecordPanel({ records, record, id, close }: {
   id: string;
   close: () => void;
 }) {
+  const nav=useNavigation()
   const panel = useRef<HTMLDialogElement>(null);
   const [history, setHistory] = useState<string[]>([]);
   const currentId = history.at(-1) ?? id;
@@ -316,7 +318,7 @@ function RecordPanel({ records, record, id, close }: {
       </header>
       <dl className="journal-record-meta">
         <div><dt>Запись</dt><dd><CopyValue value={currentId} label={shortReference(currentId)} name="Скопировать ID записи" /></dd></div>
-        {runId && <div><dt>Запуск</dt><dd><EntityLink entity={{ kind: "run", id: runId }} short /></dd></div>}
+        {runId && <div><dt>Запуск</dt><dd><button onClick={()=>nav.navigate(target.entity("run",runId))}>{runId}</button></dd></div>}
         {item && <div><dt>Время</dt><dd><DateStamp at={item.at} format={dateTime} /></dd></div>}
         {author && <div><dt>Автор</dt><dd>{authorLabel(author)}</dd></div>}
         {local && <div><dt>Позиция и поток</dt><dd>#{local.seq} · <CopyValue value={local.stream} label={shortReference(local.stream)} name="Скопировать поток" /></dd></div>}
@@ -348,8 +350,16 @@ function RecordPanel({ records, record, id, close }: {
   );
 }
 
-export function Journal({ recordId }: { recordId?: string | undefined } = {}) {
-  const records = useProjection(RECENT);
+export function Journal({web,recordId}:{web:WebClient,recordId?:string}){
+ const result=useSnapshot<StoredRecord[]>("journal",async prev=>{
+ const rows=await web.history(prev?.value.at(-1)?.seq)
+ return {value:[...new Map([...(prev?.value??[]),...rows].map(r=>[r.id,r])).values()].slice(-JOURNAL_LIMIT)}
+ },"surface")
+ if(result.error)return <p role="alert">{result.error.message}<button onClick={result.refetch}>Повторить</button></p>
+ if(!result.data)return <p>Загружаем журнал…</p>
+ return <NewItemsBuffer items={result.data} identify={r=>r.id}>{records=><JournalRows records={records} recordId={recordId}/>}</NewItemsBuffer>
+}
+export function JournalRows({records,recordId}:{records:readonly StoredRecord[],recordId?:string}){
   const [family, setFamily] = useState("");
   const [author, setAuthor] = useState("");
   const [hour, setHour] = useState<number>();
@@ -431,8 +441,7 @@ export function Journal({ recordId }: { recordId?: string | undefined } = {}) {
             return (
               <li key={record.id}>
                 {newDay && <h2 className="journal-date"><DateStamp at={record.at} format={day} /></h2>}
-                <SlotItem name="record.view" itemKey={record.type} props={{ record }}
-                  fallback={<RecordRow record={record} open={() => select(record)} />} />
+                <RecordRow record={record} open={() => select(record)} />
               </li>
             );
           })}

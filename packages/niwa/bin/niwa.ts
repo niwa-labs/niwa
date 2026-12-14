@@ -1,10 +1,11 @@
 #!/usr/bin/env bun
 // The `niwa` command. Razor-thin lazy dispatcher: top-level imports are strictly `node:*` and
-// `@niwa-labs/client/lite` so fast paths (`status`, `stop`, `insert report`, and direct `--json`
-// action calls) execute without loading `zod`, `@niwa-labs/cli`, `@niwa-labs/host`,
-// `@niwa-labs/web`, `@niwa-labs/mcp`, or any `@niwa-labs/harness-*` package.
+// `@niwa-labs/client/lite` so fast paths (`status`, `stop`, `insert report`, `glance`, `progress`,
+// `statusline`, `open`, `hook`, and direct `--json` action calls) execute without loading `zod`,
+// `@niwa-labs/cli`, `@niwa-labs/host`, `@niwa-labs/web`, `@niwa-labs/mcp`, `@niwa-labs/tui`,
+// `@niwa-labs/surface` runtime engine, or any `@niwa-labs/harness-*` package.
 //
-// Usage: bun bin/niwa.ts [--home <dir>] [--json] <command> [--field value ...]
+// Usage: bun bin/niwa.ts [--home <dir>] [--json] [--agent | --human] <command> [--field value ...]
 //
 // The home of the host: --home, else NIWA_HOME, else ~/.niwa.
 // The output is for a person by default and for a machine under --json. A failure exits
@@ -29,18 +30,25 @@ const STATUS_ACTION = "niwa.host.status";
 const STOP_ACTION = "niwa.host.stop";
 const INSERT_REPORT = "insert.report";
 const INSERT_USAGE = "usage: niwa insert report   (the event as JSON on stdin)";
+const DEFAULT_STATUSLINE_TIMEOUT_MS = 1_500;
 
 interface StatusPluginView {
   readonly name: string;
   readonly version?: string;
   readonly summary?: Readonly<Record<string, number>>;
+  readonly summaryAgeMs?: number;
+  readonly summaryError?: string;
 }
 
 interface StatusView {
   readonly pid: number;
   readonly home: string;
   readonly seq: number;
-  readonly plugins: readonly StatusPluginView[];
+  readonly version?: string;
+  readonly uptimeMs?: number;
+  readonly health?: string;
+  readonly pluginCount?: number;
+  readonly plugins?: readonly StatusPluginView[];
   readonly nextCursor?: string;
   readonly hasMore?: true;
 }
@@ -67,7 +75,7 @@ function splitFlags(args: string[]): { flags: string[]; rest: string[] } {
       index += 1;
       continue;
     }
-    if (argument.startsWith("--home=") || argument === "--json") {
+    if (argument.startsWith("--home=") || argument === "--json" || argument === "--agent" || argument === "--human") {
       flags.push(argument);
       continue;
     }
@@ -84,7 +92,10 @@ function hasHelpFlag(args: readonly string[]): boolean {
     if (arg === "--help" || arg === "-h") return true;
     if (arg === "--") return false;
     if (arg === "--json") {
-      index += 1;
+      const next = args[index + 1];
+      if (next !== undefined && next !== "--help" && next !== "-h") {
+        index += 1;
+      }
       continue;
     }
     if (arg.startsWith("--") && !arg.includes("=")) {
@@ -92,7 +103,7 @@ function hasHelpFlag(args: readonly string[]): boolean {
       if (next !== undefined && !next.startsWith("-")) {
         index += 1;
       }
-    } else if (arg === "-n") {
+    } else if (arg === "-n" || arg === "-f") {
       index += 1;
     }
   }
@@ -109,19 +120,29 @@ function isStatusView(value: unknown): value is StatusView {
   if (typeof obj["pid"] !== "number" || !Number.isInteger(obj["pid"])) return false;
   if (typeof obj["home"] !== "string") return false;
   if (typeof obj["seq"] !== "number" || !Number.isInteger(obj["seq"]) || obj["seq"] < 0) return false;
-  if (!Array.isArray(obj["plugins"])) return false;
-  for (const plugin of obj["plugins"]) {
-    if (plugin === null || typeof plugin !== "object" || Array.isArray(plugin)) return false;
-    const item = plugin as Record<string, unknown>;
-    if (typeof item["name"] !== "string") return false;
-    if (item["version"] !== undefined && typeof item["version"] !== "string") return false;
-    if (item["summary"] !== undefined) {
-      if (item["summary"] === null || typeof item["summary"] !== "object" || Array.isArray(item["summary"])) {
-        return false;
+  if (obj["version"] !== undefined && typeof obj["version"] !== "string") return false;
+  if (obj["uptimeMs"] !== undefined && typeof obj["uptimeMs"] !== "number") return false;
+  if (obj["health"] !== undefined && typeof obj["health"] !== "string") return false;
+  if (obj["pluginCount"] !== undefined && (typeof obj["pluginCount"] !== "number" || !Number.isInteger(obj["pluginCount"]))) {
+    return false;
+  }
+  if (obj["plugins"] !== undefined) {
+    if (!Array.isArray(obj["plugins"])) return false;
+    for (const plugin of obj["plugins"]) {
+      if (plugin === null || typeof plugin !== "object" || Array.isArray(plugin)) return false;
+      const item = plugin as Record<string, unknown>;
+      if (typeof item["name"] !== "string") return false;
+      if (item["version"] !== undefined && typeof item["version"] !== "string") return false;
+      if (item["summary"] !== undefined) {
+        if (item["summary"] === null || typeof item["summary"] !== "object" || Array.isArray(item["summary"])) {
+          return false;
+        }
+        for (const count of Object.values(item["summary"] as Record<string, unknown>)) {
+          if (typeof count !== "number") return false;
+        }
       }
-      for (const count of Object.values(item["summary"] as Record<string, unknown>)) {
-        if (typeof count !== "number") return false;
-      }
+      if (item["summaryAgeMs"] !== undefined && typeof item["summaryAgeMs"] !== "number") return false;
+      if (item["summaryError"] !== undefined && typeof item["summaryError"] !== "string") return false;
     }
   }
   if (obj["nextCursor"] !== undefined && (typeof obj["nextCursor"] !== "string" || obj["nextCursor"].length === 0)) {
@@ -131,25 +152,93 @@ function isStatusView(value: unknown): value is StatusView {
   return true;
 }
 
+function formatUptimeLite(ms: number): string {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  if (sec < 60) return `${String(sec)}s`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${String(min)}m`;
+  const hrs = Math.floor(min / 60);
+  const remMin = min % 60;
+  return remMin > 0 ? `${String(hrs)}h${String(remMin)}m` : `${String(hrs)}h`;
+}
+
 function renderStatusLite(status: StatusView): string {
   const counts = (summary: Readonly<Record<string, number>>): string =>
     Object.entries(summary)
       .map(([name, count]) => `${name}=${String(count)}`)
       .join(" ");
-  const labels = status.plugins.map((plugin) => {
+  const plugins = status.plugins ?? [];
+  const labels = plugins.map((plugin) => {
     const version = plugin.version ?? "1";
     return version === "1" ? plugin.name : `${plugin.name}@${version}`;
   });
   const width = labels.reduce((max, label) => Math.max(max, label.length), 0);
+  const headParts = [
+    status.health === undefined || status.health === "ok" ? "up" : status.health,
+    `pid ${String(status.pid)}`,
+    status.home,
+    `journal seq ${String(status.seq)}`,
+  ];
+  if (status.version !== undefined) headParts.push(`v${status.version}`);
+  if (status.uptimeMs !== undefined) headParts.push(`uptime ${formatUptimeLite(status.uptimeMs)}`);
+  if (status.pluginCount !== undefined && plugins.length === 0) {
+    headParts.push(`${String(status.pluginCount)} ${status.pluginCount === 1 ? "plugin" : "plugins"}`);
+  }
   const lines = [
-    `up  pid ${String(status.pid)}  ${status.home}  journal seq ${String(status.seq)}`,
-    ...status.plugins.map((plugin, index) => {
+    headParts.join("  "),
+    ...plugins.map((plugin, index) => {
       const label = labels[index]!;
-      const suffix = plugin.summary === undefined ? "" : counts(plugin.summary);
+      const parts: string[] = [];
+      if (plugin.summary !== undefined) {
+        const rendered = counts(plugin.summary);
+        if (rendered !== "") parts.push(rendered);
+      }
+      if (plugin.summaryAgeMs !== undefined) parts.push(`age=${formatUptimeLite(plugin.summaryAgeMs)}`);
+      if (plugin.summaryError !== undefined) parts.push(`error=${plugin.summaryError}`);
+      const suffix = parts.join(" ");
       return suffix === "" ? label : `${label.padEnd(width)}  ${suffix}`;
     }),
   ];
   if (status.nextCursor !== undefined) lines.push(`nextCursor: ${status.nextCursor}`);
+  return lines.join("\n");
+}
+
+function compactStatusTokenLite(raw: string): string {
+  const cleaned = raw.replace(/\s+/g, " ").trim();
+  return /\s/.test(cleaned) ? JSON.stringify(cleaned) : cleaned;
+}
+
+function renderStatusAgentLite(status: StatusView): string {
+  const plugins = status.plugins ?? [];
+  const headParts = [
+    `status=${status.health === undefined || status.health === "ok" ? "up" : compactStatusTokenLite(status.health)}`,
+    `pid=${String(status.pid)}`,
+    `seq=${String(status.seq)}`,
+  ];
+  if (status.version !== undefined) headParts.push(`v=${compactStatusTokenLite(status.version)}`);
+  if (status.uptimeMs !== undefined) headParts.push(`up=${formatUptimeLite(status.uptimeMs)}`);
+  if (status.pluginCount !== undefined) {
+    headParts.push(`plugins=${String(status.pluginCount)}`);
+  } else if (status.plugins !== undefined) {
+    headParts.push(`plugins=${String(plugins.length)}`);
+  }
+  headParts.push(`home=${compactStatusTokenLite(status.home)}`);
+
+  const lines = [headParts.join(" ")];
+  for (const plugin of plugins) {
+    const version = plugin.version ?? "1";
+    const label = version === "1" ? plugin.name : `${plugin.name}@${version}`;
+    const parts = [`plugin=${compactStatusTokenLite(label)}`];
+    if (plugin.summary !== undefined) {
+      for (const [k, v] of Object.entries(plugin.summary)) {
+        parts.push(`${k}=${String(v)}`);
+      }
+    }
+    if (plugin.summaryAgeMs !== undefined) parts.push(`age=${formatUptimeLite(plugin.summaryAgeMs)}`);
+    if (plugin.summaryError !== undefined) parts.push(`err=${compactStatusTokenLite(plugin.summaryError)}`);
+    lines.push(parts.join(" "));
+  }
+  if (status.nextCursor !== undefined) lines.push(`nextCursor=${compactStatusTokenLite(status.nextCursor)}`);
   return lines.join("\n");
 }
 
@@ -187,6 +276,25 @@ async function parseDirectJsonInput(raw: string): Promise<Record<string, unknown
   return parsed as Record<string, unknown>;
 }
 
+async function readStdinWithTimeout(timeoutMs: number): Promise<string> {
+  if (process.stdin.isTTY) return "";
+  return await new Promise<string>((resolve) => {
+    let settled = false;
+    const finish = (text: string): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(text);
+    };
+    const timer = setTimeout(() => finish(""), timeoutMs);
+    timer.unref?.();
+    Bun.stdin
+      .text()
+      .then(finish)
+      .catch(() => finish(""));
+  });
+}
+
 async function untilDown(home: string): Promise<boolean> {
   const deadline = Date.now() + STOP_WAIT_MS;
   while (livingHolderPid(home) !== undefined) {
@@ -222,7 +330,65 @@ async function resolveEnabledSkills(niwaHome: string): Promise<{ hostReachable: 
   }
 }
 
-async function runFastStatus(home: string, json: boolean, cmdArgs: readonly string[]): Promise<never> {
+/** Parse lightweight `niwa status` flags (`--detail`, `--plugin`, `--limit`, `--cursor`, `--agent`, `--human`, `--json`). */
+function parseFastStatusArgs(
+  cmdArgs: readonly string[],
+  globalJson: boolean,
+): { readonly input: Record<string, unknown>; readonly agent: boolean; readonly human: boolean; readonly json: boolean } | undefined {
+  if (cmdArgs.length === 0) return { input: {}, agent: false, human: false, json: false };
+  if (globalJson && cmdArgs.length === 2 && cmdArgs[0] === "--json") return undefined;
+  const input: Record<string, unknown> = {};
+  let agent = false;
+  let human = false;
+  let trailingJson = false;
+  for (let i = 0; i < cmdArgs.length; i += 1) {
+    const arg = cmdArgs[i]!;
+    if (arg === "--agent") {
+      agent = true;
+    } else if (arg === "--human") {
+      human = true;
+    } else if (arg === "--json" && i === cmdArgs.length - 1) {
+      trailingJson = true;
+    } else if (arg === "--detail" || arg.startsWith("--detail=")) {
+      const val = arg === "--detail" ? cmdArgs[++i] : arg.slice("--detail=".length);
+      if (val === undefined) return undefined;
+      input["detail"] = val;
+    } else if (arg === "--plugin" || arg.startsWith("--plugin=")) {
+      const val = arg === "--plugin" ? cmdArgs[++i] : arg.slice("--plugin=".length);
+      if (val === undefined) return undefined;
+      input["plugin"] = val;
+    } else if (arg === "--limit" || arg.startsWith("--limit=")) {
+      const val = arg === "--limit" ? cmdArgs[++i] : arg.slice("--limit=".length);
+      const parsed = Number(val);
+      if (val === undefined || !Number.isInteger(parsed) || parsed <= 0) return undefined;
+      input["limit"] = parsed;
+    } else if (arg === "--cursor" || arg.startsWith("--cursor=")) {
+      const val = arg === "--cursor" ? cmdArgs[++i] : arg.slice("--cursor=".length);
+      if (val === undefined) return undefined;
+      input["cursor"] = val;
+    } else {
+      return undefined;
+    }
+  }
+  return { input, agent, human, json: trailingJson };
+}
+
+async function runFastStatus(
+  home: string,
+  json: boolean,
+  cmdArgs: readonly string[],
+  modeFlags: { readonly agent: boolean; readonly human: boolean },
+): Promise<never> {
+  const fastParsed =
+    json && cmdArgs.length === 2 && cmdArgs[0] === "--json" ? undefined : parseFastStatusArgs(cmdArgs, json);
+  const wantAgent = modeFlags.agent || (fastParsed?.agent ?? false);
+  const wantHuman = modeFlags.human || (fastParsed?.human ?? false);
+  if (wantAgent && wantHuman) {
+    console.error("cannot combine --agent and --human");
+    process.exit(2);
+  }
+  const effectiveJson = json || (fastParsed?.json ?? false);
+
   const token = tokenOfLite(home);
   let api: Awaited<ReturnType<typeof connectLite>>;
   try {
@@ -232,31 +398,49 @@ async function runFastStatus(home: string, json: boolean, cmdArgs: readonly stri
     throw error;
   }
   try {
-    if (json) {
-      const input = cmdArgs.length === 2 ? await parseDirectJsonInput(cmdArgs[1]!) : {};
-      const result = await api.call(STATUS_ACTION, input);
+    const parsedArgs =
+      json && cmdArgs.length === 2 && cmdArgs[0] === "--json"
+        ? await parseDirectJsonInput(cmdArgs[1]!)
+        : (fastParsed?.input ?? {});
+    if (effectiveJson) {
+      const result = await api.call(STATUS_ACTION, parsedArgs);
       console.log(JSON.stringify(result ?? null));
       await api.close().catch(() => undefined);
       process.exit(0);
     }
-    const first = await api.call(STATUS_ACTION, { limit: 100 });
+    const { detectCallerMode } = await import("@niwa-labs/adapters/lite");
+    const callerMode = detectCallerMode(process.env, Boolean(process.stdout.isTTY), {
+      agent: wantAgent,
+      human: wantHuman,
+    });
+    const render = callerMode === "agent" ? renderStatusAgentLite : renderStatusLite;
+
+    const baseInput =
+      parsedArgs["limit"] === undefined && parsedArgs["cursor"] === undefined
+        ? { ...parsedArgs, limit: 100 }
+        : parsedArgs;
+    const first = await api.call(STATUS_ACTION, baseInput);
     if (isStatusView(first)) {
-      const plugins = [...first.plugins];
-      let cursor = first.nextCursor;
-      while (cursor !== undefined) {
-        const next = await api.call(STATUS_ACTION, { limit: 100, cursor });
-        if (!isStatusView(next)) break;
-        plugins.push(...next.plugins);
-        cursor = next.nextCursor;
+      if (first.plugins !== undefined && parsedArgs["limit"] === undefined && parsedArgs["cursor"] === undefined) {
+        const plugins = [...first.plugins];
+        let cursor = first.nextCursor;
+        while (cursor !== undefined) {
+          const next = await api.call(STATUS_ACTION, { ...parsedArgs, limit: 100, cursor });
+          if (!isStatusView(next) || next.plugins === undefined) break;
+          plugins.push(...next.plugins);
+          cursor = next.nextCursor;
+        }
+        console.log(
+          render({
+            ...first,
+            plugins,
+            nextCursor: undefined,
+            hasMore: undefined,
+          }),
+        );
+      } else {
+        console.log(render(first));
       }
-      console.log(
-        renderStatusLite({
-          ...first,
-          plugins,
-          nextCursor: undefined,
-          hasMore: undefined,
-        }),
-      );
     } else {
       console.log(JSON.stringify(first ?? null));
     }
@@ -326,6 +510,513 @@ async function runFastInsert(home: string, insertArgs: readonly string[]): Promi
     await api?.close().catch(() => undefined);
     console.error(`niwa insert report: ${error instanceof Error ? error.message : String(error)}`);
     process.exit(1);
+  }
+}
+
+async function runFastGlance(
+  home: string,
+  globalJson: boolean,
+  cmdArgs: readonly string[],
+  opts: { readonly fixedView?: string; readonly globalAgent?: boolean; readonly globalHuman?: boolean } = {},
+): Promise<never> {
+  const helpTopic = opts.fixedView === "progress" ? "progress" : "glance";
+  if (hasHelpFlag(cmdArgs)) {
+    const { builtinHelp } = await import("@niwa-labs/cli");
+    console.log(builtinHelp(helpTopic) ?? "");
+    process.exit(0);
+  }
+  const adapters = await import("@niwa-labs/adapters/lite");
+  const { resolve } = await import("node:path");
+
+  type GlanceFmt = "plain" | "ansi" | "json" | "md" | "tmux" | "zsh" | "starship" | "agent" | "human";
+  const validFormats = new Set<GlanceFmt>([
+    "plain",
+    "ansi",
+    "json",
+    "md",
+    "tmux",
+    "zsh",
+    "starship",
+    "agent",
+    "human",
+  ]);
+
+  let view: string | undefined = opts.fixedView;
+  let here = false;
+  let globalScope = false;
+  let cwdPath: string | undefined;
+  let format: GlanceFmt | undefined = globalJson ? "json" : undefined;
+  let width: number | undefined;
+  let watch = false;
+  let explain = false;
+  let flagAgent = opts.globalAgent === true;
+  let flagHuman = opts.globalHuman === true;
+
+  for (let i = 0; i < cmdArgs.length; i += 1) {
+    const arg = cmdArgs[i]!;
+    if (arg === "--here") {
+      here = true;
+    } else if (arg === "--global") {
+      globalScope = true;
+    } else if (arg === "--agent") {
+      flagAgent = true;
+    } else if (arg === "--human") {
+      flagHuman = true;
+    } else if (arg === "--json") {
+      format = "json";
+    } else if (arg === "--cwd" || arg.startsWith("--cwd=")) {
+      const val = arg === "--cwd" ? cmdArgs[++i] : arg.slice("--cwd=".length);
+      if (val === undefined || val.length === 0) {
+        console.error("--cwd needs a path");
+        process.exit(2);
+      }
+      cwdPath = resolve(process.cwd(), val);
+    } else if (arg === "-f" || arg === "--format" || arg.startsWith("--format=")) {
+      const val = arg === "-f" || arg === "--format" ? cmdArgs[++i] : arg.slice("--format=".length);
+      if (val === undefined || !validFormats.has(val as GlanceFmt)) {
+        console.error("--format must be one of: plain, ansi, json, md, tmux, zsh, starship, agent, human");
+        process.exit(2);
+      }
+      format = val as GlanceFmt;
+    } else if (arg === "--width" || arg.startsWith("--width=")) {
+      const val = arg === "--width" ? cmdArgs[++i] : arg.slice("--width=".length);
+      const parsed = Number(val);
+      if (val === undefined || !Number.isInteger(parsed) || parsed <= 0) {
+        console.error("--width needs a positive integer");
+        process.exit(2);
+      }
+      width = parsed;
+    } else if (arg === "--watch") {
+      watch = true;
+    } else if (arg === "--explain") {
+      explain = true;
+    } else if (!arg.startsWith("-") && view === undefined) {
+      view = arg;
+    } else {
+      console.error(`unexpected argument "${arg}"`);
+      process.exit(2);
+    }
+  }
+
+  if (here && globalScope) {
+    console.error("cannot combine --here and --global");
+    process.exit(2);
+  }
+  if (flagAgent && flagHuman) {
+    console.error("cannot combine --agent and --human");
+    process.exit(2);
+  }
+  if ((flagAgent && format === "human") || (flagHuman && format === "agent")) {
+    console.error("cannot combine conflicting --agent/--human and --format options");
+    process.exit(2);
+  }
+
+  const scope = globalScope
+    ? { global: true }
+    : cwdPath !== undefined
+      ? { cwd: cwdPath }
+      : here
+        ? { cwd: process.cwd() }
+        : undefined;
+  const resolvedView = view ?? (here || cwdPath !== undefined ? "repo" : "home");
+  const isTty = Boolean(process.stdout.isTTY);
+  const noColor = Boolean(process.env["NO_COLOR"]);
+  const effectiveAgent = flagAgent || format === "agent";
+  const effectiveHuman = flagHuman || format === "human";
+  const callerMode = adapters.detectCallerMode(process.env, isTty, {
+    agent: effectiveAgent,
+    human: effectiveHuman,
+  });
+
+  if (watch && opts.fixedView === "progress" && (callerMode !== "human" || !isTty)) {
+    console.error("niwa progress --watch is only available in an interactive human TTY");
+    process.exit(2);
+  }
+  if (watch && effectiveAgent) {
+    console.error("cannot combine --watch with --agent");
+    process.exit(2);
+  }
+
+  const effectiveWidth = width ?? (isTty ? process.stdout.columns : undefined);
+  const useAgentCompact =
+    format === "agent" || (format === undefined && callerMode === "agent");
+  const audience: "owner" | "model" | "publicLine" =
+    format === "tmux" || format === "zsh" || format === "starship"
+      ? "publicLine"
+      : useAgentCompact || (format === "json" && callerMode === "agent")
+        ? "model"
+        : "owner";
+
+  const token = tokenOfLite(home);
+  let api: Awaited<ReturnType<typeof connectLite>>;
+  try {
+    api = await connectLite({ home, id: CLI_CLIENT_ID, ...(token === undefined ? {} : { token }) });
+  } catch (error) {
+    if (isHostDownError(error)) failHostDown(home);
+    throw error;
+  }
+
+  try {
+    if (explain) {
+      const explained = await adapters.fetchExplainLite(api, { view: resolvedView, scope, audience });
+      if (format === "json") {
+        console.log(JSON.stringify(explained));
+      } else {
+        const lines: string[] = [
+          `view: ${explained.view}  audience: ${explained.audience}  scope: ${explained.scope.kind}${explained.scope.rootName ? ` (${explained.scope.rootName})` : ""}`,
+          `asOf: ${new Date(explained.asOf).toISOString()}  quiet: ${String(explained.quiet)}`,
+          `cache: hit=${String(explained.cache.hit)} bytes=${String(explained.cache.bytes)} variants=${String(explained.cache.variants)}`,
+        ];
+        if (explained.rulesApplied.length > 0) {
+          lines.push(`rules: ${explained.rulesApplied.join(", ")}`);
+        }
+        for (const sec of explained.sections) {
+          const trim = sec.trimmedReason ? ` trimmed=${sec.trimmedReason}` : "";
+          lines.push(
+            `  ${sec.id}: status=${sec.status} displayed=${String(sec.displayed)} visibleTotal=${String(sec.visibleTotal)}${trim}`,
+          );
+        }
+        console.log(lines.join("\n"));
+      }
+      await api.close().catch(() => undefined);
+      process.exit(0);
+    }
+
+    const webEndpoint = isTty ? adapters.readWebEndpointFileLite(home) : undefined;
+    const useAnsiOutput =
+      !useAgentCompact &&
+      format !== "json" &&
+      format !== "plain" &&
+      format !== "md" &&
+      format !== "tmux" &&
+      format !== "zsh" &&
+      format !== "starship" &&
+      (format === "ansi" ? !noColor : isTty && !noColor);
+
+    const renderDoc = (doc: Parameters<typeof adapters.formatGlanceDocument>[0]): string => {
+      if (format === "json") return JSON.stringify(doc);
+      if (format === "agent" || useAgentCompact) return adapters.encodeAgentCompact(doc);
+      const hasProgress =
+        doc.view === "progress" ||
+        doc.sections.some((sec) => sec.items.some((item) => item.progress !== undefined));
+      if (
+        hasProgress &&
+        (format === undefined || format === "human" || format === "plain" || format === "ansi")
+      ) {
+        return adapters.encodeProgressHuman(doc, {
+          ansi: useAnsiOutput,
+          width: effectiveWidth,
+        });
+      }
+      const docFormat =
+        format === undefined || format === "human"
+          ? useAnsiOutput
+            ? "ansi"
+            : "plain"
+          : format;
+      return adapters.formatGlanceDocument(doc, docFormat, {
+        width: effectiveWidth,
+        color: docFormat === "ansi" && !noColor,
+        oscLinks: isTty && docFormat === "ansi",
+        webOrigin: webEndpoint?.origin,
+      });
+    };
+
+    let lastStamp: { epoch: string; policy: string; rev: string; validUntil?: number } | undefined;
+    const readOnce = async (): Promise<boolean> => {
+      let res = await adapters.fetchGlanceLite(api, { view: resolvedView, scope, audience, ifStamp: lastStamp });
+      if (res.state === "unavailable" && res.retryAfterMs !== undefined && res.retryAfterMs > 0 && res.retryAfterMs <= 500 && !watch) {
+        await Bun.sleep(res.retryAfterMs);
+        res = await adapters.fetchGlanceLite(api, { view: resolvedView, scope, audience, ifStamp: lastStamp });
+      }
+      if (res.state === "ok") {
+        lastStamp = res.stamp;
+        const out = renderDoc(res.value);
+        if (watch && isTty && useAnsiOutput) {
+          process.stdout.write(`\x1b[2J\x1b[H${out}\n`);
+        } else {
+          console.log(out);
+        }
+        return true;
+      }
+      if (res.state === "unchanged") {
+        lastStamp = res.stamp;
+        return true;
+      }
+      if (!watch) {
+        console.error(res.reason ? `surface unavailable: ${res.reason}` : "surface unavailable");
+        return false;
+      }
+      return true;
+    };
+
+    const ok = await readOnce();
+    if (!watch) {
+      await api.close().catch(() => undefined);
+      process.exit(ok ? 0 : 1);
+    }
+
+    // Watch mode: poll with `ifStamp` (never requests stdin input; exits cleanly on SIGINT/SIGTERM).
+    let stopping = false;
+    const stop = (): void => {
+      stopping = true;
+    };
+    process.once("SIGINT", stop);
+    process.once("SIGTERM", stop);
+
+    while (!stopping) {
+      await Bun.sleep(1_500);
+      if (stopping) break;
+      try {
+        await readOnce();
+      } catch {
+        // Keep watching across transient hiccups until interrupted.
+      }
+    }
+    await api.close().catch(() => undefined);
+    process.exit(0);
+  } catch (error) {
+    await api.close().catch(() => undefined);
+    failWithError(error);
+  }
+}
+
+async function runFastStatusline(home: string, cmdArgs: readonly string[]): Promise<never> {
+  if (hasHelpFlag(cmdArgs)) {
+    const { builtinHelp } = await import("@niwa-labs/cli");
+    console.log(builtinHelp("statusline") ?? "");
+    process.exit(0);
+  }
+  const kind = cmdArgs[0];
+  if (kind !== "claude" && kind !== "tmux" && kind !== "zsh" && kind !== "starship") {
+    console.error("usage: niwa statusline <claude|tmux|zsh|starship> [--wrap '<cmd>'] [--width N] [--view <name>]");
+    process.exit(2);
+  }
+
+  let wrap: string | undefined;
+  let width: number | undefined;
+  let view: string | undefined;
+  for (let i = 1; i < cmdArgs.length; i += 1) {
+    const arg = cmdArgs[i]!;
+    if (arg === "--wrap" || arg.startsWith("--wrap=")) {
+      wrap = arg === "--wrap" ? cmdArgs[++i] : arg.slice("--wrap=".length);
+    } else if (arg === "--width" || arg.startsWith("--width=")) {
+      const val = arg === "--width" ? cmdArgs[++i] : arg.slice("--width=".length);
+      const parsed = Number(val);
+      if (Number.isInteger(parsed) && parsed > 0) width = parsed;
+    } else if (arg === "--view" || arg.startsWith("--view=")) {
+      view = arg === "--view" ? cmdArgs[++i] : arg.slice("--view=".length);
+    }
+  }
+
+  const adapters = await import("@niwa-labs/adapters/lite");
+  const envTimeout = Number(process.env["NIWA_STATUSLINE_TIMEOUT_MS"]);
+  const timeoutMs = Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : DEFAULT_STATUSLINE_TIMEOUT_MS;
+  const stdinText = kind === "claude" ? await readStdinWithTimeout(Math.min(250, timeoutMs)) : "";
+  const claudeParsed = kind === "claude" ? adapters.parseClaudeStatuslineStdin(stdinText) : undefined;
+
+  const wrappedPromise =
+    wrap !== undefined && wrap.trim().length > 0
+      ? adapters.runWrappedStatuslineCommand(wrap, stdinText, timeoutMs)
+      : Promise.resolve("");
+
+  let doc: Parameters<typeof adapters.formatGlanceSingleLine>[0] | null = null;
+  try {
+    const token = tokenOfLite(home);
+    const res = await adapters.withLiteClient(
+      { home, id: `statusline-${kind}`, ...(token === undefined ? {} : { token }), timeoutMs },
+      (api) =>
+        adapters.fetchGlanceLite(api, {
+          placement: kind === "claude" ? "claude.statusline" : undefined,
+          view: view ?? (kind === "claude" ? "repo" : "line"),
+          scope: kind === "claude" ? claudeParsed?.scope : { cwd: process.cwd() },
+          audience: "publicLine",
+          timeoutMs,
+        }),
+    );
+    if (res.state === "ok") doc = res.value;
+  } catch {
+    // Decorative statuslines NEVER emit errors or non-zero exit codes when offline/timed out.
+    doc = null;
+  }
+
+  const wrappedPrefix = await wrappedPromise;
+  let output = "";
+  if (kind === "claude") {
+    const useColor = !Boolean(process.env["NO_COLOR"]) && Boolean(process.env["FORCE_COLOR"]);
+    output = adapters.renderClaudeStatusline(doc, claudeParsed?.ambient ?? {}, {
+      width,
+      color: useColor,
+      wrappedPrefix,
+    });
+  } else {
+    const niwaPart =
+      doc === null ? "" : adapters.formatGlanceSingleLine(doc, { format: kind, width, color: false });
+    if (wrappedPrefix && niwaPart) {
+      output = `${wrappedPrefix} · ${niwaPart}`;
+    } else {
+      output = wrappedPrefix || niwaPart;
+    }
+  }
+
+  if (output.length > 0) {
+    process.stdout.write(`${output}\n`);
+  }
+  process.exit(0);
+}
+
+async function runFastOpen(home: string, cmdArgs: readonly string[]): Promise<never> {
+  if (hasHelpFlag(cmdArgs)) {
+    const { builtinHelp } = await import("@niwa-labs/cli");
+    console.log(builtinHelp("open") ?? "");
+    process.exit(0);
+  }
+  let rawTarget: string | undefined;
+  let pane = false;
+  let printOnly = false;
+  for (const arg of cmdArgs) {
+    if (arg === "--pane") pane = true;
+    else if (arg === "--print") printOnly = true;
+    else if (!arg.startsWith("-") && rawTarget === undefined) rawTarget = arg;
+    else {
+      console.error(`unexpected argument "${arg}"`);
+      process.exit(2);
+    }
+  }
+  if (rawTarget === undefined) {
+    console.error("usage: niwa open <target> [--pane] [--print]");
+    process.exit(2);
+  }
+
+  const adapters = await import("@niwa-labs/adapters/lite");
+  const normalized = adapters.normalizeCliTargetLite(rawTarget);
+  if (!normalized.ok) {
+    console.error(`niwa open: ${normalized.error}`);
+    process.exit(2);
+  }
+  let canonical = normalized.uri;
+  let resolvedUrl: string | undefined;
+
+  try {
+    const token = tokenOfLite(home);
+    await adapters.withLiteClient(
+      { home, id: "cli-open", ...(token === undefined ? {} : { token }), timeoutMs: 2_000 },
+      async (api) => {
+        try {
+          const resolved = await adapters.resolveTargetLite(api, canonical, {
+            layout: pane ? "pane" : "full",
+            timeoutMs: 2_000,
+          });
+          if (resolved.canonical) canonical = resolved.canonical;
+          const safeResolved = adapters.safeOscUrl(resolved.webUrl);
+          if (safeResolved !== undefined && !safeResolved.includes("secret=")) {
+            resolvedUrl = safeResolved;
+          }
+        } catch {
+          // Host may lack `surface.resolve`; fall through to `web.endpoint` / web.json.
+        }
+        if (resolvedUrl === undefined) {
+          const ep = await adapters.discoverWebEndpointLite(home, api, { target: canonical, pane, timeoutMs: 1_500 });
+          if (ep !== undefined) {
+            resolvedUrl = ep.url ?? adapters.buildCockpitUrl(ep.origin, canonical, { pane });
+          }
+        }
+      },
+    );
+  } catch {
+    const ep = adapters.readWebEndpointFileLite(home);
+    if (ep !== undefined) {
+      resolvedUrl = adapters.buildCockpitUrl(ep.origin, canonical, { pane });
+    }
+  }
+
+  if (resolvedUrl !== undefined && pane && !resolvedUrl.includes("mode=pane")) {
+    const joiner = resolvedUrl.includes("?") ? "&" : "?";
+    resolvedUrl = `${resolvedUrl}${joiner}mode=pane`;
+  }
+
+  if (printOnly || resolvedUrl === undefined) {
+    console.log(resolvedUrl ?? canonical);
+    process.exit(0);
+  }
+
+  // Launch OS browser cleanly without blocking.
+  const opener =
+    process.platform === "darwin"
+      ? ["open", resolvedUrl]
+      : process.platform === "win32"
+        ? ["cmd", "/c", "start", "", resolvedUrl]
+        : ["xdg-open", resolvedUrl];
+  try {
+    const child = Bun.spawn(opener, { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    child.unref();
+  } catch {
+    // Print URL regardless if OS opener is unavailable in a headless environment.
+  }
+  console.log(resolvedUrl);
+  process.exit(0);
+}
+
+async function runFastHook(home: string, cmdArgs: readonly string[]): Promise<never> {
+  if (hasHelpFlag(cmdArgs)) {
+    const { builtinHelp } = await import("@niwa-labs/cli");
+    console.log(builtinHelp("hook") ?? "");
+    process.exit(0);
+  }
+  const adapters = await import("@niwa-labs/adapters/lite");
+  const adapter = adapters.normalizeHookAdapter(cmdArgs[0]);
+  const event = adapters.normalizeHookEvent(cmdArgs[1]);
+  if (adapter === undefined || event === undefined) {
+    console.error("usage: niwa hook <claude|codex|agy|opencode> <session-start|prompt-submit>");
+    process.exit(2);
+  }
+
+  const envTimeout = Number(process.env["NIWA_HOOK_TIMEOUT_MS"]);
+  const timeoutMs = Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : DEFAULT_STATUSLINE_TIMEOUT_MS;
+  const stdinText = await readStdinWithTimeout(Math.min(250, timeoutMs));
+  const parsed = adapters.parseHookInput(stdinText, process.cwd());
+
+  try {
+    const token = tokenOfLite(home);
+    const placement = event === "session-start" ? "hook.sessionStart" : "hook.promptSubmit";
+    const res = await adapters.withLiteClient(
+      { home, id: `hook-${adapter}`, ...(token === undefined ? {} : { token }), timeoutMs },
+      (api) =>
+        adapters.fetchGlanceLite(api, {
+          placement,
+          // `hook.promptSubmit` is opt-in (off by default); NEVER fall back to another view!
+          ...(event === "session-start" ? { view: "brief" } : {}),
+          scope: parsed.scope,
+          audience: "model",
+          timeoutMs,
+        }),
+    );
+
+    if (res.state !== "ok") {
+      console.log(adapters.formatHookOutput(adapter, event, null));
+      process.exit(0);
+    }
+
+    if (event === "session-start") {
+      const brief = adapters.buildSessionStartBrief(res.value);
+      console.log(adapters.formatHookOutput(adapter, event, brief));
+      process.exit(0);
+    }
+
+    const chatKey = parsed.chatKey ?? parsed.scope.cwd ?? "default";
+    const prev = adapters.readHookDedupState(home, adapter, chatKey);
+    const delta = adapters.computePromptSubmitDelta(res.value, prev);
+    try {
+      adapters.writeHookDedupState(home, adapter, chatKey, delta.nextState);
+    } catch {
+      // Best-effort state persistence.
+    }
+    console.log(adapters.formatHookOutput(adapter, event, delta.text));
+    process.exit(0);
+  } catch {
+    // Hooks MUST always return valid empty response and exit 0 on offline/timeout/error.
+    console.log(adapters.formatHookOutput(adapter, event, null));
+    process.exit(0);
   }
 }
 
@@ -413,6 +1104,12 @@ const { flags, rest } = splitFlags(argv);
 const command = rest[0];
 const cmdArgs = rest.slice(1);
 const json = flags.includes("--json");
+const globalAgent = flags.includes("--agent");
+const globalHuman = flags.includes("--human");
+if (globalAgent && globalHuman) {
+  console.error("cannot combine --agent and --human");
+  process.exit(2);
+}
 
 if (command === undefined) {
   const home = homeOfLite(flags, process.env);
@@ -459,19 +1156,58 @@ if (command === "skill") {
   process.exit(result.code);
 } else if (command === "insert") {
   await runFastInsert(homeOfLite(flags, process.env), cmdArgs);
+} else if (command === "glance") {
+  await runFastGlance(homeOfLite(flags, process.env), json, cmdArgs, { globalAgent, globalHuman });
+} else if (command === "progress") {
+  await runFastGlance(homeOfLite(flags, process.env), json, cmdArgs, {
+    fixedView: "progress",
+    globalAgent,
+    globalHuman,
+  });
+} else if (command === "statusline") {
+  await runFastStatusline(homeOfLite(flags, process.env), cmdArgs);
+} else if (command === "open") {
+  await runFastOpen(homeOfLite(flags, process.env), cmdArgs);
+} else if (command === "hook") {
+  await runFastHook(homeOfLite(flags, process.env), cmdArgs);
+} else if (command === "tui") {
+  if (hasHelpFlag(cmdArgs)) {
+    const { builtinHelp } = await import("@niwa-labs/cli");
+    console.log(builtinHelp("tui") ?? "");
+    process.exit(0);
+  }
+  const home = homeOfLite(flags, process.env);
+  const token = tokenOfLite(home);
+  const { runTui } = await import("@niwa-labs/tui");
+  const code = await runTui(cmdArgs, { home, ...(token === undefined ? {} : { token }) });
+  process.exit(code);
+} else if (command === "integrate") {
+  if (hasHelpFlag(cmdArgs)) {
+    const { builtinHelp } = await import("@niwa-labs/cli");
+    console.log(builtinHelp("integrate") ?? "");
+    process.exit(0);
+  }
+  const { runIntegrate } = await import("@niwa-labs/cli");
+  const result = runIntegrate(cmdArgs, {
+    home: homedir(),
+    cwd: process.cwd(),
+    niwaHome: flags.some((f) => f === "--home" || f.startsWith("--home=")) ? homeOfLite(flags, process.env) : undefined,
+  });
+  (result.code === 0 ? console.log : console.error)(result.output);
+  process.exit(result.code);
 } else if (command === "mcp") {
   if (hasHelpFlag(cmdArgs)) {
     const { builtinHelp } = await import("@niwa-labs/cli");
     console.log(builtinHelp("mcp") ?? "");
     process.exit(0);
   }
-  const { MCP_USAGE, catalogModeOf, runMcp } = await import("../src/mcp.ts");
-  const catalog = catalogModeOf(cmdArgs, process.env);
-  if (catalog === undefined) {
+  const { MCP_USAGE, parseMcpFlags, runMcp } = await import("../src/mcp.ts");
+  const parsed = parseMcpFlags(cmdArgs, process.env);
+  if (parsed === undefined) {
     console.error(MCP_USAGE);
     process.exit(2);
   }
-  await runMcp(homeOfLite(flags, process.env), process.env, catalog);
+  await runMcp(homeOfLite(flags, process.env), process.env, parsed.catalog, parsed.profile);
 } else if (command === "web") {
   if (hasHelpFlag(cmdArgs)) {
     const { builtinHelp } = await import("@niwa-labs/cli");
@@ -514,9 +1250,10 @@ if (command === "skill") {
   // Zero-Zod fast paths for status, stop, and direct machine JSON action calls.
   if (
     (command === "status" || command === STATUS_ACTION) &&
-    (cmdArgs.length === 0 || (json && cmdArgs.length === 2 && cmdArgs[0] === "--json"))
+    !hasHelpFlag(cmdArgs) &&
+    (parseFastStatusArgs(cmdArgs, json) !== undefined || (json && cmdArgs.length === 2 && cmdArgs[0] === "--json"))
   ) {
-    await runFastStatus(home, json, cmdArgs);
+    await runFastStatus(home, json, cmdArgs, { agent: globalAgent, human: globalHuman });
   }
   if (
     (command === "stop" || command === STOP_ACTION) &&

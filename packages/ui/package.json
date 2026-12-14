@@ -1,0 +1,25 @@
+{
+  "name": "@niwa-labs/ui",
+  "version": "0.7.0",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@niwa-labs/client": "workspace:*",
+    "@niwa-labs/core": "workspace:*",
+    "@niwa-labs/surface": "workspace:*",
+    "@niwa-labs/ui-kit": "workspace:*"
+  },
+  "peerDependencies": {
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  }
+}

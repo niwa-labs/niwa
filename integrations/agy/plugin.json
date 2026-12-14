@@ -1,0 +1,8 @@
+{
+  "name": "niwa",
+  "version": "0.7.0",
+  "description": "Local Niwa agent host integration for Antigravity (MCP GUI brief + lean surface skill).",
+  "license": "MIT",
+  "mcp": "./mcp.json",
+  "skills": ["./skills/niwa-surface"]
+}

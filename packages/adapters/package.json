@@ -1,0 +1,22 @@
+{
+  "name": "@niwa-labs/adapters",
+  "version": "0.7.0",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./lite": "./src/lite.ts",
+    "./claude": "./src/claude.ts",
+    "./codex": "./src/codex.ts",
+    "./shell": "./src/shell.ts",
+    "./hooks": "./src/hooks.ts"
+  },
+  "dependencies": {
+    "@niwa-labs/client": "workspace:*",
+    "@niwa-labs/core": "workspace:*",
+    "@niwa-labs/surface": "workspace:*"
+  },
+  "devDependencies": {
+    "@niwa-labs/testing": "workspace:*"
+  }
+}

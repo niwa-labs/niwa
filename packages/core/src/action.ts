@@ -143,6 +143,11 @@ export interface ActionSpec<I, O, In = I> {
   destructive?: boolean;
   /** Hidden from default agent tool catalogs, default niwa.describe, and workflow script declarations. */
   readonly internal?: boolean;
+  /**
+   * Host-registered non-journaling snapshot read mode (requires `effect: "read"` and `recovery: "repeat"`).
+   * Never caller-selectable and never derived from `effect: "read"`.
+   */
+  readonly snapshotRead?: boolean;
   /** The `@target` of a call, for the rules of a grant that name one. */
   target?(input: I): string | undefined;
   /** The body: what the action actually does. */
@@ -256,11 +261,16 @@ export function action<I, O, In = I>(
   if (world !== undefined && !WORLDS.includes(world)) {
     throw new TypeError(`action "${key}": world must be one of ${WORLDS.join(", ")}, got ${describe(world)}`);
   }
-  for (const flag of ["idempotent", "destructive", "internal"] as const) {
+  for (const flag of ["idempotent", "destructive", "internal", "snapshotRead"] as const) {
     const value = spec[flag];
     if (value !== undefined && typeof value !== "boolean") {
       throw new TypeError(`action "${key}": ${flag} must be a boolean, got ${describe(value)}`);
     }
+  }
+  if (spec.snapshotRead === true && (effect !== "read" || recovery !== "repeat")) {
+    throw new TypeError(
+      `action "${key}": snapshotRead requires effect "read" and recovery "repeat"`,
+    );
   }
   if (effect === "irreversible" && spec.destructive === false) {
     throw new TypeError(`action "${key}": an irreversible action is destructive`);
@@ -285,6 +295,7 @@ export function action<I, O, In = I>(
     ...(spec.idempotent === undefined ? {} : { idempotent: spec.idempotent }),
     ...(spec.destructive === undefined ? {} : { destructive: spec.destructive }),
     ...(spec.internal === true ? { internal: true } : {}),
+    ...(spec.snapshotRead === true ? { snapshotRead: true } : {}),
     ...(targetOf === undefined ? {} : { target: targetOf }),
     ...(classify === undefined ? {} : { classify }),
     // The wrapper is what makes the promise total: a synchronous body and a synchronous throw

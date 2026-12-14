@@ -42,6 +42,7 @@ import type { ActionContext, Address, Caller, HandlerContext, StoredRecord } fro
 import { z } from "zod";
 import { AGENT, BUILTIN_WORKFLOW, bindingOf, plugin, trigger } from "@niwa-labs/plugin";
 import type { AgentOffer, CallerBinding, MessagesOptions, Plugin, PluginApi } from "@niwa-labs/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 import { HistorySessionEnded, HistorySessionPaused, historySignal, historyWatch, historyUnwatch } from "@niwa-labs/history/records";
 import { MessageReceived, MessageSent, contentText, messageSendRef } from "@niwa-labs/messages/records";
 import type { Message } from "@niwa-labs/messages/records";
@@ -110,6 +111,7 @@ import {
   agentTurnsTable,
   agentsTable,
 } from "./store.ts";
+import { createAgentsSurface } from "./surface.ts";
 
 export * from "./records.ts";
 export {
@@ -123,6 +125,14 @@ export {
   agentTurnsTable,
   agentsTable,
 } from "./store.ts";
+export { createAgentsSurface, agentsUiModule } from "./surface.ts";
+export type {
+  AgentAttachmentSummary,
+  AgentSafeRow,
+  AgentSurfaceDeps,
+  AgentSurfaceRow,
+  DefinedAgentEntry,
+} from "./surface.ts";
 
 /** A role binding in `AgentOptions.roles`: a harness id or a harness id with optional model and effort defaults. */
 export type AgentRoleTarget =
@@ -270,6 +280,11 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
       if (main === undefined) return waitingOf(name).length > 0 ? "working" : "new";
       return waitingOf(name).length > 0 || store.inTurn(main.session, servedAt) ? "working" : "asleep";
     };
+
+    const agentSurface = createAgentsSurface({ store, defined, statusOf });
+    api.offer(SURFACE_SOURCE, agentSurface.source);
+    for (const slice of agentSurface.slices) api.offer(GLANCE_SLICE, slice);
+    api.offer(UI_MODULE, agentSurface.uiModule);
 
     const attachmentOf = (session: string) => {
       const attached = store.currentAttachment(session);

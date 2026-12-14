@@ -58,7 +58,7 @@ import type {
   TimerSkippedData,
   TimersOptions,
 } from "../src/index.ts";
-import { compileWeeklyCron, formatWeeklyDow, parseSimpleWeeklyCron } from "../src/cockpit/timer-form.tsx";
+import { compileWeeklyCron, formatWeeklyDow, parseSimpleWeeklyCron } from "../src/ui/timer-form.tsx";
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 3_600_000;
@@ -800,15 +800,14 @@ test("Cockpit weekly cron helpers and browser bundle compilation succeed cleanly
   expect(parseSimpleWeeklyCron("30 9 * * 1-5")).toEqual({ time: "09:30", days: [1, 2, 3, 4, 5] });
   expect(parseSimpleWeeklyCron("*/15 * * * *")).toBeUndefined();
 
-  const entry = fileURLToPath(new URL("../src/cockpit/index.tsx", import.meta.url));
+  const entry = fileURLToPath(new URL("../src/ui/index.tsx", import.meta.url));
   const shared = [
     "react",
     "react/jsx-runtime",
     "react/compiler-runtime",
     "react-dom",
     "react-dom/client",
-    "@tanstack/react-query",
-    "@niwa-labs/cockpit-sdk",
+    "@niwa-labs/ui",
     "@niwa-labs/ui-kit",
     "zod",
     "zod/v4",

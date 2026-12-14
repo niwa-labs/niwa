@@ -1,36 +1,62 @@
 import { expect, test } from "bun:test";
-import { callKey, CockpitProvider, createRecordStream, createViewer, definePlugin, httpHostClient, loadPlugins } from "@niwa-labs/cockpit-sdk";
-import { CORE_TYPES, recordId, seq, type JournalReader, type RecordTypeName, type StoredRecord } from "@niwa-labs/core";
+import { recordId, seq, type JournalReader, type RecordTypeName, type StoredRecord } from "@niwa-labs/core";
 import { SessionEnded, SessionStarted } from "@niwa-labs/sessions/records";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { formatTarget, NiwaProvider, type NavigationController, type NiwaClient, type Target } from "@niwa-labs/ui";
 import { renderToStaticMarkup } from "react-dom/server";
-import { workflowInspect, workflowRuns } from "../src/actions.ts";
-import { DashboardRuns } from "../src/cockpit/dashboard.tsx";
-import { RunPage } from "../src/cockpit/run-page.tsx";
-import { workflowStepLabel, workflowTimeline } from "../src/cockpit/timeline.ts";
-import { workflowInspectInput } from "../src/cockpit/use-inspection.ts";
+
+import { workflowInspect } from "../src/actions.ts";
 import { inspectRun } from "../src/inspect.ts";
-import { PhaseEntered, RunFinished, RunId, RunRequested, RunStarted, StepPhase, StepSettled, StepStarted, type StepResource } from "../src/records.ts";
+import {
+  PhaseEntered,
+  RunFinished,
+  RunId,
+  RunRequested,
+  RunStarted,
+  StepPhase,
+  StepSettled,
+  StepStarted,
+  type StepResource,
+} from "../src/records.ts";
+import { RunDetailView } from "../src/ui/run.tsx";
+import { workflowStepLabel, workflowTimeline } from "../src/ui/timeline.ts";
+import { RunTrack } from "../src/ui/track.tsx";
 
 function tower() {
   const run = RunId.parse("run-bd11d2");
   const invocation = "workflow/tower";
   const records: StoredRecord[] = [];
   const journal: JournalReader = {
-    get: id => records.find(row => row.id === id),
-    find: ({ type, field, equals, after = 0 }) => records.filter(row =>
-      row.type === type && row.seq > after && (field === undefined || (row.data as Record<string, unknown>)[field] === equals)),
-    since: (from, types) => records.filter(row => row.seq > from && (types === undefined || types.includes(row.type))),
+    get: (id) => records.find((row) => row.id === id),
+    find: ({ type, field, equals, after = 0 }) =>
+      records.filter(
+        (row) =>
+          row.type === type &&
+          row.seq > after &&
+          (field === undefined || (row.data as Record<string, unknown>)[field] === equals),
+      ),
+    since: (from, types) =>
+      records.filter((row) => row.seq > from && (types === undefined || types.includes(row.type))),
     last: () => seq(records.length),
-    query: () => { throw new Error("Unexpected query"); },
-    tail: () => { throw new Error("Unexpected tail"); },
+    query: () => {
+      throw new Error("Unexpected query");
+    },
+    tail: () => {
+      throw new Error("Unexpected tail");
+    },
   };
   function add(type: RecordTypeName, data: Record<string, unknown>, identifier = String(records.length)) {
     const id = recordId(identifier);
     records.push({
-      id, type, data: { invocation, ...data }, seq: seq(records.length + 1), cause: null, root: id,
+      id,
+      type,
+      data: { invocation, ...data },
+      seq: seq(records.length + 1),
+      cause: null,
+      root: id,
       actor: { kind: "handler", handler: "workflow/run", invocation },
-      at: 1_700_000_000_000 + 1000 * records.length, schema: 1, stream: "main",
+      at: 1_700_000_000_000 + 1000 * records.length,
+      schema: 1,
+      stream: "main",
     } as StoredRecord);
   }
   const phase = "Предварительное исследование";
@@ -40,30 +66,43 @@ function tower() {
   add(PhaseEntered.name, { run, phase, branch: "" });
 
   let settledSeq = 0;
-  function intent(key: string, action: string, input: unknown, extra: { branch?: string; phase?: string; resource?: StepResource } = {}) {
+  function intent(
+    key: string,
+    action: string,
+    input: unknown,
+    extra: { branch?: string; phase?: string; resource?: StepResource } = {},
+  ) {
     const id = invocation + "/step/" + key;
     const operationId = invocation + "/" + key;
-    add(StepStarted.name, {
-      run,
-      key,
-      attempt: 1,
-      action,
-      input,
-      inputHash: "h-" + key,
-      operationId,
-      ...extra,
-    }, id + "/intent");
+    add(
+      StepStarted.name,
+      {
+        run,
+        key,
+        attempt: 1,
+        action,
+        input,
+        inputHash: "h-" + key,
+        operationId,
+        ...extra,
+      },
+      id + "/intent",
+    );
     return {
       emit: (type: RecordTypeName, value: Record<string, unknown>) => add(type, value, operationId + "/emit/1"),
       finish: (value: unknown, status: "completed" | "failed" = "completed", resource?: StepResource) =>
-        add(StepSettled.name, {
-          run,
-          key,
-          attempt: 1,
-          settledSeq: ++settledSeq,
-          outcome: status === "completed" ? { status: "completed", value } : { status: "failed", error: "failed" },
-          ...(resource === undefined ? {} : { resource }),
-        }, id + "/outcome"),
+        add(
+          StepSettled.name,
+          {
+            run,
+            key,
+            attempt: 1,
+            settledSeq: ++settledSeq,
+            outcome: status === "completed" ? { status: "completed", value } : { status: "failed", error: "failed" },
+            ...(resource === undefined ? {} : { resource }),
+          },
+          id + "/outcome",
+        ),
     };
   }
   function call(label: string, action: string, input: unknown = {}, branch = "") {
@@ -79,8 +118,10 @@ function tower() {
     return { id, ref, topic };
   }
   function send({ topic, id }: ReturnType<typeof open>, label = topic + "-send") {
-    call(label, "session.turn-send", { session: id, prompt: "Исследуй " + topic })
-      .finish({ receipt: { status: "started", turn: 1 }, handle: { session: id, turn: 1, operation: "delivery" } });
+    call(label, "session.turn-send", { session: id, prompt: "Исследуй " + topic }).finish({
+      receipt: { status: "started", turn: 1 },
+      handle: { session: id, turn: 1, operation: "delivery" },
+    });
   }
   function wait({ topic, ref }: ReturnType<typeof open>) {
     return call(topic + "-wait", "session.turn-wait", { session: ref, operation: "delivery", turn: 1 });
@@ -103,7 +144,10 @@ function tower() {
   const primitives = open("niwa-primitives", "s-03a28c");
   send(primitives);
   limitsWait.finish({ status: "timed-out" });
-  call("Проверка-лимитов", "session.turn-wait", { session: limits.id, operation: "delivery" }).finish(undefined, "failed");
+  call("Проверка-лимитов", "session.turn-wait", { session: limits.id, operation: "delivery" }).finish(
+    undefined,
+    "failed",
+  );
   close(limits);
   wait(primitives).finish({ status: "completed", value: { checked: true } });
   close(primitives);
@@ -111,12 +155,70 @@ function tower() {
   return workflowInspect.output.parse(inspectRun(journal, run, undefined, { limit: 100 }));
 }
 
+function stubClient(): NiwaClient {
+  return {
+    viewer: async () => ({
+      principal: { kind: "owner", id: "owner" },
+      audience: "owner",
+      isOwner: true,
+      capabilities: [],
+    }),
+    call: (async () => ({})) as NiwaClient["call"],
+    read: async () => ({ items: [] }),
+    on: () => () => {},
+    state: {
+      get: async () => null,
+      set: async (key) => ({ key, version: "1" }),
+      delete: async () => ({ deleted: true }),
+      list: async () => ({ items: [] }),
+      on: () => () => {},
+    },
+    files: {
+      list: async () => ({ items: [] }),
+      upload: async (name) => ({ name, size: 0 }),
+      read: async () => ({ data: new Uint8Array(), size: 0 }),
+      delete: async () => ({ deleted: true }),
+    },
+    workflows: {
+      start: async () => ({ runId: "run-1" }),
+      inspect: async () => ({}),
+    },
+    sessions: {
+      start: async () => ({ sessionId: "s-1" }),
+      send: async () => ({}),
+      read: async () => ({ items: [] }),
+      stream: () => () => {},
+    },
+    requests: {
+      open: async () => ({ items: [] }),
+      review: async () => {},
+    },
+    ui: {
+      theme: () => ({ mode: "dark", resolved: "dark" }),
+      onTheme: () => () => {},
+      navigate: () => {},
+      discuss: () => {},
+    },
+    report: async () => {},
+  };
+}
+
+const nav: NavigationController = {
+  current: null,
+  href: (to: Target | string) => (typeof to === "string" ? to : formatTarget(to)),
+  navigate: () => {},
+  back: () => {},
+};
+
 test("Tower phases order lifecycle and receipt events across overlaps and preserve general actions", () => {
   const inspected = tower();
   const [moments] = workflowTimeline(inspected);
-  expect(moments!.map(({ step, session, topic, boundary }) => [
-    session?.id, boundary ?? (step && workflowStepLabel(step, topic)),
-  ])).toEqual([
+  expect(
+    moments!.map(({ step, session, topic, boundary }) => [
+      session?.id,
+      boundary ?? (step && workflowStepLabel(step, topic)),
+    ]),
+  ).toEqual([
     ["s-a795ed", "start"],
     ["s-a795ed", "Поручение отправлено"],
     ["s-d550d1", "start"],
@@ -132,51 +234,58 @@ test("Tower phases order lifecycle and receipt events across overlaps and preser
     ["s-03a28c", "Ответ получен"],
     ["s-03a28c", "end"],
   ]);
-  const waited = (inspected.steps ?? []).find(step => step.label === "missions-wait")!;
-  expect(workflowStepLabel({ ...waited, sessionResult: undefined }, "missions")).toBe("Результат ожидания не подтверждён");
-  expect(workflowStepLabel({ ...waited, status: "unknown", historical: true }, "missions")).toBe("Ожидание ответа · исход неизвестен");
+  const waited = (inspected.steps ?? []).find((step) => step.label === "missions-wait")!;
+  expect(workflowStepLabel({ ...waited, sessionResult: undefined }, "missions")).toBe(
+    "Результат ожидания не подтверждён",
+  );
+  expect(workflowStepLabel({ ...waited, status: "unknown", historical: true }, "missions")).toBe(
+    "Ожидание ответа · исход неизвестен",
+  );
   expect(workflowStepLabel({ ...waited, status: "cancelled" }, "missions")).toBe("Ожидание ответа · отменено");
 });
 
-test("Tower keeps agent links on the compact desk and its chronological axis in the run panel", async () => {
+test("Tower keeps agent links on RunTrack and its chronological axis in pane RunDetailView", () => {
   const inspection = tower();
-  inspection.sessions[0]!.boxed = true;
-  inspection.diagnosis!.uncertainEffects.push({
-    key: "publish", action: "fixture.publish", operation: "operation",
-    record: "effect/evidence", reason: "unknown",
+  inspection.sessions![0]!.boxed = true;
+  inspection.diagnosis!.uncertainEffects!.push({
+    key: "publish",
+    action: "fixture.publish",
+    operation: "operation",
+    record: "effect/evidence",
+    reason: "unknown",
   });
-  expect(inspection.sessions.find(session => session.id === "s-d550d1")?.boxed).toBe(false);
-  expect(inspection.sessions.find(session => session.id === "s-03a28c")?.boxed).toBeUndefined();
-  const queries = new QueryClient();
-  queries.setQueryData(callKey(workflowRuns, {}), { entries: [{
-    run: inspection.run, name: "Tower prestudy", state: "paused",
-    requestedAt: inspection.origin.requestedAt, about: "done", requests: 0,
-  }] });
-  queries.setQueryData(callKey(workflowInspect, workflowInspectInput(inspection.run)), inspection);
-  const host = httpHostClient();
-  const services = {
-    host, viewer: createViewer({ id: "owner", owner: true, actions: [workflowRuns.name, workflowInspect.name] }),
-    records: createRecordStream(host),
-  };
-  const { registry } = await loadPlugins([{ id: "sessions", load: async () => ({ default: definePlugin({
-    id: "sessions",
-    setup: ctx => ctx.entities.register("session", { label: "Сессия", prefix: "s", href: id => "/sessions/" + id }),
-  }) }) }], services);
-  const render = (view: React.ReactNode) => renderToStaticMarkup(
-    <QueryClientProvider client={queries}>
-      <CockpitProvider runtime={{ ...services, registry, navigator: { navigate() {} }, reportFault() {} }}>
+  expect(inspection.sessions!.find((session) => session.id === "s-d550d1")?.boxed).toBe(false);
+  expect(inspection.sessions!.find((session) => session.id === "s-03a28c")?.boxed).toBeUndefined();
+
+  const render = (view: React.ReactNode) =>
+    renderToStaticMarkup(
+      <NiwaProvider client={stubClient()} navigation={nav}>
         {view}
-      </CockpitProvider>
-    </QueryClientProvider>,
+      </NiwaProvider>,
+    );
+
+  const desk = render(
+    <RunTrack
+      entry={{
+        run: inspection.run,
+        name: "Tower prestudy",
+        state: "paused",
+        requestedAt: inspection.origin!.requestedAt,
+        about: "done",
+        requests: 0,
+      }}
+      waiting={false}
+      initialInspection={inspection}
+    />,
   );
-  const desk = render(<DashboardRuns project="" />);
   expect(desk).toContain('class="nw-track nw-track-horizontal"');
   expect(desk).not.toContain('class="nw-timeline"');
-  expect(desk).toContain('href="/sessions/s-a795ed"');
-  const markup = render(<RunPage params={{ runId: inspection.run }} search={{}} inHomePanel />);
+  expect(desk).toContain('href="niwa://entity/session/s-a795ed"');
+
+  const markup = render(<RunDetailView run={inspection.run} layout="pane" initialInspection={inspection} />);
   expect(markup).toContain('aria-label="Диагностика запуска"');
-  expect(markup).toContain('Действия с неопределённым эффектом (1)');
-  expect(markup).toContain('href="/journal?record=effect%2Fevidence"');
+  expect(markup).toContain("Действия с неопределённым эффектом (1)");
+  expect(markup).toContain('href="niwa://screen/journal?record=effect%2Fevidence"');
   expect(markup.match(/class="nw-timeline"/g)).toHaveLength(1);
   expect(markup.match(/data-boundary="start"/g)).toHaveLength(3);
   expect(markup.match(/data-boundary="end"/g)).toHaveLength(3);
@@ -193,8 +302,8 @@ test("Tower keeps agent links on the compact desk and its chronological axis in 
   expect(markup.match(/Поручение отправлено/g)).toHaveLength(3);
   expect(markup.match(/Ответ получен/g)).toHaveLength(2);
   expect(markup.match(/Сессия закрыта/g)).toHaveLength(3);
-  expect(markup).toContain('href="/sessions/s-a795ed"');
-  expect(markup).toContain('href="/journal?record=workflow%2Ftower%2Fstep%2Flabel%3Amissions-send%2Fintent"');
+  expect(markup).toContain('href="niwa://entity/session/s-a795ed"');
+  expect(markup).toContain('href="niwa://screen/journal?record=workflow%2Ftower%2Fstep%2Flabel%3Amissions-send%2Fintent"');
   expect(markup).toContain('title="session.turn-send · label:missions-send');
   expect(markup).not.toContain(">missions-send<");
   const general = markup.match(/<li class="nw-moment"><time.*?limits-send<\/a>/);

@@ -1,63 +1,462 @@
-/** The frame of the cockpit: navigation, the status bar and the place a page is drawn in. */
-
-import { FaultNotice, PageLink, Slot, useHost, useViewer } from "@niwa-labs/cockpit-sdk";
-import type { PluginFault } from "@niwa-labs/cockpit-sdk";
-import { useState } from "react";
-import { useMutation } from "@tanstack/react-query";
-import { Outlet } from "@tanstack/react-router";
-
-import { useFaults } from "./faults.tsx";
-import { Navigation } from "./navigation.tsx";
-import { readPreference, savePreference } from "./preferences.ts";
-
-function Faults({ faults }: { faults: readonly PluginFault[] }) {
-  if (faults.length === 0) return null;
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  ArrowLeft,
+  Command,
+  Inbox as InboxIcon,
+  Layers,
+  LayoutGrid,
+  Play,
+  Search,
+  Settings2,
+  Sunrise,
+  X,
+} from "lucide-react";
+import {
+  DiscussDraft,
+  GlanceView,
+  ScreenErrorBoundary,
+  draftLinks,
+  formatTarget,
+  target,
+  useGlance,
+  useSnapshot,
+  useTheme,
+  type DiscussDraftInput,
+  type Target,
+} from "@niwa-labs/ui";
+import { DataValue } from "@niwa-labs/ui-kit";
+import type { Cockpit } from "./boot.tsx";
+import { pages, type useRoute } from "./router.tsx";
+import { decisions, Inbox, Gallery, Work, useWork, useQueryAction } from "./workspace.tsx";
+import { Launch, type Project } from "./launch.tsx";
+import { Screen } from "./screen.tsx";
+import { Footer } from "./footer.tsx";
+import { HomeActivity, activityIndex } from "./progress.tsx";
+import { Journal } from "./journal.tsx";
+const names = { home: "Сейчас", inbox: "Входящие", work: "Работа", apps: "Приложения" };
+const icons = { home: Sunrise, inbox: InboxIcon, work: Layers, apps: LayoutGrid };
+const tools = {
+  "host.journal": "Журнал",
+  "host.diagnostics": "Диагностика",
+  "host.history": "История",
+  "host.settings": "Настройки",
+};
+function Modal({ children, close, label }: { children: ReactNode; close: () => void; label: string }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const dialog = ref.current!;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
   return (
-    <div data-slot="faults" className="flex flex-col gap-1 border-b p-2">
-      {faults.map((fault, index) => (
-        <FaultNotice key={`${fault.plugin}:${fault.phase}:${String(index)}`} fault={fault} />
-      ))}
-    </div>
+    <dialog ref={ref} aria-label={label} onCancel={close} className="nw-modal">
+      <button aria-label="Закрыть" className="close" onClick={close}>
+        <X size={17} />
+      </button>
+      {children}
+    </dialog>
   );
 }
-
-export function Shell() {
-  const viewer = useViewer();
-  const host = useHost();
-  const stop = useMutation({ mutationFn: () => host.call("niwa.host.stop", {}) });
-  const faults = useFaults();
-  const [compact, setCompact] = useState(() => readPreference("navigation") === "compact");
+function Diagnostics() {
+  const status = useQueryAction("niwa.host.status", {});
   return (
-    <div data-slot="shell" className="desk-shell" data-compact={compact}>
-      <Navigation compact={compact} toggle={() => {
-        savePreference("navigation", compact ? "full" : "compact");
-        setCompact(!compact);
-      }} />
-      <div className="desk-body">
-        <Faults faults={faults} />
-        <main>
-          <Outlet />
+    <>
+      <h2>Диагностика</h2>
+      {status.error ? <p role="alert">{status.error.message}</p> : <DataValue value={status.data} />}
+      <GlanceView view="ops" layout="pane" />
+    </>
+  );
+}
+const sectionNames: Record<string, string> = {
+  continue: "Продолжить работу",
+  overnight: "За ночь",
+  changes: "Последние изменения",
+  decisions: "Требуют решения",
+  resume: "Продолжить работу",
+  rin: "Обязательства и сигналы",
+  apps: "Избранное и приложения",
+};
+export function Shell({ cockpit: c, route }: { cockpit: Cockpit; route: ReturnType<typeof useRoute> }) {
+  const { web, catalog } = c;
+  const { nav, scope, page, pane, selected } = route;
+  const [dialog, show] = useState<"search" | "launch" | "host" | null>(null);
+  const [query, search] = useState("");
+  const [draft, compose] = useState<DiscussDraftInput>();
+  const theme = useTheme();
+  const roots = useSnapshot(
+    "git.root.list",
+    async () => {
+      const projects: Project[] = [];
+      let cursor: string | undefined;
+      const seen = new Set<string>();
+      do {
+        const page = await web.client.read<Project>("git.root.list", { limit: 100, cursor });
+        projects.push(...page.items);
+        cursor = page.nextCursor;
+        if (cursor && seen.has(cursor)) throw Error("Повтор курсора проектов");
+        if (cursor) seen.add(cursor);
+      } while (cursor);
+      return { value: projects };
+    },
+    "git.roots",
+  );
+  const projects = roots.data ?? [];
+  const current = projects.find((p) => p.id === scope.root || p.name === scope.root);
+  const home = useGlance({ placement: "cockpit.home", scope }, page === "home" || dialog === "search");
+  const progress = useGlance({ view: "progress", scope }, page === "home" || page === "work");
+  const activities = activityIndex(progress.data, progress.stale);
+  const [expanded, expand] = useState(false);
+  const selectedKey = selected && formatTarget(selected);
+  useEffect(() => expand(false), [selectedKey]);
+  const wide = !!selected && !pane && expanded;
+  const queue = useGlance({ view: "inbox", scope, maxItems: 256 }, page === "inbox" || dialog === "search");
+  const apps = useGlance({ view: "home", scope }, page === "apps");
+  const work = useWork(scope, page === "work" || dialog === "search");
+  const items = decisions(queue.data?.sections.flatMap((s) => (s.status === "unavailable" ? [] : s.items)) ?? []);
+  const screens = catalog?.modules.flatMap((m) => m.screens) ?? [];
+  const favorite = (id: string) => (catalog?.views.includes(id) ? target.view(id) : target.screen(id));
+  const title = (id: string) => screens.find((s) => s.id === id)?.title ?? id;
+  function close() {
+    show(null);
+    search("");
+    compose(undefined);
+  }
+  useEffect(() => {
+    function hotkey(e: KeyboardEvent) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        show("search");
+      }
+    }
+    document.addEventListener("keydown", hotkey);
+    web.dialogs.add(compose);
+    return () => {
+      document.removeEventListener("keydown", hotkey);
+      web.dialogs.delete(compose);
+    };
+  }, [web]);
+  const open = (to: Target) => {
+    close();
+    nav.navigate(to);
+  };
+  const hits: [string, () => void][] = [
+    ...Object.entries(tools).map(([id, label]): [string, () => void] => [label, () => open(target.screen(id))]),
+    ["Прогресс", () => open(target.view("progress"))],
+    ["Запустить сессию", () => show("launch")],
+    ...pages.map((p): [string, () => void] => [
+      names[p],
+      () => {
+        close();
+        route.tab(p);
+      },
+    ]),
+    ...(home.data?.sections.flatMap((s) => s.items) ?? []).map((i): [string, () => void] => [
+      i.title,
+      () => open(i.open),
+    ]),
+    ...items.map((i): [string, () => void] => [i.title, () => open(i.open)]),
+    ...work.rows.map((r): [string, () => void] => [r.title + " · " + r.id, () => open(r.to)]),
+    ...screens.map((s): [string, () => void] => [s.title + " · " + s.id, () => open(target.screen(s.id))]),
+    ...(catalog?.views ?? [])
+      .filter((id) => id !== "progress")
+      .map((id): [string, () => void] => [id, () => open(target.view(id))]),
+    ...screens.flatMap((s) =>
+      s.commands.map((cmd): [string, () => void] => [cmd + " → " + s.title, () => open(target.screen(s.id))]),
+    ),
+  ];
+  const matches = hits.filter(([label]) => label.toLowerCase().includes(query.trim().toLowerCase()));
+  const chosen = selected && items.find((i) => formatTarget(i.open) === formatTarget(selected));
+  const tool = selected?.type === "screen" ? selected.id : "";
+  const board = page === "home" ? home.data : null;
+  const previous = useRef(new Map<string, number>());
+  const [since, setSince] = useState<number>();
+  useEffect(() => {
+    if (!board || selected) return;
+    const key = JSON.stringify([c.viewer.principal, scope]);
+    if (!previous.current.has(key)) {
+      let saved = 0;
+      try {
+        saved = Number(sessionStorage.getItem("niwa.visit." + key));
+      } catch {}
+      previous.current.set(key, saved);
+    }
+    setSince(previous.current.get(key));
+    try {
+      sessionStorage.setItem("niwa.visit." + key, String(board.asOf));
+    } catch {}
+  }, [board, scope, selected]);
+  const active = page === "inbox" ? queue : page === "apps" ? apps : page === "home" ? home : null;
+  return (
+    <div className="nw" data-mode={pane ? "pane" : "full"}>
+      <header className="top">
+        <div className="wordmark">
+          <span>n</span>Niwa
+        </div>
+        <select
+          aria-label="Проект"
+          value={current?.id ?? scope.root ?? ""}
+          onChange={(e) => route.project(e.target.value)}
+        >
+          <option value="">Все проекты</option>
+          {scope.root && !current && <option value={scope.root}>Проект недоступен</option>}
+          {projects.map((p) => (
+            <option key={p.id} value={p.id}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+        <button className="search" aria-label="Поиск и команды" onClick={() => show("search")}>
+          <Search size={16} />
+          <span>Поиск и команды</span>
+          <kbd>
+            <Command size={12} />K
+          </kbd>
+        </button>
+        <button className="primary" onClick={() => show("launch")}>
+          <Play size={14} fill="currentColor" />
+          Запустить
+        </button>
+        <button aria-label="Меню хоста" onClick={() => show("host")}>
+          <Settings2 size={18} />
+        </button>
+      </header>
+      {pane && (
+        <div className="pin">
+          <span>{current?.name ?? scope.session ?? "Нет привязки"}</span>
+          <button aria-pressed={route.pinned} onClick={() => route.pin(!route.pinned)}>
+            {route.pinned ? "Закреплено" : "Следовать за беседой"}
+          </button>
+        </div>
+      )}
+      <div className="desk" data-expanded={wide}>
+        <nav aria-label="Основное">
+          {pages.map((p) => {
+            const Icon = icons[p];
+            return (
+              <button key={p} aria-current={page === p ? "page" : undefined} onClick={() => route.tab(p)}>
+                <Icon size={18} />
+                {names[p]}
+              </button>
+            );
+          })}
+        </nav>
+        <main key={JSON.stringify([scope, page])} hidden={wide || (pane && !!selected)}>
+          <div className="intro">
+            <div>
+              <small>
+                {current?.name ?? "Все проекты"} ·{" "}
+                {new Date().toLocaleDateString("ru", { day: "numeric", month: "long" })}
+              </small>
+              <h1>{names[page]}</h1>
+            </div>
+            {active?.data && (
+              <small>
+                Проверено в{" "}
+                {new Date(active.data.asOf).toLocaleTimeString("ru", { hour: "2-digit", minute: "2-digit" })}
+              </small>
+            )}
+          </div>
+          {roots.error && (
+            <p role="alert">
+              Проекты · {roots.error.message} <button onClick={roots.refetch}>Повторить</button>
+            </p>
+          )}
+          {active?.error && (
+            <p role="alert">
+              {active.stale && active.data ? "Устарело · " : ""}
+              {active.error.message} <button onClick={active.refetch}>Повторить</button>
+            </p>
+          )}
+          {active?.loading && !active.data && <p role="status">Обновляем сводку…</p>}
+          <ScreenErrorBoundary>
+            {page === "home" && (
+              <>
+                <HomeActivity index={activities} board={board} />
+                {board && (
+                  <GlanceView
+                    doc={{
+                      ...board,
+                      sections: board.sections.map((s) => ({
+                        ...s,
+                        items:
+                          s.id === "changes" && since
+                            ? [...s.items]
+                                .sort((a, b) => Number((b.sortAt ?? 0) > since) - Number((a.sortAt ?? 0) > since))
+                                .map((i) =>
+                                  i.sortAt && i.sortAt > since
+                                    ? { ...i, subtitle: "Новое · " + (i.subtitle ?? i.short) }
+                                    : i,
+                                )
+                            : s.items,
+                        title:
+                          s.id === "changes" && since
+                            ? "Изменения · прошлый визит " + new Date(since).toLocaleString()
+                            : (sectionNames[s.id] ?? s.title),
+                      })),
+                    }}
+                    layout={pane ? "pane" : "full"}
+                    onRetry={home.refetch}
+                  />
+                )}
+                {!!catalog?.favorites.length && (
+                  <section className="favorites">
+                    <h3>Избранное</h3>
+                    {catalog.favorites.map((id) => (
+                      <button key={id} onClick={() => open(favorite(id))}>
+                        ★ {title(id)}
+                      </button>
+                    ))}
+                  </section>
+                )}
+              </>
+            )}
+            {page === "inbox" && queue.data && (
+              <>
+                {queue.data.sections
+                  .filter((s) => s.status !== "fresh")
+                  .map((s) => (
+                    <p role="alert" key={s.id}>
+                      {s.status === "stale" ? "Устарело" : "Недоступно"} · {s.error}
+                      <button onClick={queue.refetch}>Повторить</button>
+                    </p>
+                  ))}
+                {queue.data.sections.map(
+                  (s) =>
+                    s.total !== null &&
+                    s.total > s.items.length && (
+                      <p key={s.id}>
+                        Показано {s.items.length} из {s.total}{" "}
+                        {s.more && <button onClick={() => open(s.more!)}>Ещё {s.total - s.items.length} →</button>}
+                      </p>
+                    ),
+                )}
+                {(items.length > 0 || queue.data.sections.every((s) => s.status === "fresh")) && (
+                  <Inbox items={items} />
+                )}
+              </>
+            )}
+            {page === "work" && <Work work={work} activities={activities} />}
+            {page === "apps" && <Gallery items={apps.data?.sections.find((s) => s.id === "apps")?.items ?? []} />}
+          </ScreenErrorBoundary>
         </main>
-        <footer data-slot="status-bar" className="desk-footer">
-          <Slot name="shell.status" />
-          {viewer.can("niwa.host.stop") && <button disabled={stop.isPending || stop.isSuccess} onClick={() => {
-            if (window.confirm("Остановить хост Niwa и его сессии?")) stop.mutate();
-          }}>{stop.isSuccess ? "Остановка запрошена" : "Остановить хост"}</button>}
-          {stop.error && <span role="alert">{stop.error.message}</span>}
-          <span className="ml-auto min-w-0 wrap-anywhere">{viewer.owner ? "Владелец" : viewer.id}</span>
-        </footer>
+        {selected && (
+          <aside key={formatTarget(selected)}>
+            <div className="back">
+              <button onClick={nav.back}>
+                <ArrowLeft size={16} />
+                Назад
+              </button>
+              {!pane && (
+                <button aria-pressed={wide} onClick={() => expand(!expanded)}>
+                  {wide ? "Свернуть" : "Развернуть"}
+                </button>
+              )}
+              <button
+                onClick={() =>
+                  compose({
+                    target: selected,
+                    text: "Посмотри, пожалуйста, этот объект.",
+                    recipient:
+                      selected.type === "entity" && selected.ref.kind === "session" && "id" in selected.ref
+                        ? { kind: "session", id: selected.ref.id }
+                        : { kind: "harness" },
+                  })
+                }
+              >
+                Обсудить
+              </button>
+            </div>
+            <ScreenErrorBoundary>
+              {tool === "host.journal" ? (
+                <Journal web={web} />
+              ) : tool === "host.diagnostics" ? (
+                <Diagnostics />
+              ) : tool === "host.settings" ? (
+                <>
+                  <h2>Настройки</h2>
+                  <button onClick={() => web.changeTheme(theme.resolved === "dark" ? "light" : "dark")}>
+                    {theme.resolved === "dark" ? "Светлая" : "Тёмная"} тема
+                  </button>
+                </>
+              ) : tool === "host.history" ? (
+                <History />
+              ) : (
+                <Screen
+                  to={selected}
+                  catalog={catalog}
+                  item={chosen || undefined}
+                  scope={scope}
+                  layout={pane ? "pane" : "full"}
+                />
+              )}
+            </ScreenErrorBoundary>
+          </aside>
+        )}
       </div>
+      <Footer web={web} scope={scope} />
+      {dialog === "launch" && (
+        <Modal label="Новая сессия" close={close}>
+          <Launch projects={projects} initial={current?.id ?? scope.root} close={close} />
+        </Modal>
+      )}
+      {(dialog === "host" || dialog === "search") && (
+        <Modal label="Команды" close={close}>
+          {dialog === "search" ? (
+            <input
+              autoFocus
+              type="search"
+              placeholder="Объект, экран или команда"
+              aria-label="Запрос"
+              value={query}
+              onChange={(e) => search(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") matches[0]?.[1]();
+              }}
+            />
+          ) : (
+            <h2>Хост · {c.viewer.principal.id}</h2>
+          )}
+          <div className="results">
+            {(dialog === "host" ? hits.slice(0, 4) : matches).map(([label, run], i) => (
+              <button onClick={run} key={label + i}>
+                {label}
+              </button>
+            ))}
+            {!matches.length && "Совпадений нет"}
+          </div>
+        </Modal>
+      )}
+      {draft && (
+        <Modal label="Обсудить" close={close}>
+          <DiscussDraft
+            draft={draft}
+            onClose={close}
+            onSend={
+              draft.recipient?.kind === "session" && c.viewer.allowedActions?.includes("session.send")
+                ? async (d) => {
+                    await web.client.sessions.send(
+                      d.recipient!.id!,
+                      [d.text, ...draftLinks(d.refs, d.target)].join("\n"),
+                      { operation: crypto.randomUUID() },
+                    );
+                  }
+                : undefined
+            }
+          />
+        </Modal>
+      )}
     </div>
   );
 }
-
-export function NotFound() {
+function History() {
+  const [query, set] = useState("");
+  const result = useQueryAction("session.search", { query }, !!query.trim());
   return (
-    <div className="flex flex-col gap-2 p-6">
-      <h2 className="text-lg font-semibold">Страница не найдена</h2>
-      <PageLink to="/" className="text-sm underline-offset-2 hover:underline">
-        На пульт
-      </PageLink>
-    </div>
+    <>
+      <h2>История</h2>
+      <input placeholder="Поиск в сессиях" value={query} onChange={(e) => set(e.target.value)} />
+      {result.error?.message}
+      {result.data != null && <DataValue value={result.data} />}
+    </>
   );
 }

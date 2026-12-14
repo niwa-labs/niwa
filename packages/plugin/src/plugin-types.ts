@@ -180,6 +180,8 @@ export interface OfferKey<T> {
   readonly kind: "offer";
   readonly name: string;
   readonly reader: string;
+  /** When true, offering without `reader` installed is allowed (ignored when the reader is absent). */
+  readonly optional?: true;
   /** The type of what is offered; never set, only carried. */
   readonly _value?: T;
 }

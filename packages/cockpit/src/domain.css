@@ -1,0 +1,268 @@
+/* Shared structures for trusted screens. Keep the shell rail independent of local navigation. */
+.nw .desk-page {
+  min-width: 0;
+  gap: 1.3rem;
+  line-height: 1.55;
+}
+.nw .desk-heading {
+  align-items: baseline;
+}
+.nw .desk-section {
+  scroll-margin-top: 5rem;
+}
+.nw :is(.desk-card, .desk-run, .nw-contract, .nw-stat-group, .nw-rin-chat) {
+  min-width: 0;
+  padding: clamp(12px, 3cqw, 22px);
+  border: 1px solid var(--border);
+  background: var(--card);
+  border-radius: 14px;
+  box-shadow: var(--elevation);
+}
+.nw
+  :is(
+    .desk-card,
+    .desk-run,
+    .desk-list,
+    .desk-catalogue,
+    .nw-rin-layout,
+    .nw-contract,
+    .nw-run-result,
+    .nw-source-view
+  ) {
+  display: grid;
+  gap: 0.85rem;
+  align-content: start;
+  min-width: 0;
+}
+.nw .desk-catalogue {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+}
+.nw :is(.desk-list, .desk-phases, .desk-time-key) {
+  padding: 0;
+  list-style: none;
+}
+.nw
+  :is(
+    .desk-tools,
+    .desk-controls,
+    .nw-tabs,
+    .nw-plan-controls,
+    .nw-session-heading,
+    .nw-source-bar,
+    .nw-stat-row,
+    .nw-file-row,
+    .desk-time-key,
+    .nw-run-status
+  ) {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem 0.85rem;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.nw :is(.nw-session-heading, .nw-source-bar, .nw-stat-row, .nw-file-row) {
+  justify-content: space-between;
+}
+.nw :is(.nw-stat-row, .nw-file-row, .nw-session-event, .nw-candidate) {
+  padding: 0.8rem 0;
+  border-bottom: 1px solid var(--border);
+}
+.nw :is(.nw-stat-row, .nw-file-row, .nw-session-event, .nw-candidate):last-child {
+  border-bottom: 0;
+}
+.nw :is(.desk-version, .nw-number, .nw-stat-row small, .nw-tag, .desk-time-key) {
+  font: 500 12px/1.6 var(--font-mono);
+  color: var(--muted-foreground);
+}
+.nw :is(.nw-tag, .desk-version) {
+  width: fit-content;
+  padding: 0.15rem 0.45rem;
+  border-radius: 0.4rem;
+  background: var(--muted);
+}
+.nw :is(.desk-metrics, .desk-facts) {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9rem), 1fr));
+  gap: 1px;
+  overflow: hidden;
+  border-radius: 0.75rem;
+  border: 1px solid var(--border);
+  background: var(--border);
+}
+.nw :is(.desk-metrics, .desk-facts) > div {
+  min-width: 0;
+  padding: 0.85rem;
+  background: var(--card);
+}
+.nw .desk-metrics dd {
+  margin-top: 0.25rem;
+  font: 600 1rem/1.45 var(--font-mono);
+}
+.nw .desk-time-bar {
+  display: flex;
+  gap: 2px;
+  height: 7px;
+  overflow: hidden;
+  border-radius: 4px;
+  background: var(--muted);
+  margin: 1rem 0 0.5rem;
+}
+.nw .desk-time-key i {
+  display: inline-block;
+  width: 0.55rem;
+  height: 0.55rem;
+  margin-right: 0.45rem;
+  border-radius: 50%;
+}
+.nw .desk-form {
+  min-width: 0;
+  gap: 1rem;
+}
+.nw .desk-form label:has(> :is(textarea, select, input:not([type="checkbox"], [type="radio"]))) {
+  display: grid;
+  gap: 0.4rem;
+}
+.nw .desk-form textarea {
+  min-height: 6rem;
+  width: 100%;
+  resize: vertical;
+}
+.nw :is(.desk-form, .desk-tools, .desk-controls) input {
+  min-width: 0;
+}
+.nw .desk-primary:not([data-slot]) {
+  background: var(--button-fill);
+  color: var(--primary-foreground);
+  font-weight: 600;
+}
+.nw .desk-primary:hover:not(:disabled, [data-slot]) {
+  background: var(--primary);
+  color: var(--primary-foreground);
+}
+.nw :is(.desk-disclose, .nw-more, .nw-parent, .nw-rin-star, .nw-agent-marker) {
+  color: var(--primary);
+}
+.nw summary.desk-disclose,
+.nw .desk-disclose > summary {
+  padding: 0.55rem 0;
+}
+.nw .desk-disclose[open] > summary {
+  margin-bottom: 0.5rem;
+}
+.nw .desk-empty {
+  color: var(--muted-foreground);
+  text-align: center;
+  padding: 1.5rem;
+}
+.nw .desk-phases {
+  counter-reset: phase;
+  display: grid;
+  gap: 0.85rem;
+}
+.nw .desk-phases > li {
+  position: relative;
+  padding-left: 2.35rem;
+}
+.nw .desk-phases > li::before {
+  counter-increment: phase;
+  content: counter(phase);
+  font: 500 12px/1.65rem var(--font-mono);
+  color: var(--primary);
+  background: var(--accent);
+  text-align: center;
+  border-radius: 50%;
+  width: 1.65rem;
+  position: absolute;
+  left: 0;
+}
+.nw .nw-tabs {
+  gap: 3px;
+  border-bottom: 1px solid var(--border);
+  padding-bottom: 5px;
+}
+.nw .nw-tabs :is([aria-selected="true"], [aria-current], .active) {
+  color: var(--accent-foreground);
+  background: var(--accent);
+  font-weight: 600;
+}
+.nw .nw-search {
+  flex: 1 1 12rem;
+  min-width: 0;
+  max-width: 100%;
+}
+.nw .nw-fields > div {
+  padding-block: 0.65rem;
+}
+.nw .nw-code-frame {
+  max-width: 100%;
+  overflow: auto;
+  max-height: 65dvh;
+  border-radius: 0.75rem;
+  border: 1px solid var(--border);
+  background: var(--background);
+  tab-size: 2;
+}
+.nw .nw-code-table {
+  border-collapse: collapse;
+  width: 100%;
+  font: 12px/1.8 var(--font-mono);
+  white-space: pre;
+}
+.nw .nw-code-table tr:hover {
+  background: var(--accent);
+}
+.nw .nw-code-ln {
+  position: sticky;
+  left: 0;
+  user-select: none;
+  text-align: right;
+  width: 1%;
+  padding: 0 0.9rem;
+  background: var(--muted);
+  color: var(--muted-foreground);
+  border-right: 1px solid var(--border);
+}
+.nw .nw-code-line {
+  padding: 0 1rem;
+}
+.nw .nw-code-line code {
+  font: inherit;
+  white-space: pre;
+  overflow-wrap: normal;
+}
+.nw .nw-track-horizontal {
+  overscroll-behavior-inline: contain;
+  scrollbar-color: var(--border) transparent;
+}
+.nw .nw-agent-marker {
+  font: 600 0.8rem var(--font-mono);
+}
+.nw .nw-rin-chat {
+  background: color-mix(in srgb, var(--primary) 4%, var(--card));
+}
+.nw :is(.nw-purpose, .nw-quiet) {
+  color: var(--muted-foreground);
+}
+@container (min-width: 860px) {
+  .nw .nw-rin-layout {
+    grid-template-columns: minmax(0, 1.65fr) minmax(17rem, 1fr);
+  }
+}
+@container (max-width: 440px) {
+  .nw .nw-fields > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 4px;
+  }
+  .nw .desk-controls > * {
+    max-width: 100%;
+  }
+}
+/* A wide viewport can still contain a narrow split studio. */
+@container (max-width: 700px) {
+  .nw .desk-page :is(.lg\:grid-cols-3, .lg\:grid-cols-\[2fr_1fr\], .md\:grid-cols-3) {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .nw .desk-page :is(.lg\:col-span-2, .md\:col-span-3) {
+    grid-column: auto;
+  }
+}

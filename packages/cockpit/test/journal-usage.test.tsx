@@ -1,22 +1,23 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
-import { createMemoryHistory } from "@tanstack/react-router";
-import { act } from "react";
-import { createRoot, type Root } from "react-dom/client";
 
-import { bootCockpit, CockpitApp, type Cockpit } from "../src/boot.tsx";
-import { fetching, json, seen } from "./support.ts";
+import { act } from "react";
+import type { Root } from "react-dom/client";
+
+import { JournalRows } from "../src/journal.tsx";
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
 }
 
-beforeAll(() => {
+let createRoot: typeof import("react-dom/client").createRoot;
+
+beforeAll(async () => {
   GlobalRegistrator.register({
-    url: "http://localhost:4000/",
     settings: { disableCSSFileLoading: true, handleDisabledFileLoadingAsSuccess: true },
   });
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  ({ createRoot } = await import("react-dom/client"));
 });
 
 afterAll(async () => {
@@ -24,17 +25,16 @@ afterAll(async () => {
   await GlobalRegistrator.unregister();
 });
 
-const opened: Array<{ cockpit: Cockpit; root: Root; container: Element }> = [];
+const opened: Array<{ root: Root; container: Element }> = [];
 afterEach(async () => {
-  for (const { cockpit, root, container } of opened.splice(0)) {
+  for (const { root, container } of opened.splice(0)) {
     await act(async () => root.unmount());
-    cockpit.stop();
+
     container.remove();
   }
 });
 
 test("journal displays compact token and cost usage on session.turn-ended rows", async () => {
-  const saw = seen();
   const records = [
     {
       seq: 1,
@@ -67,32 +67,13 @@ test("journal displays compact token and cost usage on session.turn-ended rows",
     },
   ];
 
-  const cockpit = await bootCockpit({
-    history: createMemoryHistory({ initialEntries: ["/journal"] }),
-    fetch: fetching(
-      {
-        "/api/viewer": json({ id: "web", owner: true, actions: [] }),
-        "/api/info": json({ actions: [], seq: 2 }),
-        "/api/catalogue": json({ modules: [] }),
-        "/api/records": json({ records, last: 2 }),
-      },
-      saw,
-    ),
-  });
   const container = document.createElement("div");
   document.body.append(container);
   const root = createRoot(container);
-  opened.push({ cockpit, root, container });
+  opened.push({ root, container });
   await act(async () => {
-    root.render(<CockpitApp cockpit={cockpit} />);
-    await cockpit.router.load();
+    root.render(<JournalRows records={records as never[]} />);
   });
-  await act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, 20));
-    for (const record of records) saw.push?.(record);
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  });
-
   const text = container.textContent ?? "";
   expect(text).toContain("Завершился ход сессии");
   expect(text).toContain("1.5k tok · $0.02");

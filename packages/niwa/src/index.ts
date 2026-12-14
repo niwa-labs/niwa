@@ -24,6 +24,20 @@ export * from "@niwa-labs/agent";
 export * from "@niwa-labs/workflow";
 export * from "@niwa-labs/web";
 export * from "@niwa-labs/mcp";
+export {
+  GLANCE_SLICE,
+  SCOPE_ROOTS_PROVIDER,
+  SURFACE_SOURCE,
+  UI_MODULE,
+  defineSlice,
+  defineSource,
+  defineUiModule,
+  extend,
+  surfaces,
+  target,
+  view,
+} from "@niwa-labs/surface";
+export type { SurfacesOptions } from "@niwa-labs/surface";
 export { chatId, telegram } from "@niwa-labs/telegram";
 
 // Names two packages declare each: the contracts of core, and the first plugin that needs the name.
@@ -32,6 +46,7 @@ export type { Answer, CallOptions, Question, SessionRef } from "@niwa-labs/core"
 export { fold } from "@niwa-labs/requests";
 export { sameAddress } from "@niwa-labs/sessions";
 
+export * from "./compose.ts";
 export * from "./composition.ts";
 export * from "./kinds.ts";
 export * from "./inserts.ts";

@@ -163,6 +163,13 @@ export interface CrossSessionSearchResult {
   readonly pendingIndex?: number;
 }
 
+/** Fast O(1) index population statistics returned by `HistoryIndex.stats()`. */
+export interface HistoryIndexStats {
+  readonly cachedSessions: number;
+  readonly indexedSessions: number;
+  readonly open: boolean;
+}
+
 function canonicalCwdOrSelf(value: string): string {
   try {
     return realpathSync(value);
@@ -362,6 +369,24 @@ export class HistoryIndex {
 
   get open(): boolean {
     return !this.#closed;
+  }
+
+  /** Fast O(1) count of cached and FTS5-indexed sessions without scanning disk. */
+  stats(): HistoryIndexStats {
+    if (this.#closed) {
+      return { cachedSessions: 0, indexedSessions: 0, open: false };
+    }
+    const cached = this.#db
+      .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM session_meta_cache")
+      .get();
+    const indexed = this.#db
+      .query<{ count: number }, []>("SELECT COUNT(*) AS count FROM fts_session_state")
+      .get();
+    return {
+      cachedSessions: Number(cached?.count ?? 0),
+      indexedSessions: Number(indexed?.count ?? 0),
+      open: true,
+    };
   }
 
   /** Stop any background warmup and close the SQLite handle. */

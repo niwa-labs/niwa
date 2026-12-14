@@ -77,8 +77,9 @@ import type {
   Seq,
   StoredRecord,
 } from "@niwa-labs/core";
-import { BUILTIN_WORKFLOW, COCKPIT_MODULE, PENDING_EXTERNAL, PendingExternalAnswerSchema, SCRIPT_PACKAGE, SIGNAL_HANDLER, plugin } from "@niwa-labs/plugin";
+import { BUILTIN_WORKFLOW, PENDING_EXTERNAL, PendingExternalAnswerSchema, SCRIPT_PACKAGE, SIGNAL_HANDLER, plugin } from "@niwa-labs/plugin";
 import type { ServiceContext, Subscriber } from "@niwa-labs/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 import { ALWAYS_CLOSED, SandboxUnavailable, realPlace, requireBox } from "@niwa-labs/sandbox";
 import type { BoxSandboxName, Sandbox } from "@niwa-labs/sandbox";
 import { scriptOn } from "@niwa-labs/script";
@@ -201,6 +202,13 @@ import { linkOfferedPackages, offeredPackageOf, storeVersion, storedEntry, store
 import type { OfferedPackage } from "./store.ts";
 import { installationIdsOf, installationsOf, profileOf, profileRulesOf, standing } from "./subscriptions.ts";
 import type { Installation } from "./subscriptions.ts";
+import {
+  createWorkflowSurface,
+  isOwnerOrStarter,
+  workflowRequestDecisionKey,
+  workflowRunDecisionKey,
+  workflowUiModule,
+} from "./surface.ts";
 import { WorkflowRunner } from "./workflow-runner.ts";
 
 /** Host-level sandboxing policy for workflow script processes. */
@@ -356,7 +364,15 @@ export function workflow(opts: WorkflowOptions = {}) {
         return standing(journal());
       };
 
-      api.offer(COCKPIT_MODULE, { id: "workflow", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
+      const surface = createWorkflowSurface({
+        store,
+        db: wfDb,
+        journal: () => api.journal?.(),
+      });
+      api.offer(SURFACE_SOURCE, surface.runsSource);
+      api.offer(SURFACE_SOURCE, surface.waitsSource);
+      for (const slice of surface.slices) api.offer(GLANCE_SLICE, slice);
+      api.offer(UI_MODULE, surface.uiModule);
       api.declare(...WORKFLOW_TYPES, ...emits.values());
 
       const triggers = new Map<string, RecordType<any>>();
@@ -3080,13 +3096,6 @@ function mayAct(caller: Caller, started: Principal | undefined, what: string): v
   if (!isOwnerOrStarter(caller, started)) throw new DeniedError(`only the owner or whoever made it may ${what}`);
 }
 
-function isOwnerOrStarter(caller: Caller, started: Principal | undefined): boolean {
-  if (caller.kind !== "client") return true;
-  const who = caller.principal;
-  if (who?.kind === "owner") return true;
-  return who !== undefined && who.kind === started?.kind && who.id === started.id;
-}
-
 function earliest(a: number | undefined, b: number | undefined): number | undefined {
   return a === undefined ? b : b === undefined ? a : Math.min(a, b);
 }
@@ -3312,3 +3321,19 @@ export type {
   WorkflowVersionRow,
   WorkflowWaitRow,
 } from "./db.ts";
+export {
+  createWorkflowSurface,
+  isOwnerOrStarter,
+  workflowRequestDecisionKey,
+  workflowRunDecisionKey,
+  workflowUiModule,
+} from "./surface.ts";
+export type {
+  WorkflowPhaseSnapshot,
+  WorkflowRunSafeRow,
+  WorkflowRunSurfaceRow,
+  WorkflowSurfaceDeps,
+  WorkflowWaitKind,
+  WorkflowWaitSafeRow,
+  WorkflowWaitSurfaceRow,
+} from "./surface.ts";

@@ -3,7 +3,6 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { act } from "react";
-import { createRoot } from "react-dom/client";
 
 import { PhasePlan, TooltipProvider, type PhasePlanPhase } from "../src/index.ts";
 
@@ -11,9 +10,12 @@ declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
 }
 
-beforeAll(() => {
+let createRoot: typeof import("react-dom/client").createRoot;
+
+beforeAll(async () => {
   GlobalRegistrator.register();
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  ({ createRoot } = await import("react-dom/client"));
 });
 
 afterAll(async () => {

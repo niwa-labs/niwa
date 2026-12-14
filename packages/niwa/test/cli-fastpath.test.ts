@@ -9,7 +9,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 
-import { renderStatus } from "@niwa-labs/cli";
+import { renderStatus, renderStatusAgent } from "@niwa-labs/cli";
 import { livingHolderPid, socketPathLite } from "@niwa-labs/client/lite";
 import { TOKEN_ENV, action, grant, principalOf } from "@niwa-labs/core";
 import { createNiwa } from "@niwa-labs/host";
@@ -120,6 +120,8 @@ function assertNoHeavyModulesLoaded(loaded: readonly string[]): void {
       path.includes("/packages/mcp/") ||
       path.includes("/packages/cli/") ||
       path.includes("/packages/cockpit/") ||
+      path.includes("/packages/tui/") ||
+      (path.includes("/packages/surface/") && !path.endsWith("/packages/surface/src/encoders.ts")) ||
       path.includes("/packages/harness") ||
       path.includes("/packages/core/") ||
       path.includes("/packages/niwa/src/serve.ts") ||
@@ -246,12 +248,26 @@ describe("bin/niwa.ts runtime import-graph guard and fast paths", () => {
       expect(JSON.parse(jsonStatus.out)).toMatchObject({ home: home.path });
       assertNoHeavyModulesLoaded(jsonStatus.loaded);
 
-      // 2. `niwa status` (text mode)
-      const textStatus = await runWithImportTrace(["--home", home.path, "status"]);
-      expect(textStatus.code, textStatus.err).toBe(0);
-      expect(textStatus.out).toMatch(/^up {2}pid \d+ {2}.*journal seq \d+/);
-      expect(textStatus.out).toContain("fast");
-      assertNoHeavyModulesLoaded(textStatus.loaded);
+      // 2. `niwa status`: piped auto-detects compact agent output; `--human` renders rich human text (both zero-Zod!).
+      const agentStatus = await runWithImportTrace(["--home", home.path, "status"]);
+      expect(agentStatus.code, agentStatus.err).toBe(0);
+      expect(agentStatus.out).toMatch(/^status=up pid=\d+ seq=\d+.*plugins=2/);
+      assertNoHeavyModulesLoaded(agentStatus.loaded);
+
+      const humanStatus = await runWithImportTrace(["--home", home.path, "status", "--human"]);
+      expect(humanStatus.code, humanStatus.err).toBe(0);
+      expect(humanStatus.out).toMatch(/^up {2}pid \d+ {2}.*journal seq \d+/);
+      expect(humanStatus.out).toContain("2 plugins");
+      assertNoHeavyModulesLoaded(humanStatus.loaded);
+
+      const fullStatus = await runWithImportTrace(["--home", home.path, "status", "--detail", "full"]);
+      expect(fullStatus.code, fullStatus.err).toBe(0);
+      expect(fullStatus.out).toContain("plugin=fast");
+      assertNoHeavyModulesLoaded(fullStatus.loaded);
+
+      const badModeCombo = await runWithImportTrace(["--home", home.path, "status", "--agent", "--human"]);
+      expect(badModeCombo.code).toBe(2);
+      assertNoHeavyModulesLoaded(badModeCombo.loaded);
 
       // 3. `niwa --json <action>` (no flags)
       const directNoArgs = await runWithImportTrace(["--home", home.path, "--json", "fast.ping"]);
@@ -384,10 +400,8 @@ describe("bin/niwa.ts runtime import-graph guard and fast paths", () => {
     });
 
     try {
-      // `status` paginates and matches `@niwa-labs/cli` `renderStatus` identically with ZERO `describe`.
-      const statusRes = await runWithImportTrace(["--home", server.home, "status"]);
-      expect(statusRes.code, statusRes.err).toBe(0);
-      const expected = renderStatus({
+      // `status` paginates and matches `@niwa-labs/cli` `renderStatusAgent` (piped) & `renderStatus` (`--human`) with ZERO `describe`.
+      const expectedView = {
         pid: 9999,
         home: "/tmp/mock",
         seq: 42,
@@ -395,9 +409,16 @@ describe("bin/niwa.ts runtime import-graph guard and fast paths", () => {
           { name: "alpha", summary: { runs: 1 } },
           { name: "beta", version: "2", summary: { open: 3 } },
         ],
-      });
-      expect(statusRes.out.trimEnd()).toBe(expected);
-      assertNoHeavyModulesLoaded(statusRes.loaded);
+      };
+      const statusAgentRes = await runWithImportTrace(["--home", server.home, "status"]);
+      expect(statusAgentRes.code, statusAgentRes.err).toBe(0);
+      expect(statusAgentRes.out.trimEnd()).toBe(renderStatusAgent(expectedView));
+      assertNoHeavyModulesLoaded(statusAgentRes.loaded);
+
+      const statusHumanRes = await runWithImportTrace(["--home", server.home, "status", "--human"]);
+      expect(statusHumanRes.code, statusHumanRes.err).toBe(0);
+      expect(statusHumanRes.out.trimEnd()).toBe(renderStatus(expectedView));
+      assertNoHeavyModulesLoaded(statusHumanRes.loaded);
 
       // `--json status` sends ZERO `describe`.
       const jsonStatus = await runWithImportTrace(["--home", server.home, "--json", "status"]);
@@ -438,6 +459,385 @@ describe("bin/niwa.ts runtime import-graph guard and fast paths", () => {
       });
       expect(insertRes.code, insertRes.err).toBe(0);
       assertNoHeavyModulesLoaded(insertRes.loaded);
+
+      expect(server.received.filter((m) => m["op"] === "describe")).toEqual([]);
+    } finally {
+      await server.close();
+    }
+  }, 30_000);
+
+  test("statusline, glance, hook, and open execute on the zero-Zod fast path with graceful offline handling", async () => {
+    const sampleGlance = {
+      view: "repo",
+      audience: "publicLine",
+      scope: { kind: "project", root: "r-1", rootName: "demo", branch: "main" },
+      asOf: 1_700_000_000_000,
+      sections: [
+        {
+          id: "decisions",
+          title: "Decisions",
+          status: "fresh",
+          total: 1,
+          items: [
+            {
+              id: "req-1",
+              subject: { kind: "request", id: "req-1" },
+              decisionKey: "request:req-1",
+              severity: "urgent",
+              short: "Approve #(x) $(y)",
+              title: "Approve release",
+              origin: "system",
+              measures: [{ kind: "count", value: 1 }],
+              open: { type: "entity", ref: { kind: "request", id: "req-1" } },
+              commands: [],
+            },
+          ],
+        },
+      ],
+    };
+
+    const server = await startMockHost((msg, socket) => {
+      const id = msg["id"] as number;
+      if (msg["op"] === "hello") {
+        socket.write(`${JSON.stringify({ id, ok: true, value: { client: { kind: "client", id: msg["client"] } } })}\n`);
+        return;
+      }
+      if (msg["op"] === "call") {
+        const action = msg["action"] as string;
+        const input = (msg["input"] ?? {}) as Record<string, unknown>;
+        if (action === "surface.read") {
+          if (input["placement"] === "hook.promptSubmit") {
+            socket.write(`${JSON.stringify({ id, ok: true, value: { state: "unavailable", reason: "disabled" } })}\n`);
+            return;
+          }
+          socket.write(
+            `${JSON.stringify({
+              id,
+              ok: true,
+              value: { state: "ok", value: sampleGlance, stamp: { epoch: "e1", policy: "p1", rev: "r1" } },
+            })}\n`,
+          );
+          return;
+        }
+        if (action === "surface.explain") {
+          socket.write(
+            `${JSON.stringify({
+              id,
+              ok: true,
+              value: {
+                view: "repo",
+                audience: "owner",
+                scope: sampleGlance.scope,
+                asOf: sampleGlance.asOf,
+                quiet: false,
+                sections: [{ id: "decisions", status: "fresh", slices: ["requests.open"], visibleTotal: 1, displayed: 1 }],
+                rulesApplied: ["default"],
+                cache: { hit: true, bytes: 256, variants: 1 },
+              },
+            })}\n`,
+          );
+          return;
+        }
+        if (action === "surface.resolve") {
+          const target = String(input["target"] ?? "niwa://view/repo");
+          socket.write(
+            `${JSON.stringify({
+              id,
+              ok: true,
+              value: {
+                found: true,
+                canonical: target,
+                target: { type: "view", id: "repo" },
+                webUrl: `http://127.0.0.1:4321/?target=${encodeURIComponent(target)}`,
+              },
+            })}\n`,
+          );
+          return;
+        }
+      }
+      socket.write(`${JSON.stringify({ id, ok: false, error: "unexpected", code: "Unexpected" })}\n`);
+    });
+
+    const offlineHome = mkdtempSync(join(tmpdir(), "niwa-cli-offline-"));
+    try {
+      // 1. `niwa glance` across formats + `--explain` (zero Zod, zero describe).
+      const glancePlain = await runWithImportTrace(["--home", server.home, "glance", "repo", "--here", "-f", "plain"]);
+      expect(glancePlain.code, glancePlain.err).toBe(0);
+      expect(glancePlain.out).toContain("Approve release");
+      assertNoHeavyModulesLoaded(glancePlain.loaded);
+
+      const glanceJson = await runWithImportTrace(["--home", server.home, "glance", "repo", "-f", "json"]);
+      expect(glanceJson.code, glanceJson.err).toBe(0);
+      expect(JSON.parse(glanceJson.out)).toMatchObject({ view: "repo" });
+      assertNoHeavyModulesLoaded(glanceJson.loaded);
+
+      const glanceTmux = await runWithImportTrace(["--home", server.home, "glance", "repo", "-f", "tmux"]);
+      expect(glanceTmux.code, glanceTmux.err).toBe(0);
+      expect(glanceTmux.out).toContain("##(x)");
+      assertNoHeavyModulesLoaded(glanceTmux.loaded);
+
+      const glanceZsh = await runWithImportTrace(["--home", server.home, "glance", "repo", "-f", "zsh"]);
+      expect(glanceZsh.code, glanceZsh.err).toBe(0);
+      expect(glanceZsh.out).toContain("\\$(y)");
+      assertNoHeavyModulesLoaded(glanceZsh.loaded);
+
+      const glanceExplain = await runWithImportTrace(["--home", server.home, "glance", "repo", "--explain"]);
+      expect(glanceExplain.code, glanceExplain.err).toBe(0);
+      expect(glanceExplain.out).toContain("view: repo");
+      expect(glanceExplain.out).toContain("visibleTotal=1");
+      assertNoHeavyModulesLoaded(glanceExplain.loaded);
+
+      // 2. `niwa statusline claude|tmux|zsh|starship` online + offline + `--wrap` (zero Zod!).
+      const claudeLine = await runWithImportTrace(["--home", server.home, "statusline", "claude"], {
+        stdin: JSON.stringify({ worktree: { path: "/tmp/wt" }, context_window: { used_percentage: 55 } }),
+      });
+      expect(claudeLine.code, claudeLine.err).toBe(0);
+      expect(claudeLine.out).toContain("Approve");
+      expect(claudeLine.out).toContain("ctx 55%");
+      assertNoHeavyModulesLoaded(claudeLine.loaded);
+
+      const tmuxLine = await runWithImportTrace(["--home", server.home, "statusline", "tmux"]);
+      expect(tmuxLine.code, tmuxLine.err).toBe(0);
+      expect(tmuxLine.out).toContain("##(x)");
+      assertNoHeavyModulesLoaded(tmuxLine.loaded);
+
+      // Offline statusline exits 0 cleanly with empty output, or wrapped command output when --wrap is used.
+      const offlineLine = await runWithImportTrace(["--home", offlineHome, "statusline", "claude"], {
+        stdin: JSON.stringify({ cwd: "/tmp/demo" }),
+      });
+      expect(offlineLine.code).toBe(0);
+      expect(offlineLine.out).toBe("");
+      assertNoHeavyModulesLoaded(offlineLine.loaded);
+
+      const wrappedOffline = await runWithImportTrace([
+        "--home",
+        offlineHome,
+        "statusline",
+        "claude",
+        "--wrap",
+        "printf 'custom-status'",
+      ]);
+      expect(wrappedOffline.code).toBe(0);
+      expect(wrappedOffline.out.trim()).toBe("custom-status");
+      assertNoHeavyModulesLoaded(wrappedOffline.loaded);
+
+      // 3. `niwa hook` online SessionStart, off-by-default promptSubmit, and offline graceful `{}` exit 0.
+      const startHook = await runWithImportTrace(["--home", server.home, "hook", "claude", "session-start"], {
+        stdin: JSON.stringify({ cwd: "/tmp/demo" }),
+      });
+      expect(startHook.code, startHook.err).toBe(0);
+      const startJson = JSON.parse(startHook.out) as { hookSpecificOutput?: { hookEventName: string; additionalContext: string } };
+      expect(startJson.hookSpecificOutput?.hookEventName).toBe("SessionStart");
+      expect(startJson.hookSpecificOutput?.additionalContext).toContain("Approve release");
+      assertNoHeavyModulesLoaded(startHook.loaded);
+
+      const promptHookOff = await runWithImportTrace(["--home", server.home, "hook", "claude", "prompt-submit"], {
+        stdin: JSON.stringify({ cwd: "/tmp/demo" }),
+      });
+      expect(promptHookOff.code).toBe(0);
+      expect(promptHookOff.out.trim()).toBe("{}");
+      assertNoHeavyModulesLoaded(promptHookOff.loaded);
+
+      const offlineHook = await runWithImportTrace(["--home", offlineHome, "hook", "codex", "session-start"], {
+        stdin: JSON.stringify({ cwd: "/tmp/demo" }),
+      });
+      expect(offlineHook.code).toBe(0);
+      expect(offlineHook.out.trim()).toBe("{}");
+      assertNoHeavyModulesLoaded(offlineHook.loaded);
+
+      // 4. `niwa open --print` (pane + offline fallback + rejecting unsafe schemes).
+      const openPrint = await runWithImportTrace(["--home", server.home, "open", "niwa://view/repo", "--pane", "--print"]);
+      expect(openPrint.code, openPrint.err).toBe(0);
+      expect(openPrint.out.trim()).toBe("http://127.0.0.1:4321/?target=niwa%3A%2F%2Fview%2Frepo&mode=pane");
+      assertNoHeavyModulesLoaded(openPrint.loaded);
+
+      const openOffline = await runWithImportTrace(["--home", offlineHome, "open", "niwa://view/repo", "--print"]);
+      expect(openOffline.code, openOffline.err).toBe(0);
+      expect(openOffline.out.trim()).toBe("niwa://view/repo");
+      assertNoHeavyModulesLoaded(openOffline.loaded);
+
+      const openUnsafe = await runWithImportTrace(["--home", server.home, "open", "javascript:alert(1)", "--print"]);
+      expect(openUnsafe.code).toBe(2);
+      assertNoHeavyModulesLoaded(openUnsafe.loaded);
+
+      // 5. `niwa glance` auto-detects compact agent output when piped (zero ASCII art) and rich output under `--human`.
+      const glanceAutoAgent = await runWithImportTrace(["--home", server.home, "glance", "repo"], {
+        env: { CLAUDECODE: "1" },
+      });
+      expect(glanceAutoAgent.code, glanceAutoAgent.err).toBe(0);
+      expect(glanceAutoAgent.out).toContain("view=repo");
+      expect(glanceAutoAgent.out).toContain("id=req-1");
+      expect(glanceAutoAgent.out).not.toContain("[#");
+      expect(glanceAutoAgent.out).not.toMatch(/[├─└│]/);
+      expect(glanceAutoAgent.out).not.toContain("\x1b[");
+      assertNoHeavyModulesLoaded(glanceAutoAgent.loaded);
+
+      const glanceExplicitHuman = await runWithImportTrace(["--home", server.home, "glance", "repo", "--human"]);
+      expect(glanceExplicitHuman.code, glanceExplicitHuman.err).toBe(0);
+      expect(glanceExplicitHuman.out).toContain("Approve release");
+      assertNoHeavyModulesLoaded(glanceExplicitHuman.loaded);
+
+      expect(server.received.filter((m) => m["op"] === "describe")).toEqual([]);
+    } finally {
+      rmSync(offlineHome, { recursive: true, force: true });
+      await server.close();
+    }
+  }, 40_000);
+
+  test("niwa progress runs zero-Zod fast path: compact agent default (>=5x smaller, zero ASCII art), --human ASCII tree, and --watch TTY-only guard", async () => {
+    const progressDoc = {
+      view: "progress",
+      audience: "owner",
+      scope: { kind: "project", root: "r-1", rootName: "niwa-labs", branch: "feat/surfaces-v1" },
+      asOf: 1_700_000_000_000,
+      sections: [
+        {
+          id: "active-work",
+          title: "Active Work",
+          status: "fresh",
+          total: 1,
+          items: [
+            {
+              id: "sw-surfaces",
+              subject: { kind: "mission", id: "m-surfaces" },
+              severity: "notice",
+              short: "Surfaces v1 rollout",
+              title: "Surfaces v1 unified architecture rollout across packages",
+              origin: "system",
+              measures: [],
+              open: { type: "entity", ref: { kind: "mission", id: "m-surfaces" } },
+              commands: [],
+              progress: {
+                unit: "rounds",
+                criticalSteps: 6,
+                totalWork: 16,
+                parallelism: 2.67,
+                toolCalls: 42,
+                done: 4,
+                total: 7,
+                bottleneck: { id: "astra", title: "Visual polish & progress tree rendering", owner: "astra-ui" },
+                tree: [
+                  {
+                    id: "phase-contracts",
+                    title: "Phase 1: Surface contracts and Kimi CPM math",
+                    state: "done",
+                    done: 3,
+                    total: 3,
+                    rounds: 3,
+                    toolCalls: 11,
+                    owner: "surface-core",
+                    children: [
+                      { id: "c-cpm", title: "Pure Kimi critical-path calculator & homogeneous unit checks", state: "done", rounds: 2, toolCalls: 7 },
+                      { id: "c-enc", title: "Zero-Zod progress human ASCII and compact agent encoders", state: "done", rounds: 1, toolCalls: 4 },
+                    ],
+                  },
+                  {
+                    id: "phase-domains",
+                    title: "Phase 2: Domain progress slices across host and plugins",
+                    state: "done",
+                    done: 2,
+                    total: 2,
+                    rounds: 4,
+                    toolCalls: 14,
+                    children: [
+                      { id: "d-wf", title: "Workflow & sessions DAG progress summaries", state: "done", rounds: 2, toolCalls: 7, owner: "core-domains" },
+                      { id: "d-sw", title: "Swarm, plan, and playbook progress tree builders", state: "done", rounds: 2, toolCalls: 7, owner: "plugins-domains" },
+                    ],
+                  },
+                  {
+                    id: "phase-ui",
+                    title: "Phase 3: Visual polish & progress tree rendering",
+                    state: "active",
+                    critical: true,
+                    rounds: 6,
+                    toolCalls: 17,
+                    activeTool: "edit_file",
+                    owner: "astra-ui",
+                    children: [
+                      { id: "astra", title: "Visual polish & progress tree rendering", state: "active", critical: true, rounds: 6, toolCalls: 17, activeTool: "edit_file", owner: "astra-ui" },
+                      { id: "u-docs", title: "Brief card static read-only progress renderer", state: "done", rounds: 2, toolCalls: 5, owner: "astra-ui" },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const capturedReadInputs: Array<Record<string, unknown>> = [];
+    const server = await startMockHost((msg, socket) => {
+      const id = msg["id"] as number;
+      if (msg["op"] === "hello") {
+        socket.write(`${JSON.stringify({ id, ok: true, value: { client: { kind: "client", id: msg["client"] } } })}\n`);
+        return;
+      }
+      if (msg["op"] === "call" && msg["action"] === "surface.read") {
+        const input = (msg["input"] ?? {}) as Record<string, unknown>;
+        capturedReadInputs.push(input);
+        socket.write(
+          `${JSON.stringify({
+            id,
+            ok: true,
+            value: {
+              state: "ok",
+              value: { ...progressDoc, audience: input["audience"] ?? "owner" },
+              stamp: { epoch: "e1", policy: "p1", rev: "r1" },
+            },
+          })}\n`,
+        );
+        return;
+      }
+      socket.write(`${JSON.stringify({ id, ok: false, error: "unexpected", code: "Unexpected" })}\n`);
+    });
+
+    try {
+      // 1. Default piped / agent env -> compact agent output (ZERO `[#`, ZERO box-drawing, audience="model")
+      const agentOut = await runWithImportTrace(["--home", server.home, "progress"], {
+        env: { CODEX_THREAD_ID: "thr-1" },
+      });
+      expect(agentOut.code, agentOut.err).toBe(0);
+      expect(agentOut.out).toContain("view=progress");
+      expect(agentOut.out).toContain("C=6 W=16 P=2.67 calls=42 done=4/7");
+      expect(agentOut.out).toContain("bn=astra@astra-ui");
+      expect(agentOut.out).toContain("*astra:run(17c):edit_file");
+      expect(agentOut.out).not.toContain("[#");
+      expect(agentOut.out).not.toMatch(/[├─└│]/);
+      expect(agentOut.out).not.toContain("\x1b[");
+      expect(capturedReadInputs[0]).toMatchObject({ view: "progress", audience: "model" });
+      assertNoHeavyModulesLoaded(agentOut.loaded);
+
+      // 2. Explicit `--human` -> rich ASCII Kimi critical-path progress tree (audience="owner")
+      const humanOut = await runWithImportTrace(["--home", server.home, "progress", "--human"]);
+      expect(humanOut.code, humanOut.err).toBe(0);
+      expect(humanOut.out).toContain("C=6 rounds · W=16 · P=2.67× · 42 calls");
+      expect(humanOut.out).toContain("bottleneck: Visual polish & progress tree rendering (@astra-ui)");
+      expect(humanOut.out).toContain("├─");
+      expect(humanOut.out).toContain("└─");
+      expect(humanOut.out).toContain("[######----] 4/7");
+      expect(humanOut.out).toContain("edit_file");
+      expect(capturedReadInputs[1]).toMatchObject({ view: "progress", audience: "owner" });
+      assertNoHeavyModulesLoaded(humanOut.loaded);
+
+      // Agent compact output is >=5x smaller than human ASCII progress tree!
+      expect(humanOut.out.length / agentOut.out.length).toBeGreaterThanOrEqual(5);
+
+      // 3. `niwa progress --json` returns valid JSON without loading Zod.
+      const jsonOut = await runWithImportTrace(["--home", server.home, "progress", "--json"]);
+      expect(jsonOut.code, jsonOut.err).toBe(0);
+      expect(JSON.parse(jsonOut.out)).toMatchObject({ view: "progress" });
+      assertNoHeavyModulesLoaded(jsonOut.loaded);
+
+      // 4. `niwa progress --watch` is refused outside an interactive human TTY.
+      const watchPiped = await runWithImportTrace(["--home", server.home, "progress", "--watch"]);
+      expect(watchPiped.code).toBe(2);
+      expect(watchPiped.err).toContain("interactive human TTY");
+      assertNoHeavyModulesLoaded(watchPiped.loaded);
+
+      const watchHumanPiped = await runWithImportTrace(["--home", server.home, "progress", "--human", "--watch"]);
+      expect(watchHumanPiped.code).toBe(2);
+      expect(watchHumanPiped.err).toContain("interactive human TTY");
 
       expect(server.received.filter((m) => m["op"] === "describe")).toEqual([]);
     } finally {

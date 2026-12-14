@@ -177,8 +177,23 @@ test("niwa status shows the host and what its plugins hold, and niwa stop ends t
       status = await cli(home.path, ["status"]);
     }
     expect(status.code).toBe(0);
-    expect(status.out).toMatch(/^up {2}pid \d+ {2}.*journal seq \d+\ncomposition/);
-    expect(JSON.parse((await cli(home.path, ["--json", "status"])).out)).toMatchObject({ pid: server.pid, plugins: [{ name: "composition" }] });
+    // Piped stdout auto-detects compact agent format; `--human` prints human-readable status.
+    expect(status.out).toMatch(/^status=up pid=\d+ seq=\d+.*plugins=1/);
+    const humanStatus = await cli(home.path, ["status", "--human"]);
+    expect(humanStatus.code).toBe(0);
+    expect(humanStatus.out).toMatch(/^up {2}pid \d+ {2}.*journal seq \d+/);
+    expect(humanStatus.out).toContain("1 plugin");
+    expect(JSON.parse((await cli(home.path, ["--json", "status"])).out)).toMatchObject({ pid: server.pid, pluginCount: 1 });
+    const fullStatus = await cli(home.path, ["status", "--detail", "full"]);
+    expect(fullStatus.code).toBe(0);
+    expect(fullStatus.out).toMatch(/^status=up pid=\d+ seq=\d+.*\nplugin=composition/);
+    const fullHumanStatus = await cli(home.path, ["status", "--detail", "full", "--human"]);
+    expect(fullHumanStatus.code).toBe(0);
+    expect(fullHumanStatus.out).toMatch(/^up {2}pid \d+ {2}.*journal seq \d+.*\ncomposition/);
+    expect(JSON.parse((await cli(home.path, ["--json", "status", "--detail", "full"])).out)).toMatchObject({
+      pid: server.pid,
+      plugins: [{ name: "composition" }],
+    });
 
     const stopped = await cli(home.path, ["stop"]);
     expect(stopped.code).toBe(0);
@@ -525,7 +540,10 @@ test("niwa serve -d starts a detached host, prints where it is, and a second one
     expect(lines.slice(1)).toEqual([`home ${home.path}`, `log ${log}`]);
 
     // The host answers as soon as the command has returned, and it is that process.
-    expect(JSON.parse((await cli(home.path, ["--json", "status"])).out)).toMatchObject({ pid, plugins: [{ name: "composition" }] });
+    expect(JSON.parse((await cli(home.path, ["--json", "status", "--detail", "full"])).out)).toMatchObject({
+      pid,
+      plugins: [{ name: "composition" }],
+    });
     expect(await Bun.file(log).text()).toContain("niwa: serving");
 
     const again = await cli(home.path, ["serve", "-d", COMPOSITION]);

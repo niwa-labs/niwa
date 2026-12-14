@@ -94,6 +94,9 @@ export const BUILD_SOURCES: readonly string[] = [
   join(PACKAGE_ROOT, "notices"),
   join(PACKAGE_ROOT, "package.json"),
   join(PACKAGE_ROOT, "..", "ui-kit", "src"),
+  join(PACKAGE_ROOT, "..", "ui", "src"),
+  join(PACKAGE_ROOT, "..", "surface", "src", "contract.ts"),
+  join(PACKAGE_ROOT, "..", "surface", "src", "kimi-cpm.ts"),
   ...scannedBy(join(PACKAGE_ROOT, "src", "styles.css")),
 ];
 

@@ -52,6 +52,7 @@ import {
 import type { ActionContext, AskScope, Caller, Grant, RecordId, SessionRef } from "@niwa-labs/core";
 import { BUILTIN_WORKFLOW, TIMER_OFFER, plugin } from "@niwa-labs/plugin";
 import type { Plugin, Subscriber } from "@niwa-labs/plugin";
+import { GLANCE_SLICE, SCOPE_ROOTS_PROVIDER, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 
 import {
   RootsConfig,
@@ -123,6 +124,7 @@ import {
   toRootRecord,
 } from "./store.ts";
 import type { StoredRootRow, StoredWorktreePin, WorktreeEntry } from "./store.ts";
+import { createGitSurface } from "./surface.ts";
 
 const DAY_MS = 86_400_000;
 
@@ -476,6 +478,14 @@ export function git(options: GitOptions = {}): Plugin {
       cachedWorktreesRoot ??= join(api.home(), "worktrees");
       return cachedWorktreesRoot;
     };
+    const gitSurface = createGitSurface({
+      store: worktrees,
+      worktreesRoot: worktreesRootFromCache,
+    });
+    api.offer(SCOPE_ROOTS_PROVIDER, gitSurface.scopeRootsProvider);
+    for (const source of gitSurface.sources) api.offer(SURFACE_SOURCE, source);
+    for (const slice of gitSurface.slices) api.offer(GLANCE_SLICE, slice);
+    api.offer(UI_MODULE, gitSurface.uiModule);
     const observeReceipts = new Map<string, ReadonlyArray<{ worktree: WorktreeId; head: string }>>();
 
     api.declare(
@@ -1486,3 +1496,20 @@ export {
   toRootRecord,
 } from "./store.ts";
 export type { StoredRootRow, StoredWorktreePin, WorktreeEntry } from "./store.ts";
+export {
+  createGitSurface,
+  gitUiModule,
+  isPathWithin,
+  resolveCwdToRootAndWorktree,
+  safeRealpath,
+} from "./surface.ts";
+export type {
+  GitRootSafeRow,
+  GitRootSurfaceRow,
+  GitStandingInfo,
+  GitSurfaceDeps,
+  GitWorktreeSafeRow,
+  GitWorktreeSurfaceRow,
+  ResolvableWorktree,
+  ResolvedCwdMatch,
+} from "./surface.ts";

@@ -114,7 +114,7 @@ test("the viewer is the owner with every action, or a client with the actions it
   const ownerWeb = await served(home, "owner");
   const owner = (await (await webFetch(`${ownerWeb.url}/api/viewer`)).json()) as { id: string; owner: boolean; actions: string[] };
   expect(owner).toMatchObject({ id: "owner", owner: true });
-  expect(owner.actions).toEqual(expect.arrayContaining(["demo.read", "demo.write", "niwa.cockpit.catalog"]));
+  expect(owner.actions).toEqual(expect.arrayContaining(["demo.read", "demo.write", "niwa.host.status"]));
 
   const plainWeb = await served(home);
   // A client that may not read its own rules is told apart from one that may call nothing only by what it can see.

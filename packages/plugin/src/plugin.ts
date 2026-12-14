@@ -50,9 +50,15 @@ export function pluginName(name: string): PluginName {
  * A point where plugins offer values that the plugin `reader` reads (`api.offer`, `api.offers`). Two keys
  * of one name are one point: the offering plugin makes its own key and need not import the reader.
  */
-export function offerKey<T>(name: string, reader: string): OfferKey<T> {
+export function offerKey<T>(
+  name: string,
+  reader: string,
+  opts?: { readonly optional?: true },
+): OfferKey<T> {
   if (name.length === 0) throw new Error("an offer key has a name");
-  return { kind: "offer", name, reader };
+  return opts?.optional === true
+    ? { kind: "offer", name, reader, optional: true }
+    : { kind: "offer", name, reader };
 }
 
 /**

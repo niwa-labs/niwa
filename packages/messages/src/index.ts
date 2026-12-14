@@ -37,10 +37,10 @@ import {
   sliceFieldUtf8,
 } from "@niwa-labs/core";
 import type { Action, ActionContext, ActionName, Address, Caller, RecordId } from "@niwa-labs/core";
-import { fileURLToPath } from "node:url";
-import { COCKPIT_MODULE, bindingOf, plugin } from "@niwa-labs/plugin";
+import { bindingOf, plugin } from "@niwa-labs/plugin";
 import type { CallerBinding, MessagesOptions, Plugin } from "@niwa-labs/plugin";
 import { sessionSend } from "@niwa-labs/sessions/records";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 
 import {
   messageGetRef,
@@ -60,6 +60,7 @@ import type { MessageId } from "./envelope.ts";
 import { MessageDelivered, MessageReceived, MessageReceivedForSession, MessageSent, MessageToSession, birthOf, describeMessage } from "./records.ts";
 import { render } from "./render.ts";
 import { MESSAGES_MIGRATIONS, MessageStore, messagesTable } from "./store.ts";
+import { createMessagesSurface } from "./surface.ts";
 
 export {
   Assignment,
@@ -100,6 +101,8 @@ export {
   messageSendRef,
 } from "./actions.ts";
 export { MESSAGES_MIGRATIONS, MessageStore, messagesTable } from "./store.ts";
+export { createMessagesSurface, messagesUiModule } from "./surface.ts";
+export type { MessageSafeRow, MessageSurfaceRow } from "./surface.ts";
 
 /** The name of the action that sends a message. */
 export const MESSAGE_SEND: ActionName = actionName("message.send");
@@ -260,10 +263,16 @@ export function messageReceive(
  * it is: the addressee of its kind reads it in its own way.
  */
 export function messages(opts?: MessagesOptions): Plugin {
+  const bind = bindingOf(opts);
   return plugin("messages", (api) => {
-    api.offer(COCKPIT_MODULE, { id: "messages", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
     api.db.migrate(MESSAGES_MIGRATIONS);
     const store = new MessageStore(api.db);
+    const surface = createMessagesSurface({ store, bind });
+    api.offer(SURFACE_SOURCE, surface.source);
+    for (const slice of surface.slices) {
+      api.offer(GLANCE_SLICE, slice);
+    }
+    api.offer(UI_MODULE, surface.uiModule);
     const issuer: MessageIdIssuer = { issue: (seed) => store.issueId(seed) };
     api.declare(MessageSent, MessageReceived, MessageDelivered);
     api.action(messageSend(opts, issuer, store));

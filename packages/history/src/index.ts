@@ -12,6 +12,7 @@ export type {
   CrossSessionSearchInput,
   CrossSessionSearchOptions,
   CrossSessionSearchResult,
+  HistoryIndexStats,
 } from "./index-db.ts";
 export type {
   HistoryRangeEntry,
@@ -30,3 +31,10 @@ export { HISTORY_MIGRATIONS, HistoryStore, historyOwnedSessionsTable, historyWat
 export type { WatchStanding } from "./store.ts";
 export { DEFAULT_WATCH_TIMING, SYSTEM_CLOCK, watchSession } from "./watch.ts";
 export type { Progress, WatchClock, WatchEvent, WatchOptions, WatchTiming } from "./watch.ts";
+export { createHistorySurface, historyUiModule } from "./surface.ts";
+export type {
+  HistoryAcceleratorHealth,
+  HistoryIndexSafeRow,
+  HistoryIndexSurfaceRow,
+  HistorySurfaceDeps,
+} from "./surface.ts";

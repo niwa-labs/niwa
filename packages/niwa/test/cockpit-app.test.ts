@@ -847,7 +847,7 @@ run("the cockpit app in a browser", () => {
       return { same: a === b, keys: Object.keys(map.imports) };
     })()`)) as { same: boolean; keys: string[] };
     expect(shared.same).toBe(true);
-    expect(shared.keys).toEqual(expect.arrayContaining(["react", "react-dom", "@niwa-labs/cockpit-sdk", "@niwa-labs/ui-kit", "@tanstack/react-query"]));
+    expect(shared.keys).toEqual(expect.arrayContaining(["react", "react-dom", "@niwa-labs/ui", "@niwa-labs/surface/contract", "@niwa-labs/ui-kit", "@tanstack/react-query"]));
     expect(await violations(page)).toEqual([]);
     await page.context().close();
     expect(problems).toEqual([]);

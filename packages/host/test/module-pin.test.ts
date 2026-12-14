@@ -148,7 +148,10 @@ test("discoverHostModules maps workspace JS/TS exports, niwa alias, and zod whil
   expect(discovered.get("@niwa-labs/core/journal")).toBe(CORE_JOURNAL_PATH);
   expect(discovered.get("@niwa-labs/host")).toBe(realpathSync(resolve(WORKSPACE_ROOT, "packages", "host", "src", "index.ts")));
   expect(discovered.get("@niwa-labs/sessions/records")).toBe(realpathSync(resolve(WORKSPACE_ROOT, "packages", "sessions", "src", "records-entry.ts")));
-  expect(discovered.get("@niwa-labs/sessions/cockpit")).toBe(realpathSync(resolve(WORKSPACE_ROOT, "packages", "sessions", "src", "cockpit", "index.tsx")));
+  expect(discovered.get("@niwa-labs/sessions/ui")).toBe(realpathSync(resolve(WORKSPACE_ROOT, "packages", "sessions", "src", "ui", "index.tsx")));
+  expect(discovered.get("@niwa-labs/sessions/surface")).toBe(realpathSync(resolve(WORKSPACE_ROOT, "packages", "sessions", "src", "surface.ts")));
+  expect(discovered.get("@niwa-labs/surface/contract")).toBe(realpathSync(resolve(WORKSPACE_ROOT, "packages", "surface", "src", "contract.ts")));
+  expect(discovered.get("@niwa-labs/surface/encoders")).toBe(realpathSync(resolve(WORKSPACE_ROOT, "packages", "surface", "src", "encoders.ts")));
   expect(discovered.get("@niwa-labs/sandbox/profiles")).toBe(realpathSync(resolve(WORKSPACE_ROOT, "packages", "sandbox", "src", "profiles.ts")));
   expect(discovered.get("@niwa-labs/script/api")).toBe(realpathSync(resolve(WORKSPACE_ROOT, "packages", "script", "src", "script-api.ts")));
   expect(discovered.get("@niwa-labs/harness-mcode/shared")).toBe(realpathSync(resolve(WORKSPACE_ROOT, "packages", "harness-mcode", "src", "shared.ts")));

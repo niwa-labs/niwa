@@ -1,0 +1,18 @@
+{
+  "name": "@niwa-labs/tui",
+  "version": "0.7.0",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@niwa-labs/adapters": "workspace:*",
+    "@niwa-labs/client": "workspace:*",
+    "@niwa-labs/core": "workspace:*",
+    "@niwa-labs/surface": "workspace:*"
+  },
+  "devDependencies": {
+    "@niwa-labs/testing": "workspace:*"
+  }
+}

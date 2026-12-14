@@ -133,17 +133,18 @@ export function visibleDomainPlugins(
   return domains;
 }
 
-/** Build the `tool_search` MCP tool definition with all active visible plugin domains (no truncation). */
+/**
+ * Build the `tool_search` MCP tool definition.
+ *
+ * Keeps `tools/list` lean by NOT duplicating the full domain summaries and skill tags that
+ * already live in MCP `initialize.instructions` — lists only active visible domain names.
+ */
 export function buildToolSearchTool(domains: readonly PluginDescription[]): Tool {
   const lines: string[] = [
     "Search available Niwa actions by keyword or plugin domain before calling them with tool_call.",
   ];
   if (domains.length > 0) {
-    lines.push("Available domains:");
-    for (const domain of domains) {
-      const skillSuffix = domain.skill !== undefined && domain.skill.length > 0 ? ` (skill: ${domain.skill})` : "";
-      lines.push(`- ${domain.name}: ${domain.summary}${skillSuffix}`);
-    }
+    lines.push(`Domains: ${domains.map((domain) => String(domain.name)).join(", ")} (see server instructions for summaries and skills).`);
   }
   return {
     name: TOOL_SEARCH,

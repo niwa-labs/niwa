@@ -1,31 +1,51 @@
 /**
- * apps.ts — Niwa Apps static gateway, active redirect, HTML bridge/import-map injection,
- * on-the-fly `.ts`/`.tsx` compilation, and per-app binary file storage.
+ * apps.ts — Standalone Sandboxed Niwa App Host Page, server-side broker HTTP/SSE endpoints,
+ * strict CSP/HTML sandbox assembler, and per-app binary file storage (`/api/apps/<id>/files`).
  *
- * Boundary rule: this module never imports `@niwa-labs/apps`. It talks to the host exclusively
- * via generic `api.call("app.get", ...)` and reads/writes `<home>/apps/<id>/...` directly.
+ * Security invariants (Astra §2.7 + §2.11):
+ * - Zero legacy `/a/_/niwa.js` direct cookie-bearing HTTP bridge.
+ * - Zero on-the-fly `.ts`/`.tsx` compilation on view (compiled at `app.publish` time).
+ * - Zero Cockpit importmap injection into untrusted app documents.
+ * - Zero cookie-bearing `/a/<id>/` author execution: author HTML runs strictly inside
+ *   `<iframe sandbox="allow-scripts">` (opaque `null` origin, no `allow-same-origin`, no owner cookie).
+ * - Trusted CSP is injected BEFORE author code with SHA-256 script hashes and empty network/frame/form/base.
+ * - `MessagePort` connects to the trusted parent, which authenticates against server-bound `AppViewSession`.
  */
 
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, realpath, rename, stat, unlink, writeFile } from "node:fs/promises";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, extname, isAbsolute, join, relative, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { z } from "zod";
 
-import { actionName } from "@niwa-labs/core";
+import { actionName, recordTypeName, seq } from "@niwa-labs/core";
 import type { NiwaApi } from "@niwa-labs/client";
+import { RECORDS_READ_ACTION } from "@niwa-labs/client";
 
 import { typeOf } from "./app.ts";
 import type { WebApp } from "./app.ts";
+import {
+  AppBroker,
+  defaultAppPolicy,
+  type AppEffectivePolicy,
+  type AppWorkflowBinding,
+} from "./app-broker.ts";
 import { NIWA_THEME_CSS } from "./apps-theme.ts";
 import { isDenied } from "./denial.ts";
+import { viewerOf } from "./viewer.ts";
 
-/** URL prefix for served Niwa Apps and shared app bridge assets (`/a/_/...`). */
+/** URL prefix for the standalone Sandboxed App Host Page (`/a/<id>/` & `/a/<id>/<digest>/`). */
 export const APPS_PREFIX = "/a/";
 
-/** URL prefix for per-app file storage (`/api/apps/<id>/files`). */
+/** URL prefix for per-app binary file storage (`/api/apps/<id>/files`). */
 export const APP_FILES_PREFIX = "/api/apps/";
+
+/** URL prefix for trusted parent -> server App Broker endpoints (`/api/app-broker/...`). */
+export const APP_BROKER_PREFIX = "/api/app-broker/";
+
+/** Trusted parent runtime script URL served on the trusted origin. */
+export const APP_HOST_CLIENT_PATH = "/assets/niwa-app-host.js";
 
 /** Lowercase app identifier pattern aligned with `@niwa-labs/apps` (`AppId`). */
 export const APP_ID_RE = /^[a-z0-9][a-z0-9.-]*$/;
@@ -43,31 +63,26 @@ export function isValidAppId(id: string): boolean {
   );
 }
 
-/** Content-addressed version hash (sha256 hex). */
+/** Content-addressed version digest (64-char lowercase hex sha256). */
 export const APP_VERSION_RE = /^[0-9a-f]{64}$/;
 
 /** Maximum uploaded file size for `/api/apps/<id>/files` (25 MiB). */
 export const MAX_APP_FILE_BYTES = 25 * 1024 * 1024;
 
-/** Maximum compiled TS/TSX modules retained in the in-memory LRU cache. */
-const MAX_SCRIPT_CACHE_ENTRIES = 500;
+/** Maximum RPC POST body size for `/api/app-broker/rpc` (1 MiB). */
+const MAX_BROKER_POST_BYTES = 1024 * 1024;
 
-/** Immutable cache header for content-addressed non-HTML static assets and compiled modules. */
-const IMMUTABLE_CACHE = "public, max-age=31536000, immutable";
+const BOOTSTRAP_ENTRY_PATH = fileURLToPath(new URL("./app-bootstrap-entry.ts", import.meta.url));
+const HOST_CLIENT_ENTRY_PATH = fileURLToPath(new URL("./app-host-client.ts", import.meta.url));
 
-/** Shared Cockpit modules exposed to TSX/React apps via import map and marked external during bundling. */
-export const APP_SHARED_MODULES = [
-  "react",
-  "react-dom",
-  "react-dom/client",
-  "react/jsx-runtime",
-  "react/compiler-runtime",
-  "@niwa-labs/ui-kit",
-] as const;
-
-const APP_SHARED_SET: ReadonlySet<string> = new Set(APP_SHARED_MODULES);
-
-const BRIDGE_ENTRY_PATH = fileURLToPath(new URL("./bridge-entry.ts", import.meta.url));
+const WorkflowBindingSchema = z.union([
+  z.string().min(1),
+  z.object({
+    workflowId: z.string().min(1),
+    workflowVersion: z.string().min(1).optional(),
+    relPath: z.string().optional(),
+  }),
+]);
 
 const AppManifestSchema = z.object({
   id: z.string().optional(),
@@ -75,43 +90,71 @@ const AppManifestSchema = z.object({
   title: z.string().optional(),
   description: z.string().optional(),
   entry: z.string().min(1).optional(),
+  builtEntry: z.string().min(1).optional(),
+  scriptHashes: z.array(z.string()).optional(),
   author: z.string().optional(),
   workflows: z.record(z.string(), z.string()).optional(),
+  workflowBindings: z.record(z.string(), WorkflowBindingSchema).optional(),
   external: z.array(z.string()).optional(),
   files: z.record(z.string(), z.string()).optional(),
 });
 
 type AppManifest = z.output<typeof AppManifestSchema>;
 
+const ActivePolicySchema = z.object({
+  fullAccessPlugins: z.array(z.string()).optional(),
+  approvedActions: z.array(z.string()).optional(),
+  capabilities: z
+    .object({
+      state: z.boolean().optional(),
+      files: z.boolean().optional(),
+      workflows: z.boolean().optional(),
+      sessions: z.boolean().optional(),
+      requests: z.boolean().optional(),
+    })
+    .optional(),
+  workflowBindings: z.record(z.string(), WorkflowBindingSchema).optional(),
+  approvalStatus: z.enum(["approved", "pendingApproval", "rejected"]).optional(),
+  external: z.array(z.string()).optional(),
+});
+
 const ActiveAppInfoSchema = z.object({
   id: z.string().optional(),
   version: z.string().optional(),
   head: z.string().optional(),
+  generation: z.number().int().nonnegative().optional(),
   title: z.string().optional(),
+  icon: z.string().optional(),
   author: z.string().nullable().optional(),
+  removed: z.boolean().optional(),
   workflows: z.record(z.string(), z.string()).optional(),
+  workflowBindings: z.record(z.string(), WorkflowBindingSchema).optional(),
+  versions: z
+    .array(
+      z.object({
+        version: z.string(),
+        active: z.boolean().optional(),
+        approvalStatus: z.enum(["approved", "pendingApproval", "rejected"]).optional(),
+      }),
+    )
+    .optional(),
+  policy: ActivePolicySchema.optional(),
 });
-
-export interface AppBootstrapMeta {
-  readonly id: string;
-  readonly version: string;
-  readonly title: string;
-  readonly author?: string;
-  readonly workflows: Readonly<Record<string, string>>;
-}
 
 export interface AppGatewayContext {
   readonly home: string;
   readonly api: NiwaApi;
   readonly app: WebApp | undefined;
-  readonly apps: AppGateway;
+  readonly apps: AppHostAssets;
+  readonly broker: AppBroker;
+  readonly streams: Set<() => void>;
+  readonly clientId: string;
+  readonly sseType: string;
 }
 
-type BuildOutcome = { readonly code: string } | { readonly problem: string };
+type CompiledBundle = { readonly code: string; readonly hash: string; readonly cspHash: string } | { readonly problem: string };
 
-const SCRIPT_EXTENSIONS = new Set([".ts", ".tsx"]);
 const HTML_EXTENSIONS = new Set([".html", ".htm"]);
-const RESOLVE_CANDIDATES = ["", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".json", "/index.ts", "/index.tsx", "/index.js", "/index.jsx"];
 
 const INLINE_SAFE_TYPES = new Set([
   "image/png",
@@ -141,11 +184,23 @@ const ACTIVE_CONTENT_TYPES = new Set([
   "application/xml; charset=utf-8",
 ]);
 
-const BASE_APP_HEADERS = {
+const BASE_HOST_HEADERS = {
   "x-content-type-options": "nosniff",
-  "x-frame-options": "SAMEORIGIN",
   "referrer-policy": "no-referrer",
 } as const;
+
+const TRUSTED_HOST_CSP = [
+  "default-src 'none'",
+  "script-src 'self'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "font-src 'self' data:",
+  "connect-src 'self'",
+  "frame-src 'self'",
+  "base-uri 'none'",
+  "form-action 'none'",
+  "frame-ancestors 'self'",
+].join("; ");
 
 /** Validate an uploaded/stored filename: single clean path segment with no traversal, separators, or leading dot. */
 export function isSafeAppFilename(name: string | null | undefined): name is string {
@@ -156,64 +211,12 @@ export function isSafeAppFilename(name: string | null | undefined): name is stri
   return basename(name) === name;
 }
 
-/** Extract valid `http:` / `https:` origins from an optional manifest `external` array. */
-function validExternalOrigins(external: readonly string[] | undefined): string[] {
-  if (!external || external.length === 0) return [];
-  const origins: string[] = [];
-  for (const entry of external) {
-    try {
-      const parsed = new URL(entry);
-      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
-        origins.push(parsed.origin);
-      }
-    } catch {
-      // Ignore malformed origin entries.
-    }
-  }
-  return [...new Set(origins)];
+/** Compute SHA-256 CSP hash token (`'sha256-...'`) for a script body. */
+export function cspSha256(content: string): string {
+  return `'sha256-${createHash("sha256").update(content, "utf8").digest("base64")}'`;
 }
 
-/**
- * Local-friendly CSP for Niwa Apps under `/a/*`.
- *
- * By default allows inline scripts/styles and external HTTPS/HTTP CDNs for smooth local authoring,
- * while restricting framing to `'self'`. When the version manifest explicitly sets a non-empty
- * `external` array of origins, external `script-src`, `style-src`, `connect-src`, `img-src`, and
- * `font-src` are restricted to `'self'` plus those origins.
- */
-export function userAppPolicy(external?: readonly string[]): string {
-  const hasExplicitExternal = Array.isArray(external) && external.length > 0;
-  if (hasExplicitExternal) {
-    const origins = validExternalOrigins(external);
-    const ext = origins.length > 0 ? ` ${origins.join(" ")}` : "";
-    return [
-      "default-src 'self'",
-      `script-src 'self' 'unsafe-inline'${ext}`,
-      `style-src 'self' 'unsafe-inline'${ext}`,
-      `img-src 'self' data: blob:${ext}`,
-      `font-src 'self' data:${ext}`,
-      `connect-src 'self'${ext}`,
-      `media-src 'self' data: blob:${ext}`,
-      "frame-src 'self'",
-      "base-uri 'self'",
-      "frame-ancestors 'self'",
-    ].join("; ");
-  }
-  return [
-    "default-src 'self' https: data: blob:",
-    "script-src 'self' 'unsafe-inline' https: http:",
-    "style-src 'self' 'unsafe-inline' https: http:",
-    "img-src 'self' data: blob: https: http:",
-    "font-src 'self' data: https: http:",
-    "connect-src 'self' https: http: ws: wss:",
-    "media-src 'self' data: blob: https: http:",
-    "frame-src 'self'",
-    "base-uri 'self'",
-    "frame-ancestors 'self'",
-  ].join("; ");
-}
-
-/** Serialize JSON safely for embedding inside an inline `<script>` element. */
+/** Serialize JSON safely for embedding inside `<script type="application/json">`. */
 export function safeInlineJson(value: unknown): string {
   return JSON.stringify(value)
     .replaceAll("<", "\\u003c")
@@ -232,98 +235,12 @@ function escapeHtml(value: string): string {
     .replaceAll("'", "&#39;");
 }
 
-function sharedImportsForApp(cockpit: WebApp | undefined): Record<string, string> {
-  if (cockpit === undefined) return {};
-  const mapped: Record<string, string> = {};
-  for (const name of APP_SHARED_MODULES) {
-    const target = cockpit.imports[name];
-    if (typeof target === "string" && target.length > 0) mapped[name] = target;
-  }
-  return mapped;
-}
-
-function appUsesTsxOrReact(html: string, manifest: AppManifest, entryIsScript: boolean): boolean {
-  if (entryIsScript) return true;
-  if (manifest.files !== undefined && Object.keys(manifest.files).some((file) => SCRIPT_EXTENSIONS.has(extname(file).toLowerCase()))) {
-    return true;
-  }
-  if (/\.tsx?(?:["'?#\s>]|$)/i.test(html)) return true;
-  if (/["'](?:react(?:\/jsx-runtime|\/compiler-runtime|-dom(?:\/client)?)?|@niwa-labs\/ui-kit)["']/.test(html)) return true;
-  return false;
-}
-
-/**
- * Inject bootstrap metadata (`window.__NIWA_APP__`), bridge script (`/a/_/niwa.js`), and optional
- * Cockpit shared-module import map into an app HTML document.
- */
-export function injectAppHtml(
-  template: string,
-  meta: AppBootstrapMeta,
-  sharedImports?: Readonly<Record<string, string>>,
-): string {
-  const parts: string[] = [];
-  if (sharedImports !== undefined && Object.keys(sharedImports).length > 0) {
-    parts.push(`<script type="importmap">${safeInlineJson({ imports: sharedImports })}</script>`);
-  }
-  parts.push(`<script>window.__NIWA_APP__ = ${safeInlineJson(meta)};</script>`);
-  parts.push(`<script src="/a/_/niwa.js"></script>`);
-  const injected = parts.join("");
-
-  if (/<head(?:\s[^>]*)?>/i.test(template)) {
-    return template.replace(/<head(?:\s[^>]*)?>/i, (head) => `${head}${injected}`);
-  }
-  if (/<!doctype[^>]*>\s*<html(?:\s[^>]*)?>/i.test(template)) {
-    return template.replace(/<!doctype[^>]*>\s*<html(?:\s[^>]*)?>/i, (prefix) => `${prefix}${injected}`);
-  }
-  if (/<!doctype[^>]*>/i.test(template)) {
-    return template.replace(/<!doctype[^>]*>/i, (doctype) => `${doctype}${injected}`);
-  }
-  if (/<html(?:\s[^>]*)?>/i.test(template)) {
-    return template.replace(/<html(?:\s[^>]*)?>/i, (htmlTag) => `${htmlTag}${injected}`);
-  }
-  return `${injected}${template}`;
-}
-
-/** Build a clean HTML wrapper shell for apps whose manifest `entry` is a `.ts` or `.tsx` module. */
-function scriptEntryHtmlShell(entryRelPath: string, title: string): string {
-  const encodedPath = entryRelPath
-    .split("/")
-    .map((segment) => encodeURIComponent(segment))
-    .join("/");
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${escapeHtml(title)}</title>
-<link rel="stylesheet" href="/a/_/niwa.css">
-</head>
-<body>
-<div id="root"></div>
-<script type="module">
-import * as mod from "./${encodedPath}";
-const rootEl = document.getElementById("root");
-if (typeof mod.default === "function") {
-  const [{ createElement }, { createRoot }] = await Promise.all([
-    import("react"),
-    import("react-dom/client"),
-  ]);
-  createRoot(rootEl).render(createElement(mod.default));
-} else if (typeof mod.mount === "function") {
-  mod.mount(rootEl);
-}
-</script>
-</body>
-</html>
-`;
-}
-
 function isWithinRoot(root: string, candidate: string): boolean {
   const rel = relative(root, candidate);
   return rel !== "" && !isAbsolute(rel) && rel.split(sep)[0] !== "..";
 }
 
-/** Resolve a requested relative path strictly inside `rootDir` (blocks traversal, null bytes, escaping symlinks, and dirs). */
+/** Resolve a requested relative path strictly inside `rootDir`. */
 async function containedFile(rootDir: string, rawPath: string): Promise<{ readonly path: string; readonly rel: string } | undefined> {
   let decoded: string;
   try {
@@ -345,128 +262,182 @@ async function containedFile(rootDir: string, rawPath: string): Promise<{ readon
   }
 }
 
-async function resolveConfinedImport(versionRoot: string, baseDir: string, specifier: string): Promise<string> {
-  const unresolved = resolve(baseDir, specifier);
-  if (!isWithinRoot(versionRoot, unresolved)) {
-    throw new Error(`import "${specifier}" escapes the app bundle directory`);
-  }
-  for (const suffix of RESOLVE_CANDIDATES) {
-    const target = `${unresolved}${suffix}`;
-    try {
-      const real = await realpath(target);
-      if (!isWithinRoot(versionRoot, real)) {
-        throw new Error(`import "${specifier}" escapes the app bundle directory`);
-      }
-      if ((await stat(real)).isFile()) return real;
-    } catch (error) {
-      if (error instanceof Error && error.message.includes("escapes the app bundle directory")) throw error;
-    }
-  }
-  throw new Error(`could not resolve "${specifier}" inside app bundle`);
-}
-
-function appBundlerPlugin(versionRoot: string): Bun.BunPlugin {
-  return {
-    name: "niwa-app-bundler",
-    setup(build) {
-      build.onResolve({ filter: /.*/ }, async (args) => {
-        if (args.importer === "" || args.kind === "entry-point-build" || args.kind === "entry-point-run") return undefined;
-        const spec = args.path;
-        if (spec.startsWith("node:") || spec.startsWith("bun:")) {
-          throw new Error(`built-in module "${spec}" is not available in browser apps`);
-        }
-        if (/^https?:\/\//.test(spec)) {
-          return { path: spec, external: true };
-        }
-        if (APP_SHARED_SET.has(spec)) {
-          return { path: spec, external: true };
-        }
-        if (spec.startsWith(".") || spec.startsWith("/")) {
-          const baseDir = args.importer ? dirname(args.importer) : versionRoot;
-          const verified = await resolveConfinedImport(versionRoot, baseDir, spec);
-          return { path: verified };
-        }
-        throw new Error(`module "${spec}" is not shared by Cockpit (shared: ${APP_SHARED_MODULES.join(", ")})`);
-      });
-    },
-  };
-}
-
-async function buildBridgeBundle(): Promise<BuildOutcome> {
+async function compileBrowserIife(entryPath: string, label: string): Promise<CompiledBundle> {
   const result = await Bun.build({
     throw: false,
-    entrypoints: [BRIDGE_ENTRY_PATH],
+    entrypoints: [entryPath],
     target: "browser",
     format: "iife",
     minify: true,
     define: { "process.env.NODE_ENV": JSON.stringify("production") },
   });
   if (!result.success) {
-    return { problem: result.logs.map((log) => log.message).join("\n") || "failed to build niwa.js bridge" };
+    return { problem: result.logs.map((log) => log.message).join("\n") || `failed to build ${label}` };
   }
   const output = result.outputs.find((file) => file.kind === "entry-point") ?? result.outputs[0];
-  if (output === undefined) return { problem: "bridge build produced no output" };
-  return { code: await output.text() };
+  if (output === undefined) return { problem: `${label} build produced no output` };
+  const code = await output.text();
+  const hash = createHash("sha256").update(code, "utf8").digest("hex");
+  return { code, hash, cspHash: cspSha256(code) };
 }
 
-async function buildAppScript(entryFile: string, versionRoot: string): Promise<BuildOutcome> {
-  const result = await Bun.build({
-    throw: false,
-    entrypoints: [entryFile],
-    target: "browser",
-    format: "esm",
-    plugins: [appBundlerPlugin(versionRoot)],
-    minify: false,
-    define: { "process.env.NODE_ENV": JSON.stringify("production") },
-    jsx: { runtime: "automatic", importSource: "react", development: false },
-  });
-  if (!result.success) {
-    return { problem: result.logs.map((log) => log.message).join("\n") || "failed to compile app script" };
-  }
-  const output = result.outputs.find((file) => file.kind === "entry-point") ?? result.outputs[0];
-  if (output === undefined) return { problem: "script build produced no output" };
-  return { code: await output.text() };
-}
+/** Caches the precompiled trusted `app-bootstrap.ts` IIFE and parent `app-host-client.ts` script. */
+export class AppHostAssets {
+  #bootstrap: Promise<CompiledBundle> | undefined;
+  #hostClient: Promise<CompiledBundle> | undefined;
 
-/** Caches the compiled browser bridge (`/a/_/niwa.js`) and compiled app `.ts`/`.tsx` modules. */
-export class AppGateway {
-  #bridge: Promise<BuildOutcome> | undefined;
-  readonly #scripts = new Map<string, Promise<BuildOutcome>>();
-
-  /** Build once and cache `/a/_/niwa.js`; retry automatically if a build failed. */
-  async bridge(): Promise<BuildOutcome> {
-    if (this.#bridge === undefined) {
-      const pending = buildBridgeBundle();
-      this.#bridge = pending;
+  async bootstrap(): Promise<CompiledBundle> {
+    if (this.#bootstrap === undefined) {
+      const pending = compileBrowserIife(BOOTSTRAP_ENTRY_PATH, "app-bootstrap");
+      this.#bootstrap = pending;
       void pending.then((outcome) => {
-        if ("problem" in outcome && this.#bridge === pending) this.#bridge = undefined;
+        if ("problem" in outcome && this.#bootstrap === pending) this.#bootstrap = undefined;
       });
     }
-    return this.#bridge;
+    return this.#bootstrap;
   }
 
-  /** Compile a `.ts`/`.tsx` file inside `<home>/apps/<id>/<version>/` and cache by `<id>/<version>/<relPath>`. */
-  async compileScript(id: string, version: string, versionRoot: string, entryFile: string, relPath: string): Promise<BuildOutcome> {
-    const key = `${id}/${version}/${relPath}`;
-    let pending = this.#scripts.get(key);
-    if (pending !== undefined) {
-      // Refresh LRU ordering.
-      this.#scripts.delete(key);
-      this.#scripts.set(key, pending);
-      return pending;
+  async hostClient(): Promise<CompiledBundle> {
+    if (this.#hostClient === undefined) {
+      const pending = compileBrowserIife(HOST_CLIENT_ENTRY_PATH, "app-host-client");
+      this.#hostClient = pending;
+      void pending.then((outcome) => {
+        if ("problem" in outcome && this.#hostClient === pending) this.#hostClient = undefined;
+      });
     }
-    pending = buildAppScript(entryFile, versionRoot);
-    this.#scripts.set(key, pending);
-    if (this.#scripts.size > MAX_SCRIPT_CACHE_ENTRIES) {
-      const oldest = this.#scripts.keys().next().value;
-      if (oldest !== undefined) this.#scripts.delete(oldest);
-    }
-    void pending.then((outcome) => {
-      if ("problem" in outcome && this.#scripts.get(key) === pending) this.#scripts.delete(key);
-    });
-    return pending;
+    return this.#hostClient;
   }
 }
+
+// -----------------------------------------------------------------------------
+// Strict Sandbox CSP & HTML Assembly
+
+const SCRIPT_TAG_RE = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+const INLINE_HANDLER_ATTR_RE = /\s+on[a-z]+\s*=/i;
+const JS_URL_ATTR_RE = /\s+(?:href|src|action|formaction|xlink:href)\s*=\s*(?:"\s*javascript:|'\s*javascript:|javascript:)/i;
+const EXTERNAL_SCRIPT_SRC_RE = /\bsrc\s*=/i;
+const FORBIDDEN_SANDBOX_TAGS_RE = /<(?:base|iframe|object|embed)\b/i;
+
+export interface SandboxHtmlValidation {
+  readonly ok: boolean;
+  readonly problems: readonly string[];
+  readonly scriptHashes: readonly string[];
+}
+
+/**
+ * Validate author HTML for strict sandbox CSP compatibility and collect exact SHA-256 hashes
+ * of every inline `<script>` element.
+ */
+export function validateAndHashSandboxedHtml(html: string): SandboxHtmlValidation {
+  const problems: string[] = [];
+  const scriptHashes: string[] = [];
+
+  // 1. Inspect every <script> tag and compute SHA-256 hash of inline script bodies.
+  const withoutScriptsAndStyles = html
+    .replace(SCRIPT_TAG_RE, (_full, rawAttrs: string, body: string) => {
+      if (EXTERNAL_SCRIPT_SRC_RE.test(rawAttrs)) {
+        problems.push("external <script src=...> is forbidden inside sandboxed apps; bundle local scripts at publish time");
+        return "";
+      }
+      if (/\btype\s*=\s*["']application\/(?:json|ld\+json)["']/i.test(rawAttrs)) {
+        return "";
+      }
+      scriptHashes.push(cspSha256(body));
+      return "";
+    })
+    .replace(/<style\b[^>]*>[\s\S]*?<\/style>/gi, "");
+
+  // 2. Scan HTML tags (outside <script>/<style> bodies) for inline event handlers, javascript: URLs, or forbidden tags.
+  const tagMatches = withoutScriptsAndStyles.match(/<[a-z][^>]*>/gi) ?? [];
+  for (const tag of tagMatches) {
+    if (INLINE_HANDLER_ATTR_RE.test(tag)) {
+      problems.push("inline HTML event handler attributes (on*=) are forbidden under strict sandbox CSP; bind listeners in JS");
+      break;
+    }
+    if (JS_URL_ATTR_RE.test(tag)) {
+      problems.push("javascript: URLs are forbidden inside sandboxed apps");
+      break;
+    }
+    if (FORBIDDEN_SANDBOX_TAGS_RE.test(tag)) {
+      problems.push("nested <iframe>, <object>, <embed>, and <base> tags are forbidden inside sandboxed apps");
+      break;
+    }
+  }
+
+  return { ok: problems.length === 0, problems, scriptHashes };
+}
+
+/**
+ * Build the strict Content-Security-Policy placed in `<meta http-equiv="Content-Security-Policy">`
+ * BEFORE any author code inside `<iframe sandbox="allow-scripts">`.
+ *
+ * Empty network (`connect-src 'none'`), empty frames/objects/forms/base by default,
+ * hashed scripts only (NO `'unsafe-inline'`, NO `'unsafe-eval'`).
+ */
+export function buildSandboxedAppCsp(scriptHashes: readonly string[]): string {
+  const uniqueHashes = [...new Set(scriptHashes)];
+  const scriptSrc = uniqueHashes.length > 0 ? uniqueHashes.join(" ") : "'none'";
+  return [
+    "default-src 'none'",
+    `script-src ${scriptSrc}`,
+    "style-src 'unsafe-inline'",
+    "img-src data: blob:",
+    "font-src data:",
+    "media-src data: blob:",
+    "connect-src 'none'",
+    "frame-src 'none'",
+    "object-src 'none'",
+    "form-action 'none'",
+    "base-uri 'none'",
+  ].join("; ");
+}
+
+/**
+ * Strip legacy `/a/_/niwa.css` and `/a/_/niwa.js` tags (for clean migration of existing example HTML)
+ * while injecting trusted CSP + bootstrap meta + theme CSS + `window.niwa` bootstrap BEFORE author code.
+ */
+export function assembleSandboxedAppDocument(args: {
+  readonly authorHtml: string;
+  readonly bootstrapCode: string;
+  readonly bootstrapHash: string;
+  readonly nonce: string;
+  readonly theme?: "light" | "dark";
+}): { readonly ok: true; readonly html: string; readonly csp: string } | { readonly ok: false; readonly problems: readonly string[] } {
+  // Strip any legacy `<link href="/a/_/niwa.css">` (theme CSS is inlined by trusted host).
+  const cleanedHtml = args.authorHtml
+    .replace(/<link\b[^>]*href\s*=\s*["']\/a\/_\/niwa\.css["'][^>]*\/?>/gi, "")
+    .replace(/<meta\b[^>]*http-equiv\s*=\s*["']content-security-policy["'][^>]*\/?>/gi, "");
+
+  const checked = validateAndHashSandboxedHtml(cleanedHtml);
+  if (!checked.ok) {
+    return { ok: false, problems: checked.problems };
+  }
+
+  const csp = buildSandboxedAppCsp([args.bootstrapHash, ...checked.scriptHashes]);
+  const bootstrapMeta = escapeHtml(JSON.stringify({ nonce: args.nonce, theme: args.theme ?? "light" }));
+  const trustedPrefix = [
+    `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(csp)}">`,
+    `<meta name="niwa-bootstrap" content="${bootstrapMeta}">`,
+    `<style>${NIWA_THEME_CSS}</style>`,
+    `<script>${args.bootstrapCode}</script>`,
+  ].join("");
+
+  let assembled: string;
+  if (/<head(?:\s[^>]*)?>/i.test(cleanedHtml)) {
+    assembled = cleanedHtml.replace(/<head(?:\s[^>]*)?>/i, (head) => `${head}${trustedPrefix}`);
+  } else if (/<!doctype[^>]*>\s*<html(?:\s[^>]*)?>/i.test(cleanedHtml)) {
+    assembled = cleanedHtml.replace(/<!doctype[^>]*>\s*<html(?:\s[^>]*)?>/i, (prefix) => `${prefix}<head>${trustedPrefix}</head>`);
+  } else if (/<html(?:\s[^>]*)?>/i.test(cleanedHtml)) {
+    assembled = cleanedHtml.replace(/<html(?:\s[^>]*)?>/i, (htmlTag) => `${htmlTag}<head>${trustedPrefix}</head>`);
+  } else {
+    assembled = `<!doctype html><html><head><meta charset="utf-8">${trustedPrefix}</head><body>${cleanedHtml}</body></html>`;
+  }
+
+  return { ok: true, html: assembled, csp };
+}
+
+// -----------------------------------------------------------------------------
+// Manifest & Policy Resolution
 
 async function readVersionManifest(home: string, id: string, version: string): Promise<AppManifest | undefined> {
   const appsRoot = join(home, "apps", id);
@@ -487,18 +458,90 @@ async function readVersionManifest(home: string, id: string, version: string): P
   }
 }
 
+function normalizeWorkflowBindings(
+  rawBindings: Readonly<Record<string, string | { workflowId: string; workflowVersion?: string }>> | undefined,
+  fallbackWorkflows: Readonly<Record<string, string>> | undefined,
+): Record<string, AppWorkflowBinding> {
+  const out: Record<string, AppWorkflowBinding> = {};
+  if (rawBindings !== undefined) {
+    for (const [name, entry] of Object.entries(rawBindings)) {
+      if (typeof entry === "string") {
+        out[name] = { workflowId: entry };
+      } else {
+        out[name] = {
+          workflowId: entry.workflowId,
+          ...(entry.workflowVersion === undefined ? {} : { workflowVersion: entry.workflowVersion }),
+        };
+      }
+    }
+    return out;
+  }
+  if (fallbackWorkflows !== undefined) {
+    for (const [name, wfId] of Object.entries(fallbackWorkflows)) {
+      out[name] = { workflowId: wfId };
+    }
+  }
+  return out;
+}
+
+function resolveEffectivePolicy(
+  active: z.output<typeof ActiveAppInfoSchema> | undefined,
+  manifest: AppManifest,
+): AppEffectivePolicy {
+  const rawPolicy = active?.policy;
+  const workflowBindings = normalizeWorkflowBindings(
+    rawPolicy?.workflowBindings ?? active?.workflowBindings ?? manifest.workflowBindings,
+    active?.workflows ?? manifest.workflows,
+  );
+  if (rawPolicy === undefined) {
+    return defaultAppPolicy(
+      Object.fromEntries(Object.entries(workflowBindings).map(([k, v]) => [k, v.workflowId])),
+    );
+  }
+  const fullAccessPlugins = rawPolicy.fullAccessPlugins ?? [];
+  const approvedActions = rawPolicy.approvedActions ?? [];
+  return {
+    fullAccessPlugins,
+    approvedActions,
+    capabilities: {
+      state: true,
+      files: rawPolicy.capabilities?.files ?? true,
+      workflows: rawPolicy.capabilities?.workflows ?? Object.keys(workflowBindings).length > 0,
+      sessions: rawPolicy.capabilities?.sessions ?? fullAccessPlugins.includes("sessions"),
+      requests: rawPolicy.capabilities?.requests ?? fullAccessPlugins.includes("requests"),
+    },
+    workflowBindings,
+    approvalStatus: rawPolicy.approvalStatus ?? "approved",
+    external: rawPolicy.external ?? [],
+  };
+}
+
+function permissionsBadgeText(policy: AppEffectivePolicy, readOnly: boolean): string {
+  if (readOnly) return "Только чтение (закреплённая версия)";
+  if (policy.approvalStatus === "pendingApproval") return "Ожидает одобрения прав";
+  const parts: string[] = ["Собственное состояние"];
+  if (policy.fullAccessPlugins.length > 0) {
+    parts.push(`Полный доступ: ${policy.fullAccessPlugins.join(", ")}`);
+  }
+  if (policy.approvedActions.length > 0) {
+    parts.push(`+${String(policy.approvedActions.length)} разрешений`);
+  }
+  return parts.join(" · ");
+}
+
 function parseActiveAppInfo(raw: unknown): z.output<typeof ActiveAppInfoSchema> | undefined {
   if (raw === null || typeof raw !== "object") return undefined;
-  const candidate = "app" in raw && (raw as { app?: unknown }).app !== null && typeof (raw as { app?: unknown }).app === "object"
-    ? (raw as { app: unknown }).app
-    : raw;
+  const candidate =
+    "app" in raw && (raw as { app?: unknown }).app !== null && typeof (raw as { app?: unknown }).app === "object"
+      ? (raw as { app: unknown }).app
+      : raw;
   const parsed = ActiveAppInfoSchema.safeParse(candidate);
   return parsed.success ? parsed.data : undefined;
 }
 
 async function fetchActiveAppInfo(api: NiwaApi, id: string): Promise<z.output<typeof ActiveAppInfoSchema> | undefined> {
   try {
-    const raw = await api.call(actionName("app.get"), { id });
+    const raw = await api.call(actionName("app.get"), { id, versions: true, versionLimit: 10 });
     return parseActiveAppInfo(raw);
   } catch (error) {
     if (isDenied(error)) throw error;
@@ -506,45 +549,33 @@ async function fetchActiveAppInfo(api: NiwaApi, id: string): Promise<z.output<ty
   }
 }
 
-async function resolveBootstrapMeta(
-  api: NiwaApi,
-  id: string,
-  version: string,
-  manifest: AppManifest,
-): Promise<AppBootstrapMeta> {
-  let active: z.output<typeof ActiveAppInfoSchema> | undefined;
-  try {
-    active = await fetchActiveAppInfo(api, id);
-  } catch {
-    active = undefined;
-  }
-  const title = active?.title ?? manifest.title ?? id;
-  const author = (typeof active?.author === "string" && active.author.length > 0 ? active.author : undefined) ?? manifest.author;
-  const workflows = active?.workflows ?? manifest.workflows ?? {};
-  return {
-    id,
-    version,
-    title,
-    ...(author !== undefined ? { author } : {}),
-    workflows,
-  };
-}
-
-function appText(status: number, body: string, headers: Record<string, string> = {}): Response {
+function hostText(status: number, body: string, headers: Record<string, string> = {}): Response {
   return new Response(body, {
     status,
-    headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...BASE_APP_HEADERS, ...headers },
+    headers: {
+      "content-type": "text/plain; charset=utf-8",
+      "cache-control": "no-store",
+      "content-security-policy": TRUSTED_HOST_CSP,
+      ...BASE_HOST_HEADERS,
+      ...headers,
+    },
   });
 }
 
-function appJson(status: number, body: unknown, headers: Record<string, string> = {}): Response {
+function hostJson(status: number, body: unknown, headers: Record<string, string> = {}): Response {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...BASE_APP_HEADERS, ...headers },
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "content-security-policy": TRUSTED_HOST_CSP,
+      ...BASE_HOST_HEADERS,
+      ...headers,
+    },
   });
 }
 
-function isSafeRedirectRest(rest: string): boolean {
+function isSafeSubpath(rest: string): boolean {
   if (rest === "") return true;
   if (/[\r\n\0\\]/.test(rest)) return false;
   let decoded: string;
@@ -554,167 +585,535 @@ function isSafeRedirectRest(rest: string): boolean {
     return false;
   }
   if (/[\r\n\0\\]/.test(decoded)) return false;
-  const segments = decoded.split("/");
-  return !segments.some((seg) => seg === "..");
+  return !decoded.split("/").some((seg) => seg === "..");
 }
 
-/** Handle `GET /a/...` routes: shared bridge/theme assets, active app redirects, and versioned app bundles. */
+function renderTrustedAppHostPage(args: {
+  readonly appId: string;
+  readonly title: string;
+  readonly icon?: string;
+  readonly digest: string;
+  readonly generation: number;
+  readonly readOnly: boolean;
+  readonly previousVersion?: string;
+  readonly embedded: boolean;
+  readonly permissionsBadge: string;
+  readonly sandboxSrcdoc: string;
+  readonly hostConfig: Record<string, unknown>;
+}): string {
+  const shortDigest = args.digest.slice(0, 8);
+  const headerHtml = args.embedded
+    ? ""
+    : `<header class="niwa-frame-bar" data-slot="app-host-bar">
+  <a class="niwa-frame-back" href="/apps">← Приложения</a>
+  <div class="niwa-frame-title">
+    ${args.icon ? `<span class="niwa-frame-icon" aria-hidden="true">${escapeHtml(args.icon)}</span>` : ""}
+    <strong>${escapeHtml(args.title)}</strong>
+    <span class="niwa-frame-id">${escapeHtml(args.appId)}</span>
+  </div>
+  <span class="niwa-frame-pill mono" title="${escapeHtml(args.digest)}">gen ${String(args.generation)} · ${escapeHtml(shortDigest)}</span>
+  <span class="niwa-frame-pill ${args.readOnly ? "readonly" : ""}" data-slot="permissions-badge">${escapeHtml(args.permissionsBadge)}</span>
+  <div class="niwa-frame-actions">
+    <button id="niwa-reload-btn" type="button">Обновить</button>
+    <a class="niwa-frame-close" href="/apps">Закрыть</a>
+  </div>
+</header>`;
+
+  return `<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${escapeHtml(args.title)} · Niwa App</title>
+<style>
+${NIWA_THEME_CSS}
+html, body { height: 100%; overflow: hidden; display: flex; flex-direction: column; }
+.niwa-frame-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem;
+  padding: 0.45rem 0.9rem; border-bottom: 1px solid var(--border);
+  background: var(--card); font-size: 0.82rem; flex-shrink: 0;
+}
+.niwa-frame-back, .niwa-frame-close {
+  color: var(--muted-foreground); font-size: 0.78rem; padding: 0.2rem 0.5rem;
+  border: 1px solid var(--border); border-radius: var(--radius-sm); text-decoration: none;
+}
+.niwa-frame-back:hover, .niwa-frame-close:hover { background: var(--accent); color: var(--accent-foreground); text-decoration: none; }
+.niwa-frame-title { display: inline-flex; align-items: center; gap: 0.4rem; min-width: 0; }
+.niwa-frame-id { font-family: var(--font-mono); font-size: 0.75rem; color: var(--muted-foreground); }
+.niwa-frame-pill {
+  display: inline-flex; align-items: center; padding: 0.12rem 0.5rem;
+  border-radius: 999px; border: 1px solid var(--border); background: var(--muted);
+  color: var(--muted-foreground); font-size: 0.74rem;
+}
+.niwa-frame-pill.mono { font-family: var(--font-mono); }
+.niwa-frame-pill.readonly { border-color: var(--state-waiting); color: var(--state-waiting); }
+.niwa-frame-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 0.45rem; }
+.niwa-frame-actions button { padding: 0.2rem 0.55rem; font-size: 0.78rem; }
+.niwa-banner {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem;
+  padding: 0.55rem 0.9rem; border-bottom: 1px solid var(--border);
+  background: var(--accent); color: var(--accent-foreground); font-size: 0.82rem; flex-shrink: 0;
+}
+.niwa-banner.danger { background: color-mix(in srgb, var(--destructive) 12%, var(--card)); color: var(--destructive); }
+.niwa-banner[hidden] { display: none; }
+.niwa-discuss {
+  padding: 0.7rem 0.9rem; border-bottom: 1px solid var(--border);
+  background: var(--card); font-size: 0.82rem; flex-shrink: 0;
+}
+.niwa-discuss[hidden] { display: none; }
+.niwa-sandbox-wrap { flex: 1; min-height: 0; display: flex; }
+#niwa-app-sandbox { flex: 1; width: 100%; height: 100%; border: 0; display: block; background: var(--background); }
+</style>
+</head>
+<body>
+${headerHtml}
+<div id="niwa-draft-banner" class="niwa-banner" hidden role="status">
+  <span>Вышла новая версия приложения. Старая версия больше не сохраняет изменения.</span>
+  <button id="niwa-draft-save-btn" type="button">Сохранить черновик и обновить</button>
+  <button id="niwa-draft-discard-btn" type="button">Отказаться и обновить</button>
+</div>
+<div id="niwa-crash-banner" class="niwa-banner danger" hidden role="alert">
+  <span>Автоперезагрузка остановлена: обнаружен цикл сбоев запуска приложения.</span>
+  ${
+    args.previousVersion
+      ? `<button id="niwa-rollback-btn" type="button">Откатиться на ${escapeHtml(args.previousVersion.slice(0, 8))}</button>`
+      : ""
+  }
+  <button id="niwa-retry-btn" type="button">Попробовать снова</button>
+</div>
+<div id="niwa-discuss-panel" class="niwa-discuss" hidden>
+  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:0.4rem;">
+    <strong>Черновик для обсуждения с агентом</strong>
+    <div style="display:flex;gap:0.4rem;">
+      <button id="niwa-discuss-copy-btn" type="button">Копировать</button>
+      <button id="niwa-discuss-close-btn" type="button">Закрыть</button>
+    </div>
+  </div>
+  <pre id="niwa-discuss-text" style="margin:0;max-height:10rem;"></pre>
+</div>
+<div class="niwa-sandbox-wrap">
+  <iframe
+    id="niwa-app-sandbox"
+    data-slot="niwa-app-sandbox"
+    title="${escapeHtml(args.title)}"
+    sandbox="allow-scripts"
+    srcdoc="${escapeHtml(args.sandboxSrcdoc)}"
+  ></iframe>
+</div>
+<script id="niwa-host-config" type="application/json">${safeInlineJson(args.hostConfig)}</script>
+<script src="${APP_HOST_CLIENT_PATH}"></script>
+</body>
+</html>`;
+}
+
+// -----------------------------------------------------------------------------
+// Route Handlers
+
+/** Serve `/assets/niwa-app-host.js` on the trusted origin. */
+export async function appHostClientResponse(context: AppGatewayContext, request: Request): Promise<Response> {
+  if (request.method !== "GET") {
+    return new Response("the method is not allowed here", {
+      status: 405,
+      headers: { allow: "GET", "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...BASE_HOST_HEADERS },
+    });
+  }
+  const built = await context.apps.hostClient();
+  if ("problem" in built) {
+    return hostText(500, `failed to build app host client: ${built.problem}`);
+  }
+  return new Response(built.code, {
+    headers: {
+      "content-type": "text/javascript; charset=utf-8",
+      "cache-control": "no-cache",
+      "content-security-policy": TRUSTED_HOST_CSP,
+      ...BASE_HOST_HEADERS,
+    },
+  });
+}
+
+/**
+ * Handle `GET /a/...` — Standalone Sandboxed App Host Page.
+ *
+ * Legacy `/a/_/niwa.js`, cookie-bearing author execution, and on-the-fly `.tsx` compilation
+ * are completely removed (return 404).
+ */
 export async function userAppResponse(context: AppGatewayContext, request: Request, url: URL): Promise<Response> {
   if (request.method !== "GET") {
     return new Response("the method is not allowed here", {
       status: 405,
-      headers: { allow: "GET", "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...BASE_APP_HEADERS },
+      headers: { allow: "GET", "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...BASE_HOST_HEADERS },
     });
   }
 
   const pathname = url.pathname;
-  if (pathname === "/a" || pathname === "/a/") return appText(404, "there is no such app");
+  if (pathname === "/a" || pathname === "/a/") return hostText(404, "there is no such app");
+  // Legacy `/a/_/niwa.js` and `/a/_/*` direct bridges are removed!
+  if (pathname.startsWith("/a/_/")) return hostText(404, "legacy app bridge has been removed; use sandboxed window.niwa");
 
-  // Shared bridge and Cockpit theme tokens (`/a/_/...`).
-  if (pathname === "/a/_/niwa.js") {
-    const built = await context.apps.bridge();
-    if ("problem" in built) return appText(500, `the app bridge could not be built: ${built.problem}`);
-    return new Response(built.code, {
-      headers: {
-        "content-type": "text/javascript; charset=utf-8",
-        "cache-control": "no-cache",
-        ...BASE_APP_HEADERS,
-      },
-    });
-  }
-  if (pathname === "/a/_/niwa.css") {
-    const fonts = context.app?.fontStylesheet;
-    const css = fonts ? `@import ${JSON.stringify(fonts)};\n${NIWA_THEME_CSS}` : NIWA_THEME_CSS;
-    return new Response(css, {
-      headers: {
-        "content-type": "text/css; charset=utf-8",
-        "cache-control": "no-cache",
-        ...BASE_APP_HEADERS,
-      },
-    });
-  }
-  if (pathname.startsWith("/a/_/")) return appText(404, "there is no such app asset");
-
-  // Parse `/a/<id>` or `/a/<id>/<second>[/<rest...>]`.
   const afterPrefix = pathname.slice(APPS_PREFIX.length);
   const firstSlash = afterPrefix.indexOf("/");
   const id = firstSlash < 0 ? afterPrefix : afterPrefix.slice(0, firstSlash);
-  if (!isValidAppId(id)) return appText(404, "there is no such app");
+  if (!isValidAppId(id)) return hostText(404, "there is no such app");
 
   const remainder = firstSlash < 0 ? "" : afterPrefix.slice(firstSlash + 1);
   const secondSlash = remainder.indexOf("/");
   const secondSegment = secondSlash < 0 ? remainder : remainder.slice(0, secondSlash);
 
-  // Versioned URL: `/a/<id>/<64-hex>[/...]`
-  if (APP_VERSION_RE.test(secondSegment)) {
-    const version = secondSegment;
-    const manifest = await readVersionManifest(context.home, id, version);
-    if (manifest === undefined) return appText(404, "there is no such app version");
+  const isPinnedDigest = APP_VERSION_RE.test(secondSegment);
+  const activeInfo = await fetchActiveAppInfo(context.api, id);
+  const activeDigest = activeInfo?.version ?? activeInfo?.head;
 
-    // Ensure trailing slash on version root so relative imports & links resolve inside `<version>/`.
-    if (secondSlash < 0) {
-      return new Response(null, {
-        status: 302,
-        headers: {
-          location: `/a/${id}/${version}/${url.search}`,
-          "cache-control": "no-store",
-          ...BASE_APP_HEADERS,
-        },
-      });
+  let digest: string;
+  let subpath: string;
+  let readOnly: boolean;
+
+  if (isPinnedDigest) {
+    digest = secondSegment;
+    subpath = secondSlash < 0 ? "" : remainder.slice(secondSlash + 1);
+    readOnly = true; // Pinned digest view is ALWAYS read-only (Astra §2.7 item 6)!
+  } else {
+    if (activeInfo?.removed === true || activeDigest === undefined || !APP_VERSION_RE.test(activeDigest)) {
+      return hostText(404, "there is no such app");
     }
+    digest = activeDigest;
+    subpath = remainder;
+    readOnly = false;
+  }
 
-    const subpath = remainder.slice(secondSlash + 1);
-    const versionDir = join(context.home, "apps", id, version);
-    let versionRoot: string;
-    try {
-      versionRoot = await realpath(versionDir);
-    } catch {
-      return appText(404, "there is no such app version");
-    }
+  if (!isSafeSubpath(subpath)) {
+    return hostText(400, "invalid app subpath");
+  }
+  // Never serve or compile raw source modules (.ts/.tsx/.jsx/.mjs/.cjs/.map) on view.
+  if (/\.(?:tsx?|jsx|mjs|cjs|map)$/i.test(subpath)) {
+    return hostText(404, "raw app source files are compiled at publish time and are not served directly");
+  }
 
-    const csp = userAppPolicy(manifest.external);
-    const isRoot = subpath === "";
-    const targetPath = isRoot ? (manifest.entry ?? "index.html") : subpath;
-    const resolved = await containedFile(versionRoot, targetPath);
-    if (resolved === undefined) return appText(404, "there is no such file");
+  const manifest = await readVersionManifest(context.home, id, digest);
+  if (manifest === undefined) {
+    return hostText(404, "there is no such app version");
+  }
 
-    const ext = extname(resolved.path).toLowerCase();
+  const versionDir = join(context.home, "apps", id, digest);
+  let versionRoot: string;
+  try {
+    versionRoot = await realpath(versionDir);
+  } catch {
+    return hostText(404, "there is no such app version");
+  }
 
-    // Manifest entry is `.ts` or `.tsx` -> serve generated HTML wrapper shell at `/a/<id>/<version>/`.
-    if (isRoot && SCRIPT_EXTENSIONS.has(ext)) {
-      const meta = await resolveBootstrapMeta(context.api, id, version, manifest);
-      const shell = scriptEntryHtmlShell(resolved.rel, meta.title);
-      const shared = sharedImportsForApp(context.app);
-      const body = injectAppHtml(shell, meta, shared);
-      return new Response(body, {
-        headers: {
-          "content-type": "text/html; charset=utf-8",
-          "cache-control": "no-cache",
-          ...BASE_APP_HEADERS,
-          "content-security-policy": csp,
-        },
-      });
-    }
+  // Load prebuilt HTML document (`_built/document.html` compiled at publish time) or plain HTML entry.
+  // NEVER compile `.ts`/`.tsx` on view!
+  const candidateRel = manifest.builtEntry ?? manifest.entry ?? "index.html";
+  const resolved = await containedFile(versionRoot, candidateRel);
+  if (resolved === undefined) {
+    return hostText(404, "app entry document not found");
+  }
+  const ext = extname(resolved.path).toLowerCase();
+  if (!HTML_EXTENSIONS.has(ext)) {
+    return hostText(500, "app bundle was not prebuilt into HTML at publish time");
+  }
 
-    // On-the-fly `.ts` / `.tsx` compilation.
-    if (SCRIPT_EXTENSIONS.has(ext)) {
-      const compiled = await context.apps.compileScript(id, version, versionRoot, resolved.path, resolved.rel);
-      if ("problem" in compiled) {
-        return appText(500, `the app script could not be built: ${compiled.problem}`);
+  const authorHtml = await readFile(resolved.path, "utf8");
+  const bootstrap = await context.apps.bootstrap();
+  if ("problem" in bootstrap) {
+    return hostText(500, `failed to load app bootstrap: ${bootstrap.problem}`);
+  }
+
+  const nonce = randomBytes(18).toString("base64url");
+  const assembled = assembleSandboxedAppDocument({
+    authorHtml,
+    bootstrapCode: bootstrap.code,
+    bootstrapHash: bootstrap.cspHash,
+    nonce,
+  });
+  if (!assembled.ok) {
+    return hostText(400, `app document rejected by sandbox security validator: ${assembled.problems.join("; ")}`);
+  }
+
+  const policy = resolveEffectivePolicy(activeInfo, manifest);
+  const effectiveReadOnly = readOnly || policy.approvalStatus !== "approved";
+  const viewer = await viewerOf(context.api, context.clientId);
+  const generation = activeInfo?.generation ?? 1;
+
+  const session = context.broker.createSession({
+    appId: id,
+    digest,
+    generation,
+    readOnly: effectiveReadOnly,
+    viewer: {
+      id: viewer.principal?.id ?? viewer.id,
+      kind: viewer.principal?.kind ?? (viewer.owner ? "owner" : "client"),
+      owner: viewer.owner,
+    },
+    policy,
+  });
+
+  // Previous approved version for crash-loop rollback button.
+  const previousVersion = activeInfo?.versions?.find(
+    (ver) => ver.version !== digest && (ver.approvalStatus === undefined || ver.approvalStatus === "approved"),
+  )?.version;
+
+  const embedded = url.searchParams.get("embed") === "1";
+  const title = activeInfo?.title ?? manifest.title ?? id;
+  const pageHtml = renderTrustedAppHostPage({
+    appId: id,
+    title,
+    ...(activeInfo?.icon === undefined ? {} : { icon: activeInfo.icon }),
+    digest,
+    generation,
+    readOnly: effectiveReadOnly,
+    ...(previousVersion === undefined ? {} : { previousVersion }),
+    embedded,
+    permissionsBadge: permissionsBadgeText(policy, effectiveReadOnly),
+    sandboxSrcdoc: assembled.html,
+    hostConfig: {
+      appId: id,
+      digest,
+      generation,
+      readOnly: effectiveReadOnly,
+      ...(previousVersion === undefined ? {} : { previousVersion }),
+      viewSessionId: session.id,
+      nonce,
+      subpath: subpath === "" ? "/" : `/${subpath}`,
+      embedded,
+      canFiles: policy.capabilities.files,
+      canSessions: policy.capabilities.sessions || policy.fullAccessPlugins.includes("sessions"),
+    },
+  });
+
+  return new Response(pageHtml, {
+    status: 200,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "content-security-policy": TRUSTED_HOST_CSP,
+      ...BASE_HOST_HEADERS,
+    },
+  });
+}
+
+// -----------------------------------------------------------------------------
+// Server-Side App Broker HTTP/SSE Endpoints (`/api/app-broker/*`)
+
+const BrokerRpcBodySchema = z.object({
+  session: z.string().min(1),
+  op: z.string().min(1),
+  args: z.unknown().optional(),
+});
+
+const BrokerCloseBodySchema = z.object({
+  session: z.string().min(1),
+});
+
+async function readBoundedText(request: Request, maxBytes: number): Promise<{ readonly text: string; readonly bytes: number } | undefined> {
+  const rawLen = request.headers.get("content-length");
+  if (rawLen !== null && Number(rawLen) > maxBytes) return undefined;
+  if (request.body === null) return { text: "", bytes: 0 };
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let text = "";
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return { text: text + decoder.decode(), bytes };
+      bytes += value.byteLength;
+      if (bytes > maxBytes) {
+        void reader.cancel().catch(() => undefined);
+        return undefined;
       }
-      return new Response(compiled.code, {
-        headers: {
-          "content-type": "application/javascript; charset=utf-8",
-          "cache-control": IMMUTABLE_CACHE,
-          ...BASE_APP_HEADERS,
-          "content-security-policy": csp,
-        },
+      text += decoder.decode(value, { stream: true });
+    }
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function currentJournalSeq(api: NiwaApi): Promise<ReturnType<typeof seq>> {
+  try {
+    const read = await api.call(RECORDS_READ_ACTION, { tail: 1 });
+    const next = (read as { next?: unknown }).next;
+    return typeof next === "number" && Number.isSafeInteger(next) && next >= 0 ? seq(next) : seq(0);
+  } catch {
+    return seq(0);
+  }
+}
+
+/** Handle `/api/app-broker/rpc`, `/api/app-broker/events`, and `/api/app-broker/close`. */
+export async function appBrokerResponse(
+  context: AppGatewayContext,
+  request: Request,
+  url: URL,
+): Promise<Response | undefined> {
+  const pathname = url.pathname;
+  if (!pathname.startsWith(APP_BROKER_PREFIX)) return undefined;
+
+  if (pathname === "/api/app-broker/rpc") {
+    if (request.method !== "POST") {
+      return new Response("the method is not allowed here", {
+        status: 405,
+        headers: { allow: "POST", "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...BASE_HOST_HEADERS },
       });
     }
+    const raw = await readBoundedText(request, MAX_BROKER_POST_BYTES);
+    if (raw === undefined) return hostJson(413, { ok: false, error: { code: "invalid", message: "RPC payload too large" } });
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(raw.text);
+    } catch {
+      return hostJson(400, { ok: false, error: { code: "invalid", message: "invalid JSON body" } });
+    }
+    const body = BrokerRpcBodySchema.safeParse(parsedJson);
+    if (!body.success) {
+      return hostJson(400, { ok: false, error: { code: "invalid", message: "invalid broker RPC request" } });
+    }
+    const outcome = await context.broker.handleRpc(context.api, body.data.session, body.data.op, body.data.args, raw.bytes);
+    return hostJson(200, outcome);
+  }
 
-    // HTML file -> auto-inject bootstrap metadata, bridge script, and optional shared import map.
-    if (HTML_EXTENSIONS.has(ext)) {
-      const rawHtml = await readFile(resolved.path, "utf8");
-      const meta = await resolveBootstrapMeta(context.api, id, version, manifest);
-      const needsImportMap = appUsesTsxOrReact(rawHtml, manifest, false);
-      const shared = needsImportMap ? sharedImportsForApp(context.app) : undefined;
-      const body = injectAppHtml(rawHtml, meta, shared);
-      return new Response(body, {
-        headers: {
-          "content-type": "text/html; charset=utf-8",
-          "cache-control": "no-cache",
-          ...BASE_APP_HEADERS,
-          "content-security-policy": csp,
-        },
+  if (pathname === "/api/app-broker/close") {
+    if (request.method !== "POST") {
+      return new Response("the method is not allowed here", {
+        status: 405,
+        headers: { allow: "POST", "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...BASE_HOST_HEADERS },
       });
     }
+    const raw = await readBoundedText(request, 16 * 1024);
+    if (raw === undefined) return hostText(413, "payload too large");
+    try {
+      const parsed = BrokerCloseBodySchema.safeParse(JSON.parse(raw.text));
+      if (parsed.success) {
+        context.broker.destroySession(parsed.data.session, "closed by trusted parent");
+      }
+    } catch {
+      // Ignore malformed beacon on unload.
+    }
+    return hostJson(200, { closed: true });
+  }
 
-    // Immutable non-HTML static asset.
-    return new Response(Bun.file(resolved.path), {
+  if (pathname === "/api/app-broker/events") {
+    if (request.method !== "GET") {
+      return new Response("the method is not allowed here", {
+        status: 405,
+        headers: { allow: "GET", "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...BASE_HOST_HEADERS },
+      });
+    }
+    const sessionId = url.searchParams.get("session") ?? "";
+    const session = context.broker.getSession(sessionId);
+    if (session === undefined) {
+      return hostText(403, "viewing session is expired or revoked");
+    }
+
+    const from = await currentJournalSeq(context.api);
+    const feed = context.api.records.since({
+      types: [recordTypeName("kv.changed"), recordTypeName("app.published"), recordTypeName("app.activated"), recordTypeName("app.removed")],
+      from,
+    });
+    const iterator = feed[Symbol.asyncIterator]();
+    try {
+      await feed.ready;
+    } catch (error) {
+      void iterator.return?.().catch(() => undefined);
+      if (isDenied(error)) return hostText(403, "journal observation denied");
+      throw error;
+    }
+
+    const boundNamespace = `app:${session.appId}`;
+    const encoder = new TextEncoder();
+    let closed = false;
+    let end = (_close = true): void => undefined;
+
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const write = (chunk: string): void => {
+          if (closed) return;
+          try {
+            controller.enqueue(encoder.encode(chunk));
+          } catch {
+            end(false);
+          }
+        };
+
+        const onRevoke = (reason: string): void => {
+          write(`event: revoked\ndata: ${JSON.stringify({ reason, at: Date.now() })}\n\n`);
+          end(true);
+        };
+        session.onRevoke.add(onRevoke);
+
+        end = (close = true) => {
+          if (closed) return;
+          closed = true;
+          session.onRevoke.delete(onRevoke);
+          context.streams.delete(end);
+          void iterator.return?.().catch(() => undefined);
+          if (close) {
+            try {
+              controller.close();
+            } catch {
+              // Ignore already-closed stream.
+            }
+          }
+        };
+
+        context.streams.add(end);
+        write(": connected\n\n");
+
+        void (async () => {
+          try {
+            for (;;) {
+              const next = await iterator.next();
+              if (closed || next.done === true) break;
+              const rec = next.value;
+              const data = rec.data as Record<string, unknown> | null;
+              if (data === null || typeof data !== "object") continue;
+
+              if (rec.type === "kv.changed" && data.namespace === boundNamespace && typeof data.key === "string") {
+                const notice = {
+                  topic: `state:${data.key}`,
+                  key: data.key,
+                  rev: typeof data.version === "number" ? String(data.version) : undefined,
+                  deleted: data.deleted === true ? true : undefined,
+                  at: rec.at,
+                  keys: [data.key],
+                };
+                write(`event: state\nid: ${String(rec.seq)}\ndata: ${JSON.stringify(notice)}\n\n`);
+              } else if ((rec.type === "app.published" || rec.type === "app.activated") && data.id === session.appId) {
+                const nextDigest = typeof data.version === "string" ? data.version : undefined;
+                const nextGen = typeof data.generation === "number" ? data.generation : undefined;
+                if (nextDigest !== undefined && nextDigest !== session.digest && !session.readOnly) {
+                  context.broker.revokeStaleWritesForApp(session.appId, nextDigest, nextGen);
+                  write(
+                    `event: version\nid: ${String(rec.seq)}\ndata: ${JSON.stringify({ appId: session.appId, digest: nextDigest, generation: nextGen })}\n\n`,
+                  );
+                }
+              } else if (rec.type === "app.removed" && data.id === session.appId) {
+                context.broker.destroySession(session.id, "app was removed");
+                return;
+              }
+            }
+          } catch {
+            // Stream closed.
+          } finally {
+            end();
+          }
+        })();
+      },
+      cancel() {
+        end(false);
+      },
+    });
+
+    return new Response(body, {
       headers: {
-        "content-type": typeOf(resolved.path),
-        "cache-control": IMMUTABLE_CACHE,
-        ...BASE_APP_HEADERS,
-        "content-security-policy": csp,
+        "content-type": context.sseType,
+        "cache-control": "no-store",
+        "content-security-policy": TRUSTED_HOST_CSP,
+        ...BASE_HOST_HEADERS,
       },
     });
   }
 
-  // Active redirect: `/a/<id>` or `/a/<id>/<rest...>` -> `302 /a/<id>/<activeVersion>/<rest>?query`.
-  if (!isSafeRedirectRest(remainder)) return appText(404, "there is no such file");
-  const active = await fetchActiveAppInfo(context.api, id);
-  const activeVersion = active?.version ?? active?.head;
-  if (activeVersion === undefined || !APP_VERSION_RE.test(activeVersion)) {
-    return appText(404, "there is no such app");
-  }
-  return new Response(null, {
-    status: 302,
-    headers: {
-      location: `/a/${id}/${activeVersion}/${remainder}${url.search}`,
-      "cache-control": "no-store",
-      ...BASE_APP_HEADERS,
-    },
-  });
+  return hostText(404, "unknown app broker route");
 }
 
 // -----------------------------------------------------------------------------
@@ -772,7 +1171,7 @@ async function readBoundedRawBody(request: Request, maxBytes: number): Promise<U
   return merged;
 }
 
-/** Handle `/api/apps/<id>/files` and `/api/apps/<id>/files/<name>`. Returns `undefined` when URL is not a files route. */
+/** Handle `/api/apps/<id>/files` and `/api/apps/<id>/files/<name>`. Returns `undefined` when not a files route. */
 export async function appFilesResponse(context: AppGatewayContext, request: Request, url: URL): Promise<Response | undefined> {
   const pathname = url.pathname;
   if (!pathname.startsWith(APP_FILES_PREFIX)) return undefined;
@@ -785,25 +1184,24 @@ export async function appFilesResponse(context: AppGatewayContext, request: Requ
   const tail = rest.slice(slashIndex + 1);
   if (tail !== "files" && !tail.startsWith("files/")) return undefined;
 
-  if (!isValidAppId(id)) return appText(400, "invalid app id");
+  if (!isValidAppId(id)) return hostText(400, "invalid app id");
 
   const filesDir = join(context.home, "apps", id, "files");
 
-  // Collection route: `/api/apps/<id>/files`
   if (tail === "files") {
     if (request.method === "GET") {
       let names: string[];
       try {
         names = await readdir(filesDir);
       } catch (error) {
-        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return appJson(200, { files: [] });
+        if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return hostJson(200, { files: [] });
         throw error;
       }
       let rootReal: string;
       try {
         rootReal = await realpath(filesDir);
       } catch {
-        return appJson(200, { files: [] });
+        return hostJson(200, { files: [] });
       }
       const files: StoredAppFile[] = [];
       for (const name of names.sort((a, b) => a.localeCompare(b))) {
@@ -825,7 +1223,7 @@ export async function appFilesResponse(context: AppGatewayContext, request: Requ
           // Skip files that disappeared concurrently.
         }
       }
-      return appJson(200, { files });
+      return hostJson(200, { files });
     }
 
     if (request.method === "POST") {
@@ -836,35 +1234,35 @@ export async function appFilesResponse(context: AppGatewayContext, request: Requ
       if (contentType.toLowerCase().startsWith("multipart/form-data")) {
         const declared = Number(request.headers.get("content-length"));
         if (Number.isFinite(declared) && declared > MAX_APP_FILE_BYTES + 1024 * 1024) {
-          return appText(413, "file exceeds maximum size limit");
+          return hostText(413, "file exceeds maximum size limit");
         }
-        let form: FormData;
+        let form: Awaited<ReturnType<Request["formData"]>>;
         try {
           form = await request.formData();
         } catch {
-          return appText(400, "invalid multipart form data");
+          return hostText(400, "invalid multipart form data");
         }
         const entry = form.get("file");
         if (entry === null || typeof entry === "string") {
-          return appText(400, 'multipart upload requires a "file" field');
+          return hostText(400, 'multipart upload requires a "file" field');
         }
         const blob = entry as Blob;
-        if (blob.size > MAX_APP_FILE_BYTES) return appText(413, "file exceeds maximum size limit");
+        if (blob.size > MAX_APP_FILE_BYTES) return hostText(413, "file exceeds maximum size limit");
         const formName = form.get("name");
         filename =
           url.searchParams.get("name") ??
           request.headers.get("x-filename") ??
           (typeof formName === "string" && formName.trim() !== "" ? formName : undefined) ??
           ("name" in blob && typeof (blob as File).name === "string" ? (blob as File).name : undefined);
-        if (!isSafeAppFilename(filename)) return appText(400, "invalid filename");
+        if (!isSafeAppFilename(filename)) return hostText(400, "invalid filename");
         const buffer = await blob.arrayBuffer();
-        if (buffer.byteLength > MAX_APP_FILE_BYTES) return appText(413, "file exceeds maximum size limit");
+        if (buffer.byteLength > MAX_APP_FILE_BYTES) return hostText(413, "file exceeds maximum size limit");
         bytes = new Uint8Array(buffer);
       } else {
         filename = url.searchParams.get("name") ?? request.headers.get("x-filename");
-        if (!isSafeAppFilename(filename)) return appText(400, "invalid filename");
+        if (!isSafeAppFilename(filename)) return hostText(400, "invalid filename");
         const raw = await readBoundedRawBody(request, MAX_APP_FILE_BYTES);
-        if (raw === undefined) return appText(413, "file exceeds maximum size limit");
+        if (raw === undefined) return hostText(413, "file exceeds maximum size limit");
         bytes = raw;
       }
 
@@ -886,36 +1284,36 @@ export async function appFilesResponse(context: AppGatewayContext, request: Requ
         updatedAt: Math.trunc(info.mtimeMs),
         url: appFileUrl(id, filename),
       };
-      return appJson(200, meta);
+      return hostJson(200, meta);
     }
 
     return new Response("the method is not allowed here", {
       status: 405,
-      headers: { allow: "GET, POST", "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...BASE_APP_HEADERS },
+      headers: { allow: "GET, POST", "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...BASE_HOST_HEADERS },
     });
   }
 
-  // Item route: `/api/apps/<id>/files/<name>`
   const rawName = tail.slice("files/".length);
-  if (rawName === "" || rawName.includes("/")) return appText(400, "invalid filename");
+  if (rawName === "" || rawName.includes("/")) return hostText(400, "invalid filename");
   let decodedName: string;
   try {
     decodedName = decodeURIComponent(rawName);
   } catch {
-    return appText(400, "invalid filename");
+    return hostText(400, "invalid filename");
   }
-  if (!isSafeAppFilename(decodedName)) return appText(400, "invalid filename");
+  if (!isSafeAppFilename(decodedName)) return hostText(400, "invalid filename");
 
   if (request.method === "GET") {
     const resolved = await containedFile(filesDir, decodedName);
-    if (resolved === undefined) return appText(404, "there is no such file");
+    if (resolved === undefined) return hostText(404, "there is no such file");
     const contentType = typeOf(decodedName);
     const headers: Record<string, string> = {
       "content-type": contentType,
       "content-disposition": contentDispositionHeader(decodedName, contentType),
       "cache-control": "no-cache",
-      ...BASE_APP_HEADERS,
+      ...BASE_HOST_HEADERS,
     };
+    // Active content NEVER executes on the trusted origin!
     if (ACTIVE_CONTENT_TYPES.has(contentType)) {
       headers["content-security-policy"] = "sandbox";
     }
@@ -927,23 +1325,23 @@ export async function appFilesResponse(context: AppGatewayContext, request: Requ
     try {
       rootReal = await realpath(filesDir);
     } catch {
-      return appJson(200, { deleted: false });
+      return hostJson(200, { deleted: false });
     }
     const targetPath = join(rootReal, decodedName);
-    if (!isWithinRoot(rootReal, targetPath)) return appText(400, "invalid filename");
+    if (!isWithinRoot(rootReal, targetPath)) return hostText(400, "invalid filename");
     try {
       const info = await lstat(targetPath);
-      if (!info.isFile()) return appText(404, "there is no such file");
+      if (!info.isFile()) return hostText(404, "there is no such file");
       await unlink(targetPath);
-      return appJson(200, { deleted: true });
+      return hostJson(200, { deleted: true });
     } catch (error) {
-      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return appJson(200, { deleted: false });
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return hostJson(200, { deleted: false });
       throw error;
     }
   }
 
   return new Response("the method is not allowed here", {
     status: 405,
-    headers: { allow: "GET, DELETE", "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...BASE_APP_HEADERS },
+    headers: { allow: "GET, DELETE", "content-type": "text/plain; charset=utf-8", "cache-control": "no-store", ...BASE_HOST_HEADERS },
   });
 }

@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test";
 
 import type { QuestionInput } from "@niwa-labs/core";
-import { addressText, answerOf, EMPTY, otherAnswer, subjectLines } from "../src/cockpit/answers.ts";
+import { addressText, answerOf, EMPTY, otherAnswer, subjectLines } from "../src/ui/answers.ts";
 
 const options = [
   { id: "yes", label: "Yes", flavor: "plain" },

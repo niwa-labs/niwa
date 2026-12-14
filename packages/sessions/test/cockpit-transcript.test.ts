@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test";
 
 import { SessionRecordSchema, type SessionRecord } from "../src/contracts.ts";
-import { itemsOf } from "../src/cockpit/transcript.ts";
+import { itemsOf } from "../src/ui/transcript.ts";
 
 function rec(record: Record<string, unknown>): SessionRecord {
   return SessionRecordSchema.parse({ locator: "loc", incomplete: false, ...record });

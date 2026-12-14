@@ -1,0 +1,13 @@
+{
+  "name": "niwa",
+  "version": "0.7.0",
+  "description": "Connect Claude Code to your local Niwa host via MCP, optional SessionStart brief hook, and statusLine.",
+  "author": {
+    "name": "Niwa Labs",
+    "url": "https://niwa.sh"
+  },
+  "license": "MIT",
+  "mcpServers": "./.mcp.json",
+  "hooks": "./hooks/hooks.json",
+  "skills": ["./skills/niwa-surface"]
+}

@@ -435,11 +435,13 @@ test("initialize builds dynamic non-truncated instructions from visible active p
   expect(instructions).not.toContain("hidden-plugin");
   expect(instructions.length).toBeGreaterThan(3_000);
 
-  // tool_search description also includes all 40 domains with zero truncation.
+  // tool_search stays lean: lists active domain names without duplicating verbose summaries from instructions.
   const searchTool = (await client.listTools()).tools.find((t) => t.name === TOOL_SEARCH)!;
-  expect(searchTool.description).toContain("- domain-01:");
-  expect(searchTool.description).toContain("- domain-40:");
+  expect(searchTool.description).toContain("domain-01");
+  expect(searchTool.description).toContain("domain-40");
   expect(searchTool.description).not.toContain("hidden-plugin");
+  expect(searchTool.description).not.toContain("handles durable operations, reports, and status queries");
+  expect(searchTool.description.length).toBeLessThan(instructions.length / 2);
 
   // Offline host falls back to static INSTRUCTIONS.
   const offlineMcp = createMcpServer({
@@ -480,9 +482,12 @@ test("plugin skill metadata appears in MCP instructions, tool_search domains, an
   expect(instructions).toContain("- sessions: Start, control, read, and search agent sessions");
   expect(instructions).not.toContain("sessions: Start, control, read, and search agent sessions (skill:");
 
+  // tool_search does NOT duplicate the full summary/skill lines from instructions.
   const searchTool = (await client.listTools()).tools.find((t) => t.name === TOOL_SEARCH)!;
-  expect(searchTool.description).toContain("- workflow: Run, inspect, check, and manage durable workflows (skill: niwa-workflows)");
-  expect(searchTool.description).not.toContain("sessions: Start, control, read, and search agent sessions (skill:");
+  expect(searchTool.description).toContain("workflow");
+  expect(searchTool.description).toContain("sessions");
+  expect(searchTool.description).not.toContain("Run, inspect, check, and manage durable workflows");
+  expect(searchTool.description).not.toContain("(skill: niwa-workflows)");
 
   // Browse all actions -> deduplicated skills array preserving encounter order.
   const allRes = JSON.parse(

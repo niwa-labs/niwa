@@ -36,9 +36,9 @@ import {
   sliceFieldUtf8,
 } from "@niwa-labs/core";
 import type { Action, ActionContext, Address, ArtifactStore, Caller } from "@niwa-labs/core";
-import { bindingOf, COCKPIT_MODULE, plugin } from "@niwa-labs/plugin";
-import { fileURLToPath } from "node:url";
+import { bindingOf, plugin } from "@niwa-labs/plugin";
 import type { CallerBinding, MessagesOptions, Plugin } from "@niwa-labs/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 import { MessageSent, birthOf, messageSendRef } from "@niwa-labs/messages/records";
 import type { MessageBody } from "@niwa-labs/messages/records";
 
@@ -63,6 +63,7 @@ import {
 import type { TaskEntity } from "./actions.ts";
 import { TaskContract, TaskCreated, TaskDone, TaskId, TaskOutcome, TaskUpdated } from "./records.ts";
 import { ExecutorAssignment, executorHandler, taskInternalEndAction } from "./executor.ts";
+import { createTasksSurface } from "./surface.ts";
 
 /** The actions that write facts about a task. */
 export interface TaskActions {
@@ -88,11 +89,15 @@ export function tasks(opts: TasksOptions = {}): Plugin {
   const waiters = new TaskWaiters();
 
   return plugin("tasks", (api) => {
-    // The page of this plugin in the cockpit: a client module, offered by the path of its source.
-    api.offer(COCKPIT_MODULE, { id: "tasks", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
     const journal = () => api.journal?.();
     api.db.migrate(TASKS_MIGRATIONS);
     const store = new TaskStore(api.db, journal);
+    const surface = createTasksSurface({ store, bind });
+    api.offer(SURFACE_SOURCE, surface.source);
+    for (const slice of surface.slices) {
+      api.offer(GLANCE_SLICE, slice);
+    }
+    api.offer(UI_MODULE, surface.uiModule);
     const written = taskActions(store, bind);
     const result = taskResultAction(store, waiters);
     const reads = taskReads(store, bind);
@@ -600,3 +605,5 @@ export type { Command, TaskRefusalCode, TaskState } from "./owner.ts";
 export { TASKS_MIGRATIONS, TaskStore, taskUpdatesTable, tasksTable } from "./store.ts";
 export { ExecutorAssignment, executor, executorHandler } from "./executor.ts";
 export type { Strategy, TaskAnswer } from "./strategy.ts";
+export { createTasksSurface, tasksUiModule } from "./surface.ts";
+export type { TaskSafeRow, TaskSurfaceRow } from "./surface.ts";

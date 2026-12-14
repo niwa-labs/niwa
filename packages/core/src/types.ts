@@ -414,6 +414,13 @@ export interface Action<I, O, In = I> extends ActionRef<I, O, In> {
   idempotent?: boolean;
   /** The action destroys or overwrites something; absent when it does not say. */
   destructive?: boolean;
+  /**
+   * Host-registered non-journaling snapshot read mode (e.g. `surface.read`).
+   * Set only by the registering plugin on the action definition — never caller-selectable
+   * and never inferred from `effect: "read"`. Preserves normal authorization and denial audits,
+   * skips durable call-operation journaling, and forbids journal emits or write transactions.
+   */
+  readonly snapshotRead?: true;
   run(input: I, ctx: ActionContext): Promise<O>;
 }
 

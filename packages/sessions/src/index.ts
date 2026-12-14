@@ -67,9 +67,9 @@ import {
   toolNameOf,
 } from "@niwa-labs/core";
 import { CORE_TYPES } from "@niwa-labs/core";
-import { COCKPIT_MODULE, HISTORY_ACCELERATOR, SIGNAL_HANDLER, plugin, bindingOf } from "@niwa-labs/plugin";
+import { HISTORY_ACCELERATOR, SIGNAL_HANDLER, plugin, bindingOf } from "@niwa-labs/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 import { bindSignalOffers, createSignalBus } from "@niwa-labs/signal";
-import { fileURLToPath } from "node:url";
 import type { ActionContext, ArtifactRef, Caller, FaultCode, Grant, JournalReader, JsonValue, Principal, StoredRecord, Timestamp, Token } from "@niwa-labs/core";
 import type { HistoryAcceleratorOffer, Plugin, CallerBinding } from "@niwa-labs/plugin";
 import {
@@ -196,6 +196,7 @@ import type { Slot } from "./caps.ts";
 import { OperationsLedger, UNRESOLVED_STATES } from "./operations.ts";
 import type { ReservedLease, StoredOperationPolicy } from "./operations.ts";
 import { PoolViews } from "./pool-views.ts";
+import { createSessionsSurface } from "./surface.ts";
 import { normalizeDispatchError } from "./resilience.ts";
 import type { ExtendedTurnFailure } from "./resilience.ts";
 import { ToolFactsCollector } from "./tool-facts.ts";
@@ -820,8 +821,6 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
   };
 
   const made = plugin(PLUGIN_NAME, (api) => {
-    // The page of this plugin in the cockpit: a client module, offered by the path of its source.
-    api.offer(COCKPIT_MODULE, { id: "sessions", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
     api.declare(...SESSION_TYPES, ...REVERSE_TYPES, SessionEnvironmentPrepared, SessionEnvironmentReady, SessionEnvironmentInput);
     api.db.migrate(SESSIONS_MIGRATIONS);
     const launchEnvironment = launchContext(api, options.environmentContext);
@@ -1461,6 +1460,20 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       return found.ref;
     };
     const pendingAsks = new PendingTurnAsks();
+    const surface = createSessionsSurface({
+      db: () => (api.db.open ? api.db.client : undefined),
+      bootedAt,
+      pendingAsks,
+      ledger,
+      poolViews,
+      actorOf: actorKeyOf,
+      callerRunOf,
+      sessionOfMark: (mark) => sessionOfMark(mark),
+      canControlSession,
+    });
+    for (const src of surface.allSources) api.offer(SURFACE_SOURCE, src);
+    for (const slice of surface.slices) api.offer(GLANCE_SLICE, slice);
+    api.offer(UI_MODULE, surface.uiModule);
     const followGenerations = new Map<SessionRef, number>();
     api.action(
       submitAnswerAction(
@@ -7976,7 +7989,31 @@ export {
   formatAskPrompt,
   submitAnswerAction,
 } from "./ask.ts";
-export type { OpenAskQuestion, PendingAskHandle } from "./ask.ts";
+export type { OpenAskQuestion, PendingAskHandle, PendingAskSummary } from "./ask.ts";
+export type { LedgerChangeEvent } from "./operations.ts";
+export {
+  POOLS_OPERATIONS_SOURCE_ID,
+  POOLS_SCOPES_SOURCE_ID,
+  SESSIONS_QUESTIONS_SOURCE_ID,
+  SESSIONS_SOURCE_ID,
+  createSessionsSurface,
+  operationDecisionKey,
+  poolRows,
+  questionDecisionKey,
+  sessionsUiModule,
+} from "./surface.ts";
+export type {
+  PoolOperationSafeRow,
+  PoolOperationSurfaceRow,
+  PoolScopeSafeRow,
+  PoolScopeSurfaceRow,
+  SessionQuestionSafeRow,
+  SessionQuestionSurfaceRow,
+  SessionSafeRow,
+  SessionSurfaceRow,
+  SessionsSurfaceBundle,
+  SessionsSurfaceDeps,
+} from "./surface.ts";
 export { sessionPreflight } from "./preflight.ts";
 export type { PreflightContext, PreflightFailure, SessionPreflightCheck, SessionPreflightOptions } from "./preflight.ts";
 export { PromptInputSchema, promptFrom } from "./prompt.ts";

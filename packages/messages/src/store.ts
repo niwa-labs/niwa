@@ -145,6 +145,39 @@ export class MessageStore {
     return decodeRow(found);
   }
 
+  /** O(1) lookup by exact message id returning `{ seq, message }` without throwing. */
+  findEntry(id: string): { readonly seq: number; readonly message: Message } | undefined {
+    if (!this.db.open) return undefined;
+    const row = this.db.client.select().from(messagesTable).where(eq(messagesTable.id, id)).get();
+    return row === undefined ? undefined : { seq: row.seq, message: decodeRow(row) };
+  }
+
+  /** Latest journal seq of any message sent from `from` to `to`, or `undefined`. */
+  latestSeqBetween(from: Address, to: Address): number | undefined {
+    if (!this.db.open) return undefined;
+    const row = this.db.client
+      .select({ seq: messagesTable.seq })
+      .from(messagesTable)
+      .where(and(eq(messagesTable.fromJson, stableJson(from)), eq(messagesTable.toJson, stableJson(to))))
+      .orderBy(desc(messagesTable.seq))
+      .limit(1)
+      .get();
+    return row?.seq;
+  }
+
+  /** Message ids sent from `from` to `to`, for targeted reply invalidation. */
+  idsBetween(from: Address, to: Address, limit = 50): string[] {
+    if (!this.db.open) return [];
+    return this.db.client
+      .select({ id: messagesTable.id })
+      .from(messagesTable)
+      .where(and(eq(messagesTable.fromJson, stableJson(from)), eq(messagesTable.toJson, stableJson(to))))
+      .orderBy(desc(messagesTable.seq))
+      .limit(limit)
+      .all()
+      .map((row) => row.id);
+  }
+
   /** List messages oldest first with optional indexed filters on task, to, from, kind, and seq cursor. */
   list(filter: {
     readonly task?: string;

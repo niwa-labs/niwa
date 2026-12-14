@@ -29,9 +29,9 @@ import {
   Address,
 } from "@niwa-labs/core";
 import type { Action, Answer, Caller, OperationId, RecordId, RecordType, Timestamp } from "@niwa-labs/core";
-import { COCKPIT_MODULE, plugin, bindingOf } from "@niwa-labs/plugin";
-import { fileURLToPath } from "node:url";
+import { plugin, bindingOf } from "@niwa-labs/plugin";
 import type { CallerBinding, Plugin } from "@niwa-labs/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 
 import { ACCESS_ASK, PendingAsks, outcomeOf, requestOf } from "./access-ask.ts";
 import { AskInput, AskOpen, AskOutput, OpenOutput, requestAnswer, requestAsk, requestCancel, requestCreate, requestFind, requestGet, requestList, requestOpen, requestResolve } from "./actions.ts";
@@ -59,6 +59,7 @@ import {
   sameAddress,
 } from "./state.ts";
 import { REQUESTS_MIGRATIONS, RequestStore, requestsTable } from "./store.ts";
+import { createRequestsSurface, requestDecisionKey, requestsUiModule } from "./surface.ts";
 
 export { ACCESS_ASK } from "./access-ask.ts";
 export { holdAnswerCheck, question, releaseAnswerCheck } from "./question.ts";
@@ -79,6 +80,8 @@ export type { Resolver, ResolverInfo, ResolverRequest, ResolverResult } from "./
 export { RequestCancelled, RequestExpired, RequestRefusal, fold } from "./state.ts";
 export type { AnswerVerdict, RequestState } from "./state.ts";
 export { REQUESTS_MIGRATIONS, RequestStore, requestsTable } from "./store.ts";
+export { createRequestsSurface, requestDecisionKey, requestsUiModule } from "./surface.ts";
+export type { RequestSafeRow, RequestSurfaceRow } from "./surface.ts";
 
 /** How long the module waits before it tries again to expire a request it could not. */
 const EXPIRY_RETRY_MS = 1000;
@@ -537,11 +540,13 @@ export function requests(opts: RequestsOptions = {}): Plugin {
   const resolvers = opts.resolvers ?? new ResolverRegistry();
 
   return plugin("requests", (api) => {
-    // The page of this plugin in the cockpit: a client module, offered by the path of its source.
-    api.offer(COCKPIT_MODULE, { id: "requests", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
     api.declare(...REQUEST_TYPES);
     api.db.migrate(REQUESTS_MIGRATIONS);
     const store = new RequestStore(api.db, () => api.journal?.(), bind);
+    const surface = createRequestsSurface({ store, bind });
+    api.offer(SURFACE_SOURCE, surface.source);
+    for (const slice of surface.slices) api.offer(GLANCE_SLICE, slice);
+    api.offer(UI_MODULE, surface.uiModule);
     // The clock of the host, known once the service runs: an answer is held to the deadline by it.
     let clock: (() => Timestamp) | undefined;
     const expiry: Expiry = {

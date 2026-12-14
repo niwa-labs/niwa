@@ -1,0 +1,167 @@
+.cpm-strip,
+.cpm-values,
+.cpm-bound,
+.cpm-branch {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.8rem;
+  min-width: 0;
+  max-width: 100%;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.cpm-strip {
+  grid-column: 1/-1;
+  padding: 0.55rem 0.75rem;
+  border-radius: 0.6rem;
+  color: var(--foreground);
+  background: color-mix(in srgb, var(--state-running) 7%, var(--card));
+}
+.cpm-values,
+.cpm-bound {
+  font: 500 0.76rem/1.6 var(--font-mono);
+  color: var(--muted-foreground);
+  gap: 0.2rem 0.7rem;
+}
+.cpm-strip > .cpm-values > span:first-child,
+.cpm-star {
+  color: var(--state-running);
+  font-weight: 650;
+}
+.cpm-limit,
+.cpm-state {
+  padding: 2px 7px;
+  border-radius: 0.4rem;
+  font: 550 0.77rem/1.55 var(--font-sans);
+  color: var(--state-waiting);
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.cpm-strip[data-layout="pane"],
+.cpm-strip[data-layout="card"] {
+  padding: 0.4rem 0.55rem;
+  gap: 0.3rem 0.6rem;
+}
+.cpm-strip[data-layout="card"] .cpm-values {
+  font-size: 0.7rem;
+  gap: 0.15rem 0.5rem;
+}
+.cpm-bound progress {
+  accent-color: var(--state-running);
+  width: 5rem;
+  max-width: 100%;
+  height: 0.45rem;
+}
+.cpm-tree ul {
+  display: grid;
+  list-style: none;
+  padding: 0;
+  gap: 4px;
+  margin: 0.4rem 0 0;
+}
+.cpm-tree ul[hidden],
+.cpm-values:empty {
+  display: none;
+}
+.cpm-tree li {
+  border-left: 2px solid var(--border);
+  padding-left: clamp(7px, 2cqw, 20px);
+}
+.cpm-tree li[data-critical] {
+  border-color: var(--state-running);
+}
+.cpm-branch {
+  padding: 0.35rem 0;
+  gap: 0.45rem 0.7rem;
+}
+.cpm-branch .cpm-values {
+  margin-left: auto;
+}
+.cpm-star {
+  margin-right: 0.4rem;
+}
+.nw .cpm-branch button:not([data-slot]) {
+  text-align: start;
+  padding: 0.25rem 0.4rem;
+  margin-left: -0.4rem;
+}
+.cpm-branch button:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.cpm-tree :is([data-state="failed"], [data-state="blocked"]) > .cpm-branch > .cpm-state {
+  color: var(--state-failed);
+}
+.cpm-tree [data-state="done"] > .cpm-branch > .cpm-state {
+  color: var(--state-done);
+}
+.cpm-tree [data-state="active"] > .cpm-branch > .cpm-state {
+  color: var(--state-running);
+}
+.cpm-tree [data-state="skipped"] > .cpm-branch > .cpm-state {
+  color: var(--muted-foreground);
+}
+.activity {
+  padding: 0 1.25rem 1rem;
+}
+.activity > summary {
+  font-size: 13px;
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
+.activity > summary::marker {
+  color: var(--primary);
+}
+.activity > summary > strong {
+  color: var(--foreground);
+}
+.activity > summary > .cpm-strip {
+  display: inline-flex;
+  vertical-align: middle;
+  max-width: calc(100% - 1.4rem);
+}
+.activity > summary > strong ~ .cpm-strip {
+  display: flex;
+  margin-top: 0.5rem;
+  max-width: 100%;
+}
+.activity[open] > .cpm-tree {
+  padding-block: 0.3rem;
+}
+.cpm-forecast {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  color: var(--muted-foreground);
+  font: 500 0.75rem/1.6 var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+.cpm-track {
+  display: inline-block;
+  width: 4.5rem;
+  height: 0.45rem;
+  border-radius: 1rem;
+  overflow: hidden;
+  color: var(--state-running);
+  background: color-mix(in srgb, currentColor 12%, transparent);
+}
+.cpm-track > span {
+  display: block;
+  height: 100%;
+  background: repeating-linear-gradient(120deg, currentColor 0 2px, transparent 2px 4px);
+}
+.cpm-track > [data-complete="false"] {
+  /* Preserve a visible last step even at subpixel granularity. */
+  max-width: calc(100% - 3px);
+}
+.cpm-forecast[data-overrun] {
+  color: var(--state-waiting);
+  border-radius: 0.4rem;
+  background: color-mix(in srgb, currentColor 10%, transparent);
+  padding: 2px 7px;
+}
+.cpm-forecast[data-overrun] strong {
+  border-inline-start: 1px solid color-mix(in srgb, currentColor 36%, transparent);
+  padding-inline-start: 0.4rem;
+}

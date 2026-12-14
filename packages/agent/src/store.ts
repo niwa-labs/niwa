@@ -255,6 +255,8 @@ export interface StoredTurn {
   readonly routedSession?: string;
   readonly routedHeld?: boolean;
   readonly deliveredSession?: string;
+  readonly failedStatus?: "unsent" | "possibly-sent";
+  readonly failedReason?: string;
   readonly repliedText?: string;
 }
 
@@ -292,6 +294,8 @@ function decodeTurn(row: TurnRow): StoredTurn {
     ...(row.routedSession === null ? {} : { routedSession: row.routedSession }),
     ...(row.routedHeld === null ? {} : { routedHeld: row.routedHeld !== 0 }),
     ...(row.deliveredSession === null ? {} : { deliveredSession: row.deliveredSession }),
+    ...(row.failedStatus === null ? {} : { failedStatus: row.failedStatus as "unsent" | "possibly-sent" }),
+    ...(row.failedReason === null ? {} : { failedReason: row.failedReason }),
     ...(row.repliedText === null ? {} : { repliedText: row.repliedText }),
   };
 }
@@ -405,6 +409,18 @@ export class AgentStore {
       .from(agentTurnsTable)
       .where(and(eq(agentTurnsTable.agent, agent), eq(agentTurnsTable.status, "queued")))
       .orderBy(asc(agentTurnsTable.seq))
+      .all()
+      .map(decodeTurn);
+  }
+
+  /** Failed turns for an agent, newest first. */
+  failedOf(agent: string): StoredTurn[] {
+    if (!this.db.open) return [];
+    return this.db.client
+      .select()
+      .from(agentTurnsTable)
+      .where(and(eq(agentTurnsTable.agent, agent), eq(agentTurnsTable.status, "failed")))
+      .orderBy(desc(agentTurnsTable.seq))
       .all()
       .map(decodeTurn);
   }

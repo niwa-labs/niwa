@@ -6,10 +6,10 @@
   "exports": {
     ".": "./src/index.ts",
     "./records": "./src/records-entry.ts",
-    "./cockpit": "./src/cockpit/index.tsx"
+    "./surface": "./src/surface.ts",
+    "./ui": "./src/ui/index.tsx"
   },
   "dependencies": {
-    "@niwa-labs/cockpit-sdk": "workspace:*",
     "@niwa-labs/core": "workspace:*",
     "@niwa-labs/flow": "workspace:*",
     "@niwa-labs/flow-code": "workspace:*",
@@ -23,8 +23,10 @@
     "@niwa-labs/sandbox": "workspace:*",
     "@niwa-labs/script": "workspace:*",
     "@niwa-labs/sessions": "workspace:*",
+    "@niwa-labs/surface": "workspace:*",
     "@niwa-labs/tasks": "workspace:*",
     "@niwa-labs/timer": "workspace:*",
+    "@niwa-labs/ui": "workspace:*",
     "@niwa-labs/ui-kit": "workspace:*",
     "@types/bun": "^1.4.4",
     "drizzle-orm": "^0.45.4",
@@ -34,21 +36,16 @@
   "devDependencies": {
     "@happy-dom/global-registrator": "^21.0.4",
     "@niwa-labs/testing": "workspace:*",
-    "@tanstack/react-query": "^5.108.2",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "peerDependencies": {
-    "@tanstack/react-query": "^5.108.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
   "peerDependenciesMeta": {
-    "@tanstack/react-query": {
-      "optional": true
-    },
     "react": {
       "optional": true
     },

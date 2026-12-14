@@ -8,7 +8,7 @@
 
 import { z } from "zod";
 
-import { accessMine, grant, match, principalSchema, RuleSpecSchema } from "@niwa-labs/core";
+import { accessMine, grant, match, principalSchema, RuleSpecSchema, type Principal } from "@niwa-labs/core";
 import type { NiwaApi } from "@niwa-labs/client";
 
 import { isDenied } from "./denial.ts";
@@ -17,6 +17,8 @@ import { isDenied } from "./denial.ts";
 export interface Viewer {
   /** The id the host knows this client by. */
   readonly id: string;
+  /** The viewer's principal kind and id when available. */
+  readonly principal?: { readonly kind: Principal["kind"]; readonly id: string };
   /** The viewer speaks for the owner. */
   readonly owner: boolean;
   /** The actions the viewer may call, by name. */
@@ -48,8 +50,12 @@ export async function viewerOf(api: NiwaApi, fallbackId: string): Promise<Viewer
   }
   const id = first.principal === undefined ? fallbackId : String(first.principal.id);
   const owner = first.principal?.kind === "owner";
-  if (first.closed !== undefined) return { id, owner, actions: [] };
-  if (first.unlimited) return { id, owner, actions: everything.sort() };
+  const principal: { readonly kind: Principal["kind"]; readonly id: string } =
+    first.principal === undefined
+      ? { kind: owner ? "owner" : "client", id }
+      : { kind: first.principal.kind, id: String(first.principal.id) };
+  if (first.closed !== undefined) return { id, principal, owner, actions: [] };
+  if (first.unlimited) return { id, principal, owner, actions: everything.sort() };
   const allRules = [...(first.rules ?? [])];
   let cursor = first.nextCursor;
   while (cursor !== undefined) {
@@ -58,6 +64,6 @@ export async function viewerOf(api: NiwaApi, fallbackId: string): Promise<Viewer
     cursor = page.nextCursor;
   }
   const rules = grant(allRules);
-  return { id, owner, actions: everything.filter((name) => match(rules, "call", name) !== undefined).sort() };
+  return { id, principal, owner, actions: everything.filter((name) => match(rules, "call", name) !== undefined).sort() };
 }
 

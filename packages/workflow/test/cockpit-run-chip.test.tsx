@@ -1,20 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import {
-  callKey,
-  CockpitProvider,
-  createRecordStream,
-  createViewer,
-  EntityLink,
-  httpHostClient,
-  loadPlugins,
-} from "@niwa-labs/cockpit-sdk";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { formatTarget, NiwaProvider, type NavigationController, type NiwaClient, type Target } from "@niwa-labs/ui";
 import { renderToStaticMarkup } from "react-dom/server";
 
-import { workflowRuns, type RunEntry } from "../src/actions.ts";
-import workflowCockpit from "../src/cockpit/index.tsx";
-import { runEntryCaption, runEntryRailStations, runEntryWorkState } from "../src/cockpit/run-chip.tsx";
-import { runSummary } from "../src/cockpit/run-summary.ts";
+import type { RunEntry } from "../src/actions.ts";
+import { RunInlinePreview, runEntryCaption, runEntryRailStations, runEntryWorkState } from "../src/ui/run-chip.tsx";
+import { runSummary } from "../src/ui/run-summary.ts";
 
 const runningEntry: RunEntry = {
   run: "run-a1b2c3",
@@ -29,6 +19,61 @@ const runningEntry: RunEntry = {
     { title: "Tests", state: "current" },
     { title: "Report", state: "ahead" },
   ],
+};
+
+function stubClient(): NiwaClient {
+  return {
+    viewer: async () => ({
+      principal: { kind: "owner", id: "owner" },
+      audience: "owner",
+      isOwner: true,
+      capabilities: [],
+    }),
+    call: (async () => ({})) as NiwaClient["call"],
+    read: async () => ({ items: [] }),
+    on: () => () => {},
+    state: {
+      get: async () => null,
+      set: async (key) => ({ key, version: "1" }),
+      delete: async () => ({ deleted: true }),
+      list: async () => ({ items: [] }),
+      on: () => () => {},
+    },
+    files: {
+      list: async () => ({ items: [] }),
+      upload: async (name) => ({ name, size: 0 }),
+      read: async () => ({ data: new Uint8Array(), size: 0 }),
+      delete: async () => ({ deleted: true }),
+    },
+    workflows: {
+      start: async () => ({ runId: "run-1" }),
+      inspect: async () => ({}),
+    },
+    sessions: {
+      start: async () => ({ sessionId: "s-1" }),
+      send: async () => ({}),
+      read: async () => ({ items: [] }),
+      stream: () => () => {},
+    },
+    requests: {
+      open: async () => ({ items: [] }),
+      review: async () => {},
+    },
+    ui: {
+      theme: () => ({ mode: "dark", resolved: "dark" }),
+      onTheme: () => () => {},
+      navigate: () => {},
+      discuss: () => {},
+    },
+    report: async () => {},
+  };
+}
+
+const nav: NavigationController = {
+  current: null,
+  href: (to: Target | string) => (typeof to === "string" ? to : formatTarget(to)),
+  navigate: () => {},
+  back: () => {},
 };
 
 describe("workflow run chip mapping", () => {
@@ -59,39 +104,17 @@ describe("workflow run chip mapping", () => {
     ).toBe("waiting");
   });
 
-  test("EntityLink renders the live mini workflow rail when the run is cached and falls back to IdChip otherwise", async () => {
-    const queries = new QueryClient();
-    queries.setQueryData(callKey(workflowRuns, {}), { entries: [runningEntry] });
-    const host = httpHostClient();
-    const services = {
-      host,
-      viewer: createViewer({ id: "owner", owner: true, actions: [workflowRuns.name] }),
-      records: createRecordStream(host),
-    };
-    const { registry } = await loadPlugins(
-      [{ id: "workflow", load: async () => ({ default: workflowCockpit }) }],
-      services,
+  test("RunInlinePreview renders live mini workflow rail with canonical niwa:// run target", () => {
+    const html = renderToStaticMarkup(
+      <NiwaProvider client={stubClient()} navigation={nav}>
+        <RunInlinePreview entry={runningEntry} short />
+      </NiwaProvider>,
     );
-
-    const render = (view: React.ReactNode) =>
-      renderToStaticMarkup(
-        <QueryClientProvider client={queries}>
-          <CockpitProvider runtime={{ ...services, registry, navigator: { navigate() {} }, reportFault() {} }}>
-            {view}
-          </CockpitProvider>
-        </QueryClientProvider>,
-      );
-
-    const liveHtml = render(<EntityLink entity={{ kind: "run", id: "run-a1b2c3" }} short />);
-    expect(liveHtml).toContain('data-slot="workflow-run-chip"');
-    expect(liveHtml).toContain('data-slot="workflow-run-rail"');
-    expect(liveHtml).toContain('data-rail-twin="true"');
-    expect(liveHtml).toContain('href="/runs/run-a1b2c3"');
-    expect(liveHtml).toContain("PR Review");
-    expect(liveHtml).toContain("Lint ∥ Tests");
-
-    const fallbackHtml = render(<EntityLink entity={{ kind: "run", id: "run-missing" }} short />);
-    expect(fallbackHtml).toContain('data-slot="id-chip"');
-    expect(fallbackHtml).toContain('href="/runs/run-missing"');
+    expect(html).toContain('data-slot="workflow-run-chip"');
+    expect(html).toContain('data-slot="workflow-run-rail"');
+    expect(html).toContain('data-rail-twin="true"');
+    expect(html).toContain('href="niwa://entity/run/run-a1b2c3"');
+    expect(html).toContain("PR Review");
+    expect(html).toContain("Lint ∥ Tests");
   });
 });

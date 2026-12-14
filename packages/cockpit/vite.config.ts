@@ -45,13 +45,23 @@ function noEval(): Plugin {
     buildStart() {
       this.emitFile({ type: "asset", fileName: NO_EVAL_FILE, source: NO_EVAL });
     },
-    transformIndexHtml: () => [{ tag: "script", attrs: { src: `/${NO_EVAL_FILE}` }, injectTo: "head-prepend" as const }],
+    transformIndexHtml: () => [
+      { tag: "script", attrs: { src: `/${NO_EVAL_FILE}` }, injectTo: "head-prepend" as const },
+    ],
   };
 }
 
 export default defineConfig({
   root: fileURLToPath(new URL(".", import.meta.url)),
-  plugins: [react(), babel({ presets: [reactCompilerPreset()] }), tailwindcss(), sharedModules(), noEval(), highlightCatalog(), thirdPartyNotices()],
+  plugins: [
+    react(),
+    babel({ presets: [reactCompilerPreset()] }),
+    tailwindcss(),
+    sharedModules(),
+    noEval(),
+    highlightCatalog(),
+    thirdPartyNotices(),
+  ],
   resolve: { dedupe: ["react", "react-dom", "@tanstack/react-query", "zod"] },
   build: {
     outDir: "dist/app",
@@ -63,10 +73,37 @@ export default defineConfig({
       input: {
         fonts: fileURLToPath(new URL("./src/fonts.css", import.meta.url)),
         index: fileURLToPath(new URL("./index.html", import.meta.url)),
-        ...Object.fromEntries(SHARED_MODULES.map((one) => [entryName(one.name), `${PREFIX}${entryName(one.name)}`])),
+        ...Object.fromEntries(
+          SHARED_MODULES.map((one) => [entryName(one.name), `${PREFIX}${entryName(one.name)}`]),
+        ),
       },
       preserveEntrySignatures: "strict",
-      output: { entryFileNames: "assets/[name]-[hash].js", chunkFileNames: "assets/[name]-[hash].js", assetFileNames: "assets/[name]-[hash][extname]" },
+      output: {
+        codeSplitting: {
+          groups: [
+            {
+              name: "highlight-engine",
+              test: /node_modules\/@pierre\/highlights\/dist\/(?:index|highlights)\./,
+              priority: 12,
+            },
+            {
+              name: "markdown-parse",
+              test: /node_modules\/(?:micromark[^/]*|mdast[^/]*|hast[^/]*)\//,
+              priority: 10,
+            },
+            { name: "controls", test: /node_modules\/@base-ui\// },
+            {
+              name: "markdown",
+              test: /node_modules\/(?:streamdown|@streamdown|micromark[^/]*|mdast[^/]*|hast[^/]*)\//,
+            },
+            { name: "diffs", test: /node_modules\/@pierre\/diffs\// },
+            { name: "syntax", test: /node_modules\/(?:@shikijs\/(?:core|engine-[^/]+)|shiki)\// },
+          ],
+        },
+        entryFileNames: "assets/[name]-[hash].js",
+        chunkFileNames: "assets/[name]-[hash].js",
+        assetFileNames: "assets/[name]-[hash][extname]",
+      },
     },
   },
 });

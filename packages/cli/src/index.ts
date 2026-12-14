@@ -80,8 +80,18 @@ export {
   wantsHelp,
 } from "./help.ts";
 export { INSERT_REPORT, INSERT_USAGE, runInsert } from "./insert.ts";
+export {
+  INTEGRATE_USAGE,
+  buildMcpbManifest,
+  claudeStatuslineCommand,
+  runIntegrate,
+  type IntegrateAction,
+  type IntegrateContext,
+  type IntegrateTarget,
+  type ShellKind,
+} from "./integrate.ts";
 export { log } from "./log.ts";
-export { isStatusView, logLine, renderStatus } from "./render.ts";
+export { isStatusView, logLine, renderStatus, renderStatusAgent } from "./render.ts";
 export type { StatusPluginView, StatusView } from "./render.ts";
 export { SKILL_NAME, installedText, listShippedSkills, skillFile, skillText } from "./skill/install.ts";
 export { SKILL_USAGE, runSkill } from "./skill/command.ts";
@@ -351,6 +361,12 @@ function suggestCommand(command: string, description: PartialDescription): strin
   const candidates = [
     ...BUILTIN,
     ...Object.keys(COMMAND_ALIASES),
+    "glance",
+    "tui",
+    "statusline",
+    "open",
+    "hook",
+    "integrate",
     "web",
     "mcp",
     "skill",
@@ -546,23 +562,26 @@ async function runAction(
   ) {
     const first = await api.call(action.name, { ...input, limit: 100 });
     if (isStatusView(first)) {
-      const plugins = [...first.plugins];
-      let cursor = first.nextCursor;
-      while (cursor !== undefined) {
-        const next = await api.call(action.name, { ...input, limit: 100, cursor });
-        if (!isStatusView(next)) break;
-        plugins.push(...next.plugins);
-        cursor = next.nextCursor;
+      if (first.plugins !== undefined) {
+        const plugins = [...first.plugins];
+        let cursor = first.nextCursor;
+        while (cursor !== undefined) {
+          const next = await api.call(action.name, { ...input, limit: 100, cursor });
+          if (!isStatusView(next) || next.plugins === undefined) break;
+          plugins.push(...next.plugins);
+          cursor = next.nextCursor;
+        }
+        return {
+          output: renderStatus({
+            ...first,
+            plugins,
+            nextCursor: undefined,
+            hasMore: undefined,
+          }),
+          code: 0,
+        };
       }
-      return {
-        output: renderStatus({
-          ...first,
-          plugins,
-          nextCursor: undefined,
-          hasMore: undefined,
-        }),
-        code: 0,
-      };
+      return { output: renderStatus(first), code: 0 };
     }
   }
   const result = await api.call(action.name, input);

@@ -16,6 +16,7 @@ import type { HarnessInstanceRegistry } from "@niwa-labs/harness";
 import { history } from "@niwa-labs/history";
 import { kv } from "@niwa-labs/kv";
 import { messages } from "@niwa-labs/messages";
+import { plugin } from "@niwa-labs/plugin";
 import type { CallerBinding, Plugin } from "@niwa-labs/plugin";
 import { sandbox } from "@niwa-labs/sandbox";
 import type { BoxAccess, BoxProfile, SandboxHost, SessionBoxDefault } from "@niwa-labs/sandbox";
@@ -23,12 +24,29 @@ import { boxRules, proc } from "@niwa-labs/proc";
 import { requests } from "@niwa-labs/requests";
 import { insertPlugin, sessions } from "@niwa-labs/sessions";
 import type { EnvironmentContextOptions, Quotas, SessionsOptions } from "@niwa-labs/sessions";
+import { surfaces } from "@niwa-labs/surface";
+import type { SurfacesOptions } from "@niwa-labs/surface";
 import { tasks } from "@niwa-labs/tasks";
 import { timers } from "@niwa-labs/timer";
+import { createWebEndpointAction } from "@niwa-labs/web";
 import { workflow } from "@niwa-labs/workflow";
 import type { WorkflowOptions } from "@niwa-labs/workflow";
 
 import { NIWA_CLI } from "./inserts.ts";
+
+/**
+ * Plugin registering the non-journaling `web.endpoint` snapshot read action that resolves
+ * the active web origin & target path from `<home>/run/web.json` (never exposing login secrets).
+ */
+export function webEndpointPlugin(home?: string): Plugin {
+  return plugin(
+    "web-endpoint",
+    (api) => {
+      api.action(createWebEndpointAction(() => home ?? api.home()));
+    },
+    { summary: "Active web surface endpoint discovery (web.endpoint)" },
+  );
+}
 
 /** What the default composition is made with. */
 export interface DefaultCompositionOptions {
@@ -68,6 +86,10 @@ export interface DefaultCompositionOptions {
   /** Options for `@niwa-labs/git` (worktree cleanup schedule and declarative `roots` checkout registry). */
   readonly git?: GitOptions;
   readonly workflow?: WorkflowOptions;
+  /**
+   * Optional surface engine configuration. Omit when passing `surfaces(...)` separately to `compose([...])`.
+   */
+  readonly surface?: SurfacesOptions;
   /**
    * Wraps the binding of callers to addresses that messages, requests and tasks are given: the sessions'
    * binding under the agents'. A surface that speaks for the owner gives its own here
@@ -118,7 +140,9 @@ export function defaultComposition(options: DefaultCompositionOptions): Plugin[]
     proc({ sandbox: boxes, grantsFor: worktreeGrantsFor, ...(options.box?.proc === undefined ? {} : { box: options.box.proc }) }),
     boxRules(),
     agents,
+    webEndpointPlugin(options.home),
     workflow(options.workflow),
+    ...(options.surface === undefined ? [] : [surfaces(options.surface)]),
   ];
 }
 

@@ -125,26 +125,6 @@ export type TimerOffer = TimerDef | { readonly kind: "trigger"; readonly timer: 
 export const TIMER_OFFER: OfferKey<TimerOffer> = offerKey("timer", "timers");
 
 /**
- * A client module a plugin offers to the cockpit: where its source is on the host. The host lists the
- * modules (`niwa.cockpit.catalog`) with a hash of their code, and the web server builds and serves them to the
- * browser; the plugin never imports the module, so the host process loads no React.
- */
-export interface CockpitModuleOffer {
-  /** The id of the module, the id of the cockpit plugin it exports: lowercase words joined by `-` or `.`. */
-  readonly id: string;
-  /** The module's entry: an absolute path to a source file inside the plugin's own tree. */
-  readonly entry: string;
-  /** Stylesheets the module needs: absolute paths of files inside the plugin's own tree. */
-  readonly styles?: readonly string[];
-}
-
-/**
- * Where a plugin offers its cockpit module: `api.offer(COCKPIT_MODULE, { id, entry })`. The host itself reads the
- * point, so no plugin has to be installed to read it.
- */
-export const COCKPIT_MODULE: OfferKey<CockpitModuleOffer> = offerKey("cockpit.module", "host");
-
-/**
  * An agent as a plugin defines it: the agents module serves it as it serves the agents of its own
  * options. The name is the agent's address (`agent:<name>`); it runs on a harness installation or on a
  * role, is told its prompt and character, and its sessions see the niwa actions of its hands.

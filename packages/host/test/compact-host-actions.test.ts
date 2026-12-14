@@ -84,7 +84,6 @@ test("wire describe filters Description.plugins by grant and stamps plugin owner
 
   try {
     const ownerDesc = await owner.describe();
-    expect(ownerDesc.actions.find((a) => a.name === "niwa.cockpit.catalog")?.internal).toBe(true);
     expect(ownerDesc.actions.find((a) => a.name === "niwa.host.stop")?.internal).toBe(true);
     expect(ownerDesc.actions.find((a) => a.name === "alpha.list")?.plugin).toBe("alpha");
     expect(ownerDesc.actions.find((a) => a.name === "niwa.describe")?.plugin).toBe("host");
@@ -458,24 +457,57 @@ test("niwa.host.status and access.* actions return compact paginated responses",
   const owner = await connectAsOwner(home.path);
 
   try {
-    // Summary status omits version:"1" and empty summary:{}.
-    const status = (await owner.call(STATUS_ACTION, {})) as {
+    // Base status is minimal & fast: returns pid/version/uptimeMs/health/seq/pluginCount without walking plugins or running summarize().
+    const baseStatus = (await owner.call(STATUS_ACTION, {})) as {
+      pid: number;
+      version?: string;
+      uptimeMs?: number;
+      health?: string;
       pluginCount: number;
       plugins: Array<{ name: string; version?: string; summary?: Record<string, number> }>;
     };
-    expect(status.pluginCount).toBe(2);
-    expect(status.plugins.find((p) => p.name === "p-empty")).toEqual({ name: "p-empty" });
-    expect(status.plugins.find((p) => p.name === "p-full")).toEqual({
+    expect(baseStatus.pid).toBe(process.pid);
+    expect(typeof baseStatus.version).toBe("string");
+    expect(baseStatus.health).toBe("ok");
+    expect(baseStatus.pluginCount).toBe(2);
+    expect(baseStatus.plugins).toEqual([]);
+
+    // detail:"full" returns paginated plugin entries with version and diagnostic summarize() counters.
+    const statusFullAll = (await owner.call(STATUS_ACTION, { detail: "full" })) as {
+      pluginCount: number;
+      plugins: Array<{
+        name: string;
+        version?: string;
+        summary?: Record<string, number>;
+        summaryAgeMs?: number;
+      }>;
+    };
+    expect(statusFullAll.pluginCount).toBe(2);
+    expect(statusFullAll.plugins.find((p) => p.name === "p-empty")).toEqual({
+      name: "p-empty",
+      version: "1",
+      summary: {},
+      summaryAgeMs: expect.any(Number),
+    });
+    expect(statusFullAll.plugins.find((p) => p.name === "p-full")).toEqual({
       name: "p-full",
       version: "2.0.0",
       summary: { active: 3 },
+      summaryAgeMs: expect.any(Number),
     });
 
-    // detail:"full" includes version:"1" and empty summary:{}.
+    // Filtering by plugin also returns full diagnostic detail.
     const statusFull = (await owner.call(STATUS_ACTION, { plugin: "p-empty" })) as {
-      plugins: Array<{ name: string; version?: string; summary?: Record<string, number> }>;
+      plugins: Array<{
+        name: string;
+        version?: string;
+        summary?: Record<string, number>;
+        summaryAgeMs?: number;
+      }>;
     };
-    expect(statusFull.plugins).toEqual([{ name: "p-empty", version: "1", summary: {} }]);
+    expect(statusFull.plugins).toEqual([
+      { name: "p-empty", version: "1", summary: {}, summaryAgeMs: expect.any(Number) },
+    ]);
 
     // access.profile.set returns compact receipt without echoing rules unless requested.
     const rules = Array.from({ length: 15 }, (_, i) => `call:demo.a${String(i)}`);

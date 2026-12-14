@@ -192,6 +192,14 @@ export interface OperationsLedgerDeps {
   readonly retryOffer?: () => SessionRetryProvider | undefined;
 }
 
+/** Structured in-memory mutation notice emitted by `OperationsLedger.onChange` without requiring journal writes. */
+export interface LedgerChangeEvent {
+  readonly generation: number;
+  readonly scopes: readonly string[];
+  readonly ops: readonly string[];
+  readonly reset?: boolean;
+}
+
 const OUTBOX_RECORD_BY_NAME: Readonly<Record<string, RecordType<any>>> = {
   [SessionOperationQueued.name]: SessionOperationQueued,
   [SessionOperationReady.name]: SessionOperationReady,
@@ -245,7 +253,7 @@ export class OperationsLedger {
       readonly reject: (err: Error) => void;
     }>
   >();
-  readonly #stateListeners = new Set<() => void>();
+  readonly #stateListeners = new Set<(event: LedgerChangeEvent) => void>();
   #scheduleFn: ((at: number, fn: () => void | Promise<void>) => () => void) | undefined;
   #nowFn: () => number;
   #cancelWake: (() => void) | undefined;
@@ -253,6 +261,7 @@ export class OperationsLedger {
   #flushingOutbox: Promise<void> | undefined;
   #disposed = false;
   #globalRev = 0;
+  #generation = 0;
 
   constructor(deps: OperationsLedgerDeps) {
     this.#deps = deps;
@@ -268,6 +277,7 @@ export class OperationsLedger {
     this.#disposed = false;
     this.#nowFn = service.now;
     this.#scheduleFn = service.schedule;
+    this.#scheduleNearestWake();
   }
 
   /** Detach observers and clear scheduled wakeups on host shutdown (never deletes durable DB state). */
@@ -305,22 +315,108 @@ export class OperationsLedger {
     return Math.max(1, this.#globalRev);
   }
 
-  /** Subscribe to any ledger transition (used by tests and wait loops). */
-  onChange(listener: () => void): () => void {
+  /** Monotonic in-memory change generation paired with `onChange`. */
+  generation(): number {
+    return this.#generation;
+  }
+
+  /** Subscribe to any ledger or cooldown transition (used by surface sources, tests, and wait loops). */
+  onChange(listener: (event: LedgerChangeEvent) => void): () => void {
     this.#stateListeners.add(listener);
     return () => {
       this.#stateListeners.delete(listener);
     };
   }
 
-  #notifyListeners(): void {
+  #notifyListeners(change?: {
+    readonly scopes?: readonly string[];
+    readonly ops?: readonly string[];
+    readonly reset?: boolean;
+  }): void {
+    this.#generation += 1;
+    const event: LedgerChangeEvent = {
+      generation: this.#generation,
+      scopes: change?.scopes === undefined ? [] : [...new Set(change.scopes)],
+      ops: change?.ops === undefined ? [] : [...new Set(change.ops)],
+      ...(change?.reset === true ? { reset: true } : {}),
+    };
     for (const listener of this.#stateListeners) {
       try {
-        listener();
+        listener(event);
       } catch {
         // Ignore observer errors.
       }
     }
+  }
+
+  /**
+   * Update a scope's gate/cooldown in local state and arm the expiry timer with ZERO journal writes.
+   * Fires `onChange` immediately on entry and again via `drain()` when `untilMs` elapses.
+   */
+  setLocalCooldown(args: {
+    readonly scope: string;
+    readonly gate?: PoolGate;
+    readonly untilMs: number | null;
+    readonly source?: string;
+    readonly bumpGeneration?: boolean;
+  }): void {
+    if (this.#disposed || this.#deps.db() === undefined) return;
+    const now = this.now();
+    this.#deps.transaction((client) => {
+      this.ensureConfiguredScopes(client);
+      const existing = client
+        .select()
+        .from(sessionQuotaScopeTable)
+        .where(eq(sessionQuotaScopeTable.scope, args.scope))
+        .get();
+      const spec = this.#deps.policy.scopeOf(args.scope);
+      const nextGate: PoolGate =
+        args.gate ?? (args.untilMs !== null && args.untilMs > now ? "gated" : "open");
+      const nextRev = existing === undefined ? 1 : existing.rev + 1;
+      const nextGen =
+        existing === undefined
+          ? 1
+          : args.bumpGeneration === false
+            ? existing.generation
+            : existing.generation + 1;
+      this.#globalRev = Math.max(this.#globalRev, nextRev);
+      if (existing === undefined) {
+        client
+          .insert(sessionQuotaScopeTable)
+          .values({
+            scope: args.scope,
+            pool: spec?.pool ?? args.scope,
+            epoch: spec?.epoch ?? 1,
+            kind: spec?.kind ?? "pool",
+            gate: nextGate,
+            untilMs: args.untilMs,
+            generation: nextGen,
+            probeOp: null,
+            streak: nextGate === "open" ? 0 : 1,
+            source: args.source ?? null,
+            observedAt: now,
+            observation: null,
+            rev: nextRev,
+          })
+          .run();
+      } else {
+        client
+          .update(sessionQuotaScopeTable)
+          .set({
+            gate: nextGate,
+            untilMs: args.untilMs,
+            generation: nextGen,
+            probeOp: null,
+            ...(args.source === undefined ? {} : { source: args.source }),
+            observedAt: now,
+            rev: nextRev,
+          })
+          .where(eq(sessionQuotaScopeTable.scope, args.scope))
+          .run();
+      }
+    });
+    this.#scheduleNearestWake();
+    this.#notifyListeners({ scopes: [args.scope], ops: [] });
   }
 
   /** Ensure all configured scopes exist in `session_quota_scope`. */
@@ -695,6 +791,9 @@ export class OperationsLedger {
 
     await this.flushOutbox();
     this.drain();
+    if (requeued > 0 || uncertain > 0 || cancelled > 0) {
+      this.#notifyListeners({ reset: true });
+    }
     return { requeued, uncertain, cancelled };
   }
 
@@ -907,7 +1006,7 @@ export class OperationsLedger {
       this.drain();
     }
     void this.flushOutbox();
-    this.#notifyListeners();
+    this.#notifyListeners({ scopes: [...input.route.scopes], ops: [out.op] });
     return out;
   }
 
@@ -1140,7 +1239,7 @@ export class OperationsLedger {
     if (result.ok) {
       this.#scheduleNearestWake();
       void this.flushOutbox();
-      this.#notifyListeners();
+      this.#notifyListeners({ scopes: [...args.route.scopes], ops: [result.lease.op] });
     }
     return result;
   }
@@ -1279,12 +1378,16 @@ export class OperationsLedger {
     const now = this.now();
     const newlyReserved: ReservedLease[] = [];
     const backgroundReady: ReservedLease[] = [];
+    const changedScopes = new Set<string>();
+    const changedOps = new Set<string>();
 
     this.#deps.transaction((client) => {
       this.ensureConfiguredScopes(client);
 
       // (a) Reclaim expired pre-dispatch reservations.
-      this.#reclaimExpiredReservationsTx(client, now);
+      const reclaimed = this.#reclaimExpiredReservationsTx(client, now);
+      for (const opId of reclaimed.ops) changedOps.add(opId);
+      for (const scopeId of reclaimed.scopes) changedScopes.add(scopeId);
 
       // (b) Promote `retry_due` operations whose due time has arrived.
       const dueRetries = client
@@ -1295,6 +1398,9 @@ export class OperationsLedger {
         .all();
 
       for (const op of dueRetries) {
+        const retryRoute = JSON.parse(op.route) as RouteSnapshot;
+        changedOps.add(op.op);
+        for (const s of retryRoute.scopes) changedScopes.add(s);
         const stop = client.select().from(sessionStopTable).where(eq(sessionStopTable.op, op.op)).get();
         if (stop !== undefined) {
           this.#markCancelledTx(client, op, stop.reason, now);
@@ -1309,7 +1415,7 @@ export class OperationsLedger {
           .from(sessionRetryPlanTable)
           .where(and(eq(sessionRetryPlanTable.op, op.op), eq(sessionRetryPlanTable.state, "scheduled")))
           .get();
-        const route = JSON.parse(op.route) as RouteSnapshot;
+        const route = retryRoute;
         const nextRev = op.rev + 1;
         const eligibleAt = Math.max(now, plan?.localDue ?? op.due ?? now);
         if (plan !== undefined) {
@@ -1349,7 +1455,7 @@ export class OperationsLedger {
           .run();
       }
 
-      // (c) Transition elapsed `gated` scopes to `half-open` so FIFO candidates can claim them.
+      // (c) Transition elapsed `gated` scopes to `half-open` so FIFO candidates can claim them (ZERO journal writes).
       const elapsedScopes = client
         .select()
         .from(sessionQuotaScopeTable)
@@ -1357,11 +1463,13 @@ export class OperationsLedger {
         .all();
       for (const scopeRow of elapsedScopes) {
         const nextRev = scopeRow.rev + 1;
+        this.#globalRev = Math.max(this.#globalRev, nextRev);
         client
           .update(sessionQuotaScopeTable)
           .set({ gate: "half-open", probeOp: null, rev: nextRev })
           .where(eq(sessionQuotaScopeTable.scope, scopeRow.scope))
           .run();
+        changedScopes.add(scopeRow.scope);
       }
 
       // (d) Scan eligible FIFO tickets ascending across the host.
@@ -1387,10 +1495,16 @@ export class OperationsLedger {
         // Honor tombstones and deadlines.
         const stop = client.select().from(sessionStopTable).where(eq(sessionStopTable.op, op.op)).get();
         if (stop !== undefined) {
+          const r = JSON.parse(op.route) as RouteSnapshot;
+          changedOps.add(op.op);
+          for (const s of r.scopes) changedScopes.add(s);
           this.#markCancelledTx(client, op, stop.reason, now);
           continue;
         }
         if (op.deadline !== null && now > op.deadline) {
+          const r = JSON.parse(op.route) as RouteSnapshot;
+          changedOps.add(op.op);
+          for (const s of r.scopes) changedScopes.add(s);
           this.#markExpiredTx(client, op, now);
           continue;
         }
@@ -1576,6 +1690,8 @@ export class OperationsLedger {
           expires,
         };
         newlyReserved.push(lease);
+        changedOps.add(lease.op);
+        for (const s of lease.scopes) changedScopes.add(s);
 
         if (policy?.driverMode === "background" || eligiblePlan !== undefined) {
           this.enqueueOutbox(client, op.op, nextRev, SessionDispatchDue, {
@@ -1604,7 +1720,9 @@ export class OperationsLedger {
     this.#scheduleNearestWake();
     if (newlyReserved.length > 0) {
       void this.flushOutbox();
-      this.#notifyListeners();
+    }
+    if (changedScopes.size > 0 || changedOps.size > 0 || newlyReserved.length > 0) {
+      this.#notifyListeners({ scopes: [...changedScopes], ops: [...changedOps] });
     }
     return newlyReserved;
   }
@@ -1764,7 +1882,7 @@ export class OperationsLedger {
       this.drain();
     }
     void this.flushOutbox();
-    this.#notifyListeners();
+    this.#notifyListeners({ scopes: [...lease.scopes], ops: [lease.op] });
     return outcome;
   }
 
@@ -1782,10 +1900,12 @@ export class OperationsLedger {
   }): void {
     if (this.#disposed || this.#deps.db() === undefined) return;
     const now = this.now();
+    const touchedScopes: string[] = [];
     this.#deps.transaction((client) => {
       const op = client.select().from(sessionOperationTable).where(eq(sessionOperationTable.op, args.op)).get();
       if (op === undefined || TERMINAL_STATES.includes(op.state as OperationState)) return;
       const route = JSON.parse(op.route) as RouteSnapshot;
+      touchedScopes.push(...route.scopes);
       const nextRev = op.rev + 1;
       const receiptStored =
         args.receiptPayload === undefined ? undefined : this.storePayload(client, "receipt", args.receiptPayload, now);
@@ -1825,7 +1945,7 @@ export class OperationsLedger {
       }
     });
     void this.flushOutbox();
-    this.#notifyListeners();
+    this.#notifyListeners({ scopes: touchedScopes, ops: [args.op] });
   }
 
   /**
@@ -1835,9 +1955,12 @@ export class OperationsLedger {
   releaseBeforeDelivery(op: string, attempt: number, reason = "released-before-delivery"): void {
     if (this.#disposed || this.#deps.db() === undefined) return;
     const now = this.now();
+    const touchedScopes: string[] = [];
     this.#deps.transaction((client) => {
       const row = client.select().from(sessionOperationTable).where(eq(sessionOperationTable.op, op)).get();
       if (row === undefined || TERMINAL_STATES.includes(row.state as OperationState)) return;
+      const route = JSON.parse(row.route) as RouteSnapshot;
+      touchedScopes.push(...route.scopes);
       this.#releaseChargesAndProbeTx(client, op, now);
       const nextRev = row.rev + 1;
       client
@@ -1853,7 +1976,7 @@ export class OperationsLedger {
     });
     this.drain();
     void this.flushOutbox();
-    this.#notifyListeners();
+    this.#notifyListeners({ scopes: touchedScopes, ops: [op] });
   }
 
   /**
@@ -1872,10 +1995,12 @@ export class OperationsLedger {
   }): void {
     if (this.#disposed || this.#deps.db() === undefined) return;
     const now = this.now();
+    const touchedScopes: string[] = [];
     this.#deps.transaction((client) => {
       const row = client.select().from(sessionOperationTable).where(eq(sessionOperationTable.op, args.op)).get();
       if (row === undefined) return;
       const route = JSON.parse(row.route) as RouteSnapshot;
+      touchedScopes.push(...route.scopes);
 
       // Clear ONLY the half-open scopes this operation actually probed!
       const probedScopes = client
@@ -1959,13 +2084,14 @@ export class OperationsLedger {
 
       const activeCounts = this.#activeCountsByScopeTx(client, now);
       for (const scopeId of new Set([...route.scopes, ...probedScopes.map((s) => s.scope)])) {
+        touchedScopes.push(scopeId);
         this.#emitPoolChangedTx(client, scopeId, now, activeCounts.get(scopeId) ?? 0);
       }
     });
 
     this.drain();
     void this.flushOutbox();
-    this.#notifyListeners();
+    this.#notifyListeners({ scopes: touchedScopes, ops: [args.op] });
   }
 
   /**
@@ -1994,12 +2120,14 @@ export class OperationsLedger {
     const observedAt = args.observedAt ?? now;
     const randomUnit = args.randomUnit ?? this.#deps.randomUnit ?? Math.random;
 
+    const failureScopes: string[] = [];
     const decision = this.#deps.transaction((client): ResilienceDecision => {
       const row = client.select().from(sessionOperationTable).where(eq(sessionOperationTable.op, args.op)).get();
       if (row === undefined) {
         throw new CallError({ code: "NOT_FOUND", retryable: false, message: `operation "${args.op}" not found` });
       }
       const route = JSON.parse(row.route) as RouteSnapshot;
+      failureScopes.push(...route.scopes);
       // Never overwrite an already-terminal (e.g. cancelled via `session.operation.stop`) operation!
       if (TERMINAL_STATES.includes(row.state as OperationState)) {
         return {
@@ -2451,12 +2579,13 @@ export class OperationsLedger {
       for (const scopeId of route.scopes) {
         this.#emitPoolChangedTx(client, scopeId, now, activeCounts.get(scopeId) ?? 0);
       }
+      for (const u of result.gateUpdates) failureScopes.push(u.scope);
       return result;
     });
 
     this.drain();
     void this.flushOutbox();
-    this.#notifyListeners();
+    this.#notifyListeners({ scopes: failureScopes, ops: [args.op] });
     return decision;
   }
 
@@ -2522,7 +2651,7 @@ export class OperationsLedger {
     if (updates.length > 0) {
       this.#scheduleNearestWake();
       void this.flushOutbox();
-      this.#notifyListeners();
+      this.#notifyListeners({ scopes: updates.map((u) => u.scope), ops: [] });
     }
     return updates;
   }
@@ -2538,6 +2667,7 @@ export class OperationsLedger {
       return { state: "cancelled", stopped: true };
     }
     const now = this.now();
+    const cancelScopes: string[] = [];
     const res = this.#deps.transaction((client) => {
       client
         .insert(sessionStopTable)
@@ -2549,6 +2679,8 @@ export class OperationsLedger {
       if (row === undefined) {
         return { state: "cancelled" as OperationState, stopped: true };
       }
+      const route = JSON.parse(row.route) as RouteSnapshot;
+      cancelScopes.push(...route.scopes);
       const currentState = row.state as OperationState;
       if (TERMINAL_STATES.includes(currentState)) {
         return { state: currentState, stopped: currentState === "cancelled" };
@@ -2562,7 +2694,6 @@ export class OperationsLedger {
           .set({ state: "cancelling", cancelAt: now, reason, rev: nextRev })
           .where(eq(sessionOperationTable.op, op))
           .run();
-        const route = JSON.parse(row.route) as RouteSnapshot;
         this.enqueueOutbox(client, op, nextRev, SessionAdmissionChanged, {
           op,
           attempt: row.attempt,
@@ -2588,7 +2719,7 @@ export class OperationsLedger {
 
     this.drain();
     void this.flushOutbox();
-    this.#notifyListeners();
+    this.#notifyListeners({ scopes: cancelScopes, ops: [op] });
     return res;
   }
 
@@ -2596,14 +2727,17 @@ export class OperationsLedger {
   confirmCancelled(op: string, reason?: string): void {
     if (this.#disposed || this.#deps.db() === undefined) return;
     const now = this.now();
+    const cancelScopes: string[] = [];
     this.#deps.transaction((client) => {
       const row = client.select().from(sessionOperationTable).where(eq(sessionOperationTable.op, op)).get();
       if (row === undefined || TERMINAL_STATES.includes(row.state as OperationState)) return;
+      const route = JSON.parse(row.route) as RouteSnapshot;
+      cancelScopes.push(...route.scopes);
       this.#markCancelledTx(client, row, reason ?? row.reason ?? "cancelled", now);
     });
     this.drain();
     void this.flushOutbox();
-    this.#notifyListeners();
+    this.#notifyListeners({ scopes: cancelScopes, ops: [op] });
   }
 
   /**
@@ -2785,7 +2919,7 @@ export class OperationsLedger {
       this.drain();
     }
     void this.flushOutbox();
-    this.#notifyListeners();
+    this.#notifyListeners({ scopes: [args.scope], ops: [] });
     return out.result;
   }
 
@@ -2882,7 +3016,7 @@ export class OperationsLedger {
 
     this.drain();
     void this.flushOutbox();
-    this.#notifyListeners();
+    this.#notifyListeners({ scopes: [args.scope], ops: [] });
     return out;
   }
 
@@ -2911,6 +3045,7 @@ export class OperationsLedger {
       reason: args.reason,
     });
 
+    const resolvedScopes: string[] = [];
     const out = this.#deps.transaction((client) => {
       const prev = this.#checkControlIdempotencyTx<{ state: OperationState; revision: number }>(
         client,
@@ -3053,6 +3188,7 @@ export class OperationsLedger {
 
       const activeCounts = this.#activeCountsByScopeTx(client, now);
       for (const scopeId of route.scopes) {
+        resolvedScopes.push(scopeId);
         this.#emitPoolChangedTx(client, scopeId, now, activeCounts.get(scopeId) ?? 0);
       }
 
@@ -3061,7 +3197,7 @@ export class OperationsLedger {
 
     this.drain();
     void this.flushOutbox();
-    this.#notifyListeners();
+    this.#notifyListeners({ scopes: resolvedScopes, ops: [args.operation] });
     return out;
   }
 
@@ -3341,13 +3477,15 @@ export class OperationsLedger {
     return heads;
   }
 
-  #reclaimExpiredReservationsTx(client: DrizzleDb, now: number): void {
+  #reclaimExpiredReservationsTx(client: DrizzleDb, now: number): { readonly ops: string[]; readonly scopes: string[] } {
     const expired = client
       .select({ op: sessionChargeTable.op })
       .from(sessionChargeTable)
       .where(lte(sessionChargeTable.expires, now))
       .all();
     const seenOps = new Set<string>();
+    const ops: string[] = [];
+    const scopes: string[] = [];
     for (const row of expired) {
       if (seenOps.has(row.op)) continue;
       seenOps.add(row.op);
@@ -3359,7 +3497,10 @@ export class OperationsLedger {
       }
       const route = JSON.parse(op.route) as RouteSnapshot;
       this.#returnReservedToQueueTx(client, op, route, now, "reservation-expired");
+      ops.push(op.op);
+      scopes.push(...route.scopes);
     }
+    return { ops, scopes };
   }
 
   #returnReservedToQueueTx(

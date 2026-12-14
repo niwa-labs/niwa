@@ -1,20 +1,16 @@
-// The cockpit app without a browser: the build's import map, when a build is stale, the routes' query as strings, and the
-// start order: who is looking, the catalogue, the modules loaded and set up, and only then the router.
 
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { definePlugin, HostCallError } from "@niwa-labs/cockpit-sdk";
-import { createMemoryHistory } from "@tanstack/react-router";
 
-import { bootCockpit, DEFAULT_BACKLOG, startFailure } from "../src/boot.tsx";
+import { bootCockpit } from "../src/boot.tsx";
 import { NOTICE_ASSET } from "../scripts/third-party-notices.ts";
 import { ARTIFACT, BUILD_SOURCES, buildCockpit, cockpitApp, fingerprint, importsOf, PACKAGE_ROOT, SHARED_MODULES } from "../src/index.ts";
 import { parseSearch, stringifySearch } from "../src/router.tsx";
 import { entryName } from "../src/shared-modules.ts";
-import { fetching, json, module } from "./support.ts";
+import { fetching, json } from "./support.ts";
 
 const folders: string[] = [];
 afterEach(() => {
@@ -86,7 +82,7 @@ test("the name of a state of the sources follows their content, not when they we
 test("the app is also built from every folder its stylesheet scans for the classes of the plugins' pages", () => {
   const packages = join(PACKAGE_ROOT, "..");
   const scanned = readdirSync(packages)
-    .map((name) => join(packages, name, "src", "cockpit"))
+    .map((name) => join(packages, name, "src", "ui"))
     .filter((path) => existsSync(path));
   expect(scanned.length).toBeGreaterThan(0);
   const named = BUILD_SOURCES.map((source) => source.replace(/\/+$/, ""));
@@ -166,6 +162,15 @@ test("packing builds the app and ships it, with the entry that serves it and not
 
 test("the production app carries permission and attribution for its bundled code and assets", async () => {
   const output = await buildCockpit({ outDir: folder() });
+  const smoke = Bun.spawnSync([process.execPath, join(import.meta.dir,"built-app.mjs"), output], {stderr:"pipe"});
+  expect(smoke.exitCode,smoke.stderr.toString().slice(-1400)).toBe(0);
+  const assetDir = join(output, "assets");
+  const css = readdirSync(assetDir).filter(name => name.endsWith(".css"))
+    .map(name => readFileSync(join(assetDir, name), "utf8")).join("\n");
+  for (const selector of [".shell-footer", ".cpm-strip", ".cpm-tree", ".cpm-track", ".cpm-forecast", ".nw-code-ln", ".desk-time-bar",
+    ".nw-stat-row", ".nw-rin-chat", ".desk-metrics", ".nw-track-horizontal", ".min-h-\\[480px\\]"]) {
+    expect(css.includes(selector), selector).toBe(true);
+  }
   const report = readFileSync(join(output, NOTICE_ASSET), "utf8");
   const app = await cockpitApp({ root: output });
   expect(app.fontStylesheet).toMatch(/^\/assets\/fonts-.*\.css$/);
@@ -203,81 +208,6 @@ test("the production app carries permission and attribution for its bundled code
   }
 }, 30_000);
 
-test("a login that is missing is said in words, any other failure with its reason", () => {
-  expect(startFailure(new HostCallError(401, "no cookie"))).toContain("You are not logged in");
-  expect(startFailure(new HostCallError(502, "the host is down"))).toBe("The cockpit could not start: the host is down");
-  expect(startFailure("plain")).toBe("The cockpit could not start: plain");
-});
-
-test("the cockpit loads the listed modules before it makes the router, and a broken module leaves only itself out", async () => {
-  const seen: string[] = [];
-  const imported: string[] = [];
-  const fetchStub = fetching(
-    {
-      "/api/viewer": json({ id: "web", owner: true, actions: ["workflow.runs"] }),
-      "/api/info": json({ actions: [], seq: 5_000 }),
-      "/api/catalogue": json({ modules: [module("alpha"), module("broken"), module("beta")] }),
-    },
-    seen,
-  );
-  const modules: Record<string, unknown> = {
-    alpha: { default: definePlugin({ id: "alpha", setup: (ctx) => ctx.pages.add({ path: "/alpha", title: "Alpha", nav: { order: 1 }, component: () => null }) }) },
-    beta: { default: definePlugin({ id: "beta", setup: (ctx) => ctx.pages.add({ path: "/beta/$id", title: "Beta", component: () => null }) }) },
-  };
-  const cockpit = await bootCockpit({
-    fetch: fetchStub,
-    history: createMemoryHistory({ initialEntries: ["/beta/7"] }),
-    importModule: async (url) => {
-      imported.push(url);
-      const found = modules[url.split("/")[2] ?? ""];
-      if (found === undefined) throw new Error("cannot be imported");
-      return found;
-    },
-  });
-  try {
-    expect(imported.sort()).toEqual([`/modules/alpha/${"a".repeat(64)}/index.js`, `/modules/beta/${"a".repeat(64)}/index.js`, `/modules/broken/${"a".repeat(64)}/index.js`].sort());
-    expect(cockpit.runtime.registry.pages.map((page) => page.path)).toEqual(["/alpha", "/beta/$id"]);
-    expect(cockpit.faults.snapshot().map((fault) => [fault.plugin, fault.phase])).toEqual([["broken", "load"]]);
-    expect(cockpit.runtime.viewer).toMatchObject({ id: "web", owner: true });
-    // The routes know every page the modules added, with their parameters.
-    await cockpit.router.load();
-    expect(cockpit.router.state.matches.map((match) => match.routeId)).toContain("/beta/$id");
-    expect(cockpit.router.state.matches.at(-1)?.params).toEqual({ id: "7" });
-    // The feed starts a backlog before the end of the journal, not at its beginning.
-    expect(seen.find((url) => url.includes("/api/events"))).toContain(`after=${String(5_000 - DEFAULT_BACKLOG)}`);
-  } finally {
-    cockpit.stop();
-  }
-});
-
-test("a module offered under a base path is imported from that path", async () => {
-  const seen: string[] = [];
-  const imported: string[] = [];
-  const cockpit = await bootCockpit({
-    base: "http://127.0.0.1:1/niwa/",
-    fetch: fetching(
-      {
-        "/niwa/api/viewer": json({ id: "web", owner: false, actions: [] }),
-        "/niwa/api/info": json({ actions: [], seq: 3 }),
-        "/niwa/api/catalogue": json({ modules: [module("alpha")] }),
-      },
-      seen,
-    ),
-    importModule: async (url) => {
-      imported.push(url);
-      return { default: definePlugin({ id: "alpha", setup: () => {} }) };
-    },
-    history: createMemoryHistory({ initialEntries: ["/"] }),
-  });
-  try {
-    expect(imported).toEqual([`http://127.0.0.1:1/niwa/modules/alpha/${"a".repeat(64)}/index.js`]);
-    // A journal shorter than the backlog is read from its start.
-    expect(seen.find((url) => url.includes("/api/events"))).toContain("after=0");
-  } finally {
-    cockpit.stop();
-  }
-});
-
 test("a server that does not say who is looking stops the start", async () => {
   const fetchStub = fetching({ "/api/viewer": json({ nobody: true }), "/api/info": json({ actions: [] }), "/api/catalogue": json({ modules: [] }) }, []);
   await expect(bootCockpit({ fetch: fetchStub })).rejects.toThrow("the server did not say who is looking");
@@ -285,7 +215,7 @@ test("a server that does not say who is looking stops the start", async () => {
 
 test("the app is built from the kit and the SDK too, so a change in either makes it stale", () => {
   const named = BUILD_SOURCES.map((source) => source.replace(/\/+$/, ""));
-  expect(named.some((source) => source.endsWith("/cockpit-sdk/src"))).toBe(true);
+  expect(named.some((source) => source.endsWith("/ui/src"))).toBe(true);
   expect(named.some((source) => source.endsWith("/ui-kit/src"))).toBe(true);
   expect(named.every((source) => existsSync(source))).toBe(true);
 });
@@ -294,32 +224,4 @@ test("index.html declares an inline SVG favicon so browsers do not log a 404 for
   const html = readFileSync(join(PACKAGE_ROOT, "index.html"), "utf8");
   expect(html).toContain('rel="icon"');
   expect(html).toContain('href="data:image/svg+xml,');
-});
-
-test("a module that registers the shell's own path is left out, and the router still builds", async () => {
-  const seen: string[] = [];
-  const modules: Record<string, unknown> = {
-    greedy: { default: definePlugin({ id: "greedy", setup: (ctx) => ctx.pages.add({ path: "/", title: "Mine", component: () => null }) }) },
-    beta: { default: definePlugin({ id: "beta", setup: (ctx) => ctx.pages.add({ path: "/beta", title: "Beta", component: () => null }) }) },
-  };
-  const cockpit = await bootCockpit({
-    fetch: fetching(
-      {
-        "/api/viewer": json({ id: "web", owner: true, actions: [] }),
-        "/api/info": json({ actions: [], seq: 0 }),
-        "/api/catalogue": json({ modules: [module("greedy"), module("beta")] }),
-      },
-      seen,
-    ),
-    history: createMemoryHistory({ initialEntries: ["/beta"] }),
-    importModule: async (url) => modules[url.split("/")[2] ?? ""],
-  });
-  try {
-    expect(cockpit.faults.snapshot().map((fault) => [fault.plugin, fault.phase, fault.place])).toEqual([["greedy", "register", "/"]]);
-    expect(cockpit.runtime.registry.pages.map((page) => page.path)).toEqual(["/beta"]);
-    await cockpit.router.load();
-    expect(cockpit.router.state.matches.map((match) => match.routeId)).toContain("/beta");
-  } finally {
-    cockpit.stop();
-  }
 });

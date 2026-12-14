@@ -1,375 +1,465 @@
-// Full HTTP live-server end-to-end integration test for Niwa Apps:
-//   - Real Niwa host with `@niwa-labs/kv` + `@niwa-labs/workflow` + real `serveWeb` HTTP gateway
-//   - Real `/a/_/niwa.js`, `/a/_/niwa.css`, `/a/<id>` active redirect, `/a/<id>/<ver>/` HTML bridge & importmap injection
-//   - Real on-the-fly `.tsx` compilation with shared `react` / `@niwa-labs/ui-kit` externals & local TS bundling
-//   - Real `createNiwaBridge` connected over HTTP to live server:
-//       * `niwa.state.*` -> `kv.*` + `kv.changed` -> SSE `/api/events` -> `niwa.state.on` live push
-//       * `niwa.files.*` -> `/api/apps/<id>/files` upload, list, download, delete
-//       * `niwa.run` & `niwa.start` -> real `workflow.start` + `workflow.wait` loop + latency check (unboxed & boxed)
-//       * `app.published` journal event -> live bridge auto-reload
+// End-to-end tests for the unified sandboxed `window.niwa` (`createSandboxedNiwaClient`),
+// `MessagePort` handshake (`createParentPortChannel`), server-side `AppBroker` enforcement,
+// CAS `ifVersion`, Owner Override #1 `fullAccessPlugins`, security abuse rejection,
+// stale-write revocation, and `CrashLoopGuard`.
 
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { createHash } from "node:crypto";
 import { z } from "zod";
 
-import { action, actionName, actionRef, record } from "@niwa-labs/core";
-import { createNiwa, eventually, kv, loginWeb, plugin, tempHome, webFetch, workflow } from "@niwa-labs/testing";
-import type { WebApp, WebServer } from "../src/index.ts";
-import { createNiwaBridge, type BridgeStateChange } from "../src/bridge.ts";
-import { serveWebPages } from "./fixtures/serve-web.ts";
+import { action } from "@niwa-labs/core";
+import { createNiwa, kv, plugin, tempHome } from "@niwa-labs/testing";
+import { connect, readOwnerToken } from "@niwa-labs/client";
 
-const cleanups: Array<() => Promise<void>> = [];
+import {
+  APP_PORT_PROTOCOL_VERSION,
+  AppBroker,
+  CrashLoopGuard,
+  NiwaClientError,
+  createParentPortChannel,
+  createSandboxedNiwaClient,
+  defaultAppPolicy,
+  isActionAllowedByPolicy,
+  isHardBlockedAppAction,
+  sanitizeReportText,
+  type AppEffectivePolicy,
+  type SandboxedClientEnv,
+} from "../src/index.ts";
+
+const cleanups: Array<() => Promise<void> | void> = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-const VER_1 = "1".repeat(64);
-const VER_2 = "2".repeat(64);
+/** Create a simulated sandboxed iframe + trusted parent environment connected via real `MessageChannel`. */
+function createSandboxedPair(args: {
+  nonce: string;
+  onRequest: Parameters<typeof createParentPortChannel>[0]["onRequest"];
+  limits?: { maxPayloadBytes?: number; rateLimitMax?: number; maxInFlight?: number };
+}) {
+  const handle = createSandboxedNiwaClient({});
 
-const SHARED_IMPORTS: Readonly<Record<string, string>> = {
-  react: "/assets/shared-react.js",
-  "react-dom": "/assets/shared-react-dom.js",
-  "react-dom/client": "/assets/shared-react-dom-client.js",
-  "react/jsx-runtime": "/assets/shared-react-jsx-runtime.js",
-  "@niwa-labs/ui-kit": "/assets/shared-ui-kit.js",
-};
+  const sandboxWindow = {
+    postMessage(data: unknown, _targetOrigin?: string, transfer?: readonly unknown[]): void {
+      const msg = data as { type?: string; nonce?: string } | null;
+      const port = transfer?.[0] as Parameters<typeof handle.attachPort>[0] | undefined;
+      if (msg?.type === "niwa:port" && msg.nonce === args.nonce && port) {
+        handle.attachPort(port);
+      }
+    },
+  };
 
-const appGetAction = actionRef("app.get", {
-  description: "Read active app metadata for gateway E2E",
-  input: z.object({ id: z.string().min(1) }),
-  output: z.object({
-    id: z.string(),
-    version: z.string(),
-    title: z.string(),
-    workflows: z.record(z.string(), z.string()),
-  }),
-});
+  const channel = createParentPortChannel({
+    expectedWindow: sandboxWindow,
+    expectedNonce: args.nonce,
+    onRequest: args.onRequest,
+    ...args.limits,
+  });
 
-const AppPublishedRecord = record(
-  "app.published",
-  z.object({
-    id: z.string(),
-    version: z.string(),
-  }),
-);
+  // Complete the real MessageChannel handshake!
+  const bound = channel.handleWindowMessage({
+    source: sandboxWindow,
+    data: { type: "niwa:app-init", v: APP_PORT_PROTOCOL_VERSION, nonce: args.nonce },
+  });
+  expect(bound).toBe(true);
 
-async function writeAppBundle(
-  home: string,
-  id: string,
-  version: string,
-  files: Record<string, string>,
-  extra: Record<string, unknown> = {},
-): Promise<void> {
-  const versionDir = join(home, "apps", id, version);
-  await mkdir(versionDir, { recursive: true });
-  const fileMap: Record<string, string> = {};
-  for (const [rel, text] of Object.entries(files)) {
-    const target = join(versionDir, rel);
-    await mkdir(join(target, ".."), { recursive: true });
-    await writeFile(target, text, "utf8");
-    fileMap[rel] = "0".repeat(64);
-  }
-  await writeFile(
-    join(home, "apps", id, `${version}.json`),
-    JSON.stringify({ id, version, title: id, entry: "index.html", files: fileMap, ...extra }, null, 2),
-    "utf8",
-  );
+  cleanups.push(() => {
+    handle.destroy("test teardown");
+    channel.destroy("test teardown");
+  });
+
+  return { channel, handle, sandboxWindow };
 }
 
-async function startLiveStack(opts?: { readonly workflowBox?: boolean | "user-only" }) {
-  const home = await tempHome();
-  const activeApps = new Map<string, { id: string; version: string; title: string; workflows: Record<string, string> }>();
+async function expectClientError(promise: Promise<unknown>, expectedCode: string): Promise<void> {
+  try {
+    await promise;
+    throw new Error(`expected NiwaClientError(${expectedCode}) but promise resolved`);
+  } catch (err) {
+    expect(err).toBeInstanceOf(NiwaClientError);
+    expect((err as NiwaClientError).code).toBe(expectedCode);
+  }
+}
 
+test("MessagePort handshake verifies exact contentWindow + one-time nonce + one-time bind", () => {
+  const legitWindow = {
+    received: [] as Array<{ data: unknown; transfer?: readonly unknown[] }>,
+    postMessage(data: unknown, _targetOrigin?: string, transfer?: readonly unknown[]): void {
+      this.received.push({ data, transfer });
+    },
+  };
+  const impostorWindow = { postMessage(): void {} };
+
+  const channel = createParentPortChannel({
+    expectedWindow: legitWindow,
+    expectedNonce: "secret-nonce-42",
+    onRequest: async () => ({ ok: true, value: "ok" }),
+  });
+  cleanups.push(() => channel.destroy());
+
+  // 1. Impostor window with matching nonce (even with opaque origin "null") MUST be rejected!
+  expect(
+    channel.handleWindowMessage({
+      source: impostorWindow,
+      data: { type: "niwa:app-init", v: APP_PORT_PROTOCOL_VERSION, nonce: "secret-nonce-42" },
+    }),
+  ).toBe(false);
+  expect(channel.bound).toBe(false);
+
+  // 2. Legit window with WRONG nonce MUST be rejected!
+  expect(
+    channel.handleWindowMessage({
+      source: legitWindow,
+      data: { type: "niwa:app-init", v: APP_PORT_PROTOCOL_VERSION, nonce: "wrong-nonce" },
+    }),
+  ).toBe(false);
+  expect(channel.bound).toBe(false);
+
+  // 3. Legit window with EXACT nonce binds ONCE and transfers a MessagePort!
+  expect(
+    channel.handleWindowMessage({
+      source: legitWindow,
+      data: { type: "niwa:app-init", v: APP_PORT_PROTOCOL_VERSION, nonce: "secret-nonce-42" },
+    }),
+  ).toBe(true);
+  expect(channel.bound).toBe(true);
+  expect(legitWindow.received).toHaveLength(1);
+  expect(legitWindow.received[0]!.transfer).toHaveLength(1);
+
+  // 4. Duplicate second handshake MUST be rejected!
+  expect(
+    channel.handleWindowMessage({
+      source: legitWindow,
+      data: { type: "niwa:app-init", v: APP_PORT_PROTOCOL_VERSION, nonce: "secret-nonce-42" },
+    }),
+  ).toBe(false);
+});
+
+test("unified window.niwa over MessagePort + AppBroker supports CAS KV, files, local workflows, requests.review, UI nav, and sanitized reports", async () => {
+  const home = await tempHome();
   const host = createNiwa({ home: home.path });
-  host.use(kv());
+  const receivedReports: unknown[] = [];
+  const startedWorkflows: unknown[] = [];
+
   host.use(
-    plugin("apps-gateway-stub", (api) => {
-      api.declare(AppPublishedRecord);
+    kv(),
+    plugin("domain-stub", (api) => {
       api.action(
-        action(appGetAction, {
+        action("forge.pr.list", {
+          description: "List PRs",
+          input: z.object({ state: z.string().optional() }),
+          output: z.object({ items: z.array(z.string()) }),
           recovery: "repeat",
           effect: "read",
           world: "niwa",
-          run: ({ id }) => {
-            const found = activeApps.get(id);
-            if (!found) throw new Error(`app "${id}" not found`);
-            return found;
+          run: () => ({ items: ["pr-1", "pr-2"] }),
+        }),
+      );
+      api.action(
+        action("memory.list", {
+          description: "List memory",
+          input: z.object({}),
+          output: z.object({ items: z.array(z.string()) }),
+          recovery: "repeat",
+          effect: "read",
+          world: "niwa",
+          run: () => ({ items: ["note-1"] }),
+        }),
+      );
+      api.action(
+        action("workflow.start", {
+          description: "Start workflow pinned by broker binding",
+          input: z.object({ id: z.string(), version: z.string().optional(), args: z.unknown().optional(), label: z.string().optional() }),
+          output: z.object({ run: z.string() }),
+          recovery: "do-not-repeat",
+          effect: "record",
+          world: "niwa",
+          run: (input) => {
+            startedWorkflows.push(input);
+            return { run: "run-99" };
+          },
+        }),
+      );
+      api.action(
+        action("app.report", {
+          description: "Record sanitized report",
+          input: z.any(),
+          output: z.object({ id: z.number() }),
+          recovery: "repeat",
+          effect: "record",
+          world: "niwa",
+          run: (input) => {
+            receivedReports.push(input);
+            return { id: receivedReports.length };
           },
         }),
       );
     }),
   );
-  host.use(workflow(opts?.workflowBox === undefined ? {} : { box: opts.workflowBox }));
   await host.serve();
-
-  const siteDir = join(home.path, "site");
-  await mkdir(join(siteDir, "assets"), { recursive: true });
-  await writeFile(join(siteDir, "index.html"), `<!doctype html><html><head><title>Cockpit</title></head><body></body></html>`);
-  const cockpit: WebApp = { root: siteDir, imports: SHARED_IMPORTS };
-
-  const web: WebServer = await serveWebPages({
-    home: home.path,
-    port: 0,
-    speaksFor: "owner",
-    app: cockpit,
-  });
-  await loginWeb(web);
-
+  const ownerToken = readOwnerToken(home.path);
+  expect(ownerToken).toBeDefined();
+  const client = await connect({ home: home.path, id: "test-broker", token: ownerToken });
   cleanups.push(async () => {
-    await web.close();
+    await client.close();
     await host.close();
     await home.cleanup();
   });
 
-  return { home: home.path, host, web, activeApps };
-}
-
-test("full HTTP E2E: TSX bundling, bridge state + kv.changed SSE sync, /api/apps files, and auto-reload", async () => {
-  const { home, host, web, activeApps } = await startLiveStack();
-
-  await writeAppBundle(
-    home,
-    "live-launcher",
-    VER_1,
-    {
-      "index.html": `<!doctype html><html><head><title>Live Launcher</title><link rel="stylesheet" href="/a/_/niwa.css"></head><body><div id="root"></div><script type="module" src="./app.tsx"></script></body></html>`,
-      "helper.ts": `export const labelOf = (id: string): string => "WF:" + id;\n`,
-      "app.tsx": `
-import { useState } from "react";
-import { createRoot } from "react-dom/client";
-import { Badge, Button } from "@niwa-labs/ui-kit";
-import { labelOf } from "./helper.ts";
-
-function App() {
-  const [count, setCount] = useState(0);
-  return <Button onClick={() => setCount(count + 1)}><Badge>{labelOf("demo")}</Badge> {count}</Button>;
-}
-createRoot(document.getElementById("root")!).render(<App />);
-`,
-    },
-    { title: "Live Launcher", workflows: {} },
-  );
-  activeApps.set("live-launcher", { id: "live-launcher", version: VER_1, title: "Live Launcher", workflows: {} });
-
-  // 1. Verify `/a/_/niwa.js`, `/a/_/niwa.css`, active redirect, HTML injection, and `.tsx` compilation.
-  const bridgeJsRes = await webFetch(`${web.url}/a/_/niwa.js`);
-  expect(bridgeJsRes.status).toBe(200);
-  const bridgeJs = await bridgeJsRes.text();
-  expect(bridgeJs).toContain("__NIWA_APP__");
-  expect(bridgeJs).toContain("NiwaCallError");
-  expect(bridgeJs).toContain("/api/call");
-  expect(bridgeJs).toContain("/api/events");
-
-  const themeCssRes = await webFetch(`${web.url}/a/_/niwa.css`);
-  expect(themeCssRes.status).toBe(200);
-  expect(await themeCssRes.text()).toContain("--state-running:");
-
-  const activeRedir = await webFetch(`${web.url}/a/live-launcher`, { redirect: "manual" });
-  expect(activeRedir.status).toBe(302);
-  expect(activeRedir.headers.get("location")).toBe(`/a/live-launcher/${VER_1}/`);
-
-  const htmlRes = await webFetch(`${web.url}/a/live-launcher/${VER_1}/`);
-  expect(htmlRes.status).toBe(200);
-  const html = await htmlRes.text();
-  expect(html).toContain('type="importmap"');
-  expect(html).toContain(SHARED_IMPORTS["@niwa-labs/ui-kit"]!);
-  expect(html).toContain("window.__NIWA_APP__");
-  expect(html).toContain(`<script src="/a/_/niwa.js"></script>`);
-
-  const tsxRes = await webFetch(`${web.url}/a/live-launcher/${VER_1}/app.tsx`);
-  expect(tsxRes.status).toBe(200);
-  expect(tsxRes.headers.get("content-type")).toBe("application/javascript; charset=utf-8");
-  const compiled = await tsxRes.text();
-  const bare = new Bun.Transpiler({ loader: "js" })
-    .scanImports(compiled)
-    .map((entry) => entry.path)
-    .filter((p) => !p.startsWith(".") && !p.startsWith("/"));
-  expect(bare).toContain("react");
-  expect(bare).toContain("react-dom/client");
-  expect(bare).toContain("@niwa-labs/ui-kit");
-  expect(bare).toContain("react/jsx-runtime");
-  expect(compiled).toContain("WF:");
-  expect(compiled).not.toContain("./helper");
-
-  // 2. Connect a real `createNiwaBridge` instance to the live HTTP gateway.
-  const replacedUrls: string[] = [];
-  const { niwa, destroy } = createNiwaBridge({
-    app: { id: "live-launcher", version: VER_1, title: "Live Launcher", workflows: {} },
-    base: web.url,
-    fetch: (input, init) => webFetch(String(input), init),
-    location: {
-      pathname: `/a/live-launcher/${VER_1}/`,
-      search: "",
-      hash: "",
-      origin: new URL(web.url).origin,
-      assign: () => {},
-      replace: (url) => {
-        replacedUrls.push(url);
-      },
-    },
-    reportErrors: false,
+  const broker = new AppBroker();
+  const digest = createHash("sha256").update("e2e-v1").digest("hex");
+  const policy: AppEffectivePolicy = {
+    fullAccessPlugins: ["forge"],
+    approvedActions: [],
+    capabilities: { state: true, files: true, workflows: true, sessions: false, requests: true },
+    workflowBindings: { sync: { workflowId: "wf-abc123", workflowVersion: "v1" } },
+    approvalStatus: "approved",
+    external: [],
+  };
+  const session = broker.createSession({
+    appId: "demo-app",
+    digest,
+    generation: 1,
+    readOnly: false,
+    viewer: { id: "owner", kind: "owner", owner: true },
+    policy,
   });
-  cleanups.push(async () => destroy());
 
-  // Viewer reports owner permissions over `/api/viewer`.
+  const navTargets: string[] = [];
+  const fileStore = new Map<string, Uint8Array>();
+
+  const { handle, channel } = createSandboxedPair({
+    nonce: "nonce-e2e",
+    onRequest: async (op, args) => {
+      // Simulate parent-side file handling (just as app-host-client.ts does via /api/apps/<id>/files).
+      const rec = (args ?? {}) as Record<string, unknown>;
+      if (op === "files.upload") {
+        const raw = rec.bytes instanceof Uint8Array ? rec.bytes : new Uint8Array(rec.bytes as ArrayBuffer);
+        const bytes = new Uint8Array(raw);
+        fileStore.set(String(rec.name), bytes);
+        return { ok: true, value: { name: String(rec.name), size: bytes.byteLength, updatedAt: Date.now() } };
+      }
+      if (op === "files.read") {
+        const bytes = fileStore.get(String(rec.name));
+        if (!bytes) return { ok: false, error: { code: "not_found", message: "missing" } };
+        return { ok: true, value: { data: new Uint8Array(bytes), size: bytes.byteLength, contentType: "application/octet-stream" } };
+      }
+      if (op === "files.list") {
+        return {
+          ok: true,
+          value: {
+            items: [...fileStore.entries()].map(([name, b]) => ({ name, size: b.byteLength, updatedAt: Date.now() })),
+          },
+        };
+      }
+      if (op === "files.delete") {
+        fileStore.delete(String(rec.name));
+        return { ok: true, value: { deleted: true } };
+      }
+      const res = await broker.handleRpc(client, session.id, op, args);
+      if (res.ok && (op === "requests.review" || op === "ui.navigate")) {
+        const val = res.value as { target?: string } | null;
+        if (typeof val?.target === "string") navTargets.push(val.target);
+      }
+      return res;
+    },
+  });
+
+  const niwa = handle.niwa;
+
+  // 1. viewer() returns capabilities without leaking tokens/secrets.
   const viewer = await niwa.viewer();
-  expect(viewer.owner).toBe(true);
-  expect(viewer.can("kv.set")).toBe(true);
-  expect(viewer.can("workflow.start")).toBe(true);
+  expect(viewer.app?.id).toBe("demo-app");
+  expect(viewer.app?.generation).toBe(1);
+  expect(viewer.capabilities).toContain("state");
+  expect(viewer.capabilities).toContain("workflows");
+  expect(JSON.stringify(viewer)).not.toContain(ownerToken!);
 
-  // 3. Live `kv.changed` -> SSE `/api/events` -> `niwa.state.on` round-trip.
-  const changes: BridgeStateChange[] = [];
-  const offState = niwa.state.on((change) => changes.push(change));
-  cleanups.push(async () => offState());
+  // 2. CAS KV state (`ifVersion: null` -> create, `ifVersion: "1"` -> update, stale `ifVersion: "1"` -> conflict!).
+  expect(await niwa.state.get("count")).toBeNull();
+  const created = await niwa.state.set("count", 1, { ifVersion: null });
+  expect(created.version).toBe("1");
+  expect((await niwa.state.get("count"))?.value).toBe(1);
 
-  // Wait briefly for the multiplexed SSE loop to finish `/api/info` and open `/api/events`.
-  await Bun.sleep(150);
+  const updated = await niwa.state.set("count", 2, { ifVersion: "1" });
+  expect(updated.version).toBe("2");
+  expect((await niwa.state.get("count"))?.value).toBe(2);
 
-  // Write via bridge, verify read + list + SSE push.
-  const setRes = await niwa.state.set("favorites", ["wf-111"]);
-  expect(setRes.version).toBe(1);
-  expect(await niwa.state.get("favorites")).toEqual(["wf-111"]);
+  // Stale CAS write rejects with typed NiwaClientError code "conflict"!
+  let casError: unknown;
+  try {
+    await niwa.state.set("count", 99, { ifVersion: "1" });
+  } catch (err) {
+    casError = err;
+  }
+  expect(casError).toBeInstanceOf(NiwaClientError);
+  expect((casError as NiwaClientError).code).toBe("conflict");
 
-  // External agent/host mutates the exact same `app:live-launcher` KV namespace directly -> SSE updates page!
-  await host.call(actionName("kv.set"), {
-    namespace: "app:live-launcher",
-    key: "favorites",
-    value: ["wf-111", "wf-222"],
+  // 3. Binary files round-trip via parent handler.
+  const rawBytes = new Uint8Array([0, 1, 2, 255, 42]);
+  await niwa.files.upload("blob.bin", rawBytes, { contentType: "application/octet-stream" });
+  const readBack = await niwa.files.read("blob.bin");
+  expect(readBack.data).toEqual(rawBytes);
+  expect(readBack.size).toBe(rawBytes.byteLength);
+
+  // 4. Local workflow start resolves by local name ONLY (arbitrary wf-... rejected!).
+  const run = await niwa.workflows.start("sync", { full: true });
+  expect(run.runId).toBe("run-99");
+  expect(startedWorkflows).toHaveLength(1);
+  expect(startedWorkflows[0]).toMatchObject({ id: "wf-abc123", version: "v1", args: { full: true } });
+
+  await expectClientError(niwa.workflows.start("wf-arbitrary"), "not_found");
+
+  // 5. Owner Override #1 (`fullAccessPlugins: ["forge"]`):
+  //    `forge.pr.list` succeeds automatically; unlisted `memory.list` is denied!
+  const prs = await niwa.call<{ items: string[] }>("forge.pr.list", { state: "open" });
+  expect(prs.items).toEqual(["pr-1", "pr-2"]);
+  await expectClientError(niwa.call("memory.list", {}), "denied");
+
+  // 6. requests.review navigates to trusted review screen (NEVER answers requests directly!).
+  await niwa.requests.review("req-7");
+  expect(navTargets).toContain("niwa://entity/request/req-7");
+  await expectClientError(niwa.call("request.answer", { id: "req-7", answer: "yes" }), "denied");
+
+  // 7. UI navigate rejects unsafe schemes (`javascript:`, external URLs).
+  await expectClientError(niwa.ui.navigate("javascript:alert(1)"), "invalid");
+  await expectClientError(niwa.ui.navigate("https://evil.example"), "invalid");
+
+  // 8. Reports strip tokens/secrets/HTML and deduplicate repeats.
+  await niwa.report({
+    code: "boom",
+    message: "Failed with Bearer secret123 and niwa_tok_abc999 and <b>tag</b>",
+    stack: "Error at ?token=topsecret",
   });
-
-  await eventually(
-    () =>
-      changes.some(
-        (c) =>
-          c.key === "favorites" &&
-          Array.isArray(c.value) &&
-          c.value.length === 2 &&
-          c.value[1] === "wf-222",
-      ),
-    5_000,
-    "expected niwa.state.on to receive live kv.changed update over SSE",
-  );
-
-  // Delete via host -> SSE pushes `{ key: "favorites", deleted: true }`.
-  await host.call(actionName("kv.delete"), {
-    namespace: "app:live-launcher",
-    key: "favorites",
+  await niwa.report({
+    code: "boom",
+    message: "Failed with Bearer secret123 and niwa_tok_abc999 and <b>tag</b>",
+    stack: "Error at ?token=topsecret",
   });
-  await eventually(
-    () => changes.some((c) => c.key === "favorites" && c.deleted === true),
-    5_000,
-    "expected niwa.state.on to receive live kv.changed delete over SSE",
-  );
+  expect(receivedReports).toHaveLength(1);
+  const reported = JSON.stringify(receivedReports[0]);
+  expect(reported).not.toContain("secret123");
+  expect(reported).not.toContain("niwa_tok_abc999");
+  expect(reported).not.toContain("topsecret");
+  expect(reported).not.toContain("<b>");
 
-  // 4. Per-app binary file storage via `niwa.files.*` against `/api/apps/<id>/files`.
-  const uploaded = await niwa.files.upload("report line 1\nreport line 2\n", "summary.txt");
-  expect(uploaded.name).toBe("summary.txt");
-  expect(uploaded.url).toBe("/api/apps/live-launcher/files/summary.txt");
-  const fileList = await niwa.files.list();
-  expect(fileList.map((f) => f.name)).toEqual(["summary.txt"]);
-
-  const downloaded = await webFetch(`${web.url}${niwa.files.url("summary.txt")}`);
-  expect(downloaded.status).toBe(200);
-  expect(await downloaded.text()).toBe("report line 1\nreport line 2\n");
-
-  const deleted = await niwa.files.delete("summary.txt");
-  expect(deleted).toEqual({ deleted: true });
-  expect(await niwa.files.list()).toEqual([]);
-
-  // 5. Auto-reload on `app.published` for the same app id over SSE.
-  await host.emit(AppPublishedRecord, { id: "live-launcher", version: VER_2 });
-  await eventually(
-    () => replacedUrls.includes(`/a/live-launcher/${VER_2}/`),
-    5_000,
-    "expected bridge to auto-reload when app.published emits a new version",
-  );
+  // 9. Destroying the channel immediately terminates subsequent RPCs.
+  channel.destroy("app closed");
+  await new Promise((r) => setTimeout(r, 15));
+  await expectClientError(niwa.state.get("count"), "denied");
 });
 
-test("full HTTP E2E: niwa.run / niwa.start executes registered workflow over HTTP and measures latency", async () => {
-  const { home, host, web } = await startLiveStack();
-
-  const scriptPath = join(home, "echo-wf.ts");
-  await writeFile(
-    scriptPath,
-    [
-      "export default workflow(",
-      "  {",
-      '    description: "Echo message with durable host timestamp",',
-      "    input: z.object({ message: z.string() }),",
-      "    output: z.object({ echoed: z.string(), at: z.number().int() }),",
-      "  },",
-      "  async ({ message }) => {",
-      '    const at = await now({ label: "ts" });',
-      "    return { echoed: `echo:${message}`, at };",
-      "  },",
-      ");",
-      "",
-    ].join("\n"),
-    "utf8",
-  );
-
-  const registered = (await host.call(actionName("workflow.register"), { file: scriptPath })) as { id: string };
-  expect(registered.id).toMatch(/^wf-/);
-
-  const { niwa, destroy } = createNiwaBridge({
-    app: { id: "wf-demo", version: VER_1, title: "WF Demo", workflows: { echo: registered.id } },
-    base: web.url,
-    fetch: (input, init) => webFetch(String(input), init),
-    autoReload: false,
-    reportErrors: false,
+test("AppBroker rejects spoofed appId, foreign KV namespace, hard-blocked owner commands, stale writes, and rate/size/in-flight abuse", async () => {
+  const home = await tempHome();
+  const host = createNiwa({ home: home.path });
+  host.use(kv());
+  await host.serve();
+  const client = await connect({ home: home.path, id: "test-abuse", token: readOwnerToken(home.path) });
+  cleanups.push(async () => {
+    await client.close();
+    await host.close();
+    await home.cleanup();
   });
-  cleanups.push(async () => destroy());
 
-  // Measure unboxed `niwa.run` round-trip latency across 3 runs over real HTTP (`workflow.start` + `workflow.wait`).
-  const unboxedMs: number[] = [];
-  for (let i = 1; i <= 3; i += 1) {
-    const t0 = performance.now();
-    const out = await niwa.run<{ echoed: string; at: number }>("echo", { message: `run-${i}` });
-    unboxedMs.push(Math.round(performance.now() - t0));
-    expect(out.echoed).toBe(`echo:run-${i}`);
-    expect(typeof out.at).toBe("number");
+  // Even if someone foolishly listed hard-blocked domains, security boundaries ALWAYS block them.
+  const greedyPolicy: AppEffectivePolicy = {
+    ...defaultAppPolicy(),
+    fullAccessPlugins: ["access", "plugin", "apps", "kv"],
+    approvedActions: ["request.answer", "niwa.host.stop", "app.publish", "kv.get"],
+  };
+  for (const blocked of ["access.grant", "plugin.enable", "niwa.host.stop", "request.answer", "app.publish", "app.approve", "kv.get"]) {
+    expect(isActionAllowedByPolicy(blocked, greedyPolicy), blocked).toBe(false);
   }
+  expect(isHardBlockedAppAction("access.revoke")).toBe(true);
+  expect(sanitizeReportText("niwa_web=xyz Bearer abc <img>")).not.toContain("xyz");
 
-  // Verify `niwa.start` returns run id immediately and settles cleanly via `workflow.wait`.
-  const started = await niwa.start("echo", { message: "async-start" });
-  expect(started.run).toMatch(/^run-/);
-  const waited = (await niwa.call("workflow.wait", {
-    run: started.run,
-    timeoutMs: 15_000,
-    includeResult: true,
-  })) as { state: string; outcome?: { status: string; result?: { echoed: string } } };
-  expect(waited.state).toBe("finished");
-  expect(waited.outcome?.status).toBe("done");
-  expect(waited.outcome?.result?.echoed).toBe("echo:async-start");
+  let clockNow = 1_000_000;
+  const broker = new AppBroker({
+    maxPayloadBytes: 256,
+    rateLimitMax: 3,
+    rateLimitWindowMs: 1_000,
+    maxInFlight: 2,
+    now: () => clockNow,
+  });
 
-  // Also test boxed run latency when the local sandbox is available.
-  let boxedLatencyMs: number | null = null;
-  try {
-    const t0 = performance.now();
-    const boxedStart = (await niwa.call("workflow.start", {
-      id: registered.id,
-      args: { message: "boxed-run" },
-      box: true,
-    })) as { run: string };
-    const boxedWait = (await niwa.call("workflow.wait", {
-      run: boxedStart.run,
-      timeoutMs: 20_000,
-      includeResult: true,
-    })) as { state: string; outcome?: { status: string; result?: { echoed: string } } };
-    if (boxedWait.state === "finished" && boxedWait.outcome?.status === "done") {
-      boxedLatencyMs = Math.round(performance.now() - t0);
-      expect(boxedWait.outcome.result?.echoed).toBe("echo:boxed-run");
-    }
-  } catch {
-    // Sandbox binary may be unavailable in some CI/host environments; unboxed latency is always verified above.
-  }
+  const digestV1 = createHash("sha256").update("abuse-v1").digest("hex");
+  const digestV2 = createHash("sha256").update("abuse-v2").digest("hex");
+  const session = broker.createSession({
+    appId: "app-a",
+    digest: digestV1,
+    generation: 1,
+    readOnly: false,
+    viewer: { id: "owner", kind: "owner", owner: true },
+    policy: greedyPolicy,
+  });
 
-  const sorted = [...unboxedMs].sort((a, b) => a - b);
-  const p50 = sorted[Math.floor(sorted.length / 2)]!;
-  expect(p50).toBeLessThan(10_000);
-  console.log(
-    `[apps-e2e] niwa.run latency: unboxed=[${unboxedMs.join(", ")}]ms (p50=${p50}ms)` +
-      (boxedLatencyMs === null ? ", boxed=skipped" : `, boxed=${boxedLatencyMs}ms`),
-  );
+  // Spoofed appId or foreign KV namespace MUST be denied!
+  const spoofApp = await broker.handleRpc(client, session.id, "state.get", { appId: "app-b", key: "secret" });
+  expect(spoofApp.ok).toBe(false);
+  if (!spoofApp.ok) expect(spoofApp.error.code).toBe("denied");
+
+  const spoofNs = await broker.handleRpc(client, session.id, "state.set", { namespace: "app:app-b", key: "k", value: 1 });
+  expect(spoofNs.ok).toBe(false);
+  if (!spoofNs.ok) expect(spoofNs.error.code).toBe("denied");
+
+  // Hard-blocked owner command MUST be denied!
+  const stopHost = await broker.handleRpc(client, session.id, "call", { action: "niwa.host.stop", input: {} });
+  expect(stopHost.ok).toBe(false);
+  if (!stopHost.ok) expect(stopHost.error.code).toBe("denied");
+
+  // Oversized payload (> 256 bytes) MUST be rejected!
+  const tooBig = await broker.handleRpc(client, session.id, "state.set", { key: "big", value: "x".repeat(400) });
+  expect(tooBig.ok).toBe(false);
+  if (!tooBig.ok) expect(tooBig.error.code).toBe("invalid");
+
+  // Advance clock so rate window is clean, then exceed rate limit (max 3 per 1s).
+  clockNow += 2_000;
+  expect((await broker.handleRpc(client, session.id, "state.get", { key: "a" })).ok).toBe(true);
+  expect((await broker.handleRpc(client, session.id, "state.get", { key: "b" })).ok).toBe(true);
+  expect((await broker.handleRpc(client, session.id, "state.get", { key: "c" })).ok).toBe(true);
+  const fourth = await broker.handleRpc(client, session.id, "state.get", { key: "d" });
+  expect(fourth.ok).toBe(false);
+  if (!fourth.ok) expect(fourth.error.code).toBe("unavailable");
+
+  // Stale write revocation when a new release publishes while old document holds an unsaved draft!
+  clockNow += 2_000;
+  expect(broker.revokeStaleWritesForApp("app-a", digestV2, 2)).toBe(1);
+  // Old document can still read, but CANNOT write as the new version!
+  expect((await broker.handleRpc(client, session.id, "state.get", { key: "a" })).ok).toBe(true);
+  const staleWrite = await broker.handleRpc(client, session.id, "state.set", { key: "a", value: "stale" });
+  expect(staleWrite.ok).toBe(false);
+  if (!staleWrite.ok) expect(staleWrite.error.code).toBe("conflict");
+});
+
+test("CrashLoopGuard trips after rapid startup crashes, halts auto-reload, and resets cleanly on rollback", () => {
+  let now = 10_000;
+  const guard = new CrashLoopGuard({
+    maxCrashes: 3,
+    windowMs: 30_000,
+    startupThresholdMs: 5_000,
+    now: () => now,
+  });
+
+  // Late non-startup failure does NOT count as a crash-loop.
+  now += 10_000;
+  expect(guard.recordFailure()).toBe(false);
+  expect(guard.tripped).toBe(false);
+
+  // 3 rapid startup crashes trip the circuit breaker.
+  guard.markMounted();
+  now += 500;
+  expect(guard.recordFailure()).toBe(false);
+  guard.markMounted();
+  now += 500;
+  expect(guard.recordFailure()).toBe(false);
+  guard.markMounted();
+  now += 500;
+  expect(guard.recordFailure()).toBe(true);
+  expect(guard.tripped).toBe(true);
+  expect(guard.crashCount).toBe(3);
+
+  // Manual rollback / retry resets the guard.
+  guard.reset();
+  expect(guard.tripped).toBe(false);
+  expect(guard.crashCount).toBe(0);
 });

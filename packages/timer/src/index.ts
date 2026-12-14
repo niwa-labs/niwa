@@ -39,7 +39,6 @@
  */
 
 import { createHash } from "node:crypto";
-import { fileURLToPath } from "node:url";
 import {
   DEFAULT_PAGE_LIMIT,
   DeniedError,
@@ -74,8 +73,9 @@ import type {
 } from "@niwa-labs/core";
 import { eq } from "drizzle-orm";
 import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
-import { COCKPIT_MODULE, TIMER_OFFER, plugin } from "@niwa-labs/plugin";
+import { TIMER_OFFER, plugin } from "@niwa-labs/plugin";
 import type { MissedRule, Plugin, PluginDb, PluginMigration, ServiceContext, TimerDef, TimerOffer } from "@niwa-labs/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 import { z } from "zod";
 
 import {
@@ -145,6 +145,8 @@ import type {
   TimerUpdatedData,
   ZonedTimerOptions,
 } from "./records.ts";
+import { createTimersSurface, timerRowFromEntity, timersUiModule } from "./surface.ts";
+import type { TimerSafeRow, TimerSurfaceDeps, TimerSurfaceRow } from "./surface.ts";
 
 export {
   PendingSleep,
@@ -187,6 +189,9 @@ export {
   timerTrigger,
   timerUpdate,
   validateTimeZone,
+  createTimersSurface,
+  timerRowFromEntity,
+  timersUiModule,
 };
 export type {
   ParsedCron,
@@ -201,8 +206,11 @@ export type {
   TimerOptions,
   TimerPausedData,
   TimerRemovedData,
+  TimerSafeRow,
   TimerSkippedData,
   TimerSleptData,
+  TimerSurfaceDeps,
+  TimerSurfaceRow,
   TimerTrigger,
   TimerUpdatedData,
   ZonedTimerOptions,
@@ -545,7 +553,6 @@ export function timers(
     ids.add(id);
   }
   return plugin("timers", (api) => {
-    api.offer(COCKPIT_MODULE, { id: "timers", entry: fileURLToPath(new URL("./cockpit/index.tsx", import.meta.url)) });
     api.declare(
       TimerFired,
       TimerSkipped,
@@ -589,6 +596,14 @@ export function timers(
     let askSleep: ((data: SleepRequestedData) => void) | undefined;
     /** Bridge from actions into the live scheduler while the service is running. */
     let live: LiveScheduler | undefined;
+    let surfaceGen = 0;
+    const surfaceListeners = new Set<(keys?: readonly string[], generation?: number) => void>();
+    const notifySurface = (keys?: readonly string[]): void => {
+      surfaceGen += 1;
+      for (const listener of surfaceListeners) {
+        listener(keys, surfaceGen);
+      }
+    };
 
     api.service((ctx) => {
       const journal = api.journal?.();
@@ -762,6 +777,7 @@ export function timers(
             entry.done = exhausted;
             entry.retryAt = 0;
             remember(api.db, [entry]);
+            notifySurface([entry.id]);
           };
 
           if (first && entry.missed === "skip" && due < now) {
@@ -842,6 +858,7 @@ export function timers(
           runningEntry.paused = true;
           runningEntry.errorPaused = true;
           arm();
+          notifySurface([name]);
         }
         try {
           await api.emit(TimerPaused, {
@@ -904,6 +921,7 @@ export function timers(
             } else {
               arm();
             }
+            notifySurface([record.name]);
             return;
           }
           existing.def = built.def;
@@ -954,6 +972,7 @@ export function timers(
           } else {
             arm();
           }
+          notifySurface([record.name]);
         },
         pause(name: TimerId, errorPaused = false): void {
           if (stopped) return;
@@ -962,6 +981,7 @@ export function timers(
           entry.paused = true;
           if (errorPaused) entry.errorPaused = true;
           arm();
+          notifySurface([name]);
         },
         resume(record: DynamicTimerRecord): void {
           if (stopped) return;
@@ -982,6 +1002,7 @@ export function timers(
           entry.done = state.done;
           remember(api.db, [entry]);
           arm();
+          notifySurface([record.name]);
         },
         remove(name: TimerId): void {
           const entry = running.get(name);
@@ -991,6 +1012,7 @@ export function timers(
           }
           forget(api.db, name);
           if (!stopped) arm();
+          notifySurface([name]);
         },
         stateOf(
           name: TimerId,
@@ -1012,6 +1034,7 @@ export function timers(
       }
 
       remember(api.db, [...running.values()]);
+      notifySurface();
       void tick().catch((error: unknown) => {
         console.error(
           `niwa: the timer scheduler failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -1159,6 +1182,34 @@ export function timers(
       const who = callerPrincipal(caller);
       return allDynamicEntries().filter((entry) => samePrincipal(entry.owner, who));
     };
+
+    const surface = createTimersSurface({
+      listAll: () => {
+        const saved = live === undefined ? savedBy(api.db) : undefined;
+        return [...scheduleOfHost(), ...allDynamicEntries()].map((entry) =>
+          timerRowFromEntity(entityOf(entry, "full", { saved })),
+        );
+      },
+      findByName: (name) => {
+        const saved = live === undefined ? savedBy(api.db) : undefined;
+        const entry =
+          scheduleOfHost().find((one) => String(one.id) === name) ??
+          allDynamicEntries().find((one) => String(one.id) === name);
+        return entry === undefined ? undefined : timerRowFromEntity(entityOf(entry, "full", { saved }));
+      },
+      subscribe: (listener) => {
+        surfaceListeners.add(listener);
+        return () => {
+          surfaceListeners.delete(listener);
+        };
+      },
+      generation: () => surfaceGen,
+    });
+    api.offer(SURFACE_SOURCE, surface.source);
+    for (const slice of surface.slices) {
+      api.offer(GLANCE_SLICE, slice);
+    }
+    api.offer(UI_MODULE, surface.uiModule);
 
     const findMutableDynamic = (name: string, caller: Caller): DynamicTimerRecord => {
       const isStatic = scheduleOfHost().some((entry) => String(entry.id) === name);

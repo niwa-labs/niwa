@@ -1,0 +1,7 @@
+# Niwa custom module for Starship
+# Install safely via: niwa integrate shell --shell starship --install
+[custom.niwa]
+command = "niwa statusline starship"
+when = true
+format = "[$output]($style) "
+style = "cyan"

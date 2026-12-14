@@ -133,7 +133,7 @@ export function validate(release: string): void {
   if (
     !cockpit.root ||
     !cockpit.imports?.includes("@niwa-labs/ui-kit") ||
-    !cockpit.imports.includes("@niwa-labs/cockpit-sdk")
+    !cockpit.imports.includes("@niwa-labs/ui")
   ) {
     throw new Error("Niwa Cockpit bundle validation failed");
   }

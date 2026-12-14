@@ -1,0 +1,27 @@
+{
+  "manifest_version": "0.3",
+  "name": "niwa",
+  "display_name": "Niwa",
+  "version": "0.7.0",
+  "description": "Connect Claude Desktop to your local Niwa agent host with strictly read-only visual briefs.",
+  "author": {
+    "name": "Niwa Labs",
+    "url": "https://niwa.sh"
+  },
+  "license": "MIT",
+  "server": {
+    "type": "binary",
+    "entry_point": "niwa",
+    "mcp_config": {
+      "command": "niwa",
+      "args": ["mcp", "--profile", "gui"],
+      "env": {
+        "NIWA_MCP_PROFILE": "gui"
+      }
+    }
+  },
+  "compatibility": {
+    "claude_desktop": ">=0.10.0",
+    "platforms": ["darwin", "linux", "win32"]
+  }
+}

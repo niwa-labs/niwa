@@ -8,7 +8,7 @@ import { SessionModel, SessionStarted, SessionTurnEnded } from "@niwa-labs/sessi
 import { inspectRun } from "../src/inspect.ts";
 import { RunFinished, RunId, RunRequested, RunStarted, StepSettled, StepStarted, WorkflowId, WorkflowVersion } from "../src/records.ts";
 import { StatsFold } from "../src/stats.ts";
-import { formatCostUsd, formatTokens, formatUsageCompact, formatUsageDetail } from "../src/cockpit/usage.ts";
+import { formatCostUsd, formatTokens, formatUsageCompact, formatUsageDetail } from "../src/ui/usage.ts";
 
 class MemoryJournal implements JournalReader {
   private readonly rows: StoredRecord[] = [];

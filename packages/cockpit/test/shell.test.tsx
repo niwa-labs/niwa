@@ -1,312 +1,557 @@
-// The cockpit drawn: what the frame shows of the modules, and what it does when starting fails.
-
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
-import { createMemoryHistory } from "@tanstack/react-router";
-import { act, useEffect } from "react";
-import { createRoot, type Root } from "react-dom/client";
+import { afterAll, beforeAll, expect, test } from "bun:test";
+import { act } from "react";
+import { target, type Item } from "@niwa-labs/ui";
+import { CockpitApp, bootCockpit } from "../src/boot.tsx";
+import { createWebClient } from "../src/client.ts";
+import { appPath, decisions } from "../src/workspace.tsx";
+import { moduleAsset, loadScreen } from "../src/screen.tsx";
+import { pages } from "../src/router.tsx";
+import { fetching, json } from "./support.ts";
 
-import { definePlugin, PageLink } from "@niwa-labs/cockpit-sdk";
+let createRoot: typeof import("react-dom/client").createRoot;
 
-import { bootCockpit, CockpitApp, type BootOptions, type Cockpit } from "../src/boot.tsx";
-import { fetching, json, module, seen, type Seen } from "./support.ts";
-
-declare global {
-  var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
-}
-
-beforeAll(() => {
-  GlobalRegistrator.register({ url: "http://localhost:4000/", settings: { disableCSSFileLoading: true, handleDisabledFileLoadingAsSuccess: true } });
+beforeAll(async () => {
+  GlobalRegistrator.register({ url: "file:///" });
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  ({ createRoot } = await import("react-dom/client"));
 });
-
 afterAll(async () => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = undefined;
   await GlobalRegistrator.unregister();
 });
-
-const opened: Array<{ cockpit: Cockpit; root: Root; container: Element }> = [];
-afterEach(async () => {
-  for (const { cockpit, root, container } of opened.splice(0)) {
-    await act(async () => root.unmount());
-    cockpit.stop();
-    container.remove();
-  }
+const item: Item = {
+  id: "one",
+  decisionKey: "d",
+  subject: { kind: "request", id: "r" },
+  title: "Решить",
+  short: "Ответ",
+  open: target.entity("request", "r"),
+  severity: "act",
+  origin: "system",
+  commands: [],
+  measures: [],
+};
+test("one decision, distinct back links, identical wording alone does not deduplicate", () => {
+  const rows = decisions([
+    item,
+    { ...item, id: "b", run: "w", session: "s" },
+    { ...item, id: "c", decisionKey: "c" },
+  ]);
+  expect(rows).toHaveLength(2);
+  expect(rows[0]?.related).toContainEqual({ kind: "run", id: "w" });
 });
-
-type Plugins = Record<string, ReturnType<typeof definePlugin>>;
-
-function stubs(plugins: Plugins, saw: Seen, entries: ReturnType<typeof module>[] = Object.keys(plugins).map((id) => module(id))) {
-  return {
-    fetch: fetching(
-      {
-        "/api/viewer": json({ id: "web", owner: true, actions: [] }),
-        "/api/info": json({ actions: [], seq: 10 }),
-        "/api/catalogue": json({ modules: entries }),
-      },
-      saw,
-    ),
-    importModule: async (url: string) => {
-      const found = plugins[url.split("/")[2] ?? ""];
-      if (found === undefined) throw new Error("cannot be imported");
-      return { default: found };
+test("only catalogued screens can load on the shell origin", async () => {
+  for (const bad of [
+    "/a/app/",
+    "/modules/x/../app.js",
+    "//bad",
+    "data:text/javascript,1",
+    "/modules/other/hash/index.js",
+  ])
+    expect(() => moduleAsset(bad, "x")).toThrow();
+  expect(() => appPath("..")).toThrow();
+  expect(appPath("demo")).toBe("/a/demo/");
+  const component = () => null;
+  const module = {
+    id: "x",
+    plugin: "demo",
+    entry: "/modules/x/abcd/index.js",
+    digest: "abcd",
+    screens: [{ id: "x.one", layouts: ["full" as const], commands: [], params: {}, title: "One" }],
+  };
+  const load = async () => ({ default: { id: "x", screens: { "x.one": component } } });
+  expect((await loadScreen(module, "x.one", load)).default).toBe(component);
+  await expect(loadScreen(module, "x.two", load)).rejects.toThrow();
+});
+test("raw HTTP call envelope and operation identity, revoked live connection discards in-flight responses", async () => {
+  const events = new EventTarget() as EventSource;
+  events.close = () => {};
+  let send!: (value: Response) => void;
+  let body: any;
+  const web = createWebClient({
+    events: () => events,
+    fetch: ((_: unknown, init: RequestInit) => {
+      body = JSON.parse(String(init.body));
+      return new Promise<Response>((resolve) => (send = resolve));
+    }) as typeof fetch,
+  });
+  const ready = web.listen();
+  events.dispatchEvent(new Event("ready"));
+  await ready;
+  const result = web.client.call("session.start", { prompt: "work" }, { operationId: "once" });
+  expect(body).toEqual({ action: "session.start", input: { prompt: "work", operation: "once" } });
+  events.dispatchEvent(new Event("revoked"));
+  send(Response.json({ session: "private" }));
+  await expect(result).rejects.toThrow("отозван");
+});
+test("four permanent destinations survive missing catalogue, glance and modules", async () => {
+  const source = new EventTarget() as EventSource;
+  source.close = () => {};
+  const cockpit = await bootCockpit({
+    events: () => {
+      queueMicrotask(() => source.dispatchEvent(new Event("ready")));
+      return source;
     },
-  } satisfies BootOptions;
-}
-
-/** Start the cockpit and draw it at an address. */
-async function open(at: string, options: BootOptions): Promise<{ cockpit: Cockpit; container: Element }> {
-  const cockpit = await bootCockpit({ history: createMemoryHistory({ initialEntries: [at] }), ...options });
+    fetch: fetching({ "/api/viewer": json({ id: "owner", owner: true, actions: [] }) }, []),
+  });
   const container = document.createElement("div");
   document.body.append(container);
   const root = createRoot(container);
-  opened.push({ cockpit, root, container });
-  await act(async () => {
-    root.render(<CockpitApp cockpit={cockpit} />);
-    await cockpit.router.load();
+  try {
+    await act(async () => root.render(<CockpitApp cockpit={cockpit} />));
+    expect(pages).toHaveLength(4);
+    expect([...container.querySelectorAll("nav button")].map((b) => b.textContent)).toEqual([
+      "Сейчас",
+      "Входящие",
+      "Работа",
+      "Приложения",
+    ]);
+    await act(async () => source.dispatchEvent(new Event("revoked")));
+    expect(container.textContent).toContain("отозван");
+    expect(container.querySelector("nav")).toBeNull();
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    cockpit.stop();
+  }
+});
+
+test("launch sheet preflights a project, submits once and opens the returned session", async () => {
+  const source = new EventTarget() as EventSource;
+  source.close = () => {};
+  const launches: Record<string, string>[] = [];
+  const request = (async (path: string, init: RequestInit) => {
+    if (path === "/api/viewer") return Response.json({ owner: true, id: "owner", actions: ["session.start"] });
+    if (path === "/api/catalogue") return Response.json({ modules: [], views: [], favorites: [] });
+    const { action, input } = JSON.parse(String(init.body));
+    if (action === "session.start") {
+      launches.push(input);
+      return Response.json({ session: "s-123" });
+    }
+    if (action === "surface.read")
+      return Response.json({
+        state: "ok",
+        value: { scope: { kind: "global" }, sections: [], view: "home", asOf: 10 },
+        stamp: { rev: "initial" },
+      });
+    if (action === "git.root.list") return Response.json({ items: [{ id: "sample", name: "Sample" }] });
+    if (action === "git.root.get") return Response.json({ local: "worktree" });
+    if (action === "session.overview")
+      return Response.json({
+        harnesses: [{ name: "demo", model: "Pro", sandbox: "read" }],
+        box: { defaultBox: "base" },
+      });
+    if (action === "session.pool.resolve") return Response.json({ pool: "Main", available: true });
+    if (action === "surface.resolve") return Response.json({ found: true, target: input.target });
+    return Response.json({});
+  }) as unknown as typeof fetch;
+  const cockpit = await bootCockpit({
+    events: () => {
+      queueMicrotask(() => source.dispatchEvent(new Event("ready")));
+      return source;
+    },
+    fetch: request,
   });
-  return { cockpit, container };
-}
-
-function Fine() {
-  return <p>a page</p>;
-}
-
-test("a home session replaces only the sidebar and keeps the project filter", async () => {
-  const plugins: Plugins = {
-    alpha: definePlugin({
-      id: "alpha",
-      setup(ctx) {
-        ctx.pages.add({ path: "/sessions/$sessionId", title: "Сессия", homePanel: "fit",
-          component: ({ params }) => <p>Чат {params.sessionId}</p> });
-        ctx.slots.register("home.main", { key: "runs", component: () =>
-          <div data-test="tracks"><PageLink to="/sessions/s-1">Агент на дорожке</PageLink></div> });
-        ctx.slots.register("home.tile", { key: "sessions", component: () =>
-          <PageLink to="/sessions/s-2">Самостоятельная сессия</PageLink> });
-      },
-    }),
-  };
-  const { cockpit, container } = await open("/?project=%2Fwork%2Falpha", stubs(plugins, seen()));
-  const tracks = container.querySelector('[data-test="tracks"]');
-  const nav = container.querySelector("nav");
-  const sidebar = container.querySelector("aside");
-  expect(sidebar?.getAttribute("aria-label")).toBe("Сводка");
-  const click = async (selector: string) => {
-    const link = container.querySelector<HTMLElement>(selector);
-    if (!link) throw new Error("Missing test element: " + selector);
-    await act(async () => link.click());
-  };
-  await click('[data-test="tracks"] a');
-  expect(cockpit.router.history.location.pathname).toBe("/");
-  expect(new URLSearchParams(cockpit.router.history.location.search).get("project")).toBe("/work/alpha");
-  expect(container.querySelector('[data-test="tracks"]')).toBe(tracks);
-  expect(container.querySelector("nav")).toBe(nav);
-  expect(container.querySelector("aside")).toBe(sidebar);
-  expect(sidebar?.getAttribute("aria-label")).toBe("Сессия");
-  expect(sidebar?.textContent).toContain("Чат s-1");
-  expect(sidebar?.querySelector("div[hidden]")?.textContent).toContain("Самостоятельная сессия");
-  await click("aside button.desk-disclose");
-  expect(sidebar?.getAttribute("aria-label")).toBe("Сводка");
-  await click('aside a[href="/sessions/s-2"]');
-  expect(sidebar?.textContent).toContain("Чат s-2");
-  await act(async () => cockpit.router.history.back());
-  expect(sidebar?.getAttribute("aria-label")).toBe("Сводка");
-
-  const direct = await open("/sessions/s-2", stubs(plugins, seen()));
-  expect(direct.container.querySelector("aside")).toBeNull();
-  expect(direct.container.textContent).toContain("Чат s-2");
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<CockpitApp cockpit={cockpit} />));
+    await act(async () => container.querySelector<HTMLButtonElement>(".primary")!.click());
+    const form = container.querySelector("form")!;
+    expect(form.textContent).toContain("Main");
+    expect(form.textContent).toContain("worktree");
+    const textarea = form.querySelector("textarea")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "Проверить");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      for (let i = 0; i < 2; i++) form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(launches).toHaveLength(1);
+    expect(launches[0]?.prompt).toBe("Проверить");
+    expect(launches[0]?.operation).toBeTruthy();
+    expect(container.textContent).toContain("s-123");
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    cockpit.stop();
+  }
 });
 
-test("the icon of a page is drawn beside its label in the navigation, and an icon that throws does not take the navigation down", async () => {
-  const saw = seen();
-  const plugins: Plugins = {
-    alpha: definePlugin({
-      id: "alpha",
-      setup: (ctx) =>
-        ctx.pages.add({ path: "/alpha", title: "Alpha", nav: { order: 1, icon: (props) => <svg data-icon="alpha" className={props.className} /> }, component: Fine }),
-    }),
-    beta: definePlugin({
-      id: "beta",
-      setup: (ctx) =>
-        ctx.pages.add({
-          path: "/beta",
-          title: "Beta",
-          nav: {
-            order: 2,
-            icon: () => {
-              throw new Error("icon exploded");
-            },
-          },
-          component: Fine,
-        }),
-    }),
-  };
-  const { cockpit, container } = await open("/", stubs(plugins, saw));
-  const nav = container.querySelector("nav")!;
-  const links = [...nav.querySelectorAll("a")].map((link) => link.textContent);
-  expect(links).toEqual(["Пульт", "Alpha", "Beta", "Журнал"]);
-  const alpha = nav.querySelector('a[href="/alpha"]')!;
-  expect(alpha.querySelector('svg[data-icon="alpha"]')).not.toBeNull();
-  // The failed icon is a fault of its module, the label stays a link.
-  expect(nav.querySelector('a[href="/beta"]')?.textContent).toBe("Beta");
-  expect(cockpit.faults.snapshot().map((fault) => [fault.plugin, fault.phase, fault.place])).toEqual([["beta", "render", "nav.icon"]]);
+import { NiwaProvider, useGlance, useAction, type ChangeNotice, type NiwaClient } from "@niwa-labs/ui";
+test("signals during read force another snapshot, unchanged renews TTL, revocation wins over a late read", async () => {
+  let notice!: (n: ChangeNotice) => void;
+  const pending: Array<(data: unknown) => void> = [];
+  const inputs: unknown[] = [];
+  const client = {
+    ui: { theme: () => ({ resolved: "dark" }), onTheme: () => () => {} },
+    on: (_: string, cb: typeof notice) => {
+      notice = cb;
+      return () => {};
+    },
+    call: (_: string, input: unknown) => {
+      inputs.push(input);
+      return new Promise((r) => pending.push(r));
+    },
+  } as unknown as NiwaClient;
+  function Board() {
+    const r = useGlance({ view: "home" });
+    return <p>{r.data?.view ?? "empty"}</p>;
+  }
+  const container = document.createElement("div"),
+    root = createRoot(container);
+  const ping = (revoked = false) => notice({ topic: "surface", at: Date.now(), revoked });
+  const stamp = { rev: "ok", policy: "p", epoch: "e", validUntil: Date.now() + 5000 };
+  const fresh = { state: "ok", stamp, value: { view: "visible" } };
+  try {
+    await act(async () =>
+      root.render(
+        <NiwaProvider client={client}>
+          <Board />
+        </NiwaProvider>,
+      ),
+    );
+    await act(async () => {
+      ping();
+      pending.shift()!(fresh);
+    });
+    expect(container.textContent).toBe("empty");
+    await act(async () => pending.shift()!(fresh));
+    expect(container.textContent).toBe("visible");
+    await act(async () => {
+      ping();
+      pending.shift()!({ state: "unchanged", stamp: { ...stamp, validUntil: Date.now() + 40 } });
+    });
+    expect(inputs.at(-1)).toMatchObject({ ifStamp: stamp });
+    await act(async () => {
+      await Bun.sleep(65);
+    });
+    expect(container.textContent).toBe("empty");
+    await act(async () => {
+      ping(true);
+      pending.shift()!(fresh);
+    });
+    expect(container.textContent).toBe("empty");
+  } finally {
+    await act(async () => root.unmount());
+  }
+});
+test("unknown delivery is not automatically repeated", async () => {
+  let action!: ReturnType<typeof useAction>;
+  let attempts = 0;
+  const client = {
+    ui: { theme: () => ({ resolved: "dark" }), onTheme: () => () => {} },
+    call: async () => {
+      attempts++;
+      throw Error("timeout");
+    },
+  } as unknown as NiwaClient;
+  function Submit() {
+    action = useAction("session.send");
+    return null;
+  }
+  const root = createRoot(document.createElement("div"));
+  try {
+    await act(async () =>
+      root.render(
+        <NiwaProvider client={client}>
+          <Submit />
+        </NiwaProvider>,
+      ),
+    );
+    await act(async () => {
+      await Promise.allSettled([action.call({}), action.call({})]);
+    });
+    expect(action.unknownOutcome).toBe(true);
+    await expect(action.call({})).rejects.toThrow("сверьте");
+    expect(attempts).toBe(1);
+  } finally {
+    await act(async () => root.unmount());
+  }
 });
 
-function stylesOf(document: Document): string[] {
-  return [...document.querySelectorAll("link[rel=stylesheet]")].map((link) => link.getAttribute("href") ?? "");
-}
-
-test("only the modules that were accepted put a stylesheet on the page, in catalogue order", async () => {
-  const saw = seen();
-  const plugins: Plugins = {
-    alpha: definePlugin({ id: "alpha", setup: (ctx) => ctx.pages.add({ path: "/alpha", title: "Alpha", component: Fine }) }),
-    broken: definePlugin({
-      id: "broken",
-      setup: () => {
-        throw new Error("setup failed");
-      },
-    }),
-    beta: definePlugin({ id: "beta", setup: (ctx) => ctx.pages.add({ path: "/beta", title: "Beta", component: Fine }) }),
-  };
-  const entries = [
-    module("alpha", undefined, ["/modules/alpha/a/style-0-aaa.css"]),
-    module("broken", undefined, ["/modules/broken/a/style-0-bbb.css"]),
-    module("beta", undefined, ["/modules/beta/a/style-0-ccc.css", "/modules/beta/a/style-1-ddd.css"]),
-  ];
-  const page = document.implementation.createHTMLDocument("niwa");
-  await open("/", { ...stubs(plugins, saw, entries), document: page });
-  expect(stylesOf(page)).toEqual(["/modules/alpha/a/style-0-aaa.css", "/modules/beta/a/style-0-ccc.css", "/modules/beta/a/style-1-ddd.css"]);
-});
-
-test("a start that fails after the record feed was opened closes the feed", async () => {
-  const saw = seen();
-  const plugins: Plugins = {
-    alpha: definePlugin({ id: "alpha", setup: (ctx) => ctx.pages.add({ path: "/alpha", title: "Alpha", component: Fine }) }),
-  };
-  const page = document.implementation.createHTMLDocument("niwa");
-  page.head.append = () => {
-    throw new Error("the page cannot take a stylesheet");
-  };
-  await expect(bootCockpit({ ...stubs(plugins, saw, [module("alpha", undefined, ["/modules/alpha/a/style-0-aaa.css"])]), document: page })).rejects.toThrow(
-    "the page cannot take a stylesheet",
-  );
-  expect(saw.feedsOpened).toBe(1);
-  // The feed is closed by aborting its request: give the abort a turn to reach the stub.
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  expect(saw.feedsClosed).toBe(1);
-});
-
-test("a module that asks for the home page is reported, and the cockpit still opens with the home page and the other pages", async () => {
-  const saw = seen();
-  const plugins: Plugins = {
-    greedy: definePlugin({ id: "greedy", setup: (ctx) => ctx.pages.add({ path: "/", title: "Mine", component: () => <p>greedy</p> }) }),
-    fine: definePlugin({ id: "fine", setup: (ctx) => ctx.pages.add({ path: "/fine", title: "Fine", nav: {}, component: Fine }) }),
-  };
-  const home = await open("/", stubs(plugins, saw));
-  expect(home.container.querySelector('[data-slot="home"]')).not.toBeNull();
-  expect([...home.container.querySelectorAll("p")].map((p) => p.textContent)).not.toContain("greedy");
-  expect(home.cockpit.faults.snapshot().map((fault) => [fault.plugin, fault.phase, fault.place])).toEqual([["greedy", "register", "/"]]);
-  const page = await open("/fine", stubs(plugins, saw));
-  expect(page.container.textContent).toContain("a page");
-});
-
-function demo(seq: number, type: string, data: unknown = {}) {
-  return { id: `r${String(seq)}`, seq, stream: "main", type, schema: 1, data, actor: { kind: "host" }, cause: null, root: `r${String(seq)}`, at: 1_700_000_000_000 + seq };
-}
-
-test("the journal is a page of the frame: each record is drawn by the view its type was given, and by a plain row when none was", async () => {
-  const saw = seen();
-  const plugins: Plugins = {
-    views: definePlugin({
-      id: "views",
-      setup: (ctx) => ctx.slots.register("record.view", { key: "demo.seen", component: ({ record }) => <p data-view="demo.seen">seen at {record.seq}</p> }),
-    }),
-  };
-  const { container } = await open("/journal", stubs(plugins, saw));
-  expect(container.querySelector('[data-slot="journal"]')).not.toBeNull();
-  expect(container.querySelector("nav")?.textContent).toContain("Журнал");
-  await act(async () => {
-    saw.push?.(demo(11, "demo.seen"));
-    saw.push?.(demo(12, "demo.other", { note: "plain" }));
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  });
-  const rows = [...container.querySelectorAll('[data-slot="journal"] .journal-list > li')];
-  expect(rows).toHaveLength(2);
-  expect(rows[0]?.querySelector("button")?.textContent).toContain("#12demo.otherplain");
-  expect(rows[0]?.querySelector("button time")?.dateTime).toBe("2023-11-14T22:13:20.012Z");
-  expect(rows[0]?.textContent).not.toContain('{"note":');
-  expect(rows[1]?.textContent).toBe("seen at 11");
-  expect(container.querySelector('[data-view="demo.seen"]')).not.toBeNull();
-});
-
-test("the journal filters by author, family, time and nested record data", async () => {
-  const saw = seen();
-  const { container } = await open("/journal", stubs({}, saw));
-  await act(async () => {
-    saw.push?.({ ...demo(11, "timer.fired", { timer: "daily" }), at: 1_700_000_000_000 - 7_200_000 });
-    saw.push?.({ ...demo(12, "workflow.run.started", { label: "Release smoke", args: { tag: "blue-orbit" } }), actor: { kind: "client", id: "dispatch" } });
-    saw.push?.({ ...demo(13, "workflow.run.finished", { run: "run-000010" }), actor: { kind: "client", id: "dispatch" } });
-    await new Promise((resolve) => setTimeout(resolve, 20));
-  });
-  const rows = () => [...container.querySelectorAll('[data-slot="record"]')].map((row) => row.textContent);
-  expect(rows()).toHaveLength(3);
-  expect(container.textContent).toContain("Последние 500 записей");
-  const author = container.querySelectorAll("select")[1]!;
-  await act(async () => {
-    author.value = "dispatch";
-    author.dispatchEvent(new Event("change", { bubbles: true }));
-  });
-  expect(rows()).toHaveLength(2);
-  const input = container.querySelector('input[type="search"]') as HTMLInputElement;
-  await act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, " BLUE-orbit ");
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-  });
-  expect(rows()).toHaveLength(1);
-  expect(rows()[0]).toContain("Release smoke");
-
-  const reset = () => [...container.querySelectorAll("button")].find((button) => button.textContent === "Сбросить фильтры");
-  await act(async () => reset()!.click());
-  const overview = container.querySelector(".journal-overview") as HTMLDetailsElement;
-  overview.open = true;
-  const timer = [...overview.querySelectorAll("button")].find((button) => button.textContent === "Таймеры1")!;
-  await act(async () => timer.click());
-  expect(timer.getAttribute("aria-pressed")).toBe("true");
-  expect(rows()).toHaveLength(1);
-  expect(rows()[0]).toContain("daily");
-  await act(async () => reset()!.click());
-  const oldHour = [...overview.querySelectorAll("button")].filter((button) => button.querySelector("time")).at(-1)!;
-  await act(async () => oldHour.click());
-  expect(oldHour.getAttribute("aria-pressed")).toBe("true");
-  expect(rows()).toHaveLength(1);
-  expect(rows()[0]).toContain("daily");
-});
-
-test("grouped pages, legacy modules and live shortcuts share one navigation", async () => {
-  const pages = definePlugin({
-    id: "pages",
-    setup(ctx) {
-      ctx.pages.add({ path: "/legacy", title: "Legacy", nav: {}, component: Fine });
-      ctx.pages.add({ path: "/apps/$id", title: "Detail", component: Fine });
-      ctx.pages.add({ path: "/apps", title: "Apps", component: Fine, nav: {
-        group: "workspace",
-        shortcuts: function Pins({ onChange }) {
-          useEffect(() => onChange([
-            { path: "/apps/notes", label: "Notes" },
-            { path: "/apps/notes", label: "Duplicate" },
-            { path: "/journal", label: "Other section" },
-            { path: "/apps/no-title", label: " " },
-          ]), [onChange]);
-          return null;
-        },
-      } });
+test("live replacement preserves the active stream, reconnects and clears on revocation", async () => {
+  const sources: EventSource[] = [];
+  const urls: string[] = [];
+  const web = createWebClient({
+    events: (url) => {
+      const stream = new EventTarget() as EventSource;
+      stream.close = () => {};
+      sources.push(stream);
+      urls.push(url);
+      return stream;
     },
   });
-  const { container } = await open("/apps/notes", stubs({ pages }, seen()));
-  const nav = container.querySelector("nav")!;
-  expect(container.querySelectorAll("nav")).toHaveLength(1);
-  expect(nav.querySelector('section[aria-label="Расширения"] a')?.textContent).toBe("Legacy");
-  expect(nav.querySelectorAll('[aria-current="page"]')).toHaveLength(1);
-  expect(nav.querySelector('[aria-current="page"]')?.textContent).toBe("Notes");
-  expect([...nav.querySelectorAll("a")].map(link => link.textContent)).toEqual(["Пульт", "Apps", "Notes", "Legacy", "Журнал"]);
+  const ready = web.listen();
+  expect(web.connection.snapshot()).toBe("connecting");
+  sources[0]!.dispatchEvent(new Event("ready"));
+  await ready;
+  const changes: ChangeNotice[] = [];
+  web.client.on("session:s", (signal) => changes.push(signal));
+  await Promise.resolve();
+  expect(urls).toEqual(["/api/live", "/api/live?topics=session%3As"]);
+  sources[1]!.dispatchEvent(new Event("ready"));
+  sources[1]!.onerror?.call(sources[1]!, new Event("error"));
+  expect(web.connection.snapshot()).toBe("reconnecting");
+  sources[0]!.dispatchEvent(new Event("ready"));
+  expect(web.connection.snapshot()).toBe("reconnecting");
+  sources[1]!.dispatchEvent(new Event("ready"));
+  expect(web.connection.snapshot()).toBe("live");
+  sources[1]!.dispatchEvent(new MessageEvent("live", { data: JSON.stringify({ topic: "session:s", at: 12 }) }));
+  expect(changes.at(-1)?.at).toBe(12);
+  sources[1]!.dispatchEvent(new Event("reset"));
+  expect(changes.at(-1)?.reset).toBe(true);
+  sources[1]!.dispatchEvent(new Event("revoked"));
+  expect(changes.at(-1)?.revoked).toBe(true);
+  expect(web.connection.snapshot()).toBe("offline");
+});
+
+test("app routes accept only web identifiers and full content digests", () => {
+  for (const id of ["Demo", "a..b", "a-", "a.", "a_b", "a/b", "a".repeat(65)]) expect(() => appPath(id)).toThrow();
+  for (const digest of ["a".repeat(8), "0".repeat(65), "A".repeat(64), ""])
+    expect(() => appPath("app", digest)).toThrow();
+  const version = "f".repeat(64);
+  expect(appPath("app-2.x", version)).toBe("/a/app-2.x/" + version + "/");
+});
+
+test("home and work share Kimi progress, footer status, expanded studio, command palette and app pages", async () => {
+  history.replaceState(null, "", "/");
+  const sources: EventSource[] = [];
+  const progress = {
+    unit: "steps",
+    criticalSteps: 2,
+    totalWork: 4,
+    parallelism: 2,
+    toolCalls: 9,
+    estimatedCalls: 9,
+    estimateSource: "plan",
+    done: 1,
+    total: 3,
+    tree: [
+      {
+        id: "one",
+        state: "active",
+        title: "Build",
+        rounds: 5,
+        estimatedRounds: 4,
+        critical: true,
+        children: [{ id: "two", state: "done", title: "Test" }],
+      },
+    ],
+  };
+  const entry = {
+    ...item,
+    id: "s1",
+    title: "Review",
+    progress,
+    subject: { kind: "session", id: "s" },
+    open: target.screen("sessions.session"),
+  };
+  const placements = new Set<string>();
+  const request = (async (path: string, init: RequestInit) => {
+    if (path === "/api/viewer") return Response.json({ owner: true, id: "owner", actions: [] });
+    if (path === "/api/catalogue")
+      return Response.json({
+        nav: [],
+        favorites: [],
+        views: ["progress"],
+        placements: {},
+        epoch: "a",
+        modules: [],
+      });
+    const { action, input } = JSON.parse(String(init.body));
+    if (action === "app.list")
+      return Response.json(
+        input.cursor
+          ? { apps: [{ id: "second", title: "Second", pinned: false, head: "release", reportsCount: 0 }], total: 2 }
+          : {
+              apps: [
+                {
+                  id: "first",
+                  title: "First",
+                  version: "v1",
+                  head: "v2",
+                  reportsCount: 3,
+                  pinned: true,
+                  pendingApprovalCount: 1,
+                },
+              ],
+              nextCursor: "b",
+              hasMore: true,
+              total: 2,
+            },
+      );
+    if (action === "session.list")
+      return Response.json({ sessions: [{ id: "s", ref: "s", title: "Session", state: "active" }] });
+    if (action === "surface.read") {
+      if (input.placement) placements.add(input.placement);
+      const items =
+        input.placement === "cockpit.footer"
+          ? [{ ...item, short: "Пул свободен" }]
+          : input.view === "progress"
+            ? [entry]
+            : [];
+      return Response.json({
+        state: "ok",
+        value: {
+          view: input.view ?? "home",
+          asOf: 1000,
+          scope: { kind: "global" },
+          sections: [{ id: "main", title: "Main", items, total: items.length, status: "fresh" }],
+        },
+        stamp: { rev: "a" },
+      });
+    }
+    return Response.json({ items: [] });
+  }) as unknown as typeof fetch;
+  const c = await bootCockpit({
+    fetch: request,
+    events: () => {
+      const source = new EventTarget() as EventSource;
+      sources.push(source);
+      source.close = () => {};
+      queueMicrotask(() => source.dispatchEvent(new Event("ready")));
+      return source;
+    },
+  });
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const click = async (label: string, selector = "button") => {
+    const node = Array.from(container.querySelectorAll<HTMLButtonElement>(selector)).find(
+      (el) => el.textContent.trim() === label || el.getAttribute("aria-label") === label,
+    );
+    expect(node, label).toBeDefined();
+    await act(async () => node!.click());
+  };
+  try {
+    await act(async () => root.render(<CockpitApp cockpit={c} />));
+    expect(placements).toContain("cockpit.home");
+    expect(placements).toContain("cockpit.footer");
+    expect(container.querySelector("footer")?.textContent).toContain("Пул свободен");
+    const stream = sources.at(-1)!;
+    await act(async () => stream.onerror?.call(stream, new Event("error")));
+    expect(container.querySelector("footer")?.textContent).toContain("Переподключение");
+    await act(async () => {
+      stream.dispatchEvent(new Event("ready"));
+    });
+    expect(container.querySelector("footer")?.textContent).toContain("На связи");
+    const prior = c.web.client.ui.theme().resolved;
+    await click(prior === "dark" ? "Светлая тема" : "Тёмная тема");
+    expect(c.web.client.ui.theme().resolved).not.toBe(prior);
+    expect(container.querySelector(".home-activity")?.textContent).toContain("C=2 steps");
+    const details = container.querySelector("details.activity")!;
+    expect(details.querySelector("progress")?.value).toBe(1);
+    expect(details.querySelector("progress")?.max).toBe(3);
+    const fill = details.querySelector<HTMLElement>(".cpm-track > span")!;
+    expect(parseFloat(fill.style.width)).toBeCloseTo(800 / 9);
+    expect(details.querySelector(".cpm-forecast")?.textContent).toContain("~9/9 вызовов");
+    await act(async () => details.querySelector("summary")!.click());
+    expect(details.querySelector("[data-overrun]")?.textContent).toContain("! 5/~4 р.");
+    expect(details.querySelector("[data-overrun] .cpm-track")).toBeNull();
+    const branch = details.querySelector<HTMLButtonElement>(".cpm-branch button")!;
+    expect(branch.getAttribute("aria-expanded")).toBe("true");
+    await act(async () => branch.click());
+    expect(branch.getAttribute("aria-expanded")).toBe("false");
+    expect(details.querySelector("ul ul")?.hasAttribute("hidden")).toBe(true);
+    await click("Работа");
+    expect(container.querySelector(".nw-buffer .activity")?.textContent).toContain("~9/9 вызовов");
+    expect(container.querySelector(".nw-buffer [data-overrun] strong")?.textContent).toBe("+1");
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true }));
+    });
+    await click("Прогресс", "dialog button");
+    expect(new URL(location.href).searchParams.get("target")).toBe("niwa://view/progress");
+    const drawer = container.querySelector("aside");
+    expect(drawer?.textContent).toContain("P=2×");
+    await click("Развернуть");
+    expect(container.querySelector("main")?.hidden).toBe(true);
+    expect(container.querySelector(".desk")?.getAttribute("data-expanded")).toBe("true");
+    await click("Свернуть");
+    expect(container.querySelector("aside")).toBe(drawer);
+    expect(container.querySelector("main")?.hidden).toBe(false);
+    await click("Приложения");
+    expect(container.querySelector(".gallery")?.textContent).toContain("Отчёты 3");
+    expect(container.querySelector(".gallery code")?.textContent).toBe("v1");
+    // Inspect the wrapper address without navigating the DOM test environment.
+    container.remove();
+    await click("Просмотр");
+    expect(container.querySelector("iframe")?.getAttribute("src")).toBe("/a/first/?embed=1");
+    expect(container.querySelector(".gallery a")?.getAttribute("href")).toBe("/a/first/");
+    await click("Далее →");
+    expect(container.querySelector(".gallery code")?.textContent).toBe("release");
+    expect(container.querySelector("iframe")).toBeNull();
+    await click("Диагностика", "footer button");
+    expect(container.querySelector("aside h2")?.textContent).toBe("Диагностика");
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    c.stop();
+    history.replaceState(null, "", "/");
+  }
+});
+
+test("pane keeps the footer, hides empty progress and never offers the split toggle", async () => {
+  history.replaceState(null, "", "/?mode=pane&view=progress");
+  const source = new EventTarget() as EventSource;
+  source.close = () => {};
+  const c = await bootCockpit({
+    events: () => {
+      queueMicrotask(() => source.dispatchEvent(new Event("ready")));
+      return source;
+    },
+    fetch: fetching(
+      {
+        "/api/viewer": json({ id: "owner", owner: true, actions: [] }),
+        "/api/call": json({
+          state: "ok",
+          items: [],
+          value: { view: "progress", scope: { kind: "global" }, sections: [], asOf: 100 },
+          stamp: { rev: "1" },
+        }),
+      },
+      [],
+    ),
+  });
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<CockpitApp cockpit={c} />));
+    expect(container.querySelector(".nw")?.getAttribute("data-mode")).toBe("pane");
+    expect(container.querySelector(".home-activity")).toBeNull();
+    expect(container.querySelector("main")?.hidden).toBe(true);
+    expect(container.querySelector("aside .back")?.textContent).not.toContain("Развернуть");
+    expect(container.querySelector("footer button[aria-label=Журнал]")).not.toBeNull();
+    expect(container.querySelector("footer")?.textContent).toContain("На связи");
+  } finally {
+    await act(async () => root.unmount());
+    c.stop();
+    history.replaceState(null, "", "/");
+  }
+});
+
+test("legacy journal fallback advertises live only once the stream opens", async () => {
+  const sources: EventSource[] = [];
+  const urls: string[] = [];
+  const web = createWebClient({
+    events: (url) => {
+      const stream = new EventTarget() as EventSource;
+      stream.close = () => {};
+      sources.push(stream);
+      urls.push(url);
+      return stream;
+    },
+  });
+  const ready = web.listen();
+  sources[0]!.onerror?.call(sources[0]!, new Event("error"));
+  await ready;
+  expect(urls).toEqual(["/api/live", "/api/events?after=0"]);
+  expect(web.connection.snapshot()).toBe("reconnecting");
+  sources[1]!.onopen?.call(sources[1]!, new Event("open"));
+  expect(web.connection.snapshot()).toBe("live");
+  web.stop();
+  expect(web.connection.snapshot()).toBe("offline");
 });

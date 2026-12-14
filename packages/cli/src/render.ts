@@ -19,7 +19,7 @@ import type {
   TracedRecordsAnswer,
 } from "@niwa-labs/client";
 import type { JsonSchema } from "@niwa-labs/core";
-export { isStatusView, renderStatus, type StatusPluginView, type StatusView } from "./status.ts";
+export { isStatusView, renderStatus, renderStatusAgent, type StatusPluginView, type StatusView } from "./status.ts";
 
 /** How something is printed. */
 export type Format = "text" | "json";

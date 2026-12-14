@@ -1,31 +1,34 @@
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import {
-  callKey,
-  CockpitProvider,
-  createRecordStream,
-  createViewer,
-  definePlugin,
-  loadPlugins,
-  type HostClient,
-} from "@niwa-labs/cockpit-sdk";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+  formatTarget,
+  NiwaProvider,
+  type NavigationController,
+  type NiwaClient,
+  type Target,
+  type ViewerSummary,
+} from "@niwa-labs/ui";
 import { act } from "react";
-import { createRoot, type Root } from "react-dom/client";
+import type { Root } from "react-dom/client";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import { workflowInspect, type WorkflowInspection as Inspection } from "../src/actions.ts";
-import { RunCommands } from "../src/cockpit/run-commands.tsx";
-import { RunPage } from "../src/cockpit/run-page.tsx";
-import { workflowInspectInput } from "../src/cockpit/use-inspection.ts";
+import { RunCommands } from "../src/ui/run-commands.tsx";
+import { RunDetailView } from "../src/ui/run.tsx";
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
 }
 
-beforeAll(() => {
-  GlobalRegistrator.register({ url: "http://localhost:4000/", settings: { disableCSSFileLoading: true, handleDisabledFileLoadingAsSuccess: true } });
+let createRoot: typeof import("react-dom/client").createRoot;
+
+beforeAll(async () => {
+  GlobalRegistrator.register({
+    url: "http://localhost:4000/",
+    settings: { disableCSSFileLoading: true, handleDisabledFileLoadingAsSuccess: true },
+  });
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  ({ createRoot } = await import("react-dom/client"));
 });
 
 afterAll(async () => {
@@ -45,7 +48,6 @@ function makeInspection(over: Partial<Inspection["status"]> = {}, workflow?: str
   return {
     run: "run-old",
     status: {
-      run: "run-old",
       state: "running",
       requests: [],
       ...over,
@@ -61,88 +63,109 @@ function makeInspection(over: Partial<Inspection["status"]> = {}, workflow?: str
   };
 }
 
-function makeHost(onCall?: (action: string, input: unknown) => unknown): HostClient {
+function makeClient(
+  onCall?: (action: string, input: unknown) => unknown,
+  actions: string[] = [workflowInspect.name],
+): NiwaClient {
+  const viewer: ViewerSummary = {
+    principal: { kind: "owner", id: "owner" },
+    audience: "owner",
+    isOwner: true,
+    capabilities: [],
+    allowedActions: actions,
+  };
   return {
-    call: (async (action: string | { name: string }, input: unknown) => {
-      const name = typeof action === "string" ? action : action.name;
-      return onCall ? onCall(name, input) : {};
-    }) as HostClient["call"],
-    info: async () => ({ actions: [] }),
-    records: {
-      read: async () => [],
-      since: async function* () {},
+    viewer: async () => viewer,
+    call: (async (action: string, input?: unknown) => (onCall ? onCall(action, input) : {})) as NiwaClient["call"],
+    read: async () => ({ items: [] }),
+    on: () => () => {},
+    state: {
+      get: async () => null,
+      set: async (key) => ({ key, version: "1" }),
+      delete: async () => ({ deleted: true }),
+      list: async () => ({ items: [] }),
+      on: () => () => {},
     },
+    files: {
+      list: async () => ({ items: [] }),
+      upload: async (name) => ({ name, size: 0 }),
+      read: async () => ({ data: new Uint8Array(), size: 0 }),
+      delete: async () => ({ deleted: true }),
+    },
+    workflows: {
+      start: async () => ({ runId: "run-1" }),
+      inspect: async () => ({}),
+    },
+    sessions: {
+      start: async () => ({ sessionId: "s-1" }),
+      send: async () => ({}),
+      read: async () => ({ items: [] }),
+      stream: () => () => {},
+    },
+    requests: {
+      open: async () => ({ items: [] }),
+      review: async () => {},
+    },
+    ui: {
+      theme: () => ({ mode: "dark", resolved: "dark" }),
+      onTheme: () => () => {},
+      navigate: () => {},
+      discuss: () => {},
+    },
+    report: async () => {},
   };
 }
 
-async function renderStatic(view: React.ReactNode, queries: QueryClient, actions: string[]) {
-  const host = makeHost();
-  const services = {
-    host,
-    viewer: createViewer({ id: "owner", owner: true, actions }),
-    records: createRecordStream(host),
+function makeNav(navigated: string[] = []): NavigationController {
+  return {
+    current: null,
+    href: (to: Target | string) => (typeof to === "string" ? to : formatTarget(to)),
+    navigate: (to: Target | string) => {
+      navigated.push(typeof to === "string" ? to : formatTarget(to));
+    },
+    back: () => {},
   };
-  const { registry } = await loadPlugins(
-    [{ id: "test", load: async () => ({ default: definePlugin({ id: "test", setup() {} }) }) }],
-    services,
-  );
-  return renderToStaticMarkup(
-    <QueryClientProvider client={queries}>
-      <CockpitProvider runtime={{ ...services, registry, navigator: { navigate() {} }, reportFault() {} }}>
-        {view}
-      </CockpitProvider>
-    </QueryClientProvider>,
-  );
 }
 
-test("RunPage renders superseded and resumedFrom lineage links", async () => {
-  const queries = new QueryClient();
-  queries.setQueryData(
-    callKey(workflowInspect, workflowInspectInput("run-old")),
-    makeInspection({
-      state: "finished",
-      revisable: false,
-      resumedFrom: "run-prev",
-      supersededBy: "run-new",
-      outcome: { status: "superseded", by: "run-new" },
-    }),
+test("RunDetailView renders superseded and resumedFrom lineage links", () => {
+  const inspected = makeInspection({
+    state: "finished",
+    revisable: false,
+    resumedFrom: "run-prev",
+    supersededBy: "run-new",
+    outcome: { status: "superseded", by: "run-new" },
+  });
+  const html = renderToStaticMarkup(
+    <NiwaProvider client={makeClient()} navigation={makeNav()}>
+      <RunDetailView run="run-old" initialInspection={inspected} />
+    </NiwaProvider>,
   );
-  const html = await renderStatic(<RunPage params={{ runId: "run-old" }} search={{}} />, queries, [workflowInspect.name]);
   expect(html).toContain('data-slot="run-resumed-from"');
-  expect(html).toContain('href="/runs/run-prev"');
+  expect(html).toContain('href="niwa://entity/run/run-prev"');
   expect(html).toContain('data-slot="run-superseded"');
   expect(html).toContain("Заменён ревизией");
-  expect(html).toContain('href="/runs/run-new"');
+  expect(html).toContain('href="niwa://entity/run/run-new"');
 });
 
 test("RunCommands shows revise form for waiting/revisable runs and submits latest + from then navigates", async () => {
-  const queries = new QueryClient();
   const inspected = makeInspection({ state: "running", waiting: "sleep nap", revisable: true }, "wf-demo");
-  queries.setQueryData(callKey(workflowInspect, { run: "run-old" }), inspected);
-
   const calls: Array<{ action: string; input: unknown }> = [];
   const navigated: string[] = [];
-  const host = makeHost((action, input) => {
-    calls.push({ action, input });
-    if (action === "workflow.inspect") return inspected;
-    if (action === "workflow.revise") {
-      return {
-        run: "run-new",
-        superseded: "run-old",
-        finished: false,
-        revision: { reused: [], rerun: [] },
-      };
-    }
-    return {};
-  });
-  const services = {
-    host,
-    viewer: createViewer({ id: "owner", owner: true, actions: [workflowInspect.name, "workflow.revise"] }),
-    records: createRecordStream(host),
-  };
-  const { registry } = await loadPlugins(
-    [{ id: "test", load: async () => ({ default: definePlugin({ id: "test", setup() {} }) }) }],
-    services,
+  const client = makeClient(
+    (action, input) => {
+      calls.push({ action, input });
+      if (action === "workflow.inspect") return inspected;
+      if (action === "workflow.revise") {
+        return {
+          run: "run-new",
+          superseded: "run-old",
+          finished: false,
+          revision: { reusedCount: 0, rerunCount: 0, reused: [], rerun: [] },
+        };
+      }
+      return {};
+    },
+    [workflowInspect.name, "workflow.revise"],
   );
 
   const container = document.createElement("div");
@@ -152,18 +175,9 @@ test("RunCommands shows revise form for waiting/revisable runs and submits lates
 
   await act(async () => {
     root.render(
-      <QueryClientProvider client={queries}>
-        <CockpitProvider
-          runtime={{
-            ...services,
-            registry,
-            navigator: { navigate: (to) => navigated.push(to) },
-            reportFault() {},
-          }}
-        >
-          <RunCommands run="run-old" state="running" workflow="wf-demo" />
-        </CockpitProvider>
-      </QueryClientProvider>,
+      <NiwaProvider client={client} navigation={makeNav(navigated)}>
+        <RunCommands run="run-old" state="running" workflow="wf-demo" inspection={inspected} />
+      </NiwaProvider>,
     );
   });
 
@@ -194,12 +208,11 @@ test("RunCommands shows revise form for waiting/revisable runs and submits lates
     latest: true,
     from: "Build",
   });
-  expect(navigated).toEqual(["/runs/run-new"]);
-  expect(container.querySelector('a[href="/runs/run-new"]')).not.toBeNull();
+  expect(navigated).toEqual(["niwa://entity/run/run-new"]);
+  expect(container.querySelector('a[href="niwa://entity/run/run-new"]')).not.toBeNull();
 });
 
-test("RunPage renders resultPreview fallback when outcome result is truncated and drains section='steps' pages", async () => {
-  const queries = new QueryClient();
+test("RunDetailView renders resultPreview fallback when outcome result is truncated and drains section='steps' pages", async () => {
   const truncated = makeInspection({
     state: "finished",
     outcome: {
@@ -209,14 +222,16 @@ test("RunPage renders resultPreview fallback when outcome result is truncated an
       totalBytes: 90_000,
     },
   });
-  queries.setQueryData(callKey(workflowInspect, workflowInspectInput("run-old")), truncated);
-  const html = await renderStatic(<RunPage params={{ runId: "run-old" }} search={{}} />, queries, [workflowInspect.name]);
+  const html = renderToStaticMarkup(
+    <NiwaProvider client={makeClient()} navigation={makeNav()}>
+      <RunDetailView run="run-old" initialInspection={truncated} />
+    </NiwaProvider>,
+  );
   expect(html).toContain('data-slot="run-result-preview"');
   expect(html).toContain("large payload...");
   expect(html).toContain("90000");
 
   // Multi-page steps drain on mount.
-  const drainQueries = new QueryClient();
   const calls: Array<{ action: string; input: unknown }> = [];
   const page1: Inspection = {
     ...makeInspection({ state: "running" }),
@@ -248,7 +263,7 @@ test("RunPage renders resultPreview fallback when outcome result is truncated an
       },
     ],
   };
-  const host = makeHost((action, input) => {
+  const client = makeClient((action, input) => {
     calls.push({ action, input });
     if (action === "workflow.inspect") {
       const inp = input as { section?: string; cursor?: string };
@@ -257,15 +272,6 @@ test("RunPage renders resultPreview fallback when outcome result is truncated an
     }
     return {};
   });
-  const services = {
-    host,
-    viewer: createViewer({ id: "owner", owner: true, actions: [workflowInspect.name] }),
-    records: createRecordStream(host),
-  };
-  const { registry } = await loadPlugins(
-    [{ id: "test", load: async () => ({ default: definePlugin({ id: "test", setup() {} }) }) }],
-    services,
-  );
 
   const container = document.createElement("div");
   document.body.append(container);
@@ -274,11 +280,9 @@ test("RunPage renders resultPreview fallback when outcome result is truncated an
 
   await act(async () => {
     root.render(
-      <QueryClientProvider client={drainQueries}>
-        <CockpitProvider runtime={{ ...services, registry, navigator: { navigate() {} }, reportFault() {} }}>
-          <RunPage params={{ runId: "run-old" }} search={{}} />
-        </CockpitProvider>
-      </QueryClientProvider>,
+      <NiwaProvider client={client} navigation={makeNav()}>
+        <RunDetailView run="run-old" />
+      </NiwaProvider>,
     );
   });
   await act(async () => {

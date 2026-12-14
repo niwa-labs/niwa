@@ -156,8 +156,6 @@ import {
   DESCRIBE_ACTION,
   DescribeInput,
   RECORDS_READ_ACTION,
-  CATALOG_ACTION,
-  CatalogOutput,
   RECORDS_SEARCH_ACTION,
   STATUS_ACTION,
   StatusInput,
@@ -203,8 +201,7 @@ import {
 import type { PluginInstallation, PluginRollbackResult } from "./plugin-install.ts";
 import { PluginReleaseStore } from "./plugin-releases.ts";
 import type { PluginRelease } from "./plugin-releases.ts";
-import { COCKPIT_MODULE, pluginVersion, pluginName } from "@niwa-labs/plugin";
-import { catalogOf } from "./cockpit-catalog.ts";
+import { pluginVersion, pluginName } from "@niwa-labs/plugin";
 import { artifactStore, secretStore } from "./stores.ts";
 import type { HostMessage, LiveSubscription, RecordFeed } from "@niwa-labs/client";
 import { isTrigger } from "@niwa-labs/plugin";
@@ -212,8 +209,11 @@ import type { Trigger } from "@niwa-labs/plugin";
 import type { ActionDb, ActionDbTransaction, AppliedMigration, DrizzleDb, OfferKey, Offered, HandlerOptions, Plugin, PluginDb, PluginDbTransaction, PluginMigration, PluginNeeds, Service, ServiceContext, ServiceStop, Subscribable, Subscriber, SubscriptionConcurrency, SubscriptionKey, SubscriptionStart, SyncResult } from "@niwa-labs/plugin";
 import type { Host, HostDb, HostDbTransaction, HostOptions } from "./host-types.ts";
 
+import hostPkg from "../package.json" with { type: "json" };
+
 /** The reader of an offer point that the host itself reads. */
 const HOST_READER = "host";
+const HOST_VERSION = typeof hostPkg.version === "string" && hostPkg.version.length > 0 ? hostPkg.version : "0.0.0";
 
 type AnyType = RecordType<any>;
 type AnyAction = Action<any, any>;
@@ -401,6 +401,12 @@ interface Installed {
   asker?: Asker;
   /** The counts the plugin shows in the status of the host. */
   summary?: () => Record<string, number>;
+  /** Last collected diagnostic summary for `niwa.host.status` detail views (with age & isolated error). */
+  lastSummary?: {
+    readonly counts?: Record<string, number>;
+    readonly observedAt: number;
+    readonly error?: string;
+  };
   /** What the plugin offers at the points other plugins read, by the name of the point. */
   readonly offers: Array<{ readonly key: OfferKey<unknown>; readonly value: unknown }>;
   /** The points the plugin read in its setup: a plugin installed after it may not offer there. */
@@ -633,6 +639,7 @@ function errorMessage(error: unknown): string {
 
 class Niwa implements Host {
   private readonly home: string;
+  private startedAt = 0;
   private readonly plugins = new Map<PluginName, Installed>();
   private readonly configured = new Set<PluginName>();
   private readonly types = new Map<RecordTypeName, AnyType>();
@@ -756,7 +763,6 @@ class Niwa implements Host {
     this.describeAction(),
     this.statusAction(),
     this.stopAction(),
-    this.catalogAction(),
   ];
   /** The live frames: they go to the listeners of the moment and are never written down. */
   private readonly liveBus = new LiveBus();
@@ -2556,7 +2562,7 @@ class Niwa implements Host {
   private statusAction(): AnyAction {
     return action(STATUS_ACTION, {
       description:
-        "Read running host PID, home directory, journal sequence, and loaded plugins. Pass plugin or detail for per-plugin counts.",
+        "Read running host PID, version, uptime, health, journal sequence, and loaded plugin count. Pass detail:\"full\" or plugin for per-plugin pages and diagnostic counters.",
       input: StatusInput,
       output: StatusOutput,
       // It reads and writes nothing: it may be made again.
@@ -2565,11 +2571,30 @@ class Niwa implements Host {
       world: "niwa",
       run: (input: z.infer<typeof StatusInput>, ctx) => {
         requireOwner(ctx.caller, "sees the status of the host");
+        const now = this.clock.now();
+        const uptimeMs = this.startedAt > 0 ? Math.max(0, now - this.startedAt) : 0;
+        const health: "ok" | "degraded" = this.closed ? "degraded" : "ok";
+        const fullDetail =
+          input.detail === "full" || input.plugin !== undefined || input.cursor !== undefined;
+
+        if (!fullDetail) {
+          // Fast minimal base status: zero plugin page traversal and zero user/plugin callbacks.
+          return {
+            pid: process.pid,
+            version: HOST_VERSION,
+            uptimeMs,
+            health,
+            home: this.home,
+            seq: this.requireJournal().last(),
+            pluginCount: this.plugins.size,
+            plugins: [],
+          };
+        }
+
         const limit = input.limit ?? DEFAULT_PAGE_LIMIT;
-        const fullDetail = input.detail === "full" || input.plugin !== undefined;
         const filterHash = hashCursorFilter({
           plugin: input.plugin ?? null,
-          detail: fullDetail ? "full" : "summary",
+          detail: "full",
         });
         const afterName =
           input.cursor === undefined
@@ -2591,24 +2616,41 @@ class Niwa implements Host {
         const hasMore = slice.length > limit;
         const page = hasMore ? slice.slice(0, limit) : slice;
         const plugins = page.map(([name, installed]) => {
-          const counts = installed.summary?.();
-          const hasCounts = counts !== undefined && Object.keys(counts).length > 0;
-          if (fullDetail) {
-            return {
-              name,
-              version: installed.version,
-              ...(counts === undefined ? {} : { summary: counts }),
+          if (installed.summary === undefined) {
+            return { name, version: installed.version };
+          }
+          let counts: Record<string, number> | undefined;
+          let summaryError: string | undefined;
+          let observedAt = now;
+          try {
+            counts = installed.summary();
+            installed.lastSummary = { counts, observedAt: now };
+          } catch (err) {
+            summaryError = errorMessage(err);
+            const prev = installed.lastSummary;
+            counts = prev?.counts;
+            observedAt = prev?.observedAt ?? now;
+            installed.lastSummary = {
+              ...(counts === undefined ? {} : { counts }),
+              observedAt,
+              error: summaryError,
             };
           }
+          const summaryAgeMs = Math.max(0, now - observedAt);
           return {
             name,
-            ...(installed.version === "1" ? {} : { version: installed.version }),
-            ...(hasCounts ? { summary: counts } : {}),
+            version: installed.version,
+            ...(counts === undefined ? {} : { summary: counts }),
+            summaryAgeMs,
+            ...(summaryError === undefined ? {} : { summaryError }),
           };
         });
         const last = page.at(-1);
         return {
           pid: process.pid,
+          version: HOST_VERSION,
+          uptimeMs,
+          health,
           home: this.home,
           seq: this.requireJournal().last(),
           pluginCount: this.plugins.size,
@@ -2621,22 +2663,6 @@ class Niwa implements Host {
             : {}),
         };
       },
-    });
-  }
-
-  /** The action that lists the cockpit modules the plugins offer, with the hash of each one's code. */
-  private catalogAction(): AnyAction {
-    return action(CATALOG_ACTION, {
-      description:
-        "The client modules the installed plugins offer to the cockpit: the id, the plugin and its version, the entry file and the hash of the module's code.",
-      input: z.object({}),
-      output: CatalogOutput,
-      // It reads files and writes nothing: it may be made again.
-      recovery: "repeat",
-      effect: "read",
-      world: "niwa",
-      internal: true,
-      run: () => catalogOf(this.offersAt(COCKPIT_MODULE, undefined), (plugin) => this.plugins.get(pluginName(plugin))?.version ?? ""),
     });
   }
 
@@ -2947,6 +2973,7 @@ class Niwa implements Host {
     if (this.database === ":memory:") mkdirSync(this.home, { recursive: true });
     const journal = openJournal(this.database ?? this.home, { takeover: this.takeover, clock: this.clock });
     this.journal = journal;
+    this.startedAt = this.clock.now();
     try {
       for (const [name, installed] of this.plugins) {
         if (installed.migrations.length > 0) journal.migratePlugin(name, installed.migrations);
@@ -3252,7 +3279,8 @@ class Niwa implements Host {
     for (const [name, entry] of plugins) {
       for (const { key } of entry.offers) {
         // The host reads the points that name it: no plugin has to be installed to read them.
-        if (key.reader !== HOST_READER && !names.has(key.reader)) {
+        // Optional offer keys degrade gracefully when their reader plugin is not installed.
+        if (key.reader !== HOST_READER && !key.optional && !names.has(key.reader)) {
           const error = new MissingReader(name, key.name, key.reader);
           if (tolerateConfigured?.(error) === true) continue;
           throw error;
@@ -4347,6 +4375,63 @@ class Niwa implements Host {
       const denied = decision.access === undefined ? undefined : this.detailsOf(decision.access, written);
       return { kind: "denied", reason: decision.reason, ...(denied === undefined ? {} : { denied }) };
     }
+    // Host-registered snapshot read mode: normal auth + denial audit already ran above;
+    // skip durable operation bookkeeping and strictly forbid journal emits or write transactions.
+    if (found.snapshotRead === true) {
+      const readOnlyDb: ActionDb = {
+        get client() {
+          return selfDb.client;
+        },
+        get drizzle() {
+          return selfDb.drizzle;
+        },
+        get sqlite() {
+          return selfDb.sqlite;
+        },
+        get open() {
+          return selfDb.open;
+        },
+        transaction: () => {
+          throw new Error(`snapshot read action "${name}" may not open a write transaction`);
+        },
+      };
+      const selfDb = this.makeActionDb({
+        emit: () => {
+          throw new Error(`snapshot read action "${name}" may not emit records`);
+        },
+        emitAll: () => {
+          throw new Error(`snapshot read action "${name}" may not emit records`);
+        },
+        snapshot: () => undefined,
+        restore: () => {},
+      });
+      const snapshotOperation = newOperationId();
+      const output = await found.run(decision.final, {
+        db: readOnlyDb,
+        operationId: snapshotOperation,
+        caller,
+        ...(signal === undefined ? {} : { signal }),
+        ...(decision.access?.allowed === true && decision.access.answered !== undefined
+          ? { answered: decision.access.answered }
+          : {}),
+        emit: async () => {
+          throw new Error(`snapshot read action "${name}" may not emit records`);
+        },
+        emitAll: async () => {
+          throw new Error(`snapshot read action "${name}" may not emit records`);
+        },
+        step: this.outsideStep(caller, signal, undefined, causal),
+      });
+      const checked = found.output.safeParse(output);
+      if (!checked.success) {
+        return {
+          kind: "invalid-output",
+          message: `the output of "${name}" is not valid`,
+          issues: checked.error.issues,
+        };
+      }
+      return { kind: "completed", value: checked.data };
+    }
     // A call the client named runs under the operation id made from its name, and says it began.
     const operation = made?.operation ?? newOperationId();
     made?.began();
@@ -4576,11 +4661,12 @@ class Niwa implements Host {
           try {
             // The work is awaited, not handed back: the finally below runs when the work ends, not
             // when it starts, so a cancel that comes while it runs still finds its controller.
-            if (operation === undefined) {
+            const registered = this.resolveActionByName(target);
+            if (operation === undefined || registered?.snapshotRead === true) {
               return await this.runAction(caller, target, input, true, message.reason, undefined, cancelled.signal);
             }
             this.operations.requireNamed(connection.isNamed, operation);
-            const recovery = this.actionOf(target)?.recovery;
+            const recovery = registered?.recovery;
             return await this.operations.once(caller, operation, target, input, recovery, (id, began, actor) =>
               this.runAction(caller, target, input, true, message.reason, { operation: id, began, actor }, cancelled.signal),
             );

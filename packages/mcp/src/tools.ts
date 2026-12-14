@@ -29,9 +29,11 @@ export interface ToolHints {
 /** One MCP tool. */
 export interface Tool {
   name: string;
+  title?: string;
   description: string;
   inputSchema: JsonSchema;
   annotations?: ToolHints;
+  _meta?: Record<string, unknown>;
 }
 
 /**

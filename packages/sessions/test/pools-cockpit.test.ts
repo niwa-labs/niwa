@@ -1,31 +1,34 @@
 /**
- * Cockpit UI tests for host-wide subscription pools, retries, status bar, and guarded controls.
+ * Browser UI tests for `@niwa-labs/sessions` trusted screens on `@niwa-labs/ui` + `@niwa-labs/ui-kit`:
+ * - `PoolsScreen` (`sessions.pools`): summary totals, nested lanes, protections, tabs, filters,
+ *   aggregate-only viewer ACL, CAS probe/release/resolve dialogs, conflict refetch, stale stream lock.
+ * - `NewSessionScreen` (`sessions.new`): pre-start `session.pool.resolve` readiness check,
+ *   collapsed advanced options, stable idempotent `operationId`, navigation to created session.
  */
 
 import { GlobalRegistrator } from "@happy-dom/global-registrator";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { act, createElement, type ReactNode } from "react";
 import type { Root } from "react-dom/client";
 
 import {
-  CockpitProvider,
-  HostCallError,
-  PageView,
-  Slot,
-  createRecordStream,
-  createViewer,
-  loadPlugins,
-  type CockpitRuntime,
-  type HostClient,
-  type PluginFault,
-  type StoredRecord,
-  type StreamStatus,
-} from "@niwa-labs/cockpit-sdk";
+  NiwaProvider,
+  formatTarget,
+  parseTarget,
+  target,
+  type ChangeNotice,
+  type NavigationController,
+  type NiwaClient,
+  type Target,
+  type ViewerSummary,
+} from "@niwa-labs/ui";
 
-import sessionsCockpit from "../src/cockpit/index.tsx";
-import { formatPoolStatusSummary } from "../src/cockpit/pool-status.tsx";
 import type { OperationRow, PoolListItem, PoolSummary } from "../src/contracts.ts";
+import sessionsUiBundle, {
+  NewSessionScreen,
+  PoolsScreen,
+  formatPoolStatusSummary,
+} from "../src/ui/index.tsx";
 
 declare global {
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
@@ -47,96 +50,134 @@ afterAll(async () => {
   await GlobalRegistrator.unregister();
 });
 
-const mounted: Array<{ root: Root; container: HTMLElement; queryClient: QueryClient }> = [];
+const mounted: Array<{ root: Root; container: HTMLElement }> = [];
 
 afterEach(async () => {
   for (const item of mounted.splice(0)) {
     await act(async () => {
       item.root.unmount();
     });
-    item.queryClient.clear();
     item.container.remove();
   }
 });
 
-type CallHandler = (action: string, input: unknown) => Promise<unknown> | unknown;
+type CallHandler = (action: string, input: unknown, opts?: { operationId?: string }) => Promise<unknown> | unknown;
 
 const OWNER_POOL_ACTIONS = [
   "session.list",
+  "session.overview",
+  "session.start",
   "session.pool.summary",
   "session.pool.list",
+  "session.pool.resolve",
   "session.pool.operations",
   "session.pool.probe",
   "session.pool.release",
+  "session.operation.get",
   "session.operation.resolve",
 ] as const;
 
-async function createTestHarness(opts: {
+function createMockUiHarness(opts: {
   viewerActions?: readonly string[];
   owner?: boolean;
   onCall: CallHandler;
 }) {
-  const calls: Array<{ action: string; input: unknown }> = [];
-  const host: HostClient = {
-    info: async () => ({ actions: [], seq: 10 }),
-    call: async (action, input) => {
-      const name = typeof action === "string" ? action : action.name;
-      calls.push({ action: name, input });
-      return await opts.onCall(name, input);
-    },
-    records: {
-      read: async () => ({ records: [], next: 0 }),
-      since: async function* () {
-        // idle test feed
-      },
-    },
-  };
-
-  const viewer = createViewer({
-    id: opts.owner === false ? "viewer-1" : "web",
-    owner: opts.owner ?? true,
-    actions: opts.viewerActions ? [...opts.viewerActions] : [...OWNER_POOL_ACTIONS],
-  });
-  const records = createRecordStream(host);
-  const { registry, faults: loadFaults } = await loadPlugins(
-    [{ id: "sessions", load: async () => ({ default: sessionsCockpit }) }],
-    { viewer, host, records },
-  );
-  const faults: PluginFault[] = [...loadFaults];
+  const calls: Array<{ action: string; input: unknown; operationId?: string }> = [];
+  const topicListeners = new Map<string, Set<(notice: ChangeNotice) => void>>();
   const visited: string[] = [];
-  const runtime: CockpitRuntime = {
-    viewer,
-    host,
-    records,
-    registry,
-    navigator: { navigate: (to) => void visited.push(to) },
-    reportFault: (f) => void faults.push(f),
+
+  const viewerSummary: ViewerSummary = {
+    principal: { kind: opts.owner === false ? "client" : "owner", id: opts.owner === false ? "viewer-1" : "web" },
+    audience: opts.owner === false ? "delegate" : "owner",
+    isOwner: opts.owner ?? true,
+    capabilities: opts.viewerActions ? [...opts.viewerActions] : [...OWNER_POOL_ACTIONS],
+    allowedActions: opts.viewerActions ? [...opts.viewerActions] : [...OWNER_POOL_ACTIONS],
   };
 
-  const queryClient = new QueryClient({
-    defaultOptions: {
-      queries: { retry: false, staleTime: 0 },
-      mutations: { retry: false },
+  const client: NiwaClient = {
+    viewer: async () => viewerSummary,
+    call: async <O = unknown, I = Record<string, unknown>>(
+      action: string,
+      input?: I,
+      callOpts?: { operationId?: string },
+    ): Promise<O> => {
+      calls.push({
+        action,
+        input,
+        ...(callOpts?.operationId === undefined ? {} : { operationId: callOpts.operationId }),
+      });
+      return (await opts.onCall(action, input, callOpts)) as O;
     },
-  });
+    read: async () => ({ items: [] }),
+    on: (topic, listener) => {
+      let set = topicListeners.get(topic);
+      if (set === undefined) {
+        set = new Set();
+        topicListeners.set(topic, set);
+      }
+      set.add(listener);
+      return () => {
+        set?.delete(listener);
+      };
+    },
+    state: {
+      get: async () => null,
+      set: async (key) => ({ key, version: "1" }),
+      delete: async () => ({ deleted: false }),
+      list: async () => ({ items: [] }),
+      on: () => () => {},
+    },
+    files: {
+      list: async () => ({ items: [] }),
+      upload: async (name) => ({ name, size: 0 }),
+      read: async () => ({ data: new Uint8Array(), size: 0 }),
+      delete: async () => ({ deleted: false }),
+    },
+    workflows: {
+      start: async () => ({ runId: "run-1" }),
+      inspect: async () => ({}),
+    },
+    sessions: {
+      start: async () => ({ sessionId: "s-1" }),
+      send: async () => ({}),
+      read: async () => ({ items: [] }),
+      stream: () => () => {},
+    },
+    requests: {
+      open: async () => ({ items: [] }),
+      review: async () => {},
+    },
+    ui: {
+      theme: () => ({ mode: "system", resolved: "dark" }),
+      onTheme: () => () => {},
+      navigate: (to: Target | string) => {
+        const canonical = typeof to === "string" ? formatTarget(parseTarget(to)) : formatTarget(to);
+        visited.push(canonical);
+      },
+      discuss: async () => {},
+    },
+    report: async () => {},
+  };
+
+  const navigation: NavigationController = {
+    current: null,
+    navigate: (to) => {
+      const canonical = typeof to === "string" ? formatTarget(parseTarget(to)) : formatTarget(to);
+      visited.push(canonical);
+    },
+    back: () => {},
+  };
 
   async function render(node: ReactNode): Promise<HTMLElement> {
     const container = document.createElement("div");
     document.body.append(container);
     const root = createRootFn(container);
-    mounted.push({ root, container, queryClient });
+    mounted.push({ root, container });
     await act(async () => {
-      root.render(
-        createElement(
-          QueryClientProvider,
-          { client: queryClient },
-          createElement(CockpitProvider, { runtime }, node),
-        ),
-      );
+      root.render(createElement(NiwaProvider, { client, navigation }, node));
     });
-    // Flush initial query microtasks
     await act(async () => {
-      await Bun.sleep(20);
+      await Bun.sleep(25);
     });
     return container;
   }
@@ -147,15 +188,15 @@ async function createTestHarness(opts: {
     });
   }
 
-  function setStreamStatus(status: StreamStatus): void {
-    records.store.setState({ status });
+  function emitLive(notice: ChangeNotice): void {
+    for (const listeners of topicListeners.values()) {
+      for (const listener of listeners) {
+        listener(notice);
+      }
+    }
   }
 
-  function emitRecord(record: StoredRecord): void {
-    records.ingest([record]);
-  }
-
-  return { runtime, registry, calls, visited, faults, render, flush, setStreamStatus, emitRecord };
+  return { client, calls, visited, render, flush, emitLive };
 }
 
 const BASE_AS_OF = 1_800_000_000_000;
@@ -306,7 +347,7 @@ const SAMPLE_OPERATIONS: Record<string, OperationRow[]> = {
   ],
 };
 
-function setInputValue(input: HTMLInputElement | HTMLSelectElement, value: string): void {
+function setInputValue(input: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement, value: string): void {
   const proto = Object.getPrototypeOf(input);
   const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
   setter?.call(input, value);
@@ -314,7 +355,18 @@ function setInputValue(input: HTMLInputElement | HTMLSelectElement, value: strin
   input.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
-describe("sessions cockpit pools UI", () => {
+describe("sessions trusted UI screens", () => {
+  test("UiModuleBundle exports all 5 screens cleanly", () => {
+    expect(sessionsUiBundle.id).toBe("sessions");
+    expect(Object.keys(sessionsUiBundle.screens).sort()).toEqual([
+      "sessions.list",
+      "sessions.new",
+      "sessions.operations",
+      "sessions.pools",
+      "sessions.session",
+    ]);
+  });
+
   test("formatPoolStatusSummary formats exact copy, hides zero warnings, and separates unbounded counts", () => {
     const full = formatPoolStatusSummary({
       asOf: BASE_AS_OF,
@@ -355,86 +407,8 @@ describe("sessions cockpit pools UI", () => {
     expect(unboundedOnly.label).toBe("Активно 3 (без лимита) · Повторы 1");
   });
 
-  test("mounts /pools page, shell.status, and home.tile only when viewer has session.pool.summary", async () => {
-    const allowed = await createTestHarness({
-      owner: false,
-      viewerActions: ["session.pool.summary", "session.list"],
-      onCall: () => SAMPLE_SUMMARY,
-    });
-    expect(allowed.faults).toEqual([]);
-    const page = allowed.registry.pages.find((p) => p.path === "/pools");
-    expect(page).toBeDefined();
-    expect(page?.title).toBe("Подписки и повторы");
-    expect(page?.nav).toEqual({ group: "execution", order: 21 });
-    expect(allowed.registry.slot("shell.status").map((c) => `${c.plugin}:${c.key}`)).toEqual(["sessions:pools"]);
-    expect(allowed.registry.slot("home.tile").map((c) => `${c.plugin}:${c.key}`)).toEqual([
-      "sessions:sessions",
-      "sessions:pools",
-    ]);
-
-    const denied = await createTestHarness({
-      owner: false,
-      viewerActions: ["session.list"],
-      onCall: () => ({}),
-    });
-    expect(denied.registry.pages.find((p) => p.path === "/pools")).toBeUndefined();
-    expect(denied.registry.slot("shell.status")).toEqual([]);
-    expect(denied.registry.slot("home.tile").map((c) => c.key)).toEqual(["sessions"]);
-  });
-
-  test("PoolStatus renders compact footer link, updates on SSE record, and navigates to /pools", async () => {
-    let summary: PoolSummary = {
-      asOf: BASE_AS_OF,
-      rev: 1,
-      activeFinite: 5,
-      capFinite: 12,
-      activeUnbounded: 0,
-      coolingAccounts: 2,
-      retrying: 3,
-      uncertain: 0,
-    };
-
-    const h = await createTestHarness({
-      onCall: (action) => {
-        if (action === "session.pool.summary") return summary;
-        return {};
-      },
-    });
-
-    const container = await h.render(createElement(Slot, { name: "shell.status" }));
-    const link = container.querySelector<HTMLAnchorElement>('[data-slot="pool-status"] a');
-    expect(link).not.toBeNull();
-    expect(link?.getAttribute("href")).toBe("/pools");
-    expect(link?.textContent).toContain("Слоты 5/12 · Ожидают сброса 2 · Повторы 3");
-
-    await act(async () => {
-      link!.click();
-    });
-    expect(h.visited).toEqual(["/pools"]);
-
-    // Live SSE pool change invalidates and updates summary counts cleanly.
-    summary = { ...summary, rev: 2, activeFinite: 2, coolingAccounts: 0, retrying: 0 };
-    await act(async () => {
-      h.emitRecord({
-        id: "rec-1",
-        seq: 11,
-        type: "session.pool.changed",
-        schema: 1,
-        at: BASE_AS_OF + 1000,
-        stream: "main",
-        cause: null,
-        root: "rec-1",
-        data: { pool: "provider-alpha" },
-      });
-    });
-    await h.flush();
-    expect(link?.textContent).toContain("Слоты 2/12");
-    expect(link?.textContent).not.toContain("Ожидают сброса");
-    expect(link?.textContent).not.toContain("Повторы");
-  });
-
-  test("PoolsPage displays pools, nested lanes, separate overload protections, tabs, and shared filters", async () => {
-    const h = await createTestHarness({
+  test("PoolsScreen displays pools, nested lanes, separate overload protections, tabs, and shared filters", async () => {
+    const h = createMockUiHarness({
       onCall: (action, input) => {
         if (action === "session.pool.summary") return SAMPLE_SUMMARY;
         if (action === "session.pool.list") {
@@ -448,8 +422,9 @@ describe("sessions cockpit pools UI", () => {
       },
     });
 
-    const page = h.registry.pages.find((p) => p.path === "/pools")!;
-    const container = await h.render(createElement(PageView, { page, params: {}, search: {} }));
+    const container = await h.render(
+      createElement(PoolsScreen.component, { params: {}, layout: "full", client: h.client }),
+    );
 
     expect(container.querySelector('[data-slot="summary-slots"]')?.textContent).toBe("5/12");
     expect(container.querySelector('[data-slot="summary-unbounded"]')?.textContent).toContain("Без лимита: 1");
@@ -457,7 +432,6 @@ describe("sessions cockpit pools UI", () => {
     expect(container.querySelector('[data-slot="summary-retrying"]')?.textContent).toBe("3");
     expect(container.querySelector('[data-slot="summary-uncertain"]')?.textContent).toBe("1");
 
-    // Pool, nested lane, observation, and separate overload protection are all visible.
     expect(container.textContent).toContain("provider-alpha");
     expect(container.textContent).toContain("Сброс подписки");
     expect(container.textContent).toContain("tier-heavy");
@@ -466,7 +440,6 @@ describe("sessions cockpit pools UI", () => {
     expect(container.textContent).toContain("FIFO #14");
     expect(container.textContent).toContain("op-queue-1");
 
-    // Switch to Повторы tab and verify local backoff shows no FIFO position.
     const retryingTab = container.querySelector<HTMLButtonElement>('[data-tab="retrying"]')!;
     await act(async () => {
       retryingTab.click();
@@ -475,7 +448,6 @@ describe("sessions cockpit pools UI", () => {
     expect(container.textContent).toContain("op-retry-1");
     expect(container.textContent).toContain("Без позиции FIFO до готовности");
 
-    // Apply shared filters across tabs.
     const poolSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Фильтр по подписке"]')!;
     const originSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Фильтр по источнику"]')!;
     const stateSelect = container.querySelector<HTMLSelectElement>('select[aria-label="Фильтр по состоянию"]')!;
@@ -494,7 +466,6 @@ describe("sessions cockpit pools UI", () => {
       state: "retry_due",
     });
 
-    // Switch to Активные and Требуют решения tabs.
     const activeTab = container.querySelector<HTMLButtonElement>('[data-tab="active"]')!;
     await act(async () => {
       activeTab.click();
@@ -511,7 +482,7 @@ describe("sessions cockpit pools UI", () => {
   });
 
   test("aggregate-only viewer sees totals and pools without querying or leaking operation identities", async () => {
-    const h = await createTestHarness({
+    const h = createMockUiHarness({
       owner: false,
       viewerActions: ["session.pool.summary", "session.pool.list"],
       onCall: (action) => {
@@ -521,8 +492,9 @@ describe("sessions cockpit pools UI", () => {
       },
     });
 
-    const page = h.registry.pages.find((p) => p.path === "/pools")!;
-    const container = await h.render(createElement(PageView, { page, params: {}, search: {} }));
+    const container = await h.render(
+      createElement(PoolsScreen.component, { params: {}, layout: "full", client: h.client }),
+    );
 
     expect(container.querySelector('[data-slot="summary-slots"]')?.textContent).toBe("5/12");
     expect(container.textContent).toContain("provider-alpha");
@@ -534,7 +506,7 @@ describe("sessions cockpit pools UI", () => {
   test("stale generation conflict on probe shows conflict alert and triggers immediate refetch", async () => {
     let listCalls = 0;
     let summaryCalls = 0;
-    const h = await createTestHarness({
+    const h = createMockUiHarness({
       onCall: (action) => {
         if (action === "session.pool.summary") {
           summaryCalls += 1;
@@ -548,34 +520,32 @@ describe("sessions cockpit pools UI", () => {
           return { asOf: BASE_AS_OF, rev: 4, items: SAMPLE_OPERATIONS.queue };
         }
         if (action === "session.pool.probe") {
-          throw new HostCallError("session.pool.probe", 409, "stale generation expected 7 got 8", "conflict");
+          throw Object.assign(new Error("stale generation expected 7 got 8"), { code: "conflict", status: 409 });
         }
         return {};
       },
     });
 
-    const page = h.registry.pages.find((p) => p.path === "/pools")!;
-    const container = await h.render(createElement(PageView, { page, params: {}, search: {} }));
+    const container = await h.render(
+      createElement(PoolsScreen.component, { params: {}, layout: "full", client: h.client }),
+    );
     const beforeListCalls = listCalls;
     const beforeSummaryCalls = summaryCalls;
 
-    // Open guarded probe dialog on provider-alpha card.
     const probeBtn = container.querySelector<HTMLButtonElement>('[data-pool="provider-alpha"] button[data-slot="button"]')!;
     expect(probeBtn.textContent).toContain("Проверить слот");
     await act(async () => {
       probeBtn.click();
     });
 
-    const dialog = container.querySelector('[data-slot="pool-control-dialog"]');
-    expect(dialog).not.toBeNull();
-    const reasonInput = dialog!.querySelector<HTMLInputElement>('input[name="reason"]')!;
+    const dialog = container.querySelector('[data-slot="pool-control-dialog"]')!;
+    const reasonInput = dialog.querySelector<HTMLInputElement>('input[name="reason"]')!;
     await act(async () => {
       setInputValue(reasonInput, "verify reset elapsed");
     });
 
-    const submitBtn = dialog!.querySelector<HTMLButtonElement>('button[type="submit"]')!;
     await act(async () => {
-      submitBtn.click();
+      dialog.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
     });
     await h.flush();
 
@@ -587,14 +557,13 @@ describe("sessions cockpit pools UI", () => {
     });
     expect(typeof (probeCall?.input as { key?: unknown }).key).toBe("string");
 
-    // Conflict notice shown AND queries refetched!
     expect(container.querySelector('[data-slot="control-conflict"]')?.textContent).toContain("Состояние изменилось");
     expect(listCalls).toBeGreaterThan(beforeListCalls);
     expect(summaryCalls).toBeGreaterThan(beforeSummaryCalls);
   });
 
-  test("release and resolve controls pass CAS generation/revision + key + reason + evidenceRef, and stale stream disables controls", async () => {
-    const h = await createTestHarness({
+  test("release and resolve controls pass CAS generation/revision + key + reason + evidenceRef, and revoked live notice locks controls", async () => {
+    const h = createMockUiHarness({
       onCall: (action, input) => {
         if (action === "session.pool.summary") return SAMPLE_SUMMARY;
         if (action === "session.pool.list") return { asOf: BASE_AS_OF, rev: 4, items: SAMPLE_POOLS };
@@ -612,10 +581,10 @@ describe("sessions cockpit pools UI", () => {
       },
     });
 
-    const page = h.registry.pages.find((p) => p.path === "/pools")!;
-    const container = await h.render(createElement(PageView, { page, params: {}, search: {} }));
+    const container = await h.render(
+      createElement(PoolsScreen.component, { params: {}, layout: "full", client: h.client }),
+    );
 
-    // 1. Release held pool provider-beta.
     const betaButtons = [...container.querySelectorAll<HTMLButtonElement>('[data-pool="provider-beta"] button')];
     const releaseBtn = betaButtons.find((b) => b.textContent?.includes("Снять удержание"))!;
     await act(async () => {
@@ -639,7 +608,6 @@ describe("sessions cockpit pools UI", () => {
       reason: "billing verified",
     });
 
-    // 2. Resolve uncertain operation on "Требуют решения" tab.
     await act(async () => {
       container.querySelector<HTMLButtonElement>('[data-tab="resolve"]')!.click();
     });
@@ -671,9 +639,9 @@ describe("sessions cockpit pools UI", () => {
       reason: "confirmed stopped",
     });
 
-    // 3. Stale stream dims page & disables all control buttons.
+    // Revoked / disconnected notice dims page & disables controls.
     await act(async () => {
-      h.setStreamStatus("retrying");
+      h.emitLive({ topic: "session.*", revoked: true, at: BASE_AS_OF + 5000 });
     });
     expect(container.querySelector('[data-slot="pools-page"]')?.getAttribute("data-stale")).toBe("true");
     expect(container.querySelector('[data-slot="pools-stale-banner"]')).not.toBeNull();
@@ -683,74 +651,75 @@ describe("sessions cockpit pools UI", () => {
     expect(disabledControls[0]?.disabled).toBe(true);
   });
 
-  test("stale revision conflict on operation.resolve shows conflict alert and refreshes operations", async () => {
-    let opCalls = 0;
-    const h = await createTestHarness({
+  test("NewSessionScreen checks pool readiness via session.pool.resolve, passes idempotent operationId, and navigates to created session", async () => {
+    const h = createMockUiHarness({
       onCall: (action, input) => {
-        if (action === "session.pool.summary") return SAMPLE_SUMMARY;
-        if (action === "session.pool.list") return { asOf: BASE_AS_OF, rev: 4, items: SAMPLE_POOLS };
-        if (action === "session.pool.operations") {
-          opCalls += 1;
-          const tab = (input as { tab?: string }).tab ?? "queue";
-          return { asOf: BASE_AS_OF, rev: 4 + opCalls, items: SAMPLE_OPERATIONS[tab] ?? [] };
+        if (action === "session.overview") {
+          return {
+            harnesses: [
+              {
+                name: "codex-main",
+                kind: "codex",
+                primary: true,
+                model: "gpt-5.4",
+                control: { start: true },
+                models: [{ id: "gpt-5.4", name: "GPT 5.4" }],
+              },
+            ],
+          };
         }
-        if (action === "session.operation.resolve") {
-          throw new HostCallError("session.operation.resolve", 409, "stale revision expectedRev 9", "conflict");
+        if (action === "session.pool.resolve") {
+          return {
+            pool: "openai-main",
+            lane: "fast",
+            available: true,
+          };
         }
-        return {};
-      },
-    });
-
-    const page = h.registry.pages.find((p) => p.path === "/pools")!;
-    const container = await h.render(createElement(PageView, { page, params: {}, search: {} }));
-
-    await act(async () => {
-      container.querySelector<HTMLButtonElement>('[data-tab="resolve"]')!.click();
-    });
-    await h.flush();
-    const beforeOpCalls = opCalls;
-
-    const resolveBtn = [...container.querySelectorAll<HTMLButtonElement>('[data-slot="operation-row"] button')].find((b) =>
-      b.textContent?.includes("Решить"),
-    )!;
-    await act(async () => {
-      resolveBtn.click();
-    });
-    const dialog = container.querySelector('[data-slot="pool-control-dialog"]')!;
-    await act(async () => {
-      setInputValue(dialog.querySelector<HTMLInputElement>('input[name="evidenceRef"]')!, "audit:checked");
-      setInputValue(dialog.querySelector<HTMLInputElement>('input[name="reason"]')!, "resolve stale test");
-    });
-    await act(async () => {
-      dialog.querySelector<HTMLButtonElement>('button[type="submit"]')!.click();
-    });
-    await h.flush();
-
-    expect(container.querySelector('[data-slot="control-conflict"]')?.textContent).toContain("Состояние изменилось");
-    expect(opCalls).toBeGreaterThan(beforeOpCalls);
-  });
-
-  test("PoolsTile renders host-wide counts independent of home project filter", async () => {
-    const h = await createTestHarness({
-      onCall: (action) => {
-        if (action === "session.pool.summary") return SAMPLE_SUMMARY;
-        if (action === "session.list") return { sessions: [], total: 0 };
+        if (action === "session.start") {
+          return {
+            session: "s-created-99",
+            ref: "codex-main native-99",
+            operation: (input as { operation?: string }).operation,
+          };
+        }
         return {};
       },
     });
 
     const container = await h.render(
-      createElement(Slot, {
-        name: "home.tile",
-        props: { project: "/synthetic/other-project" },
+      createElement(NewSessionScreen.component, {
+        params: { cwd: "/tmp/demo-worktree" },
+        layout: "full",
+        client: h.client,
       }),
     );
 
-    const tile = container.querySelector('[data-slot="pools-tile"]');
-    expect(tile).not.toBeNull();
-    expect(tile?.textContent).toContain("Весь хост");
-    expect(tile?.textContent).toContain("5/12");
-    expect(tile?.textContent).toContain("+1 без лимита");
-    expect(tile?.querySelector('a[href="/pools"]')).not.toBeNull();
+    // Pre-start pool readiness check ran automatically.
+    expect(h.calls.some((c) => c.action === "session.pool.resolve")).toBe(true);
+    expect(container.querySelector('[data-slot="pool-readiness"]')?.textContent).toContain("openai-main");
+    expect(container.querySelector('[data-slot="pool-readiness"]')?.textContent).toContain("Доступен");
+
+    const promptField = container.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')!;
+    await act(async () => {
+      setInputValue(promptField, "Inspect failing tests");
+    });
+
+    const form = container.querySelector("form")!;
+    await act(async () => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    await h.flush();
+
+    const startCall = h.calls.find((c) => c.action === "session.start");
+    expect(startCall).toBeDefined();
+    expect(startCall?.input).toMatchObject({
+      harness: "codex-main",
+      model: "gpt-5.4",
+      cwd: "/tmp/demo-worktree",
+      prompt: "Inspect failing tests",
+    });
+    expect(typeof startCall?.operationId).toBe("string");
+    expect((startCall?.input as { operation?: string }).operation).toBe(startCall?.operationId);
+    expect(h.visited).toContain(formatTarget(target.entity("session", "s-created-99")));
   });
 });

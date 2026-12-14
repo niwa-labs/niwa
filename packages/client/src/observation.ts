@@ -43,27 +43,6 @@ export const STATUS_ACTION: ActionName = actionName("niwa.host.status");
 /** The action that stops the host. */
 export const STOP_ACTION: ActionName = actionName("niwa.host.stop");
 
-/** The action that lists the cockpit modules the plugins offer. */
-export const CATALOG_ACTION: ActionName = actionName("niwa.cockpit.catalog");
-
-/** What the host lists of a cockpit module: who offers it, where its source is, and the hash of its code. */
-export const CockpitModuleListing = z.object({
-  /** The id of the module. */
-  id: z.string().min(1),
-  /** The plugin that offers it, and the version of that plugin. */
-  plugin: z.string().min(1),
-  version: z.string().min(1),
-  /** The module's entry file on the host's machine. */
-  entry: z.string().min(1),
-  /** The sha256 of the entry file and of every local file it imports, in hex. */
-  hash: z.string().regex(/^[0-9a-f]{64}$/),
-  /** The stylesheets of the module, each with its own hash. */
-  styles: z.array(z.object({ file: z.string().min(1), hash: z.string().regex(/^[0-9a-f]{64}$/) })),
-});
-
-export const CatalogOutput = z.object({ modules: z.array(CockpitModuleListing) });
-export type CatalogAnswer = z.output<typeof CatalogOutput>;
-
 /** What `niwa.host.status` accepts. */
 export const StatusInput = z.strictObject({
   plugin: z.string().min(1).optional().describe("Filter to one installed plugin name"),
@@ -75,6 +54,9 @@ export const StatusInput = z.strictObject({
 /** What the host answers about itself: its process, its home, its journal and what each plugin holds. */
 export const StatusOutput = z.object({
   pid: z.number().int(),
+  version: z.string().min(1).optional(),
+  uptimeMs: z.number().int().nonnegative().optional(),
+  health: z.enum(["ok", "degraded"]).optional(),
   home: z.string(),
   /** The position of the last record of the journal. */
   seq: z.number().int().nonnegative(),
@@ -85,6 +67,10 @@ export const StatusOutput = z.object({
       version: z.string().optional(),
       /** What the plugin counts: runs by state, open requests, live sessions. */
       summary: z.record(z.string(), z.number()).optional(),
+      /** Age in milliseconds of the last collected diagnostic counters. */
+      summaryAgeMs: z.number().int().nonnegative().optional(),
+      /** Error message when the last diagnostic counter collection failed. */
+      summaryError: z.string().optional(),
     }),
   ),
   nextCursor: z.string().min(1).optional(),

@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { action, actionRef, recordTypeName } from "@niwa-labs/core";
 import { HISTORY_ACCELERATOR, plugin } from "@niwa-labs/plugin";
 import type { HistoryAcceleratorOffer, Plugin, PluginApi, Subscriber } from "@niwa-labs/plugin";
+import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 import { HarnessInstanceRegistry, harnessId, requireAbility, sessionId } from "@niwa-labs/harness";
 import type { SessionId } from "@niwa-labs/harness";
 import { z } from "zod";
@@ -41,6 +42,7 @@ import {
 import type { EndSignal } from "./records.ts";
 import { HISTORY_MIGRATIONS, HistoryStore } from "./store.ts";
 import type { WatchStanding } from "./store.ts";
+import { createHistorySurface } from "./surface.ts";
 import { DEFAULT_WATCH_TIMING, SYSTEM_CLOCK, watchSession } from "./watch.ts";
 import type { WatchClock, WatchTiming } from "./watch.ts";
 
@@ -117,6 +119,17 @@ export function history(options: HistoryOptions): Plugin {
     };
     const getAccelerators = (): readonly HistoryAcceleratorOffer[] =>
       typeof api.offers === "function" ? api.offers(HISTORY_ACCELERATOR).map((entry) => entry.value) : [];
+    const historySurface = createHistorySurface({
+      store,
+      getIndex,
+      getAccelerators,
+      bindings,
+    });
+    if (typeof api.offer === "function") {
+      api.offer(SURFACE_SOURCE, historySurface.source);
+      for (const slice of historySurface.slices) api.offer(GLANCE_SLICE, slice);
+      api.offer(UI_MODULE, historySurface.uiModule);
+    }
     /** The watches that are on: the signal that stops one, and the task that settles when it has stopped writing. */
     const watches = new Map<string, { readonly controller: AbortController; finished: Promise<void> }>();
     const clock = options.clock ?? SYSTEM_CLOCK;

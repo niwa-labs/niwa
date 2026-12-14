@@ -122,12 +122,16 @@ test("renderOverview switches to compact domain listing on large hosts", () => {
   expect(out).not.toContain("box.write");
 });
 
-test("renderOverview offline lists all core CLI commands including serve and web", () => {
+test("renderOverview offline lists all core CLI commands including serve, web, and progress", () => {
   const out = renderOverview();
   expect(out).toContain("serve [-d] <file>");
   expect(out).toContain("web [--port N]");
   expect(out).toContain("mcp [--catalog MODE]");
+  expect(out).toContain("progress");
   expect(out).toContain("No host answers");
+  expect(builtinHelp("progress")).toContain("--human");
+  expect(builtinHelp("progress")).toContain("--agent");
+  expect(builtinHelp("progress")).toContain("--watch");
 });
 
 test("renderHelpTopic supports domains, exact actions, prefixes, keywords, --all, and explicit flow.<id>", () => {

@@ -16,7 +16,9 @@ import {
   CallToolRequestSchema,
   InitializeRequestSchema,
   LATEST_PROTOCOL_VERSION,
+  ListResourcesRequestSchema,
   ListToolsRequestSchema,
+  ReadResourceRequestSchema,
   SUPPORTED_PROTOCOL_VERSIONS,
   type CallToolResult,
 } from "@modelcontextprotocol/sdk/types.js";
@@ -52,10 +54,55 @@ import {
 } from "./tools.ts";
 import type { AssignedTask, Catalog, CatalogEntry, OpenQuestion, Tool } from "./tools.ts";
 
+import { CODEX_STATUSLINE_URI } from "@niwa-labs/adapters";
+import { BRIEF_CARD_BUILD_HASH, renderBriefCardHtml } from "./brief-card-html.ts";
+import {
+  BRIEF_CARD_MAX_BYTES,
+  BRIEF_CARD_SCHEMA_VERSION,
+  BRIEF_CARD_URI_PREFIX,
+  briefCardResourceUri,
+} from "./brief-card-types.ts";
+import {
+  NIWA_GLANCE,
+  NIWA_OPEN,
+  SURFACE_READ_NAME,
+  SURFACE_RESOLVE_NAME,
+  WEB_ENDPOINT_NAME,
+  buildNiwaGlanceTool,
+  buildNiwaOpenTool,
+  executeNiwaGlance,
+  executeNiwaOpen,
+  listSurfaceResources,
+  profileIncludesCodex,
+  profileIncludesGui,
+  readBriefCardResource,
+  readCodexStatuslineResource,
+  type McpProfile,
+} from "./surface-tools.ts";
+
 export { catalogOf } from "./tools.ts";
 export type { Catalog, Tool } from "./tools.ts";
 export { TOOL_CALL, TOOL_SEARCH } from "./search.ts";
 export type { ToolSearchItem, ToolSearchResult } from "./search.ts";
+export { BRIEF_CARD_BUILD_HASH, renderBriefCardHtml };
+export { BRIEF_CARD_MAX_BYTES, BRIEF_CARD_SCHEMA_VERSION, BRIEF_CARD_URI_PREFIX, briefCardResourceUri };
+export type {
+  BriefCardItem,
+  BriefCardMeasure,
+  BriefCardOrigin,
+  BriefCardPayload,
+  BriefCardScope,
+  BriefCardSection,
+  BriefCardSectionStatus,
+  BriefCardSeverity,
+  EstimateSource,
+  ProgressBottleneck,
+  ProgressNode,
+  ProgressNodeState,
+  ProgressSummary,
+  ProgressUnit,
+} from "./brief-card-types.ts";
+export { NIWA_GLANCE, NIWA_OPEN, type McpProfile };
 
 /** How the MCP server exposes actions in `tools/list`. */
 export type McpCatalogMode = "auto" | "search" | "direct";
@@ -64,7 +111,7 @@ export type McpCatalogMode = "auto" | "search" | "direct";
 export const DIRECT_CATALOG_THRESHOLD = 20;
 
 const SERVER_INFO = { name: "niwa", version: "0.1.0" } as const;
-const SERVER_CAPABILITIES = { tools: { listChanged: true } } as const;
+const SERVER_CAPABILITIES = { tools: { listChanged: true }, resources: {} } as const;
 
 /** Maximum pages read when probing assigned tasks or open questions. */
 const MAX_PROBE_PAGES = 50;
@@ -118,6 +165,8 @@ export interface McpServerOptions {
   readonly visible?: readonly string[];
   /** Catalog exposure mode: `auto` (default), `search`, or `direct`. */
   readonly catalog?: McpCatalogMode;
+  /** Surface profile: `text` (default, zero extra tools), `gui` (`niwa_open`), `codex` (`niwa_glance`), or `all`. */
+  readonly profile?: McpProfile;
   /**
    * The mark the server was given (`NIWA_SESSION_MARK`): it names the session the server serves,
    * so the tool that answers a question can carry the exact schema of its open questions.
@@ -134,6 +183,7 @@ export interface McpServerOptions {
 /** Build the MCP server of one home. */
 export function createMcpServer(opts: McpServerOptions): McpServer {
   const catalogMode: McpCatalogMode = opts.catalog ?? "auto";
+  const profile: McpProfile = opts.profile ?? "text";
   // A server serves one transport, so one connection: its fallback session id is its own.
   const connectionId = randomUUID();
   const bindings = new Map<SessionId, Promise<Binding>>();
@@ -213,6 +263,14 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
     };
   });
 
+  const surfaceToolsFor = (loaded: CachedCatalog): Tool[] => {
+    if (!loaded.canReadSurface) return [];
+    const extra: Tool[] = [];
+    if (profileIncludesGui(profile)) extra.push(buildNiwaOpenTool(BRIEF_CARD_BUILD_HASH));
+    if (profileIncludesCodex(profile)) extra.push(buildNiwaGlanceTool());
+    return extra;
+  };
+
   // The tools as the session sees them now, and the fingerprint of the last list the server
   // gave out or looked at: the harness caches `tools[]`, so it is told only when this changes.
   const shownTools = async (api: Binding["api"]): Promise<Tool[]> => {
@@ -227,7 +285,7 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
         opts.mark,
         deniedProbes,
       );
-      return exactFinishTool(
+      const withTasks = await exactFinishTool(
         api,
         withQuestions,
         loaded.direct.actions,
@@ -235,8 +293,9 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
         loaded.taskAssignedAction,
         deniedProbes,
       );
+      return [...withTasks, ...surfaceToolsFor(loaded)];
     }
-    const tools: Tool[] = [buildToolSearchTool(loaded.domains), buildToolCallTool()];
+    const tools: Tool[] = [buildToolSearchTool(loaded.domains), buildToolCallTool(), ...surfaceToolsFor(loaded)];
     if (loaded.submitAnswerEntry !== undefined && opts.mark !== undefined) {
       const questions = await probeOpenQuestions(api, opts.mark, loaded.openQuestionsAction, deniedProbes);
       if (questions !== undefined && questions.length > 0) {
@@ -336,15 +395,60 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
     void watch().catch(() => undefined);
   };
 
+  server.setRequestHandler(ListResourcesRequestSchema, async (_request, extra) => {
+    const { api } = await bindingOf(extra.sessionId);
+    const loaded = cachedCatalog ?? (await loadCatalog(api));
+    return {
+      resources: listSurfaceResources(profile, loaded.canReadSurface, BRIEF_CARD_BUILD_HASH),
+    };
+  });
+
+  server.setRequestHandler(ReadResourceRequestSchema, async (request, extra) => {
+    const uri = request.params.uri;
+    const { api } = await bindingOf(extra.sessionId);
+    const loaded = cachedCatalog ?? (await loadCatalog(api));
+
+    if (profileIncludesGui(profile) && loaded.canReadSurface) {
+      const briefCard = readBriefCardResource(uri, BRIEF_CARD_BUILD_HASH);
+      if (briefCard !== undefined) return briefCard;
+    }
+
+    if (profileIncludesCodex(profile) && loaded.canReadSurface && uri === CODEX_STATUSLINE_URI) {
+      return await readCodexStatuslineResource(api, request.params._meta, extra.signal);
+    }
+
+    throw new Error(`unknown or unavailable resource "${uri}"`);
+  });
+
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
     const binding = await bindingOf(extra.sessionId);
     try {
+      const toolName = request.params.name;
+      const rawArgs = (request.params.arguments ?? {}) as Record<string, unknown>;
+      if (toolName === NIWA_OPEN || toolName === NIWA_GLANCE) {
+        let cached = cachedCatalog;
+        if (cached === undefined) cached = await loadCatalog(binding.api);
+        if (toolName === NIWA_OPEN) {
+          if (!profileIncludesGui(profile) || !cached.canReadSurface) {
+            throw new Error(`there is no tool "${NIWA_OPEN}"`);
+          }
+          return await executeNiwaOpen(binding.api, opts.home, rawArgs, {
+            canResolve: cached.canResolveSurface,
+            canWebEndpoint: cached.canWebEndpoint,
+            signal: extra.signal,
+          });
+        }
+        if (!profileIncludesCodex(profile) || !cached.canReadSurface) {
+          throw new Error(`there is no tool "${NIWA_GLANCE}"`);
+        }
+        return await executeNiwaGlance(binding.api, rawArgs, extra.signal);
+      }
       // The request's cancellation is the call's: a caller that gave up does not leave a waiter on the host.
       return answer(
         await callTool(
           binding,
-          request.params.name,
-          (request.params.arguments ?? {}) as Record<string, unknown>,
+          toolName,
+          rawArgs,
           () => cachedCatalog,
           loadCatalog,
           () => {
@@ -569,6 +673,9 @@ interface CachedCatalog {
   readonly openQuestionsAction: ActionDescription | undefined;
   readonly submitAnswerEntry: CatalogEntry | undefined;
   readonly taskFinishEntry: CatalogEntry | undefined;
+  readonly canReadSurface: boolean;
+  readonly canResolveSurface: boolean;
+  readonly canWebEndpoint: boolean;
 }
 
 function resolveEffectiveMode(
@@ -607,6 +714,9 @@ function buildCachedCatalog(
     taskAssignedAction !== undefined && (visible === undefined || visible.includes(TASK_ASSIGNED));
   const submitAnswerEntry = searchableEntries.find((entry) => entry.action.name === SUBMIT_ANSWER);
   const taskFinishEntry = searchableEntries.find((entry) => entry.action.name === TASK_FINISH);
+  const canReadSurface = callableByAction.has(SURFACE_READ_NAME);
+  const canResolveSurface = callableByAction.has(SURFACE_RESOLVE_NAME);
+  const canWebEndpoint = callableByAction.has(WEB_ENDPOINT_NAME);
 
   return {
     description,
@@ -622,6 +732,9 @@ function buildCachedCatalog(
     openQuestionsAction,
     submitAnswerEntry,
     taskFinishEntry,
+    canReadSurface,
+    canResolveSurface,
+    canWebEndpoint,
   };
 }
 

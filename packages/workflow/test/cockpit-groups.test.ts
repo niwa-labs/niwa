@@ -3,7 +3,7 @@
 import { expect, test } from "bun:test";
 
 import type { RunEntry } from "../src/actions.ts";
-import { directoryName, groupByDirectory } from "../src/cockpit/groups.ts";
+import { directoryName, groupByDirectory } from "../src/ui/groups.ts";
 
 function entry(run: string, requestedAt: string, directory?: string): RunEntry {
   return { run, name: run, state: "finished", requestedAt, about: "", requests: 0, ...(directory === undefined ? {} : { directory }) };

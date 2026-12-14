@@ -1,0 +1,16 @@
+{
+  "name": "@niwa-labs/opencode-plugin",
+  "version": "0.7.0",
+  "description": "Native OpenCode TUI and GUI plugin for local Niwa integration.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./tui": "./src/tui.ts",
+    "./gui": "./src/gui.ts"
+  },
+  "dependencies": {
+    "@niwa-labs/adapters": "*",
+    "@niwa-labs/client": "*"
+  }
+}

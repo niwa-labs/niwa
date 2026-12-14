@@ -63,6 +63,13 @@ export interface PoolViewsDeps {
   readonly legacyRunningSessions?: () => ReadonlyArray<{ readonly session: SessionRef; readonly route: RouteSnapshot }>;
 }
 
+/** Raw pre-auth host operation snapshot for surface sources (authorization enforced in `visible()`). */
+export interface PoolOperationSnapshot extends OperationRow {
+  readonly actor: string;
+  readonly rawSession?: SessionRef;
+  readonly rawRun?: string;
+}
+
 interface SignedPoolCursor {
   readonly a: string;
   readonly f: string;
@@ -429,6 +436,187 @@ export class PoolViews {
       items: page,
       ...(next === undefined ? {} : { next }),
     };
+  }
+
+  /**
+   * Read every configured pool (and its nested lanes & active protections) without pagination limits.
+   * Used by surface sources so auth/projection sees the complete host pool state.
+   */
+  listAllPoolItems(): {
+    readonly asOf: number;
+    readonly rev: number;
+    readonly items: PoolListItem[];
+  } {
+    const items: PoolListItem[] = [];
+    let cursor: string | undefined;
+    let asOf = this.#deps.now();
+    let rev = this.#deps.ledger.currentRev();
+    for (;;) {
+      const page = this.listPools({ limit: POOL_LIST_MAX, ...(cursor === undefined ? {} : { cursor }) });
+      asOf = page.asOf;
+      rev = page.rev;
+      items.push(...page.items);
+      if (page.next === undefined || page.items.length === 0) break;
+      cursor = page.next;
+    }
+    return { asOf, rev, items };
+  }
+
+  /**
+   * Read raw pre-auth operation snapshots for surface sources (optionally filtered to specific `opIds`
+   * for O(K) keyed lookup). Never applies a 50/100 page cap — authorization runs per-row in `visible()`.
+   */
+  listOperationSnapshots(opts?: {
+    readonly opIds?: readonly string[];
+    readonly includeFailed?: boolean;
+  }): {
+    readonly asOf: number;
+    readonly rev: number;
+    readonly rows: PoolOperationSnapshot[];
+  } {
+    const asOf = this.#deps.now();
+    const rev = this.#deps.ledger.currentRev();
+    const db = this.#deps.db();
+    if (db === undefined) return { asOf, rev, rows: [] };
+    if (opts?.opIds !== undefined && opts.opIds.length === 0) {
+      return { asOf, rev, rows: [] };
+    }
+
+    const states: OperationState[] = opts?.includeFailed
+      ? [...UNRESOLVED_STATES, "failed", "expired"]
+      : [...UNRESOLVED_STATES];
+
+    const rawOps =
+      opts?.opIds !== undefined
+        ? db
+            .select()
+            .from(sessionOperationTable)
+            .where(inArray(sessionOperationTable.op, [...opts.opIds]))
+            .orderBy(desc(sessionOperationTable.created), asc(sessionOperationTable.op))
+            .all()
+            .filter((row) => states.includes(row.state as OperationState))
+        : db
+            .select()
+            .from(sessionOperationTable)
+            .where(inArray(sessionOperationTable.state, states))
+            .orderBy(desc(sessionOperationTable.created), asc(sessionOperationTable.op))
+            .all();
+
+    if (rawOps.length === 0) {
+      return { asOf, rev, rows: [] };
+    }
+
+    const opIds = rawOps.map((o) => o.op);
+    const queueMap = new Map<string, { ticket: number; eligibleAt: number }>();
+    for (const q of db
+      .select()
+      .from(sessionQueueTable)
+      .where(inArray(sessionQueueTable.op, opIds))
+      .all()) {
+      queueMap.set(q.op, { ticket: q.ticket, eligibleAt: q.eligibleAt });
+    }
+
+    const scopeMap = new Map<string, typeof sessionQuotaScopeTable.$inferSelect>();
+    for (const s of db.select().from(sessionQuotaScopeTable).all()) {
+      scopeMap.set(s.scope, s);
+    }
+
+    const activeByScope = new Map<string, number>();
+    for (const c of db.select().from(sessionChargeTable).all()) {
+      if (c.expires !== null && c.expires <= asOf) continue;
+      activeByScope.set(c.scope, (activeByScope.get(c.scope) ?? 0) + 1);
+    }
+
+    const latestRetryByOp = new Map<string, typeof sessionRetryPlanTable.$inferSelect>();
+    for (const p of db
+      .select()
+      .from(sessionRetryPlanTable)
+      .where(inArray(sessionRetryPlanTable.op, opIds))
+      .orderBy(asc(sessionRetryPlanTable.failedAttempt))
+      .all()) {
+      latestRetryByOp.set(p.op, p);
+    }
+
+    const latestAttemptByOp = new Map<string, typeof sessionAttemptTable.$inferSelect>();
+    for (const a of db
+      .select()
+      .from(sessionAttemptTable)
+      .where(inArray(sessionAttemptTable.op, opIds))
+      .orderBy(asc(sessionAttemptTable.n))
+      .all()) {
+      latestAttemptByOp.set(a.op, a);
+    }
+
+    const rows: PoolOperationSnapshot[] = [];
+    for (const op of rawOps) {
+      const route = JSON.parse(op.route) as RouteSnapshot;
+      const plan = latestRetryByOp.get(op.op);
+      const attempt = latestAttemptByOp.get(op.op);
+      const failure = parseJson<{ kind?: TurnFailureKind; code?: string; delivery?: TurnFailureDelivery }>(attempt?.failure);
+      const queueInfo = op.state === "queued" ? queueMap.get(op.op) : undefined;
+
+      let blockedBy: string | undefined;
+      let maxScopeUntil: number | undefined;
+      if (op.state === "queued" || op.state === "retry_due") {
+        for (const scopeId of route.scopes) {
+          const s = scopeMap.get(scopeId);
+          if (s === undefined) continue;
+          const gate = effectiveGateOf(s.gate as PoolGate, s.untilMs, asOf);
+          if (gate === "held") {
+            blockedBy = scopeId;
+          } else if (gate === "gated" && s.untilMs !== null && asOf < s.untilMs) {
+            if (maxScopeUntil === undefined || s.untilMs > maxScopeUntil) {
+              maxScopeUntil = s.untilMs;
+              blockedBy = scopeId;
+            }
+          } else if (gate === "half-open" && s.probeOp !== null && s.probeOp !== op.op) {
+            blockedBy ??= scopeId;
+          }
+        }
+        if (blockedBy === undefined && op.state === "queued") {
+          for (const scopeId of [...route.scopes].reverse()) {
+            const cap = this.#deps.policy.scopeOf(scopeId)?.cap;
+            if (cap !== undefined && (activeByScope.get(scopeId) ?? 0) >= cap) {
+              blockedBy = scopeId;
+              break;
+            }
+          }
+        }
+      }
+
+      const localDue = plan?.localDue ?? (op.state === "retry_due" ? op.due ?? undefined : undefined);
+      const effectiveDueCandidates = [localDue, maxScopeUntil].filter((v): v is number => v !== undefined);
+      const effectiveDue =
+        effectiveDueCandidates.length === 0 ? undefined : Math.max(...effectiveDueCandidates);
+
+      rows.push({
+        operation: op.op,
+        revision: op.rev,
+        actor: op.actor,
+        originKind: op.originKind as OriginKind,
+        ...(op.originLabel === null ? {} : { originLabel: op.originLabel }),
+        ...(op.session === null ? {} : { session: op.session, rawSession: op.session as SessionRef }),
+        ...(op.run === null ? {} : { run: op.run, rawRun: op.run }),
+        pool: route.pool,
+        ...(route.lane === undefined ? {} : { lane: route.lane }),
+        state: op.state as OperationState,
+        ...(queueInfo === undefined ? {} : { ticket: queueInfo.ticket }),
+        ...(blockedBy === undefined ? {} : { blockedBy }),
+        attempt: op.attempt,
+        ...(plan === undefined ? {} : { retryOrdinal: plan.ordinal }),
+        ...(failure?.kind === undefined ? {} : { failureKind: failure.kind }),
+        ...(failure?.code === undefined ? {} : { safeCode: failure.code }),
+        ...((attempt?.delivery ?? failure?.delivery) === undefined
+          ? {}
+          : { delivery: (attempt?.delivery ?? failure?.delivery) as TurnFailureDelivery }),
+        ...(localDue === undefined ? {} : { localDue }),
+        ...(effectiveDue === undefined ? {} : { effectiveDue }),
+        since: op.created,
+        canResolve: op.state === "uncertain",
+      });
+    }
+
+    return { asOf, rev, rows };
   }
 
   /**

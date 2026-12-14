@@ -91,6 +91,7 @@ interface PendingSlot {
   readonly schema: z.ZodType<unknown>;
   readonly jsonSchema: JsonSchemaValue;
   readonly registeredSeq: number;
+  readonly registeredAt: number;
   readonly registeredStartSeq: number;
   turn?: number;
   steeredIntoRunningTurn: boolean;
@@ -101,6 +102,17 @@ interface PendingSlot {
   readonly reject: (error: Error) => void;
   readonly onAnswered?: (value: unknown) => void;
   readonly cleanup: () => void;
+}
+
+/** Snapshot of an active pending turn ask exposed to in-memory surface observers. */
+export interface PendingAskSummary {
+  readonly id: string;
+  readonly session: SessionRef;
+  readonly schema: JsonSchemaValue;
+  readonly registeredSeq: number;
+  readonly registeredAt: number;
+  readonly delivered: boolean;
+  readonly turn?: number;
 }
 
 /** Handle returned by `PendingTurnAsks.register` for the owning `askNonNative` call. */
@@ -147,8 +159,10 @@ export class PendingTurnAsks {
   private readonly active = new Map<string, PendingSlot>();
   private readonly settled = new Map<string, { readonly session: SessionRef; readonly status: "answered" | "closed" }>();
   private readonly unclaimedStarts = new Map<SessionRef, Array<{ readonly seq: number; readonly turn: number }>>();
+  private readonly changeListeners = new Set<(changedIds: readonly string[], generation: number) => void>();
   private nextSeq = 0;
   private startSeq = 0;
+  private changeGen = 0;
 
   /** Number of currently active pending slots (for diagnostics and tests). */
   get size(): number {
@@ -158,6 +172,59 @@ export class PendingTurnAsks {
   /** Monotonic registration sequence watermark for scoping detach cleanup to prior slots. */
   currentSeq(): number {
     return this.nextSeq;
+  }
+
+  /** Monotonic in-memory change generation paired with `onChange`. */
+  generation(): number {
+    return this.changeGen;
+  }
+
+  /** Subscribe to in-memory pending ask opens, deliveries, answers, and closures (zero journal writes). */
+  onChange(listener: (changedIds: readonly string[], generation: number) => void): () => void {
+    this.changeListeners.add(listener);
+    return () => {
+      this.changeListeners.delete(listener);
+    };
+  }
+
+  /** List all currently open pending turn asks across all sessions. */
+  listAll(): PendingAskSummary[] {
+    const out: PendingAskSummary[] = [];
+    for (const slot of this.active.values()) {
+      out.push(this.toSummary(slot));
+    }
+    return out;
+  }
+
+  /** Look up one active pending ask by id. */
+  get(id: string): PendingAskSummary | undefined {
+    const slot = this.active.get(id);
+    return slot === undefined ? undefined : this.toSummary(slot);
+  }
+
+  private toSummary(slot: PendingSlot): PendingAskSummary {
+    return {
+      id: slot.id,
+      session: slot.session,
+      schema: slot.jsonSchema,
+      registeredSeq: slot.registeredSeq,
+      registeredAt: slot.registeredAt,
+      delivered: slot.delivered,
+      ...(slot.turn === undefined ? {} : { turn: slot.turn }),
+    };
+  }
+
+  private emitChange(ids: readonly string[]): void {
+    if (ids.length === 0) return;
+    this.changeGen += 1;
+    const gen = this.changeGen;
+    for (const listener of this.changeListeners) {
+      try {
+        listener(ids, gen);
+      } catch {
+        // Ignore observer errors.
+      }
+    }
   }
 
   /** Open questions currently awaiting an answer from `session`. */
@@ -202,6 +269,7 @@ export class PendingTurnAsks {
       schema: args.schema,
       jsonSchema: args.jsonSchema,
       registeredSeq: ++this.nextSeq,
+      registeredAt: Date.now(),
       registeredStartSeq: this.startSeq,
       steeredIntoRunningTurn: false,
       delivered: false,
@@ -221,6 +289,7 @@ export class PendingTurnAsks {
       slot.settled = true;
       slot.cleanup();
       this.rememberSettled(id, slot.session, "closed");
+      this.emitChange([id]);
       slot.deliveryDone.resolve();
       slot.reject(error);
     };
@@ -254,11 +323,13 @@ export class PendingTurnAsks {
           }
         }
       }
+      this.emitChange([id]);
       slot.deliveryDone.resolve();
     };
 
     this.active.set(id, slot);
     args.signal?.addEventListener("abort", onAbort, { once: true });
+    this.emitChange([id]);
 
     return {
       id,
@@ -316,6 +387,7 @@ export class PendingTurnAsks {
     slot.settled = true;
     slot.cleanup();
     this.rememberSettled(slot.id, slot.session, "answered");
+    this.emitChange([slot.id]);
     slot.deliveryDone.resolve();
     slot.resolve(parsed.value);
     return { accepted: true };
@@ -394,6 +466,7 @@ export class PendingTurnAsks {
     slot.settled = true;
     slot.cleanup();
     this.rememberSettled(slot.id, slot.session, "closed");
+    this.emitChange([slot.id]);
     slot.deliveryDone.resolve();
     slot.reject(error);
   }
