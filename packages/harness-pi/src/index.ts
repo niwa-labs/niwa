@@ -14,12 +14,13 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 
-import { ADMITTED, NoOptions, UNSUPPORTED, VERIFIED, defineHarnessKind, kindOptions } from "@niwa-labs/harness";
+import { ADMITTED, UNSUPPORTED, VERIFIED, defineHarnessKind } from "@niwa-labs/harness";
 import type { HarnessBinding, InstanceOptions, KindCapabilities, SideCapabilities } from "@niwa-labs/harness";
 
 import { installPiInsert } from "./insert/index.ts";
 import { PI_LAUNCH, PiControl } from "./control.ts";
 import type { PiControlOptions } from "./control.ts";
+import { PI_OPTIONS } from "./options.ts";
 import { piReading } from "./reading.ts";
 
 /** The id of the pi harness kind. */
@@ -80,8 +81,8 @@ export const PI_CAPABILITIES: KindCapabilities = {
   insert: { nested: UNSUPPORTED, compaction: ADMITTED, manualOpen: VERIFIED, permission: UNSUPPORTED, end: VERIFIED },
 };
 
-/** The block a pi session takes at its start: `pi`, with no option of its own yet. */
-export const PI_OPTIONS = kindOptions("pi", NoOptions);
+/** The block a pi session takes at its start: `pi`, checked by `PiSessionOptions`. */
+export { PI_OPTIONS, PiSessionOptions, piBlockOf } from "./options.ts";
 
 /**
  * How a pi installation is found.

@@ -108,6 +108,7 @@ import { LIVE_PROCESS_REFUSAL, spawnAgent, stopProcessGroup } from "@niwa-labs/s
 import type { AgentProcess } from "@niwa-labs/sandbox";
 import { z } from "zod";
 import { PI_INSTANCE_ENV } from "./insert/insert.ts";
+import { piBlockOf } from "./options.ts";
 import { piToolShape } from "./tools.ts";
 import { PI_MCP_SERVERS_ENV, encodeServers, piToolPattern } from "./mcp/servers.ts";
 import { AssistantMessageSchema, ImageContentSchema } from "./protocol/messages.ts";
@@ -810,6 +811,8 @@ class LiveSession {
   turnStderr = "";
   /** The host-authorized systemAppend this process was launched with, if any. */
   readonly systemAppend: string | undefined;
+  /** Whether this process was launched with `codemode` enabled for `niwa-only` mode. */
+  readonly codemode: boolean;
   /** The answers of pi that are waited for. */
   readonly pending = new Map<RequestId, (settled: Settled) => void>();
   /** The part of the wire that has not ended in a line yet. */
@@ -823,11 +826,18 @@ class LiveSession {
   /** The dialogs pi asked before it named the session: they wait for the name. */
   early: PendingDialog[] = [];
 
-  constructor(child: AgentProcess, cwd: string, reverse: ReverseHandler | undefined, systemAppend: string | undefined = undefined) {
+  constructor(
+    child: AgentProcess,
+    cwd: string,
+    reverse: ReverseHandler | undefined,
+    systemAppend: string | undefined = undefined,
+    codemode = false,
+  ) {
     this.child = child;
     this.cwd = cwd;
     this.reverse = reverse;
     this.systemAppend = systemAppend;
+    this.codemode = codemode;
   }
 
   /** The process is gone: nobody waits for the dialogs, and their questions are closed. */
@@ -869,6 +879,7 @@ export class PiControl implements PiSessionControl {
 
   readonly #harness: HarnessId;
   readonly #options: PiControlOptions;
+  readonly #codemode: boolean;
   readonly #sessions = new Map<string, LiveSession>();
   /** Every process this side owns, named or not yet named. */
   readonly #owned = new Set<LiveSession>();
@@ -879,6 +890,7 @@ export class PiControl implements PiSessionControl {
   readonly #efforts = new Map<string, string>();
   readonly #tools = new Map<string, ToolsMode>();
   readonly #disabledTools = new Map<string, readonly string[]>();
+  readonly #codemodes = new Map<string, boolean>();
   readonly #cwds = new Map<string, string>();
   /** The starts of processes that have not returned one yet: a dispose waits for them. */
   readonly #spawning = new Set<Promise<unknown>>();
@@ -892,6 +904,7 @@ export class PiControl implements PiSessionControl {
   constructor(options: PiControlOptions) {
     this.#harness = options.harness as HarnessId;
     this.#options = options;
+    this.#codemode = options.codemode === true;
   }
 
   /** The harness this side belongs to. */
@@ -910,8 +923,10 @@ export class PiControl implements PiSessionControl {
     this.#requireOpen("start");
     this.#refuseSeen("start", options.visible, options.servers);
     const disabledTools = options.visible?.disabledTools ?? [];
+    const requestedBlock = piBlockOf(options.blocks);
+    const codemode = requestedBlock?.codemode ?? this.#codemode;
     const toolFlags = [
-      ...piToolsModeFlags(this.#harness, "start", options.tools, options.servers, { codemode: this.#options.codemode === true }),
+      ...piToolsModeFlags(this.#harness, "start", options.tools, options.servers, { codemode }),
       ...piExcludeToolFlags(this.#harness, "start", disabledTools),
     ];
     const mode = modeOf(options.mode, this.#options.mode, PI_LAUNCH);
@@ -925,7 +940,7 @@ export class PiControl implements PiSessionControl {
     const systemAppend = normalizeSystemAppend(options.systemAppend);
     const systemAppendArg = systemAppend === undefined ? undefined : piSystemAppendArg(this.#harness, "start", cwd, systemAppend);
     // pi names the session in its answer to `get_state`, before any prompt.
-    const session = await this.#spawn(cwd, undefined, "start", options.model, options.effort, toolFlags, systemAppend, systemAppendArg, options);
+    const session = await this.#spawn(cwd, undefined, "start", options.model, options.effort, toolFlags, systemAppend, systemAppendArg, codemode, options);
     await this.#publish(session, "start");
     this.#rememberLaunch(session.nativeId, {
       cwd,
@@ -933,6 +948,7 @@ export class PiControl implements PiSessionControl {
       tools: options.tools,
       disabledTools,
       systemAppend,
+      codemode,
     });
     const id = makeSessionId(this.#harness, session.nativeId);
     // The caller knows the session before its prompt goes: a start cut off while its first turn is
@@ -981,6 +997,10 @@ export class PiControl implements PiSessionControl {
     const held = known !== undefined && !known.ended && !known.stopping ? known : undefined;
     if (held !== undefined) {
       this.#systemAppends.assertLiveUnchanged(this.#harness, options, held.systemAppend);
+      const requestedBlock = piBlockOf(options?.blocks);
+      if (requestedBlock?.codemode !== undefined && requestedBlock.codemode !== held.codemode) {
+        throw new Unsupported(this.#harness, "control", "resume", "cannot change codemode on a running pi process");
+      }
       if (
         options?.tools !== undefined ||
         options?.box !== undefined ||
@@ -995,8 +1015,10 @@ export class PiControl implements PiSessionControl {
     }
     const tools = options?.tools ?? this.#tools.get(id.native);
     const disabledTools = options?.visible !== undefined ? options.visible.disabledTools : (this.#disabledTools.get(id.native) ?? []);
+    const requestedBlock = piBlockOf(options?.blocks);
+    const codemode = requestedBlock?.codemode ?? this.#codemodes.get(id.native) ?? this.#codemode;
     const toolFlags = [
-      ...piToolsModeFlags(this.#harness, "resume", tools, options?.servers, { codemode: this.#options.codemode === true }),
+      ...piToolsModeFlags(this.#harness, "resume", tools, options?.servers, { codemode }),
       ...piExcludeToolFlags(this.#harness, "resume", disabledTools),
     ];
     requireLaunch(this.#harness, PI_LAUNCH, {
@@ -1026,7 +1048,7 @@ export class PiControl implements PiSessionControl {
       );
     }
     const effort = options?.effort ?? this.#efforts.get(id.native);
-    const session = await this.#spawn(cwd, file, "resume", options?.model, effort, toolFlags, systemAppend, systemAppendArg, options ?? {});
+    const session = await this.#spawn(cwd, file, "resume", options?.model, effort, toolFlags, systemAppend, systemAppendArg, codemode, options ?? {});
     // pi opened the file it was given; a session it names otherwise is not the one that was
     // asked for, and holding it under the old id would continue a conversation that is not it.
     if (session.nativeId !== id.native) {
@@ -1045,6 +1067,7 @@ export class PiControl implements PiSessionControl {
       tools,
       disabledTools,
       systemAppend,
+      codemode,
     });
     return { session, fresh: true };
   }
@@ -1057,6 +1080,7 @@ export class PiControl implements PiSessionControl {
       readonly tools: ToolsMode | undefined;
       readonly disabledTools: readonly string[];
       readonly systemAppend: string | undefined;
+      readonly codemode: boolean;
     },
   ): void {
     this.#cwds.set(nativeId, launch.cwd);
@@ -1064,6 +1088,7 @@ export class PiControl implements PiSessionControl {
     if (launch.tools !== undefined) this.#tools.set(nativeId, launch.tools);
     if (launch.disabledTools.length > 0) this.#disabledTools.set(nativeId, [...launch.disabledTools]);
     else this.#disabledTools.delete(nativeId);
+    this.#codemodes.set(nativeId, launch.codemode);
     this.#systemAppends.remember(nativeId, launch.systemAppend);
   }
 
@@ -1354,6 +1379,7 @@ export class PiControl implements PiSessionControl {
     this.#cachedModels = undefined;
     this.#inflightModels = undefined;
     this.#sessions.clear();
+    this.#codemodes.clear();
     this.#systemAppends.clear();
     // A process that is still being started stops itself the moment it is returned, and the dispose
     // does not end before that has happened.
@@ -1463,9 +1489,10 @@ export class PiControl implements PiSessionControl {
     toolFlags: readonly string[],
     systemAppend: string | undefined,
     systemAppendArg: string | undefined,
+    codemode: boolean,
     plan: Pick<StartOptions, "env" | "box" | "reverse" | "servers">,
   ): Promise<LiveSession> {
-    const starting = this.#launch(cwd, file, ability, model, effort, toolFlags, systemAppend, systemAppendArg, plan);
+    const starting = this.#launch(cwd, file, ability, model, effort, toolFlags, systemAppend, systemAppendArg, codemode, plan);
     this.#spawning.add(starting);
     const done = (): void => void this.#spawning.delete(starting);
     starting.then(done, done);
@@ -1473,7 +1500,7 @@ export class PiControl implements PiSessionControl {
   }
 
   #spawnEphemeral(cwd: string): Promise<LiveSession> {
-    const starting = this.#launchProcess(cwd, ["--mode", "rpc", "--no-session"], "listModels", undefined, {});
+    const starting = this.#launchProcess(cwd, ["--mode", "rpc", "--no-session"], "listModels", undefined, false, {});
     this.#spawning.add(starting);
     const done = (): void => void this.#spawning.delete(starting);
     starting.then(done, done);
@@ -1485,6 +1512,7 @@ export class PiControl implements PiSessionControl {
     args: readonly string[],
     ability: "start" | "resume" | "listModels",
     systemAppend: string | undefined,
+    codemode: boolean,
     plan: Pick<StartOptions, "env" | "box" | "reverse" | "servers">,
   ): Promise<LiveSession> {
     const binary = this.#options.binary ?? "pi";
@@ -1498,7 +1526,7 @@ export class PiControl implements PiSessionControl {
       detached: process.platform !== "win32",
       box: plan.box,
     });
-    const session = new LiveSession(child, cwd, plan.reverse, systemAppend);
+    const session = new LiveSession(child, cwd, plan.reverse, systemAppend, codemode);
     this.#owned.add(session);
 
     child.stdout.setEncoding("utf8");
@@ -1531,6 +1559,7 @@ export class PiControl implements PiSessionControl {
     toolFlags: readonly string[],
     systemAppend: string | undefined,
     systemAppendArg: string | undefined,
+    codemode: boolean,
     plan: Pick<StartOptions, "env" | "box" | "reverse" | "servers">,
   ): Promise<LiveSession> {
     const args = ["--mode", "rpc"];
@@ -1546,7 +1575,7 @@ export class PiControl implements PiSessionControl {
     const servers = plan.servers ?? [];
     if (servers.length > 0) args.push("--extension", TOOLS_EXTENSION);
 
-    const session = await this.#launchProcess(cwd, args, ability, systemAppend, plan);
+    const session = await this.#launchProcess(cwd, args, ability, systemAppend, codemode, plan);
 
     try {
       const state = await this.#state(session);

@@ -127,12 +127,43 @@ export interface ScriptRequestWaitResult {
 /** One thing a box asks for: a profile by its name, `"project"`, `"toolchains"`, or a path or a host. */
 export type BoxItem = string | { read: string } | { write: string } | { net: string };
 
+/** Typed harness-kind session option blocks for workflow scripts and role routing. */
+export type ScriptHarnessBlocks = {
+  /** Antigravity CLI (`agy`). */
+  agy?: {
+    agent?: string;
+    addDirs?: string[];
+    includeDefaultCustomizations?: boolean;
+  };
+  /** Claude Code (`claude-code`, `claude-sdk`): `advisor: false` takes its advisor tool away from the session. */
+  claude?: { advisor?: boolean };
+  codex?: Record<string, never>;
+  mcode?: Record<string, never>;
+  /** Ncode (`ncode`): presets, runtime modes, PTC, advisor, context, guards, and compaction. */
+  ncode?: {
+    preset?: "pr" | "coder" | "deep" | "explore" | "fast" | (string & {});
+    mode?: "standard" | "coder" | "mini" | "lightweight";
+    ptc?: boolean;
+    advisor?: string;
+    advisorMode?: "off" | "tool" | "proactive" | "guarded" | "adaptive";
+    advisorEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+    contextPreset?: "standard" | "guarded" | "distilled";
+    contextMode?: "raw" | "graph" | "fold" | "tail";
+    toolOutputMode?: "raw" | "stub" | "filter";
+    structuralGuards?: boolean;
+    compaction?: "wire_verbatim" | "structured_graph" | "structured_fold" | "structured_tail" | "off";
+  };
+  /** pi (`pi`): `codemode: true` exposes pi's QuickJS `codemode` tool alongside served MCP tools in `niwa-only` mode. */
+  pi?: { codemode?: boolean };
+  zcode?: Record<string, never>;
+};
+
 /**
  * What an `ask()` call may ask for besides its schema. The options of the harness's kind go in the
  * block named after the kind; the block of another kind is refused. A kind with no option of its own
  * takes an empty block.
  */
-export interface SessionOptions {
+export interface SessionOptions extends ScriptHarnessBlocks {
   harness?: string;
   key?: string;
   label?: string;
@@ -151,13 +182,6 @@ export interface SessionOptions {
    * `"toolchains"`, a profile by its name, `{ read }`, `{ write }`, `{ net }`. Beyond the default takes the run's `box.*` rules. `false` requests a plain session from a plain run holding `box.plain`.
    */
   box?: false | { allow: BoxItem[] } | { only: BoxItem[] };
-  /** Claude Code (`claude-code`, `claude-sdk`): `advisor: false` takes its advisor tool away from the session. */
-  claude?: { advisor?: boolean };
-  codex?: Record<string, never>;
-  mcode?: Record<string, never>;
-  ncode?: Record<string, never>;
-  pi?: Record<string, never>;
-  zcode?: Record<string, never>;
 }
 
 export interface TrackedSessionOptions extends SessionOptions {

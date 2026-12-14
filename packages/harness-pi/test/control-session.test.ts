@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { InputNotSent, InputPossiblySent, Unavailable, Unsupported, promptFromText, sessionId } from "@niwa-labs/harness";
 import type { HarnessId, LifeEvent, SessionId } from "@niwa-labs/harness";
 import { PiControl, piExcludeToolFlags, piToolFlags, piToolsModeFlags } from "../src/control.ts";
-import { pi, piKind } from "../src/index.ts";
+import { PI_OPTIONS, PiSessionOptions, pi, piBlockOf, piKind } from "../src/index.ts";
 import { PI_MCP_SERVERS_ENV, decodeServers } from "../src/mcp/index.ts";
 import { eventually, tempDir } from "@niwa-labs/testing";
 import { EVENT_FIXTURES } from "./wire-fixtures.ts";
@@ -248,6 +248,70 @@ test("PiControl and piKind forward codemode opt-in to start and cold resume flag
   for (const spawn of all.slice(1)) {
     expect(spawn.args).toEqual(expect.arrayContaining(["--no-builtin-tools", "--tools", "mcp__niwa__*,codemode"]));
   }
+});
+
+test("PI_OPTIONS: per-session blocks.pi.codemode overrides default, remembers on cold resume, and refuses warm change", async () => {
+  expect(piKind.options).toBe(PI_OPTIONS);
+  expect(PI_OPTIONS.block).toBe("pi");
+  expect(PiSessionOptions.safeParse({ codemode: true }).success).toBe(true);
+  expect(PiSessionOptions.safeParse({ codemode: false }).success).toBe(true);
+  expect(PiSessionOptions.safeParse({}).success).toBe(true);
+  expect(PiSessionOptions.safeParse({ unknownFlag: true }).success).toBe(false);
+  expect(piBlockOf({ pi: { codemode: true } })).toEqual({ codemode: true });
+  expect(piBlockOf(undefined)).toBeUndefined();
+
+  await sessionFile("s1", dir);
+
+  // Start with blocks.pi.codemode: true on a default-false control side.
+  const control = side({ cwd: dir, home: dir });
+  const { session } = await control.start({
+    prompt: promptFromText(""),
+    servers: [NIWA],
+    tools: "niwa-only",
+    blocks: { pi: { codemode: true } },
+    env: { NIWA_ID: "tok" },
+  });
+
+  // Warm resume with matching codemode or empty block is allowed; changing codemode live is refused.
+  await control.resume(session, { blocks: { pi: {} } });
+  await control.resume(session, { blocks: { pi: { codemode: true } } });
+  await expect(control.resume(session, { blocks: { pi: { codemode: false } } })).rejects.toBeInstanceOf(Unsupported);
+
+  // Cold resume with omitted blocks remembers codemode: true.
+  await control.stop(session);
+  await control.resume(session, { cwd: dir, servers: [NIWA], tools: "niwa-only", env: { NIWA_ID: "tok" } });
+
+  // Cold resume with explicit blocks.pi.codemode: false disables codemode and refuses warm re-enabling.
+  await control.stop(session);
+  await control.resume(session, {
+    cwd: dir,
+    servers: [NIWA],
+    tools: "niwa-only",
+    blocks: { pi: { codemode: false } },
+    env: { NIWA_ID: "tok" },
+  });
+  await control.resume(session, { blocks: { pi: { codemode: false } } });
+  await expect(control.resume(session, { blocks: { pi: { codemode: true } } })).rejects.toBeInstanceOf(Unsupported);
+  await control.stop(session);
+
+  // Instance-level codemode: true can be disabled per session via blocks.pi.codemode: false.
+  const defaultOn = side({ cwd: dir, home: dir, codemode: true });
+  await defaultOn.start({
+    prompt: promptFromText(""),
+    servers: [NIWA],
+    tools: "niwa-only",
+    blocks: { pi: { codemode: false } },
+    env: { NIWA_ID: "tok" },
+  });
+
+  const all = await spawns();
+  expect(all).toHaveLength(4);
+  expect(all[0]!.args).toEqual(expect.arrayContaining(["--no-builtin-tools", "--tools", "mcp__niwa__*,codemode"]));
+  expect(all[1]!.args).toEqual(expect.arrayContaining(["--no-builtin-tools", "--tools", "mcp__niwa__*,codemode"]));
+  expect(all[2]!.args).toEqual(expect.arrayContaining(["--no-builtin-tools", "--tools", "mcp__niwa__*"]));
+  expect(all[2]!.args).not.toContain("mcp__niwa__*,codemode");
+  expect(all[3]!.args).toEqual(expect.arrayContaining(["--no-builtin-tools", "--tools", "mcp__niwa__*"]));
+  expect(all[3]!.args).not.toContain("mcp__niwa__*,codemode");
 });
 
 test("a name pi would read as a pattern is refused before a process is started", async () => {

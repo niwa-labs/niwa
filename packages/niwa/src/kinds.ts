@@ -20,10 +20,15 @@
  * - `zcode` — ZCode, read from its SQLite database and driven over `zcode app-server`.
  */
 
+import type { AgySessionOptions } from "@niwa-labs/harness-agy";
+import type { ClaudeOptions } from "@niwa-labs/harness-claude";
+import type { NcodeSessionOptions } from "@niwa-labs/harness-ncode";
+import type { PiSessionOptions } from "@niwa-labs/harness-pi";
+
 export { AGY_OPTIONS, agy, agyKind, agySides } from "@niwa-labs/harness-agy";
 export type { AgyControlOptions, AgyInstanceOptions, AgyOptions, AgyReadingOptions, AgySessionOptions } from "@niwa-labs/harness-agy";
 
-export { CLAUDE_OPTIONS, claudeCode, claudeCodeKind, claudeCodeSides } from "@niwa-labs/harness-claude";
+export { CLAUDE_OPTIONS, ClaudeOptions, claudeCode, claudeCodeKind, claudeCodeSides } from "@niwa-labs/harness-claude";
 export type { ClaudeCodeInstanceOptions, ClaudeCodeOptions, ClaudeCodeReadingOptions } from "@niwa-labs/harness-claude";
 
 export { claudeSdk, claudeSdkKind, claudeSdkSides } from "@niwa-labs/harness-claude";
@@ -41,11 +46,19 @@ export type { GrokControlOptions, GrokInstanceOptions, GrokOptions, GrokReadingO
 export { mcode, mcodeKind, mcodeSides } from "@niwa-labs/harness-mcode";
 export type { McodeInstanceOptions, McodeOptions, McodeReadingOptions } from "@niwa-labs/harness-mcode";
 
-export { NCODE_OPTIONS, ncode, ncodeKind, ncodeSides } from "@niwa-labs/harness-ncode";
-export type { NcodeControlOptions, NcodeInstanceOptions, NcodeOptions, NcodeReadingOptions, NcodeSessionOptions } from "@niwa-labs/harness-ncode";
+export { NCODE_OPTIONS, NcodeSessionOptions, ncode, ncodeKind, ncodeSides } from "@niwa-labs/harness-ncode";
+export type { NcodeControlOptions, NcodeInstanceOptions, NcodeOptions, NcodeReadingOptions } from "@niwa-labs/harness-ncode";
 
-export { PI_KIND, PI_OPTIONS, pi, piKind, piSides } from "@niwa-labs/harness-pi";
+export { PI_KIND, PI_OPTIONS, PiSessionOptions, pi, piBlockOf, piKind, piSides } from "@niwa-labs/harness-pi";
 export type { PiInstanceOptions, PiOptions, PiReadingOptions } from "@niwa-labs/harness-pi";
+
+/** Typed harness-kind session option blocks for the kinds shipped by niwa. */
+export interface KnownHarnessBlocks {
+  readonly agy?: AgySessionOptions;
+  readonly claude?: ClaudeOptions;
+  readonly ncode?: NcodeSessionOptions;
+  readonly pi?: PiSessionOptions;
+}
 
 export { ZCODE_OPTIONS, zcode, zcodeKind, zcodeSides } from "@niwa-labs/harness-zcode";
 export type { ZcodeInstanceOptions, ZcodeMcpOptions, ZcodeOptions, ZcodePermissionPolicy, ZcodeReadingOptions } from "@niwa-labs/harness-zcode";
