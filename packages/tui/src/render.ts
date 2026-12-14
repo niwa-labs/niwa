@@ -22,6 +22,7 @@ import {
   type Paint,
 } from "./style.ts";
 import { progressLines, forecast, pools, pulse, slots, waterfall } from "./charts.ts";
+import { toolMood } from "./mascot.ts";
 import { stage } from "./stage.ts";
 import { previewStage, type Agent } from "./telemetry.ts";
 export { progressLines };
@@ -241,8 +242,18 @@ export function render(s: Store, cols: number, height: number, env: NodeJS.Proce
     : s.demo || t.mission
       ? []
       : s.rows
-          .filter((i) => i.subject.kind === "session")
-          .map((i): Agent => ({ id: i.id, name: i.title, role: "session", mood: "waiting" }));
+          .filter((i) => i.slice === "sessions.running")
+          .map((i): Agent => {
+            const active = i.progress?.tree.find((n) => n.state === "active");
+            const tool = active?.activeTool;
+            return {
+              id: i.id,
+              name: i.short || i.title,
+              role: "session",
+              mood: tool ? toolMood(tool) : "thinking",
+              ...(tool ? { speech: tool } : {}),
+            };
+          });
   const picked = agents.find((a) => a.id === s.agent);
   const details = inspect(s, p, !!bits);
   const graphWidth = home ? rw : lw;

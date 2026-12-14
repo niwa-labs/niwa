@@ -36,17 +36,18 @@ export function stage(
     const top = Math.floor(i / cols) * 8;
     const t = mascot(mission, a.name, a.role),
       focus = a.id === s.agent;
+    const inner = Math.max(1, cell - 2);
     const speech = clean(a.speech ?? "");
-    const text = clip(speech, cell - 6);
+    const text = clip(speech, Math.max(1, cell - 6));
     const bubble = speech ? "╭─ " + text + " ─╮" : "";
-    const label = pad((focus ? "› " : "") + clean(a.name), cell, true);
+    const label = pad(clip((focus ? "› " : "") + clean(a.name), inner), cell, true);
     const color = s.frame % 12 < 6 ? ink.cyan : ink.ice;
     const lines = [
       p(pad(bubble, cell, true), color),
       ...sprite(t, a.mood, s.frame, p).map((row) => pad(row, cell, true)),
       p(label, focus ? ink.ice : t.color, focus ? ink.selected : undefined, true),
       p(
-        pad(text !== speech ? speech.length + " зн. · ↵" : moodLabels[a.mood], cell, true),
+        pad(clip(text !== speech ? speech.length + " зн. · ↵" : moodLabels[a.mood], inner), cell, true),
         a.mood === "blocked" ? ink.error : ink.muted,
       ),
     ];

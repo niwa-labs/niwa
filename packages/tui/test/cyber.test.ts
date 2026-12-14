@@ -256,3 +256,94 @@ test("live member speech, safe endpoint, journal deltas and cleanup on close", a
   notify({ data: { event: { kind: "delta", text: "late" } } });
   expect(s.telemetry).toEqual({});
 });
+
+test("watch anomalies on sessions do not spawn phantom mascots and adjacent labels keep spacing", () => {
+  const s = sample("home");
+  s.demo = false;
+  s.telemetry = {};
+  s.doc = {
+    view: "home",
+    scope: { kind: "global" },
+    audience: "owner",
+    asOf: Date.now(),
+    sections: [
+      {
+        id: "changes",
+        title: "Changes",
+        status: "fresh",
+        total: 2,
+        items: [
+          {
+            id: "watch.anomaly:session:a",
+            slice: "watch.anomalies",
+            subject: { kind: "session", id: "s-1" },
+            severity: "urgent",
+            short: "stuck session",
+            title: "Stuck (silent): session codex/1",
+            origin: "agent",
+            measures: [],
+            open: { type: "entity", ref: { kind: "session", id: "s-1" } },
+            commands: [],
+          },
+          {
+            id: "watch.anomaly:session:b",
+            slice: "watch.anomalies",
+            subject: { kind: "session", id: "s-2" },
+            severity: "urgent",
+            short: "stuck session",
+            title: "Stuck (silent): session codex/2",
+            origin: "agent",
+            measures: [],
+            open: { type: "entity", ref: { kind: "session", id: "s-2" } },
+            commands: [],
+          },
+        ],
+      },
+    ],
+  };
+  const out = render(s, 140, 36, env);
+  expect(s.hits.filter((h) => h.kind === "agent")).toEqual([]);
+  expect(out).not.toContain("zZ");
+
+  // Running sessions DO render as active mascots with at least a 2-col label gap between neighbors.
+  s.doc = {
+    ...s.doc,
+    sections: [
+      {
+        id: "continue",
+        title: "Continue",
+        status: "fresh",
+        total: 2,
+        items: [
+          {
+            id: "session:1",
+            slice: "sessions.running",
+            subject: { kind: "session", id: "s-1" },
+            severity: "info",
+            short: "codex-astra-alpha-longname",
+            title: "codex-astra-alpha-longname",
+            origin: "agent",
+            measures: [],
+            open: { type: "entity", ref: { kind: "session", id: "s-1" } },
+            commands: [],
+          },
+          {
+            id: "session:2",
+            slice: "sessions.running",
+            subject: { kind: "session", id: "s-2" },
+            severity: "info",
+            short: "claude-sonnet-beta-longname",
+            title: "claude-sonnet-beta-longname",
+            origin: "agent",
+            measures: [],
+            open: { type: "entity", ref: { kind: "session", id: "s-2" } },
+            commands: [],
+          },
+        ],
+      },
+    ],
+  };
+  const liveOut = render(s, 90, 32, { NO_COLOR: "1" });
+  expect(s.hits.filter((h) => h.kind === "agent").length).toBe(2);
+  expect(liveOut).not.toMatch(/codex-astra[^\s]*claude-sonnet/);
+});
