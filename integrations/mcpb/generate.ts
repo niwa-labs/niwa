@@ -21,7 +21,7 @@ export function generateMcpbManifest(opts: McpbOptions = {}): Record<string, unk
     name: "niwa",
     icon: "niwa.svg",
     display_name: "Niwa",
-    version: opts.version ?? "0.7.0",
+    version: opts.version ?? "0.8.0",
     description: "Connect Claude Desktop to your local Niwa agent host with strictly read-only visual briefs.",
     author: {
       name: "Niwa Labs",

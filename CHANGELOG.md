@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 — 2026-12-14
 
 - Replace `@niwa-labs/cockpit-sdk` and legacy `src/cockpit/` modules with
   `@niwa-labs/surface` (`surface.{read,resolve,catalog,explain}`, non-journaling
