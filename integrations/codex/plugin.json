@@ -1,6 +1,6 @@
 {
   "name": "niwa",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Connect Codex TUI and Desktop to your local Niwa agent host with validated UiTree statusline and MCP tools.",
   "license": "MIT",
   "mcp_servers": {

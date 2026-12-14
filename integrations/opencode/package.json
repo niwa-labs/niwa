@@ -1,6 +1,6 @@
 {
   "name": "@niwa-labs/opencode-plugin",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Native OpenCode TUI and GUI plugin for local Niwa integration.",
   "license": "MIT",
   "type": "module",

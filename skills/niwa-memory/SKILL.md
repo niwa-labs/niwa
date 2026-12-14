@@ -8,7 +8,7 @@ description: >-
   deadlines (com-...), or recalling, deciding, and revoking policy decisions (dec-...).
 license: MIT
 metadata:
-  version: "0.8.0"
+  version: "0.8.1"
   category: developer-tools
 ---
 

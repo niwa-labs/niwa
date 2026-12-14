@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.8.1 — 2026-12-14
+
+- Add `basePath` routing across `@niwa-labs/cockpit` and `@niwa-labs/web` so
+  Cockpit and published Niwa Apps can run behind a URL path prefix.
+- Export embeddable, multi-user-safe `createWebHandler` and `normalizeBasePath`
+  with external viewer authentication, scoped APIs, `publicOrigin` CSRF checks,
+  and cross-viewer broker isolation.
+
 ## 0.8.0 — 2026-12-14
 
 - Replace `@niwa-labs/cockpit-sdk` and legacy `src/cockpit/` modules with
