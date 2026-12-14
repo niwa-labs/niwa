@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { InputNotSent, InputPossiblySent, Unavailable, Unsupported, promptFromText, sessionId } from "@niwa-labs/harness";
 import type { HarnessId, LifeEvent, SessionId } from "@niwa-labs/harness";
 import { PiControl, piExcludeToolFlags, piToolFlags, piToolsModeFlags } from "../src/control.ts";
+import { pi, piKind } from "../src/index.ts";
 import { PI_MCP_SERVERS_ENV, decodeServers } from "../src/mcp/index.ts";
 import { eventually, tempDir } from "@niwa-labs/testing";
 import { EVENT_FIXTURES } from "./wire-fixtures.ts";
@@ -190,6 +191,63 @@ test("with niwa's server the modes name its tools, and pi's MCP stays on for the
   expect(flags(undefined)).toEqual([]);
   // A session of niwa's tools alone that is given no server has no tool at all.
   expect(piToolsModeFlags(HARNESS as HarnessId, "start", "niwa-only", [])).toEqual(["--no-tools"]);
+});
+
+test("codemode opt-in appends codemode alongside served MCP tools in niwa-only mode and leaves defaults unchanged", () => {
+  const extra = { ...NIWA, name: "docs-mcp" };
+  // Default / codemode: false keeps exact existing behavior.
+  expect(piToolsModeFlags(HARNESS as HarnessId, "start", "niwa-only", [NIWA], { codemode: false })).toEqual([
+    "--no-builtin-tools", "--tools", "mcp__niwa__*",
+  ]);
+  // codemode: true exposes codemode alongside served MCP patterns while keeping built-ins disabled.
+  expect(piToolsModeFlags(HARNESS as HarnessId, "start", "niwa-only", [NIWA], { codemode: true })).toEqual([
+    "--no-builtin-tools", "--tools", "mcp__niwa__*,codemode",
+  ]);
+  expect(piToolsModeFlags(HARNESS as HarnessId, "start", "niwa-only", [NIWA, extra], { codemode: true })).toEqual([
+    "--no-builtin-tools", "--tools", "mcp__niwa__*,mcp__docs_mcp__*,codemode",
+  ]);
+  // Without any served MCP server, niwa-only still disables all tools even if codemode is true.
+  expect(piToolsModeFlags(HARNESS as HarnessId, "start", "niwa-only", [], { codemode: true })).toEqual(["--no-tools"]);
+  // Other tool modes remain unchanged when codemode is true.
+  expect(piToolsModeFlags(HARNESS as HarnessId, "start", "all", [NIWA], { codemode: true })).toEqual([]);
+  expect(piToolsModeFlags(HARNESS as HarnessId, "start", { allow: ["read"] }, [NIWA], { codemode: true })).toEqual([
+    "--tools", "read,mcp__niwa__*",
+  ]);
+});
+
+test("PiControl and piKind forward codemode opt-in to start and cold resume flags", async () => {
+  await sessionFile("s1", dir);
+
+  // Default (codemode omitted): no codemode in --tools.
+  const plain = side({ cwd: dir, home: dir });
+  const startedPlain = await plain.start({ prompt: promptFromText(""), servers: [NIWA], tools: "niwa-only", env: { NIWA_ID: "tok" } });
+  await plain.stop(startedPlain.session);
+
+  // PiControl with codemode: true adds codemode on start and cold resume.
+  const enabled = side({ cwd: dir, home: dir, codemode: true });
+  const startedEnabled = await enabled.start({ prompt: promptFromText(""), servers: [NIWA], tools: "niwa-only", env: { NIWA_ID: "tok" } });
+  await enabled.stop(startedEnabled.session);
+  await enabled.resume(idOf("s1"), { servers: [NIWA], tools: "niwa-only", env: { NIWA_ID: "tok" } });
+  await enabled.stop(idOf("s1"));
+
+  // piKind.bind / pi() forwards both top-level codemode and control.codemode.
+  const topLevel = pi({ id: HARNESS, home: dir, codemode: true, control: { mode: "full", binary: join(dir, "pi"), cwd: dir } });
+  const nested = piKind.bind({ id: HARNESS, home: dir, control: { mode: "full", binary: join(dir, "pi"), cwd: dir, codemode: true } });
+  try {
+    await topLevel.control!.start({ prompt: promptFromText(""), servers: [NIWA], tools: "niwa-only", env: { NIWA_ID: "tok" } });
+    await nested.control!.start({ prompt: promptFromText(""), servers: [NIWA], tools: "niwa-only", env: { NIWA_ID: "tok" } });
+  } finally {
+    await topLevel.control!.dispose();
+    await nested.control!.dispose();
+  }
+
+  const all = await spawns();
+  expect(all).toHaveLength(5);
+  expect(all[0]!.args).toEqual(expect.arrayContaining(["--no-builtin-tools", "--tools", "mcp__niwa__*"]));
+  expect(all[0]!.args).not.toContain("mcp__niwa__*,codemode");
+  for (const spawn of all.slice(1)) {
+    expect(spawn.args).toEqual(expect.arrayContaining(["--no-builtin-tools", "--tools", "mcp__niwa__*,codemode"]));
+  }
 });
 
 test("a name pi would read as a pattern is refused before a process is started", async () => {

@@ -99,6 +99,11 @@ export interface PiInstanceOptions extends InstanceOptions {
   /** Where pi keeps the sessions, when not in `<home>/sessions`. */
   readonly sessionsRoot?: string;
   /**
+   * Expose pi's built-in QuickJS `codemode` tool alongside served MCP tools in `niwa-only` mode
+   * while keeping local file and shell built-ins disabled. Default: `false`.
+   */
+  readonly codemode?: boolean;
+  /**
    * How the control side is set up: the pi it drives, the thinking level and the environment it
    * runs in. Its own defaults are used when it is absent. The model of the installation (`model`) is
    * in pi's own words (`provider/model`).
@@ -149,7 +154,7 @@ export const piKind = defineHarnessKind<PiInstanceOptions>({
       };
     },
   },
-  bind: ({ id, home, model, effort, sessionsRoot, control }) => {
+  bind: ({ id, home, model, effort, sessionsRoot, codemode, control }) => {
     const root = sessionsRoot ?? join(home, "sessions");
     return {
       reading: piReading({ harness: id, sessionsRoot: root }),
@@ -157,6 +162,7 @@ export const piKind = defineHarnessKind<PiInstanceOptions>({
         ...(control ?? {}),
         ...(model === undefined ? {} : { model }),
         ...(effort === undefined ? {} : { effort }),
+        ...(codemode === undefined ? {} : { codemode }),
         harness: id,
         home,
       }),

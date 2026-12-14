@@ -182,17 +182,25 @@ export function piToolFlags(
  *
  * `niwa-only` switches off pi's built-in tools and keeps the tools of niwa's servers alone, so the
  * list names their pattern: pi's other MCP servers and the tools of its other extensions go with
- * the built-in ones. With no server there is no tool of niwa, and the session has none at all.
+ * the built-in ones. When `options.codemode` is `true` and at least one server is present, pi's
+ * built-in QuickJS `codemode` tool is included alongside the served MCP patterns while local file
+ * and shell built-ins remain disabled. With no server there is no tool of niwa, and the session
+ * has none at all.
  */
 export function piToolsModeFlags(
   harness: HarnessId,
   ability: "start" | "resume",
   tools: ToolsMode | undefined,
   servers: readonly McpServerSpec[] = [],
+  options?: { readonly codemode?: boolean },
 ): string[] {
   if (tools === undefined || tools === "all") return [];
   const served = servers.map((server) => piToolPattern(server.name));
-  if (tools === "niwa-only") return served.length === 0 ? ["--no-tools"] : ["--no-builtin-tools", "--tools", served.join(",")];
+  if (tools === "niwa-only") {
+    if (served.length === 0) return ["--no-tools"];
+    const allowed = options?.codemode === true ? [...served, "codemode"] : served;
+    return ["--no-builtin-tools", "--tools", allowed.join(",")];
+  }
   return piToolFlags(harness, ability, tools.allow, served);
 }
 
@@ -384,6 +392,11 @@ export interface PiControlOptions {
   readonly settleMs?: number;
   /** The environment pi is run in, on top of niwa's own. */
   readonly env?: Readonly<Record<string, string>>;
+  /**
+   * Expose pi's built-in QuickJS `codemode` tool alongside served MCP tools in `niwa-only` mode
+   * while keeping local file and shell built-ins disabled. Default: `false`.
+   */
+  readonly codemode?: boolean;
 }
 /** A `SessionControl` that also owns the processes it started. */
 export interface PiSessionControl extends SessionControl {
@@ -898,7 +911,7 @@ export class PiControl implements PiSessionControl {
     this.#refuseSeen("start", options.visible, options.servers);
     const disabledTools = options.visible?.disabledTools ?? [];
     const toolFlags = [
-      ...piToolsModeFlags(this.#harness, "start", options.tools, options.servers),
+      ...piToolsModeFlags(this.#harness, "start", options.tools, options.servers, { codemode: this.#options.codemode === true }),
       ...piExcludeToolFlags(this.#harness, "start", disabledTools),
     ];
     const mode = modeOf(options.mode, this.#options.mode, PI_LAUNCH);
@@ -983,7 +996,7 @@ export class PiControl implements PiSessionControl {
     const tools = options?.tools ?? this.#tools.get(id.native);
     const disabledTools = options?.visible !== undefined ? options.visible.disabledTools : (this.#disabledTools.get(id.native) ?? []);
     const toolFlags = [
-      ...piToolsModeFlags(this.#harness, "resume", tools, options?.servers),
+      ...piToolsModeFlags(this.#harness, "resume", tools, options?.servers, { codemode: this.#options.codemode === true }),
       ...piExcludeToolFlags(this.#harness, "resume", disabledTools),
     ];
     requireLaunch(this.#harness, PI_LAUNCH, {
