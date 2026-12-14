@@ -69,8 +69,7 @@ import type {
   TurnStatusResult as TurnStatus,
 } from "./protocol.ts";
 import { externalToolsProgram, NCODE_EXTERNAL_TOOL_FLAGS, ncodeLauncher } from "./launcher.ts";
-import { ncodeBlockOf } from "./options.ts";
-import type { NcodeSessionOptions } from "./options.ts";
+import { NCODE_OPTION_KEYS, NcodeSessionOptions, mergeNcodeOptions, ncodeBlockOf, ncodeOptionFlags } from "./options.ts";
 
 export { servesSteer, mcodeModelOptionValue as ncodeModelOptionValue };
 export type { PermissionDecision, PermissionPolicy, PermissionRequest };
@@ -144,9 +143,9 @@ function withModeSupport(error: unknown, method: string): unknown {
 export function ncodeControl(options: NcodeControlOptions): NcodeSessionControl {
   const binary = options.binary ?? DEFAULT_BINARY;
   const launcher = ncodeLauncher(binary);
-  const defaultPtc = options.ncode?.ptc === true;
+  const defaultNcode = options.ncode === undefined ? {} : NcodeSessionOptions.parse(options.ncode);
   const rememberedTools = new Map<string, ToolsMode>();
-  const rememberedPtc = new Map<string, boolean>();
+  const rememberedNcode = new Map<string, NcodeSessionOptions>();
 
   async function turnStatus(session: MinimaxAcpSession, helpers: MinimaxDialectHelpers): Promise<TurnStatus> {
     return TurnStatusResult.parse(
@@ -351,9 +350,12 @@ export function ncodeControl(options: NcodeControlOptions): NcodeSessionControl 
     prepareLaunch(harnessId, ability, resolvedBinary, plan, nativeId) {
       const args = ["acp"];
       const niwaOnly = plan.tools === "niwa-only";
-      const requestedPtc = ncodeBlockOf(plan.blocks)?.ptc;
-      const ptc =
-        requestedPtc ?? (nativeId !== undefined ? rememberedPtc.get(nativeId) : undefined) ?? defaultPtc;
+      const requestedNcode = ncodeBlockOf(plan.blocks);
+      const effectiveNcode = mergeNcodeOptions(
+        defaultNcode,
+        nativeId !== undefined ? rememberedNcode.get(nativeId) : undefined,
+        requestedNcode,
+      );
       let program = resolvedBinary;
       const env: Record<string, string> = { MCODE_DISABLE_TELEMETRY: "1", MCODE_SERVER_MODE: "off", ...plan.env };
       if (niwaOnly) {
@@ -371,12 +373,12 @@ export function ncodeControl(options: NcodeControlOptions): NcodeSessionControl 
         env.MCODE_SERVER_MODE = "off";
         args.push(...NCODE_EXTERNAL_TOOL_FLAGS);
       }
-      if (ptc) args.push("--ptc");
+      args.push(...ncodeOptionFlags(effectiveNcode));
       if (plan.systemAppend !== undefined && plan.systemAppend.length > 0) {
         args.push("--append-system-prompt", plan.systemAppend);
       }
       if (options.profile !== undefined) args.push("--profile", options.profile);
-      return { program, args, env, niwaOnly, ptc };
+      return { program, args, env, niwaOnly, ptc: effectiveNcode.ptc === true, dialectState: effectiveNcode };
     },
     verifyInitialize(harnessId, resolvedBinary, ability, initialized, session, tools, requireIdle, helpers) {
       const answered = minimaxReplyIdentity(initialized);
@@ -452,9 +454,20 @@ export function ncodeControl(options: NcodeControlOptions): NcodeSessionControl 
       if (requested !== undefined && !sameToolMode(requested, session)) {
         throw new Unsupported(harnessId, "control", "resume", "cannot change the tool mode of a running Ncode process");
       }
-      const requestedPtc = ncodeBlockOf(resumeOptions?.blocks)?.ptc;
-      if (requestedPtc !== undefined && requestedPtc !== session.ptc) {
-        throw new Unsupported(harnessId, "control", "resume", "cannot change ptc on a running Ncode process");
+      const requestedNcode = ncodeBlockOf(resumeOptions?.blocks);
+      if (requestedNcode !== undefined) {
+        const liveNcode = (session.dialectState as NcodeSessionOptions | undefined) ?? {};
+        const changed = NCODE_OPTION_KEYS.filter(
+          (key) => requestedNcode[key] !== undefined && requestedNcode[key] !== liveNcode[key],
+        );
+        if (changed.length > 0) {
+          throw new Unsupported(
+            harnessId,
+            "control",
+            "resume",
+            `cannot change ncode ${changed.join(", ")} on a running Ncode process`,
+          );
+        }
       }
     },
     resolveColdResumeTools(harnessId, nativeId, resumeOptions) {
@@ -471,11 +484,11 @@ export function ncodeControl(options: NcodeControlOptions): NcodeSessionControl 
       return tools;
     },
     rememberStart(nativeId, session) {
-      rememberedPtc.set(nativeId, session.ptc);
+      rememberedNcode.set(nativeId, (session.dialectState as NcodeSessionOptions | undefined) ?? {});
     },
     clearRemembered() {
       rememberedTools.clear();
-      rememberedPtc.clear();
+      rememberedNcode.clear();
     },
     updateMarks(update) {
       const marks = ncodeMarks(update);

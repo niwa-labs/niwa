@@ -15,7 +15,7 @@ import { DEFAULT_BINARY, NCODE_ATTACHMENTS, NCODE_LAUNCH, ncodeControl } from ".
 import type { NcodeControlOptions } from "./control.ts";
 import { DEFAULT_PROFILE, durablePathOf, homeOfProfile } from "@niwa-labs/harness-mcode/shared";
 import { distributionPrograms, externalToolsProgram, ncodeLauncher, versionedPrograms } from "./launcher.ts";
-import { NCODE_OPTIONS } from "./options.ts";
+import { NCODE_OPTIONS, mergeNcodeOptions } from "./options.ts";
 import type { NcodeSessionOptions } from "./options.ts";
 import { NcodeReading } from "./reading.ts";
 
@@ -145,7 +145,7 @@ const baseKind = defineHarnessKind<NcodeInstanceOptions>({
       ...(options.control ?? {}),
       ...(options.ncode === undefined && options.control?.ncode === undefined
         ? {}
-        : { ncode: { ...options.ncode, ...options.control?.ncode } }),
+        : { ncode: mergeNcodeOptions(options.ncode, options.control?.ncode) }),
       binary: binaryOf(options),
       ...(options.model === undefined ? {} : { model: options.model }),
       ...(options.effort === undefined ? {} : { effort: options.effort }),

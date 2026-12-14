@@ -382,6 +382,7 @@ export interface MinimaxLaunchSpec {
   readonly env: Record<string, string>;
   readonly niwaOnly: boolean;
   readonly ptc: boolean;
+  readonly dialectState?: unknown;
 }
 
 /** Runtime helpers exposed to dialect hooks inside `createMinimaxAcpControl`. */
@@ -705,6 +706,7 @@ export class MinimaxAcpSession {
     /** How long a cancelled turn may take to answer before it is given up on. */
     readonly cancelGraceMs: number,
     private readonly dialect: MinimaxAcpDialect,
+    readonly dialectState?: unknown,
   ) {}
 
   /** The agent named the session. */
@@ -1552,7 +1554,7 @@ export function createMinimaxAcpControl(
       await stopProcessGroup(child, { graceMs: 0, killGraceMs: stopGraceMs });
       throw unavailable("start", "the control side is closed");
     }
-    const session = new MinimaxAcpSession(child, cwd, spec.niwaOnly, spec.ptc, turnTimeoutMs, cancelGraceMs, dialect);
+    const session = new MinimaxAcpSession(child, cwd, spec.niwaOnly, spec.ptc, turnTimeoutMs, cancelGraceMs, dialect, spec.dialectState);
     owned.add(session);
 
     // Keep swallowing late async EPIPE on stdin even after `wire.close()` detaches its listeners.

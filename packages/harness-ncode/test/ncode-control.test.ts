@@ -22,12 +22,14 @@ import {
 } from "@niwa-labs/harness";
 import {
   NCODE_OPTIONS,
+  NcodeSessionOptions,
   homeNameOfProfile,
   homeOfProfile,
   ncode,
   ncodeControl,
   ncodeKind,
   ncodeModelOptionValue,
+  ncodeOptionFlags,
   servesSteer,
   type NcodeSessionControl,
 } from "../src/index.ts";
@@ -402,7 +404,7 @@ async function fakeControl(options?: {
   callTimeoutMs?: number;
   cancelGraceMs?: number;
   turnTimeoutMs?: number;
-  ncode?: { readonly ptc?: boolean };
+  ncode?: NcodeSessionOptions;
 }): Promise<NcodeSessionControl> {
   dir = await tempDir("ncode-fake");
   if (options?.steer === true) await writeFile(join(dir, "steer"), "");
@@ -1011,7 +1013,7 @@ for (const first of ["all", "niwa-only"] as const) {
   });
 }
 
-test("NCODE_OPTIONS: ptc is passed via --ptc on start and cold resume, remembered per session, cleared when false, and refused on warm change", async () => {
+test("NCODE_OPTIONS: ptc emits --ptc / --no-ptc / neither, remembers on cold resume, and refuses live change", async () => {
   expect(ncodeKind.options).toBe(NCODE_OPTIONS);
   expect(NCODE_OPTIONS.block).toBe("ncode");
   expect(NCODE_OPTIONS.schema.safeParse({ ptc: true }).success).toBe(true);
@@ -1020,6 +1022,12 @@ test("NCODE_OPTIONS: ptc is passed via --ptc on start and cold resume, remembere
   expect(NCODE_OPTIONS.schema.safeParse({ unknownFlag: true }).success).toBe(false);
 
   control = await fakeControl();
+  // Omitted ptc leaves Ncode's preset/smart-PTC default alone (neither --ptc nor --no-ptc).
+  const bare = await control.start({ prompt: promptFromText(""), cwd: dir });
+  await expect(control.resume(bare.session, { blocks: { ncode: { ptc: false } } })).rejects.toBeInstanceOf(Unsupported);
+  await expect(control.resume(bare.session, { blocks: { ncode: { ptc: true } } })).rejects.toBeInstanceOf(Unsupported);
+  await control.stop(bare.session);
+
   const { session } = await control.start({
     prompt: promptFromText(""),
     cwd: dir,
@@ -1034,32 +1042,133 @@ test("NCODE_OPTIONS: ptc is passed via --ptc on start and cold resume, remembere
   await control.stop(session);
   await control.resume(session, { cwd: dir });
 
-  // Cold resume with explicit ptc: false clears --ptc.
+  // Cold resume with explicit ptc: false emits --no-ptc to explicitly disable default-on PTC.
   await control.stop(session);
   await control.resume(session, { cwd: dir, blocks: { ncode: { ptc: false } } });
 
-  // Warm resume trying to enable ptc on a non-ptc process is also refused.
+  // Warm resume matching ptc: false is allowed; trying to enable ptc live is refused.
+  await control.resume(session, { blocks: { ncode: { ptc: false } } });
   await expect(control.resume(session, { blocks: { ncode: { ptc: true } } })).rejects.toBeInstanceOf(Unsupported);
 
+  // Subsequent cold resume with omitted blocks remembers ptc: false.
+  await control.stop(session);
+  await control.resume(session, { cwd: dir });
+
   expect(await argvOf()).toEqual([
-    ["acp", "--ptc"],
-    ["acp", "--ptc"],
     ["acp"],
+    ["acp", "--ptc"],
+    ["acp", "--ptc"],
+    ["acp", "--no-ptc"],
+    ["acp", "--no-ptc"],
   ]);
 });
 
-test("instance-level ncode: { ptc: true } applies by default and can be overridden per session", async () => {
+test("NCODE_OPTIONS validates and emits all preset, mode, advisor, context, guard, and compaction flags", async () => {
+  const full: NcodeSessionOptions = {
+    preset: "coder",
+    mode: "coder",
+    ptc: false,
+    advisor: "openai/o3",
+    advisorMode: "guarded",
+    advisorEffort: "high",
+    contextPreset: "guarded",
+    contextMode: "graph",
+    toolOutputMode: "filter",
+    structuralGuards: true,
+    compaction: "structured_graph",
+  };
+  expect(NcodeSessionOptions.parse(full)).toEqual(full);
+  expect(NcodeSessionOptions.parse({ preset: "custom-preset" })).toEqual({ preset: "custom-preset" });
+  expect(NcodeSessionOptions.safeParse({ preset: "" }).success).toBe(false);
+  expect(NcodeSessionOptions.safeParse({ mode: "turbo" }).success).toBe(false);
+  expect(NcodeSessionOptions.safeParse({ advisor: "" }).success).toBe(false);
+  expect(NcodeSessionOptions.safeParse({ advisorMode: "always" }).success).toBe(false);
+  expect(NcodeSessionOptions.safeParse({ advisorEffort: "extreme" }).success).toBe(false);
+  expect(NcodeSessionOptions.safeParse({ contextPreset: "minimal" }).success).toBe(false);
+  expect(NcodeSessionOptions.safeParse({ contextMode: "tree" }).success).toBe(false);
+  expect(NcodeSessionOptions.safeParse({ toolOutputMode: "compact" }).success).toBe(false);
+  expect(NcodeSessionOptions.safeParse({ compaction: "summary" }).success).toBe(false);
+
+  expect(ncodeOptionFlags(full)).toEqual([
+    "--preset", "coder",
+    "--mode", "coder",
+    "--no-ptc",
+    "--advisor", "openai/o3",
+    "--advisor-mode", "guarded",
+    "--advisor-effort", "high",
+    "--context-preset", "guarded",
+    "--context-mode", "graph",
+    "--tool-output-mode", "filter",
+    "--structural-guards",
+    "--compaction", "structured_graph",
+  ]);
+  expect(ncodeOptionFlags({ structuralGuards: false, advisor: "off", advisorMode: "off", compaction: "off" })).toEqual([
+    "--advisor", "off",
+    "--advisor-mode", "off",
+    "--no-structural-guards",
+    "--compaction", "off",
+  ]);
+
+  control = await fakeControl();
+  const { session } = await control.start({
+    prompt: promptFromText(""),
+    cwd: dir,
+    blocks: { ncode: full },
+  });
+
+  // Live resume with identical fields or empty block succeeds.
+  await control.resume(session, { blocks: { ncode: {} } });
+  await control.resume(session, { blocks: { ncode: { preset: "coder", advisorMode: "guarded", structuralGuards: true } } });
+
+  // Live resume attempting to change ANY resolved NcodeSessionOptions field is refused (KV-cache guard).
+  const mutations: NcodeSessionOptions[] = [
+    { preset: "fast" },
+    { mode: "mini" },
+    { ptc: true },
+    { advisor: "off" },
+    { advisorMode: "off" },
+    { advisorEffort: "low" },
+    { contextPreset: "distilled" },
+    { contextMode: "tail" },
+    { toolOutputMode: "stub" },
+    { structuralGuards: false },
+    { compaction: "off" },
+  ];
+  for (const mutation of mutations) {
+    await expect(control.resume(session, { blocks: { ncode: mutation } })).rejects.toBeInstanceOf(Unsupported);
+  }
+
+  // Cold resume with omitted blocks preserves all remembered fields.
+  await control.stop(session);
+  await control.resume(session, { cwd: dir });
+
+  // Cold resume with partial override merges over remembered fields.
+  await control.stop(session);
+  await control.resume(session, { cwd: dir, blocks: { ncode: { preset: "deep", structuralGuards: false } } });
+
+  expect(await argvOf()).toEqual([
+    ["acp", ...ncodeOptionFlags(full)],
+    ["acp", ...ncodeOptionFlags(full)],
+    ["acp", ...ncodeOptionFlags({ ...full, preset: "deep", structuralGuards: false })],
+  ]);
+});
+
+test("instance-level ncode defaults apply and merge with per-session overrides", async () => {
   dir = await tempDir("ncode-ptc-default");
   const binary = join(dir, "ncode");
   await writeFile(binary, FAKE_NCODE);
   await chmod(binary, 0o755);
-  const bound = ncode({ home: join(dir, "home"), ncode: { ptc: true }, control: { mode: "full", binary } });
+  const bound = ncode({
+    home: join(dir, "home"),
+    ncode: { preset: "coder", ptc: true, advisorMode: "guarded" },
+    control: { mode: "full", binary },
+  });
   control = bound.control as NcodeSessionControl;
   await control.start({ prompt: promptFromText(""), cwd: dir });
-  await control.start({ prompt: promptFromText(""), cwd: dir, blocks: { ncode: { ptc: false } } });
+  await control.start({ prompt: promptFromText(""), cwd: dir, blocks: { ncode: { ptc: false, compaction: "structured_tail" } } });
   expect(await argvOf()).toEqual([
-    ["acp", "--ptc"],
-    ["acp"],
+    ["acp", "--preset", "coder", "--ptc", "--advisor-mode", "guarded"],
+    ["acp", "--preset", "coder", "--no-ptc", "--advisor-mode", "guarded", "--compaction", "structured_tail"],
   ]);
 });
 

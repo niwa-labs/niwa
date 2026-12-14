@@ -7,7 +7,7 @@
 
 export { ncode, ncodeCapabilities, ncodeKind, ncodeSides } from "./kind.ts";
 export type { NcodeInstanceOptions, NcodeOptions } from "./kind.ts";
-export { NCODE_OPTIONS, NcodeSessionOptions, ncodeBlockOf } from "./options.ts";
+export { NCODE_OPTIONS, NcodeSessionOptions, mergeNcodeOptions, ncodeBlockOf, ncodeOptionFlags } from "./options.ts";
 export { ncodeSkills } from "./skills.ts";
 
 export { NcodeReading } from "./reading.ts";
