@@ -711,13 +711,23 @@ describe("surface acceptance criteria (Astra §2.12)", () => {
         expect(isolated.value.sections.map((s) => s.id)).toEqual(["good"]);
       }
 
-      // 4. `surface.resolve` resolves PR target + related evidence section + compact fallback!
+      // 4. `surface.resolve` resolves PR target + related evidence section + compact fallback + niwa-*.localhost webUrl!
+      const { mkdirSync, writeFileSync } = await import("node:fs");
+      const { join } = await import("node:path");
+      mkdirSync(join(home.path, "run"), { recursive: true });
+      writeFileSync(
+        join(home.path, "run", "web.json"),
+        JSON.stringify({ origin: "http://niwa-a1b2c3d4e5f60789.localhost:8787", path: "/", pid: process.pid }),
+      );
       const resolved = await owner.call(SURFACE_RESOLVE_ACTION, {
         target: "niwa://entity/pr/repo-7/412?section=evidence",
         layout: "card",
       });
       expect(resolved.found).toBe(true);
       expect(resolved.screen?.screenId).toBe("forge.pr");
+      expect(resolved.webUrl).toBe(
+        "http://niwa-a1b2c3d4e5f60789.localhost:8787/?target=niwa%3A%2F%2Fentity%2Fpr%2Frepo-7%2F412%3Fsection%3Devidence",
+      );
       expect(resolved.related).toEqual([
         { moduleId: "forge-mock", section: "evidence", title: "Evidence", screenId: "evidence.pr" },
       ]);

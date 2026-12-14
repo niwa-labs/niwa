@@ -329,7 +329,10 @@ function readWebOrigin(home: string): string | undefined {
     const file = join(home, "run", "web.json");
     if (!existsSync(file)) return undefined;
     const raw = JSON.parse(readFileSync(file, "utf8")) as { origin?: unknown };
-    if (typeof raw.origin === "string" && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(raw.origin)) {
+    if (
+      typeof raw.origin === "string" &&
+      /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\]|[a-z0-9-]+\.localhost)(?::\d+)?$/i.test(raw.origin)
+    ) {
       return raw.origin;
     }
   } catch {
