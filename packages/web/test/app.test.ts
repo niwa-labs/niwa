@@ -124,8 +124,9 @@ test("the app's page has the import map before its scripts and a policy that nam
     expect(JSON.parse(map![1]!)).toEqual({ imports: IMPORTS });
     expect(body.indexOf('type="importmap"')).toBeLessThan(body.indexOf('type="module"'));
     const policy = page.headers.get("content-security-policy") ?? "";
-    expect(policy).toContain(`script-src 'self' ${sha(map![1]!)}`);
+    expect(policy).toContain(`script-src 'self' ${sha(map![1]!)} 'wasm-unsafe-eval'`);
     expect(policy).not.toContain("script-src 'unsafe-inline'");
+    expect(policy).not.toContain("'unsafe-eval'");
     expect(policy).toContain("connect-src 'self'");
   }
 });
