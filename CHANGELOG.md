@@ -2,122 +2,44 @@
 
 ## Unreleased
 
-- Add `@niwa-labs/surface`, `@niwa-labs/ui`, `@niwa-labs/tui`, and
-  `@niwa-labs/adapters`, removing `@niwa-labs/cockpit-sdk`, `COCKPIT_MODULE`,
-  `niwa.cockpit.catalog`, and legacy `src/cockpit/` directories across
-  built-in plugins (`agent`, `git`, `history`, `messages`, `requests`,
-  `sessions`, `tasks`, `timer`, `workflow`) in favor of server-side
-  `SURFACE_SOURCE`, `GLANCE_SLICE`, and `SCOPE_ROOTS_PROVIDER` offers plus
-  trusted browser `UI_MODULE` packages.
-- Add `surface.read` (using the new host-enforced `snapshotRead: true`
-  read-only mode that skips operation journaling while preserving
-  authorization and denial audits), `surface.resolve`, `surface.catalog`, and
-  `surface.explain` with 12 built-in views (`line`, `repo`, `self`, `home`,
-  `inbox`, `ops`, `morning`, `ship`, `missions`, `progress` split into active
-  execution and workstreams, `brief`, `nudge`), `decisionKey`/ID
-  deduplication, bounded LRU caching with access-mutation invalidation,
-  audience clamping (`owner`, `delegate`, `model`, `publicLine`), `compose()`
-  topological plugin ordering in `@niwa-labs/niwa`, `web.endpoint`,
-  `/api/surface/*` and `/api/live` SSE routes, and atomic `<home>/run/web.json`
-  (`0600`) discovery recording only origin, path, PID, and start time.
-- Add a DAG Critical-Path Method progress engine in `@niwa-labs/surface`
-  computing critical-path length, total work, average parallelism, slack,
-  tied critical paths, and prioritized zero-slack bottlenecks under
-  homogeneous units (`rounds`, `turns`, `steps`, `items`, or `lower-bound`),
-  forecast prefill bars from plan or historical medians that hold strictly
-  below 100% until completion and switch to explicit overrun markers
-  (`! actual/~estimate +delta`) when exceeded, sanitized `session_tool_fact`
-  / `session_round_fact` tables and bounded `session.tool.delta` records
-  stripping raw tool inputs, paths, and outputs, and per-workflow/per-phase
-  historical medians in `@niwa-labs/workflow`.
-- Rebuild the Cockpit shell around four primary navigation sections (`home`,
-  `inbox`, `work`, `apps`), a left-rail pinned Studios group that opens
-  full-width with expand/collapse controls, a `git.root.list` project
-  selector, a `⌘K`/`Ctrl+K` command palette, `?mode=pane` embedding, a
-  unified Launch modal with `session.overview` and `session.pool.resolve`
-  preflight and formatted host/inner sandbox badges, deep-blue light/dark
-  palette tokens with locally bundled `Golos Text` and `JetBrains Mono`
-  variable fonts, foundation and AI chat UI primitives in `@niwa-labs/ui-kit`,
-  unified Niwa SVG brand marks, `/favicon.ico`, and loading glyph (`◈`),
-  `'wasm-unsafe-eval'` in trusted Cockpit CSP (`script-src`, without
-  `'unsafe-eval'`), and per-module HTTP 500 error recovery when a dev UI
-  module fails to build.
-- Isolate Niwa Apps served from `@niwa-labs/web` under `/a/<id>/` (and
-  read-only pinned `/a/<id>/<digest>/`) in `<iframe sandbox="allow-scripts">`
-  with inlined theme CSS, static HTML validation, and a hashed per-document
-  CSP (`connect-src 'none'`, SHA-256 script hashes), removing legacy `/a/_/*`
-  and on-the-fly `.ts`/`.tsx` compilation; replace direct cookie-backed
-  `/api/...` calls with a server-bound `MessagePort` broker (`window.niwa`
-  over `/api/app-broker/{rpc,events,close}` with payload/rate limits,
-  stale-version write revocation, and crash-loop rollback) that grants
-  automatic access to host-configured `fullAccessPlugins` without approval
-  prompts alongside explicitly approved permissions, app-scoped CAS `app:<id>`
-  KV state, binary file storage (up to 25 MiB), and pinned local workflow
-  starts, while hard-blocking admin and owner-authority boundaries
-  (`access.*`, `plugin.*`, `niwa.host.*`, `kv.*`,
-  `app.{publish,activate,remove,approve}`, `request.answer`,
-  `delegate.{decide,revoke}`, `rin.proposal.{approve,reject}`,
-  `rin.edit.apply`, `tool_call`, `tool_search`).
-- Add `niwa tui` (`@niwa-labs/tui`) with six tabs (`Обзор`, `Ждут меня`,
-  `Работа`, `Пулы`, `Свормы`, `Прогресс`), 24-bit cyber-blue truecolor with
-  256-color, 16-color, and monochrome (`NO_COLOR`/`--no-color`) fallbacks,
-  four responsive breakpoints (`compact`, `stacked`, `split`, `ultra`),
-  synchronized output (`\x1b[?2026h`/`l`), SGR mouse clicks and wheel
-  scrolling, OSC 8 Cockpit links, Braille activity pulse charts, sub-pixel
-  pool gauges, critical-path waterfalls, animated half-block mascots driven
-  by active Swarm missions, active/idle scoped sessions, or the
-  `sessions.running` slice (excluding `watch.anomalies` alerts) plus a `v`
-  demo stage on the Swarms tab, a non-TTY plain-text fallback, and idempotent
-  single-shot TTY restoration on exit or signal.
-- Add `@niwa-labs/client/lite` (zero-Zod NDJSON client), targeted `describe`
-  filtering (`action`, `plugin`, `parts`) with structural Zod catalog digests
-  skipping unused JSON Schema compilation, lazy-loaded CLI subcommands,
-  global `--human`/`--agent` caller auto-detection, and zero-Zod CLI fast
-  paths (`status`, `stop`, `insert report`, direct `--json <action>` calls,
-  `glance`, `progress`, `open`, `statusline`, `hook`) alongside `niwa tui`,
-  `niwa integrate`, and `connectLite`-backed `niwa skill` discovery; extend
-  `niwa mcp` with `--profile text|gui|codex|all` (`niwa_open` 8 KiB brief +
-  `ui://niwa/brief/<hash>` HTML card with zero buttons, forms, inputs, or
-  mutation actions and a read-only MCP Apps JSON-RPC renderer, plus
-  `niwa_glance` linked to `ui://niwa/statusline/default` serving validated
-  Codex `UiTree` JSON) and ship integrations under `integrations/` for `agy`,
-  `claude` (including `--wrap` statusLine chaining and hooks), `codex`,
-  `opencode` (`@niwa-labs/opencode-plugin`), `mcpb`, and
-  `tmux`/`zsh`/`starship`.
-- Add subscription quota pools (`quotas`), concurrency/lane limits, shared
-  burst/overload/transient gates, account-suspension holds, verified quota
-  reset backoff, and a SQLite operations ledger in `@niwa-labs/sessions` with
-  `session.pool.{list,resolve,summary,operations,probe,release}`,
-  `session.operation.{get,cancel,resolve}`, `session.turn-submit`, internal
-  workflow/adoption ports, `SESSION_RETRY` policy narrowing, `sessions.pools`
-  and `sessions.operations` Cockpit views, and `quotaPool` bindings plus
-  structured `TurnFailure` delivery/limit metadata in `@niwa-labs/harness`;
-  ingest Codex `account/rateLimits/updated` snapshots and auth-change
-  invalidation in `@niwa-labs/harness-codex`, prefer structured ACP quota
-  errors in `@niwa-labs/harness-agy`, delegate DeepSeek 5xx statuses through
-  `classifyHttpStatus`, and durably park turn-bearing workflow session calls
-  and lowered `session.start.<harness>` substeps on `session_operation` waits
-  in `@niwa-labs/workflow`.
-- Add optional `SessionReading.probe()` across 9 harness reading adapters
-  (`claude`, `codex`, `pi`, `agy`, `grok`, `mcode`, `ncode`, `opencode`,
-  `zcode`), the `HISTORY_ACCELERATOR` offer in `@niwa-labs/plugin`, a shared
-  disposable `<home>/history-index.db` SQLite metadata cache and FTS5 index
-  with Reciprocal Rank Fusion accelerator merge in `@niwa-labs/history` and
-  `@niwa-labs/sessions`, cross-session `history.search`/`session.search` when
-  `session` is omitted, `history.readRange` for incarnation-checked
-  rolling-digest transcript snapshots and UTF-8 byte-slice reads, owner-only
-  `session.message.{target,send,status}` actions with `messageRev` CAS and
-  live-idle quota-admitted dispatch, and structured `CallError`/`Fault`
-  propagation (14 fault codes, `retryable`, `currentRev`, `retryAfterMs`,
-  `ids`) across `@niwa-labs/core`, `@niwa-labs/host`, `@niwa-labs/client`,
-  `@niwa-labs/client/lite`, and `@niwa-labs/web` HTTP responses.
-- Add explicit Git root checkout registration
-  (`git.root.{register,list,get,resolve,unregister,match}`) and synchronous
-  startup `git.roots` reconciliation in `@niwa-labs/git` (supporting
-  remote-less local repositories and unborn initial `HEAD` branches without
-  filesystem scanning), plus `git.worktree.{pin,unpin}` and atomic `holder`
-  pinning on `git.worktree.create` honored by `git.worktree.remove` and
-  `worktree-cleanup`.
+- Replace `@niwa-labs/cockpit-sdk` and legacy `src/cockpit/` modules with
+  `@niwa-labs/surface` (`surface.{read,resolve,catalog,explain}`, non-journaling
+  `snapshotRead` on `surface.read`, `compose()` plugin ordering) and
+  `@niwa-labs/ui` (`UI_MODULE`) across all nine built-in plugins.
+- Rebuild Cockpit in a deep-blue theme with four primary sections, full-width
+  pinned Studios in the left rail, project scoping, `⌘K` palette, unified Launch
+  modal, companion `?mode=pane` layout, local fonts, shared AI chat primitives,
+  `'wasm-unsafe-eval'` CSP for WebAssembly diffs, and unified Niwa SVG icons and
+  loading glyph (`◈`) across web, brief cards, TUI, and `.mcpb`.
+- Add critical-path progress trees with fact-vs-forecast prefill (holding below
+  100% until completion, explicit overrun markers, and per-phase historical
+  medians) backed by sanitized tool-call and round telemetry without raw inputs
+  or paths.
+- Add the standalone `niwa tui` terminal client (`@niwa-labs/tui`) with 24-bit
+  color and `NO_COLOR` fallback, responsive layouts, synchronized output, SGR
+  mouse support, OSC 8 links, Braille activity charts, pool gauges,
+  critical-path waterfalls, animated Swarm/session mascots with a `v` demo
+  stage, and guaranteed single-shot TTY restore.
+- Speed up the CLI with lazy subcommand loading, targeted `describe`, and
+  zero-Zod `@niwa-labs/client/lite`; add caller-aware `--human`/`--agent`
+  output, new commands (`glance`, `progress`, `tui`, `open`, `statusline`,
+  `hook`, `integrate`), MCP profiles with read-only `niwa_open` brief cards and
+  Codex `niwa_glance` `UiTree`, and integrations for Claude Code (preserving
+  existing `statusLine` via `--wrap`), Codex, Antigravity, OpenCode, `.mcpb`,
+  `tmux`, `zsh`, and `starship`.
+- Host Niwa Apps in `<iframe sandbox="allow-scripts">` with hashed CSP and a
+  `MessagePort` broker (`window.niwa`): apps cannot read browser cookies
+  directly, while automatic full access to host-configured `fullAccessPlugins`
+  and approved permissions works through the broker alongside own CAS state,
+  files, and local workflows; admin and owner-authority actions remain blocked.
+- Add subscription quota pools and nested lanes (`session.pool.*`,
+  `session.operation.*`), unified execution resilience with Codex rate-limit
+  ingestion and structured `Fault` metadata (`retryAfterMs`), and durable
+  workflow parking across retries and quota resets.
+- Add fast `SessionReading.probe()` across harness adapters, a local SQLite/FTS5
+  history cache (`<home>/history-index.db`) with optional accelerator merge,
+  `history.readRange`, `session.message.*`, explicit `git.root.*` registry
+  (including remote-less repos and unborn branches), and `git.worktree.{pin,unpin}`.
 
 ## 0.7.0 — 2026-12-12
 
