@@ -167,7 +167,10 @@ export interface SessionOptions extends ScriptHarnessBlocks {
   harness?: string;
   key?: string;
   label?: string;
-  visible?: string[];
+  /** What the session sees: action names or masks, with an optional `@target` and `{ do, ask: true }` to put the owner in front of a call; within the run's grant. */
+  visible?: Array<string | { do: string; ask?: true }>;
+  /** The sessions profile the session starts under, forwarded to `session.start`. */
+  profile?: string;
   tools?: "all" | "niwa-only" | { allow: readonly string[] };
   model?: string;
   effort?: string;

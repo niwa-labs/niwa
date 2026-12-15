@@ -1,6 +1,6 @@
 // How a host is opened, and what a host is.
 import type { Database } from "bun:sqlite";
-import type { Caller, Clock, EmitBatch, EmitOptions, Grant, PluginName, Principal, RecordType, StoredRecord, Token } from "@niwa-labs/core";
+import type { AccessScope, Caller, Clock, EmitBatch, EmitOptions, Grant, PluginName, Principal, RecordType, ScopePolicyFn, StoredRecord, Token } from "@niwa-labs/core";
 import type { AppliedMigration, DrizzleDb, Plugin, SyncResult } from "@niwa-labs/plugin";
 import type { NiwaApi } from "@niwa-labs/client";
 
@@ -67,4 +67,17 @@ export interface Host extends NiwaApi {
    * of process, an external client). In-process only: nothing over the wire makes tokens.
    */
   issueToken(principal: Principal, opts?: { grant?: Grant; parent?: Caller }): Token;
+  /**
+   * A principal held to its standing grant and to a live policy at once (see `PluginApi.scope`).
+   * In-process only: the policy is code.
+   */
+  scope(principal: Principal, policy: ScopePolicyFn): AccessScope;
+  /**
+   * Hold every call of a principal to a live policy while the returned binding stands: a session or
+   * run turn's direct `niwa.call`, its MCP and the calls nested under it are all held to it. A policy
+   * that throws denies the call. Call the returned function to release the binding.
+   */
+  bindScope(principal: Principal, policy: ScopePolicyFn): () => void;
+  /** Declare a principal scoped: with no policy bound, every call it makes is denied. */
+  requireScope(principal: Principal): () => void;
 }

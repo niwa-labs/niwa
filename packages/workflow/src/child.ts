@@ -305,6 +305,7 @@ function launch(opts: AgentOptions, prompt?: SessionPrompt): Promise<unknown> {
         ...(opts.tools === undefined ? {} : { tools: opts.tools }),
         ...(opts.effects === undefined ? {} : { effects: [...opts.effects] }),
         ...(opts.visible === undefined ? {} : { visible: opts.visible }),
+        ...(opts.profile === undefined ? {} : { profile: opts.profile }),
         ...(opts.model === undefined ? {} : { model: opts.model }),
         ...(opts.effort === undefined ? {} : { effort: opts.effort }),
         ...(opts.mode === undefined ? {} : { mode: opts.mode }),

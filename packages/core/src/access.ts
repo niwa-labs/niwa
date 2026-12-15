@@ -10,10 +10,26 @@
 import { z } from "zod";
 
 import { actionName } from "./action.ts";
+import { Address } from "./address.ts";
 import { RuleSpecSchema, grantId } from "./grant.ts";
+import type { RuleSpec } from "./grant.ts";
 import { record } from "./record.ts";
 import { CORE } from "./types.ts";
-import type { Caller, ClientId, Grant, GrantId, Principal, PrincipalId, PrincipalKind } from "./types.ts";
+import type {
+  ActionName,
+  ActionTarget,
+  Caller,
+  ClientId,
+  Effect,
+  Grant,
+  GrantId,
+  JsonSchema,
+  PluginName,
+  Principal,
+  PrincipalId,
+  PrincipalKind,
+  Recovery,
+} from "./types.ts";
 
 /** The file of the host's key, in the home. */
 export const HOST_KEY_FILE = "host.key";
@@ -111,6 +127,116 @@ export type Standing =
   | { readonly kind: "closed"; readonly id: GrantId; readonly reason: string }
   /** The emergency switch is off and it is not the owner. */
   | { readonly kind: "off" };
+
+/** The brand a value gets only from an entry boundary: it has no value, so nothing outside can write it. */
+declare const VERIFIED: unique symbol;
+
+/** A principal an entry boundary (a transport, a token check) established: a `Principal` nobody forged by a cast. */
+export type VerifiedPrincipal = Principal & { readonly [VERIFIED]: "principal" };
+
+/** The address of a channel (a session, a client, an agent) an entry boundary established. */
+export type VerifiedChannel = Address & { readonly [VERIFIED]: "channel" };
+
+/** What the boundaries made, and for which kind of value. A cast cannot add to it. */
+const MINTED = new WeakMap<object, { readonly boundary: string; readonly as: "principal" | "channel" }>();
+
+/**
+ * An entry boundary: the place where who is calling, and over what channel, is established by a
+ * check (a token shown in `hello`, a signed webhook) and not by a payload.
+ *
+ * Its constructors are the only way to a `VerifiedPrincipal` or a `VerifiedChannel`: the value is
+ * frozen and registered by the boundary that made it, so `isVerifiedPrincipal` tells a made one from
+ * one that was cast, and `boundaryOf` says which boundary vouched for it.
+ */
+export interface EntryBoundary {
+  readonly name: string;
+  /** A principal this boundary has verified. */
+  principal(kind: PrincipalKind, id: string): VerifiedPrincipal;
+  /** A channel this boundary has verified: a valid address, refused otherwise. */
+  channel(address: unknown): VerifiedChannel;
+}
+
+/** The boundary of a name. Make one where the check is made, and nowhere else. */
+export function entryBoundary(name: string): EntryBoundary {
+  if (typeof name !== "string" || name.trim().length === 0) {
+    throw new TypeError("an entry boundary needs a name");
+  }
+  return Object.freeze({
+    name,
+    principal(kind: PrincipalKind, id: string): VerifiedPrincipal {
+      const made = Object.freeze({ kind: principalSchema.shape.kind.parse(kind), id: principalId(id) });
+      MINTED.set(made, { boundary: name, as: "principal" });
+      return made as VerifiedPrincipal;
+    },
+    channel(address: unknown): VerifiedChannel {
+      const made = Object.freeze({ ...Address.parse(address) });
+      MINTED.set(made, { boundary: name, as: "channel" });
+      return made as VerifiedChannel;
+    },
+  });
+}
+
+/** Did a boundary make this principal, as opposed to a value cast to the type? */
+export function isVerifiedPrincipal(value: unknown): value is VerifiedPrincipal {
+  return typeof value === "object" && value !== null && MINTED.get(value)?.as === "principal";
+}
+
+/** Did a boundary make this channel? */
+export function isVerifiedChannel(value: unknown): value is VerifiedChannel {
+  return typeof value === "object" && value !== null && MINTED.get(value)?.as === "channel";
+}
+
+/** The name of the boundary that vouched for a verified principal or channel. */
+export function boundaryOf(value: VerifiedPrincipal | VerifiedChannel): string {
+  const minted = MINTED.get(value);
+  if (minted === undefined) throw new TypeError("not made by an entry boundary");
+  return minted.boundary;
+}
+
+/**
+ * What a live scope computes for one request: a grant, or the rules of one as they are written.
+ * Whatever it says is held together with the standing grant of the principal, never instead of it.
+ */
+export type ScopePolicy = Grant | readonly RuleSpec[];
+
+/** The live restrictions of a scope, computed per request: any error it throws denies the request. */
+export type ScopePolicyFn = () => ScopePolicy | Promise<ScopePolicy>;
+
+/** The public face of an action as a scope offers it: a tool of the catalog the scope may call. */
+export interface ScopedTool {
+  readonly name: ActionName;
+  /** The name of the tool on a surface that cannot hold dots (`notes_read`). */
+  readonly tool: string;
+  readonly description: string;
+  readonly effect: Effect;
+  readonly recovery: Recovery;
+  readonly plugin?: PluginName;
+  readonly input: JsonSchema;
+}
+
+/** How a call through a scope is made. */
+export interface ScopeCallOptions {
+  /** Why the call is made: shown in the question when a rule asks. */
+  readonly reason?: string;
+  /** Stop the call when it aborts. */
+  readonly signal?: AbortSignal;
+}
+
+/**
+ * A principal held to its standing grant and to a live policy at once.
+ *
+ * Both must permit a call: a deny of either is a deny, `@target` and `ask` of either are kept, and
+ * the policy is read again after an `ask` is answered. The standing grant is never changed by it.
+ */
+export interface AccessScope {
+  readonly principal: Principal;
+  /** Call an action as the principal, through the standing grant and the live policy. */
+  call<I, O, In = I>(target: ActionTarget<I, O, In>, input: NoInfer<In>, opts?: ScopeCallOptions): Promise<O>;
+  /** The `call` rules both permit, with `@target` and `ask` preserved: what `session.start({ visible: { actions } })` takes. */
+  visible(): Promise<RuleSpec[]>;
+  /** The actions of the catalog the scope may call on at least one target: the tools its surface lists. */
+  tools(): Promise<ScopedTool[]>;
+}
 
 /** `access.mine`: what a subject may do; the sessions module grants it to every session it starts. */
 export const accessMine = actionName("access.mine");

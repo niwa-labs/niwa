@@ -92,6 +92,9 @@ export function actionName(value: string): ActionName {
   return value as ActionName;
 }
 
+/** A reference that declares a target gives its action no other: the specification may not say one. */
+export type NoTarget<TTarget extends string> = [TTarget] extends [never] ? unknown : { readonly target?: never };
+
 /** What an action is made of. The schemas are held, not run: the caller checks. */
 export interface ActionSpec<I, O, In = I> {
   /** What this action does, in a sentence. This is what an agent and a CLI user read. */
@@ -201,20 +204,34 @@ function describe(value: unknown): string {
  * failure to handle.
  */
 export function action<I, O, In = I>(name: string, spec: ActionSpec<I, O, In>): Action<I, O, In>;
-/** The same action, built from a typed reference: its description and schemas are the reference's. */
+/**
+ * The same action, built from a typed reference: its description and schemas are the reference's.
+ *
+ * A reference that declares its own `target` keeps it: the spec cannot give another one, so the
+ * target a rule is written against (`allow(ref, target)`) and the target the call is matched with
+ * are one function.
+ */
+export function action<I, O, In = I, TTarget extends string = never>(
+  ref: ActionRef<I, O, In, TTarget>,
+  spec: Omit<ActionSpec<I, O, In>, "description" | "input" | "output"> & NoTarget<TTarget>,
+): Action<I, O, In, TTarget>;
 export function action<I, O, In = I>(
-  ref: ActionRef<I, O, In>,
-  spec: Omit<ActionSpec<I, O, In>, "description" | "input" | "output">,
-): Action<I, O, In>;
-export function action<I, O, In = I>(
-  target: string | ActionRef<I, O, In>,
+  target: string | ActionRef<I, O, In, any>,
   rawSpec: ActionSpec<I, O, In> | Omit<ActionSpec<I, O, In>, "description" | "input" | "output">,
-): Action<I, O, In> {
+): Action<I, O, In, any> {
   // Built from a reference, the description and the schemas are the reference's own: they are
   // taken from it and cannot be given again, so the two sides cannot drift.
   const key = actionName(typeof target === "string" ? target : target.name);
   if (rawSpec === null || typeof rawSpec !== "object") {
     throw new TypeError(`action "${key}": needs a specification`);
+  }
+  if (
+    typeof target !== "string" &&
+    target.target !== undefined &&
+    (rawSpec as ActionSpec<I, O, In>).target !== undefined &&
+    (rawSpec as ActionSpec<I, O, In>).target !== target.target
+  ) {
+    throw new TypeError(`action "${key}": its reference already defines target, so the specification cannot give another`);
   }
   const spec = (
     typeof target === "string"
@@ -356,10 +373,13 @@ export function heldAction<I, O, In = I>(target: ActionTarget<I, O, In>): Action
  * the same reference, `action(ref, { recovery, run })`, so a client and the host check against one
  * schema and the two cannot drift.
  */
-export function actionRef<I, O, In = I>(
+export function actionRef<I, O, In = I, TTarget extends string = never>(
   name: string,
-  spec: Pick<ActionSpec<I, O, In>, "description" | "input" | "output" | "target" | "internal">,
-): ActionRef<I, O, In> {
+  spec: Pick<ActionSpec<I, O, In>, "description" | "input" | "output" | "internal"> & {
+    /** The `@target` of a call; what it returns is the type `allow(ref, target)` and `ask(ref, target)` accept. */
+    target?(input: I): TTarget | undefined;
+  },
+): ActionRef<I, O, In, TTarget> {
   const key = actionName(name);
   requireDescription(key, spec.description);
   requireSchema(key, "input", spec.input);

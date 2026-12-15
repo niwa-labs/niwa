@@ -24,8 +24,10 @@ import {
   encodeCursor,
   hashCursorFilter,
   isFlowAction,
+  grant,
   isHarnessStartAction,
   isInternalAction,
+  toolNameOf,
   packPageWithinBytes,
   realClock,
   SUMMARY_DEFAULT_MAX_BYTES,
@@ -66,6 +68,11 @@ import {
   selectsType,
 } from "@niwa-labs/core";
 import type {
+  AccessScope,
+  Standing,
+  ScopeCallOptions,
+  ScopePolicyFn,
+  ScopedTool,
   ActionDescription,
   ArtifactStore,
   SecretStore,
@@ -139,6 +146,7 @@ import {
 } from "@niwa-labs/core/journal";
 import type { Permit, SqliteJournalHandle } from "@niwa-labs/core/journal";
 import { Doors, loadHostKey } from "./doors.ts";
+import { ScopeBindings, resolveScope, scopedStanding, visibleRules } from "./scope.ts";
 import {
   readOwnerToken,
   LiveBus,
@@ -658,6 +666,8 @@ class Niwa implements Host {
     read: (id) => this.journal?.get(id),
     effectOf: (name) => this.effectOf(name),
   });
+  /** The live policies bound to the principals of active sessions and runs: held to every call they make. */
+  private readonly scopes = new ScopeBindings();
   /** The artifacts of this host: data too large for a record, kept whole by its digest under the home. */
   readonly artifacts: ArtifactStore = artifactStore(() => this.realHome());
   /** The secrets of this host's owner, resolved by name where they are used. */
@@ -1135,6 +1145,18 @@ class Niwa implements Host {
         return this.access.setProfile(by, name, rules);
       },
       authorize: (caller, verb, name, how) => this.authorize(caller, verb, name, how),
+      scope: (principal, policy) => {
+        live();
+        return this.scope(principal, policy);
+      },
+      bindScope: (principal, policy) => {
+        live();
+        return this.bindScope(principal, policy);
+      },
+      requireScope: (principal) => {
+        live();
+        return this.requireScope(principal);
+      },
       call: async <I, O, In = I>(
         target: ActionTarget<I, O, In>,
         input: NoInfer<In>,
@@ -3218,7 +3240,20 @@ class Niwa implements Host {
    * emit or a read under such a rule is a denial.
    */
   private async authorize(caller: Caller, verb: Verb, name: string, how?: AuthorizeHow): Promise<void> {
-    const standing = this.access.standing(caller);
+    let standing = this.access.standing(caller);
+    // A principal bound to a live policy is held to it here too: what it does through a plugin that
+    // asks `authorize` before each thing is held to the grant and the policy together.
+    const live = await this.liveStanding(caller, standing);
+    if (live !== undefined) {
+      if ("failed" in live) {
+        this.access.decided(caller, standing, verb, name, { allowed: false, reason: live.failed }, {
+          ...(how?.step === undefined ? {} : { step: how.step }),
+          ...(how?.policy === undefined ? {} : { policy: how.policy }),
+        });
+        throw new DeniedError(live.failed);
+      }
+      standing = live.standing;
+    }
     const found = verb === "call" ? this.actionOf(actionName(name)) : undefined;
     const checked = found?.input.safeParse(how?.input);
     const input = checked?.success === true ? checked.data : how?.input;
@@ -3257,6 +3292,75 @@ class Niwa implements Host {
 
   issueToken(principal: Principal, opts?: { grant?: Grant; parent?: Caller }): Token {
     return this.issue(principal, opts ?? {});
+  }
+
+  /**
+   * A principal held to its standing grant and to a live policy at once: the policy is computed for
+   * each request, and a request goes through only when both let it through. Neither the grant nor
+   * the policy is ever written by it.
+   */
+  scope(principal: Principal, policy: ScopePolicyFn): AccessScope {
+    if (typeof policy !== "function") throw new TypeError("a scope policy is a function");
+    const own: readonly ScopePolicyFn[] = [policy];
+    const effective = async (): Promise<Grant> => {
+      const caller = this.callerOfPrincipal(principal);
+      const live = await this.liveStanding(caller, this.access.standing(caller), own);
+      if (live === undefined || "failed" in live) throw new DeniedError(live === undefined ? "no live scope" : live.failed);
+      return live.standing.kind === "limited" ? live.standing.grant : grant([]);
+    };
+    return {
+      principal,
+      call: <I, O, In = I>(target: ActionTarget<I, O, In>, input: NoInfer<In>, opts?: ScopeCallOptions): Promise<O> =>
+        this.runAction(this.callerOfPrincipal(principal), target, input, true, opts?.reason, undefined, opts?.signal, own),
+      visible: async () => visibleRules(await effective()),
+      tools: async (): Promise<ScopedTool[]> => {
+        const rights = await effective();
+        const catalog = await this.describe();
+        return catalog.actions
+          .filter((entry) => !isInternalAction(entry) && canCallAction(rights, entry))
+          .map((entry) => ({
+            name: entry.name,
+            tool: toolNameOf(entry.name),
+            description: entry.description,
+            effect: entry.effect,
+            recovery: entry.recovery,
+            ...(entry.plugin === undefined ? {} : { plugin: entry.plugin }),
+            input: entry.input,
+          }));
+      },
+    };
+  }
+
+  /**
+   * Hold every call of a principal to a live policy for as long as the binding stands: a session or a
+   * run turn cannot reach past it by a direct `niwa.call`, the session's MCP or a nested call made as it.
+   */
+  bindScope(principal: Principal, policy: ScopePolicyFn): () => void {
+    return this.scopes.bind(principal, policy);
+  }
+
+  /** Declare a principal scoped: with no policy bound, every call it makes is denied. */
+  requireScope(principal: Principal): () => void {
+    return this.scopes.require(principal);
+  }
+
+  /**
+   * The standing of a caller once the live policies that hold it are held to it: bound ones, and the
+   * `extra` of a scope that makes the call. Undefined when nothing scopes the caller; a failure is
+   * a denial.
+   */
+  private async liveStanding(
+    caller: Caller,
+    standing: Standing,
+    extra?: readonly ScopePolicyFn[],
+  ): Promise<{ readonly standing: Standing } | { readonly failed: string } | undefined> {
+    const principal = caller.kind === "client" ? caller.principal : undefined;
+    const bound = principal === undefined || !this.scopes.any ? undefined : this.scopes.of(principal);
+    if (bound === undefined && extra === undefined) return undefined;
+    if (standing.kind === "closed" || standing.kind === "off") return { standing };
+    const verdict = await resolveScope([...(bound ?? []), ...(extra ?? [])]);
+    if (verdict.kind === "failed") return { failed: verdict.reason };
+    return { standing: scopedStanding(standing, verdict.grant, { irreversible: this.access.irreversible }) };
   }
 
   /**
@@ -4090,7 +4194,19 @@ class Niwa implements Host {
 
   /** Lightweight caller-scoped wire `describe` sharing cached action/type schemas and skipping unrequested parts. */
   private async describeFor(caller: Caller, opts?: DescribeOptions): Promise<Description | PartialDescription> {
-    return this.buildDescription(caller, opts);
+    const described = await this.buildDescription(caller, opts);
+    // A principal bound to a live policy sees only the actions that grant and policy both let it call on
+    // at least one target; a policy that cannot be had shows none.
+    const live = this.scopes.any ? await this.liveStanding(caller, this.access.standing(caller)) : undefined;
+    if (live === undefined) return described;
+    const rights: Grant | "unlimited" = "failed" in live ? grant([]) : live.standing.kind === "limited" ? live.standing.grant : grant([]);
+    const actions = described.actions.filter((entry) => canCallAction(rights, entry));
+    const kept = new Set(actions.map((entry) => entry.plugin));
+    return {
+      ...described,
+      actions,
+      ...(described.plugins === undefined ? {} : { plugins: described.plugins.filter((entry) => kept.has(entry.name)) }),
+    } as Description | PartialDescription;
   }
 
   private async buildDescription(
@@ -4289,8 +4405,9 @@ class Niwa implements Host {
     reason?: string,
     made?: MadeUnder,
     signal?: AbortSignal,
+    scope?: readonly ScopePolicyFn[],
   ): Promise<O> {
-    const result = await this.outsideCall<I, O, In>(caller, target, input, atDoor, reason, made, signal);
+    const result = await this.outsideCall<I, O, In>(caller, target, input, atDoor, reason, made, signal, undefined, false, scope);
     switch (result.kind) {
       case "completed":
         return result.value;
@@ -4320,6 +4437,7 @@ class Niwa implements Host {
     signal?: AbortSignal,
     causal?: { readonly cause: RecordId; readonly root: RecordId },
     madeAs = false,
+    scope?: readonly ScopePolicyFn[],
   ): Promise<OutsideCall<O>> {
     const name = targetName(target);
     const found =
@@ -4338,11 +4456,23 @@ class Niwa implements Host {
     }
     // The same point every call passes through: schema, effect, and grant decide.
     const heldAs = !atDoor && madeAs ? this.access.standing(caller) : undefined;
-    const standing = atDoor
+    let standing = atDoor
       ? this.access.standing(caller)
       : heldAs !== undefined && (heldAs.kind === "closed" || heldAs.kind === "off")
         ? heldAs
         : undefined;
+    // A live scope holds the call too: the stored grant and the policy both decide, and the policy
+    // is read for this request alone. A call made at the door, or as a principal, cannot go around it.
+    const scoped = atDoor || madeAs || scope !== undefined;
+    const live = scoped ? await this.liveStanding(caller, this.access.standing(caller), scope) : undefined;
+    if (live !== undefined) {
+      if ("failed" in live) {
+        const held = this.access.standing(caller);
+        this.access.decided(caller, held, "call", name, { allowed: false, reason: live.failed });
+        return { kind: "denied", reason: live.failed };
+      }
+      standing = live.standing;
+    }
     const decision = await decide({
       action: found,
       input,
@@ -4374,6 +4504,26 @@ class Niwa implements Host {
             );
       const denied = decision.access === undefined ? undefined : this.detailsOf(decision.access, written);
       return { kind: "denied", reason: decision.reason, ...(denied === undefined ? {} : { denied }) };
+    }
+    // The owner was asked and answered, and that took time: the grant and the live policy are read again,
+    // so a restriction that came in while the call waited stops it. A rule that still asks is the question
+    // that was just answered; anything else it now says is a denial.
+    if (live !== undefined && decision.access?.allowed === true && decision.access.answered !== undefined) {
+      const again = await this.liveStanding(caller, this.access.standing(caller), scope);
+      const classed = decision.effect;
+      const where = found.target?.(decision.final);
+      const verdict =
+        again === undefined
+          ? ({ allowed: true } as Permit)
+          : "failed" in again
+            ? ({ allowed: false, reason: again.failed } as Permit)
+            : permit(again.standing, "call", name, where, classed);
+      if (!verdict.allowed && verdict.asks !== true) {
+        const reason = `the policy changed while the owner was asked, so the call is denied: ${verdict.reason}`;
+        const written = this.access.decided(caller, standing ?? this.access.standing(caller), "call", name, { ...verdict, reason });
+        const denied = verdict.grant === undefined || verdict.missing === undefined ? undefined : this.detailsOf({ ...verdict, reason }, written);
+        return { kind: "denied", reason, ...(denied === undefined ? {} : { denied }) };
+      }
     }
     // Host-registered snapshot read mode: normal auth + denial audit already ran above;
     // skip durable operation bookkeeping and strictly forbid journal emits or write transactions.

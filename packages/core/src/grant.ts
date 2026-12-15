@@ -8,7 +8,7 @@
 
 import { z } from "zod";
 
-import type { Grant, GrantId, Mask, Rule, Verb } from "./types.ts";
+import type { ActionRef, Grant, GrantId, Mask, Rule, TARGET_TYPE, Verb } from "./types.ts";
 
 /** The verbs a rule may have; `call` when none is written. */
 export const VERBS: readonly Verb[] = ["call", "emit", "tool"];
@@ -411,4 +411,71 @@ export function narrowed(before: Grant, after: Grant, opts: NarrowOptions = {}):
     const was = governing(before, now);
     return was !== undefined && !was.ask;
   });
+}
+
+/**
+ * The calls two grants both let through, as a grant: `a ∩ b`, computed once and never stored.
+ *
+ * Each pair of rules of one verb gives the calls they share (the narrower name, the narrower
+ * target). A shared part asks when the rule that governs it asks in either grant, and a shared
+ * part that either grant does not govern (an irreversible action that only a mask names) is not
+ * let through. What `a` and `b` forbid, the result forbids: neither input is changed.
+ */
+export function intersect(a: Grant, b: Grant, opts: NarrowOptions = {}): Grant {
+  const rules: Rule[] = [];
+  for (const left of a.rules) {
+    for (const right of b.rules) {
+      const shared = common(left, right);
+      if (shared === undefined) continue;
+      const first = governing(a, shared, opts);
+      const second = governing(b, shared, opts);
+      if (first === undefined || second === undefined) continue;
+      rules.push({ ...shared, ask: first.ask || second.ask });
+    }
+  }
+  return grant(rules.map(specOf));
+}
+
+/** What `allow` and `ask` take as a target: the target type a reference declares, none for one that has none. */
+export type TargetOf<R> = R extends { [TARGET_TYPE]?(target: infer T): void } ? T : never;
+
+/** The arguments after the reference: an optional target when the reference has one, nothing when it has none. */
+export type TargetArgs<R> = [TargetOf<R>] extends [never] ? [] : [target?: TargetOf<R>];
+
+/** Any reference to an action, for the rule constructors. */
+export type AnyActionRef = ActionRef<any, any, any, any>;
+
+/** The text of a rule for one action and, when it names one, one target: the target is one place, never a pattern. */
+function ruleFor(ref: AnyActionRef, target: string | undefined): string {
+  const text = target === undefined ? String(ref.name) : `${String(ref.name)}@${callTarget(target)}`;
+  rule(text);
+  return text;
+}
+
+/**
+ * A rule that lets one action through, written from its typed reference: `allow(notesRead, "work")`.
+ *
+ * The target is typed by what the reference's `target(input)` returns, so a wrong target is an
+ * error when it is written, and a target for an action that has none is one too. Without a
+ * target the rule covers every target. A target is one place: a pattern is `allowWildcard`.
+ */
+export function allow<R extends AnyActionRef>(ref: R, ...target: TargetArgs<R>): RuleSpec {
+  return ruleFor(ref, target[0] as string | undefined);
+}
+
+/** A rule that puts the call to the owner, written from a typed reference: `ask(notesClear, "work")`. */
+export function ask<R extends AnyActionRef>(ref: R, ...target: TargetArgs<R>): RuleSpec {
+  return { do: ruleFor(ref, target[0] as string | undefined), ask: true };
+}
+
+/** A rule written as a pattern, on purpose: `allowWildcard("notes.*")`, `allowWildcard("notes.read@team/*")`. */
+export function allowWildcard(pattern: string): RuleSpec {
+  rule(pattern);
+  return pattern;
+}
+
+/** A rule that asks, written as a pattern on purpose: `askWildcard("notes.*")`. */
+export function askWildcard(pattern: string): RuleSpec {
+  rule(pattern);
+  return { do: pattern, ask: true };
 }

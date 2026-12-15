@@ -381,7 +381,7 @@ export interface ActionStepOptions {
  * prompt that becomes sections — is given as it is written down, and the schema does the rest.
  * `In` defaults to `I`, so a schema that takes what it produces needs no third parameter.
  */
-export interface ActionRef<I, O, In = I> {
+export interface ActionRef<I, O, In = I, TTarget extends string = never> {
   name: ActionName;
   description: string;
   input: z.ZodType<I, In>;
@@ -393,13 +393,23 @@ export interface ActionRef<I, O, In = I> {
    * area of `rin.decide`. Absent for an action whose rules have no target.
    */
   target?(input: I): string | undefined;
+  /**
+   * Type-level only, never present at runtime: what `target(input)` returns, so `allow(ref, target)`
+   * and `ask(ref, target)` check the target of a rule. `never` is an action whose rules have no
+   * target. It is written as a method so the type stays bivariant: a targeted reference is still
+   * accepted wherever an `ActionRef<I, O, In>` is.
+   */
+  [TARGET_TYPE]?(target: TTarget): void;
 }
+
+/** The type-level key of the target a reference declares; it has no value. */
+export declare const TARGET_TYPE: unique symbol;
 
 /** What a call, a step or an adjustment accepts: a typed reference, an action, or a bare name. */
 export type ActionTarget<I, O, In = I> = ActionRef<I, O, In> | ActionName;
 
 /** A declared action: `action("telegram.send", { ... })`. It is a reference that also runs. */
-export interface Action<I, O, In = I> extends ActionRef<I, O, In> {
+export interface Action<I, O, In = I, TTarget extends string = never> extends ActionRef<I, O, In, TTarget> {
   kind: "action";
   recovery: Recovery;
   /** The first single emit claims the right to act. Its refusal always ends this action before any external effect. */

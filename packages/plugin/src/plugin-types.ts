@@ -3,6 +3,8 @@ import type { Database } from "bun:sqlite";
 import type { Subscribable, SubscribableEvent } from "./trigger.ts";
 
 import type {
+  AccessScope,
+  ScopePolicyFn,
   Action,
   ActionDb,
   ActionDbTransaction,
@@ -321,7 +323,7 @@ export interface PluginApi {
    */
   service(start: Service): void;
   /** Register an action callable by name from handlers and clients. */
-  action(a: Action<any, any>): void;
+  action(a: Action<any, any, any, any>): void;
   /**
    * Actions that grow from the journal: read at every lookup and every description, so an action a
    * record made is served from the moment it is committed. A declared action of the same name wins.
@@ -451,6 +453,28 @@ export interface PluginApi {
    * `input` and the `reason` of the call; an emit or a read under such a rule is a denial.
    */
   authorize(caller: Caller, verb: Verb, name: string, how?: AuthorizeHow): Promise<void>;
+  /**
+   * A principal held to its standing grant and to a live policy at once. `policy` is computed for
+   * each request (`() => Grant | RuleSpec[]`, sync or async), and an error in it denies the request.
+   *
+   * - `call(refOrName, input)` goes through the standard decision on the parsed input: the standing
+   *   grant and the policy must both permit, a deny of either is a deny, `@target` and `ask` are
+   *   kept, and the policy is read again after an `ask` is answered. The stored grant is never changed.
+   * - `visible()` is the `call` rules both permit, for `session.start({ visible: { actions } })`.
+   * - `tools()` is the public actions of the catalog that both permit on at least one target.
+   */
+  scope(principal: Principal, policy: ScopePolicyFn): AccessScope;
+  /**
+   * Hold every call of a principal to a live policy while the returned binding stands: the work of an
+   * active session or run turn cannot go around it by a direct `niwa.call`, the session's MCP or a
+   * nested call made as it. Call the returned function to release the binding.
+   */
+  bindScope(principal: Principal, policy: ScopePolicyFn): () => void;
+  /**
+   * Declare a principal scoped: until a policy is bound, every call it makes is denied (fail closed).
+   * Call the returned function to lift the declaration.
+   */
+  requireScope(principal: Principal): () => void;
   /**
    * A named grant with no holder, for what this plugin owns: the value the profile has until
    * the owner sets one. It is read when a subject is born, so it may follow state that changes.

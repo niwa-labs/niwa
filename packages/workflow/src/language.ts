@@ -12,8 +12,8 @@
 
 import { z } from "zod";
 
-import { JsonSchemaValue, JsonValueSchema, QuestionSchema } from "@niwa-labs/core";
-import type { ActionName } from "@niwa-labs/core";
+import { JsonSchemaValue, JsonValueSchema, QuestionSchema, RuleSpecSchema } from "@niwa-labs/core";
+import type { ActionName, RuleSpec } from "@niwa-labs/core";
 import { WorktreeOption } from "@niwa-labs/git/records";
 import type { WorktreeOptionGiven } from "@niwa-labs/git/records";
 import { PromptSchema, SessionModeSchema, ToolsModeSchema, withBlocks } from "@niwa-labs/harness";
@@ -48,7 +48,10 @@ export interface AgentOptions {
   /** The key of the call, so reordering a list does not rerun the work. */
   label?: string;
   /** The actions (names or masks) the session sees besides the one that answers; within the run's grant. */
-  visible?: string[];
+  /** What the session sees: rules as written (`"notes.read@work"`, `{ do, ask: true }`), within the run's grant. */
+  visible?: RuleSpec[];
+  /** The sessions profile the session starts under. */
+  profile?: string;
   tools?: ToolsMode;
   /** The model of the session, set once at its start; the instance's own when absent. */
   model?: string;
@@ -113,7 +116,8 @@ export const AgentRequestFields = z.object({
   prompt: z.union([z.string(), PromptSchema]).optional(),
   harness: z.string().optional(),
   label: z.string().optional(),
-  visible: z.array(z.string()).optional(),
+  visible: z.array(RuleSpecSchema).optional(),
+  profile: z.string().min(1).optional(),
   tools: ToolsModeSchema.optional(),
   model: z.string().min(1).optional(),
   effort: z.string().min(1).optional(),

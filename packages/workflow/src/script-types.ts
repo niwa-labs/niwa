@@ -22,6 +22,8 @@ export interface HarnessBlock {
 
 /** The names of a script that do not depend on the host: the language, and the call by name. */
 const LANGUAGE = `type NiwaDuration = number | string;
+/** A rule of what a session sees: "notes.read", "notes.read@work", or { do: "notes.clear@work", ask: true } to ask the owner first. */
+type NiwaVisibleRule = string | { do: string; ask?: true };
 type NiwaCallOptions = { key?: string; label?: string; reason?: string };
 
 /** zod, with no import: z.object({ ... }) as a value, z.infer<typeof Schema> as a type. */
@@ -267,7 +269,7 @@ function blocksTyping(names: readonly OptionsBlock[], own: OptionsBlock | undefi
  */
 function agentTyping(description: readonly ActionDescription[], callable: ReadonlySet<string>, blocks: ReadonlyMap<string, HarnessBlock>): string {
   const names = blockNames(blocks);
-  const common = `{ key?: string; label?: string; visible?: string[]; tools?: "all" | "niwa-only" | { allow: readonly string[] }; mode?: "ask" | "auto" | "full"; cwd?: string; worktree?: NiwaWorktreeOption; stuckAfter?: NiwaDuration; box?: NiwaSessionBox; effects?: readonly NiwaRetryEffect[] }`;
+  const common = `{ key?: string; label?: string; visible?: NiwaVisibleRule[]; profile?: string; tools?: "all" | "niwa-only" | { allow: readonly string[] }; mode?: "ask" | "auto" | "full"; cwd?: string; worktree?: NiwaWorktreeOption; stuckAfter?: NiwaDuration; box?: NiwaSessionBox; effects?: readonly NiwaRetryEffect[] }`;
   const hosted = description.filter((action) => harnessOfAction(action.name) !== undefined);
   const served = hosted.filter((action) => callable.has(action.name));
   const variants =

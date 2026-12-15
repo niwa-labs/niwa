@@ -2,7 +2,8 @@
  * Shared helpers and error classes for workflow script execution.
  */
 
-import { actionName } from "@niwa-labs/core";
+import { RuleSpecSchema, actionName, grant, ruleText } from "@niwa-labs/core";
+import type { RuleSpec } from "@niwa-labs/core";
 import { z } from "zod";
 
 import type { ScopeClosed, ScopeSettled } from "./records.ts";
@@ -19,17 +20,40 @@ export const REQUEST_WAIT_NAME = actionName("workflow.request.wait");
 /** The name of a durable sleep step. */
 export const SLEEP_NAME = actionName("workflow.script.sleep");
 
-/** The actions a call asks a session to see: `visible` of an agent call, `visible.actions` of the sessions module's own. */
+/**
+ * The actions a call asks a session to see: `visible` of an agent call, `visible.actions` of the sessions module's own.
+ * Each is a rule as it is written, `"notes.read@work"` or `{ do: "notes.clear@work", ask: true }`.
+ */
 const Visible = z.object({
-  visible: z.union([z.array(z.string()), z.object({ actions: z.array(z.string()).optional() })]).optional(),
+  visible: z.union([z.array(RuleSpecSchema), z.object({ actions: z.array(RuleSpecSchema).optional() })]).optional(),
 });
 
-/** What a call of a session start asks its session to see; nothing for any other call. */
-export function visibleOf(name: string, input: unknown): readonly string[] {
+/**
+ * Rules of what a session sees, checked and folded: a rule that is not one is refused, never dropped,
+ * and the same rule twice is one (the one that asks standing). Written as a grant writes them, without
+ * the `call:` of the default verb, `@target` and `ask` kept.
+ */
+export function visibleSpecs(rules: readonly RuleSpec[]): RuleSpec[] {
+  return grant(rules).rules.map((entry) => {
+    const text = ruleText(entry).replace(/^call:/, "");
+    return entry.ask ? { do: text, ask: true as const } : text;
+  });
+}
+
+/**
+ * What a call of a session start asks its session to see, as rules; nothing for any other call. A `visible`
+ * that is not a list of rules is refused with what is wrong with it, so the session is not started seeing nothing.
+ */
+export function visibleOf(name: string, input: unknown): RuleSpec[] {
   if (name !== "session.start" && !name.startsWith("session.start.") && name !== "session.resume") return [];
   const asked = Visible.safeParse(input);
-  const visible = asked.success ? asked.data.visible : undefined;
-  return (Array.isArray(visible) ? visible : visible?.actions) ?? [];
+  if (!asked.success) {
+    const issue = asked.error.issues[0];
+    const where = issue === undefined ? "visible" : ["visible", ...issue.path.slice(1)].join(".");
+    throw new TypeError(`"${name}": ${where} is not a list of rules (a name, "name@target", or { do, ask: true }): ${issue?.message ?? "invalid"}`);
+  }
+  const visible = asked.data.visible;
+  return visibleSpecs((Array.isArray(visible) ? visible : visible?.actions) ?? []);
 }
 
 /** What a read of records answers, as far as the versions of its records go. */

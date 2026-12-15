@@ -11,7 +11,7 @@
  */
 
 import type { Action, ActionContext, ActionTarget, Principal } from "@niwa-labs/core";
-import { DESCRIPTION_MAX, DESCRIPTION_MIN, EntityDescription, JsonSchemaValue, action } from "@niwa-labs/core";
+import { DESCRIPTION_MAX, DESCRIPTION_MIN, EntityDescription, JsonSchemaValue, RuleSpecSchema, action } from "@niwa-labs/core";
 import { WorktreeOption, gitWorktreeCreate, gitWorktreeGet, gitWorktreeRemove } from "@niwa-labs/git/records";
 import { PromptSchema, SessionModeSchema, ToolsModeSchema, blocksOf, withBlocks } from "@niwa-labs/harness";
 import type { OptionBlocks } from "@niwa-labs/harness";
@@ -19,6 +19,7 @@ import { SessionBoxSchema } from "@niwa-labs/sandbox";
 import { SUBMIT_ANSWER_ACTION, TurnEffectsSchema, harnessGet, sessionAsk, sessionEnd, sessionStart } from "@niwa-labs/sessions/records";
 import { z } from "zod";
 
+import { visibleSpecs } from "./bridge.ts";
 import { agentActionName } from "./language.ts";
 
 /**
@@ -51,7 +52,8 @@ const agentFields = (launch: HarnessLaunch) =>
     prompt: z.union([z.string(), PromptSchema]).optional().describe("Prompt text or sections (omit to start idle)"),
     harness: z.string().optional().describe("Harness override matching this kind"),
     label: z.string().optional().describe("Step label for logs and worktree naming"),
-    visible: z.array(z.string()).optional().describe("Allowed Niwa MCP action names"),
+    visible: z.array(RuleSpecSchema).optional().describe("Niwa MCP action rules the session sees: a name or mask, with an optional @target, or { do, ask: true } to ask the owner first"),
+    profile: z.string().min(1).optional().describe("Sessions profile the session starts under"),
     tools: ToolsModeSchema.optional().describe('Harness tool policy ("all", "niwa-only", or { allow })'),
     model: oneOf(launch.models).optional().describe("Model id override"),
     effort: oneOf(launch.efforts).optional().describe("Reasoning effort level"),
@@ -203,7 +205,8 @@ export function buildAgentStartInput(
     ...(input.stuckAfter === undefined ? {} : { stuckAfter: input.stuckAfter }),
     ...(input.box === undefined ? {} : { box: input.box }),
     ...blocks,
-    visible: { actions: [...new Set([...VISIBLE_ACTIONS, ...(input.visible ?? [])])], disabledTools: [] },
+    ...(input.profile === undefined ? {} : { profile: input.profile }),
+    visible: { actions: visibleSpecs([...VISIBLE_ACTIONS, ...(input.visible ?? [])]), disabledTools: [] },
   };
 }
 

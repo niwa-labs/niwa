@@ -12,6 +12,7 @@
   "include": [
     "packages/*/src",
     "packages/script/test/turn-wait-types.ts",
+    "packages/core/test/typed-rules-types.ts",
     "scripts"
   ]
 }

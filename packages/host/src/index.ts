@@ -10,3 +10,4 @@ export * from "./module-pin.ts";
 export * from "./describe.ts";
 export * from "./host-types.ts";
 export { secretStore } from "./stores.ts";
+export { ScopeBindings, SCOPE_GRANT_ID, policyGrant, resolveScope, scopedStanding, visibleRules } from "./scope.ts";
