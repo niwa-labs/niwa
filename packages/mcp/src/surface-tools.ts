@@ -22,7 +22,6 @@ import {
   escapeForTerminal,
   formatTargetSimple,
   parseCodexStatuslineState,
-  readWebEndpointFileLite,
   safeOscUrl,
   validateUiTree,
 } from "@niwa-labs/adapters";
@@ -212,20 +211,43 @@ export function readBriefCardResource(
   };
 }
 
+function endpointFromWebUrl(rawUrl: string | undefined): { readonly origin?: string; readonly url?: string } {
+  const safeUrl = safeOscUrl(rawUrl);
+  if (safeUrl === undefined || safeUrl.includes("secret=")) return {};
+  try {
+    return { origin: new URL(safeUrl).origin, url: safeUrl };
+  } catch {
+    return {};
+  }
+}
+
 async function discoverCockpitEndpoint(
   api: NiwaApi,
-  home: string,
   targetUri: string,
-  canCallWebEndpoint: boolean,
-  signal?: AbortSignal,
+  opts: {
+    readonly canResolve: boolean;
+    readonly canWebEndpoint: boolean;
+    readonly signal?: AbortSignal;
+  },
 ): Promise<{ readonly origin?: string; readonly url?: string }> {
-  if (canCallWebEndpoint) {
+  const callOpts = opts.signal === undefined ? undefined : { signal: opts.signal };
+  // Prefer server-side `surface.resolve` so MCP never duplicates `<home>/run/web.json` reading.
+  if (opts.canResolve) {
     try {
-      const res = (await api.call(
-        actionName(WEB_ENDPOINT_NAME),
+      const resolved = (await api.call(
+        actionName(SURFACE_RESOLVE_NAME),
         { target: targetUri },
-        signal === undefined ? undefined : { signal },
-      )) as unknown;
+        callOpts,
+      )) as SurfaceResolveOutput;
+      const fromResolve = endpointFromWebUrl(resolved.webUrl);
+      if (fromResolve.url !== undefined) return fromResolve;
+    } catch {
+      // Fall back to `web.endpoint` if `surface.resolve` is unavailable or denied.
+    }
+  }
+  if (opts.canWebEndpoint) {
+    try {
+      const res = (await api.call(actionName(WEB_ENDPOINT_NAME), { target: targetUri }, callOpts)) as unknown;
       if (res !== null && typeof res === "object" && !Array.isArray(res)) {
         const obj = res as Record<string, unknown>;
         if (obj["available"] === true) {
@@ -242,15 +264,8 @@ async function discoverCockpitEndpoint(
         }
       }
     } catch {
-      // Fall back to `<home>/run/web.json` if `web.endpoint` is absent or denied.
+      // Cockpit web server not running or `web.endpoint` unavailable.
     }
-  }
-  const fileInfo = readWebEndpointFileLite(home);
-  if (fileInfo !== undefined) {
-    return {
-      origin: fileInfo.origin,
-      url: buildCockpitUrl(fileInfo.origin, targetUri),
-    };
   }
   return {};
 }
@@ -448,7 +463,6 @@ function isReadResult(value: unknown): value is ReadResult<GlanceDoc> {
 /** Execute `niwa_open({ target?, view? })` cleanly within caller grants and 8 KiB budget. */
 export async function executeNiwaOpen(
   api: NiwaApi,
-  home: string,
   rawArgs: Record<string, unknown>,
   opts: {
     readonly canResolve: boolean;
@@ -477,9 +491,9 @@ export async function executeNiwaOpen(
     }
     const targetObj = checked.value;
     canonicalTarget = formatTarget(targetObj);
-    const endpoint = await discoverCockpitEndpoint(api, home, canonicalTarget, opts.canWebEndpoint, opts.signal);
 
     if (targetObj.type === "view") {
+      const endpoint = await discoverCockpitEndpoint(api, canonicalTarget, opts);
       const readRes = await api.call(
         actionName(SURFACE_READ_NAME),
         {
@@ -497,10 +511,14 @@ export async function executeNiwaOpen(
         { target: canonicalTarget, layout: "card" },
         callOpts,
       )) as SurfaceResolveOutput;
-      const webUrl =
-        safeOscUrl(resolved.webUrl) !== undefined && !resolved.webUrl!.includes("secret=")
-          ? resolved.webUrl
-          : endpoint.url;
+      let endpoint = endpointFromWebUrl(resolved.webUrl);
+      if (endpoint.url === undefined && opts.canWebEndpoint) {
+        endpoint = await discoverCockpitEndpoint(api, canonicalTarget, {
+          canResolve: false,
+          canWebEndpoint: true,
+          ...(opts.signal === undefined ? {} : { signal: opts.signal }),
+        });
+      }
       const doc = resolved.fallback;
       if (doc !== undefined) glanceDoc = doc;
       payload = {
@@ -520,11 +538,16 @@ export async function executeNiwaOpen(
             }
           : { kind: "global" },
         sections: doc ? glanceToBriefSections(doc, endpoint.origin) : [],
-        ...(webUrl === undefined ? {} : { cockpitUrl: webUrl }),
+        ...(endpoint.url === undefined ? {} : { cockpitUrl: endpoint.url }),
         openCommand: resolved.openCommand ?? `niwa open '${canonicalTarget}'`,
         ...(resolved.reason === undefined ? {} : { notice: escapeForTerminal(resolved.reason) }),
       };
     } else {
+      const endpoint = await discoverCockpitEndpoint(api, canonicalTarget, {
+        canResolve: false,
+        canWebEndpoint: opts.canWebEndpoint,
+        ...(opts.signal === undefined ? {} : { signal: opts.signal }),
+      });
       payload = {
         schemaVersion: BRIEF_CARD_SCHEMA_VERSION,
         kind: targetObj.type,
@@ -540,7 +563,7 @@ export async function executeNiwaOpen(
   } else {
     const viewId = parsed.data.view ?? "home";
     canonicalTarget = `niwa://view/${viewId}`;
-    const endpoint = await discoverCockpitEndpoint(api, home, canonicalTarget, opts.canWebEndpoint, opts.signal);
+    const endpoint = await discoverCockpitEndpoint(api, canonicalTarget, opts);
     const readRes = await api.call(
       actionName(SURFACE_READ_NAME),
       { view: viewId, audience: "model" },

@@ -29,6 +29,7 @@ export type ReadMode = "allowed" | "denied";
 export class FakeHost {
   actions: Description["actions"] = [];
   plugins: Description["plugins"] = undefined;
+  digest: string | undefined = undefined;
   /** The answers of the actions that are called, by action name, told the signal of the call when it has one. */
   readonly answers = new Map<string, (input: unknown, signal?: AbortSignal) => unknown>();
   readMode: ReadMode = "allowed";
@@ -73,7 +74,12 @@ export class FakeHost {
     const api = {
       describe: async (): Promise<Description> => {
         this.described += 1;
-        return { actions: this.actions, types: [], ...(this.plugins === undefined ? {} : { plugins: this.plugins }) };
+        return {
+          actions: this.actions,
+          types: [],
+          ...(this.plugins === undefined ? {} : { plugins: this.plugins }),
+          ...(this.digest === undefined ? {} : { digest: this.digest }),
+        };
       },
       call: async (action: ActionName | string, input: unknown, opts?: { signal?: AbortSignal }): Promise<unknown> => {
         const name = String(action);

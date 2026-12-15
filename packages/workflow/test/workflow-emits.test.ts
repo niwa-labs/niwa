@@ -58,7 +58,13 @@ const Blocked = [
 test("check lists the records a script emits under wf.<name>., with their schemas, and they are part of the contract", async () => {
   const { host, home } = await served();
   const file = await scriptIn(home, "sweep.ts", Blocked);
-  const report = await host.call(workflowCheck, { file });
+  const lean = await host.call(workflowCheck, { file });
+  expect(lean.ok).toBe(true);
+  expect(lean.emits).toBeUndefined();
+  expect(lean.emitsTotal).toBe(1);
+  expect(lean.schemasHint).toContain("includeSchemas: true");
+
+  const report = await host.call(workflowCheck, { file, includeSchemas: true });
   expect(report.ok).toBe(true);
   expect(report.emits).toEqual([
     {

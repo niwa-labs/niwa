@@ -349,10 +349,11 @@ test("tool_search ranks via BM25 with camelCase tokenization, exact match boost,
   let offset: number | undefined = 0;
   let pages = 0;
   while (offset !== undefined) {
-    const res = await heavyConn.client.callTool({ name: TOOL_SEARCH, arguments: { limit: 30, offset } });
+    const res = await heavyConn.client.callTool({ name: TOOL_SEARCH, arguments: { detail: "schema", limit: 30, offset } });
     const raw = textOf(res);
     expect(Buffer.byteLength(raw, "utf8")).toBeLessThanOrEqual(SEARCH_MAX_BYTES);
     const page = JSON.parse(raw) as ToolSearchResult;
+    expect(page.detail).toBe("schema");
     expect(page.total).toBe(15);
     expect(page.tools.length).toBeGreaterThanOrEqual(1);
     collected.push(...page.tools.map((t) => t.action));

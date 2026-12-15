@@ -8,13 +8,22 @@
  */
 
 import {
+  agentSignature,
   compactJsonSchema,
   isFlowAction,
   isHarnessStartAction,
   isInternalAction,
   toolNameOf,
 } from "@niwa-labs/core";
-import type { ActionDescription, ActionName, Description, JsonSchema, JsonValue } from "@niwa-labs/core";
+import type {
+  ActionDescription,
+  ActionName,
+  Description,
+  JsonSchema,
+  JsonValue,
+  PartialActionDescription,
+  PartialDescription,
+} from "@niwa-labs/core";
 
 export { isFlowAction, isHarnessStartAction, isInternalAction };
 
@@ -42,7 +51,7 @@ export interface Tool {
  * and idempotent only when the action says: the recovery contract is about one call cut off and
  * repeated, not about two calls. A hint the action does not settle is left out.
  */
-export function hintsOf(action: ActionDescription): ToolHints {
+export function hintsOf(action: Pick<ActionDescription, "effect" | "world" | "idempotent" | "destructive">): ToolHints {
   const destructive = action.effect === "irreversible" ? true : action.destructive;
   return {
     readOnlyHint: action.effect === "read",
@@ -55,7 +64,8 @@ export function hintsOf(action: ActionDescription): ToolHints {
 /** One resolved action entry in an MCP catalog. */
 export interface CatalogEntry {
   readonly tool: Tool;
-  readonly action: ActionDescription;
+  readonly action: PartialActionDescription;
+  readonly signature: string;
   readonly wrapped: boolean;
   readonly fillCwd: boolean;
 }
@@ -133,7 +143,7 @@ export function formatToolDescription(action: Pick<ActionDescription, "descripti
  * @throws when two of the actions the session sees get the same tool name.
  */
 export function catalogEntriesOf(
-  description: Description,
+  description: Description | PartialDescription,
   visible?: readonly string[],
   options?: CatalogOptions,
 ): CatalogEntry[] {
@@ -154,15 +164,27 @@ export function catalogEntriesOf(
       throw new Error(`the action "${action.name}" would make the tool "${name}", which is already taken`);
     }
     taken.add(name);
-    const input = toolInputOf(action.input);
+    const input = toolInputOf(action.input ?? {});
+    const toolDescription = formatToolDescription(action, input.wrapped);
     entries.push({
       tool: {
         name,
-        description: formatToolDescription(action, input.wrapped),
+        description: toolDescription,
         inputSchema: input.schema,
         annotations: hintsOf(action),
       },
       action,
+      signature: agentSignature({
+        name: action.name,
+        description: action.description,
+        effect: action.effect,
+        recovery: action.recovery,
+        input: input.schema,
+        ...(action.plugin === undefined ? {} : { plugin: action.plugin }),
+        ...(action.world === undefined ? {} : { world: action.world }),
+        ...(action.idempotent === undefined ? {} : { idempotent: action.idempotent }),
+        ...(action.destructive === undefined ? {} : { destructive: action.destructive }),
+      }),
       wrapped: input.wrapped,
       fillCwd: action.effect !== "read",
     });
@@ -179,7 +201,11 @@ export function catalogEntriesOf(
  *
  * @throws when two of the actions the session sees get the same tool name.
  */
-export function catalogOf(description: Description, visible?: readonly string[], options?: CatalogOptions): Catalog {
+export function catalogOf(
+  description: Description | PartialDescription,
+  visible?: readonly string[],
+  options?: CatalogOptions,
+): Catalog {
   const declared = catalogEntriesOf(description, visible, options);
   return {
     tools: declared.map((entry) => entry.tool),

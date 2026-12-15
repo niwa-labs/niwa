@@ -13,7 +13,7 @@ import {
   packPageWithinBytes,
   sliceFieldUtf8,
 } from "@niwa-labs/core";
-import type { ActionDescription, ActionName, FieldChunk } from "@niwa-labs/core";
+import type { ActionDescription, ActionName, FieldChunk, PartialActionDescription } from "@niwa-labs/core";
 
 import type { Trigger } from "./check.ts";
 import { matches, scriptTyping } from "./script-types.ts";
@@ -161,9 +161,17 @@ function matchesNames(name: string, names: readonly string[]): boolean {
   return names.some((pattern) => matches(pattern, name));
 }
 
+function asActionDescription(action: PartialActionDescription): ActionDescription {
+  return {
+    ...action,
+    input: action.input ?? {},
+    output: action.output ?? {},
+  };
+}
+
 /** Build a compact, paginated or scoped guide for the actions a caller may call. */
 export function guideFor(
-  description: readonly ActionDescription[],
+  description: readonly PartialActionDescription[],
   callable: readonly ActionName[],
   triggers: readonly Trigger[] = [],
   blocks: ReadonlyMap<string, HarnessBlock> = new Map(),
@@ -312,7 +320,7 @@ export function guideFor(
     const candidates = hasMoreByLimit ? afterCursor.slice(0, limit) : afterCursor;
     // Compute declared TS input type names deterministically against the full visible set so names stay stable.
     const typing = scriptTyping(
-      publicCallable,
+      publicCallable.map(asActionDescription),
       candidates.map((a) => a.name),
       [],
       [],
@@ -354,9 +362,10 @@ export function guideFor(
   // `section === "declarations"`
   const hasMoreByLimit = afterCursor.length > limit;
   const candidates = hasMoreByLimit ? afterCursor.slice(0, limit) : afterCursor;
-  const renderDecls = (slice: readonly ActionDescription[]): string =>
+  const fullCallable = publicCallable.map(asActionDescription);
+  const renderDecls = (slice: readonly PartialActionDescription[]): string =>
     scriptTyping(
-      publicCallable,
+      fullCallable,
       slice.map((a) => a.name),
       options.names !== undefined ? triggers : [],
       [],

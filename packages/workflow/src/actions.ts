@@ -161,7 +161,7 @@ export const Revision = RevisionSummary;
 
 export const CheckInput = z.object({
   file: z.string().describe("Path to workflow TypeScript file"),
-  includeSchemas: z.boolean().optional().describe("Include extracted input, output, and emits JSON Schemas"),
+  includeSchemas: z.boolean().optional().describe("Include extracted input, output, and emits JSON Schemas (default false)"),
   section: z.enum(["errors", "warnings", "emits"]).optional().describe('Paginate "errors", "warnings", or "emits"'),
   limit: z.number().int().min(1).max(100).optional().describe("Max diagnostics per page (default 10, max 100)"),
   cursor: CursorField,
@@ -194,6 +194,8 @@ export const CheckOutput = ScriptContract.partial().extend({
   /** What the check could not settle, such as an `ask()` call whose harness is known only when the script runs; absent when there is none. */
   warnings: z.array(CheckError).optional(),
   warningsTotal: z.number().int().nonnegative().optional(),
+  /** Explicit retrieval pointer when input/output/emits JSON Schemas were omitted by default. */
+  schemasHint: z.string().optional(),
   nextCursor: z.string().min(1).optional(),
   hasMore: z.literal(true).optional(),
   note: z.literal("described, the script was not run"),
@@ -371,7 +373,7 @@ export const workflowRuns = actionRef("workflow.runs", {
 
 export const workflowCheck = actionRef("workflow.check", {
   description:
-    "Type-check a workflow script file against caller grants without executing it, returning errors and warnings. Pass includeSchemas for full input/output JSON Schemas.",
+    "Type-check a workflow script file against caller grants without executing it, returning errors and warnings. Omits input/output/emits JSON Schemas by default; pass includeSchemas=true to include them.",
   input: CheckInput,
   output: CheckOutput,
 });

@@ -26,8 +26,14 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 
 import { z } from "zod";
 
-import { actionName, JsonSchemaValue, recordTypeName, seq } from "@niwa-labs/core";
-import type { ActionDescription, Description, JsonSchema, PluginDescription } from "@niwa-labs/core";
+import { actionName, isFlowAction, JsonSchemaValue, recordTypeName, seq } from "@niwa-labs/core";
+import type {
+  Description,
+  JsonSchema,
+  PartialActionDescription,
+  PartialDescription,
+  PluginDescription,
+} from "@niwa-labs/core";
 import { HostError, RECORDS_READ_ACTION, RecordsOutput, withWorkingDirectory } from "@niwa-labs/client";
 import type { TokenSource } from "@niwa-labs/client";
 import { bind, type Binding, type Connector, type SessionId } from "./bind.ts";
@@ -37,11 +43,13 @@ import {
   TOOL_SEARCH,
   ToolCallInput,
   ToolSearchInput,
+  buildSearchIndex,
   buildToolCallTool,
   buildToolSearchTool,
-  searchCatalog,
+  searchIndex,
   visibleDomainPlugins,
 } from "./search.ts";
+import type { SearchIndex, ToolSearchDetail } from "./search.ts";
 import {
   OPEN_QUESTIONS,
   SUBMIT_ANSWER,
@@ -82,8 +90,8 @@ import {
 
 export { catalogOf } from "./tools.ts";
 export type { Catalog, Tool } from "./tools.ts";
-export { TOOL_CALL, TOOL_SEARCH } from "./search.ts";
-export type { ToolSearchItem, ToolSearchResult } from "./search.ts";
+export { TOOL_CALL, TOOL_SEARCH, TOOL_SEARCH_SCHEMA_HINT } from "./search.ts";
+export type { SearchIndex, ToolSearchDetail, ToolSearchItem, ToolSearchResult } from "./search.ts";
 export { BRIEF_CARD_BUILD_HASH, renderBriefCardHtml };
 export { BRIEF_CARD_MAX_BYTES, BRIEF_CARD_SCHEMA_VERSION, BRIEF_CARD_URI_PREFIX, briefCardResourceUri };
 export type {
@@ -109,6 +117,28 @@ export type McpCatalogMode = "auto" | "search" | "direct";
 
 /** Maximum direct public actions in an explicitly narrowed `visible` list before `auto` switches to `search`. */
 export const DIRECT_CATALOG_THRESHOLD = 20;
+
+/** Environment variable overriding the MCP blocking-wait ceiling in milliseconds. */
+export const MCP_WAIT_CAP_ENV = "NIWA_MCP_WAIT_CAP_MS";
+
+/** Default MCP server-side wait cap (45s) kept safely below typical 60s MCP client timeouts. */
+export const DEFAULT_MCP_WAIT_CAP_MS = 45_000;
+
+/** Resolve the effective MCP wait cap in milliseconds from explicit option or environment. */
+export function resolveMcpWaitCapMs(
+  explicit?: number,
+  env: Record<string, string | undefined> = process.env,
+): number {
+  if (typeof explicit === "number" && Number.isFinite(explicit) && explicit > 0) {
+    return Math.floor(explicit);
+  }
+  const raw = env[MCP_WAIT_CAP_ENV]?.trim();
+  if (raw !== undefined && raw.length > 0) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return Math.floor(parsed);
+  }
+  return DEFAULT_MCP_WAIT_CAP_MS;
+}
 
 const SERVER_INFO = { name: "niwa", version: "0.1.0" } as const;
 const SERVER_CAPABILITIES = { tools: { listChanged: true }, resources: {} } as const;
@@ -178,6 +208,8 @@ export interface McpServerOptions {
   readonly connect?: Connector;
   /** How often a session that may not read the journal looks at its tools again, in milliseconds; less often while they do not change. */
   readonly refreshMs?: number;
+  /** Override the MCP server wait cap in milliseconds (defaults to `NIWA_MCP_WAIT_CAP_MS` or 45000ms). */
+  readonly waitCapMs?: number;
 }
 
 /** Build the MCP server of one home. */
@@ -234,10 +266,20 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
   // Remember actions this connection was denied so polling does not spam `niwa.access.decided`.
   const deniedProbes = { assignedTasks: false, openQuestions: false };
 
-  // Cached catalog for `callTool()`: populated on `initialize`, `tools/list`, refreshed by `watch`, or loaded on demand/miss.
+  // Cached versioned catalog + BM25 search index for `callTool()` and `tool_search`:
+  // populated on `initialize`, `tools/list`, refreshed by `watch`, or loaded on demand/miss.
+  // Reused directly when the host's catalog `digest` is unchanged.
   let cachedCatalog: CachedCatalog | undefined;
   const loadCatalog = async (api: Binding["api"]): Promise<CachedCatalog> => {
-    const loaded = buildCachedCatalog(await api.describe(), opts.visible, catalogMode);
+    const description = await api.describe({ parts: ["input"] });
+    if (
+      cachedCatalog !== undefined &&
+      description.digest !== undefined &&
+      cachedCatalog.digest === description.digest
+    ) {
+      return cachedCatalog;
+    }
+    const loaded = buildCachedCatalog(description, opts.visible, catalogMode);
     cachedCatalog = loaded;
     return loaded;
   };
@@ -432,7 +474,7 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
           if (!profileIncludesGui(profile) || !cached.canReadSurface) {
             throw new Error(`there is no tool "${NIWA_OPEN}"`);
           }
-          return await executeNiwaOpen(binding.api, opts.home, rawArgs, {
+          return await executeNiwaOpen(binding.api, rawArgs, {
             canResolve: cached.canResolveSurface,
             canWebEndpoint: cached.canWebEndpoint,
             signal: extra.signal,
@@ -444,6 +486,7 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
         return await executeNiwaGlance(binding.api, rawArgs, extra.signal);
       }
       // The request's cancellation is the call's: a caller that gave up does not leave a waiter on the host.
+      const waitCapMs = resolveMcpWaitCapMs(opts.waitCapMs);
       return answer(
         await callTool(
           binding,
@@ -454,6 +497,7 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
           () => {
             cachedCatalog = undefined;
           },
+          waitCapMs,
           extra.signal,
         ),
       );
@@ -485,7 +529,7 @@ function acceptsProperty(schema: JsonSchema | undefined, property: string): bool
 async function probeOpenQuestions(
   api: Binding["api"],
   mark: string,
-  openQuestionsAction: ActionDescription | undefined,
+  openQuestionsAction: PartialActionDescription | undefined,
   denied: { openQuestions: boolean },
 ): Promise<OpenQuestion[] | undefined> {
   if (denied.openQuestions) return undefined;
@@ -516,7 +560,7 @@ async function probeOpenQuestions(
 /** Collect all assigned open tasks for the caller, following pagination cursors when present. */
 async function probeAssignedTasks(
   api: Binding["api"],
-  taskAssignedAction: ActionDescription | undefined,
+  taskAssignedAction: PartialActionDescription | undefined,
   denied: { assignedTasks: boolean },
 ): Promise<AssignedTask[] | undefined> {
   if (denied.assignedTasks) return undefined;
@@ -554,7 +598,7 @@ async function exactAnswerTool(
   api: Binding["api"],
   tools: readonly Tool[],
   actions: ReadonlyMap<string, string>,
-  openQuestionsAction: ActionDescription | undefined,
+  openQuestionsAction: PartialActionDescription | undefined,
   mark: string | undefined,
   denied: { openQuestions: boolean },
 ): Promise<Tool[]> {
@@ -614,7 +658,7 @@ async function exactFinishTool(
   tools: readonly Tool[],
   actions: ReadonlyMap<string, string>,
   canProbeAssignedTasks: boolean,
-  taskAssignedAction: ActionDescription | undefined,
+  taskAssignedAction: PartialActionDescription | undefined,
   denied: { assignedTasks: boolean },
 ): Promise<Tool[]> {
   const index = tools.findIndex((tool) => actions.get(tool.name) === TASK_FINISH);
@@ -660,17 +704,19 @@ function answer(value: unknown): CallToolResult {
 }
 
 interface CachedCatalog {
-  readonly description: Description;
+  readonly description: Description | PartialDescription;
+  readonly digest: string | undefined;
   readonly direct: Catalog;
   readonly directEntries: readonly CatalogEntry[];
   readonly searchableEntries: readonly CatalogEntry[];
+  readonly searchIndex: SearchIndex;
   readonly domains: readonly PluginDescription[];
   readonly effectiveMode: "direct" | "search";
   readonly callableByTool: ReadonlyMap<string, CatalogEntry>;
   readonly callableByAction: ReadonlyMap<string, CatalogEntry>;
   readonly canProbeAssignedTasks: boolean;
-  readonly taskAssignedAction: ActionDescription | undefined;
-  readonly openQuestionsAction: ActionDescription | undefined;
+  readonly taskAssignedAction: PartialActionDescription | undefined;
+  readonly openQuestionsAction: PartialActionDescription | undefined;
   readonly submitAnswerEntry: CatalogEntry | undefined;
   readonly taskFinishEntry: CatalogEntry | undefined;
   readonly canReadSurface: boolean;
@@ -689,12 +735,16 @@ function resolveEffectiveMode(
 }
 
 function buildCachedCatalog(
-  description: Description,
+  description: Description | PartialDescription,
   visible: readonly string[] | undefined,
   catalogMode: McpCatalogMode,
 ): CachedCatalog {
-  const directEntries = catalogEntriesOf(description, visible, { includeFlows: false });
+  // Build catalog entries ONCE (with flows included), then derive direct entries without double-compacting schemas.
   const searchableEntries = catalogEntriesOf(description, visible, { includeFlows: true });
+  const directEntries =
+    visible !== undefined
+      ? searchableEntries
+      : searchableEntries.filter((entry) => !isFlowAction(entry.action.name));
   const direct: Catalog = {
     tools: directEntries.map((entry) => entry.tool),
     actions: new Map(directEntries.map((entry) => [entry.tool.name, entry.action.name])),
@@ -702,6 +752,7 @@ function buildCachedCatalog(
   };
   const effectiveMode = resolveEffectiveMode(catalogMode, visible, directEntries.length);
   const domains = visibleDomainPlugins(description, searchableEntries);
+  const index = buildSearchIndex(searchableEntries, description.plugins ?? domains);
   const callableByTool = new Map<string, CatalogEntry>();
   const callableByAction = new Map<string, CatalogEntry>();
   for (const entry of searchableEntries) {
@@ -720,9 +771,11 @@ function buildCachedCatalog(
 
   return {
     description,
+    digest: description.digest,
     direct,
     directEntries,
     searchableEntries,
+    searchIndex: index,
     domains,
     effectiveMode,
     callableByTool,
@@ -745,20 +798,159 @@ function formatValidationError(tool: string, error: z.ZodError): Error {
   return new Error(`invalid ${tool} arguments: ${summary}`);
 }
 
+interface WaitCapApplied {
+  readonly action: string;
+  readonly field: "timeoutMs" | "waitMs";
+  readonly requestedMs: number;
+  readonly cappedMs: number;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Cap blocking wait actions safely below typical 60s MCP client timeouts (`NIWA_MCP_WAIT_CAP_MS`, default 45000ms).
+ * Returns the (possibly capped) input and cap metadata when a requested or default wait exceeded `capMs`.
+ */
+function applyMcpWaitCap(
+  actionNameStr: string,
+  input: unknown,
+  capMs: number,
+): { readonly input: unknown; readonly cap?: WaitCapApplied } {
+  if (!isPlainRecord(input)) return { input };
+
+  const capField = (
+    field: "timeoutMs" | "waitMs",
+    defaultWaitMs?: number,
+  ): { readonly input: unknown; readonly cap?: WaitCapApplied } => {
+    const raw = input[field];
+    const requestedMs = typeof raw === "number" && Number.isFinite(raw) ? raw : defaultWaitMs;
+    if (requestedMs === undefined || requestedMs <= capMs) return { input };
+    return {
+      input: { ...input, [field]: capMs },
+      cap: { action: actionNameStr, field, requestedMs, cappedMs: capMs },
+    };
+  };
+
+  if (actionNameStr === "session.turn-wait" || actionNameStr === "session.turn-wait-many") {
+    return capField("timeoutMs", 30_000);
+  }
+  if (actionNameStr === "workflow.wait") {
+    return capField("timeoutMs", 60_000);
+  }
+  if (actionNameStr === "workflow.start" && input["wait"] === true) {
+    return capField("timeoutMs", 60_000);
+  }
+  if (actionNameStr === "swarm.wait") {
+    // Only cap explicit `timeoutMs` or external mission waits (never inject `timeoutMs` into bound-member park calls).
+    if (typeof input["timeoutMs"] === "number") return capField("timeoutMs");
+    if (typeof input["mission"] === "string") return capField("timeoutMs", 30_000);
+    return { input };
+  }
+  if (
+    (actionNameStr === "session.start" ||
+      actionNameStr.startsWith("session.start.") ||
+      actionNameStr === "session.send" ||
+      actionNameStr === "session.resume") &&
+    typeof input["waitMs"] === "number"
+  ) {
+    return capField("waitMs");
+  }
+  return { input };
+}
+
+function isStillRunningResult(actionNameStr: string, result: unknown): boolean {
+  if (!isPlainRecord(result)) return false;
+  if (actionNameStr === "session.turn-wait") {
+    return result["status"] === "timed-out";
+  }
+  if (actionNameStr === "session.turn-wait-many") {
+    return result["timedOut"] === true;
+  }
+  if (actionNameStr === "workflow.wait" || actionNameStr === "workflow.start") {
+    return result["state"] === "running";
+  }
+  if (actionNameStr === "swarm.wait") {
+    if (result["timedOut"] === true) return true;
+    return Array.isArray(result["items"]) && result["items"].length === 0 && result["parked"] !== true;
+  }
+  if (
+    actionNameStr === "session.start" ||
+    actionNameStr.startsWith("session.start.") ||
+    actionNameStr === "session.send" ||
+    actionNameStr === "session.resume"
+  ) {
+    if (result["status"] === "timed-out") return true;
+    const nested = result["result"];
+    return isPlainRecord(nested) && nested["status"] === "timed-out";
+  }
+  return false;
+}
+
+function cliHintForWait(actionNameStr: string, originalInput: unknown, result: unknown): string {
+  const inputObj = isPlainRecord(originalInput) ? originalInput : {};
+  const resultObj = isPlainRecord(result) ? result : {};
+  if (actionNameStr === "workflow.wait" || actionNameStr === "workflow.start") {
+    const runId = typeof resultObj["run"] === "string" ? resultObj["run"] : typeof inputObj["run"] === "string" ? inputObj["run"] : "<run-id>";
+    return `niwa --json workflow.wait --run ${runId}`;
+  }
+  if (actionNameStr === "swarm.wait") {
+    const mission = typeof inputObj["mission"] === "string" ? ` --mission ${inputObj["mission"]}` : "";
+    const since = typeof inputObj["since"] === "number" ? ` --since ${String(inputObj["since"])}` : "";
+    return `niwa --json swarm.wait${mission}${since}`;
+  }
+  if (actionNameStr === "session.turn-wait") {
+    const session = typeof inputObj["session"] === "string" ? inputObj["session"] : "<session-id>";
+    const operation = typeof inputObj["operation"] === "string" ? inputObj["operation"] : "<operation>";
+    return `niwa --json session.turn-wait --session ${session} --operation ${operation}`;
+  }
+  const handle = isPlainRecord(resultObj["handle"]) ? resultObj["handle"] : undefined;
+  if (handle !== undefined && typeof handle["session"] === "string" && typeof handle["operation"] === "string") {
+    return `niwa --json session.turn-wait --session ${handle["session"]} --operation ${handle["operation"]}`;
+  }
+  return `niwa --json ${actionNameStr}`;
+}
+
+function wrapStillRunningIfCapped(
+  cap: WaitCapApplied,
+  originalInput: unknown,
+  result: unknown,
+): unknown {
+  if (!isStillRunningResult(cap.action, result)) return result;
+  const base = isPlainRecord(result) ? result : {};
+  const cliCmd = cliHintForWait(cap.action, originalInput, result);
+  const rawStatus = base["status"];
+  return {
+    ...base,
+    status: "still-running",
+    action: cap.action,
+    waitedMs: cap.cappedMs,
+    requestedWaitMs: cap.requestedMs,
+    cappedBy: MCP_WAIT_CAP_ENV,
+    ...(rawStatus !== undefined && rawStatus !== "still-running" ? { rawStatus } : {}),
+    hint: `Still running after MCP wait cap (${String(cap.cappedMs)}ms; requested ${String(cap.requestedMs)}ms). Run \`${cliCmd}\` in background CLI, call ${cap.action} again to continue waiting, or raise your MCP client timeout and ${MCP_WAIT_CAP_ENV}.`,
+  };
+}
+
 async function dispatchEntry(
   api: Binding["api"],
   entry: CatalogEntry,
   args: Record<string, unknown>,
   invalidateCatalog: () => void,
+  waitCapMs: number,
   signal?: AbortSignal,
 ): Promise<unknown> {
   const opts = signal === undefined ? undefined : { signal };
   // An action that takes no object has its input in `input`; otherwise fill `directory` always and `cwd` for non-read actions.
-  const input = entry.wrapped
+  const preparedInput = entry.wrapped
     ? args[WRAPPED_INPUT]
     : withWorkingDirectory(entry.tool.inputSchema, args, undefined, { fillCwd: entry.fillCwd });
+  const actionNameStr = String(entry.action.name);
+  const { input, cap } = applyMcpWaitCap(actionNameStr, preparedInput, waitCapMs);
   try {
-    return await api.call(entry.action.name, input, opts);
+    const result = await api.call(entry.action.name, input, opts);
+    return cap === undefined ? result : wrapStillRunningIfCapped(cap, preparedInput, result);
   } catch (error) {
     if (error instanceof HostError && error.code === "UnknownAction") invalidateCatalog();
     throw error;
@@ -773,6 +965,7 @@ async function callTool(
   getCached: () => CachedCatalog | undefined,
   refreshCatalog: (api: Binding["api"]) => Promise<CachedCatalog>,
   invalidateCatalog: () => void,
+  waitCapMs: number,
   signal?: AbortSignal,
 ): Promise<unknown> {
   const { api } = binding;
@@ -789,7 +982,7 @@ async function callTool(
     }
     const parsed = ToolSearchInput.safeParse(args);
     if (!parsed.success) throw formatValidationError(TOOL_SEARCH, parsed.error);
-    return searchCatalog(cached.searchableEntries, parsed.data, SEARCH_MAX_BYTES, cached.description.plugins ?? cached.domains);
+    return searchIndex(cached.searchIndex, parsed.data, SEARCH_MAX_BYTES);
   }
 
   if (name === TOOL_CALL) {
@@ -807,7 +1000,7 @@ async function callTool(
     if (entry === undefined) {
       throw new Error(`action "${target}" is not available. Use ${TOOL_SEARCH} to find available actions.`);
     }
-    return dispatchEntry(api, entry, parsed.data.arguments ?? {}, invalidateCatalog, signal);
+    return dispatchEntry(api, entry, parsed.data.arguments ?? {}, invalidateCatalog, waitCapMs, signal);
   }
 
   let entry = cached.callableByTool.get(name);
@@ -819,7 +1012,7 @@ async function callTool(
   if (entry === undefined) {
     throw new Error(`there is no tool "${name}"`);
   }
-  return dispatchEntry(api, entry, args, invalidateCatalog, signal);
+  return dispatchEntry(api, entry, args, invalidateCatalog, waitCapMs, signal);
 }
 
 /** The streams of a stdio server: the process's own unless a caller gives others. */

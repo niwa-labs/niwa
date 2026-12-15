@@ -69,7 +69,15 @@ const Repo = [
 test("check shows the description, the schemas as JSON Schema and a contract hash; install keeps them for the installation", async () => {
   const { host, home } = await served();
   const file = await scriptIn(home, "repo.ts", Repo);
-  const report = await host.call(workflowCheck, { file });
+  const leanReport = await host.call(workflowCheck, { file });
+  expect(leanReport).toMatchObject({ ok: true, note: "described, the script was not run", description: "Count the findings of a repository" });
+  expect(leanReport.errors).toBeUndefined();
+  expect(leanReport.input).toBeUndefined();
+  expect(leanReport.output).toBeUndefined();
+  expect(leanReport.schemasHint).toContain("includeSchemas: true");
+  expect(leanReport.contract).toMatch(/^[0-9a-f]{64}$/);
+
+  const report = await host.call(workflowCheck, { file, includeSchemas: true });
   expect(report).toMatchObject({ ok: true, note: "described, the script was not run", description: "Count the findings of a repository" });
   expect(report.errors).toBeUndefined();
   expect(report.input).toMatchObject({ type: "object", properties: { repo: { type: "string" }, depth: { type: "integer", default: 2 } }, required: ["repo"] });
@@ -110,7 +118,7 @@ test("the module is loaded for its schemas, so imports at the top work and the f
     "  return { size };",
     "});",
   ]);
-  const report = await host.call(workflowCheck, { file });
+  const report = await host.call(workflowCheck, { file, includeSchemas: true });
   expect(report).toMatchObject({ ok: true, input: { type: "object", properties: { size: { type: "number" } } } });
   expect(await Bun.file(marker).exists()).toBe(false);
 }, 60_000);

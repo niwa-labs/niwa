@@ -11,9 +11,81 @@ import type { JsonSchema } from "./types.ts";
 const ADDRESS_KINDS = new Set(["agent", "session", "task", "owner", "client", "strategy"]);
 const QUESTION_KINDS = new Set(["choice", "multi", "confirm", "text", "form", "permission"]);
 const HOIST_MIN_BYTES = 220;
+const DEFS_PREFIX = "#/$defs/";
 const encoder = new TextEncoder();
 
 type SchemaObject = Record<string, unknown>;
+
+/**
+ * JSON Schema keywords whose values are literal data or annotations rather than nested schemas.
+ * Nothing inside these values may ever be stripped, inspected for `$ref`, or hoisted.
+ */
+const DATA_KEYWORDS = new Set([
+  "const",
+  "enum",
+  "default",
+  "examples",
+  "example",
+  "required",
+  "dependentRequired",
+  "type",
+  "format",
+  "title",
+  "description",
+  "$comment",
+  "pattern",
+  "contentEncoding",
+  "contentMediaType",
+  "minimum",
+  "maximum",
+  "exclusiveMinimum",
+  "exclusiveMaximum",
+  "multipleOf",
+  "minLength",
+  "maxLength",
+  "minItems",
+  "maxItems",
+  "uniqueItems",
+  "minContains",
+  "maxContains",
+  "minProperties",
+  "maxProperties",
+  "readOnly",
+  "writeOnly",
+  "deprecated",
+  "$ref",
+  "$dynamicRef",
+  "$anchor",
+  "$dynamicAnchor",
+  "$vocabulary",
+]);
+
+/** JSON Schema keywords whose value is a map `{ [userKey]: subschema }`. */
+const SCHEMA_MAP_KEYWORDS = new Set([
+  "properties",
+  "patternProperties",
+  "$defs",
+  "definitions",
+  "dependentSchemas",
+]);
+
+/** JSON Schema keywords whose value is a single subschema (object or boolean schema). */
+const SUBSCHEMA_KEYWORDS = new Set([
+  "additionalProperties",
+  "unevaluatedProperties",
+  "unevaluatedItems",
+  "additionalItems",
+  "contains",
+  "propertyNames",
+  "not",
+  "if",
+  "then",
+  "else",
+  "contentSchema",
+]);
+
+/** JSON Schema keywords whose value is an array of subschemas. */
+const SCHEMA_ARRAY_KEYWORDS = new Set(["allOf", "anyOf", "oneOf", "prefixItems"]);
 
 function isPlainObject(value: unknown): value is SchemaObject {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -21,6 +93,17 @@ function isPlainObject(value: unknown): value is SchemaObject {
 
 function utf8Bytes(text: string): number {
   return encoder.encode(text).byteLength;
+}
+
+/** Deep-clone literal JSON data without modifying any keys or values. */
+function cloneData(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(cloneData);
+  if (!isPlainObject(value)) return value;
+  const out: SchemaObject = {};
+  for (const [k, v] of Object.entries(value)) {
+    out[k] = cloneData(v);
+  }
+  return out;
 }
 
 /** Whether a `type` value is completely redundant alongside `const`. */
@@ -49,32 +132,144 @@ function isTrivialStringPropertyNames(value: unknown): boolean {
   return keys.length === 1 && value["type"] === "string";
 }
 
-/** First pass: deep clone and strip redundant JSON Schema boilerplate without weakening constraints. */
-function stripBoilerplate(value: unknown, isRoot: boolean, insideDefs: boolean): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => stripBoilerplate(item, false, insideDefs));
-  }
-  if (!isPlainObject(value)) return value;
-
-  const out: SchemaObject = {};
-  for (const [key, child] of Object.entries(value)) {
-    if (key === "$schema") continue;
-    if (isRoot && key === "$id") continue;
-    if (key === "$defs") {
+/**
+ * Visit every direct child subschema of a JSON Schema node in schema position,
+ * strictly skipping data positions (`const`, `enum`, `default`, `examples`, etc.)
+ * and preserving user property names inside schema maps (`properties`, etc.).
+ */
+function forEachChildSubschema(
+  node: SchemaObject,
+  skipRootDefs: boolean,
+  visit: (child: unknown) => void,
+): void {
+  for (const [key, child] of Object.entries(node)) {
+    if (skipRootDefs && key === "$defs") continue;
+    if (DATA_KEYWORDS.has(key)) continue;
+    if (SCHEMA_MAP_KEYWORDS.has(key)) {
       if (isPlainObject(child)) {
-        const defsOut: SchemaObject = {};
-        for (const [defName, defSchema] of Object.entries(child)) {
-          defsOut[defName] = stripBoilerplate(defSchema, false, true);
-        }
-        out[key] = defsOut;
-      } else {
-        out[key] = stripBoilerplate(child, false, true);
+        for (const member of Object.values(child)) visit(member);
       }
       continue;
     }
-    if (key === "propertyNames" && isTrivialStringPropertyNames(child)) continue;
-    out[key] = stripBoilerplate(child, false, insideDefs);
+    if (key === "dependencies") {
+      if (isPlainObject(child)) {
+        for (const dep of Object.values(child)) {
+          if (!Array.isArray(dep)) visit(dep);
+        }
+      }
+      continue;
+    }
+    if (SCHEMA_ARRAY_KEYWORDS.has(key)) {
+      if (Array.isArray(child)) {
+        for (const item of child) visit(item);
+      }
+      continue;
+    }
+    if (key === "items") {
+      if (Array.isArray(child)) {
+        for (const item of child) visit(item);
+      } else {
+        visit(child);
+      }
+      continue;
+    }
+    if (SUBSCHEMA_KEYWORDS.has(key)) {
+      visit(child);
+    }
   }
+}
+
+/**
+ * Transform direct child subschemas of a JSON Schema node in schema position while
+ * leaving all data positions and user map keys intact.
+ */
+function mapChildSubschemas(
+  node: SchemaObject,
+  skipRootDefs: boolean,
+  transform: (child: unknown, insideDefs: boolean) => unknown,
+  insideDefs: boolean,
+): SchemaObject {
+  const out: SchemaObject = {};
+  for (const [key, child] of Object.entries(node)) {
+    if (skipRootDefs && key === "$defs") {
+      out[key] = child;
+      continue;
+    }
+    if (DATA_KEYWORDS.has(key)) {
+      out[key] = cloneData(child);
+      continue;
+    }
+    if (SCHEMA_MAP_KEYWORDS.has(key)) {
+      if (isPlainObject(child)) {
+        const mapped: SchemaObject = {};
+        const childInDefs = insideDefs || key === "$defs" || key === "definitions";
+        for (const [memberName, memberSchema] of Object.entries(child)) {
+          mapped[memberName] = transform(memberSchema, childInDefs);
+        }
+        out[key] = mapped;
+      } else {
+        out[key] = cloneData(child);
+      }
+      continue;
+    }
+    if (key === "dependencies") {
+      if (isPlainObject(child)) {
+        const mapped: SchemaObject = {};
+        for (const [depName, depVal] of Object.entries(child)) {
+          mapped[depName] = Array.isArray(depVal) ? cloneData(depVal) : transform(depVal, insideDefs);
+        }
+        out[key] = mapped;
+      } else {
+        out[key] = cloneData(child);
+      }
+      continue;
+    }
+    if (SCHEMA_ARRAY_KEYWORDS.has(key)) {
+      out[key] = Array.isArray(child) ? child.map((item) => transform(item, insideDefs)) : cloneData(child);
+      continue;
+    }
+    if (key === "items") {
+      if (Array.isArray(child)) {
+        out[key] = child.map((item) => transform(item, insideDefs));
+      } else if (isPlainObject(child)) {
+        out[key] = transform(child, insideDefs);
+      } else {
+        out[key] = cloneData(child);
+      }
+      continue;
+    }
+    if (SUBSCHEMA_KEYWORDS.has(key)) {
+      out[key] = isPlainObject(child) ? transform(child, insideDefs) : cloneData(child);
+      continue;
+    }
+    // Unknown extension keyword (e.g. x-* metadata): preserve verbatim as data.
+    out[key] = cloneData(child);
+  }
+  return out;
+}
+
+/**
+ * First pass: deep clone and strip redundant JSON Schema boilerplate strictly in schema
+ * keyword positions without ever corrupting data values (`const`, `enum`, `default`, `examples`)
+ * or user property names inside `properties` / `patternProperties` / `$defs`.
+ */
+function stripBoilerplate(value: unknown, isRoot: boolean, insideDefs: boolean): unknown {
+  if (!isPlainObject(value)) return cloneData(value);
+
+  const filtered: SchemaObject = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (key === "$schema") continue;
+    if (isRoot && key === "$id") continue;
+    if (key === "propertyNames" && isTrivialStringPropertyNames(child)) continue;
+    filtered[key] = child;
+  }
+
+  const out = mapChildSubschemas(
+    filtered,
+    false,
+    (child, childInDefs) => stripBoilerplate(child, false, childInDefs),
+    insideDefs,
+  );
 
   if (Object.hasOwn(out, "const") && isRedundantConstType(out["type"], out["const"])) {
     delete out["type"];
@@ -91,9 +286,8 @@ function stripBoilerplate(value: unknown, isRoot: boolean, insideDefs: boolean):
   return out;
 }
 
-/** Whether a subtree contains references or anchors that make hoisting unsafe or ambiguous. */
+/** Whether a schema subtree contains references or anchors that make hoisting unsafe or ambiguous. */
 function hasUnsafeRefs(value: unknown): boolean {
-  if (Array.isArray(value)) return value.some(hasUnsafeRefs);
   if (!isPlainObject(value)) return false;
   if (
     Object.hasOwn(value, "$id") ||
@@ -104,8 +298,37 @@ function hasUnsafeRefs(value: unknown): boolean {
     return true;
   }
   const ref = value["$ref"];
-  if (typeof ref === "string" && !ref.startsWith("#/$defs/")) return true;
-  return Object.values(value).some(hasUnsafeRefs);
+  if (typeof ref === "string" && !ref.startsWith(DEFS_PREFIX)) return true;
+  let unsafe = false;
+  forEachChildSubschema(value, false, (child) => {
+    if (!unsafe && hasUnsafeRefs(child)) unsafe = true;
+  });
+  return unsafe;
+}
+
+/** Collect all `#/$defs/<name>` target names referenced in schema positions of `value`. */
+function collectDefRefs(value: unknown, out: Set<string>): void {
+  if (!isPlainObject(value)) return;
+  const ref = value["$ref"];
+  if (typeof ref === "string" && ref.startsWith(DEFS_PREFIX)) {
+    out.add(ref.slice(DEFS_PREFIX.length));
+  }
+  forEachChildSubschema(value, false, (child) => collectDefRefs(child, out));
+}
+
+/** Rewrite `#/$defs/<oldName>` -> `#/$defs/<newName>` strictly in schema positions. */
+function rewriteDefRef(value: unknown, fromName: string, toName: string, skipRootDefs: boolean): unknown {
+  if (!isPlainObject(value)) return cloneData(value);
+  const out = mapChildSubschemas(
+    value,
+    skipRootDefs,
+    (child) => rewriteDefRef(child, fromName, toName, false),
+    false,
+  );
+  if (out["$ref"] === `${DEFS_PREFIX}${fromName}`) {
+    out["$ref"] = `${DEFS_PREFIX}${toName}`;
+  }
+  return out;
 }
 
 /** Whether a node is an object/union subschema eligible for deduplication into `$defs`. */
@@ -165,10 +388,6 @@ function collectCandidates(
   isRoot: boolean,
   counts: Map<string, { body: SchemaObject; bytes: number; count: number }>,
 ): void {
-  if (Array.isArray(value)) {
-    for (const item of value) collectCandidates(item, false, counts);
-    return;
-  }
   if (!isPlainObject(value)) return;
 
   if (!isRoot && isHoistableNode(value)) {
@@ -185,20 +404,7 @@ function collectCandidates(
     }
   }
 
-  for (const [key, child] of Object.entries(value)) {
-    if (isRoot && key === "$defs") continue;
-    // Skip non-schema object maps like `enum` or `const`.
-    if (key === "const" || key === "enum" || key === "default") continue;
-    if (key === "properties" || key === "patternProperties" || key === "dependentSchemas") {
-      if (isPlainObject(child)) {
-        for (const propSchema of Object.values(child)) {
-          collectCandidates(propSchema, false, counts);
-        }
-      }
-      continue;
-    }
-    collectCandidates(child, false, counts);
-  }
+  forEachChildSubschema(value, isRoot, (child) => collectCandidates(child, false, counts));
 }
 
 /** Replace all occurrences of `targetKey` with `{ $ref: "#/$defs/<defName>", ...annotations }`. */
@@ -208,43 +414,21 @@ function replaceFingerprint(
   targetKey: string,
   refTarget: string,
 ): unknown {
-  if (Array.isArray(value)) {
-    return value.map((item) => replaceFingerprint(item, false, targetKey, refTarget));
-  }
-  if (!isPlainObject(value)) return value;
+  if (!isPlainObject(value)) return cloneData(value);
 
   if (!isRoot && isHoistableNode(value)) {
     const { body, annotations } = structuralBodyOf(value);
     if (stableJson(body) === targetKey) {
-      return { $ref: refTarget, ...annotations };
+      return { $ref: refTarget, ...(cloneData(annotations) as SchemaObject) };
     }
   }
 
-  const out: SchemaObject = {};
-  for (const [key, child] of Object.entries(value)) {
-    if (isRoot && key === "$defs") {
-      out[key] = child;
-      continue;
-    }
-    if (key === "const" || key === "enum" || key === "default") {
-      out[key] = child;
-      continue;
-    }
-    if (key === "properties" || key === "patternProperties" || key === "dependentSchemas") {
-      if (isPlainObject(child)) {
-        const mapped: SchemaObject = {};
-        for (const [propName, propSchema] of Object.entries(child)) {
-          mapped[propName] = replaceFingerprint(propSchema, false, targetKey, refTarget);
-        }
-        out[key] = mapped;
-      } else {
-        out[key] = child;
-      }
-      continue;
-    }
-    out[key] = replaceFingerprint(child, false, targetKey, refTarget);
-  }
-  return out;
+  return mapChildSubschemas(
+    value,
+    isRoot,
+    (child) => replaceFingerprint(child, false, targetKey, refTarget),
+    false,
+  );
 }
 
 /** Choose a non-colliding `$defs` name, reusing an identical existing definition when present. */
@@ -253,20 +437,22 @@ function allocateDefName(
   body: SchemaObject,
   fingerprint: string,
   sharedCounter: { next: number },
+  reserved?: ReadonlySet<string>,
+  hintName?: string,
 ): string {
   for (const [existingName, existingSchema] of Object.entries(defs)) {
     if (isPlainObject(existingSchema) && stableJson(existingSchema) === fingerprint) {
       return existingName;
     }
   }
-  const preferred = recognizeCanonicalName(body);
-  if (preferred !== undefined && !Object.hasOwn(defs, preferred)) {
+  const preferred = recognizeCanonicalName(body) ?? hintName;
+  if (preferred !== undefined && !Object.hasOwn(defs, preferred) && !(reserved?.has(preferred) ?? false)) {
     return preferred;
   }
   for (;;) {
     const candidate = `Shared${String(sharedCounter.next)}`;
     sharedCounter.next += 1;
-    if (!Object.hasOwn(defs, candidate)) return candidate;
+    if (!Object.hasOwn(defs, candidate) && !(reserved?.has(candidate) ?? false)) return candidate;
   }
 }
 
@@ -282,8 +468,9 @@ export function toJsonSchema(schema: z.ZodType, io: "input" | "output"): JsonSch
  * Compact a JSON Schema for MCP tool catalogs and human/agent reference output.
  *
  * Pure and non-mutating: strips `$schema`, root `$id`, redundant `type` beside `const` or string
- * `enum`, and trivial string `propertyNames`, and hoists repeated large subschemas (such as
- * `Address` and `QuestionSchema`) into root `$defs` while keeping all validation constraints intact.
+ * `enum`, and trivial string `propertyNames` strictly in JSON Schema keyword positions, and hoists
+ * repeated large subschemas (such as `Address` and `QuestionSchema`) into root `$defs` while
+ * keeping all validation constraints, user property names, and literal data intact.
  */
 export function compactJsonSchema(schema: JsonSchema): JsonSchema {
   const stripped = stripBoilerplate(schema, true, false);
@@ -316,7 +503,7 @@ export function compactJsonSchema(schema: JsonSchema): JsonSchema {
     if (best === undefined) break;
 
     const defName = allocateDefName(existingDefs, best.body, best.fingerprint, sharedCounter);
-    const refTarget = `#/$defs/${defName}`;
+    const refTarget = `${DEFS_PREFIX}${defName}`;
     const alreadyExisted = Object.hasOwn(existingDefs, defName);
     if (!alreadyExisted) {
       existingDefs[defName] = best.body;
@@ -335,4 +522,184 @@ export function compactJsonSchema(schema: JsonSchema): JsonSchema {
   }
 
   return root as JsonSchema;
+}
+
+/** Result of lifting repeated definitions across a batch of JSON Schemas. */
+export interface DeduplicatedSchemaBatch {
+  readonly schemas: JsonSchema[];
+  readonly defs?: Record<string, JsonSchema>;
+}
+
+const SELF_DEF_SENTINEL = "__SELF__";
+
+/** Canonicalize a definition body by replacing self-references `#/$defs/<selfName>` with a stable sentinel. */
+function canonicalDefBody(body: SchemaObject, selfName?: string): SchemaObject {
+  if (selfName === undefined) return body;
+  const refs = new Set<string>();
+  collectDefRefs(body, refs);
+  if (!refs.has(selfName)) return body;
+  return rewriteDefRef(body, selfName, SELF_DEF_SENTINEL, false) as SchemaObject;
+}
+
+/**
+ * Deduplicate shared `$defs` and repeated large subschemas across a batch of tool schemas.
+ *
+ * Pure and non-mutating: any definition (from per-tool `$defs`, including self-recursive defs,
+ * or inline hoistable subschema) shared by two or more schemas in the batch is lifted once into
+ * the returned top-level `defs` map with collision-free names and rewritten `#/$defs/<name>`
+ * references. Single-tool definitions remain local so individual schemas stay self-contained
+ * when nothing is shared.
+ */
+export function deduplicateSchemaDefs(schemas: readonly JsonSchema[]): DeduplicatedSchemaBatch {
+  if (schemas.length < 2) {
+    return { schemas: schemas.map((s) => cloneData(s) as JsonSchema) };
+  }
+
+  const working: SchemaObject[] = schemas.map((s) =>
+    isPlainObject(s) ? (cloneData(s) as SchemaObject) : {},
+  );
+  const sharedDefs: SchemaObject = {};
+  const sharedCounter = { next: 1 };
+
+  for (;;) {
+    const candidates = new Map<
+      string,
+      {
+        body: SchemaObject;
+        bytes: number;
+        hintName?: string;
+        tools: Set<number>;
+      }
+    >();
+
+    const recordCandidate = (
+      toolIndex: number,
+      body: SchemaObject,
+      fingerprint: string,
+      bytes: number,
+      hintName?: string,
+    ): void => {
+      const existing = candidates.get(fingerprint);
+      if (existing === undefined) {
+        candidates.set(fingerprint, {
+          body,
+          bytes,
+          ...(hintName === undefined ? {} : { hintName }),
+          tools: new Set([toolIndex]),
+        });
+      } else {
+        existing.tools.add(toolIndex);
+        if (existing.hintName === undefined && hintName !== undefined) {
+          existing.hintName = hintName;
+        }
+      }
+    };
+
+    const refsAllShared = (body: SchemaObject, selfName?: string): boolean => {
+      if (hasUnsafeRefs(body)) return false;
+      const refs = new Set<string>();
+      collectDefRefs(body, refs);
+      for (const refName of refs) {
+        if (refName === selfName) continue;
+        if (!Object.hasOwn(sharedDefs, refName)) return false;
+      }
+      return true;
+    };
+
+    for (let i = 0; i < working.length; i += 1) {
+      const schema = working[i]!;
+      // 1. Inspect local $defs entries whose own references are self-references or already in sharedDefs.
+      const localDefs = schema["$defs"];
+      if (isPlainObject(localDefs)) {
+        for (const [defName, defBody] of Object.entries(localDefs)) {
+          if (!isPlainObject(defBody)) continue;
+          if (!refsAllShared(defBody, defName)) continue;
+          const canonBody = canonicalDefBody(defBody, defName);
+          const fp = stableJson(canonBody);
+          const bytes = utf8Bytes(fp);
+          recordCandidate(i, canonBody, fp, bytes, defName);
+        }
+      }
+      // 2. Inspect inline hoistable subschemas (including ones that only appeared once per tool).
+      const inlineCounts = new Map<string, { body: SchemaObject; bytes: number; count: number }>();
+      collectCandidates(schema, true, inlineCounts);
+      for (const [fp, info] of inlineCounts) {
+        if (!refsAllShared(info.body)) continue;
+        recordCandidate(i, info.body, fp, info.bytes);
+      }
+    }
+
+    let best:
+      | { fingerprint: string; body: SchemaObject; bytes: number; hintName?: string; tools: Set<number> }
+      | undefined;
+    for (const [fingerprint, info] of candidates) {
+      if (info.tools.size < 2) continue;
+      if (
+        best === undefined ||
+        info.bytes > best.bytes ||
+        (info.bytes === best.bytes && fingerprint < best.fingerprint)
+      ) {
+        best = { fingerprint, ...info };
+      }
+    }
+    if (best === undefined) break;
+
+    // Reserve names currently used for DIFFERENT bodies in any tool's local `$defs`.
+    const reserved = new Set<string>();
+    for (const schema of working) {
+      const localDefs = schema["$defs"];
+      if (!isPlainObject(localDefs)) continue;
+      for (const [localName, localBody] of Object.entries(localDefs)) {
+        if (!isPlainObject(localBody) || stableJson(canonicalDefBody(localBody, localName)) !== best.fingerprint) {
+          reserved.add(localName);
+        }
+      }
+    }
+
+    const defName = allocateDefName(sharedDefs, best.body, best.fingerprint, sharedCounter, reserved, best.hintName);
+    const refTarget = `${DEFS_PREFIX}${defName}`;
+    sharedDefs[defName] = rewriteDefRef(best.body, SELF_DEF_SENTINEL, defName, false) as SchemaObject;
+
+    for (let i = 0; i < working.length; i += 1) {
+      let schema = working[i]!;
+      const localDefs = schema["$defs"];
+      if (isPlainObject(localDefs)) {
+        const matchedNames: string[] = [];
+        for (const [localName, localBody] of Object.entries(localDefs)) {
+          if (isPlainObject(localBody) && stableJson(canonicalDefBody(localBody, localName)) === best.fingerprint) {
+            matchedNames.push(localName);
+          }
+        }
+        if (matchedNames.length > 0) {
+          const remainingDefs: SchemaObject = {};
+          for (const [localName, localBody] of Object.entries(localDefs)) {
+            if (!matchedNames.includes(localName)) {
+              remainingDefs[localName] = localBody;
+            }
+          }
+          for (const oldName of matchedNames) {
+            if (oldName !== defName) {
+              schema = rewriteDefRef(schema, oldName, defName, true) as SchemaObject;
+              for (const [remName, remBody] of Object.entries(remainingDefs)) {
+                remainingDefs[remName] = rewriteDefRef(remBody, oldName, defName, false);
+              }
+            }
+          }
+          if (Object.keys(remainingDefs).length > 0) {
+            schema["$defs"] = remainingDefs;
+          } else {
+            delete schema["$defs"];
+          }
+        }
+      }
+      schema = replaceFingerprint(schema, true, best.fingerprint, refTarget) as SchemaObject;
+      working[i] = schema;
+    }
+  }
+
+  const hasShared = Object.keys(sharedDefs).length > 0;
+  return {
+    schemas: working as JsonSchema[],
+    ...(hasShared ? { defs: sharedDefs as Record<string, JsonSchema> } : {}),
+  };
 }

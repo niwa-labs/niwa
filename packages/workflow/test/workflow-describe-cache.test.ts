@@ -86,7 +86,7 @@ test("a second check of the same code spawns no child, and an edit of the script
 
   // The schema is in a file the script imports: its edit is another version of the script.
   await writeFile(join(home, "kind.ts"), kindFile("string"));
-  const edited = await host.call(workflowCheck, { file });
+  const edited = await host.call(workflowCheck, { file, includeSchemas: true });
   expect(edited.output).toEqual({ type: "string" });
   expect(edited.contract).not.toBe(first.contract);
   expect(loads(counter)).toBe(2);

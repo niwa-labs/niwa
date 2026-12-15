@@ -18,7 +18,17 @@ import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { isOwnerGrant, isRuleTemplate, narrow, rule, ruleTemplate, ruleText } from "@niwa-labs/core";
+import {
+  decodeCursor,
+  encodeCursor,
+  hashCursorFilter,
+  isOwnerGrant,
+  isRuleTemplate,
+  narrow,
+  rule,
+  ruleTemplate,
+  ruleText,
+} from "@niwa-labs/core";
 import type { ActionDescription, ActionName, Grant, JsonSchema } from "@niwa-labs/core";
 import { HARNESS_BOX_RULE, PLAIN_CHILD_RULE } from "@niwa-labs/sandbox";
 import { bare, declarationField, declarationOf, literalOf, onOf, placeOf } from "@niwa-labs/script";
@@ -890,8 +900,196 @@ export function scriptChecker(): (source: ScriptSource, catalogue: Catalogue) =>
         }
       }
       answers.set(key, kept);
+    } else {
+      answers.delete(key);
+      answers.set(key, kept);
     }
     return { ...kept, file };
+  };
+}
+
+/** Retrieval pointer emitted when `workflow.check` omits schemas by default. */
+export const CHECK_SCHEMAS_HINT = "Pass includeSchemas: true to include input, output, and emits JSON Schemas.";
+
+const REPORT_CACHE_LIMIT = 128;
+const CheckIndexCursorKey = z.number().int().nonnegative();
+
+/**
+ * Bounded LRU cache of full `CheckReport` objects across paginated `workflow.check` calls
+ * and follow-up `includeSchemas: true` reads on an unchanged script closure and host catalog.
+ */
+export class CheckReportCache {
+  private readonly entries = new Map<string, CheckReport>();
+  private readonly maxEntries: number;
+
+  constructor(maxEntries: number = REPORT_CACHE_LIMIT) {
+    this.maxEntries = maxEntries;
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  get(key: string): CheckReport | undefined {
+    const found = this.entries.get(key);
+    if (found === undefined) return undefined;
+    // Refresh LRU order on hit.
+    this.entries.delete(key);
+    this.entries.set(key, found);
+    return found;
+  }
+
+  set(key: string, report: CheckReport): void {
+    if (this.entries.has(key)) {
+      this.entries.delete(key);
+    } else if (this.entries.size >= this.maxEntries) {
+      for (const oldest of this.entries.keys()) {
+        this.entries.delete(oldest);
+        break;
+      }
+    }
+    this.entries.set(key, report);
+  }
+
+  clear(): void {
+    this.entries.clear();
+  }
+}
+
+/** Deterministic cache key for a `CheckReportCache` entry. */
+export function checkReportCacheKey(parts: {
+  readonly file: string;
+  readonly version: string;
+  readonly rights: Grant | "unlimited";
+  readonly catalogDigest?: string;
+  readonly triggerNames: readonly string[];
+  readonly boxed: boolean;
+  readonly policy: UserScriptPolicy;
+}): string {
+  return sha256(
+    JSON.stringify([
+      resolve(parts.file),
+      parts.version,
+      parts.rights === "unlimited" ? "unlimited" : parts.rights.rules.map(ruleText),
+      parts.catalogDigest ?? "",
+      parts.triggerNames,
+      parts.boxed,
+      parts.policy,
+    ]),
+  );
+}
+
+export interface PaginateCheckOptions {
+  /** Include input, output, and emits JSON Schemas (default `false`). */
+  readonly includeSchemas?: boolean;
+  readonly section?: "errors" | "warnings" | "emits";
+  readonly limit?: number;
+  readonly cursor?: string;
+}
+
+/**
+ * Paginate a `CheckReport` for `workflow.check` with lean defaults (`includeSchemas: false`)
+ * and an explicit `schemasHint` retrieval pointer whenever schemas are omitted.
+ */
+export function paginateCheckReport(
+  report: CheckReport,
+  options: PaginateCheckOptions = {},
+): {
+  file: string;
+  ok: boolean;
+  note: "described, the script was not run";
+  description?: string;
+  contract?: ContractHash;
+  input?: JsonSchemaValue;
+  output?: JsonSchemaValue;
+  phases?: WorkflowPhases;
+  errors?: CheckError[];
+  errorsTotal?: number;
+  warnings?: CheckError[];
+  warningsTotal?: number;
+  emits?: Array<{ record: string; type: string; schema: JsonSchemaValue }>;
+  emitsTotal?: number;
+  schemasHint?: string;
+  nextCursor?: string;
+  hasMore?: true;
+} {
+  const includeSchemas = options.includeSchemas ?? false;
+  const limit = options.limit ?? 10;
+  const section = options.section ?? "errors";
+  const includeEmits = includeSchemas || section === "emits";
+  const filterHash = hashCursorFilter({ file: report.file, section, includeSchemas });
+  const start =
+    options.cursor === undefined
+      ? 0
+      : decodeCursor(options.cursor, {
+          action: "workflow.check",
+          filterHash,
+          keySchema: CheckIndexCursorKey,
+        }).key + 1;
+
+  const allErrors = report.errors;
+  const allWarnings = report.warnings ?? [];
+  const declaredEmits = report.emits ?? [];
+  const allEmits = includeEmits ? declaredEmits : [];
+
+  const paginate = <T>(items: readonly T[]) => {
+    const remaining = items.slice(start);
+    const hasMore = remaining.length > limit;
+    const page = hasMore ? remaining.slice(0, limit) : remaining;
+    const nextCursor =
+      hasMore && page.length > 0
+        ? encodeCursor({ a: "workflow.check", f: filterHash, k: start + page.length - 1 })
+        : undefined;
+    return { page, total: items.length, nextCursor };
+  };
+
+  const errorsPage =
+    section === "errors"
+      ? paginate(allErrors)
+      : { page: allErrors.slice(0, limit), total: allErrors.length, nextCursor: undefined };
+  const warningsPage =
+    section === "warnings"
+      ? paginate(allWarnings)
+      : { page: allWarnings.slice(0, limit), total: allWarnings.length, nextCursor: undefined };
+  const emitsPage =
+    section === "emits"
+      ? paginate(allEmits)
+      : { page: allEmits.slice(0, limit), total: allEmits.length, nextCursor: undefined };
+
+  const activeCursor =
+    section === "warnings"
+      ? warningsPage.nextCursor
+      : section === "emits"
+        ? emitsPage.nextCursor
+        : errorsPage.nextCursor;
+
+  const hasOmittedSchemas =
+    !includeSchemas &&
+    (report.input !== undefined || report.output !== undefined || declaredEmits.length > 0);
+  const emitsTotal =
+    !includeEmits && declaredEmits.length > 0
+      ? declaredEmits.length
+      : emitsPage.total > emitsPage.page.length
+        ? emitsPage.total
+        : undefined;
+
+  return {
+    file: report.file,
+    ok: report.ok,
+    note: report.note,
+    ...(report.description === undefined ? {} : { description: report.description }),
+    ...(report.contract === undefined ? {} : { contract: report.contract }),
+    ...(includeSchemas && report.input !== undefined ? { input: report.input } : {}),
+    ...(includeSchemas && report.output !== undefined ? { output: report.output } : {}),
+    ...(report.phases === undefined || report.phases.length === 0 ? {} : { phases: report.phases }),
+    ...(errorsPage.page.length === 0 ? {} : { errors: errorsPage.page }),
+    ...(errorsPage.total > errorsPage.page.length ? { errorsTotal: errorsPage.total } : {}),
+    ...(warningsPage.page.length === 0 ? {} : { warnings: warningsPage.page }),
+    ...(warningsPage.total > warningsPage.page.length ? { warningsTotal: warningsPage.total } : {}),
+    ...(emitsPage.page.length === 0 ? {} : { emits: emitsPage.page }),
+    ...(emitsTotal === undefined ? {} : { emitsTotal }),
+    ...(hasOmittedSchemas ? { schemasHint: CHECK_SCHEMAS_HINT } : {}),
+    ...(activeCursor === undefined ? {} : { nextCursor: activeCursor, hasMore: true as const }),
   };
 }
 

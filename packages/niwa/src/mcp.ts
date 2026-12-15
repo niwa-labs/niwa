@@ -75,14 +75,6 @@ export function parseMcpFlags(
   return { catalog: rawCatalog as McpCatalogMode, profile: rawProfile as McpProfile };
 }
 
-/** Parse the catalog mode from `niwa mcp` arguments and environment; undefined when invalid. */
-export function catalogModeOf(
-  args: readonly string[],
-  env: Record<string, string | undefined> = {},
-): McpCatalogMode | undefined {
-  return parseMcpFlags(args, env)?.catalog;
-}
-
 /** Serve MCP on stdio until the client goes away or the process is told to stop. */
 export async function runMcp(
   home: string,

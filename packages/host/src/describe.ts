@@ -15,6 +15,7 @@ import type {
   Description,
   JsonSchema,
   PartialActionDescription,
+  PartialDescription,
   PluginName,
   RecordDescription,
   RecordType,
@@ -31,6 +32,74 @@ export interface Describable {
 export interface DescribeActionParts {
   readonly input: boolean;
   readonly output: boolean;
+}
+
+/** Explicit retrieval pointer emitted when `output` schemas are omitted by default. */
+export const OUTPUT_SCHEMA_HINT =
+  'Output schemas are omitted by default; pass includeOutputSchema: true (or schemas: "both") to include them.';
+
+/** Options controlling whether `output` JSON Schemas are included in lean descriptions. */
+export interface DescribeOutputOptions {
+  /** Include action output JSON Schemas (default `false` in lean mode). */
+  readonly includeOutputSchema?: boolean;
+}
+
+/** Lean description returned when output schemas are omitted by default. */
+export interface LeanDescription extends PartialDescription {
+  /** Explicit retrieval pointer emitted when output schemas are omitted. */
+  readonly outputSchemaHint?: string;
+}
+
+/** Resolved schema inclusion flags for `niwa.describe` with lean output-schema defaults. */
+export interface ResolvedDescribeSchemas {
+  readonly mode: "none" | "input" | "output" | "both";
+  readonly includeInput: boolean;
+  readonly includeOutput: boolean;
+  readonly outputSchemaHint?: string;
+}
+
+/**
+ * Resolve schema detail flags for `niwa.describe`:
+ * omits `output` schemas by default even on targeted action/names lookups unless
+ * `includeOutputSchema: true` (or explicit `schemas`/`parts` requesting `"output"`).
+ */
+export function resolveDescribeSchemas(opts: {
+  readonly schemas?: "none" | "input" | "output" | "both";
+  readonly parts?: readonly ("input" | "output" | "records")[];
+  readonly includeOutputSchema?: boolean;
+  readonly hasExplicitTarget?: boolean;
+}): ResolvedDescribeSchemas {
+  const partsMode =
+    opts.parts === undefined
+      ? undefined
+      : opts.parts.includes("input") && opts.parts.includes("output")
+        ? ("both" as const)
+        : opts.parts.includes("input")
+          ? ("input" as const)
+          : opts.parts.includes("output")
+            ? ("output" as const)
+            : ("none" as const);
+  const defaultMode =
+    opts.hasExplicitTarget === true
+      ? opts.includeOutputSchema === true
+        ? ("both" as const)
+        : ("input" as const)
+      : opts.includeOutputSchema === true
+        ? ("output" as const)
+        : ("none" as const);
+  let mode = opts.schemas ?? partsMode ?? defaultMode;
+  if (opts.includeOutputSchema === true) {
+    if (mode === "input") mode = "both";
+    else if (mode === "none") mode = "output";
+  }
+  const includeInput = mode === "input" || mode === "both";
+  const includeOutput = mode === "output" || mode === "both";
+  return {
+    mode,
+    includeInput,
+    includeOutput,
+    ...(includeInput && !includeOutput ? { outputSchemaHint: OUTPUT_SCHEMA_HINT } : {}),
+  };
 }
 
 /** One action, as the description shows it. */
@@ -93,10 +162,36 @@ export function describeRecordType(type: RecordType<any>): RecordDescription {
 }
 
 /** The actions and the record types, in the order they were declared. */
-export function describe(source: Describable): Description {
+export function describe(source: Describable): Description;
+export function describe(source: Describable, options: DescribeOutputOptions): LeanDescription;
+export function describe(
+  source: Describable,
+  options?: DescribeOutputOptions,
+): Description | LeanDescription {
+  if (options !== undefined) return describeLean(source, options);
   return {
     actions: [...source.actions].map((entry) => describeAction(entry)),
     types: [...source.types].map(describeRecordType),
+  };
+}
+
+/**
+ * Lean description that omits `output` JSON Schemas by default unless
+ * `includeOutputSchema: true` is passed, returning an explicit `outputSchemaHint`
+ * retrieval pointer when output schemas are omitted.
+ */
+export function describeLean(
+  source: Describable,
+  options: DescribeOutputOptions = {},
+): LeanDescription {
+  const includeOutput = options.includeOutputSchema === true;
+  const actions = [...source.actions].map((entry) =>
+    describeAction(entry, undefined, { input: true, output: includeOutput }),
+  );
+  return {
+    actions,
+    types: [...source.types].map(describeRecordType),
+    ...(includeOutput || actions.length === 0 ? {} : { outputSchemaHint: OUTPUT_SCHEMA_HINT }),
   };
 }
 

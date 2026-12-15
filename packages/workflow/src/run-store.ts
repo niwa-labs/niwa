@@ -259,11 +259,92 @@ const CHUNK = 5000;
 const turnKey = (session: string, operation: string): string => `${session}\0${operation}`;
 const opMilestoneKey = (op: string, milestone: OperationMilestone): string => `${op}\0${milestone}`;
 
+/** Indexed pagination filter options for `RunStore.queryRuns`. */
+export interface RunQueryOptions {
+  readonly state?: "running" | "paused" | "finished";
+  readonly workflow?: string;
+  readonly directory?: string;
+  readonly since?: number;
+  readonly after?: readonly [number, string];
+  readonly limit: number;
+  readonly allow?: (state: RunRecordState) => boolean;
+}
+
+/** One page returned by `RunStore.queryRuns`. */
+export interface RunQueryPage {
+  readonly runs: RunRecordState[];
+  readonly total: number;
+  readonly hasMore: boolean;
+}
+
+/** Compare two runs in canonical newest-first order (`requestedAt DESC`, `run DESC`). */
+function compareRunNewestFirst(a: RunRecordState, b: RunRecordState): number {
+  if (a.requestedAt !== b.requestedAt) return b.requestedAt - a.requestedAt;
+  return b.run < a.run ? -1 : b.run > a.run ? 1 : 0;
+}
+
+/** Compare a run against a `[requestedAt, run]` cursor key in newest-first order (> 0 means strictly after cursor). */
+function compareAfterCursor(state: RunRecordState, after: readonly [number, string]): number {
+  if (state.requestedAt !== after[0]) return after[0] - state.requestedAt;
+  return state.run < after[1] ? 1 : state.run > after[1] ? -1 : 0;
+}
+
+/** Insert `state` into a newest-first sorted array (O(1) prepend for monotonic timestamps, binary search otherwise). */
+function insertSortedNewestFirst(list: RunRecordState[], state: RunRecordState): void {
+  const first = list[0];
+  if (first === undefined || compareRunNewestFirst(state, first) <= 0) {
+    list.unshift(state);
+    return;
+  }
+  const last = list[list.length - 1]!;
+  if (compareRunNewestFirst(state, last) >= 0) {
+    list.push(state);
+    return;
+  }
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (compareRunNewestFirst(list[mid]!, state) < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  list.splice(lo, 0, state);
+}
+
+/** Remove `state` from a newest-first sorted array if present. */
+function removeSortedNewestFirst(list: RunRecordState[], state: RunRecordState): boolean {
+  let lo = 0;
+  let hi = list.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    const cmp = compareRunNewestFirst(list[mid]!, state);
+    if (cmp < 0) lo = mid + 1;
+    else hi = mid;
+  }
+  if (lo < list.length && list[lo] === state) {
+    list.splice(lo, 1);
+    return true;
+  }
+  const idx = list.indexOf(state);
+  if (idx !== -1) {
+    list.splice(idx, 1);
+    return true;
+  }
+  return false;
+}
+
 /** Synchronous, deterministic fold of all workflow runs and their linked resources. */
 export class RunStore {
   private cursor: Seq = seq(0);
   private readonly runs = new Map<string, RunRecordState>();
   private readonly runOrder: RunId[] = [];
+  /** Pre-sorted newest-first index (`requestedAt DESC, run DESC`) maintained incrementally. */
+  private readonly runsByRecency: RunRecordState[] = [];
+  /** Secondary newest-first indexes for O(1) lookup without re-sorting. */
+  private readonly runsByWorkflow = new Map<string, RunRecordState[]>();
+  private readonly runsByDirectory = new Map<string, RunRecordState[]>();
+  private readonly activeRuns: RunRecordState[] = [];
+  private readonly finishedRuns: RunRecordState[] = [];
   private readonly supersededBy = new Map<string, RunId>();
   private readonly parentByRun = new Map<string, string>();
   private readonly childrenByRun = new Map<string, Set<RunId>>();
@@ -339,7 +420,22 @@ export class RunStore {
           };
           this.runs.set(data.run, state);
           this.runOrder.push(data.run);
+          this.indexNewRun(state);
         } else {
+          const prevRequestedAt = existing.requestedAt;
+          const prevWorkflow = existing.requested.workflow;
+          const prevDirectory = existing.requested.directory;
+          if (prevRequestedAt !== at) this.unindexRun(existing);
+          else {
+            if (prevWorkflow !== data.workflow && prevWorkflow !== undefined) {
+              const wfList = this.runsByWorkflow.get(prevWorkflow);
+              if (wfList !== undefined) removeSortedNewestFirst(wfList, existing);
+            }
+            if (prevDirectory !== data.directory && prevDirectory !== undefined) {
+              const dirList = this.runsByDirectory.get(prevDirectory);
+              if (dirList !== undefined) removeSortedNewestFirst(dirList, existing);
+            }
+          }
           existing.requested = data;
           existing.requestedAt = at;
           existing.requestedSeq = row.seq;
@@ -347,6 +443,26 @@ export class RunStore {
           if (data.resumedFrom !== undefined) existing.resumedFrom = data.resumedFrom;
           if (data.deadline !== undefined) existing.deadline = data.deadline;
           if (data.phases !== undefined) existing.declaredPhases = data.phases;
+          if (prevRequestedAt !== at) {
+            this.indexNewRun(existing);
+          } else {
+            if (prevWorkflow !== data.workflow && data.workflow !== undefined) {
+              let wfList = this.runsByWorkflow.get(data.workflow);
+              if (wfList === undefined) {
+                wfList = [];
+                this.runsByWorkflow.set(data.workflow, wfList);
+              }
+              insertSortedNewestFirst(wfList, existing);
+            }
+            if (prevDirectory !== data.directory && data.directory !== undefined) {
+              let dirList = this.runsByDirectory.get(data.directory);
+              if (dirList === undefined) {
+                dirList = [];
+                this.runsByDirectory.set(data.directory, dirList);
+              }
+              insertSortedNewestFirst(dirList, existing);
+            }
+          }
         }
         if (data.parent !== undefined) {
           this.linkChild(data.parent.run, data.run);
@@ -379,12 +495,14 @@ export class RunStore {
         state.supersededAt = at;
         state.supersededSeq = row.seq;
         state.supersededRecordId = row.id;
+        const wasFinished = state.finished !== undefined;
         state.finished ??= {
           outcome: { status: "superseded", by: data.by },
           at,
           seq: row.seq,
           recordId: row.id,
         };
+        if (!wasFinished) this.markFinishedIndex(state);
         delete state.paused;
         state.openWaits.clear();
         return;
@@ -397,7 +515,9 @@ export class RunStore {
           this.supersededBy.set(data.run, data.outcome.by);
         }
         if (state === undefined) return;
+        const wasFinished = state.finished !== undefined;
         state.finished = { outcome: data.outcome, at, seq: row.seq, recordId: row.id };
+        if (!wasFinished) this.markFinishedIndex(state);
         if (data.outcome.status === "superseded") {
           state.supersededBy = data.outcome.by;
           state.supersededAt ??= at;
@@ -897,6 +1017,117 @@ export class RunStore {
       this.childrenByRun.set(parent, set);
     }
     set.add(child);
+  }
+
+  private indexNewRun(state: RunRecordState): void {
+    insertSortedNewestFirst(this.runsByRecency, state);
+    if (state.finished === undefined) insertSortedNewestFirst(this.activeRuns, state);
+    else insertSortedNewestFirst(this.finishedRuns, state);
+    const wf = state.requested.workflow;
+    if (wf !== undefined) {
+      let wfList = this.runsByWorkflow.get(wf);
+      if (wfList === undefined) {
+        wfList = [];
+        this.runsByWorkflow.set(wf, wfList);
+      }
+      insertSortedNewestFirst(wfList, state);
+    }
+    const dir = state.requested.directory;
+    if (dir !== undefined) {
+      let dirList = this.runsByDirectory.get(dir);
+      if (dirList === undefined) {
+        dirList = [];
+        this.runsByDirectory.set(dir, dirList);
+      }
+      insertSortedNewestFirst(dirList, state);
+    }
+  }
+
+  private unindexRun(state: RunRecordState): void {
+    removeSortedNewestFirst(this.runsByRecency, state);
+    if (state.finished === undefined) removeSortedNewestFirst(this.activeRuns, state);
+    else removeSortedNewestFirst(this.finishedRuns, state);
+    const wf = state.requested.workflow;
+    if (wf !== undefined) {
+      const wfList = this.runsByWorkflow.get(wf);
+      if (wfList !== undefined) removeSortedNewestFirst(wfList, state);
+    }
+    const dir = state.requested.directory;
+    if (dir !== undefined) {
+      const dirList = this.runsByDirectory.get(dir);
+      if (dirList !== undefined) removeSortedNewestFirst(dirList, state);
+    }
+  }
+
+  private markFinishedIndex(state: RunRecordState): void {
+    removeSortedNewestFirst(this.activeRuns, state);
+    insertSortedNewestFirst(this.finishedRuns, state);
+  }
+
+  /** Fast indexed run lifecycle state matching `statusOf()` without allocating full `RunStatus`. */
+  runStateOf(runOrState: string | RunRecordState): "running" | "paused" | "finished" {
+    const state = typeof runOrState === "string" ? this.runs.get(runOrState) : runOrState;
+    if (state === undefined) return "running";
+    if (state.finished !== undefined) return "finished";
+    if (state.paused !== undefined) return "paused";
+    if (state.manualPause !== undefined) {
+      if (state.manualPause.kind === "deadline") return "paused";
+      const inFlight = this.inFlightNonWaitSteps(state.run).length;
+      const isPaused = inFlight === 0 && (state.started !== undefined || state.openWaits.size > 0);
+      return isPaused ? "paused" : "running";
+    }
+    return "running";
+  }
+
+  /**
+   * Indexed newest-first cursor pagination over folded runs.
+   *
+   * Picks the smallest pre-sorted index (`workflow`, `directory`, `active`/`finished`, or recency),
+   * performs zero per-query sorting, stops early once `requestedAt < since`, and collects one page
+   * strictly after `after` cursor while computing exact filtered `total`.
+   */
+  queryRuns(options: RunQueryOptions): RunQueryPage {
+    const candidates: Array<readonly RunRecordState[]> = [this.runsByRecency];
+    if (options.workflow !== undefined) {
+      candidates.push(this.runsByWorkflow.get(options.workflow) ?? []);
+    }
+    if (options.directory !== undefined) {
+      candidates.push(this.runsByDirectory.get(options.directory) ?? []);
+    }
+    if (options.state === "finished") {
+      candidates.push(this.finishedRuns);
+    } else if (options.state === "running" || options.state === "paused") {
+      candidates.push(this.activeRuns);
+    }
+
+    let source = candidates[0]!;
+    for (let i = 1; i < candidates.length; i += 1) {
+      if (candidates[i]!.length < source.length) source = candidates[i]!;
+    }
+
+    const page: RunRecordState[] = [];
+    let total = 0;
+    let hasMore = false;
+    const { state: wantState, workflow: wantWorkflow, directory: wantDirectory, since, after, limit, allow } = options;
+
+    for (let i = 0; i < source.length; i += 1) {
+      const item = source[i]!;
+      // Index is strictly sorted `requestedAt DESC`: once older than `since`, no later entry can match.
+      if (since !== undefined && item.requestedAt < since) break;
+      if (wantWorkflow !== undefined && item.requested.workflow !== wantWorkflow) continue;
+      if (wantDirectory !== undefined && item.requested.directory !== wantDirectory) continue;
+      if (wantState !== undefined && this.runStateOf(item) !== wantState) continue;
+      if (allow !== undefined && !allow(item)) continue;
+      total += 1;
+      if (after !== undefined && compareAfterCursor(item, after) <= 0) continue;
+      if (page.length < limit) {
+        page.push(item);
+      } else {
+        hasMore = true;
+      }
+    }
+
+    return { runs: page, total, hasMore };
   }
 
   get(run: string): RunRecordState | undefined {

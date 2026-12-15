@@ -111,8 +111,20 @@ import {
 } from "./actions.ts";
 import { sessionAgent } from "./agent.ts";
 import type { HarnessLaunch } from "./agent.ts";
-import { catalogueFor, catalogueWith } from "./catalogue.ts";
-import { checkUserScriptSecurity, isUse, scriptChecker, scriptPhases, scriptReads, scriptUses, useName, withDeclaration } from "./check.ts";
+import { catalogueDigest, catalogueFor, catalogueWith } from "./catalogue.ts";
+import {
+  CheckReportCache,
+  checkReportCacheKey,
+  checkUserScriptSecurity,
+  isUse,
+  paginateCheckReport,
+  scriptChecker,
+  scriptPhases,
+  scriptReads,
+  scriptUses,
+  useName,
+  withDeclaration,
+} from "./check.ts";
 import type { CheckError, CheckReport, UserScriptPolicy } from "./check.ts";
 import {
   WORKFLOW_MIGRATIONS,
@@ -324,6 +336,7 @@ export function workflow(opts: WorkflowOptions = {}) {
     String(actionFor(harness)?.name ?? agentActionName(harness));
 
   const checkScript = scriptChecker();
+  const checkReportCache = new CheckReportCache();
 
   const emits = new Map<string, RecordType<any>>();
   for (const type of opts.emits ?? []) {
@@ -1336,8 +1349,6 @@ export function workflow(opts: WorkflowOptions = {}) {
           run: (input, ctx) => {
             const reader = journal();
             const folded = syncedStore();
-            const ids = wfDb.open ? wfDb.listRunIds() : runIds(reader);
-            const allIds = ids.length > 0 ? ids : runIds(reader);
             const limit = input.limit ?? 20;
             const filterHash = hashCursorFilter({
               state: input.state ?? null,
@@ -1355,44 +1366,29 @@ export function workflow(opts: WorkflowOptions = {}) {
                     keySchema: RunsCursorKey,
                   }).key;
 
-            const matching = allIds
-              .filter((run) => isOwnerOrStarter(ctx.caller, ownerOfRun(reader, run)))
-              .map((run) => {
-                const state = folded.get(run);
-                return {
-                  run,
-                  requestedAt: state?.requestedAt ?? 0,
-                  workflow: state?.requested.workflow,
-                  directory: state?.requested.directory,
-                  ...(input.timer === undefined ? {} : { timer: triggerTimerOf(reader, folded, state) }),
-                };
-              })
-              .filter((item) => input.workflow === undefined || item.workflow === input.workflow)
-              .filter((item) => input.directory === undefined || item.directory === input.directory)
-              .filter((item) => input.timer === undefined || item.timer === input.timer)
-              .filter((item) => input.since === undefined || item.requestedAt >= input.since)
-              .filter((item) => input.state === undefined || statusOf(reader, item.run, folded).state === input.state)
-              .sort((a, b) => b.requestedAt - a.requestedAt || (b.run < a.run ? -1 : b.run > a.run ? 1 : 0));
+            const queried = folded.queryRuns({
+              ...(input.state === undefined ? {} : { state: input.state }),
+              ...(input.workflow === undefined ? {} : { workflow: input.workflow }),
+              ...(input.directory === undefined ? {} : { directory: input.directory }),
+              ...(input.since === undefined ? {} : { since: input.since }),
+              ...(after === undefined ? {} : { after }),
+              limit,
+              allow: (state) => {
+                if (!isOwnerOrStarter(ctx.caller, ownerOfRun(reader, state.run))) return false;
+                if (input.timer !== undefined && triggerTimerOf(reader, folded, state) !== input.timer) return false;
+                return true;
+              },
+            });
 
-            const total = matching.length;
-            const afterCursor =
-              after === undefined
-                ? matching
-                : matching.filter(
-                    (item) =>
-                      item.requestedAt < after[0] || (item.requestedAt === after[0] && item.run < after[1]),
-                  );
-            const hasMore = afterCursor.length > limit;
-            const page = hasMore ? afterCursor.slice(0, limit) : afterCursor;
-            const last = page.at(-1);
+            const last = queried.runs.at(-1);
             const nextCursor =
-              hasMore && last !== undefined
+              queried.hasMore && last !== undefined
                 ? encodeCursor({ a: "workflow.runs", f: filterHash, k: [last.requestedAt, last.run] as const })
                 : undefined;
 
             return {
-              entries: page.map((item) => runEntry(reader, item.run, folded)),
-              total,
+              entries: queried.runs.map((state) => runEntry(reader, state.run, folded)),
+              total: queried.total,
               ...(nextCursor === undefined ? {} : { nextCursor, hasMore: true as const }),
             };
           },
@@ -1449,63 +1445,28 @@ export function workflow(opts: WorkflowOptions = {}) {
             const file = resolveFile(opts.root, input.file);
             const script = hashScriptClosure(file);
             if (script === undefined) throw new RunRefusal("script-unreadable", `the script "${file}" cannot be read`);
-            const report = await checked(ctx, { file, text: script.text }, defaultBoxFor("user"), { origin: "user" });
-            const includeSchemas = input.includeSchemas ?? true;
-            const limit = input.limit ?? 10;
-            const section = input.section ?? "errors";
-            const filterHash = hashCursorFilter({ file, section, includeSchemas });
-            const start =
-              input.cursor === undefined
-                ? 0
-                : decodeCursor(input.cursor, {
-                    action: "workflow.check",
-                    filterHash,
-                    keySchema: IndexCursorKey,
-                  }).key + 1;
-
-            const allErrors = report.errors;
-            const allWarnings = report.warnings ?? [];
-            const allEmits = includeSchemas ? (report.emits ?? []) : [];
-
-            const paginate = <T>(items: readonly T[]) => {
-              const remaining = items.slice(start);
-              const hasMore = remaining.length > limit;
-              const page = hasMore ? remaining.slice(0, limit) : remaining;
-              const nextCursor =
-                hasMore && page.length > 0
-                  ? encodeCursor({ a: "workflow.check", f: filterHash, k: start + page.length - 1 })
-                  : undefined;
-              return { page, total: items.length, nextCursor };
-            };
-
-            const errorsPage = section === "errors" ? paginate(allErrors) : { page: allErrors.slice(0, limit), total: allErrors.length, nextCursor: undefined };
-            const warningsPage = section === "warnings" ? paginate(allWarnings) : { page: allWarnings.slice(0, limit), total: allWarnings.length, nextCursor: undefined };
-            const emitsPage = section === "emits" ? paginate(allEmits) : { page: allEmits.slice(0, limit), total: allEmits.length, nextCursor: undefined };
-
-            const activeCursor =
-              section === "warnings"
-                ? warningsPage.nextCursor
-                : section === "emits"
-                  ? emitsPage.nextCursor
-                  : errorsPage.nextCursor;
-
-            return {
-              file: report.file,
-              ok: report.ok,
-              note: report.note,
-              ...(report.description === undefined ? {} : { description: report.description }),
-              ...(report.contract === undefined ? {} : { contract: report.contract }),
-              ...(includeSchemas && report.input !== undefined ? { input: report.input } : {}),
-              ...(includeSchemas && report.output !== undefined ? { output: report.output } : {}),
-              ...(report.phases === undefined || report.phases.length === 0 ? {} : { phases: report.phases }),
-              ...(errorsPage.page.length === 0 ? {} : { errors: errorsPage.page }),
-              ...(errorsPage.total > errorsPage.page.length ? { errorsTotal: errorsPage.total } : {}),
-              ...(warningsPage.page.length === 0 ? {} : { warnings: warningsPage.page }),
-              ...(warningsPage.total > warningsPage.page.length ? { warningsTotal: warningsPage.total } : {}),
-              ...(emitsPage.page.length === 0 ? {} : { emits: emitsPage.page }),
-              ...(emitsPage.total > emitsPage.page.length ? { emitsTotal: emitsPage.total } : {}),
-              ...(activeCursor === undefined ? {} : { nextCursor: activeCursor, hasMore: true as const }),
-            };
+            const boxed = defaultBoxFor("user");
+            const digest = await catalogueDigest((target, req) => ctx.step(target, req));
+            const cacheKey = checkReportCacheKey({
+              file,
+              version: script.hash,
+              rights: api.rights(ctx.caller),
+              ...(digest === undefined ? {} : { catalogDigest: digest }),
+              triggerNames: triggersNow().map((t) => t.name),
+              boxed,
+              policy: userScriptPolicy,
+            });
+            let report = checkReportCache.get(cacheKey);
+            if (report === undefined) {
+              report = await checked(ctx, { file, text: script.text }, boxed, { origin: "user" });
+              checkReportCache.set(cacheKey, report);
+            }
+            return paginateCheckReport(report, {
+              includeSchemas: input.includeSchemas ?? false,
+              ...(input.section === undefined ? {} : { section: input.section }),
+              ...(input.limit === undefined ? {} : { limit: input.limit }),
+              ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
+            });
           },
         }),
       );
@@ -1516,8 +1477,8 @@ export function workflow(opts: WorkflowOptions = {}) {
           effect: "read",
           world: "niwa",
           run: async (input, ctx) => {
-            const { actions, callable, blocks } = await catalogueFor(ctx, api.rights(ctx.caller));
-            return guideFor(actions, callable, triggersNow(), blocks, {
+            const section = input.section ?? (input.names !== undefined ? "declarations" : "overview");
+            const guideOpts = {
               ...(input.section === undefined ? {} : { section: input.section }),
               ...(input.prefix === undefined ? {} : { prefix: input.prefix }),
               ...(input.names === undefined ? {} : { names: input.names }),
@@ -1526,7 +1487,17 @@ export function workflow(opts: WorkflowOptions = {}) {
               ...(input.cursor === undefined ? {} : { cursor: input.cursor }),
               ...(input.offsetBytes === undefined ? {} : { offsetBytes: input.offsetBytes }),
               ...(input.maxBytes === undefined ? {} : { maxBytes: input.maxBytes }),
+            };
+            if (section === "guide") {
+              return guideFor([], [], [], new Map(), guideOpts);
+            }
+            const schemas = section === "overview" ? "none" : section === "actions" ? "input" : "both";
+            const includeBlocks = section === "declarations" && input.names !== undefined;
+            const { actions, callable, blocks } = await catalogueFor(ctx, api.rights(ctx.caller), {
+              schemas,
+              includeBlocks,
             });
+            return guideFor(actions, callable, triggersNow(), blocks, guideOpts);
           },
         }),
       );

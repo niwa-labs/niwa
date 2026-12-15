@@ -46,6 +46,7 @@ const describeRef = actionRef("niwa.describe", {
       .optional(),
     nextCursor: z.string().min(1).optional(),
     hasMore: z.literal(true).optional(),
+    digest: z.string().optional(),
   }),
 });
 
@@ -67,6 +68,7 @@ const harnessListRef = actionRef(String(harnessList.name), {
     ),
     nextCursor: z.string().min(1).optional(),
     hasMore: z.literal(true).optional(),
+    digest: z.string().optional(),
   }),
 });
 
@@ -97,6 +99,26 @@ function blocksByHarness(items: ReadonlyArray<{ name: string; block?: OptionsBlo
   );
 }
 
+export interface CatalogueOptions {
+  readonly includeInternal?: boolean;
+  /** Schema parts to fetch from `niwa.describe` (default `"both"`). */
+  readonly schemas?: "none" | "input" | "output" | "both";
+  /** Whether to fetch harness option blocks via `harness.list` (default `true`). */
+  readonly includeBlocks?: boolean;
+}
+
+/** Cheaply fetch the host catalog digest without loading any action schemas. */
+export async function catalogueDigest(
+  call: <I, O, In = I>(target: ActionTarget<I, O, In>, input: NoInfer<In>) => Promise<O>,
+): Promise<string | undefined> {
+  const described = await call(describeRef, {
+    section: "actions",
+    schemas: "none",
+    limit: 1,
+  });
+  return described.digest;
+}
+
 /**
  * The actions of the host, the ones of them the caller may call, and the options block of each harness as the sessions
  * module binds it. A host with no sessions module binds no harness, so no harness takes a block.
@@ -104,19 +126,29 @@ function blocksByHarness(items: ReadonlyArray<{ name: string; block?: OptionsBlo
 export async function catalogueWith(
   call: <I, O, In = I>(target: ActionTarget<I, O, In>, input: NoInfer<In>) => Promise<O>,
   held: Grant | "unlimited",
-  options: { includeInternal?: boolean } = {},
-): Promise<{ actions: ActionDescription[]; callable: ActionName[]; rights: Grant | "unlimited"; blocks: ReadonlyMap<string, HarnessBlock> }> {
+  options: CatalogueOptions = {},
+): Promise<{
+  actions: ActionDescription[];
+  callable: ActionName[];
+  rights: Grant | "unlimited";
+  blocks: ReadonlyMap<string, HarnessBlock>;
+  digest?: string;
+}> {
+  const schemasMode = options.schemas ?? "both";
+  const includeBlocks = options.includeBlocks ?? true;
   const actions: ActionDescription[] = [];
   let cursor: string | undefined;
+  let digest: string | undefined;
   for (;;) {
     const described = await call(describeRef, {
       section: "actions",
-      schemas: "both",
+      schemas: schemasMode,
       includeInternal: true,
       includeGenerated: true,
       limit: 100,
       ...(cursor === undefined ? {} : { cursor }),
     });
+    if (digest === undefined && described.digest !== undefined) digest = described.digest;
     for (const action of described.actions ?? []) {
       actions.push({
         name: actionName(action.name),
@@ -136,7 +168,7 @@ export async function catalogueWith(
   }
 
   let blocks = new Map<string, HarnessBlock>();
-  if (actions.some((action) => action.name === harnessList.name)) {
+  if (includeBlocks && actions.some((action) => action.name === harnessList.name)) {
     const items: Array<{ name: string; block?: OptionsBlock; options?: JsonSchema }> = [];
     let harnessCursor: string | undefined;
     for (;;) {
@@ -151,13 +183,25 @@ export async function catalogueWith(
     }
     blocks = blocksByHarness(items);
   }
-  return { actions, callable: callableBy(actions, held, options), rights: held, blocks };
+  return {
+    actions,
+    callable: callableBy(actions, held, options),
+    rights: held,
+    blocks,
+    ...(digest === undefined ? {} : { digest }),
+  };
 }
 
 export async function catalogueFor(
   ctx: ActionContext,
   held: Grant | "unlimited",
-  options: { includeInternal?: boolean } = {},
-): Promise<{ actions: ActionDescription[]; callable: ActionName[]; rights: Grant | "unlimited"; blocks: ReadonlyMap<string, HarnessBlock> }> {
+  options: CatalogueOptions = {},
+): Promise<{
+  actions: ActionDescription[];
+  callable: ActionName[];
+  rights: Grant | "unlimited";
+  blocks: ReadonlyMap<string, HarnessBlock>;
+  digest?: string;
+}> {
   return catalogueWith((target, input) => ctx.step(target, input), held, options);
 }

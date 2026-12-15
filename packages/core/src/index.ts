@@ -25,3 +25,4 @@ export * from "./tool-name.ts";
 export * from "./speaks-for.ts";
 export * from "./session-ref.ts";
 export * from "./stores.ts";
+export * from "./signature.ts";

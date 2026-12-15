@@ -287,7 +287,7 @@ test("app publishes and pin updates NEVER churn tools/list or emit notifications
   expect((await client.listTools()).tools.map((t) => t.name)).toEqual(before);
 });
 
-test("niwa_open discovers web origin from <home>/run/web.json when web.endpoint is absent", async () => {
+test("niwa_open delegates Cockpit URL resolution to server surface.resolve instead of reading web.json directly", async () => {
   const home = mkdtempSync(join(tmpdir(), "niwa-mcp-webjson-"));
   try {
     mkdirSync(join(home, "run"), { recursive: true });
@@ -296,17 +296,42 @@ test("niwa_open discovers web origin from <home>/run/web.json when web.endpoint 
       JSON.stringify({ origin: "http://127.0.0.1:4555", path: "/", pid: process.pid, startedAt: Date.now() }),
     );
     const host = new FakeHost();
-    host.actions = [declared("surface.read")];
+    host.actions = [declared("surface.read"), declared("surface.resolve")];
     host.answers.set("surface.read", () => ({
       state: "ok",
       value: makeGlanceDoc(1),
       stamp: { epoch: "e1", policy: "p1", rev: "r1" },
     }));
+    host.answers.set("surface.resolve", (input) => {
+      const target = (input as { target: string }).target;
+      return {
+        found: true,
+        canonical: target,
+        target: { type: "view", id: "home" },
+        webUrl: `http://127.0.0.1:4999/?target=${encodeURIComponent(target)}`,
+        openCommand: `niwa open '${target}'`,
+      };
+    });
     const { client } = await connectMcp(host, { home, profile: "gui" });
     const res = await client.callTool({ name: NIWA_OPEN, arguments: { view: "home" } });
     expect(res.isError).toBeFalsy();
     const payload = res.structuredContent as unknown as BriefCardPayload;
-    expect(payload.cockpitUrl).toBe("http://127.0.0.1:4555/?target=niwa%3A%2F%2Fview%2Fhome");
+    // Resolved via server `surface.resolve`, NOT from local `<home>/run/web.json` (4555).
+    expect(payload.cockpitUrl).toBe("http://127.0.0.1:4999/?target=niwa%3A%2F%2Fview%2Fhome");
+
+    // When neither surface.resolve nor web.endpoint is available, MCP does NOT touch local web.json.
+    const noResolveHost = new FakeHost();
+    noResolveHost.actions = [declared("surface.read")];
+    noResolveHost.answers.set("surface.read", () => ({
+      state: "ok",
+      value: makeGlanceDoc(1),
+      stamp: { epoch: "e1", policy: "p1", rev: "r1" },
+    }));
+    const noResolve = await connectMcp(noResolveHost, { home, profile: "gui" });
+    const noResolveRes = await noResolve.client.callTool({ name: NIWA_OPEN, arguments: { view: "home" } });
+    expect(noResolveRes.isError).toBeFalsy();
+    const noResolvePayload = noResolveRes.structuredContent as unknown as BriefCardPayload;
+    expect(noResolvePayload.cockpitUrl).toBeUndefined();
   } finally {
     rmSync(home, { recursive: true, force: true });
   }

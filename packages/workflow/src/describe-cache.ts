@@ -86,7 +86,8 @@ export function describer(options: DescriberOptions = {}): Describer {
   const read = options.read ?? describeScript;
   const { kept, going, turn } = options.readings ?? shared;
   const remember = (key: string, described: Described): void => {
-    if (kept.size >= KEPT_LIMIT) {
+    if (kept.has(key)) kept.delete(key);
+    else if (kept.size >= KEPT_LIMIT) {
       for (const oldest of kept.keys()) {
         kept.delete(oldest);
         break;
@@ -100,7 +101,12 @@ export function describer(options: DescriberOptions = {}): Describer {
     if (version === undefined) return turn(() => read(file, box, run));
     const key = `${version}:${box === undefined ? "plain" : "boxed"}`;
     const had = kept.get(key);
-    if (had !== undefined) return { described: had };
+    if (had !== undefined) {
+      // Refresh LRU recency on hit so hot script versions stay cached.
+      kept.delete(key);
+      kept.set(key, had);
+      return { described: had };
+    }
     const registered = options.known?.(version, box !== undefined);
     if (registered !== undefined) {
       remember(key, registered);
