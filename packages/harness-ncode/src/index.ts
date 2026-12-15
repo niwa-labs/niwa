@@ -7,7 +7,14 @@
 
 export { ncode, ncodeCapabilities, ncodeKind, ncodeSides } from "./kind.ts";
 export type { NcodeInstanceOptions, NcodeOptions } from "./kind.ts";
-export { NCODE_OPTIONS, NcodeSessionOptions, mergeNcodeOptions, ncodeBlockOf, ncodeOptionFlags } from "./options.ts";
+export {
+  NCODE_OPTION_KEYS,
+  NCODE_OPTIONS,
+  NcodeSessionOptions,
+  mergeNcodeOptions,
+  ncodeBlockOf,
+  ncodeOptionFlags,
+} from "./options.ts";
 export { ncodeSkills } from "./skills.ts";
 
 export { NcodeReading } from "./reading.ts";
@@ -52,6 +59,7 @@ export {
   MODEL_META,
   NCODE_ACP_PROTOCOL,
   NCODE_AUTH_METHOD_IDS,
+  NCODE_BUILTIN_TASK_MODES,
   NCODE_BUSY_REASONS,
   NCODE_METHODS,
   NONE_THINKING_VARIANT,
@@ -62,6 +70,7 @@ export {
   NcodeAuthMethodId,
   NcodeAuthRegion,
   NcodeAvailableModel,
+  NcodeBuiltinTaskMode,
   NcodeBusyReason,
   NcodeInformationalMeta,
   NcodeModelMeta,
@@ -70,6 +79,7 @@ export {
   NcodePermissionMode,
   NcodePromptMeta,
   NcodePromptResponse,
+  NcodePromptTier,
   NcodePromptUsage,
   NcodeSessionErrorData,
   NcodeSessionMeta,
@@ -77,6 +87,7 @@ export {
   NcodeSessionTool,
   NcodeSessionUpdate,
   NcodeSetModelResponse,
+  NcodeTaskMode,
   NcodeTerminalAuthMethod,
   NcodeToolMeta,
   NcodeToolPolicy,

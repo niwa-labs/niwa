@@ -12,9 +12,9 @@ import { NcodeTaskMode, NcodePromptTier } from "./protocol.ts";
 
 /** The options of an Ncode session. */
 export const NcodeSessionOptions = z.strictObject({
-  mode: NcodeTaskMode.optional().describe("Ncode task mode (--mode)"),
+  mode: NcodeTaskMode.optional().describe("Ncode task mode (--mode): default, build, deep, explore, fast, or custom config.yaml mode"),
   prompt: NcodePromptTier.optional().describe("Ncode system prompt tier (--prompt)"),
-  /** True passes `--ptc`, false passes `--no-ptc`; omitted leaves Ncode's preset/smart-PTC default. */
+  /** True passes `--ptc`, false passes `--no-ptc`; omitted leaves Ncode's mode/smart-PTC default. */
   ptc: z.boolean().optional().describe("Enable (--ptc) or disable (--no-ptc) Programmatic Tool Calling"),
   /** Advisor model selector (`"off"` or `"provider/model"`, `--advisor <val>`). */
   advisor: z.string().min(1).optional().describe('Advisor model ("off" or "provider/model", --advisor)'),
@@ -28,6 +28,11 @@ export const NcodeSessionOptions = z.strictObject({
     .enum(["minimal", "low", "medium", "high", "xhigh", "max"])
     .optional()
     .describe("Advisor thinking effort (--advisor-effort)"),
+  /** Stream inspected by the Advisor (`--advisor-source <val>`). */
+  advisorSource: z
+    .enum(["auto", "worker", "thinker_raw", "evidence"])
+    .optional()
+    .describe("Advisor stream source (--advisor-source)"),
   /** Context preset (`--context-preset <val>`). */
   contextPreset: z
     .enum(["standard", "guarded", "distilled"])
@@ -35,6 +40,8 @@ export const NcodeSessionOptions = z.strictObject({
     .describe("Context preset (--context-preset)"),
   /** Context representation mode (`--context-mode <val>`). */
   contextMode: z.enum(["raw", "graph", "fold", "tail"]).optional().describe("Context mode (--context-mode)"),
+  /** Companion stage progress & steering (`--stages <val>`). */
+  stages: z.enum(["off", "track", "steer"]).optional().describe("Stage tracking & steering mode (--stages)"),
   /** Tool output rendering mode (`--tool-output-mode <val>`). */
   toolOutputMode: z.enum(["raw", "stub", "filter"]).optional().describe("Tool output mode (--tool-output-mode)"),
   /** True passes `--structural-guards`, false passes `--no-structural-guards`. */
@@ -58,8 +65,10 @@ export const NCODE_OPTION_KEYS = [
   "advisor",
   "advisorMode",
   "advisorEffort",
+  "advisorSource",
   "contextPreset",
   "contextMode",
+  "stages",
   "toolOutputMode",
   "structuralGuards",
   "compaction",
@@ -98,8 +107,10 @@ export function ncodeOptionFlags(options: NcodeSessionOptions | undefined): stri
   if (options.advisor !== undefined) flags.push("--advisor", options.advisor);
   if (options.advisorMode !== undefined) flags.push("--advisor-mode", options.advisorMode);
   if (options.advisorEffort !== undefined) flags.push("--advisor-effort", options.advisorEffort);
+  if (options.advisorSource !== undefined) flags.push("--advisor-source", options.advisorSource);
   if (options.contextPreset !== undefined) flags.push("--context-preset", options.contextPreset);
   if (options.contextMode !== undefined) flags.push("--context-mode", options.contextMode);
+  if (options.stages !== undefined) flags.push("--stages", options.stages);
   if (options.toolOutputMode !== undefined) flags.push("--tool-output-mode", options.toolOutputMode);
   if (options.structuralGuards === true) flags.push("--structural-guards");
   else if (options.structuralGuards === false) flags.push("--no-structural-guards");

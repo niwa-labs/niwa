@@ -523,6 +523,21 @@ export function ncodeSessionErrorDiagnostic(error: NcodeSessionErrorData): strin
   }
 }
 
-/** Ncode 0.5 ACP startup flags, distinct from ACP permission modes. */
-export const NcodeTaskMode = z.enum(["default", "build", "deep", "explore", "fast"]);
+/** Built-in Ncode 0.5 task modes (`--mode <name>`), distinct from ACP permission modes. */
+export const NCODE_BUILTIN_TASK_MODES = ["default", "build", "deep", "explore", "fast"] as const;
+export const NcodeBuiltinTaskMode = z.enum(NCODE_BUILTIN_TASK_MODES);
+export type NcodeBuiltinTaskMode = z.infer<typeof NcodeBuiltinTaskMode>;
+
+/**
+ * Ncode 0.5 task mode (`--mode <name>`): a built-in mode or a custom mode id from `config.yaml`.
+ * Distinct from ACP permission modes (`default | plan | acceptEdits | dontAsk | bypassPermissions`).
+ */
+export const NcodeTaskMode = z.union([
+  NcodeBuiltinTaskMode,
+  z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/, "Ncode task mode must be a non-empty mode id"),
+]);
+export type NcodeTaskMode = z.infer<typeof NcodeTaskMode>;
+
+/** Ncode 0.5 system prompt tiers (`--prompt <tier>`). */
 export const NcodePromptTier = z.enum(["full", "core", "mini", "lightweight"]);
+export type NcodePromptTier = z.infer<typeof NcodePromptTier>;

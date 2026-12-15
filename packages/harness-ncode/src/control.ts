@@ -347,6 +347,14 @@ export function ncodeControl(options: NcodeControlOptions): NcodeSessionControl 
         );
       }
     },
+    defersModelDefaults(_ability, plan, nativeId) {
+      const effectiveNcode = mergeNcodeOptions(
+        defaultNcode,
+        nativeId !== undefined ? rememberedNcode.get(nativeId) : undefined,
+        ncodeBlockOf(plan.blocks),
+      );
+      return effectiveNcode.mode !== undefined;
+    },
     prepareLaunch(harnessId, ability, resolvedBinary, plan, nativeId) {
       const args = ["acp"];
       const niwaOnly = plan.tools === "niwa-only";

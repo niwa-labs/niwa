@@ -420,6 +420,15 @@ export interface MinimaxAcpDialect {
     plan: Pick<StartOptions, "env" | "box" | "tools" | "systemAppend" | "blocks">,
     nativeId?: string,
   ) => MinimaxLaunchSpec;
+  /**
+   * Whether the dialect's CLI flags (e.g. Ncode `--mode <name>`) choose the session's default
+   * model and thinking effort unless the caller explicitly passed `model` or `effort`.
+   */
+  readonly defersModelDefaults?: (
+    ability: "start" | "resume",
+    plan: Pick<StartOptions, "env" | "box" | "tools" | "systemAppend" | "blocks">,
+    nativeId?: string,
+  ) => boolean;
   readonly verifyInitialize: (
     harnessId: HarnessId,
     binary: string,
@@ -1923,9 +1932,6 @@ export function createMinimaxAcpControl(
     requireIdle = false,
   ): Promise<void> {
     const mode = modeOf(resumeOptions?.mode, options.mode, MCODE_LAUNCH);
-    const effortExplicit = resumeOptions?.effort !== undefined;
-    const effort = resumeOptions?.effort ?? rememberedEffort.get(id.native) ?? defaultEffort;
-    requireLaunch(harnessId, MCODE_LAUNCH, { mode, effort });
     const tools = dialect.resolveColdResumeTools
       ? dialect.resolveColdResumeTools(harnessId, id.native, resumeOptions)
       : resumeOptions?.tools;
@@ -1935,12 +1941,18 @@ export function createMinimaxAcpControl(
       ...(tools === undefined ? {} : { tools }),
       ...(systemAppend === undefined ? {} : { systemAppend }),
     };
+    const deferDefaults = dialect.defersModelDefaults?.("resume", plan, id.native) === true;
+    const effortExplicit = resumeOptions?.effort !== undefined;
+    const effort =
+      resumeOptions?.effort ?? rememberedEffort.get(id.native) ?? (deferDefaults ? undefined : defaultEffort);
+    const model = resumeOptions?.model ?? (deferDefaults ? undefined : defaultModel);
+    requireLaunch(harnessId, MCODE_LAUNCH, { model, mode, effort });
     const fresh = await startProcess("resume", resumeOptions?.cwd ?? lastCwd ?? process.cwd(), plan, id.native);
     fresh.reverse = resumeOptions?.reverse;
     try {
       const { nativeId, appliedEffort } = await handshake(
         fresh,
-        resumeOptions?.model ?? defaultModel,
+        model,
         effort,
         effortExplicit,
         mode,
@@ -2100,9 +2112,10 @@ export function createMinimaxAcpControl(
       if (disposed) throw unavailable("start", "the control side is closed");
       dialect.checkTools(harnessId, "start", startOptions.visible, startOptions.tools);
       const attachments = await resolveImageAttachments("start", startOptions.prompt.attachments);
-      const model = startOptions.model ?? defaultModel;
+      const deferDefaults = dialect.defersModelDefaults?.("start", startOptions) === true;
+      const model = startOptions.model ?? (deferDefaults ? undefined : defaultModel);
       const effortExplicit = startOptions.effort !== undefined;
-      const effort = startOptions.effort ?? defaultEffort;
+      const effort = startOptions.effort ?? (deferDefaults ? undefined : defaultEffort);
       const mode = modeOf(startOptions.mode, options.mode, MCODE_LAUNCH);
       requireLaunch(harnessId, MCODE_LAUNCH, { model, effort, mode });
       const cwd = startOptions.cwd ?? process.cwd();

@@ -21,8 +21,11 @@ import {
   type SessionId,
 } from "@niwa-labs/harness";
 import {
+  NCODE_BUILTIN_TASK_MODES,
   NCODE_OPTIONS,
+  NcodePromptTier,
   NcodeSessionOptions,
+  NcodeTaskMode,
   homeNameOfProfile,
   homeOfProfile,
   ncode,
@@ -404,6 +407,8 @@ async function fakeControl(options?: {
   callTimeoutMs?: number;
   cancelGraceMs?: number;
   turnTimeoutMs?: number;
+  model?: string;
+  effort?: string;
   ncode?: NcodeSessionOptions;
 }): Promise<NcodeSessionControl> {
   dir = await tempDir("ncode-fake");
@@ -420,6 +425,8 @@ async function fakeControl(options?: {
     ...(options?.callTimeoutMs === undefined ? {} : { callTimeoutMs: options.callTimeoutMs }),
     ...(options?.cancelGraceMs === undefined ? {} : { cancelGraceMs: options.cancelGraceMs }),
     ...(options?.turnTimeoutMs === undefined ? {} : { turnTimeoutMs: options.turnTimeoutMs }),
+    ...(options?.model === undefined ? {} : { model: options.model }),
+    ...(options?.effort === undefined ? {} : { effort: options.effort }),
     ...(options?.ncode === undefined ? {} : { ncode: options.ncode }),
   });
 }
@@ -1063,7 +1070,15 @@ test("NCODE_OPTIONS: ptc emits --ptc / --no-ptc / neither, remembers on cold res
   ]);
 });
 
-test("NCODE_OPTIONS validates and emits all prompt, mode, advisor, context, guard, and compaction flags", async () => {
+test("NCODE_OPTIONS validates and emits all prompt, mode, advisor, context, stages, guard, and compaction flags", async () => {
+  expect(NCODE_BUILTIN_TASK_MODES).toEqual(["default", "build", "deep", "explore", "fast"]);
+  expect(NcodeTaskMode.parse("build")).toBe("build");
+  expect(NcodeTaskMode.parse("team-review")).toBe("team-review");
+  expect(NcodeTaskMode.safeParse("").success).toBe(false);
+  expect(NcodeTaskMode.safeParse("   ").success).toBe(false);
+  expect(NcodeTaskMode.safeParse("--bad").success).toBe(false);
+  expect(NcodePromptTier.parse("core")).toBe("core");
+
   const full: NcodeSessionOptions = {
     mode: "build",
     prompt: "core",
@@ -1071,21 +1086,27 @@ test("NCODE_OPTIONS validates and emits all prompt, mode, advisor, context, guar
     advisor: "openai/o3",
     advisorMode: "guarded",
     advisorEffort: "high",
+    advisorSource: "evidence",
     contextPreset: "guarded",
     contextMode: "graph",
+    stages: "track",
     toolOutputMode: "filter",
     structuralGuards: true,
     compaction: "structured_graph",
   };
   expect(NcodeSessionOptions.parse(full)).toEqual(full);
+  expect(NcodeSessionOptions.parse({ mode: "custom-coder" })).toEqual({ mode: "custom-coder" });
   expect(NcodeSessionOptions.safeParse({ prompt: "custom" }).success).toBe(false);
   expect(NcodeSessionOptions.safeParse({ preset: "fast" }).success).toBe(false);
-  expect(NcodeSessionOptions.safeParse({ mode: "turbo" }).success).toBe(false);
+  expect(NcodeSessionOptions.safeParse({ mode: "" }).success).toBe(false);
+  expect(NcodeSessionOptions.safeParse({ mode: "--bad" }).success).toBe(false);
   expect(NcodeSessionOptions.safeParse({ advisor: "" }).success).toBe(false);
   expect(NcodeSessionOptions.safeParse({ advisorMode: "always" }).success).toBe(false);
   expect(NcodeSessionOptions.safeParse({ advisorEffort: "extreme" }).success).toBe(false);
+  expect(NcodeSessionOptions.safeParse({ advisorSource: "all" }).success).toBe(false);
   expect(NcodeSessionOptions.safeParse({ contextPreset: "minimal" }).success).toBe(false);
   expect(NcodeSessionOptions.safeParse({ contextMode: "tree" }).success).toBe(false);
+  expect(NcodeSessionOptions.safeParse({ stages: "auto" }).success).toBe(false);
   expect(NcodeSessionOptions.safeParse({ toolOutputMode: "compact" }).success).toBe(false);
   expect(NcodeSessionOptions.safeParse({ compaction: "summary" }).success).toBe(false);
 
@@ -1096,8 +1117,10 @@ test("NCODE_OPTIONS validates and emits all prompt, mode, advisor, context, guar
     "--advisor", "openai/o3",
     "--advisor-mode", "guarded",
     "--advisor-effort", "high",
+    "--advisor-source", "evidence",
     "--context-preset", "guarded",
     "--context-mode", "graph",
+    "--stages", "track",
     "--tool-output-mode", "filter",
     "--structural-guards",
     "--compaction", "structured_graph",
@@ -1128,8 +1151,10 @@ test("NCODE_OPTIONS validates and emits all prompt, mode, advisor, context, guar
     { advisor: "off" },
     { advisorMode: "off" },
     { advisorEffort: "low" },
+    { advisorSource: "worker" },
     { contextPreset: "distilled" },
     { contextMode: "tail" },
+    { stages: "steer" },
     { toolOutputMode: "stub" },
     { structuralGuards: false },
     { compaction: "off" },
@@ -1151,6 +1176,59 @@ test("NCODE_OPTIONS validates and emits all prompt, mode, advisor, context, guar
     ["acp", ...ncodeOptionFlags(full)],
     ["acp", ...ncodeOptionFlags({ ...full, mode: "deep", structuralGuards: false })],
   ]);
+});
+
+test("ncode --mode defers instance default model and effort while honoring explicit overrides", async () => {
+  control = await fakeControl({
+    model: "minimax/DeepSeek-Flash",
+    effort: "low",
+  });
+
+  // 1. With `--mode deep` and omitted model/effort, instance defaults must NOT overwrite the mode's model or effort.
+  const modeOnly = await control.start({
+    prompt: promptFromText(""),
+    cwd: dir,
+    blocks: { ncode: { mode: "deep" } },
+  });
+  // Cold resume with remembered `--mode deep` must also keep deferring instance defaults.
+  await control.stop(modeOnly.session);
+  await control.resume(modeOnly.session, { cwd: dir });
+
+  const callsAfterModeOnly = (await readFile(join(dir, "config.log"), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  expect(callsAfterModeOnly.some((entry) => entry["method"] === "session/set_model")).toBe(false);
+  expect(callsAfterModeOnly.some((entry) => entry["configId"] === "thinkingEffort")).toBe(false);
+
+  // 2. Explicit model and effort on top of `--mode deep` still override the mode's defaults.
+  await control.start({
+    prompt: promptFromText(""),
+    cwd: dir,
+    model: "minimax/MiniMax-M4",
+    effort: "high",
+    blocks: { ncode: { mode: "deep" } },
+  });
+  const callsAfterOverride = (await readFile(join(dir, "config.log"), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  expect(callsAfterOverride.some((entry) => entry["method"] === "session/set_model" && entry["modelId"] === "minimax/MiniMax-M4")).toBe(true);
+  expect(callsAfterOverride.some((entry) => entry["configId"] === "thinkingEffort" && entry["value"] === "high")).toBe(true);
+
+  // 3. Without `--mode`, instance defaults still apply normally.
+  const withoutModeBefore = callsAfterOverride.length;
+  await control.start({
+    prompt: promptFromText(""),
+    cwd: dir,
+  });
+  const callsAfterPlain = (await readFile(join(dir, "config.log"), "utf8"))
+    .trim()
+    .split("\n")
+    .slice(withoutModeBefore)
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  expect(callsAfterPlain.some((entry) => entry["method"] === "session/set_model" && entry["modelId"] === "minimax/DeepSeek-Flash")).toBe(true);
+  expect(callsAfterPlain.some((entry) => entry["configId"] === "thinkingEffort" && entry["value"] === "low")).toBe(true);
 });
 
 test("instance-level ncode defaults apply and merge with per-session overrides", async () => {
