@@ -1558,3 +1558,16 @@ export function dbUpdateMessageStatus(
     .where(eq(sessionMessagesTable.id, id))
     .run();
 }
+
+/** Match effectiveLifeState and recency without materializing unrelated session rows. */
+export function dbSessionOverview(client: DrizzleDb, bootedAt: Timestamp, harnesses: string[] | undefined, limit: number) {
+  const scope = harnesses && inArray(sessionsTable.harness, harnesses);
+  const running = and(scope, eq(sessionsTable.state, "running"), gte(sessionsTable.stateUpdatedAt, bootedAt));
+  const idle = and(scope, eq(sessionsTable.state, "idle"));
+  const count = (where: typeof running) =>
+    client.select({ total: sql<number>`count(*)` }).from(sessionsTable).where(where).get()?.total ?? 0;
+  const active = client.select().from(sessionsTable).where(running)
+    .orderBy(desc(sql`coalesce(${sessionsTable.lastActivityAt}, ${sessionsTable.startedAt})`), sessionsTable.ref)
+    .limit(limit).all().map(row => toSessionEntry(row, bootedAt));
+  return { running: count(running), idle: count(idle), active };
+}

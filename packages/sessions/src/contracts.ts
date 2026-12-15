@@ -292,13 +292,13 @@ export const sessionList = actionRef("session.list", {
   input: z.object({
     harness: z.string().min(1).optional().describe("Filter by harness installation id"),
     cwd: z.string().min(1).optional().describe("Filter by working directory path"),
-    managedOnly: z.boolean().optional().describe("Only sessions launched by Niwa (default false)"),
+    managedOnly: z.boolean().optional().describe("Only sessions launched by Niwa (default true)"),
     state: SessionStateSchema.optional().describe("Filter by session state (\"running\", \"idle\", \"ended\", \"unknown\")"),
     run: z.string().min(1).optional().describe("Filter by owning workflow run id (run-...)"),
     since: z.number().int().nonnegative().optional().describe("Only sessions active at or after epoch ms"),
     includeBelongings: z.boolean().optional().describe("Include session ownership bindings (default false)"),
     includeMcpServers: z.enum(["issues", "all"]).optional().describe("MCP server filter (\"issues\" default or \"all\")"),
-    includeUsage: z.boolean().optional().describe("Include token and cost counters (default true)"),
+    includeUsage: z.boolean().optional().describe("Include token and cost counters (default false)"),
     limit: z.number().int().positive().max(SESSION_LIST_MAX).optional().describe("Max sessions per page (default 20, max 500)"),
     cursor: z.string().min(1).optional().describe("Pagination cursor from previous nextCursor"),
   }),
@@ -716,13 +716,31 @@ export const sessionRunning = actionRef("session.running", {
 
 export const sessionTurnWait = actionRef("session.turn-wait", {
   description: "Wait for a tracked session turn handle to settle (default 30s outside workflows; timeout leaves turn running).",
-  input: SessionTurnHandle.extend({
-    session: SessionRefInput.describe("Session id (s-...) or {harness, native} from handle"),
-    operation: TurnOperation.describe("Turn operation id from handle"),
-    turn: TurnNumber.optional().describe("Turn sequence number from handle"),
+  input: z.object({
+    session: SessionRefInput.optional(),
+    operation: TurnOperation.optional(),
+    turn: TurnNumber.optional(),
+    handle: SessionTurnHandle.optional(),
+    waitMs: TurnTimeout,
     timeoutMs: TurnTimeout.describe("Wait timeout in ms (default 30000 outside workflows)"),
+  }).transform(({ session, operation, turn, handle, timeoutMs, waitMs }, ctx) => {
+    if (handle ? session !== undefined || operation !== undefined || turn !== undefined : !session || !operation) {
+      ctx.addIssue({ code: "custom", message: "Pass either handle or session and operation" });
+      return z.NEVER;
+    }
+    return { ...(handle ?? { session: session!, operation: operation!, turn }), timeoutMs: waitMs ?? timeoutMs };
   }),
-  output: TurnWaitResult,
+  output: z.discriminatedUnion("status", [
+    ...TurnWaitResult.options,
+    z.object({
+      status: z.literal("still-running"),
+      session: z.string(),
+      operation: z.string(),
+      elapsedMs: z.number(),
+      lastActivityAt: z.number().nullable(),
+      hint: z.string(),
+    }),
+  ]),
 });
 
 /** Maximum handles accepted in one `session.turn-wait-many` batch. */
@@ -732,6 +750,7 @@ export const sessionTurnWaitMany = actionRef("session.turn-wait-many", {
   description:
     "Wait for the first or all tracked turn handles in a batch (max 100) to settle, returning done and pending indices without cancelling.",
   input: z.object({
+    detail: z.enum(["summary", "full"]).optional().describe("Default summary. Request full for complete answers."),
     handles: z
       .array(SessionTurnHandle)
       .min(1)
@@ -745,7 +764,13 @@ export const sessionTurnWaitMany = actionRef("session.turn-wait-many", {
       z.object({
         index: z.number().int().nonnegative(),
         handle: SessionTurnHandle.optional(),
-        result: TurnSettledResult,
+        result: z.union([z.object({
+          status: z.enum(["completed", "handled", "ended", "no-answer", "invalid-answer"]),
+          value: z.never().optional(),
+          preview: z.string().optional(),
+          totalChars: z.number(),
+          readHint: z.string(),
+        }), TurnSettledResult]),
       }),
     ),
     pending: z.array(

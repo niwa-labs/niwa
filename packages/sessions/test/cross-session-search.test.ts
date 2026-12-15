@@ -219,7 +219,7 @@ test("sessions and history share SQLite metadata cache, cross-session FTS5 searc
     const started = await host.call(sessionStart, { harness: "claude-main", prompt: "", cwd });
 
     // Cold session.list populates the shared SQLite metadata cache.
-    const listed1 = await host.call(sessionList, {});
+    const listed1 = await host.call(sessionList, { managedOnly: false });
     expect(listed1.total).toBe(2);
     expect(claude.listCalls).toBe(1);
     expect(ncode.listCalls).toBe(1);

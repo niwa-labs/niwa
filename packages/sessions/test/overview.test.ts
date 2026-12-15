@@ -17,7 +17,7 @@ import { harnessId, harnessKind, machineId, sessionId } from "@niwa-labs/harness
 import { sandbox } from "@niwa-labs/sandbox";
 import { createNiwa, eventually, openBoxes, tempHome } from "@niwa-labs/testing";
 
-import { sessionEnd, sessionOverview, sessionStart, sessions } from "../src/index.ts";
+import { harnessModelsRefresh, harnessModels, sessionEnd, sessionOverview, sessionStart, sessions } from "../src/index.ts";
 
 class OverviewControl implements SessionControl {
   listModelsCalls = 0;
@@ -255,9 +255,9 @@ describe("session.overview", () => {
     await host.serve();
 
     try {
-      // Initial overview: no active sessions yet, short modelTimeoutMs catches the hung harness quickly.
+      // Initial overview: no active sessions yet, a hung background refresh never blocks reads.
       const startedAt = performance.now();
-      const overview = await host.call(sessionOverview, { modelsPerHarness: 2, modelTimeoutMs: 80 });
+      const overview = await host.call(sessionOverview, { modelsPerHarness: 2, includeModels: true });
       const elapsed = performance.now() - startedAt;
       expect(elapsed).toBeLessThan(2_000);
 
@@ -301,6 +301,7 @@ describe("session.overview", () => {
           { id: "claude-haiku-4-5", provider: "anthropic" },
         ],
         modelsSource: "live",
+        modelsUpdatedAt: expect.any(Number),
         modelsTotal: 3,
       });
 
@@ -311,17 +312,17 @@ describe("session.overview", () => {
       expect(codex.models).toEqual([{ id: "gpt-5.4", default: true }]);
       expect(codex.sandbox).toEqual({ inner: "os-always", supportsHarnessBox: true });
 
-      // Failing harness records concise one-line modelsError without failing overview.
+      // Failing harness preserves the complete error without failing overview.
       const broken = overview.harnesses.find((h) => h.name === "broken")!;
       expect(broken.models).toBeUndefined();
-      expect(broken.modelsError).toBe("auth token expired please re-login");
+      expect(broken.modelsError).toBe("auth token expired\nplease re-login");
 
-      // Slow harness times out cleanly at modelTimeoutMs.
+      // The adapter owns the deadline.
       const slow = overview.harnesses.find((h) => h.name === "slow")!;
       expect(slow.models).toBeUndefined();
-      expect(slow.modelsError).toBe("timed out after 80ms");
+      expect(slow.refreshing).toBe(true);
 
-      // Release the timed-out promise with a rejection to ensure no unhandled rejection crashes the test.
+      // Release the pending promise with a rejection to ensure no unhandled rejection crashes the test.
       releaseHung?.(new Error("late rejection"));
       await new Promise((resolve) => setTimeout(resolve, 15));
 
@@ -340,7 +341,7 @@ describe("session.overview", () => {
       expect(overview.sessions).toEqual({ running: 0, idle: 0 });
 
       // Detail: "full" expands model names/contextWindow, harness roots/sandbox notes, and box profileDetails.
-      const full = await host.call(sessionOverview, { harnesses: ["claude"], detail: "full" });
+      const full = await host.call(sessionOverview, { harnesses: ["claude"], detail: "full", includeModels: true });
       expect(full.harnesses).toHaveLength(1);
       expect(full.harnesses[0]?.root).toBe("/tmp/claude");
       expect(full.harnesses[0]?.sandbox).toEqual({
@@ -369,7 +370,7 @@ describe("session.overview", () => {
       const fastNoModels = await host.call(sessionOverview, { harnesses: ["claude"], includeModels: false });
       expect(richControl.listModelsCalls).toBe(callsBefore);
       expect(fastNoModels.harnesses[0]?.models).toBeUndefined();
-      expect(fastNoModels.harnesses[0]?.modelsSource).toBeUndefined();
+      expect(fastNoModels.harnesses[0]?.modelsTotal).toBe(3);
 
       // Unknown harness id in filter is rejected clearly.
       await expect(host.call(sessionOverview, { harnesses: ["nonexistent"] })).rejects.toThrow(/unknown harness: nonexistent/i);
@@ -380,12 +381,13 @@ describe("session.overview", () => {
     }
   });
 
-  test("coalesces concurrent listModels probes and reports live running/idle session summaries", async () => {
+  test("shares model snapshots between aliases and reports live running/idle session summaries", async () => {
     const home = await tempHome();
     let probeCalls = 0;
     const control = new OverviewControl("alpha", {
       listModels: async () => {
         probeCalls += 1;
+        if (probeCalls > 1) throw new Error("offline");
         await new Promise((resolve) => setTimeout(resolve, 40));
         return [{ id: "m-1", default: true }];
       },
@@ -409,18 +411,26 @@ describe("session.overview", () => {
     };
 
     const host = createNiwa({ home: home.path });
-    host.use(sessions({ sandbox: openBoxes(), harnesses: [{ instance: inst, control }] }));
+    host.use(sessions({ sandbox: openBoxes(), harnesses: [
+      { instance: inst, control },
+      { instance: { ...inst, id: harnessId("alpha-alias") }, control },
+    ] }));
     await host.serve();
 
     try {
-      // Two concurrent overview calls coalesce onto one live listModels probe.
-      const [a, b] = await Promise.all([
-        host.call(sessionOverview, {}),
-        host.call(sessionOverview, {}),
-      ]);
+      const initial = await host.call(sessionOverview, {});
+      expect(initial.harnesses[0]?.models).toBeUndefined();
+      expect(initial.hint).toContain("harness.models");
+      const harness = harnessId("alpha");
+      await eventually(async () => (await host.call(harnessModels, { harness })).models.length === 1, 2000);
       expect(probeCalls).toBe(1);
-      expect(a.harnesses[0]?.models).toEqual([{ id: "m-1", default: true }]);
-      expect(b.harnesses[0]?.models).toEqual([{ id: "m-1", default: true }]);
+      const cached = await host.call(harnessModels, { harness });
+      const refresh = await host.call(harnessModelsRefresh, { harness });
+      expect(refresh.lastError).toBe("offline");
+      expect(refresh.updatedAt).toBe(cached.updatedAt);
+      expect((await host.call(sessionOverview, { includeModels: true })).harnesses[0]?.models)
+        .toEqual([{ id: "m-1", default: true }]);
+      expect(probeCalls).toBe(2);
 
       // Start one running session, one idle session, and one ended session.
       const running = await host.call(sessionStart, {

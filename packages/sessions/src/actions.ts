@@ -24,6 +24,7 @@ import {
   HarnessSidesSchema,
   MachineIdSchema,
   OptionsBlockNameSchema,
+  OptionBlocksSchema,
   PromptAttachmentSchema,
   SessionModeSchema,
   ToolsModeSchema,
@@ -249,6 +250,19 @@ export const harnessGet = actionRef("harness.get", {
   }),
 });
 
+const modelStatus = {
+  updatedAt: z.number().optional(),
+  lastError: z.string().optional(),
+  refreshing: z.boolean().optional(),
+};
+
+export const harnessModelsRefresh = actionRef("harness.models.refresh", {
+  description: "Refresh a harness model snapshot using the adapter timeout. Keeps the last successful snapshot on error.",
+  input: z.object({ harness: HarnessIdSchema }),
+  target: input => input.harness,
+  output: z.object({ harness: HarnessIdSchema, total: z.number(), ...modelStatus }),
+});
+
 export const harnessModels = actionRef("harness.models", {
   description: "List models available on a harness installation (default limit 10; filter by provider or query).",
   input: z.object({
@@ -263,6 +277,7 @@ export const harnessModels = actionRef("harness.models", {
     harness: HarnessIdSchema,
     models: z.array(HarnessModelSchema),
     source: z.enum(["live", "configured"]),
+    ...modelStatus,
     hasMore: z.literal(true).optional(),
     nextCursor: z.string().min(1).optional(),
   }),
@@ -298,6 +313,8 @@ const OverviewHarnessSchema = z.object({
   models: z.array(HarnessModelSchema).optional(),
   modelsSource: z.enum(["live", "configured"]).optional(),
   modelsTotal: z.number().int().nonnegative().optional(),
+  modelsUpdatedAt: z.number().optional(),
+  refreshing: z.boolean().optional(),
   modelsError: z.string().min(1).optional(),
 });
 
@@ -313,7 +330,8 @@ const TurnOperation = z.string().min(1);
 
 /** The fields of `session.start`: every other key of its input is an options block. */
 const SessionStartFields = z.object({
-  harness: z.string().min(1).describe("Harness installation id from session.overview or harness.list"),
+  harness: z.string().min(1).optional().describe("Harness installation id from harness.list unless a profile supplies it"),
+  profile: z.string().min(1).optional().describe("Named session profile from session.overview. Excludes model and effort overrides."),
   prompt: PromptInputSchema.describe("Initial prompt string or { sections } (\"\" starts idle)"),
   attachments: z.array(PromptAttachmentSchema).readonly().optional().describe("Image or file attachments for first turn"),
   effects: TurnEffectsSchema.optional().describe("Retry/turn effects for tracked turns"),
@@ -335,6 +353,22 @@ const SessionStartFields = z.object({
   waitMs: TurnTimeout.describe("Wait up to this many ms for the first turn to settle and return result (ignored on empty prompt; timeout leaves turn running)"),
   detail: z.enum(["summary", "full"]).optional().describe("Include full launch metadata and duplicate handle fields"),
 });
+
+const ProfileSchema = SessionStartFields.pick({
+  harness: true, model: true, effort: true, mode: true, context: true, box: true, tools: true,
+}).extend({
+  harness: z.string().min(1),
+  description: z.string().min(1),
+  vendor: z.string().min(1).optional(),
+  options: OptionBlocksSchema.optional(),
+}).strict();
+export type SessionProfile = z.input<typeof ProfileSchema>;
+export type SessionProfiles = Readonly<Record<string, SessionProfile>>;
+
+export function defineProfiles<T extends SessionProfiles>(profiles: T): T {
+  z.record(z.string().min(1), ProfileSchema).parse(profiles);
+  return profiles;
+}
 
 /** The names of the fields of `session.start`, so the rest of an input is known as its blocks. */
 export const SESSION_START_FIELDS: readonly string[] = Object.keys(SessionStartFields.shape);
@@ -358,6 +392,23 @@ export const sessionStart = actionRef("session.start", {
     sandbox: z.string().min(1).optional(),
     environmentRevision: z.string().min(1).optional(),
   }),
+});
+
+export const sessionSleep = actionRef("session.sleep", {
+  description: "Evict an idle managed process, retaining its native session and grant for the next turn.",
+  input: z.object({ session: SessionRefInput }),
+  output: z.object({ evicted: z.boolean() }),
+});
+
+export const sessionReopen = actionRef("session.reopen", {
+  description: "Start a new managed session with the ended session's native conversation as context. Requires session.read and session.start.",
+  input: z.object({
+    session: SessionRefInput,
+    prompt: z.string().optional(),
+    visible: VisibleActionsInputSchema.optional(),
+    waitMs: TurnTimeout,
+  }),
+  output: sessionStart.output,
 });
 
 export const sessionResume = actionRef("session.resume", {
@@ -422,7 +473,7 @@ export const sessionOverview = actionRef("session.overview", {
     includeModels: z
       .boolean()
       .optional()
-      .describe("Query available models per harness (default true; false skips live model probes)"),
+      .describe("Include cached models per harness (default false)"),
     modelsPerHarness: z
       .number()
       .int()
@@ -430,13 +481,6 @@ export const sessionOverview = actionRef("session.overview", {
       .max(50)
       .optional()
       .describe("Max models returned per harness (default 10, max 50)"),
-    modelTimeoutMs: z
-      .number()
-      .int()
-      .positive()
-      .max(30_000)
-      .optional()
-      .describe("Per-harness timeout in ms for live model discovery (default 3000)"),
     detail: z
       .enum(["summary", "full"])
       .optional()
@@ -444,6 +488,8 @@ export const sessionOverview = actionRef("session.overview", {
   }),
   output: z.object({
     harnesses: z.array(OverviewHarnessSchema),
+    profiles: z.array(z.object({ name: z.string(), harness: z.string(), description: z.string(), vendor: z.string().optional() })),
+    hint: z.string(),
     box: OverviewBoxSchema,
     sessions: z.object({
       running: z.number().int().nonnegative(),

@@ -49,7 +49,7 @@ test("an aborted wait is released at once and leaves the turns and the other cal
     // only the host releasing its waiter can end it now.
     const group = new AbortController();
     const cancelledGroup = client.call(
-      sessionTurnWaitMany, { handles: [handle], until: "all", timeoutMs: 8000 }, { signal: group.signal },
+      sessionTurnWaitMany, { detail: "full", handles: [handle], until: "all", timeoutMs: 8000 }, { signal: group.signal },
     );
     await new Promise((resolve) => setTimeout(resolve, 150));
     group.abort();
@@ -74,7 +74,7 @@ test("an aborted wait is released at once and leaves the turns and the other cal
     write("turn-started 1\nturn-started 2\nturn-ended 1 completed after cancel\nturn-ended 2 completed second answer\n");
     expect(await independent).toEqual({ status: "completed", value: "after cancel" });
     expect(await client.call(sessionTurnWait, { ...second.handle, timeoutMs: 3000 })).toEqual({ status: "completed", value: "second answer" });
-    expect(await client.call(sessionTurnWaitMany, { handles: [handle, second.handle], until: "all", timeoutMs: 3000 })).toEqual({
+    expect(await client.call(sessionTurnWaitMany, { detail: "full", handles: [handle, second.handle], until: "all", timeoutMs: 3000 })).toEqual({
       done: [
         { index: 0, result: { status: "completed", value: "after cancel" } },
         { index: 1, result: { status: "completed", value: "second answer" } },
@@ -100,7 +100,7 @@ test("a cancelled wait over the wire stops on the host, and the operation stays 
       // The cancelled call runs under an operation id, as a caller that retries would make it.
       const controller = new AbortController();
       const cancelled = client.call(
-        sessionTurnWaitMany, { handles: [handle], until: "all", timeoutMs: 9000 },
+        sessionTurnWaitMany, { detail: "full", handles: [handle], until: "all", timeoutMs: 9000 },
         { operation: "wire-wait", signal: controller.signal },
       );
       await new Promise((resolve) => setTimeout(resolve, 200));
@@ -121,7 +121,7 @@ test("a cancelled wait over the wire stops on the host, and the operation stays 
         for (;;) {
           try {
             return await client.call(
-              sessionTurnWaitMany, { handles: [handle], until: "all", timeoutMs: 9000 }, { operation: "wire-wait" },
+              sessionTurnWaitMany, { detail: "full", handles: [handle], until: "all", timeoutMs: 9000 }, { operation: "wire-wait" },
             );
           } catch (error) {
             if (!cancelledByHost(error)) throw error;

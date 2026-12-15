@@ -348,6 +348,7 @@ describe("Wave 3A sessions SDK capabilities", () => {
       expect(await host.call(harnessModels, { harness: RICH })).toEqual({
         harness: RICH,
         models: [...liveModels],
+        updatedAt: expect.any(Number),
         source: "live",
       });
       expect(await host.call(harnessModels, { harness: CONFIGURED })).toEqual({
@@ -424,7 +425,7 @@ describe("Wave 3A sessions SDK capabilities", () => {
         costUsd: 0.015,
       });
 
-      const listed = await host.call(sessionList, { managedOnly: true });
+      const listed = await host.call(sessionList, { managedOnly: true, includeUsage: true });
       expect(listed.sessions.find((s) => s.id === started.session)?.usage).toEqual(got.usage);
     } finally {
       await host.close();

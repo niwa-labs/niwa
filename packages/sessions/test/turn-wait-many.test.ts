@@ -37,7 +37,7 @@ test("a start with a real first prompt answers the handle of that turn, and the 
     expect(handle).toEqual({ session: SESSION, operation: "shop", turn: 1 });
     expect(started.receipt).toMatchObject({ status: "started", turn: 1 });
     // The turn is running: a look with no budget says nothing yet, and the turn keeps running.
-    expect(await client.call(sessionTurnWait, { ...handle, timeoutMs: 0 })).toEqual({ status: "timed-out" });
+    expect(await client.call(sessionTurnWait, { handle, waitMs: 0 })).toMatchObject({ status: "still-running", elapsedMs: expect.any(Number), hint: expect.stringContaining("niwa --json") });
     write("turn-started 1\nturn-ended 1 completed first answer\n");
     expect(await client.call(sessionTurnWait, { ...handle, timeoutMs: 3000 })).toEqual({ status: "completed", value: "first answer" });
     // A wait consumes nothing: the same handle answers again, and so does a restart of the host.
@@ -119,7 +119,7 @@ test("turn-wait-many wakes on the first terminal outcome, and waits for all unde
   const client = fakeHost(home.path, true);
   const write = (lines: string) => appendFileSync(join(home.path, INSTRUCTIONS), lines);
   const many = (handles: SessionTurnHandle[], until: "first" | "all", timeoutMs?: number) =>
-    client.call(sessionTurnWaitMany, { handles, until, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
+    client.call(sessionTurnWaitMany, { detail: "full", handles, until, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
   try {
     await client.serve();
     await client.call(sessionStart, { harness: HARNESS, prompt: "" });
@@ -141,6 +141,12 @@ test("turn-wait-many wakes on the first terminal outcome, and waits for all unde
       done: [{ index: 0, result: { status: "completed", value: "group one" } }],
       pending: [{ index: 1 }, { index: 2 }],
     });
+
+    const summary = await client.call(sessionTurnWaitMany, { handles: [one.handle], until: "all" });
+    expect(summary.done[0]?.result).toMatchObject({
+      status: "completed", preview: "group one", totalChars: 9, readHint: expect.stringContaining("session.read"),
+    });
+    expect(summary.done[0]?.result).not.toHaveProperty("value");
 
     // `all` shares one deadline: on its expiry the partial state comes back, nothing is cancelled.
     expect(await many([one.handle, two.handle, three.handle, failed.handle], "all", 60)).toEqual({
@@ -203,6 +209,7 @@ test("group waits and start handles read the same after a restart, and a turn lo
     appendFileSync(join(home.path, INSTRUCTIONS), "turn-started 1\nturn-ended 1 completed kept\n");
     const open = await before.call(sessionTurnSend, { session: SESSION, message: "open turn", operation: "open" });
     expect(await before.call(sessionTurnWaitMany, {
+        detail: "full",
       handles: [started.handle!, open.handle], until: "first", timeoutMs: 3000,
     })).toEqual({
       done: [{ index: 0, result: { status: "completed", value: "kept" } }],
@@ -216,6 +223,7 @@ test("group waits and start handles read the same after a restart, and a turn lo
     const after = await connectAsOwner(home.path);
     try {
       expect(await after.call(sessionTurnWaitMany, {
+        detail: "full",
         handles: [started.handle!, open.handle], until: "all", timeoutMs: 0,
       })).toEqual({
         done: [

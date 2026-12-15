@@ -32,7 +32,7 @@ test("tracked sends correlate concurrent waits despite duplicate starts and pers
     });
     expect(first.receipt).toMatchObject({ status: "started", turn: 1 });
     expect(second.receipt).toMatchObject({ status: "queued", turn: 2 });
-    expect(await wait(second.handle, 0)).toEqual({ status: "timed-out" });
+    expect(await wait(second.handle, 0)).toMatchObject({ status: "still-running", elapsedMs: expect.any(Number), hint: expect.stringContaining("niwa --json") });
 
     const firstWaits = [wait(first.handle), wait(first.handle)];
     const secondWait = wait(second.handle);
@@ -40,7 +40,7 @@ test("tracked sends correlate concurrent waits despite duplicate starts and pers
     expect(await Promise.all(firstWaits)).toEqual([
       { status: "completed", value: "first answer" }, { status: "completed", value: "first answer" },
     ]);
-    expect(await wait(second.handle, 0)).toEqual({ status: "timed-out" });
+    expect(await wait(second.handle, 0)).toMatchObject({ status: "still-running", elapsedMs: expect.any(Number), hint: expect.stringContaining("niwa --json") });
     write('turn-started 2\nturn-started 2\nturn-ended 2 completed {"count":2}\n');
     expect(await secondWait).toEqual({ status: "completed", value: { count: 2 } });
     expect(await wait(second.handle, 0)).toEqual({ status: "completed", value: { count: 2 } });
@@ -104,7 +104,7 @@ test("tracked receipts and results survive SIGKILL and queued turn numbers canno
     const queued = await before.call(sessionTurnSend, { session, message: "queued", operation: "queue" });
     expect(queued.receipt).toMatchObject({ status: "queued", turn: 3 });
     appendFileSync(join(home.path, INSTRUCTIONS), "turn-started 2\n");
-    expect(await before.call(sessionTurnWait, { ...queued.handle, timeoutMs: 50 })).toEqual({ status: "timed-out" });
+    expect(await before.call(sessionTurnWait, { ...queued.handle, timeoutMs: 50 })).toMatchObject({ status: "still-running", elapsedMs: expect.any(Number), hint: expect.stringContaining("niwa --json") });
     await host.kill();
     await before.close();
 

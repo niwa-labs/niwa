@@ -81,6 +81,8 @@ const BoxDiagnosis = {
 };
 
 const LaunchContext = {
+  profile: z.string().optional(),
+  requestedModel: z.string().optional(),
   retry: RetryEffectSchema.optional(),
   run: z.string().min(1).optional(),
   parentSession: SessionRefSchema.optional(),

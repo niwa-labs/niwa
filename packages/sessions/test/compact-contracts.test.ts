@@ -203,7 +203,11 @@ describe("packages/sessions compact contracts", () => {
       records,
     );
 
-    const listed = await actions["session.list"]!({});
+    const managed = await actions["session.list"]!({});
+    expect(managed.total).toBe(1);
+    expect(managed.hint).toContain("session.get");
+    expect(ncodeScans).toBe(0);
+    const listed = await actions["session.list"]!({ managedOnly: false });
     // Highest supersetRank reader (ncode) performs the scan; mcode is skipped
     expect(ncodeScans).toBe(1);
     expect(mcodeScans).toBe(0);
@@ -260,7 +264,7 @@ describe("packages/sessions compact contracts", () => {
       records,
     );
 
-    const byRun = await actions["session.list"]!({ run: "run-42" });
+    const byRun = await actions["session.list"]!({ run: "run-42", includeUsage: true });
     expect(byRun.sessions).toHaveLength(1);
     expect(byRun.sessions[0].ref).toBe("pi s1");
     // Zero optional usage counters are omitted
@@ -394,6 +398,7 @@ describe("packages/sessions compact contracts", () => {
     expect(summary.items[0].sandbox.note).toBeUndefined();
 
     // harness.models: default first, provider/query filter, compact projection
+    await actions["harness.models.refresh"]!({ harness: "mcode" });
     const models = await actions["harness.models"]!({ harness: "mcode", limit: 2 });
     expect(models.hasMore).toBe(true);
     expect(models.models[0]).toEqual({ id: "m-alpha", name: "Alpha Model", provider: "minimax", reasoning: true, default: true });

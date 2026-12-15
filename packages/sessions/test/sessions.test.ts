@@ -233,7 +233,7 @@ test("list merges niwa's records with the reading side and states a failing side
     journal,
   );
 
-  const all = await actions["session.list"]!({ includeBelongings: true });
+  const all = await actions["session.list"]!({ managedOnly: false, includeBelongings: true });
   expect(all.sessions.map((s: { ref: string }) => s.ref)).toEqual(["a s1", "a s2"]);
   // The readable title the reading side gives is listed next to the pointer; none is invented.
   expect(all.sessions[0]).toMatchObject({ ref: "a s1", title: "the release" });
@@ -249,7 +249,7 @@ test("list merges niwa's records with the reading side and states a failing side
   // The failing side is named, not silently dropped.
   expect(all.unreadable).toEqual([{ harness: "b", reason: "the directory is gone" }]);
 
-  const filtered = await actions["session.list"]!({ cwd: "/v" });
+  const filtered = await actions["session.list"]!({ managedOnly: false, cwd: "/v" });
   expect(filtered.sessions.map((s: { ref: string }) => s.ref)).toEqual(["a s2"]);
   expect(filtered.belongings).toBeUndefined();
 });
@@ -266,12 +266,12 @@ test("list pages through sessions of every harness, newest first, each exactly o
   const list = actions["session.list"]!;
 
   // With no limit said, one page is bounded to 20 and signals continuation via hasMore/nextCursor.
-  const first = await list({});
+  const first = await list({ managedOnly: false });
   expect(first.sessions).toHaveLength(20);
   expect(first.total).toBe(1150);
   expect(first.hasMore).toBe(true);
   expect(first.nextCursor).toBeDefined();
-  expect(first.hint).toBeUndefined();
+  expect(first.hint).toContain("session.get");
   expect(first.belongings).toBeUndefined();
 
   const seen: string[] = [];
@@ -279,7 +279,7 @@ test("list pages through sessions of every harness, newest first, each exactly o
   let cursor: string | undefined;
   let pages = 0;
   do {
-    const page = await list({ limit: 70, ...(cursor === undefined ? {} : { cursor }) });
+    const page = await list({ managedOnly: false, limit: 70, ...(cursor === undefined ? {} : { cursor }) });
     expect(page.sessions.length).toBeLessThanOrEqual(70);
     expect(page.total).toBe(1150);
     for (const entry of page.sessions) {
@@ -287,7 +287,7 @@ test("list pages through sessions of every harness, newest first, each exactly o
       times.push(entry.lastActivityAt ?? 0);
     }
     cursor = page.nextCursor;
-    if (cursor === undefined) expect(page.hint).toBeUndefined();
+    if (cursor === undefined) expect(page.hint).toContain("session.get");
     pages += 1;
   } while (cursor !== undefined);
   expect(pages).toBe(17);
@@ -295,7 +295,7 @@ test("list pages through sessions of every harness, newest first, each exactly o
   expect(times).toEqual([...times].sort((a, b) => b - a));
 
   // A list that fits one page has no cursor.
-  const whole = await list({ harness: "a", limit: 500 });
+  const whole = await list({ managedOnly: false, harness: "a", limit: 500 });
   expect(whole.sessions).toHaveLength(230);
   expect(whole.nextCursor).toBeUndefined();
 
@@ -328,6 +328,7 @@ test("managed list reads the journal without listing harness sessions", async ()
 
   const own = await list({ managedOnly: true, harness: "a", cwd: "/w", includeBelongings: true });
   expect(own).toEqual({
+    hint: expect.stringContaining("session.get"),
     sessions: [{ ref: managed, id: "s-a1a1a1", cwd: "/w", model: "model-actually-running", startedAt: BEFORE, state: "unknown" }],
     total: 1,
     belongings: [{ session: managed, to, source: "explicit" }],
@@ -644,7 +645,7 @@ test("belong: the catalog lists the belonging with its source, and saying it twi
     expect(said).toMatchObject({ session, to, source: "explicit", known: false });
 
     // The catalog shows the belonging, with the source it was written with.
-    const listed = await client.call<unknown, { belongings?: unknown[] }>("session.list" as ActionName, { includeBelongings: true });
+    const listed = await client.call<unknown, { belongings?: unknown[] }>("session.list" as ActionName, { managedOnly: false, includeBelongings: true });
     expect(listed.belongings).toEqual([{ session, to, source: "explicit" }]);
 
     // Saying the same thing again is one fact, not two: nothing new is written.
@@ -658,7 +659,7 @@ test("belong: the catalog lists the belonging with its source, and saying it twi
 
     // Another address is another belonging.
     await client.call("session.belong" as ActionName, { session, to: { kind: "task", id: "t1" }, source: "explicit" });
-    const both = await client.call<unknown, { belongings?: unknown[] }>("session.list" as ActionName, { includeBelongings: true });
+    const both = await client.call<unknown, { belongings?: unknown[] }>("session.list" as ActionName, { managedOnly: false, includeBelongings: true });
     expect(both.belongings).toEqual([
       { session, to, source: "explicit" },
       { session, to: { kind: "task", id: "t1" }, source: "explicit" },

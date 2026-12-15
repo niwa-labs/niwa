@@ -4,6 +4,41 @@ Session control: start, resume, ask, send, interrupt, reverse requests, the cata
 
 The root entry holds the plugins and their factories; `@niwa-labs/sessions/records` holds the records, the typed action references and the pure helpers that other plugins may import.
 
+## Named launch profiles
+
+```ts
+const profiles = defineProfiles({
+  reviewer: {
+    harness: "ncode-work",
+    description: "Review a proposed change",
+    vendor: "MiniMax",
+    context: "isolated",
+    options: { ncode: { mode: "explore", prompt: "core" } },
+  },
+});
+```
+
+Pass `profiles` to `sessions` or `defaultComposition`. Start with
+`{ profile: "reviewer", prompt: "Review this diff" }`. The profile supplies the
+harness and fixes the fields it declares. Supplying a raw model or effort alongside
+a profile is an error. Kind-specific options use their normal named block.
+
+`session.overview` lists profile descriptions and cached model counts. Model discovery
+runs in the background at startup. Use `harness.models` for pages or `includeModels: true`
+for a sample. `harness.models.refresh` retries discovery and retains the previous
+snapshot on failure.
+
+`session.list` defaults to managed sessions. Pass `managedOnly: false` for native
+history or use `session.get` for diagnostics. `session.sleep` evicts an idle process
+and preserves its grant. `session.reopen` reads user, assistant and compaction records
+from an ended session into the first prompt of a new session. It requires a working
+native reader and permission to read and start. The original process, tool permissions,
+and grant stay closed.
+
+`session.turn-wait` accepts a handle directly or under `handle`. A deadline returns
+`still-running` while the turn is pending. For complete results from
+`session.turn-wait-many`, request `detail: "full"`.
+
 ## The box of a session
 
 Every session niwa starts runs in a box of the host's sandbox (`sessions({ sandbox: sandbox({ adapter, profiles }) })`,

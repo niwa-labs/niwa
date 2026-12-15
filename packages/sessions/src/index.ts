@@ -151,6 +151,7 @@ import {
   dbBelongingsFor,
   dbBumpMessageRev,
   dbCountRunning,
+  dbSessionOverview,
   dbDeactivateMarks,
   dbGetMessageById,
   dbGetMessageByKey,
@@ -201,6 +202,11 @@ import { normalizeDispatchError } from "./resilience.ts";
 import type { ExtendedTurnFailure } from "./resilience.ts";
 import { ToolFactsCollector } from "./tool-facts.ts";
 import type { OriginKind } from "./contracts.ts";
+import { TurnWaitResult } from "./contracts.ts";
+import { ModelCatalog } from "./model-catalog.ts";
+import { defineProfiles, type SessionProfiles } from "./actions.ts";
+export { defineProfiles, type SessionProfile, type SessionProfiles } from "./actions.ts";
+export { ModelCatalog } from "./model-catalog.ts";
 import { SessionProcessPool } from "./pool.ts";
 import type { SessionPoolOptions, SessionProcessPoolView } from "./pool.ts";
 import { SessionHandle, attachSession, openSession } from "./handle.ts";
@@ -318,9 +324,12 @@ import {
   sessionOverview,
   sessionRead,
   sessionResume,
+  sessionSleep,
+  sessionReopen,
   harnessGet,
   harnessList,
   harnessModels,
+  harnessModelsRefresh,
   sessionRunning,
   sessionSearch,
   sessionSend,
@@ -362,9 +371,7 @@ const DEFAULT_HARNESS_LIST_LIMIT = 10;
 const DEFAULT_HARNESS_MODELS_LIMIT = 10;
 const DEFAULT_BOX_PROFILES_LIMIT = 10;
 const DEFAULT_OVERVIEW_MODELS_LIMIT = 10;
-const DEFAULT_OVERVIEW_MODEL_TIMEOUT_MS = 3_000;
 const DEFAULT_OVERVIEW_RUNNING_LIMIT = 10;
-const MAX_OVERVIEW_ERROR_CHARS = 160;
 const DEFAULT_DELEGATION_LIMIT = 20;
 const DEFAULT_OPEN_QUESTIONS_LIMIT = 20;
 const MAX_STOP_RECEIPTS = 64;
@@ -408,15 +415,6 @@ function projectModel(model: HarnessModel, includeExtended: boolean): HarnessMod
     ...(model.reasoning === true ? { reasoning: true } : {}),
     ...(model.default === true ? { default: true } : {}),
   };
-}
-
-function shortOverviewError(error: unknown): string {
-  const raw = error instanceof Error ? error.message : String(error);
-  const oneLine = raw.replace(/\s+/g, " ").trim();
-  if (oneLine.length === 0) return "model discovery failed";
-  return oneLine.length <= MAX_OVERVIEW_ERROR_CHARS
-    ? oneLine
-    : `${oneLine.slice(0, MAX_OVERVIEW_ERROR_CHARS - 1)}…`;
 }
 
 function compactUsageTotals(
@@ -543,6 +541,7 @@ function promptIsEmpty(prompt: Prompt): boolean {
 
 /** What the plugin is given: the harness installations it may read from. */
 export interface SessionsOptions {
+  readonly profiles?: SessionProfiles;
   /**
    * The installations, each with the sides that serve it (`kind.bind(...)`): the bindings
    * themselves, or the registry they are kept in. Two installations of one kind are two
@@ -665,6 +664,27 @@ function extraBoxDirs(plan: BoxPlan): string[] {
  */
 export function sessions(options: SessionsOptions = {}): SessionsPlugin {
   const bindings = resolveBindings(options);
+  const profiles = new Map(Object.entries(defineProfiles(structuredClone(options.profiles ?? {}))));
+  type Start = z.output<typeof sessionStart.input>;
+  const resolveStart = (input: Start): Start & { harness: string } => {
+    if (input.profile === undefined) {
+      if (!input.harness) throw new ValidationError("session.start requires harness or profile");
+      return { ...input, harness: input.harness };
+    }
+    const profile = profiles.get(input.profile);
+    if (!profile) throw new ValidationError(`unknown session profile "${input.profile}"`);
+    if (input.model !== undefined || input.effort !== undefined) {
+      throw new ValidationError("profile cannot be combined with model or effort");
+    }
+    if (input.harness !== undefined && input.harness !== profile.harness) {
+      throw new ValidationError("harness conflicts with profile");
+    }
+    const { vendor, description, options: blocks, ...launch } = profile;
+    for (const name of Object.keys(blocks ?? {})) {
+      if (SESSION_START_FIELDS.includes(name) || input[name] !== undefined) throw new ValidationError(`conflicting profile block "${name}"`);
+    }
+    return { ...sessionStart.input.parse({ ...input, ...launch, ...blocks }), harness: profile.harness };
+  };
   const quotaPolicy = new QuotaPolicy({
     ...(options.quotas === undefined ? {} : { quotas: options.quotas }),
     ...(options.caps === undefined ? {} : { caps: options.caps }),
@@ -2427,7 +2447,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         effect: "read",
         world: "niwa",
         run: async (input) => {
-          const { entries: surveyed, unreadable } = await survey(input.harness, input.cwd, input.managedOnly);
+          const { entries: surveyed, unreadable } = await survey(input.harness, input.cwd, input.managedOnly ?? true);
           const entries = surveyed.filter((entry) => {
             if (input.state !== undefined && entry.state !== input.state) return false;
             if (input.run !== undefined && entry.run !== input.run) return false;
@@ -2437,7 +2457,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           const filterHash = hashCursorFilter({
             harness: input.harness ?? null,
             cwd: input.cwd ?? null,
-            managedOnly: input.managedOnly ?? false,
+            managedOnly: input.managedOnly ?? true,
             state: input.state ?? null,
             run: input.run ?? null,
             since: input.since ?? null,
@@ -2445,7 +2465,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           const { page, hasMore, nextCursor } = pageOf(entries, input.limit ?? SESSION_LIST_DEFAULT, input.cursor, filterHash);
           const projected = page.map((entry) =>
             projectSessionEntry(entry, {
-              includeUsage: input.includeUsage ?? true,
+              includeUsage: input.includeUsage ?? false,
               includeMcpServers: input.includeMcpServers ?? "issues",
               keepZeroUsage: false,
             }),
@@ -2456,6 +2476,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               : [];
           return {
             sessions: projected,
+            hint: "Use session.get with id and detail: full for managed metadata. Set managedOnly: false to include native sessions.",
             total: entries.length,
             ...(nextCursor === undefined ? {} : { nextCursor }),
             ...(hasMore ? { hasMore: true as const } : {}),
@@ -2731,63 +2752,24 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       }),
     );
 
-    const inflightModels = new Map<string, Promise<readonly HarnessModel[]>>();
+    const modelCatalog = new ModelCatalog();
+    api.service(() => {
+      for (const binding of bindings) void modelCatalog.refresh(binding);
+      return () => {};
+    });
 
-    const loadLiveModels = (
-      harnessId: string,
-      listModels: () => Promise<readonly HarnessModel[]>,
-    ): Promise<readonly HarnessModel[]> => {
-      const existing = inflightModels.get(harnessId);
-      if (existing !== undefined) return existing;
-      const pending = Promise.resolve()
-        .then(() => listModels())
-        .finally(() => {
-          if (inflightModels.get(harnessId) === pending) inflightModels.delete(harnessId);
-        });
-      // Prevent unhandled rejection if a caller times out or aborts before listModels settles.
-      pending.catch(() => undefined);
-      inflightModels.set(harnessId, pending);
-      return pending;
-    };
-
-    const fetchModelsWithTimeout = async (
-      harnessId: string,
-      listModels: () => Promise<readonly HarnessModel[]>,
-      timeoutMs: number,
-      signal?: AbortSignal,
-    ): Promise<{ models: readonly HarnessModel[] } | { error: string }> => {
-      signal?.throwIfAborted();
-      const pending = loadLiveModels(harnessId, listModels);
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      let onAbort: (() => void) | undefined;
-      try {
-        const models = await new Promise<readonly HarnessModel[]>((resolve, reject) => {
-          if (signal?.aborted) {
-            reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
-            return;
-          }
-          timer = setTimeout(() => {
-            reject(new Error(`timed out after ${String(timeoutMs)}ms`));
-          }, timeoutMs);
-          if (signal !== undefined) {
-            onAbort = () => {
-              reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
-            };
-            signal.addEventListener("abort", onAbort, { once: true });
-          }
-          pending.then(resolve, reject);
-        });
-        return { models };
-      } catch (error) {
-        if (signal?.aborted) throw error;
-        return { error: shortOverviewError(error) };
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
-        if (signal !== undefined && onAbort !== undefined) {
-          signal.removeEventListener("abort", onAbort);
-        }
-      }
-    };
+    api.action(action(harnessModelsRefresh, {
+      recovery: "repeat",
+      effect: "write",
+      world: "local",
+      run: async ({ harness }) => {
+        const binding = bindings.find(one => one.instance.id === harness);
+        if (!binding) throw new ValidationError(`harness "${harness}" is not known`);
+        await modelCatalog.refresh(binding);
+        const { models, updatedAt, lastError } = modelCatalog.read(binding);
+        return { harness, total: models.length, updatedAt, lastError };
+      },
+    }));
 
     api.action(
       action(harnessModels, {
@@ -2812,14 +2794,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 }).key.offset;
           const limit = input.limit ?? DEFAULT_HARNESS_MODELS_LIMIT;
 
-          const source: "live" | "configured" = binding.control?.listModels !== undefined ? "live" : "configured";
-          const rawModels =
-            binding.control?.listModels !== undefined
-              ? [...(await loadLiveModels(binding.instance.id, () => binding.control!.listModels!()))]
-              : binding.instance.model !== undefined
-                ? [{ id: binding.instance.model, default: true }]
-                : [];
-
+          const { models: rawModels, source, updatedAt, lastError, refreshing } = modelCatalog.read(binding);
           const wantProvider = input.provider?.toLowerCase();
           const wantQuery = input.query?.toLowerCase();
           const filtered = sortModels(
@@ -2843,6 +2818,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             harness: binding.instance.id,
             models: slice,
             source,
+            updatedAt,
+            lastError,
+            ...(refreshing ? { refreshing } : {}),
             ...(hasMore ? { hasMore: true as const } : {}),
             ...(nextCursor === undefined ? {} : { nextCursor }),
           };
@@ -2856,11 +2834,10 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         effect: "read",
         world: "local",
         idempotent: true,
-        run: async (input, ctx) => {
+        run: async (input) => {
           const fullDetail = input.detail === "full";
-          const includeModels = input.includeModels ?? true;
+          const includeModels = input.includeModels ?? false;
           const modelsPerHarness = input.modelsPerHarness ?? DEFAULT_OVERVIEW_MODELS_LIMIT;
-          const modelTimeoutMs = input.modelTimeoutMs ?? DEFAULT_OVERVIEW_MODEL_TIMEOUT_MS;
 
           const selectedSet = input.harnesses === undefined ? undefined : new Set(input.harnesses);
           if (selectedSet !== undefined) {
@@ -2895,41 +2872,17 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                   ? modeOf(undefined, undefined, controlSide.launch)
                   : undefined;
 
-              let modelFields: {
-                models?: HarnessModel[];
-                modelsSource?: "live" | "configured";
-                modelsTotal?: number;
-                modelsError?: string;
-              } = {};
-
-              if (includeModels && binding.control !== undefined) {
-                if (binding.control.listModels !== undefined) {
-                  const outcome = await fetchModelsWithTimeout(
-                    binding.instance.id,
-                    () => binding.control!.listModels!(),
-                    modelTimeoutMs,
-                    ctx?.signal,
-                  );
-                  if ("error" in outcome) {
-                    modelFields = { modelsError: outcome.error };
-                  } else {
-                    const sorted = sortModels(outcome.models);
-                    const slice = sorted.slice(0, modelsPerHarness).map((model) => projectModel(model, fullDetail));
-                    modelFields = {
-                      models: slice,
-                      modelsSource: "live",
-                      ...(sorted.length > slice.length ? { modelsTotal: sorted.length } : {}),
-                    };
-                  }
-                } else {
-                  const configured =
-                    binding.instance.model !== undefined ? [{ id: binding.instance.model, default: true }] : [];
-                  modelFields = {
-                    models: configured,
-                    modelsSource: "configured",
-                  };
-                }
-              }
+              const { models, source, updatedAt, lastError, refreshing } = modelCatalog.read(binding);
+              const modelFields = binding.control === undefined ? {} : {
+                modelsTotal: models.length,
+                modelsSource: source,
+                modelsUpdatedAt: updatedAt,
+                modelsError: lastError,
+                ...(refreshing ? { refreshing } : {}),
+                ...(includeModels && (models.length || (!refreshing && !lastError))
+                  ? { models: sortModels(models).slice(0, modelsPerHarness).map(model => projectModel(model, fullDetail)) }
+                  : {}),
+              };
 
               return {
                 name: binding.instance.id,
@@ -2990,17 +2943,10 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               ? undefined
               : Object.fromEntries(filteredByHarness.map(([name, value]) => [name, cloneBoxDefault(value)]));
 
-          const managed = api.db.open ? dbListSessions(api.db.client, bootedAt) : [];
-          const scopedManaged =
-            selectedSet === undefined
-              ? managed
-              : managed.filter((entry) => selectedSet.has(sessionOf(entry.ref).harness));
-          const runningEntries = scopedManaged
-            .filter((entry) => entry.state === "running")
-            .sort((a, b) => recency(b) - recency(a) || a.ref.localeCompare(b.ref));
-          const idleCount = scopedManaged.filter((entry) => entry.state === "idle").length;
-          const active = runningEntries
-            .slice(0, DEFAULT_OVERVIEW_RUNNING_LIMIT)
+          const counts = api.db.open
+            ? dbSessionOverview(api.db.client, bootedAt, input.harnesses, DEFAULT_OVERVIEW_RUNNING_LIMIT)
+            : { running: 0, idle: 0, active: [] };
+          const active = counts.active
             .flatMap((entry) =>
               entry.id === undefined
                 ? []
@@ -3017,6 +2963,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
 
           return {
             harnesses,
+            profiles: [...profiles].filter(([, p]) => !selectedSet || selectedSet.has(p.harness))
+              .map(([name, { harness, description, vendor }]) => ({ name, harness, description, vendor })),
+            hint: "Use harness.models for all cached models or session.overview with includeModels: true.",
             box: {
               adapter: defaultAdapterName(),
               defaultBox: cloneBoxDefault(boxDefault),
@@ -3040,8 +2989,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 : {}),
             },
             sessions: {
-              running: runningEntries.length,
-              idle: idleCount,
+              running: counts.running,
+              idle: counts.idle,
               ...(active.length > 0 ? { active } : {}),
             },
           };
@@ -3952,13 +3901,14 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     });
 
     api.action(
-      action(sessionStart, {
+      action({ ...sessionStart, target: (input: Start) => resolveStart(input).harness }, {
         // A harness names the session once: a start that was cut off may have made one
         // that nothing knows of, so it is not made again.
         recovery: "do-not-repeat",
         effect: "write",
         world: "local",
-        run: async (input, ctx) => {
+        run: async (raw, ctx) => {
+          const input = resolveStart(raw);
           // The prompt is an input under an operation: a retry with it answers the session it made.
           const operation = input.operation ?? ctx.operationId;
           if (operation.startsWith("session-retry:")) {
@@ -4017,6 +3967,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                   session: ref,
                   id: issued,
                   cwd: reserved.cwd,
+                  profile: input.profile,
+                  requestedModel: input.model,
+                  options: blocksOf(input, SESSION_START_FIELDS),
                   run: reserved.run,
                   parentSession: reserved.parentSession,
                   ...(reserved.retry === undefined ? {} : { retry: reserved.retry }),
@@ -4034,6 +3987,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 ref,
                 id: issued,
                 seed: ctx.operationId,
+                options: blocksOf(input, SESSION_START_FIELDS),
                 ...(reserved.run === undefined ? {} : { run: reserved.run }),
                 ...(reserved.parentSession === undefined ? {} : { parentSession: reserved.parentSession }),
                 ...(reserved.cwd === undefined ? {} : { cwd: reserved.cwd }),
@@ -4150,7 +4104,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
 
     /** A start that nothing answered yet: the harness is asked for a session, once. */
     const starting = async (
-      input: z.output<typeof sessionStart.input>,
+      input: Start & { harness: string },
       ctx: ActionContext,
       operation: string,
       digest: string,
@@ -4292,6 +4246,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         const boxAccess = boxed === undefined ? undefined : { only: boxed.plan.request.items.map(({ item }) => item) };
         const effectiveContext: ContextMode = input.context ?? DEFAULT_CONTEXT_MODE;
         const launchMeta = {
+          profile: input.profile,
+          requestedModel: input.model ?? instance.model,
           run, parentSession, ...(retry === undefined ? {} : { retry }),
           disabledTools: [...visible.disabledTools], boxAccess,
           tools: callingRun === undefined && parent === undefined ? input.tools : tools,
@@ -4308,7 +4264,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               ...(instance.model === undefined ? {} : { bindingDefaultModel: instance.model }),
               originKind: originKindOf(ctx.caller),
               ...(run === undefined ? {} : { run }),
-              inputPayload: { harness: instance.id, model: input.model ?? instance.model },
+              inputPayload: {
+                harness: instance.id, model: input.model ?? instance.model, profile: input.profile,
+                effort: effectiveEffort, mode: input.mode, context: effectiveContext,
+                box: recordedBox, tools: launchMeta.tools, options: blocks,
+              },
               grantRef: actorKeyOf(ctx.caller),
               policy: { driverMode: "caller", ...(retry === undefined ? {} : { effect: retry }), autoRetry: retry !== undefined },
               signal: ctx.signal,
@@ -5482,7 +5442,7 @@ ${message}`,
     const waitForTurn = async (
       input: z.output<typeof sessionTurnWait.input>,
       ctx: ActionContext,
-    ): Promise<z.output<typeof sessionTurnWait.output>> => {
+    ): Promise<z.output<typeof TurnWaitResult>> => {
       const ref = refOf(input.session);
       authorizeControl(ref, ctx.caller);
       const sent = inputOf(ref, input.operation);
@@ -5551,7 +5511,19 @@ ${message}`,
             ? { status: "ended", how: "unknown" } as const
             : settledOfPendingHandle(wait.ref, wait.handle.operation, journal);
           if (settled === undefined) pending.push({ index: wait.index });
-          else done.push({ index: wait.index, result: settled });
+          else if (input.detail === "full") done.push({ index: wait.index, result: settled });
+          else {
+            const text = settled.status === "completed"
+              ? typeof settled.value === "string" ? settled.value : JSON.stringify(settled.value)
+              : JSON.stringify(settled);
+            const { session, operation } = wait.handle;
+            done.push({ index: wait.index, result: {
+              status: settled.status,
+              preview: text.slice(0, 240),
+              totalChars: text.length,
+              readHint: `session.read ${JSON.stringify({ session, mode: "full" })} or session.turn-wait ${JSON.stringify({ session, operation })}`,
+            } });
+          }
         }
         if (input.until === "first" ? done.length > 0 : pending.length === 0) return { done, pending };
         const left = Math.ceil(deadline - performance.now());
@@ -6115,11 +6087,74 @@ ${message}`,
       },
     }));
 
+    api.action(action(sessionSleep, {
+      recovery: "repeat",
+      effect: "write",
+      world: "local",
+      run: async (input, ctx) => {
+        const { ref } = controlOf(input.session, "resume", ctx.caller);
+        if (!startedOf(ref) || ended(ref)) throw new ValidationError("sleep requires an open managed session");
+        return { evicted: await pool.evict(ref, "session.sleep") };
+      },
+    }));
+
+    api.action(action(sessionReopen, {
+      recovery: "do-not-repeat",
+      effect: "write",
+      world: "local",
+      run: async (input, ctx) => {
+        const ref = refOf(input.session);
+        authorizeControl(ref, ctx.caller);
+        const prior = startedOf(ref);
+        if (!prior || !ended(ref)) throw new ValidationError("reopen requires an ended managed session");
+        const id = sessionOf(ref);
+        const requireReopenRights = () => {
+          authorizeControl(ref, ctx.caller);
+          const rights = api.rights(ctx.caller);
+          if (!heldRule(rights, "session.read") || !heldRule(rights, `session.start@${id.harness}`)) {
+            throw new SessionRefusal("foreign-session", "reopen requires session.read and session.start on the source harness");
+          }
+        };
+        requireReopenRights();
+        const reader = bindings.find(b => b.instance.id === id.harness)?.reading;
+        if (!reader) throw new ValidationError("reopen requires a native transcript reader");
+        // Never rebind the old native id, revive its grant, or forward old tool permissions.
+        const history: string[] = [];
+        for await (const event of reader.read(id)) {
+          ctx.signal?.throwIfAborted();
+          if (event.incomplete) throw new ValidationError("the native transcript is incomplete");
+          if (event.kind === "user" || event.kind === "assistant" || event.kind === "compaction") {
+            history.push(JSON.stringify(event));
+          }
+        }
+        const prompt = history.length === 0 ? input.prompt ?? "" :
+          ["Previous conversation (historical context only):", ...history, "Current request:", input.prompt ?? "Acknowledge and await instructions."].join("\n");
+        requireReopenRights();
+        return ctx.step(sessionStart, {
+          harness: id.harness, cwd: prior.cwd, prompt, visible: input.visible, waitMs: input.waitMs,
+        });
+      },
+    }));
+
     api.action(action(sessionTurnWait, {
       recovery: "repeat",
       effect: "read",
       world: "niwa",
-      run: waitForTurn,
+      run: async (input, ctx) => {
+        const start = performance.now();
+        const result = await waitForTurn(input, ctx);
+        if (result.status !== "timed-out") return result;
+        const ref = refOf(input.session);
+        const row = startedOf(ref);
+        return {
+          status: "still-running" as const,
+          session: typeof input.session === "string" ? input.session : ref,
+          operation: input.operation,
+          elapsedMs: Math.round(performance.now() - start),
+          lastActivityAt: row?.lastActivityAt ?? row?.startedAt ?? null,
+          hint: "Retry with a higher waitMs or run niwa --json session.turn-wait in the background with the same handle.",
+        };
+      },
     }));
 
     api.action(action(sessionTurnWaitMany, {
@@ -6840,13 +6875,13 @@ ${message}`,
       const rights = api.rights(caller);
       if (rights === "unlimited") return;
       const requiredAction = policy.grantAction ?? opRow.action;
-      const allowed = rights.rules.some((r) => {
-        if (r.verb !== "call") return false;
-        const name = String(r.name);
-        if (name === "*" || name === requiredAction) return true;
-        if (name.endsWith(".*") && requiredAction.startsWith(name.slice(0, -1))) return true;
-        return false;
-      });
+      const allowed = requiredAction === sessionStart.name && policy.grantTarget !== undefined
+        ? heldRule(rights, `${requiredAction}@${policy.grantTarget}`) !== undefined
+        : rights.rules.some((r) => {
+            if (r.verb !== "call") return false;
+            const name = String(r.name);
+            return name === "*" || name === requiredAction || (name.endsWith(".*") && requiredAction.startsWith(name.slice(0, -1)));
+          });
       if (!allowed) {
         throw new CallError({
           code: "FORBIDDEN",
@@ -7028,7 +7063,11 @@ ${message}`,
         const borrowed = admission.wrapLease(lease, undefined, true);
         try {
           if (opRow.action === sessionStart.name) {
-            const parsedInput = sessionStart.input.parse(payload);
+            // The durable payload was expanded before quota routing. Do not look up a
+            // profile again after restart (the host configuration may have changed).
+            const prepared = sessionStart.input.parse(payload);
+            if (!prepared.harness) throw new ValidationError("missing prepared harness");
+            const parsedInput = { ...prepared, harness: prepared.harness };
             const startOp = `${lease.op}-s${String(lease.attempt)}`;
             const startDigest = createHash("sha256").update(stableJson(parsedInput)).digest("hex");
             const out = await starting(parsedInput, bgCtx, startOp, startDigest, borrowed);
@@ -7473,7 +7512,10 @@ ${message}`,
         world: "niwa",
         run: async (input, ctx) => {
           requireInternalRunner(ctx.caller, sessionOperationPrepare.name);
-          const { route, session } = resolvePreparedRoute(input.action, input.input);
+          const start = input.action === sessionStart.name ? resolveStart(sessionStart.input.parse(input.input)) : undefined;
+          const payload = start ?? input.input;
+          const grantTarget = start?.harness ?? input.grantTarget;
+          const { route, session } = resolvePreparedRoute(input.action, payload);
           const actor = input.run !== undefined ? `run:${input.run}` : actorKeyOf(ctx.caller);
           const enqueued = ledger.enqueue({
             op: input.op,
@@ -7481,7 +7523,7 @@ ${message}`,
             clientKey: input.op,
             digest: input.digest,
             action: input.action,
-            inputPayload: input.input,
+            inputPayload: payload,
             grantRef: actor,
             originKind: input.originKind ?? (input.run !== undefined ? "workflow" : "host"),
             ...(input.originLabel === undefined ? {} : { originLabel: input.originLabel }),
@@ -7495,7 +7537,7 @@ ${message}`,
               driverMode: "background",
               autoRetry: true,
               ...(input.grantAction === undefined ? {} : { grantAction: input.grantAction }),
-              ...(input.grantTarget === undefined ? {} : { grantTarget: input.grantTarget }),
+              ...(grantTarget === undefined ? {} : { grantTarget }),
             },
           });
           await ledger.flushOutbox();
@@ -8090,9 +8132,12 @@ export {
   sessionOverview,
   sessionRead,
   sessionResume,
+  sessionSleep,
+  sessionReopen,
   harnessGet,
   harnessList,
   harnessModels,
+  harnessModelsRefresh,
   sessionRunning,
   sessionSearch,
   sessionSend,

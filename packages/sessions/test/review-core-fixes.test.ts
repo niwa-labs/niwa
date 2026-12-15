@@ -545,6 +545,10 @@ describe("Core review security and correctness regressions", () => {
     const host = createNiwa({ home: home.path });
     host.use(
       sessions({
+        profiles: {
+          allowed: { harness: RICH, description: "Granted" },
+          denied: { harness: PLAIN, description: "Outside the grant" },
+        },
         harnesses: [
           { instance: makeHarness(RICH), control: new ReviewControl(sessionId(RICH, "hm1"), { models }) },
           { instance: makeHarness(PLAIN), control: new ReviewControl(sessionId(PLAIN, "hm2"), { models }) },
@@ -557,10 +561,12 @@ describe("Core review security and correctness regressions", () => {
       home: home.path,
       id: "scoped-models",
       token: host.issueToken(principalOf("client", "scoped-models"), {
-        grant: grant([`call:harness.models@${RICH}`]),
+        grant: grant([`call:harness.models@${RICH}`, `call:session.start@${RICH}`]),
       }),
     });
     try {
+      await expect(scoped.call(sessionStart, { profile: "denied", prompt: "" })).rejects.toThrow();
+      expect((await scoped.call(sessionStart, { profile: "allowed", prompt: "" })).ref).toContain(RICH);
       const allowed = await scoped.call(harnessModels, { harness: RICH });
       expect(allowed.harness).toBe(RICH);
       expect(allowed.models).toEqual([...models]);

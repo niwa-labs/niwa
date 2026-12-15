@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 
-import { AccessClosed, record, timestamp } from "@niwa-labs/core";
+import { AccessClosed, grant, principalOf, record, timestamp } from "@niwa-labs/core";
 import {
   LifeEventHub,
   harnessId,
@@ -25,11 +25,16 @@ import type {
   StartedSession,
 } from "@niwa-labs/harness";
 import { plugin } from "@niwa-labs/plugin";
-import { createNiwa, eventually, openBoxes, tempHome } from "@niwa-labs/testing";
+import { connect, createNiwa, eventually, openBoxes, tempHome } from "@niwa-labs/testing";
 import { z } from "zod";
 
 import {
   SessionDetached,
+  SessionStarted,
+  defineProfiles,
+  sessionOverview,
+  sessionSleep,
+  sessionReopen,
   SessionEnded,
   SessionMarked,
   openSession,
@@ -498,4 +503,82 @@ describe("SessionProcessPool, worktree eviction, unified session.turn, and await
       await home.cleanup();
     }
   });
+});
+
+test("profile launch, explicit sleep and reopening isolate managed lifetimes", async () => {
+  const home = await tempHome();
+  const control = new MultiSessionControl("local");
+  const host = createNiwa({ home: home.path });
+  const profiles = defineProfiles({
+    writer: {
+      harness: "local", description: "Local writer", vendor: "Example", model: "model-a", mode: "auto",
+      options: { local: { tier: "core" } },
+    },
+  });
+  const instance = makeHarness("local");
+  host.use(sessions({
+    profiles,
+    harnesses: [{
+      instance: { ...instance, sides: { ...instance.sides, reading: { list: true, read: true, watch: false } } },
+      control,
+      options: { block: "local", schema: z.strictObject({ tier: z.string() }) },
+      reading: {
+        async *list() {},
+        async *read(id) {
+          expect(id.native).toBe("s-1");
+          yield { kind: "assistant", text: "prior answer", locator: "loc" as never, incomplete: false };
+        },
+        raw: async () => undefined,
+        rawSchema: z.unknown(),
+        coverage: async () => ({ status: "empty" }),
+      },
+    }],
+    sandbox: openBoxes(),
+  }));
+  await host.serve();
+  try {
+    expect((await host.call(sessionOverview, {})).profiles).toEqual([
+      { name: "writer", description: "Local writer", vendor: "Example", harness: "local" },
+    ]);
+    const start = { profile: "writer", cwd: home.path, prompt: "" };
+    for (const override of [{ model: "other" }, { effort: "high" }, { harness: "other" }, { profile: "missing" }]) {
+      await expect(host.call(sessionStart, { ...start, ...override })).rejects.toThrow(/profile/);
+    }
+    const original = await host.call(sessionStart, start);
+    expect((await host.records.read({ types: [SessionStarted] }))[0]?.data).toMatchObject({
+      profile: "writer", requestedModel: "model-a", mode: "auto", options: profiles.writer.options,
+    });
+    const session = original.session;
+    await expect(host.call(sessionReopen, { session })).rejects.toThrow(/ended/);
+    expect(await host.call(sessionSleep, { session })).toEqual({ evicted: true });
+    expect(control.closedIds).toEqual(["s-1"]);
+    expect((await host.call(sessionTurn, { session, prompt: "again" })).result).toEqual({ status: "completed", value: "echo:again" });
+    expect(control.resumedIds).toEqual(["s-1"]);
+    expect(await host.records.read({ types: [SessionMarked] })).toHaveLength(1);
+    await host.call(sessionEnd, { session, reason: "finished" });
+    for (const [id, right] of [["reader", "session.read"], ["starter", "session.start@local"]] as const) {
+      const limited = await connect({
+        home: home.path, id,
+        token: host.issueToken(principalOf("client", id), {
+          grant: grant(["call:session.reopen", `call:${right}`]),
+        }),
+      });
+      try {
+        await expect(limited.call(sessionReopen, { session })).rejects.toThrow();
+        expect(control.counter).toBe(1);
+      } finally {
+        await limited.close();
+      }
+    }
+    const next = await host.call(sessionReopen, { session, prompt: "continue", waitMs: 2000 });
+    expect(next.session).not.toBe(session);
+    expect(next.result).toMatchObject({ status: "completed", value: expect.stringContaining("prior answer") });
+    expect((await host.call(sessionGet, { id: session })).state).toBe("ended");
+    const marks = await host.records.read({ types: [SessionMarked] });
+    expect(marks).toHaveLength(2);
+    expect(marks[0]?.data.mark).not.toBe(marks[1]?.data.mark);
+  } finally {
+    await host.close();
+    await home.cleanup();
+  }
 });
