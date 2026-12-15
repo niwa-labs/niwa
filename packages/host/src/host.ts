@@ -137,6 +137,7 @@ import {
   fingerprintAction,
   fingerprintRecordType,
   hashDigestParts,
+  resolveDescribeSchemas,
 } from "./describe.ts";
 import {
   decide,
@@ -2319,22 +2320,15 @@ class Niwa implements Host {
     const limit = input.limit ?? DEFAULT_PAGE_LIMIT;
     const parts = input.parts;
     const explicitNames = input.names === undefined ? undefined : new Set(input.names);
-    const partsSchemaMode =
-      parts === undefined
-        ? undefined
-        : parts.includes("input") && parts.includes("output")
-          ? ("both" as const)
-          : parts.includes("input")
-            ? ("input" as const)
-            : parts.includes("output")
-              ? ("output" as const)
-              : ("none" as const);
-    const schemasMode =
-      input.schemas ??
-      partsSchemaMode ??
-      (input.action !== undefined || (input.names !== undefined && input.names.length >= 1 && input.names.length <= 5)
-        ? "both"
-        : "none");
+    const hasExplicitTarget =
+      input.action !== undefined || (input.names !== undefined && input.names.length >= 1 && input.names.length <= 5);
+    const resolvedSchemas = resolveDescribeSchemas({
+      ...(input.schemas === undefined ? {} : { schemas: input.schemas }),
+      ...(parts === undefined ? {} : { parts }),
+      ...(input.includeOutputSchema === undefined ? {} : { includeOutputSchema: input.includeOutputSchema }),
+      hasExplicitTarget,
+    });
+    const schemasMode = resolvedSchemas.mode;
     const filterHash = hashCursorFilter({
       section,
       action: input.action ?? null,
@@ -2343,6 +2337,7 @@ class Niwa implements Host {
       names: input.names ?? null,
       prefix: input.prefix ?? null,
       schemas: schemasMode,
+      includeOutputSchema: input.includeOutputSchema ?? false,
       includeInternal: input.includeInternal ?? false,
       includeGenerated: input.includeGenerated ?? false,
     });
@@ -2411,8 +2406,9 @@ class Niwa implements Host {
     }
 
     const rights = this.doors === undefined ? "unlimited" : this.access.rightsOf(caller);
-    const includeInputSchema = schemasMode === "input" || schemasMode === "both";
-    const includeOutputSchema = schemasMode === "output" || schemasMode === "both";
+    const includeInputSchema = resolvedSchemas.includeInput;
+    const includeOutputSchema = resolvedSchemas.includeOutput;
+    const outputSchemaHint = resolvedSchemas.outputSchemaHint;
     const includeRecordsPart = parts?.includes("records") === true;
 
     const formatActionItem = (entry: AnyAction, plugin: PluginName) => ({
@@ -2466,6 +2462,7 @@ class Niwa implements Host {
         ...(types === undefined ? {} : { types }),
         total: matched.length,
         digest,
+        ...(outputSchemaHint === undefined ? {} : { outputSchemaHint }),
       };
     }
 
@@ -2571,6 +2568,7 @@ class Niwa implements Host {
       ...(plugins === undefined || plugins.length === 0 ? {} : { plugins }),
       total,
       digest,
+      ...(outputSchemaHint === undefined ? {} : { outputSchemaHint }),
       ...(hasMore && last !== undefined
         ? {
             hasMore: true as const,

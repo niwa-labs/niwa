@@ -95,6 +95,7 @@ export const DescribeInput = z.strictObject({
     .enum(["none", "input", "output", "both"])
     .optional()
     .describe('Schema detail ("none", "input", "output", or "both")'),
+  includeOutputSchema: z.boolean().optional().describe("Include output JSON Schemas (omitted by default)"),
   includeInternal: z.boolean().optional().describe("Include internal handler and rule registrations"),
   includeGenerated: z.boolean().optional().describe("Include generated flow.* and session.start.* families"),
   limit: z.number().int().min(1).max(100).optional().describe("Max items per page (default 20, max 100)"),
@@ -297,6 +298,7 @@ export const DescriptionOutput = z.object({
   hasMore: z.literal(true).optional(),
   nextCursor: z.string().min(1).optional(),
   digest: z.string().min(1).optional(),
+  outputSchemaHint: z.string().min(1).optional(),
 });
 
 /** The description as an action answers with it: what a surface that only shows it reads. */

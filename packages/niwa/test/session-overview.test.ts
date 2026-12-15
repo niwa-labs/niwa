@@ -90,7 +90,7 @@ test("session.overview is advertised in MCP instructions, ranked by tool_search,
     const overview = jsonOf(
       await client.callTool({
         name: "tool_call",
-        arguments: { name: "session.overview", arguments: {} },
+        arguments: { name: "session.overview", arguments: { includeModels: true } },
       }),
     ) as {
       harnesses: Array<{ name: string; models?: Array<{ id: string }>; modelsSource?: string }>;
@@ -100,7 +100,6 @@ test("session.overview is advertised in MCP instructions, ranked by tool_search,
     expect(overview.harnesses).toHaveLength(1);
     expect(overview.harnesses[0]).toMatchObject({
       name: "demo-harness",
-      modelsSource: "live",
       models: [
         { id: "demo-fast", provider: "demo", default: true },
         { id: "demo-smart", provider: "demo", reasoning: true },

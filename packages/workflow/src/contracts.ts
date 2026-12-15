@@ -266,7 +266,7 @@ export const WorkflowStep = z.object({
   session: SessionId.optional(),
   sequence: z.number().optional(),
   endSequence: z.number().optional(),
-  sessionResult: z.enum(["sent", "queued", "handled", "completed", "ended", "no-answer", "invalid-answer", "timed-out", "closed", "already-closed"]).optional(),
+  sessionResult: z.enum(["sent", "queued", "handled", "completed", "ended", "no-answer", "invalid-answer", "timed-out", "still-running", "closed", "already-closed"]).optional(),
   sessionEndRecord: z.string().optional(),
   /** The declared phase the step belongs to, when the script named one. */
   phase: z.string().optional(),

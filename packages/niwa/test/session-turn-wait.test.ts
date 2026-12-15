@@ -70,7 +70,7 @@ test("session.start answers the handle of the first turn: two CLI calls cover th
     appendFileSync(join(home.path, "life.log"), "turn-started 1\nturn-ended 1 completed CLI shop answer\n");
     expect(await cli(home.path, "session.turn-wait", "--session", started.handle.session, "--operation", "shop", "--turn", "1", "--timeout-ms", "5000"))
       .toEqual({ status: "completed", value: "CLI shop answer" });
-    expect(await cli(home.path, "session.turn-wait-many", "--handles", JSON.stringify([started.handle]), "--until", "all", "--timeout-ms", "5000"))
+    expect(await cli(home.path, "session.turn-wait-many", "--handles", JSON.stringify([started.handle]), "--until", "all", "--detail", "full", "--timeout-ms", "5000"))
       .toEqual({
         done: [{ index: 0, result: { status: "completed", value: "CLI shop answer" } }],
         pending: [],
@@ -147,12 +147,12 @@ test("a real MCP server over stdio waits on a group of turns, first and all", as
     }) as { handle: Record<string, unknown> };
     const handles = [started.handle, sent.handle];
     appendFileSync(join(home.path, "life.log"), "turn-started 1\nturn-ended 1 completed group first\n");
-    expect(await mcp.call("session_turn_wait_many", { handles, until: "first", timeoutMs: 5000 })).toEqual({
+    expect(await mcp.call("session_turn_wait_many", { handles, until: "first", detail: "full", timeoutMs: 5000 })).toEqual({
       done: [{ index: 0, result: { status: "completed", value: "group first" } }],
       pending: [{ index: 1 }],
     });
     appendFileSync(join(home.path, "life.log"), "turn-started 2\nturn-ended 2 completed group second\n");
-    expect(await mcp.call("session_turn_wait_many", { handles, until: "all", timeoutMs: 5000 })).toEqual({
+    expect(await mcp.call("session_turn_wait_many", { handles, until: "all", detail: "full", timeoutMs: 5000 })).toEqual({
       done: [
         { index: 0, result: { status: "completed", value: "group first" } },
         { index: 1, result: { status: "completed", value: "group second" } },

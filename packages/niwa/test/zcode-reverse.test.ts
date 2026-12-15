@@ -417,8 +417,8 @@ test("late ZCode completions and failures cannot settle a queued receipt or over
       "ignored an uncorrelated ZCode terminal event",
     ]);
     // Keep B busy past the old one-second recovery window after all of A's late events.
-    expect(await result(second.handle, 1400)).toEqual({ status: "timed-out" });
-    expect(await result(third.handle, 0)).toEqual({ status: "timed-out" });
+    expect(await result(second.handle, 1400)).toMatchObject({ status: "still-running" });
+    expect(await result(third.handle, 0)).toMatchObject({ status: "still-running" });
     expect(await control.state(sessionId(harnessId(HARNESS), "sess_fake-1"))).toBe("running");
     expect((await niwa.records.read({ types: [SessionTurnResult] })).map(({ data }) => [data.turn, data.answer]))
       .toEqual([[1, "fake reply"]]);
@@ -428,7 +428,7 @@ test("late ZCode completions and failures cannot settle a queued receipt or over
     const expected = { status: "completed", value: '{"word":"ok"}' };
     expect(await Promise.all(secondWaits)).toEqual([expected, expected]);
 
-    expect(await result(third.handle, 0)).toEqual({ status: "timed-out" });
+    expect(await result(third.handle, 0)).toMatchObject({ status: "still-running" });
     await writeFile(join(dir, "release-failure"), "");
     // C actually failed. Its start and terminal had no IDs, so the exact outcome is unknown.
     expect(await result(third.handle)).toEqual({ status: "ended", how: "unknown" });
@@ -476,7 +476,7 @@ test.each([
     expect(first.receipt).toMatchObject({ status: "started", turn: 1 });
     expect(second.receipt).toMatchObject({ status: "queued", turn: 2 });
     const wait = (handle: typeof first.handle, timeoutMs: number) => niwa.call(sessionTurnWait, { ...handle, timeoutMs });
-    expect(await wait(first.handle, 0)).toEqual({ status: "timed-out" });
+    expect(await wait(first.handle, 0)).toMatchObject({ status: "still-running" });
     const waits = Promise.all([wait(first.handle, 4000), wait(second.handle, 4000)]);
     await writeFile(join(dir, release), "");
 
@@ -543,8 +543,8 @@ test.each([
     const firstAnswer = { status: "completed", value: "fake reply" };
     const secondAnswer = { status: "completed", value: '{"word":"ok"}' };
     expect(await wait(first.handle)).toEqual(firstAnswer);
-    expect(await wait(second.handle, 0)).toEqual({ status: "timed-out" });
-    if (queued !== undefined) expect(await wait(queued.handle, 0)).toEqual({ status: "timed-out" });
+    expect(await wait(second.handle, 0)).toMatchObject({ status: "still-running" });
+    if (queued !== undefined) expect(await wait(queued.handle, 0)).toMatchObject({ status: "still-running" });
     const secondWaits = Promise.all([wait(second.handle), wait(second.handle)]);
     await writeFile(join(dir, "release-reply"), "");
     expect(await secondWaits).toEqual([secondAnswer, secondAnswer]);

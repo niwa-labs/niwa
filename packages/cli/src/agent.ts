@@ -92,7 +92,7 @@ const MCODE = "mcode";
 async function latestMcode(api: NiwaApi, cwd: string): Promise<{ native: string; title?: string } | undefined> {
   const { items } = (await api.call(actionName("harness.list"), {})) as { items: { name: string; kind: string }[] };
   for (const item of items.filter((one) => one.kind === MCODE)) {
-    const { sessions } = (await api.call(actionName("session.list"), { harness: item.name, cwd, limit: 1 })) as { sessions: { ref: string; title?: string }[] };
+    const { sessions } = (await api.call(actionName("session.list"), { harness: item.name, cwd, limit: 1, managedOnly: false })) as { sessions: { ref: string; title?: string }[] };
     const [latest] = sessions;
     if (latest !== undefined) return { native: latest.ref.slice(latest.ref.indexOf(" ") + 1), ...(latest.title === undefined ? {} : { title: latest.title }) };
   }
