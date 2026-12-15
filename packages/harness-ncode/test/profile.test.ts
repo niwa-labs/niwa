@@ -66,6 +66,10 @@ test("a direct Ncode distribution grants its own runtime files without granting 
     expect(resolve().write).toEqual([join(root, "account")]);
     writeFileSync(join(dist, "package.json"), JSON.stringify({ name: "unrelated", bin: { ncode: "cli.js" } }));
     expect(resolve().read).toEqual([launcher]);
+    const wrapper = join(root, "ncode");
+    writeFileSync(wrapper, `#!/bin/sh\nMCODE_BUILD_ID=local-build\nexec /opt/bin/node ${launcher} "$@"\n`, { mode: 0o755 });
+    const dev = ncodeKind.bind({ id: "local", control: { binary: wrapper } });
+    expect(resolveProfile(dev.profile!, "local", { home: root, env: { PATH: "/absent" } }).read).toEqual([wrapper, dist]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

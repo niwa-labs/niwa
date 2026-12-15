@@ -74,6 +74,17 @@ export function externalToolsProgram(launcher: NcodeLauncher): string | undefine
 export function distributionPrograms(launcher: string, context: ProfileContext): readonly string[] {
   try {
     const executable = realpathSync(launcher);
+    // Recognize a literal local build wrapper only. Never evaluate shell expansions
+    // or fall back from a failed versioned release verification.
+    const file = statSync(executable);
+    if (file.isFile() && file.size <= 4096) {
+      const script = readFileSync(executable, "utf8");
+      const command = /^exec\s+(?:"?(?:\/[^\s'"`$]+\/)?node"?)\s+"?(\/[^\s'"`$]+\/cli\.js)"?\s+"\$@"\s*$/m.exec(script);
+      if (command?.[1] && !/^MCODE_BUILD_ID=[0-9a-f]{40}$/m.test(script)) {
+        const entry = realpathSync(command[1]);
+        if (basename(entry) === "cli.js" && statSync(entry).isFile()) return context.bin(dirname(entry));
+      }
+    }
     const pkg = dirname(executable);
     const metadata = JSON.parse(readFileSync(join(pkg, "package.json"), "utf8"));
     if (metadata.name === "@niwa-labs/ncode" && metadata.bin?.ncode === basename(executable)) return context.bin(pkg);

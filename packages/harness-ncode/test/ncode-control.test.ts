@@ -1063,10 +1063,10 @@ test("NCODE_OPTIONS: ptc emits --ptc / --no-ptc / neither, remembers on cold res
   ]);
 });
 
-test("NCODE_OPTIONS validates and emits all preset, mode, advisor, context, guard, and compaction flags", async () => {
+test("NCODE_OPTIONS validates and emits all prompt, mode, advisor, context, guard, and compaction flags", async () => {
   const full: NcodeSessionOptions = {
-    preset: "coder",
-    mode: "coder",
+    mode: "build",
+    prompt: "core",
     ptc: false,
     advisor: "openai/o3",
     advisorMode: "guarded",
@@ -1078,8 +1078,8 @@ test("NCODE_OPTIONS validates and emits all preset, mode, advisor, context, guar
     compaction: "structured_graph",
   };
   expect(NcodeSessionOptions.parse(full)).toEqual(full);
-  expect(NcodeSessionOptions.parse({ preset: "custom-preset" })).toEqual({ preset: "custom-preset" });
-  expect(NcodeSessionOptions.safeParse({ preset: "" }).success).toBe(false);
+  expect(NcodeSessionOptions.safeParse({ prompt: "custom" }).success).toBe(false);
+  expect(NcodeSessionOptions.safeParse({ preset: "fast" }).success).toBe(false);
   expect(NcodeSessionOptions.safeParse({ mode: "turbo" }).success).toBe(false);
   expect(NcodeSessionOptions.safeParse({ advisor: "" }).success).toBe(false);
   expect(NcodeSessionOptions.safeParse({ advisorMode: "always" }).success).toBe(false);
@@ -1090,8 +1090,8 @@ test("NCODE_OPTIONS validates and emits all preset, mode, advisor, context, guar
   expect(NcodeSessionOptions.safeParse({ compaction: "summary" }).success).toBe(false);
 
   expect(ncodeOptionFlags(full)).toEqual([
-    "--preset", "coder",
-    "--mode", "coder",
+    "--mode", "build",
+    "--prompt", "core",
     "--no-ptc",
     "--advisor", "openai/o3",
     "--advisor-mode", "guarded",
@@ -1118,12 +1118,12 @@ test("NCODE_OPTIONS validates and emits all preset, mode, advisor, context, guar
 
   // Live resume with identical fields or empty block succeeds.
   await control.resume(session, { blocks: { ncode: {} } });
-  await control.resume(session, { blocks: { ncode: { preset: "coder", advisorMode: "guarded", structuralGuards: true } } });
+  await control.resume(session, { blocks: { ncode: { mode: "build", advisorMode: "guarded", structuralGuards: true } } });
 
   // Live resume attempting to change ANY resolved NcodeSessionOptions field is refused (KV-cache guard).
   const mutations: NcodeSessionOptions[] = [
-    { preset: "fast" },
-    { mode: "mini" },
+    { mode: "fast" },
+    { prompt: "mini" },
     { ptc: true },
     { advisor: "off" },
     { advisorMode: "off" },
@@ -1144,12 +1144,12 @@ test("NCODE_OPTIONS validates and emits all preset, mode, advisor, context, guar
 
   // Cold resume with partial override merges over remembered fields.
   await control.stop(session);
-  await control.resume(session, { cwd: dir, blocks: { ncode: { preset: "deep", structuralGuards: false } } });
+  await control.resume(session, { cwd: dir, blocks: { ncode: { mode: "deep", structuralGuards: false } } });
 
   expect(await argvOf()).toEqual([
     ["acp", ...ncodeOptionFlags(full)],
     ["acp", ...ncodeOptionFlags(full)],
-    ["acp", ...ncodeOptionFlags({ ...full, preset: "deep", structuralGuards: false })],
+    ["acp", ...ncodeOptionFlags({ ...full, mode: "deep", structuralGuards: false })],
   ]);
 });
 
@@ -1160,15 +1160,15 @@ test("instance-level ncode defaults apply and merge with per-session overrides",
   await chmod(binary, 0o755);
   const bound = ncode({
     home: join(dir, "home"),
-    ncode: { preset: "coder", ptc: true, advisorMode: "guarded" },
+    ncode: { mode: "build", ptc: true, advisorMode: "guarded" },
     control: { mode: "full", binary },
   });
   control = bound.control as NcodeSessionControl;
   await control.start({ prompt: promptFromText(""), cwd: dir });
   await control.start({ prompt: promptFromText(""), cwd: dir, blocks: { ncode: { ptc: false, compaction: "structured_tail" } } });
   expect(await argvOf()).toEqual([
-    ["acp", "--preset", "coder", "--ptc", "--advisor-mode", "guarded"],
-    ["acp", "--preset", "coder", "--no-ptc", "--advisor-mode", "guarded", "--compaction", "structured_tail"],
+    ["acp", "--mode", "build", "--ptc", "--advisor-mode", "guarded"],
+    ["acp", "--mode", "build", "--no-ptc", "--advisor-mode", "guarded", "--compaction", "structured_tail"],
   ]);
 });
 

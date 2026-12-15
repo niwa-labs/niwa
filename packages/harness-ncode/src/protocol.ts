@@ -522,3 +522,7 @@ export function ncodeSessionErrorDiagnostic(error: NcodeSessionErrorData): strin
       return "Ncode session is busy";
   }
 }
+
+/** Ncode 0.5 ACP startup flags, distinct from ACP permission modes. */
+export const NcodeTaskMode = z.enum(["default", "build", "deep", "explore", "fast"]);
+export const NcodePromptTier = z.enum(["full", "core", "mini", "lightweight"]);

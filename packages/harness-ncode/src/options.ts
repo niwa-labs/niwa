@@ -8,15 +8,12 @@ import { z } from "zod";
 import { kindOptions } from "@niwa-labs/harness";
 import type { OptionBlocks } from "@niwa-labs/harness";
 
+import { NcodeTaskMode, NcodePromptTier } from "./protocol.ts";
+
 /** The options of an Ncode session. */
 export const NcodeSessionOptions = z.strictObject({
-  /** Named Ncode preset (`--preset <name>`), e.g. `"pr"`, `"coder"`, `"deep"`, `"explore"`, `"fast"`, or a custom preset. */
-  preset: z
-    .union([z.enum(["pr", "coder", "deep", "explore", "fast"]), z.string().min(1)])
-    .optional()
-    .describe("Named Ncode preset (--preset)"),
-  /** Ncode runtime mode (`--mode <mode>`). */
-  mode: z.enum(["standard", "coder", "mini", "lightweight"]).optional().describe("Ncode runtime mode (--mode)"),
+  mode: NcodeTaskMode.optional().describe("Ncode task mode (--mode)"),
+  prompt: NcodePromptTier.optional().describe("Ncode system prompt tier (--prompt)"),
   /** True passes `--ptc`, false passes `--no-ptc`; omitted leaves Ncode's preset/smart-PTC default. */
   ptc: z.boolean().optional().describe("Enable (--ptc) or disable (--no-ptc) Programmatic Tool Calling"),
   /** Advisor model selector (`"off"` or `"provider/model"`, `--advisor <val>`). */
@@ -55,8 +52,8 @@ export type NcodeSessionOptions = z.infer<typeof NcodeSessionOptions>;
 
 /** Every key of `NcodeSessionOptions`, in deterministic CLI flag order. */
 export const NCODE_OPTION_KEYS = [
-  "preset",
   "mode",
+  "prompt",
   "ptc",
   "advisor",
   "advisorMode",
@@ -94,8 +91,8 @@ export function mergeNcodeOptions(...layers: ReadonlyArray<NcodeSessionOptions |
 export function ncodeOptionFlags(options: NcodeSessionOptions | undefined): string[] {
   if (options === undefined) return [];
   const flags: string[] = [];
-  if (options.preset !== undefined) flags.push("--preset", options.preset);
   if (options.mode !== undefined) flags.push("--mode", options.mode);
+  if (options.prompt !== undefined) flags.push("--prompt", options.prompt);
   if (options.ptc === true) flags.push("--ptc");
   else if (options.ptc === false) flags.push("--no-ptc");
   if (options.advisor !== undefined) flags.push("--advisor", options.advisor);
