@@ -16,7 +16,6 @@ export const AGY_ACP_VERSION = 1;
 export const AGY_ACP_ARGS: readonly string[] = ["acp", "--disable-telemetry"];
 
 export const AgySessionOptionsSchema = z.strictObject({
-  agent: z.string().min(1).optional().describe("Named Antigravity agent (--agent)"),
   addDirs: z.array(z.string().min(1)).optional().describe("Extra workspace directories (--add-dir)"),
   includeDefaultCustomizations: z.boolean().optional().describe("Include default Antigravity customizations"),
 });
@@ -465,16 +464,25 @@ export class AgyAcpTransport {
     const posture = this.options.posture ?? (box === undefined ? undefined : boxedPosture(mode));
     const args = [...AGY_ACP_ARGS, ...agyHomeFlags(home)];
     if (mode === "full") args.push("--dangerously-skip-permissions");
-    if (customization?.agent !== undefined) args.push("--agent", customization.agent);
     for (const dir of customization?.addDirs ?? []) args.push("--add-dir", dir);
     if (customization?.includeDefaultCustomizations !== undefined) {
       args.push(`--include-default-customizations=${customization.includeDefaultCustomizations}`);
+    }
+    // A directory or an injected launch argument must never introduce a new CLI switch.
+    for (const arg of posture?.launch.args ?? []) {
+      if (arg !== "--sandbox") throw new Error("Unsupported Antigravity launch option");
+      args.push(arg);
+    }
+    for (const [index, arg] of args.entries()) {
+      if ((arg === "--add-dir" || arg === "--app-data-dir") && args[index + 1]?.startsWith("--")) {
+        throw new Error("Expected an Antigravity directory, got a CLI option");
+      }
     }
     if (posture !== undefined) writeLaunchFiles(posture);
     const child = await spawnAgent({
       harness,
       program: binary,
-      args: [...args, ...(posture?.launch.args ?? [])],
+      args,
       cwd: resolve(cwd),
       env: { ...this.options.env, ...posture?.launch.env },
       unset: Object.keys(process.env).filter(isInheritedAgyState),

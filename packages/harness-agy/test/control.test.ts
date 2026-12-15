@@ -75,7 +75,7 @@ test("initializes honestly and applies a full model, its delayed effort picker, 
     prompt: promptFromText("first"),
     cwd: root, mode: "auto", posture: boxedPosture(),
     model: "gemini-other-low", effort: "medium", context: "isolated",
-    blocks: { agy: { agent: "review", addDirs: ["src", "test"] } },
+    blocks: { agy: { addDirs: ["src", "test"] } },
     systemAppend: "Host guidance",
     servers: [{ name: "niwa", command: "/bin/niwa", args: ["mcp"], env: { PURPOSE: "test" } }],
     named: async () => {
@@ -99,7 +99,7 @@ test("initializes honestly and applies a full model, its delayed effort picker, 
   expect(await frames()).toMatchObject([
     { method: "test/launch", argv: [
       "acp", "--disable-telemetry", "--gemini-dir", join(root, ".."), "--app-data-dir", root.split("/").at(-1),
-      "--agent", "review", "--add-dir", "src", "--add-dir", "test", "--include-default-customizations=false",
+      "--add-dir", "src", "--add-dir", "test", "--include-default-customizations=false",
     ] },
     { method: "initialize", params: {
       protocolVersion: 1, clientInfo: { name: "niwa", version: "0.8.1" },
@@ -538,4 +538,12 @@ test("forwards deduplicated non-cwd box extraDirs to agy --add-dir on start and 
 
   const resumeArgv = (await frames()).filter((frame) => frame.method === "test/launch").at(-1)?.argv ?? [];
   expect(addDirFlags(resumeArgv)).toEqual(["sub", extraA, realPlace(extraC)]);
+});
+
+test("a workspace directory cannot inject an agy switch", async () => {
+  const control = controlOf();
+  await expect(start(control, {
+    prompt: promptFromText(""), blocks: { agy: { addDirs: ["--unexpected"] } },
+  })).rejects.toThrow();
+  expect(await frames()).toEqual([]);
 });

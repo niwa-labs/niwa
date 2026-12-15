@@ -18,7 +18,7 @@ under `~/.gemini/antigravity-cli` by default. Give the installation an
 absolute `home` or set `AGY_HOME` to select another state directory. Niwa
 uses its parent as `--gemini-dir` and its basename as `--app-data-dir`.
 
-Session options in the `agy` block are `agent`, `addDirs`, and
+Session options in the `agy` block are `addDirs` and
 `includeDefaultCustomizations`. Isolated context defaults the last option
 to false. Antigravity still reads configuration from the Gemini directory,
 including `~/.gemini/config/mcp_config.json` with the default home. Select a
