@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.10.3 — 2026-12-16
+
+- Unify Ncode profile storage under `<NCODE_HOME || ~/.ncode>/profiles/<profile || default>`
+  across session launch, warm and cold resume, history reading, discovery, and
+  sandbox confinement, passing explicit `--profile <name|default>` and `NCODE_*`
+  environment variables while leaving `@niwa-labs/harness-mcode` untouched.
+- Harden Ncode launcher discovery to pin verified `cli.js` targets, grant
+  hoisted or workspace SQLite runtime packages and verified pinned Node
+  executables as program paths, and match `NCODE_BUILD_ID` for versioned
+  releases without opening parent roots or sibling profiles.
+
 ## 0.10.2 — 2026-12-16
 
 - Add `niwa update` (with `--check`, `--yes`, `--tag`, `--only`, `--registry`,

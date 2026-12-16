@@ -1,6 +1,6 @@
 {
   "name": "@niwa-labs/niwa",
-  "version": "0.10.2",
+  "version": "0.10.3",
   "description": "Local agent host, durable workflow engine, sandbox, CLI, MCP server, and Cockpit UI",
   "license": "MIT",
   "type": "module",
