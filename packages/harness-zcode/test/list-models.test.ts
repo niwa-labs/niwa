@@ -103,7 +103,7 @@ test("zcodeControl.listModels combines enabled provider_config.json providers, h
               providerId: "niwa-zai-coding-plan",
               enabled: true,
               config: {
-                access: { type: "api-key", apiKey: "LIVE_API_KEY_SECRET_12345" },
+                access: { type: "api-key", apiKey: "live-test-key" },
                 personalModelIds: ["GLM-5.4", "GLM-5.3-Flash"],
                 modelOrder: ["GLM-5.4", "GLM-5.3-Flash"],
               },

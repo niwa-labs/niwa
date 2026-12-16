@@ -21,3 +21,10 @@ condition = "AND"
 paths = ['''(^|/)(packages|internal)/host/src/doors\.ts$''']
 regexTarget = "line"
 regexes = ['''const TOKEN_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";''']
+
+[[rules.allowlists]]
+description = "Synthetic placeholder API key in ZCode model discovery secret-redaction test"
+condition = "AND"
+paths = ['''(^|/)packages/harness-zcode/test/list-models\.test\.ts$''']
+regexTarget = "line"
+regexes = ['''apiKey: "LIVE_API_KEY_SECRET_12345"''']
