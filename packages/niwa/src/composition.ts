@@ -10,7 +10,7 @@
 import { dirname, join, resolve } from "node:path";
 import { agents as agentsModule } from "@niwa-labs/agent";
 import type { AgentOptions } from "@niwa-labs/agent";
-import { git, worktreeGrantsFor } from "@niwa-labs/git";
+import { git, linkedCheckoutReads, worktreeGrantsFor } from "@niwa-labs/git";
 import type { GitOptions } from "@niwa-labs/git";
 import type { HarnessInstanceRegistry } from "@niwa-labs/harness";
 import { history } from "@niwa-labs/history";
@@ -113,6 +113,7 @@ export function defaultComposition(options: DefaultCompositionOptions): Plugin[]
     environmentContext: options.environmentContext,
     sandbox: boxes,
     grantsFor: worktreeGrantsFor,
+    linkedCheckoutReads,
     ...(options.quotas === undefined ? {} : { quotas: options.quotas }),
     ...(options.caps === undefined ? {} : { caps: options.caps }),
     ...(options.pool === undefined ? {} : { pool: options.pool }),

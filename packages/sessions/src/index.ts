@@ -563,6 +563,8 @@ export interface SessionsOptions {
   readonly sandbox?: SandboxHost;
   /** Trusted host lookup for additional sandbox read/write path grants required by `cwd`. */
   readonly grantsFor?: (api: Pick<PluginApi, "home" | "journal">, cwd: string) => { readonly read?: readonly string[]; readonly write?: readonly string[]; readonly from?: string } | undefined;
+  /** Verify an external linked checkout and return its read-only Git metadata. */
+  readonly linkedCheckoutReads?: (cwd: string) => readonly string[] | undefined;
   /**
    * What a session's box has when its start asks for nothing: `allow` (the default
    * `["project", "toolchains", "git"]`), `only`, or `"harness"` to run with the harness's own OS
@@ -3291,7 +3293,16 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           throw error instanceof BoxRefused ? error : new BoxRefused([{ code: "not-granted", message: error instanceof Error ? error.message : String(error) }]);
         }
         const grantOrigin = extraGrants?.from ?? "repository";
+        const external = adapter.name === "nono" && extraGrants === undefined &&
+          bindings.some(({ instance }) => instance.id === harness && instance.kind === "ncode")
+          ? options.linkedCheckoutReads : undefined;
         const plan = boxes.plan({
+          ...(external === undefined ? {} : {
+            linkedProject: {
+              reads: external,
+              owners: bindings.filter(({ instance }) => instance.kind === "codex").map(({ instance }) => instance.id),
+            },
+          }),
           cwd: cwd ?? process.cwd(),
           ...(cwd === undefined ? { noProject: "the session names no working directory" } : {}),
           defaults: choice.defaults,

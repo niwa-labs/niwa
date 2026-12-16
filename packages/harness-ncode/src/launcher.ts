@@ -70,6 +70,37 @@ export function externalToolsProgram(launcher: NcodeLauncher): string | undefine
   }
 }
 
+/**
+ * A checkout build bundles JS under dist but loads SQLite from the workspace.
+ * Match the two package manifests and only the native runtime chain. No package
+ * scripts, dependency enumeration, ancestor search or external symlink targets.
+ */
+function localRuntime(dist: string): string[] {
+  if (basename(dist) !== "dist") return [];
+  const root = dirname(dist);
+  const manifest = (dir: string) => {
+    const file = join(dir, "package.json");
+    if (realpathSync(file) !== file) return;
+    const stat = statSync(file);
+    if (!stat.isFile() || stat.size > 256 * 1024 || stat.nlink !== 1) return;
+    return JSON.parse(readFileSync(file, "utf8"));
+  };
+  try {
+    const built = manifest(dist);
+    if (built?.name !== "@niwa-labs/ncode" || built.bin?.ncode !== "cli.js" ||
+        manifest(root)?.name !== built.name) return [];
+    const paths = [join(root, "package.json")];
+    for (const name of ["better-sqlite3", "bindings", "file-uri-to-path"]) {
+      const pkg = join(root, "node_modules", name);
+      if (realpathSync(pkg) !== pkg || manifest(pkg)?.name !== name) return [];
+      paths.push(pkg);
+    }
+    return paths;
+  } catch {
+    return [];
+  }
+}
+
 /** An Ncode distribution can be selected directly through its published bin entry. */
 export function distributionPrograms(launcher: string, context: ProfileContext): readonly string[] {
   try {
@@ -82,12 +113,17 @@ export function distributionPrograms(launcher: string, context: ProfileContext):
       const command = /^exec\s+(?:"?(?:\/[^\s'"`$]+\/)?node"?)\s+"?(\/[^\s'"`$]+\/cli\.js)"?\s+"\$@"\s*$/m.exec(script);
       if (command?.[1] && !/^MCODE_BUILD_ID=[0-9a-f]{40}$/m.test(script)) {
         const entry = realpathSync(command[1]);
-        if (basename(entry) === "cli.js" && statSync(entry).isFile()) return context.bin(dirname(entry));
+        if (basename(entry) === "cli.js" && statSync(entry).isFile()) {
+          const dist = dirname(entry);
+          return [...context.bin(dist), ...localRuntime(dist)];
+        }
       }
     }
     const pkg = dirname(executable);
     const metadata = JSON.parse(readFileSync(join(pkg, "package.json"), "utf8"));
-    if (metadata.name === "@niwa-labs/ncode" && metadata.bin?.ncode === basename(executable)) return context.bin(pkg);
+    if (metadata.name === "@niwa-labs/ncode" && metadata.bin?.ncode === basename(executable)) {
+      return [...context.bin(pkg), ...localRuntime(pkg)];
+    }
   } catch {
     // An arbitrary wrapper gets only its own launcher and ordinary runtime paths.
   }

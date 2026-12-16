@@ -3,9 +3,9 @@
  *
  * nono is deny-by-default: nothing is readable or writable until it is granted. The manifest is
  * the flag list nono is run with. Writing, the network and sockets map one to one; a path that is a
- * file is granted as a file, since nono takes a directory flag only for a directory. Reading is an
- * allow-list in nono, so a `closed` entry needs no flag: what was never granted is already closed,
- * and a place granted inside a closed one stays granted. Carving a hole out of a granted directory
+ * file is granted as a file, since nono takes a directory flag only for a directory. Closed paths
+ * normally need no flag. For a verified project under a closed installation home we emit both
+ * the parent deny and an exact project exemption. Carving a hole out of a granted directory
  * cannot be said, so a `closed` place inside a place the box may read or write is refused rather
  * than weakened, and that includes the system places the profile grants: a read it would allow is
  * not left to look closed.
@@ -162,7 +162,7 @@ export interface NonoProfile {
   readonly command_policies?: ReturnType<typeof keychainPolicy>;
   readonly extends: "default";
   readonly groups: { readonly exclude: readonly string[] };
-  readonly filesystem: { readonly read: readonly string[]; readonly write: readonly string[]; readonly write_file: readonly string[] };
+  readonly filesystem: { readonly read: readonly string[]; readonly write: readonly string[]; readonly write_file: readonly string[]; readonly deny?: readonly string[] };
 }
 
 /**
@@ -408,9 +408,21 @@ export function nono(options: NonoOptions = {}): Sandbox<NonoManifest> {
       ...[spec.cwd, ...spec.read, ...spec.write, ...spec.sockets].map((place) => ({ place: expanded(place), by: place })),
       ...[...system, ...systemWrites(platform).map(expanded)].map((place) => ({ place, by: `${place} (a system place every box uses)` })),
     ];
+    const exception = spec.projectException;
+    if (exception && (platform !== "darwin" || exception.cwd !== spec.cwd ||
+        exception.root !== join(homedir(), ".codex") ||
+        !/^\/worktrees\/[^/]+\/[^/]+$/.test(spec.cwd.slice(exception.root.length)) ||
+        expanded(spec.cwd) !== spec.cwd || !spec.write.includes(spec.cwd) ||
+        !spec.closed.includes(exception.root) || expanded(exception.root) !== exception.root ||
+        !spec.cwd.startsWith(exception.root + "/") || /[*?[\]{}$\\]/.test(spec.cwd))) {
+      throw new BoxRefused([{ code: "adapter", message: "invalid or unsupported project exception" }], "nono");
+    }
     const carved = spec.closed.flatMap((closed) => {
       const boundary = expanded(closed);
-      const inside = granted.find(({ place }) => covers(place, boundary) || covers(boundary, place));
+      const inside = granted.find(({ place }) => {
+        if (exception && closed === exception.root && place === exception.cwd) return false;
+        return covers(place, boundary) || covers(boundary, place);
+      });
       if (inside === undefined) return [];
       const message = covers(inside.place, boundary)
         ? `nono cannot keep ${closed} closed inside ${inside.by}, which the box may use: its reads are an allow-list`
@@ -426,6 +438,7 @@ export function nono(options: NonoOptions = {}): Sandbox<NonoManifest> {
       ...(rawPath === undefined ? {} : { PATH: sanitizeGuestPath(rawPath, spec, platform) }),
       ...(account === undefined ? {} : { USER: account }),
     };
+    const profile = profileFor(platform);
     const config: NonoManifest = {
       sandbox: "nono",
       cwd: spec.cwd,
@@ -438,10 +451,15 @@ export function nono(options: NonoOptions = {}): Sandbox<NonoManifest> {
         ...(services.length === 0 ? {} : { keychainRead: services }),
         ...(bindDirs.length === 0 ? {} : { unixSocketBind: bindDirs }),
       },
-      profile: { ...profileFor(platform), ...(account === undefined ? {} : { command_policies: keychainPolicy(services, account) }) },
+      profile: {
+        ...profile,
+        ...(exception ? { filesystem: { ...profile.filesystem, deny: [exception.root] } } : {}),
+        ...(account === undefined ? {} : { command_policies: keychainPolicy(services, account) }),
+      },
       flags: [
         "--silent",
         "--read", spec.cwd,
+        ...(exception ? ["--bypass-protection", exception.cwd] : []),
         ...spec.read.flatMap((path) => grant(path, "read")),
         ...spec.write.flatMap((path) => grant(path, "write")),
         ...spec.sockets.flatMap((path) => ["--allow-unix-socket", path]),

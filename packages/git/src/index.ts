@@ -94,6 +94,7 @@ export type { RootRefusalCode } from "./roots.ts";
 import { tryResolveWorktreeGrants } from "./sandbox.ts";
 export {
   GitMetadataRefusal,
+  linkedCheckoutReads,
   WorktreeSandboxGrants,
   resolveWorktreeGrants,
   tryResolveWorktreeGrants,

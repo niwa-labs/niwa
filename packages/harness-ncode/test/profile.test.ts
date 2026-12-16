@@ -75,6 +75,41 @@ test("a direct Ncode distribution grants its own runtime files without granting 
   }
 });
 
+test("local build wrappers and direct bins read only verified SQLite runtime packages", () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "ncode-workspace-")));
+  try {
+    const dist = join(root, "dist");
+    const cli = join(dist, "cli.js");
+    const wrapper = join(root, "ncode");
+    const manifest = join(root, "package.json");
+    mkdirSync(dist);
+    writeFileSync(manifest, JSON.stringify({ name: "@niwa-labs/ncode" }));
+    writeFileSync(join(dist, "package.json"), JSON.stringify({ name: "@niwa-labs/ncode", bin: { ncode: "cli.js" } }));
+    writeFileSync(cli, "#!/bin/sh\n", { mode: 0o755 });
+    writeFileSync(wrapper, `#!/bin/sh\nexec node ${cli} "$@"\n`, { mode: 0o755 });
+    const deps = ["better-sqlite3", "bindings", "file-uri-to-path"].map((name) => {
+      const pkg = join(root, "node_modules", name);
+      mkdirSync(pkg, { recursive: true });
+      writeFileSync(join(pkg, "package.json"), JSON.stringify({ name }));
+      return pkg;
+    });
+    const read = (binary: string) => {
+      const instance = ncodeKind.bind({ id: "local", control: { binary } });
+      return resolveProfile(instance.profile!, "local", { home: root, env: { PATH: "/absent" } }).read;
+    };
+    for (const bin of [cli, wrapper]) expect(read(bin)).toEqual([bin, dist, manifest, ...deps]);
+    const redirect = join(root, "other");
+    mkdirSync(redirect);
+    writeFileSync(join(redirect, "package.json"), JSON.stringify({ name: "bindings" }));
+    const bindings = join(root, "node_modules", "bindings");
+    rmSync(bindings, { recursive: true });
+    symlinkSync(redirect, bindings);
+    expect(read(wrapper)).toEqual([wrapper, dist]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 const binary = process.env["NCODE_BIN"] ?? "ncode";
 const present = live && Bun.which(binary) !== null && (await nono().available());
 

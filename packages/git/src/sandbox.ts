@@ -19,6 +19,45 @@ import { registeredWorktree } from "./registration.ts";
 
 export { WorktreeSandboxGrants } from "./record-types.ts";
 
+/**
+ * An externally created linked checkout has no Niwa registration. Accept only Git's
+ * absolute, reciprocal pointers. Never inherit a managed checkout's write grants.
+ */
+export function linkedCheckoutReads(path: string): string[] | undefined {
+  try {
+    if (!isCanonicalDirectory(path)) return;
+    const dot = join(path, ".git");
+    const admin = /^gitdir: (\/[^\r\n\0]+)\r?\n?$/.exec(readGitPointer(dot))?.[1];
+    if (!admin || resolve(admin) !== admin || !isCanonicalDirectory(admin)) return;
+    const common = dirname(dirname(admin));
+    if (basename(common) !== ".git" || basename(dirname(admin)) !== "worktrees") return;
+    if (readGitPointer(join(admin, "gitdir")).trimEnd() !== dot ||
+        readGitPointer(join(admin, "commondir")).trimEnd() !== "../..") return;
+    if (!tryResolveWorktreeGrants({ path, repo: dirname(common), id: basename(admin) })) return;
+
+    const reads = [join(common, "objects"), join(common, "refs")];
+    if (!reads.every(isCanonicalDirectory)) return;
+    const head = readGitPointer(join(admin, "HEAD")).trimEnd();
+    if (!/^(?:ref: refs\/heads\/[^\s\0]+|[a-f0-9]{40}|[a-f0-9]{64})$/.test(head)) return;
+    // Homebrew Git treats an inaccessible local config as fatal even for status.
+    if (!lstatSync(join(common, "HEAD")).isFile()) return;
+    const files = ["HEAD", "commondir", "gitdir", "index"].map(name => join(admin, name));
+    files.push(join(common, "config"));
+    for (const name of ["packed-refs", "info/exclude"]) {
+      const file = join(common, name);
+      if (lstatSync(file, { throwIfNoEntry: false })) files.push(file);
+    }
+    for (const file of files) {
+      const stat = lstatSync(file);
+      if (!stat.isFile() || stat.nlink !== 1 || realpathSync(file) !== file) return;
+      reads.push(file);
+    }
+    return reads;
+  } catch {
+    return undefined;
+  }
+}
+
 const MAX_POINTER_BYTES = 8192;
 
 /** Coordinates of a registered managed Git worktree. */

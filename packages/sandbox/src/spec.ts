@@ -75,6 +75,8 @@ export const BoxSpecSchema = z.object({
    * them closed or refuses the spec. Empty unless the caller sets it.
    */
   closed: z.array(BoxPathSchema).default([]),
+  /** Only nono may exempt this exact project from the named installation boundary. */
+  projectException: z.strictObject({ root: BoxPathSchema, cwd: BoxPathSchema }).optional(),
   /** The only hosts the process may connect to. Empty: no outbound hosts. */
   net: z.array(NetHostSchema).default([]),
   /** The required inbound TCP listener. Absent: no host-reachable listener is granted. */

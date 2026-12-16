@@ -146,6 +146,8 @@ export interface Skipped {
 
 /** A box resolved: what it may use, what it may not, what was left out and the rules it needs. */
 export interface BoxPlan {
+  /** One writable project carved out of an otherwise closed installation home. */
+  readonly projectException?: { readonly root: string; readonly cwd: string };
   readonly cwd: string;
   /** The request after the host's default: every item and whether the host or the call gave it. */
   readonly request: { readonly mode: "allow" | "only"; readonly items: readonly { readonly item: AccessItemInput; readonly from: "host" | "call" }[] };
@@ -189,6 +191,11 @@ export interface SandboxOptions {
 
 /** What one box is resolved from. */
 export interface PlanInput {
+  /** Host-only verifier and installations whose home contains external projects. */
+  readonly linkedProject?: {
+    readonly owners: readonly string[];
+    readonly reads: (cwd: string) => readonly string[] | undefined;
+  };
   /** The working directory of the box, absolute. */
   readonly cwd: string;
   /** The host's default for this kind of box. */
@@ -730,9 +737,13 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
     if (!free && !rules.includes(rule)) rules.push(rule);
   };
 
+  let projectGranted = false;
   const grantProject = (from: Origin) => {
     if (input.noProject !== undefined) skipped.push({ place: cwd, from, why: input.noProject });
-    else paths.push({ path: cwd, mode: "write", from });
+    else {
+      projectGranted = true;
+      paths.push({ path: cwd, mode: "write", from });
+    }
   };
   const grantToolchains = (from: Origin) => {
     for (const [name, profile] of known) {
@@ -833,8 +844,27 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
     }
   }
 
+  // Only an actual project grant may open the exact verified root. Keep the
+  // installation closed for every other path, including probes and sockets.
+  const root = resolve(home, ".codex");
+  const prefix = root + "/worktrees/";
+  const linked = input.linkedProject;
+  let projectException: BoxPlan["projectException"];
+  if (linked && projectGranted && input.cwd === cwd && cwd.startsWith(prefix) &&
+      /^[^/]+\/[^/]+$/.test(cwd.slice(prefix.length)) &&
+      closed.some((one) => one.path === root) &&
+      closed.every((one) => !covers(one.path, cwd) ||
+        (one.path === root && linked.owners.some((owner) => one.from === "harness:" + owner))) &&
+      !always.some((one) => covers(one.path, cwd) || covers(cwd, one.path))) {
+    const reads = linked.reads(cwd);
+    if (reads && reads.every((path) => !covers(root, path) && realPlace(path) === path &&
+        !always.some((one) => covers(one.path, path) || covers(path, one.path)))) {
+      projectException = { root, cwd };
+      for (const path of reads) paths.push({ path, mode: "read", from: "repository" });
+    }
+  }
   for (const place of new Set([cwd, ...paths.map((one) => realPlace(one.path))])) {
-    const inside = closedAt(place);
+    const inside = place === projectException?.cwd ? undefined : closedAt(place);
     if (inside) {
       const how = place !== cwd ? "" : inside.from.startsWith("harness:")
         ? `. Choose a cwd outside that home, or start the owning harness ${inside.from.slice("harness:".length)}`
@@ -859,6 +889,7 @@ function planBox(input: PlanInput, registry: Registry): BoxPlan {
     cwd: given,
     request,
     paths: distinctNeeds(paths),
+    ...(projectException ? { projectException } : {}),
     net: distinctHosts(net),
     ...(listen === undefined ? {} : { listen }),
     ...(keychainRead === undefined ? {} : { keychainRead }),
@@ -948,6 +979,7 @@ export function planSpec(plan: BoxPlan, extra: { readonly env?: Readonly<Record<
     read: plan.paths.filter((need) => need.mode === "read").map((need) => need.path),
     write: plan.paths.filter((need) => need.mode === "write").map((need) => need.path),
     closed: [...new Set(plan.closed.map((one) => one.path))],
+    ...(plan.projectException ? { projectException: plan.projectException } : {}),
     net: plan.net.map((one) => one.host),
     ...(plan.listen === undefined ? {} : { listen: plan.listen }),
     ...(plan.keychainRead === undefined ? {} : { keychainRead: [...plan.keychainRead] }),
