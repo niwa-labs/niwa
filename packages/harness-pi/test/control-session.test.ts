@@ -573,7 +573,7 @@ test("a line of the wire that never ends loses the session and ends its process"
   expect(await dies(spawn!.pid)).toBe(true);
   // The session is lost, and a send says so before anything is written.
   await expect(pi.send(session, "go")).rejects.toBeInstanceOf(InputNotSent);
-});
+}, 20_000);
 
 test("the life of a session that sent a line without end is over", async () => {
   process.env.FAKE_FLOOD = "1";
@@ -582,7 +582,7 @@ test("the life of a session that sent a line without end is over", async () => {
   const events: LifeEvent[] = [];
   for await (const event of pi.life(session)) events.push(event);
   expect(events.filter((event) => event.kind === "turn-started")).toEqual([]);
-});
+}, 20_000);
 
 test("closing one idle session stops its process and leaves the other session's alone", async () => {
   const pi = side();

@@ -348,11 +348,20 @@ const SAMPLE_OPERATIONS: Record<string, OperationRow[]> = {
 };
 
 function setInputValue(input: HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement, value: string): void {
-  const proto = Object.getPrototypeOf(input);
-  const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+  const view = input.ownerDocument.defaultView;
+  const EventCtor = view?.Event ?? Event;
+  const proto =
+    input.tagName === "TEXTAREA"
+      ? (view?.HTMLTextAreaElement?.prototype ?? Object.getPrototypeOf(input))
+      : input.tagName === "SELECT"
+        ? (view?.HTMLSelectElement?.prototype ?? Object.getPrototypeOf(input))
+        : (view?.HTMLInputElement?.prototype ?? Object.getPrototypeOf(input));
+  const setter =
+    Object.getOwnPropertyDescriptor(proto, "value")?.set ??
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value")?.set;
   setter?.call(input, value);
-  input.dispatchEvent(new Event("input", { bubbles: true }));
-  input.dispatchEvent(new Event("change", { bubbles: true }));
+  input.dispatchEvent(new EventCtor("input", { bubbles: true }));
+  input.dispatchEvent(new EventCtor("change", { bubbles: true }));
 }
 
 describe("sessions trusted UI screens", () => {
@@ -703,10 +712,13 @@ describe("sessions trusted UI screens", () => {
     await act(async () => {
       setInputValue(promptField, "Inspect failing tests");
     });
+    await h.flush();
+    expect(promptField.value).toBe("Inspect failing tests");
 
     const form = container.querySelector("form")!;
+    const SubmitEventCtor = form.ownerDocument.defaultView?.Event ?? Event;
     await act(async () => {
-      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+      form.dispatchEvent(new SubmitEventCtor("submit", { bubbles: true, cancelable: true }));
     });
     await h.flush();
 

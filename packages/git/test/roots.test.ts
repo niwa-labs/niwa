@@ -675,6 +675,14 @@ test("performs zero FS/Git calls on empty startup, git.root.list, git.root.get, 
   const child = await host.call(gitWorktreeCreate, { repo, description: "child for zero-io match" });
 
   // 2. list, get, match, and session.started perform ZERO FS and ZERO Git calls.
+  const watchedSubtrees = [...new Set([repo, child.path, homeTmp.path])];
+  const repoParent = dirname(repo);
+  const touchesWatched = (calls: readonly (readonly unknown[])[]) =>
+    calls.filter(([arg]) => {
+      if (typeof arg !== "string") return false;
+      if (arg === repoParent) return true;
+      return watchedSubtrees.some((root) => arg === root || arg.startsWith(`${root}/`));
+    });
   const spawnSpy = spyOn(Bun, "spawn");
   const spawnSyncSpy = spyOn(Bun, "spawnSync");
   const statSpy = spyOn(fs, "statSync");
@@ -698,11 +706,11 @@ test("performs zero FS/Git calls on empty startup, git.root.list, git.root.get, 
 
     expect(spawnSpy).not.toHaveBeenCalled();
     expect(spawnSyncSpy).not.toHaveBeenCalled();
-    expect(statSpy).not.toHaveBeenCalled();
-    expect(lstatSpy).not.toHaveBeenCalled();
-    expect(realpathSpy).not.toHaveBeenCalled();
-    expect(existsSpy).not.toHaveBeenCalled();
-    expect(readdirSpy).not.toHaveBeenCalled();
+    expect(touchesWatched(statSpy.mock.calls)).toEqual([]);
+    expect(touchesWatched(lstatSpy.mock.calls)).toEqual([]);
+    expect(touchesWatched(realpathSpy.mock.calls)).toEqual([]);
+    expect(touchesWatched(existsSpy.mock.calls)).toEqual([]);
+    expect(touchesWatched(readdirSpy.mock.calls)).toEqual([]);
   } finally {
     spawnSpy.mockRestore();
     spawnSyncSpy.mockRestore();

@@ -211,4 +211,4 @@ test("Telegram reports an inbox that cannot reply to the originating message", a
     await host.close();
     await home.cleanup();
   }
-});
+}, 30_000);

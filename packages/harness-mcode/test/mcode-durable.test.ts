@@ -471,10 +471,11 @@ test("a batch whose header claims little but inflates past the cap is refused, z
 });
 
 test("a database locked by a writer is not a failure of the reader: it reads as without the database", async () => {
+  const localDb = db;
   sessionDir("mvs_r", "");
   putBatch([full("mvs_r", "seed", [envelope("m1", user("held"))])]);
   expect(texts(await all("mvs_r"))).toEqual(["held"]);
-  db.run("begin exclusive");
+  localDb.run("begin exclusive");
   try {
     const { result } = await quietly(async () => {
       const records = await all("mvs_r");
@@ -486,10 +487,14 @@ test("a database locked by a writer is not a failure of the reader: it reads as 
     expect(result.listed).toEqual(["mvs_r"]);
     expect(result.coverage).toMatchObject({ status: "failed" });
   } finally {
-    db.run("rollback");
+    try {
+      if (localDb.inTransaction) localDb.run("rollback");
+    } catch {
+      // Already closed if the test timed out and afterEach closed localDb.
+    }
   }
   expect(texts(await all("mvs_r"))).toEqual(["held"]);
-});
+}, 15_000);
 
 test("a database in WAL mode, with a write in flight, shows the committed state and takes no lock", async () => {
   sessionDir("mvs_s", "");

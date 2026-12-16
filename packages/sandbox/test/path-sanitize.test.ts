@@ -77,7 +77,7 @@ test("nono filters closed, ungranted, non-existent, relative and home-enclosing 
     "/usr/bin",
   ].join(":");
 
-  const adapter = nono();
+  const adapter = nono({ binary: "/usr/bin/nono" });
   const spec = boxSpec({
     cwd: work,
     read: [grantedDir, realTarget],
@@ -120,7 +120,7 @@ test("nono preserves harness PATH entries with granted executable files and igno
   await symlink(nodeTarget, nodeLink);
   await writeFile(configFile, "[user]\nname = test\n");
 
-  const adapter = nono();
+  const adapter = nono({ binary: "/usr/bin/nono" });
   const spec = boxSpec({
     cwd: work,
     // File-only grants as produced by a harness profile's `bin("node")` plus a non-executable config file.
@@ -137,7 +137,7 @@ test("nono preserves harness PATH entries with granted executable files and igno
 
 test("nono omits PATH when spec.env has no PATH and yields empty string when every entry is ungranted", async () => {
   const root = await makeRoot("nono-path-empty");
-  const adapter = nono();
+  const adapter = nono({ binary: "/usr/bin/nono" });
 
   expect("PATH" in adapter.manifest(boxSpec({ cwd: root, env: { FOO: "bar" } })).env).toBe(false);
   expect(adapter.manifest(boxSpec({ cwd: root, env: { PATH: "/pkg/env/global/bin:relative" } })).env["PATH"]).toBe("");
@@ -164,7 +164,7 @@ test("prepareBox and admit deliver sanitized PATH for toolchains with symlinked 
   const savedPath = process.env["PATH"];
   process.env["PATH"] = [grokBin, aliasBin, "/pkg/env/global/bin", "/usr/bin", "/bin"].join(":");
   try {
-    const adapter = nono();
+    const adapter = nono({ binary: "/usr/bin/nono" });
     const host = sandbox({ adapter });
     host.install("grok", { write: [grokHome] });
     host.install("pi", ({ bin }) => ({ read: [...bin(join(customNodeBin, "node"))] }));

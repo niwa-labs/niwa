@@ -176,13 +176,16 @@ test("the endpoints of the model are replaced through the standard API of the fi
 test("the profile of an installation holds its program, the runtime and its own home, and no more", async () => {
   const root = await tempDir("deepseek-profile");
   try {
+    const binDir = join(root, "bin");
+    const dshBin = await fakeBinary(binDir, "dsh", "dsh 1.0.0");
+    const realDsh = realPlace(dshBin);
     const home = join(root, ".dsh");
-    const binding = deepseek({ id: "deepseek-a", home, control: { program: ["/opt/homebrew/bin/dsh"] } });
-    const profile = resolveProfile(binding.profile ?? {}, "deepseek-a", { home: root, env: { PATH: "/opt/homebrew/bin" } });
+    const binding = deepseek({ id: "deepseek-a", home, control: { program: [dshBin] } });
+    const profile = resolveProfile(binding.profile ?? {}, "deepseek-a", { home: root, env: { PATH: binDir } });
 
     // The program of the installation, and the runtime it runs on: the `node` profile, which it uses.
-    expect(profile.read).toContain("/opt/homebrew/bin/dsh");
-    expect(profile.programs).toContain("/opt/homebrew/bin/dsh");
+    expect(profile.read).toContain(realDsh);
+    expect(profile.programs).toContain(realDsh);
     expect(profile.use).toEqual(["node"]);
 
     // Its own home is written, and the home of the user is not.

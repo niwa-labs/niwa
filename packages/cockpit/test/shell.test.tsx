@@ -2,7 +2,6 @@ import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { act } from "react";
 import { target, type Item } from "@niwa-labs/ui";
-import { CockpitApp, bootCockpit, readBasePath } from "../src/boot.tsx";
 import { createWebClient } from "../src/client.ts";
 import { appPath, decisions } from "../src/workspace.tsx";
 import { moduleAsset, loadScreen } from "../src/screen.tsx";
@@ -10,11 +9,15 @@ import { pages, route } from "../src/router.tsx";
 import { fetching, json } from "./support.ts";
 
 let createRoot: typeof import("react-dom/client").createRoot;
+let CockpitApp: typeof import("../src/boot.tsx").CockpitApp;
+let bootCockpit: typeof import("../src/boot.tsx").bootCockpit;
+let readBasePath: typeof import("../src/boot.tsx").readBasePath;
 
 beforeAll(async () => {
   GlobalRegistrator.register({ url: "file:///" });
   globalThis.IS_REACT_ACT_ENVIRONMENT = true;
   ({ createRoot } = await import("react-dom/client"));
+  ({ CockpitApp, bootCockpit, readBasePath } = await import("../src/boot.tsx"));
 });
 afterAll(async () => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = undefined;
