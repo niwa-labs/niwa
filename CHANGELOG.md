@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.10.4 — 2026-12-17
+## 0.10.5 — 2026-12-17
 
 - Declare standard API, subscription, and OAuth refresh hosts in every harness
   sandbox profile by default (Claude across all platforms, Codex, DeepSeek,
