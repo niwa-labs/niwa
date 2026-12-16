@@ -6,17 +6,15 @@
  * tool isolation flags, ACP tool policies, account profiles, and tool permission marks.
  */
 
-import { existsSync } from "node:fs";
-
 import { ADMITTED, NO_INSERT, UNSUPPORTED, VERIFIED, defineHarnessKind } from "@niwa-labs/harness";
 import type { HarnessBinding, InstanceOptions, KindCapabilities, SideCapabilities } from "@niwa-labs/harness";
 
 import { DEFAULT_BINARY, NCODE_ATTACHMENTS, NCODE_LAUNCH, ncodeControl } from "./control.ts";
 import type { NcodeControlOptions } from "./control.ts";
-import { DEFAULT_PROFILE, durablePathOf, homeOfProfile } from "@niwa-labs/harness-mcode/shared";
 import { distributionPrograms, externalToolsProgram, ncodeLauncher, versionedPrograms } from "./launcher.ts";
 import { NCODE_OPTIONS, mergeNcodeOptions } from "./options.ts";
 import type { NcodeSessionOptions } from "./options.ts";
+import { DEFAULT_PROFILE, NCODE_HOME_ENV, NCODE_PROFILES_DIR, resolveNcodeLocation } from "./paths.ts";
 import { NcodeReading } from "./reading.ts";
 
 /**
@@ -74,16 +72,19 @@ export function ncodeCapabilities(): KindCapabilities {
   };
 }
 
-/** What an installation of `ncode` is given: its id, profile, home, model, and control options. */
+/** What an installation of `ncode` is given: its id, profile, ncodeHome/home, model, and control options. */
 export interface NcodeInstanceOptions extends InstanceOptions {
   /**
-   * The account profile the installation belongs to. The control side is started with it, and the
-   * home is derived from it (`default` is `~/.minimax`, any other `~/.minimax-<profile>`) when no
-   * home is given. Without a profile the control side is started with `--profile default` when the
-   * home holds a durable history (whose wrapper has a default profile of its own that could move
-   * sessions to another home), and without one otherwise.
+   * The account profile the installation belongs to (`default` when omitted).
+   * The profile directory is `<NCODE_HOME || ~/.ncode>/profiles/<profile || default>` unless an
+   * explicit `home` is provided. Launch always passes explicit `--profile <profile|default>`.
    */
   readonly profile?: string;
+  /**
+   * Root Ncode directory (`NCODE_HOME`, default `~/.ncode`). Forwarded to the launched process as
+   * `NCODE_HOME` when configured so launch, resume, reading, and sandbox target the exact same root.
+   */
+  readonly ncodeHome?: string;
   /** Default Ncode-specific session options (e.g. `{ ptc: true }`) applied unless overridden per session. */
   readonly ncode?: NcodeSessionOptions;
   /**
@@ -99,30 +100,34 @@ export type NcodeOptions = Partial<NcodeInstanceOptions>;
 /** The profile an installation names, in its own options or its control side's. */
 const profileNamed = (options: NcodeInstanceOptions): string | undefined => options.profile ?? options.control?.profile;
 
+/** The Ncode root an installation names, in its own options or its control side's. */
+const ncodeHomeNamed = (options: NcodeInstanceOptions): string | undefined => options.ncodeHome ?? options.control?.ncodeHome;
+
 const binaryOf = (options: NcodeInstanceOptions): string =>
   options.control?.binary ?? options.binary?.path ?? DEFAULT_BINARY;
 
-/**
- * The profile the control side is started with. A profile that is named is passed. Without one,
- * a home with a durable history is started with `--profile default`, so that the default profile
- * of the launcher wrapper cannot move sessions to another home.
- */
-function profileOf(options: NcodeInstanceOptions & { readonly home: string }): { profile?: string } {
-  const named = profileNamed(options);
-  if (named !== undefined) return { profile: named };
-  return existsSync(durablePathOf(options.home)) ? { profile: DEFAULT_PROFILE } : {};
-}
+const locationOf = (options: NcodeInstanceOptions) =>
+  resolveNcodeLocation({
+    ...(options.home === undefined ? {} : { home: options.home }),
+    ...(ncodeHomeNamed(options) === undefined ? {} : { ncodeHome: ncodeHomeNamed(options) }),
+    ...(profileNamed(options) === undefined ? {} : { profile: profileNamed(options) }),
+  });
 
 const baseKind = defineHarnessKind<NcodeInstanceOptions>({
   name: "ncode",
   capabilities: ncodeCapabilities(),
   implements: ["reading", "control"],
   sides: buildNcodeSides(false, true),
-  detect: { binary: "ncode", home: "~/.minimax" },
+  detect: {
+    binary: "ncode",
+    home: "~/.ncode/profiles/default",
+    homeFromEnv: { variable: NCODE_HOME_ENV, subdirectory: `${NCODE_PROFILES_DIR}/${DEFAULT_PROFILE}` },
+  },
   options: NCODE_OPTIONS,
-  home: (options) => homeOfProfile(profileNamed(options)),
-  // Its program, the runtime the program runs on, and the home of its profile (sign-in, sessions,
-  // logs, configuration). Its model endpoint depends on the profile: the installation names it (`net`).
+  home: (options) => locationOf(options).home,
+  // Its program, the runtime the program runs on, and the active profile directory alone
+  // (`<NCODE_HOME || ~/.ncode>/profiles/<profile || default>` — never the parent root or sibling
+  // profiles). Its model endpoint depends on the profile: the installation names it (`net`).
   profile: {
     status: "verified",
     of: (options) => (context) => {
@@ -138,27 +143,32 @@ const baseKind = defineHarnessKind<NcodeInstanceOptions>({
       };
     },
   },
-  bind: (options) => ({
-    reading: new NcodeReading({ harness: options.id, home: options.home }),
-    control: ncodeControl({
-      harness: options.id,
-      ...(options.control ?? {}),
-      ...(options.ncode === undefined && options.control?.ncode === undefined
-        ? {}
-        : { ncode: mergeNcodeOptions(options.ncode, options.control?.ncode) }),
-      binary: binaryOf(options),
-      ...(options.model === undefined ? {} : { model: options.model }),
-      ...(options.effort === undefined ? {} : { effort: options.effort }),
-      home: options.home,
-      ...profileOf(options),
-    }),
-  }),
+  bind: (options) => {
+    const location = locationOf(options);
+    return {
+      reading: new NcodeReading({ harness: options.id, home: location.home }),
+      control: ncodeControl({
+        harness: options.id,
+        ...(options.control ?? {}),
+        ...(options.ncode === undefined && options.control?.ncode === undefined
+          ? {}
+          : { ncode: mergeNcodeOptions(options.ncode, options.control?.ncode) }),
+        binary: binaryOf(options),
+        ...(options.model === undefined ? {} : { model: options.model }),
+        ...(options.effort === undefined ? {} : { effort: options.effort }),
+        home: location.home,
+        profile: location.profile,
+        ...(location.ncodeHome === undefined ? {} : { ncodeHome: location.ncodeHome }),
+      }),
+    };
+  },
 });
 
 /** The kind "ncode". */
 export const ncodeKind = {
   ...baseKind,
   bind(options: NcodeInstanceOptions): HarnessBinding {
+    const location = locationOf(options);
     const launcher = ncodeLauncher(binaryOf(options));
     const supported = launcher !== undefined && externalToolsProgram(launcher) !== undefined;
     // Ncode's control side speaks the ACP tool policy whatever the launcher probes: a binary too
@@ -168,6 +178,9 @@ export const ncodeKind = {
     const control = sides.control;
     return baseKind.bind({
       ...options,
+      home: location.home,
+      profile: location.profile,
+      ...(location.ncodeHome === undefined ? {} : { ncodeHome: location.ncodeHome }),
       ...(launcher === undefined ? {} : { control: { ...options.control, binary: launcher.path } }),
       sides:
         !supported && control?.tools?.niwaOnly === true
@@ -177,7 +190,7 @@ export const ncodeKind = {
   },
 };
 
-/** One installation of Ncode: `ncode` at the home of its profile (`~/.minimax`) unless the options say otherwise. */
+/** One installation of Ncode: `ncode` at `<NCODE_HOME || ~/.ncode>/profiles/<profile || default>` unless options say otherwise. */
 export function ncode(options: NcodeOptions = {}): HarnessBinding {
   return ncodeKind.bind({ ...options, id: options.id ?? "ncode" });
 }

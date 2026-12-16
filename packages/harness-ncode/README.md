@@ -52,11 +52,13 @@ asks for a list.
 
 ## Profiles and history
 
-Each Ncode profile maps to its own home directory (`default` is `~/.minimax`,
-any other is `~/.minimax-<profile>`), passed via `--profile`. `NcodeReading`
-reads per-session durable SQLite databases (`durable-history/sessions/<id>/`)
-first, falling back to the legacy shared durable store, `messages.jsonl`, and
-`ledger.jsonl`.
+Every Ncode profile lives on the same sibling level under `NCODE_HOME` (default `~/.ncode`):
+`<NCODE_HOME>/profiles/<profile>`, with the default profile at `<NCODE_HOME>/profiles/default`.
+Launches always pass explicit `--profile <name|default>` along with `NCODE_DISABLE_TELEMETRY=1`,
+`NCODE_SERVER_MODE=off`, and `NCODE_HOME` when configured. Sandbox confinement grants only the
+active profile directory, never the parent root or sibling profiles. `NcodeReading` reads
+per-session durable SQLite databases (`durable-history/sessions/<id>/`) first, falling back to
+the legacy shared durable store, `messages.jsonl`, and `ledger.jsonl`.
 
 ## Tests
 

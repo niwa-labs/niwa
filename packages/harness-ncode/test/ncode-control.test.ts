@@ -25,15 +25,20 @@ import {
   NCODE_BUILTIN_TASK_MODES,
   NCODE_OPTIONS,
   NcodePromptTier,
+  NcodeReading,
   NcodeSessionOptions,
   NcodeTaskMode,
   homeNameOfProfile,
   homeOfProfile,
   ncode,
   ncodeControl,
+  ncodeHomeOf,
   ncodeKind,
   ncodeModelOptionValue,
   ncodeOptionFlags,
+  profileDirOf,
+  profileNameOf,
+  resolveNcodeLocation,
   servesSteer,
   type NcodeSessionControl,
 } from "../src/index.ts";
@@ -183,6 +188,7 @@ if (process.argv.slice(2).join(" ") === "acp --help") {
     appendFileSync(new URL("probe.log", import.meta.url), JSON.stringify({
       cwd: process.cwd(), path: process.env.PATH, sessionEnv: process.env.NIWA_ID !== undefined,
       nodeOptions: process.env.NODE_OPTIONS !== undefined, sentinel: process.env.PROBE_SENTINEL !== undefined,
+      ncodeTelemetry: process.env.NCODE_DISABLE_TELEMETRY, ncodeServerMode: process.env.NCODE_SERVER_MODE,
     }) + "\\n");
     process.stdout.write(readFileSync(help, "utf8"));
   }
@@ -195,7 +201,14 @@ let structuredPrompt;
 let detachedTurnId;
 const structuredScenario = new URL("structured-scenario", import.meta.url);
 appendFileSync(${JSON.stringify(join(dir, "argv.log"))}, JSON.stringify(process.argv.slice(2)) + "\\n");
-appendFileSync(${JSON.stringify(join(dir, "env.log"))}, JSON.stringify({ mode: process.env.MCODE_SERVER_MODE, id: process.env.NIWA_ID }) + "\\n");
+appendFileSync(${JSON.stringify(join(dir, "env.log"))}, JSON.stringify({
+  ncodeServerMode: process.env.NCODE_SERVER_MODE,
+  ncodeDisableTelemetry: process.env.NCODE_DISABLE_TELEMETRY,
+  ncodeHome: process.env.NCODE_HOME,
+  mcodeServerMode: process.env.MCODE_SERVER_MODE,
+  mcodeDisableTelemetry: process.env.MCODE_DISABLE_TELEMETRY,
+  id: process.env.NIWA_ID,
+}) + "\\n");
 const send = (message) => process.stdout.write(JSON.stringify(message) + "\\n");
 for await (const chunk of Bun.stdin.stream()) {
   buffer += decoder.decode(chunk);
@@ -738,7 +751,7 @@ test("subscription exhausted nextRetryAtMs propagates retryAfterMs and structure
   expect(third.failure).toEqual({ kind: "overloaded", code: "SESSION_BUSY" });
 });
 
-const ISOLATED_ARGV = ["acp", "--no-builtin-tools", "--session-mcp-only"];
+const ISOLATED_ARGV = ["acp", "--no-builtin-tools", "--session-mcp-only", "--profile", "default"];
 const TOOL_HELP = "Options:\n  --no-builtin-tools    Disable native tools\n  --session-mcp-only    Use the client's MCP servers\n";
 
 test("the registry advertises isolation only for an ncode executable with both ACP flags", async () => {
@@ -988,6 +1001,7 @@ test("the isolation probe uses the host launcher and never the session cwd or en
   expect(probes).toEqual([{
     cwd: await realpath(dir),
     path: expect.not.stringContaining(guestPath), sessionEnv: false, nodeOptions: false, sentinel: false,
+    ncodeTelemetry: "1", ncodeServerMode: "off",
   }]);
   expect(selected).toEqual([ISOLATED_ARGV]);
   expect(await control.state(started.session)).toBe("idle");
@@ -1003,7 +1017,7 @@ test("an all-tools ncode receives no isolation flags and cannot be warm-restrict
     .rejects.toMatchObject({ code: "Unsupported" });
   await control.stop(id);
   await control.resume(id, { cwd: dir, tools: "all" });
-  expect(await argvOf()).toEqual([["acp"], ["acp"]]);
+  expect(await argvOf()).toEqual([["acp", "--profile", "default"], ["acp", "--profile", "default"]]);
 });
 
 for (const first of ["all", "niwa-only"] as const) {
@@ -1017,7 +1031,7 @@ for (const first of ["all", "niwa-only"] as const) {
       control.resume(id, { cwd: dir, tools: other }),
     ]);
     expect(results).toMatchObject([{ status: "fulfilled" }, { status: "rejected", reason: { code: "Unsupported" } }]);
-    expect(await argvOf()).toEqual([first === "all" ? ["acp"] : ISOLATED_ARGV]);
+    expect(await argvOf()).toEqual([first === "all" ? ["acp", "--profile", "default"] : ISOLATED_ARGV]);
   });
 }
 
@@ -1063,11 +1077,11 @@ test("NCODE_OPTIONS: ptc emits --ptc / --no-ptc / neither, remembers on cold res
   await control.resume(session, { cwd: dir });
 
   expect(await argvOf()).toEqual([
-    ["acp"],
-    ["acp", "--ptc"],
-    ["acp", "--ptc"],
-    ["acp", "--no-ptc"],
-    ["acp", "--no-ptc"],
+    ["acp", "--profile", "default"],
+    ["acp", "--ptc", "--profile", "default"],
+    ["acp", "--ptc", "--profile", "default"],
+    ["acp", "--no-ptc", "--profile", "default"],
+    ["acp", "--no-ptc", "--profile", "default"],
   ]);
 });
 
@@ -1173,9 +1187,9 @@ test("NCODE_OPTIONS validates and emits all prompt, mode, advisor, context, stag
   await control.resume(session, { cwd: dir, blocks: { ncode: { mode: "deep", structuralGuards: false } } });
 
   expect(await argvOf()).toEqual([
-    ["acp", ...ncodeOptionFlags(full)],
-    ["acp", ...ncodeOptionFlags(full)],
-    ["acp", ...ncodeOptionFlags({ ...full, mode: "deep", structuralGuards: false })],
+    ["acp", ...ncodeOptionFlags(full), "--profile", "default"],
+    ["acp", ...ncodeOptionFlags(full), "--profile", "default"],
+    ["acp", ...ncodeOptionFlags({ ...full, mode: "deep", structuralGuards: false }), "--profile", "default"],
   ]);
 });
 
@@ -1246,8 +1260,8 @@ test("instance-level ncode defaults apply and merge with per-session overrides",
   await control.start({ prompt: promptFromText(""), cwd: dir });
   await control.start({ prompt: promptFromText(""), cwd: dir, blocks: { ncode: { ptc: false, compaction: "structured_tail" } } });
   expect(await argvOf()).toEqual([
-    ["acp", "--mode", "build", "--ptc", "--advisor-mode", "guarded"],
-    ["acp", "--mode", "build", "--no-ptc", "--advisor-mode", "guarded", "--compaction", "structured_tail"],
+    ["acp", "--mode", "build", "--ptc", "--advisor-mode", "guarded", "--profile", "default"],
+    ["acp", "--mode", "build", "--no-ptc", "--advisor-mode", "guarded", "--compaction", "structured_tail", "--profile", "default"],
   ]);
 });
 
@@ -1388,22 +1402,26 @@ test("a turn that is followed is no longer asked about once the control side is 
   expect(await control.state(id)).toBe("unknown");
 }, 15_000);
 
-async function fakeKind(options: { profile?: string; home?: string; control?: { profile?: string } }) {
+async function fakeKind(options: { profile?: string; home?: string; ncodeHome?: string; control?: { profile?: string; ncodeHome?: string } }) {
   dir = await tempDir("ncode-profile");
   const binary = join(dir, "ncode");
   await writeFile(binary, FAKE_NCODE);
   await chmod(binary, 0o755);
-  const kind = ncode({ home: join(dir, "home"), ...options, control: { mode: "full", ...options.control, binary } });
+  const kind = ncode({ ...(options.home === undefined && options.ncodeHome === undefined ? { home: join(dir, "home") } : {}), ...options, control: { mode: "full", ...options.control, binary } });
   control = kind.control as NcodeSessionControl;
   await control.start({ prompt: promptFromText(""), cwd: dir });
   return argvOf();
 }
 
-test("without a profile, an ncode home with a durable history is started with --profile default", async () => {
+const envLogOf = async (): Promise<Array<Record<string, unknown>>> =>
+  (await readFile(join(dir, "env.log"), "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+
+test("without a profile, ncode is always started with --profile default and NCODE_* env", async () => {
   dir = await tempDir("ncode-fork");
   const forkHome = join(dir, "home");
-  await mkdir(join(forkHome, "durable-history"), { recursive: true });
-  await writeFile(join(forkHome, "durable-history", "sessions.g1.db"), "");
   const binary = join(dir, "ncode");
   await writeFile(binary, FAKE_NCODE);
   await chmod(binary, 0o755);
@@ -1411,6 +1429,16 @@ test("without a profile, an ncode home with a durable history is started with --
   control = kind.control as NcodeSessionControl;
   await control.start({ prompt: promptFromText(""), cwd: dir });
   expect(await argvOf()).toEqual([["acp", "--profile", "default"]]);
+  expect(await envLogOf()).toEqual([
+    {
+      ncodeServerMode: "off",
+      ncodeDisableTelemetry: "1",
+      ncodeHome: process.env["NCODE_HOME"],
+      mcodeServerMode: process.env["MCODE_SERVER_MODE"],
+      mcodeDisableTelemetry: process.env["MCODE_DISABLE_TELEMETRY"],
+      id: undefined,
+    },
+  ]);
 });
 
 test("the profile of the kind is the profile the agent is started with", async () => {
@@ -1426,18 +1454,120 @@ test("an explicit home and a profile are both kept", async () => {
   expect(argv).toEqual([["acp", "--profile", "work"]]);
 });
 
-test("the home follows the profile: default is ~/.minimax, any other is ~/.minimax-<profile>", () => {
-  expect(homeNameOfProfile(undefined)).toBe(".minimax");
-  expect(homeNameOfProfile("default")).toBe(".minimax");
-  expect(homeNameOfProfile("work")).toBe(".minimax-work");
-  expect(homeOfProfile("work", "/h")).toBe("/h/.minimax-work");
-  expect(homeOfProfile(undefined, "/h")).toBe("/h/.minimax");
+test("explicit ncodeHome, ambient NCODE_HOME, and standard <ncodeHome>/profiles/<name> homes forward NCODE_HOME and --profile", async () => {
+  const customRoot = join(await tempDir("ncode-custom-root"), "root");
+  const prev = process.env["NCODE_HOME"];
+  try {
+    expect(await fakeKind({ ncodeHome: customRoot, profile: "astrum" })).toEqual([["acp", "--profile", "astrum"]]);
+    expect((await envLogOf())[0]).toMatchObject({
+      ncodeServerMode: "off",
+      ncodeDisableTelemetry: "1",
+      ncodeHome: customRoot,
+    });
+    await control?.dispose();
+    control = undefined;
+    await rm(dir, { recursive: true, force: true });
+    dir = "";
+
+    expect(await fakeKind({ home: join(customRoot, "profiles", "astrum") })).toEqual([["acp", "--profile", "astrum"]]);
+    expect((await envLogOf())[0]).toMatchObject({
+      ncodeServerMode: "off",
+      ncodeDisableTelemetry: "1",
+      ncodeHome: customRoot,
+    });
+    await control?.dispose();
+    control = undefined;
+    await rm(dir, { recursive: true, force: true });
+    dir = "";
+
+    process.env["NCODE_HOME"] = customRoot;
+    dir = await tempDir("ncode-ambient-home");
+    const binary = join(dir, "ncode");
+    await writeFile(binary, FAKE_NCODE);
+    await chmod(binary, 0o755);
+    const ambientBound = ncode({ control: { mode: "full", binary } });
+    expect(ambientBound.instance.home).toBe(join(customRoot, "profiles", "default"));
+    control = ambientBound.control as NcodeSessionControl;
+    await control.start({ prompt: promptFromText(""), cwd: dir });
+    expect(await argvOf()).toEqual([["acp", "--profile", "default"]]);
+    expect((await envLogOf())[0]).toMatchObject({
+      ncodeServerMode: "off",
+      ncodeDisableTelemetry: "1",
+      ncodeHome: customRoot,
+    });
+  } finally {
+    if (prev === undefined) delete process.env["NCODE_HOME"];
+    else process.env["NCODE_HOME"] = prev;
+    await rm(join(customRoot, ".."), { recursive: true, force: true });
+  }
 });
 
-test("the profile of an ncode installation writes the home of its profile", () => {
-  const bound = ncodeKind.bind({ id: "ncode-fake", profile: "work" });
-  const profile = resolveProfile(bound.profile ?? {}, "ncode-fake", { home: homedir(), env: {} });
-  expect(profile.write).toEqual([homeOfProfile("work")]);
+test("all profiles live at <NCODE_HOME || ~/.ncode>/profiles/<profile || default>", () => {
+  expect(profileNameOf(undefined)).toBe("default");
+  expect(profileNameOf("")).toBe("default");
+  expect(profileNameOf("  ")).toBe("default");
+  expect(profileNameOf("DEFAULT")).toBe("default");
+  expect(profileNameOf("astrum")).toBe("astrum");
+  expect(() => profileNameOf("../other")).toThrow(RangeError);
+  expect(() => profileNameOf("a/b")).toThrow(RangeError);
+  expect(() => profileNameOf("..")).toThrow(RangeError);
+
+  expect(homeNameOfProfile(undefined)).toBe(join(".ncode", "profiles", "default"));
+  expect(homeNameOfProfile("default")).toBe(join(".ncode", "profiles", "default"));
+  expect(homeNameOfProfile("work")).toBe(join(".ncode", "profiles", "work"));
+  expect(homeOfProfile("work", "/h")).toBe("/h/.ncode/profiles/work");
+  expect(homeOfProfile(undefined, "/h")).toBe("/h/.ncode/profiles/default");
+  expect(homeOfProfile("astrum", "/h", { NCODE_HOME: "/custom/ncode" })).toBe("/custom/ncode/profiles/astrum");
+  expect(homeOfProfile(undefined, "/h", { NCODE_HOME: "/custom/ncode" })).toBe("/custom/ncode/profiles/default");
+  expect(profileDirOf("astrum", "/custom/ncode")).toBe("/custom/ncode/profiles/astrum");
+  expect(profileDirOf(undefined, "/custom/ncode")).toBe("/custom/ncode/profiles/default");
+  expect(ncodeHomeOf({ base: "/h" })).toBe("/h/.ncode");
+  expect(ncodeHomeOf({ base: "/h", env: { NCODE_HOME: "/srv/ncode" } })).toBe("/srv/ncode");
+  expect(ncodeHomeOf({ ncodeHome: "~/my-ncode", base: "/h" })).toBe("/h/my-ncode");
+
+  expect(resolveNcodeLocation({ base: "/h", env: {} })).toEqual({
+    home: "/h/.ncode/profiles/default",
+    profile: "default",
+    ncodeHome: undefined,
+  });
+  expect(resolveNcodeLocation({ base: "/h", env: {}, profile: "astrum" })).toEqual({
+    home: "/h/.ncode/profiles/astrum",
+    profile: "astrum",
+    ncodeHome: undefined,
+  });
+  expect(resolveNcodeLocation({ base: "/h", env: { NCODE_HOME: "/srv/ncode" }, profile: "astrum" })).toEqual({
+    home: "/srv/ncode/profiles/astrum",
+    profile: "astrum",
+    ncodeHome: "/srv/ncode",
+  });
+  expect(resolveNcodeLocation({ base: "/h", env: {}, home: "/srv/ncode/profiles/astrum" })).toEqual({
+    home: "/srv/ncode/profiles/astrum",
+    profile: "astrum",
+    ncodeHome: "/srv/ncode",
+  });
+});
+
+test("the profile of an ncode installation writes only its active profile directory", () => {
+  const prev = process.env["NCODE_HOME"];
+  try {
+    delete process.env["NCODE_HOME"];
+    const defaultBound = ncodeKind.bind({ id: "ncode-default" });
+    const defaultProfile = resolveProfile(defaultBound.profile ?? {}, "ncode-default", { home: homedir(), env: {} });
+    expect(defaultProfile.write).toEqual([join(homedir(), ".ncode", "profiles", "default")]);
+
+    const workBound = ncodeKind.bind({ id: "ncode-work", profile: "work" });
+    const workProfile = resolveProfile(workBound.profile ?? {}, "ncode-work", { home: homedir(), env: {} });
+    expect(workProfile.write).toEqual([join(homedir(), ".ncode", "profiles", "work")]);
+
+    process.env["NCODE_HOME"] = "/srv/custom-ncode";
+    const envBound = ncodeKind.bind({ id: "ncode-astrum", profile: "astrum" });
+    const envProfile = resolveProfile(envBound.profile ?? {}, "ncode-astrum", { home: homedir(), env: {} });
+    expect(envBound.instance.home).toBe("/srv/custom-ncode/profiles/astrum");
+    expect(envProfile.write).toEqual(["/srv/custom-ncode/profiles/astrum"]);
+  } finally {
+    if (prev === undefined) delete process.env["NCODE_HOME"];
+    else process.env["NCODE_HOME"] = prev;
+  }
 });
 
 test("ncode takes the working mode in session/new and session/load _meta as well as config options", async () => {
@@ -1671,5 +1801,150 @@ for await (const chunk of Bun.stdin.stream()) {
   expect(loads).toEqual([
     { spawnCwd: workspace, loadCwd: workspace, sessionId: "mvs_ncode_ext" },
     { spawnCwd: projWorkspace, loadCwd: projWorkspace, sessionId: "mvs_ncode_proj" },
+  ]);
+});
+
+test("launch, warm/cold resume, reading, and sandbox profile all target the exact same <NCODE_HOME>/profiles/<name>", async () => {
+  dir = await tempDir("ncode-profile-alignment");
+  const ncodeHome = join(dir, "ncode-root");
+  const defaultDir = join(ncodeHome, "profiles", "default");
+  const astrumDir = join(ncodeHome, "profiles", "astrum");
+  const defaultWorkspace = join(dir, "ws-default");
+  const astrumWorkspace = join(dir, "ws-astrum");
+  await mkdir(defaultWorkspace, { recursive: true });
+  await mkdir(astrumWorkspace, { recursive: true });
+  const realDefaultWs = await realpath(defaultWorkspace);
+  const realAstrumWs = await realpath(astrumWorkspace);
+
+  // Seed separate sessions and runtime-state.sqlite inside each sibling profile directory.
+  const seedProfile = async (profileDir: string, native: string, workspaceDir: string, title: string, text: string) => {
+    const encoded = Buffer.from(native).toString("base64url");
+    const sessDir = join(profileDir, "v2", "sessions", "2026", "12", "16", `12-00-00-000-session_${encoded}`);
+    await mkdir(sessDir, { recursive: true });
+    await writeFile(join(sessDir, "manifest.json"), JSON.stringify({ sessionId: native, createdAtMs: 1000, updatedAtMs: 2000 }));
+    await writeFile(
+      join(sessDir, "messages.jsonl"),
+      JSON.stringify({ message_id: `msg-${native}`, turn_id: "t1", message: { role: "user", content: [{ type: "text", text }], timestamp: 1000 } }) + "\n",
+    );
+    await mkdir(join(profileDir, "v2", "sqlite"), { recursive: true });
+    const db = new Database(join(profileDir, "v2", "sqlite", "runtime-state.sqlite"));
+    db.run(`
+      create table local_runtime_sessions (
+        session_id text primary key,
+        record_json text not null,
+        workspace_dir text,
+        project_workspace_dir text,
+        title text
+      )
+    `);
+    db.run("insert into local_runtime_sessions values (?, ?, ?, ?, ?)", [native, "{}", workspaceDir, null, title]);
+    db.close();
+  };
+
+  await seedProfile(defaultDir, "mvs_default_1", realDefaultWs, "Default Session", "hello default");
+  await seedProfile(astrumDir, "mvs_astrum_1", realAstrumWs, "Astrum Session", "hello astrum");
+
+  const launchLog = join(dir, "aligned-launch.log");
+  const binary = join(dir, "fake-ncode-aligned");
+  await writeFile(
+    binary,
+    `#!/usr/bin/env bun
+const { appendFileSync } = await import("node:fs");
+if (process.argv.slice(2).join(" ") === "acp --help") process.exit(0);
+appendFileSync(${JSON.stringify(launchLog)}, JSON.stringify({
+  argv: process.argv.slice(2),
+  cwd: process.cwd(),
+  ncodeHome: process.env.NCODE_HOME,
+  ncodeServerMode: process.env.NCODE_SERVER_MODE,
+  ncodeDisableTelemetry: process.env.NCODE_DISABLE_TELEMETRY,
+}) + "\\n");
+const decoder = new TextDecoder();
+let buffer = "";
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+for await (const chunk of Bun.stdin.stream()) {
+  buffer += decoder.decode(chunk);
+  let at = buffer.indexOf("\\n");
+  while (at !== -1) {
+    const msg = JSON.parse(buffer.slice(0, at));
+    buffer = buffer.slice(at + 1);
+    at = buffer.indexOf("\\n");
+    if (msg.method === "initialize") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          _meta: { "minimax-code/extensions": { version: 1, methods: ["mcode/session/turn_status", "session/history"], notifications: [] } },
+        },
+      });
+    } else if (msg.method === "mcode/session/turn_status") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { activeTurn: null, latestActivity: null, queue: { pendingCount: 0, paused: false } } });
+    } else if (msg.method === "session/new") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "mvs_astrum_1" } });
+    } else if (msg.method === "session/load") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { modes: {}, configOptions: [] } });
+    } else if (msg.id !== undefined) {
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    }
+  }
+}
+`,
+  );
+  await chmod(binary, 0o755);
+
+  const astrumBinding = ncode({ id: "ncode-astrum", ncodeHome, profile: "astrum", control: { binary, mode: "full" } });
+  const defaultBinding = ncode({ id: "ncode-default", ncodeHome, control: { binary, mode: "full" } });
+
+  // 1. Instance homes and sandbox write targets match exact sibling profile directories.
+  expect(astrumBinding.instance.home).toBe(astrumDir);
+  expect(defaultBinding.instance.home).toBe(defaultDir);
+  expect(resolveProfile(astrumBinding.profile!, "ncode-astrum", { home: dir, env: {} }).write).toEqual([astrumDir]);
+  expect(resolveProfile(defaultBinding.profile!, "ncode-default", { home: dir, env: {} }).write).toEqual([defaultDir]);
+
+  // 2. Reading sides (both bound and direct NcodeReading with profile + ncodeHome) see ONLY their own profile.
+  const astrumSessions = await Array.fromAsync(astrumBinding.reading!.list());
+  const defaultSessions = await Array.fromAsync(defaultBinding.reading!.list());
+  const directAstrumReader = new NcodeReading({ harness: harnessId("ncode-astrum"), ncodeHome, profile: "astrum" });
+  const directAstrumSessions = await Array.fromAsync(directAstrumReader.list());
+  expect(astrumSessions.map((s) => ({ native: String(s.id.native), cwd: s.cwd, title: s.title }))).toEqual([
+    { native: "mvs_astrum_1", cwd: realAstrumWs, title: "Astrum Session" },
+  ]);
+  expect(directAstrumSessions.map((s) => String(s.id.native))).toEqual(["mvs_astrum_1"]);
+  expect(defaultSessions.map((s) => ({ native: String(s.id.native), cwd: s.cwd, title: s.title }))).toEqual([
+    { native: "mvs_default_1", cwd: realDefaultWs, title: "Default Session" },
+  ]);
+  expect(astrumBinding.reading!.storageGroup?.().root).not.toBe(defaultBinding.reading!.storageGroup?.().root);
+
+  // 3. Control launch, warm resume, and cold resume all use the exact profile, NCODE_HOME, and persisted workspace_dir.
+  control = astrumBinding.control as NcodeSessionControl;
+  const astrumSessionId = sessionId(harnessId("ncode-astrum"), "mvs_astrum_1");
+  // Cold resume without explicit cwd resolves workspace_dir from <ncodeHome>/profiles/astrum/v2/sqlite/runtime-state.sqlite.
+  await control.resume(astrumSessionId);
+  // Warm resume reuses the live process without spawning a second one.
+  await control.resume(astrumSessionId);
+  await control.stop(astrumSessionId);
+  // Fresh start + stop.
+  const started = await control.start({ prompt: promptFromText(""), cwd: realAstrumWs });
+  await control.stop(started.session);
+
+  const launches = (await readFile(launchLog, "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as Record<string, unknown>);
+  expect(launches).toEqual([
+    {
+      argv: ["acp", "--profile", "astrum"],
+      cwd: realAstrumWs,
+      ncodeHome,
+      ncodeServerMode: "off",
+      ncodeDisableTelemetry: "1",
+    },
+    {
+      argv: ["acp", "--profile", "astrum"],
+      cwd: realAstrumWs,
+      ncodeHome,
+      ncodeServerMode: "off",
+      ncodeDisableTelemetry: "1",
+    },
   ]);
 });

@@ -25,7 +25,6 @@ import {
   MCODE_LAUNCH,
   STOP_TURN,
   createMinimaxAcpControl,
-  homeOfProfile,
   mcodeModelOptionValue,
   minimaxReplyIdentity,
   servesExtensionMethod,
@@ -71,6 +70,7 @@ import type {
 } from "./protocol.ts";
 import { externalToolsProgram, NCODE_EXTERNAL_TOOL_FLAGS, ncodeLauncher } from "./launcher.ts";
 import { NCODE_OPTION_KEYS, NcodeSessionOptions, mergeNcodeOptions, ncodeBlockOf, ncodeOptionFlags } from "./options.ts";
+import { resolveNcodeLocation } from "./paths.ts";
 
 export { servesSteer, mcodeModelOptionValue as ncodeModelOptionValue };
 export type { PermissionDecision, PermissionPolicy, PermissionRequest };
@@ -82,8 +82,10 @@ export const NCODE_ATTACHMENTS: AttachmentCapabilities = MCODE_ATTACHMENTS;
 export const DEFAULT_BINARY = "ncode";
 
 export interface NcodeControlOptions extends McodeControlOptions {
-  /** The account profile, when the caller pins one. Each profile is a separate account. */
+  /** The account profile (`default` when omitted). Each profile lives at `<NCODE_HOME>/profiles/<profile>`. */
   readonly profile?: string;
+  /** Root Ncode directory (`NCODE_HOME`, default `~/.ncode`). Forwarded to the launched process when configured. */
+  readonly ncodeHome?: string;
   /** Default Ncode-specific session options (e.g. `{ ptc: true }`). */
   readonly ncode?: NcodeSessionOptions;
 }
@@ -144,6 +146,11 @@ function withModeSupport(error: unknown, method: string): unknown {
 export function ncodeControl(options: NcodeControlOptions): NcodeSessionControl {
   const binary = options.binary ?? DEFAULT_BINARY;
   const launcher = ncodeLauncher(binary);
+  const location = resolveNcodeLocation({
+    ...(options.home === undefined ? {} : { home: options.home }),
+    ...(options.ncodeHome === undefined ? {} : { ncodeHome: options.ncodeHome }),
+    ...(options.profile === undefined ? {} : { profile: options.profile }),
+  });
   const defaultNcode = options.ncode === undefined ? {} : NcodeSessionOptions.parse(options.ncode);
   const rememberedTools = new Map<string, ToolsMode>();
   const rememberedNcode = new Map<string, NcodeSessionOptions>();
@@ -366,7 +373,12 @@ export function ncodeControl(options: NcodeControlOptions): NcodeSessionControl 
         requestedNcode,
       );
       let program = resolvedBinary;
-      const env: Record<string, string> = { MCODE_DISABLE_TELEMETRY: "1", MCODE_SERVER_MODE: "off", ...plan.env };
+      const env: Record<string, string> = {
+        NCODE_DISABLE_TELEMETRY: "1",
+        NCODE_SERVER_MODE: "off",
+        ...(location.ncodeHome === undefined ? {} : { NCODE_HOME: location.ncodeHome }),
+        ...plan.env,
+      };
       if (niwaOnly) {
         const isolated = launcher === undefined ? undefined : externalToolsProgram(launcher);
         if (launcher === undefined || isolated === undefined) {
@@ -379,14 +391,14 @@ export function ncodeControl(options: NcodeControlOptions): NcodeSessionControl 
         }
         program = isolated;
         env.PATH = launcher.searchPath;
-        env.MCODE_SERVER_MODE = "off";
+        env.NCODE_SERVER_MODE = "off";
         args.push(...NCODE_EXTERNAL_TOOL_FLAGS);
       }
       args.push(...ncodeOptionFlags(effectiveNcode));
       if (plan.systemAppend !== undefined && plan.systemAppend.length > 0) {
         args.push("--append-system-prompt", plan.systemAppend);
       }
-      if (options.profile !== undefined) args.push("--profile", options.profile);
+      args.push("--profile", location.profile);
       return { program, args, env, niwaOnly, ptc: effectiveNcode.ptc === true, dialectState: effectiveNcode };
     },
     verifyInitialize(harnessId, resolvedBinary, ability, initialized, session, tools, requireIdle, helpers) {
@@ -550,8 +562,7 @@ export function ncodeControl(options: NcodeControlOptions): NcodeSessionControl 
     isSteerNotTaken: (code, data) => isSteerNotTakenError(parseNcodeSessionError(code, data)),
   };
 
-  const home = options.home ?? homeOfProfile(options.profile);
-  const base = createMinimaxAcpControl({ ...options, home }, dialect);
+  const base = createMinimaxAcpControl({ ...options, home: location.home }, dialect);
 
   return {
     ...base.control,

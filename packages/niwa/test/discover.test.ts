@@ -90,19 +90,33 @@ test("mcode and ncode find their own launchers and take independent overrides", 
     const upstream = await fakeBinary(bin, "mcode", "0.7.1");
     const fork = await fakeBinary(bin, "ncode", "0.8.0");
     const other = await fakeBinary(join(root, "other"), "mcode", "0.7.4");
+    const ncodeDefault = join(root, ".ncode", "profiles", "default");
+    const customNcodeRoot = join(root, "custom-ncode");
+    const customNcodeDefault = join(customNcodeRoot, "profiles", "default");
     await mkdir(join(root, ".minimax"), { recursive: true });
+    await mkdir(ncodeDefault, { recursive: true });
+    await mkdir(customNcodeDefault, { recursive: true });
     const { proposals, missing } = await discover([mcodeKind, ncodeKind], { PATH: bin, HOME: root });
 
     expect(missing).toEqual([]);
     const found = new Map(proposals.map((proposal) => [String(proposal.kind), proposal]));
     expect(found.get("mcode")?.binary?.path).toBe(upstream);
+    expect(found.get("mcode")?.home).toBe(join(root, ".minimax"));
     expect(found.get("ncode")?.binary?.path).toBe(fork);
+    expect(found.get("ncode")?.home).toBe(ncodeDefault);
 
-    const split = await discover([mcodeKind, ncodeKind], { PATH: bin, HOME: root, MCODE_BIN: other });
+    const split = await discover([mcodeKind, ncodeKind], {
+      PATH: bin,
+      HOME: root,
+      MCODE_BIN: other,
+      NCODE_HOME: customNcodeRoot,
+    });
     const byKind = new Map(split.proposals.map((proposal) => [String(proposal.kind), proposal]));
     expect(byKind.get("mcode")?.binary?.path).toBe(other);
     expect(byKind.get("mcode")?.binary?.version).toBe("0.7.4");
+    expect(byKind.get("mcode")?.home).toBe(join(root, ".minimax"));
     expect(byKind.get("ncode")?.binary?.path).toBe(fork);
+    expect(byKind.get("ncode")?.home).toBe(customNcodeDefault);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

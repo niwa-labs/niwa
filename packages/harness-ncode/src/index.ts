@@ -31,8 +31,19 @@ export type {
 
 export {
   DEFAULT_PROFILE,
+  NCODE_DIR_NAME,
+  NCODE_HOME_ENV,
+  NCODE_PROFILES_DIR,
   homeNameOfProfile,
   homeOfProfile,
+  ncodeHomeOf,
+  parseProfileDir,
+  profileDirOf,
+  profileNameOf,
+  resolveNcodeLocation,
+} from "./paths.ts";
+export type { NcodeLocation } from "./paths.ts";
+export {
   logPathOf,
   nativeIdFromDirName,
   openReadonlySqlite,
