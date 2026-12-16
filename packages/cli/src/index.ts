@@ -108,6 +108,7 @@ export type { StatusPluginView, StatusView } from "./render.ts";
 export { SKILL_NAME, installedText, listShippedSkills, skillFile, skillText } from "./skill/install.ts";
 export { SKILL_USAGE, runSkill } from "./skill/command.ts";
 export type { RunSkillOptions, SkillContext, SkillKind, SkillRoots } from "./skill/command.ts";
+export * from "./update/index.ts";
 
 /** What one run of the CLI did. */
 export interface CliResult {
@@ -383,6 +384,7 @@ function suggestCommand(command: string, description: PartialDescription): strin
     "mcp",
     "skill",
     "insert",
+    "update",
     ...publicCliActions(description).map((entry) => String(entry.name)),
   ];
   const maxDistance = Math.max(2, Math.floor(target.length / 4));

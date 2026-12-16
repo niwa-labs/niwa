@@ -1118,6 +1118,16 @@ if (command === undefined) {
   process.exit(2);
 }
 
+if (command === "--version" || command === "-V" || command === "-v") {
+  const { readFileSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const manifestPath = fileURLToPath(new URL("../package.json", import.meta.url));
+  const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as { version?: string };
+  const version = typeof manifest.version === "string" ? manifest.version : "0.0.0";
+  console.log(json ? JSON.stringify({ version }) : version);
+  process.exit(0);
+}
+
 if (command === "--help" || command === "-h") {
   const home = homeOfLite(flags, process.env);
   const { helpAt } = await import("@niwa-labs/cli");
@@ -1154,6 +1164,21 @@ if (command === "skill") {
   const result = runSkill(cmdArgs, { home: homedir(), cwd: process.cwd() }, KINDS_WITH_SKILLS, runtime);
   (result.code === 0 ? console.log : console.error)(result.output);
   process.exit(result.code);
+} else if (command === "update") {
+  if (hasHelpFlag(cmdArgs)) {
+    const { builtinHelp } = await import("@niwa-labs/cli");
+    console.log(builtinHelp("update") ?? "");
+    process.exit(0);
+  }
+  const { runUpdateCommand } = await import("@niwa-labs/cli");
+  const code = await runUpdateCommand(cmdArgs, {
+    home: homeOfLite(flags, process.env),
+    globalJson: json,
+    globalAgent,
+    globalHuman,
+    entryFile: import.meta.path,
+  });
+  process.exit(code);
 } else if (command === "insert") {
   await runFastInsert(homeOfLite(flags, process.env), cmdArgs);
 } else if (command === "glance") {

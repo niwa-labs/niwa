@@ -20,6 +20,7 @@ import { INSERT_USAGE } from "./insert.ts";
 import { INTEGRATE_USAGE } from "./integrate.ts";
 import { LOG_USAGE } from "./log.ts";
 import { SKILL_USAGE } from "./skill/command.ts";
+import { UPDATE_USAGE } from "./update/command.ts";
 import { WAIT_USAGE } from "./wait.ts";
 
 /** Maximum public non-generated actions shown inline in top-level help before switching to domains. */
@@ -43,6 +44,7 @@ const CORE_COMMANDS: readonly { readonly command: string; readonly summary: stri
   { command: "wait <id...> [options]", summary: "Wait for a session, swarm mission, workflow run, or request" },
   { command: "agent attach [<agent>]", summary: "Attach current native session to an agent" },
   { command: "skill [list|install|...]", summary: "View or install shipped agent skills" },
+  { command: "update [options]", summary: "Update Niwa CLI and installed home plugins from npm" },
   { command: "help [<domain|action>]", summary: "Browse domains, actions, or flags (--all for all)" },
 ];
 
@@ -225,6 +227,23 @@ const BUILTIN_HELP: Readonly<Record<string, string>> = {
     `usage: ${INSERT_USAGE}`,
     "",
     "Report a harness insert event from JSON on stdin.",
+  ].join("\n"),
+  update: [
+    `usage: ${UPDATE_USAGE}`,
+    "",
+    "Check for and install newer versions of the Niwa CLI and managed @niwa-labs/niwa-*",
+    "plugins declared in the Niwa home workspace (<home>/package.json).",
+    "",
+    "Options:",
+    "  --check, --dry-run       Check the registry and show the update plan without changing files",
+    "  -y, --yes                Apply updates without interactive confirmation",
+    "  --tag <tag>              npm dist-tag to track (default: latest)",
+    "  --only <scope>           Limit scope: all, cli, home, core, or plugins (default: all)",
+    "  --registry <url>         Override the npm registry URL",
+    "  --restart                Gracefully restart the running host after updating (refuses when workflows run unless --force)",
+    "  --force                  Reinstall current versions or restart even with active workflows",
+    "  --composition <file>     Composition file used with --restart (default: <home>/host.ts)",
+    "  --json                   Output structured JSON",
   ].join("\n"),
   help: [
     "usage: niwa help [<domain|action|command> | --all]",
