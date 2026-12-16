@@ -104,6 +104,12 @@ class Recording implements SessionControl {
   }
 }
 
+// Host startup warms the model catalogue. Keep discovery in-process so every
+// observed spawn belongs to the launch or resume under test, including refusals.
+function fixtureModels<T extends SessionControl>(control: T): T {
+  return Object.assign(control, { listModels: async () => [] });
+}
+
 async function served(harnesses: SessionsOptions["harnesses"], options: Pick<SessionsOptions, "sandbox" | "niwaMcp"> = {}) {
   const home = await tempHome();
   const host = createNiwa({ home: home.path });
@@ -287,8 +293,8 @@ test("a child of a limited caller is never wider: it takes the tools it did not 
 
 test("Pi launches with an exact grant and Codex requires an unrestricted tool set", async () => {
   const dir = await workdir();
-  const pi = new PiControl({ mode: "full", harness: "pi-fake", binary: await fake(dir, "pi", FAKE_PI) });
-  const codex = codexControl({ harness: "codex-fake", binary: await fake(dir, "codex", FAKE_CODEX) });
+  const pi = fixtureModels(new PiControl({ mode: "full", harness: "pi-fake", binary: await fake(dir, "pi", FAKE_PI) }));
+  const codex = fixtureModels(codexControl({ harness: "codex-fake", binary: await fake(dir, "codex", FAKE_CODEX) }));
   cleanups.push(async () => {
     await pi.dispose();
     await codex.dispose();
@@ -344,7 +350,7 @@ test("mcode takes no tool flag: a grant with tool rules refuses the start by nam
 
 test("a codex grant whose tools leave out what Codex cannot switch off refuses the start before anything is spawned", async () => {
   const dir = await workdir();
-  const codex = codexControl({ harness: "codex-fake", binary: join(dir, "never-run") });
+  const codex = fixtureModels(codexControl({ harness: "codex-fake", binary: join(dir, "never-run") }));
   cleanups.push(() => codex.dispose());
   undo.push(onSpawn((event) => spawns.push(event)));
   const host = await served([{ instance: { ...instance("codex-fake"), sides: { control: { ...instance("codex-fake").sides.control!, tools: { niwaOnly: false, allow: true } } } }, control: codex }]);
@@ -468,7 +474,7 @@ test("Codex resumed after a restart keeps its unrestricted tools, box manifest a
   const binary = await fake(dir, "codex", FAKE_CODEX);
   const manifests: BoxRecord[] = [];
   undo.push(onSpawn((event) => spawns.push(event)), onBoxManifest((made) => void manifests.push(made)));
-  const born = codexControl({ harness: "codex-fake", binary });
+  const born = fixtureModels(codexControl({ harness: "codex-fake", binary }));
   cleanups.push(() => born.dispose());
   const host = await served([{ instance: instance("codex-fake"), control: born }]);
   undo.push(useSandbox("srt", passthrough("srt", () => host)));
@@ -481,7 +487,7 @@ test("Codex resumed after a restart keeps its unrestricted tools, box manifest a
   })) as { session: string };
   await host.close();
 
-  const again = codexControl({ harness: "codex-fake", binary });
+  const again = fixtureModels(codexControl({ harness: "codex-fake", binary }));
   cleanups.push(() => again.dispose());
   const restartedHost = await restarted(host.homePath, [{ instance: instance("codex-fake"), control: again }]);
   undo.push(useSandbox("srt", passthrough("srt", () => restartedHost)));

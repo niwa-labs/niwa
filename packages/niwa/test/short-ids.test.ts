@@ -60,11 +60,11 @@ async function scriptIn(home: string, name: string, text: string): Promise<strin
 const asker = (label: string): string =>
   `export default workflow({ output: z.json() }, async () => { try { return await ask.confirm("go?", { label: "${label}" }); } catch (error) { return error.name; } });`;
 
-const stateOf = async (owner: NiwaApi, run: string): Promise<{ state: string; outcome?: { result?: unknown }; requests: string[] }> =>
-  (await owner.call(WAIT, { run, timeoutMs: 200 })) as { state: string; outcome?: { result?: unknown }; requests: string[] };
+const stateOf = async (owner: NiwaApi, run: string): Promise<{ state: string; outcome?: { result?: unknown }; requests?: string[] }> =>
+  (await owner.call(WAIT, { run, timeoutMs: 200, includeResult: true })) as { state: string; outcome?: { result?: unknown }; requests?: string[] };
 
 const openAsks = async (owner: NiwaApi, runs: readonly string[]): Promise<void> =>
-  eventually(async () => (await Promise.all(runs.map((run) => stateOf(owner, run)))).every((status) => status.requests.length === 1), 20_000, "the runs should ask");
+  eventually(async () => (await Promise.all(runs.map((run) => stateOf(owner, run)))).every((status) => status.requests?.length === 1), 20_000, "the runs should ask");
 
 /** The id of the open request each run asked, by the run. */
 async function askedBy(owner: NiwaApi, runs: readonly string[]): Promise<Record<string, string>> {

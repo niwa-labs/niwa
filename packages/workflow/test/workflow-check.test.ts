@@ -56,7 +56,7 @@ const sha256 = (text: string): string => createHash("sha256").update(text).diges
 test("the typing generated from the live host has no error of its own", async () => {
   const { host, home } = await served();
   const file = await scriptIn(home, "empty.ts", ["export default workflow({ output: z.number() }, async () => {", "  return 1;", "});"]);
-  const report = await host.call(workflowCheck, { file });
+  const report = await host.call(workflowCheck, { file, includeSchemas: true });
   expect(report).toEqual({ file, ok: true, note: "described, the script was not run", output: { type: "number" }, contract: expect.any(String) });
 }, 30_000);
 
