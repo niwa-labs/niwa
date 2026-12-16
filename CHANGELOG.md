@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.10.1 — 2026-12-16
+
+- Fix stored workflow dependency resolution under Bun's isolated linker
+  (`node_modules/.bun/.../node_modules`) by locating the innermost
+  `node_modules` directory in `modulesDir()` so stored scripts importing `zod`
+  or Niwa subpaths resolve cleanly in clean-room npm installations.
+- Sync `@niwa-labs/niwa-mcode-stack` in the shared package boundary graph and
+  expand clean-room release verification to register and execute a stored
+  workflow importing `zod`.
+
 ## 0.10.0 — 2026-12-16
 
 - Package `@niwa-labs/niwa` for public Bun-first npm distribution with curated

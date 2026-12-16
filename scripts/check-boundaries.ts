@@ -379,7 +379,7 @@ const OTHER_REPOS_GRAPH: Record<string, PackageSpec> = {
     ),
     optionalEntries: [COCKPIT_ENTRY, UI_ENTRY, SURFACE_ENTRY],
   },
-  "@niwa-labs/mcode-stack": {
+  "@niwa-labs/niwa-mcode-stack": {
     ...leaf(
       "composition",
       {

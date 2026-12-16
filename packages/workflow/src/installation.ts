@@ -69,7 +69,7 @@ function dependencyRoots(root: string, found: Set<string>): Set<string> {
  */
 export function modulesDir(): string | undefined {
   const marker = `${sep}node_modules${sep}`;
-  const at = SCRIPT_API.indexOf(marker);
+  const at = SCRIPT_API.lastIndexOf(marker);
   const found = at < 0 ? join(PACKAGE_ROOT, "node_modules") : SCRIPT_API.slice(0, at + marker.length - 1);
   return existsSync(found) ? found : undefined;
 }

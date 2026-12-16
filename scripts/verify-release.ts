@@ -232,16 +232,22 @@ try {
   writeFileSync(
     wfFile,
     [
+      'import { z } from "zod";',
       'import type { ScriptApi } from "@niwa-labs/niwa/script";',
       'import { TaskDone } from "@niwa-labs/niwa/tasks/records";',
       'declare const workflow: ScriptApi["workflow"];',
-      'declare const z: ScriptApi["z"];',
       'export default workflow({ description: "verify", uses: ["task.list"], output: z.object({ ok: z.boolean(), type: z.string() }) }, async () => ({ ok: true, type: TaskDone.name }));',
       "",
     ].join("\\n"),
   );
   const report = await host.call("workflow.check", { file: wfFile }) as { ok: boolean; errors: unknown[] };
   assert.equal(report.ok, true, "workflow.check failed: " + JSON.stringify(report.errors));
+  const registered = await host.call("workflow.register", { file: wfFile }) as { id: string };
+  const started = await host.call("workflow.start", { id: registered.id }) as { run: string };
+  const waited = await host.call("workflow.wait", { run: started.run, timeoutMs: 30_000 }) as { outcome?: { status?: string; result?: { ok?: boolean; type?: string } } };
+  assert.equal(waited.outcome?.status, "done", "stored workflow failed: " + JSON.stringify(waited));
+  assert.equal(waited.outcome?.result?.ok, true);
+  assert.equal(waited.outcome?.result?.type, TaskDone.name);
 } finally {
   await host.close();
 }
