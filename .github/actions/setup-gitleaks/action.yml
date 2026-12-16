@@ -25,10 +25,10 @@ runs:
         curl --fail --location --retry 3 --connect-timeout 15 --max-time 120 \
           --output gitleaks.tar.gz \
           "https://github.com/gitleaks/gitleaks/releases/download/v8.24.3/${archive}"
-        if command -v sha256sum >/dev/null 2>&1; then
+        if [ "$(uname -s)" = "Linux" ]; then
           echo "${sha}  gitleaks.tar.gz" | sha256sum --check --strict
         else
-          echo "${sha}  gitleaks.tar.gz" | shasum -a 256 --check --strict
+          echo "${sha}  gitleaks.tar.gz" | shasum -a 256 -c
         fi
         tar -xzf gitleaks.tar.gz gitleaks
         echo "$RUNNER_TEMP/gitleaks" >> "$GITHUB_PATH"
