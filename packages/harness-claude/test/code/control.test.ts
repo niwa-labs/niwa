@@ -572,6 +572,113 @@ test("real SDK launch with MCP servers does not emit CLAUDE_SDK_MCP_SERVERS_ARGV
   }
 });
 
+test("suppresses CLAUDE_SDK_CAN_USE_TOOL_SHADOWED in full mode with reverse while passing other warnings and preserving AskUserQuestion", async () => {
+  const warnings: string[] = [];
+  const onWarning = (warning: Error & { code?: string }) => {
+    if (warning.code) warnings.push(warning.code);
+  };
+  const outcomes: Array<PermissionResult | undefined> = [];
+  const query: SdkQuery = ({ prompt, options }) => {
+    if (options.canUseTool !== undefined) {
+      process.emitWarning("canUseTool shadowed by bypassPermissions", { code: "CLAUDE_SDK_CAN_USE_TOOL_SHADOWED" });
+      process.emitWarning("unrelated sdk warning", { code: "CLAUDE_SDK_UNRELATED_WARNING" });
+    }
+    const session = options.resume ?? options.sessionId ?? randomUUID();
+    return {
+      initializationResult: async () => ({
+        commands: [],
+        agents: [],
+        output_style: "default",
+        available_output_styles: [],
+        models: [],
+        account: {},
+      }),
+      interrupt: async () => {},
+      close: () => {},
+      async *[Symbol.asyncIterator]() {
+        for await (const _msg of prompt) {
+          yield { type: "system", subtype: "init", session_id: session, model: "claude-haiku" } as unknown as SDKMessage;
+          if (options.canUseTool !== undefined) {
+            outcomes.push(
+              await options.canUseTool(
+                "AskUserQuestion",
+                {
+                  questions: [
+                    {
+                      question: "Continue deploy?",
+                      options: [
+                        { label: "yes", description: "Proceed" },
+                        { label: "no" },
+                      ],
+                    },
+                  ],
+                },
+                { signal: new AbortController().signal, toolUseID: "tu-ask-shadow" } as never,
+              ),
+            );
+          }
+          yield { type: "result", subtype: "success", is_error: false, result: "ok", session_id: session } as unknown as SDKMessage;
+        }
+      },
+    };
+  };
+
+  process.on("warning", onWarning);
+  try {
+    control = claudeCodeControl({ harness: "fake", query });
+    await startIdle(control, {
+      prompt: promptFromText("full with reverse"),
+      mode: "full",
+      reverse: async (_id, request) => ({ ids: [request.question.options[0]!.id] }),
+    });
+    await Bun.sleep(20);
+    expect(warnings).not.toContain("CLAUDE_SDK_CAN_USE_TOOL_SHADOWED");
+    expect(warnings).toContain("CLAUDE_SDK_UNRELATED_WARNING");
+    expect(outcomes[0]).toMatchObject({
+      behavior: "allow",
+      updatedInput: { answers: { "Continue deploy?": "yes" } },
+    });
+
+    // Outside bypassPermissions, CLAUDE_SDK_CAN_USE_TOOL_SHADOWED is not suppressed.
+    warnings.length = 0;
+    await startIdle(control, {
+      prompt: promptFromText("ask mode"),
+      mode: "ask",
+      reverse: async (_id, request) => ({ ids: [request.question.options[0]!.id] }),
+    });
+    await Bun.sleep(20);
+    expect(warnings).toContain("CLAUDE_SDK_CAN_USE_TOOL_SHADOWED");
+    expect(warnings).toContain("CLAUDE_SDK_UNRELATED_WARNING");
+  } finally {
+    process.off("warning", onWarning);
+  }
+});
+
+test("real SDK launch in full mode with reverse does not emit CLAUDE_SDK_CAN_USE_TOOL_SHADOWED", async () => {
+  const bin = join(dir, "fake-claude");
+  await writeFile(bin, "#!/bin/sh\nexit 1\n");
+  await chmod(bin, 0o755);
+  const warnings: string[] = [];
+  const onWarning = (warning: Error & { code?: string }) => {
+    if (warning.code) warnings.push(warning.code);
+  };
+  process.on("warning", onWarning);
+  try {
+    control = claudeCodeControl({ harness: "warn-shadow-check", executable: bin, startTimeoutMs: 1_500 });
+    await expect(
+      control.start({
+        prompt: promptFromText(""),
+        mode: "full",
+        reverse: async () => ({ cancelled: true as const }),
+      }),
+    ).rejects.toThrow();
+    await Bun.sleep(20);
+    expect(warnings).not.toContain("CLAUDE_SDK_CAN_USE_TOOL_SHADOWED");
+  } finally {
+    process.off("warning", onWarning);
+  }
+});
+
 test("with no claude on PATH and no executable, start refuses by name without spawning anything", async () => {
   const spawned: string[][] = [];
   const stop = onSpawn((event) => spawned.push([...event.argv]));

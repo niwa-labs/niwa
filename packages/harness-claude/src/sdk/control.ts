@@ -921,41 +921,44 @@ export class ClaudeSdkControl implements SessionControl {
     };
     let sessionRef: LiveSession | undefined;
     let query: ReturnType<SdkQuery>;
+    const suppressShadowedWarning = options.permissionMode === "bypassPermissions" && gated;
     try {
-      query = this.#query({
-        prompt: input,
-        options: {
-          ...options,
-          abortController: abort,
-          ...(gated ? { canUseTool: (tool, toolInput, context) => this.#canUseTool(session, tool, toolInput, context) } : {}),
-          spawnClaudeCodeProcess: (spawnOptions) => {
-            const child = spawn(spawnOptions);
-            spawnedChild = child;
-            if (startup !== undefined) {
-              const stderr = child.stderr;
-              stderr.setEncoding("utf8");
-              stderr.on("data", startup.stderr);
-              child.once("error", (error) => startup.error(error));
-              child.once("exit", (code) => startup.exit(code));
-            }
-            childClosed = new Promise<void>((resolve) => {
-              child.once("close", () => {
-                childExited = true;
-                if (sessionRef !== undefined) sessionRef.childExited = true;
-                // Reap any orphaned descendants still lingering in the child's process group.
-                signalProcessGroup(child, "SIGKILL");
-                resolve();
+      query = withoutShadowedWarning(suppressShadowedWarning, () =>
+        this.#query({
+          prompt: input,
+          options: {
+            ...options,
+            abortController: abort,
+            ...(gated ? { canUseTool: (tool, toolInput, context) => this.#canUseTool(session, tool, toolInput, context) } : {}),
+            spawnClaudeCodeProcess: (spawnOptions) => {
+              const child = spawn(spawnOptions);
+              spawnedChild = child;
+              if (startup !== undefined) {
+                const stderr = child.stderr;
+                stderr.setEncoding("utf8");
+                stderr.on("data", startup.stderr);
+                child.once("error", (error) => startup.error(error));
+                child.once("exit", (code) => startup.exit(code));
+              }
+              childClosed = new Promise<void>((resolve) => {
+                child.once("close", () => {
+                  childExited = true;
+                  if (sessionRef !== undefined) sessionRef.childExited = true;
+                  // Reap any orphaned descendants still lingering in the child's process group.
+                  signalProcessGroup(child, "SIGKILL");
+                  resolve();
+                });
               });
-            });
-            if (sessionRef !== undefined) {
-              sessionRef.child = child;
-              sessionRef.childClosed = childClosed;
-              sessionRef.childExited = childExited;
-            }
-            return child;
+              if (sessionRef !== undefined) {
+                sessionRef.child = child;
+                sessionRef.childClosed = childClosed;
+                sessionRef.childExited = childExited;
+              }
+              return child;
+            },
           },
-        },
-      });
+        }),
+      );
     } catch (error) {
       if (startup === undefined || error instanceof Unavailable) throw error;
       abort.abort();
@@ -1576,5 +1579,37 @@ function claudeMcpState(status: string): McpServerState {
       return status;
     default:
       return "failed";
+  }
+}
+
+const SHADOWED_WARNING_CODE = "CLAUDE_SDK_CAN_USE_TOOL_SHADOWED";
+
+function isShadowedWarning(warning: string | Error, second?: unknown, third?: unknown): boolean {
+  if (typeof second === "object" && second !== null && "code" in second && (second as { code?: unknown }).code === SHADOWED_WARNING_CODE) {
+    return true;
+  }
+  if (typeof third === "string" && third === SHADOWED_WARNING_CODE) return true;
+  if (warning instanceof Error && "code" in warning && (warning as { code?: unknown }).code === SHADOWED_WARNING_CODE) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Silence `@anthropic-ai/claude-agent-sdk`'s synchronous `CLAUDE_SDK_CAN_USE_TOOL_SHADOWED` warning
+ * only while `fn()` runs in `bypassPermissions` mode with `canUseTool` wired for `AskUserQuestion`.
+ * Every other warning passes straight through and `process.emitWarning` is always restored.
+ */
+function withoutShadowedWarning<T>(suppress: boolean, fn: () => T): T {
+  if (!suppress) return fn();
+  const original = process.emitWarning;
+  process.emitWarning = ((warning: string | Error, ...rest: unknown[]) => {
+    if (isShadowedWarning(warning, rest[0], rest[1])) return;
+    return (original as (...args: unknown[]) => void).call(process, warning, ...rest);
+  }) as typeof process.emitWarning;
+  try {
+    return fn();
+  } finally {
+    process.emitWarning = original;
   }
 }
