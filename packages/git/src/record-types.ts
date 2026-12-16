@@ -122,6 +122,10 @@ export const WorktreePinHolder = z
   .refine((v) => !/[\x00-\x1f]/.test(v), "a worktree pin holder must not contain control characters");
 export type WorktreePinHolder = z.infer<typeof WorktreePinHolder>;
 
+/** Shared cleanup policy for a managed worktree at workflow or mission completion. */
+export const WorktreeCleanupPolicy = z.enum(["on-land", "always", "keep"]);
+export type WorktreeCleanupPolicy = z.infer<typeof WorktreeCleanupPolicy>;
+
 /**
  * What a worktree is going to be made from, written before its checkout is: a create cut off after the checkout
  * and made again takes the checkout it made from the same repository, base commit, branch and directory, not from

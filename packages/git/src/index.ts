@@ -64,6 +64,7 @@ import {
   gitRootRegister,
   gitRootResolve,
   gitRootUnregister,
+  gitWorktreeCleanup,
   gitWorktreeCreate,
   gitWorktreeGet,
   gitWorktreeList,
@@ -113,7 +114,7 @@ import {
   WorktreeReserved,
   WorktreeUnpinned,
 } from "./record-types.ts";
-import type { RemovalMatch, Worktree, WorktreeId } from "./record-types.ts";
+import type { RemovalMatch, Worktree, WorktreeCleanupPolicy, WorktreeId } from "./record-types.ts";
 import {
   GIT_MIGRATIONS,
   GitStore,
@@ -186,6 +187,22 @@ function authorizeWorktreePin(
   const matched = matchGrant(rights, "call", actionName, id, { irreversible: true });
   if (matched === undefined || (matched.ask && answered === undefined)) {
     throw new WorktreeRefusal("forbidden", `${actionName} requires the owner or an explicit grant for this action`);
+  }
+}
+
+/** Enforce owner or explicit non-wildcard grant for releasing a pin inside `git.worktree.cleanup`. */
+function authorizeWorktreeCleanupUnpin(
+  caller: Caller,
+  rights: Grant | "unlimited",
+  id: WorktreeId,
+  answered: AskScope | undefined,
+): void {
+  if (rights === "unlimited" || isPinOwnerCaller(caller, rights)) return;
+  const matched =
+    matchGrant(rights, "call", "git.worktree.cleanup", id, { irreversible: true }) ??
+    matchGrant(rights, "call", "git.worktree.unpin", id, { irreversible: true });
+  if (matched === undefined || (matched.ask && answered === undefined)) {
+    throw new WorktreeRefusal("forbidden", "git.worktree.cleanup with holder requires the owner or an explicit grant");
   }
 }
 
@@ -329,13 +346,13 @@ function keepCheckedOutBranch(worktrees: Awaited<ReturnType<typeof registeredWor
  * only if it is still on the commit that was checked. Force may remove an orphaned directory without
  * a readable checkout. Either way, what was asked to go is checked to be gone before this returns.
  */
-async function dismantle(target: Dismantled, force: boolean, seen?: Inspected): Promise<void> {
+async function dismantle(target: Dismantled, force: boolean, seen?: Inspected, keepBranch = false): Promise<void> {
   const { repo, path, branch } = target;
   const known = repo !== undefined && existsSync(repo);
   const checkouts = known ? await registeredWorktrees(repo) : [];
   const present = existsSync(path);
   const atPath = (worktree: { path: string }): boolean => real(worktree.path) === real(path);
-  keepCheckedOutBranch(checkouts, branch, path);
+  if (!keepBranch) keepCheckedOutBranch(checkouts, branch, path);
   if (present || checkouts.some(atPath)) {
     const common = present ? await commonDirOf(path) : undefined;
     if (common !== undefined && (!known || common !== (await commonDirOf(repo)))) {
@@ -343,6 +360,9 @@ async function dismantle(target: Dismantled, force: boolean, seen?: Inspected): 
     }
     if (!force && present && (await headOf(path)) !== seen?.standing.head) {
       throw new WorktreeRefusal("changed", `the HEAD of ${path} moved while the worktree was being removed`);
+    }
+    if (!force && keepBranch && present && (await branchOf(path)) !== branch) {
+      throw new WorktreeRefusal("changed", `the branch of ${path} changed while the worktree was being removed`);
     }
     const removed = known ? await gitRun(repo, ["worktree", "remove", ...(force ? ["--force", "--force"] : []), path]) : undefined;
     if (removed?.code !== 0) {
@@ -354,7 +374,7 @@ async function dismantle(target: Dismantled, force: boolean, seen?: Inspected): 
     }
     if (existsSync(path)) throw new Error(`${path} is still there after it was removed`);
   }
-  if (!known) return;
+  if (!known || keepBranch) return;
   const now = await commitOf(repo, `refs/heads/${branch}`);
   if (now === undefined) return;
   if (!force && now !== seen?.tip) {
@@ -397,7 +417,7 @@ const CLEANUP_SCRIPT = fileURLToPath(new URL("./workflows/worktree-cleanup.ts", 
 export interface CleanupOptions {
   /** The time of day it runs, "HH:MM" in local time. Default: "04:00". */
   readonly daily?: string;
-  /** How many days a worktree is kept before it may be removed. Default: 30. */
+  /** How many days a worktree is kept before it may be removed. Default: 7. */
   readonly days?: number;
 }
 
@@ -443,7 +463,7 @@ function matchesStateFilter(item: WorktreeListItem, state: WorktreeStateFilter |
 
 /** The git module. */
 export function git(options: GitOptions = {}): Plugin {
-  const cleanup = options.cleanup === false ? undefined : { daily: options.cleanup?.daily ?? "04:00", days: options.cleanup?.days ?? 30 };
+  const cleanup = options.cleanup === false ? undefined : { daily: options.cleanup?.daily ?? "04:00", days: options.cleanup?.days ?? 7 };
   if (cleanup !== undefined && (!Number.isInteger(cleanup.days) || cleanup.days < 0)) {
     throw new TypeError(`git({ cleanup }): days is a whole number of days, not ${String(cleanup.days)}`);
   }
@@ -1182,6 +1202,172 @@ export function git(options: GitOptions = {}): Plugin {
       }),
     );
 
+    api.action(
+      action(gitWorktreeCleanup, {
+        recovery: "repeat",
+        effect: "write",
+        world: "local",
+        destructive: true,
+        async run(input, ctx) {
+          const policy: WorktreeCleanupPolicy = input.policy ?? "on-land";
+          const id = worktrees.requireId(input.id);
+          const rights = api.rights?.(ctx.caller) ?? "unlimited";
+
+          const releaseHolder = (): boolean | undefined => {
+            if (input.holder === undefined) return undefined;
+            const holder = input.holder;
+            authorizeWorktreeCleanupUnpin(ctx.caller, rights, id, ctx.answered);
+            return ctx.db.transaction((tx) => {
+              const existing = worktrees.getPin(id, holder, tx.client);
+              if (existing === undefined) return false;
+              if (!canManageExistingPin(ctx.caller, rights, existing.owner)) {
+                throw new WorktreeRefusal(
+                  "forbidden",
+                  `holder "${holder}" on worktree "${id}" belongs to another owner`,
+                );
+              }
+              worktrees.removePin(tx.client, id, holder);
+              tx.emit(WorktreeUnpinned, { id, holder, owner: pinOwnerOf(ctx.caller) });
+              return true;
+            });
+          };
+
+          return worktreeTurn(id, async () => {
+            const entry = worktrees.get(id);
+            if (entry === undefined || entry.removed) {
+              const unpinned = releaseHolder();
+              return {
+                id,
+                policy,
+                removed: false,
+                ...(unpinned === undefined ? {} : { unpinned }),
+                retainedReason: "already-removed",
+              };
+            }
+
+            if (policy === "keep") {
+              const unpinned = releaseHolder();
+              return {
+                id,
+                policy,
+                removed: false,
+                ...(unpinned === undefined ? {} : { unpinned }),
+                retainedReason: "policy-keep",
+              };
+            }
+
+            if (policy === "always") {
+              const unpinned = releaseHolder();
+              if (worktrees.pinCount(id) > 0) {
+                return {
+                  id,
+                  policy,
+                  removed: false,
+                  ...(unpinned === undefined ? {} : { unpinned }),
+                  retainedReason: "pinned",
+                };
+              }
+              const seen = await inspect(entry.worktree);
+              const forced = refusalOf(id, seen) !== undefined;
+              try {
+                await dismantle({ ...entry.worktree, repo: seen.repo }, true, seen);
+              } catch (error) {
+                if (error instanceof WorktreeRefusal && error.code !== "forbidden") {
+                  return {
+                    id,
+                    policy,
+                    removed: false,
+                    ...(unpinned === undefined ? {} : { unpinned }),
+                    retainedReason: error.code,
+                  };
+                }
+                throw error;
+              }
+              ctx.db.transaction((tx) => {
+                tx.emit(WorktreeRemoved, { id, forced });
+                worktrees.recordRemoved(tx.client, id);
+              });
+              return {
+                id,
+                policy,
+                removed: true,
+                ...(unpinned === undefined ? {} : { unpinned }),
+              };
+            }
+
+            // policy === "on-land"
+            const seen = await inspect(entry.worktree);
+            const retain = (reason: string) => {
+              const unpinned = input.unpinOnRetain === true ? releaseHolder() : undefined;
+              return {
+                id,
+                policy,
+                removed: false,
+                ...(unpinned === undefined ? {} : { unpinned }),
+                retainedReason: reason,
+              };
+            };
+
+            if (!seen.sound) return retain("unverifiable");
+            if (seen.standing.dirty) return retain("dirty");
+
+            const head = seen.standing.head;
+            if (input.expectedHead !== undefined && head !== input.expectedHead) {
+              return retain("head-mismatch");
+            }
+            if (seen.standing.aheadOfBase > 0 && input.landed !== true) {
+              return retain("unlanded");
+            }
+
+            const keepBranch = seen.standing.aheadOfBase > 0 && input.landed === true;
+            if (keepBranch && existsSync(entry.worktree.path)) {
+              const currentBranch = await branchOf(entry.worktree.path);
+              if (currentBranch !== entry.worktree.branch || seen.tip !== head) {
+                return retain("detached-head");
+              }
+            }
+
+            const unpinned = releaseHolder();
+            if (worktrees.pinCount(id) > 0) {
+              return {
+                id,
+                policy,
+                removed: false,
+                ...(unpinned === undefined ? {} : { unpinned }),
+                retainedReason: "pinned",
+              };
+            }
+
+            try {
+              await dismantle({ ...entry.worktree, repo: seen.repo }, false, seen, keepBranch);
+            } catch (error) {
+              if (error instanceof WorktreeRefusal && error.code !== "forbidden") {
+                return {
+                  id,
+                  policy,
+                  removed: false,
+                  ...(unpinned === undefined ? {} : { unpinned }),
+                  retainedReason: error.code,
+                };
+              }
+              throw error;
+            }
+
+            ctx.db.transaction((tx) => {
+              tx.emit(WorktreeRemoved, { id, forced: false, ...(keepBranch ? { branchKept: true as const } : {}) });
+              worktrees.recordRemoved(tx.client, id);
+            });
+            return {
+              id,
+              policy,
+              removed: true,
+              ...(unpinned === undefined ? {} : { unpinned }),
+            };
+          });
+        },
+      }),
+    );
+
     // --- Explicit root checkout registry (`git.root.*`) ---
 
     api.action(
@@ -1445,11 +1631,13 @@ export {
   gitRootRegister,
   gitRootResolve,
   gitRootUnregister,
+  WorktreeCleanupResult,
   WorktreeEntity,
   WorktreeOption,
   WorktreePinResult,
   WorktreeState,
   WorktreeUnpinResult,
+  gitWorktreeCleanup,
   gitWorktreeCreate,
   gitWorktreeGet,
   gitWorktreeList,
@@ -1476,6 +1664,7 @@ export {
   RootRev,
   RootSource,
   Worktree,
+  WorktreeCleanupPolicy,
   WorktreeCreated,
   WorktreeId,
   WorktreePinHolder,

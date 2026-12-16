@@ -21,6 +21,7 @@ import {
   RootRemote,
   RootRev,
   Worktree,
+  WorktreeCleanupPolicy,
   WorktreeId,
   WorktreePinHolder,
   WorktreeRemote,
@@ -195,6 +196,33 @@ export const gitWorktreeRemove = actionRef("git.worktree.remove", {
       message: "onlyIf cannot be combined with force",
     }),
   output: z.object({ id: z.string().min(1), removed: z.boolean() }),
+});
+
+export const WorktreeCleanupResult = z.strictObject({
+  id: WorktreeId,
+  policy: WorktreeCleanupPolicy,
+  removed: z.boolean(),
+  unpinned: z.boolean().optional(),
+  retainedReason: z.string().min(1).optional(),
+});
+export type WorktreeCleanupResult = z.infer<typeof WorktreeCleanupResult>;
+
+export const gitWorktreeCleanup = actionRef("git.worktree.cleanup", {
+  description:
+    "Clean up a managed Git worktree using policy (\"on-land\" default, \"always\", or \"keep\"), optionally releasing a holder pin and retaining dirty, unlanded, mismatched, or still-pinned checkouts.",
+  input: z.strictObject({
+    id: IdText.describe("Worktree id (wt-...) or unique fragment"),
+    policy: WorktreeCleanupPolicy.optional().describe("Cleanup policy (\"on-land\" default, \"always\", or \"keep\")"),
+    landed: z.boolean().optional().describe("Confirm commits ahead of base are landed/merged upstream"),
+    expectedHead: CommitId.optional().describe("Expected HEAD commit sha guard"),
+    holder: WorktreePinHolder.optional().describe("Durable pin holder key to release during cleanup"),
+    unpinOnRetain: z
+      .boolean()
+      .optional()
+      .describe("Also release holder pin when retaining under on-land policy (default false)"),
+  }),
+  output: WorktreeCleanupResult,
+  target: (input) => input.id,
 });
 
 export const gitHeadObserve = actionRef("git.head.observe", {

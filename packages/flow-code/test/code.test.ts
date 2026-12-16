@@ -393,3 +393,55 @@ test("a self-test fails on any failed or broken scenario and is inconclusive wit
   expect(selfTestVerdict([{ status: "gated" }])).toBe("INCONCLUSIVE");
   expect(selfTestVerdict([])).toBe("INCONCLUSIVE");
 });
+
+test("cleanupWorktree enforces keep, on-land, and always cleanup policies from a workflow script", async () => {
+  const flow = await host({
+    author: (call) => ({ sha: commitFile(dirOf(call), "ship.txt", "ready\n") }),
+  });
+  const ended = await flow.run(`
+    import { cleanupWorktree, makeWorktree } from "@niwa-labs/flow-code";
+    import type { WorktreeCleanupPolicy } from "@niwa-labs/flow-code";
+    export default workflow({ output: z.json() }, async (): Promise<any> => {
+      const keepPolicy: WorktreeCleanupPolicy = "keep";
+      const wtKeep = await makeWorktree({ repo: "$REPO", description: "keep me" });
+      const keepRes = await cleanupWorktree(wtKeep, { policy: keepPolicy });
+
+      const wtLand = await makeWorktree({ repo: "$REPO", description: "land me" });
+      const done = await ask({ harness: "author", cwd: wtLand.path, schema: z.object({ sha: z.string() }) }, "Commit change");
+      const unlandedRes = await cleanupWorktree(wtLand, { policy: "on-land" });
+      const landedRes = await cleanupWorktree(wtLand, { policy: "on-land", landed: true, expectedHead: done.sha });
+
+      const wtAlways = await makeWorktree({ repo: "$REPO", description: "always drop" });
+      await ask({ harness: "author", cwd: wtAlways.path, schema: z.object({ sha: z.string() }) }, "Commit discardable");
+      const alwaysRes = await cleanupWorktree(wtAlways, { policy: "always" });
+
+      return {
+        keep: { res: keepRes, path: wtKeep.path },
+        land: { unlandedRes, landedRes, path: wtLand.path, branch: wtLand.branch, sha: done.sha },
+        always: { res: alwaysRes, path: wtAlways.path, branch: wtAlways.branch },
+      };
+    });`);
+  const out = resultOf(ended) as {
+    keep: { res: { removed: boolean; retainedReason?: string }; path: string };
+    land: {
+      unlandedRes: { removed: boolean; retainedReason?: string };
+      landedRes: { removed: boolean; retainedReason?: string };
+      path: string;
+      branch: string;
+      sha: string;
+    };
+    always: { res: { removed: boolean; retainedReason?: string }; path: string; branch: string };
+  };
+
+  expect(out.keep.res).toEqual({ removed: false, retainedReason: "policy-keep" });
+  expect(existsSync(out.keep.path)).toBe(true);
+
+  expect(out.land.unlandedRes).toEqual({ removed: false, retainedReason: "unlanded" });
+  expect(out.land.landedRes).toEqual({ removed: true });
+  expect(existsSync(out.land.path)).toBe(false);
+  expect(gitIn(flow.repo, "rev-parse", out.land.branch)).toBe(out.land.sha);
+
+  expect(out.always.res).toEqual({ removed: true });
+  expect(existsSync(out.always.path)).toBe(false);
+  expect(gitIn(flow.repo, "branch", "--list", out.always.branch)).toBe("");
+}, 30_000);

@@ -6,6 +6,25 @@
 
 import { checkKey, isFatal, map, script, seatKeys, stream } from "@niwa-labs/flow";
 import type { Seat, SeatOptions, Settled } from "@niwa-labs/flow";
+import type { WorktreeCleanupPolicy } from "@niwa-labs/git/records";
+
+export type { WorktreeCleanupPolicy };
+
+/** Options for policy-driven worktree cleanup via `cleanupWorktree`. */
+export type WorktreeCleanupOptions = {
+  policy?: WorktreeCleanupPolicy;
+  landed?: boolean;
+  expectedHead?: string;
+  holder?: string;
+  unpinOnRetain?: boolean;
+};
+
+/** Result returned by `cleanupWorktree`. */
+export type WorktreeCleanupOutcome = {
+  removed: boolean;
+  unpinned?: boolean;
+  retainedReason?: string;
+};
 
 /** A worktree as the git module made it: a checkout of `repo` on its own branch, in a directory niwa keeps. */
 export type Worktree = { id: string; description: string; repo: string; path: string; branch: string; base: string; baseSha: string };
@@ -17,12 +36,13 @@ function describe(text: string): string {
 }
 
 /** Make a worktree of `repo` from `base` (its current branch by default). A step of the script. */
-export async function makeWorktree(opts: { repo: string; base?: string; description: string }): Promise<Worktree> {
+export async function makeWorktree(opts: { repo: string; base?: string; description: string; holder?: string }): Promise<Worktree> {
   if (typeof opts.repo !== "string" || opts.repo === "") throw new TypeError("a worktree is made from a repository: give `repo`, any directory inside it");
   return (await script().call("git.worktree.create", {
     repo: opts.repo,
     ...(opts.base === undefined ? {} : { base: opts.base }),
     description: describe(opts.description),
+    ...(opts.holder === undefined ? {} : { holder: opts.holder }),
   })) as Worktree;
 }
 
@@ -38,6 +58,26 @@ export async function removeWorktree(wt: Worktree, force = false): Promise<boole
     if (error instanceof Error && error.name === "WorktreeRefusal") return false;
     throw error;
   }
+}
+
+/**
+ * Clean up a worktree according to a shared policy (`"on-land"` default, `"always"`, or `"keep"`).
+ * Backed by `git.worktree.cleanup`, returning whether the worktree was removed and why it was retained if not.
+ */
+export async function cleanupWorktree(wt: Worktree, opts: WorktreeCleanupOptions = {}): Promise<WorktreeCleanupOutcome> {
+  const result = (await script().call("git.worktree.cleanup", {
+    id: wt.id,
+    ...(opts.policy === undefined ? {} : { policy: opts.policy }),
+    ...(opts.landed === undefined ? {} : { landed: opts.landed }),
+    ...(opts.expectedHead === undefined ? {} : { expectedHead: opts.expectedHead }),
+    ...(opts.holder === undefined ? {} : { holder: opts.holder }),
+    ...(opts.unpinOnRetain === undefined ? {} : { unpinOnRetain: opts.unpinOnRetain }),
+  })) as { removed: boolean; unpinned?: boolean; retainedReason?: string };
+  return {
+    removed: result.removed,
+    ...(result.unpinned === undefined ? {} : { unpinned: result.unpinned }),
+    ...(result.retainedReason === undefined ? {} : { retainedReason: result.retainedReason }),
+  };
 }
 
 /** A seat that works in a directory: its `ask()` calls start there. */
