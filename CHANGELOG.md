@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.10.2 — 2026-12-16
+
+- Add `niwa update` (with `--check`, `--yes`, `--tag`, `--only`, `--registry`,
+  `--restart`, `--force`, `--composition`, and `--json`/`--agent`/`--human`
+  modes) to inspect and atomically update both global or staged CLI
+  installations and `<home>/package.json` `@niwa-labs` packages with rollback
+  safety, stale lock reclamation, and workflow-aware host restart.
+- Add `niwa --version` / `-V` and lazy `update` dispatch in `bin/niwa.ts`
+  without impacting the zero-Zod CLI fast path.
+- Stabilize macOS CI tests by deferring Cockpit boot import until Happy DOM is
+  registered, scoping git zero-IO filesystem spies to test paths, injecting a
+  stub `nono` path for pure `reproduce()` checks, using a hermetic fake `dsh`
+  binary, guarding SQLite rollback on timeout, and raising tight CI timeouts.
+
 ## 0.10.1 — 2026-12-16
 
 - Fix stored workflow dependency resolution under Bun's isolated linker
