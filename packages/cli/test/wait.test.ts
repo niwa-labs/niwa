@@ -150,7 +150,7 @@ describe("niwa wait target routing", () => {
       if (action === "swarm.status") return statusPayload;
       if (action === "swarm.wait") {
         const req = input as { mission: string; since: number; channel?: string; timeoutMs: number };
-        expect(req.timeoutMs).toBeLessThanOrEqual(30_000);
+        expect(req.timeoutMs).toBeLessThanOrEqual(3_600_000);
         return {
           mission: req.mission,
           state: "messages",
@@ -163,10 +163,10 @@ describe("niwa wait target routing", () => {
       throw new Error(`unexpected action ${action}`);
     });
 
-    // Without --cursor: reads boardSeq=7 from swarm.status and passes since=7 to swarm.wait.
+    // Without --cursor: reads boardSeq=7 from swarm.status and passes full 2m timeout to swarm.wait.
     const woken = await wait(api, ["m_1", "--timeout", "2m", "--channel", "main"], true);
     expect(calls[0]).toMatchObject({ action: "swarm.status", input: { mission: "m_1" } });
-    expect(calls[1]).toMatchObject({ action: "swarm.wait", input: { mission: "m_1", since: 7, channel: "main", timeoutMs: 30_000 } });
+    expect(calls[1]).toMatchObject({ action: "swarm.wait", input: { mission: "m_1", since: 7, channel: "main", timeoutMs: 120_000 } });
     expect(woken.result).toMatchObject({ target: "m_1", kind: "mission", status: "messages" });
     expect(woken.result.summary).toContain("1 new message(s) through #8");
 
@@ -190,6 +190,62 @@ describe("niwa wait target routing", () => {
     expect(calls.map((c) => c.action)).toEqual(["swarm.wait"]);
     expect(calls[0]?.input).toEqual({ mission: "m_1", since: 4, timeoutMs: 5_000 });
     expect(withCursor.result.status).toBe("messages");
+  });
+
+  test("wakes immediately on swarm.wait attention and event states and forwards --ignore-requests", async () => {
+    let mode: "attention" | "event" | "messages" = "attention";
+    const { api, calls } = mockApi((action, input) => {
+      if (action === "swarm.wait") {
+        const req = input as Record<string, unknown>;
+        if (mode === "attention") {
+          return {
+            mission: req["mission"],
+            state: "attention",
+            items: [],
+            through: 5,
+            head: 5,
+            more: false,
+            openRequests: [{ id: "req-42", title: "Approve rm -rf", kind: "permission" }],
+          };
+        }
+        if (mode === "event") {
+          return {
+            mission: req["mission"],
+            state: "event",
+            items: [],
+            through: 5,
+            head: 5,
+            more: false,
+            events: [{ kind: "session-ended", member: "worker-1", summary: "worker-1 exited unexpectedly", at: 1 }],
+          };
+        }
+        return {
+          mission: req["mission"],
+          state: "messages",
+          items: [{ seq: 6, author: "worker-2", preview: "ok" }],
+          through: 6,
+          head: 6,
+          more: false,
+        };
+      }
+      throw new Error(`unexpected action ${action}`);
+    });
+
+    const a = await wait(api, ["m_2", "--cursor", "5", "--timeout", "5m"], true);
+    expect(a.result).toMatchObject({ target: "m_2", kind: "mission", status: "attention" });
+    expect(a.result.summary).toContain("req-42");
+    expect(a.result.summary).toContain("Approve rm -rf");
+
+    mode = "event";
+    const e = await wait(api, ["m_2", "--cursor", "5", "--timeout", "5m"], true);
+    expect(e.result).toMatchObject({ target: "m_2", kind: "mission", status: "event" });
+    expect(e.result.summary).toContain("worker-1 exited unexpectedly");
+
+    mode = "messages";
+    calls.length = 0;
+    const m = await wait(api, ["m_2", "--cursor", "5", "--ignore-requests", "--timeout", "5m"], true);
+    expect(calls[0]?.input).toEqual({ mission: "m_2", since: 5, ignoreAttention: true, timeoutMs: 300_000 });
+    expect(m.result.status).toBe("messages");
   });
 
   test("routes run-... to workflow.wait with positive timeoutMs even when --timeout 0", async () => {

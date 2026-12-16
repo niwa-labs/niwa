@@ -21,8 +21,8 @@ export const DEFAULT_WAIT_TIMEOUT_MS = 600_000;
 /** Maximum timeout accepted (signed 32-bit int milliseconds). */
 const MAX_WAIT_TIMEOUT_MS = 2_147_483_647;
 
-/** Maximum single `swarm.wait` RPC slice enforced by the swarm plugin. */
-const SWARM_WAIT_SLICE_MS = 30_000;
+/** Maximum single `swarm.wait` RPC slice enforced by the swarm plugin (1 hour). */
+const SWARM_WAIT_SLICE_MS = 3_600_000;
 
 /** Maximum single `niwa.records.search` wait slice when watching a request. */
 const REQUEST_WATCH_SLICE_MS = 10_000;
@@ -342,7 +342,7 @@ async function waitForMission(
         elapsedMs: Math.round(performance.now() - start),
       };
     }
-    if (attention) {
+    if (attention && !opts.ignoreRequests) {
       const count = typeof obj["attentionCount"] === "number" ? obj["attentionCount"] : 1;
       return {
         target: id,
@@ -367,6 +367,7 @@ async function waitForMission(
         mission: id,
         since: currentSince,
         ...(opts.channel === undefined ? {} : { channel: opts.channel }),
+        ...(opts.ignoreRequests ? { ignoreAttention: true } : {}),
         timeoutMs: sliceMs,
       },
       { signal },
@@ -395,6 +396,41 @@ async function waitForMission(
         kind: "mission",
         status: "closed",
         summary: `mission ${id} closed (head #${String(head)})`,
+        data: out,
+        elapsedMs: Math.round(performance.now() - start),
+      };
+    }
+    if (state === "attention") {
+      const reqs = Array.isArray(obj["openRequests"]) ? obj["openRequests"].filter(isObject) : [];
+      const events = Array.isArray(obj["events"]) ? obj["events"].filter(isObject) : [];
+      const reqSummary = reqs
+        .map((r) => [r["id"], r["title"]].filter((v) => typeof v === "string" && v.length > 0).join(": "))
+        .filter((s) => s.length > 0);
+      const eventSummary = events
+        .map((e) => (typeof e["summary"] === "string" ? e["summary"] : typeof e["kind"] === "string" ? e["kind"] : ""))
+        .filter((s) => s.length > 0);
+      const detail = [...reqSummary, ...eventSummary].slice(0, 3).join("; ");
+      return {
+        target: id,
+        kind: "mission",
+        status: "attention",
+        summary: detail.length > 0 ? `mission ${id} needs attention: ${detail}` : `mission ${id} needs attention (head #${String(head)})`,
+        data: out,
+        elapsedMs: Math.round(performance.now() - start),
+      };
+    }
+    if (state === "event") {
+      const events = Array.isArray(obj["events"]) ? obj["events"].filter(isObject) : [];
+      const detail = events
+        .map((e) => (typeof e["summary"] === "string" ? e["summary"] : typeof e["kind"] === "string" ? e["kind"] : ""))
+        .filter((s) => s.length > 0)
+        .slice(0, 3)
+        .join("; ");
+      return {
+        target: id,
+        kind: "mission",
+        status: "event",
+        summary: detail.length > 0 ? `mission ${id} event: ${detail}` : `mission ${id} event (head #${String(head)})`,
         data: out,
         elapsedMs: Math.round(performance.now() - start),
       };
