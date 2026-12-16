@@ -5,9 +5,9 @@
 @source "../../ui/src";
 @source "../../*/src/ui/**/*.{ts,tsx}";
 /* Trusted modules installed independently of this build use the same utility vocabulary. */
-@source inline("bg-background/80 bg-destructive/5 bg-muted/60 border-destructive/40 break-words wrap-anywhere hover:bg-muted/40 hover:text-destructive");
-@source inline("grid-cols-[auto_minmax(0,1fr)] lg:col-span-2 lg:grid-cols-3 lg:grid-cols-[2fr_1fr] md:col-span-3 md:grid-cols-3");
-@source inline("max-h-56 max-h-60 max-h-72 max-w-sm min-h-[480px] min-w-40 min-w-48 ml-5 ml-6 mr-auto pb-2 py-8 space-y-2.5");
+@source inline("bg-background/80 bg-destructive/5 bg-muted/60 border-destructive/40 border-primary break-all break-words wrap-anywhere hover:bg-muted/40 hover:text-destructive");
+@source inline("gap-0.5 gap-1.5 grid-cols-[auto_minmax(0,1fr)] lg:col-span-2 lg:grid-cols-3 lg:grid-cols-[2fr_1fr] md:col-span-3 md:grid-cols-3 mt-0.5");
+@source inline("max-h-56 max-h-60 max-h-72 max-w-sm min-h-[480px] min-w-40 min-w-48 ml-5 ml-6 mr-auto p-2.5 p-3.5 pb-2 px-2.5 py-0.5 py-1.5 py-2.5 py-8 space-y-0.5 space-y-1.5 space-y-2.5 space-y-4 w-auto");
 
 body {
   margin: 0;

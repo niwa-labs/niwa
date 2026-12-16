@@ -72,7 +72,7 @@ skipped; symlinks cannot escape the bundle root).
 - **On-the-fly `.ts` / `.tsx` compilation:** The gateway bundles `.ts`/`.tsx` modules with
   `Bun.build` (ESM, automatic React JSX) and injects Cockpit's import map sharing `react`,
   `react-dom`, `react-dom/client`, `react/jsx-runtime`, `react/compiler-runtime`, and
-  `@niwa-labs/ui-kit`. When `entry` is a `.ts`/`.tsx` file, the gateway serves an HTML shell with
+  `@niwa-labs/niwa/ui-kit` (or `@niwa-labs/ui-kit`). When `entry` is a `.ts`/`.tsx` file, the gateway serves an HTML shell with
   `/a/_/niwa.css` and `window.niwa` that automatically mounts `export default` as a React component
   or calls `export function mount(rootEl)`.
 - **Optional `app.json`** (all fields optional):
@@ -183,7 +183,7 @@ TypeScript types.
   body cap; put larger uploads or exports in `niwa.files` (up to 25 MiB). Inside `.ts`/`.tsx`
   bundles, `node:*` and `bun:*` imports are forbidden and bare imports are limited to Cockpit's
   shared modules (`react`, `react-dom`, `react-dom/client`, `react/jsx-runtime`,
-  `react/compiler-runtime`, `@niwa-labs/ui-kit`); load other libraries via HTTPS ESM URLs or
+  `react/compiler-runtime`, `@niwa-labs/niwa/ui-kit`); load other libraries via HTTPS ESM URLs or
   `<script>` tags.
 - **Escape dynamic text and guard optional fields.** Always escape untrusted strings before
   `innerHTML` (or prefer `textContent` / DOM nodes / TSX). Check `if (niwa.app.author)` before

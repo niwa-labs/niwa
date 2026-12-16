@@ -404,22 +404,26 @@ export class ModuleBuilds {
 
 type Built = { code: string; hash: string } | { problem: string };
 
-function packageOf(specifier: string): string {
+function sharedFamilyOf(specifier: string): string {
   const parts = specifier.split("/");
+  if (parts[0] === "@niwa-labs" && parts[1] === "niwa" && parts.length >= 3) {
+    return `@niwa-labs/niwa/${parts[2]}`;
+  }
   return specifier.startsWith("@") ? parts.slice(0, 2).join("/") : (parts[0] ?? specifier);
 }
 
 function sharedImports(shared: readonly string[]): Bun.BunPlugin {
   const names = new Set(shared);
-  const packages = new Set(shared.map(packageOf));
+  const families = new Set(shared.map(sharedFamilyOf));
   return {
     name: "niwa-shared-imports",
     setup(build) {
       build.onResolve({ filter: /^[^./]/ }, (args) => {
         if (names.has(args.path)) return { path: args.path, external: true };
-        if (packages.has(packageOf(args.path))) {
+        const family = sharedFamilyOf(args.path);
+        if (families.has(family)) {
           throw new Error(
-            `${args.path} is not shared by the cockpit: a module imports ${shared.filter((name) => packageOf(name) === packageOf(args.path)).join(", ")} of that package`,
+            `${args.path} is not shared by the cockpit: a module imports ${shared.filter((name) => sharedFamilyOf(name) === family).join(", ")} of that package`,
           );
         }
         return undefined;

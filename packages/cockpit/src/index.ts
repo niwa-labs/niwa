@@ -55,7 +55,9 @@ export function importsOf(root: string): Record<string, string> | undefined {
   for (const shared of SHARED_MODULES) {
     const entry = entries.find((one) => one.name === entryName(shared.name));
     if (entry === undefined) return undefined;
-    imports[shared.name] = `/${entry.file}`;
+    const url = `/${entry.file}`;
+    imports[shared.name] = url;
+    for (const alias of shared.aliases ?? []) imports[alias] = url;
   }
   return imports;
 }
@@ -125,7 +127,10 @@ export function fingerprint(sources: readonly string[] = BUILD_SOURCES): string 
 export type Builder = (outDir: string) => Promise<void>;
 
 const viteBuild: Builder = async (outDir) => {
-  const { build } = await import("vite");
+  const viteSpecifier = "vite";
+  const { build } = (await import(viteSpecifier)) as {
+    build: (config: Record<string, unknown>) => Promise<unknown>;
+  };
   await build({
     configFile: join(PACKAGE_ROOT, "vite.config.ts"),
     root: PACKAGE_ROOT,

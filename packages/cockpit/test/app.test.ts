@@ -1,11 +1,10 @@
 
+import { GlobalRegistrator } from "@happy-dom/global-registrator";
 import { afterEach, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-
-import { bootCockpit } from "../src/boot.tsx";
 import { NOTICE_ASSET } from "../scripts/third-party-notices.ts";
 import { ARTIFACT, BUILD_SOURCES, buildCockpit, cockpitApp, fingerprint, importsOf, PACKAGE_ROOT, SHARED_MODULES } from "../src/index.ts";
 import { parseSearch, stringifySearch } from "../src/router.tsx";
@@ -40,8 +39,12 @@ test("the import map names each shared module by the entry that serves it", () =
   const manifest = Object.fromEntries(SHARED_MODULES.map((one) => [one.name, { file: `assets/${entryName(one.name)}-abc.js`, name: entryName(one.name), isEntry: true }]));
   manifestOf(root, manifest);
   const imports = importsOf(root);
-  expect(Object.keys(imports ?? {}).sort()).toEqual(SHARED_MODULES.map((one) => one.name).sort());
+  const expectedImportKeys = SHARED_MODULES.flatMap((one) => [one.name, ...(one.aliases ?? [])]).sort();
+  expect(Object.keys(imports ?? {}).sort()).toEqual(expectedImportKeys);
   expect(imports?.react).toBe("/assets/shared-react-abc.js");
+  expect(imports?.["@niwa-labs/niwa/ui"]).toBe(imports?.["@niwa-labs/ui"]);
+  expect(imports?.["@niwa-labs/niwa/ui-kit"]).toBe(imports?.["@niwa-labs/ui-kit"]);
+  expect(imports?.["@niwa-labs/niwa/surface/contract"]).toBe(imports?.["@niwa-labs/surface/contract"]);
 
   // A build that lacks one of the shared modules is no app: a module would fail to import it.
   const { zod: _left, ...fewer } = manifest as Record<string, never>;
@@ -143,7 +146,7 @@ test("an installed package serves the app it was packed with, and builds nothing
   };
   const app = await cockpitApp({ packageRoot: installed, builder: never });
   expect(app.root).toBe(artifact);
-  expect(Object.keys(app.imports).sort()).toEqual(SHARED_MODULES.map((one) => one.name).sort());
+  expect(Object.keys(app.imports).sort()).toEqual(SHARED_MODULES.flatMap((one) => [one.name, ...(one.aliases ?? [])]).sort());
 
   // A package packed without the app says so.
   await expect(cockpitApp({ packageRoot: folder(), builder: never })).rejects.toThrow("was not built");
@@ -160,7 +163,7 @@ test("preferArtifact uses prebuilt dist/app without invoking Vite even when vite
   };
   const app = await cockpitApp({ packageRoot: checkout, preferArtifact: true, builder: never });
   expect(app.root).toBe(artifact);
-  expect(Object.keys(app.imports).sort()).toEqual(SHARED_MODULES.map((one) => one.name).sort());
+  expect(Object.keys(app.imports).sort()).toEqual(SHARED_MODULES.flatMap((one) => [one.name, ...(one.aliases ?? [])]).sort());
 
   // When dist/app is missing, preferArtifact falls back to building from sources in a checkout.
   const emptyCheckout = folder();
@@ -192,14 +195,24 @@ test("packing builds the app and ships it, with the entry that serves it and not
 });
 
 test("the production app carries permission and attribution for its bundled code and assets", async () => {
-  const output = await buildCockpit({ outDir: folder() });
+  const output = folder();
+  const buildRun = Bun.spawnSync(
+    [
+      process.execPath,
+      "-e",
+      `import { buildCockpit } from ${JSON.stringify(join(PACKAGE_ROOT, "src", "index.ts"))}; await buildCockpit({ outDir: ${JSON.stringify(output)} });`,
+    ],
+    { cwd: PACKAGE_ROOT, stderr: "pipe" },
+  );
+  expect(buildRun.exitCode, buildRun.stderr.toString().slice(-1400)).toBe(0);
   const smoke = Bun.spawnSync([process.execPath, join(import.meta.dir,"built-app.mjs"), output], {stderr:"pipe"});
   expect(smoke.exitCode,smoke.stderr.toString().slice(-1400)).toBe(0);
   const assetDir = join(output, "assets");
   const css = readdirSync(assetDir).filter(name => name.endsWith(".css"))
     .map(name => readFileSync(join(assetDir, name), "utf8")).join("\n");
   for (const selector of [".shell-footer", ".cpm-strip", ".cpm-tree", ".cpm-track", ".cpm-forecast", ".nw-code-ln", ".desk-time-bar",
-    ".nw-stat-row", ".nw-rin-chat", ".desk-metrics", ".nw-track-horizontal", ".min-h-\\[480px\\]"]) {
+    ".nw-stat-row", ".nw-rin-chat", ".desk-metrics", ".nw-track-horizontal", ".min-h-\\[480px\\]",
+    ".space-y-4", ".border-primary", ".break-all", ".w-auto"]) {
     expect(css.includes(selector), selector).toBe(true);
   }
   const report = readFileSync(join(output, NOTICE_ASSET), "utf8");
@@ -240,8 +253,15 @@ test("the production app carries permission and attribution for its bundled code
 }, 30_000);
 
 test("a server that does not say who is looking stops the start", async () => {
-  const fetchStub = fetching({ "/api/viewer": json({ nobody: true }), "/api/info": json({ actions: [] }), "/api/catalogue": json({ modules: [] }) }, []);
-  await expect(bootCockpit({ fetch: fetchStub })).rejects.toThrow("the server did not say who is looking");
+  const registered = typeof globalThis.document === "undefined";
+  if (registered) GlobalRegistrator.register({ url: "http://localhost:4000/" });
+  try {
+    const { bootCockpit } = await import("../src/boot.tsx");
+    const fetchStub = fetching({ "/api/viewer": json({ nobody: true }), "/api/info": json({ actions: [] }), "/api/catalogue": json({ modules: [] }) }, []);
+    await expect(bootCockpit({ fetch: fetchStub })).rejects.toThrow("the server did not say who is looking");
+  } finally {
+    if (registered) await GlobalRegistrator.unregister();
+  }
 });
 
 test("the app is built from the kit and the SDK too, so a change in either makes it stale", () => {

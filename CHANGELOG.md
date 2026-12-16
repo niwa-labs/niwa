@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.10.0 — 2026-12-16
+
+- Package `@niwa-labs/niwa` for public Bun-first npm distribution with curated
+  subpath exports, private internal module mappings (`#niwa/*`), prebuilt
+  Cockpit static assets, a ready-to-extend `@niwa-labs/niwa/tsconfig` consumer
+  preset, shared Cockpit import-map aliases for external `@niwa-labs/niwa/*` UI
+  modules, installed-package path resolution for MCP sandboxes, skills, and
+  workflow checks, and automated GitHub Actions OIDC release verification and
+  publishing.
+- Rewrite the OpenCode harness adapter onto the external `opencode acp` CLI
+  binary over stdio, removing the embedded OpenCode server runtime bundle and
+  its `@opencode/*` and `effect` dependencies.
+- Read persisted session workspace directories and parent IDs from
+  `runtime-state.sqlite` in the `mcode` and `ncode` harness readers and cold
+  resume paths so externally started sessions resolve their real working
+  directory instead of falling back to the daemon's cwd.
+
 ## 0.9.0 — 2026-12-16
 
 - Add the `@niwa-labs/decision` base plugin (`defineDecision`, `decision`,

@@ -113,8 +113,8 @@ globals or action signatures:
   a built-in workflow on `timer.fired` for timers carrying
   `payload: { kind: "niwa.scheduled-prompt", prompt, sessionMode?: "fresh" | "dedicated" | "target", targetSession?, sessionKey?, compactBeforeTurn?, notifyTo?, ... }`,
   delivering recurring agent prompts without a custom script.
-- **SDK helpers (`@niwa-labs/flow`):** Custom timer-driven scripts can import `runScheduledTurn` and
-  `resolveScheduledSession` from `@niwa-labs/flow` to run fresh, KV-backed dedicated, or target
+- **SDK helpers (`@niwa-labs/niwa/flow`):** Custom timer-driven scripts can import `runScheduledTurn` and
+  `resolveScheduledSession` from `@niwa-labs/niwa/flow` to run fresh, KV-backed dedicated, or target
   session turns (freeform string by default, or typed Zod output when `schema` is supplied).
 
 ## Script rules that break most often
@@ -130,9 +130,9 @@ globals or action signatures:
   `Date.now()` and `Math.random()`. Perform zero direct filesystem, child-process, or network I/O in
   the script body — call host actions instead. Under origin-aware sandboxing (`box: "user-only"`)
   and strict user-script policy (`userScriptPolicy: "strict"`), non-builtin scripts always run boxed
-  and fail `workflow.check` statically on disallowed imports (only `zod`, `@niwa-labs/flow`,
-  `@niwa-labs/flow-code`, `@niwa-labs/flow-eval`, `@niwa-labs/script`, and
-  `@niwa-labs/<pkg>/records` or `/flow` are permitted), dynamic `import()` / `import.meta` /
+  and fail `workflow.check` statically on disallowed imports (only `zod`, `@niwa-labs/niwa/flow`,
+  `@niwa-labs/niwa/flow-code`, `@niwa-labs/niwa/flow-eval`, `@niwa-labs/niwa/script`, and
+  `@niwa-labs/niwa/<module>/records` or `/flow`, `@niwa-labs/<pkg>/records` or `/flow` are permitted), dynamic `import()` / `import.meta` /
   `.constructor`, or host globals (`Bun`, `process`, `fetch`, `require`, `eval`, `Function`,
   `globalThis`, etc.).
 - **Keep scratch/exchange dirs out of harness private dirs.** Place workflow scratch or

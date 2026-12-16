@@ -20,10 +20,16 @@ import { fileURLToPath } from "node:url";
  * directories above this file, by path, so the skill depends on no import of it.
  */
 function versionOfPackage(): string {
-  const manifest: unknown = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8"));
-  const version = manifest !== null && typeof manifest === "object" ? (manifest as { version?: unknown }).version : undefined;
-  if (typeof version !== "string") throw new Error("package.json has no version: the skill cannot be stamped");
-  return version;
+  for (let dir = dirname(fileURLToPath(import.meta.url)); ; dir = dirname(dir)) {
+    const candidate = join(dir, "package.json");
+    if (existsSync(candidate)) {
+      const manifest: unknown = JSON.parse(readFileSync(candidate, "utf8"));
+      const version = manifest !== null && typeof manifest === "object" ? (manifest as { version?: unknown }).version : undefined;
+      if (typeof version === "string" && version.length > 0) return version;
+    }
+    if (dirname(dir) === dir) break;
+  }
+  throw new Error("package.json has no version: the skill cannot be stamped");
 }
 
 const VERSION = versionOfPackage();

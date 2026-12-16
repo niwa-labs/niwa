@@ -5,14 +5,16 @@ plugins and the surfaces.
 
 ## Install from npm
 
-Install Bun so the `niwa` command can run, then install the package in the
-directory where you want to keep your host configuration.
+Install [Bun](https://bun.sh) (`>= 1.3.0`) so the `niwa` command can run, then
+install the package in the directory where you want to keep your host
+configuration.
 
 ```sh
-npm install @niwa-labs/niwa
+bun add @niwa-labs/niwa
 ```
 
-Create `host.ts` in that directory.
+Create `tsconfig.json` extending `@niwa-labs/niwa/tsconfig` (recommended for
+type-checking host files and plugin imports) and `host.ts` in that directory.
 
 ```ts
 import { homedir } from "node:os";
@@ -26,14 +28,14 @@ export default defaultComposition({
 ```
 
 ```sh
-npx niwa serve -d ./host.ts
-npx niwa status
-npx niwa web
+bunx niwa serve -d ./host.ts
+bunx niwa status
+bunx niwa web
 ```
 
 Open the local login link printed by `niwa web`. The host stores its journal in
 `~/.niwa` by default. Set `NIWA_HOME` to choose another persistent directory and
-run `npx niwa stop` to stop the host.
+run `bunx niwa stop` to stop the host.
 
 ## Run from source
 

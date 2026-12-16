@@ -7,7 +7,8 @@
  * binding it wraps so that an agent's sessions speak as the agent.
  */
 
-import { dirname, join, resolve } from "node:path";
+import { existsSync } from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
 import { agents as agentsModule } from "@niwa-labs/agent";
 import type { AgentOptions } from "@niwa-labs/agent";
 import { git, linkedCheckoutReads, worktreeGrantsFor } from "@niwa-labs/git";
@@ -170,6 +171,15 @@ function installedClient(env: NodeJS.ProcessEnv = process.env): { readonly bin: 
 export function niwaMcpProfile(env: NodeJS.ProcessEnv = process.env): BoxProfile {
   const client = installedClient(env);
   if (client !== undefined) return { read: [client.bin, client.root] };
-  const checkout = resolve(dirname(NIWA_CLI), "../../..");
-  return { read: [join(checkout, "packages"), join(checkout, "node_modules")] };
+  const pkgRoot = resolve(dirname(NIWA_CLI), "..");
+  const checkout = resolve(pkgRoot, "../..");
+  if (existsSync(join(checkout, "packages", "niwa", "package.json"))) {
+    return { read: [join(checkout, "packages"), join(checkout, "node_modules")] };
+  }
+  const read = [pkgRoot];
+  const marker = `${sep}node_modules${sep}`;
+  const at = pkgRoot.lastIndexOf(marker);
+  if (at >= 0) read.push(pkgRoot.slice(0, at + marker.length - 1));
+  else if (existsSync(join(pkgRoot, "node_modules"))) read.push(join(pkgRoot, "node_modules"));
+  return { read };
 }

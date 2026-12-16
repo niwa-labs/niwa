@@ -1,13 +1,77 @@
 {
   "name": "@niwa-labs/niwa",
-  "version": "0.9.0",
+  "version": "0.10.0",
+  "description": "Local agent host, durable workflow engine, sandbox, CLI, MCP server, and Cockpit UI",
   "license": "MIT",
   "type": "module",
+  "homepage": "https://niwa.sh",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/niwa-labs/niwa.git",
+    "directory": "packages/niwa"
+  },
+  "bugs": {
+    "url": "https://github.com/niwa-labs/niwa/issues"
+  },
+  "engines": {
+    "bun": ">=1.3.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "bin": {
     "niwa": "./bin/niwa.ts"
   },
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./tsconfig": "./tsconfig.consumer.json",
+    "./core": "./src/exports/core/index.ts",
+    "./core/journal": "./src/exports/core/journal.ts",
+    "./plugin": "./src/exports/plugin/index.ts",
+    "./client": "./src/exports/client/index.ts",
+    "./client/lite": "./src/exports/client/lite.ts",
+    "./sandbox": "./src/exports/sandbox/index.ts",
+    "./signal": "./src/exports/signal/index.ts",
+    "./script": "./src/exports/script/index.ts",
+    "./script/api": "./src/exports/script/api.ts",
+    "./flow": "./src/exports/flow/index.ts",
+    "./flow-code": "./src/exports/flow-code/index.ts",
+    "./flow-eval": "./src/exports/flow-eval/index.ts",
+    "./harness": "./src/exports/harness/index.ts",
+    "./harness/options": "./src/exports/harness/options.ts",
+    "./upstream-map": "./src/exports/upstream-map/index.ts",
+    "./upstream-map/cli": "./src/exports/upstream-map/cli.ts",
+    "./kv/records": "./src/exports/kv/records.ts",
+    "./decision": "./src/exports/decision/index.ts",
+    "./decision/records": "./src/exports/decision/records.ts",
+    "./decision/flow": "./src/exports/decision/flow.ts",
+    "./requests": "./src/exports/requests/index.ts",
+    "./requests/records": "./src/exports/requests/records.ts",
+    "./tasks/records": "./src/exports/tasks/records.ts",
+    "./timer": "./src/exports/timer/index.ts",
+    "./timer/records": "./src/exports/timer/records.ts",
+    "./git/records": "./src/exports/git/records.ts",
+    "./proc": "./src/exports/proc/index.ts",
+    "./proc/records": "./src/exports/proc/records.ts",
+    "./proc/flow": "./src/exports/proc/flow.ts",
+    "./history": "./src/exports/history/index.ts",
+    "./history/records": "./src/exports/history/records.ts",
+    "./history/flow": "./src/exports/history/flow.ts",
+    "./sessions": "./src/exports/sessions/index.ts",
+    "./sessions/records": "./src/exports/sessions/records.ts",
+    "./messages/records": "./src/exports/messages/records.ts",
+    "./agent": "./src/exports/agent/index.ts",
+    "./agent/records": "./src/exports/agent/records.ts",
+    "./workflow/records": "./src/exports/workflow/records.ts",
+    "./surface": "./src/exports/surface/index.ts",
+    "./surface/contract": "./src/exports/surface/contract.ts",
+    "./surface/encoders": "./src/exports/surface/encoders.ts",
+    "./ui": "./src/exports/ui/index.ts",
+    "./ui-kit": "./src/exports/ui-kit/index.ts",
+    "./ui-kit/theme.css": "./src/exports/ui-kit/theme.css",
+    "./cockpit": "./src/exports/cockpit/index.ts",
+    "./web": "./src/exports/web/index.ts",
+    "./testing": "./src/exports/testing/index.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.325",
@@ -51,16 +115,17 @@
     "@niwa-labs/surface": "workspace:*",
     "@niwa-labs/tasks": "workspace:*",
     "@niwa-labs/telegram": "workspace:*",
+    "@niwa-labs/testing": "workspace:*",
     "@niwa-labs/timer": "workspace:*",
     "@niwa-labs/tui": "workspace:*",
     "@niwa-labs/ui": "workspace:*",
     "@niwa-labs/ui-kit": "workspace:*",
+    "@niwa-labs/upstream-map": "workspace:*",
     "@niwa-labs/web": "workspace:*",
     "@niwa-labs/workflow": "workspace:*",
     "zod": "^4.6.7"
   },
   "devDependencies": {
-    "@niwa-labs/testing": "workspace:*",
     "playwright-core": "^1.65.1"
   }
 }

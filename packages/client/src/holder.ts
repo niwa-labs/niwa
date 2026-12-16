@@ -44,6 +44,7 @@ function isProcessAlive(pid: number): boolean {
  * free: the same condition `openJournal` refuses on. Read-only: it takes no lock.
  */
 export function livingHolderPid(home: string): number | undefined {
+  if (typeof Bun === "undefined") return undefined;
   const file = join(expandHome(home), "journal.db");
   if (!existsSync(file)) return undefined;
   const { Database } = require("bun:sqlite") as typeof import("bun:sqlite");

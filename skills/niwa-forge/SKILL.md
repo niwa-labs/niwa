@@ -115,6 +115,6 @@ jobs, logs, and review threads under typed `forge.*` actions.
 
 ## Workflow script helpers
 
-Inside `niwa-workflows` scripts, `@niwa-labs/forge/flow` provides replay-safe helpers
+Inside `niwa-workflows` scripts, `@niwa-labs/niwa-forge/flow` provides replay-safe helpers
 (`untilPipeline`, `land`, `untilHeadMoved`, `untilPrEnded`) built on `forge.*` actions and journal
 waits.

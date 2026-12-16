@@ -87,10 +87,14 @@ const ALLOWED_USER_EXACT_IMPORTS = new Set([
   "@niwa-labs/flow-code",
   "@niwa-labs/flow-eval",
   "@niwa-labs/script",
+  "@niwa-labs/niwa/flow",
+  "@niwa-labs/niwa/flow-code",
+  "@niwa-labs/niwa/flow-eval",
+  "@niwa-labs/niwa/script",
 ]);
 
-/** Pattern for `@niwa-labs/<package>/records` and `@niwa-labs/<package>/flow` imports. */
-const ALLOWED_USER_SUBPATH_IMPORT = /^@niwa-labs\/[a-z0-9][a-z0-9._-]*\/(?:records|flow)$/;
+/** Pattern for `@niwa-labs/<package>/records|flow` and `@niwa-labs/niwa/<module>/records|flow` imports. */
+const ALLOWED_USER_SUBPATH_IMPORT = /^@niwa-labs\/(?:niwa\/)?[a-z0-9][a-z0-9._-]*\/(?:records|flow)$/;
 
 /** Whether a static module specifier is allowed in user-authored scripts under strict policy. */
 export function isAllowedUserImport(specifier: string): boolean {
@@ -680,7 +684,10 @@ function optionsFor(ts: typeof Ts, file: string): Ts.CompilerOptions {
     allowImportingTsExtensions: true,
     resolveJsonModule: true,
     // A script imports its types from the script package; the checker reads the file that holds them and nothing else of it.
-    paths: { "@niwa-labs/script": [SCRIPT_API] },
+    paths: {
+      "@niwa-labs/script": [SCRIPT_API],
+      "@niwa-labs/niwa/script": [SCRIPT_API],
+    },
     ...(TYPE_ROOTS === undefined ? {} : { typeRoots: [TYPE_ROOTS], types: ["bun"] }),
   };
 }

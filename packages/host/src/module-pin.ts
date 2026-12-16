@@ -83,9 +83,49 @@ function resolveSharedDependency(specifier: string, workspaceRoot?: string): str
   return undefined;
 }
 
+function registerManifestExports(pkgDir: string, targets: Map<string, string>): boolean {
+  const manifestPath = join(pkgDir, "package.json");
+  if (!existsSync(manifestPath)) return false;
+
+  let manifest: PackageManifest;
+  try {
+    manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as PackageManifest;
+  } catch {
+    return false;
+  }
+  if (typeof manifest.name !== "string" || manifest.name === "") return false;
+
+  for (const [subpath, target] of exportEntriesOf(manifest)) {
+    if (subpath.includes("*")) continue;
+    if (subpath !== "." && !subpath.startsWith("./")) continue;
+    const relativeTarget = resolveExportTarget(target);
+    if (relativeTarget === undefined || !isJsModuleTarget(relativeTarget)) continue;
+    const resolved = existingRealpath(resolve(pkgDir, relativeTarget));
+    if (resolved === undefined) continue;
+    const specifier = subpath === "." ? manifest.name : `${manifest.name}/${subpath.slice(2)}`;
+    targets.set(specifier, resolved);
+  }
+  return true;
+}
+
+function findEnclosingPackageDir(start: string, expectedName: string): string | undefined {
+  for (let dir = start; ; dir = dirname(dir)) {
+    const manifestPath = join(dir, "package.json");
+    if (existsSync(manifestPath)) {
+      try {
+        const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as PackageManifest;
+        if (manifest.name === expectedName) return dir;
+      } catch {
+        // Ignore malformed manifests above.
+      }
+    }
+    if (dirname(dir) === dir) return undefined;
+  }
+}
+
 /**
  * Discover the exact specifier-to-file map for every JS/TS export in the running host's
- * `packages/` directory, plus the `"niwa"` alias and `"zod"`.
+ * `packages/` directory (or installed `@niwa-labs/niwa` package), plus `"niwa"` and `"zod"`.
  */
 export function discoverHostModules(workspaceRoot?: string): Map<string, string> {
   const packagesDir =
@@ -94,35 +134,24 @@ export function discoverHostModules(workspaceRoot?: string): Map<string, string>
       : join(resolve(workspaceRoot), "packages");
 
   const targets = new Map<string, string>();
+  let foundWorkspace = false;
   if (existsSync(packagesDir)) {
     for (const entry of readdirSync(packagesDir).sort()) {
-      const pkgDir = join(packagesDir, entry);
-      const manifestPath = join(pkgDir, "package.json");
-      if (!existsSync(manifestPath)) continue;
-
-      let manifest: PackageManifest;
-      try {
-        manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as PackageManifest;
-      } catch {
-        continue;
-      }
-      if (typeof manifest.name !== "string" || manifest.name === "") continue;
-
-      for (const [subpath, target] of exportEntriesOf(manifest)) {
-        if (subpath.includes("*")) continue;
-        if (subpath !== "." && !subpath.startsWith("./")) continue;
-        const relativeTarget = resolveExportTarget(target);
-        if (relativeTarget === undefined || !isJsModuleTarget(relativeTarget)) continue;
-        const resolved = existingRealpath(resolve(pkgDir, relativeTarget));
-        if (resolved === undefined) continue;
-        const specifier = subpath === "." ? manifest.name : `${manifest.name}/${subpath.slice(2)}`;
-        targets.set(specifier, resolved);
+      if (registerManifestExports(join(packagesDir, entry), targets)) {
+        foundWorkspace = true;
       }
     }
-
-    const niwaEntry = targets.get("@niwa-labs/niwa") ?? existingRealpath(join(packagesDir, "niwa", "src", "index.ts"));
-    if (niwaEntry !== undefined) targets.set("niwa", niwaEntry);
   }
+
+  if (!foundWorkspace && workspaceRoot === undefined) {
+    const installedNiwa = findEnclosingPackageDir(dirname(import.meta.path), "@niwa-labs/niwa");
+    if (installedNiwa !== undefined) {
+      registerManifestExports(installedNiwa, targets);
+    }
+  }
+
+  const niwaEntry = targets.get("@niwa-labs/niwa") ?? existingRealpath(join(packagesDir, "niwa", "src", "index.ts"));
+  if (niwaEntry !== undefined) targets.set("niwa", niwaEntry);
 
   const zodPath = resolveSharedDependency("zod", workspaceRoot);
   if (zodPath !== undefined) targets.set("zod", zodPath);

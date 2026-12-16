@@ -123,41 +123,38 @@ describe("check-boundaries", () => {
   });
 
   test("lets a composition import plugin factories directly", () => {
-    const rin = pkg("@niwa-labs/rin", `import { memory } from "@niwa-labs/memory";`, { deps: { "@niwa-labs/memory": "*" } });
+    const rin = pkg("@niwa-labs/niwa-rin", `import { memory } from "@niwa-labs/niwa-memory";`, {
+      deps: { "@niwa-labs/niwa-memory": "^0.6.0" },
+    });
     expect(rules([rin])).toEqual([]);
   });
 
   test("lets pstack's scripts use the flow libraries and start a session through the records of sessions only", () => {
-    const deps = { "@niwa-labs/flow": "*", "@niwa-labs/flow-eval": "*", "@niwa-labs/flow-code": "*", "@niwa-labs/forge": "*", "@niwa-labs/sessions": "*" };
+    const deps = { "@niwa-labs/niwa": "^0.10.0", "@niwa-labs/niwa-forge": "^0.6.0" };
     const source = [
-      `import { revise } from "@niwa-labs/flow";`,
-      `import { evalSuite } from "@niwa-labs/flow-eval";`,
-      `import { makeWorktree } from "@niwa-labs/flow-code";`,
-      `import { land } from "@niwa-labs/forge/flow";`,
-      `import { sessionStart } from "@niwa-labs/sessions/records";`,
+      `import { revise } from "@niwa-labs/niwa/flow";`,
+      `import { evalSuite } from "@niwa-labs/niwa/flow-eval";`,
+      `import { makeWorktree } from "@niwa-labs/niwa/flow-code";`,
+      `import { land } from "@niwa-labs/niwa-forge/flow";`,
+      `import { sessionStart } from "@niwa-labs/niwa/sessions/records";`,
     ].join("\n");
-    expect(rules([pkg("@niwa-labs/pstack", source, { deps })])).toEqual([]);
-    const root = pkg("@niwa-labs/pstack", `import { sessions } from "@niwa-labs/sessions";`, { deps });
+    expect(rules([pkg("@niwa-labs/niwa-pstack", source, { deps })])).toEqual([]);
+    const root = pkg("@niwa-labs/niwa-pstack", `import { sessions } from "@niwa-labs/niwa/sessions";`, { deps });
     expect(rules([root])).toEqual(["graph"]);
   });
 
   test("lets rin read base records, arm a timer and offer a cockpit page", () => {
-    const deps = {
-      "@niwa-labs/messages": "*",
-      "@niwa-labs/workflow": "*",
-      "@niwa-labs/timer": "*",
-      "@niwa-labs/ui": "*",
-    };
+    const deps = { "@niwa-labs/niwa": "^0.10.0" };
     const source = [
-      `import { MessageSent } from "@niwa-labs/messages/records";`,
-      `import { RunFinished } from "@niwa-labs/workflow/records";`,
-      `import { daily } from "@niwa-labs/timer";`,
+      `import { MessageSent } from "@niwa-labs/niwa/messages/records";`,
+      `import { RunFinished } from "@niwa-labs/niwa/workflow/records";`,
+      `import { daily } from "@niwa-labs/niwa/timer";`,
     ].join("\n");
     const ui = { "./ui": "./src/ui/index.tsx" };
-    const rin = pkg("@niwa-labs/rin", source, { deps, exports: ui });
-    rin.files.push({ path: "packages/rin/src/ui/page.tsx", source: `import { useNiwa } from "@niwa-labs/ui";` });
+    const rin = pkg("@niwa-labs/niwa-rin", source, { deps, exports: ui });
+    rin.files.push({ path: "packages/niwa-rin/src/ui/page.tsx", source: `import { useNiwa } from "@niwa-labs/niwa/ui";` });
     expect(rules([rin])).toEqual([]);
-    const root = pkg("@niwa-labs/rin", `import { messages } from "@niwa-labs/messages";`, { deps });
+    const root = pkg("@niwa-labs/niwa-rin", `import { messages } from "@niwa-labs/niwa/messages";`, { deps });
     expect(rules([root])).toEqual(["graph"]);
   });
 
@@ -170,27 +167,27 @@ describe("check-boundaries", () => {
   });
 
   test("lets extra plugins read base records only", () => {
-    const deps = { "@niwa-labs/agent": "*" };
-    const ok = pkg("@niwa-labs/memory", `import type { Mailbox } from "@niwa-labs/agent/records";`, { deps });
+    const deps = { "@niwa-labs/niwa": "^0.10.0" };
+    const ok = pkg("@niwa-labs/niwa-memory", `import type { Mailbox } from "@niwa-labs/niwa/agent/records";`, { deps });
     expect(rules([ok])).toEqual([]);
-    const root = pkg("@niwa-labs/memory", `import { agent } from "@niwa-labs/agent";`, { deps });
+    const root = pkg("@niwa-labs/niwa-memory", `import { agent } from "@niwa-labs/niwa/agent";`, { deps });
     expect(rules([root])).toEqual(["graph", "plugin-entry"]);
-    const tasks = pkg("@niwa-labs/memory", `import type { Task } from "@niwa-labs/tasks/records";`, {
-      deps: { "@niwa-labs/tasks": "*" },
-    });
+    const tasks = pkg("@niwa-labs/niwa-memory", `import type { Task } from "@niwa-labs/niwa/tasks/records";`, { deps });
     expect(rules([tasks])).toContain("graph");
   });
 
   test("lets memory read delegate's records and commitments arm timer's, and nothing more of either", () => {
-    const memory = pkg("@niwa-labs/memory", `import type { ContextRequest } from "@niwa-labs/delegate/records";`, {
-      deps: { "@niwa-labs/delegate": "*" },
+    const memory = pkg("@niwa-labs/niwa-memory", `import type { ContextRequest } from "@niwa-labs/niwa-delegate/records";`, {
+      deps: { "@niwa-labs/niwa-delegate": "*" },
     });
     expect(rules([memory])).toEqual([]);
-    const commitments = pkg("@niwa-labs/commitments", `import { TimerFired } from "@niwa-labs/timer/records";`, {
-      deps: { "@niwa-labs/timer": "*" },
+    const commitments = pkg("@niwa-labs/niwa-commitments", `import { TimerFired } from "@niwa-labs/niwa/timer/records";`, {
+      deps: { "@niwa-labs/niwa": "^0.10.0" },
     });
     expect(rules([commitments])).toEqual([]);
-    const root = pkg("@niwa-labs/memory", `import { delegate } from "@niwa-labs/delegate";`, { deps: { "@niwa-labs/delegate": "*" } });
+    const root = pkg("@niwa-labs/niwa-memory", `import { delegate } from "@niwa-labs/niwa-delegate";`, {
+      deps: { "@niwa-labs/niwa-delegate": "*" },
+    });
     expect(rules([root])).toEqual(["graph", "plugin-entry"]);
   });
 
@@ -319,26 +316,24 @@ import { useState } from "react";`,
     });
   });
 
-  describe("@niwa-labs/continuity boundaries", () => {
+  describe("@niwa-labs/niwa-continuity boundaries", () => {
     test("registers continuity as an extra plugin in plugins repo with records-only plugin edges", () => {
-      const spec = GRAPH["@niwa-labs/continuity"];
+      const spec = GRAPH["@niwa-labs/niwa-continuity"];
       expect(spec?.repo).toBe("plugins");
       expect(spec?.zone).toBe("built");
       expect(spec?.kind).toBe("plugin");
       expect(spec?.entries).toEqual([".", "./records"]);
 
       const ok = pkg(
-        "@niwa-labs/continuity",
-        `import { sessionList } from "@niwa-labs/sessions/records";
-import { historyReadRange } from "@niwa-labs/history/records";
-import { memoryPageGet } from "@niwa-labs/memory/records";
-import { timerSchedule } from "@niwa-labs/timer/records";`,
+        "@niwa-labs/niwa-continuity",
+        `import { sessionList } from "@niwa-labs/niwa/sessions/records";
+import { historyReadRange } from "@niwa-labs/niwa/history/records";
+import { memoryPageGet } from "@niwa-labs/niwa-memory/records";
+import { timerSchedule } from "@niwa-labs/niwa/timer/records";`,
         {
           deps: {
-            "@niwa-labs/sessions": "*",
-            "@niwa-labs/history": "*",
-            "@niwa-labs/memory": "*",
-            "@niwa-labs/timer": "*",
+            "@niwa-labs/niwa": "^0.10.0",
+            "@niwa-labs/niwa-memory": "*",
           },
         },
       );
@@ -346,45 +341,63 @@ import { timerSchedule } from "@niwa-labs/timer/records";`,
     });
 
     test("forbids continuity from importing rin, pstack, agent, telegram, or plugin roots", () => {
-      const fromRin = pkg("@niwa-labs/continuity", `import "@niwa-labs/rin";`, { deps: { "@niwa-labs/rin": "*" } });
+      const fromRin = pkg("@niwa-labs/niwa-continuity", `import "@niwa-labs/niwa-rin";`, {
+        deps: { "@niwa-labs/niwa-rin": "*" },
+      });
       expect(rules([fromRin])).toContain("zone");
       expect(rules([fromRin])).toContain("graph");
 
-      const fromPstack = pkg("@niwa-labs/continuity", `import "@niwa-labs/pstack";`, { deps: { "@niwa-labs/pstack": "*" } });
+      const fromPstack = pkg("@niwa-labs/niwa-continuity", `import "@niwa-labs/niwa-pstack";`, {
+        deps: { "@niwa-labs/niwa-pstack": "*" },
+      });
       expect(rules([fromPstack])).toContain("zone");
       expect(rules([fromPstack])).toContain("graph");
 
-      const fromAgent = pkg("@niwa-labs/continuity", `import "@niwa-labs/agent/records";`, {
-        deps: { "@niwa-labs/agent": "*" },
+      const fromAgent = pkg("@niwa-labs/niwa-continuity", `import "@niwa-labs/niwa/agent/records";`, {
+        deps: { "@niwa-labs/niwa": "^0.10.0" },
       });
       expect(rules([fromAgent])).toContain("graph");
 
-      const rootSession = pkg("@niwa-labs/continuity", `import { sessions } from "@niwa-labs/sessions";`, {
-        deps: { "@niwa-labs/sessions": "*" },
+      const rootSession = pkg("@niwa-labs/niwa-continuity", `import { sessions } from "@niwa-labs/niwa/sessions";`, {
+        deps: { "@niwa-labs/niwa": "^0.10.0" },
       });
       expect(rules([rootSession])).toContain("plugin-entry");
     });
 
     test("forbids core niwa packages and rin from importing continuity at compile time", () => {
-      const coreSession = pkg("@niwa-labs/sessions", `import "@niwa-labs/continuity/records";`, {
-        deps: { "@niwa-labs/continuity": "*" },
+      const coreSession = pkg("@niwa-labs/sessions", `import "@niwa-labs/niwa-continuity/records";`, {
+        deps: { "@niwa-labs/niwa-continuity": "*" },
       });
       expect(rules([coreSession])).toContain("graph");
 
-      const coreHistory = pkg("@niwa-labs/history", `import "@niwa-labs/continuity/records";`, {
-        deps: { "@niwa-labs/continuity": "*" },
+      const coreHistory = pkg("@niwa-labs/history", `import "@niwa-labs/niwa-continuity/records";`, {
+        deps: { "@niwa-labs/niwa-continuity": "*" },
       });
       expect(rules([coreHistory])).toContain("graph");
 
-      const rinRecords = pkg("@niwa-labs/rin", `import "@niwa-labs/continuity/records";`, {
-        deps: { "@niwa-labs/continuity": "*" },
+      const rinRecords = pkg("@niwa-labs/niwa-rin", `import "@niwa-labs/niwa-continuity/records";`, {
+        deps: { "@niwa-labs/niwa-continuity": "*" },
       });
       expect(rules([rinRecords])).toContain("graph");
 
-      const rinRoot = pkg("@niwa-labs/rin", `import "@niwa-labs/continuity";`, {
-        deps: { "@niwa-labs/continuity": "*" },
+      const rinRoot = pkg("@niwa-labs/niwa-rin", `import "@niwa-labs/niwa-continuity";`, {
+        deps: { "@niwa-labs/niwa-continuity": "*" },
       });
       expect(rules([rinRoot])).toContain("graph");
+    });
+
+    test("confines @niwa-labs/niwa/ui and @niwa-labs/niwa/ui-kit to src/ui/ modules in extra plugins", () => {
+      const badServer = pkg("@niwa-labs/niwa-forge", `import { useNiwa } from "@niwa-labs/niwa/ui";`, {
+        deps: { "@niwa-labs/niwa": "^0.10.0" },
+      });
+      expect(rules([badServer])).toEqual(["cockpit-entry"]);
+
+      const okUi = pkg("@niwa-labs/niwa-forge", `import { useNiwa } from "@niwa-labs/niwa/ui";`, {
+        deps: { "@niwa-labs/niwa": "^0.10.0" },
+        exports: { "./ui": "./src/ui/index.tsx" },
+        file: "src/ui/index.tsx",
+      });
+      expect(rules([okUi])).toEqual([]);
     });
   });
 

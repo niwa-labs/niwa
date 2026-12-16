@@ -18,8 +18,15 @@ import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
-/** The folder of this package. */
-export const PACKAGE_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
+function nearestPackageRoot(start: string): string {
+  for (let dir = start; ; dir = dirname(dir)) {
+    if (existsSync(join(dir, "package.json"))) return dir;
+    if (dirname(dir) === dir) return start;
+  }
+}
+
+/** The folder of this package (workspace package root, or the installed `@niwa-labs/niwa` package root). */
+export const PACKAGE_ROOT = nearestPackageRoot(dirname(fileURLToPath(import.meta.url)));
 
 /** The module a script takes its types from: the file of the script package that imports nothing. */
 export const SCRIPT_API = fileURLToPath(import.meta.resolve("@niwa-labs/script/api"));

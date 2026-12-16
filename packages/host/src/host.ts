@@ -7,8 +7,9 @@
 // - a client is named by the host from the connection, never by what it sends.
 
 import { randomUUID } from "node:crypto";
-import { dirname } from "node:path";
-import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import type { Database } from "bun:sqlite";
 import { homedir } from "node:os";
 
@@ -223,11 +224,24 @@ import type { Trigger } from "@niwa-labs/plugin";
 import type { ActionDb, ActionDbTransaction, AppliedMigration, DrizzleDb, OfferKey, Offered, HandlerOptions, Plugin, PluginDb, PluginDbTransaction, PluginMigration, PluginNeeds, Service, ServiceContext, ServiceStop, Subscribable, Subscriber, SubscriptionConcurrency, SubscriptionKey, SubscriptionStart, SyncResult } from "@niwa-labs/plugin";
 import type { Host, HostDb, HostDbTransaction, HostOptions } from "./host-types.ts";
 
-import hostPkg from "../package.json" with { type: "json" };
+function readHostVersion(): string {
+  for (let dir = dirname(fileURLToPath(import.meta.url)); ; dir = dirname(dir)) {
+    const candidate = join(dir, "package.json");
+    if (existsSync(candidate)) {
+      try {
+        const parsed = JSON.parse(readFileSync(candidate, "utf8")) as { version?: unknown };
+        if (typeof parsed.version === "string" && parsed.version.length > 0) return parsed.version;
+      } catch {
+        // Continue walking up to the enclosing package manifest.
+      }
+    }
+    if (dirname(dir) === dir) return "0.0.0";
+  }
+}
 
 /** The reader of an offer point that the host itself reads. */
 const HOST_READER = "host";
-const HOST_VERSION = typeof hostPkg.version === "string" && hostPkg.version.length > 0 ? hostPkg.version : "0.0.0";
+const HOST_VERSION = readHostVersion();
 
 type AnyType = RecordType<any>;
 type AnyAction = Action<any, any>;

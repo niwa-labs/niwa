@@ -6,15 +6,15 @@ durable journal. The command line, the web Cockpit, a stdio MCP server and an
 optional Telegram bot all talk to that same host. Plugins add actions, record
 types, workflows and Cockpit pages.
 
-Version 0.9.0 is the current release. The [changelog](CHANGELOG.md) lists every
+Version 0.10.0 is the current release. The [changelog](CHANGELOG.md) lists every
 version from the first.
 
 ## What it does
 
 - Starts, resumes, messages and interrupts sessions in Antigravity CLI, Claude
   Code, the Claude Agent SDK, Codex, DeepSeek, Grok Build, MiniMax Code, Ncode,
-  OpenCode v2, pi and ZCode. Each kind declares what it supports, and one kind
-  can have several installations.
+  OpenCode (over external `opencode acp`), pi and ZCode. Each kind declares what it
+  supports, and one kind can have several installations.
 - Reads the transcript of any session, in full, as a digest or as a short
   brief, and searches across all of them.
 - Runs workflows written as TypeScript scripts and schedules one-shot,
@@ -30,6 +30,21 @@ version from the first.
   from assignment to result.
 - Controls what each run and each agent may do through grants. An irreversible
   action needs a rule that names it, and every refusal is recorded.
+
+## Install from npm
+
+Install [Bun](https://bun.sh) (`>= 1.3.0`) and add `@niwa-labs/niwa` to your
+host project:
+
+```sh
+bun add @niwa-labs/niwa
+```
+
+TypeScript projects can extend `@niwa-labs/niwa/tsconfig` in `tsconfig.json`
+to import Niwa's subpath modules (such as `@niwa-labs/niwa/client`,
+`@niwa-labs/niwa/plugin`, `@niwa-labs/niwa/ui`, and `@niwa-labs/niwa/ui-kit`)
+directly. See the [package guide](packages/niwa/README.md) for a minimal
+`host.ts` and CLI commands.
 
 ## Run it from source
 
@@ -128,7 +143,7 @@ through the host.
   `window.niwa` bridge to call permitted plugin actions and subscribe to live
   journal records and session streams. TypeScript and React modules bundle on
   the fly against Cockpit's shared React and
-  [`@niwa-labs/ui-kit`](packages/ui-kit) modules, with shared light and dark
+  [`@niwa-labs/niwa/ui-kit`](packages/ui-kit) modules, with shared light and dark
   theme tokens.
 - **Persistent state and files.** Each app keeps persistent key-value state
   under its own `kv` namespace, emitting live `kv.changed` records when the app
@@ -138,7 +153,7 @@ through the host.
   are checked before activation and registered automatically as `flow.<wf-id>`
   workflows. The app runs them through the bridge, and connected agents share
   the same workflow tools.
-- **Plugin and skill.** Load `@niwa-labs/apps` from
+- **Plugin and skill.** Load `@niwa-labs/niwa-apps` from
   [Niwa Plugins](https://github.com/niwa-labs/niwa-plugins) to enable app
   lifecycle actions and the `/apps` Cockpit surface, and install the shipped
   [`niwa-apps`](skills/niwa-apps/SKILL.md) skill so agents can build, publish
@@ -231,6 +246,10 @@ composition and workflow scripts. [Telegram](packages/telegram/README.md) and
 The companion guides show the sibling checkout names and composition order.
 Install Niwa before a companion checkout. Rin and pstack also need the plugins
 checkout.
+
+## Releases
+
+Tagging `v<version>` on `main` triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which validates package boundaries, types, tests, secret scanning, clean-room tarball installation, publishes `@niwa-labs/niwa` to npmjs.org via GitHub Actions OIDC trusted publishing with provenance, and creates the matching GitHub Release from `CHANGELOG.md`.
 
 ## License
 

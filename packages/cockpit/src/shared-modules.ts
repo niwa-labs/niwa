@@ -14,6 +14,8 @@ import { createRequire } from "node:module";
 export type SharedModule = {
   /** The name a module imports it by. */
   readonly name: string;
+  /** Additional public import specifiers mapped to the exact same shared chunk URL. */
+  readonly aliases?: readonly string[];
   /** The package it is the entry of. */
   readonly source: string;
   /** Whether the package is CommonJS: its exports are copied name by name. */
@@ -29,9 +31,14 @@ export const SHARED_MODULES: readonly SharedModule[] = [
   { name: "react-dom", source: "react-dom", cjs: true },
   { name: "react-dom/client", source: "react-dom/client", cjs: true },
   { name: "@tanstack/react-query", source: "@tanstack/react-query", cjs: false },
-  { name: "@niwa-labs/ui", source: "@niwa-labs/ui", cjs: false },
-  { name: "@niwa-labs/surface/contract", source: "@niwa-labs/surface/contract", cjs: false },
-  { name: "@niwa-labs/ui-kit", source: "@niwa-labs/ui-kit", cjs: false },
+  { name: "@niwa-labs/ui", aliases: ["@niwa-labs/niwa/ui"], source: "@niwa-labs/ui", cjs: false },
+  {
+    name: "@niwa-labs/surface/contract",
+    aliases: ["@niwa-labs/niwa/surface/contract"],
+    source: "@niwa-labs/surface/contract",
+    cjs: false,
+  },
+  { name: "@niwa-labs/ui-kit", aliases: ["@niwa-labs/niwa/ui-kit"], source: "@niwa-labs/ui-kit", cjs: false },
   { name: "zod", source: "zod", cjs: false, defaultExport: true },
   { name: "zod/v4", source: "zod/v4", cjs: false, defaultExport: true },
 ];
