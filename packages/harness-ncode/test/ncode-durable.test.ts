@@ -486,3 +486,47 @@ test("cleanly closed WAL-mode per-session and shared databases read without -wal
   // Immutable read must not create -wal or -shm sidecars.
   expect(readdirSync(sessionDirPath)).toEqual(["sessions.g1.db"]);
 });
+
+test("Ncode lists and filters per-session durable stores by cwd from runtime-state.sqlite", async () => {
+  const nativeA = "mvs_ps_a";
+  const nativeB = "mvs_ps_b";
+  for (const [native, text] of [
+    [nativeA, "alpha work"],
+    [nativeB, "beta work"],
+  ] as const) {
+    const directory = join(home, "durable-history", "sessions", native);
+    mkdirSync(directory, { recursive: true });
+    putBatch([full(native, "seed", [envelope(`msg-${native}`, user(text))])]);
+    db.run("vacuum into ?", [join(directory, "sessions.g1.db")]);
+  }
+  db.close();
+  rmSync(join(home, "durable-history", "sessions.g1.db"));
+  db = new Database(":memory:");
+
+  mkdirSync(join(home, "v2", "sqlite"), { recursive: true });
+  const stateDb = new Database(join(home, "v2", "sqlite", "runtime-state.sqlite"));
+  stateDb.run(`
+    create table local_runtime_sessions (
+      session_id text primary key,
+      record_json text not null,
+      workspace_dir text,
+      project_workspace_dir text,
+      title text
+    )
+  `);
+  stateDb.run("insert into local_runtime_sessions values (?, ?, ?, ?, ?)", [nativeA, "{}", "/work/alpha", null, "Alpha"]);
+  stateDb.run("insert into local_runtime_sessions values (?, ?, ?, ?, ?)", [nativeB, "{}", null, "/work/beta", "Beta"]);
+  stateDb.close();
+
+  const reader = new NcodeReading({ harness: harnessId("ncode-test"), home });
+  const allListed = await Array.fromAsync(reader.list());
+  expect(allListed.map((s) => ({ native: String(s.id.native), cwd: s.cwd, title: s.title })).sort((a, b) => a.native.localeCompare(b.native))).toEqual([
+    { native: nativeA, cwd: "/work/alpha", title: "Alpha" },
+    { native: nativeB, cwd: "/work/beta", title: "Beta" },
+  ]);
+
+  const onlyAlpha = await Array.fromAsync(reader.list({ cwd: "/work/alpha" }));
+  expect(onlyAlpha.map((s) => String(s.id.native))).toEqual([nativeA]);
+  const onlyBeta = await Array.fromAsync(reader.list({ cwd: "/work/beta" }));
+  expect(onlyBeta.map((s) => String(s.id.native))).toEqual([nativeB]);
+});

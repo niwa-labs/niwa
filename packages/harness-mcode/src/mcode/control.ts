@@ -88,6 +88,8 @@ import type {
   UnknownVariant,
 } from "@niwa-labs/acp";
 
+import { homeOfProfile } from "./paths.ts";
+import { resolvePersistedWorkspaceDir } from "./reading.ts";
 import { formFields, formSteps, isQuestionnaire, permissionAsk } from "./reverse.ts";
 import { mcodeToolShape } from "./tools.ts";
 import {
@@ -1139,6 +1141,7 @@ export function createMinimaxAcpControl(
   const stopGraceMs = options.stopGraceMs ?? DEFAULT_STOP_GRACE_MS;
   const defaultModel = options.model;
   const defaultEffort = options.effort;
+  const home = options.home ?? homeOfProfile(undefined);
   const harnessId = HarnessIdSchema.parse(options.harness);
 
   /** The sessions reachable by id. */
@@ -1871,6 +1874,7 @@ export function createMinimaxAcpControl(
   const resuming = new Map<string, Promise<void>>();
   const systemAppends = new SystemAppendStore();
   const rememberedEffort = new Map<string, string>();
+  const rememberedCwd = new Map<string, string>();
 
   async function resume(id: SessionId, resumeOptions?: ResumeOptions): Promise<void> {
     if (resumeOptions?.effort !== undefined) {
@@ -1912,7 +1916,7 @@ export function createMinimaxAcpControl(
         await inflight.catch(() => undefined);
         continue;
       }
-      const work = resumeCold(id, resumeOptions, session?.cwd, text, attachments);
+      const work = resumeCold(id, resumeOptions, session?.cwd ?? rememberedCwd.get(id.native), text, attachments);
       resuming.set(id.native, work);
       try {
         await work;
@@ -1947,7 +1951,12 @@ export function createMinimaxAcpControl(
       resumeOptions?.effort ?? rememberedEffort.get(id.native) ?? (deferDefaults ? undefined : defaultEffort);
     const model = resumeOptions?.model ?? (deferDefaults ? undefined : defaultModel);
     requireLaunch(harnessId, MCODE_LAUNCH, { model, mode, effort });
-    const fresh = await startProcess("resume", resumeOptions?.cwd ?? lastCwd ?? process.cwd(), plan, id.native);
+    const persistedCwd =
+      resumeOptions?.cwd === undefined && lastCwd === undefined
+        ? await resolvePersistedWorkspaceDir(home, id.native)
+        : undefined;
+    const cwd = resumeOptions?.cwd ?? lastCwd ?? persistedCwd ?? process.cwd();
+    const fresh = await startProcess("resume", cwd, plan, id.native);
     fresh.reverse = resumeOptions?.reverse;
     try {
       const { nativeId, appliedEffort } = await handshake(
@@ -1973,6 +1982,7 @@ export function createMinimaxAcpControl(
       systemAppends.remember(nativeId, systemAppend);
       if (appliedEffort !== undefined && appliedEffort !== "") rememberedEffort.set(nativeId, appliedEffort);
       else rememberedEffort.delete(nativeId);
+      rememberedCwd.set(nativeId, cwd);
       dialect.rememberStart?.(nativeId, fresh);
       sessions.set(nativeId, fresh);
       if (text.length > 0 || attachments.length > 0) await turnOn(fresh, text, "resume", attachments);
@@ -2156,6 +2166,7 @@ export function createMinimaxAcpControl(
       } else {
         rememberedEffort.delete(nativeId);
       }
+      rememberedCwd.set(nativeId, cwd);
       dialect.rememberStart?.(nativeId, session);
       const id = makeSessionId(harnessId, nativeId);
       try {
@@ -2323,6 +2334,7 @@ export function createMinimaxAcpControl(
       sessions.clear();
       systemAppends.clear();
       rememberedEffort.clear();
+      rememberedCwd.clear();
       dialect.clearRemembered?.();
     },
   };

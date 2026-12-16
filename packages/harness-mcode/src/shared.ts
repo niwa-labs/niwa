@@ -5,7 +5,8 @@
 export * from "./mcode/durable.ts";
 export { createMcodeFixtureWriter } from "./mcode/fixtures.ts";
 export * from "./mcode/paths.ts";
-export { McodeReading } from "./mcode/reading.ts";
+export * from "./mcode/titles.ts";
+export { McodeReading, resolvePersistedWorkspaceDir } from "./mcode/reading.ts";
 export type { McodeReadingOptions } from "./mcode/reading.ts";
 export {
   Acp,

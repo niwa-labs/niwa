@@ -11,8 +11,15 @@ import { Database } from "bun:sqlite";
 import { harnessId, sessionId } from "@niwa-labs/harness";
 import type { Locator, SessionRecord } from "@niwa-labs/harness";
 
-import { McodeReading } from "../src/mcode/reading.ts";
-import { sessionTitles } from "../src/mcode/titles.ts";
+import { McodeReading, resolvePersistedWorkspaceDir } from "../src/mcode/reading.ts";
+import {
+  openRuntimeSessionMeta,
+  openRuntimeTitles,
+  runtimeSessionMeta,
+  runtimeSessionWorkspaceDir,
+  runtimeStatePathOf,
+  sessionTitles,
+} from "../src/mcode/titles.ts";
 import { tempDirSync } from "@niwa-labs/testing";
 
 let home: string;
@@ -412,4 +419,178 @@ test("mcode emits 16-hex locators, dual-decodes 64-hex locators, reports samePos
   expect(side.storageGroup?.()).toMatchObject({ format: "minimax", supersetRank: 0 });
   const ncodeSide = new McodeReading({ harness: harnessId("ncode-test"), home, perSessionStores: true });
   expect(ncodeSide.storageGroup?.()).toMatchObject({ format: "minimax", supersetRank: 1 });
+});
+
+test("runtime-state.sqlite provides workspace_dir, project_workspace_dir fallback, parent_session_id, and cwd filtering", async () => {
+  // Modern v2 sessions have no <agent-context> preamble in messages.jsonl.
+  writeFileSync(journalOf("mvs_v2_ws"), user("fix workspace cwd"));
+  writeFileSync(journalOf("mvs_v2_proj"), user("fallback to project workspace"));
+  writeFileSync(journalOf("mvs_v2_child"), user("subagent work"));
+  writeFileSync(
+    journalOf("mvs_legacy_preamble"),
+    user("<agent-context>\n  YOUR WORKSPACE DIRECTORY: /work/from-preamble\n</agent-context>\n\nlegacy prompt"),
+  );
+
+  mkdirSync(join(home, "v2", "sqlite"), { recursive: true });
+  const statePath = runtimeStatePathOf(home);
+  const db = new Database(statePath);
+  db.run(`
+    create table local_runtime_sessions (
+      session_id text primary key,
+      record_json text not null,
+      workspace_dir text,
+      project_workspace_dir text,
+      parent_session_id text,
+      title text
+    )
+  `);
+  db.run(
+    "insert into local_runtime_sessions values (?, ?, ?, ?, ?, ?)",
+    ["mvs_v2_ws", "{}", "/work/isekai", "/work/isekai-project", null, "  Fix   workspace  "],
+  );
+  db.run(
+    "insert into local_runtime_sessions values (?, ?, ?, ?, ?, ?)",
+    ["mvs_v2_proj", "{}", "   ", "/work/project-only", null, "Project fallback"],
+  );
+  db.run(
+    "insert into local_runtime_sessions values (?, ?, ?, ?, ?, ?)",
+    ["mvs_v2_child", "{}", "/work/isekai", "/work/isekai", "mvs_v2_ws", "Child task"],
+  );
+  db.run(
+    "insert into local_runtime_sessions values (?, ?, ?, ?, ?, ?)",
+    ["mvs_legacy_preamble", "{}", null, "", null, null],
+  );
+  db.close();
+
+  // Direct metadata lookup APIs (lazy cached + single-shot + backward-compatible openRuntimeTitles).
+  const lookup = openRuntimeSessionMeta(statePath);
+  try {
+    expect(lookup.get("mvs_v2_ws")).toEqual({ title: "Fix workspace", workspaceDir: "/work/isekai" });
+    expect(lookup.get("mvs_v2_proj")).toEqual({ title: "Project fallback", workspaceDir: "/work/project-only" });
+    expect(lookup.get("mvs_v2_child")).toEqual({
+      title: "Child task",
+      workspaceDir: "/work/isekai",
+      parentSessionId: "mvs_v2_ws",
+    });
+    expect(lookup.get("mvs_legacy_preamble")).toBeUndefined();
+    expect(lookup.get("mvs_missing")).toBeUndefined();
+  } finally {
+    lookup.close();
+  }
+
+  const titleLookup = openRuntimeTitles(statePath);
+  try {
+    expect(titleLookup.get("mvs_v2_ws")).toBe("Fix workspace");
+    expect(titleLookup.get("mvs_legacy_preamble")).toBeUndefined();
+  } finally {
+    titleLookup.close();
+  }
+
+  expect(runtimeSessionMeta(home, "mvs_v2_child")).toEqual({
+    title: "Child task",
+    workspaceDir: "/work/isekai",
+    parentSessionId: "mvs_v2_ws",
+  });
+  expect(runtimeSessionWorkspaceDir(home, "mvs_v2_ws")).toBe("/work/isekai");
+  expect(runtimeSessionWorkspaceDir(home, "mvs_v2_proj")).toBe("/work/project-only");
+  expect(runtimeSessionWorkspaceDir(home, "mvs_legacy_preamble")).toBeUndefined();
+
+  // McodeReading.list() populates cwd from runtime-state.sqlite and keeps preamble fallback.
+  const listed = new Map<string, { cwd?: string; title?: string }>();
+  for await (const info of reading().list()) {
+    listed.set(String(info.id.native), { cwd: info.cwd, title: info.title });
+  }
+  expect(listed.get("mvs_v2_ws")).toEqual({ cwd: "/work/isekai", title: "Fix workspace" });
+  expect(listed.get("mvs_v2_proj")).toEqual({ cwd: "/work/project-only", title: "Project fallback" });
+  expect(listed.get("mvs_v2_child")).toEqual({ cwd: "/work/isekai", title: "Child task" });
+  expect(listed.get("mvs_legacy_preamble")).toEqual({ cwd: "/work/from-preamble", title: "legacy prompt" });
+
+  // Filtering by cwd works for runtime-state.sqlite sessions, project_workspace_dir fallback, and legacy preambles.
+  const byIsekai: string[] = [];
+  for await (const info of reading().list({ cwd: "/work/isekai" })) byIsekai.push(String(info.id.native));
+  expect(byIsekai.sort()).toEqual(["mvs_v2_child", "mvs_v2_ws"]);
+
+  const byProject: string[] = [];
+  for await (const info of reading().list({ cwd: "/work/project-only" })) byProject.push(String(info.id.native));
+  expect(byProject).toEqual(["mvs_v2_proj"]);
+
+  const byLegacy: string[] = [];
+  for await (const info of reading().list({ cwd: "/work/from-preamble" })) byLegacy.push(String(info.id.native));
+  expect(byLegacy).toEqual(["mvs_legacy_preamble"]);
+
+  // probe() attaches auxStamp reflecting title + workspace_dir and invalidates when runtime-state.sqlite changes.
+  const side = reading();
+  const beforeProbe = await side.probe();
+  expect(beforeProbe.find((fp) => fp.native === "mvs_v2_ws")?.auxStamp).toBe("Fix workspace\u0000/work/isekai");
+  expect(beforeProbe.find((fp) => fp.native === "mvs_legacy_preamble")?.auxStamp).toBeUndefined();
+
+  const updateDb = new Database(statePath);
+  updateDb.run("update local_runtime_sessions set title = ?, workspace_dir = ? where session_id = ?", [
+    "Renamed session",
+    "/work/isekai-moved",
+    "mvs_v2_ws",
+  ]);
+  updateDb.close();
+  const afterProbe = await side.probe();
+  expect(afterProbe.find((fp) => fp.native === "mvs_v2_ws")?.auxStamp).toBe("Renamed session\u0000/work/isekai-moved");
+});
+
+test("older runtime-state.sqlite schema with only (session_id, title) works safely without failing", async () => {
+  writeFileSync(
+    journalOf("mvs_old_schema"),
+    user("<agent-context>\n  YOUR WORKSPACE DIRECTORY: /work/old-schema\n</agent-context>\n\nhello"),
+  );
+  mkdirSync(join(home, "v2", "sqlite"), { recursive: true });
+  const statePath = runtimeStatePathOf(home);
+  const db = new Database(statePath);
+  db.run("create table local_runtime_sessions (session_id text primary key, title text)");
+  db.run("insert into local_runtime_sessions values (?, ?)", ["mvs_old_schema", "Old schema title"]);
+  db.close();
+
+  expect(runtimeSessionMeta(home, "mvs_old_schema")).toEqual({ title: "Old schema title" });
+  expect(runtimeSessionWorkspaceDir(home, "mvs_old_schema")).toBeUndefined();
+
+  const infos = [];
+  for await (const info of reading().list()) infos.push(info);
+  expect(infos).toHaveLength(1);
+  expect(infos[0]?.title).toBe("Old schema title");
+  expect(infos[0]?.cwd).toBe("/work/old-schema");
+});
+
+test("resolvePersistedWorkspaceDir checks runtime-state.sqlite first, then falls back to journal and ledger", async () => {
+  writeFileSync(journalOf("mvs_from_sqlite"), user("no preamble"));
+  writeFileSync(
+    journalOf("mvs_from_journal"),
+    user("<agent-context>\n  YOUR WORKSPACE DIRECTORY: /work/journal-only\n</agent-context>\n\nhi"),
+  );
+  const ledgerDir = join(
+    home,
+    "v2",
+    "sessions",
+    "2026",
+    "10",
+    "07",
+    `12-00-00-000-session_${Buffer.from("mvs_from_ledger").toString("base64url")}`,
+  );
+  mkdirSync(ledgerDir, { recursive: true });
+  writeFileSync(join(ledgerDir, "manifest.json"), JSON.stringify({ sessionId: "mvs_from_ledger", createdAtMs: 1000, updatedAtMs: 2000 }));
+  writeFileSync(
+    join(ledgerDir, "ledger.jsonl"),
+    `${JSON.stringify({ kind: "session.created", sessionId: "mvs_from_ledger", record: { workspaceDir: "/work/ledger-only" } })}\n`,
+  );
+
+  mkdirSync(join(home, "v2", "sqlite"), { recursive: true });
+  const db = new Database(runtimeStatePathOf(home));
+  db.run(
+    "create table local_runtime_sessions (session_id text primary key, record_json text not null, workspace_dir text, project_workspace_dir text)",
+  );
+  db.run("insert into local_runtime_sessions values (?, ?, ?, ?)", ["mvs_from_sqlite", "{}", "/work/sqlite-ws", null]);
+  db.run("insert into local_runtime_sessions values (?, ?, ?, ?)", ["mvs_from_proj", "{}", null, "/work/proj-ws"]);
+  db.close();
+
+  expect(await resolvePersistedWorkspaceDir(home, "mvs_from_sqlite")).toBe("/work/sqlite-ws");
+  expect(await resolvePersistedWorkspaceDir(home, "mvs_from_proj")).toBe("/work/proj-ws");
+  expect(await resolvePersistedWorkspaceDir(home, "mvs_from_journal")).toBe("/work/journal-only");
+  expect(await resolvePersistedWorkspaceDir(home, "mvs_from_ledger")).toBe("/work/ledger-only");
+  expect(await resolvePersistedWorkspaceDir(home, "mvs_does_not_exist")).toBeUndefined();
 });

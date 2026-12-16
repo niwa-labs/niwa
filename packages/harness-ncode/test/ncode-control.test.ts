@@ -2,6 +2,7 @@
  * The Ncode control side (`@niwa-labs/harness-ncode`).
  */
 
+import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -1579,4 +1580,96 @@ test("servesSteer and ncodeModelOptionValue work as expected", () => {
   expect(servesSteer({})).toBe(false);
   expect(ncodeModelOptionValue("minimax/MiniMax-M3.1-Flash")).toBe("minimax/MiniMax-M3.1-Flash");
   expect(ncodeModelOptionValue("m:minimax:MiniMax-M3.1-Flash:u")).toBe("minimax/MiniMax-M3.1-Flash");
+});
+
+test("ncode cold resume resolves persisted workspace_dir from runtime-state.sqlite instead of process.cwd()", async () => {
+  dir = await tempDir("ncode-cold-resume-cwd");
+  const home = join(dir, "home");
+  await mkdir(join(dir, "persisted-workspace"), { recursive: true });
+  const workspace = await realpath(join(dir, "persisted-workspace"));
+  await mkdir(join(dir, "project-workspace"), { recursive: true });
+  const projWorkspace = await realpath(join(dir, "project-workspace"));
+
+  await mkdir(join(home, "v2", "sqlite"), { recursive: true });
+  const db = new Database(join(home, "v2", "sqlite", "runtime-state.sqlite"));
+  db.run(`
+    create table local_runtime_sessions (
+      session_id text primary key,
+      record_json text not null,
+      workspace_dir text,
+      project_workspace_dir text,
+      title text
+    )
+  `);
+  db.run("insert into local_runtime_sessions values (?, ?, ?, ?, ?)", [
+    "mvs_ncode_ext",
+    "{}",
+    workspace,
+    projWorkspace,
+    "External ncode session",
+  ]);
+  db.run("insert into local_runtime_sessions values (?, ?, ?, ?, ?)", [
+    "mvs_ncode_proj",
+    "{}",
+    null,
+    projWorkspace,
+    "External ncode project fallback",
+  ]);
+  db.close();
+
+  const loadLog = join(dir, "loads.log");
+  const binary = join(dir, "fake-ncode-cwd");
+  await writeFile(
+    binary,
+    `#!/usr/bin/env bun
+const { appendFileSync } = await import("node:fs");
+if (process.argv.slice(2).join(" ") === "acp --help") process.exit(0);
+const decoder = new TextDecoder();
+let buffer = "";
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+for await (const chunk of Bun.stdin.stream()) {
+  buffer += decoder.decode(chunk);
+  let at = buffer.indexOf("\\n");
+  while (at !== -1) {
+    const msg = JSON.parse(buffer.slice(0, at));
+    buffer = buffer.slice(at + 1);
+    at = buffer.indexOf("\\n");
+    if (msg.method === "initialize") {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: {
+          protocolVersion: 1,
+          _meta: { "minimax-code/extensions": { version: 1, methods: ["mcode/session/turn_status", "session/history"], notifications: [] } },
+        },
+      });
+    } else if (msg.method === "mcode/session/turn_status") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { activeTurn: null, latestActivity: null, queue: { pendingCount: 0, paused: false } } });
+    } else if (msg.method === "session/load") {
+      appendFileSync(${JSON.stringify(loadLog)}, JSON.stringify({ spawnCwd: process.cwd(), loadCwd: msg.params.cwd, sessionId: msg.params.sessionId }) + "\\n");
+      send({ jsonrpc: "2.0", id: msg.id, result: { modes: {}, configOptions: [] } });
+    } else if (msg.id !== undefined) {
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    }
+  }
+}
+`,
+  );
+  await chmod(binary, 0o755);
+
+  // Verify ncodeKind.bind wires `home` into control and cold resume uses persisted workspace_dir.
+  const bound = ncodeKind.bind({ id: "ncode-ext", home, control: { binary, mode: "full" } });
+  control = bound.control as NcodeSessionControl;
+
+  await control.resume(sessionId(harnessId("ncode-ext"), "mvs_ncode_ext"));
+  await control.resume(sessionId(harnessId("ncode-ext"), "mvs_ncode_proj"));
+
+  const loads = (await readFile(loadLog, "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { spawnCwd: string; loadCwd: string; sessionId: string });
+  expect(loads).toEqual([
+    { spawnCwd: workspace, loadCwd: workspace, sessionId: "mvs_ncode_ext" },
+    { spawnCwd: projWorkspace, loadCwd: projWorkspace, sessionId: "mvs_ncode_proj" },
+  ]);
 });

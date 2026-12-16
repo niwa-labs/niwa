@@ -25,6 +25,7 @@ import {
   MCODE_LAUNCH,
   STOP_TURN,
   createMinimaxAcpControl,
+  homeOfProfile,
   mcodeModelOptionValue,
   minimaxReplyIdentity,
   servesExtensionMethod,
@@ -549,7 +550,8 @@ export function ncodeControl(options: NcodeControlOptions): NcodeSessionControl 
     isSteerNotTaken: (code, data) => isSteerNotTakenError(parseNcodeSessionError(code, data)),
   };
 
-  const base = createMinimaxAcpControl(options, dialect);
+  const home = options.home ?? homeOfProfile(options.profile);
+  const base = createMinimaxAcpControl({ ...options, home }, dialect);
 
   return {
     ...base.control,

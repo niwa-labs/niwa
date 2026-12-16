@@ -31,6 +31,7 @@ import type {
 } from "@niwa-labs/harness";
 import {
   EMPTY,
+  HarnessIdSchema,
   LocatorSchema,
   NOT_SCANNED,
   NativeSessionIdSchema,
@@ -78,8 +79,8 @@ import {
   nativeIdFromDirName,
   subdirsOf,
 } from "./paths.ts";
-import { openRuntimeTitles, runtimeStatePathOf } from "./titles.ts";
-import type { RuntimeTitleLookup } from "./titles.ts";
+import { openRuntimeSessionMeta, runtimeSessionWorkspaceDir, runtimeStatePathOf } from "./titles.ts";
+import type { RuntimeSessionMeta, RuntimeSessionMetaLookup } from "./titles.ts";
 import { mcodeChecklist, mcodeToolShape } from "./tools.ts";
 
 export interface McodeSessionFilter extends SessionFilter {
@@ -436,6 +437,7 @@ export class McodeReading implements SessionReading {
   readonly #durablePath: string;
   readonly #runtimeStatePath: string;
   #durableSessionsCache?: { readonly stamp: string; readonly ids: readonly string[] };
+  #runtimeMetaCache?: { readonly stamp: string; readonly entries: Map<string, RuntimeSessionMeta | undefined> };
 
   constructor(options: McodeReadingOptions) {
     this.#harness = options.harness;
@@ -489,81 +491,126 @@ export class McodeReading implements SessionReading {
 
   /** Fast source fingerprint probe without reading journals, ledgers, or per-session SQLite rows. */
   async probe(): Promise<SessionSourceFingerprint[]> {
-    const [foundDirs, perSessionMap, durableProbe] = await Promise.all([
+    const [foundDirs, perSessionMap, durableProbe, runtimeStamp] = await Promise.all([
       this.#discoverAll(),
       this.#perSessionStores ? this.#probePerSessionStores() : Promise.resolve(new Map<string, { path: string; mtimeMs: number; size: number }>()),
       this.#probeSharedDurable(),
+      this.#probeRuntimeStateStamp(),
     ]);
     const fingerprints: SessionSourceFingerprint[] = [];
     const seen = new Set<string>();
 
-    const dirResults = await mapWithConcurrency(foundDirs, 32, async (found): Promise<SessionSourceFingerprint | null> => {
-      const [manifestStat, logStat, ledgerStat] = await Promise.all([
-        stat(found.manifestPath).catch(() => undefined),
-        stat(found.logPath).catch(() => undefined),
-        stat(found.ledgerPath).catch(() => undefined),
-      ]);
-      const nativeRaw = nativeIdFromDirName(found.dirName) ?? (await this.#manifestOf(found))?.sessionId ?? null;
-      if (nativeRaw === null || nativeRaw.length === 0) return null;
-      const parsed = NativeSessionIdSchema.safeParse(nativeRaw);
-      if (!parsed.success) return null;
-      const seg = nativeRaw.replace(/[<>:"/\\|?*\x00-\x1f]/gu, "-").replace(/^\.+/u, "").slice(0, 180) || "snapshot";
-      const ps = perSessionMap.get(seg);
-      const mtimeMs = Math.max(
-        0,
-        Math.trunc(
-          Math.max(
-            manifestStat?.mtimeMs ?? 0,
-            logStat?.mtimeMs ?? 0,
-            ledgerStat?.mtimeMs ?? 0,
-            ps?.mtimeMs ?? 0,
+    let runtimeEntries: Map<string, RuntimeSessionMeta | undefined> | undefined;
+    if (runtimeStamp !== undefined) {
+      if (this.#runtimeMetaCache?.stamp !== runtimeStamp) {
+        this.#runtimeMetaCache = { stamp: runtimeStamp, entries: new Map() };
+      }
+      runtimeEntries = this.#runtimeMetaCache.entries;
+    } else {
+      this.#runtimeMetaCache = undefined;
+    }
+    let runtimeLookup: RuntimeSessionMetaLookup | undefined;
+    const auxStampFor = (native: string): string | undefined => {
+      if (runtimeEntries === undefined) return undefined;
+      let meta: RuntimeSessionMeta | undefined;
+      if (runtimeEntries.has(native)) {
+        meta = runtimeEntries.get(native);
+      } else {
+        runtimeLookup ??= openRuntimeSessionMeta(this.#runtimeStatePath);
+        meta = runtimeLookup.get(native);
+        runtimeEntries.set(native, meta);
+      }
+      return runtimeAuxStampOf(meta);
+    };
+
+    try {
+      const dirResults = await mapWithConcurrency(foundDirs, 32, async (found): Promise<SessionSourceFingerprint | null> => {
+        const [manifestStat, logStat, ledgerStat] = await Promise.all([
+          stat(found.manifestPath).catch(() => undefined),
+          stat(found.logPath).catch(() => undefined),
+          stat(found.ledgerPath).catch(() => undefined),
+        ]);
+        const nativeRaw = nativeIdFromDirName(found.dirName) ?? (await this.#manifestOf(found))?.sessionId ?? null;
+        if (nativeRaw === null || nativeRaw.length === 0) return null;
+        const parsed = NativeSessionIdSchema.safeParse(nativeRaw);
+        if (!parsed.success) return null;
+        const seg = nativeRaw.replace(/[<>:"/\\|?*\x00-\x1f]/gu, "-").replace(/^\.+/u, "").slice(0, 180) || "snapshot";
+        const ps = perSessionMap.get(seg);
+        const mtimeMs = Math.max(
+          0,
+          Math.trunc(
+            Math.max(
+              manifestStat?.mtimeMs ?? 0,
+              logStat?.mtimeMs ?? 0,
+              ledgerStat?.mtimeMs ?? 0,
+              ps?.mtimeMs ?? 0,
+            ),
           ),
-        ),
-      );
-      const size = (manifestStat?.size ?? 0) + (logStat?.size ?? 0) + (ledgerStat?.size ?? 0) + (ps?.size ?? 0);
-      return {
-        native: parsed.data,
-        sourcePath: ps?.path ?? found.logPath,
-        mtimeMs,
-        size,
-      };
-    });
-
-    for (const fp of dirResults) {
-      if (fp === null || seen.has(fp.native)) continue;
-      seen.add(fp.native);
-      fingerprints.push(fp);
-    }
-
-    for (const nativeRaw of durableProbe.ids) {
-      if (seen.has(nativeRaw)) continue;
-      const parsed = NativeSessionIdSchema.safeParse(nativeRaw);
-      if (!parsed.success) continue;
-      seen.add(nativeRaw);
-      fingerprints.push({
-        native: parsed.data,
-        sourcePath: `${this.#durablePath}#${nativeRaw}`,
-        mtimeMs: durableProbe.mtimeMs,
-        size: durableProbe.size,
+        );
+        const size = (manifestStat?.size ?? 0) + (logStat?.size ?? 0) + (ledgerStat?.size ?? 0) + (ps?.size ?? 0);
+        const auxStamp = auxStampFor(parsed.data);
+        return {
+          native: parsed.data,
+          sourcePath: ps?.path ?? found.logPath,
+          mtimeMs,
+          size,
+          ...(auxStamp === undefined ? {} : { auxStamp }),
+        };
       });
-    }
 
-    if (this.#perSessionStores) {
-      for (const [segment, ps] of perSessionMap) {
-        if (seen.has(segment)) continue;
-        const parsed = NativeSessionIdSchema.safeParse(segment);
+      for (const fp of dirResults) {
+        if (fp === null || seen.has(fp.native)) continue;
+        seen.add(fp.native);
+        fingerprints.push(fp);
+      }
+
+      for (const nativeRaw of durableProbe.ids) {
+        if (seen.has(nativeRaw)) continue;
+        const parsed = NativeSessionIdSchema.safeParse(nativeRaw);
         if (!parsed.success) continue;
-        seen.add(segment);
+        seen.add(nativeRaw);
+        const auxStamp = auxStampFor(parsed.data);
         fingerprints.push({
           native: parsed.data,
-          sourcePath: ps.path,
-          mtimeMs: ps.mtimeMs,
-          size: ps.size,
+          sourcePath: `${this.#durablePath}#${nativeRaw}`,
+          mtimeMs: durableProbe.mtimeMs,
+          size: durableProbe.size,
+          ...(auxStamp === undefined ? {} : { auxStamp }),
         });
       }
+
+      if (this.#perSessionStores) {
+        for (const [segment, ps] of perSessionMap) {
+          if (seen.has(segment)) continue;
+          const parsed = NativeSessionIdSchema.safeParse(segment);
+          if (!parsed.success) continue;
+          seen.add(segment);
+          const auxStamp = auxStampFor(parsed.data);
+          fingerprints.push({
+            native: parsed.data,
+            sourcePath: ps.path,
+            mtimeMs: ps.mtimeMs,
+            size: ps.size,
+            ...(auxStamp === undefined ? {} : { auxStamp }),
+          });
+        }
+      }
+    } finally {
+      runtimeLookup?.close();
     }
 
     return fingerprints;
+  }
+
+  async #probeRuntimeStateStamp(): Promise<string | undefined> {
+    const [dbStat, walStat] = await Promise.all([
+      stat(this.#runtimeStatePath).catch(() => undefined),
+      stat(`${this.#runtimeStatePath}-wal`).catch(() => undefined),
+    ]);
+    if (dbStat === undefined) return undefined;
+    const mtimeMs = Math.max(0, Math.trunc(Math.max(dbStat.mtimeMs, walStat?.mtimeMs ?? 0)));
+    const size = dbStat.size + (walStat?.size ?? 0);
+    return `${String(mtimeMs)}:${String(size)}`;
   }
 
   async #probeSharedDurable(): Promise<{ readonly ids: readonly string[]; readonly mtimeMs: number; readonly size: number }> {
@@ -625,7 +672,7 @@ export class McodeReading implements SessionReading {
     if (filter?.natives !== undefined && filter.natives.length === 0) return;
     const listed = new Set<string>();
     const wanted = filter?.natives === undefined ? undefined : new Set(filter.natives);
-    const titles = openRuntimeTitles(this.#runtimeStatePath);
+    const runtimeMeta = openRuntimeSessionMeta(this.#runtimeStatePath);
     let yielded = 0;
     try {
       const allFound = await this.#discoverAll();
@@ -634,7 +681,7 @@ export class McodeReading implements SessionReading {
         const resolved = await mapWithConcurrency(allFound, 16, async (found) => {
           const quickNative = nativeIdFromDirName(found.dirName);
           if (wanted !== undefined && quickNative !== null && !wanted.has(quickNative)) return null;
-          return await this.#infoOf(found, titles, wanted, filter);
+          return await this.#infoOf(found, runtimeMeta, wanted, filter);
         });
         for (const info of resolved) {
           if (info === null) continue;
@@ -646,7 +693,7 @@ export class McodeReading implements SessionReading {
         for (const found of allFound) {
           const quickNative = nativeIdFromDirName(found.dirName);
           if (wanted !== undefined && quickNative !== null && !wanted.has(quickNative)) continue;
-          const info = await this.#infoOf(found, titles, wanted, filter);
+          const info = await this.#infoOf(found, runtimeMeta, wanted, filter);
           if (info === null) continue;
           listed.add(info.id.native);
           yield info;
@@ -654,17 +701,24 @@ export class McodeReading implements SessionReading {
           if (yielded >= limit) return;
         }
       }
-      // Sessions the durable history holds and no session directory names: all that is known of
-      // them is the id and what they say, so a filter on the directory or the time leaves them out.
-      if (filter?.cwd !== undefined || filter?.since !== undefined) return;
-      const durableCap = limit === undefined || wanted !== undefined ? undefined : limit - yielded + listed.size;
+      // If every requested native id was already resolved from `v2/sessions`, skip durable stores.
+      if (wanted !== undefined && listed.size >= wanted.size) return;
+      // Sessions the durable history holds and no session directory names: they have no manifest
+      // timestamps, and only carry a workspace directory when runtime-state.sqlite records one.
+      if (filter?.since !== undefined) return;
+      if (filter?.cwd !== undefined && !existsSync(this.#runtimeStatePath)) return;
+      const durableCap =
+        limit === undefined || wanted !== undefined || filter?.cwd !== undefined ? undefined : limit - yielded + listed.size;
       for (const native of durableSessions(this.#durablePath, durableCap)) {
         if (listed.has(native) || !NativeSessionIdSchema.safeParse(native).success) continue;
         if (wanted !== undefined && !wanted.has(native)) continue;
+        const meta = runtimeMeta.get(native);
+        const cwd = meta?.workspaceDir;
+        if (filter?.cwd !== undefined && cwd !== filter.cwd) continue;
         const id: SessionId = { harness: this.#harness, native: NativeSessionIdSchema.parse(native) };
-        const title = titles.get(native) ?? this.#durableTitle(native) ?? undefined;
+        const title = meta?.title ?? this.#durableTitle(native) ?? undefined;
         listed.add(native);
-        yield { id, ...(title !== undefined ? { title } : {}) };
+        yield { id, ...(title !== undefined ? { title } : {}), ...(cwd !== undefined ? { cwd } : {}) };
         yielded += 1;
         if (limit !== undefined && yielded >= limit) return;
       }
@@ -672,14 +726,22 @@ export class McodeReading implements SessionReading {
         for (const native of sessionStoreIds(this.#home, wanted, listed)) {
           const parsed = NativeSessionIdSchema.safeParse(native);
           if (!parsed.success) continue;
-          const title = titles.get(native);
-          yield { id: { harness: this.#harness, native: parsed.data }, ...(title !== undefined ? { title } : {}) };
+          const meta = runtimeMeta.get(native);
+          const cwd = meta?.workspaceDir;
+          if (filter?.cwd !== undefined && cwd !== filter.cwd) continue;
+          const title = meta?.title;
+          listed.add(native);
+          yield {
+            id: { harness: this.#harness, native: parsed.data },
+            ...(title !== undefined ? { title } : {}),
+            ...(cwd !== undefined ? { cwd } : {}),
+          };
           yielded += 1;
           if (limit !== undefined && yielded >= limit) return;
         }
       }
     } finally {
-      titles.close();
+      runtimeMeta.close();
     }
   }
 
@@ -1058,10 +1120,39 @@ export class McodeReading implements SessionReading {
     yield* await this.#discoverAll();
   }
 
+  /** Lightweight point lookup of one session's persisted workspace directory across all storage layers. */
+  async workspaceDirOf(native: string, options?: { readonly checkRuntimeState?: boolean }): Promise<string | undefined> {
+    if (native.length === 0) return undefined;
+    if (options?.checkRuntimeState !== false) {
+      const fromState = runtimeSessionWorkspaceDir(this.#home, native);
+      if (fromState !== undefined) return fromState;
+    }
+    try {
+      if (existsSync(this.#sessionsRoot)) {
+        const found = await this.#findByNative(native);
+        if (found !== null) {
+          const context = await this.#fileContextOf(found);
+          if (context?.workspaceDir !== null && context?.workspaceDir !== undefined) {
+            return context.workspaceDir;
+          }
+        }
+      }
+      if (existsSync(this.#durablePath) && this.#inDurable(native)) {
+        const context = this.#durableContextOf(native);
+        if (context?.workspaceDir !== null && context?.workspaceDir !== undefined) {
+          return context.workspaceDir;
+        }
+      }
+    } catch {
+      return undefined;
+    }
+    return undefined;
+  }
+
   /** The id is the manifest's, the directory name is the fallback; `null` when neither names one. */
   async #infoOf(
     found: FoundSession,
-    titles: RuntimeTitleLookup,
+    runtimeMeta: RuntimeSessionMetaLookup,
     wanted?: ReadonlySet<string>,
     filter?: SessionFilter,
   ): Promise<SessionInfo | null> {
@@ -1075,10 +1166,11 @@ export class McodeReading implements SessionReading {
     if (filter?.since !== undefined && (updatedAt === undefined || updatedAt < filter.since)) {
       return null;
     }
-    const cwd = (await this.#contextOf(found))?.workspaceDir ?? undefined;
+    const meta = runtimeMeta.get(native);
+    const cwd = meta?.workspaceDir ?? (await this.#contextOf(found, meta))?.workspaceDir ?? undefined;
     if (filter?.cwd !== undefined && cwd !== filter.cwd) return null;
     const id: SessionId = { harness: this.#harness, native: NativeSessionIdSchema.parse(native) };
-    const title = titles.get(native) ?? (await this.#titleOf(id, found));
+    const title = meta?.title ?? (await this.#titleOf(id, found));
     return {
       id,
       ...(title !== undefined ? { title } : {}),
@@ -1127,23 +1219,46 @@ export class McodeReading implements SessionReading {
     }
   }
 
-  /** The preamble of the first human message, looked for in the head of the journal only. */
-  async #contextOf(found: FoundSession): Promise<AgentContext | null> {
+  /** Context from `runtime-state.sqlite` merged with the head of the journal, ledger, or durable history. */
+  async #contextOf(found: FoundSession, runtimeMeta?: RuntimeSessionMeta): Promise<AgentContext | null> {
+    const fileContext = await this.#fileContextOf(found);
+    const workspaceDir = runtimeMeta?.workspaceDir ?? fileContext?.workspaceDir ?? null;
+    const parentSessionId = runtimeMeta?.parentSessionId ?? fileContext?.parentSessionId ?? null;
+    if (fileContext !== null) {
+      return workspaceDir === fileContext.workspaceDir && parentSessionId === fileContext.parentSessionId
+        ? fileContext
+        : { ...fileContext, workspaceDir, parentSessionId };
+    }
+    if (workspaceDir !== null || parentSessionId !== null) {
+      return {
+        sessionRole: null,
+        sessionId: null,
+        parentSessionId,
+        workspaceDir,
+      };
+    }
+    return null;
+  }
+
+  /** Context from the head of the durable history; `null` when the database cannot be read. */
+  #durableContextOf(native: string): AgentContext | undefined | null {
+    return durableFirst(this.#durablePath, native, (turn) => {
+      if (turn.record?.message.role !== "user") return undefined;
+      // The preamble is on the first human message: the look ends there.
+      const stated = readAgentContext(textOf(turn.record.message.content));
+      return stated.workspaceDir !== null || stated.parentSessionId !== null ? stated : STOP;
+    });
+  }
+
+  /** The preamble of the first human message (or ledger record), looked for in the head only. */
+  async #fileContextOf(found: FoundSession): Promise<AgentContext | null> {
     const source = await this.#sourceOf(found);
     let ledger = source === "ledger";
     if (source === "durable") {
       const native = await this.#nativeOf(found);
       // The head of the history, as for a journal: not the whole of it, for the listing asks this
       // of every session. `null` is a database that cannot be read: the ledger answers then.
-      const context =
-        native === null
-          ? undefined
-          : durableFirst(this.#durablePath, native, (turn) => {
-              if (turn.record?.message.role !== "user") return undefined;
-              // The preamble is on the first human message: the look ends there.
-              const stated = readAgentContext(textOf(turn.record.message.content));
-              return stated.workspaceDir !== null || stated.parentSessionId !== null ? stated : STOP;
-            });
+      const context = native === null ? undefined : this.#durableContextOf(native);
       if (context !== null) return context ?? null;
       ledger = true;
     }
@@ -1182,6 +1297,21 @@ export class McodeReading implements SessionReading {
     return null;
   }
 
+  /** Find a session directory by native id without reading unrelated manifests. */
+  async #findByNative(native: string): Promise<FoundSession | null> {
+    const encoded = encodeNativeId(native);
+    const all = await this.#discoverAll();
+    for (const found of all) {
+      if (dirNameHoldsId(found.dirName, encoded)) return found;
+    }
+    for (const found of all) {
+      const decoded = nativeIdFromDirName(found.dirName);
+      if (decoded !== null && found.dirName.length < 180) continue;
+      if ((await this.#manifestOf(found))?.sessionId === native) return found;
+    }
+    return null;
+  }
+
   /** The directory name carries the encoded id; when it was cut, the manifests are asked. */
   async #find(id: SessionId): Promise<FoundSession | null> {
     const encoded = encodeNativeId(id.native);
@@ -1202,6 +1332,27 @@ export class McodeReading implements SessionReading {
     const parsed = parseLine(line.bytes);
     return recordsOfEnvelope(parseNativeRecord(parsed), parsed, { incomplete: !line.complete }, this.#harness);
   }
+}
+
+function runtimeAuxStampOf(meta: RuntimeSessionMeta | undefined): string | undefined {
+  if (meta === undefined || (meta.title === undefined && meta.workspaceDir === undefined)) return undefined;
+  return `${meta.title ?? ""}\u0000${meta.workspaceDir ?? ""}`;
+}
+
+/**
+ * Resolve a session's persisted workspace directory from `runtime-state.sqlite`, falling back to
+ * its `v2/sessions` journal/ledger or durable history when runtime state lacks it.
+ */
+export async function resolvePersistedWorkspaceDir(home: string, native: string): Promise<string | undefined> {
+  if (native.length === 0) return undefined;
+  const fromState = runtimeSessionWorkspaceDir(home, native);
+  if (fromState !== undefined) return fromState;
+  const sessionsRoot = join(home, "v2", "sessions");
+  const durablePath = durablePathOf(home);
+  if (!existsSync(sessionsRoot) && !existsSync(durablePath)) return undefined;
+  return await new McodeReading({ harness: HarnessIdSchema.parse("mcode"), home }).workspaceDirOf(native, {
+    checkRuntimeState: false,
+  });
 }
 
 /** Known internal `role: "custom"` types injected by MiniMax Code / Ncode. */

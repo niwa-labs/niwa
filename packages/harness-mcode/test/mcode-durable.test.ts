@@ -691,3 +691,23 @@ test("durable compaction entries keep pre-compaction turns and insert committed 
   expect(records[1]).toMatchObject({ kind: "compaction", summary: "condensed" });
   expect(records[2]).toMatchObject({ kind: "assistant", text: "after" });
 });
+
+test("durable-only sessions expose cwd from runtime-state.sqlite and match cwd filter", async () => {
+  putBatch([
+    full("mvs_db_only_1", "seed", [envelope("m1", user("first"))]),
+    full("mvs_db_only_2", "seed", [envelope("m2", user("second"))]),
+  ]);
+  mkdirSync(join(home, "v2", "sqlite"), { recursive: true });
+  const stateDb = new Database(join(home, "v2", "sqlite", "runtime-state.sqlite"));
+  stateDb.run(
+    "create table local_runtime_sessions (session_id text primary key, record_json text not null, workspace_dir text, title text)",
+  );
+  stateDb.run("insert into local_runtime_sessions values (?, ?, ?, ?)", ["mvs_db_only_1", "{}", "/work/db-one", "One"]);
+  stateDb.run("insert into local_runtime_sessions values (?, ?, ?, ?)", ["mvs_db_only_2", "{}", "/work/db-two", "Two"]);
+  stateDb.close();
+
+  const filtered = await Array.fromAsync(reading().list({ cwd: "/work/db-one" }));
+  expect(filtered.map((item) => ({ native: String(item.id.native), cwd: item.cwd, title: item.title }))).toEqual([
+    { native: "mvs_db_only_1", cwd: "/work/db-one", title: "One" },
+  ]);
+});

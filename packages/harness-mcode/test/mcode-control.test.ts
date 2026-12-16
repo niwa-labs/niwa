@@ -2,9 +2,10 @@
  * The upstream MiniMax Code control side (`@niwa-labs/harness-mcode`).
  */
 
+import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { z } from "zod";
@@ -1412,4 +1413,122 @@ test("preserves sanitized ACP JSON-RPC error message and data in turn-ended diag
   expect(askErr?.message).toContain("Bearer [redacted]");
   expect(askErr?.message).not.toContain("supersecrettoken12345");
   expect(askErr?.message).not.toContain("topsecretvalue");
+});
+
+test("cold resume resolves persisted workspace_dir from runtime-state.sqlite instead of process.cwd()", async () => {
+  dir = await tempDir("mcode-cold-resume-cwd");
+  const home = join(dir, "home");
+  const workspace = await realpath(await mkdir(join(dir, "persisted-workspace"), { recursive: true }).then(() => join(dir, "persisted-workspace")));
+  const projWorkspace = await realpath(await mkdir(join(dir, "project-workspace"), { recursive: true }).then(() => join(dir, "project-workspace")));
+  const journalWorkspace = await realpath(await mkdir(join(dir, "journal-workspace"), { recursive: true }).then(() => join(dir, "journal-workspace")));
+  const overrideWorkspace = await realpath(await mkdir(join(dir, "override-workspace"), { recursive: true }).then(() => join(dir, "override-workspace")));
+
+  // Create runtime-state.sqlite with workspace_dir and project_workspace_dir fallback.
+  await mkdir(join(home, "v2", "sqlite"), { recursive: true });
+  const db = new Database(join(home, "v2", "sqlite", "runtime-state.sqlite"));
+  db.run(`
+    create table local_runtime_sessions (
+      session_id text primary key,
+      record_json text not null,
+      workspace_dir text,
+      project_workspace_dir text,
+      title text
+    )
+  `);
+  db.run("insert into local_runtime_sessions values (?, ?, ?, ?, ?)", [
+    "mvs_external_ws",
+    "{}",
+    workspace,
+    projWorkspace,
+    "External session",
+  ]);
+  db.run("insert into local_runtime_sessions values (?, ?, ?, ?, ?)", [
+    "mvs_external_proj",
+    "{}",
+    "",
+    projWorkspace,
+    "Project fallback session",
+  ]);
+  db.close();
+
+  // Also create a legacy v2 session with cwd only in messages.jsonl preamble (absent from runtime-state.sqlite).
+  const legacyNative = "mvs_external_journal";
+  const legacyDir = join(
+    home,
+    "v2",
+    "sessions",
+    "2026",
+    "10",
+    "07",
+    `12-00-00-000-session_${Buffer.from(legacyNative).toString("base64url")}`,
+  );
+  await mkdir(legacyDir, { recursive: true });
+  await writeFile(join(legacyDir, "manifest.json"), JSON.stringify({ sessionId: legacyNative, createdAtMs: 1000, updatedAtMs: 2000 }));
+  await writeFile(
+    join(legacyDir, "messages.jsonl"),
+    `${JSON.stringify({
+      message_id: "m1",
+      message: {
+        role: "user",
+        timestamp: 1000,
+        content: `<agent-context>\n  YOUR WORKSPACE DIRECTORY: ${journalWorkspace}\n</agent-context>\n\nhello`,
+      },
+    })}\n`,
+  );
+
+  // Fake ACP agent that records BOTH process.cwd() and session/load params.cwd to an absolute log path.
+  const loadLog = join(dir, "loads.log");
+  const binary = join(dir, "fake-mcode-cwd");
+  await writeFile(
+    binary,
+    `#!/usr/bin/env bun
+const { appendFileSync } = await import("node:fs");
+const decoder = new TextDecoder();
+let buffer = "";
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+for await (const chunk of Bun.stdin.stream()) {
+  buffer += decoder.decode(chunk);
+  let at = buffer.indexOf("\\n");
+  while (at !== -1) {
+    const msg = JSON.parse(buffer.slice(0, at));
+    buffer = buffer.slice(at + 1);
+    at = buffer.indexOf("\\n");
+    if (msg.method === "initialize") {
+      send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+    } else if (msg.method === "session/load") {
+      appendFileSync(${JSON.stringify(loadLog)}, JSON.stringify({ spawnCwd: process.cwd(), loadCwd: msg.params.cwd, sessionId: msg.params.sessionId }) + "\\n");
+      send({ jsonrpc: "2.0", id: msg.id, result: { modes: {}, configOptions: [] } });
+    } else if (msg.id !== undefined) {
+      send({ jsonrpc: "2.0", id: msg.id, result: {} });
+    }
+  }
+}
+`,
+  );
+  await chmod(binary, 0o755);
+
+  // Use mcodeKind.bind to prove `home` is wired through into control.
+  const bound = mcodeKind.bind({ id: "mcode-ext", home, control: { binary, mode: "full" } });
+  control = bound.control as McodeSessionControl;
+
+  // 1. Persisted workspace_dir from runtime-state.sqlite (no explicit cwd passed).
+  await control.resume(sessionId(harnessId("mcode-ext"), "mvs_external_ws"));
+  // 2. Persisted project_workspace_dir fallback when workspace_dir is empty.
+  await control.resume(sessionId(harnessId("mcode-ext"), "mvs_external_proj"));
+  // 3. Secondary fallback to v2/sessions/.../messages.jsonl when not in runtime-state.sqlite.
+  await control.resume(sessionId(harnessId("mcode-ext"), legacyNative));
+  // 4. Explicit resumeOptions.cwd still overrides persisted workspace_dir.
+  await control.stop(sessionId(harnessId("mcode-ext"), "mvs_external_ws"));
+  await control.resume(sessionId(harnessId("mcode-ext"), "mvs_external_ws"), { cwd: overrideWorkspace });
+
+  const loads = (await readFile(loadLog, "utf8"))
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line) as { spawnCwd: string; loadCwd: string; sessionId: string });
+  expect(loads).toEqual([
+    { spawnCwd: workspace, loadCwd: workspace, sessionId: "mvs_external_ws" },
+    { spawnCwd: projWorkspace, loadCwd: projWorkspace, sessionId: "mvs_external_proj" },
+    { spawnCwd: journalWorkspace, loadCwd: journalWorkspace, sessionId: legacyNative },
+    { spawnCwd: overrideWorkspace, loadCwd: overrideWorkspace, sessionId: "mvs_external_ws" },
+  ]);
 });
