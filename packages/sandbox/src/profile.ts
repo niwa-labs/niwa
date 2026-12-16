@@ -115,6 +115,14 @@ export function homeExpanded(path: string, home: string = homedir()): string {
 }
 
 /**
+ * macOS TCC-protected Library paths where calling `realpathSync` opens the target directory and
+ * blocks the main thread on a system consent modal ("would like to access data from other apps").
+ * Resolve their non-protected ancestor instead and append the protected suffix verbatim.
+ */
+const MACOS_TCC_PROTECTED =
+  /\/Library\/(?:(?:Group )?Containers\/[^/]+|Safari|Cookies|Mail|Messages|Calendars|Contacts|HomeKit|Mobile Documents|Application Support\/(?:AddressBook|MobileSync))(?:\/|$)/;
+
+/**
  * A path as a sandbox sees it: absolute, `~` expanded, and the links of its longest existing part
  * resolved, so a link cannot name a place under a name that hides it.
  */
@@ -123,6 +131,10 @@ export function realPlace(path: string, home: string = homedir()): string {
 }
 
 function resolvedLinks(absolute: string): string {
+  if (MACOS_TCC_PROTECTED.test(absolute)) {
+    const parent = dirname(absolute);
+    return parent === absolute ? absolute : join(resolvedLinks(parent), basename(absolute));
+  }
   try {
     return realpathSync(absolute);
   } catch {

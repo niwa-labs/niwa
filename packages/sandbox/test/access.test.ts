@@ -19,7 +19,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { BoxManifestSchema, BoxRefused, LoopbackListenSchema, admit, boxManifest, boxSpec, itemOf, nono, planSpec, resolveProfile, sandbox, srt } from "@niwa-labs/sandbox";
+import { BoxManifestSchema, BoxRefused, LoopbackListenSchema, admit, boxManifest, boxSpec, itemOf, nono, planSpec, realPlace, resolveProfile, sandbox, srt } from "@niwa-labs/sandbox";
 import type { BoxRefusal, LoopbackListen, Sandbox } from "@niwa-labs/sandbox";
 import { catalog } from "@niwa-labs/sandbox/profiles";
 
@@ -590,4 +590,31 @@ test("opening a closed path for reading preserves its write restriction", () => 
 test("admission checks the host socket against the resolved profile boundaries", () => {
   const plan = host().plan({ cwd: at("work"), defaults: { allow: [] }, network: false });
   expect(() => admit(plan, srt({ platform: "darwin" }), () => undefined, { sockets: [at("pi", "socket")] })).toThrow(BoxRefused);
+});
+
+test("realPlace resolves non-protected ancestors without calling realpathSync on macOS TCC-protected Library paths", () => {
+  const realHome = at("tcc-real-home");
+  const linkHome = at("tcc-link-home");
+  const decoyTarget = at("tcc-decoy-target");
+  mkdirSync(join(realHome, "Library", "Group Containers"), { recursive: true });
+  mkdirSync(join(realHome, "Library", "Containers"), { recursive: true });
+  mkdirSync(decoyTarget, { recursive: true });
+  symlinkSync(realHome, linkHome);
+  // If realpathSync were called on these TCC-protected entries, it would resolve them to `decoyTarget`.
+  symlinkSync(decoyTarget, join(realHome, "Library", "Group Containers", "2BUA8C4S2C.com.1password"));
+  symlinkSync(decoyTarget, join(realHome, "Library", "Containers", "com.example.app"));
+  symlinkSync(decoyTarget, join(realHome, "Library", "Safari"));
+  symlinkSync(decoyTarget, join(realHome, "Library", "Cookies"));
+
+  expect(realPlace("~/Library/Group Containers/2BUA8C4S2C.com.1password", linkHome)).toBe(
+    join(realHome, "Library", "Group Containers", "2BUA8C4S2C.com.1password"),
+  );
+  expect(realPlace("~/Library/Group Containers/2BUA8C4S2C.com.1password/Data/db", linkHome)).toBe(
+    join(realHome, "Library", "Group Containers", "2BUA8C4S2C.com.1password", "Data", "db"),
+  );
+  expect(realPlace("~/Library/Containers/com.example.app/Data", linkHome)).toBe(
+    join(realHome, "Library", "Containers", "com.example.app", "Data"),
+  );
+  expect(realPlace("~/Library/Safari", linkHome)).toBe(join(realHome, "Library", "Safari"));
+  expect(realPlace("~/Library/Cookies", linkHome)).toBe(join(realHome, "Library", "Cookies"));
 });

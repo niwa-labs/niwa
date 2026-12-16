@@ -19,11 +19,13 @@
  * is not available.
  */
 
-import { realpathSync, statSync } from "node:fs";
+import { statSync } from "node:fs";
 import type { Stats } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { dirname, isAbsolute, join, resolve, sep } from "node:path";
+
+import { realPlace } from "./profile.ts";
 
 import type { BoxPolicy, Sandbox, SandboxManifest } from "./sandbox.ts";
 import { BoxRefused, SandboxUnavailable, socketBindRefusals } from "./sandbox.ts";
@@ -39,18 +41,13 @@ function homeExpanded(path: string): string {
 
 /** A path as the sandbox sees it: `~` expanded, and the links of its longest existing part resolved. */
 function expanded(path: string): string {
-  return resolved(homeExpanded(path));
+  return realPlace(path);
 }
 
 const distinct = (paths: readonly string[]): string[] => [...new Set(paths)];
 
 function resolved(absolute: string): string {
-  try {
-    return realpathSync(absolute);
-  } catch {
-    const parent = dirname(absolute);
-    return parent === absolute ? absolute : join(resolved(parent), basename(absolute));
-  }
+  return realPlace(absolute);
 }
 
 /** Is `path` the place `root` names, or under it? */
@@ -112,12 +109,7 @@ function sanitizeGuestPath(rawPath: string, spec: BoxSpec, platform: NodeJS.Plat
     if (!isAbsolute(entry)) continue;
     const st = statOf(entry);
     if (!st?.isDirectory()) continue;
-    let canonical: string;
-    try {
-      canonical = realpathSync(entry);
-    } catch {
-      continue;
-    }
+    const canonical = realPlace(entry);
     if (canonical === "/" || covers(canonical, home)) continue;
     if (closedRoots.some((closed) => covers(closed, canonical))) continue;
     if (!grantedDirs.some((root) => covers(root, canonical)) && !executableFileDirs.has(canonical)) continue;
