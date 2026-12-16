@@ -84,6 +84,7 @@ export interface AppViewSessionInput {
   readonly generation: number;
   readonly readOnly: boolean;
   readonly viewer: { readonly id: string; readonly kind: string; readonly owner: boolean };
+  readonly accessVersion?: string;
   readonly policy: AppEffectivePolicy;
 }
 
@@ -94,6 +95,7 @@ export interface AppViewSession {
   readonly generation: number;
   readonly readOnly: boolean;
   readonly viewer: { readonly id: string; readonly kind: string; readonly owner: boolean };
+  readonly accessVersion?: string;
   readonly policy: AppEffectivePolicy;
   readonly createdAt: number;
   readonly expiresAt: number;
@@ -117,6 +119,11 @@ const HARD_BLOCKED_EXACT = new Set([
   "app.remove",
   "app.approve",
   "request.answer",
+  "initiative.check",
+  "initiative.decide",
+  "initiative.submit",
+  "initiative.delegate",
+  "initiative.refresh",
   "delegate.decide",
   "delegate.revoke",
   "rin.proposal.approve",
@@ -281,6 +288,7 @@ function hasSpoofedAppId(args: Record<string, unknown>, boundAppId: string): boo
 }
 
 function isReadOnlyActionName(action: string): boolean {
+  if (action === "initiative.view" || action === "initiative.inbox" || action === "rin.now") return true;
   return /\.(?:get|list|read|search|inspect|runs|status|open|check|guide|stats|explain|resolve|catalog|summary|overview)$/.test(action);
 }
 
@@ -317,6 +325,7 @@ export class AppBroker {
       generation: input.generation,
       readOnly: input.readOnly,
       viewer: input.viewer,
+      accessVersion: input.accessVersion,
       policy: input.policy,
       createdAt: now,
       expiresAt: now + this.#sessionTtlMs,

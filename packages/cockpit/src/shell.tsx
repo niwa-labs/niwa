@@ -143,7 +143,6 @@ export function Shell({ cockpit: c, route }: { cockpit: Cockpit; route: ReturnTy
   useEffect(() => expand(Boolean(activeFavorite)), [selectedKey, activeFavorite]);
   const wide = !!selected && !pane && expanded;
   const queue = useGlance({ view: "inbox", scope, maxItems: 256 }, page === "inbox" || dialog === "search");
-  const apps = useGlance({ view: "home", scope }, page === "apps");
   const work = useWork(scope, page === "work" || dialog === "search");
   const items = decisions(queue.data?.sections.flatMap((s) => (s.status === "unavailable" ? [] : s.items)) ?? []);
   function close() {
@@ -215,7 +214,7 @@ export function Shell({ cockpit: c, route }: { cockpit: Cockpit; route: ReturnTy
       sessionStorage.setItem("niwa.visit." + key, String(board.asOf));
     } catch {}
   }, [board, scope, selected]);
-  const active = page === "inbox" ? queue : page === "apps" ? apps : page === "home" ? home : null;
+  const active = page === "inbox" ? queue : page === "home" ? home : null;
   return (
     <div className="nw" data-mode={pane ? "pane" : "full"}>
       <header className="top">
@@ -378,7 +377,7 @@ export function Shell({ cockpit: c, route }: { cockpit: Cockpit; route: ReturnTy
               </>
             )}
             {page === "work" && <Work work={work} activities={activities} />}
-            {page === "apps" && <Gallery items={apps.data?.sections.find((s) => s.id === "apps")?.items ?? []} base={web.base} />}
+            {page === "apps" && <Gallery base={web.base} />}
           </ScreenErrorBoundary>
         </main>
         {selected && (

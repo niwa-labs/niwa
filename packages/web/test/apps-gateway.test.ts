@@ -191,7 +191,7 @@ test("/a/<id>/ serves trusted parent wrapper with sandbox='allow-scripts' (NO al
   expect(html).not.toContain('type="importmap"');
 
   // Strict sandbox attribute: ONLY allow-scripts!
-  const iframeMatch = /<iframe\b([^>]*)\bsrcdoc="([^"]*)"/i.exec(html);
+  const iframeMatch = /<iframe\b([^>]*)\bdata-frame-url="([^"]*)"/i.exec(html);
   expect(iframeMatch).not.toBeNull();
   const attrs = iframeMatch![1]!;
   expect(attrs).toContain('sandbox="allow-scripts"');
@@ -201,8 +201,16 @@ test("/a/<id>/ serves trusted parent wrapper with sandbox='allow-scripts' (NO al
   expect(attrs).not.toContain("allow-popups");
   expect(attrs).not.toContain("allow-downloads");
 
-  // Unescape srcdoc and inspect the sandboxed document!
-  const srcdoc = unescapeHtmlAttr(iframeMatch![2]!);
+  expect(html).not.toContain('window.niwa.state.get("n")');
+  expect(res.headers.get("content-security-policy")).toContain("script-src 'self';");
+  const frameUrl = web.url + unescapeHtmlAttr(iframeMatch![2]!);
+  expect((await webFetch(frameUrl, { headers: { "sec-fetch-dest": "document" } })).status).toBe(404);
+  const frame = await webFetch(frameUrl);
+  expect(frame.headers.get("cache-control")).toBe("no-store");
+  expect(frame.status).toBe(200);
+  expect(frame.headers.get("content-security-policy")).toContain("sandbox allow-scripts; frame-ancestors 'self'");
+  expect((await webFetch(frameUrl)).status).toBe(404);
+  const srcdoc = await frame.text();
   // Zero cookie value or session secret leaked into srcdoc!
   const loginSecret = new URL(web.loginUrl).searchParams.get("secret") ?? "";
   expect(loginSecret.length).toBeGreaterThan(10);
@@ -298,7 +306,8 @@ test("pinned digest /a/<id>/<digest>/ opens strictly read-only and refuses mutat
   expect(pinnedRes.status).toBe(200);
   const pinnedHtml = await pinnedRes.text();
   expect(pinnedHtml).toContain("Только чтение (закреплённая версия)");
-  expect(pinnedHtml).toContain("v1 pinned body");
+  const child = /data-frame-url="([^"]+)"/.exec(pinnedHtml);
+  expect(await (await webFetch(web.url + child![1]!)).text()).toContain("v1 pinned body");
 
   // Extract viewing session id from parent config script and verify broker enforces readOnly!
   const cfgMatch = /id="niwa-host-config"[^>]*>([\s\S]*?)<\/script>/.exec(pinnedHtml);
@@ -381,4 +390,29 @@ test("parent-side /api/apps/<id>/files handles binary upload/list/read/delete, r
   const del = await webFetch(`${web.url}/api/apps/vault/files/upload.html`, { method: "DELETE" });
   expect(del.status).toBe(200);
   expect((await webFetch(`${web.url}/api/apps/vault/files/upload.html`)).status).toBe(404);
+});
+
+test("an existing file for an unapproved release cannot open by digest", async () => {
+  const active = "a".repeat(64), pending = "b".repeat(64);
+  const spec = {id:"closed",generation:1,title:"Fixture",builtHtml:"<title>Private</title>"};
+  const {web,home} = await setupAppWorld({closed:{...spec,version:active,versions:[
+    {version:active,active:true,approvalStatus:"approved"},
+    {version:pending,active:false,approvalStatus:"pendingApproval"},
+  ]}});
+  writeStoredApp(home,{...spec,version:pending});
+  expect((await webFetch(web.url+"/a/closed/"+pending+"/")).status).toBe(404);
+  expect((await webFetch(web.url+"/a/_/frame/invalid")).status).toBe(404);
+});
+
+test("the atlas uses compact chrome with its original permission badge and sandbox", async () => {
+  const id = "astra-atlas";
+  const version = createHash("sha256").update(id).digest("hex");
+  const { web } = await setupAppWorld({
+    [id]: { id, version, generation: 1, title: "Карта", builtHtml: "<html><head></head><body></body></html>" },
+  });
+  const html = await (await webFetch(web.url + "/a/" + id + "/")).text();
+  expect(html).toContain('class="niwa-frame-bar compact"');
+  expect(html).toContain('data-slot="permissions-badge"');
+  expect(html).toContain('sandbox="allow-scripts"');
+  expect(html).not.toContain("allow-same-origin");
 });

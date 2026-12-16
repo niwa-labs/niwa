@@ -5,33 +5,34 @@ const dark = `
   --brand: #68c0ff;
   --brand-deep: #3daeff;
   --cyan: #1ccdd2;
-  --button-fill: linear-gradient(175deg, #93d2ff, #50b6ff);
+  --button-fill: #68c0ff;
   --elevation: inset 0 1px #ffffff04, 0 4px 14px #02071329;
-  --background: #090f1d;
-  --foreground: #edf5ff;
-  --card: #111d31;
-  --card-foreground: #edf5ff;
-  --popover: #1a2a44;
-  --popover-foreground: #edf5ff;
-  --sidebar: #0d1729;
+  --background: #10151e;
+  --heading: #f0f0f0;
+  --foreground: #d6d6d6;
+  --card: #151c28;
+  --card-foreground: #d6d6d6;
+  --popover: #151c28;
+  --popover-foreground: #d6d6d6;
+  --sidebar: #151c28;
   --primary: #68c0ff;
   --primary-foreground: #051b35;
-  --secondary: #20334e;
-  --secondary-foreground: #d4e5ff;
-  --muted: #172640;
-  --muted-foreground: #9caec9;
-  --accent: #17375c;
-  --accent-foreground: #a5daff;
+  --secondary: #262626;
+  --secondary-foreground: #d6d6d6;
+  --muted: #262626;
+  --muted-foreground: #adadad;
+  --accent: #262626;
+  --accent-foreground: #93d2ff;
   --destructive: #ff5e6c;
-  --border: #253751;
-  --input: #385370;
+  --border: #303742;
+  --input: #303742;
   --ring: #68c0ff;
   --state-running: #68c0ff;
   --state-waiting: #ffc340;
   --state-decision: #ffaa69;
-  --state-done: #28c567;
+  --state-done: #91bda7;
   --state-failed: #ff5e6c;
-  --state-idle: #9caec9;
+  --state-idle: #adadad;
 `;
 
 export const NIWA_THEME_CSS = `:root {
@@ -191,6 +192,8 @@ th {
   background: var(--muted);
 }
 
+:root[data-theme="dark"] :is(h1,h2,h3,strong) { color:var(--heading); }
+:root[data-theme="dark"] a:hover { color:var(--brand-top); }
 h1, h2, h3 {
   letter-spacing: -0.025em;
   line-height: 1.2;
@@ -202,3 +205,22 @@ hr {
   border-top: 1px solid var(--border);
 }
 `;
+
+// Limit the newer work surfaces to their own palette. Third-party apps and
+// the system Cockpit retain their existing tokens in both themes.
+export function workSurfaceTheme(id: string): string {
+  if (!/^(?:initiative-(?:attention|assigned|results|apps|rin)|development)$/.test(id)) return "";
+  return `
+:root[data-theme="dark"] {
+  --background:#090d12; --foreground:#e6edf4; --heading:#f5f9ff;
+  --card:#111922; --card-foreground:#e6edf4; --border:#293341; --input:#293341;
+  --secondary:#111922; --secondary-foreground:#e6edf4;
+  --muted:#13232f; --muted-foreground:#9baabc;
+  --primary:#62c9ff; --ring:#62c9ff; --state-running:#62c9ff;
+  --state-done:#50dec2; --state-waiting:#ffbd67; --state-decision:#ffbd67;
+  --destructive:#ff8b82; --state-failed:#ff8b82; --state-idle:#9baabc;
+  --work-violet:#b8a0ff; --work-time:#c2d6e8;
+}
+:root[data-theme="dark"] input::placeholder { color:var(--muted-foreground); }
+`;
+}

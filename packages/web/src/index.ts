@@ -202,6 +202,8 @@ export interface WebAuthViewer {
   readonly id: string;
   readonly kind: string;
   readonly owner: boolean;
+  /** Change when app-visible policy changes without a new client grant or action list. */
+  readonly accessRevision?: string;
   readonly actions?: readonly string[];
 }
 
@@ -210,6 +212,7 @@ export type WebAuthOutcome =
   | {
       readonly ok: true;
       readonly viewer: WebAuthViewer;
+      /** Required for non-owners. The default API may have owner privileges. */
       readonly api?: NiwaApi;
       readonly clientId?: string;
       readonly speaksForOwner?: boolean;
@@ -271,6 +274,7 @@ interface RequestContext {
   readonly innerPath: string;
   readonly innerUrl: URL;
   readonly viewer?: WebAuthViewer;
+  readonly scopedApi?: boolean;
   readonly login?: WebLogin;
 }
 
@@ -345,6 +349,9 @@ export function createWebHandler(options: WebHandlerOptions): WebHandler {
 
         const auth = await options.authenticate(request, innerPath, innerUrl);
         if (!auth.ok) return auth.response;
+        if (!auth.viewer.owner && auth.api === undefined) {
+          return text(403, "a scoped API is required for this viewer");
+        }
 
         const origin = request.headers.get("origin");
         if (origin !== null && origin !== url.origin && (allowedOrigin === undefined || origin !== allowedOrigin)) {
@@ -364,6 +371,7 @@ export function createWebHandler(options: WebHandlerOptions): WebHandler {
             innerPath,
             innerUrl,
             viewer: auth.viewer,
+            scopedApi: auth.api !== undefined,
           },
           request,
         );
@@ -551,7 +559,7 @@ async function dispatchRoute(shared: SharedContext, resolved: RequestContext, re
     clientId,
     sseType: SSE_TYPE,
     basePath,
-    ...(viewer === undefined ? {} : { viewer }),
+    ...(viewer === undefined ? {} : { viewer, scopedApi: resolved.scopedApi }),
   };
 
   if (path === APP_HOST_CLIENT_PATH) {
@@ -651,6 +659,10 @@ async function dispatchRoute(shared: SharedContext, resolved: RequestContext, re
     }
     case "/api/call":
       return post(request, calls.body, async ({ action, input }) => {
+        if (action.startsWith("app.") && viewer && !viewer.owner && viewer.actions &&
+            !viewer.actions.includes(action)) {
+          return text(403, "app access denied");
+        }
         try {
           const hooked = calls.hooks.get(action);
           if (hooked !== undefined) {

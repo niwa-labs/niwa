@@ -1,7 +1,7 @@
 import { NiwaSpinner } from "@niwa-labs/ui";
 import { normalizeBasePath } from "./client.ts";
 import { ActivityDetails, type activityIndex } from "./progress.tsx";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   EmptyState,
   MeasureChip,
@@ -311,26 +311,24 @@ export function appPath(id: string, digest?: string, base = "") {
   return prefix + "/a/" + id + "/" + (digest ? digest + "/" : "");
 }
 // Only the authenticated web wrapper runs here. It isolates app code in an opaque child.
-export function Gallery({ items, base = "" }: { items: readonly Item[]; base?: string }) {
+export function Gallery({ base = "" }: { base?: string }) {
   const [history, setHistory] = useState<string[]>([]);
   const result = useQueryAction<AppPage>("app.list", { limit: 24, cursor: history.at(-1) });
   const [selected, select] = useState("");
-  const apps = new Map<string, App>();
-  for (const a of result.data?.apps ?? []) apps.set(a.id, a);
-  if (result.error && !result.data)
-    for (const i of items) {
-      if (i.subject.kind !== "app" || !("id" in i.subject) || !i.subject.id) continue;
-      const id = i.subject.id;
-      const prev = apps.get(id);
-      apps.set(id, {
-        id,
-        title: i.title,
-        version: "digest" in i.subject ? String(i.subject.digest) : undefined,
-        pinned: prev?.pinned || i.slice === "apps.pinned",
-        reportsCount:
-          i.slice === "apps.errors" ? (i.measures.find((m) => m.kind === "count")?.value ?? 1) : prev?.reportsCount,
-      });
+  const [revoked, setRevoked] = useState(false);
+  const frame = useRef<HTMLIFrameElement>(null);
+  useEffect(() => {
+    function onMessage(event: MessageEvent) {
+      if (event.origin !== window.location.origin || event.source !== frame.current?.contentWindow ||
+          event.data?.type !== "niwa:app-revoked") return;
+      setRevoked(true);
     }
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, []);
+  if (revoked)
+    return <p role="status">Доступ к приложениям изменился. <button onClick={() => window.location.reload()}>Обновить</button></p>;
+  const apps = new Map((result.error ? [] : result.data?.apps ?? []).map((a) => [a.id, a]));
   const next = result.data?.nextCursor;
   return (
     <>
@@ -397,6 +395,7 @@ export function Gallery({ items, base = "" }: { items: readonly Item[]; base?: s
         <>
           <button onClick={() => select("")}>Закрыть просмотр</button>
           <iframe
+            ref={frame}
             title={selected}
             sandbox="allow-scripts allow-same-origin"
             referrerPolicy="no-referrer"

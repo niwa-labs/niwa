@@ -31,6 +31,7 @@ interface DomElementLike {
   getAttribute(name: string): string | null;
   addEventListener(type: string, listener: (event: unknown) => void): void;
   readonly classList?: { contains(token: string): boolean };
+  remove(): void;
   readonly contentWindow?: { postMessage(message: unknown, targetOrigin: string, transfer?: unknown[]): void } | null;
 }
 
@@ -50,17 +51,20 @@ interface PortLike {
 
 interface BrowserEnv {
   readonly window?: {
-    readonly parent?: { postMessage(message: unknown, targetOrigin: string): void } | null;
+    readonly localStorage?: { getItem(key: string): string | null };
+    readonly parent?: { readonly document?: {readonly documentElement: DomElementLike}; postMessage(message: unknown, targetOrigin: string): void } | null;
     readonly location: { readonly origin: string; readonly search: string; readonly hash: string; replace(url: string): void; assign(url: string): void };
     addEventListener(type: string, listener: (event: unknown) => void, opts?: { once?: boolean }): void;
     matchMedia?(query: string): { readonly matches: boolean; addEventListener?(type: string, fn: () => void): void };
   };
   readonly document?: {
     readonly readyState: string;
+    title: string;
     readonly documentElement: DomElementLike;
     getElementById(id: string): DomElementLike | null;
     addEventListener(type: string, listener: () => void, opts?: { once?: boolean }): void;
   };
+  readonly MutationObserver?: new (fn:()=>void)=>{observe(root:DomElementLike,options:{attributes:boolean;attributeFilter:string[]}):void;disconnect():void};
   readonly sessionStorage?: {
     getItem(key: string): string | null;
     setItem(key: string, value: string): void;
@@ -84,14 +88,15 @@ function env(): BrowserEnv {
   return globalThis as unknown as BrowserEnv;
 }
 
-function detectTheme(): ThemeInfo {
-  const { document: doc, window: win } = env();
-  const docEl = doc?.documentElement;
-  const attr = docEl?.getAttribute("data-theme");
+// Cockpit owns this preference. An embedded wrapper can inherit a live
+// theme even when the browser blocks storage. Never write the preference.
+export function appTheme(parent: Pick<DomElementLike, "getAttribute" | "classList"> | undefined, preference: string | null, personal: boolean, dark: boolean): ThemeInfo {
+  const attr = parent?.getAttribute("data-theme");
   if (attr === "light" || attr === "dark") return { mode: attr, resolved: attr };
-  if (docEl?.classList?.contains("dark")) return { mode: "dark", resolved: "dark" };
-  if (docEl?.classList?.contains("light")) return { mode: "light", resolved: "light" };
-  const dark = win?.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
+  if (parent?.classList?.contains("dark")) return { mode: "dark", resolved: "dark" };
+  if (parent?.classList?.contains("light")) return { mode: "light", resolved: "light" };
+  if (preference === "light" || preference === "dark") return { mode: preference, resolved: preference };
+  if (personal && preference !== "system") return { mode: "dark", resolved: "dark" };
   return { mode: "system", resolved: dark ? "dark" : "light" };
 }
 
@@ -163,12 +168,31 @@ function boot(): void {
   const mountedAt = Date.now();
   let port1: PortLike | null = null;
   let bound = false;
+  let parentRoot: DomElementLike | undefined;
+  try {
+    if (config.embedded && win.parent && win.parent !== (win as unknown)) parentRoot = win.parent.document?.documentElement;
+  } catch { /* Cross-origin parents cannot lend a theme. */ }
+  const personal = /^(?:initiative-(?:attention|assigned|results|apps|rin)|development|astra-atlas)$/.test(config.appId);
+  const media = win.matchMedia?.("(prefers-color-scheme: dark)");
+  function detectTheme(): ThemeInfo {
+    let saved: string | null = null;
+    try { saved = env().window?.localStorage?.getItem("niwa.cockpit.theme") ?? null; } catch { /* Storage is optional. */ }
+    const theme = appTheme(parentRoot, saved, personal, media?.matches ?? false);
+    env().document?.documentElement.setAttribute("data-theme", theme.resolved);
+    return theme;
+  }
+  const Observer = env().MutationObserver;
+  const themeObserver = parentRoot && Observer ? new Observer(syncTheme) : undefined;
+  if (parentRoot) themeObserver?.observe(parentRoot, { attributes:true, attributeFilter:["data-theme","class"] });
+  detectTheme();
   let destroyed = false;
   let dirty = false;
   let crashLoopTripped = false;
   let pendingReloadDigest: string | null = null;
   let currentInternalPath = config.subpath;
   let eventSource: EventSourceLike | null = null;
+  let accessTimer: ReturnType<typeof setTimeout> | undefined;
+  let checkingAccess = false;
   const sessionStreams = new Map<string, EventSourceLike>();
   const topicSubscriptions = new Map<string, string>();
   const draftResolvers = new Map<string, (draft: string | undefined) => void>();
@@ -204,6 +228,8 @@ function boot(): void {
   function teardown(reason = "closed"): void {
     if (destroyed) return;
     destroyed = true;
+    clearTimeout(accessTimer);
+    themeObserver?.disconnect();
     if (eventSource) {
       eventSource.close();
       eventSource = null;
@@ -224,6 +250,42 @@ function boot(): void {
       port1 = null;
     }
     closeSessionServerSide();
+  }
+
+  function revokeView(): void {
+    teardown("app access changed");
+    iframe.remove();
+    cfgEl?.remove();
+    doc!.title = "Niwa Apps";
+    for (const id of ["niwa-app-host-bar", "niwa-discuss-panel", "niwa-draft-banner", "niwa-crash-banner"]) {
+      doc!.getElementById(id)?.remove();
+    }
+    const banner = doc!.getElementById("niwa-revoked-banner");
+    if (banner) banner.hidden = false;
+    if (config.embedded && win.parent && win.parent !== (win as unknown)) {
+      win.parent.postMessage({ type: "niwa:app-revoked" }, win.location.origin);
+    }
+  }
+
+  async function verifyAccess(): Promise<void> {
+    if (destroyed || checkingAccess) return;
+    checkingAccess = true;
+    clearTimeout(accessTimer);
+    try {
+      const session = encodeURIComponent(config.viewSessionId);
+      const response = await fetch(`${base}/api/app-broker/verify?session=${session}`, {
+        credentials: "same-origin",
+        cache: "no-store",
+        redirect: "error",
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (response.status !== 204) revokeView();
+    } catch {
+      revokeView();
+    } finally {
+      checkingAccess = false;
+      if (!destroyed) accessTimer = setTimeout(verifyAccess, 3_000);
+    }
   }
 
   function tripCrashLoop(): void {
@@ -544,6 +606,10 @@ function boot(): void {
     postPort({ v: PROTOCOL_VERSION, kind: "theme", theme: detectTheme() });
   });
 
+  // The child posts its one-time hello as soon as the bootstrap runs.
+  const frameUrl = iframe.getAttribute("data-frame-url");
+  if (frameUrl) iframe.setAttribute("src", frameUrl);
+
   let sseOpenedOnce = false;
   function connectBrokerEvents(): void {
     if (destroyed || !ES) return;
@@ -584,16 +650,7 @@ function boot(): void {
         // Ignore malformed version event.
       }
     });
-    eventSource.addEventListener("revoked", (ev) => {
-      let reason = "app viewing session revoked";
-      try {
-        const parsed = JSON.parse(ev.data) as { reason?: string };
-        if (parsed.reason) reason = parsed.reason;
-      } catch {
-        // Keep default.
-      }
-      teardown(reason);
-    });
+    eventSource.addEventListener("revoked", revokeView);
   }
 
   function onNewVersionAvailable(nextDigest: string): void {
@@ -607,11 +664,18 @@ function boot(): void {
   }
 
   connectBrokerEvents();
-
-  const media = win.matchMedia?.("(prefers-color-scheme: dark)");
-  media?.addEventListener?.("change", () => {
-    postPort({ v: PROTOCOL_VERSION, kind: "theme", theme: detectTheme() });
+  void verifyAccess();
+  win.addEventListener("focus", () => void verifyAccess());
+  win.addEventListener("pageshow", (event) => {
+    if ((event as { persisted?: boolean }).persisted) revokeView();
   });
+  doc.addEventListener("visibilitychange", () => void verifyAccess());
+
+  function syncTheme() {
+    if (!destroyed) postPort({ v: PROTOCOL_VERSION, kind: "theme", theme: detectTheme() });
+  }
+  media?.addEventListener?.("change", syncTheme);
+  win.addEventListener("storage", syncTheme);
 
   reloadBtn?.addEventListener("click", () => {
     clearCrashHistory(config.appId);

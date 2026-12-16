@@ -186,6 +186,7 @@ test("normalizeBasePath normalizes empty, root, and prefixed paths consistently"
 test("createWebHandler mounts full Niwa Web surface under basePath with publicOrigin CSRF and multi-user isolation", async () => {
   const world = await setupWorld();
   const authCalls: string[] = [];
+  let narrowAlice = false;
 
   const handler: WebHandler = createWebHandler({
     home: world.home,
@@ -200,16 +201,19 @@ test("createWebHandler mounts full Niwa Web surface under basePath with publicOr
       if (user === "alice") {
         return {
           ok: true,
-          viewer: { id: "user-alice", kind: "client", owner: true, actions: ["demo.echo", "kv.get", "kv.set"] },
+          viewer: { id: "user-alice", kind: "client", owner: true, actions: narrowAlice ? ["demo.echo"] : ["demo.echo", "kv.get", "kv.set"] },
           api: world.aliceApi,
         };
       }
       if (user === "bob") {
         return {
           ok: true,
-          viewer: { id: "user-bob", kind: "client", owner: false, actions: ["demo.echo"] },
+          viewer: { id: "user-bob", kind: "client", owner: false, actions: ["demo.echo", "app.get"] },
           api: world.bobApi,
         };
+      }
+      if (user === "unscoped") {
+        return { ok: true, viewer: { id: "unscoped", kind: "client", owner: false, actions: ["app.get"] } };
       }
       if (request.headers.get("x-test-redirect") === "1") {
         return {
@@ -286,7 +290,7 @@ test("createWebHandler mounts full Niwa Web surface under basePath with publicOr
   expect(await viewerRes.json()).toEqual({
     id: "user-bob",
     owner: false,
-    actions: ["demo.echo"],
+    actions: ["demo.echo", "app.get"],
     principal: { id: "user-bob", kind: "client" },
   });
 
@@ -326,6 +330,39 @@ test("createWebHandler mounts full Niwa Web surface under basePath with publicOr
   expect(hostCfgMatch).not.toBeNull();
   const hostCfg = JSON.parse(hostCfgMatch![1]!) as { viewSessionId: string; basePath: string };
   expect(hostCfg.basePath).toBe("/niwa");
+  const deniedTitle = await handler.fetch(new Request("http://niwa:8787/niwa/a/counter/", {
+    headers: { "x-test-user": "unscoped" },
+  }));
+  expect(deniedTitle.status).toBe(403);
+  expect(await deniedTitle.text()).not.toContain("Counter App");
+  const readApp = (viewer: string, action: string) => handler.fetch(new Request("http://niwa:8787/niwa/api/call", {
+    method: "POST",
+    headers: { "x-test-user": viewer, "content-type": "application/json" },
+    body: JSON.stringify({ action, input: { id: "counter" } }),
+  }));
+  expect((await readApp("unscoped", "app.get")).status).toBe(403);
+  expect((await readApp("bob", "app.list")).status).toBe(403);
+  expect(world.apiCallLog.some(({ action }) => action === "app.list")).toBe(false);
+  const probe = (viewer: string) => handler.fetch(new Request(
+    `http://niwa:8787/niwa/api/app-broker/verify?session=${encodeURIComponent(hostCfg.viewSessionId)}`,
+    { headers: { "x-test-user": viewer } },
+  ));
+  expect((await probe("alice")).status).toBe(204);
+  expect((await probe("bob")).status).toBe(403);
+
+
+  const childUrl = /data-frame-url="([^"]+)"/.exec(appHostHtml)![1]!;
+  expect(childUrl).toStartWith("/niwa/a/_/frame/");
+  const childFor = (user: string) => handler.fetch(new Request("http://niwa:8787" + childUrl, { headers: { "x-test-user": user } }));
+  expect((await childFor("bob")).status).toBe(404);
+  expect((await childFor("alice")).status).toBe(200);
+  expect((await childFor("alice")).status).toBe(404);
+  const hidden = await handler.fetch(new Request("http://niwa:8787/niwa/api/app-broker/rpc", {
+    method: "POST",
+    headers: { "x-test-user": "alice", "content-type": "application/json" },
+    body: JSON.stringify({ session: hostCfg.viewSessionId, op: "call", args: { action: "initiative.view" } }),
+  }));
+  expect(hidden.status).toBe(403);
 
   const hostClientJs = await handler.fetch(
     new Request("http://niwa:8787/niwa/assets/niwa-app-host.js", { headers: { "x-test-user": "alice" } }),
@@ -479,6 +516,11 @@ test("createWebHandler mounts full Niwa Web surface under basePath with publicOr
   expect(afterClose.status).toBe(200);
   expect(((await afterClose.json()) as { ok: boolean; error?: { code: string } }).ok).toBe(false);
   expect((await world.api.describe()).actions.length).toBeGreaterThan(0);
+  narrowAlice = true;
+  expect((await probe("alice")).status).toBe(403);
+  narrowAlice = false;
+  expect((await probe("alice")).status).toBe(403);
+
 });
 
 test("createWebHandler works without explicit pages or app and falls back to viewerOf when actions are omitted", async () => {
@@ -489,6 +531,7 @@ test("createWebHandler works without explicit pages or app and falls back to vie
     authenticate: () => ({
       ok: true,
       viewer: { id: "plain-viewer", kind: "client", owner: false },
+      api: world.api,
     }),
   });
   cleanups.push(() => handler.close());

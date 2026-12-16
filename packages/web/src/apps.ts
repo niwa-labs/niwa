@@ -20,7 +20,7 @@ import { fileURLToPath } from "node:url";
 
 import { z } from "zod";
 
-import { actionName, recordTypeName, seq } from "@niwa-labs/core";
+import { accessMine, actionName, recordTypeName, seq } from "@niwa-labs/core";
 import type { NiwaApi } from "@niwa-labs/client";
 import { RECORDS_READ_ACTION } from "@niwa-labs/client";
 
@@ -32,7 +32,7 @@ import {
   type AppEffectivePolicy,
   type AppWorkflowBinding,
 } from "./app-broker.ts";
-import { NIWA_THEME_CSS } from "./apps-theme.ts";
+import { NIWA_THEME_CSS, workSurfaceTheme } from "./apps-theme.ts";
 import { isDenied } from "./denial.ts";
 import { viewerOf } from "./viewer.ts";
 
@@ -143,6 +143,8 @@ const ActiveAppInfoSchema = z.object({
 });
 
 export interface AppGatewayViewer {
+  readonly accessRevision?: string;
+  readonly actions?: readonly string[];
   readonly id: string;
   readonly kind: string;
   readonly owner: boolean;
@@ -159,6 +161,7 @@ export interface AppGatewayContext {
   readonly sseType: string;
   readonly basePath?: string;
   readonly viewer?: AppGatewayViewer;
+  readonly scopedApi?: boolean;
 }
 
 type CompiledBundle = { readonly code: string; readonly hash: string; readonly cspHash: string } | { readonly problem: string };
@@ -411,6 +414,7 @@ export function assembleSandboxedAppDocument(args: {
   readonly bootstrapHash: string;
   readonly nonce: string;
   readonly theme?: "light" | "dark";
+  readonly appId?: string;
 }): { readonly ok: true; readonly html: string; readonly csp: string } | { readonly ok: false; readonly problems: readonly string[] } {
   // Strip any legacy `<link href="/a/_/niwa.css">` (theme CSS is inlined by trusted host).
   const cleanedHtml = args.authorHtml
@@ -428,7 +432,7 @@ export function assembleSandboxedAppDocument(args: {
     `<meta http-equiv="Content-Security-Policy" content="${escapeHtml(csp)}">`,
     niwaIconLink(),
     `<meta name="niwa-bootstrap" content="${bootstrapMeta}">`,
-    `<style>${NIWA_THEME_CSS}</style>`,
+    `<style>${NIWA_THEME_CSS}${workSurfaceTheme(args.appId ?? "")}</style>`,
     `<script>${args.bootstrapCode}</script>`,
   ].join("");
 
@@ -549,9 +553,9 @@ function parseActiveAppInfo(raw: unknown): z.output<typeof ActiveAppInfoSchema> 
   return parsed.success ? parsed.data : undefined;
 }
 
-async function fetchActiveAppInfo(api: NiwaApi, id: string): Promise<z.output<typeof ActiveAppInfoSchema> | undefined> {
+async function fetchActiveAppInfo(api: NiwaApi, id: string, versionDigest?: string): Promise<z.output<typeof ActiveAppInfoSchema> | undefined> {
   try {
-    const raw = await api.call(actionName("app.get"), { id, versions: true, versionLimit: 10 });
+    const raw = await api.call(actionName("app.get"), { id, versions: true, versionLimit: 10, ...(versionDigest ? { versionDigest } : {}) });
     return parseActiveAppInfo(raw);
   } catch (error) {
     if (isDenied(error)) throw error;
@@ -598,6 +602,65 @@ function isSafeSubpath(rest: string): boolean {
   return !decoded.split("/").some((seg) => seg === "..");
 }
 
+// A srcdoc inherits the parent CSP. Keep author hashes out of the parent by
+// serving the validated document once, under a separate response-level sandbox.
+const FRAME_PATH = "/a/_/frame/";
+async function frameViewer(context: AppGatewayContext) {
+  const viewer =
+    context.viewer !== undefined
+      ? { id: context.viewer.id, kind: context.viewer.kind, owner: context.viewer.owner }
+      : await viewerOf(context.api, context.clientId).then((resolvedViewer) => ({
+          id: resolvedViewer.principal?.id ?? resolvedViewer.id,
+          kind: resolvedViewer.principal?.kind ?? (resolvedViewer.owner ? "owner" : "client"),
+          owner: resolvedViewer.owner,
+        }));
+  return viewer;
+}
+
+function viewerCanReadApp(context: AppGatewayContext): boolean {
+  const viewer = context.viewer;
+  return viewer === undefined || viewer.owner ||
+    (context.scopedApi === true && (viewer.actions?.includes("app.get") ?? true));
+}
+
+function sameViewer(a: AppGatewayViewer, b: AppGatewayViewer) {
+  return a.id === b.id && a.kind === b.kind && a.owner === b.owner;
+}
+
+/**
+ * Include the host's available authorization epoch in the mount. Gateways
+ * may also narrow the allowed actions they supply on each request.
+ */
+async function appAccessVersion(context: AppGatewayContext): Promise<string | undefined> {
+  const actions = context.viewer?.actions;
+  let grant: { grant?: string; closed?: string; unlimited: boolean } | undefined;
+  try {
+    grant = await context.api.call(accessMine, { includeRules: false }) as typeof grant;
+    if (grant?.closed !== undefined) return undefined;
+  } catch (error) {
+    // Older or restricted gateways may not expose access.mine. app.get
+    // remains mandatory and is checked through the scoped client.
+    if (!isDenied(error)) throw error;
+  }
+  return JSON.stringify([
+    grant?.grant,
+    grant?.unlimited,
+    actions && [...new Set(actions)].sort(),
+    context.viewer?.accessRevision,
+  ]);
+}
+
+type Frame = { session: string; html: string; csp: string };
+const frames = new WeakMap<AppBroker, Map<string, Frame>>();
+function stageFrame(broker: AppBroker, nonce: string, frame: Frame) {
+  const pending = frames.get(broker) ?? new Map<string, Frame>();
+  frames.set(broker, pending);
+  // Bound memory even for clients that never fetch the child document.
+  if (pending.size >= 32) pending.delete(pending.keys().next().value!);
+  pending.set(nonce, frame);
+  setTimeout(() => pending.delete(nonce), 30_000).unref();
+}
+
 function renderTrustedAppHostPage(args: {
   readonly appId: string;
   readonly title: string;
@@ -608,7 +671,7 @@ function renderTrustedAppHostPage(args: {
   readonly previousVersion?: string;
   readonly embedded: boolean;
   readonly permissionsBadge: string;
-  readonly sandboxSrcdoc: string;
+  readonly frameUrl: string;
   readonly hostConfig: Record<string, unknown>;
   readonly basePath?: string;
   readonly fontStylesheet?: string;
@@ -621,9 +684,21 @@ function renderTrustedAppHostPage(args: {
       ? `<link rel="stylesheet" href="${escapeHtml(args.fontStylesheet.startsWith("/") ? `${basePath}${args.fontStylesheet}` : args.fontStylesheet)}">\n`
       : "";
   const shortDigest = args.digest.slice(0, 8);
+  // Compact chrome is cosmetic. No grant, CSP or trust decision uses the slug.
+  const compact = /^(?:initiative-(?:attention|assigned|results|apps|rin)|development|astra-atlas)$/.test(args.appId)
+    && !args.readOnly && args.permissionsBadge.startsWith("Собственное состояние") && !args.permissionsBadge.includes("Полный доступ");
   const headerHtml = args.embedded
     ? ""
-    : `<header class="niwa-frame-bar" data-slot="app-host-bar">
+    : compact ? `<header id="niwa-app-host-bar" class="niwa-frame-bar compact" data-slot="app-host-bar">
+  <a class="niwa-frame-back" aria-label="Все приложения" href="${escapeHtml(appsHref)}">←</a>
+  <strong>${escapeHtml(args.title)}</strong>
+  <details><summary>Права</summary><div>
+    <span data-slot="permissions-badge">${escapeHtml(args.permissionsBadge)}</span>
+    <code>${escapeHtml(args.appId)} · gen ${String(args.generation)} · ${escapeHtml(args.digest)}</code>
+  </div></details>
+  <button id="niwa-reload-btn" type="button" aria-label="Обновить">↻</button>
+</header>`
+    : `<header id="niwa-app-host-bar" class="niwa-frame-bar" data-slot="app-host-bar">
   ${niwaSvg("mark", true)}
   <a class="niwa-frame-back" href="${escapeHtml(appsHref)}">← Приложения</a>
   <div class="niwa-frame-title">
@@ -648,12 +723,20 @@ ${niwaIconLink()}
 ${fontLink}<title>${escapeHtml(args.title)} · Niwa App</title>
 <style>
 ${NIWA_THEME_CSS}
+${workSurfaceTheme(args.appId)}
 html, body { height: 100%; overflow: hidden; display: flex; flex-direction: column; }
 .niwa-frame-bar {
   display: flex; flex-wrap: wrap; align-items: center; gap: 0.6rem;
   padding: 0.45rem 0.9rem; border-bottom: 1px solid var(--border);
   background: var(--card); font-size: 0.82rem; flex-shrink: 0;
 }
+.niwa-frame-bar.compact { flex-wrap:nowrap; padding:.35rem .7rem; gap:.65rem; }
+.compact strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.compact details { margin-left:auto; }
+.compact summary { cursor:pointer; font-size:.8rem; }
+.compact details div { position:absolute; z-index:2; top:3rem; right:.6rem; width:min(340px,95vw); padding:1rem; border:1px solid var(--border); background:var(--card); border-radius:10px; }
+.compact details code { display:block; margin-top:.5rem; overflow-wrap:anywhere; }
+.compact button,.compact .niwa-frame-back { border-radius:3px; font-size:1rem; min-width:34px; min-height:32px; text-align:center; }
 .niwa-frame-back, .niwa-frame-close {
   color: var(--muted-foreground); font-size: 0.78rem; padding: 0.2rem 0.5rem;
   border: 1px solid var(--border); border-radius: var(--radius-sm); text-decoration: none;
@@ -688,6 +771,10 @@ html, body { height: 100%; overflow: hidden; display: flex; flex-direction: colu
 </head>
 <body>
 ${headerHtml}
+<div id="niwa-revoked-banner" class="niwa-banner" hidden role="status">
+  <span>Доступ к приложению изменился. Откройте его заново.</span>
+  <a href="${escapeHtml(appsHref)}">Все приложения</a>
+</div>
 <div id="niwa-draft-banner" class="niwa-banner" hidden role="status">
   <span>Вышла новая версия приложения. Старая версия больше не сохраняет изменения.</span>
   <button id="niwa-draft-save-btn" type="button">Сохранить черновик и обновить</button>
@@ -718,7 +805,7 @@ ${headerHtml}
     data-slot="niwa-app-sandbox"
     title="${escapeHtml(args.title)}"
     sandbox="allow-scripts"
-    srcdoc="${escapeHtml(args.sandboxSrcdoc)}"
+    data-frame-url="${escapeHtml(args.frameUrl)}"
   ></iframe>
 </div>
 <script id="niwa-host-config" type="application/json">${safeInlineJson(args.hostConfig)}</script>
@@ -767,7 +854,31 @@ export async function userAppResponse(context: AppGatewayContext, request: Reque
   }
 
   const pathname = url.pathname;
+  if (!viewerCanReadApp(context)) return hostText(403, "app access denied");
   if (pathname === "/a" || pathname === "/a/") return hostText(404, "there is no such app");
+  if (pathname.startsWith(FRAME_PATH)) {
+    const destination = request.headers.get("sec-fetch-dest");
+    if (destination && destination !== "iframe") return hostText(404, "app frame required");
+    const nonce = pathname.slice(FRAME_PATH.length);
+    const pending = frames.get(context.broker);
+    const frame = pending?.get(nonce);
+    const session = frame && context.broker.getSession(frame.session);
+    if (!frame || !session || !sameViewer(session.viewer, await frameViewer(context)) ||
+        await appAccessVersion(context) !== session.accessVersion || !pending?.delete(nonce)) {
+      return hostText(404, "no pending app frame");
+    }
+    const current = await fetchActiveAppInfo(context.api, session.appId, session.digest);
+    if (!current || current.removed || !current.versions?.some(v => v.version === session.digest && v.approvalStatus === "approved")
+        || (!session.readOnly && (current.version ?? current.head) !== session.digest)) {
+      return hostText(404, "app version no longer available");
+    }
+    return new Response(frame.html, { headers: {
+      ...BASE_HOST_HEADERS,
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "content-security-policy": frame.csp + "; sandbox allow-scripts; frame-ancestors 'self'",
+    } });
+  }
   // Legacy `/a/_/niwa.js` and `/a/_/*` direct bridges are removed!
   if (pathname.startsWith("/a/_/")) return hostText(404, "legacy app bridge has been removed; use sandboxed window.niwa");
 
@@ -781,7 +892,7 @@ export async function userAppResponse(context: AppGatewayContext, request: Reque
   const secondSegment = secondSlash < 0 ? remainder : remainder.slice(0, secondSlash);
 
   const isPinnedDigest = APP_VERSION_RE.test(secondSegment);
-  const activeInfo = await fetchActiveAppInfo(context.api, id);
+  const activeInfo = await fetchActiveAppInfo(context.api, id, isPinnedDigest ? secondSegment : undefined);
   const activeDigest = activeInfo?.version ?? activeInfo?.head;
 
   let digest: string;
@@ -789,6 +900,10 @@ export async function userAppResponse(context: AppGatewayContext, request: Reque
   let readOnly: boolean;
 
   if (isPinnedDigest) {
+    if (!activeInfo || activeInfo.removed || !activeDigest ||
+      !activeInfo.versions?.some(v => v.version === secondSegment && v.approvalStatus === "approved")) {
+      return hostText(404, "there is no such approved app version");
+    }
     digest = secondSegment;
     subpath = secondSlash < 0 ? "" : remainder.slice(secondSlash + 1);
     readOnly = true; // Pinned digest view is ALWAYS read-only (Astra §2.7 item 6)!
@@ -842,6 +957,7 @@ export async function userAppResponse(context: AppGatewayContext, request: Reque
 
   const nonce = randomBytes(18).toString("base64url");
   const assembled = assembleSandboxedAppDocument({
+    appId: id,
     authorHtml,
     bootstrapCode: bootstrap.code,
     bootstrapHash: bootstrap.cspHash,
@@ -854,14 +970,9 @@ export async function userAppResponse(context: AppGatewayContext, request: Reque
   const basePath = normalizeBasePath(context.basePath);
   const policy = resolveEffectivePolicy(activeInfo, manifest);
   const effectiveReadOnly = readOnly || policy.approvalStatus !== "approved";
-  const viewer =
-    context.viewer !== undefined
-      ? { id: context.viewer.id, kind: context.viewer.kind, owner: context.viewer.owner }
-      : await viewerOf(context.api, context.clientId).then((resolvedViewer) => ({
-          id: resolvedViewer.principal?.id ?? resolvedViewer.id,
-          kind: resolvedViewer.principal?.kind ?? (resolvedViewer.owner ? "owner" : "client"),
-          owner: resolvedViewer.owner,
-        }));
+  const viewer = await frameViewer(context);
+  const accessVersion = await appAccessVersion(context);
+  if (accessVersion === undefined) return hostText(403, "app access denied");
   const generation = activeInfo?.generation ?? 1;
 
   const session = context.broker.createSession({
@@ -870,8 +981,11 @@ export async function userAppResponse(context: AppGatewayContext, request: Reque
     generation,
     readOnly: effectiveReadOnly,
     viewer,
+    accessVersion,
     policy,
   });
+
+  stageFrame(context.broker, nonce, { session: session.id, html: assembled.html, csp: assembled.csp });
 
   // Previous approved version for crash-loop rollback button.
   const previousVersion = activeInfo?.versions?.find(
@@ -890,7 +1004,7 @@ export async function userAppResponse(context: AppGatewayContext, request: Reque
     ...(previousVersion === undefined ? {} : { previousVersion }),
     embedded,
     permissionsBadge: permissionsBadgeText(policy, effectiveReadOnly),
-    sandboxSrcdoc: assembled.html,
+    frameUrl: basePath + FRAME_PATH + nonce,
     basePath,
     ...(context.app?.fontStylesheet === undefined ? {} : { fontStylesheet: context.app.fontStylesheet }),
     hostConfig: {
@@ -974,7 +1088,22 @@ export async function appBrokerResponse(
   url: URL,
 ): Promise<Response | undefined> {
   const pathname = url.pathname;
+  if (!viewerCanReadApp(context)) return hostText(403, "app access denied");
   if (!pathname.startsWith(APP_BROKER_PREFIX)) return undefined;
+
+  if (pathname === "/api/app-broker/verify") {
+    if (request.method !== "GET") return hostText(405, "method not allowed", { allow: "GET" });
+    const session = context.broker.getSession(url.searchParams.get("session") ?? "");
+    if (session === undefined || !sameViewer(session.viewer, await frameViewer(context))) {
+      return hostText(403, "app access denied");
+    }
+    const current = await fetchActiveAppInfo(context.api, session.appId);
+    if (!current || current.removed || await appAccessVersion(context) !== session.accessVersion) {
+      context.broker.destroySession(session.id, "app access changed");
+      return hostText(403, "app access denied");
+    }
+    return new Response(null, { status: 204, headers: { "cache-control": "no-store", ...BASE_HOST_HEADERS } });
+  }
 
   if (pathname === "/api/app-broker/rpc") {
     if (request.method !== "POST") {
@@ -997,8 +1126,21 @@ export async function appBrokerResponse(
     }
     if (context.viewer !== undefined) {
       const session = context.broker.getSession(body.data.session);
-      if (session !== undefined && session.viewer.id !== context.viewer.id) {
+      if (session !== undefined && !sameViewer(session.viewer, context.viewer)) {
         return hostJson(403, { ok: false, error: { code: "denied", message: "viewing session belongs to another viewer" } });
+      }
+    }
+    // External identities must never read personal projections through the
+    // gateway's fallback owner client. Re-evaluate the current viewer on each RPC.
+    if (context.viewer && body.data.op === "call") {
+      const args = body.data.args;
+      const name = args && typeof args === "object" && "action" in args && typeof args.action === "string"
+        ? args.action.trim() : "";
+      if (name.startsWith("initiative.") || name === "rin.now" || name === "app.list") {
+        const { owner, actions } = context.viewer;
+        if ((!owner && !context.scopedApi) || (!owner && name === "rin.now") || (actions && !actions.includes(name))) {
+          return hostJson(403, { ok: false, error: { code: "denied", message: "viewer cannot read this projection" } });
+        }
       }
     }
     const outcome = await context.broker.handleRpc(context.api, body.data.session, body.data.op, body.data.args, raw.bytes);
@@ -1019,7 +1161,7 @@ export async function appBrokerResponse(
       if (parsed.success) {
         if (context.viewer !== undefined) {
           const session = context.broker.getSession(parsed.data.session);
-          if (session !== undefined && session.viewer.id !== context.viewer.id) {
+          if (session !== undefined && !sameViewer(session.viewer, context.viewer)) {
             return hostText(403, "viewing session belongs to another viewer");
           }
         }
@@ -1043,7 +1185,7 @@ export async function appBrokerResponse(
     if (session === undefined) {
       return hostText(403, "viewing session is expired or revoked");
     }
-    if (context.viewer !== undefined && session.viewer.id !== context.viewer.id) {
+    if (context.viewer !== undefined && !sameViewer(session.viewer, context.viewer)) {
       return hostText(403, "viewing session belongs to another viewer");
     }
 
@@ -1219,6 +1361,7 @@ async function readBoundedRawBody(request: Request, maxBytes: number): Promise<U
 export async function appFilesResponse(context: AppGatewayContext, request: Request, url: URL): Promise<Response | undefined> {
   const pathname = url.pathname;
   if (!pathname.startsWith(APP_FILES_PREFIX)) return undefined;
+  if (!viewerCanReadApp(context)) return hostText(403, "app access denied");
 
   const rest = pathname.slice(APP_FILES_PREFIX.length);
   const slashIndex = rest.indexOf("/");

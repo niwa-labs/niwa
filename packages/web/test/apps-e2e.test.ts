@@ -364,10 +364,10 @@ test("AppBroker rejects spoofed appId, foreign KV namespace, hard-blocked owner 
   // Even if someone foolishly listed hard-blocked domains, security boundaries ALWAYS block them.
   const greedyPolicy: AppEffectivePolicy = {
     ...defaultAppPolicy(),
-    fullAccessPlugins: ["access", "plugin", "apps", "kv"],
+    fullAccessPlugins: ["access", "plugin", "apps", "kv", "initiative", "rin"],
     approvedActions: ["request.answer", "niwa.host.stop", "app.publish", "kv.get"],
   };
-  for (const blocked of ["access.grant", "plugin.enable", "niwa.host.stop", "request.answer", "app.publish", "app.approve", "kv.get"]) {
+  for (const blocked of ["initiative.check", "initiative.decide", "initiative.submit", "initiative.delegate", "initiative.refresh", "access.grant", "plugin.enable", "niwa.host.stop", "request.answer", "app.publish", "app.approve", "kv.get"]) {
     expect(isActionAllowedByPolicy(blocked, greedyPolicy), blocked).toBe(false);
   }
   expect(isHardBlockedAppAction("access.revoke")).toBe(true);
