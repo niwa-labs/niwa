@@ -231,6 +231,10 @@ function NewSessionView({ params }: ScreenComponentProps<NewSessionParams>) {
               name="prompt"
               rows={4}
               value={prompt}
+              onInput={(event) => {
+                setPrompt(event.currentTarget.value);
+                if (startAction.error && !startAction.unknownOutcome) resetIdempotency();
+              }}
               onChange={(event) => {
                 setPrompt(event.target.value);
                 if (startAction.error && !startAction.unknownOutcome) resetIdempotency();
