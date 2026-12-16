@@ -113,6 +113,8 @@ type ProcessPlan = Pick<StartOptions, "systemAppend" | "env" | "tools" | "box" |
   readonly claude: ClaudeOptions;
   readonly model: string | undefined;
   readonly effort: string | undefined;
+  /** Constant/stable prompt sections passed to an empty start, kept until the first turn creates the transcript. */
+  readonly startSystem?: string;
 };
 
 type ProcessSdkOptions = Omit<SdkOptions, "spawnClaudeCodeProcess"> & {
@@ -612,6 +614,8 @@ export class ClaudeSdkControl implements SessionControl {
   readonly #operations = new Map<string, Promise<unknown>>();
   /** What each session's process was given, so a question over the session runs under the same limits. */
   readonly #plans = new Map<string, ProcessPlan>();
+  /** Native session IDs started empty that have not yet persisted a transcript turn on disk. */
+  readonly #unpersisted = new Set<string>();
   /** Cached models returned by a live query's `initializationResult()` or `supportedModels()`, when available. */
   #cachedModels: readonly HarnessModel[] | undefined;
   #disposed = false;
@@ -658,6 +662,7 @@ export class ClaudeSdkControl implements SessionControl {
     const context = options.context === undefined ? this.#context : ContextModeSchema.parse(options.context);
     requireLaunch(this.#harness, CLAUDE_SDK_LAUNCH, { model, effort, mode });
     await requireBox(options.box);
+    const hasInitialPrompt = turn !== "" || images.length > 0;
     const plan: ProcessPlan = {
       systemAppend: options.systemAppend,
       env: options.env,
@@ -673,6 +678,7 @@ export class ClaudeSdkControl implements SessionControl {
       mode,
       context,
       claude: { ...this.#claude, ...claudeBlockOf(options.blocks) },
+      ...(system !== "" && !hasInitialPrompt ? { startSystem: system } : {}),
     };
     const requestedSessionId = randomUUID();
     const startup = new StartupDiagnostics();
@@ -713,6 +719,7 @@ export class ClaudeSdkControl implements SessionControl {
     });
     this.#sessions.set(nativeId, session);
     this.#plans.set(nativeId, { ...plan, model: session.model ?? plan.model });
+    if (first === undefined) this.#unpersisted.add(nativeId);
     const id = makeSessionId(this.#harness, nativeId);
     return first === undefined ? { session: id, mode } : { session: id, first, mode };
   }
@@ -796,11 +803,15 @@ export class ClaudeSdkControl implements SessionControl {
     const plan: ProcessPlan = { ...stored, claude: { ...stored.claude, ...claudeBlockOf(options.blocks) }, reverse: held?.reverse ?? stored.reverse };
     await requireBox(plan.box);
     // Its own query over the same session id, under the limits the session's own process was given.
+    // An empty start creates no transcript until the first turn runs, so the first ask must create
+    // the conversation with `sessionId` rather than `resume` (which fails with "No conversation found").
     const open = (): Questioning<AskAnswer<T>> => {
+      const fresh = this.#unpersisted.has(id.native);
+      const effectiveSystem = fresh ? [plan.startSystem, system].filter(Boolean).join("\n\n") : system;
       const session = this.#open(
         {
-          ...this.#sdkOptions(held?.model ?? stored.model ?? this.#model, system, plan),
-          resume: id.native,
+          ...this.#sdkOptions(held?.model ?? stored.model ?? this.#model, effectiveSystem, plan),
+          ...(fresh ? { sessionId: id.native } : { resume: id.native }),
           outputFormat: { type: "json_schema", schema: jsonSchemaOf(options.schema) },
         },
         id.native,
@@ -1177,8 +1188,14 @@ export class ClaudeSdkControl implements SessionControl {
   /** One message of the SDK, as a sign of life. */
   #handle(session: LiveSession, message: SDKMessage): void {
     if (message.type === "result") {
+      if (session.nativeId !== "" && message.subtype === "success" && !message.is_error) {
+        this.#unpersisted.delete(session.nativeId);
+      }
       session.endTurn(message);
       return;
+    }
+    if (message.type === "assistant" && session.nativeId !== "") {
+      this.#unpersisted.delete(session.nativeId);
     }
     if (message.type === "rate_limit_event" && message.rate_limit_info.status === "rejected") {
       session.rejectedRateLimit = message.rate_limit_info;
@@ -1425,9 +1442,14 @@ export class ClaudeSdkControl implements SessionControl {
     };
     requireLaunch(this.#harness, CLAUDE_SDK_LAUNCH, { model, effort: plan.effort, mode: plan.mode });
     await requireBox(plan.box);
+    const fresh = this.#unpersisted.has(id.native);
+    const effectiveSystem = fresh ? [before?.startSystem, system].filter(Boolean).join("\n\n") : system;
     const startup = new StartupDiagnostics();
     const session = this.#open(
-      { ...this.#sdkOptions(model, system, plan), resume: id.native },
+      {
+        ...this.#sdkOptions(model, effectiveSystem, plan),
+        ...(fresh ? { sessionId: id.native } : { resume: id.native }),
+      },
       id.native,
       plan.reverse,
       startup,

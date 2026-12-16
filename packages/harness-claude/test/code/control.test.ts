@@ -104,6 +104,57 @@ test("contextChannels declares turnContext, emptyStart and systemAppend, and emp
   expect(started.session.native).toBe(fake.served[0]?.options.sessionId);
 });
 
+test("ask after an empty start creates the conversation with sessionId first, then resumes on subsequent asks", async () => {
+  const fake = scriptedQuery();
+  control = claudeCodeControl({ harness: "fake", query: fake.query });
+
+  const started = await control.start({
+    prompt: { sections: [{ tier: "constant", text: "System context" }] },
+  });
+  expect(started.first).toBeUndefined();
+
+  // First ask after empty start must use sessionId (no transcript exists yet) and preserve start's system sections.
+  const first = await control.ask(started.session, {
+    schema: z.string(),
+    prompt: promptFromText("first question"),
+  });
+  expect(first.value).toBe("ok");
+  expect(fake.served[1]?.options.sessionId).toBe(started.session.native);
+  expect(fake.served[1]?.options.resume).toBeUndefined();
+  expect(fake.served[1]?.options.systemPrompt).toEqual({
+    type: "preset",
+    preset: "claude_code",
+    append: "System context",
+  });
+
+  // Second ask on the same session must resume now that the transcript exists.
+  const second = await control.ask(started.session, {
+    schema: z.string(),
+    prompt: promptFromText("second question"),
+  });
+  expect(second.value).toBe("ok");
+  expect(fake.served[2]?.options.resume).toBe(started.session.native);
+  expect(fake.served[2]?.options.sessionId).toBeUndefined();
+
+  // Empty start -> send() completes a turn -> ask() must resume (not recreate with sessionId).
+  const viaSend = await control.start({ prompt: promptFromText("") });
+  await control.send(viaSend.session, "warmup turn");
+  while ((await control.state(viaSend.session)) !== "idle") await Bun.sleep(5);
+  await control.ask(viaSend.session, {
+    schema: z.string(),
+    prompt: promptFromText("after send"),
+  });
+  expect(fake.served.at(-1)?.options.resume).toBe(viaSend.session.native);
+  expect(fake.served.at(-1)?.options.sessionId).toBeUndefined();
+
+  // Empty start -> close() -> cold resume() must create with sessionId (no transcript yet).
+  const cold = await control.start({ prompt: promptFromText("") });
+  await control.close(cold.session);
+  await control.resume(cold.session, { prompt: promptFromText("first cold turn") });
+  expect(fake.served.at(-1)?.options.sessionId).toBe(cold.session.native);
+  expect(fake.served.at(-1)?.options.resume).toBeUndefined();
+});
+
 test("start calls options.named(id) before sending the first prompt, and a named failure stops the query without sending", async () => {
   const fake = scriptedQuery();
   control = claudeCodeControl({ harness: "fake", query: fake.query });
