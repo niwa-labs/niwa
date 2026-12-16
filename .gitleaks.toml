@@ -1,0 +1,23 @@
+title = "Niwa source and history scanning"
+[extend]
+useDefault = true
+
+[[rules]]
+id = "gitlab-pat"
+
+[[rules.allowlists]]
+description = "Synthetic GitLab PAT fixture for remote credential stripping test"
+condition = "AND"
+paths = ['''(^|/)packages/git/test/roots\.test\.ts$''']
+regexTarget = "line"
+regexes = ['''const token = "glpat-SUPERSECRETTOKEN12345";''']
+
+[[rules]]
+id = "generic-api-key"
+
+[[rules.allowlists]]
+description = "Base62 alphabet constant for short session tokens in historical doors.ts"
+condition = "AND"
+paths = ['''(^|/)(packages|internal)/host/src/doors\.ts$''']
+regexTarget = "line"
+regexes = ['''const TOKEN_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";''']
