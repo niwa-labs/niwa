@@ -1,10 +1,11 @@
 /**
- * What both sides of this kind share with the HTTP server of opencode v2: how a child of
- * `opencode serve --stdio` is pointed at the installation, the password every call of a server
- * carries, the one JSON line a child announces itself with, and the ladder that ends it.
+ * Installation home and SQLite storage path helpers shared by the OpenCode reading and control
+ * sides.
  *
- * The control side starts its children through the sandbox funnel (`spawnAgent`). Local history
- * reads use the same database settings without starting a server.
+ * OpenCode stores its data under `$XDG_DATA_HOME/opencode` (defaulting to `~/.local/share/opencode`)
+ * and selects its SQLite file via `OPENCODE_DB` / `OPENCODE_DISABLE_CHANNEL_DB`. Both sides must
+ * agree on the database location, and any custom `OPENCODE_DB` (including SQLite sidecars `-wal`,
+ * `-shm`, `-journal`) must resolve inside the installation home.
  */
 
 import { existsSync, lstatSync } from "node:fs";
@@ -12,22 +13,14 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 import { realPlace } from "@niwa-labs/sandbox";
-import type { OpenCode } from "@opencode/client";
 
-/** How many bytes one line of a child's output may take before it is given up on. */
-export const MAX_LINE_BYTES = 1024 * 1024;
-/** The environment settings OpenCode uses to select its database within or outside its data root. */
+/** The environment variable that points at the `opencode` executable. */
+export const OPENCODE_BIN_ENV = "OPENCODE_BIN";
+
+/** The environment variables OpenCode uses to select its SQLite database. */
 export const STORAGE_ENV_NAMES = ["OPENCODE_DB", "OPENCODE_DISABLE_CHANNEL_DB"] as const;
 
-/**
- * OpenCode roots its state at `$XDG_DATA_HOME/opencode`: an installation home of `<dir>/opencode`
- * sets `XDG_DATA_HOME` to `<dir>`. An explicit home must end in `opencode` to select that store.
- */
-export function installationEnvOf(home: string | undefined): Readonly<Record<string, string>> {
-  if (home === undefined) return {};
-  return { XDG_DATA_HOME: dirname(installationHome(home)) };
-}
-
+/** Validate and resolve an explicit installation home, which must end in `/opencode`. */
 export function installationHome(home: string): string {
   const resolved = resolve(home.startsWith("~/") ? join(homedir(), home.slice(2)) : home);
   if (home === "" || basename(resolved) !== "opencode") {
@@ -36,7 +29,23 @@ export function installationHome(home: string): string {
   return resolved;
 }
 
-/** Capture the database settings before either side starts a child. */
+/** Resolve the default OpenCode data home (`$XDG_DATA_HOME/opencode` or `~/.local/share/opencode`). */
+export function defaultOpenCodeHome(env: Readonly<Record<string, string | undefined>> = process.env): string {
+  const data = env["XDG_DATA_HOME"] ?? process.env["XDG_DATA_HOME"];
+  const userHome = env[process.platform === "win32" ? "USERPROFILE" : "HOME"] || homedir();
+  return resolve(data || join(userHome, ".local", "share"), "opencode");
+}
+
+/**
+ * OpenCode roots its data directory at `$XDG_DATA_HOME/opencode`: an installation home of
+ * `<dir>/opencode` sets `XDG_DATA_HOME` to `<dir>`.
+ */
+export function installationEnvOf(home: string | undefined): Readonly<Record<string, string>> {
+  if (home === undefined) return {};
+  return { XDG_DATA_HOME: dirname(installationHome(home)) };
+}
+
+/** Capture the database selection variables from `env` (falling back to `process.env`). */
 export function storageEnvOf(env?: Readonly<Record<string, string>>): Record<string, string> {
   const storage: Record<string, string> = {};
   for (const name of STORAGE_ENV_NAMES) {
@@ -46,7 +55,7 @@ export function storageEnvOf(env?: Readonly<Record<string, string>>): Record<str
   return storage;
 }
 
-/** A reader and a resumed session must share a persistent database. */
+/** Validate that a session's database configuration matches the installation and stays inside `home`. */
 export function sessionStorageIssueOf(
   bound: Readonly<Record<string, string>>,
   requested?: Readonly<Record<string, string>>,
@@ -55,7 +64,7 @@ export function sessionStorageIssueOf(
   const db = bound["OPENCODE_DB"];
   const requestedDb = requested?.["OPENCODE_DB"];
   if (db === ":memory:" || requestedDb === ":memory:") {
-    return "OPENCODE_DB=:memory: cannot persist sessions across OpenCode servers. Use a file-backed database";
+    return "OPENCODE_DB=:memory: cannot persist sessions across OpenCode processes. Use a file-backed database";
   }
   if (requestedDb !== undefined && requestedDb !== db) {
     return "OPENCODE_DB selects the installation's database. Set it in the OpenCode installation's control.env";
@@ -75,7 +84,7 @@ function disablesChannelDb(value: string | undefined): boolean {
   return value === "1" || value === "true";
 }
 
-/** Resolve existing ancestors as the sandbox does, refusing dangling links that hide their target. */
+/** Resolve existing ancestors as the sandbox does, refusing dangling symlinks that hide their target. */
 function storageLocation(path: string): string | undefined {
   let existing = path;
   while (!existsSync(existing)) {
@@ -110,32 +119,4 @@ function storageInside(home: string, db: string): boolean {
   } catch {
     return false;
   }
-}
-
-/** The Basic authorization of a session's server: the user is fixed, the password is the child's own. */
-export function authOf(password: string): OpenCode.ClientOptions["headers"] {
-  return { authorization: `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}` };
-}
-
-/**
- * The child announces the HTTP origin of its local server. Ignore other output before sending
- * the server password or any session request.
- */
-export function announcementIn(line: string): string | undefined {
-  try {
-    const value = JSON.parse(line) as { readonly url?: unknown } | null;
-    if (typeof value?.url !== "string") return undefined;
-    const url = new URL(value.url);
-    if (url.protocol !== "http:" || (url.hostname !== "127.0.0.1" && url.hostname !== "[::1]")) return undefined;
-    const explicitHttpPort = `http://${url.hostname}:80`;
-    if (url.port === "0") return undefined;
-    if (url.port === "") {
-      return value.url === explicitHttpPort || value.url === `${explicitHttpPort}/` ? url.origin : undefined;
-    }
-    // Require the origin itself and accept a trailing slash. This excludes user info and paths.
-    if (value.url === url.origin || value.url === `${url.origin}/`) return url.origin;
-  } catch {
-    // Ignore other startup output.
-  }
-  return undefined;
 }

@@ -1,8 +1,19 @@
+/**
+ * Box confinement and XDG path validation for OpenCode ACP sessions.
+ *
+ * OpenCode CLI does not ship an OS command sandbox of its own (`inner: "none"`), so niwa's outer
+ * box is the sole confinement layer when boxed. Inside a box, OpenCode needs read/execute access
+ * to its `opencode` executable and writable XDG directories (`data`, `config`, `state`, `cache`)
+ * plus its temp directory.
+ */
+
 import { homedir, tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
-import { boxSpec, realPlace, sandboxOf } from "@niwa-labs/sandbox";
-import type { BoxRequest, LoopbackListen } from "@niwa-labs/sandbox";
+import { approvalOf } from "@niwa-labs/harness";
+import type { HarnessConfinement, Posture, SessionMode } from "@niwa-labs/harness";
+import { realPlace } from "@niwa-labs/sandbox";
+import type { BoxRequest } from "@niwa-labs/sandbox";
 
 export function xdgRootsOf(env: Readonly<Record<string, string | undefined>>, home: string, cwd: string) {
   const user = env[process.platform === "win32" ? "USERPROFILE" : "HOME"] || home;
@@ -14,7 +25,7 @@ export function xdgRootsOf(env: Readonly<Record<string, string | undefined>>, ho
   };
 }
 
-/** Pin OpenCode's paths in the confined environment and check them against the existing write list. */
+/** Pin OpenCode's XDG and temp paths in a boxed environment and verify every one is writable. */
 export function boxedEnvironment(box: BoxRequest, launchEnv: Readonly<Record<string, string>>, cwd: string) {
   const requested = { ...box.spec.env, ...launchEnv };
   const roots = xdgRootsOf({ ...process.env, ...requested }, homedir(), cwd);
@@ -40,18 +51,24 @@ function covers(root: string, path: string): boolean {
   return !isAbsolute(rest) && rest !== ".." && !rest.startsWith(`..${sep}`);
 }
 
-export function matchesListener(url: string, listener: LoopbackListen): boolean {
-  const { hostname, port } = new URL(url);
-  const host = listener.host === "::1" ? "[::1]" : listener.host;
-  return hostname === host && (listener.port === 0 || Number(port || "80") === listener.port);
+/** The posture of an OpenCode session running inside niwa's outer box. */
+export function boxedPosture(mode: SessionMode = "auto"): Posture {
+  return {
+    inner: "off",
+    approval: approvalOf(mode),
+    launch: {},
+    enforcedBy: { reach: "box", approval: "harness" },
+  };
 }
 
-/** A writable grant may name the runtime tree, an ancestor, or something inside it. */
-export function writesRuntime(box: BoxRequest, runtime: string, cwd: string): boolean {
-  const spec = boxSpec({ ...box.spec, cwd });
-  const policy = sandboxOf(box.sandbox).manifest(spec).policy;
-  return [...spec.write, ...policy?.write ?? []].some((path) => {
-    const place = realPlace(path.startsWith("~/") ? path : resolve(cwd, path));
-    return covers(place, runtime) || covers(runtime, place);
-  });
-}
+/** OpenCode has no OS sandbox of its own; niwa's outer box confines it when boxed. */
+export const opencodeConfinement: HarnessConfinement = {
+  inner: "none",
+  note: "OpenCode has no built-in OS sandbox; use niwa's outer box for filesystem and network isolation.",
+  resolve: ({ mode, confinement }) => ({
+    inner: "none",
+    approval: approvalOf(mode),
+    launch: {},
+    enforcedBy: { reach: confinement.boxed ? "box" : "nobody", approval: "harness" },
+  }),
+};

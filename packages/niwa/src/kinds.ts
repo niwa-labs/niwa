@@ -15,7 +15,7 @@
  * - `grok` — Grok Build, over `grok agent --no-leader stdio` (Agent Client Protocol);
  * - `mcode` — MiniMax Code (the published build), over the Agent Client Protocol;
  * - `ncode` — the owner's fork of MiniMax Code, over the same protocol and the same files;
- * - `opencode` — OpenCode v2, over its per-session HTTP server through the typed client;
+ * - `opencode` — OpenCode, over the external `opencode acp` CLI binary (Agent Client Protocol);
  * - `pi` — pi, read from its files, with an insert side and no control side;
  * - `zcode` — ZCode, read from its SQLite database and driven over `zcode app-server`.
  */

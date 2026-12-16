@@ -1,5 +1,4 @@
-// The shared transcript mapping against an explicit HTTP endpoint and the local read-only transport
-// against the OpenCode v2 SQLite projection.
+// Read-only Bun SQLite transport and transcript projection for OpenCode v2 and v1 databases.
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
@@ -11,8 +10,6 @@ import { LocatorSchema, harnessId, sessionId } from "@niwa-labs/harness";
 import type { SessionRecord } from "@niwa-labs/harness";
 import { tempDir } from "@niwa-labs/testing";
 
-import { startFakeServer } from "./fixtures/serve.ts";
-import type { FakeServer } from "./fixtures/serve.ts";
 import { OpenCodeReading } from "../src/reading.ts";
 import { opencodeToolShape } from "../src/tools.ts";
 
@@ -20,18 +17,15 @@ const HARNESS = harnessId("opencode-test");
 const id = (native: string) => sessionId(HARNESS, native);
 
 let dir = "";
-let data = "";
-let server: FakeServer | undefined;
+let home = "";
 
 beforeEach(async () => {
   dir = await tempDir("opencode-reading");
-  data = join(dir, "data");
-  await mkdir(data, { recursive: true });
+  home = join(dir, "opencode");
+  await mkdir(home, { recursive: true });
 });
 
 afterEach(async () => {
-  await server?.stop();
-  server = undefined;
   await rm(dir, { recursive: true, force: true });
 });
 
@@ -41,29 +35,34 @@ async function all(iter: AsyncIterable<SessionRecord>): Promise<SessionRecord[]>
   return out;
 }
 
-// -- the data the fake serves --------------------------------------------------
-
 type MessageRow = Record<string, unknown>;
-type SessionRow = Record<string, unknown>;
+type SessionRow = {
+  readonly id: string;
+  readonly parentID?: string;
+  readonly title?: string;
+  readonly directory?: string;
+  readonly created: number;
+  readonly updated: number;
+};
 
-const session = (native: string, created: number, updated: number, extra: Record<string, unknown> = {}): SessionRow => ({
+const session = (native: string, created: number, updated: number, extra: Partial<SessionRow> = {}): SessionRow => ({
   id: native,
-  projectID: "prj",
-  time: { created, updated },
-  location: { directory: "/work/opencode" },
+  directory: "/work/opencode",
+  created,
+  updated,
   ...extra,
 });
 
-const userMessage = (id: string, text: string, created: number, extra: Record<string, unknown> = {}): MessageRow => ({
-  id,
+const userMessage = (msgId: string, text: string, created: number, extra: Record<string, unknown> = {}): MessageRow => ({
+  id: msgId,
   time: { created },
   type: "user",
   text,
   ...extra,
 });
 
-const assistantMessage = (id: string, created: number, content: readonly unknown[], completed = true): MessageRow => ({
-  id,
+const assistantMessage = (msgId: string, created: number, content: readonly unknown[], completed = true): MessageRow => ({
+  id: msgId,
   time: { created, ...(completed ? { completed: created + 100 } : {}) },
   type: "assistant",
   agent: "build",
@@ -71,39 +70,72 @@ const assistantMessage = (id: string, created: number, content: readonly unknown
   content: [...content],
 });
 
-const toolPart = (id: string, name: string, state: Record<string, unknown>, created: number, completed?: number): MessageRow => ({
+const toolPart = (
+  partId: string,
+  name: string,
+  state: Record<string, unknown>,
+  created: number,
+  completed?: number,
+): MessageRow => ({
   type: "tool",
-  id,
+  id: partId,
   name,
   state,
   time: { created, ...(completed === undefined ? {} : { completed }) },
 });
 
-/** Writes the data and starts a fake that serves it; the side is bound to the fake's endpoint. */
-async function serve(sessions: readonly SessionRow[], messages: Readonly<Record<string, readonly MessageRow[]>>): Promise<OpenCodeReading> {
-  await writeFile(join(data, "sessions.json"), JSON.stringify([...sessions]));
-  for (const [native, rows] of Object.entries(messages)) {
-    await writeFile(join(data, `messages-${native}.json`), JSON.stringify([...rows]));
+function populateV2Db(
+  sessions: readonly SessionRow[],
+  messages: Readonly<Record<string, readonly MessageRow[]>>,
+): OpenCodeReading {
+  const path = join(home, "opencode.db");
+  const db = new Database(path);
+  try {
+    db.exec(`
+      CREATE TABLE session_v2 (
+        id TEXT PRIMARY KEY, parent_id TEXT, project_id TEXT, directory TEXT, title TEXT,
+        time_created INTEGER, time_updated INTEGER, cost REAL DEFAULT 0,
+        tokens_input INTEGER DEFAULT 0, tokens_output INTEGER DEFAULT 0,
+        tokens_reasoning INTEGER DEFAULT 0, tokens_cache_read INTEGER DEFAULT 0, tokens_cache_write INTEGER DEFAULT 0
+      );
+      CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, data TEXT);
+    `);
+    const insertSession = db.query(
+      "INSERT INTO session_v2 (id, parent_id, project_id, directory, title, time_created, time_updated) VALUES (?, ?, 'prj', ?, ?, ?, ?)",
+    );
+    for (const s of sessions) {
+      insertSession.run(s.id, s.parentID ?? null, s.directory ?? "/work/opencode", s.title ?? null, s.created, s.updated);
+    }
+    const insertMsg = db.query("INSERT INTO session_message VALUES (?, ?, ?, ?, ?)");
+    for (const [native, rows] of Object.entries(messages)) {
+      for (const [idx, row] of rows.entries()) {
+        insertMsg.run(String(row["id"]), native, String(row["type"]), idx + 1, JSON.stringify(row));
+      }
+    }
+  } finally {
+    db.close();
   }
-  server = await startFakeServer({ cwd: dir, dataDir: data });
-  return new OpenCodeReading({ harness: HARNESS, server: { url: server.url, password: server.password } });
+  return new OpenCodeReading({ harness: HARNESS, home });
 }
 
-// -- the tests -------------------------------------------------------------------
-
 test("lists the sessions with their titles and times, and filters them", async () => {
-  const side = await serve(
+  const side = populateV2Db(
     [
-      session("ses_a", 1_000, 1_010, { title: "  The  first\nsession ", location: { directory: "/work/a" } }),
+      session("ses_a", 1_000, 1_010, { title: "  The  first\nsession ", directory: "/work/a" }),
       session("ses_b", 5_000, 5_010),
     ],
     { ses_a: [userMessage("m1", "first", 1_000)], ses_b: [userMessage("m2", "second", 5_000)] },
   );
   const listed = [];
   for await (const info of side.list()) listed.push(info);
-  expect(listed.map((info) => String(info.id.native))).toEqual(["ses_a", "ses_b"]);
-  expect(listed[0]).toMatchObject({ title: "The first session", cwd: "/work/a", startedAt: timestamp(1_000), updatedAt: timestamp(1_010) });
-  expect(listed[1]?.title).toBeUndefined();
+  expect(listed.map((info) => String(info.id.native))).toEqual(["ses_b", "ses_a"]);
+  expect(listed[1]).toMatchObject({
+    title: "The first session",
+    cwd: "/work/a",
+    startedAt: timestamp(1_000),
+    updatedAt: timestamp(1_010),
+  });
+  expect(listed[0]?.title).toBeUndefined();
 
   const only = async (filter: Parameters<OpenCodeReading["list"]>[0]): Promise<string[]> => {
     const out: string[] = [];
@@ -116,7 +148,7 @@ test("lists the sessions with their titles and times, and filters them", async (
 });
 
 test("maps user text and its image attachments, thoughts, texts, calls and results", async () => {
-  const side = await serve([session("ses_a", 1_000, 2_000)], {
+  const side = populateV2Db([session("ses_a", 1_000, 2_000)], {
     ses_a: [
       userMessage("m1", "look at this", 1_000, {
         files: [
@@ -142,14 +174,19 @@ test("maps user text and its image attachments, thoughts, texts, calls and resul
           1_100,
           1_150,
         ),
-        toolPart("call_2", "read", { status: "error", input: { filePath: "/nope" }, error: { type: "FileNotFound", message: "no such file" } }, 1_160, 1_170),
+        toolPart(
+          "call_2",
+          "read",
+          { status: "error", input: { filePath: "/nope" }, error: { type: "FileNotFound", message: "no such file" } },
+          1_160,
+          1_170,
+        ),
       ]),
       { id: "m3", time: { created: 1_200 }, type: "system", text: "a warning", description: "warned" },
       { id: "m4", time: { created: 1_300 }, type: "idle", outcome: "succeeded" },
     ],
   });
   const records = await all(side.read(id("ses_a")));
-  // The system message is unknown with what it was; the idle marker is no record at all.
   expect(records.map((record) => record.kind)).toEqual([
     "user",
     "thinking",
@@ -170,13 +207,22 @@ test("maps user text and its image attachments, thoughts, texts, calls and resul
     "opencode:v1:1:5",
     "opencode:v1:2:0",
   ]);
-  // The image attachments are marks where they stood: one at its mention, one at the text's end;
-  // the plain-text attachment is no image.
-  expect(records[0]).toMatchObject({ kind: "user", text: "look at this", images: [{ at: 12, mime: "image/png" }, { at: 8, mime: "image/jpeg" }] });
+  expect(records[0]).toMatchObject({
+    kind: "user",
+    text: "look at this",
+    images: [{ at: 12, mime: "image/png" }, { at: 8, mime: "image/jpeg" }],
+  });
   expect(records[1]).toMatchObject({ kind: "thinking", text: "weighing it", redacted: false, at: 1_050 });
   expect(records[2]).toMatchObject({ kind: "assistant", text: "on it", model: "fixture/fixture-model", at: 1_100 });
-  expect(records[3]).toMatchObject({ kind: "tool-call", callId: "call_1", name: "bash", category: "shell", target: "ls", input: { command: "ls" }, at: 1_100 });
-  // The result keeps the non-image blocks and marks the image where it stood among them.
+  expect(records[3]).toMatchObject({
+    kind: "tool-call",
+    callId: "call_1",
+    name: "bash",
+    category: "shell",
+    target: "ls",
+    input: { command: "ls" },
+    at: 1_100,
+  });
   expect(records[4]).toMatchObject({
     kind: "tool-result",
     callId: "call_1",
@@ -191,12 +237,12 @@ test("maps user text and its image attachments, thoughts, texts, calls and resul
 });
 
 test("only the tail of a running session is incomplete; a call left running in an older message is whole", async () => {
-  const side = await serve([session("ses_a", 1_000, 2_000)], {
+  const side = populateV2Db([session("ses_a", 1_000, 2_000)], {
     ses_a: [
       userMessage("m1", "do it", 1_000),
-      // A whole message with a call that never answered: the call was abandoned, it holds nothing back.
-      assistantMessage("m2", 1_100, [toolPart("call_old", "bash", { status: "running", input: { command: "sleep 9" }, metadata: {} }, 1_100)]),
-      // The half-written line: no completion of its own, and a call still at work in it.
+      assistantMessage("m2", 1_100, [
+        toolPart("call_old", "bash", { status: "running", input: { command: "sleep 9" }, metadata: {} }, 1_100),
+      ]),
       assistantMessage(
         "m3",
         1_200,
@@ -215,12 +261,11 @@ test("only the tail of a running session is incomplete; a call left running in a
     ["assistant", true],
     ["tool-call", true],
   ]);
-  // A streaming call's input is the partial text it has; no result came for either call.
   expect(records[3]).toMatchObject({ kind: "tool-call", callId: "call_new", input: '{"comm' });
 });
 
 test("a session spawned inside sits after the message that existed when it was created", async () => {
-  const side = await serve(
+  const side = populateV2Db(
     [
       session("ses_parent", 900, 2_000),
       session("ses_child", 1_030, 1_040, { parentID: "ses_parent" }),
@@ -231,7 +276,13 @@ test("a session spawned inside sits after the message that existed when it was c
         userMessage("m1", "hello", 1_000),
         assistantMessage("m2", 1_010, [{ type: "text", text: "hi there" }]),
         assistantMessage("m3", 1_020, [
-          toolPart("call_1", "task", { status: "completed", input: { description: "work" }, content: [{ type: "text", text: "done" }] }, 1_020, 1_025),
+          toolPart(
+            "call_1",
+            "task",
+            { status: "completed", input: { description: "work" }, content: [{ type: "text", text: "done" }] },
+            1_020,
+            1_025,
+          ),
         ]),
       ],
       ses_child: [userMessage("c1", "work", 1_030)],
@@ -240,58 +291,33 @@ test("a session spawned inside sits after the message that existed when it was c
   );
   const records = await all(side.read(id("ses_parent")));
   expect(records.map((record) => [record.kind, String(record.locator)])).toEqual([
-    ["nested", "opencode:v1:-1:0"], // a child created before the first message sits ahead of everything
+    ["nested", "opencode:v1:-1:0"],
     ["user", "opencode:v1:0:0"],
     ["assistant", "opencode:v1:1:0"],
     ["tool-call", "opencode:v1:2:0"],
     ["tool-result", "opencode:v1:2:1"],
-    ["nested", "opencode:v1:2:2"], // after the last message that existed when it was created
+    ["nested", "opencode:v1:2:2"],
   ]);
   const nested = records.at(-1);
   expect(nested).toMatchObject({ kind: "nested", child: { harness: HARNESS, native: "ses_child" } });
-  // Reading from a locator yields exactly what follows it.
   const resumed = await all(side.read(id("ses_parent"), records[2]?.locator));
   expect(resumed.map((record) => String(record.locator))).toEqual(["opencode:v1:2:0", "opencode:v1:2:1", "opencode:v1:2:2"]);
-  // raw gives what the server holds: the message whole, and the child session of a nested record.
   const raw = await side.raw(id("ses_parent"), records[1]?.locator ?? LocatorSchema.parse("opencode:v1:0:0"));
   expect(raw).toMatchObject({ id: "m1", type: "user", text: "hello" });
-  const childRaw = await side.raw(id("ses_parent"), nested?.kind === "nested" ? nested.locator : LocatorSchema.parse("opencode:v1:0:0"));
+  const childRaw = await side.raw(
+    id("ses_parent"),
+    nested?.kind === "nested" ? nested.locator : LocatorSchema.parse("opencode:v1:0:0"),
+  );
   expect(childRaw).toMatchObject({ id: "ses_child", parentID: "ses_parent" });
 });
 
 test("raw refuses a locator that is not one, and a place where no record is", async () => {
-  const side = await serve([session("ses_a", 1_000, 1_100)], { ses_a: [userMessage("m1", "hello", 1_000)] });
+  const side = populateV2Db([session("ses_a", 1_000, 1_100)], { ses_a: [userMessage("m1", "hello", 1_000)] });
   await expect(side.raw(id("ses_a"), LocatorSchema.parse("opencode:v1:0"))).rejects.toThrow("is not a locator of this side");
   await expect(side.raw(id("ses_a"), LocatorSchema.parse("opencode:v1:9:9"))).rejects.toThrow("no record at");
 });
 
-test("coverage: not-scanned while unread, empty past the end, failed when the store broke, unavailable when the session is gone", async () => {
-  const side = await serve([session("ses_a", 1_000, 1_100)], {
-    ses_a: [userMessage("m1", "hello", 1_000), assistantMessage("m2", 1_010, [{ type: "text", text: "hi" }])],
-  });
-  expect((await side.coverage(id("ses_a"))).status).toBe("not-scanned");
-  const records = await all(side.read(id("ses_a")));
-  expect((await side.coverage(id("ses_a"), records.at(-1)?.locator)).status).toBe("empty");
-  await writeFile(join(data, "messages-ses_a.json"), "this is not json");
-  expect((await side.coverage(id("ses_a"))).status).toBe("failed");
-  await writeFile(join(data, "sessions.json"), JSON.stringify([]));
-  await rm(join(data, "messages-ses_a.json"), { force: true });
-  expect((await side.coverage(id("ses_a"))).status).toBe("unavailable");
-});
-
-test("a server that cannot be reached lists nothing, reads nothing and says unavailable", async () => {
-  const side = new OpenCodeReading({ harness: HARNESS, server: { url: "http://127.0.0.1:9", password: "x" }, callTimeoutMs: 2_000 });
-  const listed = [];
-  for await (const info of side.list()) listed.push(info);
-  expect(listed).toEqual([]);
-  expect(await all(side.read(id("ses_a")))).toEqual([]);
-  expect(await side.coverage(id("ses_a"))).toMatchObject({ status: "unavailable" });
-  await expect(side.raw(id("ses_a"), LocatorSchema.parse("opencode:v1:0:0"))).rejects.toThrow();
-});
-
 test("local history includes committed WAL rows without changing the database or automation state", async () => {
-  const home = join(data, "opencode");
-  await mkdir(home);
   const path = join(home, "opencode.db");
   const database = new Database(path);
   try {
@@ -325,14 +351,22 @@ test("local history includes committed WAL rows without changing the database or
     const message = database.query("INSERT INTO session_message VALUES (?, 'ses_saved', ?, ?, ?)");
     message.run("msg_assistant", "assistant", 2, JSON.stringify(assistant));
     message.run("msg_user", "user", 1, JSON.stringify(user));
-    database.query("INSERT INTO session_part VALUES ('ses_saved', 'msg_assistant', 0, ?)").run(JSON.stringify({
-      type: "text", text: "first", state: { fixture: true },
-    }));
+    database.query("INSERT INTO session_part VALUES ('ses_saved', 'msg_assistant', 0, ?)").run(
+      JSON.stringify({ type: "text", text: "first", state: { fixture: true } }),
+    );
     const before = await Promise.all([readFile(path), readFile(`${path}-wal`)]);
     const side = new OpenCodeReading({ harness: HARNESS, home });
     const listed = [];
     for await (const info of side.list({ cwd: "/work/a", since: timestamp(2_000) })) listed.push(info);
-    expect(listed).toEqual([{ id: id("ses_saved"), title: "Stored session", cwd: "/work/a", startedAt: timestamp(1_000), updatedAt: timestamp(2_000) }]);
+    expect(listed).toEqual([
+      {
+        id: id("ses_saved"),
+        title: "Stored session",
+        cwd: "/work/a",
+        startedAt: timestamp(1_000),
+        updatedAt: timestamp(2_000),
+      },
+    ]);
 
     expect(await side.coverage(id("ses_saved"))).toMatchObject({ status: "not-scanned" });
     const records = await all(side.read(id("ses_saved")));
@@ -346,8 +380,10 @@ test("local history includes committed WAL rows without changing the database or
     expect(rawUser).toMatchObject({ files: [{ data: Buffer.from("fixture bytes").toString("base64") }] });
     const rawAssistant = await side.raw(id("ses_saved"), LocatorSchema.parse("opencode:v1:1:0"));
     expect(rawAssistant).toMatchObject({ content: [{ native: { fixture: true } }, { type: "text", text: "second" }] });
-    await expect(side.raw(id("ses_saved"), LocatorSchema.parse("opencode:v1:1:2")))
-      .resolves.toMatchObject({ id: "ses_child", parentID: "ses_saved" });
+    await expect(side.raw(id("ses_saved"), LocatorSchema.parse("opencode:v1:1:2"))).resolves.toMatchObject({
+      id: "ses_child",
+      parentID: "ses_saved",
+    });
 
     expect(await Promise.all([readFile(path), readFile(`${path}-wal`)])).toEqual(before);
     const orphan = join(home, "orphan.db");
@@ -355,7 +391,8 @@ test("local history includes committed WAL rows without changing the database or
     await Promise.all([writeFile(orphan, main), writeFile(`${orphan}-wal`, wal)]);
     const orphanReader = new OpenCodeReading({ harness: HARNESS, home, env: { OPENCODE_DB: "orphan.db" } });
     expect(await orphanReader.coverage(id("ses_saved"))).toMatchObject({
-      status: "failed", reason: expect.stringContaining("SQLite journal recovery"),
+      status: "failed",
+      reason: expect.stringContaining("SQLite journal recovery"),
     });
     expect(await Bun.file(`${orphan}-shm`).exists()).toBe(false);
   } finally {
@@ -363,9 +400,62 @@ test("local history includes committed WAL rows without changing the database or
   }
 });
 
+test("reads OpenCode v1 SQLite schema (session + message + part) cleanly", async () => {
+  const path = join(home, "opencode.db");
+  const db = new Database(path);
+  try {
+    db.exec(`
+      CREATE TABLE session (
+        id TEXT PRIMARY KEY, project_id TEXT, parent_id TEXT, directory TEXT, title TEXT,
+        time_created INTEGER, time_updated INTEGER
+      );
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+      INSERT INTO session VALUES ('ses_v1', 'global', NULL, '/work/v1', 'V1 session', 1000, 2000);
+    `);
+    db.query("INSERT INTO message VALUES (?, 'ses_v1', 1000, 1000, ?)").run(
+      "msg_1",
+      JSON.stringify({ role: "user", time: { created: 1000 } }),
+    );
+    db.query("INSERT INTO part VALUES (?, 'msg_1', 'ses_v1', 1000, 1000, ?)").run(
+      "prt_1",
+      JSON.stringify({ type: "text", text: "hello v1" }),
+    );
+    db.query("INSERT INTO message VALUES (?, 'ses_v1', 1100, 1200, ?)").run(
+      "msg_2",
+      JSON.stringify({ role: "assistant", providerID: "openai", modelID: "gpt-5", time: { created: 1100, completed: 1200 } }),
+    );
+    db.query("INSERT INTO part VALUES (?, 'msg_2', 'ses_v1', 1110, 1120, ?)").run(
+      "prt_2",
+      JSON.stringify({
+        type: "tool",
+        callID: "call_v1",
+        tool: "bash",
+        state: { status: "completed", input: { command: "pwd" }, output: "/work/v1", time: { start: 1110, end: 1120 } },
+      }),
+    );
+    db.query("INSERT INTO part VALUES (?, 'msg_2', 'ses_v1', 1130, 1140, ?)").run(
+      "prt_3",
+      JSON.stringify({ type: "text", text: "done v1" }),
+    );
+  } finally {
+    db.close();
+  }
+
+  const side = new OpenCodeReading({ harness: HARNESS, home });
+  const probed = await side.probe();
+  expect(probed).toHaveLength(1);
+  expect(probed[0]?.info).toMatchObject({ id: id("ses_v1"), title: "V1 session", cwd: "/work/v1" });
+
+  const records = await all(side.read(id("ses_v1")));
+  expect(records.map((r) => r.kind)).toEqual(["user", "tool-call", "tool-result", "assistant"]);
+  expect(records[0]).toMatchObject({ kind: "user", text: "hello v1" });
+  expect(records[1]).toMatchObject({ kind: "tool-call", callId: "call_v1", name: "bash", category: "shell", target: "pwd" });
+  expect(records[2]).toMatchObject({ kind: "tool-result", callId: "call_v1", ok: true });
+  expect(records[3]).toMatchObject({ kind: "assistant", text: "done v1", model: "openai/gpt-5" });
+});
+
 test("missing and invalid databases are reported without creating or repairing files", async () => {
-  const home = join(data, "opencode");
-  await mkdir(home);
   const path = join(home, "opencode.db");
   const side = new OpenCodeReading({ harness: HARNESS, home });
   const listed = [];
@@ -380,8 +470,6 @@ test("missing and invalid databases are reported without creating or repairing f
 });
 
 test("the offline reader opens a checkpointed WAL database without recreating its sidecars", async () => {
-  const home = join(data, "opencode");
-  await mkdir(home);
   const path = join(home, "opencode.db");
   const database = new Database(path);
   database.exec(`
@@ -405,7 +493,7 @@ test("the offline reader opens a checkpointed WAL database without recreating it
   expect(await readFile(path)).toEqual(before);
 });
 
-test("opencodeToolShape maps OpenCode v2 built-in tool names including shell, execute, skill, and question", () => {
+test("opencodeToolShape maps OpenCode built-in tool names including shell, execute, skill, and question", () => {
   expect(opencodeToolShape("shell", { command: "git status" })).toEqual({ category: "shell", target: "git status" });
   expect(opencodeToolShape("execute", { code: "tools.read()" })).toEqual({ category: "shell" });
   expect(opencodeToolShape("skill", { name: "review" })).toEqual({ category: "read", target: "review" });

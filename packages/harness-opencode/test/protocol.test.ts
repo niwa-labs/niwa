@@ -1,282 +1,230 @@
-import { expect, test } from "bun:test";
+// Unit tests for OpenCode ACP protocol helpers, failure classification, and permission mapping.
 
-import { eventAction, opencodeTurnFailure } from "../src/protocol.ts";
-import type { ServerEvent, ToolNames } from "../src/protocol.ts";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { rm } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 
-type StructuredError = NonNullable<Parameters<typeof opencodeTurnFailure>[0]>;
+import { optionOfFlavor } from "@niwa-labs/core";
+import { modelName } from "@niwa-labs/harness";
+import { tempDir } from "@niwa-labs/testing";
 
-const NO_TOOLS: ToolNames = {
-  nameOf: () => undefined,
-  remember: () => {},
-};
+import { opencodeRpcFailure, opencodeTurnFailure } from "../src/failure.ts";
+import { CANCELLED, opencodePermissionEnv, permissionAsk, policyOutcome } from "../src/permission.ts";
+import {
+  OpenCodeIncompatible,
+  OpenCodeRequestFailed,
+  configOptionsOf,
+  effortOptionOf,
+  extractTurnUsage,
+  mcpServersOf,
+  modelOptionOf,
+  openOpenCode,
+  promptBlocksOf,
+} from "../src/protocol.ts";
 
-const durable = { aggregateID: "agg_1", seq: 1, version: 1 as const };
+const FAKE_ACP = fileURLToPath(new URL("./fixtures/fake-opencode-acp.ts", import.meta.url));
+let work = "";
 
-test("opencodeTurnFailure maps undefined and non-provider errors to harness", () => {
-  expect(opencodeTurnFailure(undefined)).toEqual({ kind: "harness" });
-  expect(opencodeTurnFailure({ type: "execution", message: "boom" })).toEqual({
-    kind: "harness",
-    code: "execution",
-  });
-  expect(opencodeTurnFailure({ type: "Permission.DeclinedError", message: "denied" })).toEqual({
-    kind: "harness",
-    code: "Permission.DeclinedError",
-  });
+beforeEach(async () => {
+  work = await tempDir("opencode-protocol");
 });
 
-test("opencodeTurnFailure maps provider rate-limit, auth, overloaded, internal, and custom errors", () => {
-  expect(
-    opencodeTurnFailure({
-      type: "provider.rate-limit",
-      message: "slow down",
-      status: 429,
-      retryAfterMs: 1200,
-    }),
-  ).toEqual({ kind: "rate-limit", retryAfterMs: 1200, code: "provider.rate-limit" });
-
-  expect(opencodeTurnFailure({ type: "provider.auth", message: "bad key", status: 401 })).toEqual({
-    kind: "auth",
-    code: "provider.auth",
-  });
-
-  expect(
-    opencodeTurnFailure({ type: "provider.overloaded", message: "busy", retryAfterMs: 500 }),
-  ).toEqual({ kind: "overloaded", retryAfterMs: 500, code: "provider.overloaded" });
-
-  expect(
-    opencodeTurnFailure({
-      type: "provider.internal",
-      message: "unavailable",
-      status: 503,
-      retryAfterMs: 700,
-    }),
-  ).toEqual({ kind: "overloaded", retryAfterMs: 700, code: "provider.internal" });
-
-  expect(opencodeTurnFailure({ type: "provider.internal", message: "overloaded", status: 529 })).toEqual({
-    kind: "overloaded",
-    code: "provider.internal",
-  });
-
-  expect(opencodeTurnFailure({ type: "provider.internal", message: "server error", status: 500 })).toEqual({
-    kind: "transient",
-    code: "provider.internal",
-  });
-
-  expect(opencodeTurnFailure({ type: "provider.custom", message: "throttled", status: 429 })).toEqual({
-    kind: "rate-limit",
-    code: "provider.custom",
-  });
-
-  expect(opencodeTurnFailure({ type: "provider.custom", message: "bad input" })).toEqual({
-    kind: "provider",
-    code: "provider.custom",
-  });
+afterEach(async () => {
+  await rm(work, { recursive: true, force: true });
 });
 
-test("opencodeTurnFailure keeps OpenCode Zen quota types as quota even with HTTP 429", () => {
-  const quotaTypes = [
-    "provider.quota",
-    "provider.free-limit",
-    "provider.budget-limit",
-    "provider.model-budget-limit",
-    "provider.go-limit",
-    "provider.chatgpt-limit",
+test("configOptionsOf parses flat and grouped ACP config options for model and effort", () => {
+  const raw = [
+    {
+      id: "model",
+      category: "model",
+      currentValue: "openai/gpt-5",
+      options: [
+        {
+          name: "OpenAI",
+          options: [{ value: "openai/gpt-5", name: "GPT-5" }],
+        },
+        { value: "opencode/big-pickle", name: "Big Pickle" },
+      ],
+    },
+    {
+      id: "effort",
+      category: "thought_level",
+      currentValue: "high",
+      options: [
+        { value: "low", name: "Low" },
+        { value: "high", name: "High" },
+      ],
+    },
   ];
-  for (const type of quotaTypes) {
-    const error: StructuredError = { type, message: "limit reached", status: 429, retryAfterMs: 5000 };
-    expect(opencodeTurnFailure(error)).toEqual({ kind: "quota", code: type });
+  expect(configOptionsOf(raw)).toHaveLength(2);
+  expect(modelOptionOf(raw)).toMatchObject({
+    id: "model",
+    currentValue: "openai/gpt-5",
+    values: ["openai/gpt-5", "opencode/big-pickle"],
+  });
+  expect(effortOptionOf(raw)).toMatchObject({
+    id: "effort",
+    currentValue: "high",
+    values: ["low", "high"],
+  });
+});
+
+test("mcpServersOf and promptBlocksOf format ACP payloads", () => {
+  expect(
+    mcpServersOf([{ name: "niwa", command: "/bin/niwa", args: ["mcp"], env: { NIWA_ID: "1" } }]),
+  ).toEqual([
+    { name: "niwa", command: "/bin/niwa", args: ["mcp"], env: [{ name: "NIWA_ID", value: "1" }] },
+  ]);
+
+  expect(promptBlocksOf([{ text: "hello" }])).toEqual([{ type: "text", text: "hello" }]);
+  expect(promptBlocksOf([{ text: "" }], [{ type: "image", data: "AA==", mimeType: "image/png" }])).toEqual([
+    { type: "image", data: "AA==", mimeType: "image/png" },
+  ]);
+});
+
+test("extractTurnUsage maps ACP usage fields and contextWindow", () => {
+  expect(
+    extractTurnUsage(
+      {
+        inputTokens: 100,
+        outputTokens: 50,
+        cachedReadTokens: 20,
+        cachedWriteTokens: 10,
+        thoughtTokens: 5,
+        totalTokens: 150,
+        costUsd: 0.012,
+      },
+      200_000,
+      "openai/gpt-5",
+    ),
+  ).toEqual({
+    input: 100,
+    output: 50,
+    cachedRead: 20,
+    cachedWrite: 10,
+    thought: 5,
+    total: 150,
+    contextWindow: 200_000,
+    costUsd: 0.012,
+    model: modelName("openai/gpt-5"),
+    scope: "turn",
+  });
+  expect(extractTurnUsage({})).toBeUndefined();
+});
+
+test("permissionAsk exposes only once-only options and policyOutcome maps allow/deny safely", () => {
+  const params = {
+    sessionId: "ses_1",
+    toolCall: { toolCallId: "c1", title: "bash", kind: "execute", rawInput: { command: "ls" } },
+    options: [
+      { optionId: "allow_once", name: "Allow once", kind: "allow_once" },
+      { optionId: "allow_always", name: "Allow always", kind: "allow_always" },
+      { optionId: "reject_once", name: "Reject once", kind: "reject_once" },
+      { optionId: "reject_always", name: "Reject always", kind: "reject_always" },
+    ],
+  };
+
+  const ask = permissionAsk(params);
+  if (ask.question.kind !== "permission") throw new Error("expected permission question");
+  expect(ask.question.options.map((o) => o.flavor)).toEqual(["allow_once", "reject_once"]);
+  const allow = optionOfFlavor(ask.question, "allow_once")!;
+  expect(ask.outcomeOf({ ids: [allow.id] })).toEqual({ outcome: "selected", optionId: "allow_once" });
+  expect(ask.outcomeOf({ cancelled: true })).toEqual(CANCELLED);
+
+  expect(policyOutcome(params, "allow")).toEqual({ outcome: "selected", optionId: "allow_once" });
+  expect(policyOutcome(params, "deny")).toEqual({ outcome: "selected", optionId: "reject_once" });
+  expect(policyOutcome({ options: [{ optionId: "only_always", kind: "allow_always" }] }, "allow")).toEqual(CANCELLED);
+
+  expect(JSON.parse(opencodePermissionEnv("auto"))).toEqual({
+    "*": "ask",
+    read: "allow",
+    edit: "allow",
+    glob: "allow",
+    grep: "allow",
+  });
+  expect(JSON.parse(opencodePermissionEnv("full"))).toEqual({ "*": "allow" });
+});
+
+test("opencodeRpcFailure and opencodeTurnFailure classify auth, rate-limit, quota, overloaded, context-limit, and box errors", () => {
+  expect(
+    opencodeRpcFailure({ ok: false, dispatch: "uncertain", code: -32000, error: "Authentication required" }),
+  ).toMatchObject({ kind: "auth" });
+  expect(
+    opencodeRpcFailure({
+      ok: false,
+      dispatch: "uncertain",
+      code: -32001,
+      error: "Too many requests",
+      data: { status: 429, retryAfterMs: 1500 },
+    }),
+  ).toMatchObject({ kind: "rate-limit", retryAfterMs: 1500 });
+  expect(
+    opencodeRpcFailure({ ok: false, dispatch: "uncertain", code: -32002, error: "Insufficient balance for request" }),
+  ).toMatchObject({ kind: "quota" });
+  expect(
+    opencodeRpcFailure({ ok: false, dispatch: "uncertain", code: -32002, error: "HTTP 529 overloaded" }),
+  ).toMatchObject({ kind: "overloaded" });
+  expect(
+    opencodeRpcFailure({ ok: false, dispatch: "uncertain", error: "lost connection" }, "sandbox operation not permitted"),
+  ).toMatchObject({ kind: "box-refused" });
+  expect(opencodeTurnFailure({ ok: true, result: {} }, "max_tokens")).toMatchObject({ kind: "context-limit" });
+});
+
+test("OpenCodeAcpSession rejects incompatible ACP versions and missing resume/load capabilities", async () => {
+  const badVersion = await openOpenCode({
+    harness: "opencode-test",
+    binary: process.execPath,
+    args: [FAKE_ACP, "acp"],
+    cwd: work,
+    mode: "auto",
+    env: { FAKE_PROTOCOL_VERSION: "99" },
+  });
+  try {
+    await expect(badVersion.initialize()).rejects.toBeInstanceOf(OpenCodeIncompatible);
+  } finally {
+    await badVersion.stop();
+  }
+
+  const noResumeOrLoad = await openOpenCode({
+    harness: "opencode-test",
+    binary: process.execPath,
+    args: [FAKE_ACP, "acp"],
+    cwd: work,
+    mode: "auto",
+    env: { FAKE_NO_RESUME: "1", FAKE_NO_LOAD: "1" },
+  });
+  try {
+    await expect(noResumeOrLoad.initialize()).rejects.toBeInstanceOf(OpenCodeIncompatible);
+  } finally {
+    await noResumeOrLoad.stop();
   }
 });
 
-test("eventAction maps session.execution.failed and session.execution.interrupted with structured failures", () => {
-  const failedEvent: ServerEvent = {
-    id: "evt_1",
-    created: 1,
-    type: "session.execution.failed",
-    durable,
-    data: {
-      sessionID: "ses_1",
-      error: {
-        type: "provider.rate-limit",
-        message: "too many requests",
-        status: 429,
-        retryAfterMs: 2500,
-      },
-    },
-  };
-  expect(eventAction(failedEvent, NO_TOOLS)).toEqual({
-    do: "end-turn",
-    end: {
-      outcome: "failed",
-      error: "provider.rate-limit: too many requests",
-      failure: { kind: "rate-limit", retryAfterMs: 2500, code: "provider.rate-limit" },
-    },
+test("OpenCodeAcpSession falls back to session/load when resume is not advertised and ignores replay text", async () => {
+  const wire = await openOpenCode({
+    harness: "opencode-test",
+    binary: process.execPath,
+    args: [FAKE_ACP, "acp"],
+    cwd: work,
+    mode: "auto",
+    env: { FAKE_NO_RESUME: "1", FAKE_NO_CLOSE: "1" },
   });
+  try {
+    await wire.initialize();
+    expect(wire.supportsResume).toBe(false);
+    expect(wire.supportsLoad).toBe(true);
+    expect(wire.supportsClose).toBe(false);
 
-  const emptyMessageFailedEvent: ServerEvent = {
-    id: "evt_2",
-    created: 2,
-    type: "session.execution.failed",
-    durable,
-    data: {
-      sessionID: "ses_1",
-      error: {
-        type: "provider.quota",
-        message: "",
-        status: 429,
-      },
-    },
-  };
-  expect(eventAction(emptyMessageFailedEvent, NO_TOOLS)).toEqual({
-    do: "end-turn",
-    end: {
-      outcome: "failed",
-      error: "provider.quota (no message)",
-      failure: { kind: "quota", code: "provider.quota" },
-    },
-  });
+    await wire.open({ model: "openai/gpt-5", effort: "high" }, "ses_existing");
+    expect(wire.nativeId).toBe("ses_existing");
+    expect(wire.currentModel).toBe("openai/gpt-5");
+    expect(wire.currentEffort).toBe("high");
+    expect(wire.text).toBe("");
 
-  for (const reason of ["user", "shutdown", "superseded", "inactivity"] as const) {
-    const interruptedEvent: ServerEvent = {
-      id: "evt_3",
-      created: 3,
-      type: "session.execution.interrupted",
-      durable,
-      data: {
-        sessionID: "ses_1",
-        reason,
-      },
-    };
-    expect(eventAction(interruptedEvent, NO_TOOLS)).toEqual({
-      do: "end-turn",
-      end: {
-        outcome: "failed",
-        error: `the turn was interrupted (${reason})`,
-        failure: { kind: "harness", code: `interrupted:${reason}` },
-      },
-    });
+    await expect(wire.setModel("nonexistent/model")).rejects.toBeInstanceOf(OpenCodeRequestFailed);
+    await expect(wire.setEffort("ultra")).rejects.toBeInstanceOf(OpenCodeRequestFailed);
+  } finally {
+    await wire.close();
   }
-});
-
-test("opencodeTurnFailure classifies context-limit from explicit types, HTTP 413, and structured provider bodies", () => {
-  expect(opencodeTurnFailure({ type: "provider.context-limit", message: "too long" })).toEqual({
-    kind: "context-limit",
-    code: "provider.context-limit",
-  });
-  expect(opencodeTurnFailure({ type: "provider.context-overflow", message: "overflow" })).toEqual({
-    kind: "context-limit",
-    code: "provider.context-overflow",
-  });
-  expect(opencodeTurnFailure({ type: "provider.invalid-request", message: "payload too large", status: 413 })).toEqual({
-    kind: "context-limit",
-    code: "provider.invalid-request",
-  });
-  expect(
-    opencodeTurnFailure({
-      type: "provider.invalid-request",
-      message: "bad request",
-      status: 400,
-      response: { body: JSON.stringify({ error: { code: "context_length_exceeded", message: "too many tokens" } }) },
-    }),
-  ).toEqual({ kind: "context-limit", code: "context_length_exceeded" });
-  expect(
-    opencodeTurnFailure({
-      type: "provider.invalid-request",
-      message: "bad request",
-      status: 400,
-      response: { body: JSON.stringify({ error: { type: "model_context_window_exceeded" } }) },
-    }),
-  ).toEqual({ kind: "context-limit", code: "model_context_window_exceeded" });
-  expect(
-    opencodeTurnFailure({
-      type: "provider.invalid-request",
-      message: "bad request",
-      status: 400,
-      response: { body: JSON.stringify({ error: { type: "request_too_large" } }) },
-    }),
-  ).toEqual({ kind: "context-limit", code: "request_too_large" });
-
-  // Free-text messages without structured error codes are never regexed into context-limit.
-  expect(
-    opencodeTurnFailure({
-      type: "provider.invalid-request",
-      message: "prompt is too long",
-      status: 400,
-      response: { body: JSON.stringify({ error: { message: "prompt is too long" } }) },
-    }),
-  ).toEqual({ kind: "provider", code: "provider.invalid-request" });
-
-  // Structured body classification preserves outer retryAfterMs when body omits it.
-  expect(
-    opencodeTurnFailure({
-      type: "provider.unknown",
-      message: "server busy",
-      retryAfterMs: 3000,
-      response: { body: JSON.stringify({ error: { type: "overloaded_error" } }) },
-    }),
-  ).toEqual({ kind: "overloaded", retryAfterMs: 3000, code: "overloaded_error" });
-});
-
-test("eventAction surfaces compaction lifecycle and retry backoff as activity signs", () => {
-  expect(
-    eventAction(
-      {
-        id: "evt_c1",
-        created: 10,
-        type: "session.compaction.started",
-        durable,
-        data: { sessionID: "ses_1", reason: "auto" },
-      },
-      NO_TOOLS,
-    ),
-  ).toEqual({ do: "activity", detail: "compaction started (auto)" });
-
-  expect(
-    eventAction(
-      {
-        id: "evt_c2",
-        created: 11,
-        type: "session.compaction.ended",
-        durable,
-        data: { sessionID: "ses_1", reason: "manual", text: "summary" },
-      },
-      NO_TOOLS,
-    ),
-  ).toEqual({ do: "activity", detail: "compaction ended (manual)" });
-
-  expect(
-    eventAction(
-      {
-        id: "evt_c3",
-        created: 12,
-        type: "session.compaction.failed",
-        durable,
-        data: {
-          sessionID: "ses_1",
-          reason: "auto",
-          error: { type: "provider.timeout", message: "timed out" },
-        },
-      },
-      NO_TOOLS,
-    ),
-  ).toEqual({ do: "activity", detail: "compaction failed (auto): provider.timeout: timed out" });
-
-  expect(
-    eventAction(
-      {
-        id: "evt_r1",
-        created: 13,
-        type: "session.retry.scheduled",
-        durable,
-        data: {
-          sessionID: "ses_1",
-          assistantMessageID: "msg_1",
-          attempt: 2,
-          at: 14,
-          error: { type: "provider.rate-limit", message: "429" },
-        },
-      },
-      NO_TOOLS,
-    ),
-  ).toEqual({ do: "activity", detail: "retry scheduled (attempt 2): provider.rate-limit: 429" });
 });

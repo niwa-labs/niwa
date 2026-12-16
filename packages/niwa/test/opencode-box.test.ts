@@ -37,7 +37,7 @@ test.each([nono(), srt()])("the host admits OpenCode without a listener before p
     const plan = boxes.plan({ cwd: process.cwd(), owner: "another-harness", defaults: { allow: [] }, network: false });
     const closed = plan.closed.filter(({ from }) => from === `harness:${binding.instance.id}`).map(({ path }) => path);
     expect(closed).toEqual(expect.arrayContaining([data, ...Object.values(env).map((base) => join(base, "opencode"))]));
-    expect(closed.filter((path) => path.includes("niwa-opencode-runtime-")).length).toBe(1);
+    expect(closed.filter((path) => path.includes("niwa-opencode-runtime-")).length).toBe(0);
   } finally {
     await host.close();
     await home.cleanup();

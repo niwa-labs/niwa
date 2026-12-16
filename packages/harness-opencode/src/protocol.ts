@@ -1,428 +1,533 @@
 /**
- * What the control side does with each event of the opencode server: a pure map from an event of
- * the typed client (`@opencode/client`, pinned exactly: the protocol snapshot) to an action, with
- * no process and no client in it. Every event type of the union is a case of an exhaustive
- * `switch`: one the client gains does not compile until someone decides what niwa does with it.
+ * Native ACP stdio transport for OpenCode (`opencode acp --cwd <cwd>`).
  *
- * The turn is seen by the `session.execution.*` events alone: `session.status` only mirrors them
- * (and flaps through `retry` while an execution still stands), so it is ignored. The stream deltas
- * (`session.text.delta`, `session.reasoning.delta`, `session.tool.input.delta`) are the tokens of a
- * turn in flight, not signs a driver needs; the ended events say what they came to.
+ * OpenCode speaks Agent Client Protocol v1 over JSON-RPC 2.0 lines on stdio:
+ * - `initialize` (protocolVersion 1, `loadSession`, `sessionCapabilities.{resume, close}`)
+ * - `session/new` and `session/resume` (falling back to `session/load` if `resume` is absent)
+ * - `session/set_config_option` (`model` first, then `effort` / `thought_level` revealed by that model)
+ * - `session/prompt` (text, image, and embedded resource blocks)
+ * - `session/cancel` and `session/close`
+ * - `session/request_permission` and `$/cancel_request`
  */
 
-import { optionalJsonOf } from "@niwa-labs/core";
-import type { JsonValue } from "@niwa-labs/core";
-import { ProtocolNameSchema, classifyHttpStatus, classifyStructuredError, turnFailure } from "@niwa-labs/harness";
-import type { ProtocolName, ToolCategory, TurnFailure } from "@niwa-labs/harness";
-import type { EventSubscribeOutput, FormCreated, PermissionAsked, SessionStructuredError, V2EventRpc } from "@opencode/client";
-import { opencodeToolShape } from "./tools.ts";
+import { resolve } from "node:path";
 
-/** The wire protocol of an opencode session, in niwa's own words. */
-export const OPENCODE_PROTOCOL: ProtocolName = ProtocolNameSchema.parse("opencode server v2");
+import { attachStdioAcp } from "@niwa-labs/acp";
+import type { AgentNotification, AgentRequest, RpcOutcome, StdioAcpWire } from "@niwa-labs/acp";
+import { modelName, writeLaunchFiles } from "@niwa-labs/harness";
+import type { Dispatch, McpServerSpec, Posture, SessionMode, TurnUsage } from "@niwa-labs/harness";
+import { spawnAgent, stopProcessGroup } from "@niwa-labs/sandbox";
+import type { AgentProcess, BoxRequest } from "@niwa-labs/sandbox";
 
-/** One event of the server, as the typed client yields it. */
-export type ServerEvent = EventSubscribeOutput;
+import { boxedPosture } from "./box.ts";
+import { CALL_TIMEOUT_MS, CLOSE_TIMEOUT_MS, HANDSHAKE_TIMEOUT_MS, STOP_GRACE_MS } from "./timeouts.ts";
 
-/** What a permission request carries, the part of it niwa answers. */
-export type PermissionAskedData = PermissionAsked["data"];
-export type OpenCodeForm = FormCreated["data"]["form"];
+/** The ACP protocol version OpenCode speaks. */
+export const OPENCODE_ACP_VERSION = 1;
 
-/** How a turn ended, as far as the execution event says. The answer's text is not in it. */
-export interface TurnEnd {
-  readonly outcome: "completed" | "failed";
-  /** Why a failed turn failed, in the server's own words. */
-  readonly error?: string;
-  readonly failure?: TurnFailure;
+/** The subcommand arguments that boot OpenCode's stdio ACP server. */
+export const OPENCODE_ACP_ARGS: readonly string[] = ["acp"];
+
+export interface ConfigOptionValue {
+  readonly value: string;
+  readonly name?: string;
 }
 
-/** The names of a session's tool calls, learned from the events that name them. */
-export interface ToolNames {
-  /** The name of a tool call by its id, when an event has named it. */
-  nameOf(id: string): string | undefined;
-  /** What a later event of the same call can use to say the tool's name. */
-  remember(id: string, name: string): void;
+export interface ConfigOption {
+  readonly id: string;
+  readonly category: string | undefined;
+  readonly currentValue: string | undefined;
+  readonly values: readonly string[];
+  readonly entries: readonly ConfigOptionValue[];
 }
 
-/** What the control side does with an event of the server. */
-export type EventAction =
-  /** The turn is over. */
-  | { readonly do: "end-turn"; readonly end: TurnEnd }
-  /** An execution began: the session is busy, whatever this side believed. */
-  | { readonly do: "start-busy" }
-  /** A tool asks leave; the answer goes back through `permission.reply`. */
-  | { readonly do: "permission"; readonly request: PermissionAskedData }
-  | { readonly do: "form"; readonly form: OpenCodeForm }
-  | { readonly do: "reverse-ended"; readonly kind: "permission" | "form"; readonly id: string }
-  /**
-   * A sign of life, told in the session's log by `detail`: the tool it is a call of, when one is
-   * known, and the model a step runs, when the event named one (niwa reports it once, and never
-   * the model it chose itself).
-   */
-  | { readonly do: "activity"; readonly detail: string; readonly tool?: string; readonly category?: ToolCategory; readonly model?: string }
-  /** A tool call with its resolved name, normalized category, and optional input. */
-  | {
-      readonly do: "tool-call";
-      readonly detail: string;
-      readonly callId: string;
-      readonly name: string;
-      readonly category: ToolCategory;
-      readonly target?: string;
-      readonly paths?: readonly string[];
-      readonly input?: JsonValue;
-    }
-  /** The terminal result of a tool call. */
-  | {
-      readonly do: "tool-result";
-      readonly detail: string;
-      readonly callId: string;
-      readonly name?: string;
-      readonly category?: ToolCategory;
-      readonly ok: boolean;
-      readonly output?: JsonValue;
-    }
-  /** An MCP server changed connection state; the control side queries `mcp.list` for its status. */
-  | { readonly do: "mcp-status"; readonly server: string }
-  /** A type this client does not know: a newer server, degraded to signs. */
-  | { readonly do: "unknown"; readonly variant: string }
-  /** Nothing: it means nothing to a session's driver. */
-  | { readonly do: "ignore" };
-
-/** The words of a structured error of the server, as one line. */
-function errorOf(error: SessionStructuredError | undefined, fallback: string): string {
-  if (error === undefined) return fallback;
-  return error.message === "" ? `${error.type} (no message)` : `${error.type}: ${error.message}`;
-}
-
-const OPENCODE_QUOTA_TYPES = new Set([
-  "provider.quota",
-  "provider.budget-limit",
-  "provider.model-budget-limit",
-  "provider.free-limit",
-  "provider.go-limit",
-  "provider.chatgpt-limit",
-]);
-
-const OPENCODE_CONTEXT_LIMIT_TYPES = new Set([
-  "provider.context-limit",
-  "provider.context-overflow",
-]);
-
-/** Structured machine error codes emitted by providers for context overflow beyond `@niwa-labs/harness`'s default set. */
-const EXTRA_CONTEXT_LIMIT_CODES = new Set([
-  "model_context_window_exceeded",
-  "request_too_large",
-]);
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
+function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function findExtraContextLimitCode(raw: unknown, depth = 0): string | undefined {
-  if (!isPlainRecord(raw) || depth > 2) return undefined;
-  for (const key of ["providerErrorCode", "errorCode", "reason", "code", "type"] as const) {
-    const value = raw[key];
-    if (typeof value === "string") {
-      const normalized = value.trim().toLowerCase().replace(/[\s-]+/g, "_");
-      if (EXTRA_CONTEXT_LIMIT_CODES.has(normalized)) return value.trim();
-    }
-  }
-  for (const nested of ["attribution", "error", "data"] as const) {
-    const found = findExtraContextLimitCode(raw[nested], depth + 1);
-    if (found !== undefined) return found;
-  }
-  return undefined;
+function nonNegativeInt(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : undefined;
 }
 
-/**
- * Inspect a provider's structured JSON error body (never regexing free-text messages) to recover
- * classifications such as `context-limit` that OpenCode collapses into `provider.invalid-request`.
- */
-function classifyProviderBody(error: SessionStructuredError): TurnFailure | undefined {
-  const body = error.response?.body;
-  if (body === undefined || body.trim() === "") return undefined;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(body);
-  } catch {
-    return undefined;
-  }
-  if (!isPlainRecord(parsed)) return undefined;
-  const extraContext = findExtraContextLimitCode(parsed);
-  if (extraContext !== undefined) return turnFailure("context-limit", { code: extraContext });
-  const classified = classifyStructuredError(parsed, error.type);
-  if (classified === undefined) return undefined;
-  if (
-    (classified.kind === "rate-limit" || classified.kind === "overloaded") &&
-    classified.retryAfterMs === undefined &&
-    error.retryAfterMs !== undefined
-  ) {
-    return turnFailure(classified.kind, { retryAfterMs: error.retryAfterMs, code: classified.code });
-  }
-  return classified;
+function positiveInt(value: unknown): number | undefined {
+  const count = nonNegativeInt(value);
+  return count !== undefined && count > 0 ? count : undefined;
 }
 
-/** Translate OpenCode's SessionStructuredError into a structured TurnFailure. */
-export function opencodeTurnFailure(error: SessionStructuredError | undefined): TurnFailure {
-  if (error === undefined) return turnFailure("harness");
-  if (error.type === "provider.rate-limit") {
-    return turnFailure("rate-limit", { retryAfterMs: error.retryAfterMs, code: error.type });
-  }
-  // OpenCode Zen emits typed quota errors with HTTP 429; match explicit quota types before status 429.
-  if (OPENCODE_QUOTA_TYPES.has(error.type)) {
-    return turnFailure("quota", { code: error.type });
-  }
-  if (error.type === "provider.auth") {
-    return turnFailure("auth", { code: error.type });
-  }
-  if (error.type === "provider.overloaded") {
-    return turnFailure("overloaded", { retryAfterMs: error.retryAfterMs, code: error.type });
-  }
-  if (OPENCODE_CONTEXT_LIMIT_TYPES.has(error.type)) {
-    return turnFailure("context-limit", { code: error.type });
-  }
-  if (error.type === "provider.internal" && (error.status === 503 || error.status === 529)) {
-    return turnFailure("overloaded", { retryAfterMs: error.retryAfterMs, code: error.type });
-  }
-  if (error.type === "provider.invalid-request" && error.status === 413) {
-    return turnFailure("context-limit", { code: error.type });
-  }
-  if (error.type.startsWith("provider.")) {
-    const fromBody = classifyProviderBody(error);
-    if (fromBody !== undefined) return fromBody;
-    if (error.status !== undefined) {
-      return classifyHttpStatus(error.status, { retryAfterMs: error.retryAfterMs, code: error.type }) ?? turnFailure("provider", { code: error.type });
-    }
-    return turnFailure("provider", { code: error.type });
-  }
-  return turnFailure("harness", { code: error.type });
-}
-
-/** What one event of the server comes to. `names` is the session's tool-call names, read and written. */
-export function eventAction(ev: ServerEvent, names: ToolNames): EventAction {
-  switch (ev.type) {
-    // -- the turn ----------------------------------------------------------
-    case "session.execution.succeeded":
-      return { do: "end-turn", end: { outcome: "completed" } };
-    case "session.execution.failed":
-      return {
-        do: "end-turn",
-        end: { outcome: "failed", error: errorOf(ev.data.error, "the turn failed"), failure: opencodeTurnFailure(ev.data.error) },
-      };
-    case "session.execution.interrupted":
-      // A stopped turn did not complete: whoever waited for its answer must hear that it was cut.
-      return {
-        do: "end-turn",
-        end: { outcome: "failed", error: `the turn was interrupted (${ev.data.reason})`, failure: turnFailure("harness", { code: `interrupted:${ev.data.reason}` }) },
-      };
-    case "session.execution.started":
-      return { do: "start-busy" };
-
-    // -- the permissions ---------------------------------------------------
-    case "permission.asked":
-      return { do: "permission", request: ev.data };
-    case "permission.replied":
-      return { do: "reverse-ended", kind: "permission", id: ev.data.requestID };
-    case "form.created":
-      return { do: "form", form: ev.data.form };
-    case "form.replied":
-    case "form.cancelled":
-      return { do: "reverse-ended", kind: "form", id: ev.data.id };
-
-    // -- the signs of life -------------------------------------------------
-    case "session.step.started":
-      return {
-        do: "activity",
-        detail: `a step began (${ev.data.agent})`,
-        model: `${ev.data.model.providerID}/${ev.data.model.id}`,
-      };
-    case "session.step.first-token":
-      return { do: "activity", detail: "the model's first token came" };
-    case "session.step.streamed":
-      return { do: "activity", detail: "a step streamed" };
-    case "session.step.ended":
-      return { do: "activity", detail: `a step ended (${ev.data.finish})` };
-    case "session.step.failed":
-      return { do: "activity", detail: `a step failed: ${errorOf(ev.data.error, "no reason given")}` };
-    case "session.text.started":
-      return { do: "activity", detail: "a text began" };
-    case "session.reasoning.started":
-      return { do: "activity", detail: "a reasoning began" };
-    case "session.tool.input.started": {
-      // The only event that names the tool of a call; the calls, the runs and the results name
-      // only the call's id, so the name is kept for them.
-      names.remember(ev.data.id, ev.data.name);
-      const category = opencodeToolShape(ev.data.name, undefined).category;
-      return { do: "activity", detail: `the tool ${ev.data.name} was called`, tool: ev.data.name, category };
-    }
-    case "session.tool.input.ended": {
-      const name = names.nameOf(ev.data.id);
-      const category = name === undefined ? undefined : opencodeToolShape(name, undefined).category;
-      return {
-        do: "activity",
-        detail: `the tool ${name ?? ev.data.id} was given its input`,
-        ...(name === undefined ? {} : { tool: name }),
-        ...(category === undefined ? {} : { category }),
-      };
-    }
-    case "session.tool.called": {
-      const name = names.nameOf(ev.data.id);
-      if (name === undefined || name === "") {
-        return { do: "activity", detail: `the tool ${ev.data.id} ran` };
+function entriesOf(option: Record<string, unknown>): ConfigOptionValue[] {
+  const options = option["options"];
+  if (!Array.isArray(options)) return [];
+  const entries: ConfigOptionValue[] = [];
+  for (const entry of options) {
+    if (!isRecord(entry)) continue;
+    if (Array.isArray(entry["options"])) {
+      for (const inner of entry["options"]) {
+        if (isRecord(inner) && typeof inner["value"] === "string") {
+          entries.push({
+            value: inner["value"],
+            ...(typeof inner["name"] === "string" ? { name: inner["name"] } : {}),
+          });
+        }
       }
-      const shape = opencodeToolShape(name, ev.data.input);
-      const input = optionalJsonOf(ev.data.input);
-      return {
-        do: "tool-call",
-        detail: `the tool ${name} ran`,
-        callId: ev.data.id,
-        name,
-        category: shape.category,
-        ...(shape.target === undefined ? {} : { target: shape.target }),
-        ...(shape.paths === undefined ? {} : { paths: shape.paths }),
-        ...(input === undefined ? {} : { input }),
-      };
+      continue;
     }
-    case "session.tool.progress": {
-      const name = names.nameOf(ev.data.id);
-      const category = name === undefined ? undefined : opencodeToolShape(name, undefined).category;
-      return {
-        do: "activity",
-        detail: `the tool ${name ?? ev.data.id} made progress`,
-        ...(name === undefined ? {} : { tool: name }),
-        ...(category === undefined ? {} : { category }),
-      };
-    }
-    case "session.tool.success": {
-      const name = names.nameOf(ev.data.id);
-      const category = name === undefined ? undefined : opencodeToolShape(name, undefined).category;
-      const output = optionalJsonOf(ev.data.content);
-      return {
-        do: "tool-result",
-        detail: `the tool ${name ?? ev.data.id} succeeded`,
-        callId: ev.data.id,
-        ...(name === undefined ? {} : { name }),
-        ...(category === undefined ? {} : { category }),
-        ok: true,
-        ...(output === undefined ? {} : { output }),
-      };
-    }
-    case "session.tool.failed": {
-      const name = names.nameOf(ev.data.id);
-      const category = name === undefined ? undefined : opencodeToolShape(name, undefined).category;
-      const output = optionalJsonOf(ev.data.content ?? ev.data.error);
-      return {
-        do: "tool-result",
-        detail: `the tool ${name ?? ev.data.id} failed: ${errorOf(ev.data.error, "no reason given")}`,
-        callId: ev.data.id,
-        ...(name === undefined ? {} : { name }),
-        ...(category === undefined ? {} : { category }),
-        ok: false,
-        ...(output === undefined ? {} : { output }),
-      };
-    }
-    case "session.inbox.delivered":
-      return { do: "activity", detail: "a queued message was taken into a turn" };
-    case "session.retry.scheduled":
-      return { do: "activity", detail: `retry scheduled (attempt ${ev.data.attempt}): ${errorOf(ev.data.error, "retrying")}` };
-    case "session.compaction.started":
-      return { do: "activity", detail: `compaction started (${ev.data.reason})` };
-    case "session.compaction.ended":
-      return { do: "activity", detail: `compaction ended (${ev.data.reason})` };
-    case "session.compaction.failed":
-      return { do: "activity", detail: `compaction failed (${ev.data.reason}): ${errorOf(ev.data.error, "no reason given")}` };
-
-    // -- the bookkeeping of the server's own state -------------------------
-    // First delivery on a fresh subscription: the hello of the stream.
-    case "server.connected":
-    // Mirrors the execution events (and flaps through `retry` while an execution stands).
-    case "session.status":
-    // An execution that ran out of nothing stands.
-    case "session.idle":
-    // niwa's own queue is what niwa shows: the inbox echo says what this side already knows.
-    case "session.inbox.enqueued":
-    case "session.inbox.cancelled":
-    case "session.inbox.delivery.changed":
-    // The tokens of a turn in flight, not signs a driver needs.
-    case "session.text.delta":
-    case "session.text.ended":
-    case "session.reasoning.delta":
-    case "session.reasoning.ended":
-    case "session.tool.input.delta":
-    // A session's own records: created by the create, read by the reading side.
-    case "session.created":
-    case "session.deleted":
-    case "session.forked":
-    case "session.archived":
-    case "session.unarchived":
-    case "session.renamed":
-    case "session.moved":
-    case "session.viewed":
-    case "session.metadata.updated":
-    case "session.permissions":
-    case "session.instructions.updated":
-    case "session.agent.selected":
-    case "session.model.selected":
-    case "session.usage.updated":
-    // Compaction stream tokens, reverts, shells, skills and synthetic messages: housekeeping of a turn's record.
-    case "session.compaction.delta":
-    case "session.revert.staged":
-    case "session.revert.cleared":
-    case "session.revert.committed":
-    case "session.shell.started":
-    case "session.shell.ended":
-    case "session.skill.activated":
-    case "session.synthetic":
-    // The server's own catalogues, connections and terminals.
-    case "agent.updated":
-    case "artifact.updated":
-    case "command.updated":
-    case "config.updated":
-    case "credential.updated":
-    case "credential.switched":
-    case "filesystem.changed":
-    case "installation.updated":
-    case "installation.update-available":
-    case "integration.updated":
-    case "location.shutdown":
-    case "mcp.resources.changed":
-    case "experimental.mcp.event":
-    case "model.updated":
-    case "models-dev.refreshed":
-    case "plugin.updated":
-    case "project.updated":
-    case "provider.updated":
-    case "pty.created":
-    case "pty.updated":
-    case "pty.exited":
-    case "pty.deleted":
-    case "persistent-pty.added":
-    case "persistent-pty.removed":
-    case "persistent-pty.updated":
-    case "reference.updated":
-    case "shell.created":
-    case "shell.exited":
-    case "shell.deleted":
-    case "skill.updated":
-    case "tui.prompt.append":
-    case "tui.command.execute":
-    case "tui.session.select":
-    case "tui.toast.show":
-    case "vcs.branch.updated":
-    case "websearch.updated":
-    case "worktree.updated":
-    case "worktree.resolved":
-      return { do: "ignore" };
-    case "mcp.status.changed":
-      return ev.data.server === "" ? { do: "ignore" } : { do: "mcp-status", server: ev.data.server };
-    default: {
-      // The typed remainder of the union is the `rpc.*` family, which the assignment below
-      // proves: a case missing above does not compile. At runtime a newer server may still emit a
-      // type this client does not know, and such an object falls out of the union here.
-      const rpc: V2EventRpc = ev;
-      return typeof rpc.type === "string" && rpc.type.startsWith("rpc.")
-        ? // An rpc event of a plugin: known shape, opaque payload, nothing niwa does with it.
-          { do: "ignore" }
-        : { do: "unknown", variant: String((ev as { readonly type?: unknown }).type ?? "?") };
+    if (typeof entry["value"] === "string") {
+      entries.push({
+        value: entry["value"],
+        ...(typeof entry["name"] === "string" ? { name: entry["name"] } : {}),
+      });
     }
   }
+  return entries;
+}
+
+export function configOptionsOf(answer: unknown): ConfigOption[] {
+  if (!Array.isArray(answer)) return [];
+  const options: ConfigOption[] = [];
+  for (const entry of answer) {
+    if (!isRecord(entry)) continue;
+    const id = entry["id"];
+    if (typeof id !== "string" || id === "") continue;
+    const category = entry["category"];
+    const current = entry["currentValue"];
+    const entries = entriesOf(entry);
+    options.push({
+      id,
+      category: typeof category === "string" ? category : undefined,
+      currentValue: typeof current === "string" ? current : undefined,
+      values: entries.map((item) => item.value),
+      entries,
+    });
+  }
+  return options;
+}
+
+export function modelOptionOf(answer: unknown): ConfigOption | undefined {
+  const options = configOptionsOf(answer);
+  return options.find((option) => option.category === "model" || option.id === "model");
+}
+
+export function effortOptionOf(answer: unknown): ConfigOption | undefined {
+  const options = configOptionsOf(answer);
+  return options.find(
+    (option) =>
+      option.category === "thought_level" ||
+      option.id === "effort" ||
+      option.id === "reasoning_effort" ||
+      option.id === "thought_level",
+  );
+}
+
+/** Format Niwa `McpServerSpec[]` into ACP `mcpServers` stdio entries. */
+export function mcpServersOf(servers: readonly McpServerSpec[] | undefined): Array<Record<string, unknown>> {
+  return (servers ?? []).map((server) => ({
+    name: server.name,
+    command: server.command,
+    args: [...server.args],
+    env: Object.entries(server.env).map(([name, value]) => ({ name, value })),
+  }));
+}
+
+export function promptBlocksOf(
+  sections: readonly { readonly text: string }[],
+  attachments: readonly Record<string, unknown>[] = [],
+): Array<Record<string, unknown>> {
+  const textBlocks =
+    attachments.length > 0
+      ? sections.filter((section) => section.text.length > 0).map((section) => ({ type: "text", text: section.text }))
+      : sections.map((section) => ({ type: "text", text: section.text }));
+  return [...textBlocks, ...attachments];
+}
+
+/** Convert an ACP `PromptResponse` usage payload into Niwa's normalized `TurnUsage`. */
+export function extractTurnUsage(
+  raw: unknown,
+  contextWindow?: number,
+  model?: string,
+): TurnUsage | undefined {
+  if (!isRecord(raw)) return undefined;
+  const input = nonNegativeInt(raw["inputTokens"]);
+  const output = nonNegativeInt(raw["outputTokens"]);
+  if (input === undefined || output === undefined) return undefined;
+  const cachedRead = nonNegativeInt(raw["cachedReadTokens"]);
+  const cachedWrite = nonNegativeInt(raw["cachedWriteTokens"]) ?? nonNegativeInt(raw["cacheCreationTokens"]);
+  const thought = nonNegativeInt(raw["thoughtTokens"]) ?? nonNegativeInt(raw["reasoningTokens"]);
+  const total = nonNegativeInt(raw["totalTokens"]) ?? input + output;
+  const costUsd =
+    typeof raw["costUsd"] === "number" && Number.isFinite(raw["costUsd"]) && raw["costUsd"] >= 0
+      ? raw["costUsd"]
+      : undefined;
+  return {
+    input,
+    output,
+    ...(cachedRead === undefined ? {} : { cachedRead }),
+    ...(cachedWrite === undefined ? {} : { cachedWrite }),
+    ...(thought === undefined ? {} : { thought }),
+    total,
+    ...(contextWindow === undefined ? {} : { contextWindow }),
+    ...(costUsd === undefined ? {} : { costUsd }),
+    ...(model ? { model: modelName(model) } : {}),
+    scope: "turn",
+  };
+}
+
+export class OpenCodeIncompatible extends Error {
+  override readonly name = "OpenCodeIncompatible";
+}
+
+export class OpenCodeRequestFailed extends Error {
+  override readonly name = "OpenCodeRequestFailed";
+
+  constructor(
+    message: string,
+    readonly dispatch: Dispatch,
+    readonly code?: number,
+    readonly stderr?: string,
+  ) {
+    super(message);
+  }
+}
+
+export interface OpenCodeTurnOutcome {
+  readonly outcome: RpcOutcome;
+  readonly stopReason?: string;
+  readonly text: string;
+  readonly usage?: TurnUsage;
+}
+
+export interface OpenCodeAcpOptions {
+  readonly harness: string;
+  readonly binary: string;
+  readonly args?: readonly string[];
+  readonly cwd: string;
+  readonly mode: SessionMode;
+  readonly env?: Readonly<Record<string, string>>;
+  readonly box?: BoxRequest;
+  readonly posture?: Posture;
+  readonly callTimeoutMs?: number;
+  readonly handshakeTimeoutMs?: number;
+  readonly closeTimeoutMs?: number;
+  readonly stopGraceMs?: number;
+  readonly onRequest?: (request: AgentRequest) => void;
+  readonly onUpdate?: (notification: AgentNotification) => void;
+  readonly onEnd?: (reason: string) => void;
+}
+
+interface SessionOpenOptions {
+  readonly servers?: readonly McpServerSpec[];
+  readonly model?: string;
+  readonly effort?: string;
+}
+
+export class OpenCodeAcpSession {
+  readonly #wire: StdioAcpWire;
+  readonly availableModels = new Map<string, string>();
+  nativeId = "";
+  configOptions: unknown;
+  contextWindow?: number;
+  text = "";
+  running = false;
+  ended = false;
+  supportsResume = false;
+  supportsLoad = false;
+  supportsClose = false;
+  #stop?: Promise<void>;
+  #close?: Promise<void>;
+
+  constructor(
+    readonly child: AgentProcess,
+    readonly options: OpenCodeAcpOptions,
+  ) {
+    this.#wire = attachStdioAcp(child, {
+      callTimeoutMs: options.callTimeoutMs ?? CALL_TIMEOUT_MS,
+      onRequest: (request) => {
+        if (options.onRequest) options.onRequest(request);
+        else this.refuse(request.id, -32601, "method not supported");
+      },
+      onNotification: (notification) => this.#update(notification),
+      onStdoutEnd: () => this.#end("OpenCode closed its ACP output"),
+      onOverflow: () => this.#end("OpenCode exceeded the ACP frame limit"),
+      onWriteError: () => this.#end("could not write to OpenCode"),
+    });
+    child.on("error", (error: Error) => this.#end(`OpenCode process error: ${error.message}`));
+    child.once("close", (code: number | null, signal: NodeJS.Signals | null) => {
+      const how = signal === null ? `code ${String(code)}` : `signal ${signal}`;
+      this.#end(`OpenCode exited with ${how}`);
+    });
+  }
+
+  get stderr(): string {
+    return this.#wire.stderr.text().trim();
+  }
+
+  get currentModel(): string | undefined {
+    return modelOptionOf(this.configOptions)?.currentValue;
+  }
+
+  get currentEffort(): string | undefined {
+    return effortOptionOf(this.configOptions)?.currentValue;
+  }
+
+  #takeConfigOptions(options: unknown): void {
+    this.configOptions = options;
+    const modelOption = modelOptionOf(options);
+    if (modelOption !== undefined && modelOption.entries.length > 0) {
+      this.availableModels.clear();
+      for (const entry of modelOption.entries) {
+        this.availableModels.set(entry.value, entry.name ?? entry.value);
+      }
+    }
+  }
+
+  #failure(message: string, dispatch: Dispatch = "unsent", code?: number): OpenCodeRequestFailed {
+    return new OpenCodeRequestFailed(message, dispatch, code, this.stderr || undefined);
+  }
+
+  #update(notification: AgentNotification): void {
+    const params = notification.params;
+    if (!isRecord(params)) return;
+    if (notification.method === "session/update") {
+      if (!this.nativeId || params["sessionId"] !== this.nativeId) return;
+      const update = params["update"];
+      if (!isRecord(update)) return;
+      const kind = update["sessionUpdate"];
+      if (kind === "config_option_update" && Array.isArray(update["configOptions"])) {
+        this.#takeConfigOptions(update["configOptions"]);
+      } else if (kind === "usage_update") {
+        this.contextWindow = positiveInt(update["size"]) ?? this.contextWindow;
+      } else if (kind === "agent_message_chunk" && this.running) {
+        const content = update["content"];
+        if (isRecord(content) && content["type"] === "text" && typeof content["text"] === "string") {
+          this.text += content["text"];
+        }
+      }
+    } else if (params["sessionId"] !== undefined && params["sessionId"] !== this.nativeId) {
+      return;
+    }
+    this.options.onUpdate?.(notification);
+  }
+
+  #end(reason: string): void {
+    if (this.ended) return;
+    this.ended = true;
+    this.#wire.close(reason);
+    this.options.onEnd?.(reason);
+  }
+
+  async #request(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs?: number,
+  ): Promise<Record<string, unknown>> {
+    if (this.ended) throw this.#failure(`${method}: the OpenCode process is gone`, "unsent");
+    const outcome = await this.#wire.client.request(method, params, timeoutMs === undefined ? {} : { timeoutMs });
+    if (outcome.ok) return isRecord(outcome.result) ? outcome.result : {};
+    const detail = outcome.code === undefined ? outcome.error : `RPC code ${outcome.code}: ${outcome.error}`;
+    throw this.#failure(`${method}: ${detail}`, outcome.dispatch, outcome.code);
+  }
+
+  async initialize(): Promise<void> {
+    const result = await this.#request(
+      "initialize",
+      {
+        protocolVersion: OPENCODE_ACP_VERSION,
+        clientInfo: { name: "niwa", version: "0.9.0" },
+        clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+      },
+      this.options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS,
+    );
+    if (result["protocolVersion"] !== OPENCODE_ACP_VERSION) {
+      throw new OpenCodeIncompatible(
+        `OpenCode advertised an incompatible ACP version (expected ${OPENCODE_ACP_VERSION})`,
+      );
+    }
+    const agent = result["agentCapabilities"];
+    const sessionCaps = isRecord(agent) ? agent["sessionCapabilities"] : undefined;
+    this.supportsResume = isRecord(sessionCaps) && isRecord(sessionCaps["resume"]);
+    this.supportsLoad = isRecord(agent) && agent["loadSession"] === true;
+    this.supportsClose = isRecord(sessionCaps) && isRecord(sessionCaps["close"]);
+    if (!this.supportsResume && !this.supportsLoad) {
+      throw new OpenCodeIncompatible("OpenCode must advertise ACP session resume or loadSession");
+    }
+  }
+
+  async open(plan: SessionOpenOptions, resume?: string): Promise<void> {
+    const method = resume === undefined ? "session/new" : this.supportsResume ? "session/resume" : "session/load";
+    const result = await this.#request(
+      method,
+      {
+        cwd: resolve(this.options.cwd),
+        mcpServers: mcpServersOf(plan.servers),
+        ...(resume === undefined ? {} : { sessionId: resume }),
+      },
+      this.options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS,
+    );
+
+    const named = result["sessionId"] ?? resume;
+    if (typeof named !== "string" || named === "" || (resume !== undefined && named !== resume)) {
+      throw this.#failure(`${method} returned an invalid session ID`, "uncertain");
+    }
+    this.nativeId = named;
+    this.#takeConfigOptions(result["configOptions"]);
+
+    // Apply model first: switching models can expose or change the advertised `effort` config option.
+    await this.setModel(plan.model);
+    await this.setEffort(plan.effort);
+  }
+
+  async #setConfig(option: ConfigOption, value: string): Promise<void> {
+    if (option.currentValue === value) return;
+    const applied = await this.#request("session/set_config_option", {
+      sessionId: this.nativeId,
+      configId: option.id,
+      value,
+    });
+    if (Array.isArray(applied["configOptions"])) {
+      this.#takeConfigOptions(applied["configOptions"]);
+    }
+    if (configOptionsOf(this.configOptions).find(({ id }) => id === option.id)?.currentValue !== value) {
+      throw this.#failure(`OpenCode did not confirm ${option.id}`, "uncertain");
+    }
+  }
+
+  async setModel(model?: string): Promise<void> {
+    if (model === undefined || model === "") return;
+    const option = modelOptionOf(this.configOptions);
+    if (option === undefined) {
+      throw this.#failure("OpenCode advertises no model option", "unsent");
+    }
+    if (option.currentValue === model) return;
+    if (option.values.length > 0 && !option.values.includes(model)) {
+      throw this.#failure(`OpenCode did not advertise model "${model}"`, "unsent");
+    }
+    await this.#setConfig(option, model);
+  }
+
+  async setEffort(effort?: string): Promise<void> {
+    if (effort === undefined || effort === "") return;
+    const option = effortOptionOf(this.configOptions);
+    if (option === undefined) {
+      throw this.#failure("OpenCode advertises no reasoning effort option", "unsent");
+    }
+    if (option.currentValue === effort) return;
+    if (option.values.length > 0 && !option.values.includes(effort)) {
+      throw this.#failure(`OpenCode did not advertise effort "${effort}"`, "unsent");
+    }
+    await this.#setConfig(option, effort);
+  }
+
+  async prompt(
+    blocks: readonly Record<string, unknown>[],
+    onWritten: () => void,
+    timeoutMs: number,
+  ): Promise<OpenCodeTurnOutcome> {
+    this.running = true;
+    this.text = "";
+    try {
+      const previousWrite = this.#wire.lastWrite;
+      const pending = this.#wire.client.request(
+        "session/prompt",
+        { sessionId: this.nativeId, prompt: blocks },
+        { timeoutMs },
+      );
+      const write = this.#wire.lastWrite;
+      if (write !== previousWrite) void write.then(onWritten, () => undefined);
+      const outcome = await pending;
+      const result = outcome.ok && isRecord(outcome.result) ? outcome.result : undefined;
+      const stopReason = typeof result?.["stopReason"] === "string" ? result["stopReason"] : undefined;
+      const meta = isRecord(result?.["_meta"]) ? result["_meta"] : undefined;
+      const usage = extractTurnUsage(result?.["usage"] ?? meta?.["usage"], this.contextWindow, this.currentModel);
+      return {
+        outcome,
+        ...(stopReason === undefined ? {} : { stopReason }),
+        text: this.text,
+        ...(usage === undefined ? {} : { usage }),
+      };
+    } finally {
+      this.running = false;
+    }
+  }
+
+  cancel(): void {
+    if (!this.ended && this.nativeId !== "") {
+      this.#wire.client.notify("session/cancel", { sessionId: this.nativeId });
+    }
+  }
+
+  reply(id: AgentRequest["id"], result: unknown): void {
+    this.#wire.client.reply(id, result);
+  }
+
+  refuse(id: AgentRequest["id"], code: number, message: string): void {
+    this.#wire.client.refuse(id, code, message);
+  }
+
+  close(): Promise<void> {
+    return (this.#close ??= (async () => {
+      if (!this.ended && this.nativeId !== "" && this.supportsClose) {
+        await this.#wire.client
+          .request(
+            "session/close",
+            { sessionId: this.nativeId },
+            { timeoutMs: this.options.closeTimeoutMs ?? CLOSE_TIMEOUT_MS },
+          )
+          .catch(() => undefined);
+      }
+      await this.stop();
+    })());
+  }
+
+  stop(): Promise<void> {
+    return (this.#stop ??= (async () => {
+      await stopProcessGroup(this.child, {
+        closeStdin: true,
+        graceMs: this.options.stopGraceMs ?? STOP_GRACE_MS,
+      });
+      this.#end("OpenCode stopped");
+    })());
+  }
+}
+
+export type OpenCodeConnection = OpenCodeAcpSession;
+
+export class OpenCodeAcpTransport {
+  constructor(readonly options: OpenCodeAcpOptions) {}
+
+  launchOf(): {
+    readonly program: string;
+    readonly args: readonly string[];
+    readonly cwd: string;
+    readonly env: Readonly<Record<string, string>>;
+  } {
+    const cwd = resolve(this.options.cwd);
+    const baseArgs = this.options.args ?? OPENCODE_ACP_ARGS;
+    const withCwd = baseArgs.includes("--cwd") ? [...baseArgs] : [...baseArgs, "--cwd", cwd];
+    const posture = this.options.posture ?? (this.options.box === undefined ? undefined : boxedPosture(this.options.mode));
+    return {
+      program: this.options.binary,
+      args: [...withCwd, ...(posture?.launch.args ?? [])],
+      cwd,
+      env: { ...this.options.env, ...posture?.launch.env },
+    };
+  }
+
+  async spawn(): Promise<OpenCodeAcpSession> {
+    const posture = this.options.posture ?? (this.options.box === undefined ? undefined : boxedPosture(this.options.mode));
+    if (posture !== undefined) writeLaunchFiles(posture);
+    const launch = this.launchOf();
+    const child = await spawnAgent({
+      harness: this.options.harness,
+      program: launch.program,
+      args: [...launch.args],
+      cwd: launch.cwd,
+      env: launch.env,
+      detached: true,
+      box: this.options.box,
+    });
+    return new OpenCodeAcpSession(child, this.options);
+  }
+}
+
+export function openOpenCode(options: OpenCodeAcpOptions): Promise<OpenCodeConnection> {
+  return new OpenCodeAcpTransport(options).spawn();
 }
