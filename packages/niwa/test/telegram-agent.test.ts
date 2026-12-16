@@ -4,6 +4,7 @@
 
 import { expect, test } from "bun:test";
 
+import { MessageSent } from "@niwa-labs/messages/records";
 import { Pressed, Received, Posted, chatId, telegram } from "@niwa-labs/telegram";
 import type { Bot, ChatId, MessageId, Update, UpdateId, UserId } from "@niwa-labs/telegram";
 import type { RecordType } from "@niwa-labs/core";
@@ -75,15 +76,8 @@ test("a message of the owner's chat is said to the agent as the owner", async ()
 
     const owner = await connectAsOwner(home.path);
     try {
-      const sent = async () => {
-        const found = [];
-        for await (const record of owner.records.since({ types: ["message.sent"] as never })) {
-          found.push(record);
-          if (found.length === 1) break;
-        }
-        return found;
-      };
-      await eventually(async () => (await Promise.race([sent(), Bun.sleep(300).then(() => [])])).length === 1, 5_000, "the message should reach the agent");
+      const sent = () => owner.records.read({ types: [MessageSent], limit: 1 });
+      await eventually(async () => (await sent()).length === 1, 5_000, "the message should reach the agent");
       const [message] = await sent();
       expect(message?.data).toMatchObject({ from: { kind: "owner" }, to: { kind: "agent", id: "rin" }, body: { text: "good morning" } });
     } finally {
