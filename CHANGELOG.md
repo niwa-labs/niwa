@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.10.4 — 2026-12-17
+
+- Declare standard API, subscription, and OAuth refresh hosts in every harness
+  sandbox profile by default (Claude across all platforms, Codex, DeepSeek,
+  Mcode, Ncode, OpenCode, Pi, and ZCode), deduplicating additive `net` lists
+  while preserving `boxProfile.net` overrides.
+- Implement live and read-only `listModels()` discovery across Grok, Mcode,
+  Ncode, ZCode, DeepSeek, and Claude Code controls, preferring active session
+  catalogs and respecting per-profile configurations without writing sessions
+  or exposing credentials.
+- Upgrade Cockpit session launch and New Session screens to load the full
+  paginated model catalog via `harness.models`, auto-refresh configured or
+  stale catalogs with a manual refresh control, keep model picking dropdown-only,
+  and support optional named profile selection.
+
 ## 0.10.3 — 2026-12-16
 
 - Unify Ncode profile storage under `<NCODE_HOME || ~/.ncode>/profiles/<profile || default>`
