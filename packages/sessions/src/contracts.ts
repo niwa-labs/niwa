@@ -725,7 +725,7 @@ export type TurnWaitRequest = z.output<typeof TurnWaitRequestSchema>;
 
 export const sessionTurnWait = actionRef("session.turn-wait", {
   description:
-    "Wait for a session's active turn (or specific tracked turn handle) to settle, waking early on open permission/question requests unless ignoreRequests=true (default 30s outside workflows).",
+    "Wait for an active or tracked turn. Open requests wake it unless ignored.",
   input: z
     .object({
       session: SessionRefInput.optional().describe("Session id (s-...) or { harness, native } ref"),
