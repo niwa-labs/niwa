@@ -714,29 +714,81 @@ export const sessionRunning = actionRef("session.running", {
   }),
 });
 
+export const TurnWaitRequestSchema = z.object({
+  id: z.string().min(1),
+  question: z.string().min(1),
+  title: z.string().min(1),
+  kind: z.string().min(1),
+  to: Address,
+});
+export type TurnWaitRequest = z.output<typeof TurnWaitRequestSchema>;
+
 export const sessionTurnWait = actionRef("session.turn-wait", {
-  description: "Wait for a tracked session turn handle to settle (default 30s outside workflows; timeout leaves turn running).",
-  input: z.object({
-    session: SessionRefInput.optional(),
-    operation: TurnOperation.optional(),
-    turn: TurnNumber.optional(),
-    handle: SessionTurnHandle.optional(),
-    waitMs: TurnTimeout,
-    timeoutMs: TurnTimeout.describe("Wait timeout in ms (default 30000 outside workflows)"),
-  }).transform(({ session, operation, turn, handle, timeoutMs, waitMs }, ctx) => {
-    if (handle ? session !== undefined || operation !== undefined || turn !== undefined : !session || !operation) {
-      ctx.addIssue({ code: "custom", message: "Pass either handle or session and operation" });
-      return z.NEVER;
-    }
-    return { ...(handle ?? { session: session!, operation: operation!, turn }), timeoutMs: waitMs ?? timeoutMs };
-  }),
+  description:
+    "Wait for a session's active turn (or specific tracked turn handle) to settle, waking early on open permission/question requests unless ignoreRequests=true (default 30s outside workflows).",
+  input: z
+    .object({
+      session: SessionRefInput.optional().describe("Session id (s-...) or { harness, native } ref"),
+      operation: TurnOperation.optional().describe("Tracked turn operation id (omit to wait on active turn)"),
+      turn: TurnNumber.optional().describe("Expected turn number (requires operation)"),
+      handle: SessionTurnHandle.optional().describe("Tracked turn handle ({ session, operation, turn? })"),
+      waitMs: TurnTimeout,
+      timeoutMs: TurnTimeout.describe("Wait timeout in ms (default 30000 outside workflows)"),
+      ignoreRequests: z
+        .boolean()
+        .optional()
+        .describe("Do not wake early on open session.reverse permission/question requests (default false)"),
+    })
+    .transform(({ session, operation, turn, handle, timeoutMs, waitMs, ignoreRequests }, ctx) => {
+      if (handle !== undefined) {
+        if (session !== undefined || operation !== undefined || turn !== undefined) {
+          ctx.addIssue({ code: "custom", message: "Pass either handle or session (and optional operation)" });
+          return z.NEVER;
+        }
+        return {
+          ...handle,
+          timeoutMs: waitMs ?? timeoutMs,
+          ...(ignoreRequests === undefined ? {} : { ignoreRequests }),
+        };
+      }
+      if (session === undefined) {
+        ctx.addIssue({ code: "custom", message: "Pass either handle or session" });
+        return z.NEVER;
+      }
+      if (turn !== undefined && operation === undefined) {
+        ctx.addIssue({ code: "custom", message: "turn requires operation" });
+        return z.NEVER;
+      }
+      return {
+        session,
+        ...(operation === undefined ? {} : { operation }),
+        ...(turn === undefined ? {} : { turn }),
+        timeoutMs: waitMs ?? timeoutMs,
+        ...(ignoreRequests === undefined ? {} : { ignoreRequests }),
+      };
+    }),
   output: z.discriminatedUnion("status", [
     ...TurnWaitResult.options,
     z.object({
       status: z.literal("still-running"),
       session: z.string(),
-      operation: z.string(),
+      operation: z.string().optional(),
       elapsedMs: z.number(),
+      lastActivityAt: z.number().nullable(),
+      hint: z.string(),
+    }),
+    z.object({
+      status: z.literal("waiting-input"),
+      session: z.string(),
+      operation: z.string().optional(),
+      elapsedMs: z.number(),
+      requests: z.array(TurnWaitRequestSchema).min(1),
+      hint: z.string(),
+    }),
+    z.object({
+      status: z.literal("idle"),
+      session: z.string(),
+      state: z.enum(["idle", "ended"]),
       lastActivityAt: z.number().nullable(),
       hint: z.string(),
     }),

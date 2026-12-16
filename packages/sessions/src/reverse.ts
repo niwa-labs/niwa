@@ -120,6 +120,15 @@ function settled(asked: Question, answer: Answer): { answer: Answer; always?: st
   return { answer: { ids: [once.id] }, always: permissionKey(asked.subject) };
 }
 
+/** Summary of an open `session.reverse` request awaiting an answer for a session. */
+export interface OpenReverseRequest {
+  readonly id: RequestId;
+  readonly question: string;
+  readonly title: string;
+  readonly kind: Question["kind"];
+  readonly to: Address;
+}
+
 /** What the plugin gives a session's launch for its reverse requests. */
 export interface ReverseRouting {
   /**
@@ -128,6 +137,10 @@ export interface ReverseRouting {
    * given that server: those tools are allowed without asking.
    */
   handlerFor(rules: Grant, starter: Address, ownToolPrefix: string | undefined): ReverseHandler;
+  /** Open `session.reverse` requests currently awaiting an answer for `session`. */
+  openFor(session: SessionRef): OpenReverseRequest[];
+  /** Subscribe to newly opened `session.reverse` requests for `session`; returns an unsubscribe function. */
+  onOpen(session: SessionRef, listener: () => void): () => void;
 }
 
 /** Install the handlers of reverse requests into the plugin. */
@@ -179,6 +192,19 @@ export function installReverse(api: PluginApi): ReverseRouting {
   const pendingByRequest = new Map<string, z.output<typeof SessionReverseAsked.schema>>();
   const requestByReverse = new Map<string, RequestId>();
   const settling = new Set<string>();
+  const openListeners = new Map<SessionRef, Set<() => void>>();
+
+  const notifyOpen = (session: SessionRef): void => {
+    const listeners = openListeners.get(session);
+    if (listeners === undefined) return;
+    for (const listener of [...listeners]) {
+      try {
+        listener();
+      } catch {
+        // Never allow a waiter callback to disrupt reverse request routing.
+      }
+    }
+  };
 
   const terminalEventOf = (requestId: string): { readonly type: string; readonly data: unknown } | undefined => {
     const reader = api.journal?.();
@@ -242,6 +268,8 @@ export function installReverse(api: PluginApi): ReverseRouting {
     const already = terminalEventOf(asked.id);
     if (already !== undefined) {
       await settleReverse(asked.id, already, ctx);
+    } else {
+      notifyOpen(data.session);
     }
   });
 
@@ -345,7 +373,79 @@ export function installReverse(api: PluginApi): ReverseRouting {
     await ctx.outcome(requestCancel, { id: data.id, by: asked.data.starter, reason: "the harness stopped waiting" });
   });
 
+  const openFor = (session: SessionRef): OpenReverseRequest[] => {
+    const seen = new Set<string>();
+    const out: OpenReverseRequest[] = [];
+    for (const [requestId, data] of pendingByRequest.entries()) {
+      if (data.session !== session) continue;
+      if (terminalEventOf(requestId) !== undefined) continue;
+      seen.add(requestId);
+      out.push({
+        id: requestId as RequestId,
+        question: REVERSE_QUESTION,
+        title: data.question.title,
+        kind: data.question.kind,
+        to: data.starter,
+      });
+    }
+    const reader = api.journal?.();
+    if (reader !== undefined) {
+      const answered = new Set(
+        reader.find({ type: SessionReverseAnswered.name, field: "session", equals: session }).flatMap((row) => {
+          const parsed = SessionReverseAnswered.schema.safeParse(row.data);
+          return parsed.success ? [parsed.data.id] : [];
+        }),
+      );
+      const cancelled = new Set(
+        reader.find({ type: SessionReverseCancelled.name, field: "session", equals: session }).flatMap((row) => {
+          const parsed = SessionReverseCancelled.schema.safeParse(row.data);
+          return parsed.success ? [parsed.data.id] : [];
+        }),
+      );
+      const openAsked = new Map<string, z.output<typeof SessionReverseAsked.schema>>();
+      for (const row of reader.find({ type: SessionReverseAsked.name, field: "session", equals: session })) {
+        const parsed = SessionReverseAsked.schema.safeParse(row.data);
+        if (!parsed.success || parsed.data.route !== "starter") continue;
+        if (answered.has(parsed.data.id) || cancelled.has(parsed.data.id)) continue;
+        openAsked.set(row.id, parsed.data);
+      }
+      if (openAsked.size > 0) {
+        for (const row of reader.find({ type: RequestCreated.name, field: "question", equals: REVERSE_QUESTION })) {
+          if (row.cause === null) continue;
+          const asked = openAsked.get(row.cause);
+          if (asked === undefined) continue;
+          const created = RequestCreated.schema.safeParse(row.data);
+          if (!created.success || seen.has(created.data.id)) continue;
+          if (terminalEventOf(created.data.id) !== undefined) continue;
+          seen.add(created.data.id);
+          out.push({
+            id: created.data.id,
+            question: REVERSE_QUESTION,
+            title: asked.question.title,
+            kind: asked.question.kind,
+            to: asked.starter,
+          });
+        }
+      }
+    }
+    return out;
+  };
+
+  const onOpen = (session: SessionRef, listener: () => void): (() => void) => {
+    const set = openListeners.get(session) ?? new Set<() => void>();
+    set.add(listener);
+    openListeners.set(session, set);
+    return () => {
+      const current = openListeners.get(session);
+      if (current === undefined) return;
+      current.delete(listener);
+      if (current.size === 0) openListeners.delete(session);
+    };
+  };
+
   return {
+    openFor,
+    onOpen,
     handlerFor: (rules, starter, ownToolPrefix) => async (id, request) => {
       const session = sessionRef(id);
       const reverse = ReverseIdSchema.parse(`rev_${randomUUID()}`);

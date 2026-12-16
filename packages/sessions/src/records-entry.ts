@@ -116,6 +116,7 @@ export {
   sessionTurnSend,
   SessionTurnHandle,
   TurnSettledResult,
+  TurnWaitRequestSchema,
   sessionBelong,
   sessionCompact,
   sessionGet,
@@ -137,6 +138,7 @@ export {
   sessionSend,
   sessionStart,
 } from "./actions.ts";
+export type { TurnWaitRequest } from "./actions.ts";
 export { SUBMIT_ANSWER_ACTION } from "./ask.ts";
 export { NiwaSessionIdSchema, SessionRefSchema, sessionOf, sessionRef } from "./identity.ts";
 export type { NiwaSessionId, SessionRef } from "./identity.ts";

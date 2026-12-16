@@ -57,6 +57,8 @@ const results = {
   "invalid-answer": "Ответ не прошёл проверку",
   "timed-out": "Время ожидания истекло",
   "still-running": "Ход всё ещё выполняется",
+  "waiting-input": "Ожидает ответа",
+  idle: "Сессия свободна",
   closed: "Сессия закрыта",
   "already-closed": "Сессия уже была закрыта",
 } satisfies Record<NonNullable<Step["sessionResult"]>, string>;

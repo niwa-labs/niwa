@@ -2,10 +2,12 @@ import { expect, test } from "bun:test";
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 
-import { harnessId, harnessKind, machineId, sessionId, type Harness, type LifeEvent, type SessionControl } from "@niwa-labs/harness";
-import { connectAsOwner, createNiwa, eventually, openBoxes, spawnHost, tempHome } from "@niwa-labs/testing";
+import { OptionIdSchema, owner, type Question } from "@niwa-labs/core";
+import { harnessId, harnessKind, machineId, sessionId, type Harness, type LifeEvent, type ReverseHandler, type SessionControl } from "@niwa-labs/harness";
+import { requestAnswer } from "@niwa-labs/requests/records";
+import { connectAsOwner, createNiwa, eventually, openBoxes, requests, spawnHost, tempHome } from "@niwa-labs/testing";
 
-import { SessionTurnEnded, SessionTurnResult, SessionTurnStarted, sessionAsk, sessionInterrupt, sessionResume, sessionSend, sessionStart, sessionTurnSend, sessionTurnWait, sessions } from "../src/index.ts";
+import { SessionTurnEnded, SessionTurnResult, SessionTurnStarted, sessionAsk, sessionEnd, sessionInterrupt, sessionResume, sessionSend, sessionStart, sessionTurnSend, sessionTurnWait, sessions } from "../src/index.ts";
 import { fakeHost, HARNESS, INSTRUCTIONS } from "./fixtures/restart-host.ts";
 
 const HOST = new URL("./fixtures/restart-host.ts", import.meta.url).pathname;
@@ -281,3 +283,191 @@ test("SessionTurnEnded records failure on tracked and untracked failed turns, an
     await home.cleanup();
   }
 });
+
+test("session.turn-wait supports session-only waits, returns idle/ended immediately, and wakes on session.reverse requests", async () => {
+  const home = await tempHome();
+  const harness = harnessId("ergonomic-wait-harness");
+  const id = sessionId(harness, "session-ergo");
+  let turnCounter = 0;
+  let emitEvent: ((event: LifeEvent) => void) | undefined;
+  let reverseHandler: ReverseHandler | undefined;
+  let running = false;
+
+  const permissionQuestion: Question = {
+    kind: "permission",
+    title: "Run rm -rf build",
+    subject: { kind: "execute", tool: "Bash", target: "rm -rf build" },
+    options: [
+      { id: OptionIdSchema.parse("allow"), label: "Allow once", flavor: "allow_once" },
+      { id: OptionIdSchema.parse("reject"), label: "Reject", flavor: "reject_once" },
+    ],
+  };
+
+  const control: SessionControl = {
+    async start(options) {
+      reverseHandler = options.reverse;
+      return { session: id };
+    },
+    async resume(optionsId, options) {
+      reverseHandler = options.reverse;
+      void optionsId;
+    },
+    async send(_id, message) {
+      const turn = ++turnCounter;
+      running = true;
+      emitEvent?.({ kind: "turn-started", turn });
+      if (message === "quick-complete") {
+        setTimeout(() => {
+          running = false;
+          emitEvent?.({ kind: "turn-ended", turn, outcome: "completed", answer: "ergonomic ok" });
+        }, 40);
+      } else if (message === "ask-permission") {
+        void (async () => {
+          await Bun.sleep(40);
+          const answer = await reverseHandler!(id, {
+            question: permissionQuestion,
+            raw: { method: "canUseTool", params: { tool: "Bash" } },
+            signal: new AbortController().signal,
+          });
+          running = false;
+          emitEvent?.({
+            kind: "turn-ended",
+            turn,
+            outcome: "completed",
+            answer: "ids" in answer ? `approved:${answer.ids.join(",")}` : "denied",
+          });
+        })();
+      }
+      return { status: "started", turn };
+    },
+    async interrupt() {
+      running = false;
+    },
+    async ask() {
+      throw new Error("unused");
+    },
+    async *life() {
+      const queue: LifeEvent[] = [];
+      let wake: (() => void) | undefined;
+      let done = false;
+      emitEvent = (event) => {
+        queue.push(event);
+        wake?.();
+      };
+      try {
+        while (!done) {
+          const next = queue.shift();
+          if (next !== undefined) yield next;
+          else await new Promise<void>((resolve) => { wake = resolve; });
+        }
+      } finally {
+        done = true;
+      }
+    },
+    async state() {
+      return running ? "running" : "idle";
+    },
+  };
+  const instance: Harness = {
+    id: harness,
+    kind: harnessKind("fake-kind"),
+    machine: machineId("machine-1"),
+    home: "/tmp/fake-home",
+    sides: {
+      control: {
+        start: true,
+        resume: true,
+        send: true,
+        interrupt: true,
+        ask: true,
+        structuredOutput: true,
+        launch: { model: false, effort: [], modes: [] },
+      },
+    },
+  };
+
+  const client = createNiwa({ home: home.path });
+  client.use(requests({ bind: () => owner }), sessions({ sandbox: openBoxes(), harnesses: [{ instance, control }] }));
+  try {
+    await client.serve();
+    const { session } = await client.call(sessionStart, { harness, prompt: "" });
+
+    // 1. Idle session returns immediately without hanging.
+    const idleResult = await client.call(sessionTurnWait, { session, timeoutMs: 5_000 });
+    expect(idleResult).toMatchObject({
+      status: "idle",
+      session,
+      state: "idle",
+    });
+
+    // 2. Session-only wait resolves the active tracked turn without passing operation/handle.
+    await client.call(sessionTurnSend, { session, message: "quick-complete" });
+    expect(await client.call(sessionTurnWait, { session, timeoutMs: 3_000 })).toEqual({
+      status: "completed",
+      value: "ergonomic ok",
+    });
+
+    // 3. Both explicit handle wait and session-only wait wake immediately on an open session.reverse request.
+    const sent = await client.call(sessionTurnSend, { session, message: "ask-permission" });
+    const [wokeBySession, wokeByHandle] = await Promise.all([
+      client.call(sessionTurnWait, { session, timeoutMs: 5_000 }),
+      client.call(sessionTurnWait, { handle: sent.handle, timeoutMs: 5_000 }),
+    ]);
+    const reqId = (wokeBySession as { requests: Array<{ id: string }> }).requests[0]!.id;
+    expect(reqId).toMatch(/^req-/);
+    expect(wokeBySession).toMatchObject({
+      status: "waiting-input",
+      session,
+      operation: sent.handle.operation,
+      requests: [
+        {
+          id: reqId,
+          question: "session.reverse",
+          title: "Run rm -rf build",
+          kind: "permission",
+        },
+      ],
+    });
+    expect(wokeByHandle).toMatchObject({
+      status: "waiting-input",
+      operation: sent.handle.operation,
+      requests: [{ id: reqId }],
+    });
+
+    // 4. Calling again while request is already open returns waiting-input immediately.
+    const alreadyOpen = await client.call(sessionTurnWait, { session, timeoutMs: 0 });
+    expect(alreadyOpen).toMatchObject({ status: "waiting-input" });
+
+    // 5. ignoreRequests: true skips waiting-input wakeup and times out as still-running while blocked.
+    const ignored = await client.call(sessionTurnWait, {
+      session,
+      ignoreRequests: true,
+      timeoutMs: 60,
+    });
+    expect(ignored).toMatchObject({
+      status: "still-running",
+      session,
+      operation: sent.handle.operation,
+    });
+
+    // 6. Answering the open request allows the turn to finish and session-only wait settles with completed.
+    const waitingCompletion = client.call(sessionTurnWait, { session, timeoutMs: 5_000, ignoreRequests: true });
+    await client.call(requestAnswer, { id: reqId as never, answer: { ids: [OptionIdSchema.parse("allow")] } });
+    expect(await waitingCompletion).toEqual({
+      status: "completed",
+      value: "approved:allow",
+    });
+
+    // 7. Ended session returns idle with state: "ended" immediately.
+    await client.call(sessionEnd, { session, reason: "test done" });
+    const endedResult = await client.call(sessionTurnWait, { session, timeoutMs: 5_000 });
+    expect(endedResult).toMatchObject({
+      status: "idle",
+      session,
+      state: "ended",
+    });
+  } finally {
+    await client.close();
+    await home.cleanup();
+  }
+}, 20_000);

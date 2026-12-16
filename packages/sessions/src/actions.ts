@@ -75,6 +75,7 @@ import {
   TurnFailureDeliverySchema,
   TurnFailureLimitSchema,
   TurnSettledResult,
+  TurnWaitRequestSchema,
   TurnTimeout,
   TurnWaitResult,
   UnreadableSchema,
@@ -109,6 +110,8 @@ import {
 } from "./contracts.ts";
 import { PromptInputSchema } from "./prompt.ts";
 import { VisibleActionsInputSchema } from "./visible.ts";
+
+export type { TurnWaitRequest } from "./contracts.ts";
 
 export {
   BelongingSchema,
@@ -152,6 +155,7 @@ export {
   TurnFailureDeliverySchema,
   TurnFailureLimitSchema,
   TurnSettledResult,
+  TurnWaitRequestSchema,
   UnreadableSchema,
   sessionBelong,
   sessionCompact,

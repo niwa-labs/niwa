@@ -5440,7 +5440,7 @@ ${message}`,
     };
 
     const waitForTurn = async (
-      input: z.output<typeof sessionTurnWait.input>,
+      input: { session: z.output<typeof SessionRefInput>; operation: string; turn?: number; timeoutMs?: number },
       ctx: ActionContext,
     ): Promise<z.output<typeof TurnWaitResult>> => {
       const ref = refOf(input.session);
@@ -5471,6 +5471,211 @@ ${message}`,
         // A caller that cancelled its request is released from the wait at once, not at the next poll.
         await api.untilCommit(Math.min(left, 1000), ctx.signal);
       }
+    };
+
+    const waitForCommitOrReverse = async (
+      ref: SessionRef,
+      ms: number,
+      signal: AbortSignal | undefined,
+      ignoreRequests: boolean,
+    ): Promise<void> => {
+      if (ignoreRequests) {
+        await api.untilCommit(ms, signal);
+        return;
+      }
+      if (reverse.openFor(ref).length > 0) return;
+      const raceAbort = new AbortController();
+      const onOuterAbort = () => raceAbort.abort(signal?.reason);
+      if (signal?.aborted) {
+        raceAbort.abort(signal.reason);
+      } else {
+        signal?.addEventListener("abort", onOuterAbort, { once: true });
+      }
+      let unsub: (() => void) | undefined;
+      try {
+        const opened = new Promise<void>((resolve) => {
+          unsub = reverse.onOpen(ref, () => {
+            raceAbort.abort();
+            resolve();
+          });
+        });
+        if (reverse.openFor(ref).length > 0) return;
+        await Promise.race([
+          api.untilCommit(ms, raceAbort.signal).catch((error) => {
+            if (signal?.aborted) throw error;
+          }),
+          opened,
+        ]);
+      } finally {
+        unsub?.();
+        signal?.removeEventListener("abort", onOuterAbort);
+      }
+    };
+
+    const waitForSessionTurn = async (
+      input: z.output<typeof sessionTurnWait.input>,
+      ctx: ActionContext,
+    ): Promise<z.output<typeof sessionTurnWait.output>> => {
+      const start = performance.now();
+      const ref = refOf(input.session);
+      authorizeControl(ref, ctx.caller);
+      const sessionLabel = typeof input.session === "string" ? input.session : ref;
+      const ignoreRequests = input.ignoreRequests === true;
+
+      const waitingInputResponse = (
+        requests: ReturnType<typeof reverse.openFor>,
+        operation?: string,
+      ) => ({
+        status: "waiting-input" as const,
+        session: sessionLabel,
+        ...(operation === undefined ? {} : { operation }),
+        elapsedMs: Math.round(performance.now() - start),
+        requests,
+        hint: `Session is waiting for input (${requests.map((r) => r.id).join(", ")}). Inspect with request.get or answer with request.answer, then retry session.turn-wait.`,
+      });
+
+      const stillRunningResponse = (operation?: string) => {
+        const row = startedOf(ref);
+        return {
+          status: "still-running" as const,
+          session: sessionLabel,
+          ...(operation === undefined ? {} : { operation }),
+          elapsedMs: Math.round(performance.now() - start),
+          lastActivityAt: row?.lastActivityAt ?? row?.startedAt ?? null,
+          hint:
+            operation === undefined
+              ? "Retry with a higher waitMs or run niwa --json session.turn-wait in the background with the same session."
+              : "Retry with a higher waitMs or run niwa --json session.turn-wait in the background with the same handle.",
+        };
+      };
+
+      const idleResponse = (row: ReturnType<typeof startedOf>) => {
+        const state: "idle" | "ended" = row?.state === "ended" ? "ended" : "idle";
+        return {
+          status: "idle" as const,
+          session: sessionLabel,
+          state,
+          lastActivityAt: row?.lastActivityAt ?? row?.startedAt ?? null,
+          hint:
+            state === "ended"
+              ? "Session has ended; use session.read to inspect its transcript or session.resume to reopen."
+              : "Session is idle with no active turn; use session.read to inspect recent output or session.send to start a new turn.",
+        };
+      };
+
+      const findActiveTrackedOperation = (journal: JournalReader): string | undefined => {
+        const tracked = openTracked.get(ref);
+        if (tracked !== undefined && tracked.size > 0) {
+          for (const op of [...tracked].reverse()) {
+            if (settledOfPendingHandle(ref, op, journal) === undefined) return op;
+          }
+        }
+        return undefined;
+      };
+
+      const waitTracked = async (operation: string): Promise<z.output<typeof sessionTurnWait.output>> => {
+        const deadline = performance.now() + (input.timeoutMs ?? 30_000);
+        for (;;) {
+          ctx.signal?.throwIfAborted();
+          const journal = api.journal?.();
+          if (journal === undefined) return { status: "ended", how: "unknown" };
+          const settled = settledOfPendingHandle(ref, operation, journal);
+          if (settled !== undefined) return settled;
+          if (!ignoreRequests) {
+            const openReqs = reverse.openFor(ref);
+            if (openReqs.length > 0) return waitingInputResponse(openReqs, operation);
+          }
+          const left = Math.ceil(deadline - performance.now());
+          if (left <= 0) return stillRunningResponse(operation);
+          await waitForCommitOrReverse(ref, Math.min(left, 1000), ctx.signal, ignoreRequests);
+        }
+      };
+
+      // Explicit operation/handle mode (backward-compatible contract).
+      if (input.operation !== undefined) {
+        const sent = inputOf(ref, input.operation);
+        const pendingOp =
+          sent?.track !== undefined && sent.outcome?.status === "accepted"
+            ? undefined
+            : ledger.findOperationForHandle(ref, input.operation);
+        if ((sent?.track === undefined || sent.outcome?.status !== "accepted") && pendingOp === undefined) {
+          throw new SessionRefusal("unknown-turn", "there is no accepted tracked send under this operation in this session");
+        }
+        if (sent?.outcome?.status === "accepted") {
+          const turn = sent.outcome.receipt.turn;
+          if (input.turn !== undefined && input.turn !== turn) {
+            throw new SessionRefusal("turn-mismatch", "the turn does not match the tracked send's receipt");
+          }
+        }
+        return waitTracked(input.operation);
+      }
+
+      // Ergonomic `{ session }` mode: check open reverse requests first, then active tracked/running turn, else idle.
+      const initialJournal = api.journal?.();
+      const activeOp = initialJournal === undefined ? undefined : findActiveTrackedOperation(initialJournal);
+
+      if (!ignoreRequests) {
+        const openReqs = reverse.openFor(ref);
+        if (openReqs.length > 0) return waitingInputResponse(openReqs, activeOp);
+      }
+
+      if (activeOp !== undefined) {
+        return waitTracked(activeOp);
+      }
+
+      const row = startedOf(ref);
+      const isActivelyRunning = row?.state === "running" && (followed.has(ref) || attaching.has(ref) || resuming.has(ref));
+      if (isActivelyRunning) {
+        const targetTurn = row.activeTurn;
+        const startSeq = initialJournal?.last() ?? seq(0);
+        const deadline = performance.now() + (input.timeoutMs ?? 30_000);
+        for (;;) {
+          ctx.signal?.throwIfAborted();
+          const journal = api.journal?.();
+          if (journal === undefined) return { status: "ended", how: "unknown" };
+          const newlyTracked = findActiveTrackedOperation(journal);
+          if (newlyTracked !== undefined) {
+            const remaining = Math.max(0, Math.ceil(deadline - performance.now()));
+            return waitForSessionTurn({ ...input, operation: newlyTracked, timeoutMs: remaining }, ctx);
+          }
+          const results = journal
+            .find({ type: SessionTurnResult.name, field: "session", equals: ref })
+            .filter((stored) =>
+              targetTurn !== undefined
+                ? SessionTurnResult.schema.safeParse(stored.data).data?.turn === targetTurn
+                : stored.seq > startSeq,
+            );
+          const finished = results.at(-1);
+          if (finished !== undefined) {
+            const parsed = SessionTurnResult.schema.parse(finished.data);
+            const usage = parsed.usage === undefined ? {} : { usage: parsed.usage };
+            if (parsed.how !== "completed") {
+              return {
+                status: "ended" as const,
+                how: parsed.how,
+                ...(parsed.diagnostic === undefined ? {} : { diagnostic: parsed.diagnostic }),
+                ...(parsed.failure === undefined ? {} : { failure: parsed.failure }),
+                ...usage,
+              };
+            }
+            if (parsed.answer === undefined || parsed.answer.trim() === "") return { status: "no-answer" as const };
+            return { status: "completed" as const, value: parsed.answer, ...usage };
+          }
+          if (!ignoreRequests) {
+            const openReqs = reverse.openFor(ref);
+            if (openReqs.length > 0) return waitingInputResponse(openReqs);
+          }
+          const latestRow = startedOf(ref);
+          if (latestRow === undefined || latestRow.state !== "running") {
+            return idleResponse(latestRow);
+          }
+          const left = Math.ceil(deadline - performance.now());
+          if (left <= 0) return stillRunningResponse();
+          await waitForCommitOrReverse(ref, Math.min(left, 1000), ctx.signal, ignoreRequests);
+        }
+      }
+
+      return idleResponse(row);
     };
 
     /**
@@ -6140,21 +6345,7 @@ ${message}`,
       recovery: "repeat",
       effect: "read",
       world: "niwa",
-      run: async (input, ctx) => {
-        const start = performance.now();
-        const result = await waitForTurn(input, ctx);
-        if (result.status !== "timed-out") return result;
-        const ref = refOf(input.session);
-        const row = startedOf(ref);
-        return {
-          status: "still-running" as const,
-          session: typeof input.session === "string" ? input.session : ref,
-          operation: input.operation,
-          elapsedMs: Math.round(performance.now() - start),
-          lastActivityAt: row?.lastActivityAt ?? row?.startedAt ?? null,
-          hint: "Retry with a higher waitMs or run niwa --json session.turn-wait in the background with the same handle.",
-        };
-      },
+      run: waitForSessionTurn,
     }));
 
     api.action(action(sessionTurnWaitMany, {
@@ -8112,6 +8303,7 @@ export {
   ToolDeltaRoundSchema,
   SessionTurnHandle,
   TurnSettledResult,
+  TurnWaitRequestSchema,
   sessionBelong,
   sessionCompact,
   sessionGet,
@@ -8180,6 +8372,7 @@ export type { EnvironmentContextOptions, EnvironmentContextProvider, Environment
 
 export { DEFAULT_IDLE_TIMEOUT_MS, SessionProcessPool } from "./pool.ts";
 export type { PoolEntrySnapshot, PoolRegisterInput, SessionPoolDeps, SessionPoolOptions, SessionProcessPoolView } from "./pool.ts";
+export type { TurnWaitRequest } from "./actions.ts";
 export { SessionHandle, attachSession, openSession } from "./handle.ts";
 export type { OpenedSessionHandle, SessionCaller, SessionHandleInfo, SessionTurnOptions } from "./handle.ts";
 export { DEFAULT_STREAM_HIGH_WATER_MARK, SessionEventBus } from "./events.ts";

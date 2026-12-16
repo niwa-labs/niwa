@@ -4353,8 +4353,8 @@ export class WorkflowRunner {
       const { session, operation, turn, timeoutMs } = parsed.data;
       const targetSession = typeof session === "object" ? `${session.harness} ${session.native}` : session;
       const sessState = this.deps.store.sessionByRefOrId(targetSession);
-      // Verify the tracked send exists and belongs to this run; otherwise let `sessions` produce its refusal.
-      if (sessState === undefined || (sessState.ownerRun !== undefined && sessState.ownerRun !== run) || !this.hasAcceptedTrackedSend(sessState.ref, operation, turn)) {
+      // Verify the tracked send exists and belongs to this run; otherwise let `sessions` produce its refusal or ergonomic wait.
+      if (operation === undefined || sessState === undefined || (sessState.ownerRun !== undefined && sessState.ownerRun !== run) || !this.hasAcceptedTrackedSend(sessState.ref, operation, turn)) {
         return this.deps.api.call(sessionTurnWait, input as never, { as: principal, operationId });
       }
 
