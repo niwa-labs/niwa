@@ -43,6 +43,7 @@ import type {
   DeliveryReceipt,
   Dispatch,
   HarnessId,
+  HarnessModel,
   LaunchCapabilities,
   LifeEvent,
   McpServerSpec,
@@ -88,6 +89,11 @@ import type {
   UnknownVariant,
 } from "@niwa-labs/acp";
 
+import {
+  MCODE_BUILTIN_MODELS,
+  mapAdvertisedMinimaxModels,
+  readMinimaxConfigModels,
+} from "./models.ts";
 import { homeOfProfile } from "./paths.ts";
 import { resolvePersistedWorkspaceDir } from "./reading.ts";
 import { formFields, formSteps, isQuestionnaire, permissionAsk } from "./reverse.ts";
@@ -246,6 +252,9 @@ export interface McodeSessionControl extends SessionControl {
 
   /** Latest `models` state advertised by the session (`currentModelId` and `availableModels`). */
   modelsOf(id: SessionId): McodeSessionModels | undefined;
+
+  /** Models currently offered by this installation (live ACP catalog, cached, or `<home>/config.yaml` + built-ins). */
+  listModels(): Promise<readonly HarnessModel[]>;
 
   /** Stops a session and the process it owns. */
   stop(id: SessionId): Promise<void>;
@@ -409,6 +418,7 @@ export interface MinimaxAcpDialect {
   readonly artifactLabel: string;
   readonly stopMarkedAlways: boolean;
   readonly turnIdMetaKey?: string;
+  readonly builtinModels?: readonly HarnessModel[];
   readonly checkTools: (
     harnessId: HarnessId,
     ability: string,
@@ -1150,7 +1160,23 @@ export function createMinimaxAcpControl(
   const owned = new Set<MinimaxAcpSession>();
   /** The processes being started: not owned yet, so a dispose waits for them. */
   const launching = new Set<Promise<MinimaxAcpSession>>();
+  /** Last live ACP model catalog seen from any session of this control side. */
+  let cachedLiveModels: readonly HarnessModel[] | undefined;
   let disposed = false;
+
+  function cacheLiveCatalog(session: MinimaxAcpSession): readonly HarnessModel[] | undefined {
+    const catalog = session.modelCatalog();
+    if (catalog.length === 0) return undefined;
+    const mapped = mapAdvertisedMinimaxModels(
+      catalog,
+      defaultModel,
+      session.models?.currentModelId ?? session.currentModelName(),
+    );
+    if (mapped.length > 0 && !disposed) {
+      cachedLiveModels = mapped;
+    }
+    return mapped.length > 0 ? mapped : undefined;
+  }
 
   function unavailable(ability: string, detail: string): Unavailable {
     return new Unavailable(harnessId, "control", ability, detail);
@@ -1400,6 +1426,7 @@ export function createMinimaxAcpControl(
         return;
       case "config_option_update":
         session.applyConfigOptions(update.configOptions, session.handshakeDone);
+        cacheLiveCatalog(session);
         session.emit({ kind: "activity", at, detail: update.sessionUpdate });
         return;
       case "user_message_chunk":
@@ -1638,6 +1665,7 @@ export function createMinimaxAcpControl(
     try {
       const reply = await request(session, SESSION_SET_MODEL, params, SESSION_SET_MODEL);
       session.applySessionState(reply, emitModel);
+      cacheLiveCatalog(session);
       return reply;
     } catch (error) {
       if (error instanceof AgentRefusal && error.code === -32601) {
@@ -1648,6 +1676,7 @@ export function createMinimaxAcpControl(
           "session/set_config_option",
         );
         session.applySessionState(reply, emitModel);
+        cacheLiveCatalog(session);
         return reply;
       }
       throw error;
@@ -1704,6 +1733,7 @@ export function createMinimaxAcpControl(
     session.named(reported);
     session.materialized = existing !== undefined;
     session.applySessionState(result, false);
+    cacheLiveCatalog(session);
     await dialect.afterSessionNamed?.(harnessId, session, initialized, existing, tools, requireIdle, dialectHelpers);
 
     const permissionApplied = await request(
@@ -1713,6 +1743,7 @@ export function createMinimaxAcpControl(
       "session/set_config_option",
     );
     session.applySessionState(permissionApplied, false);
+    cacheLiveCatalog(session);
 
     if (model !== undefined) {
       const catalog = session.modelCatalog();
@@ -2314,6 +2345,22 @@ export function createMinimaxAcpControl(
       return session.models;
     },
 
+    async listModels(): Promise<readonly HarnessModel[]> {
+      if (disposed) throw unavailable("listModels", "the control side is closed");
+      for (const session of sessions.values()) {
+        if (session.ended || session.stopping) continue;
+        const live = cacheLiveCatalog(session);
+        if (live !== undefined) return live;
+      }
+      if (cachedLiveModels !== undefined && cachedLiveModels.length > 0) {
+        return cachedLiveModels;
+      }
+      return readMinimaxConfigModels(home, {
+        ...(defaultModel === undefined ? {} : { defaultModel }),
+        builtinModels: dialect.builtinModels ?? MCODE_BUILTIN_MODELS,
+      });
+    },
+
     async close(id: SessionId): Promise<void> {
       const session = sessions.get(id.native);
       if (session === undefined) return;
@@ -2328,6 +2375,7 @@ export function createMinimaxAcpControl(
 
     async dispose(): Promise<void> {
       disposed = true;
+      cachedLiveModels = undefined;
       await Promise.allSettled([...launching]);
       await Promise.all([...owned].map((session) => stopSession(session)));
       owned.clear();
@@ -2352,6 +2400,7 @@ const UPSTREAM_DIALECT: MinimaxAcpDialect = {
   harnessLabel: "mcode",
   artifactLabel: "MiniMax Code",
   stopMarkedAlways: true,
+  builtinModels: MCODE_BUILTIN_MODELS,
   checkTools(harnessId, ability, visible, tools) {
     if (tools !== undefined && tools !== "all") {
       throw new Unsupported(

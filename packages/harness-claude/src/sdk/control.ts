@@ -841,31 +841,50 @@ export class ClaudeSdkControl implements SessionControl {
     return this.#require(id, "life").life();
   }
 
-  /** Models offered by a live SDK query, else cached or known configured/active models. */
+  /** Models offered by a live SDK query, else cached or canonical selectable Claude models. */
   async listModels(): Promise<readonly HarnessModel[]> {
+    if (this.#disposed) {
+      throw this.#unavailable("listModels", "the control side is disposed");
+    }
     for (const session of this.#sessions.values()) {
       if (session.ended || typeof session.query.supportedModels !== "function") continue;
       try {
         const raw = await session.query.supportedModels();
         const mapped = mapSdkModels(raw, this.#model);
-        this.#cachedModels = mapped;
-        return mapped;
+        if (mapped.length > 0) {
+          this.#cachedModels = mapped;
+          return mapped;
+        }
       } catch {
-        // Fall back to cached or known models if the live query cannot answer right now.
+        // Fall back to cached or canonical models if the live query cannot answer right now.
       }
     }
-    if (this.#cachedModels !== undefined) return this.#cachedModels;
+    if (this.#cachedModels !== undefined && this.#cachedModels.length > 0) {
+      return this.#cachedModels;
+    }
+    const configuredDefault = this.#model?.trim() || undefined;
     const seen = new Set<string>();
     const models: HarnessModel[] = [];
+    for (const canonical of CLAUDE_CANONICAL_MODELS) {
+      seen.add(canonical.id);
+      models.push({
+        ...canonical,
+        ...(configuredDefault === canonical.id ? { default: true } : {}),
+      });
+    }
     for (const session of this.#sessions.values()) {
-      if (session.model !== undefined && !seen.has(session.model)) {
+      if (session.model !== undefined && session.model !== "" && !seen.has(session.model)) {
         seen.add(session.model);
-        models.push({ id: session.model, provider: "anthropic" });
+        models.push({
+          id: session.model,
+          provider: "anthropic",
+          ...(configuredDefault === session.model ? { default: true } : {}),
+        });
       }
     }
-    if (this.#model !== undefined && this.#model !== "" && !seen.has(this.#model)) {
-      seen.add(this.#model);
-      models.push({ id: this.#model, provider: "anthropic", default: true });
+    if (configuredDefault !== undefined && !seen.has(configuredDefault)) {
+      seen.add(configuredDefault);
+      models.push({ id: configuredDefault, provider: "anthropic", default: true });
     }
     return models;
   }
@@ -893,6 +912,7 @@ export class ClaudeSdkControl implements SessionControl {
   /** Stops every query this side started, including a start still in progress. */
   async dispose(): Promise<void> {
     this.#disposed = true;
+    this.#cachedModels = undefined;
     this.#sessions.clear();
     await Promise.all([...this.#owned].map((session) => session.closeAndWait("the control side is disposed", this.#stopGraceMs)));
   }
@@ -1529,6 +1549,13 @@ function userMessage(text: string, images: readonly ResolvedClaudeImage[] = [], 
     ...(uuid === undefined ? {} : { uuid }),
   };
 }
+
+/** Canonical selectable Claude Code model aliases offered before any live SDK query has run. */
+const CLAUDE_CANONICAL_MODELS: readonly HarnessModel[] = [
+  { id: "opus", name: "Claude Opus", provider: "anthropic", reasoning: true },
+  { id: "sonnet", name: "Claude Sonnet", provider: "anthropic", reasoning: true },
+  { id: "haiku", name: "Claude Haiku", provider: "anthropic", reasoning: false },
+];
 
 /** Map Claude Agent SDK `ModelInfo[]` into deduplicated `HarnessModel[]`. */
 function mapSdkModels(models: readonly ModelInfo[], defaultModel: string | undefined): HarnessModel[] {

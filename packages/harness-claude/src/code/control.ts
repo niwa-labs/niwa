@@ -5,7 +5,7 @@
  * own `claude` executable in its own process group.
  */
 
-import type { ContextMode, SessionControl, SessionId, SessionMode } from "@niwa-labs/harness";
+import type { ContextMode, HarnessModel, SessionControl, SessionId, SessionMode } from "@niwa-labs/harness";
 
 import type { ClaudeBoxedApiKey } from "./needs.ts";
 import type { ClaudeOptions } from "./options.ts";
@@ -67,6 +67,9 @@ export interface ClaudeCodeControlOptions {
  * A `SessionControl` that can also stop what it started.
  */
 export interface ClaudeCodeSessionControl extends SessionControl {
+  /** Models offered by a live SDK query, else cached or canonical selectable Claude models. */
+  listModels(): Promise<readonly HarnessModel[]>;
+
   /** Stops a session and lets it go: the contract's release of one session. */
   close(id: SessionId): Promise<void>;
 

@@ -4,6 +4,12 @@
 
 export * from "./mcode/durable.ts";
 export { createMcodeFixtureWriter } from "./mcode/fixtures.ts";
+export {
+  MCODE_BUILTIN_MODELS,
+  NCODE_BUILTIN_MODELS,
+  mapAdvertisedMinimaxModels,
+  readMinimaxConfigModels,
+} from "./mcode/models.ts";
 export * from "./mcode/paths.ts";
 export * from "./mcode/titles.ts";
 export { McodeReading, resolvePersistedWorkspaceDir } from "./mcode/reading.ts";

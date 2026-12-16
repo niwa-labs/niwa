@@ -28,3 +28,9 @@ export const SESSION_CLOSE_TIMEOUT_MS = 5_000;
 
 /** How long the control side lets a session's process stop before the hard kill. */
 export const SESSION_STOP_GRACE_MS = 500;
+
+/** How long `dsh --profile acp --dump-config` waits before being killed. */
+export const MODEL_LIST_TIMEOUT_MS = 10_000;
+
+/** How long a cached cold model listing stays fresh. */
+export const MODEL_CACHE_MS = 60_000;

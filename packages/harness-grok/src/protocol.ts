@@ -227,10 +227,18 @@ export function effortOptionOf(answer: unknown): ConfigOption | undefined {
   return options.find((option) => option.category === "thought_level" || option.id === "reasoning_effort");
 }
 
-/** Populate `modelId -> totalContextTokens` from Grok's `modelState` / `models` payload. */
+export interface GrokAdvertisedModel {
+  readonly id: string;
+  readonly name?: string;
+  readonly contextWindow?: number;
+  readonly reasoning?: boolean;
+}
+
+/** Populate `modelId -> totalContextTokens` and optional model catalog from Grok's `modelState` / `models` payload. */
 export function recordModelContextWindows(
   modelState: unknown,
   target: Map<string, number>,
+  catalog?: Map<string, GrokAdvertisedModel>,
 ): string | undefined {
   if (!isRecord(modelState)) return undefined;
   const available = modelState["availableModels"];
@@ -238,10 +246,31 @@ export function recordModelContextWindows(
     for (const entry of available) {
       if (!isRecord(entry)) continue;
       const id = entry["modelId"];
+      if (typeof id !== "string" || id === "") continue;
       const meta = entry["_meta"];
       const tokens = isRecord(meta) ? positiveInt(meta["totalContextTokens"]) : undefined;
-      if (typeof id === "string" && id !== "" && tokens !== undefined) {
+      if (tokens !== undefined) {
         target.set(id, tokens);
+      }
+      if (catalog !== undefined) {
+        const name = typeof entry["name"] === "string" && entry["name"].trim() !== "" ? entry["name"].trim() : undefined;
+        const efforts = isRecord(meta) && Array.isArray(meta["reasoningEfforts"]) ? meta["reasoningEfforts"] : undefined;
+        const reasoning = efforts !== undefined ? efforts.length > 0 : undefined;
+        const prev = catalog.get(id);
+        catalog.set(id, {
+          id,
+          ...(name !== undefined ? { name } : prev?.name !== undefined ? { name: prev.name } : {}),
+          ...(tokens !== undefined
+            ? { contextWindow: tokens }
+            : prev?.contextWindow !== undefined
+              ? { contextWindow: prev.contextWindow }
+              : {}),
+          ...(reasoning !== undefined
+            ? { reasoning }
+            : prev?.reasoning !== undefined
+              ? { reasoning: prev.reasoning }
+              : {}),
+        });
       }
     }
   }
@@ -320,6 +349,7 @@ export function promptBlocksOf(
 export class GrokAcpSession {
   readonly client: AcpClient;
   readonly modelContextWindows = new Map<string, number>();
+  readonly availableModels = new Map<string, GrokAdvertisedModel>();
 
   nativeId = "";
   configOptions: unknown = undefined;
@@ -562,7 +592,11 @@ export class GrokAcpTransport {
 
     const meta = initialized["_meta"];
     if (isRecord(meta)) {
-      const current = recordModelContextWindows(meta["modelState"], session.modelContextWindows);
+      const current = recordModelContextWindows(
+        meta["modelState"],
+        session.modelContextWindows,
+        session.availableModels,
+      );
       if (current) session.currentModel = current;
     }
   }
@@ -602,7 +636,11 @@ export class GrokAcpTransport {
       if (typeof sessionId !== "string" || sessionId === "") {
         throw new GrokRequestFailed("session/new did not return a session id", "uncertain");
       }
-      const fromModels = recordModelContextWindows(result["models"], session.modelContextWindows);
+      const fromModels = recordModelContextWindows(
+        result["models"],
+        session.modelContextWindows,
+        session.availableModels,
+      );
       const fromConfig = modelOptionOf(result["configOptions"])?.currentValue;
       answer = {
         sessionId,
@@ -625,7 +663,11 @@ export class GrokAcpTransport {
           "uncertain",
         );
       }
-      const fromModels = recordModelContextWindows(result["models"], session.modelContextWindows);
+      const fromModels = recordModelContextWindows(
+        result["models"],
+        session.modelContextWindows,
+        session.availableModels,
+      );
       const fromConfig = modelOptionOf(result["configOptions"])?.currentValue;
       answer = {
         sessionId: options.resume,
@@ -796,6 +838,7 @@ export interface GrokConnection {
   readonly ended: boolean;
   readonly stderr: string;
   readonly currentModel?: string;
+  readonly availableModels: ReadonlyMap<string, GrokAdvertisedModel>;
   initialize(): Promise<void>;
   create(options: {
     readonly mode: SessionMode;
@@ -857,6 +900,9 @@ export async function openGrok(
     },
     get currentModel() {
       return session.currentModel;
+    },
+    get availableModels() {
+      return session.availableModels;
     },
     initialize: () => transport.initialize(session),
     async create(createOptions) {

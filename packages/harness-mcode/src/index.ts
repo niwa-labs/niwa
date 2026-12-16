@@ -9,6 +9,11 @@ export { MCODE_ATTACHMENTS, MCODE_LAUNCH, mcodeModelOptionValue, servesSteer } f
 export { MCODE_API_HOSTS, mcodeCapabilities } from "./mcode/kind.ts";
 export { openReadonlySqlite } from "./mcode/durable.ts";
 export { FIXTURE_HARNESS, writeMcodeFixtures } from "./mcode/fixtures.ts";
+export {
+  MCODE_BUILTIN_MODELS,
+  mapAdvertisedMinimaxModels,
+  readMinimaxConfigModels,
+} from "./mcode/models.ts";
 export { logPathOf, nativeIdFromDirName } from "./mcode/paths.ts";
 export {
   DELEGATION_GET,

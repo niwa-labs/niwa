@@ -19,7 +19,8 @@
  */
 
 import { randomUUID } from "node:crypto";
-import { basename, resolve } from "node:path";
+import { homedir } from "node:os";
+import { basename, join, resolve } from "node:path";
 
 import { z } from "zod";
 
@@ -48,6 +49,7 @@ import type {
   DeliveryReceipt,
   Dispatch,
   HarnessId,
+  HarnessModel,
   LaunchCapabilities,
   LifeEvent,
   McpServerSpec,
@@ -83,6 +85,7 @@ import { SessionMessageSchema } from "./protocol/generated/zcode-protocol.ts";
 import type { RequestPermissionParams, RequestUserInputParams } from "./protocol/generated/zcode-protocol.ts";
 import { readNotification, readRequest, unknownDetail, unknownVariantName, ZCODE_PROTOCOL } from "./protocol/index.ts";
 import type { SessionEvent, UnknownVariant } from "./protocol/index.ts";
+import { extractZcodeLiveModels, readZcodeConfiguredModels } from "./models.ts";
 import { directoryOf, persistedModeOf, persistedModelOf } from "./reading.ts";
 import { INPUT_CANCELLED, readPermission, readUserInput } from "./reverse.ts";
 import { boxedStorage, installationStorage } from "./storage.ts";
@@ -122,6 +125,8 @@ export interface ZcodeControlOptions {
   readonly model?: string;
   /** The reasoning level, when the caller does not choose one per start. */
   readonly effort?: string;
+  /** Additional environment variables for ZCode processes and model discovery (e.g. `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE`). */
+  readonly env?: Readonly<Record<string, string>>;
   /** How long one call waits for its answer, in milliseconds. */
   readonly callTimeoutMs?: number;
   /** How long a turn waits for its end, in milliseconds. */
@@ -147,6 +152,9 @@ export interface ZcodeMcpOptions {
 
 /** A `SessionControl` that also owns the processes it started. */
 export interface ZcodeSessionControl extends SessionControl {
+  /** Models currently offered by this installation (live advertised models or local provider configs). */
+  listModels(): Promise<readonly HarnessModel[]>;
+
   /** Stops a session and lets it go: the contract's release of one session. */
   close(id: SessionId): Promise<void>;
 
@@ -594,6 +602,13 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
   // directory and database (a child left to itself uses `~/.zcode`). What a box gives it is the
   // installation's profile, resolved with the rest of the box.
   const home = options.home === undefined ? undefined : resolve(options.home);
+  const effectiveHome =
+    home ??
+    (options.env?.["ZCODE_STORAGE_DIR"]?.trim()
+      ? resolve(options.env["ZCODE_STORAGE_DIR"].trim())
+      : process.env["ZCODE_STORAGE_DIR"]?.trim()
+        ? resolve(process.env["ZCODE_STORAGE_DIR"].trim())
+        : join(homedir(), ".zcode"));
   const installationEnv = installationStorage(home);
 
   /** The sessions by id; `owned` also holds those still starting. */
@@ -605,7 +620,15 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
   const launching = new Set<Promise<unknown>>();
   /** The resumes under way, by session: the last of those waiting for the session's turn at it. */
   const resuming = new Map<string, Promise<void>>();
+  /** Live models captured from server responses when available. */
+  let cachedLiveModels: readonly HarnessModel[] | undefined;
   let disposed = false;
+
+  function noteLiveModels(payload: unknown): void {
+    if (disposed) return;
+    const live = extractZcodeLiveModels(payload, options.model);
+    if (live.length > 0) cachedLiveModels = live;
+  }
 
   function unavailable(ability: string, detail: string): Unavailable {
     return new Unavailable(harnessId, "control", ability, detail);
@@ -1285,7 +1308,7 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
   async function launchSession(cwd: string | undefined, plan: Pick<StartOptions, "env" | "box">): Promise<LiveSession> {
     if (disposed) throw unavailable("start", "the control side is disposed");
     // The bound installation supplies its storage defaults after the session environment.
-    const env = { ...plan.env, ...installationEnv };
+    const env = { ...options.env, ...plan.env, ...installationEnv };
     const launch = plan.box === undefined ? { env } : await boxedStorage(plan.box, env, cwd);
     const child = await spawnAgent({
       harness: harnessId,
@@ -1349,6 +1372,7 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
       await stopSession(session);
       throw unavailable("start", ready.ok ? "the CLI answered the readiness ping with no capabilities report" : (ready.error ?? "the CLI did not answer the readiness ping"));
     }
+    noteLiveModels(ready.result);
     return session;
   }
 
@@ -1899,7 +1923,9 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
           ...workflow,
         });
         if (!created.ok) throw unavailable("start", created.error ?? "the CLI did not create a session");
+        noteLiveModels(created.result);
         const snapshot = asRecord(asRecord(created.result)["session"]);
+        noteLiveModels(snapshot);
         const native = stringOf(snapshot["sessionId"]);
         if (native === undefined) throw unavailable("start", "the CLI created a session without naming it");
         session.nativeId = native;
@@ -2012,6 +2038,17 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
       return requireSession(id, "life").hub.stream();
     },
 
+    async listModels(): Promise<readonly HarnessModel[]> {
+      if (disposed) throw unavailable("listModels", "the control side is disposed");
+      if (cachedLiveModels !== undefined && cachedLiveModels.length > 0) {
+        return cachedLiveModels;
+      }
+      return readZcodeConfiguredModels(effectiveHome, {
+        ...(options.model === undefined ? {} : { defaultModel: options.model }),
+        ...(options.env === undefined ? {} : { env: options.env }),
+      });
+    },
+
     async state(id: SessionId): Promise<SessionState> {
       const session = sessions.get(id.native);
       // A session not held, or whose child is gone, proves nothing about now.
@@ -2036,6 +2073,7 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
 
     async dispose(): Promise<void> {
       disposed = true;
+      cachedLiveModels = undefined;
       sessions.clear();
       await Promise.all([...owned].map((session) => stopSession(session)));
       // A launch that is still under way stops its own child when it finds the control side disposed.

@@ -57,6 +57,7 @@ export {
   grokOutputSchema,
   grokProgram,
   parseAnswerJson,
+  parseGrokModelsOutput,
 } from "./control.ts";
 export type { GrokControlOptions, GrokSessionControl } from "./control.ts";
 export {

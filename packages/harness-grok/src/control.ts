@@ -11,8 +11,10 @@
  * - `state`, `close`, `stop`, `dispose`
  */
 
+import { execFile } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { promisify } from "node:util";
 import { z } from "zod";
 
 import { AcpPermissionBridge, acpToolCategory } from "@niwa-labs/acp";
@@ -42,6 +44,7 @@ import type {
   AttachmentCapabilities,
   DeliveryReceipt,
   Harness,
+  HarnessModel,
   LaunchCapabilities,
   LifeEvent,
   PromptAttachment,
@@ -57,7 +60,7 @@ import { LIVE_PROCESS_REFUSAL, realPlace } from "@niwa-labs/sandbox";
 import { grokTurnFailure } from "./failure.ts";
 import { CANCELLED, permissionAsk } from "./permission.ts";
 import type { GrokPermissionPolicy } from "./permission.ts";
-import { GROK_BIN_ENV, grokHome } from "./profile.ts";
+import { GROK_BIN_ENV, GROK_HOME_ENV, grokHome } from "./profile.ts";
 import {
   GROK_ACP_ARGS,
   GrokRequestFailed,
@@ -71,6 +74,8 @@ import type { GrokConnection, GrokTurnOutcome } from "./protocol.ts";
 import { grokToolShape } from "./tools.ts";
 import {
   CANCEL_GRACE_MS,
+  MODEL_CACHE_MS,
+  MODEL_LIST_TIMEOUT_MS,
   PROMPT_WRITE_CONFIRM_MS,
   SESSION_CLOSE_TIMEOUT_MS,
   SESSION_STOP_GRACE_MS,
@@ -104,6 +109,7 @@ export const GROK_TOOLS = { niwaOnly: false, allow: false };
 /** Multimodal prompt/send attachments Grok ACP supports (`image` via ACP `ImageContent` blocks). */
 export const GROK_ATTACHMENTS: AttachmentCapabilities = { image: true, file: false };
 
+const runFile = promisify(execFile);
 const CANCELLED_REPLY = { outcome: CANCELLED };
 const MAX_TRACKED_TOOL_CALLS = 256;
 const CLOSED_SESSION_RETAIN_MS = 5_000;
@@ -125,6 +131,7 @@ export interface GrokControlOptions {
 }
 
 export type GrokSessionControl = SessionControl & {
+  listModels(): Promise<readonly HarnessModel[]>;
   close(id: SessionId): Promise<void>;
   stop(id: SessionId): Promise<void>;
   dispose(): Promise<void>;
@@ -249,6 +256,50 @@ function beforeDeadline<T>(work: Promise<T>, ms: number, orElse: () => T): Promi
       if (typeof timer.unref === "function") timer.unref();
     }),
   ]).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Parse `grok models` output (lines like `* grok-4.6 (default)` and `- grok-4.5`) into `HarnessModel[]`.
+ * When `configuredDefault` is provided, it takes precedence for `default: true` over the CLI's default marker.
+ */
+export function parseGrokModelsOutput(stdout: string, configuredDefault?: string): HarnessModel[] {
+  let cliDefault: string | undefined;
+  const ids: string[] = [];
+  const seen = new Set<string>();
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "") continue;
+    const defaultHeader = /^Default model:\s*(\S+)/i.exec(line);
+    if (defaultHeader?.[1] !== undefined) {
+      cliDefault = defaultHeader[1].trim();
+      continue;
+    }
+    const item = /^([*-])\s+(\S+)(?:\s+\((default)\))?\s*$/i.exec(line);
+    if (item?.[2] === undefined) continue;
+    const marker = item[1];
+    const id = item[2].trim();
+    const hasDefaultTag = item[3] !== undefined;
+    if (marker === "*" || hasDefaultTag) {
+      cliDefault = id;
+    }
+    if (!seen.has(id)) {
+      seen.add(id);
+      ids.push(id);
+    }
+  }
+
+  const trimmedConfigured = configuredDefault?.trim();
+  const effectiveDefault =
+    trimmedConfigured !== undefined && trimmedConfigured !== ""
+      ? trimmedConfigured
+      : cliDefault;
+
+  return ids.map((id) => ({
+    id,
+    provider: "xai",
+    ...(effectiveDefault !== undefined && id === effectiveDefault ? { default: true } : {}),
+  }));
 }
 
 /** Resolve the command vector used to spawn Grok Build's stdio ACP server. */
@@ -387,6 +438,8 @@ export function grokControl(
   const closedSessionTimers = new Map<Session, ReturnType<typeof setTimeout>>();
   const remembered = new Map<string, RememberedSession>();
   const systemAppends = new SystemAppendStore();
+  let cachedModels: { at: number; models: readonly HarnessModel[] } | undefined;
+  let catalogRequest: Promise<readonly HarnessModel[]> | undefined;
   const launching = new Set<Promise<Session>>();
   const resuming = new Map<string, Promise<void>>();
   let disposed = false;
@@ -842,12 +895,60 @@ export function grokControl(
     }
   }
 
+  async function listModels(): Promise<readonly HarnessModel[]> {
+    if (disposed) throw unavailable("listModels", "the control side is closed");
+    const configuredDefault = instance.model?.trim() || undefined;
+    for (const { wire, closing } of sessions.values()) {
+      if (wire.ended || closing || wire.availableModels.size === 0) continue;
+      const defaultId = configuredDefault ?? wire.currentModel;
+      const models: HarnessModel[] = [...wire.availableModels.values()].map((entry) => ({
+        id: entry.id,
+        ...(entry.name === undefined ? {} : { name: entry.name }),
+        provider: "xai",
+        ...(entry.contextWindow === undefined ? {} : { contextWindow: entry.contextWindow }),
+        ...(entry.reasoning === undefined ? {} : { reasoning: entry.reasoning }),
+        ...(defaultId !== undefined && entry.id === defaultId ? { default: true } : {}),
+      }));
+      cachedModels = { at: Date.now(), models };
+      return models;
+    }
+    if (cachedModels !== undefined && Date.now() - cachedModels.at < MODEL_CACHE_MS) {
+      return cachedModels.models;
+    }
+    const timeout =
+      options.callTimeoutMs !== undefined
+        ? Math.min(options.callTimeoutMs, MODEL_LIST_TIMEOUT_MS)
+        : MODEL_LIST_TIMEOUT_MS;
+    catalogRequest ??= runFile(binary, ["models"], {
+      env: { ...process.env, ...options.env, [GROK_HOME_ENV]: home },
+      timeout,
+      killSignal: "SIGKILL",
+    })
+      .then(
+        ({ stdout }) => {
+          const models = parseGrokModelsOutput(stdout, configuredDefault);
+          if (models.length > 0 && !disposed) {
+            cachedModels = { at: Date.now(), models };
+          }
+          return models;
+        },
+        () => {
+          throw unavailable("listModels", "grok models failed");
+        },
+      )
+      .finally(() => {
+        catalogRequest = undefined;
+      });
+    return catalogRequest;
+  }
+
   return {
     contextChannels: {
       turnContext: true,
       emptyStart: true,
       systemAppend: { start: true, coldResume: false },
     },
+    listModels,
 
     async start(plan: StartOptions) {
       const effort = plan.effort ?? instance.effort ?? options.effort;
@@ -1044,6 +1145,8 @@ export function grokControl(
 
     async dispose() {
       disposed = true;
+      cachedModels = undefined;
+      catalogRequest = undefined;
       for (const timer of closedSessionTimers.values()) clearTimeout(timer);
       closedSessionTimers.clear();
       await Promise.allSettled(launching);

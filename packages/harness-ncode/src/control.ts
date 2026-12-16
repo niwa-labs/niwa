@@ -23,6 +23,7 @@ import {
   AgentRefusal,
   MCODE_ATTACHMENTS,
   MCODE_LAUNCH,
+  NCODE_BUILTIN_MODELS,
   STOP_TURN,
   createMinimaxAcpControl,
   mcodeModelOptionValue,
@@ -344,6 +345,7 @@ export function ncodeControl(options: NcodeControlOptions): NcodeSessionControl 
     artifactLabel: "Ncode",
     stopMarkedAlways: false,
     turnIdMetaKey: TURN_ID_META,
+    builtinModels: NCODE_BUILTIN_MODELS,
     checkTools(harnessId, ability, visible) {
       const disabled = visible?.disabledTools ?? [];
       if (disabled.length > 0) {

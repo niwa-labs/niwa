@@ -43,6 +43,14 @@ export { boxedPosture, deepseekConfinement } from "./confinement.ts";
 export { DEEPSEEK_ATTACHMENTS, DEEPSEEK_EFFORTS, DEEPSEEK_LAUNCH, DEEPSEEK_MODES, deepseekControl } from "./control.ts";
 export type { DeepSeekControlOptions, DeepSeekSessionControl } from "./control.ts";
 export { deepseekRpcFailure, deepseekTurnFailure } from "./failure.ts";
+export {
+  DEEPSEEK_OFFICIAL_MODELS,
+  deepseekModelValue,
+  mapDeepSeekConfigOptionsModels,
+  parseDeepSeekDumpConfig,
+  parseDeepSeekModelTuple,
+  readDeepSeekFallbackModels,
+} from "./models.ts";
 
 export {
   DEFAULT_DSH_HOME,

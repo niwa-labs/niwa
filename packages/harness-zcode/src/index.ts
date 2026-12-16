@@ -22,6 +22,12 @@ export { ZcodeReading } from "./reading.ts";
 export type { ZcodeReadingOptions } from "./reading.ts";
 export { zcodeControl } from "./control.ts";
 export type { ZcodeControlOptions, ZcodeMcpOptions, ZcodePermissionPolicy, ZcodeSessionControl } from "./control.ts";
+export {
+  ZCODE_BUILTIN_PROVIDER_CONFIG_FILE_ENV,
+  extractZcodeLiveModels,
+  readZcodeConfiguredModels,
+  resolveZcodeBuiltinConfigPath,
+} from "./models.ts";
 
 /**
  * The sides a ZCode instance has by default.

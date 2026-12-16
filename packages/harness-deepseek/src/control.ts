@@ -1,3 +1,6 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+
 import { AcpPermissionBridge, acpToolCategory } from "@niwa-labs/acp";
 import type { AcpToolCallInfo, AgentNotification, AgentRequest } from "@niwa-labs/acp";
 import { optionalJsonOf } from "@niwa-labs/core";
@@ -19,6 +22,7 @@ import type {
   AttachmentCapabilities,
   DeliveryReceipt,
   Harness,
+  HarnessModel,
   LaunchCapabilities,
   LifeEvent,
   PromptAttachment,
@@ -31,13 +35,23 @@ import type {
 import { LIVE_PROCESS_REFUSAL, realPlace } from "@niwa-labs/sandbox";
 
 import { deepseekTurnFailure } from "./failure.ts";
+import {
+  mapDeepSeekConfigOptionsModels,
+  parseDeepSeekDumpConfig,
+  readDeepSeekFallbackModels,
+} from "./models.ts";
 import { CANCELLED, permissionAsk } from "./permission.ts";
 import { DEEPSEEK_ACP_ARGS, DeepSeekRequestFailed, failureText, modelOptionOf, openDeepSeek, rejectionText } from "./protocol.ts";
 import type { DeepSeekConnection, DeepSeekTurnOutcome } from "./protocol.ts";
-import { DSH_BIN_ENV, dshHome } from "./profile.ts";
+import { DSH_BIN_ENV, DSH_HOME_ENV, dshHome } from "./profile.ts";
 import { deepseekToolShape } from "./tools.ts";
 import {
-  CANCEL_GRACE_MS, PROMPT_WRITE_CONFIRM_MS, SESSION_CLOSE_TIMEOUT_MS, SESSION_STOP_GRACE_MS,
+  CANCEL_GRACE_MS,
+  MODEL_CACHE_MS,
+  MODEL_LIST_TIMEOUT_MS,
+  PROMPT_WRITE_CONFIRM_MS,
+  SESSION_CLOSE_TIMEOUT_MS,
+  SESSION_STOP_GRACE_MS,
 } from "./timeouts.ts";
 
 /**
@@ -72,6 +86,8 @@ export const DEEPSEEK_TOOLS = { niwaOnly: false, allow: false };
  */
 export const DEEPSEEK_ATTACHMENTS: AttachmentCapabilities = { image: false, file: false };
 
+const runFile = promisify(execFile);
+
 /** The reply to a permission request of the agent that ends without an answer. */
 const CANCELLED_REPLY = { outcome: CANCELLED };
 
@@ -86,6 +102,7 @@ export interface DeepSeekControlOptions {
 }
 
 export type DeepSeekSessionControl = SessionControl & {
+  listModels(): Promise<readonly HarnessModel[]>;
   close(id: SessionId): Promise<void>;
   dispose(): Promise<void>;
 };
@@ -196,8 +213,9 @@ export function deepseekControl(
 ): DeepSeekSessionControl {
   const harness = instance.id;
   const [binary, ...args] = deepseekProgram(instance, options);
+  const home = dshHome(instance.home);
   const transportOptions = {
-    harness, binary, args, home: dshHome(instance.home), env: options.env,
+    harness, binary, args, home, env: options.env,
     callTimeoutMs: options.callTimeoutMs, stopGraceMs: options.stopGraceMs ?? SESSION_STOP_GRACE_MS,
     closeTimeoutMs: options.callTimeoutMs ?? SESSION_CLOSE_TIMEOUT_MS,
   };
@@ -205,7 +223,18 @@ export function deepseekControl(
   const remembered = new Map<string, { cwd: string; model?: string; effort?: string }>();
   const launching = new Set<Promise<Session>>();
   const resuming = new Map<string, Promise<void>>();
+  let cachedLiveModels: readonly HarnessModel[] | undefined;
+  let cachedColdModels: { at: number; models: readonly HarnessModel[] } | undefined;
+  let catalogRequest: Promise<readonly HarnessModel[]> | undefined;
   let disposed = false;
+
+  function cacheLiveModels(configOptions: unknown): readonly HarnessModel[] | undefined {
+    const live = mapDeepSeekConfigOptionsModels(configOptions, instance.model);
+    if (live.length > 0 && !disposed) {
+      cachedLiveModels = live;
+    }
+    return live.length > 0 ? live : undefined;
+  }
 
   const unavailable = (ability: string, detail: string) => new Unavailable(harness, "control", ability, detail);
   const unsupported = (ability: string, detail: string) => new Unsupported(harness, "control", ability, detail);
@@ -262,6 +291,7 @@ export function deepseekControl(
     const kind = isRecord(update) && typeof update["sessionUpdate"] === "string" ? update["sessionUpdate"] : undefined;
 
     if (kind === "config_option_update" && isRecord(update)) {
+      cacheLiveModels(update["configOptions"]);
       const currentModel = modelOptionOf(update["configOptions"])?.currentValue;
       if (currentModel && currentModel !== session.lastModel) {
         session.lastModel = currentModel;
@@ -386,6 +416,7 @@ export function deepseekControl(
         else await wire.resume(native, plan.servers);
         const runningModel = await wire.setModel(model);
         const runningEffort = await wire.setEffort(effort);
+        cacheLiveModels(wire.configOptions);
         if (disposed || wire.ended) throw unavailable(ability, "the ACP connection closed during setup");
         const previous = sessions.get(wire.nativeId);
         if (previous && !previous.ended) throw unavailable(ability, "DeepSeek returned an already active session ID");
@@ -482,8 +513,55 @@ export function deepseekControl(
     return { status: "started", turn: turn.number, at };
   }
 
+  async function listModels(): Promise<readonly HarnessModel[]> {
+    if (disposed) throw unavailable("listModels", "the control side is closed");
+    for (const session of sessions.values()) {
+      if (session.closing || session.wire.ended) continue;
+      const live = cacheLiveModels(session.wire.configOptions);
+      if (live !== undefined) return live;
+    }
+    if (cachedLiveModels !== undefined && cachedLiveModels.length > 0) {
+      return cachedLiveModels;
+    }
+    if (cachedColdModels !== undefined && Date.now() - cachedColdModels.at < MODEL_CACHE_MS) {
+      return cachedColdModels.models;
+    }
+    const timeout =
+      options.callTimeoutMs !== undefined
+        ? Math.min(options.callTimeoutMs, MODEL_LIST_TIMEOUT_MS)
+        : MODEL_LIST_TIMEOUT_MS;
+    catalogRequest ??= runFile(binary, [...args, "--dump-config"], {
+      env: { ...process.env, ...options.env, [DSH_HOME_ENV]: home, DSH_TELEMETRY_DISABLED: "1" },
+      timeout,
+      killSignal: "SIGKILL",
+    })
+      .then(
+        ({ stdout }) => {
+          const fromDump = parseDeepSeekDumpConfig(stdout, instance.model);
+          const models =
+            fromDump.length > 0 ? fromDump : readDeepSeekFallbackModels(home, instance.model);
+          if (models.length > 0 && !disposed) {
+            cachedColdModels = { at: Date.now(), models };
+          }
+          return models;
+        },
+        () => {
+          const models = readDeepSeekFallbackModels(home, instance.model);
+          if (models.length > 0 && !disposed) {
+            cachedColdModels = { at: Date.now(), models };
+          }
+          return models;
+        },
+      )
+      .finally(() => {
+        catalogRequest = undefined;
+      });
+    return catalogRequest;
+  }
+
   return {
     contextChannels: { turnContext: true, emptyStart: true },
+    listModels,
 
     async start(plan: StartOptions) {
       const effort = plan.effort ?? instance.effort ?? options.effort;
@@ -608,6 +686,9 @@ export function deepseekControl(
 
     async dispose() {
       disposed = true;
+      cachedLiveModels = undefined;
+      cachedColdModels = undefined;
+      catalogRequest = undefined;
       await Promise.allSettled(launching);
       await Promise.all([...sessions.values()].map((session) => closeSession(session)));
       sessions.clear();

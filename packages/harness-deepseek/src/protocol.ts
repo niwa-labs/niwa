@@ -1009,6 +1009,8 @@ export interface DeepSeekConnection {
   readonly ended: boolean;
   /** What the child wrote to its stderr, for the diagnostic of a failure. */
   readonly stderr: string;
+  /** Latest raw `configOptions` advertised by the agent for this session. */
+  readonly configOptions: unknown;
   initialize(): Promise<void>;
   create(servers?: readonly McpServerSpec[]): Promise<void>;
   resume(native: string, servers?: readonly McpServerSpec[]): Promise<void>;
@@ -1044,6 +1046,7 @@ export async function openDeepSeek(options: DeepSeekAcpOptions & {
     get nativeId() { return session.nativeId; },
     get ended() { return session.ended; },
     get stderr() { return session.stderr; },
+    get configOptions() { return session.configOptions; },
     initialize: () => transport.initialize(session),
     create: (servers) => open(servers),
     resume: (native, servers) => open(servers, native),
