@@ -1265,6 +1265,7 @@ if (command === "skill") {
     json &&
     command !== "log" &&
     command !== "agent" &&
+    command !== "wait" &&
     command !== "status" &&
     command !== STATUS_ACTION &&
     command !== "stop" &&

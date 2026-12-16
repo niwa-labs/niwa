@@ -56,6 +56,7 @@ import {
   wantsHelp,
 } from "./help.ts";
 import { LogUsage, log } from "./log.ts";
+import { WaitUsage, renderWaitResult, wait } from "./wait.ts";
 import {
   isStatusView,
   renderCauses,
@@ -91,6 +92,17 @@ export {
   type ShellKind,
 } from "./integrate.ts";
 export { log } from "./log.ts";
+export {
+  DEFAULT_WAIT_TIMEOUT_MS,
+  WAIT_USAGE,
+  WaitUsage,
+  parseDurationMs,
+  parseWaitArgs,
+  renderWaitResult,
+  targetKindOf,
+  wait,
+} from "./wait.ts";
+export type { ParsedWaitTarget, WaitOptions, WaitResult, WaitTargetKind } from "./wait.ts";
 export { isStatusView, logLine, renderStatus, renderStatusAgent } from "./render.ts";
 export type { StatusPluginView, StatusView } from "./render.ts";
 export { SKILL_NAME, installedText, listShippedSkills, skillFile, skillText } from "./skill/install.ts";
@@ -118,7 +130,7 @@ export interface CliResult {
  * and followed by reading again. `agent attach` reads the session it runs in from its environment, which
  * no action can see.
  */
-const BUILTIN = ["serve", "help", "log", "agent"] as const;
+const BUILTIN = ["serve", "help", "log", "agent", "wait"] as const;
 
 /** One builtin command. */
 export type Builtin = (typeof BUILTIN)[number];
@@ -481,7 +493,7 @@ export async function run(args: CliArgs, out: (text: string) => void): Promise<C
     return helpAt(args.home, args.args, args.token);
   }
   if (wantsHelp(args.args)) {
-    if (args.command === "log" || args.command === "agent" || args.command === "stop") {
+    if (args.command === "log" || args.command === "agent" || args.command === "stop" || args.command === "wait") {
       return { output: builtinHelp(args.command) ?? "", code: 0 };
     }
     if (args.command === "status") {
@@ -659,6 +671,15 @@ async function runBuiltin(
       const done = await runAgentCommand(api, args.args, { env: args.env ?? process.env, cwd: args.cwd ?? process.cwd() });
       if (!done.ok) throw new CliError(done.reason);
       return { output: args.json ? JSON.stringify(done.answer ?? null) : done.answer.briefing, code: 0 };
+    }
+    case "wait": {
+      try {
+        const done = await wait(api, args.args, args.json);
+        return { output: done.json ? JSON.stringify(done.result) : renderWaitResult(done.result), code: 0 };
+      } catch (error) {
+        if (error instanceof WaitUsage) throw new CliError(error.message);
+        throw error;
+      }
     }
     default:
       throw new CliError(`there is no command "${args.command}"`);

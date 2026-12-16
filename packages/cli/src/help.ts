@@ -20,6 +20,7 @@ import { INSERT_USAGE } from "./insert.ts";
 import { INTEGRATE_USAGE } from "./integrate.ts";
 import { LOG_USAGE } from "./log.ts";
 import { SKILL_USAGE } from "./skill/command.ts";
+import { WAIT_USAGE } from "./wait.ts";
 
 /** Maximum public non-generated actions shown inline in top-level help before switching to domains. */
 export const INLINE_ACTIONS_LIMIT = 25;
@@ -39,6 +40,7 @@ const CORE_COMMANDS: readonly { readonly command: string; readonly summary: stri
   { command: "web [--port N]", summary: "Start web Cockpit and print login link" },
   { command: "mcp [--catalog MODE]", summary: "Serve MCP over stdio (auto | search | direct; --profile)" },
   { command: "log [-n N] [-f] [filters]", summary: "Read or follow journal records" },
+  { command: "wait <id...> [options]", summary: "Wait for a session, swarm mission, workflow run, or request" },
   { command: "agent attach [<agent>]", summary: "Attach current native session to an agent" },
   { command: "skill [list|install|...]", summary: "View or install shipped agent skills" },
   { command: "help [<domain|action>]", summary: "Browse domains, actions, or flags (--all for all)" },
@@ -174,6 +176,31 @@ const BUILTIN_HELP: Readonly<Record<string, string>> = {
     "  --wait-ms <N>       Idle timeout in ms when following",
     "  --all               Include high-frequency activity and bookkeeping records",
     "  --json              Emit one JSON record per line",
+  ].join("\n"),
+  wait: [
+    `usage: ${WAIT_USAGE}`,
+    "",
+    "Wait for one or more Niwa entities and return as soon as the first wakes.",
+    "When multiple ids are given, waiters run concurrently and remaining waits cancel on first wakeup.",
+    "",
+    "Target ID prefixes:",
+    "  s-...               Session (calls session.turn-wait; wakes early on open input requests)",
+    "  m_...               Swarm mission (waits for new events from current head or --cursor)",
+    "  run-...             Workflow run (calls workflow.wait until finished or paused)",
+    "  req-...             Request (waits until status leaves \"open\")",
+    "",
+    "Options:",
+    "  -t, --timeout <dur> Timeout as seconds (30, 0) or suffixed duration (500ms, 30s, 5m, 1h)",
+    "                      Default: 600s (10 minutes). Use 0 for an instant non-blocking check.",
+    "  --cursor <N>        Swarm board cursor (since) for m_... targets (default: current head)",
+    "  --channel <name>    Swarm channel filter for m_... targets (e.g. main, *)",
+    "  --ignore-requests   Do not wake early on open session.reverse requests for s-... targets",
+    "  --json              Output structured JSON ({ target, kind, status, summary, data, elapsedMs })",
+    "",
+    "Examples:",
+    "  niwa wait s-3fa9c2 --timeout 5m",
+    "  niwa wait m_abc123 --cursor 12 --channel main",
+    "  niwa wait s-3fa9c2 m_abc123 run-9a1b2c --json",
   ].join("\n"),
   agent: [
     `usage: ${AGENT_USAGE}`,
