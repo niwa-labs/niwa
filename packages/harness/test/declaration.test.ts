@@ -263,7 +263,7 @@ test("an installation's profile is its kind's, from its own options, with the ho
   });
   expect(kind.profile.status).toBe("verified");
   expect(kind.bind({ id: "probe-a" }).profile).toEqual({ write: ["/tmp/probe-default"], read: ["/opt/probe-a"], net: ["api.example.com"] });
-  expect(kind.bind({ id: "probe-b", home: "/tmp/b", net: ["127.0.0.1:10081"] }).profile).toEqual({
+  expect(kind.bind({ id: "probe-b", home: "/tmp/b", net: ["api.example.com", "127.0.0.1:10081"] }).profile).toEqual({
     write: ["/tmp/b"],
     read: ["/opt/probe-b"],
     net: ["api.example.com", "127.0.0.1:10081"],

@@ -7,7 +7,7 @@ import { promptFromText, resolvePosture, sessionId, Unsupported } from "@niwa-la
 import { admit, onSpawn, realPlace, resolveProfile, sandbox } from "@niwa-labs/sandbox";
 import { tempDir, unconfined } from "@niwa-labs/testing";
 
-import { opencode, opencodeConfinement, opencodeKind } from "../src/index.ts";
+import { OPENCODE_API_HOSTS, opencode, opencodeConfinement, opencodeKind } from "../src/index.ts";
 
 const FAKE_ACP = fileURLToPath(new URL("./fixtures/fake-opencode-acp.ts", import.meta.url));
 
@@ -40,8 +40,11 @@ test("the profile grants the external opencode binary and XDG directories withou
   ]);
   expect(profile.read).toContain(cli);
   expect(profile.read.some((entry) => entry.includes("opencode-runtime"))).toBe(false);
-  expect(profile.net).toEqual([]);
+  expect(profile.net).toEqual([...OPENCODE_API_HOSTS]);
   expect(profile.listen).toBeUndefined();
+
+  const locked = opencode({ home: data, control: { binary: cli }, boxProfile: { net: [] } });
+  expect(resolveProfile(locked.profile!, locked.instance.id, { home, env: {} }).net).toEqual([]);
 });
 
 test("opencodeConfinement declares inner: none and refuses inner-only harness sandbox requests", () => {

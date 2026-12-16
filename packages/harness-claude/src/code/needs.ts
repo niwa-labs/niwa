@@ -64,12 +64,18 @@ const DEFAULT_HOME = homePath(".claude");
 /** The variable that tells Claude Code where its directory is. */
 const CONFIG_DIR_ENV = "CLAUDE_CONFIG_DIR";
 
+/** Default Anthropic API and Claude subscription / OAuth endpoints. */
+export const CLAUDE_API_HOSTS = [
+  "api.anthropic.com",
+  "platform.claude.com",
+] as const;
+
 /**
  * What a Claude Code installation needs inside a box: the `claude` binary it runs, its directory
  * (sessions, settings, plugins) and, for the default directory, the configuration file beside it,
- * and the endpoint of its model.
+ * and the endpoints of its model and subscription auth.
  *
- * On macOS the local login uses the installation's OAuth credentials.
+ * On macOS the local login also reads the installation's Keychain OAuth entry.
  */
 export function claudeProfile(home: string, executable: string | undefined): BoxProfile {
   const localLogin = process.platform === "darwin";
@@ -84,7 +90,7 @@ export function claudeProfile(home: string, executable: string | undefined): Box
         ...symlinkWriteTargets(home, userHome),
       ]),
     ],
-    net: localLogin ? ["api.anthropic.com", "platform.claude.com"] : ["api.anthropic.com"],
+    net: [...CLAUDE_API_HOSTS],
   });
 }
 

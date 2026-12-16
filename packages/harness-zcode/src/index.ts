@@ -91,6 +91,14 @@ export interface ZcodeInstanceOptions extends InstanceOptions {
 /** What the caller names of one installation: every part has a default. */
 export type ZcodeOptions = Partial<ZcodeInstanceOptions>;
 
+/** Default ZCode / Z.ai and BigModel Coding Plan subscription, API, and OAuth endpoints. */
+export const ZCODE_API_HOSTS = [
+  "api.z.ai",
+  "zcode.z.ai",
+  "open.bigmodel.cn",
+  "bigmodel.cn",
+] as const;
+
 /**
  * The kind "zcode". Each installation is bound to its own home (default `~/.zcode`): its sessions
  * are read from the database there, and its processes keep their sessions there.
@@ -103,8 +111,8 @@ export const zcodeKind = defineHarnessKind<ZcodeInstanceOptions>({
   detect: ZCODE_DETECTION,
   options: ZCODE_OPTIONS,
   home: () => join(homedir(), ".zcode"),
-  // Its launcher, the runtime it runs on (the `node` profile), and its home (sessions, their database, sign-in and
-  // configuration). Its model endpoint depends on the provider: the installation names it (`net`).
+  // Its launcher, the runtime it runs on (the `node` profile), its home (sessions, their database,
+  // sign-in and configuration), and its standard Z.ai / BigModel subscription and OAuth endpoints.
   // Installations using the browser broker opt in to binding in their private session temp.
   profile: {
     status: "admitted",
@@ -112,6 +120,7 @@ export const zcodeKind = defineHarnessKind<ZcodeInstanceOptions>({
       use: ["node"],
       read: bin(control?.binary ?? "zcode"),
       write: installationWrites(home),
+      net: [...ZCODE_API_HOSTS],
     }),
   },
   bind: ({ id, home, model, effort, control }) => ({

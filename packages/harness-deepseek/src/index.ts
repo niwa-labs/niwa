@@ -47,6 +47,7 @@ export { deepseekRpcFailure, deepseekTurnFailure } from "./failure.ts";
 export {
   DEFAULT_DSH_HOME,
   DEEPSEEK_API_HOST,
+  DEEPSEEK_API_HOSTS,
   DSH_BIN_ENV,
   DSH_HOME_ENV,
   DSH_HOME_ENV as DEEPSEEK_HOME_ENV,

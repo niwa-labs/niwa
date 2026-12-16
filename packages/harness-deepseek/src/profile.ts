@@ -37,6 +37,13 @@ export const DSH_BIN_ENV = "DSH_BIN";
 /** The endpoint of the DeepSeek models and files API. */
 export const DEEPSEEK_API_HOST = "api.deepseek.com";
 
+/** Default DeepSeek Harness inference, remote config, and platform/account endpoints. */
+export const DEEPSEEK_API_HOSTS = [
+  DEEPSEEK_API_HOST,
+  "harness.deepseek.com",
+  "platform.deepseek.com",
+] as const;
+
 /**
  * The home of an installation: the one it names, else `$DSH_HOME`, else `~/.dsh` — the order the
  * harness itself resolves its home in (`resolveDshHome`).
@@ -68,7 +75,7 @@ export function deepseekProfile(home: string, program: string): BoxProfile {
       use: ["node"],
       read: [...programPaths, ...(dependencyRoot ? [dependencyRoot] : [])],
       write: [home],
-      net: [DEEPSEEK_API_HOST],
+      net: [...DEEPSEEK_API_HOSTS],
       // Node walks up from the home for the package scope of every plugin of a profile: a
       // `package.json` it finds but may not read fails their imports, where a missing one is passed by.
       probes: [nodeResolution(home)],

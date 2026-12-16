@@ -115,6 +115,29 @@ export interface PiInstanceOptions extends InstanceOptions {
 /** What the caller names of one installation: every part has a default. */
 export type PiOptions = Partial<PiInstanceOptions>;
 
+/** Standard API and OAuth endpoints used by Pi's built-in model providers. */
+export const PI_API_HOSTS = [
+  "api.anthropic.com",
+  "platform.claude.com",
+  "api.openai.com",
+  "chatgpt.com",
+  "auth.openai.com",
+  "generativelanguage.googleapis.com",
+  "cloudcode-pa.googleapis.com",
+  "oauth2.googleapis.com",
+  "api.deepseek.com",
+  "api.x.ai",
+  "auth.x.ai",
+  "api.z.ai",
+  "open.bigmodel.cn",
+  "api.minimax.io",
+  "agent.minimax.io",
+  "api.kimi.com",
+  "auth.kimi.com",
+  "openrouter.ai",
+  "api.individual.githubcopilot.com",
+] as const;
+
 /**
  * The pi kind. Each installation is bound to its own agent directory (`home`, default
  * `~/.pi/agent`): its sessions are read from `<home>/sessions`, its processes run with that home, and
@@ -152,6 +175,7 @@ export const piKind = defineHarnessKind<PiInstanceOptions>({
       return {
         read: [...launcher, ...installs.flatMap((install) => bin(install)), ...bin(runtime), ...executable("node")],
         write: [home, ...(sessionsRoot === undefined ? [] : [sessionsRoot])],
+        net: [...PI_API_HOSTS],
       };
     },
   },

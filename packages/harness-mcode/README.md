@@ -14,7 +14,6 @@ import { mcode } from "@niwa-labs/niwa";
 harnesses.register(mcode({
   id: "mcode",
   model: "minimax/MiniMax-M3.1-Flash",
-  boxProfile: { net: ["agent.minimax.io"] },
 }));
 ```
 

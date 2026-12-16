@@ -155,6 +155,29 @@ function defaultHome({ control }: OpenCodeInstanceOptions): string {
   return defaultOpenCodeHome(control?.env);
 }
 
+/** Default OpenCode Zen, catalog, and standard model/subscription provider endpoints. */
+export const OPENCODE_API_HOSTS = [
+  "opencode.ai",
+  "api.opencode.ai",
+  "models.dev",
+  "api.anthropic.com",
+  "platform.claude.com",
+  "api.openai.com",
+  "chatgpt.com",
+  "auth.openai.com",
+  "generativelanguage.googleapis.com",
+  "oauth2.googleapis.com",
+  "api.deepseek.com",
+  "api.x.ai",
+  "auth.x.ai",
+  "api.z.ai",
+  "open.bigmodel.cn",
+  "api.minimax.io",
+  "agent.minimax.io",
+  "openrouter.ai",
+  "api.githubcopilot.com",
+] as const;
+
 /**
  * The kind `"opencode"`. Both sides share the installation's data directory (`$XDG_DATA_HOME/opencode`,
  * defaulting to `~/.local/share/opencode`).
@@ -184,6 +207,7 @@ export const opencodeKind = defineHarnessKind<OpenCodeInstanceOptions>({
             join(roots.XDG_STATE_HOME, "opencode"),
             join(roots.XDG_CACHE_HOME, "opencode"),
           ],
+          net: [...OPENCODE_API_HOSTS],
         };
       };
     },

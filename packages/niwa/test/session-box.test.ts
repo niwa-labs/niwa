@@ -24,7 +24,7 @@ import type { Host } from "@niwa-labs/host";
 import type { Harness, SessionControl, StartOptions } from "@niwa-labs/harness";
 import { harnessId, harnessKind, machineId } from "@niwa-labs/harness";
 import { claudeCodeKind } from "@niwa-labs/harness-claude";
-import { codexKind } from "@niwa-labs/harness-codex";
+import { CODEX_API_HOSTS, codexKind } from "@niwa-labs/harness-codex";
 import { deepseekKind } from "@niwa-labs/harness-deepseek";
 import { piKind } from "@niwa-labs/harness-pi";
 import { BoxRefused, boxSpec, sandbox, spawnAgent, useSandbox } from "@niwa-labs/sandbox";
@@ -142,7 +142,7 @@ test("a start that asks for nothing gets the project, the toolchains and its ins
 
   const spec = boxSpec(control.starts[0]?.box?.spec ?? { cwd: "/" });
   expect(strings(spec.write)).toEqual(expect.arrayContaining([work, homes.codex]));
-  expect(strings(spec.net)).toEqual(["api.openai.com", "chatgpt.com"]);
+  expect(strings(spec.net)).toEqual([...CODEX_API_HOSTS]);
   expect(strings(spec.closed)).toEqual(expect.arrayContaining([homes.claude, homes.pi, join(await realpath(homedir()), ".ssh")]));
   expect(strings(spec.closed)).not.toContain(homes.codex);
   const firstOnPath = (process.env["PATH"] ?? "").split(":").find((place) => place.startsWith("/usr/bin"));

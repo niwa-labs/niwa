@@ -18,6 +18,7 @@ export type {
   PermissionRequest as ClaudeCodePermissionRequest,
 } from "./code/index.ts";
 export { CLAUDE_OPTIONS, ClaudeOptions } from "./code/options.ts";
+export { CLAUDE_API_HOSTS } from "./code/needs.ts";
 export type { ClaudeBoxedApiKey } from "./code/needs.ts";
 export { CLAUDE_CODE_LAUNCH } from "./code/launch.ts";
 export { writeClaudeCodeFixtures } from "./code/fixtures.ts";

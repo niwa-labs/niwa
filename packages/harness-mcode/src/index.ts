@@ -6,7 +6,7 @@
 
 export * from "./mcode/index.ts";
 export { MCODE_ATTACHMENTS, MCODE_LAUNCH, mcodeModelOptionValue, servesSteer } from "./mcode/control.ts";
-export { mcodeCapabilities } from "./mcode/kind.ts";
+export { MCODE_API_HOSTS, mcodeCapabilities } from "./mcode/kind.ts";
 export { openReadonlySqlite } from "./mcode/durable.ts";
 export { FIXTURE_HARNESS, writeMcodeFixtures } from "./mcode/fixtures.ts";
 export { logPathOf, nativeIdFromDirName } from "./mcode/paths.ts";

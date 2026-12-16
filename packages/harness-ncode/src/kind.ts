@@ -113,6 +113,20 @@ const locationOf = (options: NcodeInstanceOptions) =>
     ...(profileNamed(options) === undefined ? {} : { profile: profileNamed(options) }),
   });
 
+/** Default Ncode / MiniMax subscription, API, and OAuth endpoints (global and China regions). */
+export const NCODE_API_HOSTS = [
+  "agent.minimax.io",
+  "account.minimax.io",
+  "api.minimax.io",
+  "platform.minimax.io",
+  "agent.minimax.cn",
+  "account.minimax.cn",
+  "api.minimax.cn",
+  "agent.minimaxi.com",
+  "api.minimaxi.com",
+  "www.minimaxi.com",
+] as const;
+
 const baseKind = defineHarnessKind<NcodeInstanceOptions>({
   name: "ncode",
   capabilities: ncodeCapabilities(),
@@ -125,9 +139,9 @@ const baseKind = defineHarnessKind<NcodeInstanceOptions>({
   },
   options: NCODE_OPTIONS,
   home: (options) => locationOf(options).home,
-  // Its program, the runtime the program runs on, and the active profile directory alone
+  // Its program, the runtime the program runs on, the active profile directory alone
   // (`<NCODE_HOME || ~/.ncode>/profiles/<profile || default>` — never the parent root or sibling
-  // profiles). Its model endpoint depends on the profile: the installation names it (`net`).
+  // profiles), and its standard MiniMax subscription and OAuth endpoints.
   profile: {
     status: "verified",
     of: (options) => (context) => {
@@ -140,6 +154,7 @@ const baseKind = defineHarnessKind<NcodeInstanceOptions>({
         ...(versioned === undefined ? { use: ["node"] } : {}),
         read: [...launcher, ...(versioned ?? distribution)],
         write: [options.home],
+        net: [...NCODE_API_HOSTS],
       };
     },
   },

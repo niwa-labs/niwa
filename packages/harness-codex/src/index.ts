@@ -111,6 +111,13 @@ const codexConfinement: HarnessConfinement = {
           : { inner: "on", approval: approvalOf(mode), launch: {}, enforcedBy: { reach: "harness", approval: "harness" } },
 };
 
+/** Default OpenAI Codex API, ChatGPT subscription, and OAuth token refresh endpoints. */
+export const CODEX_API_HOSTS = [
+  "api.openai.com",
+  "chatgpt.com",
+  "auth.openai.com",
+] as const;
+
 /**
  * The kind "codex". Each installation is bound to its own home (default `$CODEX_HOME`, else
  * `~/.codex`: where Codex itself looks): its rollouts are read from there, and its processes are
@@ -132,7 +139,7 @@ export const codexKind = defineHarnessKind<CodexInstanceOptions>({
     of: ({ home, sessionsDir, control }) => ({ bin }) => ({
       read: bin(control?.binary ?? "codex"),
       write: [home, ...(sessionsDir === undefined ? [] : [sessionsDir])],
-      net: ["api.openai.com", "chatgpt.com"],
+      net: [...CODEX_API_HOSTS],
     }),
   },
   confinement: codexConfinement,

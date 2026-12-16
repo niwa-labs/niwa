@@ -5,7 +5,7 @@
  * journals and ledgers) and the control side (`ncode acp`). It has no insert side.
  */
 
-export { ncode, ncodeCapabilities, ncodeKind, ncodeSides } from "./kind.ts";
+export { NCODE_API_HOSTS, ncode, ncodeCapabilities, ncodeKind, ncodeSides } from "./kind.ts";
 export type { NcodeInstanceOptions, NcodeOptions } from "./kind.ts";
 export {
   NCODE_OPTION_KEYS,

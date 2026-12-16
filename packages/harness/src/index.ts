@@ -180,7 +180,9 @@ function withProfileOverrides(
   const apply = (paths: ProfilePaths): ProfilePaths => {
     const { listen: defaultListen, ...rest } = paths;
     const listen = override?.listen === undefined ? defaultListen : override.listen;
-    const net = override?.net ?? (extraHosts?.length ? [...(paths.net ?? []), ...extraHosts] : paths.net);
+    const net =
+      override?.net ??
+      (extraHosts?.length ? [...new Set([...(paths.net ?? []), ...extraHosts])] : paths.net);
     return {
       ...rest,
       ...(net === undefined ? {} : { net }),

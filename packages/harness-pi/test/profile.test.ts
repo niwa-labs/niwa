@@ -17,7 +17,7 @@ import { profileConformance, promptFromText } from "@niwa-labs/harness";
 import { admit, nono, resolveProfile, sandbox } from "@niwa-labs/sandbox";
 import { live, unconfined } from "@niwa-labs/testing";
 
-import { piKind } from "../src/index.ts";
+import { PI_API_HOSTS, piKind } from "../src/index.ts";
 
 test("an installation's profile is its launcher, the install the launcher runs, its runtime, and its agent directory", () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "pi-profile-")));
@@ -36,8 +36,11 @@ test("an installation's profile is its launcher, the install the launcher runs, 
     // The install is a program: no other box finds it closed.
     expect(profile.programs).toContain(join(root, "agent", "install"));
     expect(profile.write).toEqual([join(root, "agent")]);
-    expect(profile.net).toEqual(["127.0.0.1"]);
+    expect(profile.net).toEqual([...PI_API_HOSTS, "127.0.0.1"]);
     expect(piKind.profile.status).toBe("verified");
+
+    const replaced = piKind.bind({ id: "pi-b", home: join(root, "agent"), boxProfile: { net: ["127.0.0.1"] } });
+    expect(resolveProfile(replaced.profile ?? {}, "pi-b", { home: "/home/u", env: { PATH: join(root, "path") } }).net).toEqual(["127.0.0.1"]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

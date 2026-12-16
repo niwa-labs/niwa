@@ -10,15 +10,19 @@ import { resolveProfile } from "@niwa-labs/sandbox";
 import type { InstanceOptions } from "@niwa-labs/harness";
 import { tempDir } from "@niwa-labs/testing";
 
-import { zcodeKind } from "../src/index.ts";
+import { ZCODE_API_HOSTS, zcodeKind } from "../src/index.ts";
 
-test("an installation's profile is its program, the runtime it runs on and its home, with the hosts the owner names", () => {
-  const binding = zcodeKind.bind({ id: "zcode-a", home: "/srv/zcode", control: { binary: "/bin/sh" }, net: ["api.z.ai"] });
+test("an installation's profile is its program, runtime, home, and standard Z.ai / BigModel endpoints", () => {
+  const plain = zcodeKind.bind({ id: "zcode-default", home: "/srv/zcode", control: { binary: "/bin/sh" } });
+  const defaultProfile = resolveProfile(plain.profile ?? {}, "zcode-default", { home: "/home/u", env: { PATH: "/nowhere" } });
+  expect(defaultProfile.read).toEqual(["/bin/sh"]);
+  expect(defaultProfile.write).toEqual(["/srv/zcode"]);
+  expect(defaultProfile.net).toEqual([...ZCODE_API_HOSTS]);
+  expect(defaultProfile.unixSocketBind).toBeUndefined();
+
+  const binding = zcodeKind.bind({ id: "zcode-a", home: "/srv/zcode", control: { binary: "/bin/sh" }, net: ["api.z.ai", "proxy.example.com"] });
   const profile = resolveProfile(binding.profile ?? {}, "zcode-a", { home: "/home/u", env: { PATH: "/nowhere" } });
-  expect(profile.read).toEqual(["/bin/sh"]);
-  expect(profile.write).toEqual(["/srv/zcode"]);
-  expect(profile.net).toEqual(["api.z.ai"]);
-  expect(profile.unixSocketBind).toBeUndefined();
+  expect(profile.net).toEqual([...ZCODE_API_HOSTS, "proxy.example.com"]);
   expect(zcodeKind.profile.status).toBe("admitted");
 });
 
@@ -31,7 +35,7 @@ test("an installation accepts mixed bind entries and retains legacy hosts and pa
   const profile = resolveProfile(binding.profile ?? {}, "zcode-bind", { home, env: { PATH: "/nowhere" } });
   expect(profile.unixSocketBind).toEqual(["sessionTemp", { dir: join(home, "run") }]);
   expect(profile.write).toEqual(["/srv/zcode"]);
-  expect(profile.net).toEqual(["api.z.ai"]);
+  expect(profile.net).toEqual([...ZCODE_API_HOSTS]);
 });
 
 test("the profile grants the actual database directory when the installation links outside its home", async () => {

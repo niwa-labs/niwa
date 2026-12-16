@@ -73,6 +73,20 @@ export type McodeOptions = Partial<McodeInstanceOptions>;
 const binaryOf = (options: McodeInstanceOptions): string =>
   options.control?.binary ?? options.binary?.path ?? DEFAULT_BINARY;
 
+/** Default MiniMax Code subscription, API, and OAuth endpoints (global and China regions). */
+export const MCODE_API_HOSTS = [
+  "agent.minimax.io",
+  "account.minimax.io",
+  "api.minimax.io",
+  "platform.minimax.io",
+  "agent.minimax.cn",
+  "account.minimax.cn",
+  "api.minimax.cn",
+  "agent.minimaxi.com",
+  "api.minimaxi.com",
+  "www.minimaxi.com",
+] as const;
+
 /** The kind "mcode". */
 export const mcodeKind = defineHarnessKind<McodeInstanceOptions>({
   name: "mcode",
@@ -82,14 +96,15 @@ export const mcodeKind = defineHarnessKind<McodeInstanceOptions>({
   detect: { binary: "mcode", home: "~/.minimax" },
   options: kindOptions("mcode", NoOptions),
   home: () => join(homedir(), ".minimax"),
-  // Its program, the runtime the program runs on, and its home directory (sign-in, sessions,
-  // logs, configuration). Its model endpoint is named by the installation (`net`).
+  // Its program, the runtime the program runs on, its home directory (sign-in, sessions,
+  // logs, configuration), and its standard MiniMax subscription and OAuth endpoints.
   profile: {
     status: "admitted",
     of: (options) => (context) => ({
       use: ["node"],
       read: context.bin(binaryOf(options)),
       write: [options.home],
+      net: [...MCODE_API_HOSTS],
     }),
   },
   bind: (options) => ({

@@ -26,6 +26,7 @@ import { nodeResolution, realPlace, resolveProfile, sandbox } from "@niwa-labs/s
 import { tempDir } from "@niwa-labs/testing";
 
 import {
+  DEEPSEEK_API_HOSTS,
   DEEPSEEK_CAPABILITIES,
   DEEPSEEK_HOME_ENV,
   DEEPSEEK_LAUNCH,
@@ -153,7 +154,7 @@ test("the endpoints of the model are replaced through the standard API of the fi
     // keeps the official one beside it.
     const binding = deepseek({ id: "deepseek-a", home: join(root, "home"), net: ["llm.example.com"] });
     const profile = resolveProfile(binding.profile ?? {}, "deepseek-a", { home: root, env: {} });
-    expect(profile.net).toEqual(["api.deepseek.com", "llm.example.com"]);
+    expect(profile.net).toEqual([...DEEPSEEK_API_HOSTS, "llm.example.com"]);
 
     // `boxProfile.net` replaces them: that is the standard API of the finding.
     const replaced = deepseek({
@@ -167,7 +168,7 @@ test("the endpoints of the model are replaced through the standard API of the fi
     // Without either, the official endpoint of the DeepSeek models is the one.
     const plain = deepseek({ id: "deepseek-c", home: join(root, "home") });
     const official = resolveProfile(plain.profile ?? {}, "deepseek-c", { home: root, env: {} });
-    expect(official.net).toEqual(["api.deepseek.com"]);
+    expect(official.net).toEqual([...DEEPSEEK_API_HOSTS]);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -194,8 +195,8 @@ test("the profile of an installation holds its program, the runtime and its own 
     expect(profile.write).not.toContain(homedir());
     expect(() => deepseek({ id: "deepseek-unsafe", home: homedir() })).toThrow("separate directory");
 
-    // The endpoint of its model.
-    expect(profile.net).toEqual(["api.deepseek.com"]);
+    // The endpoints of its model and account sign-in.
+    expect(profile.net).toEqual([...DEEPSEEK_API_HOSTS]);
 
     // Nothing is proved live yet: the profile of the kind is admitted.
     expect(deepseekKind.profile.status).toBe("admitted");

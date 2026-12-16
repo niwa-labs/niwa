@@ -99,7 +99,7 @@ A session of this kind needs, inside a box:
 - the package it was installed in;
 - its own home, to write: the profiles it boots, the sessions it persists, its cache and the
   credentials file beside them;
-- the endpoint of its model: `api.deepseek.com`, and nothing else.
+- the standard DeepSeek API and account endpoints: `api.deepseek.com`, `harness.deepseek.com`, and `platform.deepseek.com`.
 
 Use a dedicated DSH home. To configure another provider endpoint, set `net` to add a host or
 `boxProfile.net` to replace the list.

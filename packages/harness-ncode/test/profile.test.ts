@@ -16,7 +16,7 @@ import { profileConformance } from "@niwa-labs/harness";
 import { BoxRefused, boxSpec, nono, resolveProfile, sandbox } from "@niwa-labs/sandbox";
 import { live } from "@niwa-labs/testing";
 
-import { ncodeKind } from "../src/index.ts";
+import { NCODE_API_HOSTS, ncodeKind } from "../src/index.ts";
 
 const covers = (root: string, path: string): boolean => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep);
 
@@ -39,8 +39,19 @@ function makeSqliteDeps(modulesDir: string): string[] {
   });
 }
 
-test("ncodeKind declares a verified profile", () => {
+test("ncodeKind declares a verified profile and standard MiniMax API and OAuth hosts", () => {
   expect(ncodeKind.profile.status).toBe("verified");
+  const plain = ncodeKind.bind({ id: "ncode-default", home: "/srv/ncode" });
+  expect(resolveProfile(plain.profile!, "ncode-default", { home: "/home/u", env: { PATH: "/absent" } }).net).toEqual([...NCODE_API_HOSTS]);
+
+  const extended = ncodeKind.bind({ id: "ncode-ext", home: "/srv/ncode", net: ["agent.minimax.io", "llm.internal"] });
+  expect(resolveProfile(extended.profile!, "ncode-ext", { home: "/home/u", env: { PATH: "/absent" } }).net).toEqual([
+    ...NCODE_API_HOSTS,
+    "llm.internal",
+  ]);
+
+  const replaced = ncodeKind.bind({ id: "ncode-proxy", home: "/srv/ncode", boxProfile: { net: ["llm.internal"] } });
+  expect(resolveProfile(replaced.profile!, "ncode-proxy", { home: "/home/u", env: { PATH: "/absent" } }).net).toEqual(["llm.internal"]);
 });
 
 test("a versioned ncode launcher reads only its current package and pinned Node", () => {

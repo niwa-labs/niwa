@@ -11,8 +11,9 @@ Use an Ncode executable that lists `--no-builtin-tools` and
 
 To select a separate local build in `host.ts`, register it like any other Ncode
 installation. The binary can be an installed launcher or the distribution's
-executable `dist/cli.js`. Use your model provider's host for the box network
-allowlist.
+executable `dist/cli.js`. Standard MiniMax API and OAuth endpoints are allowed
+by default; set `net` to add extra hosts or `boxProfile.net` to replace them for
+a custom provider host.
 
 ```ts
 import { ncode } from "@niwa-labs/niwa";

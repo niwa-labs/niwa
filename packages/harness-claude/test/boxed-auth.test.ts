@@ -8,6 +8,7 @@ import { harnessId, promptFromText } from "@niwa-labs/harness";
 import { homePath, nono, onBoxManifest, onSpawn, resolveProfile, spawnAgent } from "@niwa-labs/sandbox";
 import { fakeSdkQuery, tempDir } from "@niwa-labs/testing";
 
+import { CLAUDE_API_HOSTS } from "../src/index.ts";
 import { claudeCodeControl } from "../src/code/control.ts";
 import { claudeCodeKind } from "../src/code/index.ts";
 import { ClaudeSdkControl } from "../src/sdk/control.ts";
@@ -31,7 +32,7 @@ test("both Claude installations declare only their OAuth service for local login
       const binding = kind.bind({ id: "claude-local", home });
       const profile = resolveProfile(binding.profile, "claude-local", machine);
       expect(profile.keychainRead).toEqual(process.platform === "darwin" ? names : undefined);
-      expect(profile.net).toEqual(process.platform === "darwin" ? ["api.anthropic.com", "platform.claude.com"] : ["api.anthropic.com"]);
+      expect(profile.net).toEqual([...CLAUDE_API_HOSTS]);
     }
   }
 });

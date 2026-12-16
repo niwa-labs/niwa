@@ -15,7 +15,7 @@ import { profileConformance } from "@niwa-labs/harness";
 import { nono, resolveProfile } from "@niwa-labs/sandbox";
 import { live } from "@niwa-labs/testing";
 
-import { codexKind } from "../src/index.ts";
+import { CODEX_API_HOSTS, codexKind } from "../src/index.ts";
 
 test("an installation's profile is its program, its home, and the endpoints of its model and sign-in", () => {
   const binding = codexKind.bind({ id: "codex-a", home: "/srv/codex-a", control: { binary: "/bin/sh" } });
@@ -23,7 +23,7 @@ test("an installation's profile is its program, its home, and the endpoints of i
   expect(profile.write).toEqual(["/srv/codex-a"]);
   expect(profile.read).toContain("/bin/sh");
   expect(profile.programs).toContain("/bin/sh");
-  expect(profile.net).toEqual(["api.openai.com", "chatgpt.com"]);
+  expect(profile.net).toEqual([...CODEX_API_HOSTS]);
   expect(codexKind.profile.status).toBe("verified");
 });
 
