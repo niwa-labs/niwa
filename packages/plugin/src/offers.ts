@@ -374,3 +374,18 @@ export interface HistoryAcceleratorOffer {
  * Reader is `"host"` so it may be installed in any order relative to `history` and `sessions`.
  */
 export const HISTORY_ACCELERATOR: OfferKey<HistoryAcceleratorOffer> = offerKey("history.accelerator", "host");
+
+/** The managed-session index, exposed only to the host's protected MCP admission path. */
+export interface McpTurnSessions {
+  byId(id: string): McpTurnSession | undefined;
+  byMark(mark: string): McpTurnSession | undefined;
+}
+
+export interface McpTurnSession {
+  readonly id: string;
+  readonly mark: string;
+  readonly protected: boolean;
+  readonly ended: boolean;
+}
+
+export const MCP_TURN_SESSIONS: OfferKey<McpTurnSessions> = offerKey("mcp.turn.sessions", "host");

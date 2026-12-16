@@ -425,7 +425,11 @@ export interface PluginApi {
    * rights of `parent`, who started it; omit `grant` only to mint a fresh token bound to an
    * existing active grant for the same subject (preserving its GrantId and prior approvals).
    */
-  issueToken(kind: "session" | "run", id: string, opts: { grant?: Grant; parent: Caller }): Token;
+  issueToken(kind: "session" | "run", id: string, opts: {
+    grant?: Grant;
+    parent: Caller;
+    mcpTurnFence?: import("@niwa-labs/core").McpTurnToken;
+  }): Token;
   /**
    * The rights of a subject started at `caller`'s request: what `caller` has, narrowed to what was
    * asked for, or the masks that were asked for and are not its own. A caller that nothing

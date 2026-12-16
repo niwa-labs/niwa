@@ -52,3 +52,12 @@ test("pi names the tools of a server mcp__<server>__<tool>, with every other cha
   expect(piToolPattern("niwa")).toBe("mcp__niwa__*");
   expect(piToolPattern("my-server.v2")).toBe("mcp__my_server_v2__*");
 });
+
+test("a protected MCP credential stays with the registered child instead of the tool environment", () => {
+  const secured = { ...niwa, env: { ...niwa.env, NIWA_MCP_TURN_FENCE: "1" } };
+  process.env[PI_MCP_SERVERS_ENV] = encodeServers([secured]);
+  const registered = load();
+  expect(process.env[PI_MCP_SERVERS_ENV]).toBeUndefined();
+  expect(registered[0]?.config.env).toEqual(secured.env);
+  expect(load()).toEqual(registered);
+});

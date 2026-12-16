@@ -8,6 +8,8 @@
  * tools through a script tool, which a session of niwa's tools is not to depend on.
  */
 
+import { MCP_TURN_FENCE_ENV } from "@niwa-labs/core";
+import type { PiMcpServer } from "./servers.ts";
 import { PI_MCP_SERVERS_ENV, decodeServers, ensureNiwaDirectCatalog } from "./servers.ts";
 
 /** The entry of pi's `mcpServers` that the extension registers. */
@@ -23,10 +25,17 @@ export interface PiMcpApi {
   registerMcpServer(name: string, config: PiMcpServerConfig): void;
 }
 
+let protectedServers: PiMcpServer[] | undefined;
+
 export default function niwaPiTools(pi: PiMcpApi): void {
   const text = process.env[PI_MCP_SERVERS_ENV];
-  if (text === undefined || text.trim() === "") return;
-  for (const raw of decodeServers(text)) {
+  const servers = text === undefined || text.trim() === "" ? protectedServers ?? [] : decodeServers(text);
+  if (servers.some((server) => server.name === "niwa" && server.env[MCP_TURN_FENCE_ENV] === "1")) {
+    // The registered child receives the credential. Other tools spawned by Pi do not inherit it.
+    protectedServers = servers;
+    delete process.env[PI_MCP_SERVERS_ENV];
+  }
+  for (const raw of servers) {
     const server = ensureNiwaDirectCatalog(raw);
     pi.registerMcpServer(server.name, { command: server.command, args: server.args, env: server.env, exposure: "direct" });
   }

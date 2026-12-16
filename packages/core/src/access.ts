@@ -50,6 +50,9 @@ export function closedPlacesOf(home: string): string[] {
 /** The environment variable that carries a session's token into the process it started. */
 export const TOKEN_ENV = "NIWA_ID";
 
+/** Marks the dedicated stdio server of an opted-in managed session. */
+export const MCP_TURN_FENCE_ENV = "NIWA_MCP_TURN_FENCE";
+
 /** The id of a principal: not empty, no whitespace. */
 export function principalId(text: string): PrincipalId {
   if (typeof text !== "string" || text.length === 0 || /\s/.test(text)) {
@@ -199,8 +202,9 @@ export function boundaryOf(value: VerifiedPrincipal | VerifiedChannel): string {
  */
 export type ScopePolicy = Grant | readonly RuleSpec[];
 
-/** The live restrictions of a scope, computed per request: any error it throws denies the request. */
-export type ScopePolicyFn = () => ScopePolicy | Promise<ScopePolicy>;
+/** Live restrictions of a scope. The host supplies the trusted caller for requests. An owner may
+ * query a policy without a request. A policy that throws denies the request. */
+export type ScopePolicyFn = (caller?: Caller) => ScopePolicy | Promise<ScopePolicy>;
 
 /** The public face of an action as a scope offers it: a tool of the catalog the scope may call. */
 export interface ScopedTool {

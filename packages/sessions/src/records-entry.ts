@@ -35,6 +35,7 @@ export {
   SessionRetryChanged,
   SessionStarted,
   SessionStartReserved,
+  SessionMcpTurnProtected,
   SessionSubagent,
   SessionToolDelta,
   SessionTransferred,

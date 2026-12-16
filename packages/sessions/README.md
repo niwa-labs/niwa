@@ -72,3 +72,43 @@ api.offer(SESSION_ENVIRONMENT_CONTEXT, {
 Providers receive a filtered copy of the snapshot. Use trusted static text for system instructions and put the plugin name in `environmentContext.systemProviders` to authorize that role. Section IDs are namespaced by plugin and provider. Sections can declare their ordering tier, require a channel or explicitly permit fallback from system to ordinary input. Installed providers are trusted host code and must keep sensitive data out of their section text. Required failures refuse before dispatch. The journal records the revision, section IDs, selected channels, readiness and dispatch state. Section text is stored as host artifacts.
 
 Claude SDK uses its system append option and needs a real first turn to name a new session. Codex and Ncode deliver ordinary context in the first input and support opening without a turn. Other adapters may opt in by declaring their supported channels. The original provider recipe survives restart. An ordinary cold resume prepares a fresh snapshot and checks the prior sandbox policy with the new private temp directory. Explicit owner recovery prepares a snapshot of the newly authorized launch. An uncertain first dispatch blocks further context initialization until reconciled. A configured system append records the channel selected during preparation. The snapshot describes launch-time configuration. Final runtime model selection, negotiated tools and OS enforcement have independent evidence.
+
+## Authorize MCP tools by turn in a shared Pi conversation
+
+Trusted host code may set `mcpTurnFenceFor` on `defaultComposition` or
+`sessions`. The synchronous callback receives
+`{ api, caller, stage, harness, profile?, sessionId? }`. Return `true`
+for conversations that require a bound turn. Use a host-owned source,
+such as the run record for the authenticated run principal, to select a
+workflow. The profile and action input can come from the requester.
+The policy defaults to leaving existing launches unchanged.
+
+A profile or an idle `session.start({ ..., prompt: "", mcpTurnFence: true })`
+can opt in explicitly. Use `host.mcpTurnFenceOf(sessionId)` to read the
+mode. It returns `"protected"`, `"legacy"` or `undefined` for an unknown
+managed session. To opt in on a legacy conversation, let it finish, put it
+to sleep, then call `session.resume({ session: sessionId, mcpTurnFence: true })`
+without a prompt. A hot upgrade is refused. Protected sessions retain the
+mode on subsequent resumes, including after a host restart. Cold resumes
+require a compatible Niwa MCP executable and trusted stdio client.
+
+Before sending each prompt from the shared conversation, call
+`host.beginMcpTurn(sessionId)` and associate its returned `{ sessionId, id }`
+with the authenticated user. Clear that association when the turn ends,
+and call `host.endMcpTurn(turn)` in a `finally` block. An old end call cannot
+close a newer turn. Keep authorization at the host and verify exact turn
+identity whenever applying rights to a resource. For example, a policy
+bound with `host.bindScope(principal, (caller) => ...)` receives the trusted
+client's `caller.mcpTurn`. The same caller reaches the action and the object's
+authorizer. A policy queried out of band may receive no turn. A protected
+policy should deny a missing or unrecognized turn.
+
+Only Niwa's registered MCP server can bind requests. It captures the current
+turn at the host, waits for an ordered ping response over the same stdio
+stream, and discards requests the client already cancelled. The host checks a
+one-use lease again at dispatch. The protected tool catalog contains schemas
+from the standing grant and the mode authorizes data and actions per call.
+Nested Pi tools use the same path when they invoke the registered Niwa MCP
+server. This contract covers that authenticated transport. A host should
+keep the dedicated transport credential out of model-visible inputs and
+treat the Pi process and its installed extensions as trusted code.

@@ -350,6 +350,7 @@ const SessionStartFields = z.object({
   operation: z.string().min(1).max(200).optional().describe("Idempotency key for safe retries"),
   schema: JsonSchemaValue.optional().describe("JSON Schema validating the first turn's answer"),
   stuckAfter: z.number().int().positive().optional().describe("Inactivity threshold in ms before marking turn stuck"),
+  mcpTurnFence: z.literal(true).optional().describe("Enable per-turn MCP authorization for an idle managed Pi session"),
   persistent: z
     .boolean()
     .optional()
@@ -359,7 +360,7 @@ const SessionStartFields = z.object({
 });
 
 const ProfileSchema = SessionStartFields.pick({
-  harness: true, model: true, effort: true, mode: true, context: true, box: true, tools: true,
+  harness: true, model: true, effort: true, mode: true, context: true, box: true, tools: true, mcpTurnFence: true,
 }).extend({
   harness: z.string().min(1),
   description: z.string().min(1),
@@ -424,6 +425,7 @@ export const sessionResume = actionRef("session.resume", {
     effort: z.string().min(1).optional().describe("Reasoning effort override"),
     context: ContextModeSchema.optional().describe("Context mode on cold launch (\"isolated\", \"project\", \"owner\")"),
     visible: VisibleActionsInputSchema.optional().describe("Narrowed MCP actions and disabled harness tools"),
+    mcpTurnFence: z.literal(true).optional().describe("Enable per-turn MCP authorization on an idle cold resume"),
     waitMs: TurnTimeout.describe("Wait up to this many ms for the prompt turn to settle and return result (ignored without a prompt; timeout leaves turn running)"),
     detail: z.enum(["summary", "full"]).optional().describe("Include full launch and duplicate handle fields"),
   }),

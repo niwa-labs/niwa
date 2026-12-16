@@ -45,6 +45,8 @@ export interface NiwaApi {
    * given as it is written down, and the schema does the rest.
    */
   call<I, O, In = I>(action: ActionTarget<I, O, In>, input: NoInfer<In>, opts?: CallOptions): Promise<O>;
+  /** Available only on an authenticated protected MCP transport. */
+  prepareMcpTurn?(signal?: AbortSignal): Promise<string>;
   /** What niwa is: its actions and its record types, with optional targeted filters. */
   describe(): Promise<Description>;
   describe(opts: DescribeOptions & { readonly parts?: undefined }): Promise<Description>;

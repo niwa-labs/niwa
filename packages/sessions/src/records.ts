@@ -519,12 +519,20 @@ export const SessionStartReserved = record(
     mark: z.string().optional(),
     tools: ToolsModeSchema.optional(),
     context: ContextModeSchema.optional(),
+    mcpTurnFence: z.literal(true).optional(),
     operation: z.string().min(1),
     /** The SHA-256 of the starting identity and input, so another caller or request cannot replay it. */
     digest: z.string().min(1),
     /** The directory the session is started in, when it was given one. */
     cwd: z.string().optional(),
   }),
+  { providerOnly: "sessions" },
+);
+
+/** A managed conversation requires a host-issued turn for its MCP tools, including on cold resume. */
+export const SessionMcpTurnProtected = record(
+  "session.mcp-turn.protected",
+  z.object({ sessionId: NiwaSessionIdSchema }),
   { providerOnly: "sessions" },
 );
 
@@ -788,6 +796,7 @@ export const SESSION_TYPES = [
   SessionRetryCancelled,
   SessionRetryStopped,
   SessionStartReserved,
+  SessionMcpTurnProtected,
   SessionStartNamed,
   SessionStartUnsent,
   SessionStartFailed,

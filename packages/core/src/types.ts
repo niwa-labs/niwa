@@ -68,9 +68,17 @@ export interface Grant {
  * A client carries the principal its token gave the connection and, when that token limits it,
  * the grant in force; a client with no principal is a plain `client` principal.
  */
+export interface McpTurn {
+  readonly sessionId: string;
+  /** An opaque identifier minted by the host for one turn of this session. */
+  readonly id: string;
+}
+
+export type McpTurnToken = "required" | "transport";
+
 export type Caller =
   | { kind: "host" }
-  | { kind: "client"; id: ClientId; principal?: Principal; grant?: GrantId }
+  | { kind: "client"; id: ClientId; principal?: Principal; grant?: GrantId; mcpTurn?: McpTurn }
   | { kind: "handler"; handler: HandlerId };
 
 /** Host-stamped issuing plugin for protected action output. The original caller is retained. */
@@ -464,6 +472,8 @@ export interface CallOptions {
    * conflict. It is the caller's: another caller's id is another call.
    */
   operation?: string;
+  /** A one-use lease from this connection's protected MCP turn preflight. Not an action argument. */
+  mcpTurnLease?: string;
   /**
    * Stop waiting for the answer: the caller's request was cancelled, so the call is cancelled with
    * it. The promise rejects with the signal's reason, and the host is told to stop the work it can
@@ -619,7 +629,7 @@ export const CORE = {
   recordRefused: "niwa.record.refused",
   handlerFailed: "niwa.handler.failed",           // { handler, record, seq, error }
   stateChanged: "niwa.state.changed",             // { plugin, name, op, value }
-  accessIssued: "niwa.access.issued",             // { mac, principal }
+  accessIssued: "niwa.access.issued",             // { mac, principal, mcpTurnFence? }
   accessGranted: "niwa.access.granted",           // { principal, rules, parent? }
   accessClosed: "niwa.access.closed",             // { grant, principal, reason }
   accessDecided: "niwa.access.decided",           // { principal, verb, name, grant, outcome, rule?, reason?, missing? }

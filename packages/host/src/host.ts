@@ -6,6 +6,7 @@
 // - reactive subscriptions track a persisted cursor per handler and advance only after handling;
 // - a client is named by the host from the connection, never by what it sends.
 
+import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { chmodSync, existsSync, mkdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import type { Database } from "bun:sqlite";
@@ -92,6 +93,8 @@ import type {
   Grant,
   AppendEntry,
   Caller,
+  McpTurn,
+  McpTurnToken,
   Effect,
   ClientId,
   DescribeOptions,
@@ -125,6 +128,7 @@ import type {
   Timestamp,
   StoredRecord,
   Token,
+  TokenMac,
   TracedRecord,
   Verb,
   RecordReadQuery,
@@ -147,6 +151,7 @@ import {
 } from "@niwa-labs/core/journal";
 import type { Permit, SqliteJournalHandle } from "@niwa-labs/core/journal";
 import { Doors, loadHostKey } from "./doors.ts";
+import { MCP_TURN_SESSIONS } from "@niwa-labs/plugin";
 import { ScopeBindings, resolveScope, scopedStanding, visibleRules } from "./scope.ts";
 import {
   readOwnerToken,
@@ -485,8 +490,19 @@ class Feed {
 /** Live frames a client may have waiting in its socket queue; the frames past it are dropped. */
 const MAX_LIVE_BACKLOG = 256;
 
+interface McpTurnLease {
+  readonly turn: McpTurn;
+  readonly grant: NonNullable<Extract<Caller, { kind: "client" }>["grant"]>;
+  readonly expiresAt: number;
+}
+
+const MCP_TURN_LEASE_TTL_MS = 15_000;
+const MAX_MCP_TURN_LEASES = 128;
+
 /** One connection of a client. Its caller is named by the host: the label is only for people. */
 class Connection {
+  readonly mcpTurnLeases = new Map<string, McpTurnLease>();
+  mcpTransport?: TokenMac;
   /** The subscriptions this connection opened: closed with it. */
   readonly feeds = new Set<Feed>();
   /** The live channels this connection listens on: closed with it. */
@@ -584,6 +600,10 @@ class Connection {
   drop(): void {
     this.open = false;
     this.queue.length = 0;
+    if (this.mcpTransport !== undefined) {
+      this.mcpTurnLeases.clear();
+      for (const controller of this.cancellable.values()) controller.abort();
+    }
     for (const feed of this.feeds) feed.close();
     for (const feed of this.liveFeeds) feed.close();
   }
@@ -647,6 +667,8 @@ function errorMessage(error: unknown): string {
 }
 
 class Niwa implements Host {
+  private readonly mcpTurns = new Map<string, McpTurn>();
+  private readonly mcpTurnConnections = new WeakMap<Caller, Connection>();
   private readonly home: string;
   private startedAt = 0;
   private readonly plugins = new Map<PluginName, Installed>();
@@ -3132,8 +3154,12 @@ class Niwa implements Host {
    * Make a token for a principal, keep its MAC in the journal, and give the token to the caller.
    * A principal that is given a grant has it recorded with the grant it came from.
    */
-  private issue(principal: Principal, opts: { grant?: Grant; parent?: Caller }): Token {
+  private issue(principal: Principal, opts: { grant?: Grant; parent?: Caller; mcpTurnFence?: McpTurnToken }): Token {
+    if (opts.mcpTurnFence !== undefined && principal.kind !== "session") {
+      throw new DeniedError("Only a session can use protected MCP credentials");
+    }
     const doors = this.requireDoors();
+    const newlyProtected = opts.mcpTurnFence !== undefined && !doors.isProtectedMcpMark(principal.id);
     if (opts.parent !== undefined) {
       const parent = this.access.standing(opts.parent);
       if (parent.kind === "closed") throw new DeniedError(`the parent's grant was closed: ${parent.reason}`);
@@ -3146,7 +3172,10 @@ class Niwa implements Host {
       stream: streamId("access"),
       type: CORE_TYPES.accessIssued,
       schema: 1,
-      data: { mac: doors.macOf(secret), principal },
+      data: {
+        mac: doors.macOf(secret), principal,
+        ...(opts.mcpTurnFence === undefined ? {} : { mcpTurnFence: opts.mcpTurnFence }),
+      },
       actor: { kind: "host" },
       cause: null,
       root: id,
@@ -3154,6 +3183,12 @@ class Niwa implements Host {
     const parent = opts.parent === undefined ? undefined : this.access.parentOf(opts.parent);
     const granted = opts.grant === undefined ? [] : [this.access.grantRecord(principal, opts.grant, parent)];
     if (this.append([issued, ...granted]).length === 0) throw new Error("the token was not recorded");
+    if (newlyProtected || opts.mcpTurnFence === "transport") {
+      // Retire old subscriptions and credentials when entering protected mode or replacing a server.
+      for (const connection of this.connections) {
+        if (connection.principal.kind === "session" && connection.principal.id === principal.id) connection.end();
+      }
+    }
     return secret;
   }
 
@@ -3238,6 +3273,7 @@ class Niwa implements Host {
    * emit or a read under such a rule is a denial.
    */
   private async authorize(caller: Caller, verb: Verb, name: string, how?: AuthorizeHow): Promise<void> {
+    if (!this.stillMcpTurn(caller)) throw new DeniedError("The protected MCP turn ended before authorization");
     let standing = this.access.standing(caller);
     // A principal bound to a live policy is held to it here too: what it does through a plugin that
     // asks `authorize` before each thing is held to the grant and the policy together.
@@ -3281,6 +3317,7 @@ class Niwa implements Host {
       });
       throw new DeniedError(answer.reason, this.detailsOf(answer, decision));
     }
+    if (!this.stillMcpTurn(caller)) throw new DeniedError("The protected MCP turn ended during authorization");
   }
 
   private detailsOf(answer: Extract<Permit, { allowed: false }>, record: RecordId | undefined): DeniedDetails | undefined {
@@ -3290,6 +3327,98 @@ class Niwa implements Host {
 
   issueToken(principal: Principal, opts?: { grant?: Grant; parent?: Caller }): Token {
     return this.issue(principal, opts ?? {});
+  }
+
+  private mcpTurnSessions() {
+    return this.offersAt(MCP_TURN_SESSIONS, undefined).find((offer) => offer.plugin === "sessions")?.value;
+  }
+
+  mcpTurnFenceOf(sessionId: string): "protected" | "legacy" | undefined {
+    const session = this.mcpTurnSessions()?.byId(sessionId);
+    return session === undefined ? undefined : session.protected ? "protected" : "legacy";
+  }
+
+  beginMcpTurn(sessionId: string): McpTurn {
+    const session = this.mcpTurnSessions()?.byId(sessionId);
+    if (!session?.protected || session.ended || session.mark === "") {
+      throw new DeniedError("The session is not open in protected MCP mode");
+    }
+    if (this.access.standing(this.callerOfPrincipal(principalOf("session", session.mark))).kind !== "limited") {
+      throw new DeniedError("The protected session does not have an active grant");
+    }
+    const turn = Object.freeze({ sessionId: session.id, id: randomUUID() });
+    this.mcpTurns.set(turn.sessionId, turn);
+    return turn;
+  }
+
+  endMcpTurn(turn: McpTurn): boolean {
+    if (this.mcpTurns.get(turn.sessionId)?.id !== turn.id) return false;
+    return this.mcpTurns.delete(turn.sessionId);
+  }
+
+  private protectedMcpCaller(caller: Caller): boolean {
+    const mark = caller.kind === "client" && caller.principal?.kind === "session" ? caller.principal.id : undefined;
+    return mark !== undefined && (this.doors?.isProtectedMcpMark(mark) === true ||
+      this.mcpTurnSessions()?.byMark(mark)?.protected === true);
+  }
+
+  private activeMcpTurn(connection: Connection, caller: Caller): McpTurn {
+    if (caller.kind !== "client" || caller.principal?.kind !== "session" ||
+        this.doors?.isCurrentMcpTransport(caller.principal.id, connection.mcpTransport) !== true) {
+      throw new DeniedError("Protected MCP calls require a dedicated transport");
+    }
+    const session = this.mcpTurnSessions()?.byMark(caller.principal.id);
+    if (!session?.protected || session.ended || session.mark !== caller.principal.id) {
+      throw new DeniedError("This MCP transport no longer belongs to the protected session");
+    }
+    const turn = this.mcpTurns.get(session.id);
+    if (turn === undefined) throw new DeniedError("No protected MCP turn is active");
+    return turn;
+  }
+
+  private leaseMcpTurn(connection: Connection, caller: Caller): string {
+    const turn = this.activeMcpTurn(connection, caller);
+    const standing = this.access.standing(caller);
+    if (standing.kind !== "limited") throw new DeniedError("No active grant for the protected MCP transport");
+    const now = Date.now();
+    const leases = connection.mcpTurnLeases;
+    for (const [id, lease] of leases) {
+      if (lease.expiresAt <= now || lease.turn.id !== turn.id) leases.delete(id);
+    }
+    if (leases.size >= MAX_MCP_TURN_LEASES) throw new DeniedError("Too many pending protected MCP calls");
+    const key = randomUUID();
+    leases.set(key, { turn, grant: standing.id, expiresAt: now + MCP_TURN_LEASE_TTL_MS });
+    return key;
+  }
+
+  private pinnedMcpCaller(connection: Connection, caller: Caller, key: string | undefined, operation: string | undefined): Caller {
+    if (!this.protectedMcpCaller(caller) && key === undefined && connection.mcpTransport === undefined) return caller;
+    if (key === undefined || operation !== undefined || caller.kind !== "client") {
+      throw new DeniedError("Protected MCP calls require a fresh turn lease and do not accept operation replay");
+    }
+    const lease = connection.mcpTurnLeases.get(key);
+    connection.mcpTurnLeases.delete(key);
+    const turn = this.activeMcpTurn(connection, caller);
+    const standing = this.access.standing(caller);
+    if (lease === undefined || lease.expiresAt <= Date.now() ||
+        lease.turn.id !== turn.id || standing.kind !== "limited" || lease.grant !== standing.id) {
+      throw new DeniedError("The protected MCP call expired or has already been used");
+    }
+    const pinned: Caller = Object.freeze({ ...caller, mcpTurn: turn });
+    this.mcpTurnConnections.set(pinned, connection);
+    return pinned;
+  }
+
+  private stillMcpTurn(caller: Caller): boolean {
+    if (caller.kind !== "client" || caller.mcpTurn === undefined) return true;
+    const connection = this.mcpTurnConnections.get(caller);
+    const mark = caller.principal?.id;
+    if (!connection?.isOpen || mark === undefined || !this.doors?.isCurrentMcpTransport(mark, connection.mcpTransport)) return false;
+    const live = this.mcpTurnSessions()?.byId(caller.mcpTurn.sessionId);
+    const standing = this.access.standing(caller);
+    return live?.protected === true && !live.ended && live.mark === caller.principal?.id &&
+      this.mcpTurns.get(live.id)?.id === caller.mcpTurn.id &&
+      standing.kind === "limited" && standing.id === caller.grant;
   }
 
   /**
@@ -3356,7 +3485,7 @@ class Niwa implements Host {
     const bound = principal === undefined || !this.scopes.any ? undefined : this.scopes.of(principal);
     if (bound === undefined && extra === undefined) return undefined;
     if (standing.kind === "closed" || standing.kind === "off") return { standing };
-    const verdict = await resolveScope([...(bound ?? []), ...(extra ?? [])]);
+    const verdict = await resolveScope([...(bound ?? []), ...(extra ?? [])], caller);
     if (verdict.kind === "failed") return { failed: verdict.reason };
     return { standing: scopedStanding(standing, verdict.grant, { irreversible: this.access.irreversible }) };
   }
@@ -4191,8 +4320,9 @@ class Niwa implements Host {
   }
 
   /** Lightweight caller-scoped wire `describe` sharing cached action/type schemas and skipping unrequested parts. */
-  private async describeFor(caller: Caller, opts?: DescribeOptions): Promise<Description | PartialDescription> {
+  private async describeFor(caller: Caller, opts?: DescribeOptions, standingOnly = false): Promise<Description | PartialDescription> {
     const described = await this.buildDescription(caller, opts);
+    if (standingOnly) return described;
     // A principal bound to a live policy sees only the actions that grant and policy both let it call on
     // at least one target; a policy that cannot be had shows none.
     const live = this.scopes.any ? await this.liveStanding(caller, this.access.standing(caller)) : undefined;
@@ -4523,6 +4653,10 @@ class Niwa implements Host {
         return { kind: "denied", reason, ...(denied === undefined ? {} : { denied }) };
       }
     }
+    // Authorization may have awaited live policies. The action must enter under the same turn.
+    if (!this.stillMcpTurn(caller) || (caller.kind === "client" && caller.mcpTurn !== undefined && signal?.aborted)) {
+      return { kind: "denied", reason: "The protected MCP turn ended before dispatch" };
+    }
     // Host-registered snapshot read mode: normal auth + denial audit already ran above;
     // skip durable operation bookkeeping and strictly forbid journal emits or write transactions.
     if (found.snapshotRead === true) {
@@ -4754,6 +4888,7 @@ class Niwa implements Host {
     this.server = undefined;
     for (const connection of this.connections) connection.drop();
     this.connections.clear();
+    this.mcpTurns.clear();
     for (const feed of this.feeds) feed.close();
     this.feeds.clear();
     this.liveBus.close();
@@ -4791,17 +4926,28 @@ class Niwa implements Host {
       return;
     }
     const caller = this.callerOf(connection);
+    const protectedSession = this.protectedMcpCaller(caller);
+    if (protectedSession && message.op !== "hello" && message.op !== "mcp.turn-lease" &&
+        message.op !== "call" && message.op !== "cancel" && message.op !== "describe") {
+      // Raw wire reads, subscriptions and writes cannot be authorized for an individual tool call.
+      refuse(connection, message.id, new DeniedError("Use a protected MCP tool for this operation"));
+      return;
+    }
     switch (message.op) {
       case "hello":
         if (connection.greet(message.client, this.doors?.holderOf(message.token))) {
+          connection.mcpTransport = this.doors?.mcpTransportCredential(message.token);
           connection.send({ id: message.id, ok: true, value: { client: connection.caller } });
         } else {
           refuse(connection, message.id, new Error("this connection said hello already"));
         }
         return;
+      case "mcp.turn-lease":
+        return reply(connection, message.id, async () => this.leaseMcpTurn(connection, caller));
       case "call": {
         const { action: target, input, operation } = message;
         return reply(connection, message.id, async () => {
+          const pinned = this.pinnedMcpCaller(connection, caller, message.mcpTurnLease, operation);
           // The right to cancel this call is held from the moment the work starts, so a cancel that
           // follows the call onto the wire finds it; it is given up when the call ends, whatever it ended with.
           const cancelled = new AbortController();
@@ -4811,12 +4957,12 @@ class Niwa implements Host {
             // when it starts, so a cancel that comes while it runs still finds its controller.
             const registered = this.resolveActionByName(target);
             if (operation === undefined || registered?.snapshotRead === true) {
-              return await this.runAction(caller, target, input, true, message.reason, undefined, cancelled.signal);
+              return await this.runAction(pinned, target, input, true, message.reason, undefined, cancelled.signal);
             }
             this.operations.requireNamed(connection.isNamed, operation);
             const recovery = registered?.recovery;
-            return await this.operations.once(caller, operation, target, input, recovery, (id, began, actor) =>
-              this.runAction(caller, target, input, true, message.reason, { operation: id, began, actor }, cancelled.signal),
+            return await this.operations.once(pinned, operation, target, input, recovery, (id, began, actor) =>
+              this.runAction(pinned, target, input, true, message.reason, { operation: id, began, actor }, cancelled.signal),
             );
           } finally {
             if (connection.cancellable.get(message.id) === cancelled) connection.cancellable.delete(message.id);
@@ -4860,7 +5006,13 @@ class Niwa implements Host {
                 ...(message.plugin === undefined ? {} : { plugin: message.plugin }),
                 ...(message.parts === undefined ? {} : { parts: message.parts }),
               };
-        return reply(connection, message.id, () => this.describeFor(caller, filter));
+        return reply(connection, message.id, () => {
+          if (protectedSession && this.doors?.isCurrentMcpTransport(connection.principal.id, connection.mcpTransport) !== true) {
+            throw new DeniedError("Protected MCP catalog requires its registered transport");
+          }
+          // Principals may list static schemas in their standing ceiling. No contextual data is read here.
+          return this.describeFor(caller, filter, protectedSession);
+        });
       }
       case "live.send": {
         const { channel, data } = message;

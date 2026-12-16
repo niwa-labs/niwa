@@ -41,6 +41,7 @@ import {
   DeniedError,
   IdIndex,
   JsonSchemaValue,
+  MCP_TURN_FENCE_ENV,
   TOKEN_ENV,
   UnknownId,
   ValidationError,
@@ -67,7 +68,7 @@ import {
   toolNameOf,
 } from "@niwa-labs/core";
 import { CORE_TYPES } from "@niwa-labs/core";
-import { HISTORY_ACCELERATOR, SIGNAL_HANDLER, plugin, bindingOf } from "@niwa-labs/plugin";
+import { HISTORY_ACCELERATOR, MCP_TURN_SESSIONS, SIGNAL_HANDLER, plugin, bindingOf } from "@niwa-labs/plugin";
 import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 import { bindSignalOffers, createSignalBus } from "@niwa-labs/signal";
 import type { ActionContext, ArtifactRef, Caller, FaultCode, Grant, JournalReader, JsonValue, Principal, StoredRecord, Timestamp, Token } from "@niwa-labs/core";
@@ -202,7 +203,7 @@ import { normalizeDispatchError } from "./resilience.ts";
 import type { ExtendedTurnFailure } from "./resilience.ts";
 import { ToolFactsCollector } from "./tool-facts.ts";
 import type { OriginKind } from "./contracts.ts";
-import { TurnWaitResult } from "./contracts.ts";
+import { NiwaSessionIdSchema, TurnWaitResult } from "./contracts.ts";
 import { ModelCatalog } from "./model-catalog.ts";
 import { defineProfiles, type SessionProfiles } from "./actions.ts";
 export { defineProfiles, type SessionProfile, type SessionProfiles } from "./actions.ts";
@@ -232,6 +233,7 @@ import {
   SessionEnded,
   SessionMarked,
   SessionMcpStatus,
+  SessionMcpTurnProtected,
   SessionMessageChanged,
   SessionModel,
   SessionOperationCancelled,
@@ -539,9 +541,20 @@ function promptIsEmpty(prompt: Prompt): boolean {
   );
 }
 
+export interface McpTurnFenceContext {
+  readonly api: Pick<PluginApi, "home" | "journal">;
+  readonly caller: Caller;
+  readonly stage: "start" | "resume";
+  readonly harness: string;
+  readonly profile?: string;
+  readonly sessionId?: NiwaSessionId;
+}
+
 /** What the plugin is given: the harness installations it may read from. */
 export interface SessionsOptions {
   readonly profiles?: SessionProfiles;
+  /** Trusted launch policy. Returning true enables the durable fence for this conversation. */
+  readonly mcpTurnFenceFor?: (context: McpTurnFenceContext) => true | undefined;
   /**
    * The installations, each with the sides that serve it (`kind.bind(...)`): the bindings
    * themselves, or the registry they are kept in. Two installations of one kind are two
@@ -780,9 +793,15 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     actions: readonly string[],
     mark: string,
     token: Token,
+    protectedTransport?: Token,
   ): readonly McpServerSpec[] | undefined => {
     if (actions.length === 0) return undefined;
-    return [niwaServer(actions, { NIWA_VISIBLE: actions.join(","), NIWA_SESSION_MARK: mark, [TOKEN_ENV]: token })];
+    return [niwaServer(actions, {
+      NIWA_VISIBLE: actions.join(","),
+      NIWA_SESSION_MARK: mark,
+      [TOKEN_ENV]: protectedTransport ?? token,
+      ...(protectedTransport === undefined ? {} : { [MCP_TURN_FENCE_ENV]: "1" }),
+    })];
   };
   /** The profiles of the servers a session is given, by server (`mcp:niwa`): none when it is given none. */
   const serverProfilesOf = (actions: readonly string[]) => actions.length === 0 ? [] : mcpBoxProfiles([niwaServer(actions, {})]);
@@ -3193,8 +3212,17 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
      * session sees, so the core refuses every call outside it, and it is the one thing the
      * session's process is given.
      */
-    const tokenFor = (mark: string, rules: Grant, parent: Caller): Token =>
-      api.issueToken("session", mark, { grant: rules, parent });
+    const tokenFor = (mark: string, rules: Grant, parent: Caller, fenced = false): Token =>
+      api.issueToken("session", mark, { grant: rules, parent, ...(fenced ? { mcpTurnFence: "required" } : {}) });
+
+    const mcpTransportFor = (mark: string, parent: Caller): Token =>
+      api.issueToken("session", mark, { parent, mcpTurnFence: "transport" });
+
+    const requireMcpTurnTransport = (harness: string, actions: readonly string[]): void => {
+      if (instanceOf(bindings, harness).kind !== "pi" || options.niwaMcp === undefined || actions.length === 0) {
+        throw new SessionRefusal("mcp-turn-transport-unavailable", "Protected MCP requires a managed Pi session with a configured Niwa MCP server");
+      }
+    };
 
     const resolveBoxChoice = (
       harness: string,
@@ -3510,6 +3538,25 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     /** The persisted metadata of a session from the indexed `sessions` table. */
     const startedOf = (ref: SessionRef) =>
       api.db.open ? dbGetSession(api.db.client, ref, bootedAt) : undefined;
+
+    const mcpTurnProtected = (id: NiwaSessionId): boolean =>
+      (api.journal?.()?.find({ type: SessionMcpTurnProtected.name, field: "sessionId", equals: id }).length ?? 0) > 0;
+    const turnSession = (row: ReturnType<typeof startedOf>) => row === undefined ? undefined : {
+      id: row.id,
+      mark: row.grantMark ?? "",
+      protected: mcpTurnProtected(row.id),
+      ended: row.state === "ended",
+    };
+    api.offer(MCP_TURN_SESSIONS, {
+      byId(id) {
+        const parsed = NiwaSessionIdSchema.safeParse(id);
+        return parsed.success && api.db.open ? turnSession(dbGetSessionById(api.db.client, parsed.data, bootedAt)) : undefined;
+      },
+      byMark(mark) {
+        const ref = sessionOfMark(mark);
+        return ref === undefined ? undefined : turnSession(startedOf(ref));
+      },
+    });
 
     const checkActiveControl = (ref: SessionRef, caller: Caller): void => {
       authorizeControl(ref, caller);
@@ -4014,6 +4061,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 ...(reserved.mark === undefined ? {} : { grantMark: reserved.mark }),
                 startedAt: startedRec.at,
               });
+              if (reserved.mcpTurnFence) tx.emit(SessionMcpTurnProtected, { sessionId: issued });
               if (reserved.mark !== undefined) {
                 const markedRec = markSynced(tx.emit(SessionMarked, { session: ref, mark: reserved.mark }));
                 dbRecordMark(tx.client, ref, reserved.mark, markedRec.at);
@@ -4187,6 +4235,13 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           disabledTools: [...new Set([...(parent?.disabledTools ?? []), ...(input.visible?.disabledTools ?? [])])],
         };
         const visible = visibleFor(input.harness, callsOf(requested));
+        const fenced = input.mcpTurnFence === true || options.mcpTurnFenceFor?.({
+          api, caller: ctx.caller, stage: "start", harness: instance.id, profile: input.profile,
+        }) === true;
+        if (fenced) {
+          requireMcpTurnTransport(instance.id, visible.actions);
+          if (hasTurn(startPrompt)) throw new SessionRefusal("mcp-turn-requires-idle-start", "Start protected MCP sessions without a prompt, then bind their first turn");
+        }
         // Refused before a mark or a token is made: a start that asks for too much, or for a
         // box this machine cannot give, creates nothing.
         const rules = grantOfSession(ctx.caller, requested, visible);
@@ -4299,8 +4354,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           }
           slot?.beginDispatch?.({ signal: ctx.signal });
           const grantParent = persistent ? persistentGrantParentOf(ctx.caller) : ctx.caller;
-          token = tokenFor(mark, current, grantParent);
-          servers = serversOf(visible.actions, mark, token);
+          token = tokenFor(mark, current, grantParent, fenced);
+          servers = serversOf(visible.actions, mark, token, fenced ? mcpTransportFor(mark, grantParent) : undefined);
         } catch (error) {
           slot?.release("start-pre-dispatch-failed");
           if (boxed !== undefined) rmSync(boxed.temp, { recursive: true, force: true });
@@ -4308,7 +4363,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         }
         // Evict LRU idle warm processes on this harness when `maxWarm` is reached (independent of provider caps).
         await pool.makeRoom(instance.id);
-        await ctx.emit(SessionStartReserved, { operation, digest, mark, ...launchMeta, ...(cwd === undefined ? {} : { cwd }) }).catch((error: unknown) => {
+        await ctx.emit(SessionStartReserved, {
+          operation, digest, mark, ...launchMeta,
+          ...(cwd === undefined ? {} : { cwd }),
+          ...(fenced ? { mcpTurnFence: true } : {}),
+        }).catch((error: unknown) => {
           slot?.release("start-reserve-emit-failed");
           throw error;
         });
@@ -4417,6 +4476,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             grantMark: mark,
             startedAt: startedRec.at,
           });
+          if (fenced) tx.emit(SessionMcpTurnProtected, { sessionId: issued });
           const markedRec = markSynced(tx.emit(SessionMarked, { session: ref, mark }));
           dbRecordMark(tx.client, ref, mark, markedRec.at);
         });
@@ -4654,6 +4714,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       check?: () => void;
       admitSlot?: boolean;
       requireSubmitAnswer?: boolean;
+      mcpTurnFence?: true;
     }): Promise<z.output<typeof sessionResume.output>> => {
       const { ref, id, control, caller, ctx, prompt, rawPrompt, effort: requestedEffort, context: requestedContext, visible: explicitVisible, check, admitSlot = false, requireSubmitAnswer = false } = params;
       if (ended(ref)) {
@@ -4718,6 +4779,15 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         );
 
         const priorState = await control.state(id);
+        const alreadyFenced = owned !== undefined && mcpTurnProtected(owned.id);
+        const upgradeFence = !alreadyFenced && (params.mcpTurnFence === true || options.mcpTurnFenceFor?.({
+          api, caller, stage: "resume", harness: id.harness, sessionId: owned?.id,
+        }) === true);
+        const fenced = alreadyFenced || upgradeFence;
+        if (upgradeFence && (owned === undefined || priorState !== "unknown" || resumeHasTurn)) {
+          throw new SessionRefusal("mcp-turn-requires-cold-resume", "Resume a managed Pi session cold and without a prompt to enable the fence");
+        }
+        if (fenced) requireMcpTurnTransport(id.harness, visible.actions);
         const markClosed = restored !== undefined && sessionGrantClosed(restored.mark);
         const gone = priorState === "unknown" || markClosed || upgradingForAsk;
         if (gone && (options.environmentContext !== undefined || launchEnvironment.current(ref) !== undefined)) {
@@ -4804,12 +4874,17 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           ownerRun === undefined && issuer.kind === "client" && issuer.principal?.kind === "run"
             ? (restored?.parent ?? persistentGrantParentOf(issuer))
             : issuer;
+        if (upgradeFence && owned !== undefined) {
+          ctx.db.transaction((tx) => tx.emit(SessionMcpTurnProtected, { sessionId: owned.id }));
+        }
         const token =
           reuseMark && explicitVisible === undefined && !narrowedByIssuer && !upgradingForAsk
-            ? api.issueToken("session", mark, { parent: tokenParent })
-            : tokenFor(mark, rules, tokenParent);
+            ? api.issueToken("session", mark, { parent: tokenParent, ...(fenced ? { mcpTurnFence: "required" } : {}) })
+            : tokenFor(mark, rules, tokenParent, fenced);
         if (!reuseMark) issuedFreshMark = mark;
-        const servers = launches ? serversOf(visible.actions, mark, token) : undefined;
+        // A warm Pi process keeps its server and its credential. A cold launch replaces both.
+        const mcpTransport = fenced && gone ? mcpTransportFor(mark, tokenParent) : undefined;
+        const servers = launches && (!fenced || gone) ? serversOf(visible.actions, mark, token, mcpTransport) : undefined;
         // Record newly minted mark before the harness takes it on so its MCP server finds the session.
         if (!reuseMark) {
           ctx.db.transaction((tx) => {
@@ -5090,6 +5165,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             visible: input.visible,
             check,
             admitSlot: true,
+            mcpTurnFence: input.mcpTurnFence,
           }),
         );
         const compacted =

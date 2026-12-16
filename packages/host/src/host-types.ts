@@ -67,6 +67,11 @@ export interface Host extends NiwaApi {
    * of process, an external client). In-process only: nothing over the wire makes tokens.
    */
   issueToken(principal: Principal, opts?: { grant?: Grant; parent?: Caller }): Token;
+  /** Host-only control, outside the action catalogue. Session ids come from session.start/resume. */
+  mcpTurnFenceOf(sessionId: string): "protected" | "legacy" | undefined;
+  beginMcpTurn(sessionId: string): import("@niwa-labs/core").McpTurn;
+  /** Returns false for a closed or superseded turn. */
+  endMcpTurn(turn: import("@niwa-labs/core").McpTurn): boolean;
   /**
    * A principal held to its standing grant and to a live policy at once (see `PluginApi.scope`).
    * In-process only: the policy is code.

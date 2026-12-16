@@ -53,6 +53,7 @@ export function loadHostKey(home: string): Buffer {
 export const IssuedData = z.object({
   mac: z.string().min(1),
   principal: principalSchema,
+  mcpTurnFence: z.enum(["required", "transport"]).optional(),
 });
 
 /** The grant the owner has: it is the host's own, not a record. */
@@ -110,6 +111,8 @@ const keyOf = (principal: Principal): string => `${principal.kind}:${principal.i
 /** The tokens, the grants, the profiles and the switch the host made, folded from the journal. */
 export class Doors {
   private readonly holders = new Map<TokenMac, Principal>();
+  private readonly protectedMcpMarks = new Set<string>();
+  private readonly mcpCredentials = new Map<string, TokenMac>();
   private readonly grants = new Map<GrantId, GrantEntry>();
   /** The latest grant of each principal: a session that is resumed gets a new token and a new grant. */
   private readonly current = new Map<string, GrantId>();
@@ -130,7 +133,14 @@ export class Doors {
     switch (stored.type) {
       case CORE.accessIssued: {
         const issued = IssuedData.safeParse(stored.data);
-        if (issued.success) this.hold(issued.data.mac as TokenMac, issued.data.principal);
+        if (issued.success) {
+          const { mac, principal, mcpTurnFence } = issued.data;
+          this.hold(mac as TokenMac, principal);
+          if (principal.kind === "session" && mcpTurnFence !== undefined) {
+            this.protectedMcpMarks.add(principal.id);
+            if (mcpTurnFence === "transport") this.mcpCredentials.set(principal.id, mac as TokenMac);
+          }
+        }
         return;
       }
       case CORE.accessGranted: {
@@ -176,6 +186,21 @@ export class Doors {
   holderOf(secret: Token | undefined): Principal | undefined {
     if (secret === undefined) return undefined;
     return this.holders.get(this.macOf(secret));
+  }
+
+  isProtectedMcpMark(mark: string): boolean {
+    return this.protectedMcpMarks.has(mark);
+  }
+
+  mcpTransportCredential(secret: Token | undefined): TokenMac | undefined {
+    if (secret === undefined) return undefined;
+    const mac = this.macOf(secret);
+    const principal = this.holders.get(mac);
+    return principal?.kind === "session" && this.isCurrentMcpTransport(principal.id, mac) ? mac : undefined;
+  }
+
+  isCurrentMcpTransport(mark: string, credential: TokenMac | undefined): boolean {
+    return credential !== undefined && this.mcpCredentials.get(mark) === credential;
   }
 
   /** Did the host make a token for this principal? A connection with no token, or one the host did not make, holds none. */

@@ -14,6 +14,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import {
   CallToolRequestSchema,
+  EmptyResultSchema,
   InitializeRequestSchema,
   LATEST_PROTOCOL_VERSION,
   ListResourcesRequestSchema,
@@ -202,6 +203,8 @@ export interface McpServerOptions {
    * so the tool that answers a question can carry the exact schema of its open questions.
    */
   readonly mark?: string;
+  /** Private stdio transport for a protected managed session. */
+  readonly mcpTurnFence?: boolean;
   /** Who the server is: the token of the session it serves (`NIWA_ID`), else the owner's. */
   readonly token?: TokenSource;
   /** How the core client of a session is opened; by default, by connecting to the host of the home. */
@@ -215,7 +218,7 @@ export interface McpServerOptions {
 /** Build the MCP server of one home. */
 export function createMcpServer(opts: McpServerOptions): McpServer {
   const catalogMode: McpCatalogMode = opts.catalog ?? "auto";
-  const profile: McpProfile = opts.profile ?? "text";
+  const profile: McpProfile = opts.mcpTurnFence ? "text" : opts.profile ?? "text";
   // A server serves one transport, so one connection: its fallback session id is its own.
   const connectionId = randomUUID();
   const bindings = new Map<SessionId, Promise<Binding>>();
@@ -318,6 +321,10 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
   const shownTools = async (api: Binding["api"]): Promise<Tool[]> => {
     const loaded = await loadCatalog(api);
     if (loaded.searchableEntries.length === 0) return [];
+    if (opts.mcpTurnFence) {
+      // A tools/list notification has no turn. Show schema metadata without probing requests or tasks.
+      return loaded.effectiveMode === "direct" ? loaded.direct.tools : [buildToolSearchTool(loaded.domains), buildToolCallTool()];
+    }
     if (loaded.effectiveMode === "direct") {
       const withQuestions = await exactAnswerTool(
         api,
@@ -421,7 +428,7 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
     const { api } = await bindingOf(undefined);
     // A session whose visible list excludes `niwa.records.read` cannot follow the journal;
     // go straight to polling instead of probing and triggering a spurious denial record.
-    if (opts.visible !== undefined && !opts.visible.includes(RECORDS_READ_ACTION)) {
+    if (opts.mcpTurnFence || (opts.visible !== undefined && !opts.visible.includes(RECORDS_READ_ACTION))) {
       await poll(api);
       return;
     }
@@ -463,11 +470,22 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
-    const binding = await bindingOf(extra.sessionId);
     try {
+      const binding = await bindingOf(extra.sessionId);
+      const turnLease = opts.mcpTurnFence ? async (): Promise<string> => {
+        if (binding.api.prepareMcpTurn === undefined) throw new Error("Protected MCP transport is unavailable");
+        extra.signal.throwIfAborted();
+        const lease = await binding.api.prepareMcpTurn(extra.signal);
+        // The pong is queued behind this client's cancellation notifications on the same stdio stream.
+        // Capture the host turn first so a transition while waiting also invalidates this lease.
+        await server.request({ method: "ping" }, EmptyResultSchema, { timeout: 5000, signal: extra.signal });
+        extra.signal.throwIfAborted();
+        return lease;
+      } : undefined;
       const toolName = request.params.name;
       const rawArgs = (request.params.arguments ?? {}) as Record<string, unknown>;
       if (toolName === NIWA_OPEN || toolName === NIWA_GLANCE) {
+        if (opts.mcpTurnFence) throw new Error("Surface helpers are unavailable on a protected MCP transport");
         let cached = cachedCatalog;
         if (cached === undefined) cached = await loadCatalog(binding.api);
         if (toolName === NIWA_OPEN) {
@@ -499,6 +517,7 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
           },
           waitCapMs,
           extra.signal,
+          turnLease,
         ),
       );
     } catch (error) {
@@ -940,8 +959,8 @@ async function dispatchEntry(
   invalidateCatalog: () => void,
   waitCapMs: number,
   signal?: AbortSignal,
+  turnLease?: () => Promise<string>,
 ): Promise<unknown> {
-  const opts = signal === undefined ? undefined : { signal };
   // An action that takes no object has its input in `input`; otherwise fill `directory` always and `cwd` for non-read actions.
   const preparedInput = entry.wrapped
     ? args[WRAPPED_INPUT]
@@ -949,7 +968,9 @@ async function dispatchEntry(
   const actionNameStr = String(entry.action.name);
   const { input, cap } = applyMcpWaitCap(actionNameStr, preparedInput, waitCapMs);
   try {
-    const result = await api.call(entry.action.name, input, opts);
+    const mcpTurnLease = await turnLease?.();
+    signal?.throwIfAborted();
+    const result = await api.call(entry.action.name, input, signal === undefined && mcpTurnLease === undefined ? undefined : { signal, mcpTurnLease });
     return cap === undefined ? result : wrapStillRunningIfCapped(cap, preparedInput, result);
   } catch (error) {
     if (error instanceof HostError && error.code === "UnknownAction") invalidateCatalog();
@@ -967,6 +988,7 @@ async function callTool(
   invalidateCatalog: () => void,
   waitCapMs: number,
   signal?: AbortSignal,
+  turnLease?: () => Promise<string>,
 ): Promise<unknown> {
   const { api } = binding;
   let cached = getCached();
@@ -1000,7 +1022,7 @@ async function callTool(
     if (entry === undefined) {
       throw new Error(`action "${target}" is not available. Use ${TOOL_SEARCH} to find available actions.`);
     }
-    return dispatchEntry(api, entry, parsed.data.arguments ?? {}, invalidateCatalog, waitCapMs, signal);
+    return dispatchEntry(api, entry, parsed.data.arguments ?? {}, invalidateCatalog, waitCapMs, signal, turnLease);
   }
 
   let entry = cached.callableByTool.get(name);
@@ -1012,7 +1034,7 @@ async function callTool(
   if (entry === undefined) {
     throw new Error(`there is no tool "${name}"`);
   }
-  return dispatchEntry(api, entry, args, invalidateCatalog, waitCapMs, signal);
+  return dispatchEntry(api, entry, args, invalidateCatalog, waitCapMs, signal, turnLease);
 }
 
 /** The streams of a stdio server: the process's own unless a caller gives others. */

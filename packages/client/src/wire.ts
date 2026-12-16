@@ -86,6 +86,7 @@ export const callerSchema = z.discriminatedUnion("kind", [
     issuedBy: z.string().min(1).optional(),
     principal: principalSchema.optional(),
     grant: z.string().min(1).transform((id) => grantId(id)).optional(),
+    mcpTurn: z.strictObject({ sessionId: z.string().min(1), id: z.string().uuid() }).optional(),
   }),
   z.strictObject({ kind: z.literal("handler"), issuedBy: z.string().min(1).optional(), handler: handlerIdSchema }),
 ]);
@@ -193,7 +194,9 @@ export const clientMessageSchema = z.discriminatedUnion("op", [
     reason: z.string().min(1).optional(),
     /** The caller's id for the call: a retry under it answers what the first call answered. */
     operation: z.string().min(1).max(256).optional(),
+    mcpTurnLease: z.string().uuid().optional(),
   }),
+  z.strictObject({ id: requestIdSchema, op: z.literal("mcp.turn-lease") }),
   // The caller gave up on a call it made: its id names the call, and it is answered by the call
   // being cancelled, not by a message of its own.
   z.strictObject({ id: requestIdSchema, op: z.literal("cancel") }),

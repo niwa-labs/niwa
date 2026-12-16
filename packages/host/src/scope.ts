@@ -11,7 +11,7 @@
  * bound is denied too: nothing is let through for want of a restriction.
  */
 
-import type { Grant, NarrowOptions, Principal, RuleSpec, Standing } from "@niwa-labs/core";
+import type { Caller, Grant, NarrowOptions, Principal, RuleSpec, Standing } from "@niwa-labs/core";
 import { OWNER_GRANT_ID, RuleSpecSchema, grant, grantId, intersect, ruleText, specOf } from "@niwa-labs/core";
 import type { ScopePolicy, ScopePolicyFn } from "@niwa-labs/core";
 import { z } from "zod";
@@ -52,7 +52,7 @@ export class ScopeBindings {
     const key = keyOf(principal);
     const held = this.bound.get(key) ?? new Set<ScopePolicyFn>();
     // A function bound twice is two bindings: each is released by its own call.
-    const entry: ScopePolicyFn = () => policy();
+    const entry: ScopePolicyFn = (caller) => policy(caller);
     held.add(entry);
     this.bound.set(key, held);
     return () => {
@@ -91,13 +91,13 @@ export class ScopeBindings {
 }
 
 /** Compute the live policies of one request and hold them together: a failure of any is a failure of all. */
-export async function resolveScope(policies: readonly ScopePolicyFn[]): Promise<ScopeVerdict> {
+export async function resolveScope(policies: readonly ScopePolicyFn[], caller?: Caller): Promise<ScopeVerdict> {
   if (policies.length === 0) return { kind: "failed", reason: "no live scope is bound for this principal: it is denied" };
   let held: Grant | undefined;
   for (const policy of policies) {
     let next: Grant;
     try {
-      const value: ScopePolicy = await policy();
+      const value: ScopePolicy = await policy(caller);
       next = policyGrant(value);
     } catch (error) {
       return { kind: "failed", reason: `the live policy failed, so the call is denied: ${error instanceof Error ? error.message : String(error)}` };

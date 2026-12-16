@@ -942,7 +942,14 @@ class Client implements NiwaApi {
       input,
       ...(reason === undefined ? {} : { reason }),
       ...(operation === undefined ? {} : { operation }),
+      ...(opts?.mcpTurnLease === undefined ? {} : { mcpTurnLease: opts.mcpTurnLease }),
     }), opts?.signal)) as O;
+  }
+
+  async prepareMcpTurn(signal?: AbortSignal): Promise<string> {
+    const lease = await this.request((id) => ({ id, op: "mcp.turn-lease" }), signal);
+    if (typeof lease !== "string") throw new HostError("Invalid MCP turn lease from the host");
+    return lease;
   }
 
   /** What niwa is: its actions and its record types, with optional targeted filters. */

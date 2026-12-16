@@ -20,6 +20,7 @@
  */
 
 import { tokenOf } from "@niwa-labs/client";
+import { MCP_TURN_FENCE_ENV } from "@niwa-labs/core";
 import { serveMcp } from "@niwa-labs/mcp";
 import type { McpCatalogMode, McpProfile } from "@niwa-labs/mcp";
 
@@ -96,6 +97,7 @@ export async function runMcp(
     visible,
     ...(mark === undefined ? {} : { mark }),
     token,
+    mcpTurnFence: env[MCP_TURN_FENCE_ENV] === "1",
   });
   mcp.server.onclose = ((previous) => () => {
     previous?.();

@@ -51,6 +51,7 @@ export function webEndpointPlugin(home?: string): Plugin {
 /** What the default composition is made with. */
 export interface DefaultCompositionOptions {
   readonly profiles?: SessionsOptions["profiles"];
+  readonly mcpTurnFenceFor?: SessionsOptions["mcpTurnFenceFor"];
   /** The home of the host: the niwa MCP server of a session connects to it. */
   readonly home: string;
   /**
@@ -111,6 +112,7 @@ export function defaultComposition(options: DefaultCompositionOptions): Plugin[]
     ...(options.profiles === undefined ? {} : { profiles: options.profiles }),
     harnesses: options.harnesses,
     environmentContext: options.environmentContext,
+    mcpTurnFenceFor: options.mcpTurnFenceFor,
     sandbox: boxes,
     grantsFor: worktreeGrantsFor,
     linkedCheckoutReads,
