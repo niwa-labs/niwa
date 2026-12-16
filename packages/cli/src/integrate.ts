@@ -55,7 +55,7 @@ export function buildMcpbManifest(opts?: { readonly niwaHome?: string }): Record
     icon: "niwa.svg",
     name: "niwa",
     display_name: "Niwa",
-    version: "0.8.1",
+    version: "0.9.0",
     description: "Connect Claude Desktop to your local Niwa agent host with strictly read-only visual briefs.",
     author: { name: "Niwa Labs", url: "https://niwa.sh" },
     license: "MIT",

@@ -5,7 +5,7 @@ description: >-
   provider backed by `ui://niwa/statusline/default`, and open canonical `niwa://` targets.
 license: MIT
 metadata:
-  version: "0.8.1"
+  version: "0.9.0"
   category: developer-tools
 ---
 

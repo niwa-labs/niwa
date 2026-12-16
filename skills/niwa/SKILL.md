@@ -10,7 +10,7 @@ description: >-
   started you. Do not activate for work your own tools or native subagents can finish in this turn.
 license: MIT
 metadata:
-  version: "0.8.1"
+  version: "0.9.0"
   category: developer-tools
 ---
 

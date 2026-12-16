@@ -102,7 +102,7 @@ test("initializes honestly and applies a full model, its delayed effort picker, 
       "--add-dir", "src", "--add-dir", "test", "--include-default-customizations=false",
     ] },
     { method: "initialize", params: {
-      protocolVersion: 1, clientInfo: { name: "niwa", version: "0.8.1" },
+      protocolVersion: 1, clientInfo: { name: "niwa", version: "0.9.0" },
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
     } },
     { method: "session/new", params: {

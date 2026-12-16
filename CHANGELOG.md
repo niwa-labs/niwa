@@ -1,5 +1,69 @@
 # Changelog
 
+## 0.9.0 — 2026-12-16
+
+- Add the `@niwa-labs/decision` base plugin (`defineDecision`, `decision`,
+  workflow `decide()`, and `runDecisionProbeBatch`) for typed state decisions
+  with deterministic spec hashing, strict `noul`/`choice`/`score` invariants,
+  bounded-concurrency batch execution, generation-guarded circuit breaking, and
+  `llama-server`, pluggable `systemone`, and `scripted` engines.
+- Add typed access rule builders (`allow`, `ask`, `allowWildcard`,
+  `askWildcard`, `intersect`) and entry-boundary principal/channel minting in
+  `@niwa-labs/core`, fail-closed per-request live access scopes (`api.scope`,
+  `api.bindScope`, `api.requireScope`) intersected with standing grants, full
+  `RuleSpecSchema` support in workflow `visible`, a guard preventing limited
+  callers from widening persistent session grants on resume, and per-turn MCP
+  authorization fencing (`mcpTurnFenceFor`, `beginMcpTurn`/`endMcpTurn`) for
+  shared `pi` conversations.
+- Add named session launch profiles (`defineProfiles`, `profile` on
+  `session.start` and workflow agents), startup `ModelCatalog` warmup with
+  `harness.models.refresh`, `session.sleep` idle eviction, and `session.reopen`
+  conversation handoff; default `session.list` to managed sessions (updating
+  MCode `niwa agent attach` to query native history), support session-only
+  `session.turn-wait` calls with `idle`/`ended`, `still-running`, and early
+  `waiting-input` wakeups plus compact `session.turn-wait-many` summaries, and
+  add the unified `niwa wait` CLI command across sessions (`s-...`), Swarm
+  missions (`m_...`), workflow runs (`run-...`), and requests (`req-...`).
+- Make MCP discovery, host descriptions, and workflow reads lean: fix JSON
+  Schema compaction around data and property keys, add compact deterministic
+  agent signatures with cross-tool `$defs` deduplication, resolve exact
+  multi-name `tool_search` queries with compact default output and a
+  `detail: "schema"` pointer, cache one versioned catalog and BM25 index per
+  host digest, resolve Cockpit URLs via `surface.resolve`, cap blocking MCP
+  waits (`waitCapMs` / `NIWA_MCP_WAIT_CAP_MS`), omit default output and
+  contract schemas in `niwa.describe` and `workflow.check` with explicit
+  retrieval hints, and back `workflow.runs` with indexed queries.
+- Add shared worktree cleanup policy (`WorktreeCleanupPolicy`: `"on-land"`,
+  `"always"`, `"keep"`), the pin-aware `git.worktree.cleanup` action, and the
+  `cleanupWorktree` helper in `@niwa-labs/flow-code`; lower default daily
+  worktree retention from 30 days to 7 days.
+- Add the allow-list Linux Bubblewrap (`bwrap`) adapter to `@niwa-labs/sandbox`
+  with deterministic manifest flags, closed-path overlap refusals, binary
+  network policy, single-path Unix socket bind mounts, and confinement
+  metadata; support verified linked project worktrees under a closed
+  installation home without opening neighboring homes, and avoid calling
+  `realpathSync` on macOS TCC-protected `Library` paths.
+- Serve untrusted Niwa Apps through single-use, 30-second, viewer-bound
+  `/a/_/frame/<nonce>` opaque-origin sandboxed documents with exact script-hash
+  CSP, `no-store`, and `frame-ancestors 'self'`; require a scoped `api` for
+  non-owner requests, revalidate idle views and unload on viewer, grant, or
+  `viewer.accessRevision` changes, forward Cockpit/host theme preferences to
+  `window.niwa.ui.{theme,onTheme}`, and scan Streamdown styles across both
+  isolated and hoisted dependency layouts in `@niwa-labs/ui-kit`.
+- Add opt-in QuickJS `codemode` support (`PiSessionOptions`) to
+  `@niwa-labs/harness-pi` alongside served MCP tools in `niwa-only` mode,
+  export `KnownHarnessBlocks`, `ScriptHarnessBlocks`, and browser-pure
+  `@niwa-labs/harness/options`, and align `@niwa-labs/harness-ncode` with Ncode
+  0.5.0 (`--mode` including custom `config.yaml` IDs, `--prompt`, mode-deferred
+  model and thinking-effort defaults, expanded `NcodeSessionOptions` flags, and
+  warm-resume change refusals).
+- Restrict `@niwa-labs/harness-agy` launches to supported CLI options (removing
+  `--agent` and rejecting option-like directory values), create unpersisted
+  empty-start `@niwa-labs/harness-claude` SDK sessions with `sessionId` on
+  first `ask()` or resume instead of failing on `resume`, and suppress only the
+  expected synchronous `CLAUDE_SDK_CAN_USE_TOOL_SHADOWED` warning around
+  full-mode query setup while preserving `AskUserQuestion` handling.
+
 ## 0.8.1 — 2026-12-14
 
 - Add `basePath` routing across `@niwa-labs/cockpit` and `@niwa-labs/web` so
