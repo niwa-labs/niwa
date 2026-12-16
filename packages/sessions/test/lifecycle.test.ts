@@ -47,6 +47,7 @@ import {
   sessionEnd,
   sessionGet,
   sessionHandoff,
+  sessionResume,
   sessionStart,
   sessionTurnSend,
   sessionTurnWait,
@@ -290,6 +291,54 @@ describe("Pillar B — Conversation vs ProcessAttachment, Handoff & Parkable Tur
       // Only a single cold resume process was launched!
       expect(control.resumes).toHaveLength(1);
     } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
+
+  test("a limited issuer cannot widen a persistent session and its connected token is revoked", async () => {
+    const home = await tempHome();
+    const host = createNiwa({ home: home.path });
+    const control = new LifecycleControl("persistent-grant");
+    host.use(sessions({
+      harnesses: [{ instance: makeHarness(), control }],
+      niwaMcp: { command: "niwa", args: ["mcp"] },
+      sandbox: openBoxes(),
+    }));
+    await host.serve();
+
+    const principal = principalOf("client", "fixture-issuer");
+    const issuer = await connect({
+      home: home.path,
+      id: "fixture-issuer",
+      token: host.issueToken(principal, {
+        grant: grant(["call:session.start", "call:session.resume", "call:session.list", "call:session.get"]),
+      }),
+    });
+    try {
+      const session = await issuer.call(sessionStart, {
+        harness: HARNESS,
+        prompt: "",
+        cwd: home.path,
+        visible: { actions: ["session.list"] },
+      });
+      const token = control.starts[0]?.env?.[TOKEN_ENV];
+      if (!token) throw new Error("Missing session token");
+      const attached = await connect({ home: home.path, id: "fixture-session", token });
+      try {
+        await expect(attached.call(actionName("session.list"), {})).resolves.toBeDefined();
+        await expect(issuer.call(sessionResume, {
+          session: session.session,
+          visible: { actions: ["session.list", "session.get"] },
+        })).rejects.toThrow(/cannot widen its grant/);
+        await expect(attached.call(sessionGet, { id: session.session })).rejects.toThrow();
+        await host.call(actionName("access.grant.close"), { principal, reason: "fixture revoked" });
+        await expect(attached.call(actionName("session.list"), {})).rejects.toThrow();
+      } finally {
+        await attached.close();
+      }
+    } finally {
+      await issuer.close();
       await host.close();
       await home.cleanup();
     }

@@ -4550,7 +4550,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         })!;
         const visible = visibleFor(harness, callsOf(requested));
         let rules = grantOfSession(issuer, requested, visible);
-        if (ownerRun !== undefined && restored !== undefined) {
+        // A limited issuer may narrow a persistent session's tools. Reusing its
+        // mark must never add permissions to a token already in the process.
+        if (restored !== undefined && (ownerRun !== undefined || api.rights(issuer) !== "unlimited")) {
           const kept = narrow(restored.rules, specsOf(rules), { irreversible: (name) => api.effectOf(name) === "irreversible" });
           if ("refused" in kept) throw new SessionRefusal("wider-than-session", "a resumed session cannot widen its grant");
           rules = kept.rules;
