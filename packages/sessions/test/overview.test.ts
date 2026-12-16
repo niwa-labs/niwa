@@ -17,7 +17,7 @@ import { harnessId, harnessKind, machineId, sessionId } from "@niwa-labs/harness
 import { sandbox } from "@niwa-labs/sandbox";
 import { createNiwa, eventually, openBoxes, tempHome } from "@niwa-labs/testing";
 
-import { harnessModelsRefresh, harnessModels, sessionEnd, sessionOverview, sessionStart, sessions } from "../src/index.ts";
+import { defineProfiles, harnessModelsRefresh, harnessModels, sessionEnd, sessionOverview, sessionStart, sessions } from "../src/index.ts";
 
 class OverviewControl implements SessionControl {
   listModelsCalls = 0;
@@ -237,6 +237,15 @@ describe("session.overview", () => {
         sandbox: boxes,
         box: { allow: ["project", "toolchains", "git"] },
         boxByHarness: { codex: "harness" },
+        profiles: defineProfiles({
+          architect: {
+            harness: "claude",
+            description: "Deep architecture review",
+            vendor: "Anthropic",
+            model: "claude-opus-4-6",
+            effort: "high",
+          },
+        }),
         harnesses: [
           {
             instance: claudeInst,
@@ -339,9 +348,22 @@ describe("session.overview", () => {
 
       // Sessions empty initially.
       expect(overview.sessions).toEqual({ running: 0, idle: 0 });
+      expect(overview.profiles).toEqual([
+        { name: "architect", harness: "claude", description: "Deep architecture review", vendor: "Anthropic" },
+      ]);
 
-      // Detail: "full" expands model names/contextWindow, harness roots/sandbox notes, and box profileDetails.
+      // Detail: "full" expands model names/contextWindow, harness roots/sandbox notes, profile model/effort, and box profileDetails.
       const full = await host.call(sessionOverview, { harnesses: ["claude"], detail: "full", includeModels: true });
+      expect(full.profiles).toEqual([
+        {
+          name: "architect",
+          harness: "claude",
+          description: "Deep architecture review",
+          vendor: "Anthropic",
+          model: "claude-opus-4-6",
+          effort: "high",
+        },
+      ]);
       expect(full.harnesses).toHaveLength(1);
       expect(full.harnesses[0]?.root).toBe("/tmp/claude");
       expect(full.harnesses[0]?.sandbox).toEqual({

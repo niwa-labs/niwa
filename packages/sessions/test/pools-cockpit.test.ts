@@ -734,4 +734,356 @@ describe("sessions trusted UI screens", () => {
     expect((startCall?.input as { operation?: string }).operation).toBe(startCall?.operationId);
     expect(h.visited).toContain(formatTarget(target.entity("session", "s-created-99")));
   });
+
+  test("NewSessionScreen loads all paginated harness.models beyond overview cap and groups multiple providers", async () => {
+    const allModels = Array.from({ length: 20 }, (_, idx) => ({
+      id: `model-${String(idx + 1).padStart(2, "0")}`,
+      name: `Model ${idx + 1}`,
+      provider: idx < 12 ? "anthropic" : "google",
+      ...(idx === 0 ? { default: true } : {}),
+    }));
+
+    const h = createMockUiHarness({
+      onCall: (action, input) => {
+        if (action === "session.overview") {
+          return {
+            harnesses: [
+              {
+                name: "agy-main",
+                kind: "agy",
+                primary: true,
+                model: "model-01",
+                control: { start: true },
+                // Overview is truncated to 10 models
+                models: allModels.slice(0, 10),
+                modelsTotal: 20,
+                modelsSource: "live",
+                modelsUpdatedAt: Date.now(),
+              },
+            ],
+            profiles: [],
+          };
+        }
+        if (action === "harness.models") {
+          const req = input as { cursor?: string; limit?: number };
+          if (!req.cursor) {
+            return {
+              harness: "agy-main",
+              models: allModels.slice(0, 12),
+              source: "live",
+              updatedAt: Date.now(),
+              hasMore: true,
+              nextCursor: "page-2",
+            };
+          }
+          return {
+            harness: "agy-main",
+            models: allModels.slice(12),
+            source: "live",
+            updatedAt: Date.now(),
+          };
+        }
+        if (action === "session.pool.resolve") {
+          const req = input as { harness: string; model?: string };
+          return {
+            pool: req.model === "model-20" ? "google-pool" : "anthropic-pool",
+            available: true,
+          };
+        }
+        if (action === "session.start") {
+          return {
+            session: "s-agy-20",
+            ref: "agy-main native-20",
+            operation: (input as { operation?: string }).operation,
+          };
+        }
+        return {};
+      },
+    });
+
+    const container = await h.render(
+      createElement(NewSessionScreen.component, { params: {}, layout: "full", client: h.client }),
+    );
+    await h.flush();
+
+    const modelCalls = h.calls.filter((c) => c.action === "harness.models");
+    expect(modelCalls).toHaveLength(2);
+    expect(modelCalls[0]?.input).toMatchObject({ harness: "agy-main", limit: 100 });
+    expect(modelCalls[1]?.input).toMatchObject({ harness: "agy-main", limit: 100, cursor: "page-2" });
+
+    const modelSelect = container.querySelector<HTMLSelectElement>('select[name="model"]')!;
+    const optionValues = [...modelSelect.querySelectorAll("option")].map((o) => o.value);
+    expect(optionValues).toContain("model-01");
+    expect(optionValues).toContain("model-20");
+    expect(optionValues).not.toContain("__custom__");
+    expect(container.querySelector('[data-slot="toggle-custom-model"]')).toBeNull();
+    expect([...modelSelect.querySelectorAll("optgroup")].map((g) => g.label)).toEqual(["anthropic", "google"]);
+    expect(container.querySelector('[data-slot="models-status"]')?.textContent).toContain("Моделей: 20");
+
+    // Pick model #20 (beyond the old 10-model overview cap) and verify pool resolve + submit.
+    await act(async () => {
+      setInputValue(modelSelect, "model-20");
+    });
+    await h.flush();
+    expect(container.querySelector('[data-slot="pool-readiness"]')?.textContent).toContain("google-pool");
+
+    const form = container.querySelector("form")!;
+    const SubmitEventCtor = form.ownerDocument.defaultView?.Event ?? Event;
+    await act(async () => {
+      form.dispatchEvent(new SubmitEventCtor("submit", { bubbles: true, cancelable: true }));
+    });
+    await h.flush();
+
+    const startCall = h.calls.find((c) => c.action === "session.start");
+    expect(startCall?.input).toMatchObject({ harness: "agy-main", model: "model-20" });
+  });
+
+  test("NewSessionScreen auto-refreshes configured model catalog and supports manual refresh with error resilience", async () => {
+    let refreshed = false;
+    let refreshCount = 0;
+    let resolveSecondRefresh: ((val: unknown) => void) | undefined;
+
+    const h = createMockUiHarness({
+      onCall: (action) => {
+        if (action === "session.overview") {
+          return {
+            harnesses: [
+              {
+                name: "pi-main",
+                kind: "pi",
+                primary: true,
+                model: "configured-only",
+                control: { start: true },
+                models: [{ id: "configured-only", default: true }],
+                modelsSource: "configured",
+              },
+            ],
+            profiles: [],
+          };
+        }
+        if (action === "harness.models") {
+          if (!refreshed) {
+            return {
+              harness: "pi-main",
+              models: [{ id: "configured-only", default: true }],
+              source: "configured",
+            };
+          }
+          return {
+            harness: "pi-main",
+            models: [
+              { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", default: true },
+              { id: "gpt-5.4", name: "GPT 5.4" },
+              { id: "gemini-2.5-pro", name: "Gemini 2.5 Pro" },
+            ],
+            source: "live",
+            updatedAt: Date.now(),
+            ...(refreshCount >= 2 ? { lastError: "upstream timeout" } : {}),
+          };
+        }
+        if (action === "harness.models.refresh") {
+          refreshCount += 1;
+          if (refreshCount === 1) {
+            refreshed = true;
+            return { harness: "pi-main", total: 3, updatedAt: Date.now() };
+          }
+          return new Promise((resolve) => {
+            resolveSecondRefresh = resolve;
+          });
+        }
+        if (action === "session.pool.resolve") {
+          return { pool: "pi-pool", available: true };
+        }
+        return {};
+      },
+    });
+
+    const container = await h.render(
+      createElement(NewSessionScreen.component, { params: {}, layout: "full", client: h.client }),
+    );
+    await h.flush();
+
+    // Background refresh ran once automatically and replaced the configured-only list with live models.
+    expect(refreshCount).toBe(1);
+    const modelSelect = container.querySelector<HTMLSelectElement>('select[name="model"]')!;
+    const optionsAfterAuto = [...modelSelect.querySelectorAll("option")].map((o) => o.value);
+    expect(optionsAfterAuto).toContain("claude-sonnet-4-6");
+    expect(optionsAfterAuto).toContain("gemini-2.5-pro");
+
+    // Manual refresh shows loading state while pending and surfaces lastError without losing cached models.
+    const refreshBtn = container.querySelector<HTMLButtonElement>('[data-slot="refresh-models"]')!;
+    await act(async () => {
+      refreshBtn.click();
+    });
+    expect(refreshBtn.disabled).toBe(true);
+    expect(refreshBtn.textContent).toContain("Обновляю");
+
+    await act(async () => {
+      resolveSecondRefresh?.({ harness: "pi-main", total: 3, updatedAt: Date.now(), lastError: "upstream timeout" });
+    });
+    await h.flush();
+
+    expect(refreshCount).toBe(2);
+    expect(refreshBtn.disabled).toBe(false);
+    expect(container.querySelector('[data-slot="models-error"]')?.textContent).toContain("upstream timeout");
+    expect([...modelSelect.querySelectorAll("option")].map((o) => o.value)).toContain("gemini-2.5-pro");
+  });
+
+  test("NewSessionScreen keeps model selection strictly select-only even when no models are discovered yet", async () => {
+    const h = createMockUiHarness({
+      onCall: (action) => {
+        if (action === "session.overview") {
+          return {
+            harnesses: [
+              {
+                name: "codex-main",
+                kind: "codex",
+                primary: true,
+                model: "gpt-6.3-astra",
+                control: { start: true },
+                models: [],
+                modelsSource: "live",
+                modelsUpdatedAt: Date.now(),
+              },
+            ],
+            profiles: [],
+          };
+        }
+        if (action === "harness.models") {
+          return {
+            harness: "codex-main",
+            models: [],
+            source: "live",
+            updatedAt: Date.now(),
+          };
+        }
+        if (action === "session.pool.resolve") {
+          return { pool: "openai-main", lane: "default", available: true };
+        }
+        return {};
+      },
+    });
+
+    const container = await h.render(
+      createElement(NewSessionScreen.component, { params: {}, layout: "full", client: h.client }),
+    );
+    await h.flush();
+
+    expect(container.querySelector('select[name="model"]')).not.toBeNull();
+    expect(container.querySelector('input[name="model"]')).toBeNull();
+    expect(container.querySelector('[data-slot="toggle-custom-model"]')).toBeNull();
+  });
+
+  test("NewSessionScreen supports optional profile selection, resolves profile pool, and omits model/effort overrides", async () => {
+    const h = createMockUiHarness({
+      onCall: (action, input) => {
+        if (action === "session.overview") {
+          return {
+            harnesses: [
+              {
+                name: "claude-main",
+                kind: "claude-code",
+                primary: true,
+                model: "claude-sonnet-4-6",
+                control: { start: true, effort: ["low", "high"] },
+                models: [{ id: "claude-sonnet-4-6", default: true }],
+                modelsSource: "live",
+                modelsUpdatedAt: Date.now(),
+              },
+              {
+                name: "ncode-work",
+                kind: "ncode",
+                model: "minimax-m2",
+                control: { start: true },
+                models: [{ id: "minimax-m2", default: true }],
+                modelsSource: "live",
+                modelsUpdatedAt: Date.now(),
+              },
+            ],
+            profiles: [
+              {
+                name: "reviewer",
+                harness: "ncode-work",
+                description: "Review proposed diffs",
+                vendor: "MiniMax",
+                model: "minimax-m2.5-review",
+                effort: "high",
+              },
+            ],
+          };
+        }
+        if (action === "harness.models") {
+          const req = input as { harness: string };
+          return {
+            harness: req.harness,
+            models: [{ id: req.harness === "ncode-work" ? "minimax-m2" : "claude-sonnet-4-6", default: true }],
+            source: "live",
+            updatedAt: Date.now(),
+          };
+        }
+        if (action === "session.pool.resolve") {
+          const req = input as { harness: string; model?: string };
+          return {
+            pool: req.harness === "ncode-work" ? "minimax-pool" : "anthropic-pool",
+            lane: req.model,
+            available: true,
+          };
+        }
+        if (action === "session.start") {
+          return {
+            session: "s-prof-1",
+            ref: "ncode-work native-prof",
+            operation: (input as { operation?: string }).operation,
+          };
+        }
+        return {};
+      },
+    });
+
+    const container = await h.render(
+      createElement(NewSessionScreen.component, { params: {}, layout: "full", client: h.client }),
+    );
+    await h.flush();
+
+    const profileSelect = container.querySelector<HTMLSelectElement>('select[name="profile"]')!;
+    expect(profileSelect).not.toBeNull();
+
+    // Select the named profile.
+    await act(async () => {
+      setInputValue(profileSelect, "reviewer");
+    });
+    await h.flush();
+
+    expect(container.querySelector('[data-slot="profile-summary"]')?.textContent).toContain("ncode-work");
+    expect(container.querySelector('[data-slot="profile-summary"]')?.textContent).toContain("minimax-m2.5-review");
+    expect(container.querySelector<HTMLSelectElement>('select[name="harness"]')!.disabled).toBe(true);
+    expect(container.querySelector<HTMLInputElement>('input[name="model"]')!.disabled).toBe(true);
+
+    // Pool readiness resolves against the profile's harness and model.
+    expect(container.querySelector('[data-slot="pool-readiness"]')?.textContent).toContain("minimax-pool");
+    expect(container.querySelector('[data-slot="pool-readiness"]')?.textContent).toContain("minimax-m2.5-review");
+
+    // Submit with profile: passes `profile` and omits `harness`, `model`, `effort`.
+    const form = container.querySelector("form")!;
+    const SubmitEventCtor = form.ownerDocument.defaultView?.Event ?? Event;
+    await act(async () => {
+      form.dispatchEvent(new SubmitEventCtor("submit", { bubbles: true, cancelable: true }));
+    });
+    await h.flush();
+
+    const startCall = h.calls.find((c) => c.action === "session.start");
+    expect(startCall?.input).toMatchObject({ profile: "reviewer" });
+    expect((startCall?.input as Record<string, unknown>).harness).toBeUndefined();
+    expect((startCall?.input as Record<string, unknown>).model).toBeUndefined();
+    expect((startCall?.input as Record<string, unknown>).effort).toBeUndefined();
+
+    // Clearing profile restores manual harness and model controls.
+    await act(async () => {
+      setInputValue(profileSelect, "");
+    });
+    await h.flush();
+    expect(container.querySelector('[data-slot="profile-summary"]')).toBeNull();
+    expect(container.querySelector<HTMLSelectElement>('select[name="harness"]')!.disabled).toBe(false);
+    expect(container.querySelector<HTMLSelectElement>('select[name="model"]')).not.toBeNull();
+  });
 });

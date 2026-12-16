@@ -2984,8 +2984,16 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
 
           return {
             harnesses,
-            profiles: [...profiles].filter(([, p]) => !selectedSet || selectedSet.has(p.harness))
-              .map(([name, { harness, description, vendor }]) => ({ name, harness, description, vendor })),
+            profiles: [...profiles]
+              .filter(([, p]) => !selectedSet || selectedSet.has(p.harness))
+              .map(([name, { harness, description, vendor, model, effort }]) => ({
+                name,
+                harness,
+                description,
+                vendor,
+                ...(fullDetail && model !== undefined ? { model } : {}),
+                ...(fullDetail && effort !== undefined ? { effort } : {}),
+              })),
             hint: "Use harness.models for all cached models or session.overview with includeModels: true.",
             box: {
               adapter: defaultAdapterName(),

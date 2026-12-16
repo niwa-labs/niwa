@@ -368,6 +368,31 @@ dialog::backdrop {
   display: grid;
   gap: 6px;
 }
+.nw-modal .launch-field {
+  display: grid;
+  gap: 6px;
+}
+.nw-modal .launch-field-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.nw-modal .launch-field-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.nw-modal .launch-field-actions button {
+  padding: 2px 8px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.nw-modal .launch-field-hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
 .nw-modal > input {
   width: 85%;
 }

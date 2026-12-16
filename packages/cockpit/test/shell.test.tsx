@@ -192,6 +192,139 @@ test("launch sheet preflights a project, submits once and opens the returned ses
   }
 });
 
+test("launch sheet loads paginated models, supports refresh, and submits named profiles", async () => {
+  const source = new EventTarget() as EventSource;
+  source.close = () => {};
+  const launches: Record<string, unknown>[] = [];
+  const poolChecks: Record<string, unknown>[] = [];
+  let refreshCalls = 0;
+
+  const page1 = Array.from({ length: 12 }, (_, i) => ({ id: `m-${i + 1}`, name: `Model ${i + 1}`, default: i === 0 }));
+  const page2 = Array.from({ length: 5 }, (_, i) => ({ id: `m-${i + 13}`, name: `Model ${i + 13}` }));
+
+  const request = (async (path: string, init: RequestInit) => {
+    if (path === "/api/viewer") return Response.json({ owner: true, id: "owner", actions: ["session.start"] });
+    if (path === "/api/catalogue") return Response.json({ modules: [], views: [], favorites: [] });
+    const { action, input } = JSON.parse(String(init.body));
+    if (action === "session.start") {
+      launches.push(input);
+      return Response.json({ session: "s-prof-42" });
+    }
+    if (action === "surface.read")
+      return Response.json({
+        state: "ok",
+        value: { scope: { kind: "global" }, sections: [], view: "home", asOf: 10 },
+        stamp: { rev: "initial" },
+      });
+    if (action === "git.root.list") return Response.json({ items: [{ id: "sample", name: "Sample" }] });
+    if (action === "git.root.get") return Response.json({ local: "/tmp/worktree" });
+    if (action === "session.overview")
+      return Response.json({
+        harnesses: [
+          {
+            name: "agy",
+            model: "m-1",
+            control: { start: true },
+            models: page1.slice(0, 10),
+            modelsSource: "live",
+            modelsUpdatedAt: Date.now(),
+          },
+        ],
+        profiles: [
+          {
+            name: "deep-review",
+            harness: "agy",
+            description: "Deep code review",
+            vendor: "Google",
+            model: "m-17",
+          },
+        ],
+        box: { defaultBox: { allow: ["project"] } },
+      });
+    if (action === "harness.models") {
+      return Response.json(
+        input.cursor
+          ? { harness: "agy", models: page2, source: "live", updatedAt: Date.now() }
+          : { harness: "agy", models: page1, source: "live", updatedAt: Date.now(), hasMore: true, nextCursor: "p2" },
+      );
+    }
+    if (action === "harness.models.refresh") {
+      refreshCalls += 1;
+      return Response.json({ harness: "agy", total: 17, updatedAt: Date.now() });
+    }
+    if (action === "session.pool.resolve") {
+      poolChecks.push(input);
+      return Response.json({ pool: "Main", available: true });
+    }
+    if (action === "surface.resolve") return Response.json({ found: true, target: input.target });
+    return Response.json({});
+  }) as unknown as typeof fetch;
+
+  const cockpit = await bootCockpit({
+    events: () => {
+      queueMicrotask(() => source.dispatchEvent(new Event("ready")));
+      return source;
+    },
+    fetch: request,
+  });
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  try {
+    await act(async () => root.render(<CockpitApp cockpit={cockpit} />));
+    await act(async () => container.querySelector<HTMLButtonElement>(".primary")!.click());
+    await act(async () => {
+      await Bun.sleep(25);
+    });
+    const form = container.querySelector("form")!;
+
+    // Full paginated model list loaded (17 models, not truncated to 10).
+    const modelSelect = form.querySelector<HTMLSelectElement>('select[aria-label="Модель"]')!;
+    expect([...modelSelect.querySelectorAll("option")].map((o) => o.value)).toContain("m-17");
+
+    // Manual refresh button calls harness.models.refresh.
+    await act(async () => {
+      form.querySelector<HTMLButtonElement>('[data-slot="launch-refresh-models"]')!.click();
+    });
+    await act(async () => {
+      await Bun.sleep(20);
+    });
+    expect(refreshCalls).toBe(1);
+
+    // Model picker is a select-only control with no manual text input fallback.
+    expect(form.querySelector('[data-slot="launch-toggle-custom-model"]')).toBeNull();
+    expect(form.querySelector('input[aria-label="Модель"]')).toBeNull();
+
+    // Pick named profile -> resolves pool for profile's harness+model and submits profile without model override.
+    const profileSelect = form.querySelector<HTMLSelectElement>('select[aria-label="Профиль"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!.call(profileSelect, "deep-review");
+      profileSelect.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await act(async () => {
+      await Bun.sleep(20);
+    });
+    expect(poolChecks.at(-1)).toMatchObject({ harness: "agy", model: "m-17" });
+
+    const textarea = form.querySelector("textarea")!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(textarea, "Сделать ревью");
+      textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    });
+    expect(launches).toHaveLength(1);
+    expect(launches[0]).toMatchObject({ profile: "deep-review", prompt: "Сделать ревью", cwd: "/tmp/worktree" });
+    expect(launches[0]?.model).toBeUndefined();
+    expect(launches[0]?.harness).toBeUndefined();
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+    cockpit.stop();
+  }
+});
+
 import { NiwaProvider, useGlance, useAction, type ChangeNotice, type NiwaClient } from "@niwa-labs/ui";
 test("signals during read force another snapshot, unchanged renews TTL, revocation wins over a late read", async () => {
   let notice!: (n: ChangeNotice) => void;

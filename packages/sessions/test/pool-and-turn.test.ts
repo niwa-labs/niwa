@@ -540,6 +540,9 @@ test("profile launch, explicit sleep and reopening isolate managed lifetimes", a
     expect((await host.call(sessionOverview, {})).profiles).toEqual([
       { name: "writer", description: "Local writer", vendor: "Example", harness: "local" },
     ]);
+    expect((await host.call(sessionOverview, { detail: "full" })).profiles).toEqual([
+      { name: "writer", description: "Local writer", vendor: "Example", harness: "local", model: "model-a" },
+    ]);
     const start = { profile: "writer", cwd: home.path, prompt: "" };
     for (const override of [{ model: "other" }, { effort: "high" }, { harness: "other" }, { profile: "missing" }]) {
       await expect(host.call(sessionStart, { ...start, ...override })).rejects.toThrow(/profile/);

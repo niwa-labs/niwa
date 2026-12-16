@@ -490,11 +490,20 @@ export const sessionOverview = actionRef("session.overview", {
     detail: z
       .enum(["summary", "full"])
       .optional()
-      .describe("Pass \"full\" for model display names/context windows, harness roots, and box profile use rules"),
+      .describe("Pass \"full\" for model display names/context windows, harness roots, profile model/effort, and box profile use rules"),
   }),
   output: z.object({
     harnesses: z.array(OverviewHarnessSchema),
-    profiles: z.array(z.object({ name: z.string(), harness: z.string(), description: z.string(), vendor: z.string().optional() })),
+    profiles: z.array(
+      z.object({
+        name: z.string(),
+        harness: z.string(),
+        description: z.string(),
+        vendor: z.string().optional(),
+        model: z.string().min(1).optional(),
+        effort: z.string().min(1).optional(),
+      }),
+    ),
     hint: z.string(),
     box: OverviewBoxSchema,
     sessions: z.object({
