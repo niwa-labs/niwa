@@ -46,7 +46,6 @@
     .desk-tools,
     .desk-controls,
     .nw-tabs,
-    .nw-plan-controls,
     .nw-session-heading,
     .nw-source-bar,
     .nw-stat-row,
@@ -59,6 +58,15 @@
   gap: 0.5rem 0.85rem;
   flex-wrap: wrap;
   min-width: 0;
+}
+/* The explanation appears on pointerdown. Keep the plan below its summary
+   so a long notice cannot wrap a flex row and move the pressed control. */
+.nw details.nw-plan-controls {
+  min-width: 0;
+  display: block;
+}
+.nw details.nw-plan-controls > [data-slot="phase-plan"] {
+  margin-block-start: 0.5rem;
 }
 .nw :is(.nw-session-heading, .nw-source-bar, .nw-stat-row, .nw-file-row) {
   justify-content: space-between;

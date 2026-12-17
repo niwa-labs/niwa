@@ -377,7 +377,9 @@ export function Shell({ cockpit: c, route }: { cockpit: Cockpit; route: ReturnTy
               </>
             )}
             {page === "work" && <Work work={work} activities={activities} />}
-            {page === "apps" && <Gallery base={web.base} />}
+            {page === "apps" && (c.viewer.allowedActions?.includes("app.list")
+              ? <Gallery base={web.base} />
+              : <p>Каталог приложений недоступен для этого подключения.</p>)}
           </ScreenErrorBoundary>
         </main>
         {selected && (
@@ -408,8 +410,12 @@ export function Shell({ cockpit: c, route }: { cockpit: Cockpit; route: ReturnTy
               </button>
             </div>
             <ScreenErrorBoundary>
-              {tool === "host.journal" ? (
-                <Journal web={web} />
+              {tool === "host.journal" || tool === "journal" ? (
+                <Journal
+                  web={web}
+                  recordId={selected.type === "screen" && typeof selected.params.record === "string"
+                    ? selected.params.record : undefined}
+                />
               ) : tool === "host.diagnostics" ? (
                 <Diagnostics />
               ) : tool === "host.settings" ? (

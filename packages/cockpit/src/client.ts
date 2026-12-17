@@ -58,7 +58,9 @@ export function createWebClient(options: TransportOptions = {}) {
     mode: readPreference("theme") === "light" ? "light" : "dark",
     resolved: readPreference("theme") === "light" ? "light" : "dark",
   };
+  let staleTimer: ReturnType<typeof setTimeout> | undefined;
   function stop() {
+    clearTimeout(staleTimer);
     closed = true;
     update("offline");
     for (const stream of streams) stream.close();
@@ -129,6 +131,15 @@ export function createWebClient(options: TransportOptions = {}) {
   }
   function emit(n: ChangeNotice) {
     if (n.revoked) return revoke();
+    // The scoped stream deliberately omits source IDs. Refresh the mounted
+    // queries once per burst, including plugin listeners such as workflow.*.
+    if (n.topic === "surface.stale" && !n.keys?.length) {
+      if (!staleTimer) staleTimer = setTimeout(() => {
+        staleTimer = undefined;
+        if (!closed) emit({ topic: "*", reset: true, at: Date.now() });
+      }, 100);
+      return;
+    }
     for (const [key, list] of listeners)
       if (
         n.reset ||
@@ -243,13 +254,13 @@ export function createWebClient(options: TransportOptions = {}) {
     }
     const rows: JournalRecord[] = [];
     for (;;) {
-      const page: { records: JournalRecord[]; next?: number } = await get<{
-        records: JournalRecord[];
-        next?: number;
-      }>("/api/history?after=" + after);
-      rows.push(...page.records);
-      const next: number | undefined = page.next ?? page.records.at(-1)?.seq;
-      if (!next || next <= (after ?? 0) || page.records.length < 128 || rows.length >= 500) break;
+      const page: JournalRecord[] | { records: JournalRecord[]; next?: number } =
+        await get("/api/history?after=" + after);
+      const records: JournalRecord[] = Array.isArray(page) ? page : page.records;
+      if (!Array.isArray(records)) throw new Error("Сервер вернул некорректную страницу журнала");
+      rows.push(...records);
+      const next: number | undefined = (Array.isArray(page) ? undefined : page.next) ?? records.at(-1)?.seq;
+      if (!next || next <= (after ?? 0) || records.length < 128 || rows.length >= 500) break;
       after = next;
     }
     last = rows.at(-1)?.seq ?? last;

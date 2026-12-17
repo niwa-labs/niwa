@@ -182,6 +182,9 @@ export function useWork(scope: ScopeHint, enabled: boolean) {
       }
   const queries = [sessions, runs, missions, scoped, directory];
   return {
+    // Each source contributes an initial snapshot. Buffer only subsequent
+    // additions, never a slower initial page or an explicitly requested page.
+    pages: [limit, !!sessions.data, !!runs.data, !!missions.data, !!scoped.data] as const,
     more: sessions.data?.more || runs.data?.more,
     load: () => resize({ key: path, limit: limit + 40 }),
     rows: [...new Map(rows.map((r) => [formatTarget(r.to), r])).values()],
@@ -254,7 +257,7 @@ export function Work({
         />
       ) : (
         <NewItemsBuffer
-          key={JSON.stringify([kind, state, query])}
+          key={JSON.stringify([kind, state, query, work.pages])}
           items={rows}
           identify={(r) => formatTarget(r.to)}
         >

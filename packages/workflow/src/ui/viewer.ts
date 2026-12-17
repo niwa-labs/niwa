@@ -1,7 +1,7 @@
 /** Lightweight viewer summary hook backed by `NiwaClient.viewer()`. */
 
 import { useNiwa, type ViewerSummary } from "@niwa-labs/ui";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 export interface WorkflowViewer {
   readonly summary: ViewerSummary | null;
@@ -38,5 +38,6 @@ export function useViewerSummary(): WorkflowViewer {
     [summary],
   );
 
-  return { summary, isOwner, can };
+  // Screens keep this result in their data-loading effects. Preserve identity on local updates.
+  return useMemo(() => ({ summary, isOwner, can }), [summary, isOwner, can]);
 }

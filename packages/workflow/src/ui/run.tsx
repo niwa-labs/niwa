@@ -39,6 +39,7 @@ import { ringOf } from "./runs.tsx";
 import { RunCodeView, SourceCodeDetails, sourceUrlOf } from "./source-view.tsx";
 import { InspectedTrack } from "./track.tsx";
 import { formatUsageCompact, formatUsageDetail } from "./usage.ts";
+import { IsolationMark } from "./isolation-mark.tsx";
 import { useWorkflowInspection } from "./use-inspection.ts";
 import { useViewerSummary } from "./viewer.ts";
 
@@ -274,6 +275,7 @@ export function RunDetailView({
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <StateRing state={ringState} label={status.state} />
           <h2 className="min-w-0 text-lg font-semibold">{title}</h2>
+          <IsolationMark subject="Сценарий" boxed={origin?.boxed} />
           <IdChip id={run} />
           <Button size="xs" variant="ghost" onClick={() => setDiscussOpen((v) => !v)}>
             Обсудить
@@ -282,9 +284,14 @@ export function RunDetailView({
             <span
               data-slot="run-usage"
               className="ml-auto shrink-0 text-xs text-muted-foreground tabular-nums"
-              title={formatUsageDetail(data.usage)}
+              title={[formatUsageDetail(data.usage), data.usageCoverage &&
+                "Ходов с расходом " + data.usageCoverage.reported + "/" + data.usageCoverage.ended +
+                ", с ценой " + data.usageCoverage.priced + "/" + data.usageCoverage.ended].filter(Boolean).join(" · ")}
             >
               {formatUsageCompact(data.usage)}
+              {data.usageCoverage && (data.usageCoverage.reported < data.usageCoverage.ended ||
+                data.usageCoverage.incomplete > 0 ||
+                (data.usageCoverage.priced > 0 && data.usageCoverage.priced < data.usageCoverage.ended)) && " · частично"}
             </span>
           )}
         </div>

@@ -307,8 +307,12 @@ function SessionDetailView({ params, layout }: ScreenComponentProps<SessionDetai
   const before = records[0]?.locator ?? tail?.page?.before;
   const canLoad = !!before && (history?.hasEarlier ?? tail?.page?.hasEarlier);
 
+  // A single wheel gesture can trigger both wheel and scroll before React
+  // commits loadingEarlier. Claim the cursor synchronously to avoid a double prepend.
+  const loadingCursor = useRef<string | null>(null);
   const loadEarlier = async () => {
-    if (!canLoad || !before || loadingEarlier) return;
+    if (!canLoad || !before || loadingEarlier || loadingCursor.current === before) return;
+    loadingCursor.current = before;
     setLoadingEarlier(true);
     setHistoryError("");
     try {
@@ -329,6 +333,7 @@ function SessionDetailView({ params, layout }: ScreenComponentProps<SessionDetai
         hasEarlier: !!page.page?.hasEarlier && !!nextBefore && nextBefore !== before,
       }));
     } catch (error) {
+      loadingCursor.current = null;
       setHistoryError(error instanceof Error ? error.message : String(error));
     } finally {
       setLoadingEarlier(false);

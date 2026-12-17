@@ -60,5 +60,5 @@ export const runsTarget = (timer?: string): Target =>
   target.screen("workflow.runs", timer ? { timer } : {});
 
 export function journalRecordTarget(recordId: string): Target {
-  return target.screen("journal", { record: recordId });
+  return target.screen("host.journal", { record: recordId });
 }

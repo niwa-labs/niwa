@@ -285,7 +285,7 @@ test("Tower keeps agent links on RunTrack and its chronological axis in pane Run
   const markup = render(<RunDetailView run={inspection.run} layout="pane" initialInspection={inspection} />);
   expect(markup).toContain('aria-label="Диагностика запуска"');
   expect(markup).toContain("Действия с неопределённым эффектом (1)");
-  expect(markup).toContain('href="niwa://screen/journal?record=effect%2Fevidence"');
+  expect(markup).toContain('href="niwa://screen/host.journal?record=effect%2Fevidence"');
   expect(markup.match(/class="nw-timeline"/g)).toHaveLength(1);
   expect(markup.match(/data-boundary="start"/g)).toHaveLength(3);
   expect(markup.match(/data-boundary="end"/g)).toHaveLength(3);
@@ -303,7 +303,7 @@ test("Tower keeps agent links on RunTrack and its chronological axis in pane Run
   expect(markup.match(/Ответ получен/g)).toHaveLength(2);
   expect(markup.match(/Сессия закрыта/g)).toHaveLength(3);
   expect(markup).toContain('href="niwa://entity/session/s-a795ed"');
-  expect(markup).toContain('href="niwa://screen/journal?record=workflow%2Ftower%2Fstep%2Flabel%3Amissions-send%2Fintent"');
+  expect(markup).toContain('href="niwa://screen/host.journal?record=workflow%2Ftower%2Fstep%2Flabel%3Amissions-send%2Fintent"');
   expect(markup).toContain('title="session.turn-send · label:missions-send');
   expect(markup).not.toContain(">missions-send<");
   const general = markup.match(/<li class="nw-moment"><time.*?limits-send<\/a>/);

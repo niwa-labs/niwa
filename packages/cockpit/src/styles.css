@@ -199,6 +199,11 @@ body {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+/* A notice opens below the pressed button. At the end of the drawer,
+   scroll anchoring would move it away before the pointer comes up. */
+.nw .desk > aside:has(.nw-plan-controls[open]) {
+  overflow-anchor: none;
+}
 .desk > aside {
   border-left: 1px solid var(--border);
   width: min(46vw, 840px);
@@ -592,6 +597,16 @@ dialog::backdrop {
   }
 }
 
+/* The transcript owns the scroll position for pagination and following new output. */
+.nw .desk > aside:has(> [data-slot="session-page"]) {
+  display: flex;
+  flex-direction: column;
+  height: calc(100dvh - 110px);
+  min-height: 0;
+}
+.nw .desk > aside:has(> [data-slot="session-page"]) > .back {
+  flex: none;
+}
 .nw .desk[data-expanded="true"] {
   grid-template-columns: var(--rail) minmax(0, 1fr);
 }

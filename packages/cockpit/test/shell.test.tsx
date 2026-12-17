@@ -495,8 +495,10 @@ test("home and work share Kimi progress, footer status, expanded studio, command
     open: target.screen("sessions.session"),
   };
   const placements = new Set<string>();
+  let resolveInitialRuns!: () => void;
+  const initialRuns = new Promise<void>(resolve => { resolveInitialRuns = resolve; });
   const request = (async (path: string, init: RequestInit) => {
-    if (path === "/api/viewer") return Response.json({ owner: true, id: "owner", actions: [] });
+    if (path === "/api/viewer") return Response.json({ owner: true, id: "owner", actions: ["app.list"] });
     if (path === "/api/catalogue")
       return Response.json({
         nav: [],
@@ -530,6 +532,10 @@ test("home and work share Kimi progress, footer status, expanded studio, command
       );
     if (action === "session.list")
       return Response.json({ sessions: [{ id: "s", ref: "s", title: "Session", state: "active" }] });
+    if (action === "workflow.runs") {
+      await initialRuns;
+      return Response.json({ entries: [{ run: "initial-run", name: "First batch", state: "finished" }] });
+    }
     if (action === "surface.read") {
       if (input.placement) placements.add(input.placement);
       const items =
@@ -604,6 +610,10 @@ test("home and work share Kimi progress, footer status, expanded studio, command
     await click("Работа");
     expect(container.querySelector(".nw-buffer .activity")?.textContent).toContain("~9/9 вызовов");
     expect(container.querySelector(".nw-buffer [data-overrun] strong")?.textContent).toBe("+1");
+    // Requests can resolve out of order. An existing first page is not a new arrival.
+    await act(async () => resolveInitialRuns());
+    expect(container.querySelector(".nw-buffer")?.textContent).toContain("First batch");
+    expect(container.querySelector(".nw-buffer .nw-new")).toBeNull();
     await act(async () => {
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "k", ctrlKey: true }));
     });
@@ -814,7 +824,7 @@ test("basePath helpers read meta tag, strip prefix in router, and prefix app, mo
   const request = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     seenUrls.push(url);
-    if (url === "/niwa/api/viewer") return Response.json({ owner: true, id: "owner", actions: [] });
+    if (url === "/niwa/api/viewer") return Response.json({ owner: true, id: "owner", actions: ["app.list"] });
     if (url === "/niwa/api/catalogue") return Response.json({ modules: [], views: [], favorites: [] });
     if (url === "/niwa/api/info") return Response.json({ seq: 1 });
     if (url.startsWith("/niwa/api/history")) {
