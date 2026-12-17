@@ -17,6 +17,7 @@ import type { JournalReader, RecordTypeName, Seq, StoredRecord } from "@niwa-lab
 import { UsageAccumulator, UsageTotalsSchema } from "@niwa-labs/harness";
 import type { UsageTotals } from "@niwa-labs/harness";
 import { requestAsk } from "@niwa-labs/requests/records";
+import { SessionMeter } from "./turn-usage.ts";
 import { SessionModel, SessionReverseAnswered, SessionReverseAsked, SessionReverseCancelled, SessionStarted, SessionTransferred, SessionTurnEnded, sessionStart } from "@niwa-labs/sessions/records";
 import { z } from "zod";
 
@@ -167,7 +168,7 @@ export class StatsFold {
   private readonly stepStarts = new Map<string, { at: number; action: string; input: unknown }>();
   private readonly runOfSession = new Map<string, RunFact>();
   private readonly harnessOfSession = new Map<string, string>();
-  private readonly sessionUsage = new Map<string, UsageAccumulator>();
+  private readonly sessionUsage = new Map<string, SessionMeter>();
   private readonly modelOf = new Map<string, string>();
   private readonly reverseAsked = new Map<string, { at: number; session: string }>();
 
@@ -321,6 +322,7 @@ export class StatsFold {
         if (!parsed.success) return;
         const fact = this.runs.get(parsed.data.toRun);
         if (fact !== undefined) this.runOfSession.set(parsed.data.session, fact);
+        else this.runOfSession.delete(parsed.data.session);
         return;
       }
       case SessionModel.name: {
@@ -330,10 +332,10 @@ export class StatsFold {
       }
       case SessionTurnEnded.name: {
         const data = SessionTurnEnded.schema.parse(row.data);
-        if (data.usage === undefined) return;
-        const acc = this.sessionUsage.get(data.session) ?? new UsageAccumulator();
-        this.sessionUsage.set(data.session, acc);
-        const delta = acc.add(data.session, data.usage);
+        const meter = this.sessionUsage.get(data.session) ?? new SessionMeter();
+        this.sessionUsage.set(data.session, meter);
+        const delta = meter.record(data.session, data.turn, data.usage)?.delta;
+        if (!delta || !data.usage) return;
         const fact = this.runOfSession.get(data.session);
         if (fact === undefined) return;
         fact.usage.addTotals(delta);

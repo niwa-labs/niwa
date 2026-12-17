@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { recordId, seq, timestamp } from "@niwa-labs/core";
 import type { Actor, JournalQuery, JournalReader, RecordId, RecordTypeName, Seq, StoredRecord, Timestamp } from "@niwa-labs/core";
 import { modelName } from "@niwa-labs/harness";
-import { SessionModel, SessionStarted, SessionTurnEnded } from "@niwa-labs/sessions/records";
+import { SessionModel, SessionStarted, SessionTransferred, SessionTurnEnded } from "@niwa-labs/sessions/records";
 
 import { inspectRun } from "../src/inspect.ts";
 import { RunFinished, RunId, RunRequested, RunStarted, StepSettled, StepStarted, WorkflowId, WorkflowVersion } from "../src/records.ts";
@@ -306,6 +306,44 @@ describe("workflow.stats and workflow.inspect TurnUsage aggregation", () => {
     expect(inspected2?.sessions?.[0]?.usage).toEqual(usagePage.runUsage?.[0]?.usage);
   });
 
+  test("a transfer moves future turns only and exposes missing usage and prices separately", () => {
+    const journal = new MemoryJournal();
+    const wf = WorkflowId.parse("wf-a1b2c3d4");
+    const version = WorkflowVersion.parse("a".repeat(64));
+    const a = RunId.parse("run-00000001");
+    const b = RunId.parse("run-00000002");
+    const actor: Actor = {kind:"plugin",plugin:"workflow"};
+    let n=0;
+    function write(type: RecordTypeName, data: unknown) {
+      journal.append({id:recordId("usage-"+ ++n),type,data,actor}, timestamp(1_700_000_000_000+n));
+    }
+    for (const run of [a,b]) {
+      write(RunRequested.name,{run, workflow:wf,version,file:"/tmp/job.ts",args:{}});
+      write(RunStarted.name,{run,file:"/tmp/job.ts",args:{}});
+    }
+    const session="codex continued";
+    write(SessionStarted.name,{session,id:"s-000001",run:a});
+    const first = {session,turn:1,usage:{input:80,output:20,costUsd:0.01,scope:"cumulative"}};
+    write(SessionTurnEnded.name,first);
+    write(SessionTurnEnded.name,{session,turn:2});
+    write(SessionTransferred.name,{session,fromRun:a,toRun:b});
+    write(SessionTurnEnded.name,first);
+    write(SessionTurnEnded.name,{session,turn:3,usage:{input:160,output:40,scope:"cumulative"}});
+    write(SessionTurnEnded.name,{session,turn:4,usage:{input:1,output:2,incomplete:true}});
+    for (const run of [a,b]) write(RunFinished.name,{run,outcome:{status:"done",result:"ok"}});
+    const firstRun=inspectRun(journal,a);
+    const secondRun=inspectRun(journal,b);
+    expect(firstRun?.usage).toMatchObject({total:100,turns:1,costUsd:0.01});
+    expect(secondRun?.usage).toMatchObject({total:103,turns:2});
+    expect(firstRun?.usageCoverage).toEqual({ended:2,reported:1,priced:1,incomplete:0});
+    expect(secondRun?.usageCoverage).toEqual({ended:2,reported:2,priced:0,incomplete:1});
+    const fold = new StatsFold();
+    fold.catchUp(journal);
+    const page=fold.answer({id:wf,section:"runUsage"});
+    expect(page.runUsage?.find(row=>row.run===b)?.usage).toEqual(secondRun?.usage);
+    expect(fold.answer({id:wf}).total.usage).toMatchObject({turns:3,total:203,costUsd:0.01});
+  });
+
   test("omits usage and runUsage when no SessionTurnEnded reported usage", () => {
     const journal = new MemoryJournal();
     const run1 = RunId.parse("run-00000003");
@@ -313,6 +351,14 @@ describe("workflow.stats and workflow.inspect TurnUsage aggregation", () => {
     journal.append(
       { id: recordId("nu-req"), type: RunRequested.name, data: { run: run1, file: "/tmp/nu.ts", args: {} }, actor: actor1 },
       timestamp(1_700_000_000_000),
+    );
+    journal.append(
+      { id: recordId("nu-ss"), type: SessionStarted.name, data: { session: "codex no-data", id: "s-000003", run: run1 }, actor: actor1 },
+      timestamp(1_700_000_000_100),
+    );
+    journal.append(
+      { id: recordId("nu-end"), type: SessionTurnEnded.name, data: { session: "codex no-data", turn: 1 }, actor: actor1 },
+      timestamp(1_700_000_000_200),
     );
     journal.append(
       { id: recordId("nu-fin"), type: RunFinished.name, data: { run: run1, outcome: { status: "done", result: "ok" } }, actor: actor1 },
@@ -325,6 +371,7 @@ describe("workflow.stats and workflow.inspect TurnUsage aggregation", () => {
     expect(out.total.usage).toBeUndefined();
     expect(fold.answer({ section: "runUsage" }).runUsage).toEqual([]);
     expect(inspectRun(journal, run1)?.usage).toBeUndefined();
+    expect(inspectRun(journal, run1)?.usageCoverage).toEqual({ended:1,reported:0,priced:0,incomplete:0});
   });
 
   test("Cockpit usage formatters render compact tokens, costs, and breakdown tooltips", () => {

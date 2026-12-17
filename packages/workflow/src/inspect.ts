@@ -15,6 +15,7 @@ import {
 } from "@niwa-labs/core";
 import type { ArtifactStore, JournalReader, RecordTypeName, Seq, StoredRecord } from "@niwa-labs/core";
 import { UsageAccumulator } from "@niwa-labs/harness";
+import { SessionMeter } from "./turn-usage.ts";
 import { requestAsk } from "@niwa-labs/requests/records";
 import {
   NiwaSessionIdSchema,
@@ -352,6 +353,7 @@ function buildSessions(journal: JournalReader, run: RunId): {
   sessions: InspectedSession[];
   identities: Map<string, WorkflowStep["session"]>;
   usage: ReturnType<UsageAccumulator["snapshot"]>;
+  coverage: { ended: number; reported: number; priced: number; incomplete: number };
 } {
   const transferredIn = new Set(
     journal
@@ -372,6 +374,7 @@ function buildSessions(journal: JournalReader, run: RunId): {
   }
 
   const runUsage = new UsageAccumulator();
+  const coverage = { ended: 0, reported: 0, priced: 0, incomplete: 0 };
   const seenSessions = new Set<string>();
   const sessions: InspectedSession[] = sessionRows.map((row) => {
     const session = OwnedSession.parse(row.data);
@@ -384,18 +387,32 @@ function buildSessions(journal: JournalReader, run: RunId): {
         ? journal.find({ type: SessionEnded.name, field: "session", equals: session.session, after: row.seq })[0]
         : undefined;
     const sessionUsage = new UsageAccumulator();
+    const meter = new SessionMeter();
+    const transfers = journal.find({ type: SessionTransferred.name, field: "session", equals: session.session, after: row.seq });
+    let transfer = 0;
+    let owner = session.run;
+    const countOnce = !seenSessions.has(session.session);
+    seenSessions.add(session.session);
     for (const turnRow of journal.find({ type: SessionTurnEnded.name, field: "session", equals: session.session, after: row.seq })) {
       if (end !== undefined && turnRow.seq > end.seq) break;
+      while (transfers[transfer] && transfers[transfer]!.seq < turnRow.seq)
+        owner = SessionTransferred.schema.parse(transfers[transfer++]!.data).toRun;
       const parsed = SessionTurnEnded.schema.safeParse(turnRow.data);
-      if (parsed.success && parsed.data.usage !== undefined) {
-        sessionUsage.add(session.session, parsed.data.usage);
+      if (!parsed.success) continue;
+      const { turn, usage } = parsed.data;
+      // Previous owners establish the cumulative baseline but are not billed here.
+      const reading = meter.record(session.session, turn, usage);
+      if (!reading || owner !== run) continue;
+      if (countOnce) {
+        coverage.ended++;
+        if (usage) coverage.reported++;
+        if (usage?.costUsd !== undefined) coverage.priced++;
+        if (usage?.incomplete) coverage.incomplete++;
       }
+      if (reading.delta) sessionUsage.addTotals(reading.delta);
     }
     const totals = sessionUsage.snapshot();
-    if (totals !== undefined && !seenSessions.has(session.session)) {
-      seenSessions.add(session.session);
-      runUsage.addTotals(totals);
-    }
+    if (totals && countOnce) runUsage.addTotals(totals);
     return {
       ...(boxed === undefined ? {} : { boxed }),
       id: session.id,
@@ -408,7 +425,7 @@ function buildSessions(journal: JournalReader, run: RunId): {
     };
   });
 
-  return { sessions, identities, usage: runUsage.snapshot() };
+  return { sessions, identities, usage: runUsage.snapshot(), coverage };
 }
 
 function buildOrigin(
@@ -444,6 +461,7 @@ function buildOrigin(
   return {
     file,
     ...argsFields,
+    ...(state.started === undefined ? {} : { boxed: state.started.box === true }),
     ...(state.startedSeq === undefined ? {} : { sourceSeq: state.startedSeq }),
     ...(label === undefined ? {} : { label }),
     ...(workflow === undefined ? {} : { workflow }),
@@ -731,7 +749,7 @@ export function inspectRun(
     };
   }
 
-  const { sessions: allSessions, identities, usage: runTotals } = buildSessions(journal, run);
+  const { sessions: allSessions, identities, usage: runTotals, coverage } = buildSessions(journal, run);
 
   if (section === "sessions") {
     const filterHash = hashCursorFilter({ run, section: "sessions" });
@@ -847,6 +865,7 @@ export function inspectRun(
     ...(sessionsPage.length === 0 ? {} : { sessions: sessionsPage }),
     ...(sessionsHasMore ? { sessionsTotal: allSessions.length, sessionsHasMore: true as const } : {}),
     ...(runTotals === undefined ? {} : { usage: runTotals }),
+    ...(coverage.ended ? { usageCoverage: coverage } : {}),
     ...(historicalOmitted > 0 ? { historicalOmitted } : {}),
   };
 

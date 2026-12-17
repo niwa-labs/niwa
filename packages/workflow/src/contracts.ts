@@ -299,6 +299,8 @@ export type InspectedPhase = z.infer<typeof InspectedPhase>;
 /** Origin metadata of a workflow run in `workflow.inspect`. */
 export const InspectedOrigin = z.object({
   file: z.string(),
+  /** Isolation actually used by the script. Unknown before its first start. */
+  boxed: z.boolean().optional(),
   args: z.unknown().optional(),
   argsPreview: z.string().optional(),
   argsTruncated: z.literal(true).optional(),
@@ -367,6 +369,13 @@ export const WorkflowInspection = z.object({
   sessions: z.array(InspectedSession).optional(),
   sessionsTotal: z.number().int().nonnegative().optional(),
   sessionsHasMore: z.literal(true).optional(),
+  /** Direct ended turns only. Absence of a price or a report is not a recorded zero. */
+  usageCoverage: z.object({
+    ended: z.number().int().nonnegative(),
+    reported: z.number().int().nonnegative(),
+    priced: z.number().int().nonnegative(),
+    incomplete: z.number().int().nonnegative(),
+  }).optional(),
   /** Aggregated token, cache and USD spend totals across sessions of this run that reported usage. */
   usage: UsageTotalsSchema.optional(),
   /** Declared phases in order with current state and step keys (omitted when none declared). */
