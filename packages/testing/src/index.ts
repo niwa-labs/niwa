@@ -17,6 +17,8 @@ import type { z } from "zod";
 import { action } from "@niwa-labs/core";
 import type { Clock, Action, ActionContext, Effect, Recovery } from "@niwa-labs/core";
 import { socketPath } from "@niwa-labs/client";
+import { WorldTimeline } from "./timeline.ts";
+import type { TimelineOptions } from "./timeline.ts";
 
 // What nearly every test needs besides the helpers below: a host to run, a client to speak with,
 // and the helpers shared by the tests.
@@ -42,7 +44,16 @@ export * from "./niwa.ts";
 export * from "./requests.ts";
 export { unreadable, unsendable } from "./schema-reads.ts";
 export * from "./sessions.ts";
+export * from "./scoreboard.ts";
 export * from "./tasks.ts";
+export type {
+  TimelineHost,
+  TimelineOptions,
+  WorldContext,
+  WorldEvent,
+  WorldEventListener,
+  WorldEventInput,
+} from "./timeline.ts";
 export * from "./web.ts";
 export * from "./workflow.ts";
 
@@ -305,6 +316,34 @@ export interface TestClock extends Clock {
   advance(ms: number): Promise<void>;
   /** The failures of the callbacks that were run, in the order they failed. */
   failures(): Error[];
+  /** The earliest moment of the work still scheduled, or undefined when none is pending. */
+  nextDueAt(): number | undefined;
+  /** How many pieces of work are still scheduled. Cancelled work is not counted. */
+  pendingCount(): number;
+  /**
+   * Move the clock forward in bounded steps until `predicate` holds.
+   *
+   * Without `stepMs` the clock jumps from one due moment to the next; with `stepMs` it moves in
+   * chunks of at most that many milliseconds. Every due callback is awaited before the next, and
+   * the predicate is asked again after each one, so the clock stops at the earliest due moment the
+   * predicate holds at. When the virtual timeout or the step budget runs out first, this throws an
+   * error describing the clock's state: work that reschedules itself at the same moment cannot
+   * loop forever.
+   */
+  advanceUntil(predicate: () => boolean | Promise<boolean>, opts?: AdvanceUntilOptions): Promise<void>;
+}
+
+/** The bounds of one `TestClock.advanceUntil` call. */
+export interface AdvanceUntilOptions {
+  /** The most virtual time to move before giving up, in milliseconds. Default: 60_000. */
+  timeoutMs?: number;
+  /** The most steps (due callbacks or bounded time chunks) to take. Default: 1_000. */
+  maxSteps?: number;
+  /**
+   * When given, the clock moves in chunks of at most this many milliseconds and still stops at a
+   * due callback that comes sooner. Default: unset, so it jumps from due moment to due moment.
+   */
+  stepMs?: number;
 }
 
 /** One scheduled piece of work: when it is due, and what it does. */
@@ -313,6 +352,9 @@ interface Scheduled {
   readonly fn: () => void | Promise<void>;
   cancelled: boolean;
 }
+
+const ADVANCE_UNTIL_TIMEOUT_MS = 60_000; // The virtual time an unbounded wait gets by default.
+const ADVANCE_UNTIL_MAX_STEPS = 1_000; // The work an unbounded wait gets by default.
 
 /**
  * A clock that only moves when the test says so.
@@ -324,6 +366,35 @@ export function testClock(start: number = Date.now()): TestClock {
   let now = start;
   let scheduled: Scheduled[] = [];
   const failures: Error[] = [];
+
+  /** The earliest piece of work due no later than `target`, or of any moment without it. */
+  const nextDue = (target?: number): Scheduled | undefined => {
+    let next: Scheduled | undefined;
+    for (const entry of scheduled) {
+      if (entry.cancelled) continue;
+      if (target !== undefined && entry.at > target) continue;
+      // A strict comparison keeps the first scheduled of two due at the same moment ahead.
+      if (next === undefined || entry.at < next.at) next = entry;
+    }
+    return next;
+  };
+
+  /** Take one due piece of work out of the schedule and make the clock stand at its moment. */
+  const take = (entry: Scheduled): void => {
+    entry.cancelled = true;
+    scheduled = scheduled.filter((item) => item !== entry && !item.cancelled);
+    now = Math.max(now, entry.at);
+  };
+
+  /** Run one piece of work; its failure is kept for `failures()` instead of stopping the clock. */
+  const run = async (entry: Scheduled): Promise<void> => {
+    try {
+      await entry.fn();
+    } catch (error) {
+      failures.push(error instanceof Error ? error : new Error(String(error)));
+    }
+  };
+
   return {
     now: (): number => now,
     schedule: (at, fn): (() => void) => {
@@ -331,6 +402,7 @@ export function testClock(start: number = Date.now()): TestClock {
       scheduled.push(entry);
       return () => {
         entry.cancelled = true;
+        scheduled = scheduled.filter((item) => item !== entry);
       };
     },
     async advance(ms: number): Promise<void> {
@@ -339,27 +411,95 @@ export function testClock(start: number = Date.now()): TestClock {
       }
       const target = now + ms;
       for (;;) {
-        // The nearest moment that is due, and not cancelled.
-        let next: Scheduled | undefined;
-        for (const entry of scheduled) {
-          if (entry.cancelled || entry.at > target) continue;
-          if (next === undefined || entry.at < next.at) next = entry;
-        }
+        const next = nextDue(target);
         if (next === undefined) break;
-        next.cancelled = true;
-        scheduled = scheduled.filter((entry) => entry !== next && !entry.cancelled);
         // The clock stands at the moment of the work, so the work sees the time it was due at.
-        now = Math.max(now, next.at);
-        try {
-          await next.fn();
-        } catch (error) {
-          failures.push(error instanceof Error ? error : new Error(String(error)));
-        }
+        take(next);
+        await run(next);
       }
       now = target;
     },
     failures: (): Error[] => [...failures],
+    nextDueAt: (): number | undefined => nextDue()?.at,
+    pendingCount: (): number => {
+      let count = 0;
+      for (const entry of scheduled) if (!entry.cancelled) count += 1;
+      return count;
+    },
+    async advanceUntil(
+      predicate: () => boolean | Promise<boolean>,
+      opts: AdvanceUntilOptions = {},
+    ): Promise<void> {
+      if (typeof predicate !== "function") {
+        throw new TypeError("advanceUntil needs a predicate function");
+      }
+      const timeoutMs = opts.timeoutMs ?? ADVANCE_UNTIL_TIMEOUT_MS;
+      if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
+        throw new TypeError(
+          `advanceUntil's timeoutMs must be a finite non-negative number, got ${String(timeoutMs)}`,
+        );
+      }
+      const maxSteps = opts.maxSteps ?? ADVANCE_UNTIL_MAX_STEPS;
+      if (!Number.isInteger(maxSteps) || maxSteps < 1) {
+        throw new TypeError(`advanceUntil's maxSteps must be a positive integer, got ${String(maxSteps)}`);
+      }
+      const stepMs = opts.stepMs;
+      if (stepMs !== undefined && (!Number.isFinite(stepMs) || stepMs <= 0)) {
+        throw new TypeError(`advanceUntil's stepMs must be a positive finite number, got ${String(stepMs)}`);
+      }
+
+      const started = now;
+      const deadline = started + timeoutMs;
+      let steps = 0;
+      const state = (): string => {
+        const next = nextDue();
+        return (
+          `now ${String(now)} (start ${String(started)}, deadline ${String(deadline)}), ` +
+          `steps ${String(steps)}/${String(maxSteps)}, pending ${String(scheduled.filter((entry) => !entry.cancelled).length)}, ` +
+          `nextDueAt ${next === undefined ? "none" : String(next.at)}, failures ${String(failures.length)}`
+        );
+      };
+
+      if (await predicate()) return;
+      for (;;) {
+        if (steps >= maxSteps) {
+          throw new Error(
+            `advanceUntil exhausted its ${String(maxSteps)}-step budget before its predicate held; ${state()}`,
+          );
+        }
+        if (now >= deadline) {
+          throw new Error(
+            `advanceUntil reached its ${String(timeoutMs)} ms timeout before its predicate held; ${state()}`,
+          );
+        }
+        const due = nextDue(deadline);
+        const chunk = stepMs === undefined ? deadline : Math.min(deadline, now + stepMs);
+        if (due !== undefined && Math.max(now, due.at) <= chunk) {
+          steps += 1;
+          take(due);
+          await run(due);
+          if (await predicate()) return;
+          continue;
+        }
+        steps += 1;
+        now = chunk;
+        if (await predicate()) return;
+      }
+    },
   };
+}
+
+/**
+ * A deterministic timeline: a `TestClock`, callbacks scheduled at absolute virtual moments, an
+ * ordered event log and a restartable host.
+ *
+ * The runner takes its own clock starting at `start` (0 by default), or the `clock` a test gives.
+ * The `WorldContext` implementation lives in `./timeline.ts`.
+ */
+export class TimelineRunner extends WorldTimeline {
+  constructor(options: TimelineOptions = {}) {
+    super(options.clock ?? testClock(options.start ?? 0), options);
+  }
 }
 
 /** Wait until a condition holds; the message says what was waited for. */
