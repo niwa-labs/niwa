@@ -3,7 +3,9 @@
 // (`session.operation.{prepare,inspect,stop}`), unified native & emulated `session.ask` retries,
 // `SESSION_RETRY` offer bounds, and `session.retry.adopt` v1 migration.
 
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { drizzle } from "drizzle-orm/bun-sqlite";
 
 import {
   CallError,
@@ -33,6 +35,7 @@ import type {
   StartedSession,
 } from "@niwa-labs/harness";
 import type { Plugin } from "@niwa-labs/plugin";
+import type { DrizzleDb } from "@niwa-labs/plugin";
 import {
   connect,
   createNiwa,
@@ -63,6 +66,9 @@ import {
   sessions,
 } from "../src/index.ts";
 import type { RouteSnapshot } from "../src/index.ts";
+import { SESSIONS_MIGRATIONS } from "../src/db.ts";
+import { OperationsLedger } from "../src/operations.ts";
+import { QuotaPolicy } from "../src/quota.ts";
 import { decide } from "../src/resilience.ts";
 import type { AttemptState, ExtendedTurnFailure, ResilienceObservation, ResilienceRoute } from "../src/resilience.ts";
 
@@ -1411,6 +1417,85 @@ describe("End-to-end host resilience, fake-clock cooldowns across restart, runne
     } finally {
       await host.close();
       await home.cleanup();
+    }
+  });
+
+  test("flushOutbox drains rows enqueued during an active flush and stays reusable after an empty flush", async () => {
+    const sqlite = new Database(":memory:");
+    for (const migration of SESSIONS_MIGRATIONS) {
+      if (migration.sql) sqlite.exec(migration.sql);
+    }
+    const client = drizzle(sqlite) as unknown as DrizzleDb;
+    const emitted: string[] = [];
+    let releaseFirst!: () => void;
+    const firstEmitStarted = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+    let resumeFirst!: () => void;
+    const firstEmitGate = new Promise<void>((resolve) => {
+      resumeFirst = resolve;
+    });
+
+    const ledger = new OperationsLedger({
+      db: () => client,
+      transaction: (fn) => fn(client),
+      policy: new QuotaPolicy({}),
+      now: () => 1_760_000_000_000,
+      emitRecord: async (_type, _data, id) => {
+        emitted.push(id);
+        if (emitted.length === 1) {
+          releaseFirst();
+          await firstEmitGate;
+        }
+      },
+    });
+
+    try {
+      // An empty flush must not leave the single-flight guard stuck.
+      expect(await ledger.flushOutbox()).toBe(0);
+
+      const id1 = ledger.enqueueOutbox(client, "pool:a", 1, SessionProviderObserved, {
+        pool: "a",
+        scope: "pool:a",
+        attemptRef: "op-1#1",
+        kind: "recovered",
+        observedAt: 1_760_000_000_000,
+        confidence: "verified",
+      });
+      const flush1 = ledger.flushOutbox();
+      await firstEmitStarted;
+
+      // Enqueue a second row and trigger a concurrent flush while flush1 is in flight.
+      const id2 = ledger.enqueueOutbox(client, "pool:a", 2, SessionProviderObserved, {
+        pool: "a",
+        scope: "pool:a",
+        attemptRef: "op-2#1",
+        kind: "recovered",
+        observedAt: 1_760_000_000_001,
+        confidence: "verified",
+      });
+      const flush2 = ledger.flushOutbox();
+      resumeFirst();
+      await Promise.all([flush1, flush2]);
+
+      expect(emitted).toEqual([id1, id2]);
+      const unsent = sqlite.query<{ c: number }, []>("SELECT count(*) AS c FROM session_quota_outbox WHERE sent_at IS NULL").get();
+      expect(unsent?.c).toBe(0);
+
+      // A third row enqueued right after flush1/flush2 complete must still flush cleanly.
+      const id3 = ledger.enqueueOutbox(client, "pool:a", 3, SessionProviderObserved, {
+        pool: "a",
+        scope: "pool:a",
+        attemptRef: "op-3#1",
+        kind: "recovered",
+        observedAt: 1_760_000_000_002,
+        confidence: "verified",
+      });
+      expect(await ledger.flushOutbox()).toBe(1);
+      expect(emitted).toEqual([id1, id2, id3]);
+    } finally {
+      ledger.dispose();
+      sqlite.close();
     }
   });
 });

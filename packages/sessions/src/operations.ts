@@ -262,6 +262,7 @@ export class OperationsLedger {
   #cancelWake: (() => void) | undefined;
   #scheduledAt: number | undefined;
   #flushingOutbox: Promise<void> | undefined;
+  #outboxDirty = false;
   #disposed = false;
   #globalRev = 0;
   #generation = 0;
@@ -298,6 +299,7 @@ export class OperationsLedger {
     this.#stateListeners.clear();
     this.#activeProbeOps.clear();
     this.#probeOpsHydrated = false;
+    this.#outboxDirty = false;
   }
 
   /** Current host clock timestamp in epoch ms. */
@@ -513,69 +515,83 @@ export class OperationsLedger {
 
   /** Flush all unsent outbox rows to the host journal in aggregate order, marking `sentAt` after ack. */
   async flushOutbox(): Promise<number> {
+    this.#outboxDirty = true;
     if (this.#flushingOutbox !== undefined) {
       await this.#flushingOutbox;
       return 0;
     }
     const emit = this.#deps.emitRecord;
     const db = this.#deps.db();
-    if (emit === undefined || db === undefined) return 0;
+    if (emit === undefined || db === undefined) {
+      this.#outboxDirty = false;
+      return 0;
+    }
 
     let sent = 0;
+    let finished = false;
     const run = async (): Promise<void> => {
-      for (;;) {
-        if (this.#disposed) break;
-        const currentDb = this.#deps.db();
-        if (currentDb === undefined) break;
-        const pending = currentDb
-          .select()
-          .from(sessionQuotaOutboxTable)
-          .where(isNull(sessionQuotaOutboxTable.sentAt))
-          .orderBy(asc(sessionQuotaOutboxTable.aggregate), asc(sessionQuotaOutboxTable.rev), asc(sessionQuotaOutboxTable.id))
-          .limit(128)
-          .all();
-        if (pending.length === 0) break;
-        for (const row of pending) {
-          if (this.#disposed || this.#deps.db() === undefined) return;
-          const recordType = OUTBOX_RECORD_BY_NAME[row.type];
-          if (recordType === undefined) {
-            if (this.#disposed || this.#deps.db() === undefined) return;
-            this.#deps.transaction((tx) => {
-              tx.update(sessionQuotaOutboxTable)
-                .set({ sentAt: this.now() })
-                .where(eq(sessionQuotaOutboxTable.id, row.id))
-                .run();
-            });
-            continue;
+      try {
+        while (this.#outboxDirty) {
+          this.#outboxDirty = false;
+          for (;;) {
+            if (this.#disposed) return;
+            const currentDb = this.#deps.db();
+            if (currentDb === undefined) return;
+            const pending = currentDb
+              .select()
+              .from(sessionQuotaOutboxTable)
+              .where(isNull(sessionQuotaOutboxTable.sentAt))
+              .orderBy(asc(sessionQuotaOutboxTable.aggregate), asc(sessionQuotaOutboxTable.rev), asc(sessionQuotaOutboxTable.id))
+              .limit(128)
+              .all();
+            if (pending.length === 0) break;
+            for (const row of pending) {
+              if (this.#disposed || this.#deps.db() === undefined) return;
+              const recordType = OUTBOX_RECORD_BY_NAME[row.type];
+              if (recordType === undefined) {
+                if (this.#disposed || this.#deps.db() === undefined) return;
+                this.#deps.transaction((tx) => {
+                  tx.update(sessionQuotaOutboxTable)
+                    .set({ sentAt: this.now() })
+                    .where(eq(sessionQuotaOutboxTable.id, row.id))
+                    .run();
+                });
+                continue;
+              }
+              const payload = JSON.parse(row.payload) as unknown;
+              try {
+                await emit(recordType, payload, row.id);
+              } catch {
+                return;
+              }
+              if (this.#disposed || this.#deps.db() === undefined) return;
+              try {
+                this.#deps.transaction((tx) => {
+                  tx.update(sessionQuotaOutboxTable)
+                    .set({ sentAt: this.now() })
+                    .where(eq(sessionQuotaOutboxTable.id, row.id))
+                    .run();
+                });
+              } catch {
+                return;
+              }
+              sent += 1;
+            }
           }
-          const payload = JSON.parse(row.payload) as unknown;
-          try {
-            await emit(recordType, payload, row.id);
-          } catch {
-            return;
-          }
-          if (this.#disposed || this.#deps.db() === undefined) return;
-          try {
-            this.#deps.transaction((tx) => {
-              tx.update(sessionQuotaOutboxTable)
-                .set({ sentAt: this.now() })
-                .where(eq(sessionQuotaOutboxTable.id, row.id))
-                .run();
-            });
-          } catch {
-            return;
-          }
-          sent += 1;
         }
+      } finally {
+        // Clear synchronously before the promise resolves so a concurrent caller cannot miss rows
+        // enqueued between an empty SELECT and a chained `.finally()` microtask.
+        finished = true;
+        this.#flushingOutbox = undefined;
       }
     };
 
-    this.#flushingOutbox = run()
-      .catch(() => undefined)
-      .finally(() => {
-        this.#flushingOutbox = undefined;
-      });
-    await this.#flushingOutbox;
+    const promise = run().catch(() => undefined);
+    if (!finished) {
+      this.#flushingOutbox = promise;
+    }
+    await promise;
     return sent;
   }
 
