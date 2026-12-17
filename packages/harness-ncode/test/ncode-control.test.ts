@@ -1384,6 +1384,7 @@ async function resumeDead(side: NcodeSessionControl, options: { prompt?: string;
 test("an agent that advertises the turn status and fails it is resumed as if it had none: no throw, no turn assumed", async () => {
   control = await fakeControl({ files: ["status-error"] });
   const id = await resumeDead(control, { prompt: "two" });
+  await eventually(async () => (await control!.state(id)) === "idle", 10_000);
   expect(await control.state(id)).toBe("idle");
   expect((await readFile(join(dir, "status.log"), "utf8")).trim().split("\n")).toEqual(["error"]);
 });

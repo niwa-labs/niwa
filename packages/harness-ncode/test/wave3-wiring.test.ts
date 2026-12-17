@@ -412,9 +412,11 @@ describe("Wave 3B ncode wiring", () => {
     expect(await readLog("steer.log")).toEqual([]);
 
     // Resume with image attachment
+    const resumeDone = collectTurnEvents(ctrl.life(session));
     await ctrl.resume(session, {
       prompt: { sections: [{ id: "p", tier: "volatile", text: "resumed" }], attachments: [base64Img] },
     });
+    await resumeDone;
 
     const prompts = (await readLog("prompts.log")) as Array<Array<Record<string, unknown>>>;
     expect(prompts[0]).toEqual([{ type: "image", data: "aW1hZ2UtZGF0YQ==", mimeType: "image/jpeg" }]);
