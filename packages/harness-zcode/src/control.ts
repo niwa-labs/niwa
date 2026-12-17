@@ -30,6 +30,7 @@ import {
   DEFAULT_TURN_TIMEOUT_MS,
   HarnessIdSchema,
   InputNotSent,
+  InputPossiblySent,
   LifeEventHub,
   inputFailure,
   AskAnswerValidationError,
@@ -1560,6 +1561,26 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
   }
 
   /**
+   * Delivers the prompt of a resume the way a send does, and never waits for its turn to end.
+   *
+   * A prompt ZCode may have taken is not a failed resume: the caller already holds the id, and a
+   * resume that threw would be tried again and say the prompt twice. Its turn is reported through
+   * the signs of life, and a reverse request it raises is answered by the caller the resume
+   * returned to.
+   */
+  async function deliverResume(
+    session: LiveSession,
+    text: string,
+    attachments?: readonly ZcodeAttachment[],
+  ): Promise<void> {
+    try {
+      await deliver(session, text, attachments);
+    } catch (error) {
+      if (!(error instanceof InputPossiblySent)) throw error;
+    }
+  }
+
+  /**
    * Put a message into the turn that runs. ZCode refuses a `session/send` while a prompt runs, so this
    * is a `sendText` command that asks for the delivery `guide`; its acknowledgement says what became of
    * it. A ZCode that has no such command refuses by name, and nothing is sent.
@@ -1773,7 +1794,9 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
           held.queue.push({ turn: ++held.assigned, text, ...(warmAttachments === undefined ? {} : { attachments: warmAttachments }) });
           return undefined;
         }
-        return async () => void (await runTurn(held, text, warmAttachments));
+        // The prompt is delivered like a send: the resume returns once ZCode has taken it, never
+        // once its turn has ended, so a reverse request of that turn is answered while it runs.
+        return async () => void (await deliverResume(held, text, warmAttachments));
       }
       if (held.busy || held.steer !== undefined) {
         throw unavailable("resume", "a turn is running: the servers and tools of the session change only when it is idle");
@@ -1859,7 +1882,7 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
     const live = session;
     return text === "" && (attachments === undefined || attachments.length === 0)
       ? undefined
-      : async () => void (await runTurn(live, text, attachments));
+      : async () => void (await deliverResume(live, text, attachments));
   }
 
   // -- the contract ---------------------------------------------------------

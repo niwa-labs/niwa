@@ -669,13 +669,13 @@ test("a session that was not started here is resumed in a process of its own, in
 
   const c = control({ home });
   const id = sessionId(harnessId("zcode-fake"), "sess_old");
-  const ended = new Promise<void>((resolve, reject) => {
-    c.resume(id, { prompt: promptFromText("go on") }).then(resolve, reject);
-  });
-  await ended;
+  await c.resume(id, { prompt: promptFromText("go on") });
   expect(spawned[0]).toEqual([bin, "app-server", "--stdio", "--cwd", dir]);
   expect((await requestsOf("session/resume"))[0]).toEqual({ sessionId: "sess_old", workspace: { workspacePath: dir, workspaceKey: dir } });
   expect((await requestsOf("session/send")).map((params) => params["sessionId"])).toEqual(["sess_old"]);
+  // The resume returns once the prompt is delivered: its turn runs on, and its end is a sign of life.
+  expect(await c.state(id)).toBe("running");
+  await turnsEnded(c, id);
   expect(await c.state(id)).toBe("idle");
 
   // A resume that launches a process again gives it the servers and tool sets too, for the runtime it rebuilds.
@@ -726,6 +726,23 @@ test("resumes of one session that is not held yet share one process, and a promp
   expect(await c.state(other)).toBe("running");
   await first;
   expect(spawned).toHaveLength(2);
+});
+
+test("a resume with a prompt returns before its turn ends, and the turn it began still ends", async () => {
+  const c = control();
+  // A session opened again in a process of its own: the prompt becomes its turn, which still runs.
+  const id = sessionId(harnessId("zcode-fake"), "sess_slow");
+  await c.resume(id, { cwd: dir, prompt: promptFromText("slow") });
+  expect(await c.state(id)).toBe("running");
+  const settled = await turnsEnded(c, id);
+  expect(settled.find((sign) => sign.kind === "turn-ended")).toMatchObject({ turn: 1, outcome: "completed" });
+  expect(await c.state(id)).toBe("idle");
+
+  // The same for a session this side already holds: its resume does not wait for the turn either.
+  const { session } = await c.start({ prompt: promptFromText(""), cwd: dir });
+  await c.resume(session, { prompt: promptFromText("slow") });
+  expect(await c.state(session)).toBe("running");
+  expect((await turnsEnded(c, session)).find((sign) => sign.kind === "turn-ended")).toMatchObject({ outcome: "completed" });
 });
 
 test("a resume of a held session with the same surface changes nothing; with another, a new process takes the session on", async () => {

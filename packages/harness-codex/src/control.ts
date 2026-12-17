@@ -1512,8 +1512,15 @@ export function codexControl(options: CodexControlOptions): CodexSessionControl 
       return spawned;
     });
     // The turn of the prompt is not part of the launch: it runs after the next resume may start.
+    // It is delivered like a send, never waited for: the caller of a resume holds the id at once,
+    // so a reverse request of that turn can be answered while the turn is still running.
     if (text !== "" || (attachments !== undefined && attachments.length > 0)) {
-      await runTurn(session, id.native, text, undefined, attachments, "resume");
+      try {
+        await deliver(session, text, attachments, "resume");
+      } catch (error) {
+        // The turn may have begun: a resume that threw would be tried again and say the prompt twice.
+        if (!(error instanceof InputPossiblySent)) throw error;
+      }
     }
   }
 

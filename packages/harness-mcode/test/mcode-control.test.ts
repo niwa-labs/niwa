@@ -731,6 +731,31 @@ test("a session is resumed by a new process: session/load names no session, and 
   expect(await control.state(id)).toBe("idle");
 });
 
+test("a cold resume with a prompt returns before its turn ends: a turn that never ends does not block it", async () => {
+  control = await fakeControl();
+  const id = sessionId(harnessId("mcode-fake"), "fake-1");
+  // The prompt becomes the turn of the resumed session, and that turn never ends.
+  await control.resume(id, { cwd: dir, prompt: promptFromText("hang") });
+  expect(await control.state(id)).toBe("running");
+  // The prompt reached the agent, and its turn runs on.
+  await eventually(
+    async () => (await readFile(join(dir, "prompts.log"), "utf8").catch(() => "")).includes("hang"),
+    5_000,
+    "the prompt reached the agent",
+  );
+  // The session takes messages at once: they wait behind the turn that runs.
+  expect(await control.send(id, "two")).toMatchObject({ status: "queued", turn: 2 });
+});
+
+test("a resume of a held session with a prompt returns before its turn ends", async () => {
+  control = await fakeControl();
+  const { session: id } = await control.start({ prompt: promptFromText(""), cwd: dir });
+  await control.resume(id, { prompt: promptFromText("hang") });
+  expect(await control.state(id)).toBe("running");
+  // The session takes messages at once: they wait behind the turn that runs.
+  expect(await control.send(id, "two")).toMatchObject({ status: "queued", turn: 2 });
+});
+
 for (const [named, accepted] of [
   ["fake-1", true],
   ["another", false],

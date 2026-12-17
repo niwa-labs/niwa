@@ -11,13 +11,13 @@ import { fileURLToPath } from "node:url";
 
 import { z } from "zod";
 
-import { HarnessIdSchema, InputNotSent, InputPossiblySent, UsageAccumulator, modelName, promptFromText, sessionId, type LifeEvent, Unavailable, Unsupported } from "@niwa-labs/harness";
+import { HarnessIdSchema, InputNotSent, InputPossiblySent, UsageAccumulator, modelName, promptFromText, sessionId, type LifeEvent, type ReverseHandler, Unavailable, Unsupported } from "@niwa-labs/harness";
 import type { SessionId } from "@niwa-labs/harness";
 import { codexControl, outerBoxOf } from "../src/control.ts";
 import type { CodexControlOptions, CodexSessionControl } from "../src/control.ts";
 import { codex, codexKind } from "../src/index.ts";
 import { onBoxManifest } from "@niwa-labs/sandbox";
-import { eventually, tempDir, unconfined } from "@niwa-labs/testing";
+import { eventually, pick, tempDir, unconfined } from "@niwa-labs/testing";
 
 const THREAD = "11111111-2222-3333-4444-555555555555";
 
@@ -748,6 +748,54 @@ test("a control side disposed while a resume is starting its process does not ke
   expect(await resuming).toBeInstanceOf(Unavailable);
   expect(await codex.state(cold)).toBe("unknown");
   expect((await requests()).filter((frame) => frame.method === "thread/resume")).toEqual([]);
+});
+
+test("a resume with a prompt returns before its turn ends: a turn that never ends does not block it", async () => {
+  process.env.FAKE_MODE = "hold";
+  const codex = control();
+  // The prompt becomes the turn of the resumed session, and that turn waits for a release.
+  await codex.resume(cold, { prompt: promptFromText("go") });
+  expect(await codex.state(cold)).toBe("running");
+  expect(await startedTurns()).toEqual(["go"]);
+  // The session takes messages at once, and the turn that waits is the turn they wait behind.
+  expect(await codex.send(cold, "two")).toMatchObject({ status: "queued", turn: 2 });
+  await codex.dispose();
+});
+
+test("a resume with a prompt returns before the reverse request of its turn is answered, and the turn settles once it is", async () => {
+  process.env.FAKE_MODE = "approval";
+  const codex = control();
+  const asked: string[] = [];
+  let answer!: () => void;
+  const personAnswers = new Promise<void>((resolve) => {
+    answer = resolve;
+  });
+  const reverse: ReverseHandler = async (_session, { question }) => {
+    asked.push(question.title);
+    // The person answers only once the resume that began the turn has returned to its caller.
+    await personAnswers;
+    return pick("accept");
+  };
+
+  // The resume returns once Codex has taken the turn, never once the turn has ended.
+  await codex.resume(cold, { prompt: promptFromText("go"), reverse });
+  expect(await codex.state(cold)).toBe("running");
+  await until(async () => asked.length === 1, "the person was asked");
+  expect(asked).toEqual(["ls"]);
+  // Nothing was answered yet: the turn waits for the person the resume returned to.
+  expect(await readFile(join(dir, "reply.json"), "utf8").catch(() => "")).toBe("");
+
+  // The answer of the person reaches Codex, and the turn it waited for settles.
+  const settled = signsOfFirstTurn(codex, cold);
+  answer();
+  const signs = await settled;
+  expect(signs.find((sign) => sign.kind === "turn-ended")).toMatchObject({ kind: "turn-ended", outcome: "completed" });
+  expect(JSON.parse(await readFile(join(dir, "reply.json"), "utf8"))).toMatchObject({
+    id: "srv1",
+    result: { decision: "accept" },
+  });
+  expect(await codex.state(cold)).toBe("idle");
+  await codex.dispose();
 });
 
 test("a message to a busy session is queued, and the turns run in the order the messages came", async () => {

@@ -1483,13 +1483,11 @@ export class ClaudeSdkControl implements SessionControl {
         }
         session.initialized = true;
       }
-      if (hasPrompt) {
-        this.#submit(session, turn, images);
-        await this.#runTurn(session, startup);
-        session.initialized = true;
-      } else {
-        session.initialized = true;
-      }
+      // The prompt is delivered like a send: the resume returns once the query has taken the
+      // message, never once the turn has ended, so a reverse request of that turn raised while it
+      // runs is answered by the caller the resume returned to.
+      if (hasPrompt) this.#submit(session, turn, images);
+      session.initialized = true;
       if (this.#disposed) throw this.#unavailable("resume", "the control side is disposed");
     });
     this.#plans.set(id.native, { ...plan, model: session.model ?? plan.model });

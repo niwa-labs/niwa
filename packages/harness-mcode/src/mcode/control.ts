@@ -1855,6 +1855,7 @@ export function createMinimaxAcpControl(
     session: MinimaxAcpSession,
     text: string,
     attachments?: readonly Record<string, unknown>[],
+    ability: string = "send",
   ): Promise<DeliveryReceipt> {
     const at = Date.now();
     const turn = session.reserveTurn();
@@ -1870,8 +1871,8 @@ export function createMinimaxAcpControl(
     session.awaitTurn().catch(() => undefined);
     const failed = session.sendPrompt(text, attachments);
     if (failed !== undefined) {
-      if (failed.dispatch === "unsent") throw new InputNotSent(harnessId, "send", failed.error);
-      throw new InputPossiblySent(harnessId, "send", failed.error);
+      if (failed.dispatch === "unsent") throw new InputNotSent(harnessId, ability, failed.error);
+      throw new InputPossiblySent(harnessId, ability, failed.error);
     }
     let accepted: "taken" | "slow";
     try {
@@ -1890,16 +1891,36 @@ export function createMinimaxAcpControl(
           turnFailure("harness", { code: "transport" }),
         );
       }
-      throw new InputNotSent(harnessId, "send", reason);
+      throw new InputNotSent(harnessId, ability, reason);
     }
     if (accepted === "slow") {
       throw new InputPossiblySent(
         harnessId,
-        "send",
+        ability,
         `the agent's input did not take the message within ${callTimeoutMs} ms; part of it may have been read`,
       );
     }
     return { status: "started", turn, at };
+  }
+
+  /**
+   * Delivers the prompt of a resume the way a send does, and never waits for its turn to end.
+   *
+   * A prompt the agent may have taken is not a failed resume: the caller already holds the id, and
+   * a resume that threw would be tried again and say the prompt twice. Its turn is reported through
+   * the signs of life, and a reverse request it raises is answered by the caller the resume
+   * returned to.
+   */
+  async function deliverResume(
+    session: MinimaxAcpSession,
+    text: string,
+    attachments: readonly Record<string, unknown>[] = [],
+  ): Promise<void> {
+    try {
+      await deliver(session, text, attachments.length === 0 ? undefined : attachments, "resume");
+    } catch (error) {
+      if (!(error instanceof InputPossiblySent)) throw error;
+    }
   }
 
   const resuming = new Map<string, Promise<void>>();
@@ -1931,15 +1952,9 @@ export function createMinimaxAcpControl(
         if (resumeOptions?.reverse !== undefined) session.reverse = resumeOptions.reverse;
         if (text.length === 0 && attachments.length === 0) return;
         if (session.held !== undefined) throw unavailable("resume", session.held);
-        if (session.running) {
-          session.queued.push({
-            text,
-            ...(attachments.length > 0 ? { attachments } : {}),
-            turn: session.reserveTurn(),
-          });
-          return;
-        }
-        await runTurn(session, text, "resume", attachments);
+        // The prompt is delivered like a send: a resume returns once the agent has taken it, never
+        // once its turn has ended, so a reverse request of that turn is answered while it still runs.
+        await deliverResume(session, text, attachments);
         return;
       }
       const inflight = resuming.get(id.native);
@@ -2016,7 +2031,10 @@ export function createMinimaxAcpControl(
       rememberedCwd.set(nativeId, cwd);
       dialect.rememberStart?.(nativeId, fresh);
       sessions.set(nativeId, fresh);
-      if (text.length > 0 || attachments.length > 0) await turnOn(fresh, text, "resume", attachments);
+      // The prompt of a cold resume is delivered like a send, never waited for: its turn is
+      // reported through the signs of life, and a reverse request it raises is answered by the
+      // caller the resume returned to.
+      if (text.length > 0 || attachments.length > 0) await deliverResume(fresh, text, attachments);
     } catch (error) {
       await stopSession(fresh, !requireIdle);
       throw refusal("resume", error);

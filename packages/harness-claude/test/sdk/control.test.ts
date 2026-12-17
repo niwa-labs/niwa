@@ -181,6 +181,26 @@ test("the start returns once the SDK named the session: a first turn that never 
   }
 });
 
+test("a cold resume with a prompt returns before its turn ends: a turn that never ends does not block it", async () => {
+  const fake = fakeSdkQuery({ holdText: "hold this turn" });
+  const control = new ClaudeSdkControl({ harness: harnessId("claude-sdk-fake"), query: fake.query });
+  try {
+    const id = sessionId(harnessId("claude-sdk-fake"), "cold-session");
+    // The prompt becomes the turn of the session resumed in a query of its own, and that turn waits.
+    await control.resume(id, { prompt: promptFromText("hold this turn") });
+    expect(await control.state(id)).toBe("running");
+    // The first stream of life is given the start of that turn, which began inside the resume.
+    const iterator = control.life(id)[Symbol.asyncIterator]();
+    expect((await iterator.next()).value).toMatchObject({ kind: "turn-started", turn: 1 });
+    void iterator.return?.();
+    // The session takes messages at once: they wait behind the turn the resume began.
+    expect(await control.send(id, "two")).toMatchObject({ status: "queued", turn: 2 });
+    expect(fake.served()).toBe(1);
+  } finally {
+    await control.dispose();
+  }
+});
+
 test("the model the program names is a sign of life: the name, not the alias that was asked for", async () => {
   const fake = fakeSdkQuery({ models: { opus: "claude-opus-real" } });
   const control = new ClaudeSdkControl({ harness: harnessId("claude-sdk-fake"), query: fake.query });

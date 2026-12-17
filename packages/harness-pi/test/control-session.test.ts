@@ -476,6 +476,26 @@ test("a resume whose prompt an extension handled returns at once and leaves the 
   expect(alive((await spawns())[0]!.pid)).toBe(true);
 });
 
+test("a resume with a prompt returns before its turn ends: a turn that never ends does not block it", async () => {
+  process.env.FAKE_PROMPT = "hold";
+  await sessionFile("s1", dir);
+  const pi = side({ cwd: dir, home: dir, turnTimeoutMs: 1_000, callTimeoutMs: 2_000 });
+
+  // A session opened again by its file: the prompt becomes its turn, and that turn never ends.
+  await pi.resume(idOf("s1"), { prompt: promptFromText("go") });
+  expect(await pi.state(idOf("s1"))).toBe("running");
+  expect((await prompts()).map((prompt) => prompt.message)).toEqual(["go"]);
+  // The session takes messages at once: they wait behind the turn that runs.
+  expect(await pi.send(idOf("s1"), "two")).toMatchObject({ status: "queued", turn: 2 });
+
+  // The same for a session this side already holds: its resume is not held up by the turn either.
+  process.env.FAKE_SESSION = "s2";
+  const { session } = await pi.start({ prompt: promptFromText(""), cwd: dir });
+  await pi.resume(session, { prompt: promptFromText("warm") });
+  expect(await pi.state(session)).toBe("running");
+  expect((await prompts()).map((prompt) => prompt.message)).toEqual(["go", "warm"]);
+});
+
 // -- the processes --------------------------------------------------------------
 
 test("a cold resume looks for the file where the caller says the session was started", async () => {

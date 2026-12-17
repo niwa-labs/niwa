@@ -52,7 +52,6 @@ import { fileURLToPath } from "node:url";
 import { assertNever, OptionIdSchema, optionalJsonOf, pickedOptions } from "@niwa-labs/core";
 import type { Answer, Question, QuestionOption } from "@niwa-labs/core";
 import {
-  DEFAULT_TURN_TIMEOUT_MS,
   InputNotSent,
   InputPossiblySent,
   LifeEventHub,
@@ -751,9 +750,6 @@ function mapPiModels(models: readonly PiModel[], defaultModelId: string | undefi
   return out;
 }
 
-/** Internal listener for turn lifecycle waits without draining the pre-watch life buffer. */
-type TurnListener = (event: LifeEvent | undefined) => void;
-
 /** The text of a prompt, in pi's own way: the sections, one after another. */
 function promptText(prompt: Prompt): string {
   return prompt.sections.map((section) => section.text).join("\n\n");
@@ -764,7 +760,6 @@ class LiveSession {
   readonly child: AgentProcess;
   readonly cwd: string;
   readonly life = new LifeEventHub();
-  readonly turnListeners = new Set<TurnListener>();
   /** pi's own id of the session. */
   nativeId = "";
   /** The file of the session, as pi named it. */
@@ -849,14 +844,11 @@ class LiveSession {
   /** Tells the watchers of a sign of life. */
   emit(event: LifeEvent): void {
     this.life.emit(event);
-    for (const listener of [...this.turnListeners]) listener(event);
   }
 
   /** Ends the stream of the signs of life. */
   finish(): void {
     this.life.close();
-    for (const listener of [...this.turnListeners]) listener(undefined);
-    this.turnListeners.clear();
   }
 }
 
@@ -985,7 +977,11 @@ export class PiControl implements PiSessionControl {
     const { session, fresh } = await this.#exclusive(id.native, () => this.#open(id, options));
     const images = await resolvePiImages(this.#harness, "resume", session.cwd, options?.prompt?.attachments);
     if (fresh) await this.#firstTurn(session, text, images);
-    else if (text.trim().length > 0 || (images !== undefined && images.length > 0)) await this.#deliver(session, text, images);
+    else if (text.trim().length > 0 || (images !== undefined && images.length > 0)) {
+      // The prompt is delivered like a send, never waited for: the resume returns once pi has
+      // taken it, so a reverse request of its turn is answered while the turn runs.
+      await this.#submit(session, text, undefined, images);
+    }
   }
 
   /** The process that serves a session: the one that is held, or the one that opens its file. */
@@ -2123,77 +2119,6 @@ export class PiControl implements PiSessionControl {
     return response.data;
   }
 
-  /**
-   * Delivers a resume prompt and waits for its own turn.
-   *
-   * The wait is registered before the message goes out, so a run that ends in the same read as
-   * its start is not missed.
-   */
-  async #deliver(session: LiveSession, message: string, images?: readonly PiImageContent[]): Promise<void> {
-    const ended = this.#waitForEnd(session);
-    let receipt: DeliveryReceipt;
-    try {
-      receipt = await this.#submit(session, message, undefined, images);
-    } catch (error) {
-      ended.cancel();
-      throw error;
-    }
-    // No run began for a message an extension handled: there is no end to wait for.
-    if (receipt.turn === undefined) {
-      ended.cancel();
-      return;
-    }
-    ended.bind(receipt.turn);
-    await withTimeout(
-      ended.done,
-      this.#options.turnTimeoutMs ?? DEFAULT_TURN_TIMEOUT_MS,
-      "pi: the turn took too long",
-    );
-  }
-
-  /** The wait for the end of a run: the promise, and the way to give it up. */
-  #waitForEnd(session: LiveSession): { readonly done: Promise<void>; bind(turn: number): void; cancel(): void } {
-    let settle: (() => void) | undefined;
-    let fail: ((error: Error) => void) | undefined;
-    const done = new Promise<void>((resolve, reject) => {
-      settle = resolve;
-      fail = reject;
-    });
-    // A death while the request is still out is reported by the request; this one is for the wait.
-    done.catch(() => undefined);
-    let turn: number | undefined;
-    const early = new Map<number, boolean>();
-    const finish = (failed: boolean): void => {
-      session.turnListeners.delete(listener);
-      if (failed) fail?.(new Unavailable(this.#harness, "control", "turn", "pi discarded the prompt"));
-      else settle?.();
-    };
-    const listener: TurnListener = (event) => {
-      if (event === undefined) {
-        // The process went away: the end of the run will never come.
-        session.turnListeners.delete(listener);
-        fail?.(
-          new Unavailable(this.#harness, "control", "turn", this.#deathReason(session)),
-        );
-      } else if (event.kind === "turn-ended" || event.kind === "turn-discarded") {
-        if (turn === event.turn) finish(event.kind === "turn-discarded");
-        else if (turn === undefined) early.set(event.turn, event.kind === "turn-discarded");
-      }
-    };
-    session.turnListeners.add(listener);
-    return {
-      done,
-      bind: (number) => {
-        turn = number;
-        const failed = early.get(number);
-        if (failed !== undefined) finish(failed);
-      },
-      cancel: () => {
-        session.turnListeners.delete(listener);
-      },
-    };
-  }
-
   /** Why the process is gone, with what it said on stderr. */
   #deathReason(session: LiveSession): string {
     const tail = session.stderrTail.trim();
@@ -2241,11 +2166,15 @@ export class PiControl implements PiSessionControl {
     refuseServers(this.#harness, ability, servers ?? []);
   }
 
-  /** The turn a resume carries into a session just opened; a session whose turn fails is not left running. */
+  /**
+   * The prompt a resume carries into a session just opened, delivered like a send: the resume
+   * returns once pi has taken it, never once its turn has ended, so a reverse request of that
+   * turn raised while it runs is answered by the caller the resume returned to.
+   */
   async #firstTurn(session: LiveSession, text: string, images?: readonly PiImageContent[]): Promise<void> {
     if (text.trim().length === 0 && (images === undefined || images.length === 0)) return;
     try {
-      await this.#deliver(session, text, images);
+      await this.#submit(session, text, undefined, images);
     } catch (error) {
       this.#unpublish(session);
       await this.#stopSession(session);
