@@ -43,6 +43,7 @@ test("a tail that escapes to more than a record can hold is cut, and the command
   expect(Buffer.byteLength(JSON.stringify(result.tail))).toBeLessThan(RECORD_DATA_LIMIT);
   const finished = (await host.niwa.records.read()).filter((row) => row.type === "proc.finished");
   expect(finished).toHaveLength(1);
+  expect(finished[0]?.actor.issuedBy).toBe("proc");
   expect((finished[0]?.data as { tail: string }).tail).toBe(result.tail);
 });
 

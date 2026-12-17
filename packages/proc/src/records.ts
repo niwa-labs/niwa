@@ -191,6 +191,7 @@ export const ProcFinished = record(
     /** The manifest of the box of a `proc.run`; absent for `proc.exec`. */
     box: BoxManifestSchema.optional(),
   }),
+  { providerOnly: "proc" },
 );
 export type ProcFinishedData = z.infer<typeof ProcFinished.schema>;
 
