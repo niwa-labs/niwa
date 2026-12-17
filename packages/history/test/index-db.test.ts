@@ -310,6 +310,69 @@ test("HistoryIndex migrates an existing metadata cache that has no lineage colum
   ]);
 });
 
+test("HistoryIndex handles partial and repeated lineage migrations without duplicate-column errors or extra cache clears", async () => {
+  const dir = makeTempDir();
+  const dbPath = join(dir, "history-index.db");
+  const partial = new Database(dbPath);
+  try {
+    partial.run(`CREATE TABLE session_meta_cache (
+      storage_key TEXT NOT NULL,
+      native TEXT NOT NULL,
+      source_path TEXT NOT NULL,
+      mtime_ms INTEGER NOT NULL,
+      size INTEGER NOT NULL,
+      aux_stamp TEXT NOT NULL DEFAULT '',
+      absent INTEGER NOT NULL DEFAULT 0,
+      title TEXT,
+      cwd TEXT,
+      started_at INTEGER,
+      updated_at INTEGER,
+      parent TEXT,
+      PRIMARY KEY (storage_key, native)
+    )`);
+    partial.run(
+      "INSERT INTO session_meta_cache (storage_key, native, source_path, mtime_ms, size, aux_stamp, absent, title, cwd, started_at, updated_at, parent) VALUES (?, ?, ?, ?, ?, '', 0, ?, ?, ?, ?, NULL)",
+      ["claude:/fake/claude", "s1", "/fake/claude/s1.jsonl", 1000, 100, "Partial", "/repo", 1000, 1000],
+    );
+  } finally {
+    partial.close();
+  }
+
+  const sessions: FakeSession[] = [
+    {
+      native: "s1",
+      sourcePath: "/fake/claude/s1.jsonl",
+      mtimeMs: 1000,
+      size: 100,
+      title: "Partial",
+      updatedAt: 1000,
+      parent: "claude root",
+      isSubagent: true,
+      records: [],
+    },
+  ];
+  const fake = makeProbedBinding({ id: "claude", format: "claude", root: "/fake/claude", sessions });
+
+  const idx1 = new HistoryIndex(dbPath);
+  const idx2 = new HistoryIndex(dbPath);
+  openIndices.push(idx1, idx2);
+
+  const first = await listSessions([fake.binding], {}, idx1);
+  expect(fake.listCalls).toHaveLength(1);
+  expect(first.sessions).toMatchObject([
+    { session: { native: "s1" }, parent: "claude root", isSubagent: true },
+  ]);
+
+  // Reopening an already-migrated cache keeps populated rows warm without clearing them.
+  const idx3 = new HistoryIndex(dbPath);
+  openIndices.push(idx3);
+  const warm = await listSessions([fake.binding], {}, idx3);
+  expect(fake.listCalls).toHaveLength(1);
+  expect(warm.sessions).toMatchObject([
+    { session: { native: "s1" }, parent: "claude root", isSubagent: true },
+  ]);
+});
+
 test("HistoryIndex takes parent and isSubagent from probe info without calling list", async () => {
   const id = sessionId(harnessId("agy-a"), "child");
   const sessions: FakeSession[] = [

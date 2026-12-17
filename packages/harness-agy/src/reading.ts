@@ -31,7 +31,12 @@ const FULL_TRANSCRIPT = "transcript_full.jsonl";
 const FALLBACK_TRANSCRIPT = "transcript.jsonl";
 const PREFIX_BYTES = 4096;
 const CHUNK_BYTES = 64 * 1024;
-/** How much of a transcript head is looked at for subagent linkage, and how many lines it may hold. */
+/**
+ * Bounded prefix scan for subagent linkage during `probe()` / `list()` (at most 64 lines or
+ * 64 KiB per transcript). Keeping the scan bounded preserves O(1) I/O per session when listing
+ * large transcripts; subagents spawned past this prefix are not linked in listings, though
+ * `read()` still emits their `nested` records at any offset.
+ */
 const LINEAGE_BYTES = 64 * 1024;
 const LINEAGE_LINES = 64;
 const INSERTION_TAGS: Readonly<Record<string, InsertionOrigin>> = {

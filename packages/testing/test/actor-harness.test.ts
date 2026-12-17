@@ -31,10 +31,12 @@ import type {
 import {
   ActorWaitTimeoutError,
   actorHarness,
-} from "../src/actor.ts";
-import type { ActorTurnContext, ActorTurnResult } from "../src/actor.ts";
-import { eventually, openBoxes, tempHome, testClock } from "../src/index.ts";
-import type { TestClock } from "../src/index.ts";
+  eventually,
+  openBoxes,
+  tempHome,
+  testClock,
+} from "../src/index.ts";
+import type { ActorTurnContext, ActorTurnResult, TestClock } from "../src/index.ts";
 
 const open: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -478,7 +480,7 @@ test("ctx.callTool goes through the real host grant and schemas; history sees th
     id: "actor",
     role: "engineer",
     clock,
-    home: home.path,
+    home,
     host: niwa,
     skills: ["triage"],
     actor: async (ctx): Promise<ActorTurnResult> => {
@@ -599,7 +601,7 @@ test("nested subagents are recorded as nested, readable, and listed by history",
     id: "nested-actor",
     role: "parent",
     clock,
-    home: home.path,
+    home,
     host: niwa,
     actor: async (ctx): Promise<ActorTurnResult> => {
       if (ctx.role !== "parent") return { text: "not the parent" };
@@ -685,4 +687,69 @@ test("nested subagents are recorded as nested, readable, and listed by history",
     { session: "nested-actor parent-session-1", phase: "started", childId: childId.native, role: "helper" },
     { session: "nested-actor parent-session-1", phase: "finished", childId: childId.native, role: "helper" },
   ]);
+});
+
+test("ctx.callTool connects over the default unix socket with NIWA_ID when no in-process host is passed", async () => {
+  const { niwa, home } = await makeHost();
+  const clock = testClock(30_000);
+  let done = false;
+  let allowed: unknown;
+  let denied: unknown;
+  let invalid: unknown;
+  const harness = actorHarness({
+    id: "actor-socket",
+    role: "worker",
+    clock,
+    home,
+    actor: async (ctx): Promise<ActorTurnResult> => {
+      allowed = await ctx.callTool("probe.echo", { text: "via-socket" });
+      try {
+        await ctx.callTool("probe.secret", {});
+      } catch (error) {
+        denied = error;
+      }
+      try {
+        await ctx.callTool("probe.echo", { text: 42 });
+      } catch (error) {
+        invalid = error;
+      }
+      done = true;
+      return { text: "socket done" };
+    },
+  });
+  // Dispose the actor harness before host shutdown so its unix-socket client closes cleanly.
+  open.unshift(() => harness.dispose());
+
+  await install(niwa, [harness.binding], [probePlugin()]);
+  const started = await call<{ session: string; ref: string }>(niwa, "session.start", {
+    harness: "actor-socket",
+    prompt: "call over unix socket",
+    visible: { actions: ["probe.echo"] },
+  });
+  expect(started.ref).toBe("actor-socket worker-session-1");
+  await eventually(() => done, 10_000, "the unix-socket actor turn did not finish");
+
+  expect(allowed).toEqual({ text: "via-socket", callerKind: "client", principalKind: "session" });
+  expect(errorMessage(denied)).toContain("probe.secret");
+  expect(errorMessage(invalid)).toMatch(/text|expected|invalid/i);
+
+  const read = await call<{ records: Array<Record<string, unknown>> }>(niwa, "history.read", {
+    session: { harness: "actor-socket", native: "worker-session-1" },
+    mode: "full",
+    locators: "all",
+  });
+  expect(read.records.map((record) => record.kind)).toEqual([
+    "user",
+    "tool-call",
+    "tool-result",
+    "tool-call",
+    "tool-result",
+    "tool-call",
+    "tool-result",
+    "assistant",
+  ]);
+  expect(read.records[2]).toMatchObject({ kind: "tool-result", name: "probe.echo", ok: true });
+  expect(read.records[4]).toMatchObject({ kind: "tool-result", name: "probe.secret", ok: false });
+  expect(read.records[6]).toMatchObject({ kind: "tool-result", name: "probe.echo", ok: false });
+  expect(read.records[7]).toMatchObject({ kind: "assistant", text: "socket done" });
 });

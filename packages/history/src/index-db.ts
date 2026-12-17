@@ -365,18 +365,40 @@ export class HistoryIndex {
         INSERT INTO fts_records_idx(fts_records_idx, rowid, body) VALUES('delete', old.rowid, old.body);
       END;
     `);
-    // Existing sidecar caches predate lineage metadata: add the columns in place.
-    const metaColumns = new Set(
-      this.#db
-        .query<{ name: string }, []>("PRAGMA table_info(session_meta_cache)")
-        .all()
-        .map((row) => row.name),
-    );
-    const legacyMeta = !metaColumns.has("parent") || !metaColumns.has("is_subagent");
-    if (!metaColumns.has("parent")) this.#db.exec("ALTER TABLE session_meta_cache ADD COLUMN parent TEXT");
-    if (!metaColumns.has("is_subagent")) this.#db.exec("ALTER TABLE session_meta_cache ADD COLUMN is_subagent INTEGER");
-    // Rows cached before lineage columns existed know no lineage: let the readers resolve them again.
-    if (legacyMeta) this.#db.exec("DELETE FROM session_meta_cache");
+    // Existing sidecar caches predate lineage metadata: add the columns and invalidate once atomically.
+    const readMetaColumns = (): Set<string> =>
+      new Set(
+        this.#db
+          .query<{ name: string }, []>("PRAGMA table_info(session_meta_cache)")
+          .all()
+          .map((row) => row.name),
+      );
+    const initialMetaColumns = readMetaColumns();
+    if (!initialMetaColumns.has("parent") || !initialMetaColumns.has("is_subagent")) {
+      const addColumnIfMissing = (ddl: string): boolean => {
+        try {
+          this.#db.exec(ddl);
+          return true;
+        } catch (error) {
+          if (error instanceof Error && /duplicate column name/i.test(error.message)) {
+            return false;
+          }
+          throw error;
+        }
+      };
+      this.#db.transaction(() => {
+        const metaColumns = readMetaColumns();
+        let migrated = false;
+        if (!metaColumns.has("parent")) {
+          migrated = addColumnIfMissing("ALTER TABLE session_meta_cache ADD COLUMN parent TEXT") || migrated;
+        }
+        if (!metaColumns.has("is_subagent")) {
+          migrated = addColumnIfMissing("ALTER TABLE session_meta_cache ADD COLUMN is_subagent INTEGER") || migrated;
+        }
+        // Rows cached before lineage columns existed know no lineage: clear once in the same transaction.
+        if (migrated) this.#db.exec("DELETE FROM session_meta_cache");
+      }).immediate();
+    }
   }
 
   get path(): string {

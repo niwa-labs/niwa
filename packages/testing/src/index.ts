@@ -24,6 +24,7 @@ import type { TimelineOptions } from "./timeline.ts";
 // and the helpers shared by the tests.
 export { createNiwa } from "@niwa-labs/host";
 export { connect } from "@niwa-labs/client";
+export * from "./actor.ts";
 export { live, loginWeb, opt, pick, webFetch } from "./helpers.ts";
 export { plugin } from "./cli.ts";
 export {
