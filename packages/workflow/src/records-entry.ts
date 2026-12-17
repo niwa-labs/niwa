@@ -66,7 +66,7 @@ export {
 } from "./actions.ts";
 export { installationsOf, profileOf, standing, standingAt } from "./subscriptions.ts";
 export type { Installation } from "./subscriptions.ts";
-export { versionOf, workflowsOf } from "./registry.ts";
+export { awaitWorkflowCatalog, versionOf, workflowsOf } from "./registry.ts";
 export { WorkflowDiagnosis } from "./diagnosis-schema.ts";
 export { WorkflowInspection } from "./inspect.ts";
 export { RunStatus } from "./status.ts";

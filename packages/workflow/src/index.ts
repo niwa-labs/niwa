@@ -3233,7 +3233,7 @@ export {
 } from "./records.ts";
 export { installationsOf, profileOf, standing, standingAt } from "./subscriptions.ts";
 export type { Installation } from "./subscriptions.ts";
-export { versionOf, workflowsOf } from "./registry.ts";
+export { awaitWorkflowCatalog, versionOf, workflowsOf } from "./registry.ts";
 export { InFlight, RunHold, RunStatus } from "./status.ts";
 export type { RevisionReport } from "./revise.ts";
 

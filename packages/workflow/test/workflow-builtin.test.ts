@@ -8,11 +8,11 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { record, seq } from "@niwa-labs/core";
-import type { StoredRecord } from "@niwa-labs/core";
+import type { JournalReader, StoredRecord } from "@niwa-labs/core";
 import { BUILTIN_WORKFLOW, TIMER_OFFER, plugin } from "@niwa-labs/plugin";
 import { createNiwa, timer, timerList, timers, eventually, tempDir, tempHome } from "@niwa-labs/testing";
 import type { Host } from "@niwa-labs/testing";
-import { workflow, workflowGet, workflowInstallationGet, workflowInstallationList, workflowList, workflowRegister, workflowUninstall } from "../src/index.ts";
+import { awaitWorkflowCatalog, workflow, workflowGet, workflowInstallationGet, workflowInstallationList, workflowList, workflowRegister, workflowUninstall } from "../src/index.ts";
 import { z } from "zod";
 
 const Go = record("shipper.go", z.object({ n: z.number() }));
@@ -197,3 +197,37 @@ test("a plugin offers the timers it needs; the timers schedule them beside the l
     ["offered", "Offered by a plugin"],
   ]);
 }, 30_000);
+
+test("early dispatch sees the offered version only, and removal hides a historical registration", async () => {
+  const home = await tempHome();
+  homes.push(home);
+  const file = join((await tempDir("builtin")), "answer.ts");
+  const refs = [{ plugin: "shipper", name: "answer" }];
+  const boot = async (ship: boolean) => {
+    let read!: () => JournalReader | undefined;
+    const host = createNiwa({ home: home.path });
+    host.use(shipper(ship ? file : undefined), plugin("observer", api => { read = () => api.journal?.(); }), workflow());
+    await host.serve();
+    hosts.push(host);
+    return { host, journal: read()! };
+  };
+  script(file, "version one");
+  const first = await boot(true);
+  const [registered] = await awaitWorkflowCatalog(first.journal, refs);
+  expect(registered?.builtin).toEqual(refs[0]);
+  await settled(first.host, 1);
+  await stop(first.host);
+  script(file, "version two");
+  const second = await boot(true);
+  const [changed] = await awaitWorkflowCatalog(second.journal, refs);
+  expect(changed?.id).toBe(registered?.id);
+  expect(changed?.latest.version).not.toBe(registered?.latest.version);
+  const stopped = AbortSignal.abort(new Error("stop waiting"));
+  await expect(awaitWorkflowCatalog(second.journal, refs, { signal: stopped })).rejects.toThrow("stop waiting");
+  await settled(second.host, 1);
+  await stop(second.host);
+  const removed = await boot(false);
+  expect(await awaitWorkflowCatalog(removed.journal, refs)).toEqual([]);
+  expect((await removed.host.call(workflowList, {})).items.length).toBe(1);
+  await settled(removed.host, 0);
+}, 60_000);

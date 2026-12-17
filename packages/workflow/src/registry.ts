@@ -11,6 +11,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import type { z } from "zod";
 
 import { stableJson } from "@niwa-labs/core";
@@ -161,6 +162,44 @@ export function declaredBy(journal: JournalReader, version: WorkflowVersion): De
 /** The registered workflow that is this built-in, when it was registered. */
 export const builtinOf = (workflows: readonly RegisteredWorkflow[], builtin: Builtin): RegisteredWorkflow | undefined =>
   workflows.find((one) => one.builtin?.plugin === builtin.plugin && one.builtin.name === builtin.name);
+
+/**
+ * Hosts can accept calls while their offered built-ins are still registering.
+ * Wait only for the requested offers, without starting a workflow or changing
+ * a handler's deterministic call sequence. Removed offers never count as live.
+ * A gated candidate being present does not promote it.
+ */
+export async function awaitWorkflowCatalog(
+  journal: JournalReader,
+  requested: readonly { plugin: string; name: string }[],
+  options: { signal?: AbortSignal | undefined; timeoutMs?: number } = {},
+): Promise<RegisteredWorkflow[]> {
+  const timeout = options.timeoutMs ?? 30_000;
+  if (!Number.isSafeInteger(timeout) || timeout < 0) throw new RangeError("Invalid built-in registration timeout");
+  const until = Date.now() + timeout;
+  for (let pause = 20; ; pause = Math.min(500, pause * 2)) {
+    options.signal?.throwIfAborted();
+    const last = journal.find({ type: BuiltinsWanted.name }).at(-1);
+    const offered = last && BuiltinsWanted.schema.parse(last.data).items;
+    const pending: string[] = [];
+    if (offered) {
+      const entries = workflowsOf(journal);
+      for (const ref of requested) {
+        const item = offered.find((one) => one.plugin === ref.plugin && one.name === ref.name);
+        if (!item) continue;
+        const entry = builtinOf(entries, item);
+        const ready = item.gated ? entry?.versions.some((v) => v.version === item.version)
+          : entry?.latest.version === item.version && entry.latest.description === item.description && !entry.latest.candidate;
+        if (!ready) pending.push(ref.plugin + "/" + ref.name);
+      }
+      if (!pending.length) return entries.filter(({ builtin }) => !builtin ||
+        offered.some((item) => item.plugin === builtin.plugin && item.name === builtin.name));
+    }
+    const left = until - Date.now();
+    if (left <= 0) throw new Error("Missing workflow registration: " + (pending.join(", ") || "host offer"));
+    await delay(Math.min(pause, left), undefined, { signal: options.signal });
+  }
+}
 
 /** The workflow ids that were issued, each with the record it was born in. */
 export const workflowIdsOf = (journal: JournalReader): IssuedId[] =>
