@@ -13,6 +13,13 @@ response includes sandbox allow-scripts, exact script hashes, no-store and
 frame-ancestors self. Preserve the CSP even when proxying the response.
 The parent keeps its own self-only script policy.
 
+`window.niwa.workflows.start(name, args)` accepts a local name and workflow
+input. The broker supplies the bound app ID, head, generation, workflow ID
+and workflow version to `app.workflow.start`. After a release change, reopen
+the app before starting another run. A label never establishes app ownership.
+The broker rejects generic calls to the launch and provenance actions. The
+files endpoint checks access to the exact active app on every request.
+
 For a multi-user mount pass a scoped api from authenticate on each request.
 Non-owner requests without a scoped api receive 403.
 Return the same identity across the wrapper, child and broker calls. Include

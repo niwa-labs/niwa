@@ -167,9 +167,10 @@ test("unified window.niwa over MessagePort + AppBroker supports CAS KV, files, l
         }),
       );
       api.action(
-        action("workflow.start", {
+        action("app.workflow.start", {
           description: "Start workflow pinned by broker binding",
-          input: z.object({ id: z.string(), version: z.string().optional(), args: z.unknown().optional(), label: z.string().optional() }),
+          input: z.strictObject({ id: z.string(), workflow: z.string(), expectedGeneration: z.number(),
+            expectedHead: z.string(), expectedWorkflowId: z.string(), expectedWorkflowVersion: z.string(), args: z.unknown().optional() }),
           output: z.object({ run: z.string() }),
           recovery: "do-not-repeat",
           effect: "record",
@@ -306,7 +307,8 @@ test("unified window.niwa over MessagePort + AppBroker supports CAS KV, files, l
   const run = await niwa.workflows.start("sync", { full: true });
   expect(run.runId).toBe("run-99");
   expect(startedWorkflows).toHaveLength(1);
-  expect(startedWorkflows[0]).toMatchObject({ id: "wf-abc123", version: "v1", args: { full: true } });
+  expect(startedWorkflows[0]).toEqual({ id: "demo-app", workflow: "sync", expectedHead: digest,
+    expectedGeneration: 1, expectedWorkflowId: "wf-abc123", expectedWorkflowVersion: "v1", args: { full: true } });
 
   await expectClientError(niwa.workflows.start("wf-arbitrary"), "not_found");
 
@@ -367,7 +369,9 @@ test("AppBroker rejects spoofed appId, foreign KV namespace, hard-blocked owner 
     fullAccessPlugins: ["access", "plugin", "apps", "kv", "initiative", "rin"],
     approvedActions: ["request.answer", "niwa.host.stop", "app.publish", "kv.get"],
   };
-  for (const blocked of ["initiative.check", "initiative.decide", "initiative.submit", "initiative.delegate", "initiative.refresh", "access.grant", "plugin.enable", "niwa.host.stop", "request.answer", "app.publish", "app.approve", "kv.get"]) {
+  for (const blocked of ["initiative.check", "initiative.decide", "initiative.submit", "initiative.delegate", "initiative.refresh",
+    "initiative.generate", "initiative.approve", "initiative.review", "initiative.restore", "app.workflow.start", "app.workflow.provenance",
+    "access.grant", "plugin.enable", "niwa.host.stop", "request.answer", "app.publish", "app.approve", "kv.get"]) {
     expect(isActionAllowedByPolicy(blocked, greedyPolicy), blocked).toBe(false);
   }
   expect(isHardBlockedAppAction("access.revoke")).toBe(true);

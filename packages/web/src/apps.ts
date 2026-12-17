@@ -973,7 +973,8 @@ export async function userAppResponse(context: AppGatewayContext, request: Reque
   const viewer = await frameViewer(context);
   const accessVersion = await appAccessVersion(context);
   if (accessVersion === undefined) return hostText(403, "app access denied");
-  const generation = activeInfo?.generation ?? 1;
+  // Unversioned providers may serve static apps. They cannot prove a workflow binding.
+  const generation = activeInfo?.generation ?? 0;
 
   const session = context.broker.createSession({
     appId: id,
@@ -1372,6 +1373,14 @@ export async function appFilesResponse(context: AppGatewayContext, request: Requ
   if (tail !== "files" && !tail.startsWith("files/")) return undefined;
 
   if (!isValidAppId(id)) return hostText(400, "invalid app id");
+
+  // The files route reads the disk directly. Authorize the exact app with
+  // the current viewer on every request, including GET, upload and DELETE.
+  const active = await fetchActiveAppInfo(context.api, id);
+  if (!active || active.id !== id || active.removed || !active.head ||
+      active.policy?.approvalStatus !== "approved" || !active.policy.capabilities?.files) {
+    return hostText(403, "app access denied");
+  }
 
   const filesDir = join(context.home, "apps", id, "files");
 

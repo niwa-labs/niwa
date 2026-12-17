@@ -118,6 +118,12 @@ const HARD_BLOCKED_EXACT = new Set([
   "app.activate",
   "app.remove",
   "app.approve",
+  "app.workflow.start",
+  "app.workflow.provenance",
+  "initiative.generate",
+  "initiative.approve",
+  "initiative.review",
+  "initiative.restore",
   "request.answer",
   "initiative.check",
   "initiative.decide",
@@ -240,7 +246,7 @@ function mapHostError(error: unknown): BrokerRpcResult {
         ? (error as { code: string }).code
         : undefined;
 
-  if (rawCode === "KV_CONFLICT" || /kv conflict|expected version|head conflict/i.test(msg)) {
+  if (rawCode === "KV_CONFLICT" || rawCode === "head-conflict" || /kv conflict|expected version|head conflict/i.test(msg)) {
     return brokerErr("conflict", msg);
   }
   if (rawCode === "NOT_FOUND" || /unknown app|unknown version|not found|unknown action/i.test(msg)) {
@@ -288,6 +294,7 @@ function hasSpoofedAppId(args: Record<string, unknown>, boundAppId: string): boo
 }
 
 function isReadOnlyActionName(action: string): boolean {
+  if (["initiative.generation", "initiative.preview", "initiative.dataset"].includes(action)) return true;
   if (action === "initiative.view" || action === "initiative.inbox" || action === "rin.now") return true;
   return /\.(?:get|list|read|search|inspect|runs|status|open|check|guide|stats|explain|resolve|catalog|summary|overview)$/.test(action);
 }
@@ -583,9 +590,17 @@ export class AppBroker {
         }
         const localName = typeof args.name === "string" && args.name.trim().length > 0 ? args.name.trim() : undefined;
         if (localName === undefined) return brokerErr("invalid", "workflows.start requires a local workflow name");
-        const binding = session.policy.workflowBindings[localName];
+        const bindings = session.policy.workflowBindings;
+        const binding = Object.hasOwn(bindings, localName) ? bindings[localName] : undefined;
         if (binding === undefined) {
           return brokerErr("not_found", `app "${session.appId}" has no workflow named "${localName}" in this release`);
+        }
+        if (session.policy.approvalStatus !== "approved" || !binding.workflowVersion ||
+            !Number.isSafeInteger(session.generation) || session.generation <= 0) {
+          return brokerErr("denied", "workflow requires an approved, versioned app release");
+        }
+        if (Object.keys(args).some(key => key !== "name" && key !== "input")) {
+          return brokerErr("denied", "only a local workflow name and its input may be supplied");
         }
         if (
           !session.policy.capabilities.workflows &&
@@ -594,11 +609,14 @@ export class AppBroker {
           return brokerErr("denied", "app does not have permission to start workflows");
         }
         try {
-          const started = (await api.call(actionName("workflow.start"), {
-            id: binding.workflowId,
-            ...(binding.workflowVersion === undefined ? {} : { version: binding.workflowVersion }),
+          const started = (await api.call(actionName("app.workflow.start"), {
+            id: session.appId,
+            workflow: localName,
+            expectedHead: session.digest,
+            expectedGeneration: session.generation,
+            expectedWorkflowId: binding.workflowId,
+            expectedWorkflowVersion: binding.workflowVersion,
             ...(args.input === undefined ? {} : { args: args.input }),
-            label: `app:${session.appId}@${session.digest.slice(0, 8)}:${localName}`,
           })) as { run: string };
           return brokerOk({ runId: started.run });
         } catch (error) {
@@ -616,7 +634,20 @@ export class AppBroker {
           return brokerErr("denied", "app does not have permission to inspect workflows");
         }
         try {
-          const info = await api.call(actionName("workflow.inspect"), { run: runId });
+          if (Object.keys(session.policy.workflowBindings).length || !isActionAllowedByPolicy("workflow.inspect", session.policy)) {
+            const proof = await api.call(actionName("app.workflow.provenance"), { runs: [runId] });
+            const launch = isObjectRecord(proof) && Array.isArray(proof.entries) && proof.entries.length === 1
+              ? proof.entries[0] : undefined;
+            const binding = isObjectRecord(launch) && typeof launch.workflow === "string" &&
+              Object.hasOwn(session.policy.workflowBindings, launch.workflow)
+              ? session.policy.workflowBindings[launch.workflow] : undefined;
+            if (!binding || !binding.workflowVersion || launch.run !== runId || launch.appId !== session.appId ||
+                launch.generation !== session.generation || launch.digest !== session.digest ||
+                launch.workflowId !== binding.workflowId || launch.workflowVersion !== binding.workflowVersion) {
+              return brokerErr("denied", "run does not belong to this app");
+            }
+          }
+          const info = await api.call(actionName("workflow.inspect"), { run: runId, appId: session.appId });
           return brokerOk(info);
         } catch (error) {
           return mapHostError(error);
@@ -756,6 +787,16 @@ export class AppBroker {
           return brokerErr("denied", `action "${action}" is forbidden from sandboxed apps`);
         }
         const callInput = isObjectRecord(args.input) ? args.input : {};
+        if (["viewerId", "actorPrincipalId", "principalId"].some(key => Object.hasOwn(callInput, key))) {
+          return brokerErr("denied", "caller identity is bound by the server");
+        }
+        if (action === "workflow.start" && (typeof callInput.label === "string" && callInput.label.startsWith("app:"))) {
+          return brokerErr("denied", "use workflows.start for app launches");
+        }
+        const scopedWorkflowRead = ["workflow.inspect", "workflow.wait", "workflow.runs", "workflow.list"].includes(action);
+        if (scopedWorkflowRead && hasSpoofedAppId(callInput, session.appId)) {
+          return brokerErr("denied", "cannot substitute the app for a workflow read");
+        }
         // Enforce strict KV namespace confinement even if `kv` is somehow referenced.
         if (action.startsWith("kv.")) {
           if (typeof callInput.namespace === "string" && callInput.namespace !== boundNamespace) {
@@ -773,7 +814,8 @@ export class AppBroker {
         }
         try {
           const validName = actionName(action);
-          const result = await api.call(validName, action.startsWith("kv.") ? { ...callInput, namespace: boundNamespace } : callInput);
+          const result = await api.call(validName, action.startsWith("kv.") ? { ...callInput, namespace: boundNamespace }
+            : scopedWorkflowRead ? { ...callInput, appId: session.appId } : callInput);
           return brokerOk(result);
         } catch (error) {
           return mapHostError(error);
