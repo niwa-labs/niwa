@@ -1,7 +1,7 @@
 /**
  * live.ts — SSE live staleness channel (`GET /api/live`) for Cockpit and trusted screens.
  *
- * Implements Astra §2.3:
+ * Channel behavior:
  * - Multiplexes scoped `surface.live:<kind>:<id>` staleness notices over SSE.
  * - Supports up to 32 visible detail topic keys per client (`?topics=a,b,...`).
  * - Coalesces outbound queue overflows into a single `reset` event.
@@ -15,7 +15,7 @@ import { surfaceLiveChannel } from "@niwa-labs/surface/contract";
 import { isDenied } from "./denial.ts";
 import { viewerOf } from "./viewer.ts";
 
-/** Maximum visible detail keys a single `/api/live` client may subscribe to simultaneously (Astra §2.3). */
+/** Maximum visible detail keys a single `/api/live` client may subscribe to simultaneously. */
 export const MAX_LIVE_TOPICS = 32;
 
 /** Maximum queued events before coalescing into a single `reset` event. */

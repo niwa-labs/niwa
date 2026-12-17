@@ -4,7 +4,7 @@
  * - Keyed O(K) invalidation on `session.*` commits (session B never re-reads session A)
  * - In-memory cooldown entry + expiry `listen()` with ZERO journal writes
  * - Finite cap vs unbounded (`limit: null`) vs zero (`limit: 0`) `pools.capacity` measures
- * - Uncertain operation `decisionKey: "operation:<op>"`, Astra §2.5 `poolRows`, and per-row auth
+ * - Uncertain operation `decisionKey: "operation:<op>"`, `poolRows` slice composition, and per-row auth
  * - `sessions.questions` in-memory `listen()` & session/owner authorization
  * - All 8 glance slices (`ItemSchema`-validated), realpath `inScope()`, `UI_MODULE` manifest & plugin offers
  */
@@ -610,7 +610,7 @@ describe("sessions surface", () => {
 
     expect(poolRows).toBe(POOLS_OPERATIONS_SOURCE_ID);
 
-    // Astra §2.5 host-level slice composition using `poolRows`!
+    // Host-level slice composition using `poolRows`.
     const customBlockedSlice = defineSlice({
       id: "local.blocked",
       source: poolRows,

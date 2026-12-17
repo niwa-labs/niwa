@@ -55,7 +55,10 @@ function writeStoredApp(home: string, spec: StoredAppSpec): void {
   );
 }
 
-async function setupAppWorld(initialApps: Record<string, StoredAppSpec>): Promise<{
+async function setupAppWorld(
+  initialApps: Record<string, StoredAppSpec>,
+  options: { readonly compactAppIds?: readonly string[] } = {},
+): Promise<{
   home: string;
   web: WebServer;
   apps: Record<string, StoredAppSpec>;
@@ -121,7 +124,12 @@ async function setupAppWorld(initialApps: Record<string, StoredAppSpec>): Promis
     }),
   );
   await host.serve();
-  const web = await serveWebPages({ home: home.path, port: 0, speaksFor: "owner" });
+  const web = await serveWebPages({
+    home: home.path,
+    port: 0,
+    speaksFor: "owner",
+    ...(options.compactAppIds === undefined ? {} : { compactAppIds: options.compactAppIds }),
+  });
   await loginWeb(web);
   cleanups.push(async () => {
     await web.close();
@@ -404,15 +412,28 @@ test("an existing file for an unapproved release cannot open by digest", async (
   expect((await webFetch(web.url+"/a/_/frame/invalid")).status).toBe(404);
 });
 
-test("the atlas uses compact chrome with its original permission badge and sandbox", async () => {
-  const id = "astra-atlas";
-  const version = createHash("sha256").update(id).digest("hex");
-  const { web } = await setupAppWorld({
-    [id]: { id, version, generation: 1, title: "Карта", builtHtml: "<html><head></head><body></body></html>" },
-  });
-  const html = await (await webFetch(web.url + "/a/" + id + "/")).text();
-  expect(html).toContain('class="niwa-frame-bar compact"');
-  expect(html).toContain('data-slot="permissions-badge"');
-  expect(html).toContain('sandbox="allow-scripts"');
-  expect(html).not.toContain("allow-same-origin");
+test("configured compactAppIds use compact chrome with original permission badge and sandbox, while unconfigured apps keep standard chrome", async () => {
+  const configuredId = "project-atlas";
+  const otherId = "custom-board";
+  const configuredVersion = createHash("sha256").update(configuredId).digest("hex");
+  const otherVersion = createHash("sha256").update(otherId).digest("hex");
+  const { web } = await setupAppWorld(
+    {
+      [configuredId]: { id: configuredId, version: configuredVersion, generation: 1, title: "Карта", builtHtml: "<html><head></head><body></body></html>" },
+      [otherId]: { id: otherId, version: otherVersion, generation: 1, title: "Доска", builtHtml: "<html><head></head><body></body></html>" },
+    },
+    { compactAppIds: [configuredId] },
+  );
+
+  const compactHtml = await (await webFetch(web.url + "/a/" + configuredId + "/")).text();
+  expect(compactHtml).toContain('class="niwa-frame-bar compact"');
+  expect(compactHtml).toContain('data-slot="permissions-badge"');
+  expect(compactHtml).toContain('sandbox="allow-scripts"');
+  expect(compactHtml).not.toContain("allow-same-origin");
+  expect(compactHtml).toContain('"compactChrome":true');
+
+  const standardHtml = await (await webFetch(web.url + "/a/" + otherId + "/")).text();
+  expect(standardHtml).toContain('class="niwa-frame-bar"');
+  expect(standardHtml).not.toContain('class="niwa-frame-bar compact"');
+  expect(standardHtml).not.toContain('"compactChrome":true');
 });

@@ -112,7 +112,7 @@ export const POOLS_OPERATIONS_SOURCE_ID = "pools.operations.source" as const;
 
 /**
  * Canonical source reference for host-level `surfaces({ slices: [defineSlice({ source: poolRows, ... })] })`
- * composition (Astra §2.5).
+ * composition.
  */
 export const poolRows: SourceId = POOLS_OPERATIONS_SOURCE_ID;
 

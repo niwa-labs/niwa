@@ -2,7 +2,7 @@
  * brief-card-types.ts — canonical read-only payload contract for the `niwa_open` MCP App card
  * (`ui://niwa/brief/<buildHash>`).
  *
- * OWNER OVERRIDE #2 (STRICTLY READ-ONLY):
+ * Strictly read-only invariants:
  * - Embedded harness views are purely visual status pictures ("картинка"):
  *   ZERO action buttons, ZERO forms, ZERO mutation RPCs, ZERO baked tokens/cookies,
  *   ZERO dynamic script tags / eval, ZERO nested iframes, empty external CSP.

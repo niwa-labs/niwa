@@ -1,7 +1,7 @@
 /**
  * endpoint.ts — local web discovery (`<home>/run/web.json` and `web.endpoint` read action).
  *
- * Security invariants (Astra §2.2, §2.10):
+ * Security invariants:
  * - `<home>/run/web.json` is written atomically with mode `0600` inside `<home>/run` (`0700`).
  * - It stores ONLY the active loopback `origin`, base `path`, `pid`, and `startedAt`.
  * - It NEVER writes the one-time login secret, `loginUrl`, session cookie, or any token.

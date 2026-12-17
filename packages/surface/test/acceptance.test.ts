@@ -33,7 +33,7 @@ import {
 
 const STATUS_ACTION = actionName("niwa.host.status");
 
-describe("surface acceptance criteria (Astra §2.12)", () => {
+describe("surface acceptance criteria", () => {
   test("10,000 sessions >64 cap: exact auth & scope BEFORE counting, zero leak in total/items/explain", async () => {
     const home = await tempHome();
     const clock = testClock(1_700_000_000_000);

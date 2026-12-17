@@ -172,6 +172,8 @@ export interface WebOptions {
   readonly app?: WebApp;
   /** Optional custom AppBroker rate/size/concurrency limits (primarily for tests). */
   readonly appBrokerLimits?: AppBrokerLimits;
+  /** Optional app IDs that render with compact host chrome and default dark theme. */
+  readonly compactAppIds?: readonly string[];
 }
 
 /** Fallback pages of the web surface when no Cockpit app is attached. */
@@ -244,6 +246,8 @@ export interface WebHandlerOptions {
   readonly app?: WebApp;
   /** Optional custom AppBroker rate/size/concurrency limits. */
   readonly appBrokerLimits?: AppBrokerLimits;
+  /** Optional app IDs that render with compact host chrome and default dark theme. */
+  readonly compactAppIds?: readonly string[];
   /** External per-request authentication and authorization callback. */
   readonly authenticate: (request: Request, innerPath: string, url: URL) => Promise<WebAuthOutcome> | WebAuthOutcome;
 }
@@ -265,6 +269,7 @@ interface SharedContext {
   readonly apps: AppHostAssets;
   readonly broker: AppBroker;
   readonly basePath: string;
+  readonly compactAppIds: ReadonlySet<string>;
 }
 
 interface RequestContext {
@@ -323,6 +328,7 @@ export function createWebHandler(options: WebHandlerOptions): WebHandler {
     apps: new AppHostAssets(),
     broker: new AppBroker(options.appBrokerLimits),
     basePath,
+    compactAppIds: new Set(options.compactAppIds ?? []),
   };
 
   let closing: Promise<void> | undefined;
@@ -425,6 +431,7 @@ export async function serveWeb(options: WebOptions): Promise<WebServer> {
     apps: new AppHostAssets(),
     broker: new AppBroker(options.appBrokerLimits),
     basePath: "",
+    compactAppIds: new Set(options.compactAppIds ?? []),
   };
   const { streams } = shared;
   const handle = async (request: Request, listener: Bun.Server<undefined>): Promise<Response> => {
@@ -559,6 +566,7 @@ async function dispatchRoute(shared: SharedContext, resolved: RequestContext, re
     clientId,
     sseType: SSE_TYPE,
     basePath,
+    compactAppIds: shared.compactAppIds,
     ...(viewer === undefined ? {} : { viewer, scopedApi: resolved.scopedApi }),
   };
 

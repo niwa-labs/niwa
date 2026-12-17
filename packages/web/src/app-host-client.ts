@@ -20,6 +20,7 @@ interface HostConfig {
   readonly embedded: boolean;
   readonly canFiles: boolean;
   readonly canSessions: boolean;
+  readonly compactChrome?: boolean;
   readonly basePath?: string;
 }
 
@@ -172,7 +173,7 @@ function boot(): void {
   try {
     if (config.embedded && win.parent && win.parent !== (win as unknown)) parentRoot = win.parent.document?.documentElement;
   } catch { /* Cross-origin parents cannot lend a theme. */ }
-  const personal = /^(?:initiative-(?:attention|assigned|results|apps|rin)|development|astra-atlas)$/.test(config.appId);
+  const personal = Boolean(config.compactChrome) || /^(?:initiative-(?:attention|assigned|results|apps|rin)|development)$/.test(config.appId);
   const media = win.matchMedia?.("(prefers-color-scheme: dark)");
   function detectTheme(): ThemeInfo {
     let saved: string | null = null;

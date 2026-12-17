@@ -2,7 +2,7 @@
  * gui.ts — native OpenCode GUI plugin for Niwa (`@niwa-labs/opencode-plugin/gui`).
  *
  * Verified against OpenCode's `@opencode/plugin/gui` (`Panel`, `PanelTab`, `Command`, `Setup`)
- * and `packages/gui-plugins/src/mcp-app/renderer.tsx` (Astra §2.10):
+ * and `packages/gui-plugins/src/mcp-app/renderer.tsx`:
  * - Primary embedded surface in OpenCode GUI is native MCP Apps (`niwa_open` with `mcp_apps`
  *   enabled, rendering the static strictly read-only visual card).
  * - This optional companion GUI plugin provides ONLY:

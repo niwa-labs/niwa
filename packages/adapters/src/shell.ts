@@ -2,7 +2,7 @@
  * shell.ts — zero-Zod Unicode display width, terminal/shell sanitization, measure formatting,
  * and plain / ANSI / tmux / zsh / starship / Markdown glance encoders.
  *
- * Security & terminal invariants (Astra §2.4 & §2.8):
+ * Security & terminal invariants:
  * - Control characters (C0, DEL, C1), ANSI escape injections, and Unicode bidi overrides/isolates
  *   are stripped from every untrusted string before rendering.
  * - tmux `#(...)` / `#[...]` / `#{...}` sequences are neutralized by doubling `#` -> `##`.

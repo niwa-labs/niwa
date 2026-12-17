@@ -1,6 +1,6 @@
 // End-to-end tests for the unified sandboxed `window.niwa` (`createSandboxedNiwaClient`),
 // `MessagePort` handshake (`createParentPortChannel`), server-side `AppBroker` enforcement,
-// CAS `ifVersion`, Owner Override #1 `fullAccessPlugins`, security abuse rejection,
+// CAS `ifVersion`, `fullAccessPlugins` policy, security abuse rejection,
 // stale-write revocation, and `CrashLoopGuard`.
 
 import { afterEach, expect, test } from "bun:test";
@@ -312,7 +312,7 @@ test("unified window.niwa over MessagePort + AppBroker supports CAS KV, files, l
 
   await expectClientError(niwa.workflows.start("wf-arbitrary"), "not_found");
 
-  // 5. Owner Override #1 (`fullAccessPlugins: ["forge"]`):
+  // 5. `fullAccessPlugins: ["forge"]`:
   //    `forge.pr.list` succeeds automatically; unlisted `memory.list` is denied!
   const prs = await niwa.call<{ items: string[] }>("forge.pr.list", { state: "open" });
   expect(prs.items).toEqual(["pr-1", "pr-2"]);

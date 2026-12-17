@@ -3,7 +3,7 @@ import { niwaSvg, niwaIconLink } from "@niwa-labs/surface/encoders";
  * apps.ts — Standalone Sandboxed Niwa App Host Page, server-side broker HTTP/SSE endpoints,
  * strict CSP/HTML sandbox assembler, and per-app binary file storage (`/api/apps/<id>/files`).
  *
- * Security invariants (Astra §2.7 + §2.11):
+ * Security invariants:
  * - Zero legacy `/a/_/niwa.js` direct cookie-bearing HTTP bridge.
  * - Zero on-the-fly `.ts`/`.tsx` compilation on view (compiled at `app.publish` time).
  * - Zero Cockpit importmap injection into untrusted app documents.
@@ -160,6 +160,7 @@ export interface AppGatewayContext {
   readonly clientId: string;
   readonly sseType: string;
   readonly basePath?: string;
+  readonly compactAppIds?: ReadonlySet<string>;
   readonly viewer?: AppGatewayViewer;
   readonly scopedApi?: boolean;
 }
@@ -673,6 +674,7 @@ function renderTrustedAppHostPage(args: {
   readonly permissionsBadge: string;
   readonly frameUrl: string;
   readonly hostConfig: Record<string, unknown>;
+  readonly compactChrome?: boolean;
   readonly basePath?: string;
   readonly fontStylesheet?: string;
 }): string {
@@ -685,7 +687,7 @@ function renderTrustedAppHostPage(args: {
       : "";
   const shortDigest = args.digest.slice(0, 8);
   // Compact chrome is cosmetic. No grant, CSP or trust decision uses the slug.
-  const compact = /^(?:initiative-(?:attention|assigned|results|apps|rin)|development|astra-atlas)$/.test(args.appId)
+  const compact = (Boolean(args.compactChrome) || /^(?:initiative-(?:attention|assigned|results|apps|rin)|development)$/.test(args.appId))
     && !args.readOnly && args.permissionsBadge.startsWith("Собственное состояние") && !args.permissionsBadge.includes("Полный доступ");
   const headerHtml = args.embedded
     ? ""
@@ -906,7 +908,7 @@ export async function userAppResponse(context: AppGatewayContext, request: Reque
     }
     digest = secondSegment;
     subpath = secondSlash < 0 ? "" : remainder.slice(secondSlash + 1);
-    readOnly = true; // Pinned digest view is ALWAYS read-only (Astra §2.7 item 6)!
+    readOnly = true; // Pinned digest view is ALWAYS read-only!
   } else {
     if (activeInfo?.removed === true || activeDigest === undefined || !APP_VERSION_RE.test(activeDigest)) {
       return hostText(404, "there is no such app");
@@ -994,6 +996,7 @@ export async function userAppResponse(context: AppGatewayContext, request: Reque
   )?.version;
 
   const embedded = url.searchParams.get("embed") === "1";
+  const configuredCompact = context.compactAppIds?.has(id) === true;
   const title = activeInfo?.title ?? manifest.title ?? id;
   const pageHtml = renderTrustedAppHostPage({
     appId: id,
@@ -1006,6 +1009,7 @@ export async function userAppResponse(context: AppGatewayContext, request: Reque
     embedded,
     permissionsBadge: permissionsBadgeText(policy, effectiveReadOnly),
     frameUrl: basePath + FRAME_PATH + nonce,
+    ...(configuredCompact ? { compactChrome: true } : {}),
     basePath,
     ...(context.app?.fontStylesheet === undefined ? {} : { fontStylesheet: context.app.fontStylesheet }),
     hostConfig: {
@@ -1020,6 +1024,7 @@ export async function userAppResponse(context: AppGatewayContext, request: Reque
       embedded,
       canFiles: policy.capabilities.files,
       canSessions: policy.capabilities.sessions || policy.fullAccessPlugins.includes("sessions"),
+      ...(configuredCompact ? { compactChrome: true } : {}),
       basePath,
     },
   });

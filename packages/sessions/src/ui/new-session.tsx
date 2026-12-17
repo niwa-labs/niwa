@@ -1,5 +1,5 @@
 /**
- * New session launcher screen (`sessions.new`) per Astra §2.6 "Одна сессия":
+ * New session launcher screen (`sessions.new`) — "Одна сессия":
  * - Pre-start readiness check via `session.pool.resolve`
  * - Worktree / `cwd` + optional profile + harness / full model catalog (`harness.models` + `harness.models.refresh`)
  * - Collapsed advanced options (`mode`, `context`, `effort`, `box`)

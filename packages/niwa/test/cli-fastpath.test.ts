@@ -718,7 +718,7 @@ describe("bin/niwa.ts runtime import-graph guard and fast paths", () => {
                 toolCalls: 42,
                 done: 4,
                 total: 7,
-                bottleneck: { id: "astra", title: "Visual polish & progress tree rendering", owner: "astra-ui" },
+                bottleneck: { id: "u-polish", title: "Visual polish & progress tree rendering", owner: "ui-worker" },
                 tree: [
                   {
                     id: "phase-contracts",
@@ -755,10 +755,10 @@ describe("bin/niwa.ts runtime import-graph guard and fast paths", () => {
                     rounds: 6,
                     toolCalls: 17,
                     activeTool: "edit_file",
-                    owner: "astra-ui",
+                    owner: "ui-worker",
                     children: [
-                      { id: "astra", title: "Visual polish & progress tree rendering", state: "active", critical: true, rounds: 6, toolCalls: 17, activeTool: "edit_file", owner: "astra-ui" },
-                      { id: "u-docs", title: "Brief card static read-only progress renderer", state: "done", rounds: 2, toolCalls: 5, owner: "astra-ui" },
+                      { id: "u-polish", title: "Visual polish & progress tree rendering", state: "active", critical: true, rounds: 6, toolCalls: 17, activeTool: "edit_file", owner: "ui-worker" },
+                      { id: "u-docs", title: "Brief card static read-only progress renderer", state: "done", rounds: 2, toolCalls: 5, owner: "ui-worker" },
                     ],
                   },
                 ],
@@ -803,8 +803,8 @@ describe("bin/niwa.ts runtime import-graph guard and fast paths", () => {
       expect(agentOut.code, agentOut.err).toBe(0);
       expect(agentOut.out).toContain("view=progress");
       expect(agentOut.out).toContain("C=6 W=16 P=2.67 calls=42 done=4/7");
-      expect(agentOut.out).toContain("bn=astra@astra-ui");
-      expect(agentOut.out).toContain("*astra:run(17c):edit_file");
+      expect(agentOut.out).toContain("bn=u-polish@ui-worker");
+      expect(agentOut.out).toContain("*u-polish:run(17c):edit_file");
       expect(agentOut.out).not.toContain("[#");
       expect(agentOut.out).not.toMatch(/[├─└│]/);
       expect(agentOut.out).not.toContain("\x1b[");
@@ -815,7 +815,7 @@ describe("bin/niwa.ts runtime import-graph guard and fast paths", () => {
       const humanOut = await runWithImportTrace(["--home", server.home, "progress", "--human"]);
       expect(humanOut.code, humanOut.err).toBe(0);
       expect(humanOut.out).toContain("C=6 rounds · W=16 · P=2.67× · 42 calls");
-      expect(humanOut.out).toContain("bottleneck: Visual polish & progress tree rendering (@astra-ui)");
+      expect(humanOut.out).toContain("bottleneck: Visual polish & progress tree rendering (@ui-worker)");
       expect(humanOut.out).toContain("├─");
       expect(humanOut.out).toContain("└─");
       expect(humanOut.out).toContain("[######----] 4/7");

@@ -796,7 +796,7 @@ export interface ParsedCodexStatuslineState {
 /**
  * Safely extract validated hints from `_meta["com.openai/codex-statusline-state"]`.
  *
- * Never assumes `cwd` is present or that `thread.id` is bound to a Niwa session (Astra §2.10).
+ * Never assumes `cwd` is present or that `thread.id` is bound to a Niwa session.
  */
 export function parseCodexStatuslineState(meta: unknown): ParsedCodexStatuslineState {
   if (!isRecord(meta)) return { scope: {} };

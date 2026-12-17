@@ -1,7 +1,7 @@
 /**
  * claude.ts — Claude Code `statusLine` stdin parser and width-aware single-line renderer.
  *
- * Pure zero-Zod module (Astra §2.10):
+ * Pure zero-Zod module:
  * - Reads Claude Code's stdin JSON (`workspace.current_dir`, `workspace.project_dir`,
  *   `worktree.path`, `cwd`, `session_id`, `context_window.used_percentage`, `cost`, `rate_limits`).
  * - Resolves `(ScopeHint, ambient)` prioritizing the active git worktree path.
@@ -64,7 +64,7 @@ function isObject(value: unknown): value is Record<string, unknown> {
  * Parse Claude Code's statusLine stdin JSON into `(ScopeHint, ClaudeAmbient)`.
  *
  * Priority for scope `cwd`:
- *   1. `worktree.path` (active worktree takes priority per Astra §2.10)
+ *   1. `worktree.path` (active worktree takes priority)
  *   2. `workspace.current_dir`
  *   3. `workspace.project_dir`
  *   4. `cwd`

@@ -1,7 +1,7 @@
 /**
  * hooks.ts — zero-Zod hook adapters for `claude`, `codex`, `agy`, and `opencode`.
  *
- * Security & ergonomics invariants (Astra §2.4, §2.8, §2.10):
+ * Security & ergonomics invariants:
  * - Always return valid empty JSON (`{}`) with exit code 0 on offline, timeout, disabled
  *   placement, or error (never disrupt the user's coding session!).
  * - `SessionStart` emits a concise read-only brief <= 1 KiB UTF-8.

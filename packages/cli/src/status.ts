@@ -3,7 +3,7 @@
  *
  * Kept free of `zod`, `@niwa-labs/core`, and `@niwa-labs/client` runtime imports so status
  * rendering stays lightweight across both `@niwa-labs/cli` and fast CLI paths.
- * Supports both minimal 0-plugin host status responses (Astra §2.8) and full plugin listings.
+ * Supports both minimal 0-plugin host status responses and full plugin listings.
  */
 
 /** One plugin entry in a `niwa.host.status` answer. */

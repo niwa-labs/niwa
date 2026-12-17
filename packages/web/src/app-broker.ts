@@ -2,10 +2,10 @@
  * app-broker.ts — trusted server-side Niwa App Broker, policy enforcer,
  * viewing-session lifecycle manager, MessagePort handshake validator, and crash-loop guard.
  *
- * Security invariants (Astra §2.7 + Owner Override #1):
+ * Security invariants:
  * - Every viewing session is bound server-side to `(appId, digest, generation, readOnly, viewer, policy)`.
  * - Any `appId`, `version`, or foreign `kv` namespace supplied in sandboxed arguments is rejected/ignored.
- * - `fullAccessPlugins` (Owner Override #1) grants automatic full access to selected plugins without
+ * - `fullAccessPlugins` grants automatic full access to selected plugins without
  *   per-release approval, while unlisted plugins remain closed unless explicitly approved.
  * - Hard-blocked security boundaries (`access.*`, `plugin.*`, `niwa.host.*`, owner decision actions,
  *   foreign KV, app lifecycle escalation, generic dispatchers) are ALWAYS denied.
@@ -193,7 +193,7 @@ export function permissionMatchesAction(pattern: string, action: string): boolea
   return false;
 }
 
-/** Evaluate whether `action` is permitted by an app release's effective policy (Owner Override #1). */
+/** Evaluate whether `action` is permitted by an app release's effective policy. */
 export function isActionAllowedByPolicy(action: string, policy: AppEffectivePolicy): boolean {
   if (isHardBlockedAppAction(action)) return false;
   if (policy.approvalStatus === "rejected") return false;
@@ -1161,7 +1161,7 @@ export function createParentPortChannel(options: ParentPortHandshakeOptions): Pa
 }
 
 /**
- * Crash-loop detector (Astra §2.7 item 6): stops auto-reload after repeated rapid startup crashes
+ * Crash-loop detector: stops auto-reload after repeated rapid startup crashes
  * and exposes a safe rollback prompt to the last healthy digest.
  */
 export interface CrashLoopOptions {

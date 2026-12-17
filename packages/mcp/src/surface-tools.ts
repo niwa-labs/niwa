@@ -1,7 +1,7 @@
 /**
  * surface-tools.ts — minimal MCP surface additions (`niwa_open`, `niwa_glance`, and MCP resources).
  *
- * Strictly obeys Astra §2.9 and Owner Override #2:
+ * Surface & read-only invariants:
  * - Zero `tools/list` bloat for text-only clients (`profile: "text"` adds 0 tools & 0 resources).
  * - Zero `niwa_ui` universal RPC tool, zero per-app generated tools, zero `tools/list` churn on
  *   pins or App publishes.

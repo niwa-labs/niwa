@@ -26,7 +26,7 @@ export const BUILTIN_VIEW_IDS = [
 
 export type BuiltinViewId = (typeof BUILTIN_VIEW_IDS)[number];
 
-/** Built-in view catalog covering every view defined in Astra §2.4. */
+/** Built-in view catalog for surface reads and placements. */
 export const BUILTIN_VIEWS: Readonly<Record<BuiltinViewId, ViewSpec>> = {
   line: view({
     maxItems: 3,
@@ -352,7 +352,7 @@ export const BUILTIN_VIEWS: Readonly<Record<BuiltinViewId, ViewSpec>> = {
   }),
 };
 
-/** Default placement bindings matching Astra §2.5 & §2.10. */
+/** Default placement bindings across Cockpit, terminal, and harness adapters. */
 export const DEFAULT_PLACEMENTS: PlacementSpec = {
   "cockpit.home": ({ localHour }) => (localHour < 11 ? "morning" : "home"),
   "cockpit.footer": "line",

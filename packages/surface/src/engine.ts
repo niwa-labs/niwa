@@ -162,7 +162,7 @@ function scopeMatchScore(item: Item, scope: ResolvedScope): number {
   return 0;
 }
 
-/** Deterministic ranking per Astra §2.4 step 3. */
+/** Deterministic ranking: decisions first, then severity, scope match, and recency. */
 function rankItems(items: readonly Item[], scope: ResolvedScope): Item[] {
   return [...items].sort((a, b) => {
     // 1. Needs decision first

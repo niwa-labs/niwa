@@ -1,5 +1,5 @@
 // Tests for minimal MCP surface additions: `niwa_open`, `niwa_glance`, MCP resources,
-// Owner Override #2 read-only invariants, Codex UiTree resource, and zero `tools/list` churn.
+// strictly read-only invariants, Codex UiTree resource, and zero `tools/list` churn.
 
 import { afterEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -122,7 +122,7 @@ test("text profile (default) adds zero surface tools and zero resources", async 
   expect((await client.listResources()).resources).toEqual([]);
 });
 
-test("GUI profile exposes read-only niwa_open + static read-only brief card HTML (Owner Override #2) and enforces 8 KiB budget", async () => {
+test("GUI profile exposes read-only niwa_open + static read-only brief card HTML and enforces 8 KiB budget", async () => {
   const host = hostWithSurface(80);
   const { client } = await connectMcp(host, { profile: "gui" });
 
@@ -174,7 +174,7 @@ test("GUI profile exposes read-only niwa_open + static read-only brief card HTML
   expect(entityRes.isError).toBeFalsy();
   expect((entityRes.structuredContent as unknown as BriefCardPayload).target).toBe("niwa://entity/session/s-41");
 
-  // Static HTML resource obeys Owner Override #2 (strictly read-only, empty CSP, zero tokens/buttons/forms/iframes/eval).
+  // Static HTML resource is strictly read-only (empty CSP, zero tokens/buttons/forms/iframes/eval).
   const resources = (await client.listResources()).resources;
   expect(resources).toHaveLength(1);
   expect(resources[0]?.uri).toBe(briefCardResourceUri(BRIEF_CARD_BUILD_HASH));
@@ -366,7 +366,7 @@ test("niwa_open({ view: 'progress' }) returns compact agent text + exact Progres
               totalWork: 12,
               parallelism: 2.4,
               toolCalls: 26,
-              bottleneck: { id: "w-ui", title: "UI pass", owner: "astra" },
+              bottleneck: { id: "w-ui", title: "UI pass", owner: "worker-a" },
               tree: [
                 {
                   id: "w-core",
@@ -384,7 +384,7 @@ test("niwa_open({ view: 'progress' }) returns compact agent text + exact Progres
                   rounds: 5,
                   toolCalls: 18,
                   activeTool: "edit_file",
-                  owner: "astra",
+                  owner: "worker-a",
                 },
               ],
             },
@@ -412,7 +412,7 @@ test("niwa_open({ view: 'progress' }) returns compact agent text + exact Progres
   expect(text).not.toContain("\x1b[");
   expect(text).toContain("view=progress");
   expect(text).toContain("C=5 W=12 P=2.4 calls=26");
-  expect(text).toContain("bn=w-ui@astra");
+  expect(text).toContain("bn=w-ui@worker-a");
   expect(text).toContain("cockpit=http://127.0.0.1:4321/?target=niwa%3A%2F%2Fview%2Fprogress");
 
   const structured = res.structuredContent as unknown as BriefCardPayload;

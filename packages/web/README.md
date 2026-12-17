@@ -46,6 +46,7 @@ without writing it. A same-origin embedded host can set data-theme on its
 root. Changes to the host root or a preference change from another document
 are forwarded on the existing MessagePort. An app can use the provided CSS
 tokens or window.niwa.ui.theme() and window.niwa.ui.onTheme(listener).
-Personal initiative apps and development default to dark. Other standalone
-apps retain their system fallback. A stored light choice takes precedence
-over the default. The palette applies only to the Apps surface.
+Personal initiative apps, development, and any IDs listed in `compactAppIds`
+use compact host chrome and default to dark. Other standalone apps retain
+standard chrome and their system fallback. A stored light choice takes
+precedence over the default. The palette applies only to the Apps surface.

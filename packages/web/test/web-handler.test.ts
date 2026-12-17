@@ -547,4 +547,28 @@ test("createWebHandler works without explicit pages or app and falls back to vie
   expect(viewer.owner).toBe(false);
   expect(viewer.principal).toEqual({ id: "plain-viewer", kind: "client" });
   expect(viewer.actions).toContain("demo.echo");
+
+  const defaultAppRes = await handler.fetch(new Request("http://localhost:8787/a/counter/"));
+  expect(defaultAppRes.status).toBe(200);
+  const defaultAppHtml = await defaultAppRes.text();
+  expect(defaultAppHtml).toContain('class="niwa-frame-bar"');
+  expect(defaultAppHtml).not.toContain('class="niwa-frame-bar compact"');
+  expect(defaultAppHtml).not.toContain('"compactChrome":true');
+
+  const compactHandler = createWebHandler({
+    home: world.home,
+    api: world.api,
+    compactAppIds: ["counter"],
+    authenticate: () => ({
+      ok: true,
+      viewer: { id: "plain-viewer", kind: "client", owner: false },
+      api: world.api,
+    }),
+  });
+  cleanups.push(() => compactHandler.close());
+  const compactAppRes = await compactHandler.fetch(new Request("http://localhost:8787/a/counter/"));
+  expect(compactAppRes.status).toBe(200);
+  const compactAppHtml = await compactAppRes.text();
+  expect(compactAppHtml).toContain('class="niwa-frame-bar compact"');
+  expect(compactAppHtml).toContain('"compactChrome":true');
 });
