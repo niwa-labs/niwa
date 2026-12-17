@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.10.6 — 2026-12-17
+
+- Leave pending subscriptions for the next host on shutdown and restrict
+  `ProcFinished` records to the `proc` provider.
+- Wait for the built-in workflow catalogue before resolving workflow runs,
+  account for transferred session turns once, and report missing turn usage
+  and run isolation in workflow inspection.
+- Bind sandboxed app workflow starts and inspections to the active approved
+  release version, add configurable `compactAppIds` on web handlers, and keep
+  Cockpit navigation, journal drawers, and workflow progress in sync with runs.
+
 ## 0.10.5 — 2026-12-17
 
 - Declare standard API, subscription, and OAuth refresh hosts in every harness
