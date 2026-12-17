@@ -871,6 +871,7 @@ export function toSessionEntry(row: SessionRow, bootedAt: Timestamp): SessionEnt
   return {
     ref: row.ref as SessionRef,
     id: row.id as NiwaSessionId,
+    ...(row.parentSession === null ? {} : { parent: row.parentSession, isSubagent: true }),
     ...(row.run === null ? {} : { run: row.run }),
     ...(row.cwd === null ? {} : { cwd: row.cwd }),
     ...(row.model === null ? {} : { model: row.model }),

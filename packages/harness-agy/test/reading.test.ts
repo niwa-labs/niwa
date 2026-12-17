@@ -62,6 +62,43 @@ test("SQLite titles, file URI cwd, update times, and first-message fallback", as
   expect(reading.storageGroup()).toEqual({ root: join(home, "brain"), format: "agy" });
 });
 
+test("listing exposes subagent parent linkage for a titled child", async () => {
+  const child = "00000000-0000-4000-8000-000000000033";
+  await writeFile(path, jsonl(
+    { type: "USER_INPUT", created_at: created, content: "<USER_REQUEST>\nParent work\n</USER_REQUEST>" },
+    {
+      type: "GENERIC",
+      step_index: 2,
+      status: "DONE",
+      content: `Created the following subagent:\n${JSON.stringify({ conversationId: child })}`,
+    },
+  ));
+  const childLogs = join(home, "brain", child, ".system_generated", "logs");
+  await mkdir(childLogs, { recursive: true });
+  await writeFile(
+    join(childLogs, "transcript_full.jsonl"),
+    jsonl({ type: "USER_INPUT", created_at: created, content: "<USER_REQUEST>\nChild work\n</USER_REQUEST>" }),
+  );
+  const db = new Database(join(home, "conversation_summaries.db"));
+  try {
+    db.run("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, workspace_uris TEXT, last_modified_time TEXT)");
+    db.run("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?)", [child, "Titled child", JSON.stringify([]), created]);
+  } finally {
+    db.close();
+  }
+
+  const infos = await Array.fromAsync(reading.list());
+  const byNative = new Map(infos.map((info) => [String(info.id.native), info]));
+  expect(byNative.get(id.native)).toMatchObject({ isSubagent: false });
+  expect(byNative.get(id.native)?.parent).toBeUndefined();
+  expect(byNative.get(child)).toMatchObject({
+    id: { harness: AGY_HARNESS, native: child },
+    parent: `${AGY_HARNESS} ${id.native}`,
+    isSubagent: true,
+    title: "Titled child",
+  });
+});
+
 test("all six native types, multi-record offsets, and complete raw JSON survive reading", async () => {
   const child = "00000000-0000-4000-8000-000000000022";
   const large = "é".repeat(75000);

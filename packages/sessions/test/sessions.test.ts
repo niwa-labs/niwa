@@ -90,10 +90,18 @@ function reader(records: StoredRecord[]): JournalReader {
   };
 }
 
-const info = (harness: string, native: string, cwd?: string, title?: string): SessionInfo => ({
+const info = (
+  harness: string,
+  native: string,
+  cwd?: string,
+  title?: string,
+  lineage?: { readonly parent?: string; readonly isSubagent?: boolean },
+): SessionInfo => ({
   id: sessionId(harnessId(harness), native),
   cwd,
   ...(title === undefined ? {} : { title }),
+  ...(lineage?.parent === undefined ? {} : { parent: lineage.parent }),
+  ...(lineage?.isSubagent === undefined ? {} : { isSubagent: lineage.isSubagent }),
 });
 
 function fakeReading(options: {
@@ -181,6 +189,7 @@ function install(
           ...(d.data.effort === undefined ? {} : { effort: d.data.effort }),
           ...(d.data.mode === undefined ? {} : { mode: d.data.mode }),
           ...(d.data.context === undefined ? {} : { context: d.data.context }),
+          ...(d.data.parentSession === undefined ? {} : { parentSession: d.data.parentSession }),
           startedAt: row.at,
         });
       }
@@ -338,6 +347,49 @@ test("managed list reads the journal without listing harness sessions", async ()
   const all = await list({ managedOnly: false, harness: "a", cwd: "/w" });
   expect(all.sessions).toMatchObject([{ ref: managed, title: "the release" }, { ref: "a external" }]);
   expect(listed).toBe(1);
+});
+
+test("list surfaces stored parentSession as parent/isSubagent and keeps reading-side lineage", async () => {
+  const parent = sessionRef(sessionId(harnessId("a"), "p1"));
+  const child = sessionRef(sessionId(harnessId("a"), "c1"));
+  const journal = reader([
+    stored(SessionStarted.name, { session: parent, id: "s-a1a1a1", cwd: "/w" }, BEFORE),
+    stored(SessionStarted.name, { session: child, id: "s-a2a2a2", cwd: "/w", parentSession: parent }, BEFORE + 1),
+  ]);
+  const actions = install(
+    {
+      harnesses: [
+        {
+          instance: instance("b", true),
+          reading: fakeReading({
+            list: [
+              info("b", "root", "/w", "Root", { isSubagent: false }),
+              info("b", "kid", "/w", "Kid", { parent: "b root", isSubagent: true }),
+            ],
+          }),
+        },
+      ],
+    },
+    journal,
+  );
+
+  const managed = await actions["session.list"]!({ managedOnly: true });
+  expect(managed.sessions.find((entry: { ref: string }) => entry.ref === child)).toMatchObject({
+    parent,
+    isSubagent: true,
+  });
+  const managedParent = managed.sessions.find((entry: { ref: string }) => entry.ref === parent);
+  expect(managedParent?.parent).toBeUndefined();
+  expect(managedParent?.isSubagent).toBeUndefined();
+
+  const all = await actions["session.list"]!({ managedOnly: false });
+  expect(all.sessions.find((entry: { ref: string }) => entry.ref === "b kid")).toMatchObject({
+    parent: "b root",
+    isSubagent: true,
+  });
+  expect(all.sessions.find((entry: { ref: string }) => entry.ref === "b root")).toMatchObject({
+    isSubagent: false,
+  });
 });
 
 test("read passes the harness's records through and never states ignorance as empty", async () => {

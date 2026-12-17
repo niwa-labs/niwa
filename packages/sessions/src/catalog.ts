@@ -18,6 +18,10 @@ export interface SessionEntry {
   readonly ref: SessionRef;
   /** The id niwa gave the session; absent for a session niwa did not start. */
   readonly id?: NiwaSessionId;
+  /** The session that started this one, when it was spawned inside another session. */
+  readonly parent?: string;
+  /** Whether this session was spawned as a subagent inside another session. */
+  readonly isSubagent?: boolean;
   /** A readable title, as the reading side gives it. */
   readonly title?: string;
   readonly run?: string | undefined;
@@ -77,8 +81,12 @@ export class SessionCatalog {
       this.entries.set(entry.ref, entry);
       return;
     }
+    const parent = known.parent ?? entry.parent;
+    const isSubagent = known.isSubagent ?? entry.isSubagent;
     this.entries.set(entry.ref, {
       ref: known.ref,
+      ...(parent === undefined ? {} : { parent }),
+      ...(isSubagent === undefined ? {} : { isSubagent }),
       ...(known.run ?? entry.run ? { run: known.run ?? entry.run } : {}),
       id: known.id ?? entry.id,
       title: known.title ?? entry.title,

@@ -62,6 +62,10 @@ export interface SessionInfo {
   readonly cwd?: string;
   readonly startedAt?: Timestamp;
   readonly updatedAt?: Timestamp;
+  /** The session this one was spawned in, as a `<harness> <native>` reference, when it has one. */
+  readonly parent?: string;
+  /** Whether this session is a subagent spawned inside another session. */
+  readonly isSubagent?: boolean;
 }
 
 export interface SessionFilter {

@@ -87,6 +87,8 @@ interface CachedMetaRow {
   readonly cwd?: string;
   readonly startedAt?: number;
   readonly updatedAt?: number;
+  readonly parent?: string;
+  readonly isSubagent?: boolean;
 }
 
 interface FtsStateRow {
@@ -311,6 +313,8 @@ export class HistoryIndex {
         cwd           TEXT,
         started_at    INTEGER,
         updated_at    INTEGER,
+        parent        TEXT,
+        is_subagent   INTEGER,
         PRIMARY KEY (storage_key, native)
       );
       CREATE INDEX IF NOT EXISTS idx_session_meta_updated
@@ -361,6 +365,18 @@ export class HistoryIndex {
         INSERT INTO fts_records_idx(fts_records_idx, rowid, body) VALUES('delete', old.rowid, old.body);
       END;
     `);
+    // Existing sidecar caches predate lineage metadata: add the columns in place.
+    const metaColumns = new Set(
+      this.#db
+        .query<{ name: string }, []>("PRAGMA table_info(session_meta_cache)")
+        .all()
+        .map((row) => row.name),
+    );
+    const legacyMeta = !metaColumns.has("parent") || !metaColumns.has("is_subagent");
+    if (!metaColumns.has("parent")) this.#db.exec("ALTER TABLE session_meta_cache ADD COLUMN parent TEXT");
+    if (!metaColumns.has("is_subagent")) this.#db.exec("ALTER TABLE session_meta_cache ADD COLUMN is_subagent INTEGER");
+    // Rows cached before lineage columns existed know no lineage: let the readers resolve them again.
+    if (legacyMeta) this.#db.exec("DELETE FROM session_meta_cache");
   }
 
   get path(): string {
@@ -422,10 +438,12 @@ export class HistoryIndex {
           cwd: string | null;
           started_at: number | null;
           updated_at: number | null;
+          parent: string | null;
+          is_subagent: number | null;
         },
         [string]
       >(
-        "SELECT native, source_path, mtime_ms, size, aux_stamp, absent, title, cwd, started_at, updated_at FROM session_meta_cache WHERE storage_key = ?",
+        "SELECT native, source_path, mtime_ms, size, aux_stamp, absent, title, cwd, started_at, updated_at, parent, is_subagent FROM session_meta_cache WHERE storage_key = ?",
       )
       .all(storageKey);
     const map = new Map<string, CachedMetaRow>();
@@ -442,6 +460,8 @@ export class HistoryIndex {
         ...(row.cwd === null ? {} : { cwd: row.cwd }),
         ...(row.started_at === null ? {} : { startedAt: row.started_at }),
         ...(row.updated_at === null ? {} : { updatedAt: row.updated_at }),
+        ...(row.parent === null ? {} : { parent: row.parent }),
+        ...(row.is_subagent === null ? {} : { isSubagent: row.is_subagent !== 0 }),
       });
     }
     this.#metaCache.set(storageKey, map);
@@ -509,6 +529,8 @@ export class HistoryIndex {
             ...(fp.info.cwd === undefined ? {} : { cwd: fp.info.cwd }),
             ...(fp.info.startedAt === undefined ? {} : { startedAt: fp.info.startedAt }),
             ...(fp.info.updatedAt === undefined ? {} : { updatedAt: fp.info.updatedAt }),
+            ...(fp.info.parent === undefined ? {} : { parent: fp.info.parent }),
+            ...(fp.info.isSubagent === undefined ? {} : { isSubagent: fp.info.isSubagent }),
           });
         } else {
           needResolve.push(fp);
@@ -543,6 +565,8 @@ export class HistoryIndex {
             ...(info.cwd === undefined ? {} : { cwd: info.cwd }),
             ...(info.startedAt === undefined ? {} : { startedAt: info.startedAt }),
             ...(info.updatedAt === undefined ? {} : { updatedAt: info.updatedAt }),
+            ...(info.parent === undefined ? {} : { parent: info.parent }),
+            ...(info.isSubagent === undefined ? {} : { isSubagent: info.isSubagent }),
           });
         }
         // Cache negative resolution at the current (mtimeMs, size) so empty sources are not re-opened repeatedly.
@@ -563,8 +587,8 @@ export class HistoryIndex {
       if ((resolvedRows.length > 0 || deleted.length > 0) && !this.#closed) {
         const upsertStmt = this.#db.query(
           `INSERT INTO session_meta_cache
-            (storage_key, native, source_path, mtime_ms, size, aux_stamp, absent, title, cwd, started_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            (storage_key, native, source_path, mtime_ms, size, aux_stamp, absent, title, cwd, started_at, updated_at, parent, is_subagent)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(storage_key, native) DO UPDATE SET
             source_path = excluded.source_path,
             mtime_ms    = excluded.mtime_ms,
@@ -574,7 +598,9 @@ export class HistoryIndex {
             title       = excluded.title,
             cwd         = excluded.cwd,
             started_at  = excluded.started_at,
-            updated_at  = excluded.updated_at`,
+            updated_at  = excluded.updated_at,
+            parent      = excluded.parent,
+            is_subagent = excluded.is_subagent`,
         );
         const delMetaStmt = this.#db.query("DELETE FROM session_meta_cache WHERE storage_key = ? AND native = ?");
         const delFtsRecsStmt = this.#db.query("DELETE FROM fts_records WHERE storage_key = ? AND native = ?");
@@ -595,6 +621,8 @@ export class HistoryIndex {
               row.cwd ?? null,
               row.startedAt ?? null,
               row.updatedAt ?? null,
+              row.parent ?? null,
+              row.isSubagent === undefined ? null : row.isSubagent ? 1 : 0,
             );
             cache.set(row.native, row);
             if (row.absent) {
@@ -674,6 +702,8 @@ export class HistoryIndex {
         ...(row.cwd === undefined ? {} : { cwd: row.cwd }),
         ...(row.startedAt === undefined ? {} : { startedAt: timestamp(row.startedAt) }),
         ...(row.updatedAt === undefined ? {} : { updatedAt: timestamp(row.updatedAt) }),
+        ...(row.parent === undefined ? {} : { parent: row.parent }),
+        ...(row.isSubagent === undefined ? {} : { isSubagent: row.isSubagent }),
       });
     }
     if (filter?.limit !== undefined && items.length > filter.limit) {
@@ -907,13 +937,15 @@ export class HistoryIndex {
             }
             const upsertMeta = this.#db.query(
               `INSERT INTO session_meta_cache
-                (storage_key, native, source_path, mtime_ms, size, aux_stamp, absent, title, cwd, started_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, '', 0, ?, ?, ?, ?)
+                (storage_key, native, source_path, mtime_ms, size, aux_stamp, absent, title, cwd, started_at, updated_at, parent, is_subagent)
+               VALUES (?, ?, ?, ?, ?, '', 0, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(storage_key, native) DO UPDATE SET
                 title = excluded.title,
                 cwd = excluded.cwd,
                 started_at = excluded.started_at,
                 updated_at = excluded.updated_at,
+                parent = excluded.parent,
+                is_subagent = excluded.is_subagent,
                 absent = 0`,
             );
             this.#db.transaction(() => {
@@ -928,6 +960,8 @@ export class HistoryIndex {
                   info.cwd ?? null,
                   info.startedAt ?? null,
                   info.updatedAt ?? null,
+                  info.parent ?? null,
+                  info.isSubagent === undefined ? null : info.isSubagent ? 1 : 0,
                 );
               }
             })();

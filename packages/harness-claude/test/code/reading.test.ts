@@ -340,6 +340,37 @@ test("a subagent is linked to the call that spawned it", async () => {
   expect(child[0]).toMatchObject({ kind: "user", text: "the work" });
 });
 
+test("listing exposes the parent and subagent flag, and a titled child stays a subagent", async () => {
+  const dir = join(projectDir(), SESSION, "subagents");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "agent-kid.jsonl"),
+    record({
+      type: "user",
+      uuid: "u1",
+      timestamp: "2026-10-07T12:00:05.000Z",
+      cwd: "/work/project",
+      sessionId: SESSION,
+      agentId: "kid",
+      isSidechain: true,
+      message: { role: "user", content: "the work" },
+    }) + record({ type: "ai-title", aiTitle: "Child title", sessionId: SESSION }),
+  );
+  writeFileSync(logPath(), user("hello"));
+
+  const infos = [];
+  for await (const info of reading().list()) infos.push(info);
+  const byNative = new Map(infos.map((info) => [String(info.id.native), info]));
+  expect(byNative.get(SESSION)).toMatchObject({ isSubagent: false });
+  expect(byNative.get(SESSION)?.parent).toBeUndefined();
+  expect(byNative.get("subagent-kid")).toMatchObject({
+    id: { harness: HARNESS, native: "subagent-kid" },
+    parent: `${HARNESS} ${SESSION}`,
+    isSubagent: true,
+    title: "Child title",
+  });
+});
+
 test("H3 a half-written tail is marked incomplete and is not passed as a whole record", async () => {
   const whole = assistant([{ type: "text", text: "the finished answer" }]);
   writeFileSync(logPath(), user("first") + whole.slice(0, whole.length - 12));

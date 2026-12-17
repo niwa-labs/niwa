@@ -260,6 +260,79 @@ test("the replayed history of a parent is not this session's own history", async
   expect(records[0]).toMatchObject({ text: "mine" });
 });
 
+test("listing tells a subagent from a fork and links each to its parent", async () => {
+  const PARENT = "00000000-0000-4000-8000-0000000000aa";
+  const CHILD = "00000000-0000-4000-8000-0000000000bb";
+  const FORK = "00000000-0000-4000-8000-0000000000cc";
+  rollout(
+    PARENT,
+    meta(PARENT) + message(1, "user", "parent work"),
+  );
+  rollout(
+    CHILD,
+    record(0, "session_meta", {
+      id: CHILD,
+      session_id: CHILD,
+      timestamp: "2026-01-01T00:00:00.000Z",
+      cwd: "/work/x",
+      source: {
+        sub_agent: {
+          thread_spawn: { parent_thread_id: PARENT, depth: 1, agent_role: "worker" },
+        },
+      },
+      subagent_history_start_ordinal: 2,
+    }) + message(3, "user", "child work"),
+  );
+  rollout(
+    FORK,
+    record(0, "session_meta", {
+      id: FORK,
+      session_id: FORK,
+      timestamp: "2026-01-01T00:00:00.000Z",
+      cwd: "/work/x",
+      forked_from_id: PARENT,
+      subagent_history_start_ordinal: 1,
+    }) + message(2, "user", "fork work"),
+  );
+
+  const infos = new Map<string, { parent?: string; isSubagent?: boolean; title?: string }>();
+  for await (const info of reading().list()) infos.set(String(info.id.native), info);
+  expect(infos.get(PARENT)).toMatchObject({ isSubagent: false });
+  expect(infos.get(PARENT)?.parent).toBeUndefined();
+  expect(infos.get(CHILD)).toMatchObject({
+    parent: `codex-test ${PARENT}`,
+    isSubagent: true,
+    title: "child work",
+  });
+  expect(infos.get(FORK)).toMatchObject({
+    parent: `codex-test ${PARENT}`,
+    isSubagent: false,
+    title: "fork work",
+  });
+});
+
+test("a replayed parent session_meta links a fork without marking it a subagent", async () => {
+  const PARENT = "00000000-0000-4000-8000-0000000000dd";
+  rollout(
+    NATIVE,
+    meta(NATIVE, 0) +
+      record(1, "session_meta", { id: PARENT, session_id: PARENT, timestamp: "2026-01-01T00:00:00.000Z" }) +
+      message(2, "user", "from the parent") +
+      record(3, "turn_context", { turn_id: "t1", model: "gpt-x", cwd: "/work/x" }) +
+      message(4, "user", "mine"),
+  );
+  const infos = [];
+  for await (const info of reading().list()) infos.push(info);
+  expect(infos).toMatchObject([
+    {
+      id: { native: NATIVE },
+      parent: `codex-test ${PARENT}`,
+      isSubagent: false,
+      title: "mine",
+    },
+  ]);
+});
+
 test("an unfamiliar record is unknown with its raw kept, and reading does not stop at it", async () => {
   rollout(NATIVE, meta(NATIVE) + '{"unfamiliar":"shape"}\n' + message(1, "user", "after"));
   const records = await all(reading().read(ID));

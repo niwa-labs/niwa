@@ -286,6 +286,78 @@ function parseLine(bytes: Uint8Array): unknown {
   }
 }
 
+function metaString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function metaRecord(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+/** The thread fields Codex uses for a thread id, in both the rollout and app-server spellings. */
+const OWN_THREAD_KEYS = ["id", "session_id", "sessionId", "thread_id", "threadId"] as const;
+const PARENT_THREAD_KEYS = ["parent_thread_id", "parentThreadId", "parent_id", "parentId"] as const;
+const FORK_THREAD_KEYS = ["forked_from_id", "forkedFromId", "forked_from", "forkedFrom"] as const;
+
+function fieldString(record: Record<string, unknown>, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    const value = metaString(record[key]);
+    if (value !== undefined) return value;
+  }
+  return undefined;
+}
+
+function ownThreadIdOf(payload: Record<string, unknown>): string | undefined {
+  return fieldString(payload, OWN_THREAD_KEYS);
+}
+
+/**
+ * The lineage carried by a `session_meta` payload: a spawned subagent names its parent thread in
+ * its `source` (or beside it), and a forked thread names the thread it was forked from. A
+ * subagent and a fork are different things and are never conflated.
+ */
+function lineageOfMeta(payload: Record<string, unknown>): { parent?: string; isSubagent?: boolean } {
+  const source = payload["source"];
+  let sourceSubagent = false;
+  let sourceParent: string | undefined;
+  if (typeof source === "string") {
+    const lower = source.toLowerCase();
+    sourceSubagent = lower.includes("subagent") || lower.includes("sub_agent");
+  } else {
+    const record = metaRecord(source);
+    if (record !== undefined) {
+      for (const key of ["subAgent", "sub_agent", "subagent"]) {
+        if (!(key in record)) continue;
+        sourceSubagent = true;
+        const value = metaRecord(record[key]);
+        if (value === undefined) continue;
+        const spawn = metaRecord(value["thread_spawn"]) ?? metaRecord(value["threadSpawn"]) ?? value;
+        sourceParent = fieldString(spawn, PARENT_THREAD_KEYS) ?? sourceParent;
+      }
+      for (const key of ["thread_spawn", "threadSpawn"]) {
+        if (!(key in record)) continue;
+        sourceSubagent = true;
+        const spawn = metaRecord(record[key]);
+        if (spawn !== undefined) sourceParent = fieldString(spawn, PARENT_THREAD_KEYS) ?? sourceParent;
+      }
+    }
+  }
+  const threadParent = fieldString(payload, PARENT_THREAD_KEYS);
+  const forkParent = fieldString(payload, FORK_THREAD_KEYS);
+  const parent = threadParent ?? sourceParent ?? forkParent;
+  const isSubagent = sourceSubagent || threadParent !== undefined
+    ? true
+    : forkParent !== undefined
+      ? false
+      : undefined;
+  return {
+    ...(parent === undefined ? {} : { parent }),
+    ...(isSubagent === undefined ? {} : { isSubagent }),
+  };
+}
+
 /**
  * The state of the parse of one rollout, shared by all its lines.
  *
@@ -320,6 +392,12 @@ interface ParseState {
   awaitingOwnHistory: boolean;
   /** Whether the session metadata was seen. */
   metaSeen: boolean;
+  /** The id this session's own metadata names. */
+  ownId: string | undefined;
+  /** The parent thread this session names, when it names one. */
+  parent: string | undefined;
+  /** Whether the session metadata says this is a subagent; `undefined` until one says. */
+  isSubagent: boolean | undefined;
 }
 
 /** A fresh parse state. */
@@ -334,6 +412,9 @@ function newParseState(): ParseState {
     ownTurnAt: undefined,
     awaitingOwnHistory: false,
     metaSeen: false,
+    ownId: undefined,
+    parent: undefined,
+    isSubagent: undefined,
   };
 }
 
@@ -354,10 +435,13 @@ const INSTRUCTIONS_PREAMBLE = /^#\s*AGENTS\.md instructions\b/;
 /** How many lines of the head of a rollout a title is looked for in. */
 const TITLE_LINES = 30;
 
+/** A session metadata line, as Codex writes it. */
+const SESSION_META_MARK = Buffer.from('"type":"session_meta"');
+
 /** What a line holds when it is a message of a user, or tells where the history of the session begins. */
 const TITLE_MARKS = [
   Buffer.from('"role":"user"'),
-  Buffer.from('"type":"session_meta"'),
+  SESSION_META_MARK,
   Buffer.from('"type":"turn_context"'),
 ];
 
@@ -370,6 +454,12 @@ const TITLE_MARKS = [
 function mattersForTitle(bytes: Uint8Array): boolean {
   const line = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   return TITLE_MARKS.some((mark) => line.includes(mark));
+}
+
+/** Whether a line could be a session metadata record: only that line is decoded for lineage. */
+function isSessionMetaLine(bytes: Uint8Array): boolean {
+  const line = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  return line.includes(SESSION_META_MARK);
 }
 
 /** The walk's signal that the position of a locator is not in the file. */
@@ -666,8 +756,11 @@ export class CodexReading implements SessionReading {
     }
     const updatedAt = info === undefined ? header.updatedAt : timestamp(Math.floor(info.mtimeMs));
     const title = name ?? kept?.title ?? firstMessage;
+    const parent = header.parent === undefined ? undefined : `${this.#harness} ${header.parent}`;
     return {
       id: { harness: this.#harness, native: rollout.native },
+      isSubagent: header.isSubagent ?? false,
+      ...(parent === undefined ? {} : { parent }),
       ...(title === undefined ? {} : { title }),
       ...(header.cwd === null ? {} : { cwd: header.cwd }),
       ...(header.startedAt === undefined ? {} : { startedAt: header.startedAt }),
@@ -707,9 +800,11 @@ export class CodexReading implements SessionReading {
   /**
    * The head of a rollout: what it says about the session as a whole.
    *
-   * The metadata is in the first lines, so only they are read. With `wantTitle`, the same pass
-   * goes on to the first message of the person, within the first lines only: a forked session
-   * replays the history of its parent first, and the listing does not walk a history for a title.
+   * The metadata is in the first lines, so only they are read. One more line is looked at for a
+   * replayed parent `session_meta`, which names a forked thread's parent. With `wantTitle`, the
+   * same pass goes on to the first message of the person, within the first lines only: a forked
+   * session replays the history of its parent first, and the listing does not walk a history for
+   * a title.
    */
   async #headerOf(
     rollout: Rollout,
@@ -721,13 +816,20 @@ export class CodexReading implements SessionReading {
     const recordState = newParseState();
     let firstMessage: string | undefined;
     let lines = 0;
+    let metaAt = 0;
     try {
       for await (const line of scanLines(rollout)) {
         lines += 1;
         if (line.complete === false) break;
         if (!state.metaSeen) {
           const record = parseNativeRecord(parseLine(line.bytes));
-          if (record !== null) this.#applyMeta(record, state);
+          if (record !== null) {
+            this.#applyMeta(record, state);
+            if (record.type === "session_meta") metaAt = lines;
+          }
+        } else if (lines <= metaAt + 1 && isSessionMetaLine(line.bytes)) {
+          const record = parseNativeRecord(parseLine(line.bytes));
+          if (record !== null && record.type === "session_meta") this.#applyMeta(record, state);
         }
         if (wantTitle && lines <= TITLE_LINES && mattersForTitle(line.bytes)) {
           for (const record of this.#recordsOf(line, recordState)) {
@@ -737,7 +839,8 @@ export class CodexReading implements SessionReading {
           }
         }
         const titleDone = !wantTitle || firstMessage !== undefined || lines >= TITLE_LINES;
-        if (state.metaSeen && titleDone) break;
+        const lineageDone = state.metaSeen && lines >= metaAt + 1;
+        if (lineageDone && titleDone) break;
       }
     } catch {
       // A head that cannot be read is a head that says nothing; the session is still listed.
@@ -755,12 +858,21 @@ export class CodexReading implements SessionReading {
     if (record.type === "session_meta") {
       if (state.metaSeen) {
         // A second session metadata is the parent's, replayed into this file. The own history of
-        // the session begins at its first turn.
+        // the session begins at its first turn. The replayed metadata names the parent thread.
         state.awaitingOwnHistory = true;
         state.ownTurnAt = undefined;
+        if (state.parent === undefined) {
+          const replayed = ownThreadIdOf(payload);
+          if (replayed !== undefined && replayed !== state.ownId) state.parent = replayed;
+        }
+        if (state.isSubagent === undefined) state.isSubagent = false;
         return;
       }
       state.metaSeen = true;
+      state.ownId = ownThreadIdOf(payload) ?? state.ownId;
+      const lineage = lineageOfMeta(payload);
+      if (lineage.parent !== undefined) state.parent = lineage.parent;
+      if (lineage.isSubagent !== undefined) state.isSubagent = lineage.isSubagent;
       const cwd = payload["cwd"];
       if (typeof cwd === "string") state.cwd = cwd;
       const stamp = instantOf(payload["timestamp"]) ?? at;

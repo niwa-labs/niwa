@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { Stats } from "node:fs";
 import { constants } from "node:fs";
 import { open, readdir, stat } from "node:fs/promises";
 import type { FileHandle } from "node:fs/promises";
@@ -30,6 +31,9 @@ const FULL_TRANSCRIPT = "transcript_full.jsonl";
 const FALLBACK_TRANSCRIPT = "transcript.jsonl";
 const PREFIX_BYTES = 4096;
 const CHUNK_BYTES = 64 * 1024;
+/** How much of a transcript head is looked at for subagent linkage, and how many lines it may hold. */
+const LINEAGE_BYTES = 64 * 1024;
+const LINEAGE_LINES = 64;
 const INSERTION_TAGS: Readonly<Record<string, InsertionOrigin>> = {
   ADDITIONAL_METADATA: "harness",
   USER_SETTINGS_CHANGE: "harness",
@@ -179,6 +183,20 @@ function checklist(input: unknown): ChecklistItem[] | undefined {
   return items;
 }
 
+/** The ids of the subagents a tool result says the session created. */
+function subagentChildrenIn(text: string): string[] {
+  const children: string[] = [];
+  const marker = "Created the following subagent:";
+  let at = 0;
+  while ((at = text.indexOf(marker, at)) >= 0) {
+    const tail = text.slice(at + marker.length);
+    const child = /"conversationId"\s*:\s*"([0-9a-fA-F-]+)"/.exec(tail)?.[1];
+    if (child !== undefined) children.push(child);
+    at += marker.length;
+  }
+  return children;
+}
+
 type WithoutLocator<T> = T extends SessionRecord ? Omit<T, "locator" | "incomplete" | "reanchored"> : never;
 type TranscriptEvent = WithoutLocator<SessionRecord>;
 
@@ -240,8 +258,8 @@ function* eventsOf(harness: HarnessId, raw: unknown, offset: number): Generator<
         images: imageMarks(row["media"], 0),
       };
       if (typeof output === "string" && output.includes("Created the following subagent:")) {
-        const child = /"conversationId"\s*:\s*"([0-9a-fA-F-]+)"/.exec(output)?.[1];
-        if (child) yield { kind: "nested", child: sessionId(harness, child), at };
+        const child = subagentChildrenIn(output)[0];
+        if (child !== undefined) yield { kind: "nested", child: sessionId(harness, child), at };
       }
       return;
     }
@@ -328,12 +346,22 @@ interface ScanMark {
   readonly last?: Locator;
 }
 
+interface LineageScan {
+  readonly children: readonly string[];
+}
+
+interface LocatedSession {
+  readonly path: string;
+  readonly info: Stats;
+}
+
 export class AgyReading implements SessionReading {
   readonly rawSchema = AGY_RAW_SCHEMA;
   readonly #harness: HarnessId;
   readonly #home: string;
   readonly #brain: string;
   readonly #scanned = new Map<string, ScanMark>();
+  readonly #lineage = new Map<string, { size: number; mtimeMs: number; scan: LineageScan }>();
   readonly #titles = new Map<string, {
     size: number;
     mtimeMs: number;
@@ -390,9 +418,11 @@ export class AgyReading implements SessionReading {
   async probe(): Promise<SessionSourceFingerprint[]> {
     const entries = await readdir(this.#brain, { withFileTypes: true }).catch(() => []);
     const candidates = entries.filter((entry) => entry.isDirectory());
-    const index = summaries(this.#home, candidates.map(({ name }) => name));
+    const names = candidates.map(({ name }) => name);
+    const index = summaries(this.#home, names);
+    const { located, parentOf } = await this.#scanConnections(names);
     const probed = await mapWithConcurrency(candidates, 32, async ({ name }): Promise<SessionSourceFingerprint | null> => {
-      const found = await this.#locate(name).catch(() => undefined);
+      const found = located.get(name);
       if (!found) return null;
       const { path, info } = found;
       const row = index.get(name);
@@ -405,6 +435,8 @@ export class AgyReading implements SessionReading {
         const cwd = cwdOf(row?.workspace_uris);
         const updatedMs = Math.max(info.mtimeMs, msOf(row?.last_modified_time) ?? 0);
         const startedMs = info.birthtimeMs || info.mtimeMs;
+        const parentNative = parentOf.get(name);
+        const parent = parentNative === undefined ? undefined : `${this.#harness} ${parentNative}`;
         return {
           native,
           sourcePath: path,
@@ -414,6 +446,8 @@ export class AgyReading implements SessionReading {
           info: {
             id: sessionId(this.#harness, name),
             ...(cwd === undefined ? {} : { cwd }),
+            ...(parent === undefined ? {} : { parent }),
+            isSubagent: parentNative !== undefined,
             title: dbTitle,
             startedAt: timestamp(Math.trunc(startedMs)),
             updatedAt: timestamp(Math.trunc(updatedMs)),
@@ -437,10 +471,12 @@ export class AgyReading implements SessionReading {
     const natives = filter?.natives === undefined ? undefined : new Set(filter.natives);
     const entries = await readdir(this.#brain, { withFileTypes: true }).catch(() => []);
     const candidates = entries.filter((entry) => entry.isDirectory() && (!natives || natives.has(entry.name)));
-    const index = summaries(this.#home, candidates.map(({ name }) => name));
+    const names = candidates.map(({ name }) => name);
+    const index = summaries(this.#home, names);
+    const { located, parentOf } = await this.#scanConnections(names);
     const cwdFilter = filter?.cwd === undefined ? undefined : realPlace(filter.cwd);
     const items = await mapWithConcurrency(candidates, 24, async ({ name }): Promise<SessionInfo | null> => {
-      const found = await this.#locate(name).catch(() => undefined);
+      const found = located.get(name);
       if (!found) return null;
       const { path, info } = found;
       const row = index.get(name);
@@ -455,13 +491,74 @@ export class AgyReading implements SessionReading {
         : undefined;
       const startedMs = fallback?.startedMs ?? (info.birthtimeMs || info.mtimeMs);
       const title = dbTitle ?? fallback?.title;
+      const parentNative = parentOf.get(name);
+      const parent = parentNative === undefined ? undefined : `${this.#harness} ${parentNative}`;
       return {
-        id, cwd, title,
+        id,
+        ...(parent === undefined ? {} : { parent }),
+        isSubagent: parentNative !== undefined,
+        cwd, title,
         startedAt: timestamp(Math.trunc(startedMs)),
         updatedAt: timestamp(Math.trunc(updatedMs)),
       };
     });
     for (const item of items) if (item !== null) yield item;
+  }
+
+  /**
+   * Locate each candidate and read the bounded head of its transcript for links to subagents it
+   * created. The map of child id to parent id lets `list()` mark a child as a subagent even when
+   * it has a title of its own, without reading whole transcripts.
+   */
+  async #scanConnections(names: readonly string[]): Promise<{
+    readonly located: Map<string, LocatedSession>;
+    readonly parentOf: Map<string, string>;
+  }> {
+    const scanned = await mapWithConcurrency(names, 24, async (name) => {
+      const found = await this.#locate(name).catch(() => undefined);
+      if (!found) return null;
+      const scan = await this.#lineageOf(found.path, found.info).catch((): LineageScan => ({ children: [] }));
+      return { name, found, scan };
+    });
+    const located = new Map<string, LocatedSession>();
+    const parentOf = new Map<string, string>();
+    for (const item of scanned) {
+      if (item === null) continue;
+      located.set(item.name, item.found);
+      for (const child of item.scan.children) {
+        if (child !== item.name && !parentOf.has(child)) parentOf.set(child, item.name);
+      }
+    }
+    return { located, parentOf };
+  }
+
+  /** The bounded head of a transcript, kept while the file is unchanged. */
+  async #lineageOf(path: string, info: { size: number; mtimeMs: number }): Promise<LineageScan> {
+    const kept = this.#lineage.get(path);
+    if (kept?.size === info.size && kept.mtimeMs === info.mtimeMs) return kept.scan;
+    const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+    try {
+      const fileInfo = await file.stat();
+      if (!fileInfo.isFile()) return { children: [] };
+      const children = new Set<string>();
+      let scanned = 0;
+      for await (const line of lines(file, fileInfo.size)) {
+        scanned += 1;
+        if (line.offset >= LINEAGE_BYTES || scanned > LINEAGE_LINES) break;
+        const parsed = parse(line.text);
+        if (!parsed.valid || !isRecord(parsed.raw)) continue;
+        for (const key of ["content", "output"]) {
+          const value = parsed.raw[key];
+          if (typeof value !== "string") continue;
+          for (const child of subagentChildrenIn(value)) children.add(child);
+        }
+      }
+      const scan: LineageScan = { children: [...children] };
+      this.#lineage.set(path, { size: info.size, mtimeMs: info.mtimeMs, scan });
+      return scan;
+    } finally {
+      await file.close();
+    }
   }
 
   async #firstLine(path: string, position?: Position): Promise<Line | undefined> {

@@ -251,6 +251,10 @@ export const SessionEntrySchema = z.object({
   id: NiwaSessionIdSchema.optional(),
   /** The pointer: which harness, and which session of it, `<harness> <native>`. */
   ref: z.string().min(1),
+  /** The session that started this one, when it was spawned inside another session. */
+  parent: z.string().min(1).optional(),
+  /** Whether this session was spawned as a subagent inside another session. */
+  isSubagent: z.boolean().optional(),
   /** A readable title: the harness's own name or summary, else its first user message. */
   title: z.string().optional(),
   run: z.string().optional(),

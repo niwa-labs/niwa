@@ -348,6 +348,10 @@ export const SessionListingSchema = z.object({
   cwd: z.string().optional(),
   startedAt: z.number().optional(),
   updatedAt: z.number().optional(),
+  /** The session this one was spawned in, as a `<harness> <native>` reference, when it has one. */
+  parent: z.string().min(1).optional(),
+  /** Whether this session is a subagent spawned inside another session. */
+  isSubagent: z.boolean().optional(),
 });
 export type SessionListing = z.output<typeof SessionListingSchema>;
 

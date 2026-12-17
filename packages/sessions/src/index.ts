@@ -2385,6 +2385,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         for (const info of listed) {
           catalog.remember({
             ref: sessionRef(info.id),
+            ...(info.parent === undefined ? {} : { parent: info.parent }),
+            ...(info.isSubagent === undefined ? {} : { isSubagent: info.isSubagent }),
             title: info.title,
             cwd: info.cwd,
             startedAt: info.startedAt,
@@ -2426,6 +2428,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             for (const entry of existingManaged) {
               catalog.remember({
                 ref: entry.ref,
+                ...(info.parent === undefined ? {} : { parent: info.parent }),
+                ...(info.isSubagent === undefined ? {} : { isSubagent: info.isSubagent }),
                 title: info.title,
                 cwd: info.cwd,
                 startedAt: info.startedAt,
@@ -2437,6 +2441,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           }
           catalog.remember({
             ref: sessionRef(sessionId(group.canonical.instance.id, info.id.native)),
+            ...(info.parent === undefined ? {} : { parent: info.parent }),
+            ...(info.isSubagent === undefined ? {} : { isSubagent: info.isSubagent }),
             title: info.title,
             cwd: info.cwd,
             startedAt: info.startedAt,

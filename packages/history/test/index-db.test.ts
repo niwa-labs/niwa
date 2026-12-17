@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -49,6 +50,9 @@ interface FakeSession {
   cwd?: string;
   startedAt?: number;
   updatedAt?: number;
+  parent?: string;
+  isSubagent?: boolean;
+  info?: SessionInfo;
   records: SessionRecord[];
 }
 
@@ -86,6 +90,7 @@ function makeProbedBinding(opts: {
         mtimeMs: s.mtimeMs,
         size: s.size,
         ...(s.auxStamp === undefined ? {} : { auxStamp: s.auxStamp }),
+        ...(s.info === undefined ? {} : { info: s.info }),
       }));
     },
     async *list(filter?: SessionFilter): AsyncIterable<SessionInfo> {
@@ -101,6 +106,8 @@ function makeProbedBinding(opts: {
           ...(s.cwd === undefined ? {} : { cwd: s.cwd }),
           ...(s.startedAt === undefined ? {} : { startedAt: timestamp(s.startedAt) }),
           ...(s.updatedAt === undefined ? {} : { updatedAt: timestamp(s.updatedAt) }),
+          ...(s.parent === undefined ? {} : { parent: s.parent }),
+          ...(s.isSubagent === undefined ? {} : { isSubagent: s.isSubagent }),
         };
       }
     },
@@ -186,6 +193,143 @@ test("HistoryIndex caches metadata across calls and reopens, invalidating only c
   const fifth = await listSessions([fake.binding], {}, idx2);
   expect(fake.listCalls).toHaveLength(2);
   expect(fifth.sessions.map((s) => s.session.native)).toEqual(["s1"]);
+});
+
+test("HistoryIndex keeps parent and isSubagent across cache reopen and refreshes them on change", async () => {
+  const dir = makeTempDir();
+  const dbPath = join(dir, "history-index.db");
+  const sessions: FakeSession[] = [
+    {
+      native: "root",
+      sourcePath: "/fake/claude/root.jsonl",
+      mtimeMs: 1000,
+      size: 100,
+      title: "Root",
+      updatedAt: 1000,
+      isSubagent: false,
+      records: [],
+    },
+    {
+      native: "child",
+      sourcePath: "/fake/claude/child.jsonl",
+      mtimeMs: 2000,
+      size: 100,
+      title: "Child",
+      updatedAt: 2000,
+      parent: "claude-a root",
+      isSubagent: true,
+      records: [],
+    },
+  ];
+  const fake = makeProbedBinding({ id: "claude-a", format: "claude", root: "/fake/claude", sessions });
+
+  const idx1 = new HistoryIndex(dbPath);
+  openIndices.push(idx1);
+  const first = await listSessions([fake.binding], {}, idx1);
+  expect(first.sessions.find((s) => s.session.native === "child")).toMatchObject({
+    parent: "claude-a root",
+    isSubagent: true,
+  });
+  expect(first.sessions.find((s) => s.session.native === "root")).toMatchObject({ isSubagent: false });
+  expect(first.sessions.find((s) => s.session.native === "root")?.parent).toBeUndefined();
+
+  await idx1.close();
+  const idx2 = new HistoryIndex(dbPath);
+  openIndices.push(idx2);
+  const second = await listSessions([fake.binding], {}, idx2);
+  expect(fake.listCalls).toHaveLength(1);
+  expect(second.sessions.find((s) => s.session.native === "child")).toMatchObject({
+    parent: "claude-a root",
+    isSubagent: true,
+  });
+
+  sessions[1]!.parent = "claude-a other";
+  sessions[1]!.isSubagent = false;
+  sessions[1]!.mtimeMs = 3000;
+  const third = await listSessions([fake.binding], {}, idx2);
+  expect(fake.listCalls).toHaveLength(2);
+  expect(third.sessions.find((s) => s.session.native === "child")).toMatchObject({
+    parent: "claude-a other",
+    isSubagent: false,
+  });
+});
+
+test("HistoryIndex migrates an existing metadata cache that has no lineage columns", async () => {
+  const dir = makeTempDir();
+  const dbPath = join(dir, "history-index.db");
+  const legacy = new Database(dbPath);
+  try {
+    legacy.run(`CREATE TABLE session_meta_cache (
+      storage_key TEXT NOT NULL,
+      native TEXT NOT NULL,
+      source_path TEXT NOT NULL,
+      mtime_ms INTEGER NOT NULL,
+      size INTEGER NOT NULL,
+      aux_stamp TEXT NOT NULL DEFAULT '',
+      absent INTEGER NOT NULL DEFAULT 0,
+      title TEXT,
+      cwd TEXT,
+      started_at INTEGER,
+      updated_at INTEGER,
+      PRIMARY KEY (storage_key, native)
+    )`);
+    legacy.run(
+      "INSERT INTO session_meta_cache (storage_key, native, source_path, mtime_ms, size, aux_stamp, absent, title, cwd, started_at, updated_at) VALUES (?, ?, ?, ?, ?, '', 0, ?, ?, ?, ?)",
+      ["claude:/fake/claude", "s1", "/fake/claude/s1.jsonl", 1000, 100, "Old", "/repo", 1000, 1000],
+    );
+  } finally {
+    legacy.close();
+  }
+
+  const sessions: FakeSession[] = [
+    {
+      native: "s1",
+      sourcePath: "/fake/claude/s1.jsonl",
+      mtimeMs: 1000,
+      size: 100,
+      title: "Old",
+      updatedAt: 1000,
+      records: [],
+    },
+  ];
+  const fake = makeProbedBinding({ id: "claude", format: "claude", root: "/fake/claude", sessions });
+  const idx = new HistoryIndex(dbPath);
+  openIndices.push(idx);
+  const warm = await listSessions([fake.binding], {}, idx);
+  // The legacy cache is refreshed once so the new lineage columns are populated.
+  expect(fake.listCalls).toHaveLength(1);
+  expect(warm.sessions).toMatchObject([{ session: { native: "s1" }, title: "Old" }]);
+
+  sessions[0]!.mtimeMs = 2000;
+  sessions[0]!.parent = "claude root";
+  sessions[0]!.isSubagent = true;
+  const fresh = await listSessions([fake.binding], {}, idx);
+  expect(fake.listCalls).toHaveLength(2);
+  expect(fresh.sessions).toMatchObject([
+    { session: { native: "s1" }, parent: "claude root", isSubagent: true },
+  ]);
+});
+
+test("HistoryIndex takes parent and isSubagent from probe info without calling list", async () => {
+  const id = sessionId(harnessId("agy-a"), "child");
+  const sessions: FakeSession[] = [
+    {
+      native: "child",
+      sourcePath: "/fake/agy/child",
+      mtimeMs: 1000,
+      size: 10,
+      info: { id, title: "Titled child", parent: "agy-a root", isSubagent: true },
+      records: [],
+    },
+  ];
+  const fake = makeProbedBinding({ id: "agy-a", format: "agy", root: "/fake/agy", sessions });
+  const idx = new HistoryIndex(":memory:");
+  openIndices.push(idx);
+  const listed = await listSessions([fake.binding], {}, idx);
+  expect(fake.listCalls).toHaveLength(0);
+  expect(listed.sessions).toMatchObject([
+    { session: { harness: "agy-a", native: "child" }, title: "Titled child", parent: "agy-a root", isSubagent: true },
+  ]);
 });
 
 test("distinct supersetRank bindings sharing a root do not clobber each other's metadata cache", async () => {

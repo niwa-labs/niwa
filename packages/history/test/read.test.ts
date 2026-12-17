@@ -4,7 +4,7 @@ import { LocatorSchema, harnessId, sessionId } from "@niwa-labs/harness";
 import type { Harness, SessionReading, SessionRecord } from "@niwa-labs/harness";
 
 import { listSessions, readTranscript, searchSession } from "../src/index.ts";
-import { DigestReadSchema, ReadAnswerSchema } from "../src/records.ts";
+import { DigestReadSchema, ReadAnswerSchema, SessionListingSchema } from "../src/records.ts";
 
 const H = harnessId("h");
 const ID = sessionId(H, "s1");
@@ -184,6 +184,25 @@ test("listSessions deduplicates shared-home bindings using highest supersetRank 
   expect(page2.sessions.map((s) => `${s.session.harness}:${s.session.native}`)).toEqual(["ncode:s-shared"]);
   expect(page2.hasMore).toBeUndefined();
   expect(page2.nextCursor).toBeUndefined();
+});
+
+test("listSessions carries parent and isSubagent from the reading side, and listings without them still parse", async () => {
+  const lineageReading: SessionReading = {
+    ...reading,
+    async *list() {
+      yield { id: ID, title: "Child title", parent: "h s1", isSubagent: true, updatedAt: 3000 as never };
+      yield { id: sessionId(H, "root"), title: "Root", isSubagent: false, updatedAt: 1000 as never };
+    },
+  };
+  const listed = await listSessions([{ instance, reading: lineageReading }], {});
+  expect(listed.sessions).toEqual([
+    { session: ID, title: "Child title", parent: "h s1", isSubagent: true, updatedAt: 3000 },
+    { session: { harness: "h", native: "root" }, title: "Root", isSubagent: false, updatedAt: 1000 },
+  ]);
+  for (const listing of listed.sessions) expect(SessionListingSchema.parse(listing)).toEqual(listing);
+  expect(SessionListingSchema.parse({ session: { harness: "h", native: "bare" } })).toEqual({
+    session: { harness: "h", native: "bare" },
+  });
 });
 
 test("searchSession supports kind filter, cursor pagination, and omits not-scanned coverage", async () => {

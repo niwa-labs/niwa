@@ -439,8 +439,12 @@ export class ClaudeCodeReading implements SessionReading {
     // When the session was last written is when the file was last written: the harness appends
     // to it, so the moment of the last record inside it is not known without reading it all.
     const updatedAt = toTimestamp(await writtenAtOf(found.path)) ?? startedAt;
+    const isSubagent = found.parent !== undefined || native.startsWith("subagent-");
+    const parent = found.parent === undefined ? undefined : `${this.#harness} ${found.parent}`;
     return {
       id: { harness: this.#harness, native: NativeSessionIdSchema.parse(native) },
+      isSubagent,
+      ...(parent === undefined ? {} : { parent }),
       ...(head.cwd !== undefined ? { cwd: head.cwd } : {}),
       // The harness's own title, else the first thing the person said.
       ...((head.title ?? head.firstMessage) !== undefined ? { title: head.title ?? head.firstMessage } : {}),

@@ -303,6 +303,8 @@ export async function listSessions(
                 ...(info.cwd === undefined ? {} : { cwd: info.cwd }),
                 ...(info.startedAt === undefined ? {} : { startedAt: info.startedAt }),
                 ...(info.updatedAt === undefined ? {} : { updatedAt: info.updatedAt }),
+                ...(info.parent === undefined ? {} : { parent: info.parent }),
+                ...(info.isSubagent === undefined ? {} : { isSubagent: info.isSubagent }),
               });
             }
           } else {
@@ -314,6 +316,8 @@ export async function listSessions(
                 ...(info.cwd === undefined ? {} : { cwd: info.cwd }),
                 ...(info.startedAt === undefined ? {} : { startedAt: info.startedAt }),
                 ...(info.updatedAt === undefined ? {} : { updatedAt: info.updatedAt }),
+                ...(info.parent === undefined ? {} : { parent: info.parent }),
+                ...(info.isSubagent === undefined ? {} : { isSubagent: info.isSubagent }),
               });
             }
           }
@@ -349,6 +353,8 @@ export async function listSessions(
             ...(info.cwd === undefined ? {} : { cwd: info.cwd }),
             ...(info.startedAt === undefined ? {} : { startedAt: info.startedAt }),
             ...(info.updatedAt === undefined ? {} : { updatedAt: info.updatedAt }),
+            ...(info.parent === undefined ? {} : { parent: info.parent }),
+            ...(info.isSubagent === undefined ? {} : { isSubagent: info.isSubagent }),
           });
         }
       }
@@ -368,6 +374,8 @@ export async function listSessions(
                 ...(info.cwd === undefined ? {} : { cwd: info.cwd }),
                 ...(info.startedAt === undefined ? {} : { startedAt: info.startedAt }),
                 ...(info.updatedAt === undefined ? {} : { updatedAt: info.updatedAt }),
+                ...(info.parent === undefined ? {} : { parent: info.parent }),
+                ...(info.isSubagent === undefined ? {} : { isSubagent: info.isSubagent }),
               });
             }
             return { items, error: undefined };
