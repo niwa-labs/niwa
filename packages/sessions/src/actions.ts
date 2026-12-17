@@ -380,7 +380,7 @@ export const SESSION_START_FIELDS: readonly string[] = Object.keys(SessionStartF
 
 export const sessionStart = actionRef("session.start", {
   description:
-    "Launch a managed agent session on a harness and optionally send its first turn (pass waitMs to wait for result, or wait via session.turn-wait). Discover harnesses, models, and boxes in one call via session.overview (or harness.list / session.box-profiles).",
+    "Launch a managed agent session on a harness and optionally send its first turn (returns immediately by default; wait via CLI `niwa wait`, or pass waitMs). Discover harnesses, models, and boxes in one call via session.overview (or harness.list / session.box-profiles).",
   input: withBlocks(SessionStartFields),
   target: (input) => input.harness,
   output: z.object({
@@ -418,7 +418,7 @@ export const sessionReopen = actionRef("session.reopen", {
 
 export const sessionResume = actionRef("session.resume", {
   description:
-    "Resume a session, cold-launching its harness process if exited and optionally delivering a follow-up prompt (pass waitMs to wait for result).",
+    "Resume a session, cold-launching its harness process if exited and optionally delivering a follow-up prompt (returns immediately by default; wait via CLI `niwa wait`).",
   input: z.object({
     session: SessionRefInput.describe("Session id (s-...) or { harness, native } ref"),
     prompt: PromptInputSchema.optional().describe("Optional follow-up prompt (returns handle for session.turn-wait)"),
@@ -548,7 +548,7 @@ const TurnSendInput = z.object({
 
 export const sessionSend = actionRef("session.send", {
   description:
-    "Send or queue a message into a session. Pass waitMs to wait for result (implies track=true), track=true or schema for a session.turn-wait handle, and operation for safe retries.",
+    "Send or queue a message into a session (returns immediately by default; wait via CLI `niwa wait`). Pass track=true or schema for a handle, and operation for safe retries.",
   input: z.object({
     session: SessionRefInput.describe("Session id (s-...) or { harness, native } ref"),
     message: z.string().describe("Message text to deliver or queue"),
@@ -568,7 +568,7 @@ export const sessionSend = actionRef("session.send", {
 });
 
 export const sessionTurnSend = actionRef("session.turn-send", {
-  description: "Send a tracked message turn to a session and return a durable handle for session.turn-wait.",
+  description: "Send a tracked message turn to a session and return a durable handle immediately (wait via CLI `niwa wait`).",
   input: TurnSendInput,
   output: z.object({ receipt: DeliveryReceiptSchema, handle: SessionTurnHandle }),
 });
@@ -589,6 +589,7 @@ export const sessionTurnSubmit = actionRef("session.turn-submit", {
 export const sessionTurn = actionRef("session.turn", {
   description:
     "Send a prompt turn to a session and wait for settlement by default. Pass wait=false to return a turn handle immediately.",
+  blocking: true,
   input: z.object({
     session: SessionRefInput.describe("Session id (s-...) or { harness, native } ref"),
     prompt: PromptInputSchema.describe("Prompt text or structured { sections }"),
@@ -610,6 +611,7 @@ export const sessionTurn = actionRef("session.turn", {
 export const sessionAskAndWait = actionRef("session.ask-and-wait", {
   description:
     "Send a tracked message to a session and wait for its turn outcome, returning the handle to wait again on timeout.",
+  blocking: true,
   input: TurnSendInput.extend({
     timeoutMs: TurnTimeout.describe("Wait timeout in ms (default 30000 outside workflows)"),
   }),
@@ -619,6 +621,7 @@ export const sessionAskAndWait = actionRef("session.ask-and-wait", {
 export const sessionAsk = actionRef("session.ask", {
   description:
     "Ask a session a prompt and return a validated JSON value matching schema (via native structured output or submit-answer).",
+  blocking: true,
   input: z.object({
     session: SessionRefInput.describe("Session id (s-...) or { harness, native } ref"),
     prompt: PromptInputSchema.describe("Question prompt string or { sections }"),

@@ -20,6 +20,7 @@ export async function mcpPair(
   mark?: string,
   token: Token | undefined = readOwnerToken(home),
   catalog: McpCatalogMode = "direct",
+  allowBlocking?: boolean,
 ): Promise<McpPair> {
   const mcp = createMcpServer({
     home,
@@ -27,6 +28,7 @@ export async function mcpPair(
     ...(visible === undefined ? {} : { visible }),
     ...(mark === undefined ? {} : { mark }),
     ...(token === undefined ? {} : { token }),
+    ...(allowBlocking === undefined ? {} : { allowBlocking }),
   });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: "check", version: "0.1.0" });

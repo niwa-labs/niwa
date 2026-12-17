@@ -174,6 +174,8 @@ export interface ActionDescription {
   destructive?: boolean;
   /** Present and true for internal/service/rule-only actions. */
   internal?: boolean;
+  /** Present and true for blocking / long-wait actions hidden from default MCP catalogs. */
+  blocking?: boolean;
   /** Owning plugin name (or "host" for built-in host actions). */
   plugin?: PluginName;
   /** The schema of the input, as JSON Schema. */
@@ -396,6 +398,8 @@ export interface ActionRef<I, O, In = I, TTarget extends string = never> {
   output: z.ZodType<O>;
   /** Hidden from default agent tool catalogs, default niwa.describe, and workflow script declarations. */
   readonly internal?: boolean;
+  /** Blocking / long-wait action hidden from default MCP catalogs unless opted in. */
+  readonly blocking?: boolean;
   /**
    * The `@target` of a call: what a rule `name@target` of a grant is matched against, such as the
    * area of `rin.decide`. Absent for an action whose rules have no target.

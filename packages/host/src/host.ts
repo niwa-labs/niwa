@@ -2457,6 +2457,7 @@ class Niwa implements Host {
       ...(entry.idempotent === undefined ? {} : { idempotent: entry.idempotent }),
       ...(entry.destructive === undefined ? {} : { destructive: entry.destructive }),
       ...(entry.internal === true ? { internal: true } : {}),
+      ...(entry.blocking === undefined ? {} : { blocking: entry.blocking }),
       ...(includeInputSchema ? { input: compactJsonSchema(this.describeActionInput(entry)) } : {}),
       ...(includeOutputSchema ? { output: compactJsonSchema(this.describeActionOutput(entry)) } : {}),
     });

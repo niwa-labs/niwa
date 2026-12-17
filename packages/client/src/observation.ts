@@ -262,6 +262,7 @@ export const DescriptionOutput = z.object({
         idempotent: z.boolean().optional(),
         destructive: z.boolean().optional(),
         internal: z.boolean().optional(),
+        blocking: z.boolean().optional(),
         input: JsonSchemaValue.optional(),
         output: JsonSchemaValue.optional(),
       }),

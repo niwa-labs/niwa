@@ -486,7 +486,9 @@ test("a prompt of sections keeps them, and two sections with one id are refused"
 
 test("the tools listing still gives a valid object input schema for the actions that take a prompt", async () => {
   const { niwa } = await serve(new FakeControl(), installation());
-  const catalog = catalogOf(await niwa.describe());
+  const defaultCatalog = catalogOf(await niwa.describe());
+  expect(defaultCatalog.tools.find((found) => found.name === "session_ask")).toBeUndefined();
+  const catalog = catalogOf(await niwa.describe(), undefined, { allowBlocking: true });
   for (const name of ["session_start", "session_send", "session_ask"]) {
     const tool = catalog.tools.find((found) => found.name === name);
     expect(tool).toBeDefined();

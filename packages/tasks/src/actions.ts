@@ -92,7 +92,7 @@ export const taskReport = actionRef("task.report", {
 
 export const taskFinish = actionRef("task.finish", {
   description:
-    "Complete an open task with a result matching its declared schema. Returns outcome status; read full payload via task.result.",
+    "Complete an open task with a result matching its declared schema. Returns outcome status; inspect via task.get or CLI task.result.",
   input: FinishInput,
   output: TaskEndOutput,
 });
@@ -106,6 +106,7 @@ export const taskFail = actionRef("task.fail", {
 export const taskResult = actionRef("task.result", {
   description:
     "Read a task's settled outcome, waiting durably inside workflows until the task finishes or fails.",
+  blocking: true,
   input: z.object({
     task: TaskId.describe("Task id (task-...) to read or await"),
     field: z.literal("result").optional().describe("Pass \"result\" to read large outcomes in chunks"),

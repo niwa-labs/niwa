@@ -1,13 +1,14 @@
 ---
 name: niwa
 description: >-
-  Operate Niwa, the owner's local agent host, over MCP or CLI to launch, resume, steer, read, and
-  search coding-agent sessions across harnesses (Claude Code, Codex, Antigravity agy, pi, mcode,
-  ncode, opencode, zcode), ask the owner typed questions, manage tracked tasks, and send addressed
-  messages. Activate whenever Niwa MCP tools (tool_search, tool_call, session_start, task_create,
-  request_ask, submit_answer, task_finish) are present and needed, when the user mentions niwa,
-  Cockpit, or a Niwa ID (s-, task-, req-, msg-, run-, wf-, sub-, tmr-), or when your prompt states Niwa
-  started you. Do not activate for work your own tools or native subagents can finish in this turn.
+  Operate Niwa, the owner's local agent host, over MCP (short calls) and CLI (`niwa wait` for
+  waiting) to launch, resume, steer, read, and search coding-agent sessions across harnesses (Claude
+  Code, Codex, Antigravity agy, pi, mcode, ncode, opencode, zcode), ask the owner typed questions,
+  manage tracked tasks, and send addressed messages. Activate whenever Niwa MCP tools (tool_search,
+  tool_call, session_start, task_create, request_ask, submit_answer, task_finish) are present and
+  needed, when the user mentions niwa, Cockpit, or a Niwa ID (s-, task-, req-, msg-, run-, wf-,
+  sub-, tmr-), or when your prompt states Niwa started you. Do not activate for work your own tools
+  or native subagents can finish in this turn.
 license: MIT
 metadata:
   version: "0.9.0"
@@ -20,11 +21,12 @@ metadata:
 
 ## Reach it
 
-- **MCP (direct mode).** When your session has `<= 20` explicit `visible` public actions (or `catalog: "direct"`), actions appear directly as tools with `.` and `-` written as `_` (`session.turn-wait` -> `session_turn_wait`).
+- **MCP vs CLI (default split).** Use **MCP for short calls** (discovery, launching, reading, sending messages, status, creating tasks/requests — clean JSON with no shell escaping) and **CLI (`niwa wait` / CLI actions) for waiting and long-running calls**. Blocking wait actions (`session.turn-wait`, `session.turn-wait-many`, `session.turn`, `session.ask`, `session.ask-and-wait`, `workflow.wait`, `swarm.wait`, `task.result`) are disabled on MCP by default so MCP calls never hang or hit client timeouts. Run CLI waits in your shell (or background command) instead of waiting over MCP.
+- **MCP (direct mode).** When your session has `<= 20` explicit `visible` public actions (or `catalog: "direct"`), actions appear directly as tools with `.` and `-` written as `_` (`session.start` -> `session_start`).
 - **MCP (progressive discovery).** Otherwise you see `tool_search` and `tool_call`, plus `submit_answer` when your session owes an open structured answer and `task_finish` when you hold an assigned open task (both carry live schemas for what you owe):
   - `tool_search` (`{ query?, plugin?, limit?, offset? }`, default `limit: 10`, max `30`) ranks visible actions by keyword or `plugin` domain and returns `{ tools, total, nextOffset?, skills? }`. Load any unread companion skill listed in `skills`.
   - `tool_call` (`{ name, arguments? }`) invokes any visible action by `"group.action"` or `"group_action"`.
-- **CLI.** `niwa <group>.<action> --field value ...` (e.g. `niwa task.get --id task-3f9a21`). Object/array fields take JSON (`--visible '{"actions":["task.*"]}'`). Flags match exact schema field names (`--input` for `input`; `box` also accepts `--allow <item>` and `--only <item>`). After the action, `--json '{...}'` passes full input (`--json -` reads stdin). Put `--json` *before* the command for machine JSON output: `niwa --json harness.list`.
+- **CLI.** `niwa wait <id...> [--timeout 10m] [--cursor N] [--channel name] [--ignore-requests] [--json]` waits for one or more targets (`s-...` sessions, `m_...` missions, `run-...` workflow runs, `req-...` requests) and returns on the first wakeup. Any host action also runs via `niwa <group>.<action> --field value ...` (e.g. `niwa task.get --id task-3f9a21`). Object/array fields take JSON (`--visible '{"actions":["task.*"]}'`). Flags match exact schema field names (`--input` for `input`; `box` also accepts `--allow <item>` and `--only <item>`). After the action, `--json '{...}'` passes full input (`--json -` reads stdin). Put `--json` *before* the command for machine JSON output: `niwa --json harness.list`.
 - **Mandate.** You see only the actions your starter made visible. Never route around that boundary through another surface.
 - **Compact responses.** Reads and lists return compact summaries with bounded pages (`limit: 10` or `20`). Follow `nextCursor` via `cursor` with identical filters, pass `detail: "full"` when omitted fields matter, and follow explicit `readHint` / `readFull` pointers (emitted alongside exact `totalBytes` / `totalChars`) to read truncated fields in UTF-8 slices with `offsetBytes` / `maxBytes` (or `beforeBytes` for backward log tails).
 
@@ -50,10 +52,12 @@ Do it yourself when your own tools or native subagents can finish the job in thi
 
 ## Sessions
 
-1. **Launch.** Call `session.overview` once to inspect harnesses, models, and box profiles, then call `session.start` with `harness` and a self-contained `prompt` (goal, files, constraints, expected output — the child sees none of your context; `""` starts idle). Optional: `cwd`, `model`, `effort`, `mode` (`"ask" | "auto" | "full"`), `context` (`"isolated"` default, `"project"`, `"owner"`), `visible: { actions: [...] }`, `tools` (`"all" | "niwa-only" | { allow }`), `schema`, `waitMs` (block up to N ms and return `result` inline), and `operation` (retry key).
+1. **Launch (MCP, fire-and-forget).** Call `session.overview` once to inspect harnesses, models, and box profiles, then call `session.start` over MCP with `harness` and a self-contained `prompt` (goal, files, constraints, expected output — the child sees none of your context; `""` starts idle). Omit `waitMs` so MCP returns `{ session: "s-...", ref, receipt, handle? }` immediately without blocking. Optional: `cwd`, `model`, `effort`, `mode` (`"ask" | "auto" | "full"`), `context` (`"isolated"` default, `"project"`, `"owner"`), `visible: { actions: [...] }`, `tools` (`"all" | "niwa-only" | { allow }`), `schema`, and `operation` (retry key).
 2. **Sandbox (`box`).** Sessions run in the host's default box (`project` + `toolchains` + harness profile; shown in `session.overview` or `session.box-profiles`). Pass `box: { allow: ["bun", { write: "../out" }] }` to add within your `box.*` grants, `box: { only: [{ read: "." }] }` to restrict, `"harness"`, or `false` (needs `box.plain`). Sandbox setup refuses overlapping paths where an allowed directory contains a path another profile closes; pick non-overlapping paths.
-3. **Wait on turns.** By default `session.start` returns `{ session: "s-...", ref, receipt, handle? }` without blocking; pass `waitMs` to wait inline for `result` in a single call. If a wait returns `{ status: "timed-out" }`, the turn keeps running and the returned `handle` (`{ session, operation, turn? }`) can keep waiting via `session.turn-wait` (default `timeoutMs: 30000` outside workflows). Wait on up to 100 handles with `session.turn-wait-many` (`{ handles, until: "first" | "all", timeoutMs }`), returning `{ done, pending, timedOut? }` by input index without disturbing any turn.
-4. **Continue & end.** Reuse `s-...` to preserve context: `session.send` (`message`, optional `attachments`, plus `waitMs` to wait inline or `track: true` / `schema` for a `handle`; `into: "turn"` steers an active turn), `session.turn` (sends `prompt` and waits by default), `session.ask` (returns `{ value }` validated against `schema`, supports `attachments`), `session.resume` (cold-launches if exited, optional `prompt` and `waitMs`), or `session.compact` (`{ session, customInstructions? }`, compacts an idle session while provider prompt caches are warm on harnesses that support it, e.g. `pi`). Stop active work with `session.interrupt`; close with `session.end` (`{ session, reason }`).
+3. **Wait on turns (CLI only).** After starting or sending fire-and-forget over MCP, wait via CLI (backgrounding the shell command when convenient):
+   - `niwa wait s-...` (default `--timeout 10m`, `--json`, `--ignore-requests`; wakes early on open child permission/question requests). Pass multiple IDs (`niwa wait s-1 s-2`) to wait concurrently and wake on the first.
+   - If a wait times out, the turn keeps running — run `niwa wait s-...` again. For a specific tracked handle or waiting for *all* of up to 100 handles, use CLI `niwa --json session.turn-wait --session s-... --operation <op> --timeout-ms 600000` or `niwa --json session.turn-wait-many --handles '[...]' --until all --timeout-ms 600000`.
+4. **Continue & end.** Reuse `s-...` to preserve context. Over MCP (non-blocking): `session.send` (`message`, optional `attachments`, `track: true` or `schema` for a tracked handle, `into: "turn"` to steer an active turn), `session.turn-send`, `session.resume` (cold-launches if exited, optional `prompt`), and `session.compact` (`{ session, customInstructions? }`, compacts an idle session while provider prompt caches are warm on harnesses that support it, e.g. `pi`). Then wait via CLI `niwa wait s-...`. Blocking single-call variants (`session.turn`, `session.ask`, `session.ask-and-wait`) are CLI-only (`niwa --json session.ask ...`). Stop active work with `session.interrupt`; close with `session.end` (`{ session, reason }`).
 5. **Answer child permissions.** Permission prompts and questions from sessions you started route to you. List pending items with `request.open` and settle them via `request.answer` (`{ id, answer }`); unanswered requests leave the child waiting.
 6. **List, read & search (including unmanaged sessions across `agy`, `claude-code`, `codex`, `pi`, `mcode`, etc.).**
    - `session.list` (default `limit: 20`, newest activity first; filter by `harness`, `cwd`, `state`, `managedOnly`, `run`, `since`; paginate with `cursor`). Use `session.get` for one managed `s-...` (`detail: "full"` includes healthy MCP servers and belongings) and `session.running` (`all: true` includes unmanaged).
@@ -65,12 +69,12 @@ Do it yourself when your own tools or native subagents can finish the job in thi
 Call `request.ask` with `to: { kind: "owner" }`, `question` (stable slug, e.g. `"deploy.confirm"`), `input` (`kind`: `"choice" | "multi" | "confirm" | "text" | "form"`, `title`, optional `detail`, `area`, `options`), and optional `deadline` (epoch ms) or `answerPolicy: "owner-only"`.
 
 - Put self-contained context and your recommended option in `title`/`detail`; prefer `choice` over free `text`; group related fields into one `form`. Check repo, session history, and memory before asking.
-- Over CLI/MCP, `request.ask` returns `{ id: "req-...", status: "open" }` immediately. Inspect later with `request.get` (`{ id }`) or `request.list` (defaults to `"open"`, `limit: 20`; pass `status` or `allStatuses: true` for history); cancel via `request.cancel`. To block durably across restarts, ask inside a workflow (`niwa-workflows`).
+- Over CLI/MCP, `request.ask` returns `{ id: "req-...", status: "open" }` immediately. Inspect later over MCP with `request.get` (`{ id }`) or `request.list` (defaults to `"open"`, `limit: 20`; pass `status` or `allStatuses: true` for history), wait via CLI `niwa wait req-...`, or cancel via `request.cancel`. To block durably across restarts, ask inside a workflow (`niwa-workflows`).
 - Cancelled, expired, or unanswered is neither yes nor no: take the safe path or stop and report.
 
 ## Tasks
 
-- **Assigning:** `task.create` (`{ kind, description, text, askedBy, responsible, reportTo, result? }`) issues `task-...`. Track with `task.get` / `task.list` (defaults to `"open"`, `limit: 20`; `allStatuses: true` for history) and read or await completion with `task.result` (`{ task }`, chunk large payloads via `field: "result"`, `offsetBytes`, `maxBytes`).
+- **Assigning:** `task.create` (`{ kind, description, text, askedBy, responsible, reportTo, result? }`) issues `task-...`. Track non-blockingly over MCP with `task.get` (returns `status` and settled `outcome`) and `task.list` (defaults to `"open"`, `limit: 20`; `allStatuses: true` for history). To block until completion or read chunked large payloads, use CLI `niwa --json task.result --task task-...` (`--field result --offset-bytes ... --max-bytes ...`; `task.result` is CLI-only by default).
 - **Assigned to you (`task-...` in prompt):** Read full instructions via `task.get` (or list owed schemas via `task.assigned`), post milestone progress with `task.report` (`{ task, text, data? }`), and close with **exactly one** of `task.finish` (`{ task, result }` matching schema, or MCP `task_finish`) or `task.fail` (`{ task, reason }`). Never leave an assigned task silent.
 
 ## Messages

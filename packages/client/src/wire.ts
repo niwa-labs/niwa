@@ -144,6 +144,7 @@ const actionDescriptionBaseFields = {
   idempotent: z.boolean().optional(),
   destructive: z.boolean().optional(),
   internal: z.boolean().optional(),
+  blocking: z.boolean().optional(),
   plugin: pluginNameSchema.optional(),
 };
 

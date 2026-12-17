@@ -10,6 +10,7 @@
 import {
   agentSignature,
   compactJsonSchema,
+  isBlockingAction,
   isFlowAction,
   isHarnessStartAction,
   isInternalAction,
@@ -25,7 +26,7 @@ import type {
   PartialDescription,
 } from "@niwa-labs/core";
 
-export { isFlowAction, isHarnessStartAction, isInternalAction };
+export { isBlockingAction, isFlowAction, isHarnessStartAction, isInternalAction };
 
 /** What a tool tells its client about its effect: only what the action declares. */
 export interface ToolHints {
@@ -70,10 +71,15 @@ export interface CatalogEntry {
   readonly fillCwd: boolean;
 }
 
-/** Options controlling which generated action families are included in a catalog. */
+/** Options controlling which generated and blocking action families are included in a catalog. */
 export interface CatalogOptions {
   /** Include generated `flow.*` actions even when `visible` is omitted (used for the search pool). */
   readonly includeFlows?: boolean;
+  /**
+   * Include blocking / long-wait actions (`blocking: true`, `*.wait`, `*-wait`, `*-wait-many`)
+   * when `visible` is omitted. Defaults to `false` so general MCP clients use CLI `niwa wait`.
+   */
+  readonly allowBlocking?: boolean;
 }
 
 /** The action tools, each with the action it calls. */
@@ -136,9 +142,11 @@ export function formatToolDescription(action: Pick<ActionDescription, "descripti
  *
  * - Internal actions (`internal: true`, `box.*`, `*.internal.*`, `*._record`) are always excluded.
  * - With `visible`, only explicitly named non-internal actions are kept (including explicitly named
- *   `flow.*` or `session.start.*` actions). An empty `visible: []` yields no entries.
+ *   `flow.*`, `session.start.*`, or blocking actions such as bound-member `swarm.wait`). An empty
+ *   `visible: []` yields no entries.
  * - Without `visible`, generated `session.start.*` actions are excluded; generated `flow.*`
- *   actions are excluded unless `options.includeFlows` is true.
+ *   actions are excluded unless `options.includeFlows` is true; blocking / long-wait actions are
+ *   excluded unless `options.allowBlocking` is true.
  *
  * @throws when two of the actions the session sees get the same tool name.
  */
@@ -149,6 +157,7 @@ export function catalogEntriesOf(
 ): CatalogEntry[] {
   const allowed = visible === undefined ? undefined : new Set(visible);
   const includeFlows = options?.includeFlows === true;
+  const allowBlocking = options?.allowBlocking === true;
   const taken = new Set<string>();
   const entries: CatalogEntry[] = [];
   for (const action of description.actions) {
@@ -158,6 +167,7 @@ export function catalogEntriesOf(
     } else {
       if (isHarnessStartAction(action.name)) continue;
       if (isFlowAction(action.name) && !includeFlows) continue;
+      if (!allowBlocking && isBlockingAction(action)) continue;
     }
     const name = toolNameOf(action.name);
     if (taken.has(name)) {

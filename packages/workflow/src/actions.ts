@@ -243,7 +243,7 @@ export const ResumeOutput = RunOutput.extend({ superseded: RunId.optional(), rev
 
 export const workflowStart = actionRef("workflow.start", {
   description:
-    "Start a one-off workflow run from a registered workflow id or script file. Use workflow.install for event triggers; pass wait=true to await settlement.",
+    "Start a one-off workflow run from a registered workflow id or script file (returns run id immediately by default; wait via CLI `niwa wait`). Use workflow.install for event triggers.",
   input: StartInput,
   output: StartOutput,
 });
@@ -353,6 +353,7 @@ export const workflowCancel = actionRef("workflow.cancel", {
 
 export const workflowWait = actionRef("workflow.wait", {
   description: "Wait for a workflow run to finish or pause (timeout returns current running state without error).",
+  blocking: true,
   input: WaitInput,
   output: RunStatus,
 });

@@ -146,6 +146,8 @@ export interface ActionSpec<I, O, In = I> {
   destructive?: boolean;
   /** Hidden from default agent tool catalogs, default niwa.describe, and workflow script declarations. */
   readonly internal?: boolean;
+  /** Blocking / long-wait action hidden from default MCP catalogs unless opted in. */
+  readonly blocking?: boolean;
   /**
    * Host-registered non-journaling snapshot read mode (requires `effect: "read"` and `recovery: "repeat"`).
    * Never caller-selectable and never derived from `effect: "read"`.
@@ -244,6 +246,9 @@ export function action<I, O, In = I>(
           ...(target.internal === undefined && rawSpec.internal === undefined
             ? {}
             : { internal: target.internal ?? rawSpec.internal }),
+          ...(target.blocking === undefined && rawSpec.blocking === undefined
+            ? {}
+            : { blocking: target.blocking ?? rawSpec.blocking }),
           ...(target.target === undefined || rawSpec.target !== undefined
             ? {}
             : { target: target.target }),
@@ -278,7 +283,7 @@ export function action<I, O, In = I>(
   if (world !== undefined && !WORLDS.includes(world)) {
     throw new TypeError(`action "${key}": world must be one of ${WORLDS.join(", ")}, got ${describe(world)}`);
   }
-  for (const flag of ["idempotent", "destructive", "internal", "snapshotRead"] as const) {
+  for (const flag of ["idempotent", "destructive", "internal", "blocking", "snapshotRead"] as const) {
     const value = spec[flag];
     if (value !== undefined && typeof value !== "boolean") {
       throw new TypeError(`action "${key}": ${flag} must be a boolean, got ${describe(value)}`);
@@ -312,6 +317,7 @@ export function action<I, O, In = I>(
     ...(spec.idempotent === undefined ? {} : { idempotent: spec.idempotent }),
     ...(spec.destructive === undefined ? {} : { destructive: spec.destructive }),
     ...(spec.internal === true ? { internal: true } : {}),
+    ...(spec.blocking === undefined ? {} : { blocking: spec.blocking }),
     ...(spec.snapshotRead === true ? { snapshotRead: true } : {}),
     ...(targetOf === undefined ? {} : { target: targetOf }),
     ...(classify === undefined ? {} : { classify }),
@@ -375,7 +381,7 @@ export function heldAction<I, O, In = I>(target: ActionTarget<I, O, In>): Action
  */
 export function actionRef<I, O, In = I, TTarget extends string = never>(
   name: string,
-  spec: Pick<ActionSpec<I, O, In>, "description" | "input" | "output" | "internal"> & {
+  spec: Pick<ActionSpec<I, O, In>, "description" | "input" | "output" | "internal" | "blocking"> & {
     /** The `@target` of a call; what it returns is the type `allow(ref, target)` and `ask(ref, target)` accept. */
     target?(input: I): TTarget | undefined;
   },
@@ -387,12 +393,16 @@ export function actionRef<I, O, In = I, TTarget extends string = never>(
   if (spec.internal !== undefined && typeof spec.internal !== "boolean") {
     throw new TypeError(`action "${key}": internal must be a boolean, got ${describe(spec.internal)}`);
   }
+  if (spec.blocking !== undefined && typeof spec.blocking !== "boolean") {
+    throw new TypeError(`action "${key}": blocking must be a boolean, got ${describe(spec.blocking)}`);
+  }
   return {
     name: key,
     description: spec.description,
     input: spec.input,
     output: spec.output,
     ...(spec.internal === true ? { internal: true } : {}),
+    ...(spec.blocking === undefined ? {} : { blocking: spec.blocking }),
     ...(spec.target === undefined ? {} : { target: spec.target }),
   };
 }
@@ -402,6 +412,19 @@ export function isInternalAction(action: Pick<ActionDescription, "name" | "inter
   if (action.internal === true) return true;
   const name = String(action.name);
   return name.startsWith("box.") || name.includes(".internal.") || name.endsWith("._record");
+}
+
+/**
+ * Whether an action is a blocking / long-wait action hidden from default MCP catalogs.
+ *
+ * Primarily driven by the declarative `blocking` flag on the action definition; when omitted,
+ * falls back to `*.wait`, `*-wait`, and `*-wait-many` naming conventions (e.g. plugin wait actions).
+ */
+export function isBlockingAction(action: Pick<ActionDescription, "name" | "blocking">): boolean {
+  if (action.blocking === true) return true;
+  if (action.blocking === false) return false;
+  const name = String(action.name);
+  return name.endsWith(".wait") || name.endsWith("-wait") || name.endsWith("-wait-many");
 }
 
 /** Whether an action belongs to the generated `flow.<id>` family. */

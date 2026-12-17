@@ -240,7 +240,7 @@ describe("tool_search lean discovery, exact multi-name resolution, and $defs ded
 
   test("exact multi-name query `session.turn-wait session.read session.end` returns ONLY those 3 actions in < 1.5 KiB", async () => {
     const host = realisticSessionHost();
-    const { client } = await connectMcp(host, { catalog: "search" });
+    const { client } = await connectMcp(host, { catalog: "search", allowBlocking: true });
 
     // Space-separated exact action names.
     const res = await client.callTool({
@@ -382,7 +382,7 @@ describe("Smart MCP wait ceiling (NIWA_MCP_WAIT_CAP_MS)", () => {
       result: { status: "timed-out" },
     }));
 
-    const { client } = await connectMcp(host, { catalog: "search", waitCapMs: 2_500 });
+    const { client } = await connectMcp(host, { catalog: "search", waitCapMs: 2_500, allowBlocking: true });
 
     // 1. session.turn-wait with timeoutMs > cap -> capped to 2500ms, returns structured still-running!
     const turnWaitRes = JSON.parse(

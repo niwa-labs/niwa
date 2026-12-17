@@ -125,6 +125,7 @@ export function describeAction(
     ...(action.idempotent === undefined ? {} : { idempotent: action.idempotent }),
     ...(action.destructive === undefined ? {} : { destructive: action.destructive }),
     ...(action.internal === true ? { internal: true } : {}),
+    ...(action.blocking === undefined ? {} : { blocking: action.blocking }),
     ...(plugin === undefined ? {} : { plugin }),
     ...(includeInput ? { input: toJsonSchema(action.input, "input") } : {}),
     ...(includeOutput ? { output: toJsonSchema(action.output, "output") } : {}),
@@ -146,6 +147,7 @@ export function buildActionDescription(
     ...(action.idempotent === undefined ? {} : { idempotent: action.idempotent }),
     ...(action.destructive === undefined ? {} : { destructive: action.destructive }),
     ...(action.internal === true ? { internal: true } : {}),
+    ...(action.blocking === undefined ? {} : { blocking: action.blocking }),
     ...(plugin === undefined ? {} : { plugin }),
     ...(schemas.input === undefined ? {} : { input: schemas.input }),
     ...(schemas.output === undefined ? {} : { output: schemas.output }),
@@ -333,6 +335,7 @@ export function fingerprintAction(action: Action<any, any>, plugin?: PluginName)
     action.idempotent ?? null,
     action.destructive ?? null,
     action.internal === true,
+    action.blocking ?? null,
     fingerprintSchema(action.input),
     fingerprintSchema(action.output),
   ]);

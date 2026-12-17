@@ -3,10 +3,11 @@ name: niwa-workflows
 description: >-
   Author, type-check, run, inspect, pause, resume, revise, and subscribe durable TypeScript
   workflow scripts on Niwa (workflow.guide, workflow.check, workflow.start, workflow.register,
-  workflow.inspect, workflow.wait, workflow.runs, workflow.stats, workflow.resume, workflow.revise,
-  workflow.install). Activate when writing or debugging a multi-step Niwa workflow script, managing
-  a run-..., wf-..., or sub-... entity, orchestrating ask(), session(), turns.first/all, or phase()
-  steps, or setting up journal event triggers and dynamic timers (timer.*, tmr-...).
+  workflow.inspect, workflow.runs, workflow.stats, workflow.resume, workflow.revise,
+  workflow.install, and CLI `niwa wait` / `workflow.wait`). Activate when writing or debugging a
+  multi-step Niwa workflow script, managing a run-..., wf-..., or sub-... entity, orchestrating
+  ask(), session(), turns.first/all, or phase() steps, or setting up journal event triggers and
+  dynamic timers (timer.*, tmr-...).
 license: MIT
 metadata:
   version: "0.9.0"
@@ -47,9 +48,11 @@ globals or action signatures:
 2. **Type-check before running.** Call `workflow.check`
    (`{ file, includeSchemas?, section?, limit?, cursor? }`) until `ok: true`. It validates schemas
    and checks every call against `uses` and your grant without executing the body.
-3. **Run or register.**
+3. **Run or register (MCP or CLI).**
    - One-off run: `workflow.start`
-     (`{ file, args?, label?, directory?, concurrency?, limits?, allow?, box?, wait?, timeoutMs?, includeResult? }`).
+     (`{ file, args?, label?, directory?, concurrency?, limits?, allow?, box? }`) returns
+     `{ run: "run-...", finished: false }` immediately (omit `wait: true` on MCP and await via CLI
+     `niwa wait`).
    - Reusable workflow: `workflow.register` (`{ file, id? }`) issues `wf-...` (passing an existing
      `id` appends a 64-hex source `version` and rechecks dependents) and exposes `flow.<id>`. Run
      via `workflow.start` (`{ id, version?, args?, ... }`); browse with `workflow.list` and
@@ -57,10 +60,11 @@ globals or action signatures:
 
 ## Follow, inspect, and measure runs
 
-- **Await settlement:** `workflow.wait` (`{ run, timeoutMs?, includeResult? }`, default
-  `timeoutMs: 60000`) blocks until the run finishes or pauses; a timeout returns current running
-  `RunStatus` without error.
-- **Inspect compactly:** `workflow.inspect`
+- **Await settlement (CLI only):** Run `niwa wait run-...` (`--timeout 10m`, `--json`; pass
+  multiple IDs to wake on the first) or `niwa --json workflow.wait --run run-... --timeout-ms 600000`
+  in your shell/background CLI until the run finishes or pauses (`workflow.wait` is disabled on MCP
+  by default; a timeout returns current running `RunStatus` without error).
+- **Inspect compactly (MCP or CLI):** `workflow.inspect`
   (`{ run, section?, step?, historical?, includePrompt?, includeArgs?, includeResult?, field?, offsetBytes?, maxBytes?, limit?, cursor? }`)
   defaults to current step attempts (`limit: 10`) and previews for large payloads.
   - Select `section`: `"overview" | "origin" | "status" | "phases" | "steps" | "sessions" | "diagnosis" | "revision"`.

@@ -1232,7 +1232,7 @@ if (command === "skill") {
     console.error(MCP_USAGE);
     process.exit(2);
   }
-  await runMcp(homeOfLite(flags, process.env), process.env, parsed.catalog, parsed.profile);
+  await runMcp(homeOfLite(flags, process.env), process.env, parsed.catalog, parsed.profile, parsed.allowBlocking);
 } else if (command === "web") {
   if (hasHelpFlag(cmdArgs)) {
     const { builtinHelp } = await import("@niwa-labs/cli");

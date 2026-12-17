@@ -27,7 +27,17 @@ import type { Transport } from "@modelcontextprotocol/sdk/shared/transport.js";
 
 import { z } from "zod";
 
-import { actionName, isFlowAction, JsonSchemaValue, recordTypeName, seq } from "@niwa-labs/core";
+import {
+  actionName,
+  isBlockingAction,
+  isFlowAction,
+  isHarnessStartAction,
+  isInternalAction,
+  JsonSchemaValue,
+  recordTypeName,
+  seq,
+  toolNameOf,
+} from "@niwa-labs/core";
 import type {
   Description,
   JsonSchema,
@@ -122,6 +132,9 @@ export const DIRECT_CATALOG_THRESHOLD = 20;
 /** Environment variable overriding the MCP blocking-wait ceiling in milliseconds. */
 export const MCP_WAIT_CAP_ENV = "NIWA_MCP_WAIT_CAP_MS";
 
+/** Environment variable opting in to expose blocking / long-wait actions on MCP (default OFF). */
+export const MCP_ALLOW_BLOCKING_ENV = "NIWA_MCP_ALLOW_BLOCKING";
+
 /** Default MCP server-side wait cap (45s) kept safely below typical 60s MCP client timeouts. */
 export const DEFAULT_MCP_WAIT_CAP_MS = 45_000;
 
@@ -162,12 +175,16 @@ export const INSTRUCTIONS = [
 export function buildInstructions(
   domains: readonly PluginDescription[],
   effectiveMode: "direct" | "search",
+  options?: { readonly blockingDisabled?: boolean },
 ): string {
   const lines: string[] = [
     "Niwa local agent host. Run `niwa skill` for usage (`niwa skill list` to list skills, `niwa skill install --harness <your harness kind>` to install).",
   ];
   if (effectiveMode === "search") {
     lines.push("Use tool_search to discover actions and schemas, then invoke via tool_call.");
+  }
+  if (options?.blockingDisabled === true) {
+    lines.push("Use MCP for short calls and CLI `niwa wait` for waiting/long-running operations (blocking wait actions are disabled on MCP by default).");
   }
   const listed = domains.filter((plugin) => typeof plugin.summary === "string" && plugin.summary.trim().length > 0);
   if (listed.length > 0) {
@@ -213,11 +230,18 @@ export interface McpServerOptions {
   readonly refreshMs?: number;
   /** Override the MCP server wait cap in milliseconds (defaults to `NIWA_MCP_WAIT_CAP_MS` or 45000ms). */
   readonly waitCapMs?: number;
+  /**
+   * Expose blocking / long-wait actions (`blocking: true` or `*.wait` / `*-wait` / `*-wait-many`)
+   * in the general MCP catalog. Defaults to `false` so agents use CLI `niwa wait` for waiting.
+   * Explicit `visible` allowlists still keep their explicitly named actions (e.g. bound Swarm park).
+   */
+  readonly allowBlocking?: boolean;
 }
 
 /** Build the MCP server of one home. */
 export function createMcpServer(opts: McpServerOptions): McpServer {
   const catalogMode: McpCatalogMode = opts.catalog ?? "auto";
+  const allowBlocking = opts.allowBlocking === true;
   const profile: McpProfile = opts.mcpTurnFence ? "text" : opts.profile ?? "text";
   // A server serves one transport, so one connection: its fallback session id is its own.
   const connectionId = randomUUID();
@@ -282,7 +306,7 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
     ) {
       return cachedCatalog;
     }
-    const loaded = buildCachedCatalog(description, opts.visible, catalogMode);
+    const loaded = buildCachedCatalog(description, opts.visible, catalogMode, allowBlocking);
     cachedCatalog = loaded;
     return loaded;
   };
@@ -296,7 +320,9 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
     try {
       const { api } = await bindingOf(extra.sessionId);
       const loaded = await loadCatalog(api);
-      instructions = buildInstructions(loaded.domains, loaded.effectiveMode);
+      instructions = buildInstructions(loaded.domains, loaded.effectiveMode, {
+        blockingDisabled: opts.visible === undefined && !allowBlocking,
+      });
     } catch {
       // Host unavailable during initialize: fall back to static instructions.
     }
@@ -516,6 +542,7 @@ export function createMcpServer(opts: McpServerOptions): McpServer {
             cachedCatalog = undefined;
           },
           waitCapMs,
+          allowBlocking,
           extra.signal,
           turnLease,
         ),
@@ -733,6 +760,8 @@ interface CachedCatalog {
   readonly effectiveMode: "direct" | "search";
   readonly callableByTool: ReadonlyMap<string, CatalogEntry>;
   readonly callableByAction: ReadonlyMap<string, CatalogEntry>;
+  readonly blockedByTool: ReadonlyMap<string, PartialActionDescription>;
+  readonly blockedByAction: ReadonlyMap<string, PartialActionDescription>;
   readonly canProbeAssignedTasks: boolean;
   readonly taskAssignedAction: PartialActionDescription | undefined;
   readonly openQuestionsAction: PartialActionDescription | undefined;
@@ -757,9 +786,10 @@ function buildCachedCatalog(
   description: Description | PartialDescription,
   visible: readonly string[] | undefined,
   catalogMode: McpCatalogMode,
+  allowBlocking: boolean,
 ): CachedCatalog {
   // Build catalog entries ONCE (with flows included), then derive direct entries without double-compacting schemas.
-  const searchableEntries = catalogEntriesOf(description, visible, { includeFlows: true });
+  const searchableEntries = catalogEntriesOf(description, visible, { includeFlows: true, allowBlocking });
   const directEntries =
     visible !== undefined
       ? searchableEntries
@@ -777,6 +807,17 @@ function buildCachedCatalog(
   for (const entry of searchableEntries) {
     callableByTool.set(entry.tool.name, entry);
     callableByAction.set(String(entry.action.name), entry);
+  }
+  const blockedByTool = new Map<string, PartialActionDescription>();
+  const blockedByAction = new Map<string, PartialActionDescription>();
+  if (visible === undefined && !allowBlocking) {
+    for (const action of description.actions) {
+      if (isInternalAction(action) || isHarnessStartAction(action.name)) continue;
+      if (!isBlockingAction(action)) continue;
+      const actionKey = String(action.name);
+      blockedByAction.set(actionKey, action);
+      blockedByTool.set(toolNameOf(action.name), action);
+    }
   }
   const taskAssignedAction = description.actions.find((entry) => entry.name === TASK_ASSIGNED);
   const openQuestionsAction = description.actions.find((entry) => entry.name === OPEN_QUESTIONS);
@@ -799,6 +840,8 @@ function buildCachedCatalog(
     effectiveMode,
     callableByTool,
     callableByAction,
+    blockedByTool,
+    blockedByAction,
     canProbeAssignedTasks,
     taskAssignedAction,
     openQuestionsAction,
@@ -852,7 +895,10 @@ function applyMcpWaitCap(
     };
   };
 
-  if (actionNameStr === "session.turn-wait" || actionNameStr === "session.turn-wait-many") {
+  if (actionNameStr === "session.turn-wait" || actionNameStr === "session.turn-wait-many" || actionNameStr === "session.ask-and-wait") {
+    return capField("timeoutMs", 30_000);
+  }
+  if (actionNameStr === "session.turn" && input["wait"] !== false) {
     return capField("timeoutMs", 30_000);
   }
   if (actionNameStr === "workflow.wait") {
@@ -871,7 +917,10 @@ function applyMcpWaitCap(
     (actionNameStr === "session.start" ||
       actionNameStr.startsWith("session.start.") ||
       actionNameStr === "session.send" ||
-      actionNameStr === "session.resume") &&
+      actionNameStr === "session.resume" ||
+      actionNameStr === "session.reopen" ||
+      actionNameStr === "niwa.records.read" ||
+      actionNameStr === "niwa.records.search") &&
     typeof input["waitMs"] === "number"
   ) {
     return capField("waitMs");
@@ -898,7 +947,10 @@ function isStillRunningResult(actionNameStr: string, result: unknown): boolean {
     actionNameStr === "session.start" ||
     actionNameStr.startsWith("session.start.") ||
     actionNameStr === "session.send" ||
-    actionNameStr === "session.resume"
+    actionNameStr === "session.resume" ||
+    actionNameStr === "session.reopen" ||
+    actionNameStr === "session.turn" ||
+    actionNameStr === "session.ask-and-wait"
   ) {
     if (result["status"] === "timed-out") return true;
     const nested = result["result"];
@@ -907,12 +959,96 @@ function isStillRunningResult(actionNameStr: string, result: unknown): boolean {
   return false;
 }
 
-function cliHintForWait(actionNameStr: string, originalInput: unknown, result: unknown): string {
+function sessionIdFromArgs(args: Record<string, unknown>): string | undefined {
+  if (typeof args["session"] === "string" && args["session"].length > 0) return args["session"];
+  const handle = args["handle"];
+  if (isPlainRecord(handle) && typeof handle["session"] === "string" && handle["session"].length > 0) {
+    return handle["session"];
+  }
+  return undefined;
+}
+
+/** Clear CLI-first error when a caller invokes a blocking wait action while MCP blocking is disabled. */
+function blockingActionDisabledError(actionNameStr: string, rawArgs: Record<string, unknown>): Error {
+  let guidance: string;
+  if (actionNameStr === "session.turn-wait") {
+    const rawSession = sessionIdFromArgs(rawArgs);
+    const waitTarget = rawSession !== undefined && rawSession.startsWith("s-") ? rawSession : "<s-...>";
+    const handle = isPlainRecord(rawArgs["handle"]) ? rawArgs["handle"] : undefined;
+    const operation =
+      typeof rawArgs["operation"] === "string"
+        ? rawArgs["operation"]
+        : typeof handle?.["operation"] === "string"
+          ? handle["operation"]
+          : undefined;
+    const sessionFlag =
+      rawSession === undefined
+        ? "<session-id>"
+        : /\s/.test(rawSession)
+          ? JSON.stringify(rawSession)
+          : rawSession;
+    const direct =
+      operation !== undefined
+        ? ` (or \`niwa --json session.turn-wait --session ${sessionFlag} --operation ${operation}\`)`
+        : "";
+    guidance = `Run \`niwa wait ${waitTarget}\` via CLI instead${direct}.`;
+  } else if (actionNameStr === "session.turn-wait-many") {
+    const handles = Array.isArray(rawArgs["handles"]) ? rawArgs["handles"] : [];
+    const sessions = [
+      ...new Set(
+        handles
+          .filter(isPlainRecord)
+          .map((h) => h["session"])
+          .filter((s): s is string => typeof s === "string" && s.startsWith("s-")),
+      ),
+    ];
+    const target = sessions.length > 0 ? sessions.join(" ") : "<s-...>";
+    guidance = `Run \`niwa wait ${target}\` via CLI instead (or \`niwa --json session.turn-wait-many ...\`).`;
+  } else if (
+    actionNameStr === "session.turn" ||
+    actionNameStr === "session.ask" ||
+    actionNameStr === "session.ask-and-wait"
+  ) {
+    const rawSession = sessionIdFromArgs(rawArgs);
+    const waitTarget = rawSession !== undefined && rawSession.startsWith("s-") ? rawSession : "<s-...>";
+    guidance = `Send without blocking over MCP (e.g. session.send or session.turn-send) and wait via CLI \`niwa wait ${waitTarget}\`, or run \`niwa --json ${actionNameStr} ...\` via CLI.`;
+  } else if (actionNameStr === "workflow.wait") {
+    const rawRun = typeof rawArgs["run"] === "string" && rawArgs["run"].length > 0 ? rawArgs["run"] : undefined;
+    const waitTarget = rawRun !== undefined && rawRun.startsWith("run-") ? rawRun : "<run-...>";
+    const runArg = rawRun ?? "<run-id>";
+    guidance = `Run \`niwa wait ${waitTarget}\` via CLI instead (or \`niwa --json workflow.wait --run ${runArg}\`).`;
+  } else if (actionNameStr === "swarm.wait") {
+    const rawMission =
+      typeof rawArgs["mission"] === "string" && rawArgs["mission"].length > 0 ? rawArgs["mission"] : undefined;
+    const waitTarget = rawMission !== undefined && rawMission.startsWith("m_") ? rawMission : "<m_...>";
+    const missionArg = rawMission ?? "<mission-id>";
+    const cursorFlag = typeof rawArgs["since"] === "number" ? ` --cursor ${String(rawArgs["since"])}` : "";
+    const channelFlag =
+      typeof rawArgs["channel"] === "string" && rawArgs["channel"].length > 0 ? ` --channel ${rawArgs["channel"]}` : "";
+    const sinceFlag = typeof rawArgs["since"] === "number" ? ` --since ${String(rawArgs["since"])}` : "";
+    guidance = `Run \`niwa wait ${waitTarget}${cursorFlag}${channelFlag}\` via CLI instead (or \`niwa --json swarm.wait --mission ${missionArg}${sinceFlag}\`).`;
+  } else if (actionNameStr === "task.result") {
+    const task = typeof rawArgs["task"] === "string" && rawArgs["task"].length > 0 ? rawArgs["task"] : "<task-id>";
+    guidance = `Inspect non-blockingly with task.get over MCP, or wait/read via CLI \`niwa --json task.result --task ${task}\`.`;
+  } else {
+    guidance = `Run \`niwa --json ${actionNameStr}\` via CLI instead.`;
+  }
+  return new Error(
+    `Action "${actionNameStr}" is a blocking wait action and is disabled on MCP by default to avoid client timeouts. ${guidance} To opt in on MCP, launch with \`niwa mcp --allow-blocking\` or set ${MCP_ALLOW_BLOCKING_ENV}=1.`,
+  );
+}
+
+function cliHintForWait(
+  actionNameStr: string,
+  originalInput: unknown,
+  result: unknown,
+  preferUnifiedWait: boolean,
+): string {
   const inputObj = isPlainRecord(originalInput) ? originalInput : {};
   const resultObj = isPlainRecord(result) ? result : {};
   if (actionNameStr === "workflow.wait" || actionNameStr === "workflow.start") {
     const runId = typeof resultObj["run"] === "string" ? resultObj["run"] : typeof inputObj["run"] === "string" ? inputObj["run"] : "<run-id>";
-    return `niwa --json workflow.wait --run ${runId}`;
+    return preferUnifiedWait ? `niwa wait ${runId}` : `niwa --json workflow.wait --run ${runId}`;
   }
   if (actionNameStr === "swarm.wait") {
     const mission = typeof inputObj["mission"] === "string" ? ` --mission ${inputObj["mission"]}` : "";
@@ -926,7 +1062,9 @@ function cliHintForWait(actionNameStr: string, originalInput: unknown, result: u
   }
   const handle = isPlainRecord(resultObj["handle"]) ? resultObj["handle"] : undefined;
   if (handle !== undefined && typeof handle["session"] === "string" && typeof handle["operation"] === "string") {
-    return `niwa --json session.turn-wait --session ${handle["session"]} --operation ${handle["operation"]}`;
+    return preferUnifiedWait
+      ? `niwa wait ${handle["session"]}`
+      : `niwa --json session.turn-wait --session ${handle["session"]} --operation ${handle["operation"]}`;
   }
   return `niwa --json ${actionNameStr}`;
 }
@@ -935,11 +1073,15 @@ function wrapStillRunningIfCapped(
   cap: WaitCapApplied,
   originalInput: unknown,
   result: unknown,
+  allowBlocking: boolean,
 ): unknown {
   if (!isStillRunningResult(cap.action, result)) return result;
   const base = isPlainRecord(result) ? result : {};
-  const cliCmd = cliHintForWait(cap.action, originalInput, result);
+  const cliCmd = cliHintForWait(cap.action, originalInput, result, !allowBlocking);
   const rawStatus = base["status"];
+  const nextStep = allowBlocking
+    ? `Run \`${cliCmd}\` in background CLI, call ${cap.action} again to continue waiting, or raise your MCP client timeout and ${MCP_WAIT_CAP_ENV}.`
+    : `Run \`${cliCmd}\` in background CLI to keep waiting, or raise your MCP client timeout and ${MCP_WAIT_CAP_ENV}.`;
   return {
     ...base,
     status: "still-running",
@@ -948,7 +1090,7 @@ function wrapStillRunningIfCapped(
     requestedWaitMs: cap.requestedMs,
     cappedBy: MCP_WAIT_CAP_ENV,
     ...(rawStatus !== undefined && rawStatus !== "still-running" ? { rawStatus } : {}),
-    hint: `Still running after MCP wait cap (${String(cap.cappedMs)}ms; requested ${String(cap.requestedMs)}ms). Run \`${cliCmd}\` in background CLI, call ${cap.action} again to continue waiting, or raise your MCP client timeout and ${MCP_WAIT_CAP_ENV}.`,
+    hint: `Still running after MCP wait cap (${String(cap.cappedMs)}ms; requested ${String(cap.requestedMs)}ms). ${nextStep}`,
   };
 }
 
@@ -958,6 +1100,7 @@ async function dispatchEntry(
   args: Record<string, unknown>,
   invalidateCatalog: () => void,
   waitCapMs: number,
+  allowBlocking: boolean,
   signal?: AbortSignal,
   turnLease?: () => Promise<string>,
 ): Promise<unknown> {
@@ -971,7 +1114,7 @@ async function dispatchEntry(
     const mcpTurnLease = await turnLease?.();
     signal?.throwIfAborted();
     const result = await api.call(entry.action.name, input, signal === undefined && mcpTurnLease === undefined ? undefined : { signal, mcpTurnLease });
-    return cap === undefined ? result : wrapStillRunningIfCapped(cap, preparedInput, result);
+    return cap === undefined ? result : wrapStillRunningIfCapped(cap, preparedInput, result, allowBlocking);
   } catch (error) {
     if (error instanceof HostError && error.code === "UnknownAction") invalidateCatalog();
     throw error;
@@ -987,6 +1130,7 @@ async function callTool(
   refreshCatalog: (api: Binding["api"]) => Promise<CachedCatalog>,
   invalidateCatalog: () => void,
   waitCapMs: number,
+  allowBlocking: boolean,
   signal?: AbortSignal,
   turnLease?: () => Promise<string>,
 ): Promise<unknown> {
@@ -1008,33 +1152,57 @@ async function callTool(
   }
 
   if (name === TOOL_CALL) {
-    if (cached.searchableEntries.length === 0 || cached.effectiveMode !== "search") {
+    if (cached.effectiveMode !== "search" || (cached.searchableEntries.length === 0 && cached.blockedByAction.size === 0)) {
       throw new Error(`there is no tool "${TOOL_CALL}"`);
     }
     const parsed = ToolCallInput.safeParse(args);
     if (!parsed.success) throw formatValidationError(TOOL_CALL, parsed.error);
     const target = parsed.data.name;
     let entry = cached.callableByAction.get(target) ?? cached.callableByTool.get(target);
-    if (entry === undefined && !refreshed) {
-      cached = await refreshCatalog(api);
-      entry = cached.callableByAction.get(target) ?? cached.callableByTool.get(target);
+    if (entry === undefined) {
+      const blocked = cached.blockedByAction.get(target) ?? cached.blockedByTool.get(target);
+      if (blocked !== undefined) {
+        throw blockingActionDisabledError(String(blocked.name), parsed.data.arguments ?? {});
+      }
+      if (!refreshed) {
+        cached = await refreshCatalog(api);
+        entry = cached.callableByAction.get(target) ?? cached.callableByTool.get(target);
+        if (entry === undefined) {
+          const refreshedBlocked = cached.blockedByAction.get(target) ?? cached.blockedByTool.get(target);
+          if (refreshedBlocked !== undefined) {
+            throw blockingActionDisabledError(String(refreshedBlocked.name), parsed.data.arguments ?? {});
+          }
+        }
+      }
     }
     if (entry === undefined) {
       throw new Error(`action "${target}" is not available. Use ${TOOL_SEARCH} to find available actions.`);
     }
-    return dispatchEntry(api, entry, parsed.data.arguments ?? {}, invalidateCatalog, waitCapMs, signal, turnLease);
+    return dispatchEntry(api, entry, parsed.data.arguments ?? {}, invalidateCatalog, waitCapMs, allowBlocking, signal, turnLease);
   }
 
   let entry = cached.callableByTool.get(name);
-  if (entry === undefined && !refreshed) {
-    cached = await refreshCatalog(api);
-    entry = cached.callableByTool.get(name);
+  if (entry === undefined) {
+    const blocked = cached.blockedByTool.get(name) ?? cached.blockedByAction.get(name);
+    if (blocked !== undefined) {
+      throw blockingActionDisabledError(String(blocked.name), args);
+    }
+    if (!refreshed) {
+      cached = await refreshCatalog(api);
+      entry = cached.callableByTool.get(name);
+      if (entry === undefined) {
+        const refreshedBlocked = cached.blockedByTool.get(name) ?? cached.blockedByAction.get(name);
+        if (refreshedBlocked !== undefined) {
+          throw blockingActionDisabledError(String(refreshedBlocked.name), args);
+        }
+      }
+    }
   }
   // A tool the session may not see is not a tool at all: the call is refused by name.
   if (entry === undefined) {
     throw new Error(`there is no tool "${name}"`);
   }
-  return dispatchEntry(api, entry, args, invalidateCatalog, waitCapMs, signal, turnLease);
+  return dispatchEntry(api, entry, args, invalidateCatalog, waitCapMs, allowBlocking, signal, turnLease);
 }
 
 /** The streams of a stdio server: the process's own unless a caller gives others. */

@@ -126,7 +126,7 @@ test("a cancelled MCP wait with no operation is let go by the host, and the hand
   let observer: NiwaApi | undefined;
   try {
     await host.serve();
-    pair = await mcpPair(home.path);
+    pair = await mcpPair(home.path, undefined, undefined, undefined, "direct", true);
     const mcp = async (name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> => {
       const result = await pair!.client.callTool({ name, arguments: args });
       expect(result.isError).toBeFalsy();

@@ -726,6 +726,7 @@ export type TurnWaitRequest = z.output<typeof TurnWaitRequestSchema>;
 export const sessionTurnWait = actionRef("session.turn-wait", {
   description:
     "Wait for an active or tracked turn. Open requests wake it unless ignored.",
+  blocking: true,
   input: z
     .object({
       session: SessionRefInput.optional().describe("Session id (s-...) or { harness, native } ref"),
@@ -801,6 +802,7 @@ export const TURN_WAIT_MANY_MAX = 100;
 export const sessionTurnWaitMany = actionRef("session.turn-wait-many", {
   description:
     "Wait for the first or all tracked turn handles in a batch (max 100) to settle, returning done and pending indices without cancelling.",
+  blocking: true,
   input: z.object({
     detail: z.enum(["summary", "full"]).optional().describe("Default summary. Request full for complete answers."),
     handles: z

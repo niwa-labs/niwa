@@ -38,7 +38,7 @@ test("the generated CLI and MCP surfaces perform immediate and deferred turn wai
     expect(await cli(home.path, "session.turn-wait", "--session", session, "--operation", "cli-later", "--turn", "3", "--timeout-ms", "1000"))
       .toEqual({ status: "completed", value: "CLI later" });
 
-    pair = await mcpPair(home.path);
+    pair = await mcpPair(home.path, undefined, undefined, undefined, "direct", true);
     const mcp = async (name: string, args: Record<string, unknown>) => {
       const result = await pair!.client.callTool({ name, arguments: args });
       expect(result.isError).toBeFalsy();
@@ -82,15 +82,16 @@ test("session.start answers the handle of the first turn: two CLI calls cover th
 }, 20_000);
 
 /** A real `niwa mcp` over stdio: the tools it lists, and a tools/call that counts itself. */
-async function stdioMcp(home: string): Promise<{
+async function stdioMcp(home: string, extraArgs: readonly string[] = []): Promise<{
   listTools: () => Promise<Array<{ name: string }>>;
   call(name: string, args: Record<string, unknown>): Promise<unknown>;
+  callRaw(name: string, args: Record<string, unknown>): ReturnType<Client["callTool"]>;
   calls: string[];
   close(): Promise<void>;
 }> {
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: [CLI, "--home", home, "mcp", "--catalog", "direct"],
+    args: [CLI, "--home", home, "mcp", "--catalog", "direct", ...extraArgs],
     cwd: home,
     env: { ...process.env, NIWA_ID: "" },
     stderr: "pipe",
@@ -104,29 +105,51 @@ async function stdioMcp(home: string): Promise<{
       calls.push(name);
       return client.callTool({ name, arguments: args }).then(jsonOf);
     },
+    callRaw: (name, args) => {
+      calls.push(name);
+      return client.callTool({ name, arguments: args });
+    },
     calls,
     close: () => client.close(),
   };
 }
 
-test("a real MCP server over stdio answers a started session's first turn in exactly two tools/call", async () => {
+test("a real MCP server over stdio hides blocking wait tools by default and exposes them with --allow-blocking", async () => {
   const home = await tempHome();
   const host = spawnHost(HOST, home.path, ["--tracked"]);
-  let mcp: Awaited<ReturnType<typeof stdioMcp>> | undefined;
+  let defaultMcp: Awaited<ReturnType<typeof stdioMcp>> | undefined;
+  let optInMcp: Awaited<ReturnType<typeof stdioMcp>> | undefined;
   try {
     await host.ready();
-    mcp = await stdioMcp(home.path);
-    expect((await mcp.listTools()).map((tool) => tool.name)).toContain("session_turn_wait_many");
-    const started = await mcp.call("session_start", {
+    defaultMcp = await stdioMcp(home.path);
+    const defaultTools = (await defaultMcp.listTools()).map((tool) => tool.name);
+    expect(defaultTools).toContain("session_start");
+    expect(defaultTools).not.toContain("session_turn_wait");
+    expect(defaultTools).not.toContain("session_turn_wait_many");
+    expect(defaultTools).not.toContain("session_ask");
+    expect(defaultTools).not.toContain("session_turn");
+    expect(defaultTools).not.toContain("session_ask_and_wait");
+
+    const blocked = await defaultMcp.callRaw("session_turn_wait", { session: "fake-harness session-1", operation: "op-1" });
+    expect(blocked.isError).toBe(true);
+    const errText = (blocked.content as Array<{ type: string; text?: string }>).find((p) => p.type === "text")?.text ?? "";
+    expect(errText).toContain("niwa wait");
+    expect(errText).toContain('niwa --json session.turn-wait --session "fake-harness session-1" --operation op-1');
+    expect(errText).toContain("--allow-blocking");
+
+    optInMcp = await stdioMcp(home.path, ["--allow-blocking"]);
+    expect((await optInMcp.listTools()).map((tool) => tool.name)).toContain("session_turn_wait_many");
+    const started = await optInMcp.call("session_start", {
       harness: "fake-harness", prompt: "open over stdio", operation: "stdio-start",
     }) as { handle: { session: string; operation: string; turn?: number } };
     expect(started.handle).toEqual({ session: "fake-harness session-1", operation: "stdio-start", turn: 1 });
     appendFileSync(join(home.path, "life.log"), "turn-started 1\nturn-ended 1 completed MCP stdio answer\n");
-    expect(await mcp.call("session_turn_wait", { ...started.handle, timeoutMs: 5000 }))
+    expect(await optInMcp.call("session_turn_wait", { ...started.handle, timeoutMs: 5000 }))
       .toEqual({ status: "completed", value: "MCP stdio answer" });
-    expect(mcp.calls).toEqual(["session_start", "session_turn_wait"]);
+    expect(optInMcp.calls).toEqual(["session_start", "session_turn_wait"]);
   } finally {
-    await mcp?.close();
+    await defaultMcp?.close();
+    await optInMcp?.close();
     await host.stop();
     await home.cleanup();
   }
@@ -138,7 +161,7 @@ test("a real MCP server over stdio waits on a group of turns, first and all", as
   let mcp: Awaited<ReturnType<typeof stdioMcp>> | undefined;
   try {
     await host.ready();
-    mcp = await stdioMcp(home.path);
+    mcp = await stdioMcp(home.path, ["--allow-blocking"]);
     const started = await mcp.call("session_start", {
       harness: "fake-harness", prompt: "first of the group", operation: "group-first",
     }) as { handle: Record<string, unknown> };

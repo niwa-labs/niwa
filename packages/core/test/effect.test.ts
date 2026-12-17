@@ -4,7 +4,7 @@
 import { expect, test } from "bun:test";
 import { z } from "zod";
 
-import { action, actionRef } from "../src/index.ts";
+import { action, actionName, actionRef, isBlockingAction } from "../src/index.ts";
 
 const base = {
   description: "Does a thing.",
@@ -42,4 +42,32 @@ test("an action without an effect, or with an unknown one, is refused when it is
 
 test("an irreversible action cannot say it destroys nothing", () => {
   expect(() => action("a.b", { ...base, effect: "irreversible", destructive: false })).toThrow("an irreversible action is destructive");
+});
+
+test("blocking flag is validated, inherited from actionRef, and recognized by isBlockingAction", () => {
+  const waitRef = actionRef("demo.poll", {
+    description: "Waits for work.",
+    input: z.object({}),
+    output: z.object({}),
+    blocking: true,
+  });
+  expect(waitRef.blocking).toBe(true);
+  const waitAction = action(waitRef, { recovery: "repeat", effect: "read", run: () => ({}) });
+  expect(waitAction.blocking).toBe(true);
+  expect(isBlockingAction(waitAction)).toBe(true);
+
+  const nonBlockingWaitName = action("demo.wait", { ...base, effect: "read", blocking: false });
+  expect(nonBlockingWaitName.blocking).toBe(false);
+  expect(isBlockingAction(nonBlockingWaitName)).toBe(false);
+
+  // Convention fallback for actions that omit `blocking`.
+  expect(isBlockingAction({ name: actionName("swarm.wait") })).toBe(true);
+  expect(isBlockingAction({ name: actionName("session.turn-wait") })).toBe(true);
+  expect(isBlockingAction({ name: actionName("session.turn-wait-many") })).toBe(true);
+  expect(isBlockingAction({ name: actionName("session.start") })).toBe(false);
+
+  expect(() => action("a.b", { ...base, effect: "read", blocking: "yes" } as never)).toThrow("blocking must be a boolean");
+  expect(() =>
+    actionRef("a.c", { description: "Bad.", input: z.object({}), output: z.object({}), blocking: 1 as never }),
+  ).toThrow("blocking must be a boolean");
 });
