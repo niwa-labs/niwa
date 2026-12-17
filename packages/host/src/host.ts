@@ -3580,12 +3580,14 @@ class Niwa implements Host {
 
   /** Look for new work, once after the current step of the event loop. */
   private requestPump(): void {
-    if (this.pumpQueued || this.journal === undefined) return;
+    // close() discards the in-flight delivery map before draining services. Let already
+    // running handlers finish, but never start a second delivery from the old cursor.
+    if (this.closed || this.pumpQueued || this.journal === undefined) return;
     this.pumpQueued = true;
     queueMicrotask(() => {
       this.pumpQueued = false;
       const journal = this.journal;
-      if (journal === undefined) return;
+      if (this.closed || journal === undefined) return;
       try {
         this.pump(journal);
       } catch (error) {

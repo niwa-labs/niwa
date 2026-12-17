@@ -345,3 +345,40 @@ test("handler redelivery after restart reuses the same deterministic operationId
     await home.cleanup();
   }
 });
+
+test("shutdown leaves pending records for the next boot and never re-enters an active handler", async () => {
+  const home = await tempHome();
+  const seen: number[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>((done) => { release = done; });
+  const reader = () => consumer(async (item, ctx) => {
+    seen.push(item.n);
+    if (item.n === 1) {
+      await gate;
+      await ctx.emit(Echo, { n: item.n });
+    }
+  }, { id: "drain" });
+  const source = plugin("sub-producer", (api) => {
+    api.declare(Item, Answer);
+    api.service(() => async () => {
+      // A completion can append a record while services are still shutting down.
+      // Waking subscribers here would run them without their dependencies.
+      release();
+      await new Promise<void>((done) => setImmediate(done));
+    });
+  });
+  const first = await serving(home.path, [source, reader()]);
+  try {
+    await first.emit(Item, { n: 1 });
+    await eventually(() => seen.length > 0);
+    await first.emit(Item, { n: 2 });
+    await first.close();
+    expect(seen).toEqual([1]);
+    const second = await serving(home.path, [producer(), reader()]);
+    try {
+      await eventually(() => seen.includes(2));
+      expect(seen).toEqual([1, 2]);
+      expect(await recordsOf(second, CORE_TYPES.handlerFailed)).toHaveLength(0);
+    } finally { await second.close(); }
+  } finally { release(); await first.close(); await home.cleanup(); }
+});
