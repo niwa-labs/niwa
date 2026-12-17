@@ -254,6 +254,9 @@ export class OperationsLedger {
     }>
   >();
   readonly #stateListeners = new Set<(event: LedgerChangeEvent) => void>();
+  /** Conservative in-memory superset of `op` IDs currently probing any `half-open` scope. */
+  readonly #activeProbeOps = new Set<string>();
+  #probeOpsHydrated = false;
   #scheduleFn: ((at: number, fn: () => void | Promise<void>) => () => void) | undefined;
   #nowFn: () => number;
   #cancelWake: (() => void) | undefined;
@@ -275,6 +278,7 @@ export class OperationsLedger {
     readonly schedule: (at: number, fn: () => void | Promise<void>) => () => void;
   }): void {
     this.#disposed = false;
+    this.#probeOpsHydrated = false;
     this.#nowFn = service.now;
     this.#scheduleFn = service.schedule;
     this.#scheduleNearestWake();
@@ -292,6 +296,8 @@ export class OperationsLedger {
       this.#reservationWaiters.delete(op);
     }
     this.#stateListeners.clear();
+    this.#activeProbeOps.clear();
+    this.#probeOpsHydrated = false;
   }
 
   /** Current host clock timestamp in epoch ms. */
@@ -1974,9 +1980,148 @@ export class OperationsLedger {
         .where(and(eq(sessionAttemptTable.op, op), eq(sessionAttemptTable.n, attempt)))
         .run();
     });
+    this.#activeProbeOps.delete(op);
     this.drain();
     void this.flushOutbox();
     this.#notifyListeners({ scopes: touchedScopes, ops: [op] });
+  }
+
+  #ensureProbeOpsHydrated(db: DrizzleDb): void {
+    if (this.#probeOpsHydrated) return;
+    const rows = db
+      .select({ probeOp: sessionQuotaScopeTable.probeOp })
+      .from(sessionQuotaScopeTable)
+      .where(sql`${sessionQuotaScopeTable.probeOp} IS NOT NULL`)
+      .all();
+    for (const row of rows) {
+      if (row.probeOp !== null) this.#activeProbeOps.add(row.probeOp);
+    }
+    this.#probeOpsHydrated = true;
+  }
+
+  /**
+   * Confirm verified provider-side mid-turn progress for an active attempt:
+   * - Fast-paths out with zero DB work when `op` is not probing any `half-open` scope.
+   * - Atomically verifies the attempt is still active (`running` or `dispatching`, matching
+   *   `attempt`) and transitions any `half-open` scopes probed by `op` back to `"open"`.
+   * - Emits `SessionProviderObserved` (`kind: "recovered"`, `confidence: "verified"`) and
+   *   `SessionPoolChanged`, while keeping `session_charge` intact so the probe occupies its
+   *   concurrency slot until terminal completion.
+   * - Calls `drain()` so queued sibling operations start immediately without waiting for a
+   *   long-running multi-step probe turn to finish.
+   */
+  recordProgress(args: {
+    readonly op: string;
+    readonly attempt: number;
+    readonly session?: SessionRef;
+    readonly evidence: string;
+  }): boolean {
+    if (this.#disposed) return false;
+    const db = this.#deps.db();
+    if (db === undefined) return false;
+    this.#ensureProbeOpsHydrated(db);
+    if (!this.#activeProbeOps.has(args.op)) return false;
+
+    const now = this.now();
+    const openedScopes: string[] = [];
+    let shouldPruneHint = false;
+
+    this.#deps.transaction((client) => {
+      const row = client
+        .select()
+        .from(sessionOperationTable)
+        .where(eq(sessionOperationTable.op, args.op))
+        .get();
+      if (row === undefined) {
+        shouldPruneHint = true;
+        return;
+      }
+      if ((row.state !== "running" && row.state !== "dispatching") || row.attempt !== args.attempt) {
+        if (TERMINAL_STATES.includes(row.state as OperationState)) {
+          shouldPruneHint = true;
+        }
+        return;
+      }
+
+      const attemptRow = client
+        .select()
+        .from(sessionAttemptTable)
+        .where(and(eq(sessionAttemptTable.op, args.op), eq(sessionAttemptTable.n, args.attempt)))
+        .get();
+      if (attemptRow === undefined || (attemptRow.state !== "running" && attemptRow.state !== "dispatching")) {
+        return;
+      }
+
+      const probedScopes = client
+        .select()
+        .from(sessionQuotaScopeTable)
+        .where(and(eq(sessionQuotaScopeTable.probeOp, args.op), eq(sessionQuotaScopeTable.gate, "half-open")))
+        .all();
+
+      if (probedScopes.length === 0) {
+        const anyProbed = client
+          .select({ scope: sessionQuotaScopeTable.scope })
+          .from(sessionQuotaScopeTable)
+          .where(eq(sessionQuotaScopeTable.probeOp, args.op))
+          .get();
+        if (anyProbed === undefined) {
+          shouldPruneHint = true;
+        }
+        return;
+      }
+
+      for (const s of probedScopes) {
+        const nextScopeRev = s.rev + 1;
+        const nextGen = s.generation + 1;
+        this.#globalRev = Math.max(this.#globalRev, nextScopeRev);
+        client
+          .update(sessionQuotaScopeTable)
+          .set({
+            gate: "open",
+            untilMs: null,
+            probeOp: null,
+            streak: 0,
+            generation: nextGen,
+            rev: nextScopeRev,
+          })
+          .where(eq(sessionQuotaScopeTable.scope, s.scope))
+          .run();
+        this.enqueueOutbox(client, s.scope, nextScopeRev, SessionProviderObserved, {
+          pool: s.pool,
+          scope: s.scope,
+          attemptRef: `${args.op}#${String(args.attempt)}`,
+          kind: "recovered",
+          observedAt: now,
+          confidence: "verified",
+        });
+        openedScopes.push(s.scope);
+      }
+
+      const remaining = client
+        .select({ scope: sessionQuotaScopeTable.scope })
+        .from(sessionQuotaScopeTable)
+        .where(eq(sessionQuotaScopeTable.probeOp, args.op))
+        .get();
+      if (remaining === undefined) {
+        shouldPruneHint = true;
+      }
+
+      // Keep `session_charge` intact so the probe keeps its concurrency slot until terminal completion.
+      const activeCounts = this.#activeCountsByScopeTx(client, now);
+      for (const scopeId of openedScopes) {
+        this.#emitPoolChangedTx(client, scopeId, now, activeCounts.get(scopeId) ?? 0);
+      }
+    });
+
+    if (shouldPruneHint) {
+      this.#activeProbeOps.delete(args.op);
+    }
+    if (openedScopes.length === 0) return false;
+
+    this.drain();
+    void this.flushOutbox();
+    this.#notifyListeners({ scopes: openedScopes, ops: [args.op] });
+    return true;
   }
 
   /**
@@ -2089,6 +2234,7 @@ export class OperationsLedger {
       }
     });
 
+    this.#activeProbeOps.delete(args.op);
     this.drain();
     void this.flushOutbox();
     this.#notifyListeners({ scopes: touchedScopes, ops: [args.op] });
@@ -2583,6 +2729,9 @@ export class OperationsLedger {
       return result;
     });
 
+    if (decision.disposition !== "adapter_wait") {
+      this.#activeProbeOps.delete(args.op);
+    }
     this.drain();
     void this.flushOutbox();
     this.#notifyListeners({ scopes: failureScopes, ops: [args.op] });
@@ -3558,12 +3707,14 @@ export class OperationsLedger {
         .set({ gate: "half-open", probeOp: opId, rev: scopeRow.rev + 1 })
         .where(eq(sessionQuotaScopeTable.scope, scopeId))
         .run();
+      this.#activeProbeOps.add(opId);
     } else if (scopeRow.gate === "half-open" && scopeRow.probeOp === null) {
       client
         .update(sessionQuotaScopeTable)
         .set({ probeOp: opId, rev: scopeRow.rev + 1 })
         .where(eq(sessionQuotaScopeTable.scope, scopeId))
         .run();
+      this.#activeProbeOps.add(opId);
     }
   }
 

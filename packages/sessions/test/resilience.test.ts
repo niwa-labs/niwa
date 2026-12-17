@@ -44,6 +44,7 @@ import {
 
 import {
   SESSION_RETRY,
+  SessionProviderObserved,
   SessionRetryScheduled,
   sessionAsk,
   sessionOperationInspect,
@@ -1140,6 +1141,274 @@ describe("End-to-end host resilience, fake-clock cooldowns across restart, runne
       expect(adopted.skipped).toEqual([{ key: "k-missing", reason: "not-found" }]);
     } finally {
       await nonHost.close();
+      await host.close();
+      await home.cleanup();
+    }
+  });
+
+  test("half-open pool unlocks on first verified mid-turn progress, drains siblings while keeping probe charge, ignores non-progress events, and emits one recovered observation", async () => {
+    const home = await tempHome();
+    const startMs = 1_760_000_000_000;
+    const clock = testClock(startMs);
+    const resetAtMs = startMs + 60_000;
+    const expectedOpenAt = resetAtMs + 1_000;
+
+    const control = new ResilienceControl("claude-midturn", ["conv-a", "conv-b", "conv-c"]);
+    const host = createNiwa({ home: home.path, clock });
+    host.use(
+      sessions({
+        harnesses: [{ instance: makeHarness("claude-midturn", "claude"), control }],
+        sandbox: openBoxes(),
+        quotas: {
+          strict: true,
+          pools: { "anthropic-main": { concurrency: 2 } },
+          routes: { "claude-midturn": { default: { pool: "anthropic-main" } } },
+        },
+      }),
+    );
+    await host.serve();
+    try {
+      const sA = await host.call(sessionStart, { harness: "claude-midturn", prompt: "", cwd: home.path });
+      const sB = await host.call(sessionStart, { harness: "claude-midturn", prompt: "", cwd: home.path });
+      const sC = await host.call(sessionStart, { harness: "claude-midturn", prompt: "", cwd: home.path });
+
+      const subA = await host.call(sessionTurnSubmit, { session: sA.session, operation: "mid-a", message: "task-a" });
+      await eventually(async () => control.pending.length === 1);
+
+      // Fail task-a with a verified timed quota reset -> gates anthropic-main.
+      control.pending[0]!.finish({
+        kind: "failed",
+        failure: {
+          kind: "quota",
+          code: "rate_limit_exceeded",
+          delivery: "rejected",
+          limit: {
+            class: "quota",
+            scope: "account",
+            resetAtMs,
+            observedAtMs: clock.now(),
+            source: "claude:rate-limits",
+            confidence: "verified",
+          },
+        },
+      });
+      await eventually(async () => (await host.call(sessionPoolList, {})).items[0]?.gate === "gated");
+
+      // Queue two siblings behind the gate.
+      const subB = await host.call(sessionTurnSubmit, { session: sB.session, operation: "mid-b", message: "task-b" });
+      const subC = await host.call(sessionTurnSubmit, { session: sC.session, operation: "mid-c", message: "task-c" });
+      expect(control.sends).toHaveLength(1);
+
+      // Advance past reset -> EXACTLY ONE half-open probe dispatches.
+      await clock.advance(61_000);
+      await eventually(async () => control.pending.length === 2);
+      const probeTurn = control.pending[1]!;
+      const probeHub = control.hubs.get(probeTurn.nativeId)!;
+
+      // Non-progress local/generic events MUST NOT unlock half-open.
+      probeHub.emit({ kind: "model", model: "claude-opus-4-6" as never });
+      probeHub.emit({ kind: "activity", at: clock.now(), detail: "system:init" });
+      probeHub.emit({ kind: "activity", at: clock.now(), detail: "rate_limit_event" });
+      probeHub.emit({ kind: "activity", at: clock.now(), detail: "text" });
+      probeHub.emit({ kind: "mcp-status", at: clock.now(), server: "niwa", status: "connected" });
+      probeHub.emit({ kind: "compaction", at: clock.now() });
+      await Bun.sleep(40);
+      expect(control.pending).toHaveLength(2);
+      const stillHalfOpen = (await host.call(sessionPoolList, {})).items[0]!;
+      expect(stillHalfOpen.gate).toBe("half-open");
+      expect(stillHalfOpen.active).toBe(1);
+
+      // First verified provider-side mid-turn progress unlocks half-open immediately while probe is STILL running!
+      probeHub.emit({
+        kind: "tool-call",
+        at: clock.now(),
+        callId: "tc-1",
+        name: "read",
+        category: "read",
+      });
+      await eventually(async () => control.pending.length === 3);
+      const openedMidTurn = (await host.call(sessionPoolList, {})).items[0]!;
+      expect(openedMidTurn.gate).toBe("open");
+      // Probe STILL holds its 1 concurrency charge, so cap=2 runs probe + 1 sibling while 3rd stays queued!
+      expect(openedMidTurn.active).toBe(2);
+      expect(openedMidTurn.queued).toBe(1);
+      await Bun.sleep(40);
+      expect(control.pending).toHaveLength(3);
+
+      // Repeated mid-turn progress events are idempotent and MUST NOT emit extra recovery observations.
+      probeHub.emit({
+        kind: "tool-result",
+        at: clock.now(),
+        callId: "tc-1",
+        name: "read",
+        category: "read",
+        ok: true,
+      });
+      probeHub.emit({
+        kind: "tool-call",
+        at: clock.now(),
+        callId: "tc-2",
+        name: "edit",
+        category: "edit",
+      });
+      probeHub.emit({ kind: "assistant", at: clock.now(), text: "working on step 2" });
+      probeHub.emit({ kind: "thinking", at: clock.now(), text: "checking tests", redacted: false });
+
+      // Completing the probe frees its concurrency slot and drains the 3rd queued sibling.
+      probeTurn.finish({ answer: `done:${probeTurn.message}` });
+      await eventually(async () => control.pending.length === 4);
+      control.pending[2]!.finish({ answer: `done:${control.pending[2]!.message}` });
+      control.pending[3]!.finish({ answer: `done:${control.pending[3]!.message}` });
+
+      const [resA, resB, resC] = await Promise.all([
+        host.call(sessionTurnWait, { ...subA.handle, timeoutMs: 5_000 }),
+        host.call(sessionTurnWait, { ...subB.handle, timeoutMs: 5_000 }),
+        host.call(sessionTurnWait, { ...subC.handle, timeoutMs: 5_000 }),
+      ]);
+      expect(resA).toMatchObject({ status: "completed", value: "done:task-a" });
+      expect(resB).toMatchObject({ status: "completed", value: "done:task-b" });
+      expect(resC).toMatchObject({ status: "completed", value: "done:task-c" });
+
+      // Verify exactly ONE verified `recovered` observation was emitted across progress + terminal completion.
+      await eventually(async () => {
+        const obs = await host.records.read({ types: [SessionProviderObserved.name] });
+        return obs.some((r) => (r.data as { kind?: string }).kind === "recovered");
+      });
+      const observed = await host.records.read({ types: [SessionProviderObserved.name] });
+      const recovered = observed.filter(
+        (r) =>
+          (r.data as { scope?: string; kind?: string }).scope === "pool:anthropic-main" &&
+          (r.data as { kind?: string }).kind === "recovered",
+      );
+      expect(recovered).toHaveLength(1);
+      expect(recovered[0]?.data).toMatchObject({
+        pool: "anthropic-main",
+        scope: "pool:anthropic-main",
+        kind: "recovered",
+        confidence: "verified",
+      });
+    } finally {
+      await host.close();
+      await home.cleanup();
+    }
+  });
+
+  test("probe that unlocked half-open mid-turn re-gates cleanly with a new generation on a later-round quota error", async () => {
+    const home = await tempHome();
+    const startMs = 1_760_000_000_000;
+    const clock = testClock(startMs);
+    const resetAtMs1 = startMs + 60_000;
+
+    const control = new ResilienceControl("claude-regate", ["conv-a", "conv-b", "conv-c"]);
+    const host = createNiwa({ home: home.path, clock });
+    host.use(
+      sessions({
+        harnesses: [{ instance: makeHarness("claude-regate", "claude"), control }],
+        sandbox: openBoxes(),
+        quotas: {
+          strict: true,
+          pools: { "anthropic-main": { concurrency: 2 } },
+          routes: { "claude-regate": { default: { pool: "anthropic-main" } } },
+        },
+      }),
+    );
+    await host.serve();
+    try {
+      const sA = await host.call(sessionStart, { harness: "claude-regate", prompt: "", cwd: home.path });
+      const sB = await host.call(sessionStart, { harness: "claude-regate", prompt: "", cwd: home.path });
+      const sC = await host.call(sessionStart, { harness: "claude-regate", prompt: "", cwd: home.path });
+
+      const subA = await host.call(sessionTurnSubmit, { session: sA.session, operation: "rg-a", message: "task-a" });
+      await eventually(async () => control.pending.length === 1);
+      control.pending[0]!.finish({
+        kind: "failed",
+        failure: {
+          kind: "quota",
+          code: "rate_limit_exceeded",
+          delivery: "rejected",
+          limit: {
+            class: "quota",
+            scope: "account",
+            resetAtMs: resetAtMs1,
+            observedAtMs: clock.now(),
+            source: "claude:rate-limits",
+            confidence: "verified",
+          },
+        },
+      });
+      await eventually(async () => (await host.call(sessionPoolList, {})).items[0]?.gate === "gated");
+
+      const subB = await host.call(sessionTurnSubmit, { session: sB.session, operation: "rg-b", message: "task-b" });
+      const handlesByMsg = new Map([
+        ["task-a", subA.handle],
+        ["task-b", subB.handle],
+      ]);
+
+      // Advance past first cooldown -> probe dispatches, unlocks on first mid-turn assistant output, sibling starts.
+      await clock.advance(61_000);
+      await eventually(async () => control.pending.length === 2);
+      const probeTurn = control.pending[1]!;
+      control.hubs.get(probeTurn.nativeId)!.emit({ kind: "assistant", at: clock.now(), text: "round 1 complete" });
+      await eventually(async () => control.pending.length === 3);
+      const siblingTurn = control.pending[2]!;
+
+      const openedPool = (await host.call(sessionPoolList, {})).items[0]!;
+      expect(openedPool.gate).toBe("open");
+      const openGeneration = openedPool.generation;
+
+      // Later round in the SAME probe turn hits a fresh quota error -> pool re-gates with a bumped generation!
+      const resetAtMs2 = clock.now() + 120_000;
+      probeTurn.finish({
+        kind: "failed",
+        failure: {
+          kind: "quota",
+          code: "rate_limit_exceeded",
+          delivery: "rejected",
+          limit: {
+            class: "quota",
+            scope: "account",
+            resetAtMs: resetAtMs2,
+            observedAtMs: clock.now(),
+            source: "claude:rate-limits",
+            confidence: "verified",
+          },
+        },
+      });
+      await eventually(async () => {
+        const p = (await host.call(sessionPoolList, {})).items[0]!;
+        return p.gate === "gated" && p.generation > openGeneration;
+      });
+      const regated = (await host.call(sessionPoolList, {})).items[0]!;
+      expect(regated.gate).toBe("gated");
+      expect(regated.untilMs).toBe(resetAtMs2 + 1_000);
+      expect(regated.generation).toBeGreaterThan(openGeneration);
+
+      // A newly queued 3rd session stays behind the fresh gate even after the already-running sibling completes.
+      const subC = await host.call(sessionTurnSubmit, { session: sC.session, operation: "rg-c", message: "task-c" });
+      siblingTurn.finish({ answer: `done:${siblingTurn.message}` });
+      expect(
+        await host.call(sessionTurnWait, { ...handlesByMsg.get(siblingTurn.message)!, timeoutMs: 5_000 }),
+      ).toMatchObject({
+        status: "completed",
+        value: `done:${siblingTurn.message}`,
+      });
+      await Bun.sleep(40);
+      expect(control.pending).toHaveLength(3);
+
+      // Advance past second cooldown -> queued work resumes and completes cleanly.
+      await clock.advance(121_000);
+      await eventually(async () => control.pending.length === 4);
+      control.pending[3]!.finish({ answer: `done:${control.pending[3]!.message}` });
+      await eventually(async () => control.pending.length === 5);
+      control.pending[4]!.finish({ answer: `done:${control.pending[4]!.message}` });
+      const [probeRes, resC] = await Promise.all([
+        host.call(sessionTurnWait, { ...handlesByMsg.get(probeTurn.message)!, timeoutMs: 5_000 }),
+        host.call(sessionTurnWait, { ...subC.handle, timeoutMs: 5_000 }),
+      ]);
+      expect(probeRes).toMatchObject({ status: "completed", value: `done:${probeTurn.message}` });
+      expect(resC).toMatchObject({ status: "completed", value: "done:task-c" });
+      expect((await host.call(sessionPoolList, {})).items[0]?.gate).toBe("open");
+    } finally {
       await host.close();
       await home.cleanup();
     }

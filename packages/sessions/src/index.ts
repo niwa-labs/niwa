@@ -1164,6 +1164,41 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     // Active operation/attempt bindings per `(session, turn)` for `follow()` settlement & tool telemetry.
     const activeTurnOps = new Map<string, { readonly op: string; readonly attempt: number }>();
     const pendingTurnOps = new Map<SessionRef, Array<{ readonly op: string; readonly attempt: number }>>();
+    // In-flight dispatch / ask op bindings used ONLY for mid-turn provider progress confirmation (never settlement).
+    const dispatchingTurnOps = new Map<SessionRef, { readonly op: string; readonly attempt: number }>();
+    const verifiedProviderProgressEvidence = (event: SessionEvent): string | undefined => {
+      switch (event.kind) {
+        case "tool-call":
+        case "tool-result":
+        case "assistant":
+        case "thinking":
+        case "advisor":
+        case "checklist":
+        case "nested":
+        case "subagent":
+          return event.kind;
+        default:
+          return undefined;
+      }
+    };
+    const withDispatchingTurnOp = async <T>(
+      ref: SessionRef,
+      lease: ReservedLease | undefined,
+      fn: () => Promise<T>,
+    ): Promise<T> => {
+      if (lease === undefined) return await fn();
+      const entry = { op: lease.op, attempt: lease.attempt };
+      const previous = dispatchingTurnOps.get(ref);
+      dispatchingTurnOps.set(ref, entry);
+      try {
+        return await fn();
+      } finally {
+        if (dispatchingTurnOps.get(ref) === entry) {
+          if (previous !== undefined) dispatchingTurnOps.set(ref, previous);
+          else dispatchingTurnOps.delete(ref);
+        }
+      }
+    };
     const bindTurnOp = (ref: SessionRef, turn: number | undefined, lease: ReservedLease | undefined): void => {
       if (lease === undefined) return;
       if (turn !== undefined) {
@@ -1545,6 +1580,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         pool.dispose();
         pendingStartLeases.clear();
         evictionReasons.clear();
+        dispatchingTurnOps.clear();
         pendingAsks.dispose("the host is stopping");
         for (const binding of bindings) {
           const control = binding.control;
@@ -1823,6 +1859,22 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             if (followGenerations.get(ref) !== generation) break;
             if (event.kind !== "turn-started" && event.kind !== "turn-ended" && event.kind !== "turn-discarded") {
               observeEvent(ref, id, event, activeTurn);
+            }
+            const progressEvidence = verifiedProviderProgressEvidence(event);
+            if (progressEvidence !== undefined) {
+              const progressOp =
+                (activeTurn === undefined
+                  ? pendingTurnOps.get(ref)?.[0]
+                  : activeTurnOps.get(`${ref}\0${String(activeTurn)}`) ?? pendingTurnOps.get(ref)?.[0]) ??
+                dispatchingTurnOps.get(ref);
+              if (progressOp !== undefined) {
+                ledger.recordProgress({
+                  op: progressOp.op,
+                  attempt: progressOp.attempt,
+                  session: ref,
+                  evidence: progressEvidence,
+                });
+              }
             }
             switch (event.kind) {
               case "model":
@@ -4964,9 +5016,13 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           if (gone) {
             // Bind the revision before dispatch so a restart can find an unsettled first input.
             await launchEnvironment.ready(ctx, ref, contextPlan);
-            await launchEnvironment.first(ctx, contextPlan, ctx.operationId, realPrompt, resumeWith);
+            await withDispatchingTurnOp(ref, slot?.lease, () =>
+              launchEnvironment.first(ctx, contextPlan, ctx.operationId, realPrompt, resumeWith),
+            );
           } else {
-            await launchEnvironment.input(ctx, ref, ctx.operationId, realPrompt, resumeWith);
+            await withDispatchingTurnOp(ref, slot?.lease, () =>
+              launchEnvironment.input(ctx, ref, ctx.operationId, realPrompt, resumeWith),
+            );
           }
           if (gone && requestedContext !== undefined && started !== undefined && requestedContext !== started.context) {
             ctx.db.transaction((tx) => {
@@ -5286,16 +5342,18 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                   ...(input.into === undefined ? {} : { into: input.into }),
                   ...(hasAttachments ? { attachments: resolvedAttachments } : {}),
                 };
-          const receipt = await launchEnvironment.input(ctx, ref, operation ?? ctx.operationId,
-            input.message.trim() !== "" || hasAttachments, text => {
-              retrying?.check();
-              checkActiveControl(ref, ctx.caller);
-              if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
-              return control.send(id, text === undefined ? message : `${text}
+          const receipt = await withDispatchingTurnOp(ref, slot.lease, () =>
+            launchEnvironment.input(ctx, ref, operation ?? ctx.operationId,
+              input.message.trim() !== "" || hasAttachments, text => {
+                retrying?.check();
+                checkActiveControl(ref, ctx.caller);
+                if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
+                return control.send(id, text === undefined ? message : `${text}
 
 ${message}`,
-                sendOptions);
-            }, input.into === undefined);
+                  sendOptions);
+              }, input.into === undefined),
+          );
           const numberedReceipt = receipt.turn === undefined ? receipt : { ...receipt, turn: numbered(ref, receipt.turn) };
           slot.reached(ref, numberedReceipt);
           if (numberedReceipt.status !== "handled" && numberedReceipt.status !== "delivered") {
@@ -6223,18 +6281,20 @@ ${message}`,
               const releaseDispatch = pool.acquireTurn(ref);
               try {
                 // Live idle dispatch ONLY: never calls ensureAttached (no cold resume) and never passes `into: "turn"` (no steer).
-                const outcome = await outcomeOf(
-                  launchEnvironment.input(
-                    ctx,
-                    ref,
-                    requestId,
-                    true,
-                    (prefix) =>
-                      evaluation.control.send(
-                        evaluation.id,
-                        prefix === undefined ? input.text : `${prefix}\n\n${input.text}`,
-                      ),
-                    true,
+                const outcome = await withDispatchingTurnOp(ref, slot.lease, () =>
+                  outcomeOf(
+                    launchEnvironment.input(
+                      ctx,
+                      ref,
+                      requestId,
+                      true,
+                      (prefix) =>
+                        evaluation.control.send(
+                          evaluation.id,
+                          prefix === undefined ? input.text : `${prefix}\n\n${input.text}`,
+                        ),
+                      true,
+                    ),
                   ),
                 );
                 const settledAt = Date.now();
@@ -6914,15 +6974,17 @@ ${message}`,
               checkActiveControl(ref, ctx.caller);
               if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
               slot.beginDispatch?.({ signal: ctx.signal });
-              const answer = await launchEnvironment.input(ctx, ref, ctx.operationId, hasTurn(prompt), text => {
-                checkActiveControl(ref, ctx.caller);
-                if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
-                return control.ask(id, {
-                  schema,
-                  prompt: withTurnContext(prompt, text),
-                  ...blocksOfSession(startedOf(ref)),
-                });
-              });
+              const answer = await withDispatchingTurnOp(ref, slot.lease, () =>
+                launchEnvironment.input(ctx, ref, ctx.operationId, hasTurn(prompt), text => {
+                  checkActiveControl(ref, ctx.caller);
+                  if (launchingContext.has(ref)) throw new SessionRefusal("context-launch-in-progress", "a cold launch is preparing its context");
+                  return control.ask(id, {
+                    schema,
+                    prompt: withTurnContext(prompt, text),
+                    ...blocksOfSession(startedOf(ref)),
+                  });
+                }),
+              );
               const parsed = schema.safeParse(answer.value);
               if (parsed.success) {
                 // Persist native answer durably BEFORE resolving the promise!
@@ -7026,39 +7088,41 @@ ${message}`,
           let settledEmulated = false;
           try {
             slot.beginDispatch?.({ signal: ctx.signal });
-            const value = await askNonNative(ctx, {
-              id: nonce,
-              session: ref,
-              prompt: askPrompt,
-              schema,
-              jsonSchema: input.schema,
-              pending: pendingAsks,
-              onAnswered: (questionId, answerVal) => {
-                // Persist answer durably BEFORE acknowledging `submit-answer`!
-                ledger.recordQuestionAnswer(questionId, answerVal);
-              },
-              deliver: async (message, attachments) => {
-                const sent = await send(
-                  { session: ref, message, operation: `ask:${nonce}`, ...(attachments === undefined ? {} : { attachments }) },
-                  ctx,
-                  { track: {}, check: () => {}, borrowedSlot: BORROWED_SLOT },
-                );
-                if (
-                  externalOp === undefined &&
-                  slot.lease !== undefined &&
-                  sent.receipt.status !== "handled" &&
-                  sent.receipt.status !== "delivered"
-                ) {
-                  ledger.markRunning({
-                    op: slot.lease.op,
-                    attempt: slot.lease.attempt,
-                    session: ref,
-                    receiptPayload: sent.receipt,
-                  });
-                }
-                return sent.receipt;
-              },
-            });
+            const value = await withDispatchingTurnOp(ref, slot.lease, () =>
+              askNonNative(ctx, {
+                id: nonce,
+                session: ref,
+                prompt: askPrompt,
+                schema,
+                jsonSchema: input.schema,
+                pending: pendingAsks,
+                onAnswered: (questionId, answerVal) => {
+                  // Persist answer durably BEFORE acknowledging `submit-answer`!
+                  ledger.recordQuestionAnswer(questionId, answerVal);
+                },
+                deliver: async (message, attachments) => {
+                  const sent = await send(
+                    { session: ref, message, operation: `ask:${nonce}`, ...(attachments === undefined ? {} : { attachments }) },
+                    ctx,
+                    { track: {}, check: () => {}, borrowedSlot: BORROWED_SLOT },
+                  );
+                  if (
+                    externalOp === undefined &&
+                    slot.lease !== undefined &&
+                    sent.receipt.status !== "handled" &&
+                    sent.receipt.status !== "delivered"
+                  ) {
+                    ledger.markRunning({
+                      op: slot.lease.op,
+                      attempt: slot.lease.attempt,
+                      session: ref,
+                      receiptPayload: sent.receipt,
+                    });
+                  }
+                  return sent.receipt;
+                },
+              }),
+            );
             if (externalOp === undefined && slot.lease !== undefined) {
               ledger.recordSuccess({
                 op: slot.lease.op,
