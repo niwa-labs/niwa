@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.10.7 — 2026-12-17
+
+- Mark blocking wait actions (`session.turn-wait`, `session.turn-wait-many`,
+  `session.turn`, `session.ask`, `session.ask-and-wait`, `workflow.wait`,
+  `task.result`, and `*.wait` plugin actions) with an explicit `blocking`
+  metadata flag and exclude them from default MCP catalogs unless
+  `--allow-blocking` or `NIWA_MCP_ALLOW_BLOCKING=1` is enabled.
+- Return actionable `niwa wait` CLI hints when a gated blocking action is
+  called over MCP, preserve explicitly listed `visible` actions (such as
+  bound Swarm worker parking), and update bundled `niwa` and `niwa-workflows`
+  skills to use MCP for short calls and CLI for waiting.
+- Run the GitHub Actions release build on Ubuntu without the full test matrix.
+
 ## 0.10.6 — 2026-12-17
 
 - Leave pending subscriptions for the next host on shutdown and restrict
