@@ -10,7 +10,7 @@
 
 import { z } from "zod";
 
-import { Address, JsonSchemaValue, JsonValueSchema, idSchema } from "@niwa-labs/core";
+import { Address, ArtifactRefSchema, JsonSchemaValue, JsonValueSchema, idSchema } from "@niwa-labs/core";
 import type { Id } from "@niwa-labs/core";
 
 /** The id of a message: `msg-3fa9c2`. Niwa issues it when the message is written; the sender never chooses it. */
@@ -140,6 +140,8 @@ export const Message = z.strictObject({
   replyTo: ReplyRoute.optional(),
   /** What the message carries. */
   body: MessageBody,
+  /** The body, kept as an artifact when it is larger than a record may hold. Ref wins over `body`. */
+  bodyArtifact: ArtifactRefSchema.optional(),
 });
 
 /** One message. */

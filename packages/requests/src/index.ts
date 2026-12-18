@@ -36,6 +36,7 @@ import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/cont
 import { ACCESS_ASK, PendingAsks, outcomeOf, requestOf } from "./access-ask.ts";
 import { AskInput, AskOpen, AskOutput, OpenOutput, requestAnswer, requestAsk, requestCancel, requestCreate, requestFind, requestGet, requestList, requestOpen, requestResolve } from "./actions.ts";
 import { entityOf, itemOf, openItemOf } from "./entity.ts";
+import { hydratedAnswered, storedAnswer, storedCreated, storedOptionalText } from "./offload.ts";
 import { holdAnswerCheck, releaseAnswerCheck } from "./question.ts";
 import {
   REQUEST_TYPES,
@@ -146,9 +147,10 @@ function createOpenRequest(
     ...(from === undefined ? {} : { from }),
     ...(input.deadline === undefined ? {} : { deadline: input.deadline }),
   };
+  const stored = storedCreated(data, store.artifacts);
   const created = ctx.db.transaction((tx) => {
-    const record = tx.emit(RequestCreated, data);
-    store.insertCreated(tx.client, data, { seedRecordId: record.id, cause: record.cause, seq: record.seq });
+    const record = tx.emit(RequestCreated, stored);
+    store.insertCreated(tx.client, stored, { seedRecordId: record.id, cause: record.cause, seq: record.seq });
     return record;
   });
   return { id, seq: created.seq };
@@ -239,7 +241,21 @@ function writtenBefore<T extends { id: RequestId }>(store: RequestStore, operati
   const stored = store.recordOf(createdRecordOf(operation));
   if (stored?.type !== type.name || !providerWrote(stored, "requests")) return undefined;
   const data = type.schema.safeParse(stored.data);
-  return data.success ? data.data : undefined;
+  if (!data.success) return undefined;
+  if (type.name === RequestAnswered.name) {
+    const answered = data.data as unknown as {
+      readonly answer: Answer;
+      readonly answerArtifact?: import("@niwa-labs/core").ArtifactRef;
+      readonly how?: string;
+      readonly howArtifact?: import("@niwa-labs/core").ArtifactRef;
+      readonly area?: string;
+      readonly areaArtifact?: import("@niwa-labs/core").ArtifactRef;
+      readonly source?: string;
+      readonly sourceArtifact?: import("@niwa-labs/core").ArtifactRef;
+    };
+    return hydratedAnswered(answered, store.artifacts) as unknown as T;
+  }
+  return data.data;
 }
 
 /** The actions that read and write the state of requests, from the facts and the binding. */
@@ -300,8 +316,14 @@ export function requestActions(store: RequestStore, bind: CallerBinding, resolve
       if (verdict.kind === "write") {
         // An answer that comes after the deadline comes too late, whether or not the timer has run.
         if (await expiredNow(id)) return { id, accepted: false, reason: "expired" };
+        const kept = storedAnswer(input.answer, store.artifacts, id);
         ctx.db.transaction((tx) => {
-          const record = tx.emit(RequestAnswered, { id, answer: input.answer, ...(by === undefined ? {} : { by }) });
+          const record = tx.emit(RequestAnswered, {
+            id,
+            answer: kept.answer,
+            ...(kept.answerArtifact === undefined ? {} : { answerArtifact: kept.answerArtifact }),
+            ...(by === undefined ? {} : { by }),
+          });
           store.markAnswered(tx.client, id, input.answer, by, operatorAnswered(record, bind));
         });
         // Something may have ended the request while this was written: the first end stands.
@@ -326,10 +348,12 @@ export function requestActions(store: RequestStore, bind: CallerBinding, resolve
       const id = store.named(input, (request) => by !== undefined && (by.kind === "owner" || [request.to, request.from].some((party) => party !== undefined && sameAddress(by, party))));
       const verdict = decideCancel(id, store.getById(id), by);
       if (verdict === "write") {
+        const reason = storedOptionalText(input.reason, store.artifacts, id, "cancellation reason");
         ctx.db.transaction((tx) => {
           tx.emit(RequestCancelledRecord, {
             id,
-            ...(input.reason === undefined ? {} : { reason: input.reason }),
+            ...(reason.text === undefined ? {} : { reason: reason.text }),
+            ...(reason.artifact === undefined ? {} : { reasonArtifact: reason.artifact }),
             ...(by === undefined ? {} : { by }),
           });
           store.markCancelled(tx.client, id, by);
@@ -482,14 +506,22 @@ export function requestActions(store: RequestStore, bind: CallerBinding, resolve
       if (input.answer !== undefined) {
         checkAnswer(state.created, input.answer);
         const info = input.info;
+        const kept = storedAnswer(input.answer, store.artifacts, id);
+        const how = storedOptionalText(info?.how, store.artifacts, id, "resolution route");
+        const area = storedOptionalText(info?.area, store.artifacts, id, "resolution area");
+        const source = storedOptionalText(info?.source, store.artifacts, id, "resolution source");
         ctx.db.transaction((tx) => {
           const record = tx.emit(RequestAnswered, {
             id,
-            answer: input.answer!,
+            answer: kept.answer,
+            ...(kept.answerArtifact === undefined ? {} : { answerArtifact: kept.answerArtifact }),
             ...(by === undefined ? {} : { by }),
-            ...(info?.how === undefined ? {} : { how: info.how }),
-            ...(info?.area === undefined ? {} : { area: info.area }),
-            ...(info?.source === undefined ? {} : { source: info.source }),
+            ...(how.text === undefined ? {} : { how: how.text }),
+            ...(how.artifact === undefined ? {} : { howArtifact: how.artifact }),
+            ...(area.text === undefined ? {} : { area: area.text }),
+            ...(area.artifact === undefined ? {} : { areaArtifact: area.artifact }),
+            ...(source.text === undefined ? {} : { source: source.text }),
+            ...(source.artifact === undefined ? {} : { sourceArtifact: source.artifact }),
           });
           store.markAnswered(tx.client, id, input.answer!, by, operatorAnswered(record, bind));
         });
@@ -515,13 +547,21 @@ export function requestActions(store: RequestStore, bind: CallerBinding, resolve
         // its question. How the resolver found it is told apart from it, so that the way it
         // was found does not have to pass the schema of the answer.
         const info = result.info;
+        const kept = storedAnswer(result.answer, store.artifacts, id);
+        const how = storedOptionalText(info?.how, store.artifacts, id, "resolution route");
+        const area = storedOptionalText(info?.area, store.artifacts, id, "resolution area");
+        const source = storedOptionalText(info?.source, store.artifacts, id, "resolution source");
         ctx.db.transaction((tx) => {
           const record = tx.emit(RequestAnswered, {
             id,
-            answer: result.answer,
-            ...(info?.how === undefined ? {} : { how: info.how }),
-            ...(info?.area === undefined ? {} : { area: info.area }),
-            ...(info?.source === undefined ? {} : { source: info.source }),
+            answer: kept.answer,
+            ...(kept.answerArtifact === undefined ? {} : { answerArtifact: kept.answerArtifact }),
+            ...(how.text === undefined ? {} : { how: how.text }),
+            ...(how.artifact === undefined ? {} : { howArtifact: how.artifact }),
+            ...(area.text === undefined ? {} : { area: area.text }),
+            ...(area.artifact === undefined ? {} : { areaArtifact: area.artifact }),
+            ...(source.text === undefined ? {} : { source: source.text }),
+            ...(source.artifact === undefined ? {} : { sourceArtifact: source.artifact }),
           });
           store.markAnswered(tx.client, id, result.answer, undefined, operatorAnswered(record, bind));
         });
@@ -542,7 +582,7 @@ export function requests(opts: RequestsOptions = {}): Plugin {
   return plugin("requests", (api) => {
     api.declare(...REQUEST_TYPES);
     api.db.migrate(REQUESTS_MIGRATIONS);
-    const store = new RequestStore(api.db, () => api.journal?.(), bind);
+    const store = new RequestStore(api.db, () => api.journal?.(), bind, api.artifacts);
     const surface = createRequestsSurface({ store, bind });
     api.offer(SURFACE_SOURCE, surface.source);
     for (const slice of surface.slices) api.offer(GLANCE_SLICE, slice);
@@ -591,9 +631,10 @@ export function requests(opts: RequestsOptions = {}): Plugin {
       const ended = asks.expect(id);
       try {
         const data = requestOf(id, asked, now, opts.askTimeoutMs ?? DEFAULT_ASK_TIMEOUT_MS);
+        const stored = storedCreated(data, store.artifacts);
         api.db.transaction((tx) => {
-          const record = tx.emit(RequestCreated, data, { id: born });
-          store.insertCreated(tx.client, data, { seedRecordId: record.id, cause: record.cause, seq: record.seq });
+          const record = tx.emit(RequestCreated, stored, { id: born });
+          store.insertCreated(tx.client, stored, { seedRecordId: record.id, cause: record.cause, seq: record.seq });
         });
       } catch {
         asks.forget(id);

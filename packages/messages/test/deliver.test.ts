@@ -40,6 +40,9 @@ const SESSION = "session-1";
 /** The text of the message. */
 const TEXT = "Move the parsing into its own module.";
 
+/** The size of a payload larger than a record may hold. */
+const BIG = 450_000;
+
 /**
  * The fake control side.
  *
@@ -172,6 +175,31 @@ test("a message to a session is delivered as text, and the receipt is recorded o
 
     // Only the message to the session woke the delivery handler.
     expect(await recordsOf(niwa, MessageDelivered.name)).toHaveLength(1);
+  } finally {
+    await niwa.close();
+    await home.cleanup();
+  }
+});
+
+test("a >400 KiB message to a session delivers the whole text while the records stay bounded", async () => {
+  const home = await tempHome();
+  const control = new FakeControl();
+  const niwa = await serve(control, home.path);
+  try {
+    const text = `big-${String(BIG)}-${`x`.repeat(BIG)}-end`;
+    await niwa.call(messageSend(), {
+      from: { kind: "agent", id: "rin" },
+      to: { kind: "session", harness: HARNESS, id: SESSION },
+      body: { type: "assignment", text },
+    });
+    await eventually(() => control.sent.length === 1, 5_000, "the large message should reach the session");
+    expect(control.sent[0]).toContain(text);
+    const sent = await recordsOf(niwa, MessageSent.name);
+    expect(sent).toHaveLength(1);
+    expect(Buffer.byteLength(JSON.stringify(sent[0]!.data))).toBeLessThan(16 * 1024);
+    const delivered = await recordsOf(niwa, MessageDelivered.name);
+    expect(delivered).toHaveLength(1);
+    expect(Buffer.byteLength(JSON.stringify(delivered[0]!.data))).toBeLessThan(16 * 1024);
   } finally {
     await niwa.close();
     await home.cleanup();

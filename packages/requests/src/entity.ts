@@ -33,6 +33,20 @@ export function descriptionOf(created: Pick<Created, "id" | "question" | "input"
   return EntityDescription.parse(cutTo(shown, DESCRIPTION_MAX));
 }
 
+/** The most bytes of a title a summary keeps inline. */
+const TITLE_SUMMARY_BYTES = 256;
+
+/**
+ * The title a summary shows: a short title as it was given, a huge one cut with its full size and
+ * how to read it whole, so a summary never carries a payload.
+ */
+export function displayTitleOf(created: Pick<Created, "id" | "input">): string {
+  const title = created.input.title;
+  const size = Buffer.byteLength(title);
+  if (size <= TITLE_SUMMARY_BYTES) return title;
+  return `${cutTo(title, 120)} (${String(size)} bytes; request.get ${created.id})`;
+}
+
 /** What `request.list` shows of a request at a glance. */
 export function itemOf(state: RequestState): z.infer<typeof requestList.output>["items"][number] {
   const { created } = state;
@@ -56,7 +70,7 @@ export function openItemOf(created: Created, includeInput: boolean): OpenRequest
     ...(created.answerPolicy === undefined ? {} : { answerPolicy: created.answerPolicy }),
     ...(created.from === undefined ? {} : { from: created.from }),
     question: created.question,
-    title: created.input.title,
+    title: displayTitleOf(created),
     kind: created.input.kind,
     ...(created.deadline === undefined ? {} : { deadline: created.deadline }),
     ...(includeInput ? { input: compactQuestion(created.input) } : {}),

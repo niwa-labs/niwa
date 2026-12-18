@@ -7,7 +7,7 @@ import { z } from "zod";
 
 import { CatchableError, answerMismatch, providerWrote, stableJson } from "@niwa-labs/core";
 import type { CallerBinding } from "@niwa-labs/plugin";
-import type { Answer, StoredRecord, Address } from "@niwa-labs/core";
+import type { Answer, ArtifactStore, StoredRecord, Address } from "@niwa-labs/core";
 
 import {
   RequestAnswered,
@@ -16,6 +16,7 @@ import {
   RequestExpiredRecord,
 } from "./records.ts";
 import { RequestId } from "./records.ts";
+import { hydratedAnswer, hydratedCreated } from "./offload.ts";
 import { heldAnswerCheckOf } from "./question.ts";
 
 /** What is read from a record: its type and its data. */
@@ -79,9 +80,13 @@ export class RequestExpired extends CatchableError {
 }
 
 /** The state of every request, in the order the facts happened. */
-export function fold(facts: readonly Fact[], bind?: CallerBinding): Map<RequestId, RequestState> {
+export function fold(
+  facts: readonly Fact[],
+  bind?: CallerBinding,
+  artifacts?: ArtifactStore,
+): Map<RequestId, RequestState> {
   const states = new Map<RequestId, RequestState>();
-  for (const fact of facts) applyFact(states, fact, bind);
+  for (const fact of facts) applyFact(states, fact, bind, artifacts);
   return states;
 }
 
@@ -96,15 +101,22 @@ export function operatorAnswered(fact: Fact, bind?: CallerBinding): boolean {
 }
 
 /** Apply a birth or the first accepted end of an open request. */
-function applyFact(states: Map<RequestId, RequestState>, fact: Fact, bind?: CallerBinding): Created | undefined {
+function applyFact(
+  states: Map<RequestId, RequestState>,
+  fact: Fact,
+  bind?: CallerBinding,
+  artifacts?: ArtifactStore,
+): Created | undefined {
   if (!fact.actor || !providerWrote({ actor: fact.actor }, "requests")) return undefined;
   if (fact.type === RequestCreated.name) {
-    const created = RequestCreated.schema.safeParse(fact.data);
-    if (!created.success || states.has(created.data.id)) return undefined;
-    states.set(created.data.id, { status: "open", created: created.data });
-    return created.data;
+    const parsed = RequestCreated.schema.safeParse(fact.data);
+    if (!parsed.success) return undefined;
+    const created = artifacts === undefined ? parsed.data : hydratedCreated(parsed.data, artifacts);
+    if (states.has(created.id)) return undefined;
+    states.set(created.id, { status: "open", created });
+    return created;
   }
-  const end = endOf(fact);
+  const end = endOf(fact, artifacts);
   if (end === undefined) return undefined;
   const state = states.get(end.id);
   if (state === undefined || state.status !== "open") return undefined;
@@ -116,11 +128,16 @@ function applyFact(states: Map<RequestId, RequestState>, fact: Fact, bind?: Call
 /** The request a fact ends, and the state it leaves the request in. */
 function endOf(
   fact: Fact,
+  artifacts?: ArtifactStore,
 ): { id: RequestId; close: (created: Created) => RequestState } | undefined {
   if (fact.type === RequestAnswered.name) {
     const data = RequestAnswered.schema.safeParse(fact.data);
     if (!data.success) return undefined;
-    const { id, answer, by } = data.data;
+    const { id, by } = data.data;
+    const answer =
+      artifacts === undefined
+        ? data.data.answer
+        : hydratedAnswer(data.data.answer, data.data.answerArtifact, artifacts);
     return { id, close: (created) => ({ status: "answered", created, answer, ...(by === undefined ? {} : { by }) }) };
   }
   if (fact.type === RequestCancelledRecord.name) {

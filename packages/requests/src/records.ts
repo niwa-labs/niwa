@@ -6,7 +6,7 @@
 
 import { z } from "zod";
 
-import { AnswerSchema, QuestionSchema, idSchema, record, recordId, Address } from "@niwa-labs/core";
+import { AnswerSchema, ArtifactRefSchema, QuestionSchema, idSchema, record, recordId, Address } from "@niwa-labs/core";
 import type { Id, RecordId, Timestamp } from "@niwa-labs/core";
 
 /** The id of a request, `req-3fa9c2`: niwa issues it, and the answer is bound to it. */
@@ -40,6 +40,8 @@ export const RequestCreated = record(
     question: QuestionName,
     /** What was asked: the question, whole. */
     input: QuestionSchema,
+    /** The question input, kept as an artifact when it is larger than a record may hold. Ref wins. */
+    inputArtifact: ArtifactRefSchema.optional(),
     /** Who asked, when the caller is bound to an address. */
     from: Address.optional(),
     /** When the request stops waiting. A request without one waits for ever. */
@@ -66,6 +68,14 @@ export const RequestAnswered = record(
     area: z.string().min(1).optional(),
     /** What the answer came from: the id of a decision, or of a record. */
     source: z.string().min(1).optional(),
+    /** The answer, kept as an artifact when it is larger than a record may hold. Ref wins over `answer`. */
+    answerArtifact: ArtifactRefSchema.optional(),
+    /** How the answer was found, kept as an artifact when it is large. */
+    howArtifact: ArtifactRefSchema.optional(),
+    /** The area the answer was found for, kept as an artifact when it is large. */
+    areaArtifact: ArtifactRefSchema.optional(),
+    /** What the answer came from, kept as an artifact when it is large. */
+    sourceArtifact: ArtifactRefSchema.optional(),
   }),
   { providerOnly: "requests" },
 );
@@ -77,6 +87,8 @@ export const RequestCancelledRecord = record(
     id: RequestId,
     reason: z.string().optional(),
     by: Address.optional(),
+    /** The reason, kept as an artifact when it is large. Ref wins over `reason`. */
+    reasonArtifact: ArtifactRefSchema.optional(),
   }),
   { providerOnly: "requests" },
 );
@@ -87,6 +99,8 @@ export const RequestExpiredRecord = record(
   z.object({
     id: RequestId,
     reason: z.string().optional(),
+    /** The reason, kept as an artifact when it is large. Ref wins over `reason`. */
+    reasonArtifact: ArtifactRefSchema.optional(),
   }),
   { providerOnly: "requests" },
 );

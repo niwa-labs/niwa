@@ -18,12 +18,13 @@ import {
   resolveId,
   stableJson,
 } from "@niwa-labs/core";
-import type { Address, IssuedId, RecordId, StoredRecord } from "@niwa-labs/core";
+import type { Address, ArtifactRef, ArtifactStore, IssuedId, RecordId, StoredRecord } from "@niwa-labs/core";
 import { shortIdCondition } from "@niwa-labs/plugin";
 import type { DrizzleDb, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 
 import { Message, MessageId } from "./envelope.ts";
 import type { MessageBodyType } from "./envelope.ts";
+import { hydratedMessage, keptMessage } from "./offload.ts";
 
 /** Drizzle table holding sent and received message envelopes. */
 export const messagesTable = sqliteTable(
@@ -39,6 +40,7 @@ export const messagesTable = sqliteTable(
     kind: text("kind").notNull(),
     replyToJson: text("reply_to_json"),
     bodyJson: text("body_json").notNull(),
+    bodyArtifactJson: text("body_artifact_json"),
   },
   (table) => [
     index("idx_messages_seq").on(table.seq, table.id),
@@ -74,6 +76,11 @@ CREATE INDEX IF NOT EXISTS idx_messages_from_seq ON messages(from_json, seq);
 CREATE INDEX IF NOT EXISTS idx_messages_seed_record_id ON messages(seed_record_id);
 `,
   },
+  {
+    version: 2,
+    name: "add_messages_body_artifact",
+    sql: `ALTER TABLE messages ADD COLUMN body_artifact_json TEXT;`,
+  },
 ];
 
 type MessageRow = typeof messagesTable.$inferSelect;
@@ -87,20 +94,27 @@ function candidateMessageIds(seed: RecordId): string[] {
   return out;
 }
 
-function decodeRow(row: MessageRow): Message {
-  return {
+function decodeRow(row: MessageRow, artifacts: ArtifactStore | undefined): Message {
+  const stored: Message = {
     id: MessageId.parse(row.id),
     from: JSON.parse(row.fromJson) as Address,
     to: JSON.parse(row.toJson) as Address,
     ...(row.task === null ? {} : { task: row.task as Message["task"] }),
     ...(row.replyToJson === null ? {} : { replyTo: JSON.parse(row.replyToJson) as Message["replyTo"] }),
     body: JSON.parse(row.bodyJson) as Message["body"],
+    ...(row.bodyArtifactJson === null
+      ? {}
+      : { bodyArtifact: JSON.parse(row.bodyArtifactJson) as ArtifactRef }),
   };
+  return hydratedMessage(stored, artifacts);
 }
 
 /** Indexed Drizzle-backed store for sent and received messages. */
 export class MessageStore {
-  constructor(private readonly db: PluginDb) {}
+  constructor(
+    private readonly db: PluginDb,
+    readonly artifacts?: ArtifactStore,
+  ) {}
 
   /** Issue a deterministic `msg-...` id for a seed record using indexed lookups. */
   issueId(seed: RecordId): MessageId {
@@ -127,7 +141,7 @@ export class MessageStore {
   get(text: string): Message {
     if (!this.db.open) throw new UnknownId(text, "message");
     const exact = this.db.client.select().from(messagesTable).where(eq(messagesTable.id, text)).get();
-    if (exact !== undefined) return decodeRow(exact);
+    if (exact !== undefined) return decodeRow(exact, this.artifacts);
 
     const cond = shortIdCondition(messagesTable.id, text);
     const base = this.db.client.select().from(messagesTable);
@@ -142,14 +156,14 @@ export class MessageStore {
     if (matched === undefined) throw new UnknownId(text, "message");
     const found = rows.find((row) => row.id === matched);
     if (found === undefined) throw new UnknownId(text, "message");
-    return decodeRow(found);
+    return decodeRow(found, this.artifacts);
   }
 
   /** O(1) lookup by exact message id returning `{ seq, message }` without throwing. */
   findEntry(id: string): { readonly seq: number; readonly message: Message } | undefined {
     if (!this.db.open) return undefined;
     const row = this.db.client.select().from(messagesTable).where(eq(messagesTable.id, id)).get();
-    return row === undefined ? undefined : { seq: row.seq, message: decodeRow(row) };
+    return row === undefined ? undefined : { seq: row.seq, message: decodeRow(row, this.artifacts) };
   }
 
   /** Latest journal seq of any message sent from `from` to `to`, or `undefined`. */
@@ -224,7 +238,7 @@ export class MessageStore {
         : [asc(messagesTable.seq), asc(messagesTable.id)];
     const filtered = (clauses.length === 0 ? base : base.where(and(...clauses))).orderBy(...ordering);
     const rows = filter.limit !== undefined ? filtered.limit(filter.limit).all() : filtered.all();
-    return rows.map((row) => ({ seq: row.seq, message: decodeRow(row) }));
+    return rows.map((row) => ({ seq: row.seq, message: decodeRow(row, this.artifacts) }));
   }
 
   /** Insert a message row (idempotent on duplicate id). */
@@ -234,19 +248,21 @@ export class MessageStore {
     message: Message,
     record: Pick<StoredRecord, "id" | "seq">,
   ): void {
+    const stored = keptMessage(message, this.artifacts);
     client
       .insert(messagesTable)
       .values({
-        id: message.id,
+        id: stored.id,
         seedRecordId: record.id,
         direction,
         seq: record.seq,
-        fromJson: stableJson(message.from),
-        toJson: stableJson(message.to),
-        task: message.task ?? null,
-        kind: message.body.type,
-        replyToJson: message.replyTo === undefined ? null : JSON.stringify(message.replyTo),
-        bodyJson: JSON.stringify(message.body),
+        fromJson: stableJson(stored.from),
+        toJson: stableJson(stored.to),
+        task: stored.task ?? null,
+        kind: stored.body.type,
+        replyToJson: stored.replyTo === undefined ? null : JSON.stringify(stored.replyTo),
+        bodyJson: JSON.stringify(stored.body),
+        bodyArtifactJson: stored.bodyArtifact === undefined ? null : JSON.stringify(stored.bodyArtifact),
       })
       .onConflictDoNothing({ target: messagesTable.id })
       .run();

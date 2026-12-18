@@ -19,11 +19,12 @@ import {
   resolveId,
   stableJson,
 } from "@niwa-labs/core";
-import type { Address, Answer, IssuedId, JournalReader, RecordId, StoredRecord } from "@niwa-labs/core";
+import type { Address, Answer, ArtifactRef, ArtifactStore, IssuedId, JournalReader, RecordId, StoredRecord } from "@niwa-labs/core";
 import { prefixCondition, shortIdCondition } from "@niwa-labs/plugin";
 import type { CallerBinding, DrizzleDb, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 
 import { RequestId } from "./records.ts";
+import { hydratedAnswer, hydratedCreated, storedAnswer, storedCreated } from "./offload.ts";
 import { RequestRefusal } from "./state.ts";
 import type { Created, RequestState } from "./state.ts";
 
@@ -41,8 +42,10 @@ export const requestsTable = sqliteTable(
     fromClientId: text("from_client_id"),
     answerPolicy: text("answer_policy"),
     inputJson: text("input_json").notNull(),
+    inputArtifactJson: text("input_artifact_json"),
     deadline: integer("deadline"),
     answerJson: text("answer_json"),
+    answerArtifactJson: text("answer_artifact_json"),
     byJson: text("by_json"),
     createdSeq: integer("created_seq").notNull().default(0),
   },
@@ -86,29 +89,45 @@ CREATE INDEX IF NOT EXISTS idx_requests_from_client_status ON requests(from_clie
 CREATE INDEX IF NOT EXISTS idx_requests_seed_record_id ON requests(seed_record_id);
 `,
   },
+  {
+    version: 2,
+    name: "add_requests_artifact_columns",
+    sql: `
+ALTER TABLE requests ADD COLUMN input_artifact_json TEXT;
+ALTER TABLE requests ADD COLUMN answer_artifact_json TEXT;
+`,
+  },
 ];
 
 type RequestRow = typeof requestsTable.$inferSelect;
 
-function decodeCreated(row: RequestRow): Created {
+function decodeCreated(row: RequestRow, artifacts: ArtifactStore | undefined): Created {
   const to = JSON.parse(row.toJson) as Address;
   const input = JSON.parse(row.inputJson) as Created["input"];
   const from = row.fromJson === null ? undefined : (JSON.parse(row.fromJson) as Address);
-  return {
+  const stored: Created = {
     id: RequestId.parse(row.id),
     to,
     ...(row.answerPolicy === "owner-only" ? { answerPolicy: "owner-only" as const } : {}),
     question: row.question as Created["question"],
     input,
+    ...(row.inputArtifactJson === null
+      ? {}
+      : { inputArtifact: JSON.parse(row.inputArtifactJson) as ArtifactRef }),
     ...(from === undefined ? {} : { from }),
     ...(row.deadline === null ? {} : { deadline: row.deadline as Created["deadline"] }),
   };
+  return hydratedCreated(stored, artifacts);
 }
 
-function decodeState(row: RequestRow): RequestState {
-  const created = decodeCreated(row);
+function decodeState(row: RequestRow, artifacts: ArtifactStore | undefined): RequestState {
+  const created = decodeCreated(row, artifacts);
   if (row.status === "answered") {
-    const answer = JSON.parse(row.answerJson!) as Answer;
+    const answer = hydratedAnswer(
+      JSON.parse(row.answerJson!) as Answer,
+      row.answerArtifactJson === null ? undefined : (JSON.parse(row.answerArtifactJson) as ArtifactRef),
+      artifacts,
+    );
     const by = row.byJson === null ? undefined : (JSON.parse(row.byJson) as Address);
     return { status: "answered", created, answer, ...(by === undefined ? {} : { by }) };
   }
@@ -137,6 +156,7 @@ export class RequestStore {
     private readonly db: PluginDb,
     private readonly reader: () => JournalReader | undefined,
     private readonly _bind?: CallerBinding,
+    readonly artifacts?: ArtifactStore,
   ) {}
 
   /** A record of the journal by its id (O(1) primary-key lookup), when the host is serving. */
@@ -169,7 +189,7 @@ export class RequestStore {
   getById(id: RequestId): RequestState | undefined {
     if (!this.db.open) return undefined;
     const row = this.db.client.select().from(requestsTable).where(eq(requestsTable.id, id)).get();
-    return row === undefined ? undefined : decodeState(row);
+    return row === undefined ? undefined : decodeState(row, this.artifacts);
   }
 
   /**
@@ -182,7 +202,7 @@ export class RequestStore {
       if (whole.success && this.exists(whole.data)) return whole.data;
 
       const candidates = this.matchingRows(input.id)
-        .map(decodeState)
+        .map((row) => decodeState(row, this.artifacts))
         .filter((state) => sees(state.created));
       const openIds = candidates.filter((state) => state.status === "open").map((state) => state.created.id);
       const seenIds = candidates.map((state) => state.created.id);
@@ -204,7 +224,7 @@ export class RequestStore {
       ? this.db.client.select().from(requestsTable).where(cond).orderBy(asc(requestsTable.createdSeq), asc(requestsTable.id)).all()
       : [];
     const asks = rows
-      .map(decodeCreated)
+      .map((row) => decodeCreated(row, this.artifacts))
       .filter((created) => sees(created))
       .map((created) => created.id);
     const [only, ...more] = asks;
@@ -217,7 +237,7 @@ export class RequestStore {
   get(text: string): RequestState {
     if (!this.db.open) throw new UnknownId(text, "request");
     const exact = this.db.client.select().from(requestsTable).where(eq(requestsTable.id, text)).get();
-    if (exact !== undefined) return decodeState(exact);
+    if (exact !== undefined) return decodeState(exact, this.artifacts);
 
     const rows = this.matchingRows(text);
     const resolved = resolveId(
@@ -228,7 +248,7 @@ export class RequestStore {
     if (resolved === undefined) throw new UnknownId(text, "request");
     const found = rows.find((row) => row.id === resolved);
     if (found === undefined) throw new UnknownId(text, "request");
-    return decodeState(found);
+    return decodeState(found, this.artifacts);
   }
 
   /** Open requests, optionally narrowed to one addressee, oldest first. */
@@ -244,7 +264,7 @@ export class RequestStore {
       .where(cond)
       .orderBy(asc(requestsTable.createdSeq), asc(requestsTable.id))
       .all()
-      .map(decodeCreated);
+      .map((row) => decodeCreated(row, this.artifacts));
   }
 
   /** Open requests, newest first, with optional addressee filter and cursor pagination. */
@@ -271,7 +291,7 @@ export class RequestStore {
       .where(and(...clauses))
       .orderBy(desc(requestsTable.createdSeq), desc(requestsTable.id));
     const rows = filter.limit !== undefined ? base.limit(filter.limit).all() : base.all();
-    return rows.map((row) => ({ createdSeq: row.createdSeq, created: decodeCreated(row) }));
+    return rows.map((row) => ({ createdSeq: row.createdSeq, created: decodeCreated(row, this.artifacts) }));
   }
 
   /** Requests filtered by status, addressee, sender, and/or question name, oldest first. */
@@ -289,7 +309,10 @@ export class RequestStore {
     if (filter.question !== undefined) clauses.push(eq(requestsTable.question, filter.question));
     const query = this.db.client.select().from(requestsTable);
     const filtered = clauses.length === 0 ? query : query.where(and(...clauses));
-    return filtered.orderBy(asc(requestsTable.createdSeq), asc(requestsTable.id)).all().map(decodeState);
+    return filtered
+      .orderBy(asc(requestsTable.createdSeq), asc(requestsTable.id))
+      .all()
+      .map((row) => decodeState(row, this.artifacts));
   }
 
   /** Requests filtered by status, addressee, sender, and/or question name, newest first with cursor pagination. */
@@ -322,7 +345,7 @@ export class RequestStore {
       desc(requestsTable.id),
     );
     const rows = filter.limit !== undefined ? filtered.limit(filter.limit).all() : filtered.all();
-    return rows.map((row) => ({ createdSeq: row.createdSeq, state: decodeState(row) }));
+    return rows.map((row) => ({ createdSeq: row.createdSeq, state: decodeState(row, this.artifacts) }));
   }
 
   /** Count of open requests for `api.summarize`. */
@@ -390,21 +413,24 @@ export class RequestStore {
     created: Created,
     meta: { readonly seedRecordId: RecordId; readonly cause: RecordId | null; readonly seq: number },
   ): void {
+    const stored = storedCreated(created, this.artifacts);
     client
       .insert(requestsTable)
       .values({
-        id: created.id,
+        id: stored.id,
         seedRecordId: meta.seedRecordId,
         cause: meta.cause,
         status: "open",
-        question: created.question,
-        toJson: stableJson(created.to),
-        fromJson: created.from === undefined ? null : stableJson(created.from),
-        fromClientId: created.from?.kind === "client" ? created.from.id : null,
-        answerPolicy: created.answerPolicy ?? null,
-        inputJson: JSON.stringify(created.input),
-        deadline: created.deadline ?? null,
+        question: stored.question,
+        toJson: stableJson(stored.to),
+        fromJson: stored.from === undefined ? null : stableJson(stored.from),
+        fromClientId: stored.from?.kind === "client" ? stored.from.id : null,
+        answerPolicy: stored.answerPolicy ?? null,
+        inputJson: JSON.stringify(stored.input),
+        inputArtifactJson: stored.inputArtifact === undefined ? null : JSON.stringify(stored.inputArtifact),
+        deadline: stored.deadline ?? null,
         answerJson: null,
+        answerArtifactJson: null,
         byJson: null,
         createdSeq: meta.seq,
       })
@@ -427,11 +453,13 @@ export class RequestStore {
       .get();
     if (existing === undefined || existing.status !== "open") return false;
     if (existing.answerPolicy === "owner-only" && !operatorOk) return false;
+    const stored = storedAnswer(answer, this.artifacts, id);
     const updated = client
       .update(requestsTable)
       .set({
         status: "answered",
-        answerJson: JSON.stringify(answer),
+        answerJson: JSON.stringify(stored.answer),
+        answerArtifactJson: stored.answerArtifact === undefined ? null : JSON.stringify(stored.answerArtifact),
         byJson: by === undefined ? null : stableJson(by),
       })
       .where(and(eq(requestsTable.id, id), eq(requestsTable.status, "open")))

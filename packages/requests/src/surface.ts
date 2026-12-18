@@ -47,6 +47,7 @@ import {
   RequestId,
 } from "./records.ts";
 import { sameAddress, type Created } from "./state.ts";
+import { displayTitleOf } from "./entity.ts";
 import type { RequestStore } from "./store.ts";
 
 /** Escalate open requests to `urgent` once within 10 minutes of their deadline. */
@@ -92,7 +93,7 @@ function rowFromCreated(created: Created): RequestSurfaceRow {
     id: created.id,
     question: created.question,
     kind: created.input.kind,
-    title: created.input.title,
+    title: displayTitleOf(created),
     to: created.to,
     ...(created.from === undefined ? {} : { from: created.from }),
     ...(created.answerPolicy === undefined ? {} : { answerPolicy: created.answerPolicy }),

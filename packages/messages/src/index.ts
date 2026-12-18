@@ -36,7 +36,7 @@ import {
   issueId,
   sliceFieldUtf8,
 } from "@niwa-labs/core";
-import type { Action, ActionContext, ActionName, Address, Caller, RecordId } from "@niwa-labs/core";
+import type { Action, ActionContext, ActionName, Address, ArtifactStore, Caller, RecordId } from "@niwa-labs/core";
 import { bindingOf, plugin } from "@niwa-labs/plugin";
 import type { CallerBinding, MessagesOptions, Plugin } from "@niwa-labs/plugin";
 import { sessionSend } from "@niwa-labs/sessions/records";
@@ -57,6 +57,7 @@ import type {
 } from "./actions.ts";
 import { Message, MessageInput } from "./envelope.ts";
 import type { MessageId } from "./envelope.ts";
+import { hydratedMessage, keptMessage } from "./offload.ts";
 import { MessageDelivered, MessageReceived, MessageReceivedForSession, MessageSent, MessageToSession, birthOf, describeMessage } from "./records.ts";
 import { render } from "./render.ts";
 import { MESSAGES_MIGRATIONS, MessageStore, messagesTable } from "./store.ts";
@@ -194,6 +195,7 @@ export function messageSend(
   opts?: MessagesOptions,
   ids: MessageIdIssuer = defaultIssuer,
   store?: MessageStore,
+  artifacts?: ArtifactStore,
 ): Action<MessageSendInput, MessageReceipt, z.input<typeof MessageSendInput>> {
   const bind = bindingOf(opts);
   return action(messageSendRef, {
@@ -204,13 +206,14 @@ export function messageSend(
     async run(input, ctx): Promise<MessageReceipt> {
       const from = senderOf(ctx.caller, input.from, bind);
       const envelope = envelopeOf(input, from, ctx, ids);
+      const stored = keptMessage(envelope, artifacts ?? store?.artifacts);
       if (store !== undefined) {
         ctx.db.transaction((tx) => {
-          const record = tx.emit(MessageSent, envelope);
-          store.insert(tx.client, "sent", envelope, record);
+          const record = tx.emit(MessageSent, stored);
+          store.insert(tx.client, "sent", stored, record);
         });
       } else {
-        await ctx.emit(MessageSent, envelope);
+        await ctx.emit(MessageSent, stored);
       }
       return receiptOf(envelope, input.includeBody);
     },
@@ -228,6 +231,7 @@ export function messageReceive(
   opts?: MessagesOptions,
   ids: MessageIdIssuer = defaultIssuer,
   store?: MessageStore,
+  artifacts?: ArtifactStore,
 ): Action<MessageReceiveInput, MessageReceipt, z.input<typeof MessageReceiveInput>> {
   const bind = bindingOf(opts);
   return action(messageReceiveRef, {
@@ -237,13 +241,14 @@ export function messageReceive(
     async run(input, ctx): Promise<MessageReceipt> {
       const from = senderOf(ctx.caller, input.from, bind);
       const envelope = envelopeOf(input, from, ctx, ids);
+      const stored = keptMessage(envelope, artifacts ?? store?.artifacts);
       if (store !== undefined) {
         ctx.db.transaction((tx) => {
-          const record = tx.emit(MessageReceived, envelope);
-          store.insert(tx.client, "received", envelope, record);
+          const record = tx.emit(MessageReceived, stored);
+          store.insert(tx.client, "received", stored, record);
         });
       } else {
-        await ctx.emit(MessageReceived, envelope);
+        await ctx.emit(MessageReceived, stored);
       }
       return receiptOf(envelope, input.includeBody);
     },
@@ -266,7 +271,7 @@ export function messages(opts?: MessagesOptions): Plugin {
   const bind = bindingOf(opts);
   return plugin("messages", (api) => {
     api.db.migrate(MESSAGES_MIGRATIONS);
-    const store = new MessageStore(api.db);
+    const store = new MessageStore(api.db, api.artifacts);
     const surface = createMessagesSurface({ store, bind });
     api.offer(SURFACE_SOURCE, surface.source);
     for (const slice of surface.slices) {
@@ -275,8 +280,8 @@ export function messages(opts?: MessagesOptions): Plugin {
     api.offer(UI_MODULE, surface.uiModule);
     const issuer: MessageIdIssuer = { issue: (seed) => store.issueId(seed) };
     api.declare(MessageSent, MessageReceived, MessageDelivered);
-    api.action(messageSend(opts, issuer, store));
-    api.action(messageReceive(opts, issuer, store));
+    api.action(messageSend(opts, issuer, store, api.artifacts));
+    api.action(messageReceive(opts, issuer, store, api.artifacts));
     api.action(
       action(messageListRef, {
         recovery: "repeat",
@@ -408,9 +413,10 @@ export function messages(opts?: MessagesOptions): Plugin {
     for (const source of [MessageToSession, MessageReceivedForSession]) {
       api.on(source, { concurrency: Number.POSITIVE_INFINITY }, async (message, ctx) => {
         if (message.to.kind !== "session") return;
+        const whole = hydratedMessage(message, api.artifacts);
         const sent = await ctx.call(sessionSend, {
           session: { harness: message.to.harness, native: message.to.id },
-          message: render(message),
+          message: render(whole),
           operation: message.id,
         });
         await ctx.emit(MessageDelivered, { message, receipt: sent.receipt });
