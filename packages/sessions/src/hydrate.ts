@@ -20,37 +20,6 @@ export type StoredTurnSettled = z.output<typeof StoredTurnSettledResult>;
 export type PublicTurnSettled = z.output<typeof PublicTurnSettledResult>;
 export type StoredTurnEnded = z.output<typeof SessionTurnEnded.schema>;
 
-/** The fields of a request.answered record that may be kept as artifacts. */
-export interface StoredRequestAnswered {
-  readonly answer: unknown;
-  readonly answerArtifact?: ArtifactRef;
-  readonly how?: string;
-  readonly howArtifact?: ArtifactRef;
-  readonly area?: string;
-  readonly areaArtifact?: ArtifactRef;
-  readonly source?: string;
-  readonly sourceArtifact?: ArtifactRef;
-}
-
-/** An answered request with its answer and provenance read whole from their references. */
-export function hydrateRequestAnswered<T extends StoredRequestAnswered>(
-  data: T,
-  artifacts: ArtifactStore | undefined,
-): T {
-  const { answerArtifact, howArtifact, areaArtifact, sourceArtifact, ...rest } = data;
-  const answer = storedJson<unknown>(data.answer, answerArtifact, artifacts);
-  const how = storedDiagnostic(data.how, howArtifact, artifacts);
-  const area = storedDiagnostic(data.area, areaArtifact, artifacts);
-  const source = storedDiagnostic(data.source, sourceArtifact, artifacts);
-  return {
-    ...rest,
-    answer,
-    ...(how === undefined ? {} : { how }),
-    ...(area === undefined ? {} : { area }),
-    ...(source === undefined ? {} : { source }),
-  } as T;
-}
-
 /** The fields of an answer: inline when small, an artifact reference when large, absent when not given. */
 export function keptAnswerFields(
   value: string | undefined,

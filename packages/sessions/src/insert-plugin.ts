@@ -19,6 +19,7 @@ import { plugin } from "@niwa-labs/plugin";
 import type { ActionContext, Question, Timestamp } from "@niwa-labs/core";
 import type { Plugin, PluginMigration } from "@niwa-labs/plugin";
 import {
+  hydratedAnswered,
   QuestionName,
   RequestAnswered,
   RequestCancelledRecord,
@@ -39,7 +40,6 @@ import type { InsertEvent, PermissionAnswer, PermissionAskedEvent, SessionId } f
 
 import { PermissionIdSchema } from "./insert-routing.ts";
 import type { PermissionRouter } from "./insert-routing.ts";
-import { hydrateRequestAnswered } from "./hydrate.ts";
 
 /** A nested session was spawned inside a session. */
 export const NestedSpawned = record(
@@ -194,7 +194,7 @@ export function insertPlugin(options: InsertPluginOptions = {}): Plugin {
         if (row === undefined) return;
         const askedEvent = PermissionAskedEventSchema.parse(JSON.parse(row.eventJson));
         if (event.type === RequestAnswered.name) {
-          const answered = hydrateRequestAnswered(
+          const answered = hydratedAnswered(
             event.data as z.output<typeof RequestAnswered.schema>,
             api.artifacts,
           );

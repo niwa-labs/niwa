@@ -5,7 +5,6 @@ import { ARTIFACT_THRESHOLD, ArtifactMissing } from "@niwa-labs/core";
 import type { ArtifactRef, ArtifactStore } from "@niwa-labs/core";
 
 import {
-  hydrateRequestAnswered,
   hydrateSettledResult,
   hydrateTurnResult,
   keptAnswerFields,
@@ -172,32 +171,4 @@ test("a settled ended diagnostic offloads and other settled statuses pass throug
   const noAnswer = keptSettledResult({ status: "no-answer" }, artifacts);
   expect(hydrateSettledResult(noAnswer, artifacts)).toEqual({ status: "no-answer" });
   expect(() => hydrateSettledResult(kept, undefined)).toThrow(ArtifactMissing);
-});
-
-test("an answered request hydrates its whole answer and provenance texts", () => {
-  const artifacts = memoryArtifacts();
-  const bigAnswer = { ids: Array.from({ length: 4000 }, (_, index) => `option-id-${String(index)}`) };
-  const bigHow = bigText("how-");
-  const answerArtifact = artifacts.put(JSON.stringify(bigAnswer), "application/json");
-  const howArtifact = artifacts.put(bigHow, "text/plain; charset=utf-8");
-  const stored = {
-    id: "req-1",
-    answer: { ids: ["option-id-0"] },
-    answerArtifact,
-    how: "short",
-    howArtifact,
-    area: "keep-inline",
-    source: "keep-source",
-  };
-  const hydrated = hydrateRequestAnswered(stored, artifacts);
-  expect(hydrated.answer).toEqual(bigAnswer);
-  expect(hydrated.how).toBe(bigHow);
-  expect(hydrated.area).toBe("keep-inline");
-  expect(hydrated.source).toBe("keep-source");
-  expect("answerArtifact" in hydrated).toBe(false);
-  expect("howArtifact" in hydrated).toBe(false);
-
-  const legacy = { answer: { ids: ["only-inline"] }, source: "legacy" };
-  expect(hydrateRequestAnswered(legacy, artifacts)).toEqual(legacy);
-  expect(() => hydrateRequestAnswered({ answer: { ids: [] }, answerArtifact }, undefined)).toThrow(ArtifactMissing);
 });

@@ -24,6 +24,7 @@ import type { PluginApi } from "@niwa-labs/plugin";
 import type { RequestId } from "@niwa-labs/requests/records";
 import type { ReverseHandler } from "@niwa-labs/harness";
 import {
+  hydratedAnswered,
   QuestionName,
   RequestAnswered,
   RequestCancelledRecord,
@@ -36,7 +37,6 @@ import {
 
 import { SessionRefSchema, sessionRef } from "./identity.ts";
 import type { SessionRef } from "./identity.ts";
-import { hydrateRequestAnswered } from "./hydrate.ts";
 import { SessionDetached, SessionEnded } from "./records.ts";
 
 /** The id of one reverse request. */
@@ -228,7 +228,7 @@ export function installReverse(api: PluginApi): ReverseRouting {
     settling.add(requestId);
     try {
       if (event.type === RequestAnswered.name) {
-        const answered = hydrateRequestAnswered(
+        const answered = hydratedAnswered(
           event.data as z.output<typeof RequestAnswered.schema>,
           api.artifacts,
         );

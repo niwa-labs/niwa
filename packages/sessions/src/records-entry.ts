@@ -48,6 +48,7 @@ export {
   sameAddress,
 } from "./records.ts";
 export type { DeliveryReceipt, SessionSendInput, SessionSendOutput } from "./records.ts";
+export { hydrateSettledResult, hydrateTurnResult } from "./hydrate.ts";
 export {
   BelongingSchema,
   BoxProfileSummarySchema,

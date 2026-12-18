@@ -5511,9 +5511,10 @@ ${message}`,
       if (sent.track?.retry !== undefined && retryCancelled(ref, sent.track.lineage?.logicalTurn ?? turn, journal)) {
         return { status: "ended", how: "interrupted" };
       }
-      const result = journal.find({ type: SessionTurnResult.name, field: "session", equals: ref })
-        .map((row) => hydrateTurnResult(SessionTurnResult.schema.parse(row.data), api.artifacts))
+      const stored = journal.find({ type: SessionTurnResult.name, field: "session", equals: ref })
+        .map((row) => SessionTurnResult.schema.parse(row.data))
         .find((row) => row.turn === turn);
+      const result = stored === undefined ? undefined : hydrateTurnResult(stored, api.artifacts);
       if (result !== undefined) {
         const retry = retryRows(ref, journal).find((row) => row.previousTurn === turn);
         if (retry !== undefined) {

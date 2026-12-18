@@ -207,7 +207,7 @@ test("large tracked turn answer and diagnostic offload to artifacts and hydrate 
   const home = await tempHome();
   const native = sessionId(HARNESS, "offload-1");
   const bigAnswer = "answer-".repeat(60 * 1024); // > 400 KiB
-  const bigDiagnostic = "diagnostic-".repeat(26 * 1024); // > 400 KiB
+  const bigDiagnostic = "diagnostic-".repeat(40 * 1024); // > 400 KiB
   const control = new TurnControl(native);
   control.onSend = (turn, message) => {
     control.push({ kind: "turn-started", turn });
@@ -381,6 +381,38 @@ test("legacy inline turn records hydrate without artifact references", async () 
     const results = (await host.records.read({ types: [SessionTurnResult] })).map((row) => row.data);
     expect(results[0]?.answer).toBe(legacyAnswer);
     expect("answerArtifact" in results[0]!).toBe(false);
+  } finally {
+    await host.close();
+    await home.cleanup();
+  }
+}, 20_000);
+
+test("a wait reads only its own turn artifact and ignores a missing one", async () => {
+  const home = await tempHome();
+  const control = new TurnControl(sessionId(HARNESS, "missing-artifact-1"));
+  const host = createNiwa({ home: home.path });
+  host.use(sessions({ sandbox: openBoxes(), harnesses: [{ instance: makeHarness(), control }] }));
+  try {
+    await host.serve();
+    const { session, ref } = await host.call(sessionStart, { harness: HARNESS, prompt: "" });
+    await host.emit(SessionTurnResult, {
+      session: ref,
+      turn: 1,
+      how: "completed",
+      answerArtifact: { digest: `sha256:${"0".repeat(64)}`, size: 500_000, type: "text/plain; charset=utf-8" },
+    });
+    await host.emit(SessionInputSending, { session: ref, operation: "after-missing", digest: "sha256:after-missing" });
+    await host.emit(SessionInputSettled, {
+      session: ref,
+      operation: "after-missing",
+      outcome: { status: "accepted", receipt: { status: "started", turn: 2 } },
+      track: {},
+    });
+    await host.emit(SessionTurnResult, { session: ref, turn: 2, how: "completed", answer: "second answer" });
+    expect(await host.call(sessionTurnWait, { session, operation: "after-missing", timeoutMs: 300 })).toEqual({
+      status: "completed",
+      value: "second answer",
+    });
   } finally {
     await host.close();
     await home.cleanup();

@@ -21,6 +21,7 @@ import { plugin } from "@niwa-labs/plugin";
 import type { Question } from "@niwa-labs/core";
 import type { Plugin, PluginMigration } from "@niwa-labs/plugin";
 import {
+  hydratedAnswered,
   QuestionName,
   RequestAnswered,
   RequestCancelledRecord,
@@ -44,7 +45,6 @@ import type {
 } from "@niwa-labs/harness";
 
 import { HarnessProposed } from "./discover.ts";
-import { hydrateRequestAnswered } from "./hydrate.ts";
 
 /** The name of the question the owner is asked about a discovered harness. */
 export const HARNESS_CONFIRM_QUESTION = "harness.confirm";
@@ -173,7 +173,7 @@ export function harnessConfirm(options: HarnessConfirmOptions): Plugin {
           .get();
         if (row === undefined) return;
         if (event.type === RequestAnswered.name) {
-          const answered = hydrateRequestAnswered(
+          const answered = hydratedAnswered(
             event.data as z.output<typeof RequestAnswered.schema>,
             api.artifacts,
           );
