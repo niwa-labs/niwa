@@ -445,3 +445,90 @@ test("wait.any cleans up all SQLite rows and in-memory listeners on cancel and c
   expect(querySqlite<{ id: string }>(home.path, "SELECT id FROM workflow_waits WHERE run_id = ?", started.run)).toEqual([]);
 });
 
+test("wait.any settles when an earlier plugin synchronously emits in onCommit during the target transaction", async () => {
+  const TargetClosed = record("reenter.closed", z.object({ id: z.string() }));
+  const Rollup = record("reenter.rollup", z.object({ id: z.string() }));
+  const ProjectionChanged = record("reenter.projection", z.object({ id: z.string() }));
+
+  const home = await tempHome();
+  homes.push(home);
+  const clock = testClock(1_700_000_000_000);
+
+  const niwa = createNiwa({ home: home.path, clock });
+  niwa.use(requests());
+  niwa.use(timers([]));
+
+  // Installed BEFORE workflow (matching continuity before workflow): synchronously emits a follow-up
+  // record inside api.onCommit when it sees the multi-record transaction containing TargetClosed + Rollup.
+  niwa.use(
+    plugin("reenter-projector", (api) => {
+      api.declare(TargetClosed, Rollup, ProjectionChanged);
+      api.onCommit((records) => {
+        for (const row of records) {
+          if (row.type === Rollup.name) {
+            api.db.transaction((tx) => {
+              tx.emit(ProjectionChanged, { id: (row.data as { id: string }).id });
+            });
+          }
+        }
+      });
+      api.action(
+        action("reenter.close", {
+          description: "Commit target closed and rollup together in one transaction",
+          input: z.object({ id: z.string() }),
+          output: z.object({ ok: z.boolean() }),
+          recovery: "do-not-repeat",
+          effect: "record",
+          run: ({ id }) =>
+            api.db.transaction((tx) => {
+              tx.emit(TargetClosed, { id });
+              tx.emit(Rollup, { id });
+              return { ok: true };
+            }),
+        }),
+      );
+    }),
+  );
+
+  niwa.use(workflow({ triggers: [TargetClosed, Rollup, ProjectionChanged], parkAfterMs: 25 }));
+  await niwa.serve();
+  hosts.push(niwa);
+
+  const wf = (name: string) => actionName(`workflow.${name}`) as ActionName;
+  const file = join(home.path, "wait-any-reentrant-commit.ts");
+  await writeFile(
+    file,
+    `export default workflow(
+      {
+        description: "wait on event emitted alongside a synchronous onCommit projector",
+        input: z.object({ id: z.string() }),
+        output: z.object({ tag: z.string().optional(), id: z.string() }),
+      },
+      async (input, niwa) => {
+        const hit = await niwa.wait.any("done", [
+          { kind: "event", type: "reenter.closed", filter: { id: input.id }, tag: "closed" },
+          { kind: "timer", after: "1h", tag: "timeout" },
+        ]);
+        const data = hit.data as { id: string };
+        return { tag: hit.tag, id: data.id };
+      },
+    );\n`,
+  );
+
+  const started = (await niwa.call(wf("start"), { file, args: { id: "m-1" } })) as { run: string };
+  await eventually(() => {
+    const rows = querySqlite<{ id: string }>(home.path, "SELECT id FROM workflow_waits WHERE run_id = ?", started.run);
+    return rows.length === 2;
+  });
+
+  await niwa.call(actionName("reenter.close") as ActionName, { id: "m-1" });
+
+  const done = (await niwa.call(wf("wait"), { run: started.run, timeoutMs: 5_000 })) as {
+    state: string;
+    outcome?: { status: string; result?: { tag?: string; id: string } };
+  };
+  expect(done.state).toBe("finished");
+  expect(done.outcome?.status).toBe("done");
+  expect(done.outcome?.result).toEqual({ tag: "closed", id: "m-1" });
+});
+

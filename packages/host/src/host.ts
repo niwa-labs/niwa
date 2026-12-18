@@ -828,6 +828,9 @@ class Niwa implements Host {
   private pluginOp: Promise<void> = Promise.resolve();
   /** Active synchronous `db.transaction` frames buffering records until outermost commit. */
   private readonly txStack: Array<{ readonly committed: StoredRecord[] }> = [];
+  /** Queued committed batches awaiting FIFO publication so re-entrant `onCommit` writes never overtake outer commits. */
+  private readonly publishQueue: StoredRecord[][] = [];
+  private publishing = false;
   private server: Bun.UnixSocketListener<Connection> | undefined;
   private serving: Promise<void> | undefined;
   private pumpQueued = false;
@@ -4233,31 +4236,43 @@ class Niwa implements Host {
   /**
    * Hand committed records to the observers, and wake the work that waits for them.
    *
-   * Every record reaches the feeds before anything reacts: a reaction writes records of its own,
-   * and those must not overtake the rest of this commit.
+   * Publication is strictly FIFO and non-re-entrant: if a synchronous `onCommit` listener
+   * commits follow-up records of its own, those queue behind the current batch so feeds and
+   * later listeners always observe commits in monotonic journal sequence order.
    */
   private publish(records: StoredRecord[]): void {
-    for (const wake of [...this.commitWaiters]) wake();
-    for (const feed of this.feeds) {
-      for (const record of records) feed.push(record);
-    }
-    let needPump = false;
-    for (const listener of this.commitListenersSnapshot()) {
-      try {
-        listener(records);
-      } catch (error) {
-        this.fail("commit listener", error);
+    if (records.length === 0) return;
+    this.publishQueue.push(records);
+    if (this.publishing) return;
+    this.publishing = true;
+    try {
+      while (this.publishQueue.length > 0) {
+        const batch = this.publishQueue.shift()!;
+        for (const wake of [...this.commitWaiters]) wake();
+        for (const feed of this.feeds) {
+          for (const record of batch) feed.push(record);
+        }
+        let needPump = false;
+        for (const listener of this.commitListenersSnapshot()) {
+          try {
+            listener(batch);
+          } catch (error) {
+            this.fail("commit listener", error);
+          }
+        }
+        for (const record of batch) {
+          if (CORE_TYPE_NAMES.has(record.type)) {
+            // A closed grant is the one core record that plugins react to: they stop what it covered.
+            if (record.type === CORE_TYPES.accessClosed) needPump = true;
+            continue;
+          }
+          needPump = true;
+        }
+        if (needPump) this.requestPump();
       }
+    } finally {
+      this.publishing = false;
     }
-    for (const record of records) {
-      if (CORE_TYPE_NAMES.has(record.type)) {
-        // A closed grant is the one core record that plugins react to: they stop what it covered.
-        if (record.type === CORE_TYPES.accessClosed) needPump = true;
-        continue;
-      }
-      needPump = true;
-    }
-    if (needPump) this.requestPump();
   }
 
   // --- the public API --------------------------------------------------------

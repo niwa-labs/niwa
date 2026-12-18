@@ -432,3 +432,84 @@ test("ctx.db.transaction inside an invocation preserves handler actor, invocatio
   expect(committed[0]!.root).toBe(wake.root);
   expect(committed[0]!.id).toEndWith("/emit/1");
 });
+
+test("re-entrant tx.emit inside onCommit queues FIFO so later listeners observe strictly monotonic seq order", async () => {
+  const Primary = record("fifo.primary", z.object({ id: z.string() }));
+  const Derived = record("fifo.derived", z.object({ id: z.string() }));
+  const Third = record("fifo.third", z.object({ id: z.string() }));
+
+  const { host } = await makeHost({ database: ":memory:" });
+  const listenerBSeen: Array<{ type: string; seq: number }> = [];
+  const feedSeen: Array<{ type: string; seq: number }> = [];
+
+  // Plugin A is installed BEFORE Plugin B and synchronously commits Derived inside its onCommit listener.
+  host.use(
+    plugin("fifo-a", (api) => {
+      api.declare(Primary, Derived);
+      api.onCommit((records) => {
+        for (const r of records) {
+          if (r.type === Primary.name) {
+            api.db.transaction((tx) => {
+              tx.emit(Derived, { id: (r.data as { id: string }).id });
+            });
+          }
+        }
+      });
+      api.action(
+        action("fifo.trigger", {
+          description: "Emit a primary record inside a transaction.",
+          input: z.object({ id: z.string() }),
+          output: z.object({ seq: z.number() }),
+          recovery: "repeat",
+          effect: "record",
+          world: "niwa",
+          run: ({ id }) =>
+            api.db.transaction((tx) => {
+              const rec = tx.emit(Primary, { id });
+              return { seq: Number(rec.seq) };
+            }),
+        }),
+      );
+    }),
+  );
+
+  // Plugin B is installed AFTER Plugin A, observes all commits, and emits Third when seeing Primary.
+  host.use(
+    plugin("fifo-b", (api) => {
+      api.declare(Third);
+      api.onCommit((records) => {
+        for (const r of records) {
+          if (r.type === Primary.name || r.type === Derived.name || r.type === Third.name) {
+            listenerBSeen.push({ type: r.type, seq: Number(r.seq) });
+          }
+          if (r.type === Primary.name) {
+            api.db.transaction((tx) => {
+              tx.emit(Third, { id: (r.data as { id: string }).id });
+            });
+          }
+        }
+      });
+    }),
+  );
+
+  await host.serve();
+  const feed = host.records.since({ types: [Primary.name, Derived.name, Third.name] });
+  const drainFeed = (async () => {
+    for await (const rec of feed) {
+      feedSeen.push({ type: rec.type, seq: Number(rec.seq) });
+      if (feedSeen.length >= 3) break;
+    }
+  })();
+  await Promise.resolve();
+
+  await host.call(actionName("fifo.trigger"), { id: "e1" });
+  await drainFeed;
+
+  expect(listenerBSeen.map((x) => x.type)).toEqual([Primary.name, Derived.name, Third.name]);
+  expect(listenerBSeen[0]!.seq).toBeLessThan(listenerBSeen[1]!.seq);
+  expect(listenerBSeen[1]!.seq).toBeLessThan(listenerBSeen[2]!.seq);
+
+  expect(feedSeen.map((x) => x.type)).toEqual([Primary.name, Derived.name, Third.name]);
+  expect(feedSeen[0]!.seq).toBeLessThan(feedSeen[1]!.seq);
+  expect(feedSeen[1]!.seq).toBeLessThan(feedSeen[2]!.seq);
+});

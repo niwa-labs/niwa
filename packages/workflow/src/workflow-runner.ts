@@ -486,6 +486,8 @@ export class WorkflowRunner {
   private readonly cleanedUp = new Set<string>();
   /** Record ids already projected atomically to Drizzle inside our own transaction. */
   private readonly syncedRecordIds = new Set<string>();
+  /** Highest journal sequence already dispatched by `handleCommit`, independent of external `store.catchUp()`. */
+  private processedCommitSeq = 0;
 
   constructor(private readonly deps: WorkflowRunnerDeps) {}
 
@@ -694,6 +696,8 @@ export class WorkflowRunner {
     this.ctx = serviceCtx;
     const reader = this.journal();
     this.deps.store.catchUp(reader);
+    const bootHeadSeq = typeof reader.last === "function" ? Number(reader.last()) : Number(this.deps.store.lastSeq);
+    this.processedCommitSeq = Math.max(Number(this.deps.store.lastSeq), bootHeadSeq);
     if (this.deps.db.open) this.deps.db.compactStoredPayloads();
     if (this.deps.db.open && this.deps.db.listRuns().length === 0) {
       const existing = reader.since(seq(0), undefined, 100_000);
@@ -814,6 +818,7 @@ export class WorkflowRunner {
 
     return async () => {
       this.closed = true;
+      this.processedCommitSeq = 0;
       this.unsubCommit?.();
       this.unsubCommit = undefined;
       for (const cancel of this.timers.values()) cancel();
@@ -1050,9 +1055,10 @@ export class WorkflowRunner {
     }
 
     for (const row of records) {
-      const prevSeq = this.deps.store.lastSeq;
       this.deps.store.absorb(row);
-      if (row.seq <= prevSeq) continue;
+      const rowSeq = Number(row.seq);
+      if (rowSeq <= this.processedCommitSeq) continue;
+      this.processedCommitSeq = rowSeq;
 
       // 1. Check indexed record waiters (any record type).
       const byType = this.recordWaiters.get(row.type);
