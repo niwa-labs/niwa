@@ -92,6 +92,35 @@ test("a >400 KiB message data field is kept whole while its small text stays in 
   }
 });
 
+test("an offloaded assignment keeps type, task and addressee inline so task triggers still match", async () => {
+  const home = await tempHome();
+  const niwa = await serve(home.path);
+  try {
+    const receipt = await niwa.call(messageSend(), {
+      to: { kind: "agent", id: "executor:fake-harness" },
+      task: "task-111111",
+      body: { type: "assignment", text: `assignment-${`a`.repeat(BIG)}` },
+    });
+    const records = await niwa.records.read({ types: ["message.sent"] });
+    const data = records[0]!.data as {
+      to: { kind: string; id: string };
+      task?: string;
+      body: { type: string; text: string };
+      bodyArtifact?: ArtifactRef;
+    };
+    expect(data.to).toEqual({ kind: "agent", id: "executor:fake-harness" });
+    expect(data.task).toBe("task-111111");
+    expect(data.body.type).toBe("assignment");
+    expect(data.bodyArtifact?.digest).toMatch(/^sha256:[0-9a-f]{64}$/);
+    expect(Buffer.byteLength(JSON.stringify(records[0]!.data))).toBeLessThan(16 * 1024);
+    const got = await niwa.call(messageGetRef, { id: receipt.id });
+    expect(got.body.text).toBe(`assignment-${`a`.repeat(BIG)}`);
+  } finally {
+    await niwa.close();
+    await home.cleanup();
+  }
+});
+
 test("legacy inline message rows decode without an artifact store after the artifact column is added", () => {
   const sqlite = new Database(":memory:");
   sqlite.exec(MESSAGES_MIGRATIONS[0]!.sql!);

@@ -19,9 +19,6 @@ const STUB_JSON_BYTES = 2048;
 /** The most options a stored question keeps inline. */
 const STUB_OPTIONS = 8;
 
-/** The most picked ids a stored answer keeps inline. */
-const STUB_IDS = 8;
-
 function bytesOf(text: string): number {
   return Buffer.byteLength(text);
 }
@@ -62,7 +59,10 @@ function boundJson(value: unknown, ref: ArtifactRef, id: string, what: string): 
 
 function boundedOptions(options: readonly QuestionOption[], ref: ArtifactRef, id: string): QuestionOption[] {
   return options.slice(0, STUB_OPTIONS).map((option) => ({
-    id: bytesOf(option.id) <= 128 ? option.id : OptionIdSchema.parse(previewOf(option.id, 32)),
+    id:
+      bytesOf(option.id) <= 128
+        ? option.id
+        : OptionIdSchema.parse(pointerNote(bytesOf(option.id), ref, id, "option id")),
     label: boundedString(option.label, ref, id, "option label"),
     ...(option.description === undefined
       ? {}
@@ -138,11 +138,7 @@ export function summarizeAnswer(answer: Answer, ref: ArtifactRef, id: string): A
     return { form: boundJson(answer.form, ref, id, "answer form") };
   }
   if ("ids" in answer) {
-    return {
-      ids: answer.ids.slice(0, STUB_IDS).map((value) =>
-        bytesOf(value) <= 128 ? value : OptionIdSchema.parse(previewOf(value, 32)),
-      ),
-    } as Answer;
+    return { text: pointerNote(bytesOf(JSON.stringify(answer)), ref, id, "answer ids") };
   }
   return answer;
 }

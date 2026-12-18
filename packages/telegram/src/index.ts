@@ -24,8 +24,8 @@
  * request in the record of the message, by bot, chat and message.
  */
 
-import { NotSent, OptionIdSchema, action, client, optionsOf, owner, providerWrote, questionLines, record } from "@niwa-labs/core";
-import type { Action, ActionContext, Answer, Caller, JournalReader, Outcome, RecordType, SpeaksFor, StoredRecord } from "@niwa-labs/core";
+import { NotSent, OptionIdSchema, action, client, optionsOf, owner, providerWrote, questionLines, record, storedJson } from "@niwa-labs/core";
+import type { Action, ActionContext, Answer, ArtifactStore, Caller, JournalReader, Outcome, RecordType, SpeaksFor, StoredRecord } from "@niwa-labs/core";
 import { AgentTurnFailed, AgentTurnQueued, AgentTurnReplied, agentTell } from "@niwa-labs/agent/records";
 import { bindingOf, plugin } from "@niwa-labs/plugin";
 import type { CallerBinding, Plugin, PluginApi, PluginDb, ServiceContext } from "@niwa-labs/plugin";
@@ -640,6 +640,8 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
 
   /** The journal and store, bound when the plugin sets up on the host. */
   let journal: (() => JournalReader | undefined) | undefined;
+  /** The artifacts of the host, bound when the plugin sets up on the host. */
+  let artifacts: ArtifactStore | undefined;
   let postedStore: TelegramStore | undefined;
 
   /** Post a request addressed to the owner: what it asks, as the message and the buttons that answer it. */
@@ -652,7 +654,7 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
     world: "external",
     run: async (input, ctx) => {
       const reader = journal?.();
-      const created = reader === undefined ? undefined : createdOf(reader, input.request);
+      const created = reader === undefined ? undefined : createdOf(reader, input.request, artifacts);
       if (created === undefined) throw new NotSent(`there is no request "${input.request}"`);
       if (created.to.kind !== "owner") throw new NotSent(`the request "${input.request}" is not addressed to the owner`);
       if (reader !== undefined && endedIn(reader, input.request)) throw new NotSent(`the request "${input.request}" is ended`);
@@ -679,6 +681,7 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
 
   const built = plugin(PLUGIN_NAME, (api: PluginApi) => {
     journal = () => api.journal?.();
+    artifacts = api.artifacts;
     api.db.migrate(TELEGRAM_MIGRATIONS);
     const store = new TelegramStore(api.db);
     postedStore = store;
@@ -740,7 +743,8 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
       try {
         if (event.type === RequestAnswered.name) {
           const answered = event.data as z.output<typeof RequestAnswered.schema>;
-          if ("ids" in answered.answer && answered.answer.ids[0] === RETRY) {
+          const answer = storedJson<Answer>(answered.answer, answered.answerArtifact, api.artifacts);
+          if ("ids" in answer && answer.ids[0] === RETRY) {
             await attemptDelivery(ctx, pending);
           }
         }
@@ -880,12 +884,16 @@ function endedIn(journal: JournalReader, request: string): boolean {
     providerWrote(row, "requests") && (!onlyOwner || type !== RequestAnswered.name || operatorAnswered(row))));
 }
 
-/** The request as it was created, when the journal holds it. */
-function createdOf(journal: JournalReader, request: string): Created | undefined {
+/** The request as it was created, when the journal holds it; its input is read whole from its artifact. */
+function createdOf(journal: JournalReader, request: string, artifacts?: ArtifactStore): Created | undefined {
   const found = journal.find({ type: RequestCreated.name, field: "id", equals: request }).find((row) => providerWrote(row, "requests"));
   if (found === undefined) return undefined;
   const parsed = RequestCreated.schema.safeParse(found.data);
-  return parsed.success ? parsed.data : undefined;
+  if (!parsed.success) return undefined;
+  const created = parsed.data;
+  if (artifacts === undefined || created.inputArtifact === undefined) return created;
+  const { inputArtifact: _artifact, ...rest } = created;
+  return { ...rest, input: storedJson<typeof created.input>(created.input, created.inputArtifact, artifacts) };
 }
 
 /** A message of a chat of a bot: a message id alone is not unique. */

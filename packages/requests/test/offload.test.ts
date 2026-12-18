@@ -25,6 +25,7 @@ import {
   requests,
 } from "../src/index.ts";
 import { fold } from "../src/state.ts";
+import { summarizeAnswer } from "../src/offload.ts";
 import { REQUESTS_MIGRATIONS, RequestStore } from "../src/store.ts";
 
 const BIG = 450_000;
@@ -208,4 +209,23 @@ test("legacy inline request and answer rows decode without an artifact store aft
   const foldedState = folded.get("req-333333" as never);
   expect(foldedState?.status).toBe("answered");
   expect(foldedState?.status === "answered" ? foldedState.answer : undefined).toEqual({ text: "inline answer" });
+});
+
+test("a large ids answer keeps no truncated ids and its stub names the full size and request.get hint", () => {
+  const ids = Array.from({ length: 20_000 }, (_, index) => `opt-${String(index)}-${`x`.repeat(20)}`) as never[];
+  const answer: Answer = { ids };
+  const ref: ArtifactRef = {
+    digest: `sha256:${"a".repeat(64)}`,
+    size: 450_000,
+    type: "application/json",
+  };
+  const stub = summarizeAnswer(answer, ref, "req-123456");
+  expect("ids" in stub).toBe(false);
+  expect("text" in stub).toBe(true);
+  if ("text" in stub) {
+    expect(stub.text).toContain(String(Buffer.byteLength(JSON.stringify(answer))));
+    expect(stub.text).toContain('request.get "req-123456"');
+    expect(stub.text).toContain(ref.digest);
+    expect(stub.text.length).toBeLessThan(1024);
+  }
 });

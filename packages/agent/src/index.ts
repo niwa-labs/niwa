@@ -37,6 +37,7 @@ import {
   owner as ownerAddress,
   providerWrote,
   sliceFieldUtf8,
+  storedJson,
 } from "@niwa-labs/core";
 import type { ActionContext, Address, Caller, HandlerContext, StoredRecord } from "@niwa-labs/core";
 import { z } from "zod";
@@ -424,16 +425,19 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
       api.on(source, { concurrency: Number.POSITIVE_INFINITY }, async (message, ctx, record) => {
         if (!providerWrote(record, "messages")) return;
         if (message.to.kind !== "agent" || !defined().has(message.to.id)) return;
-        const task = message.task !== undefined && ["update", "result", "failure"].includes(message.body.type) ? message.task : undefined;
+        const whole = message.bodyArtifact === undefined
+          ? message
+          : { ...message, body: storedJson<Message["body"]>(message.body, message.bodyArtifact, api.artifacts) };
+        const task = whole.task !== undefined && ["update", "result", "failure"].includes(whole.body.type) ? whole.task : undefined;
         await ctx.call(agentInternalTurnQueue, {
           agent: message.to.id,
-          turn: message.id,
+          turn: whole.id,
           kind: task === undefined ? "message" : "fact",
-          author: message.from,
-          ...(message.replyTo === undefined ? {} : { replyTo: message.replyTo }),
+          author: whole.from,
+          ...(whole.replyTo === undefined ? {} : { replyTo: whole.replyTo }),
           // A message carries whole: the contract of an assignment is in it, not only its text. A fact about a
           // task is its words; the head of the turn says which task it is about.
-          text: task === undefined ? contentText(message) : message.body.text,
+          text: task === undefined ? contentText(whole) : whole.body.text,
           ...(task === undefined ? {} : { source: { kind: "task" as const, task } }),
         });
       });
