@@ -8,8 +8,8 @@
 import { and, asc, desc, eq, gte, isNull, lt, or } from "drizzle-orm";
 import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
-import { CORE_TYPES } from "@niwa-labs/core";
-import type { JournalReader } from "@niwa-labs/core";
+import { CORE_TYPES, storedText } from "@niwa-labs/core";
+import type { ArtifactRef, ArtifactStore, JournalReader } from "@niwa-labs/core";
 import type { DrizzleDb, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 import {
   SessionMarked,
@@ -71,6 +71,7 @@ export const agentTurnsTable = sqliteTable(
     authorJson: text("author_json").notNull(),
     replyToJson: text("reply_to_json"),
     text: text("text").notNull(),
+    textArtifactJson: text("text_artifact_json"),
     sourceJson: text("source_json"),
     attachment: text("attachment"),
     more: integer("more"),
@@ -235,6 +236,11 @@ CREATE TABLE IF NOT EXISTS agent_session_marks (
 );
 `,
   },
+  {
+    version: 2,
+    name: "add_agent_turn_text_artifact",
+    sql: `ALTER TABLE agent_turns ADD COLUMN text_artifact_json TEXT;`,
+  },
 ];
 
 type TurnRow = typeof agentTurnsTable.$inferSelect;
@@ -279,7 +285,8 @@ export interface StoredAttachment {
   readonly pending: boolean;
 }
 
-function decodeTurn(row: TurnRow): StoredTurn {
+function decodeTurn(row: TurnRow, artifacts: ArtifactStore | undefined): StoredTurn {
+  const textArtifact = row.textArtifactJson === null ? undefined : (JSON.parse(row.textArtifactJson) as ArtifactRef);
   return {
     agent: row.agent,
     turn: row.turn,
@@ -287,7 +294,7 @@ function decodeTurn(row: TurnRow): StoredTurn {
     status: row.status as "queued" | "delivered" | "failed",
     author: JSON.parse(row.authorJson) as TurnAuthor,
     ...(row.replyToJson === null ? {} : { replyTo: JSON.parse(row.replyToJson) as StoredTurn["replyTo"] }),
-    text: row.text,
+    text: storedText(row.text, textArtifact, artifacts),
     ...(row.sourceJson === null ? {} : { source: JSON.parse(row.sourceJson) as TurnSource }),
     ...(row.attachment === null ? {} : { attachment: row.attachment }),
     ...(row.more === null ? {} : { more: row.more !== 0 }),
@@ -334,7 +341,10 @@ function decodeAttachment(row: AttachmentRow): StoredAttachment {
 
 /** Indexed Drizzle-backed store for `@niwa-labs/agent`. */
 export class AgentStore {
-  constructor(private readonly db: PluginDb) {}
+  constructor(
+    private readonly db: PluginDb,
+    readonly artifacts?: ArtifactStore,
+  ) {}
 
   /** All runtime-created agents in creation order. */
   runtimeAgents(): Array<{ readonly name: string; readonly definition: AgentDefinition }> {
@@ -410,7 +420,7 @@ export class AgentStore {
       .where(and(eq(agentTurnsTable.agent, agent), eq(agentTurnsTable.status, "queued")))
       .orderBy(asc(agentTurnsTable.seq))
       .all()
-      .map(decodeTurn);
+      .map((row) => decodeTurn(row, this.artifacts));
   }
 
   /** Failed turns for an agent, newest first. */
@@ -422,7 +432,7 @@ export class AgentStore {
       .where(and(eq(agentTurnsTable.agent, agent), eq(agentTurnsTable.status, "failed")))
       .orderBy(desc(agentTurnsTable.seq))
       .all()
-      .map(decodeTurn);
+      .map((row) => decodeTurn(row, this.artifacts));
   }
 
   /** Whether a specific turn is still waiting (status = 'queued') for an agent. */
@@ -447,14 +457,14 @@ export class AgentStore {
       .limit(limit)
       .all()
       .reverse()
-      .map(decodeTurn);
+      .map((row) => decodeTurn(row, this.artifacts));
   }
 
   /** Direct O(1) lookup of a turn by id. */
   turnById(turn: string): StoredTurn | undefined {
     if (!this.db.open) return undefined;
     const row = this.db.client.select().from(agentTurnsTable).where(eq(agentTurnsTable.turn, turn)).get();
-    return row === undefined ? undefined : decodeTurn(row);
+    return row === undefined ? undefined : decodeTurn(row, this.artifacts);
   }
 
   /** Direct O(1) lookup of a recorded digest advance by operation id. */
@@ -620,6 +630,7 @@ export class AgentStore {
         authorJson: JSON.stringify(d.author),
         replyToJson: d.replyTo === undefined ? null : JSON.stringify(d.replyTo),
         text: d.text,
+        textArtifactJson: d.textArtifact === undefined ? null : JSON.stringify(d.textArtifact),
         sourceJson: d.source === undefined ? null : JSON.stringify(d.source),
         attachment: d.attachment ?? null,
         more: d.more === undefined ? null : d.more ? 1 : 0,

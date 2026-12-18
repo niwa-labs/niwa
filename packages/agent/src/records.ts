@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 
 import { z } from "zod";
 
-import { Address, actionRef, providerWrote, record, stableJson } from "@niwa-labs/core";
+import { Address, ArtifactRefSchema, actionRef, providerWrote, record, stableJson } from "@niwa-labs/core";
 import { ReplyRoute } from "@niwa-labs/messages/records";
 import { offerKey, trigger } from "@niwa-labs/plugin";
 import type { OfferKey, Trigger } from "@niwa-labs/plugin";
@@ -169,6 +169,8 @@ export const AgentTurnQueued = record(
     author: TurnAuthor,
     replyTo: ReplyRoute.optional(),
     text: z.string(),
+    /** The text, kept as an artifact when it is larger than a record may hold. Ref wins over `text`. */
+    textArtifact: ArtifactRefSchema.optional(),
     source: TurnSource.optional(),
     attachment: z.string().optional(),
     more: z.boolean().optional(),

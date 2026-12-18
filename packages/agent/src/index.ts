@@ -100,6 +100,7 @@ import {
 import type { AgentDefinitionInput, AgentStatus, TurnAuthor, TurnSource } from "./records.ts";
 
 import { readDigest, sameLocatorPosition } from "./digest.ts";
+import { hydratedTurn, keptTurn } from "./offload.ts";
 import {
   AGENT_MIGRATIONS,
   AgentStore,
@@ -239,7 +240,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
   const made = plugin("agents", (api: PluginApi) => {
     api.declare(...AGENT_TYPES);
     api.db.migrate(AGENT_MIGRATIONS);
-    const store = new AgentStore(api.db);
+    const store = new AgentStore(api.db, api.artifacts);
     if (options.digests !== false) {
       api.offer(BUILTIN_WORKFLOW, {
         name: "session-digest",
@@ -345,9 +346,10 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         world: "niwa",
         run: async (payload, ctx) => {
           requireAgentHandler(ctx.caller);
+          const stored = keptTurn(payload, api.artifacts);
           ctx.db.transaction((tx) => {
-            const record = tx.emit(AgentTurnQueued, payload);
-            store.recordTurnQueued(tx.client, payload, record.seq);
+            const record = tx.emit(AgentTurnQueued, stored);
+            store.recordTurnQueued(tx.client, stored, record.seq);
           });
           return {};
         },
@@ -625,8 +627,9 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         queries: [{ types: [AgentTurnQueued.name], filter: { agent: name } }],
         handler: async (data: unknown, ctx: HandlerContext, record: StoredRecord) => {
           if (!providerWrote(record, "agents")) return;
-          const turn = AgentTurnQueued.schema.parse(data);
-          if (!store.isWaiting(name, turn.turn)) return;
+          const queued = AgentTurnQueued.schema.parse(data);
+          if (!store.isWaiting(name, queued.turn)) return;
+          const turn = hydratedTurn(queued, api.artifacts);
           const delivered = deliver(turn, ctx);
           delivering.set(turn.turn, delivered);
           try {
@@ -1051,14 +1054,14 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         run: async (input, ctx) => {
           require(input.agent);
           const turn = factId(String(ctx.operationId));
-          const payload = {
+          const payload = keptTurn({
             agent: input.agent,
             turn,
             kind: "fact" as const,
             author: authorOf(ctx.caller),
             text: input.text,
             ...(input.source === undefined ? {} : { source: input.source }),
-          };
+          }, api.artifacts);
           ctx.db.transaction((tx) => {
             const record = tx.emit(AgentTurnQueued, payload);
             store.recordTurnQueued(tx.client, payload, record.seq);
@@ -1217,7 +1220,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
         if (part === undefined) return { more: false };
         const more = part.more && (input.ended || part.text === undefined);
         if (part.text !== undefined && part.upto !== undefined) {
-          const payload = {
+          const payload = keptTurn({
             agent: bound.agent,
             turn,
             kind: "fact" as const,
@@ -1226,7 +1229,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
             attachment: input.attachment,
             more,
             source: { kind: "session-digest" as const, session: input.session, ...(input.from === undefined ? {} : { from: input.from }), upto: part.upto },
-          };
+          }, api.artifacts);
           ctx.db.transaction((tx) => {
             const record = tx.emit(AgentTurnQueued, payload);
             store.recordTurnQueued(tx.client, payload, record.seq);
