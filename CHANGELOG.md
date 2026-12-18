@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.10.8 — 2026-12-18
+
+- Offload oversized workflow inputs and arguments, session turn answers and
+  diagnostics, queued agent turns, messages, and request payloads to the
+  artifact store with transparent hydration across projections, waits, recovery
+  digests, `workflow.stats`, and agent/Telegram consumers; enforce a 16 MiB
+  artifact and UTF-8 wire-line cap that settles over-cap turns as failed
+  without leaking leases.
+- Make `session.resume` with a prompt return as soon as the harness accepts the
+  turn across Codex, Claude cold resume, Mcode/Ncode, Pi, and ZCode, avoiding
+  deadlocks on reverse permission requests.
+- Add `delivery: "delivered"` to `TurnFailure` for protocol-confirmed failed
+  turns so session resilience settles them terminally, releases charges, and
+  drains queued turns without blind replay; re-open half-open provider pool
+  gates on the first verified mid-turn progress event, fix concurrent outbox
+  flushing, admit workflow sessions before launch with batch cancellation and
+  zero-turn missing-session recovery, queue re-entrant host commit publication
+  FIFO with independent workflow dispatch sequencing, and pin sandboxed
+  `niwa mcp` launches to the booted client release runtime.
+- Add the zero-Zod `niwa statusline agy` command (`--multiline`, `--row`,
+  `--focus`/`--mission`, `--wrap`, `--width`, `--ascii`, `--color`) and
+  universal bounded, phase-segmented, and rising-waterline Braille progress
+  bars with per-swarm rows and compact completion badges, and fix Cockpit
+  glance row grid squeezing when long fact chips are shown.
+- Expose `parent` and `isSubagent` session lineage in listings and history
+  metadata across Claude Code, Codex, and Antigravity readers with race-safe
+  SQLite cache migration, and export `actorHarness`, `hybridHarnessRouter`,
+  `TimelineRunner`, scoreboard utilities, and bounded `TestClock` stepping from
+  `@niwa-labs/testing`.
+
 ## 0.10.7 — 2026-12-17
 
 - Mark blocking wait actions (`session.turn-wait`, `session.turn-wait-many`,
