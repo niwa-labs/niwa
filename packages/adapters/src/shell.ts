@@ -1765,10 +1765,6 @@ function agyChildCell(node: ProgressNode, ascii: boolean, color: boolean): AgySt
     if (b.plain.length > 0) agyAddPart(b, color, " ", undefined);
     agyAddPart(b, color, "▶", ANSI_BLUE);
   }
-  if (node.state === "active" && node.toolCalls !== undefined && node.toolCalls > 0) {
-    if (b.plain.length > 0) agyAddPart(b, color, " ", undefined);
-    agyAddPart(b, color, String(node.toolCalls), ANSI_DIM);
-  }
   if (b.plain.length === 0) {
     const fallback = escapeForTerminal(node.id);
     agyAddPart(b, color, fallback, ANSI_DIM);

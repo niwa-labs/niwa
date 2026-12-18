@@ -788,8 +788,8 @@ describe("renderAgyStatuslineMultiline", () => {
     expect(lines[0]).toContain("18 calls");
     expect(lines[1]).toContain("   ");
     expect(lines[1]).toContain("✓1");
-    expect(lines[1]).toContain("Worker B");
-    expect(lines[1]).toContain("10");
+    expect(lines[1]).toContain("Worker B [");
+    expect(lines[1]).not.toContain("10");
     expect(lines[1]).toContain("◦1");
     expect(lines.join("\n")).not.toContain("phase:build");
     expect(lines.every((line) => displayWidth(line) <= 100)).toBe(true);
@@ -1082,8 +1082,9 @@ describe("renderAgyStatuslineMultiline", () => {
     expect(at45s[0]).toContain("◦");
     expect(at45s[1]).toContain("Continuity");
     expect(at45s[1]).toContain("observer [");
-    expect(at45s[1]).toContain("211");
+    expect(at45s[1]).not.toContain("211");
     expect(at45s[1]).toContain("sources [");
+    expect(at45s[1]).not.toContain("142");
     expect(at45s[1]).toContain("◦1");
     expect(at45s[1]).not.toContain("Concurrent event-driv");
     expect(at45s[2]).toContain("Replay harness");
