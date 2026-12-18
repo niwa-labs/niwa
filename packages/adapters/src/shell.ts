@@ -1751,15 +1751,16 @@ function agyChildCell(node: ProgressNode, ascii: boolean, color: boolean): AgySt
     const bar = brailleToolBar(ticks, {
       width: AGY_MULTILINE_CHILD_BAR_WIDTH,
       ascii,
+      style: "waterline",
       done: node.state === "done",
       ...(node.estimatedCalls === undefined ? {} : { estimate: node.estimatedCalls }),
     });
     if (b.plain.length > 0) agyAddPart(b, color, " ", undefined);
-    agyAddPart(b, color, "[" + bar + "]", agyChildBarColor(node.state));
+    agyAddPart(b, color, bar, agyChildBarColor(node.state));
   }
   const mark = agyChildMark(node.state);
   if (mark !== undefined) {
-    if (!b.plain.endsWith("]") && b.plain.length > 0) agyAddPart(b, color, " ", undefined);
+    if (b.plain.length > 0) agyAddPart(b, color, " ", undefined);
     agyAddPart(b, color, mark.text, mark.sgr);
   } else if (node.state === "active" && (ticks === undefined || ticks <= 0)) {
     if (b.plain.length > 0) agyAddPart(b, color, " ", undefined);

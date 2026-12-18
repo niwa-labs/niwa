@@ -788,7 +788,8 @@ describe("renderAgyStatuslineMultiline", () => {
     expect(lines[0]).toContain("18 calls");
     expect(lines[1]).toContain("   ");
     expect(lines[1]).toContain("✓1");
-    expect(lines[1]).toContain("Worker B [");
+    expect(lines[1]).toContain("Worker B ⣿⣿⣿⣀");
+    expect(lines[1]).not.toContain("Worker B [");
     expect(lines[1]).not.toContain("10");
     expect(lines[1]).toContain("◦1");
     expect(lines.join("\n")).not.toContain("phase:build");
@@ -1081,9 +1082,11 @@ describe("renderAgyStatuslineMultiline", () => {
     expect(at45s[0]).not.toContain("◷");
     expect(at45s[0]).toContain("◦");
     expect(at45s[1]).toContain("Continuity");
-    expect(at45s[1]).toContain("observer [");
+    expect(at45s[1]).toContain("observer ⣷⣶⣶⣶");
+    expect(at45s[1]).not.toContain("observer [");
+    expect(at45s[1]).not.toContain("⢸");
     expect(at45s[1]).not.toContain("211");
-    expect(at45s[1]).toContain("sources [");
+    expect(at45s[1]).toContain("sources ⣶⣶⣶⣤");
     expect(at45s[1]).not.toContain("142");
     expect(at45s[1]).toContain("◦1");
     expect(at45s[1]).not.toContain("Concurrent event-driv");
@@ -1111,7 +1114,7 @@ describe("renderAgyStatuslineMultiline", () => {
       width: 120,
       color: true,
     });
-    expect(colored[1]).toContain("\x1b[36m[");
+    expect(colored[1]).toContain("\x1b[36m⣷⣶⣶⣶");
     expect(colored[1]!.replace(/\x1b\[[0-9;]*m/g, "")).toBe(at42m[1]);
   });
 

@@ -317,6 +317,18 @@ describe("text encoders & Unicode display width", () => {
     expect(displayWidth(brailleToolBar(99, { width: 999 }))).toBeLessThanOrEqual(40);
     expect(displayWidth(brailleToolBar(0, { width: 0 }))).toBe(1);
     expect(displayWidth(brailleToolBar(Number.NaN, { width: 8 }))).toBe(8);
+
+    // Waterline style: rises across 3 Braille base rows (⣀ -> ⣤ -> ⣶) without cycle separator.
+    expect(brailleToolBar(0, { width: 4, style: "waterline" })).toBe("⣀⣀⣀⣀");
+    expect(brailleToolBar(18, { width: 4, style: "waterline" })).toBe("⣤⣄⣀⣀");
+    expect(brailleToolBar(85, { width: 4, style: "waterline" })).toBe("⣶⣦⣤⣤");
+    expect(brailleToolBar(198, { width: 4, style: "waterline" })).toBe("⣷⣶⣶⣶");
+    expect(brailleToolBar(510, { width: 4, style: "waterline" })).toBe("⣿⣿⣷⣶");
+    expect(brailleToolBar(580, { width: 4, style: "waterline" })).toBe("⣿⣿⣿⣷");
+    expect(brailleToolBar(700, { width: 4, style: "waterline" })).not.toContain("⢸");
+    expect(brailleToolBar(700, { width: 4, style: "waterline" })).not.toBe("⣿⣿⣿⣿");
+    expect(brailleToolBar(10, { width: 4, style: "waterline", done: true })).toBe("⣿⣿⣿⣿");
+    expect(brailleToolBar(510, { width: 4, style: "waterline", ascii: true })).not.toMatch(/[⣀⣄⣤⣦⣶⣷⣿⢸]/);
   });
 
   test("renders largest-remainder phase-segmented bars with SGR colors and ASCII fallback", () => {

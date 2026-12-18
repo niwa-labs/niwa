@@ -471,6 +471,60 @@ export interface BrailleToolBarOptions {
   readonly done?: boolean;
   /** Completed 42-tick cycles, rendered with a leading wrap separator. */
   readonly completedCycles?: number;
+  /** Visual style: `classic` (wrap separator) or `waterline` (rising depth floor without separator). */
+  readonly style?: "classic" | "waterline";
+}
+
+function renderWaterlineBrailleBar(
+  safeTicks: number,
+  width: number,
+  ascii: boolean,
+  done: boolean,
+  estimate: number | undefined,
+): string {
+  const toGlyph = (level: number): string => {
+    if (ascii) return level <= 0 ? "-" : level >= 5 ? "#" : "=";
+    return BRAILLE_LEVELS[Math.max(0, Math.min(6, level))] ?? BRAILLE_LEVELS[0];
+  };
+  if (done) return toGlyph(6).repeat(width);
+  if (estimate !== undefined && Number.isFinite(estimate) && estimate > 0) {
+    const cycleTicks = width * BRAILLE_TICKS_PER_CELL;
+    const ratio = Math.min(BRAILLE_UNFINISHED_RATIO_CAP, Math.max(0, safeTicks / estimate));
+    const units = Math.min(cycleTicks - 1, Math.floor(ratio * cycleTicks));
+    let cells = "";
+    for (let index = 0; index < width; index += 1) {
+      cells += toGlyph(Math.max(0, Math.min(6, Math.floor(units) - index * BRAILLE_TICKS_PER_CELL)));
+    }
+    return cells;
+  }
+  if (safeTicks <= 0) return toGlyph(0).repeat(width);
+
+  // Rising waterline bands (40 / 160 / 640 calls): each tier lifts the base floor by one
+  // full Braille row (⣀ -> ⣤ -> ⣶) while the live wave fills the next two dot levels above it.
+  const maxSteps = Math.max(1, width * 2 - 1);
+  let base: number;
+  let steps: number;
+  if (safeTicks < 40) {
+    base = 0;
+    steps = Math.max(1, Math.min(maxSteps, Math.floor((safeTicks / 40) * (width * 2))));
+  } else if (safeTicks < 160) {
+    base = 2;
+    steps = Math.max(1, Math.min(maxSteps, Math.floor(((safeTicks - 40) / 120) * (width * 2))));
+  } else if (safeTicks < 640) {
+    base = 4;
+    steps = Math.max(1, Math.min(maxSteps, Math.floor(((safeTicks - 160) / 480) * (width * 2))));
+  } else {
+    base = 4;
+    const phase = ((safeTicks - 640) % 240) / 240;
+    steps = Math.max(1, Math.min(maxSteps, 1 + Math.floor(phase * maxSteps)));
+  }
+
+  let cells = "";
+  for (let index = 0; index < width; index += 1) {
+    const delta = Math.max(0, Math.min(2, steps - index * 2));
+    cells += toGlyph(base + delta);
+  }
+  return cells;
 }
 
 /**
@@ -478,9 +532,10 @@ export interface BrailleToolBarOptions {
  *
  * Each cell advances through the seven accumulating glyphs `⣀⣄⣤⣦⣶⣷⣿`; a default
  * width of 6 cells equals 42 ticks per cycle. A cycle-wrap separator (`⢸`, or `=`
- * in ASCII) prefixes the bar whenever `completedCycles > 0`. When an `estimate` is
- * supplied the unfinished bar is capped at 85% of the estimate (Kimi's hold-last rule)
- * and only `done: true` snaps the bar to a full `⣿` row.
+ * in ASCII) prefixes the bar whenever `completedCycles > 0`. In `waterline` style,
+ * cumulative depth lifts the Braille floor row (`⣀` -> `⣤` -> `⣶`) without a separator.
+ * When an `estimate` is supplied the unfinished bar is capped at 85% of the estimate
+ * (Kimi's hold-last rule) and only `done: true` snaps the bar to a full `⣿` row.
  */
 export function brailleToolBar(ticks: number, opts: BrailleToolBarOptions = {}): string {
   const rawWidth = opts.width ?? COMPACT_BAR_DEFAULT_WIDTH;
@@ -491,6 +546,9 @@ export function brailleToolBar(ticks: number, opts: BrailleToolBarOptions = {}):
   const safeTicks = Number.isFinite(ticks) ? Math.max(0, ticks) : 0;
   const ascii = opts.ascii === true;
   const done = opts.done === true;
+  if (opts.style === "waterline") {
+    return renderWaterlineBrailleBar(safeTicks, width, ascii, done, opts.estimate);
+  }
   let cycles = 0;
   if (opts.completedCycles !== undefined && Number.isFinite(opts.completedCycles)) {
     cycles = Math.max(0, Math.trunc(opts.completedCycles));
