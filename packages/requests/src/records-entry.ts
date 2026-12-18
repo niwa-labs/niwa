@@ -53,3 +53,4 @@ export { holdAnswerCheck, question, releaseAnswerCheck } from "./question.ts";
 export type { DeclaredQuestion } from "./question.ts";
 export { RequestCancelled, RequestExpired, fold, operatorAnswered } from "./state.ts";
 export type { AnswerVerdict, RequestState } from "./state.ts";
+export { hydratedAnswered, hydratedCreated } from "./offload.ts";

@@ -38,31 +38,45 @@ function previewOf(text: string, max: number): string {
   return kept;
 }
 
-/** What a bounded value says about the whole one: its full size and how to read it. */
-function pointerNote(totalBytes: number, ref: ArtifactRef, id: string, what: string): string {
-  return `[${String(totalBytes)} bytes total; full ${what} is kept as artifact ${ref.digest} (${String(ref.size)} bytes); read request.get "${id}"]`;
+/** Where the host keeps the bytes of an artifact: `<home>/artifacts/<digest without sha256:>`. */
+function artifactPath(ref: ArtifactRef): string {
+  return `<home>/artifacts/${ref.digest.slice("sha256:".length)}`;
 }
 
-function boundedString(text: string, ref: ArtifactRef, id: string, what: string): string {
+/** How a caller reads a field that `request.get` shows whole. */
+function exposedHint(id: string): string {
+  return `read request.get "${id}" with detail "full"`;
+}
+
+/** What a bounded value says about the whole one: its full size and how to read it. */
+function pointerNote(totalBytes: number, ref: ArtifactRef, what: string, readHint: string): string {
+  return `[${String(totalBytes)} bytes total; full ${what} is kept as artifact ${artifactPath(ref)} (${String(ref.size)} bytes); ${readHint}]`;
+}
+
+function boundedString(text: string, ref: ArtifactRef, id: string, what: string, exposed = true): string {
   if (bytesOf(text) <= STUB_STRING_BYTES) return text;
-  return `${previewOf(text, 160)}… ${pointerNote(bytesOf(text), ref, id, what)}`;
+  const hint = exposed ? exposedHint(id) : "read that artifact file under the host home";
+  return `${previewOf(text, 160)}… ${pointerNote(bytesOf(text), ref, what, hint)}`;
 }
 
 function boundJson(value: unknown, ref: ArtifactRef, id: string, what: string): JsonValue {
   if (jsonBytes(value) <= STUB_JSON_BYTES) return value as JsonValue;
   return {
     artifact: { digest: ref.digest, size: ref.size, type: ref.type },
+    artifactPath: artifactPath(ref),
     totalBytes: jsonBytes(value),
-    readHint: `request.get "${id}" returns the whole ${what}`,
+    readHint: `${exposedHint(id)}; ${what} is also at ${artifactPath(ref)}`,
   };
 }
 
 function boundedOptions(options: readonly QuestionOption[], ref: ArtifactRef, id: string): QuestionOption[] {
-  return options.slice(0, STUB_OPTIONS).map((option) => ({
+  return options.slice(0, STUB_OPTIONS).map((option, index) => ({
     id:
       bytesOf(option.id) <= 128
         ? option.id
-        : OptionIdSchema.parse(pointerNote(bytesOf(option.id), ref, id, "option id")),
+        : OptionIdSchema.parse(
+            pointerNote(bytesOf(option.id), ref, "option id", `${exposedHint(id)}; option ${String(index + 1)}`),
+          ),
     label: boundedString(option.label, ref, id, "option label"),
     ...(option.description === undefined
       ? {}
@@ -91,7 +105,7 @@ function boundedSubject(subject: QuestionSubject, ref: ArtifactRef, id: string):
 
 /** A bounded question input of the same kind, naming the artifact that holds the whole one. */
 export function summarizeQuestion(question: Question, ref: ArtifactRef, id: string): Question {
-  const note = pointerNote(ref.size, ref, id, "question input");
+  const note = pointerNote(ref.size, ref, "question input", exposedHint(id));
   const title = boundedString(question.title, ref, id, "question title");
   const detail = question.detail === undefined
     ? note
@@ -108,7 +122,7 @@ export function summarizeQuestion(question: Question, ref: ArtifactRef, id: stri
         schema:
           jsonBytes(question.schema) <= STUB_JSON_BYTES
             ? question.schema
-            : { $comment: pointerNote(jsonBytes(question.schema), ref, id, "form schema") },
+            : { $comment: pointerNote(jsonBytes(question.schema), ref, "form schema", exposedHint(id)) },
       };
     case "choice":
     case "multi":
@@ -138,7 +152,7 @@ export function summarizeAnswer(answer: Answer, ref: ArtifactRef, id: string): A
     return { form: boundJson(answer.form, ref, id, "answer form") };
   }
   if ("ids" in answer) {
-    return { text: pointerNote(bytesOf(JSON.stringify(answer)), ref, id, "answer ids") };
+    return { text: pointerNote(bytesOf(JSON.stringify(answer)), ref, "answer ids", exposedHint(id)) };
   }
   return answer;
 }
@@ -192,7 +206,7 @@ export function storedOptionalText(
   const kept = keptText(value, artifacts);
   const artifact = kept.artifact;
   if (artifact === undefined) return { text: value };
-  return { text: boundedString(value, artifact, id, what), artifact };
+  return { text: boundedString(value, artifact, id, what, false), artifact };
 }
 
 /** The whole optional text: the artifact wins over the bounded inline value. */

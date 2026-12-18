@@ -24,7 +24,7 @@
  * request in the record of the message, by bot, chat and message.
  */
 
-import { NotSent, OptionIdSchema, action, client, optionsOf, owner, providerWrote, questionLines, record, storedJson } from "@niwa-labs/core";
+import { NotSent, OptionIdSchema, action, client, optionsOf, owner, providerWrote, questionLines, record } from "@niwa-labs/core";
 import type { Action, ActionContext, Answer, ArtifactStore, Caller, JournalReader, Outcome, RecordType, SpeaksFor, StoredRecord } from "@niwa-labs/core";
 import { AgentTurnFailed, AgentTurnQueued, AgentTurnReplied, agentTell } from "@niwa-labs/agent/records";
 import { bindingOf, plugin } from "@niwa-labs/plugin";
@@ -40,6 +40,8 @@ import {
   RequestCreated,
   RequestExpiredRecord,
   RequestId,
+  hydratedAnswered,
+  hydratedCreated,
   question,
   operatorAnswered,
   requestAsk,
@@ -743,7 +745,7 @@ export function telegram(opts: TelegramOptions, hooks: TelegramHooks = {}): Tele
       try {
         if (event.type === RequestAnswered.name) {
           const answered = event.data as z.output<typeof RequestAnswered.schema>;
-          const answer = storedJson<Answer>(answered.answer, answered.answerArtifact, api.artifacts);
+          const answer = hydratedAnswered(answered, api.artifacts).answer;
           if ("ids" in answer && answer.ids[0] === RETRY) {
             await attemptDelivery(ctx, pending);
           }
@@ -892,8 +894,7 @@ function createdOf(journal: JournalReader, request: string, artifacts?: Artifact
   if (!parsed.success) return undefined;
   const created = parsed.data;
   if (artifacts === undefined || created.inputArtifact === undefined) return created;
-  const { inputArtifact: _artifact, ...rest } = created;
-  return { ...rest, input: storedJson<typeof created.input>(created.input, created.inputArtifact, artifacts) };
+  return hydratedCreated(created, artifacts);
 }
 
 /** A message of a chat of a bot: a message id alone is not unique. */

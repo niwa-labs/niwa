@@ -37,7 +37,6 @@ import {
   owner as ownerAddress,
   providerWrote,
   sliceFieldUtf8,
-  storedJson,
 } from "@niwa-labs/core";
 import type { ActionContext, Address, Caller, HandlerContext, StoredRecord } from "@niwa-labs/core";
 import { z } from "zod";
@@ -45,7 +44,7 @@ import { AGENT, BUILTIN_WORKFLOW, bindingOf, plugin, trigger } from "@niwa-labs/
 import type { AgentOffer, CallerBinding, MessagesOptions, Plugin, PluginApi } from "@niwa-labs/plugin";
 import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 import { HistorySessionEnded, HistorySessionPaused, historySignal, historyWatch, historyUnwatch } from "@niwa-labs/history/records";
-import { MessageReceived, MessageSent, contentText, messageSendRef } from "@niwa-labs/messages/records";
+import { MessageReceived, MessageSent, contentText, hydratedMessage, messageSendRef } from "@niwa-labs/messages/records";
 import type { Message } from "@niwa-labs/messages/records";
 import { requestOpen } from "@niwa-labs/requests/records";
 import {
@@ -425,9 +424,7 @@ export function agents(options: AgentOptions = {}): AgentPlugin {
       api.on(source, { concurrency: Number.POSITIVE_INFINITY }, async (message, ctx, record) => {
         if (!providerWrote(record, "messages")) return;
         if (message.to.kind !== "agent" || !defined().has(message.to.id)) return;
-        const whole = message.bodyArtifact === undefined
-          ? message
-          : { ...message, body: storedJson<Message["body"]>(message.body, message.bodyArtifact, api.artifacts) };
+        const whole = hydratedMessage(message, api.artifacts);
         const task = whole.task !== undefined && ["update", "result", "failure"].includes(whole.body.type) ? whole.task : undefined;
         await ctx.call(agentInternalTurnQueue, {
           agent: message.to.id,

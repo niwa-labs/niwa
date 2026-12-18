@@ -43,3 +43,4 @@ export {
   messageSendRef,
 } from "./actions.ts";
 export { contentText, render } from "./render.ts";
+export { hydratedMessage } from "./offload.ts";
