@@ -10,7 +10,7 @@ import { drizzle } from "drizzle-orm/bun-sqlite";
 import { ArtifactMissing, recordId, seq } from "@niwa-labs/core";
 import type { ArtifactRef, ArtifactStore, ArtifactWriter, JournalReader, JsonValue, StoredRecord } from "@niwa-labs/core";
 import type { PluginDb, PluginDbTransaction } from "@niwa-labs/plugin";
-import { sessionAsk, sessionOperationInspect, sessionOperationPrepare } from "@niwa-labs/sessions/records";
+import { sessionAsk, sessionOperationInspect, sessionOperationPrepare, sessionStart } from "@niwa-labs/sessions/records";
 
 import { ANSWER_SCHEMA } from "../src/agent.ts";
 import { WORKFLOW_MIGRATIONS, WorkflowDb } from "../src/db.ts";
@@ -24,6 +24,7 @@ import {
   sessionOperationDigest,
 } from "../src/session-operation.ts";
 import type { SessionOperationWaitSpec } from "../src/session-operation.ts";
+import { StatsFold } from "../src/stats.ts";
 import { WorkflowRunner } from "../src/workflow-runner.ts";
 
 class MemoryArtifacts implements ArtifactStore {
@@ -372,6 +373,75 @@ test("runner startup recovery prepares the hydrated input with its canonical dig
     input,
     digest: wait.digest,
   });
+});
+
+test("workflow stats resolve direct session.start harness from inline and offloaded inputs only", () => {
+  const build = (offloaded: boolean) => {
+    const artifacts = new MemoryArtifacts();
+    const run = RunId.parse("run-aaaaaa");
+    const input = { harness: "fake-h", prompt: "" };
+    const inputRef = artifacts.put(JSON.stringify(input), "application/json");
+    const missingRef: ArtifactRef = { digest: `sha256:${"0".repeat(64)}`, size: 10, type: "application/json" };
+    const rows: StoredRecord[] = [
+      storedRow(RunRequested.name, { run, file: "/synthetic/flow.ts", args: {} }, 1),
+      storedRow(
+        StepStarted.name,
+        {
+          run,
+          key: "label:start",
+          attempt: 1,
+          action: sessionStart.name,
+          ...(offloaded ? { inputArtifact: inputRef } : { input }),
+          inputHash: "h",
+          operationId: "op-start",
+        },
+        2,
+      ),
+      storedRow(
+        StepSettled.name,
+        {
+          run,
+          key: "label:start",
+          attempt: 1,
+          settledSeq: 1,
+          outcome: { status: "completed", value: { session: "s-000001", ref: "fake-h native-1" } },
+          resource: { kind: "session", id: "s-000001", ref: "fake-h native-1" },
+        },
+        3,
+      ),
+      storedRow(
+        StepStarted.name,
+        {
+          run,
+          key: "label:other",
+          attempt: 1,
+          action: "test.call",
+          inputArtifact: missingRef,
+          inputHash: "h",
+          operationId: "op-other",
+        },
+        4,
+      ),
+      storedRow(
+        StepSettled.name,
+        {
+          run,
+          key: "label:other",
+          attempt: 1,
+          settledSeq: 2,
+          outcome: { status: "completed", value: "ok" },
+        },
+        5,
+      ),
+    ];
+    const fold = new StatsFold(artifacts);
+    fold.catchUp(new MemoryJournal(rows));
+    return fold.answer({});
+  };
+  const inline = build(false);
+  const offloaded = build(true);
+  expect(inline.total.agentCalls).toEqual([expect.objectContaining({ harness: "fake-h", calls: 1 })]);
+  expect(offloaded.total.agentCalls).toEqual(inline.total.agentCalls);
 });
 
 test("inspect bounds revision summaries and serves full offloaded args and results in chunks", () => {

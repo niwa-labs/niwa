@@ -1409,7 +1409,7 @@ export function workflow(opts: WorkflowOptions = {}) {
         }),
       );
 
-      const stats = new StatsFold();
+      const stats = new StatsFold(api.artifacts);
 
       api.action(
         action(workflowStats, {

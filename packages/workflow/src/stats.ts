@@ -12,8 +12,9 @@ import {
   encodeCursor,
   hashCursorFilter,
   seq,
+  storedJson,
 } from "@niwa-labs/core";
-import type { JournalReader, RecordTypeName, Seq, StoredRecord } from "@niwa-labs/core";
+import type { ArtifactRef, ArtifactStore, JournalReader, RecordTypeName, Seq, StoredRecord } from "@niwa-labs/core";
 import { UsageAccumulator, UsageTotalsSchema } from "@niwa-labs/harness";
 import type { UsageTotals } from "@niwa-labs/harness";
 import { requestAsk } from "@niwa-labs/requests/records";
@@ -165,12 +166,17 @@ function paginateSlice<T>(
 export class StatsFold {
   private next: Seq = seq(0);
   private readonly runs = new Map<string, RunFact>();
-  private readonly stepStarts = new Map<string, { at: number; action: string; input: unknown }>();
+  private readonly stepStarts = new Map<
+    string,
+    { at: number; action: string; input: unknown; inputArtifact?: ArtifactRef }
+  >();
   private readonly runOfSession = new Map<string, RunFact>();
   private readonly harnessOfSession = new Map<string, string>();
   private readonly sessionUsage = new Map<string, SessionMeter>();
   private readonly modelOf = new Map<string, string>();
   private readonly reverseAsked = new Map<string, { at: number; session: string }>();
+
+  constructor(private readonly artifacts?: ArtifactStore) {}
 
   catchUp(journal: JournalReader): void {
     for (;;) {
@@ -253,7 +259,12 @@ export class StatsFold {
       case StepStarted.name: {
         const data = StepStarted.schema.parse(row.data);
         if (this.runs.has(data.run)) {
-          this.stepStarts.set(`${data.run}\0${data.key}\0${String(data.attempt)}`, { at, action: data.action, input: data.input });
+          this.stepStarts.set(`${data.run}\0${data.key}\0${String(data.attempt)}`, {
+            at,
+            action: data.action,
+            input: data.input,
+            ...(data.inputArtifact === undefined ? {} : { inputArtifact: data.inputArtifact }),
+          });
         }
         return;
       }
@@ -269,12 +280,21 @@ export class StatsFold {
         switch (kind) {
           case "agent": {
             const call = fact.calls.get(data.key) ?? { ms: 0, failed: false };
-            const harness =
-              started.action.startsWith(`${sessionStart.name}.`)
-                ? started.action.slice(sessionStart.name.length + 1)
-                : typeof (started.input as { harness?: unknown } | null)?.harness === "string"
-                  ? ((started.input as { harness: string }).harness)
+            let harness: string | undefined;
+            if (started.action.startsWith(`${sessionStart.name}.`)) {
+              harness = started.action.slice(sessionStart.name.length + 1);
+            } else if (started.action === sessionStart.name) {
+              const input =
+                started.inputArtifact === undefined
+                  ? started.input
+                  : storedJson<unknown>(started.input, started.inputArtifact, this.artifacts);
+              harness =
+                typeof (input as { harness?: unknown } | null)?.harness === "string"
+                  ? (input as { harness: string }).harness
                   : call.harness;
+            } else {
+              harness = call.harness;
+            }
             if (harness !== undefined) call.harness = harness;
             if (data.resource?.kind === "session") {
               call.session = data.resource.ref;
