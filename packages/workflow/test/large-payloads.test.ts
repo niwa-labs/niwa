@@ -56,6 +56,16 @@ const seedText = (): string => repeated("SEED:", "0123456789abcdef", SEED_BYTES)
 const scoutAnswer = (index: number): string => repeated(`scout-${String(index)}:`, "abcdefghijklmnopqrstuvwxyz", SCOUT_BYTES);
 const bigAnswer = (): string => repeated("ANSWER:", "ABCDEFGHIJKLMNOPQRSTUVWXYZ", ANSWER_BYTES);
 const scoutKey = (index: number): string => `p1.${String(index)}.label:scout-${String(index)}`;
+const scoutPrompt = (index: number, seed: string): string =>
+  `scout ${String(index)}:${index === 1 ? seed : seed.slice(0, 128)}`;
+const promptTextOf = (input: { prompt?: unknown }): string => {
+  const prompt = input.prompt;
+  if (typeof prompt === "string") return prompt;
+  const sections = (prompt as { sections?: Array<{ text?: unknown }> } | undefined)?.sections;
+  return Array.isArray(sections)
+    ? sections.map((section) => (typeof section.text === "string" ? section.text : "")).join("\n\n")
+    : "";
+};
 
 function combinedPrompt(responses: readonly string[], seed: string, revision: string): string {
   return [
@@ -209,7 +219,7 @@ function scriptSource(revision: string, sessionLabel: string): string {
     `  const REVISION = ${JSON.stringify(revision)};`,
     `  const SESSION_LABEL = ${JSON.stringify(sessionLabel)};`,
     "  const responses = await parallel(Array.from({ length: SCOUTS }, (_, index) => () =>",
-    '    ask({ harness: "payload-harness", label: "scout-" + index }, "scout " + index + ":" + input.seed.slice(0, 128))',
+    '    ask({ harness: "payload-harness", label: "scout-" + index }, "scout " + index + ":" + (index === 1 ? input.seed : input.seed.slice(0, 128)))',
     "  ));",
     "  const combined = [",
     '    "# combined",',
@@ -393,7 +403,7 @@ test("large parallel scout payloads, run args and answers stay compact artifacts
   expect(control.starts).toBe(SCOUT_COUNT + 1);
   const askedScouts = control.asked.filter((prompt) => prompt.startsWith("scout ")).sort();
   expect(askedScouts).toEqual(
-    answers.map((_, index) => `scout ${String(index)}:${seed.slice(0, 128)}`).sort(),
+    answers.map((_, index) => scoutPrompt(index, seed)).sort(),
   );
   expect(control.asked.filter((prompt) => prompt.startsWith("# combined"))).toEqual([combined]);
   expect(control.sent).toEqual([combined]);
@@ -735,6 +745,18 @@ test("revising a payload-heavy run reuses cached parallel scouts and reruns chan
   expect(oldScoutStart.inputHash).toMatch(/^[0-9a-f]{64}$/);
   expect(oldScoutStart.inputHash).toBe(inputHashOf(oldScoutStart.action, oldScoutStart.input));
   const oldScoutInput = oldScoutStart.input;
+  expect(oldScoutStart.input).toBeDefined();
+  expect(oldScoutStart.inputArtifact).toBeUndefined();
+  const oldScoutOneStart = startedStep(records, oldRun, scoutKey(1));
+  expect(oldScoutOneStart.input).toBeUndefined();
+  expect(oldScoutOneStart.inputArtifact).toBeDefined();
+  expect(oldScoutOneStart.inputArtifact!.size).toBeGreaterThan(ARTIFACT_THRESHOLD);
+  const oldScoutOneInputJson = readArtifact(host, oldScoutOneStart.inputArtifact!);
+  const oldScoutOneInput = JSON.parse(oldScoutOneInputJson) as { prompt?: unknown };
+  expect(promptTextOf(oldScoutOneInput)).toBe(`scout 1:${seed}`);
+  expect(oldScoutOneInputJson).toContain(seed);
+  expect(oldScoutOneStart.inputHash).toMatch(/^[0-9a-f]{64}$/);
+  expect(oldScoutOneStart.inputHash).toBe(inputHashOf(oldScoutOneStart.action, oldScoutOneInput));
   const oldAskStart = startedStep(records, oldRun, "label:combine-ask");
   const oldAskInputJson = readArtifact(host, oldAskStart.inputArtifact!);
   const oldAskHash = oldAskStart.inputHash;
@@ -785,6 +807,7 @@ test("revising a payload-heavy run reuses cached parallel scouts and reruns chan
   };
   expect(reusedScout.from).toBe(oldRun);
   expect(reusedScout.input).toEqual(oldScoutInput);
+  expect((reusedScoutRow.data as { inputArtifact?: ArtifactRef }).inputArtifact).toBeUndefined();
   expect(reusedScout.inputHash).toBe(oldScoutStart.inputHash);
   expect(reusedScout.outcome.value).toBeUndefined();
   expect(reusedScout.outcome.artifact).toBeDefined();
@@ -796,6 +819,35 @@ test("revising a payload-heavy run reuses cached parallel scouts and reruns chan
         row.type === "workflow.step.started" &&
         (row.data as { run?: string }).run === reviseRun &&
         (row.data as { key?: string }).key === scoutKey(0),
+    ),
+  ).toHaveLength(0);
+
+  const reusedScoutOneRow = reusedRows.find((row) => (row.data as { key: string }).key === scoutKey(1))!;
+  expect(reusedScoutOneRow).toBeDefined();
+  const reusedScoutOne = reusedScoutOneRow.data as {
+    from: string;
+    action: string;
+    input?: unknown;
+    inputArtifact?: ArtifactRef;
+    inputHash: string;
+  };
+  expect(reusedScoutOne.from).toBe(oldRun);
+  expect(reusedScoutOne.input).toBeUndefined();
+  expect(reusedScoutOne.inputArtifact).toBeDefined();
+  expect(reusedScoutOne.inputArtifact!.digest).toBe(oldScoutOneStart.inputArtifact!.digest);
+  expect(reusedScoutOne.inputHash).toBe(oldScoutOneStart.inputHash);
+  const reusedScoutOneInputJson = readArtifact(host, reusedScoutOne.inputArtifact!);
+  expect(reusedScoutOneInputJson).toBe(oldScoutOneInputJson);
+  const reusedScoutOneInput = JSON.parse(reusedScoutOneInputJson) as { prompt?: unknown };
+  expect(reusedScoutOne.inputHash).toBe(inputHashOf(reusedScoutOne.action, reusedScoutOneInput));
+  expect(promptTextOf(reusedScoutOneInput)).toBe(`scout 1:${seed}`);
+  expect(reusedScoutOneInputJson).toContain(seed);
+  expect(
+    records.filter(
+      (row) =>
+        row.type === "workflow.step.started" &&
+        (row.data as { run?: string }).run === reviseRun &&
+        (row.data as { key?: string }).key === scoutKey(1),
     ),
   ).toHaveLength(0);
 
