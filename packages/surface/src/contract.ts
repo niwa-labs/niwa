@@ -1066,6 +1066,7 @@ export const ProgressNodeSchema: z.ZodType<ProgressNode> = z.lazy(() =>
   z.object({
     id: z.string().min(1),
     title: z.string(),
+    badge: z.string().max(16).optional(),
     state: z.enum(PROGRESS_NODE_STATES),
     done: z.number().nonnegative().optional(),
     total: z.number().nonnegative().optional(),
@@ -1112,6 +1113,8 @@ export interface Item {
   readonly severity: Severity;
   readonly short: string;
   readonly title: string;
+  /** Optional ultra-short 1-2 word badge (<=24 chars) for compact status bars. */
+  readonly badge?: string;
   readonly subtitle?: string;
   readonly origin: ItemOrigin;
   readonly measures: readonly Measure[];
@@ -1136,6 +1139,7 @@ export const ItemSchema: z.ZodType<Item> = z.object({
   severity: SeveritySchema,
   short: z.string(),
   title: z.string(),
+  badge: z.string().max(24).optional(),
   subtitle: z.string().optional(),
   origin: z.enum(["system", "external", "agent"]),
   measures: z.array(MeasureSchema),

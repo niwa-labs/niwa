@@ -46,6 +46,8 @@ export const MAX_PROGRESS_NODES_MODEL = 12;
 export interface ProgressNode {
   readonly id: string;
   readonly title: string;
+  /** Optional 1-word ultra-short badge (<=16 chars) for compact progress bars. */
+  readonly badge?: string;
   readonly state: ProgressNodeState;
   readonly done?: number;
   readonly total?: number;
@@ -522,6 +524,7 @@ export function boundProgressTree(
       if (remaining <= 0) break;
       remaining -= 1;
       const title = sanitizeText(node.title, mode === "model" ? 64 : 120);
+      const badge = node.badge !== undefined ? sanitizeText(node.badge, 16) : undefined;
       const activeTool =
         mode === "model"
           ? sanitizeToolLabelForModel(node.activeTool)
@@ -543,6 +546,7 @@ export function boundProgressTree(
       out.push({
         id: node.id,
         title,
+        ...(badge !== undefined && badge.length > 0 ? { badge } : {}),
         state: node.state,
         ...(node.done === undefined ? {} : { done: node.done }),
         ...(node.total === undefined ? {} : { total: node.total }),

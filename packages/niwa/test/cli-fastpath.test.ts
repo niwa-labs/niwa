@@ -1060,13 +1060,14 @@ describe("bin/niwa.ts runtime import-graph guard and fast paths", () => {
       });
       expect(multiline.code, multiline.err).toBe(0);
       const rows = multiline.out.replace(/\n$/, "").split("\n");
-      expect(rows).toHaveLength(2);
-      expect(rows[0]).toContain("⚡ 3 active");
+      expect(rows).toHaveLength(3);
+      expect(rows[0]).toContain("⚡ 3 ");
       expect(rows[0]).toContain("━");
       expect(rows[0]).toContain("│  Session [");
       expect(rows[0]).toContain("7 calls");
       expect(rows[1]).toContain("   ↳ Repo rollout");
-      expect(rows[1]).toContain("Worker A");
+      expect(rows[1]).toContain("Worker B");
+      expect(rows[2]).toContain("   ↳ Web rollout");
       for (const row of rows) expect(Bun.stringWidth(row)).toBeLessThanOrEqual(90);
       assertNoHeavyModulesLoaded(multiline.loaded);
 
@@ -1102,7 +1103,7 @@ describe("bin/niwa.ts runtime import-graph guard and fast paths", () => {
       );
       expect(narrowMulti.code, narrowMulti.err).toBe(0);
       const narrowRows = narrowMulti.out.replace(/\n$/, "").split("\n");
-      expect(narrowRows).toHaveLength(2);
+      expect(narrowRows).toHaveLength(3);
       expect(narrowRows[0]).not.toContain("│  Session");
       for (const row of narrowRows) expect(Bun.stringWidth(row)).toBeLessThanOrEqual(44);
 
@@ -1150,7 +1151,7 @@ describe("bin/niwa.ts runtime import-graph guard and fast paths", () => {
       expect(forwarded.code, forwarded.err).toBe(0);
       const forwardedLines = forwarded.out.replace(/\n$/, "").split("\n");
       expect(forwardedLines[0]).toBe(stdinJson);
-      expect(forwardedLines).toHaveLength(3);
+      expect(forwardedLines).toHaveLength(4);
       assertNoHeavyModulesLoaded(forwarded.loaded);
 
       const wrappedActive = await runWithImportTrace(

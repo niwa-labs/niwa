@@ -535,6 +535,9 @@ function looksLikeRawId(raw: string, item: Item): boolean {
 
 /** Prefer a clean activity title; fall back to short only when missing or a raw identifier. */
 function activityLabel(item: Item): string {
+  const rawBadge = (item.badge ?? "").trim();
+  const badge = escapeForTerminal(rawBadge);
+  if (badge.length > 0 && !looksLikeRawId(rawBadge, item)) return badge;
   const rawTitle = (item.title ?? "").trim();
   const rawShort = (item.short ?? "").trim();
   const title = escapeForTerminal(rawTitle);
@@ -1487,6 +1490,8 @@ const AGY_MULTILINE_PHASE_BAR_WIDTH = 10;
 const AGY_MULTILINE_MINI_BAR_WIDTH = 6;
 const AGY_MULTILINE_CHILD_BAR_WIDTH = 4;
 const AGY_MULTILINE_TITLE_MAX = 22;
+const AGY_MULTILINE_BADGE_MAX = 16;
+const AGY_MULTILINE_MAX_ACTIVE_ROWS = 3;
 
 export type AgyStatuslineRow = "summary" | "active" | "session";
 
@@ -1698,17 +1703,39 @@ function agyChildBarColor(state: ProgressNode["state"]): string {
   return ANSI_DIM;
 }
 
+/** Fit a short 1-2 word badge for per-swarm rows without chopping mid-word when avoidable. */
+function agyCompactBadge(text: string, maxWidth: number): string {
+  const clean = escapeForTerminal(text);
+  if (maxWidth <= 0) return "";
+  if (displayWidth(clean) <= maxWidth) return clean;
+  const words = clean.split(" ").filter((w) => w.length > 0);
+  if (words.length >= 2) {
+    let acc = "";
+    for (const word of words) {
+      const candidate = acc.length === 0 ? word : acc + " " + word;
+      if (displayWidth(candidate) > maxWidth) break;
+      acc = candidate;
+    }
+    if (acc.length > 0 && displayWidth(acc) >= Math.min(4, maxWidth)) {
+      return acc;
+    }
+  }
+  return truncateToWidth(clean, maxWidth);
+}
+
 function agyChildLabel(node: ProgressNode): string {
+  const rawBadge = node.badge !== undefined ? escapeForTerminal(node.badge) : "";
+  if (rawBadge.length > 0) return agyCompactBadge(rawBadge, 12);
   const rawTitle = escapeForTerminal(node.title ?? "");
   const rawOwner = node.owner !== undefined ? escapeForTerminal(node.owner) : "";
   const isRoleHandle =
     rawOwner.length > 0 &&
     !/^(?:s-|m_|run-|wt-)/i.test(rawOwner) &&
-    displayWidth(rawOwner) <= 14;
-  if (isRoleHandle && (rawTitle.length === 0 || displayWidth(rawTitle) > 14)) {
+    displayWidth(rawOwner) <= 12;
+  if (isRoleHandle && (rawTitle.length === 0 || displayWidth(rawTitle) > 12)) {
     return rawOwner;
   }
-  return agyFitTitle(rawTitle, AGY_MULTILINE_TITLE_MAX);
+  return agyFitTitle(rawTitle, Math.min(AGY_MULTILINE_TITLE_MAX, 14));
 }
 
 function agyChildCell(node: ProgressNode, ascii: boolean, color: boolean): AgyStyledCell {
@@ -1878,14 +1905,101 @@ function agyRenderRunLine(
   return builder;
 }
 
+/**
+ * Build a live-first child progress strip:
+ * - Completed nodes slide left into a compact `✓N` summary pill so finished work never hides live bars
+ *   (unless zero live/blocked/failed nodes remain, in which case recent done cells are shown).
+ * - Active, blocked, and failed nodes occupy the center with live colored Braille bars, ordered by
+ *   urgency (failed/blocked first) and live tool-call activity.
+ * - Waiting/queued nodes fold compactly into a trailing `◦M` pill (or single cell when nothing is live).
+ */
+function agyBuildLiveChildStrip(
+  progress: ProgressSummary,
+  maxWidth: number,
+  ascii: boolean,
+  color: boolean,
+): AgyStyledCell {
+  if (maxWidth <= 0) return { plain: "", styled: "" };
+  const nodes = agyChildNodes(progress);
+  if (nodes.length === 0) return { plain: "", styled: "" };
+
+  const doneNodes: ProgressNode[] = [];
+  const liveNodes: ProgressNode[] = [];
+  const waitingNodes: ProgressNode[] = [];
+  for (const node of nodes) {
+    if (node.state === "done") doneNodes.push(node);
+    else if (node.state === "active" || node.state === "blocked" || node.state === "failed") liveNodes.push(node);
+    else waitingNodes.push(node);
+  }
+
+  const urgencyRank = (state: ProgressNode["state"]): number =>
+    state === "failed" ? 0 : state === "blocked" ? 1 : 2;
+  liveNodes.sort((a, b) => {
+    const ra = urgencyRank(a.state);
+    const rb = urgencyRank(b.state);
+    if (ra !== rb) return ra - rb;
+    return (b.toolCalls ?? b.rounds ?? 0) - (a.toolCalls ?? a.rounds ?? 0);
+  });
+
+  const parts: AgyStyledCell[] = [];
+  let budget = maxWidth;
+
+  const pushFixed = (plain: string, sgr: string): boolean => {
+    const sepW = parts.length > 0 ? 2 : 0;
+    const w = displayWidth(plain);
+    if (sepW + w > budget) return false;
+    parts.push({ plain, styled: color ? `${sgr}${plain}${ANSI_RESET}` : plain });
+    budget -= sepW + w;
+    return true;
+  };
+
+  // Completed nodes slide to the left as a compact `✓N` pill when live work is running.
+  if (doneNodes.length > 0 && liveNodes.length > 0) {
+    pushFixed("✓" + String(doneNodes.length), ANSI_GREEN);
+  }
+
+  // Reserve space for trailing waiting pill `◦M` when live work is present.
+  const waitingPill =
+    waitingNodes.length > 0 && liveNodes.length > 0
+      ? {
+          plain: "◦" + String(waitingNodes.length),
+          styled: color ? `${ANSI_DIM}◦${String(waitingNodes.length)}${ANSI_RESET}` : "◦" + String(waitingNodes.length),
+        }
+      : undefined;
+  const reserveWaiting = waitingPill !== undefined ? displayWidth(waitingPill.plain) + 2 : 0;
+
+  const focusNodes =
+    liveNodes.length > 0
+      ? liveNodes
+      : doneNodes.length > 0
+        ? [...doneNodes, ...waitingNodes]
+        : waitingNodes;
+  const focusCells = focusNodes.map((node) => agyChildCell(node, ascii, color));
+  const sepBeforeFocus = parts.length > 0 ? 2 : 0;
+  const focusBudget = Math.max(0, budget - sepBeforeFocus - reserveWaiting);
+  const fittedFocus = agyFitChildCells(focusCells, focusBudget, color);
+  if (fittedFocus.plain.length > 0) {
+    parts.push(fittedFocus);
+    budget = Math.max(0, budget - sepBeforeFocus - displayWidth(fittedFocus.plain));
+  }
+
+  if (waitingPill !== undefined && displayWidth(waitingPill.plain) + (parts.length > 0 ? 2 : 0) <= budget) {
+    parts.push(waitingPill);
+  }
+
+  return {
+    plain: parts.map((p) => p.plain).join("  "),
+    styled: parts.map((p) => p.styled).join("  "),
+  };
+}
+
 function agyRenderChildrenLine(
   activity: ProgressActivity,
   width: number,
   color: boolean,
   ascii: boolean,
 ): AgyLineBuilder {
-  const cells = agyChildNodes(activity.progress).map((node) => agyChildCell(node, ascii, color));
-  const fitted = agyFitChildCells(cells, Math.max(1, width - 3), color);
+  const fitted = agyBuildLiveChildStrip(activity.progress, Math.max(1, width - 3), ascii, color);
   const builder = agyNewLine();
   if (fitted.plain.length > 0) {
     agyAddRawPart(builder, color, "   " + fitted.plain, "   " + fitted.styled);
@@ -1900,6 +2014,7 @@ function agyRenderSummaryLine(
   ascii: boolean,
   pinned?: ProgressActivity,
   now?: number,
+  hiddenCount = 0,
 ): AgyLineBuilder {
   const totals = agyEmptyPhaseTotals();
   let totalCalls = 0;
@@ -1921,7 +2036,7 @@ function agyRenderSummaryLine(
   });
   const builder = agyNewLine();
   agyAddPart(builder, color, "⚡ ", ANSI_BOLD_CYAN);
-  agyAddPart(builder, color, String(activities.length) + " active", ANSI_BOLD_CYAN);
+  agyAddPart(builder, color, String(activities.length), ANSI_BOLD_CYAN);
   agyAddPart(builder, color, " ", undefined);
   agyAddRawPart(builder, color, phasePlain, phaseStyled);
   agyAddPart(builder, color, " (", undefined);
@@ -1937,8 +2052,9 @@ function agyRenderSummaryLine(
     agyAddPart(builder, color, "✗" + String(totals.failed), ANSI_RED);
   }
   const elapsed = agyElapsedLabel(activities, now);
+  const hiddenSuffix = hiddenCount > 0 ? " · +" + String(hiddenCount) : "";
   const summaryTail =
-    (elapsed !== undefined ? ") · " + elapsed + " · " : ") · ") + agyFormatCalls(totalCalls);
+    (elapsed !== undefined ? ") · " + elapsed + " · " : ") · ") + agyFormatCalls(totalCalls) + hiddenSuffix;
   agyAddPart(builder, color, summaryTail, ANSI_DIM);
   if (pinned !== undefined) {
     const { bar, countText } = agySessionBarParts(pinned, ascii);
@@ -1953,24 +2069,37 @@ function agyRenderSummaryLine(
   return builder;
 }
 
-function agyPrimaryActivity(activities: readonly ProgressActivity[]): ProgressActivity {
-  for (const activity of activities) {
-    if (agyHasNestedChildren(activity)) return activity;
-  }
-  for (const activity of activities) {
-    if (isMissionActivity(activity.item) || isRunActivity(activity.item)) return activity;
-  }
-  return activities[0]!;
-}
-
-function agyRenderMultiActiveLine(
-  activities: readonly ProgressActivity[],
-  primary: ProgressActivity,
+function agyRenderActivityRow(
+  activity: ProgressActivity,
   width: number,
   color: boolean,
   ascii: boolean,
+  badgeColumnWidth?: number,
 ): AgyLineBuilder {
-  const totals = agyPhaseTotals(primary.progress);
+  const prefix = "   ↳ ";
+  const hasChildren = agyHasNestedChildren(activity);
+  const rawBadge = agyCompactBadge(activity.label, AGY_MULTILINE_BADGE_MAX);
+  const padCols =
+    badgeColumnWidth !== undefined && badgeColumnWidth > displayWidth(rawBadge)
+      ? Math.min(AGY_MULTILINE_BADGE_MAX, badgeColumnWidth) - displayWidth(rawBadge)
+      : 0;
+  const paddedBadge = rawBadge + " ".repeat(Math.max(0, padCols));
+
+  if (!hasChildren) {
+    const { bar, countText } = agySessionBarParts(activity, ascii);
+    const tail = " [" + bar + "] " + countText;
+    const avail = Math.max(1, width - displayWidth(prefix) - displayWidth(tail));
+    const badge = displayWidth(paddedBadge) <= avail ? paddedBadge : agyCompactBadge(activity.label, avail);
+    const builder = agyNewLine();
+    agyAddPart(builder, color, prefix, ANSI_DIM);
+    agyAddPart(builder, color, badge, ANSI_BOLD_CYAN);
+    agyAddPart(builder, color, " ", undefined);
+    agyAddPart(builder, color, "[" + bar + "]", ANSI_CYAN);
+    agyAddPart(builder, color, " " + countText, ANSI_DIM);
+    return builder;
+  }
+
+  const totals = agyPhaseTotals(activity.progress);
   const phasePlain = phaseSegmentedBar(agyPhaseTuple(totals), AGY_MULTILINE_MINI_BAR_WIDTH, {
     ascii,
     color: false,
@@ -1980,33 +2109,28 @@ function agyRenderMultiActiveLine(
     color,
   });
   const totalFromPhases = agyPhaseTotal(totals);
-  const done = primary.progress.done ?? totals.completed;
-  const total = primary.progress.total ?? (totalFromPhases > 0 ? totalFromPhases : done);
-  const remainingTasks = Math.max(0, activities.length - 1);
-  const children = agyChildNodes(primary.progress).map((node) => agyChildCell(node, ascii, color));
-  const prefix = "   ↳ ";
-  const afterTitle = " " + phasePlain + " " + String(done) + "/" + String(total);
-  const remainingText = remainingTasks > 0 ? " │ +" + String(remainingTasks) : "";
-  const reservedForChildren = children.length > 0 ? 12 : 0;
-  const titleBudget = Math.max(
-    1,
-    width - displayWidth(prefix) - displayWidth(afterTitle) - displayWidth(remainingText) - reservedForChildren,
+  const done = activity.progress.done ?? totals.completed;
+  const total = activity.progress.total ?? (totalFromPhases > 0 ? totalFromPhases : done);
+  const afterBadge = " " + phasePlain + " " + String(done) + "/" + String(total);
+  const titleBudget = Math.max(1, width - displayWidth(prefix) - displayWidth(afterBadge) - 10);
+  const badge =
+    displayWidth(paddedBadge) <= titleBudget ? paddedBadge : agyCompactBadge(activity.label, titleBudget);
+  const baseWidth = displayWidth(prefix) + displayWidth(badge) + displayWidth(afterBadge);
+  const fittedChildren = agyBuildLiveChildStrip(
+    activity.progress,
+    Math.max(0, width - baseWidth - 2),
+    ascii,
+    color,
   );
-  const title = agyFitTitle(primary.label, titleBudget);
-  const baseWidth =
-    displayWidth(prefix) + displayWidth(title) + displayWidth(afterTitle) + displayWidth(remainingText);
-  const fittedChildren =
-    children.length > 0 ? agyFitChildCells(children, Math.max(0, width - baseWidth - 2), color) : { plain: "", styled: "" };
   const builder = agyNewLine();
   agyAddPart(builder, color, prefix, ANSI_DIM);
-  agyAddPart(builder, color, title, ANSI_BOLD_CYAN);
+  agyAddPart(builder, color, badge, ANSI_BOLD_CYAN);
   agyAddPart(builder, color, " ", undefined);
   agyAddRawPart(builder, color, phasePlain, phaseStyled);
   agyAddPart(builder, color, " " + String(done) + "/" + String(total), ANSI_DIM);
   if (fittedChildren.plain.length > 0) {
     agyAddRawPart(builder, color, "  " + fittedChildren.plain, "  " + fittedChildren.styled);
   }
-  agyAddPart(builder, color, remainingText, ANSI_DIM);
   return builder;
 }
 
@@ -2153,7 +2277,9 @@ export function renderAgyStatuslineMultiline(
   }
   if (activities.length === 0) return [];
 
-  const primary = agyPrimaryActivity(activities);
+  const primary = activities.find((a) => agyHasNestedChildren(a))
+    ?? activities.find((a) => isMissionActivity(a.item) || isRunActivity(a.item))
+    ?? activities[0]!;
   const pinned = agyFindPinnedSession(doc, activities, primary, opts);
   const hasNested = agyHasNestedChildren(primary);
   const useMultiLayout = activities.length >= 2 || pinned !== undefined;
@@ -2174,8 +2300,33 @@ export function renderAgyStatuslineMultiline(
       tagged.push({ row: "active", builder: agyRenderStandaloneLine(primary, width, color, ascii, doc.asOf) });
     }
   } else {
-    tagged.push({ row: "summary", builder: agyRenderSummaryLine(activities, width, color, ascii, pinned, doc.asOf) });
-    tagged.push({ row: "active", builder: agyRenderMultiActiveLine(activities, primary, width, color, ascii) });
+    const pinnedId = pinned !== undefined ? sessionIdOf(pinned.item) : undefined;
+    const rowActivities = activities.filter((a) => {
+      if (pinned === undefined) return true;
+      if (a.item === pinned.item) return false;
+      const sid = sessionIdOf(a.item);
+      return pinnedId === undefined || sid !== pinnedId;
+    });
+    const orderedRows = [
+      ...rowActivities.filter((a) => agyHasNestedChildren(a)),
+      ...rowActivities.filter((a) => !agyHasNestedChildren(a)),
+    ];
+    const visibleRows = orderedRows.slice(0, AGY_MULTILINE_MAX_ACTIVE_ROWS);
+    const hiddenCount = Math.max(0, orderedRows.length - visibleRows.length);
+    const badgeColWidth = visibleRows.reduce(
+      (max, act) => Math.max(max, displayWidth(agyCompactBadge(act.label, AGY_MULTILINE_BADGE_MAX))),
+      0,
+    );
+    tagged.push({
+      row: "summary",
+      builder: agyRenderSummaryLine(activities, width, color, ascii, pinned, doc.asOf, hiddenCount),
+    });
+    for (const act of visibleRows) {
+      tagged.push({
+        row: "active",
+        builder: agyRenderActivityRow(act, width, color, ascii, badgeColWidth),
+      });
+    }
   }
 
   const wanted = opts.row === undefined ? tagged : tagged.filter((entry) => entry.row === opts.row);
@@ -2184,7 +2335,7 @@ export function renderAgyStatuslineMultiline(
     const text = agyFinalizeLine(entry.builder, color, width);
     if (text.length > 0) lines.push(text);
   }
-  return lines.slice(0, 2);
+  return lines.slice(0, 1 + AGY_MULTILINE_MAX_ACTIVE_ROWS);
 }
 
 /** Format a resolved `GlanceDoc` into any supported CLI/surface output format. */
