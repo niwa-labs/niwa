@@ -1064,7 +1064,7 @@ describe("bin/niwa.ts runtime import-graph guard and fast paths", () => {
       expect(rows[0]).toContain("⚡ 3 active");
       expect(rows[0]).toContain("━");
       expect(rows[0]).toContain("│  Session [");
-      expect(rows[0]).toContain("7c");
+      expect(rows[0]).toContain("7 calls");
       expect(rows[1]).toContain("   ↳ Repo rollout");
       expect(rows[1]).toContain("Worker A");
       for (const row of rows) expect(Bun.stringWidth(row)).toBeLessThanOrEqual(90);
@@ -1084,7 +1084,7 @@ describe("bin/niwa.ts runtime import-graph guard and fast paths", () => {
       );
       expect(sessionRow.code, sessionRow.err).toBe(0);
       expect(sessionRow.out).toContain("   ↳ Session [");
-      expect(sessionRow.out).toContain("7c");
+      expect(sessionRow.out).toContain("7 calls");
       expect(sessionRow.out).toContain("Current session work");
       expect(Bun.stringWidth(sessionRow.out.trimEnd())).toBeLessThanOrEqual(90);
       assertNoHeavyModulesLoaded(sessionRow.loaded);

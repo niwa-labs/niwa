@@ -224,6 +224,7 @@ export interface WorkflowRunSurfaceRow {
   readonly directory?: string;
   readonly starter?: Principal;
   readonly parentRun?: string;
+  readonly watchedMissions?: readonly string[];
   readonly sessionIds: readonly string[];
   readonly deadline?: number;
   readonly requestedAt: number;
@@ -253,6 +254,7 @@ export interface WorkflowRunSafeRow {
   readonly progress?: ProgressSummary;
   readonly directory?: string;
   readonly parentRun?: string;
+  readonly watchedMissions?: readonly string[];
   readonly sessionIds: readonly string[];
   readonly deadline?: number;
   readonly requestedAt: number;
@@ -672,6 +674,23 @@ function readRunSurfaceRow(
   const startedAt = state?.startedAt ?? dbRow?.startedAt ?? undefined;
   const finishedAt = state?.finished?.at ?? dbRow?.finishedAt ?? undefined;
   const openRequests = store.openRequestsOf(runId);
+  const watchedMissionSet = new Set<string>();
+  if (state !== undefined) {
+    for (const spec of state.openWaits.values()) {
+      if (spec.kind === "record" && spec.type === "swarm.closed") {
+        const m = spec.filter?.mission;
+        if (typeof m === "string" && m.length > 0) watchedMissionSet.add(m);
+      } else if (spec.kind === "any") {
+        for (const src of spec.sources) {
+          if (src.kind === "event" && src.type === "swarm.closed") {
+            const m = src.filter?.mission;
+            if (typeof m === "string" && m.length > 0) watchedMissionSet.add(m);
+          }
+        }
+      }
+    }
+  }
+  const watchedMissions = watchedMissionSet.size > 0 ? [...watchedMissionSet] : undefined;
   const sessionIds = store.liveSessionsOf(runId).map((s) => s.id);
   const currentPhase = currentPhaseOf(runId, state, dbRow, db, runState, outcome?.status);
   const waiting = runState === "running" ? summarizeWaitForRun(state, openRequests) : undefined;
@@ -707,6 +726,7 @@ function readRunSurfaceRow(
     ...(directory === undefined ? {} : { directory }),
     ...(starter === undefined ? {} : { starter }),
     ...(parentRun === undefined ? {} : { parentRun }),
+    ...(watchedMissions === undefined ? {} : { watchedMissions }),
     sessionIds,
     ...(deadline === undefined ? {} : { deadline }),
     requestedAt,
@@ -1708,6 +1728,7 @@ function redactRunRow(
         }),
     ...(redactedProgress === undefined ? {} : { progress: redactedProgress }),
     ...(row.parentRun === undefined ? {} : { parentRun: row.parentRun }),
+    ...(audience === "model" && row.watchedMissions !== undefined ? { watchedMissions: row.watchedMissions } : {}),
     sessionIds: row.sessionIds,
     ...(row.deadline === undefined ? {} : { deadline: row.deadline }),
     requestedAt: row.requestedAt,
@@ -2150,6 +2171,13 @@ export function createWorkflowSurface(deps: WorkflowSurfaceDeps): {
         !relatedRefs.some((ref) => ref.kind === "run" && "id" in ref && String(ref.id) === row.parentRun)
       ) {
         relatedRefs.push({ kind: "run", id: row.parentRun });
+      }
+      if (row.watchedMissions !== undefined) {
+        for (const missionId of row.watchedMissions) {
+          if (!relatedRefs.some((ref) => ref.kind === "mission" && "id" in ref && String(ref.id) === missionId)) {
+            relatedRefs.push({ kind: "mission", id: missionId });
+          }
+        }
       }
 
       return {

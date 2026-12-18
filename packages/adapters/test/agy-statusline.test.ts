@@ -772,7 +772,7 @@ describe("renderAgyStatuslineMultiline", () => {
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain("⚡ Fix renderer");
     expect(lines[0]).toContain("[");
-    expect(lines[0]).toContain("5c");
+    expect(lines[0]).toContain("5 calls");
     expect(lines[0]).not.toContain("active");
     expect(displayWidth(lines[0]!)).toBeLessThanOrEqual(100);
   });
@@ -785,14 +785,14 @@ describe("renderAgyStatuslineMultiline", () => {
     expect(lines[0]).toContain("━");
     expect(lines[0]).toContain("2/4");
     expect(lines[0]).toContain("2w");
-    expect(lines[0]).toContain("18c");
+    expect(lines[0]).toContain("18 calls");
     expect(lines[1]).toContain("   ");
     expect(lines[1]).toContain("Worker A");
     expect(lines[1]).toContain("✓");
     expect(lines[1]).toContain("Worker B");
-    expect(lines[1]).toContain("10c");
+    expect(lines[1]).toContain("10");
     expect(lines[1]).toContain("Worker C");
-    expect(lines[1]).toContain("◷");
+    expect(lines[1]).toContain("◦");
     expect(lines.join("\n")).not.toContain("phase:build");
     expect(lines.every((line) => displayWidth(line) <= 100)).toBe(true);
 
@@ -832,10 +832,10 @@ describe("renderAgyStatuslineMultiline", () => {
     expect(lines[0]).toContain("━");
     expect(lines[0]).toContain("✓");
     expect(lines[0]).toContain("▶");
-    expect(lines[0]).toContain("◷");
-    expect(lines[0]).toContain("c");
+    expect(lines[0]).toContain("◦");
+    expect(lines[0]).toContain("calls");
     expect(lines[0]).toContain("│  Session [");
-    expect(lines[0]).toContain("7c");
+    expect(lines[0]).toContain("7 calls");
     expect(lines[1]).toContain("   ↳ Ship feature");
     expect(lines[1]).toContain("Worker A");
     expect(lines[1]).toContain("+1");
@@ -850,7 +850,7 @@ describe("renderAgyStatuslineMultiline", () => {
     });
     expect(byCwd).toHaveLength(2);
     expect(byCwd[0]).toContain("│  Session [");
-    expect(byCwd[0]).toContain("7c");
+    expect(byCwd[0]).toContain("7 calls");
   });
 
   test("highlights attention and failures with yellow/red SGR and keeps resets", () => {
@@ -889,7 +889,7 @@ describe("renderAgyStatuslineMultiline", () => {
     const sessionRow = renderAgyStatuslineMultiline(doc, { currentSessionId: "s-pin", row: "session" });
     expect(sessionRow).toHaveLength(1);
     expect(sessionRow[0]).toContain("   ↳ Session [");
-    expect(sessionRow[0]).toContain("4c");
+    expect(sessionRow[0]).toContain("4 calls");
     expect(sessionRow[0]).toContain("Pinned session");
 
     const standalone = renderAgyStatuslineMultiline(
@@ -919,7 +919,7 @@ describe("renderAgyStatuslineMultiline", () => {
     });
     expect(byId).toHaveLength(2);
     expect(byId[0]).toContain("│  Session [");
-    expect(byId[0]).toContain("5c");
+    expect(byId[0]).toContain("5 calls");
     expect(byId[1]).toContain("First session");
     expect(byId[1]).not.toContain("Explicit session");
 
@@ -930,7 +930,7 @@ describe("renderAgyStatuslineMultiline", () => {
     });
     expect(focused).toHaveLength(2);
     expect(focused[0]).toContain("│  Session [");
-    expect(focused[0]).toContain("5c");
+    expect(focused[0]).toContain("5 calls");
     expect(focused[1]).toContain("First session");
     expect(focused[1]).not.toContain("Explicit session");
 
@@ -942,7 +942,7 @@ describe("renderAgyStatuslineMultiline", () => {
     expect(pinnedSelectedZero).toHaveLength(2);
     expect(pinnedSelectedZero.filter((line) => line.includes("Nested swarm"))).toHaveLength(1);
     expect(pinnedSelectedZero[0]).toContain("│  Session [");
-    expect(pinnedSelectedZero[0]).toContain("3c");
+    expect(pinnedSelectedZero[0]).toContain("3 calls");
     expect(pinnedSelectedZero[1]).toContain("Nested swarm");
 
     const second = sessionItem("s-second", "Second session", unboundedProgress(1, { toolCalls: 2 }), {
@@ -987,7 +987,7 @@ describe("renderAgyStatuslineMultiline", () => {
     const wide = renderAgyStatuslineMultiline(doc, { currentSessionId: "s-wide", width: 120 });
     expect(wide).toHaveLength(2);
     expect(wide[0]).toContain("│  Session [");
-    expect(wide[0]).toContain("7c");
+    expect(wide[0]).toContain("7 calls");
     expect(displayWidth(wide[0]!)).toBeLessThanOrEqual(120);
 
     const narrow = renderAgyStatuslineMultiline(doc, { currentSessionId: "s-wide", width: 44 });
@@ -1003,6 +1003,109 @@ describe("renderAgyStatuslineMultiline", () => {
     expect(narrowSessionRow).toHaveLength(1);
     expect(narrowSessionRow[0]).toContain("Session [");
     expect(displayWidth(narrowSessionRow[0]!)).toBeLessThanOrEqual(44);
+  });
+
+  test("merges linked dev.start wrapper runs into rich swarms, uses short worker handles, and formats human elapsed durations", () => {
+    const baseNow = 1_750_000_000_000;
+    const makeTimedDoc = (items: Item[], elapsedSec: number): GlanceDoc => ({
+      ...makeDoc(items),
+      asOf: baseNow + elapsedSec * 1000,
+    });
+
+    const devRunA = runItem("run-dev-a", "Continuity overhaul", boundedProgress(1, 4), {
+      related: [{ kind: "mission", id: "m_a" }],
+    });
+    const missionA: Item = {
+      ...missionItem(
+        "m_a",
+        "Overhaul the entire subsystem with a very long raw request description that should not dominate the bar",
+        {
+          unit: "steps",
+          criticalSteps: 8,
+          totalWork: 16,
+          parallelism: 2,
+          done: 0,
+          total: 4,
+          toolCalls: 420,
+          tree: [
+            {
+              id: "delivery",
+              title: "Delivery",
+              state: "active",
+              children: [
+                {
+                  id: "observer",
+                  title: "Concurrent event-driven distillation and observer effort",
+                  owner: "observer",
+                  state: "active",
+                  toolCalls: 211,
+                },
+                {
+                  id: "sources",
+                  title: "Active incarnation and parent stitching lifecycle",
+                  owner: "sources",
+                  state: "active",
+                  toolCalls: 142,
+                },
+                {
+                  id: "review",
+                  title: "Independent cross-vendor verification of integrated commit",
+                  owner: "review",
+                  state: "waiting",
+                },
+              ],
+            },
+          ],
+        },
+        2,
+      ),
+      measures: [
+        { kind: "count", value: 2, label: "activeWorkers" },
+        { kind: "time", at: baseNow, meaning: "since" },
+      ],
+    };
+    const devRunB = runItem("run-dev-b", "Replay harness", boundedProgress(1, 4), {
+      related: [{ kind: "mission", id: "m_b" }],
+    });
+    const missionB: Item = {
+      ...missionItem("m_b", "Deliver replay harness and scoreboard across all packages", swarmProgress(), 2),
+      measures: [
+        { kind: "count", value: 2, label: "activeWorkers" },
+        { kind: "time", at: baseNow + 60_000, meaning: "since" },
+      ],
+    };
+
+    const at45s = renderAgyStatuslineMultiline(makeTimedDoc([missionA, missionB, devRunA, devRunB], 45), { width: 120 });
+    expect(at45s).toHaveLength(2);
+    expect(at45s[0]).toContain("⚡ 2 active");
+    expect(at45s[0]).toContain("45s");
+    expect(at45s[0]).toContain("438 calls");
+    expect(at45s[0]).not.toContain("◷");
+    expect(at45s[0]).toContain("◦");
+    expect(at45s[1]).toContain("Continuity overhaul");
+    expect(at45s[1]).toContain("observer [");
+    expect(at45s[1]).toContain("211");
+    expect(at45s[1]).toContain("sources [");
+    expect(at45s[1]).toContain("review ◦");
+    expect(at45s[1]).toContain("+1");
+    expect(at45s[1]).not.toContain("Concurrent event-driv");
+
+    const at42m = renderAgyStatuslineMultiline(makeTimedDoc([missionA, missionB, devRunA, devRunB], 42 * 60), { width: 120 });
+    expect(at42m[0]).toContain("42m");
+    expect(at42m[0]).not.toContain("2520s");
+
+    const at1h15m = renderAgyStatuslineMultiline(makeTimedDoc([missionA, missionB, devRunA, devRunB], 75 * 60), { width: 120 });
+    expect(at1h15m[0]).toContain("1h15m");
+
+    const at1d2h = renderAgyStatuslineMultiline(makeTimedDoc([missionA, missionB, devRunA, devRunB], 26 * 3600), { width: 120 });
+    expect(at1d2h[0]).toContain("1d2h");
+
+    const colored = renderAgyStatuslineMultiline(makeTimedDoc([missionA, missionB, devRunA, devRunB], 42 * 60), {
+      width: 120,
+      color: true,
+    });
+    expect(colored[1]).toContain("\x1b[36m[");
+    expect(colored[1]!.replace(/\x1b\[[0-9;]*m/g, "")).toBe(at42m[1]);
   });
 
   test("does not treat child.total as work ticks for zero-work children", () => {
