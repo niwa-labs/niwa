@@ -7,9 +7,11 @@
  * from this single source of truth — zero legacy invocation tables or `niwa.step.*` scanning.
  */
 
+import { createHash } from "node:crypto";
+
 import { AccessGranted, CORE_TYPES, keyUnder, runIdOfPrincipal, seq, stableJson } from "@niwa-labs/core";
-import type { Address, Answer, Effect, JournalReader, JsonValue, Principal, RecordId, RecordTypeName, Recovery, Seq, StoredRecord } from "@niwa-labs/core";
-import { RequestAnswered, RequestCancelledRecord, RequestCreated, RequestExpiredRecord } from "@niwa-labs/requests/records";
+import type { Address, Answer, ArtifactRef, ArtifactStore, Effect, JournalReader, JsonValue, Principal, RecordId, RecordTypeName, Recovery, Seq, StoredRecord } from "@niwa-labs/core";
+import { RequestAnswered, RequestCancelledRecord, RequestCreated, RequestExpiredRecord, hydratedAnswered } from "@niwa-labs/requests/records";
 import type { RequestId } from "@niwa-labs/requests/records";
 import {
   SessionActivity,
@@ -24,11 +26,13 @@ import {
   SessionTransferred,
   SessionTurnSettled,
   SessionTurnStarted,
+  hydrateSettledResult,
 } from "@niwa-labs/sessions/records";
 import type { OperationMilestone } from "@niwa-labs/sessions/records";
 import type { z } from "zod";
 
 import type { WorkflowPhases } from "./language.ts";
+import { storedJson } from "./kept.ts";
 import {
   PhaseEntered,
   PhaseLeft,
@@ -57,6 +61,20 @@ import type { RunOutcome, StepOutcome, StepResource, StepWaitSpec } from "./reco
 /** Whether a stop rule covers a step key: at least one prefix matches and no `except` spares it. */
 export function stopHolds(stop: { readonly prefixes: readonly string[]; readonly except?: readonly string[] }, key: string): boolean {
   return stop.prefixes.some((prefix) => keyUnder(key, prefix)) && !(stop.except ?? []).some((spared) => keyUnder(key, spared));
+}
+
+/** Read a property lazily once, so metadata-only folds never require an artifact store for content. */
+function lazyField<T extends object, K extends keyof T>(target: T, key: K, read: () => T[K]): T {
+  let cached: { value: T[K] } | undefined;
+  Object.defineProperty(target, key, {
+    enumerable: true,
+    configurable: true,
+    get() {
+      if (cached === undefined) cached = { value: read() };
+      return cached.value;
+    },
+  });
+  return target;
 }
 
 /** One attempt of a workflow step. */
@@ -335,6 +353,14 @@ function removeSortedNewestFirst(list: RunRecordState[], state: RunRecordState):
 
 /** Synchronous, deterministic fold of all workflow runs and their linked resources. */
 export class RunStore {
+  constructor(private readonly artifacts?: ArtifactStore) {}
+
+  /** Read a kept JSON field; a reference without an artifact store is an ArtifactMissing, never silent. */
+  private stored<T>(value: T | undefined, ref: ArtifactRef | undefined): T | undefined {
+    if (ref === undefined) return value;
+    return storedJson<T>(value, ref, this.artifacts);
+  }
+
   private cursor: Seq = seq(0);
   private readonly runs = new Map<string, RunRecordState>();
   private readonly runOrder: RunId[] = [];
@@ -350,12 +376,19 @@ export class RunStore {
   private readonly childrenByRun = new Map<string, Set<RunId>>();
   private readonly starterByRun = new Map<string, Principal | undefined>();
   private readonly requests = new Map<string, RequestRecordState>();
+  private readonly requestAnswers = new Map<string, z.infer<typeof RequestAnswered.schema>>();
   private readonly sessions = new Map<string, SessionRecordState>();
   private readonly sessionRefById = new Map<string, string>();
   private readonly reservedMarks = new Map<string, { mark: string; run?: string; operation: string }>();
   private readonly reservedStartOps = new Set<string>();
   private readonly sessionMarks = new Map<string, Set<string>>();
-  private readonly settledTurns = new Map<string, z.infer<typeof SessionTurnSettled.schema>["result"]>();
+  private readonly settledTurns = new Map<
+    string,
+    {
+      readonly raw: z.infer<typeof SessionTurnSettled.schema>["result"];
+      hydrated?: ReturnType<typeof hydrateSettledResult>;
+    }
+  >();
   private readonly readyOpsByMilestone = new Map<string, ReadyOperationState>();
   private readonly readyOpsTerminal = new Map<string, ReadyOperationState>();
   private readonly operationCancelled = new Map<string, { reason: string; at: number; seq: Seq }>();
@@ -392,11 +425,17 @@ export class RunStore {
     switch (row.type) {
       case RunRequested.name: {
         const data = RunRequested.schema.parse(row.data);
+        const { argsArtifact, ...base } = data;
+        const resolvedData = lazyField(
+          { ...base } as typeof data,
+          "args",
+          () => this.stored<unknown>(data.args, argsArtifact),
+        );
         const existing = this.runs.get(data.run);
         if (existing === undefined) {
           const state: RunRecordState = {
             run: data.run,
-            requested: data,
+            requested: resolvedData,
             requestedAt: at,
             requestedSeq: row.seq,
             requestedRecordId: row.id,
@@ -436,7 +475,7 @@ export class RunStore {
               if (dirList !== undefined) removeSortedNewestFirst(dirList, existing);
             }
           }
-          existing.requested = data;
+          existing.requested = resolvedData;
           existing.requestedAt = at;
           existing.requestedSeq = row.seq;
           existing.requestedRecordId = row.id;
@@ -474,7 +513,12 @@ export class RunStore {
         const data = RunStarted.schema.parse(row.data);
         const state = this.runs.get(data.run);
         if (state === undefined) return;
-        state.started = data;
+        const { argsArtifact, ...base } = data;
+        state.started = lazyField(
+          { ...base } as typeof data,
+          "args",
+          () => this.stored<unknown>(data.args, argsArtifact),
+        );
         state.startedAt = at;
         state.startedSeq = row.seq;
         state.startedRecordId = row.id;
@@ -618,23 +662,27 @@ export class RunStore {
         const data = StepStarted.schema.parse(row.data);
         const state = this.runs.get(data.run);
         if (state === undefined) return;
-        const entry: StepAttemptState = {
-          key: data.key,
-          attempt: data.attempt,
-          action: data.action,
-          input: data.input ?? null,
-          inputHash: data.inputHash,
-          operationId: data.operationId,
-          ...(data.effect === undefined ? {} : { effect: data.effect }),
-          ...(data.recovery === undefined ? {} : { recovery: data.recovery }),
-          ...(data.phase === undefined ? {} : { phase: data.phase }),
-          ...(data.branch === undefined ? {} : { branch: data.branch }),
-          startedSeq: row.seq,
-          startedAt: at,
-          startRecordId: row.id,
-          ...(data.wait === undefined ? {} : { wait: data.wait }),
-          ...(data.resource === undefined ? {} : { resource: data.resource }),
-        };
+        const entry = lazyField(
+          {
+            key: data.key,
+            attempt: data.attempt,
+            action: data.action,
+            input: null as JsonValue,
+            inputHash: data.inputHash,
+            operationId: data.operationId,
+            ...(data.effect === undefined ? {} : { effect: data.effect }),
+            ...(data.recovery === undefined ? {} : { recovery: data.recovery }),
+            ...(data.phase === undefined ? {} : { phase: data.phase }),
+            ...(data.branch === undefined ? {} : { branch: data.branch }),
+            startedSeq: row.seq,
+            startedAt: at,
+            startRecordId: row.id,
+            ...(data.wait === undefined ? {} : { wait: data.wait }),
+            ...(data.resource === undefined ? {} : { resource: data.resource }),
+          } as StepAttemptState,
+          "input",
+          () => (this.stored<JsonValue | undefined>(data.input, data.inputArtifact) ?? null) as JsonValue,
+        );
         state.attempts.push(entry);
         state.steps.set(data.key, entry);
         if (data.phase !== undefined) state.stepPhases.set(data.key, data.phase);
@@ -678,28 +726,32 @@ export class RunStore {
         const origin = this.runs.get(data.from);
         if (origin !== undefined) origin.reusedBySuccessor.add(data.key);
         if (state === undefined) return;
-        const entry: StepAttemptState = {
-          key: data.key,
-          attempt: 1,
-          action: data.action,
-          input: data.input ?? null,
-          inputHash: data.inputHash,
-          operationId: `${data.run}/${data.key}#reused`,
-          ...(data.effect === undefined ? {} : { effect: data.effect }),
-          ...(data.recovery === undefined ? {} : { recovery: data.recovery }),
-          ...(data.phase === undefined ? {} : { phase: data.phase }),
-          ...(data.branch === undefined ? {} : { branch: data.branch }),
-          startedSeq: row.seq,
-          startedAt: at,
-          startRecordId: row.id,
-          reusedFrom: data.from,
-          settledSeq: data.settledSeq,
-          settledAt: at,
-          settledJournalSeq: row.seq,
-          settledRecordId: row.id,
-          outcome: data.outcome,
-          ...(data.resource === undefined ? {} : { resource: data.resource }),
-        };
+        const entry = lazyField(
+          {
+            key: data.key,
+            attempt: 1,
+            action: data.action,
+            input: null as JsonValue,
+            inputHash: data.inputHash,
+            operationId: `${data.run}/${data.key}#reused`,
+            ...(data.effect === undefined ? {} : { effect: data.effect }),
+            ...(data.recovery === undefined ? {} : { recovery: data.recovery }),
+            ...(data.phase === undefined ? {} : { phase: data.phase }),
+            ...(data.branch === undefined ? {} : { branch: data.branch }),
+            startedSeq: row.seq,
+            startedAt: at,
+            startRecordId: row.id,
+            reusedFrom: data.from,
+            settledSeq: data.settledSeq,
+            settledAt: at,
+            settledJournalSeq: row.seq,
+            settledRecordId: row.id,
+            outcome: data.outcome,
+            ...(data.resource === undefined ? {} : { resource: data.resource }),
+          } as StepAttemptState,
+          "input",
+          () => (this.stored<JsonValue | undefined>(data.input, data.inputArtifact) ?? null) as JsonValue,
+        );
         state.attempts.push(entry);
         state.steps.set(data.key, entry);
         if (data.phase !== undefined) state.stepPhases.set(data.key, data.phase);
@@ -795,13 +847,21 @@ export class RunStore {
       case RequestAnswered.name: {
         const parsed = RequestAnswered.schema.safeParse(row.data);
         if (!parsed.success) return;
-        const req = this.requests.get(parsed.data.id);
-        if (req !== undefined && req.status === "open") {
-          req.status = "answered";
-          req.answer = parsed.data.answer;
-          req.at = at;
-          req.seq = row.seq;
-        }
+        const data = parsed.data;
+        const req = this.requests.get(data.id);
+        if (req === undefined || req.status !== "open") return;
+        this.requestAnswers.set(data.id, data);
+        req.status = "answered";
+        Object.defineProperty(req, "answer", {
+          enumerable: true,
+          configurable: true,
+          get: () => {
+            const source = this.requestAnswers.get(data.id);
+            return source === undefined ? undefined : hydratedAnswered(source, this.artifacts).answer;
+          },
+        });
+        req.at = at;
+        req.seq = row.seq;
         return;
       }
 
@@ -882,10 +942,11 @@ export class RunStore {
       case SessionTurnSettled.name: {
         const parsed = SessionTurnSettled.schema.safeParse(row.data);
         if (!parsed.success) return;
-        this.settledTurns.set(turnKey(parsed.data.session, parsed.data.operation), parsed.data.result);
-        const session = this.sessions.get(parsed.data.session);
-        if (session !== undefined) {
-          session.activeTool = undefined;
+        const { session, operation, result } = parsed.data;
+        this.settledTurns.set(turnKey(session, operation), { raw: result });
+        const sessionState = this.sessions.get(session);
+        if (sessionState !== undefined) {
+          sessionState.activeTool = undefined;
         }
         return;
       }
@@ -1339,11 +1400,18 @@ export class RunStore {
   }
 
   /** Settled result of a tracked session turn, when `SessionTurnSettled` has been committed. */
-  settledTurn(sessionRefOrId: string, operation: string): z.infer<typeof SessionTurnSettled.schema>["result"] | undefined {
-    const direct = this.settledTurns.get(turnKey(sessionRefOrId, operation));
-    if (direct !== undefined) return direct;
-    const ref = this.sessionRefById.get(sessionRefOrId);
-    return ref === undefined ? undefined : this.settledTurns.get(turnKey(ref, operation));
+  settledTurn(sessionRefOrId: string, operation: string): ReturnType<typeof hydrateSettledResult> | undefined {
+    const directKey = turnKey(sessionRefOrId, operation);
+    let entry = this.settledTurns.get(directKey);
+    if (entry === undefined) {
+      const ref = this.sessionRefById.get(sessionRefOrId);
+      entry = ref === undefined ? undefined : this.settledTurns.get(turnKey(ref, operation));
+    }
+    if (entry === undefined) return undefined;
+    if (entry.hydrated === undefined) {
+      entry.hydrated = hydrateSettledResult(entry.raw, this.artifacts);
+    }
+    return entry.hydrated;
   }
 
   /** Non-wait, non-internal steps of `run` currently executing (started, not settled, not stopped). */
@@ -1493,21 +1561,26 @@ export class RunStore {
   }
 }
 
-const cachedStores = new WeakMap<JournalReader, RunStore>();
+const cachedStores = new WeakMap<JournalReader, { store: RunStore; artifacts: ArtifactStore | undefined }>();
 
 /** Return an up-to-date `RunStore` folded from `journal` (incremental O(delta) via WeakMap cache). */
-export function runStoreOf(journal: JournalReader): RunStore {
-  let store = cachedStores.get(journal);
-  const head = typeof journal.last === "function" ? journal.last() : undefined;
-  if (store === undefined || (head !== undefined && head < store.lastSeq)) {
-    store = new RunStore();
-    cachedStores.set(journal, store);
+export function runStoreOf(journal: JournalReader, artifacts?: ArtifactStore): RunStore {
+  let cached = cachedStores.get(journal);
+  if (cached !== undefined && artifacts !== undefined && cached.artifacts !== artifacts) {
+    cached = undefined;
   }
+  const head = typeof journal.last === "function" ? journal.last() : undefined;
+  if (cached === undefined || (head !== undefined && head < cached.store.lastSeq)) {
+    const store = new RunStore(artifacts);
+    cached = { store, artifacts };
+    cachedStores.set(journal, cached);
+  }
+  const store = cached.store;
   store.catchUp(journal);
   return store;
 }
 
 /** Deterministic digest of a step input for matching/caching. */
 export function stepInputHash(action: string, input: JsonValue): string {
-  return stableJson({ action, input });
+  return createHash("sha256").update(stableJson({ action, input })).digest("hex");
 }

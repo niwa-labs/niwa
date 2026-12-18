@@ -305,6 +305,7 @@ export const InspectedOrigin = z.object({
   argsPreview: z.string().optional(),
   argsTruncated: z.literal(true).optional(),
   argsTotalBytes: z.number().int().nonnegative().optional(),
+  readHint: z.string().optional(),
   label: z.string().optional(),
   workflow: WorkflowId.optional(),
   version: WorkflowVersion.optional(),
@@ -322,12 +323,23 @@ export const RevisionReusedEntry = z.object({
   key: z.string(),
   action: z.string(),
   input: JsonValueSchema.optional(),
+  inputPreview: z.string().optional(),
+  inputTruncated: z.literal(true).optional(),
+  inputTotalBytes: z.number().int().nonnegative().optional(),
   outcome: JsonValueSchema.optional(),
+  outcomePreview: z.string().optional(),
+  outcomeTruncated: z.literal(true).optional(),
+  outcomeTotalBytes: z.number().int().nonnegative().optional(),
+  readHint: z.string().optional(),
 });
 export const RevisionRerunEntry = z.object({
   key: z.string(),
   action: z.string(),
   input: JsonValueSchema.optional(),
+  inputPreview: z.string().optional(),
+  inputTruncated: z.literal(true).optional(),
+  inputTotalBytes: z.number().int().nonnegative().optional(),
+  readHint: z.string().optional(),
   reason: z.enum(["new", "changed", "unfinished", "after a change", "recomputed"]),
 });
 

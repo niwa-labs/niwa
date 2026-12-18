@@ -75,7 +75,9 @@ export const RunStarted = record(
     /** The file the script came from. */
     file: z.string(),
     /** The arguments the script was given. */
-    args: z.unknown(),
+    args: z.unknown().optional(),
+    /** The arguments of the run, kept as an artifact when they are too large for a record. */
+    argsArtifact: ArtifactRefSchema.optional(),
     /** The label of the run, when it has one. */
     label: z.string().optional(),
     /**
@@ -235,7 +237,9 @@ export const RunRequested = record("workflow.run.requested", z.object({
   /** The file the script came from. */
   file: z.string(),
   /** The arguments the script was given. */
-  args: z.unknown(),
+  args: z.unknown().optional(),
+  /** The arguments of the run, kept as an artifact when they are too large for a record. */
+  argsArtifact: ArtifactRefSchema.optional(),
   /** The label of the run, when it has one. */
   label: z.string().optional(),
   /** The sha256 of the script closure as it was read when the run was asked for. */
@@ -362,6 +366,8 @@ export const StepStarted = record(
     attempt: z.number().int().positive(),
     action: z.string(),
     input: JsonValueSchema.optional(),
+    /** The input of the step, kept as an artifact when it is too large for a record. */
+    inputArtifact: ArtifactRefSchema.optional(),
     inputHash: z.string(),
     operationId: z.string(),
     effect: z.enum(["read", "record", "write", "irreversible"]).optional(),
@@ -399,6 +405,8 @@ export const StepReused = record(
     from: RunId,
     action: z.string(),
     input: JsonValueSchema.optional(),
+    /** The input of the step, kept as an artifact when it is too large for a record. */
+    inputArtifact: ArtifactRefSchema.optional(),
     inputHash: z.string(),
     effect: z.enum(["read", "record", "write", "irreversible"]).optional(),
     recovery: z.enum(["repeat", "repeat-with-key", "do-not-repeat"]).optional(),

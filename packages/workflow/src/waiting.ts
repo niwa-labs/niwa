@@ -3,7 +3,8 @@
  * formatted concisely for status lines and the cockpit.
  */
 
-import type { JournalReader } from "@niwa-labs/core";
+import { ArtifactMissing } from "@niwa-labs/core";
+import type { ArtifactStore, JournalReader } from "@niwa-labs/core";
 import { clockOf } from "@niwa-labs/timer/records";
 
 import { SLEEP_NAME, WAIT_NAME } from "./bridge.ts";
@@ -19,10 +20,16 @@ const labelOf = (key: string): string => key.replace(/^label:/, "");
  * What the run waits for: `sleep <label> until HH:MM:SS`, `ask <request>`,
  * `session <harness> <session> turn N`, `wait <type>`, `flow <child>`, or `call <action>`.
  */
-export function waitingFor(journal: JournalReader, run: string, requests: readonly string[], store?: RunStore): string | undefined {
+export function waitingFor(
+  journal: JournalReader,
+  run: string,
+  requests: readonly string[],
+  store?: RunStore,
+  artifacts?: ArtifactStore,
+): string | undefined {
   const asked = requests[0];
   if (asked !== undefined) return `ask ${asked}`;
-  const folded = store ?? runStoreOf(journal);
+  const folded = store ?? runStoreOf(journal, artifacts);
   const state = folded.get(run);
   if (state === undefined || state.finished !== undefined) return undefined;
 
@@ -34,7 +41,22 @@ export function waitingFor(journal: JournalReader, run: string, requests: readon
   }
   if (active === undefined) return undefined;
 
-  const { action, key, wait, resource, input } = active;
+  const { action, key, wait, resource } = active;
+  // A metadata-only reader without an artifact store still formats the wait, without the payload.
+  const inputOf = (): unknown => {
+    try {
+      return active.input;
+    } catch (error) {
+      if (error instanceof ArtifactMissing) return null;
+      throw error;
+    }
+  };
+  const inputRecord = (): Record<string, unknown> => {
+    const input = inputOf();
+    return input !== null && typeof input === "object" && !Array.isArray(input)
+      ? (input as Record<string, unknown>)
+      : {};
+  };
   if (wait !== undefined) {
     switch (wait.kind) {
       case "timer":
@@ -54,9 +76,7 @@ export function waitingFor(journal: JournalReader, run: string, requests: readon
         return first === undefined ? "session turn" : `session ${first.session}`;
       }
       case "session_operation": {
-        const given = (input !== null && typeof input === "object" && !Array.isArray(input) ? input : {}) as {
-          session?: unknown;
-        };
+        const given = inputRecord() as { session?: unknown };
         const sessionTarget =
           resource?.kind === "session"
             ? folded.sessionByRefOrId(resource.ref)
@@ -75,16 +95,15 @@ export function waitingFor(journal: JournalReader, run: string, requests: readon
     }
   }
 
-  const given = (input !== null && typeof input === "object" && !Array.isArray(input) ? input : {}) as {
-    type?: unknown;
-    session?: unknown;
-    turn?: unknown;
-  };
-  if (action === "session.turn-wait" && typeof given.session === "string") {
-    const turn = typeof given.turn === "number" ? ` turn ${String(given.turn)}` : "";
-    return `session ${given.session}${turn}`;
+  if (action === "session.turn-wait") {
+    const given = inputRecord() as { session?: unknown; turn?: unknown };
+    if (typeof given.session === "string") {
+      const turn = typeof given.turn === "number" ? ` turn ${String(given.turn)}` : "";
+      return `session ${given.session}${turn}`;
+    }
   }
   if (action === START || action.startsWith(`${START}.`) || action === "session.ask") {
+    const given = inputRecord() as { session?: unknown };
     const sessionTarget =
       resource?.kind === "session"
         ? folded.sessionByRefOrId(resource.ref)
@@ -99,6 +118,9 @@ export function waitingFor(journal: JournalReader, run: string, requests: readon
     return `session ${harness} ${sessionTarget.id}${turn}`;
   }
   if (action === SLEEP_NAME) return `sleep ${labelOf(key)}`;
-  if (action === WAIT_NAME) return `wait ${typeof given.type === "string" ? given.type : labelOf(key)}`;
+  if (action === WAIT_NAME) {
+    const given = inputRecord();
+    return `wait ${typeof given.type === "string" ? given.type : labelOf(key)}`;
+  }
   return `call ${action}`;
 }

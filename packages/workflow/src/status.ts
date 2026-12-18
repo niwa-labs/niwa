@@ -8,7 +8,7 @@ import {
   previewText,
   shortRun,
 } from "@niwa-labs/core";
-import type { JournalReader, RecordId } from "@niwa-labs/core";
+import type { ArtifactStore, JournalReader, RecordId } from "@niwa-labs/core";
 
 import {
   CompactPhaseProgress,
@@ -46,38 +46,38 @@ export {
 const DEFAULT_STATUS_PHASE_LIMIT = 10;
 
 /** Was the run ever asked for? */
-export function runExists(journal: JournalReader, run: string): boolean {
-  return runStoreOf(journal).has(run);
+export function runExists(journal: JournalReader, run: string, artifacts?: ArtifactStore): boolean {
+  return runStoreOf(journal, artifacts).has(run);
 }
 
 /** Every run, in the order it was first asked for. */
-export function runIds(journal: JournalReader): string[] {
-  return runStoreOf(journal).ids();
+export function runIds(journal: JournalReader, artifacts?: ArtifactStore): string[] {
+  return runStoreOf(journal, artifacts).ids();
 }
 
 /** The hold of a run that stands: asked for and not released. */
-export function activeHold(journal: JournalReader, run: string): HoldState | undefined {
-  return runStoreOf(journal).get(run)?.hold;
+export function activeHold(journal: JournalReader, run: string, artifacts?: ArtifactStore): HoldState | undefined {
+  return runStoreOf(journal, artifacts).get(run)?.hold;
 }
 
 /** The runs a run started (via `parent` or grant inheritance). */
-export function childRunsOf(journal: JournalReader, run: string): string[] {
-  return runStoreOf(journal).childrenOf(run);
+export function childRunsOf(journal: JournalReader, run: string, artifacts?: ArtifactStore): string[] {
+  return runStoreOf(journal, artifacts).childrenOf(run);
 }
 
 /** The run that started a run, when a run did. */
-export function parentRunOf(journal: JournalReader, run: string): string | undefined {
-  return runStoreOf(journal).parentOf(run);
+export function parentRunOf(journal: JournalReader, run: string, artifacts?: ArtifactStore): string | undefined {
+  return runStoreOf(journal, artifacts).parentOf(run);
 }
 
 /** The hold that holds a run: its own, or a hold of the tree of a run above it. */
-export function holdOver(journal: JournalReader, run: string): HoldState | undefined {
-  return runStoreOf(journal).holdOver(run);
+export function holdOver(journal: JournalReader, run: string, artifacts?: ArtifactStore): HoldState | undefined {
+  return runStoreOf(journal, artifacts).holdOver(run);
 }
 
 /** The manual pause (or deadline pause) standing on a run, if any. */
-export function activeManualPause(journal: JournalReader, run: string): ManualPauseState | undefined {
-  return runStoreOf(journal).get(run)?.manualPause;
+export function activeManualPause(journal: JournalReader, run: string, artifacts?: ArtifactStore): ManualPauseState | undefined {
+  return runStoreOf(journal, artifacts).get(run)?.manualPause;
 }
 
 /** The deadline a pause says the run reached, when it is the pause of a deadline. */
@@ -86,8 +86,8 @@ export function deadlineReached(pause: ManualPauseState): number | undefined {
 }
 
 /** The moment the deadline of a run comes now: the latest extension, else the one it started with. */
-export function deadlineOf(journal: JournalReader, run: string): number | undefined {
-  return runStoreOf(journal).get(run)?.deadline;
+export function deadlineOf(journal: JournalReader, run: string, artifacts?: ArtifactStore): number | undefined {
+  return runStoreOf(journal, artifacts).get(run)?.deadline;
 }
 
 /** Write/irreversible operations currently in flight for a run. */
@@ -207,9 +207,9 @@ export function statusOf(
   journal: JournalReader,
   run: string,
   store?: RunStore,
-  opts: { readonly includeResult?: boolean; readonly maxResultBytes?: number } = {},
+  opts: { readonly includeResult?: boolean; readonly maxResultBytes?: number; readonly artifacts?: ArtifactStore } = {},
 ): RunStatus {
-  const folded = store ?? runStoreOf(journal);
+  const folded = store ?? runStoreOf(journal, opts.artifacts);
   const own = stateOf(folded, run, opts);
   const hold = holdStatusOf(folded, run);
   const status = hold === undefined ? own : { ...own, hold };

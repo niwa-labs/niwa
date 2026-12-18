@@ -437,9 +437,11 @@ function buildOrigin(
   const finishedAt = state.finished === undefined ? undefined : iso(state.finished.at);
 
   let argsFields: Pick<InspectedOrigin, "args" | "argsPreview" | "argsTruncated" | "argsTotalBytes"> = {};
+  let readHint: string | undefined;
   if (args !== undefined && args !== null) {
     const raw = JSON.stringify(args);
     const totalBytes = Buffer.byteLength(raw, "utf8");
+    const chunkHint = `workflow.inspect({ run: "${state.run}", section: "origin", field: "args", offsetBytes: 0 })`;
     if (includeArgs && totalBytes <= maxBytes) {
       argsFields = { args };
     } else if (includeArgs && totalBytes > maxBytes) {
@@ -448,6 +450,7 @@ function buildOrigin(
         argsTruncated: true,
         argsTotalBytes: totalBytes,
       };
+      readHint = chunkHint;
     } else if (raw !== "{}" && raw !== "[]") {
       const prev = previewText(raw, PREVIEW_MAX_CHARS);
       argsFields = {
@@ -455,12 +458,17 @@ function buildOrigin(
         argsTruncated: true,
         argsTotalBytes: totalBytes,
       };
+      readHint =
+        totalBytes > SUMMARY_DEFAULT_MAX_BYTES
+          ? chunkHint
+          : `workflow.inspect({ run: "${state.run}", section: "origin", includeArgs: true })`;
     }
   }
 
   return {
     file,
     ...argsFields,
+    ...(readHint === undefined ? {} : { readHint }),
     ...(state.started === undefined ? {} : { boxed: state.started.box === true }),
     ...(state.startedSeq === undefined ? {} : { sourceSeq: state.startedSeq }),
     ...(label === undefined ? {} : { label }),
@@ -500,6 +508,37 @@ function reconstructRevision(state: RunRecordState, artifacts: ArtifactStore | u
   return { reused, rerun };
 }
 
+/** Keep one revision entry within a byte budget, replacing large input/outcome with a preview and read pointer. */
+function boundRevisionEntry<T extends { readonly key: string }>(entry: T, run: RunId, maxBytes: number): T {
+  let out: Record<string, unknown> = { ...entry };
+  const hints: string[] = [];
+  for (const [field, inspectField] of [
+    ["input", "args"],
+    ["outcome", "result"],
+  ] as const) {
+    if (!(field in out)) continue;
+    const value = out[field];
+    if (value === undefined) continue;
+    const raw = JSON.stringify(value);
+    if (raw === undefined) continue;
+    const totalBytes = Buffer.byteLength(raw, "utf8");
+    if (totalBytes <= maxBytes) continue;
+    const { [field]: _large, ...rest } = out;
+    out = {
+      ...rest,
+      [`${field}Preview`]: previewText(raw, PREVIEW_MAX_CHARS).text,
+      [`${field}Truncated`]: true,
+      [`${field}TotalBytes`]: totalBytes,
+    };
+    hints.push(`workflow.inspect({ run: "${run}", step: ${JSON.stringify(entry.key)}, field: "${inspectField}", offsetBytes: 0 })`);
+  }
+  if (hints.length > 0) {
+    const existing = typeof out.readHint === "string" ? [out.readHint] : [];
+    out.readHint = [...existing, ...hints].join("; ");
+  }
+  return out as T;
+}
+
 /** Build a compact summary or detailed view of a revision report. */
 export function formatRevisionReport(
   report: RevisionReport,
@@ -507,11 +546,13 @@ export function formatRevisionReport(
   detail: "summary" | "full" = "summary",
 ): RevisionSummary {
   if (detail === "full") {
+    const reused = report.reused.map((entry) => boundRevisionEntry(entry, run, SUMMARY_DEFAULT_MAX_BYTES));
+    const rerun = report.rerun.map((entry) => boundRevisionEntry(entry, run, SUMMARY_DEFAULT_MAX_BYTES));
     return {
       reusedCount: report.reused.length,
       rerunCount: report.rerun.length,
-      reused: report.reused,
-      rerun: report.rerun,
+      reused,
+      rerun,
     };
   }
   const MAX_SUMMARY_KEYS = 20;
@@ -536,7 +577,7 @@ export function inspectRun(
   artifacts?: ArtifactStore,
   options: InspectRunOptions = {},
 ): WorkflowInspection | undefined {
-  const store = runStoreOf(journal);
+  const store = runStoreOf(journal, artifacts);
   const state = store.get(run);
   if (state === undefined) return undefined;
 
@@ -659,8 +700,8 @@ export function inspectRun(
       | { kind: "reused"; item: RevisionReport["reused"][number] }
       | { kind: "rerun"; item: RevisionReport["rerun"][number] };
     const combined: CombinedEntry[] = [
-      ...report.reused.map((item): CombinedEntry => ({ kind: "reused", item })),
-      ...report.rerun.map((item): CombinedEntry => ({ kind: "rerun", item })),
+      ...report.reused.map((item): CombinedEntry => ({ kind: "reused", item: boundRevisionEntry(item, run, maxBytes) })),
+      ...report.rerun.map((item): CombinedEntry => ({ kind: "rerun", item: boundRevisionEntry(item, run, maxBytes) })),
     ];
     const remaining = combined.slice(startIndex);
     const hasMoreByLimit = remaining.length > limit;

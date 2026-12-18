@@ -12,14 +12,15 @@
 import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { index, integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
-import { keyUnder, seq } from "@niwa-labs/core";
-import type { EntityDescription, JsonValue, Principal, RecordId, Seq, StoredRecord } from "@niwa-labs/core";
+import { ARTIFACT_THRESHOLD, keyUnder, seq } from "@niwa-labs/core";
+import type { ArtifactRef, ArtifactStore, EntityDescription, JsonValue, Principal, RecordId, Seq, StoredRecord } from "@niwa-labs/core";
 import { prefixCondition } from "@niwa-labs/plugin";
 import type { DrizzleDb, PluginDb, PluginMigration } from "@niwa-labs/plugin";
 import type { z } from "zod";
 
 import { contractOf } from "./describe.ts";
 import type { Described } from "./describe.ts";
+import { keptJson, storedJson } from "./kept.ts";
 import { SCRIPT_TYPES } from "./language.ts";
 import type { WorkflowPhases } from "./language.ts";
 import {
@@ -81,6 +82,7 @@ export const workflowRunsTable = sqliteTable(
     installationId: text("installation_id"),
     file: text("file").notNull(),
     argsJson: text("args_json").notNull(),
+    argsArtifact: text("args_artifact"),
     label: text("label"),
     hash: text("hash"),
     box: integer("box").notNull().default(0),
@@ -150,6 +152,7 @@ export const workflowStepsTable = sqliteTable(
     attempt: integer("attempt").notNull(),
     action: text("action").notNull(),
     inputJson: text("input_json").notNull(),
+    inputArtifact: text("input_artifact"),
     inputHash: text("input_hash").notNull(),
     operationId: text("operation_id").notNull(),
     effect: text("effect"),
@@ -439,6 +442,14 @@ CREATE INDEX IF NOT EXISTS idx_workflow_installations_workflow ON workflow_insta
 CREATE INDEX IF NOT EXISTS idx_workflow_installations_standing ON workflow_installations(removed_seq);
 `,
   },
+  {
+    version: 2,
+    name: "add_workflow_artifact_refs",
+    sql: `
+ALTER TABLE workflow_runs ADD COLUMN args_artifact TEXT;
+ALTER TABLE workflow_steps ADD COLUMN input_artifact TEXT;
+`,
+  },
 ];
 
 // --- Row & helper types -------------------------------------------------------------------
@@ -475,6 +486,21 @@ export function waitRowId(runId: string, key: string, sourceKey?: string): strin
 
 function encodeJson(value: unknown): string {
   return JSON.stringify(value ?? null);
+}
+
+/** Store a JSON field compactly in SQLite: inline stays in `json`, an offloaded value only keeps its artifact. */
+function compactJsonFields(
+  value: unknown,
+  artifact: ArtifactRef | undefined,
+  artifacts: ArtifactStore | undefined,
+): { json: string; artifact: string | null } {
+  if (artifact !== undefined) return { json: "null", artifact: encodeJson(artifact) };
+  if (value === undefined) return { json: "null", artifact: null };
+  const kept = keptJson(value, artifacts);
+  if ("artifact" in kept && kept.artifact !== undefined) {
+    return { json: "null", artifact: encodeJson(kept.artifact) };
+  }
+  return { json: encodeJson(kept.value ?? null), artifact: null };
 }
 
 function decodeJson<T>(raw: string | null): T | undefined {
@@ -583,17 +609,18 @@ function waitAnySourceColumns(source: Extract<StepWaitSpec, { kind: "any" }>["so
   }
 }
 
-function decodeStepRow(row: WorkflowStepRow): StepAttemptState {
+function decodeStepRow(row: WorkflowStepRow, artifacts: ArtifactStore | undefined): StepAttemptState {
   const wait = decodeJson<StepWaitSpec>(row.waitJson);
   const resource = decodeJson<StepResource>(row.resourceJson);
   const outcome = decodeJson<StepOutcome>(row.outcomeJson);
   const resolution = decodeJson<StepAttemptState["resolution"]>(row.resolutionJson);
   const cancelledByStop = decodeJson<StepAttemptState["cancelledByStop"]>(row.cancelledByStopJson);
-  return {
+  const inputArtifact = decodeJson<ArtifactRef>(row.inputArtifact);
+  const decoded: StepAttemptState = {
     key: row.key,
     attempt: row.attempt,
     action: row.action,
-    input: JSON.parse(row.inputJson) as JsonValue,
+    input: inputArtifact === undefined ? (JSON.parse(row.inputJson) as JsonValue) : (null as JsonValue),
     inputHash: row.inputHash,
     operationId: row.operationId,
     ...(row.effect === null ? {} : { effect: row.effect as StepAttemptState["effect"] }),
@@ -614,6 +641,23 @@ function decodeStepRow(row: WorkflowStepRow): StepAttemptState {
     ...(resolution === undefined ? {} : { resolution }),
     ...(cancelledByStop === undefined ? {} : { cancelledByStop }),
   };
+  if (inputArtifact !== undefined) {
+    // Decode artifact-backed inputs on access so one missing artifact does not fail a whole step list.
+    let cached: { value: JsonValue } | undefined;
+    Object.defineProperty(decoded, "input", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        if (cached === undefined) {
+          cached = {
+            value: storedJson<JsonValue>(JSON.parse(row.inputJson) as JsonValue, inputArtifact, artifacts),
+          };
+        }
+        return cached.value;
+      },
+    });
+  }
+  return decoded;
 }
 
 function decodeVersionRow(row: WorkflowVersionRow): RegisteredVersion {
@@ -675,7 +719,10 @@ function decodeInstallationRow(row: WorkflowInstallationRow): Installation {
 
 /** Indexed Drizzle-backed store for all workflow runs, branches, steps, waits, versions, and installations. */
 export class WorkflowDb {
-  constructor(private readonly db: PluginDb) {}
+  constructor(
+    private readonly db: PluginDb,
+    private readonly artifacts?: ArtifactStore,
+  ) {}
 
   get open(): boolean {
     return this.db.open;
@@ -817,6 +864,7 @@ export class WorkflowDb {
     data: z.infer<typeof RunRequested.schema>,
     meta: { at: number; seq: Seq; recordId: RecordId; continuedFrom?: RunId },
   ): void {
+    const args = compactJsonFields(data.args, data.argsArtifact, this.artifacts);
     client
       .insert(workflowRunsTable)
       .values({
@@ -825,7 +873,8 @@ export class WorkflowDb {
         version: data.version ?? null,
         installationId: data.installation ?? null,
         file: data.file,
-        argsJson: encodeJson(data.args ?? null),
+        argsJson: args.json,
+        argsArtifact: args.artifact,
         label: data.label ?? null,
         hash: data.hash ?? null,
         box: data.box === true ? 1 : 0,
@@ -863,7 +912,8 @@ export class WorkflowDb {
         target: workflowRunsTable.runId,
         set: {
           file: data.file,
-          argsJson: encodeJson(data.args ?? null),
+          argsJson: args.json,
+          argsArtifact: args.artifact,
           label: data.label ?? null,
           hash: data.hash ?? null,
           box: data.box === true ? 1 : 0,
@@ -1125,6 +1175,7 @@ export class WorkflowDb {
     meta: { at: number; seq: Seq; recordId: RecordId },
   ): void {
     const branchId = data.branch ?? "";
+    const input = compactJsonFields(data.input, data.inputArtifact, this.artifacts);
     this.ensureBranch(client, data.run, branchId);
 
     client
@@ -1134,7 +1185,8 @@ export class WorkflowDb {
         key: data.key,
         attempt: data.attempt,
         action: data.action,
-        inputJson: encodeJson(data.input ?? null),
+        inputJson: input.json,
+        inputArtifact: input.artifact,
         inputHash: data.inputHash,
         operationId: data.operationId,
         effect: data.effect ?? null,
@@ -1268,6 +1320,7 @@ export class WorkflowDb {
     meta: { at: number; seq: Seq; recordId: RecordId },
   ): void {
     this.ensureBranch(client, data.run, data.branch ?? "");
+    const input = compactJsonFields(data.input, data.inputArtifact, this.artifacts);
     client
       .insert(workflowStepsTable)
       .values({
@@ -1275,7 +1328,8 @@ export class WorkflowDb {
         key: data.key,
         attempt: 1,
         action: data.action,
-        inputJson: encodeJson(data.input ?? null),
+        inputJson: input.json,
+        inputArtifact: input.artifact,
         inputHash: data.inputHash,
         operationId: `${data.run}/${data.key}#reused`,
         effect: data.effect ?? null,
@@ -1402,7 +1456,7 @@ export class WorkflowDb {
       .orderBy(desc(workflowStepsTable.attempt))
       .limit(1)
       .get();
-    return row === undefined ? undefined : decodeStepRow(row);
+    return row === undefined ? undefined : decodeStepRow(row, this.artifacts);
   }
 
   listStepAttempts(runId: string, client?: DrizzleDb): StepAttemptState[] {
@@ -1414,7 +1468,7 @@ export class WorkflowDb {
       .where(eq(workflowStepsTable.runId, runId))
       .orderBy(asc(workflowStepsTable.startedSeq), asc(workflowStepsTable.attempt))
       .all()
-      .map(decodeStepRow);
+      .map((row) => decodeStepRow(row, this.artifacts));
   }
 
   // --- Waits ------------------------------------------------------------------------------
@@ -1819,6 +1873,81 @@ export class WorkflowDb {
       .orderBy(asc(workflowInstallationsTable.installedSeq))
       .all()
       .map(decodeInstallationRow);
+  }
+
+  /**
+   * Compact oversized inline args and step inputs written by older schemas: move them to
+   * artifacts and keep only the reference in SQLite. Returns how many values were moved.
+   */
+  compactStoredPayloads(client?: DrizzleDb): number {
+    const db = client ?? (this.db.open ? this.db.client : undefined);
+    const artifacts = this.artifacts;
+    if (db === undefined || artifacts === undefined) return 0;
+    let moved = 0;
+    const runRows = db
+      .select({ runId: workflowRunsTable.runId, argsJson: workflowRunsTable.argsJson })
+      .from(workflowRunsTable)
+      .where(
+        and(
+          isNull(workflowRunsTable.argsArtifact),
+          sql`length(CAST(${workflowRunsTable.argsJson} AS BLOB)) > ${ARTIFACT_THRESHOLD}`,
+        ),
+      )
+      .all();
+    for (const row of runRows) {
+      if (row.argsJson === "null" || Buffer.byteLength(row.argsJson, "utf8") <= ARTIFACT_THRESHOLD) continue;
+      let value: unknown;
+      try {
+        value = JSON.parse(row.argsJson);
+      } catch {
+        continue;
+      }
+      const kept = keptJson(value, artifacts);
+      if (!("artifact" in kept) || kept.artifact === undefined) continue;
+      db.update(workflowRunsTable)
+        .set({ argsJson: "null", argsArtifact: encodeJson(kept.artifact) })
+        .where(eq(workflowRunsTable.runId, row.runId))
+        .run();
+      moved += 1;
+    }
+    const stepRows = db
+      .select({
+        runId: workflowStepsTable.runId,
+        key: workflowStepsTable.key,
+        attempt: workflowStepsTable.attempt,
+        inputJson: workflowStepsTable.inputJson,
+      })
+      .from(workflowStepsTable)
+      .where(
+        and(
+          isNull(workflowStepsTable.inputArtifact),
+          sql`length(CAST(${workflowStepsTable.inputJson} AS BLOB)) > ${ARTIFACT_THRESHOLD}`,
+        ),
+      )
+      .all();
+    for (const row of stepRows) {
+      if (row.inputJson === "null" || Buffer.byteLength(row.inputJson, "utf8") <= ARTIFACT_THRESHOLD) continue;
+      let value: unknown;
+      try {
+        value = JSON.parse(row.inputJson);
+      } catch {
+        continue;
+      }
+      const kept = keptJson(value, artifacts);
+      if (!("artifact" in kept) || kept.artifact === undefined) continue;
+      db.update(workflowStepsTable)
+        .set({ inputJson: "null", inputArtifact: encodeJson(kept.artifact) })
+        .where(
+          and(
+            eq(workflowStepsTable.runId, row.runId),
+            eq(workflowStepsTable.key, row.key),
+            eq(workflowStepsTable.attempt, row.attempt),
+          ),
+        )
+        .run();
+      moved += 1;
+    }
+    return moved;
   }
 
   // --- Idempotent record sync (for records emitted via step.emit / tests) -----------------

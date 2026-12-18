@@ -64,6 +64,7 @@ import type {
   Action,
   ActionContext,
   ActionTarget,
+  ArtifactStore,
   Caller,
   Grant,
   Handler,
@@ -142,6 +143,7 @@ import type { Described } from "./describe.ts";
 import { guideFor } from "./guide.ts";
 import { formatRevisionReport, inspectRun } from "./inspect.ts";
 import { packageRoots } from "./installation.ts";
+import { keepRunArgs, storedJson } from "./kept.ts";
 import { SCRIPT_TYPES, WorkflowPhases, agentActionName } from "./language.ts";
 import { hashScriptClosure } from "./closure.ts";
 import {
@@ -351,9 +353,9 @@ export function workflow(opts: WorkflowOptions = {}) {
     (api) => {
       let hostClock: ServiceContext | undefined;
       const clockNow = (): number => hostClock?.now() ?? Date.now();
-      const store = new RunStore();
+      const store = new RunStore(api.artifacts);
       api.db.migrate(WORKFLOW_MIGRATIONS);
-      const wfDb = new WorkflowDb(api.db);
+      const wfDb = new WorkflowDb(api.db, api.artifacts);
 
       const registeredWorkflows = (): RegisteredWorkflow[] => {
         if (!wfDb.open) return workflowsOf(journal());
@@ -700,7 +702,7 @@ export function workflow(opts: WorkflowOptions = {}) {
 
       const runOf = (text: string, caller: Caller): RunId => {
         const reader = journal();
-        const mine = runIndex.resolve(text, (run) => isOwnerOrStarter(caller, ownerOfRun(reader, run)));
+        const mine = runIndex.resolve(text, (run) => isOwnerOrStarter(caller, ownerOfRun(reader, run, api.artifacts)));
         return mine ?? runIndex.require(text, (run) => run === text);
       };
 
@@ -754,7 +756,7 @@ export function workflow(opts: WorkflowOptions = {}) {
       const inheritedTrial = (caller: Caller | undefined) => {
         if (caller?.kind !== "client" || caller.principal?.kind !== "run") return undefined;
         const seen = new Set<string>();
-        for (let run: string | undefined = runIdOfPrincipal(caller.principal.id); run !== undefined && !seen.has(run); run = parentRunOf(journal(), run)) {
+        for (let run: string | undefined = runIdOfPrincipal(caller.principal.id); run !== undefined && !seen.has(run); run = parentRunOf(journal(), run, api.artifacts)) {
           seen.add(run);
           const trial = trialOf(run);
           if (trial === undefined) continue;
@@ -836,13 +838,13 @@ export function workflow(opts: WorkflowOptions = {}) {
       const watchDeadline = (run: string): void => {
         deadlineTimers.get(run)?.();
         deadlineTimers.delete(run);
-        const at = deadlineOf(journal(), run);
+        const at = deadlineOf(journal(), run, api.artifacts);
         const clock = hostClock;
         if (at === undefined || clock === undefined) return;
         const stop = clock.schedule(at, () =>
           changeControl(run, async () => {
             deadlineTimers.delete(run);
-            if (statusOf(journal(), run, syncedStore()).state === "finished" || deadlineOf(journal(), run) !== at) return;
+            if (statusOf(journal(), run, syncedStore()).state === "finished" || deadlineOf(journal(), run, api.artifacts) !== at) return;
             await emitSynced(RunPauseRequested, { run: RunId.parse(run), kind: "deadline", deadline: at });
           }),
         );
@@ -865,7 +867,7 @@ export function workflow(opts: WorkflowOptions = {}) {
           await changeControl(latest, async () => {
             if (statusOf(journal(), latest, syncedStore()).state === "finished") return;
             await emit(RunFinished, { run: latest, outcome: { status: "cancelled" } });
-            const pause = activeManualPause(journal(), latest);
+            const pause = activeManualPause(journal(), latest, api.artifacts);
             if (pause !== undefined) await emit(RunContinued, { run: latest, pause: String(pause.id) });
           });
           clearDeadlineTimer(latest);
@@ -887,7 +889,7 @@ export function workflow(opts: WorkflowOptions = {}) {
         const limits = input.limits ?? parentFacts?.limits;
         const deadline = earliest(
           limits?.deadline === undefined ? undefined : clockNow() + limits.deadline,
-          input.parent === undefined ? undefined : deadlineOf(journal(), input.parent.run),
+          input.parent === undefined ? undefined : deadlineOf(journal(), input.parent.run, api.artifacts),
         );
         if (input.parent !== undefined && limits?.depth !== undefined) {
           const depth = depthOf(syncedStore(), input.parent.run) + 2;
@@ -924,24 +926,30 @@ export function workflow(opts: WorkflowOptions = {}) {
         if (boxed) await ensureBoxAvailable(origin === "user" ? "user workflow run" : "workflow run");
         const born = await grantOfRun(rctx.caller, script?.text, file, accepted, input.allow?.rules);
         if (born !== undefined) api.issueToken("run", run, { grant: born, parent: rctx.caller });
-        await rctx.emit(RunRequested, {
-          run,
-          file,
-          args: accepted,
-          ...(input.label === undefined ? {} : { label: input.label }),
-          ...(script === undefined ? {} : { hash: script.hash }),
-          ...(contract === undefined ? {} : { contract }),
-          ...(phases === undefined ? {} : { phases }),
-          ...(boxed ? { box: true } : {}),
-          ...(input.workflow === undefined ? {} : { workflow: input.workflow }),
-          ...(input.version === undefined ? {} : { version: input.version }),
-          ...(input.directory === undefined ? {} : { directory: input.directory }),
-          ...(input.parent === undefined ? {} : { parent: input.parent }),
-          ...(concurrency === undefined ? {} : { concurrency }),
-          ...(limits === undefined ? {} : { limits }),
-          ...(deadline === undefined ? {} : { deadline }),
-          ...(input.allow === undefined ? {} : { allow: input.allow }),
-        });
+        await rctx.emit(
+          RunRequested,
+          keepRunArgs(
+            {
+              run,
+              file,
+              args: accepted,
+              ...(input.label === undefined ? {} : { label: input.label }),
+              ...(script === undefined ? {} : { hash: script.hash }),
+              ...(contract === undefined ? {} : { contract }),
+              ...(phases === undefined ? {} : { phases }),
+              ...(boxed ? { box: true } : {}),
+              ...(input.workflow === undefined ? {} : { workflow: input.workflow }),
+              ...(input.version === undefined ? {} : { version: input.version }),
+              ...(input.directory === undefined ? {} : { directory: input.directory }),
+              ...(input.parent === undefined ? {} : { parent: input.parent }),
+              ...(concurrency === undefined ? {} : { concurrency }),
+              ...(limits === undefined ? {} : { limits }),
+              ...(deadline === undefined ? {} : { deadline }),
+              ...(input.allow === undefined ? {} : { allow: input.allow }),
+            },
+            api.artifacts,
+          ) as Parameters<RunRequestCtx["emit"]>[1],
+        );
         watchDeadline(run);
         return run;
       }
@@ -997,30 +1005,33 @@ export function workflow(opts: WorkflowOptions = {}) {
             api.issueToken("run", nextRun, { grant: currentRights, parent });
           }
 
-          const effectiveDeadline = deadlineOf(journal(), oldRun);
-          const existingHold = activeHold(journal(), oldRun);
+          const effectiveDeadline = deadlineOf(journal(), oldRun, api.artifacts);
+          const existingHold = activeHold(journal(), oldRun, api.artifacts);
           const nextLabel = label ?? facts.label;
           const nextBoxed = effectiveRunBox(facts);
-          const requestedPayload = {
-            run: nextRun,
-            file: facts.file,
-            args: nextInput ?? null,
-            ...(facts.hash === undefined ? {} : { hash: facts.hash }),
-            ...(facts.contract === undefined ? {} : { contract: facts.contract }),
-            ...(oldState?.requested.phases === undefined ? {} : { phases: oldState.requested.phases }),
-            ...(nextLabel === undefined ? {} : { label: nextLabel }),
-            ...(nextBoxed ? { box: true } : {}),
-            continuedFrom: oldRun,
-            ...(facts.workflow === undefined ? {} : { workflow: facts.workflow }),
-            ...(facts.version === undefined ? {} : { version: facts.version }),
-            ...(facts.installation === undefined ? {} : { installation: facts.installation }),
-            ...(facts.directory === undefined ? {} : { directory: facts.directory }),
-            ...(facts.parent === undefined ? {} : { parent: facts.parent }),
-            ...(facts.concurrency === undefined ? {} : { concurrency: facts.concurrency }),
-            ...(facts.limits === undefined ? {} : { limits: facts.limits }),
-            ...(effectiveDeadline === undefined ? {} : { deadline: effectiveDeadline }),
-            ...(facts.allow === undefined ? {} : { allow: facts.allow }),
-          };
+          const requestedPayload = keepRunArgs(
+            {
+              run: nextRun,
+              file: facts.file,
+              args: nextInput ?? null,
+              ...(facts.hash === undefined ? {} : { hash: facts.hash }),
+              ...(facts.contract === undefined ? {} : { contract: facts.contract }),
+              ...(oldState?.requested.phases === undefined ? {} : { phases: oldState.requested.phases }),
+              ...(nextLabel === undefined ? {} : { label: nextLabel }),
+              ...(nextBoxed ? { box: true } : {}),
+              continuedFrom: oldRun,
+              ...(facts.workflow === undefined ? {} : { workflow: facts.workflow }),
+              ...(facts.version === undefined ? {} : { version: facts.version }),
+              ...(facts.installation === undefined ? {} : { installation: facts.installation }),
+              ...(facts.directory === undefined ? {} : { directory: facts.directory }),
+              ...(facts.parent === undefined ? {} : { parent: facts.parent }),
+              ...(facts.concurrency === undefined ? {} : { concurrency: facts.concurrency }),
+              ...(facts.limits === undefined ? {} : { limits: facts.limits }),
+              ...(effectiveDeadline === undefined ? {} : { deadline: effectiveDeadline }),
+              ...(facts.allow === undefined ? {} : { allow: facts.allow }),
+            },
+            api.artifacts,
+          ) as z.output<typeof RunRequested.schema>;
 
           if (wfDb.open) {
             api.db.transaction((tx) => {
@@ -1194,30 +1205,33 @@ export function workflow(opts: WorkflowOptions = {}) {
 
           if (rules !== undefined) api.issueToken("run", newRun, { grant: rules, parent });
 
-          const effectiveDeadline = deadlineOf(journal(), oldRun);
-          const existingHold = activeHold(journal(), oldRun);
+          const effectiveDeadline = deadlineOf(journal(), oldRun, api.artifacts);
+          const existingHold = activeHold(journal(), oldRun, api.artifacts);
 
-          const requestedPayload = {
-            run: newRun,
-            file: target.file,
-            args: facts.args ?? null,
-            hash: closure.hash,
-            ...(report.contract === undefined ? {} : { contract: report.contract }),
-            ...(report.phases === undefined ? {} : { phases: report.phases }),
-            ...(facts.label === undefined ? {} : { label: facts.label }),
-            ...(boxed ? { box: true } : {}),
-            resumedFrom: oldRun,
-            ...(input.from === undefined ? {} : { from: input.from }),
-            ...(target.workflow === undefined ? {} : { workflow: target.workflow }),
-            ...(target.version === undefined ? {} : { version: target.version }),
-            ...(facts.installation === undefined ? {} : { installation: facts.installation }),
-            ...(facts.directory === undefined ? {} : { directory: facts.directory }),
-            ...(facts.parent === undefined ? {} : { parent: facts.parent }),
-            ...(facts.concurrency === undefined ? {} : { concurrency: facts.concurrency }),
-            ...(facts.limits === undefined ? {} : { limits: facts.limits }),
-            ...(effectiveDeadline === undefined ? {} : { deadline: effectiveDeadline }),
-            ...(policy === undefined ? {} : { allow: policy }),
-          };
+          const requestedPayload = keepRunArgs(
+            {
+              run: newRun,
+              file: target.file,
+              args: facts.args ?? null,
+              hash: closure.hash,
+              ...(report.contract === undefined ? {} : { contract: report.contract }),
+              ...(report.phases === undefined ? {} : { phases: report.phases }),
+              ...(facts.label === undefined ? {} : { label: facts.label }),
+              ...(boxed ? { box: true } : {}),
+              resumedFrom: oldRun,
+              ...(input.from === undefined ? {} : { from: input.from }),
+              ...(target.workflow === undefined ? {} : { workflow: target.workflow }),
+              ...(target.version === undefined ? {} : { version: target.version }),
+              ...(facts.installation === undefined ? {} : { installation: facts.installation }),
+              ...(facts.directory === undefined ? {} : { directory: facts.directory }),
+              ...(facts.parent === undefined ? {} : { parent: facts.parent }),
+              ...(facts.concurrency === undefined ? {} : { concurrency: facts.concurrency }),
+              ...(facts.limits === undefined ? {} : { limits: facts.limits }),
+              ...(effectiveDeadline === undefined ? {} : { deadline: effectiveDeadline }),
+              ...(policy === undefined ? {} : { allow: policy }),
+            },
+            api.artifacts,
+          ) as z.output<typeof RunRequested.schema>;
           if (wfDb.open) {
             ctx.db.transaction((tx) => {
               const supRec = tx.emit(RunSuperseded, { run: oldRun, by: newRun, reason: "revised" });
@@ -1292,8 +1306,8 @@ export function workflow(opts: WorkflowOptions = {}) {
           world: "niwa",
           run: async (input, ctx) => {
             const run = runOf(input.run, ctx.caller);
-            if (!runExists(journal(), run)) throw new RunRefusal("unknown-run", `unknown run "${run}"`);
-            mayAct(ctx.caller, ownerOfRun(journal(), run), `wait for the run "${run}"`);
+            if (!runExists(journal(), run, api.artifacts)) throw new RunRefusal("unknown-run", `unknown run "${run}"`);
+            mayAct(ctx.caller, ownerOfRun(journal(), run, api.artifacts), `wait for the run "${run}"`);
             return showing(await settle(run, input.timeoutMs, true, input.includeResult ?? true), ctx);
           },
         }),
@@ -1309,7 +1323,7 @@ export function workflow(opts: WorkflowOptions = {}) {
             // Read-only inspection is gated by AccessControl (`call:workflow.inspect`), which is not
             // in default grants; explicitly granted diagnostic sessions (e.g. triage) may inspect any run.
             const run =
-              runIndex.resolve(input.run, (id) => isOwnerOrStarter(ctx.caller, ownerOfRun(reader, id))) ??
+              runIndex.resolve(input.run, (id) => isOwnerOrStarter(ctx.caller, ownerOfRun(reader, id, api.artifacts))) ??
               runIndex.require(input.run);
             const inspection = inspectRun(reader, run, api.artifacts, {
               ...(input.section === undefined ? {} : { section: input.section }),
@@ -1374,7 +1388,7 @@ export function workflow(opts: WorkflowOptions = {}) {
               ...(after === undefined ? {} : { after }),
               limit,
               allow: (state) => {
-                if (!isOwnerOrStarter(ctx.caller, ownerOfRun(reader, state.run))) return false;
+                if (!isOwnerOrStarter(ctx.caller, ownerOfRun(reader, state.run, api.artifacts))) return false;
                 if (input.timer !== undefined && triggerTimerOf(reader, folded, state) !== input.timer) return false;
                 return true;
               },
@@ -1519,7 +1533,7 @@ export function workflow(opts: WorkflowOptions = {}) {
         for (const child of syncedStore().childrenOf(run)) {
           const latestChild = syncedStore().followSuperseded(child);
           await changeControl(latestChild, async () => {
-            const pause = activeManualPause(journal(), latestChild);
+            const pause = activeManualPause(journal(), latestChild, api.artifacts);
             if (pause !== undefined) await emitSynced(RunContinued, { run: latestChild, pause: String(pause.id) }, { ctx });
           });
           await continueChildren(latestChild, ctx);
@@ -1533,11 +1547,11 @@ export function workflow(opts: WorkflowOptions = {}) {
           world: "niwa",
           run: async (input, ctx) => {
             const run = runOf(input.run, ctx.caller);
-            mayAct(ctx.caller, ownerOfRun(journal(), run), `pause the run "${run}"`);
+            mayAct(ctx.caller, ownerOfRun(journal(), run, api.artifacts), `pause the run "${run}"`);
             if (input.effects === "deny") {
               const held = await changeControl(run, async () => {
                 const status = statusOf(journal(), run, syncedStore());
-                if (status.state !== "finished" && activeHold(journal(), run) === undefined) {
+                if (status.state !== "finished" && activeHold(journal(), run, api.artifacts) === undefined) {
                   await emitSynced(RunHoldRequested, { run, tree: input.tree === true, effects: "deny" }, { ctx });
                 }
                 return statusOf(journal(), run, syncedStore());
@@ -1553,7 +1567,7 @@ export function workflow(opts: WorkflowOptions = {}) {
       const extendTree = async (run: string, from: number, to: number, ctx: ActionContext): Promise<void> => {
         const latest = syncedStore().followSuperseded(RunId.parse(run));
         await changeControl(latest, async () => {
-          const pause = activeManualPause(journal(), latest);
+          const pause = activeManualPause(journal(), latest, api.artifacts);
           const releaseDeadline = pause !== undefined && deadlineReached(pause) !== undefined;
           if (wfDb.open) {
             ctx.db.transaction((tx) => {
@@ -1576,7 +1590,7 @@ export function workflow(opts: WorkflowOptions = {}) {
         watchDeadline(latest);
         for (const child of syncedStore().childrenOf(latest)) {
           const latestChild = syncedStore().followSuperseded(child);
-          if (statusOf(journal(), latestChild, syncedStore()).state !== "finished" && deadlineOf(journal(), latestChild) === from) {
+          if (statusOf(journal(), latestChild, syncedStore()).state !== "finished" && deadlineOf(journal(), latestChild, api.artifacts) === from) {
             await extendTree(latestChild, from, to, ctx);
           }
         }
@@ -1589,10 +1603,10 @@ export function workflow(opts: WorkflowOptions = {}) {
           world: "niwa",
           run: async (input, ctx) => {
             const run = runOf(input.run, ctx.caller);
-            mayAct(ctx.caller, ownerOfRun(journal(), run), `extend the run "${run}"`);
+            mayAct(ctx.caller, ownerOfRun(journal(), run, api.artifacts), `extend the run "${run}"`);
             const extended = await changeControl(run, async () => {
               if (statusOf(journal(), run, syncedStore()).state === "finished") throw new RunRefusal("finished", `the run "${run}" has finished`);
-              const current = deadlineOf(journal(), run);
+              const current = deadlineOf(journal(), run, api.artifacts);
               if (current === undefined) throw new RunRefusal("no-deadline", `the run "${run}" has no deadline to extend`);
               return { from: current, to: Math.max(current, clockNow()) + input.by };
             });
@@ -1609,10 +1623,10 @@ export function workflow(opts: WorkflowOptions = {}) {
           world: "niwa",
           run: async (input, ctx) => {
             const run = runOf(input.run, ctx.caller);
-            mayAct(ctx.caller, ownerOfRun(journal(), run), `continue the run "${run}"`);
+            mayAct(ctx.caller, ownerOfRun(journal(), run, api.artifacts), `continue the run "${run}"`);
             const released = await changeControl(run, async () => {
-              const pause = activeManualPause(journal(), run);
-              const hold = activeHold(journal(), run);
+              const pause = activeManualPause(journal(), run, api.artifacts);
+              const hold = activeHold(journal(), run, api.artifacts);
               if (hold !== undefined && String(hold.id) === input.pause) {
                 await emitSynced(RunContinued, { run, pause: input.pause }, { ctx });
                 return false;
@@ -1638,7 +1652,7 @@ export function workflow(opts: WorkflowOptions = {}) {
           run: async (input, ctx) => {
             const run = runOf(input.run, ctx.caller);
             const facts = known(run);
-            mayAct(ctx.caller, ownerOfRun(journal(), run), `resume the run "${run}"`);
+            mayAct(ctx.caller, ownerOfRun(journal(), run, api.artifacts), `resume the run "${run}"`);
 
             // 1. Explicit choice answers a paused run in place (same `run`).
             if (input.choice !== undefined) {
@@ -1696,7 +1710,7 @@ export function workflow(opts: WorkflowOptions = {}) {
           run: async (input, ctx) => {
             const run = runOf(input.run, ctx.caller);
             known(run);
-            mayAct(ctx.caller, ownerOfRun(journal(), run), `revise the run "${run}"`);
+            mayAct(ctx.caller, ownerOfRun(journal(), run, api.artifacts), `revise the run "${run}"`);
             const amended = await amendRun(ctx, run, {
               ...(input.file === undefined ? {} : { file: input.file }),
               ...(input.id === undefined ? {} : { id: input.id }),
@@ -1722,7 +1736,7 @@ export function workflow(opts: WorkflowOptions = {}) {
           run: async (input, ctx) => {
             const run = runOf(input.run, ctx.caller);
             known(run);
-            mayAct(ctx.caller, ownerOfRun(journal(), run), `cancel the run "${run}"`);
+            mayAct(ctx.caller, ownerOfRun(journal(), run, api.artifacts), `cancel the run "${run}"`);
             await cancelTree(run, ctx);
             return { run, finished: true };
           },
@@ -1737,7 +1751,7 @@ export function workflow(opts: WorkflowOptions = {}) {
           run: async (input, ctx) => {
             const run = runOf(input.run, ctx.caller);
             known(run);
-            mayAct(ctx.caller, ownerOfRun(journal(), run), `stop the run "${run}"`);
+            mayAct(ctx.caller, ownerOfRun(journal(), run, api.artifacts), `stop the run "${run}"`);
             if (input.at === undefined) {
               await cancelTree(run, ctx);
               return { run, finished: true };
@@ -1803,7 +1817,7 @@ export function workflow(opts: WorkflowOptions = {}) {
           const found = installationsOf(reader).find((one) => one.seq === installation);
           if (found === undefined || found.removed !== undefined) return {};
           // Prevent reentry: never start an installation on a record emitted (directly or transitively) by its own runs.
-          if (woken !== undefined && causedByInstallation(reader, woken, found.id)) return {};
+          if (woken !== undefined && causedByInstallation(reader, woken, found.id, api.artifacts)) return {};
           const installer = installerOf(found);
           if ("refused" in api.narrow(installer, [])) return {};
           const registered = found.workflow === undefined ? undefined : workflowsOf(reader).find((one) => one.id === found.workflow);
@@ -1864,18 +1878,21 @@ export function workflow(opts: WorkflowOptions = {}) {
           const boxed = box === true || installation.box === true || requiresBox(originOfInstallation(installation));
           await ctx.emit(
             RunRequested,
-            {
-              run,
-              file: installation.file,
-              args: { id: stored.id, type: stored.type, data: stored.data },
-              hash: installation.hash,
-              contract: installation.contract,
-              ...(phases === undefined ? {} : { phases }),
-              ...(boxed ? { box: true } : {}),
-              ...(installation.workflow === undefined ? {} : { workflow: installation.workflow }),
-              ...(installation.version === undefined ? {} : { version: installation.version }),
-              installation: installation.id,
-            },
+            keepRunArgs(
+              {
+                run,
+                file: installation.file,
+                args: { id: stored.id, type: stored.type, data: stored.data },
+                hash: installation.hash,
+                contract: installation.contract,
+                ...(phases === undefined ? {} : { phases }),
+                ...(boxed ? { box: true } : {}),
+                ...(installation.workflow === undefined ? {} : { workflow: installation.workflow }),
+                ...(installation.version === undefined ? {} : { version: installation.version }),
+                installation: installation.id,
+              },
+              api.artifacts,
+            ) as z.output<typeof RunRequested.schema>,
           );
         };
 
@@ -3059,8 +3076,8 @@ function initialRunGrantOf(journal: JournalReader, run: string): z.infer<typeof 
   return undefined;
 }
 
-function ownerOfRun(journal: JournalReader, run: string): Principal | undefined {
-  return runStoreOf(journal).starterOf(run) ?? initialRunGrantOf(journal, run)?.parent?.principal;
+function ownerOfRun(journal: JournalReader, run: string, artifacts?: ArtifactStore): Principal | undefined {
+  return runStoreOf(journal, artifacts).starterOf(run) ?? initialRunGrantOf(journal, run)?.parent?.principal;
 }
 
 function mayAct(caller: Caller, started: Principal | undefined, what: string): void {
@@ -3150,10 +3167,10 @@ function depthOf(store: RunStore, run: string): number {
  * `RunRequested` (`installation` / trigger record / `parent` / `resumedFrom`) to check whether
  * `triggerId` was caused (directly or transitively) by a run of `installationId`.
  */
-function causedByInstallation(journal: JournalReader, triggerId: string, installationId: InstallationId): boolean {
+function causedByInstallation(journal: JournalReader, triggerId: string, installationId: InstallationId, artifacts?: ArtifactStore): boolean {
   const queue: string[] = [triggerId];
   const visited = new Set<string>();
-  const store = runStoreOf(journal);
+  const store = runStoreOf(journal, artifacts);
 
   while (queue.length > 0 && visited.size < 256) {
     const id = queue.shift()!;
@@ -3175,7 +3192,8 @@ function causedByInstallation(journal: JournalReader, triggerId: string, install
       const parsed = RunRequested.schema.safeParse(row.data);
       if (parsed.success) {
         if (parsed.data.installation === installationId) return true;
-        const triggerRecId = (parsed.data.args as { id?: unknown } | null)?.id;
+        const args = storedJson<unknown>(parsed.data.args, parsed.data.argsArtifact, artifacts);
+        const triggerRecId = (args as { id?: unknown } | null)?.id;
         if (parsed.data.installation !== undefined && typeof triggerRecId === "string") {
           queue.push(triggerRecId);
         }

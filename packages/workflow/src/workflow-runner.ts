@@ -106,6 +106,7 @@ import {
 import type { ClassifiedSessionOperation, SessionOperationWaitSpec } from "./session-operation.ts";
 import { AskCancelled, AskExpired, REQUEST_WAIT_NAME, SLEEP_NAME, WAIT_ANY_NAME, WAIT_NAME, ofVersions, pausesRun, visibleOf } from "./bridge.ts";
 import type { ScopeOpenAnswer } from "./bridge.ts";
+import { keepRunArgs, keepStepInput } from "./kept.ts";
 import { WorkflowDb } from "./db.ts";
 import type { DescribeResult, Described } from "./describe.ts";
 import { contractOf } from "./describe.ts";
@@ -684,6 +685,7 @@ export class WorkflowRunner {
     this.ctx = serviceCtx;
     const reader = this.journal();
     this.deps.store.catchUp(reader);
+    if (this.deps.db.open) this.deps.db.compactStoredPayloads();
     if (this.deps.db.open && this.deps.db.listRuns().length === 0) {
       const existing = reader.since(seq(0), undefined, 100_000);
       if (existing.length > 0) {
@@ -1223,47 +1225,53 @@ export class WorkflowRunner {
           break;
         }
         case SessionTurnSettled.name: {
-          const parsed = SessionTurnSettled.schema.safeParse(row.data);
-          if (parsed.success) {
-            const { session, operation, result } = parsed.data;
-            const tKey = this.turnIndexKey(session, operation);
-            const single = this.turnWaiters.get(tKey);
-            if (single !== undefined && single.size > 0) {
-              this.turnWaiters.delete(tKey);
-              for (const entry of single) {
-                this.clearTimer(this.slotKey(entry.run, entry.key));
-                reactions.push(() => void this.settleWait(entry.run, entry.key, entry.attempt, outcomeToRecord(result, this.deps.api.artifacts)));
-              }
-            }
-            const multi = this.turnsWaiters.get(tKey);
-            if (multi !== undefined && multi.size > 0) {
-              for (const entry of [...multi]) {
-                const evaluated = this.evaluateTurnsWait(entry.handles, entry.until);
-                if (evaluated !== undefined) {
-                  this.unregisterTurnsWait(entry);
+          const raw = row.data as { session?: unknown; operation?: unknown } | null;
+          const turnSession = typeof raw?.session === "string" ? raw.session : undefined;
+          const turnOperation = typeof raw?.operation === "string" ? raw.operation : undefined;
+          if (turnSession !== undefined && turnOperation !== undefined) {
+            const result = this.deps.store.settledTurn(turnSession, turnOperation);
+            if (result !== undefined) {
+              const session = turnSession;
+              const operation = turnOperation;
+              const tKey = this.turnIndexKey(session, operation);
+              const single = this.turnWaiters.get(tKey);
+              if (single !== undefined && single.size > 0) {
+                this.turnWaiters.delete(tKey);
+                for (const entry of single) {
                   this.clearTimer(this.slotKey(entry.run, entry.key));
-                  reactions.push(() => void this.settleWait(entry.run, entry.key, entry.attempt, outcomeToRecord(evaluated, this.deps.api.artifacts)));
+                  reactions.push(() => void this.settleWait(entry.run, entry.key, entry.attempt, outcomeToRecord(result, this.deps.api.artifacts)));
                 }
               }
-            }
-            const anyTurn = this.anyTurnWaiters.get(tKey);
-            if (anyTurn !== undefined && anyTurn.size > 0) {
-              for (const listener of [...anyTurn]) {
-                if (listener.group.settled) continue;
-                const built = this.buildWaitAnyTurnResult(listener.source, listener.index);
-                if (built === undefined) continue;
-                listener.group.settled = true;
-                this.unregisterWaitAnyGroup(listener.group.run, listener.group.key);
-                reactions.push(() => {
-                  void this.settleWait(
-                    listener.group.run,
-                    listener.group.key,
-                    listener.group.attempt,
-                    outcomeToRecord(built.result, this.deps.api.artifacts),
-                    undefined,
-                    built.mutated,
-                  );
-                });
+              const multi = this.turnsWaiters.get(tKey);
+              if (multi !== undefined && multi.size > 0) {
+                for (const entry of [...multi]) {
+                  const evaluated = this.evaluateTurnsWait(entry.handles, entry.until);
+                  if (evaluated !== undefined) {
+                    this.unregisterTurnsWait(entry);
+                    this.clearTimer(this.slotKey(entry.run, entry.key));
+                    reactions.push(() => void this.settleWait(entry.run, entry.key, entry.attempt, outcomeToRecord(evaluated, this.deps.api.artifacts)));
+                  }
+                }
+              }
+              const anyTurn = this.anyTurnWaiters.get(tKey);
+              if (anyTurn !== undefined && anyTurn.size > 0) {
+                for (const listener of [...anyTurn]) {
+                  if (listener.group.settled) continue;
+                  const built = this.buildWaitAnyTurnResult(listener.source, listener.index);
+                  if (built === undefined) continue;
+                  listener.group.settled = true;
+                  this.unregisterWaitAnyGroup(listener.group.run, listener.group.key);
+                  reactions.push(() => {
+                    void this.settleWait(
+                      listener.group.run,
+                      listener.group.key,
+                      listener.group.attempt,
+                      outcomeToRecord(built.result, this.deps.api.artifacts),
+                      undefined,
+                      built.mutated,
+                    );
+                  });
+                }
               }
             }
           }
@@ -1565,11 +1573,32 @@ export class WorkflowRunner {
     if (this.closed) return;
 
     if (inspected.status === "missing") {
-      const rebuilt = rebuildPrepareInputForRecovery(state, step, wait, this.deps.api.artifacts);
+      let rebuilt: ReturnType<typeof rebuildPrepareInputForRecovery>;
+      try {
+        rebuilt = rebuildPrepareInputForRecovery(state, step, wait, this.deps.api.artifacts);
+      } catch (error) {
+        await this.settleWait(run, key, attempt, {
+          status: "failed",
+          error: error instanceof Error ? error.message : String(error),
+          errorName: error instanceof Error ? error.name : undefined,
+          effectPossible: false,
+        });
+        return;
+      }
       if (rebuilt === undefined) {
         await this.settleWait(run, key, attempt, {
           status: "unknown",
           reason: `unable to reconstruct input for session operation "${wait.op}" after restart`,
+        });
+        return;
+      }
+      const digest = sessionOperationDigest(wait.action, rebuilt.input);
+      if (digest !== wait.digest) {
+        await this.settleWait(run, key, attempt, {
+          status: "failed",
+          error: `rebuilt input for session operation "${wait.op}" does not match its recorded digest`,
+          errorName: "SessionOperationDigestMismatch",
+          effectPossible: false,
         });
         return;
       }
@@ -1578,7 +1607,7 @@ export class WorkflowRunner {
           op: wait.op,
           action: wait.action,
           input: rebuilt.input,
-          digest: wait.digest,
+          digest,
           until: wait.until,
           ...(wait.deadline === undefined ? {} : { deadline: wait.deadline }),
           run,
@@ -2841,16 +2870,17 @@ export class WorkflowRunner {
   }
 
   private async emitStepStarted(data: z.output<typeof StepStarted.schema>): Promise<void> {
-    const id = recordId(`${data.run}/step/${data.key}#${String(data.attempt)}/started`);
+    const payload = keepStepInput({ ...data }, this.deps.api.artifacts) as z.output<typeof StepStarted.schema>;
+    const id = recordId(`${payload.run}/step/${payload.key}#${String(payload.attempt)}/started`);
     if (this.deps.db.open) {
       this.deps.api.db.transaction((tx) => {
-        const rec = tx.emit(StepStarted, data, { id });
+        const rec = tx.emit(StepStarted, payload, { id });
         this.syncedRecordIds.add(String(rec.id));
-        this.deps.db.insertStepStarted(tx.client, data, { at: Number(rec.at), seq: rec.seq, recordId: rec.id });
+        this.deps.db.insertStepStarted(tx.client, payload, { at: Number(rec.at), seq: rec.seq, recordId: rec.id });
       });
       return;
     }
-    await this.deps.api.emit(StepStarted, data, { id });
+    await this.deps.api.emit(StepStarted, payload, { id });
   }
 
   private async emitStepSettled(
@@ -3000,29 +3030,32 @@ export class WorkflowRunner {
 
     // Emit RunStarted once for this run.
     if (state.started === undefined) {
-      const startedPayload = {
-        run,
-        file,
-        args,
-        ...(state.requested.label === undefined ? {} : { label: state.requested.label }),
-        ...(state.requested.hash ?? closure?.hash ? { hash: state.requested.hash ?? closure?.hash } : {}),
-        ...((changed.length > 0 ? state.requested.contract : contract) === undefined
-          ? {}
-          : { contract: changed.length > 0 ? state.requested.contract : contract }),
-        ...(runBox !== undefined || state.requested.box === true ? { box: true } : {}),
-        ...(phases === undefined ? {} : { phases }),
-        ...(state.requested.resumedFrom === undefined ? {} : { resumedFrom: state.requested.resumedFrom }),
-        ...(state.requested.continuedFrom === undefined ? {} : { continuedFrom: state.requested.continuedFrom }),
-        ...(state.requested.workflow === undefined ? {} : { workflow: state.requested.workflow }),
-        ...(state.requested.version === undefined ? {} : { version: state.requested.version }),
-        ...(state.requested.installation === undefined ? {} : { installation: state.requested.installation }),
-        ...(state.requested.directory === undefined ? {} : { directory: state.requested.directory }),
-        ...(state.requested.parent === undefined ? {} : { parent: state.requested.parent }),
-        ...(state.requested.concurrency === undefined ? {} : { concurrency: state.requested.concurrency }),
-        ...(state.requested.limits === undefined ? {} : { limits: state.requested.limits }),
-        ...(state.requested.deadline === undefined ? {} : { deadline: state.requested.deadline }),
-        ...(state.requested.allow === undefined ? {} : { allow: state.requested.allow }),
-      };
+      const startedPayload = keepRunArgs(
+        {
+          run,
+          file,
+          args,
+          ...(state.requested.label === undefined ? {} : { label: state.requested.label }),
+          ...(state.requested.hash ?? closure?.hash ? { hash: state.requested.hash ?? closure?.hash } : {}),
+          ...((changed.length > 0 ? state.requested.contract : contract) === undefined
+            ? {}
+            : { contract: changed.length > 0 ? state.requested.contract : contract }),
+          ...(runBox !== undefined || state.requested.box === true ? { box: true } : {}),
+          ...(phases === undefined ? {} : { phases }),
+          ...(state.requested.resumedFrom === undefined ? {} : { resumedFrom: state.requested.resumedFrom }),
+          ...(state.requested.continuedFrom === undefined ? {} : { continuedFrom: state.requested.continuedFrom }),
+          ...(state.requested.workflow === undefined ? {} : { workflow: state.requested.workflow }),
+          ...(state.requested.version === undefined ? {} : { version: state.requested.version }),
+          ...(state.requested.installation === undefined ? {} : { installation: state.requested.installation }),
+          ...(state.requested.directory === undefined ? {} : { directory: state.requested.directory }),
+          ...(state.requested.parent === undefined ? {} : { parent: state.requested.parent }),
+          ...(state.requested.concurrency === undefined ? {} : { concurrency: state.requested.concurrency }),
+          ...(state.requested.limits === undefined ? {} : { limits: state.requested.limits }),
+          ...(state.requested.deadline === undefined ? {} : { deadline: state.requested.deadline }),
+          ...(state.requested.allow === undefined ? {} : { allow: state.requested.allow }),
+        },
+        this.deps.api.artifacts,
+      );
       const startedId = recordId(`${run}/started`);
       if (this.deps.db.open) {
         this.deps.api.db.transaction((tx) => {
@@ -5368,21 +5401,24 @@ export class WorkflowRunner {
     if (before.outcome === undefined) return;
     const state = this.deps.store.get(run);
     const settledSeq = (state?.nextSettledSeq ?? 0) + 1;
-    const payload = {
-      run,
-      key,
-      from,
-      action: before.action,
-      input: before.input,
-      inputHash: before.inputHash,
-      ...(before.effect === undefined ? {} : { effect: before.effect }),
-      ...(before.recovery === undefined ? {} : { recovery: before.recovery }),
-      ...(phase ?? before.phase ? { phase: phase ?? before.phase } : {}),
-      ...(branch ?? before.branch ? { branch: branch ?? before.branch } : {}),
-      settledSeq,
-      outcome: before.outcome,
-      ...(before.resource === undefined ? {} : { resource: before.resource }),
-    };
+    const payload = keepStepInput(
+      {
+        run,
+        key,
+        from,
+        action: before.action,
+        input: before.input,
+        inputHash: before.inputHash,
+        ...(before.effect === undefined ? {} : { effect: before.effect }),
+        ...(before.recovery === undefined ? {} : { recovery: before.recovery }),
+        ...(phase ?? before.phase ? { phase: phase ?? before.phase } : {}),
+        ...(branch ?? before.branch ? { branch: branch ?? before.branch } : {}),
+        settledSeq,
+        outcome: before.outcome,
+        ...(before.resource === undefined ? {} : { resource: before.resource }),
+      },
+      this.deps.api.artifacts,
+    ) as z.output<typeof StepReused.schema>;
     const id = recordId(`${run}/step/${key}/reused`);
     if (this.deps.db.open) {
       this.deps.api.db.transaction((tx) => {
