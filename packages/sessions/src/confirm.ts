@@ -44,6 +44,7 @@ import type {
 } from "@niwa-labs/harness";
 
 import { HarnessProposed } from "./discover.ts";
+import { hydrateRequestAnswered } from "./hydrate.ts";
 
 /** The name of the question the owner is asked about a discovered harness. */
 export const HARNESS_CONFIRM_QUESTION = "harness.confirm";
@@ -172,7 +173,10 @@ export function harnessConfirm(options: HarnessConfirmOptions): Plugin {
           .get();
         if (row === undefined) return;
         if (event.type === RequestAnswered.name) {
-          const answered = event.data as z.output<typeof RequestAnswered.schema>;
+          const answered = hydrateRequestAnswered(
+            event.data as z.output<typeof RequestAnswered.schema>,
+            api.artifacts,
+          );
           const parsed = "form" in answered.answer ? HarnessConfirmAnswerSchema.safeParse(answered.answer.form) : undefined;
           if (parsed?.success && parsed.data.answer !== "no") {
             const data = HarnessProposalSchema.parse(JSON.parse(row.proposalJson));

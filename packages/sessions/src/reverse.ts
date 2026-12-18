@@ -36,6 +36,7 @@ import {
 
 import { SessionRefSchema, sessionRef } from "./identity.ts";
 import type { SessionRef } from "./identity.ts";
+import { hydrateRequestAnswered } from "./hydrate.ts";
 import { SessionDetached, SessionEnded } from "./records.ts";
 
 /** The id of one reverse request. */
@@ -227,7 +228,10 @@ export function installReverse(api: PluginApi): ReverseRouting {
     settling.add(requestId);
     try {
       if (event.type === RequestAnswered.name) {
-        const answered = event.data as z.output<typeof RequestAnswered.schema>;
+        const answered = hydrateRequestAnswered(
+          event.data as z.output<typeof RequestAnswered.schema>,
+          api.artifacts,
+        );
         const given = settled(data.question, answered.answer);
         await ctx.emit(SessionReverseAnswered, {
           id: data.id,

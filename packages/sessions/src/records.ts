@@ -178,6 +178,8 @@ export const SessionTurnEnded = record(
      */
     how: TurnEnding.optional(),
     diagnostic: z.string().optional(),
+    /** The diagnostic kept as an artifact when it was too large for a record; it wins over `diagnostic`. */
+    diagnosticArtifact: ArtifactRefSchema.optional(),
     failure: TurnFailureSchema.optional(),
     usage: TurnUsageSchema.optional(),
     /** What the harness's process wrote to its stderr before a failed turn, kept whole as an artifact. */
@@ -345,12 +347,20 @@ export const SessionTransferred = record(
  * handle it names as pending has not settled.
  */
 export const TurnSettledResult = z.discriminatedUnion("status", [
-  z.object({ status: z.literal("completed"), value: z.json(), usage: TurnUsageSchema.optional() }),
+  z.object({
+    status: z.literal("completed"),
+    value: z.json().optional(),
+    /** The completed value kept as an artifact when it was too large for a record; it wins over `value`. */
+    valueArtifact: ArtifactRefSchema.optional(),
+    usage: TurnUsageSchema.optional(),
+  }),
   z.object({ status: z.literal("handled") }),
   z.object({
     status: z.literal("ended"),
     how: TurnEnding.exclude(["completed"]),
     diagnostic: z.string().optional(),
+    /** The diagnostic kept as an artifact when it was too large for a record; it wins over `diagnostic`. */
+    diagnosticArtifact: ArtifactRefSchema.optional(),
     failure: TurnFailureSchema.optional(),
     usage: TurnUsageSchema.optional(),
   }),
@@ -502,7 +512,11 @@ export const SessionTurnResult = record(
     turn: z.number().int().positive(),
     how: TurnEnding,
     answer: z.string().optional(),
+    /** The answer kept as an artifact when it was too large for a record; it wins over `answer`. */
+    answerArtifact: ArtifactRefSchema.optional(),
     diagnostic: z.string().optional(),
+    /** The diagnostic kept as an artifact when it was too large for a record; it wins over `diagnostic`. */
+    diagnosticArtifact: ArtifactRefSchema.optional(),
     failure: TurnFailureSchema.optional(),
     usage: TurnUsageSchema.optional(),
   }),

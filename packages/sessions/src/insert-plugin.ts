@@ -39,6 +39,7 @@ import type { InsertEvent, PermissionAnswer, PermissionAskedEvent, SessionId } f
 
 import { PermissionIdSchema } from "./insert-routing.ts";
 import type { PermissionRouter } from "./insert-routing.ts";
+import { hydrateRequestAnswered } from "./hydrate.ts";
 
 /** A nested session was spawned inside a session. */
 export const NestedSpawned = record(
@@ -193,7 +194,10 @@ export function insertPlugin(options: InsertPluginOptions = {}): Plugin {
         if (row === undefined) return;
         const askedEvent = PermissionAskedEventSchema.parse(JSON.parse(row.eventJson));
         if (event.type === RequestAnswered.name) {
-          const answered = event.data as z.output<typeof RequestAnswered.schema>;
+          const answered = hydrateRequestAnswered(
+            event.data as z.output<typeof RequestAnswered.schema>,
+            api.artifacts,
+          );
           const carried: PermissionAnswer = {
             requestId: askedEvent.requestId,
             allow: "ids" in answered.answer && answered.answer.ids[0] === ALLOW,

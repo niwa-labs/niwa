@@ -204,6 +204,14 @@ import type { ExtendedTurnFailure } from "./resilience.ts";
 import { ToolFactsCollector } from "./tool-facts.ts";
 import type { OriginKind } from "./contracts.ts";
 import { NiwaSessionIdSchema, TurnWaitResult } from "./contracts.ts";
+import {
+  hydrateSettledResult,
+  hydrateTurnResult,
+  keptAnswerFields,
+  keptDiagnosticFields,
+  keptSettledResult,
+  storedDiagnostic,
+} from "./hydrate.ts";
 import { ModelCatalog } from "./model-catalog.ts";
 import { defineProfiles, type SessionProfiles } from "./actions.ts";
 export { defineProfiles, type SessionProfile, type SessionProfiles } from "./actions.ts";
@@ -251,6 +259,7 @@ import {
   SessionUnknownVariant,
   sameAddress,
 } from "./records.ts";
+import type { TurnEnding } from "./records.ts";
 import {
   BoxProfileSummarySchema,
   SessionEntrySchema,
@@ -1027,7 +1036,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 turn: parsed.data.turn,
                 how: parsed.data.how,
                 at: row.at,
-                diagnostic: parsed.data.diagnostic,
+                diagnostic: storedDiagnostic(parsed.data.diagnostic, parsed.data.diagnosticArtifact, api.artifacts),
                 failure: parsed.data.failure,
                 usage: parsed.data.usage,
               });
@@ -1363,7 +1372,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       const row = journal
         .find({ type: SessionTurnSettled.name, field: "operation", equals: operation })
         .findLast((stored) => SessionTurnSettled.schema.safeParse(stored.data).data?.session === ref);
-      return row === undefined ? undefined : SessionTurnSettled.schema.parse(row.data).result;
+      return row === undefined
+        ? undefined
+        : hydrateSettledResult(SessionTurnSettled.schema.parse(row.data).result, api.artifacts);
     };
     const settleTrackedFor = (refs: Iterable<SessionRef>): Promise<void> => {
       const targets = [...new Set(refs)];
@@ -1389,7 +1400,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               }
               ops.delete(operation);
               const id = `turn-settled:${createHash("sha256").update(stableJson([ref, operation])).digest("hex")}`;
-              await api.emit(SessionTurnSettled, { session: ref, operation, result }, { id }).catch(() => undefined);
+              await api
+                .emit(SessionTurnSettled, { session: ref, operation, result: keptSettledResult(result, api.artifacts) }, { id })
+                .catch(() => undefined);
             }
             if (ops.size === 0) openTracked.delete(ref);
           }
@@ -1950,7 +1963,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 const going = interrupting.get(ref);
                 const interrupted = !discarded && going !== undefined && (tracked === undefined || wasGoing(ref, going, turn));
                 if (!discarded) interrupting.delete(ref);
-                const how = discarded ? "failed" : interrupted || cancelled ? "interrupted" : (event.outcome ?? "completed");
+                const how: TurnEnding = discarded
+                  ? "failed"
+                  : interrupted || cancelled
+                    ? "interrupted"
+                    : ((event.outcome ?? "completed") as TurnEnding);
                 const diagnostic = event.kind === "turn-ended" && (how === "failed" || how === "unknown")
                   ? event.diagnostic : undefined;
                 const failure = event.kind === "turn-ended" && how === "failed" ? event.failure : undefined;
@@ -1963,12 +1980,12 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                   session: ref,
                   turn,
                   how,
-                  ...(diagnostic === undefined ? {} : { diagnostic }),
+                  ...keptDiagnosticFields(diagnostic, api.artifacts),
                   ...(failure === undefined ? {} : { failure }),
                   ...(usage === undefined ? {} : { usage }),
                   ...stderr,
                   ...explained,
-                } as const;
+                };
                 let answer: string | undefined;
                 if (tracked !== undefined && event.kind === "turn-ended" && how === "completed") {
                   answer = event.answer;
@@ -2120,7 +2137,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 api.db.transaction((tx) => {
                   let at: number;
                   if (tracked !== undefined) {
-                    const result = { ...data, ...(answer === undefined ? {} : { answer }) };
+                    const result = { ...data, ...keptAnswerFields(answer, api.artifacts) };
                     if (discarded) {
                       const rec = markSynced(tx.emit(SessionTurnResult, result));
                       at = rec.at;
@@ -5495,7 +5512,8 @@ ${message}`,
         return { status: "ended", how: "interrupted" };
       }
       const result = journal.find({ type: SessionTurnResult.name, field: "session", equals: ref })
-        .map((row) => SessionTurnResult.schema.parse(row.data)).find((row) => row.turn === turn);
+        .map((row) => hydrateTurnResult(SessionTurnResult.schema.parse(row.data), api.artifacts))
+        .find((row) => row.turn === turn);
       if (result !== undefined) {
         const retry = retryRows(ref, journal).find((row) => row.previousTurn === turn);
         if (retry !== undefined) {
@@ -5808,7 +5826,7 @@ ${message}`,
             );
           const finished = results.at(-1);
           if (finished !== undefined) {
-            const parsed = SessionTurnResult.schema.parse(finished.data);
+            const parsed = hydrateTurnResult(SessionTurnResult.schema.parse(finished.data), api.artifacts);
             const usage = parsed.usage === undefined ? {} : { usage: parsed.usage };
             if (parsed.how !== "completed") {
               return {
