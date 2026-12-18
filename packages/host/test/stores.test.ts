@@ -6,7 +6,7 @@ import { chmodSync, existsSync, mkdirSync, readdirSync, writeFileSync } from "no
 import { join } from "node:path";
 import { afterEach, expect, test } from "bun:test";
 
-import { ArtifactMissing, SecretRefusal } from "@niwa-labs/core";
+import { ARTIFACT_MAX_BYTES, ArtifactMissing, ArtifactTooLarge, SecretRefusal } from "@niwa-labs/core";
 import type { ArtifactStore, SecretStore } from "@niwa-labs/core";
 import { createNiwa } from "@niwa-labs/host";
 import { plugin } from "@niwa-labs/plugin";
@@ -62,6 +62,33 @@ test("an artifact the host does not have is said to be missing, and a name that 
   const { stores } = await host();
   expect(() => stores.artifacts.read({ digest: sha("never kept") })).toThrow(ArtifactMissing);
   expect(() => stores.artifacts.read({ digest: "sha256:../../owner.token" })).toThrow(/not the digest/);
+});
+
+test("an artifact at the 16 MiB cap is kept whole, and one byte more is refused before anything is written", async () => {
+  const { home, stores } = await host();
+  const kept = stores.artifacts.put(new Uint8Array(ARTIFACT_MAX_BYTES), "application/octet-stream");
+  expect(kept.size).toBe(ARTIFACT_MAX_BYTES);
+
+  let failure: unknown;
+  try {
+    stores.artifacts.put(new Uint8Array(ARTIFACT_MAX_BYTES + 1), "application/octet-stream");
+  } catch (error) {
+    failure = error;
+  }
+  expect(failure).toBeInstanceOf(ArtifactTooLarge);
+  expect(failure).toMatchObject({ code: "ArtifactTooLarge", size: ARTIFACT_MAX_BYTES + 1, limit: ARTIFACT_MAX_BYTES });
+  expect(readdirSync(join(home, "artifacts"))).toEqual([kept.digest.slice("sha256:".length)]);
+});
+
+test("a streaming writer past the 16 MiB cap closes and removes its partial file", async () => {
+  const { home, stores } = await host();
+  const out = stores.artifacts.writer("application/octet-stream");
+  out.write(new Uint8Array(8 * 1024 * 1024));
+  expect(() => out.write(new Uint8Array(8 * 1024 * 1024 + 1))).toThrow(ArtifactTooLarge);
+  expect(readdirSync(join(home, "artifacts"))).toEqual([]);
+  expect(() => out.write(new Uint8Array(1))).toThrow(/finished/);
+  expect(() => out.finish()).toThrow(/finished/);
+  expect(() => out.discard()).not.toThrow();
 });
 
 const VALUE = "s3cr3t-Value-0042";

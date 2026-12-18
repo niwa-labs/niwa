@@ -27,10 +27,10 @@ import {
 } from "@niwa-labs/core";
 import { token } from "./token.ts";
 import { channelName } from "./live.ts";
-import { lineDecoder, type LineDecoderOptions } from "./framing.ts";
+import { DEFAULT_MAX_LINE_LENGTH, lineDecoder, type LineDecoderOptions } from "./framing.ts";
 import type { ClientId, HandlerId, PluginName } from "@niwa-labs/core";
 
-export { lineDecoder, type LineDecoderOptions };
+export { DEFAULT_MAX_LINE_LENGTH, lineDecoder, type LineDecoderOptions };
 
 /** The path of the socket a host listens on: `${home}/niwa.sock`. One home, one host, one socket. */
 export function socketPath(home: string): string {

@@ -18,6 +18,9 @@ import type { Outcome } from "./types.ts";
 /** Data larger than this many bytes is kept as an artifact, and the record holds its reference. */
 export const ARTIFACT_THRESHOLD = 16 * 1024;
 
+/** The most bytes one artifact may hold: a larger payload is refused, never kept. */
+export const ARTIFACT_MAX_BYTES = 16 * 1024 * 1024;
+
 /** The most bytes the data of one record may take, written as JSON. */
 export const RECORD_DATA_LIMIT = 256 * 1024;
 
@@ -56,6 +59,20 @@ export class ArtifactMissing extends Error {
 
   constructor(readonly digest: string) {
     super(`the artifact ${digest} is not on this host`);
+  }
+}
+
+/** A payload is larger than an artifact may hold: nothing was written. */
+export class ArtifactTooLarge extends CatchableError {
+  override name = "ArtifactTooLarge";
+  override readonly code = "ArtifactTooLarge";
+  readonly size: number;
+  readonly limit: number;
+
+  constructor(size: number, limit = ARTIFACT_MAX_BYTES) {
+    super(`a payload of ${String(size)} bytes is more than the ${String(limit)} bytes an artifact may hold: reduce or split it`);
+    this.size = size;
+    this.limit = limit;
   }
 }
 
@@ -129,4 +146,71 @@ export function storedOutcome<O>(kept: unknown, artifacts: ArtifactStore | undef
   if (held.status !== "completed" || !("artifact" in held)) return held;
   if (artifacts === undefined) throw new ArtifactMissing(held.artifact.digest);
   return { status: "completed", value: JSON.parse(new TextDecoder().decode(artifacts.read(held.artifact))) as O };
+}
+
+/** A value a record keeps inline, or the artifact that holds it when it is large. */
+export type KeptValue<T> = { value: T; artifact?: never } | { artifact: ArtifactRef; value?: never };
+
+/**
+ * A JSON value as a record keeps it: inline when its JSON is at most `ARTIFACT_THRESHOLD` bytes,
+ * else in the artifact store, with the record holding its reference. A payload larger than
+ * `ARTIFACT_MAX_BYTES` is refused.
+ */
+export function keptJson<T>(value: T, artifacts: ArtifactStore | undefined): KeptValue<T> {
+  const json = JSON.stringify(value);
+  if (json === undefined) return { value };
+  const size = Buffer.byteLength(json, "utf8");
+  if (size > ARTIFACT_MAX_BYTES) throw new ArtifactTooLarge(size);
+  if (artifacts === undefined || size <= ARTIFACT_THRESHOLD) return { value };
+  return { artifact: artifacts.put(json, "application/json") };
+}
+
+/**
+ * The JSON value a record holds: the artifact its reference names, else the inline value. A
+ * reference wins over an inline value, and a missing optional value stays missing.
+ */
+export function storedJson<T>(
+  value: T | undefined,
+  ref: ArtifactRef | undefined,
+  artifacts: ArtifactStore | undefined,
+): T {
+  if (ref === undefined) return value as T;
+  if (artifacts === undefined) throw new ArtifactMissing(ref.digest);
+  return JSON.parse(new TextDecoder().decode(artifacts.read(ref))) as T;
+}
+
+/**
+ * Text as a record keeps it: inline when its UTF-8 bytes are at most `ARTIFACT_THRESHOLD`, else
+ * raw UTF-8 in the artifact store, with the record holding its reference. A payload larger than
+ * `ARTIFACT_MAX_BYTES` is refused.
+ */
+export function keptText(value: string, artifacts: ArtifactStore | undefined): KeptValue<string> {
+  const size = Buffer.byteLength(value, "utf8");
+  if (size > ARTIFACT_MAX_BYTES) throw new ArtifactTooLarge(size);
+  if (artifacts === undefined || size <= ARTIFACT_THRESHOLD) return { value };
+  return { artifact: artifacts.put(value, "text/plain; charset=utf-8") };
+}
+
+/**
+ * The text a record holds: the raw UTF-8 artifact its reference names, else the inline value. A
+ * reference wins over an inline value, and a missing optional value stays missing.
+ */
+export function storedText(
+  value: string,
+  ref: ArtifactRef | undefined,
+  artifacts: ArtifactStore | undefined,
+): string;
+export function storedText(
+  value: string | undefined,
+  ref: ArtifactRef | undefined,
+  artifacts: ArtifactStore | undefined,
+): string | undefined;
+export function storedText(
+  value: string | undefined,
+  ref: ArtifactRef | undefined,
+  artifacts: ArtifactStore | undefined,
+): string | undefined {
+  if (ref === undefined) return value;
+  if (artifacts === undefined) throw new ArtifactMissing(ref.digest);
+  return Buffer.from(artifacts.read(ref)).toString("utf8");
 }

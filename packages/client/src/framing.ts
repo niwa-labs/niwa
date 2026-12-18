@@ -3,14 +3,14 @@
  * lightweight socket client share the exact same line decoder and safety limits.
  */
 
-/** The largest pending line the decoder accepts, in characters: a UTF-8 char takes up to 4 bytes. */
-export const DEFAULT_MAX_LINE_LENGTH = 8 * 1024 * 1024;
+/** The largest pending line the decoder accepts, in UTF-8 bytes. */
+export const DEFAULT_MAX_LINE_LENGTH = 16 * 1024 * 1024;
 
 /** What the decoder does with a line it could not use. */
 export interface LineDecoderOptions {
   /** Called for a line that is not valid JSON. The line is dropped: the framing is intact. */
   onError?: (error: Error, line: string) => void;
-  /** The largest pending line accepted, in characters. Default 8 MiB; past that the decoder gives up. */
+  /** The largest pending line accepted, in UTF-8 bytes. Default 16 MiB; past that the decoder gives up. */
   maxLineLength?: number;
 }
 
@@ -27,23 +27,30 @@ export function lineDecoder(
   const onError = opts?.onError;
   const decoder = new TextDecoder();
   let pending = "";
+  let pendingBytes = 0; // the UTF-8 size of `pending`
   let scanned = 0; // the part of `pending` that is known to hold no newline
   let stopped = false;
 
   return (chunk: Uint8Array | string): void => {
     if (stopped) return;
-    pending += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+    const added = typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+    pending += added;
+    pendingBytes += Buffer.byteLength(added, "utf8");
     let start = 0;
+    let consumedBytes = 0;
     for (;;) {
       const end = pending.indexOf("\n", Math.max(start, scanned));
       if (end === -1) break;
       const line = pending.slice(start, end);
+      const lineBytes = Buffer.byteLength(line, "utf8");
       start = end + 1;
-      if (line.length > maxLineLength) {
+      consumedBytes += lineBytes + 1; // the newline is one UTF-8 byte
+      if (lineBytes > maxLineLength) {
         // The limit holds for a line however the socket cut it: a complete line is judged like its remainder.
         stopped = true;
         pending = "";
-        onError?.(new Error(`a wire line longer than ${maxLineLength} characters was refused`), line.slice(0, 200));
+        pendingBytes = 0;
+        onError?.(new Error(`a wire line longer than ${maxLineLength} bytes was refused`), line.slice(0, 200));
         return;
       }
       const text = line.trim();
@@ -58,12 +65,14 @@ export function lineDecoder(
       onMessage(value);
     }
     pending = pending.slice(start);
+    pendingBytes -= consumedBytes;
     scanned = pending.length;
-    if (pending.length > maxLineLength) {
+    if (pendingBytes > maxLineLength) {
       stopped = true;
       const head = pending.slice(0, 200);
       pending = "";
-      onError?.(new Error(`a wire line longer than ${maxLineLength} characters was refused`), head);
+      pendingBytes = 0;
+      onError?.(new Error(`a wire line longer than ${maxLineLength} bytes was refused`), head);
     }
   };
 }

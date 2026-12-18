@@ -16,7 +16,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeSync } from "node:fs";
 import { join } from "node:path";
 
-import { ArtifactMissing, SecretRefusal } from "@niwa-labs/core";
+import { ARTIFACT_MAX_BYTES, ArtifactMissing, ArtifactTooLarge, SecretRefusal } from "@niwa-labs/core";
 import type { ArtifactRef, ArtifactStore, ArtifactWriter, SecretStore } from "@niwa-labs/core";
 
 const DIGEST = /^sha256:[0-9a-f]{64}$/;
@@ -53,13 +53,27 @@ export function artifactStore(home: () => string): ArtifactStore {
       open = false;
       closeSync(fd);
     };
+    const discardPartial = (): void => {
+      close();
+      rmSync(temp, { force: true });
+    };
     return {
       write(chunk) {
         if (!open) throw new Error("the artifact is finished");
         if (chunk.length === 0) return;
-        writeSync(fd, chunk);
+        const next = size + chunk.length;
+        if (next > ARTIFACT_MAX_BYTES) {
+          discardPartial();
+          throw new ArtifactTooLarge(next);
+        }
+        try {
+          writeSync(fd, chunk);
+        } catch (error) {
+          discardPartial();
+          throw error;
+        }
         hasher.update(chunk);
-        size += chunk.length;
+        size = next;
       },
       finish() {
         if (!open) throw new Error("the artifact is finished");
@@ -71,17 +85,19 @@ export function artifactStore(home: () => string): ArtifactStore {
         return ref;
       },
       discard() {
-        close();
-        rmSync(temp, { force: true });
+        discardPartial();
       },
     };
   };
 
   return {
     put(bytes, type) {
+      const length = typeof bytes === "string" ? Buffer.byteLength(bytes, "utf8") : bytes.length;
+      if (length > ARTIFACT_MAX_BYTES) throw new ArtifactTooLarge(length);
+      const data = typeof bytes === "string" ? Buffer.from(bytes) : bytes;
       const out = writer(type);
       try {
-        out.write(typeof bytes === "string" ? Buffer.from(bytes) : bytes);
+        out.write(data);
         return out.finish();
       } catch (error) {
         out.discard();
