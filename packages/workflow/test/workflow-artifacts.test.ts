@@ -12,7 +12,7 @@ import type { ArtifactRef, ArtifactStore, ArtifactWriter, JournalReader, JsonVal
 import type { PluginDb, PluginDbTransaction } from "@niwa-labs/plugin";
 import { sessionAsk, sessionOperationInspect, sessionOperationPrepare, sessionStart } from "@niwa-labs/sessions/records";
 
-import { ANSWER_SCHEMA } from "../src/agent.ts";
+import { ANSWER_SCHEMA, buildAgentStartInput } from "../src/agent.ts";
 import { WORKFLOW_MIGRATIONS, WorkflowDb } from "../src/db.ts";
 import { formatRevisionReport, inspectRun } from "../src/inspect.ts";
 import { RunId, RunRequested, RunStarted, StepReused, StepSettled, StepStarted } from "../src/records.ts";
@@ -315,6 +315,57 @@ test("composite session operation recovery hydrates the prompt and start outcome
   expect(sessionOperationDigest(sessionAsk.name, rebuilt?.input)).toBe(wait.digest);
 });
 
+test("composite session operation recovery rebuilds the ask of a branch whose start rides on it", () => {
+  const artifacts = new MemoryArtifacts();
+  const store = new RunStore(artifacts);
+  const push = pusher(store);
+  const run = RunId.parse("run-cccccc");
+  push(RunRequested.name, { run, file: "/synthetic/flow.ts", args: {} });
+  push(RunStarted.name, { run, file: "/synthetic/flow.ts", args: {} });
+
+  const key = "label:agent";
+  const attempt = 1;
+  const operationId = `${run}/${key}#1`;
+  const prompt = "q".repeat(40_000);
+  const rootInput = { harness: "fake-h", prompt, model: "large", schema: ANSWER_SCHEMA };
+  const rootRef = artifacts.put(JSON.stringify(rootInput), "application/json");
+  // The session is made by the ask itself: no start substep, and no resource on the root step.
+  const wait: SessionOperationWaitSpec = {
+    kind: "session_operation",
+    op: deriveWorkflowSessionOpId(run, key, operationId, "ask"),
+    digest: sessionOperationDigest(sessionAsk.name, {
+      harness: "fake-h",
+      prompt,
+      schema: ANSWER_SCHEMA,
+      start: buildAgentStartInput("fake-h", rootInput as never, undefined, {}),
+    }),
+    action: sessionAsk.name,
+    until: "answer",
+  };
+  push(StepStarted.name, {
+    run,
+    key,
+    attempt,
+    action: "session.start.fake-h",
+    inputArtifact: rootRef,
+    inputHash: "h",
+    operationId,
+    wait,
+  });
+
+  const state = store.get(run)!;
+  const step = state.steps.get(key)!;
+  const rebuilt = rebuildPrepareInputForRecovery(state, step, wait, artifacts);
+  expect(rebuilt?.input).toMatchObject({ harness: "fake-h", prompt, schema: ANSWER_SCHEMA });
+  // The start the composite would have prepared is on the ask, and the digest still matches.
+  expect((rebuilt?.input as { start?: unknown }).start).toEqual(
+    buildAgentStartInput("fake-h", rootInput as never, undefined, {}),
+  );
+  expect(rebuilt?.grantAction).toBe("session.start.fake-h");
+  expect(rebuilt?.grantTarget).toBe("fake-h");
+  expect(sessionOperationDigest(sessionAsk.name, rebuilt?.input)).toBe(wait.digest);
+});
+
 test("runner startup recovery prepares the hydrated input with its canonical digest", async () => {
   const artifacts = new MemoryArtifacts();
   const store = new RunStore(artifacts);
@@ -373,6 +424,71 @@ test("runner startup recovery prepares the hydrated input with its canonical dig
     input,
     digest: wait.digest,
   });
+});
+
+test("a queued composite ask is prepared with its deferred start again after a restart", async () => {
+  const artifacts = new MemoryArtifacts();
+  const store = new RunStore(artifacts);
+  const push = pusher(store);
+  const run = RunId.parse("run-eeeeee");
+  push(RunRequested.name, { run, file: "/synthetic/flow.ts", args: {} });
+  push(RunStarted.name, { run, file: "/synthetic/flow.ts", args: {} });
+
+  const key = "label:agent";
+  const attempt = 1;
+  const operationId = `${run}/${key}#1`;
+  const prompt = "n".repeat(40_000);
+  const rootInput = { harness: "fake-h", prompt, schema: ANSWER_SCHEMA };
+  const deferred = {
+    harness: "fake-h",
+    prompt,
+    schema: ANSWER_SCHEMA,
+    start: buildAgentStartInput("fake-h", rootInput as never, undefined, {}),
+  };
+  const wait: SessionOperationWaitSpec = {
+    kind: "session_operation",
+    op: deriveWorkflowSessionOpId(run, key, operationId, "ask"),
+    digest: sessionOperationDigest(sessionAsk.name, deferred),
+    action: sessionAsk.name,
+    until: "answer",
+  };
+  push(StepStarted.name, {
+    run,
+    key,
+    attempt,
+    action: "session.start.fake-h",
+    inputArtifact: artifacts.put(JSON.stringify(rootInput), "application/json"),
+    inputHash: "h",
+    operationId,
+    wait,
+  });
+
+  const calls: Array<{ readonly action: unknown; readonly input: unknown }> = [];
+  const api = {
+    artifacts,
+    actionMeta: () => ({}),
+    call: async (target: unknown, callInput: unknown) => {
+      calls.push({ action: target, input: callInput });
+      if (target === sessionOperationInspect) return { status: "missing" };
+      if (target === sessionOperationPrepare) return { ready: false };
+      throw new Error("unexpected action call");
+    },
+  };
+  const runner = new WorkflowRunner({ api, db: { open: false }, store } as never);
+  const internals = runner as unknown as {
+    reconcileSessionOpOnBoot(
+      run: RunId,
+      key: string,
+      attempt: number,
+      wait: SessionOperationWaitSpec,
+    ): Promise<void>;
+  };
+  await internals.reconcileSessionOpOnBoot(run, key, attempt, wait);
+  const prepared = calls.find((call) => call.action === sessionOperationPrepare);
+  // The branch was waiting with no process: the host that comes after prepares the same ask, and
+  // the harness is still started by that operation once it holds a slot.
+  expect(prepared?.input).toMatchObject({ op: wait.op, action: sessionAsk.name, digest: wait.digest });
+  expect((prepared?.input as { input?: unknown }).input).toEqual(deferred);
 });
 
 test("workflow stats resolve direct session.start harness from inline and offloaded inputs only", () => {

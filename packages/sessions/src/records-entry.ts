@@ -21,6 +21,7 @@ export {
   SessionDetached,
   SessionDispatchDue,
   SessionEnded,
+  SessionInputSending,
   SessionMarked,
   SessionMcpStatus,
   SessionMessageChanged,
@@ -141,7 +142,7 @@ export {
   sessionStart,
 } from "./actions.ts";
 export type { TurnWaitRequest } from "./actions.ts";
-export { SUBMIT_ANSWER_ACTION } from "./ask.ts";
+export { isMissingSessionMessage, SESSION_NOT_FOUND_CODE, SUBMIT_ANSWER_ACTION, ZERO_TURN_MISSING_SESSION } from "./ask.ts";
 export { NiwaSessionIdSchema, SessionRefSchema, sessionOf, sessionRef } from "./identity.ts";
 export type { NiwaSessionId, SessionRef } from "./identity.ts";
 export { lifeOf } from "./life.ts";

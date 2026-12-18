@@ -767,6 +767,8 @@ function sessionsForStep(
     add(store.sessionByRefOrId(step.wait.session));
   } else if (step.wait?.kind === "session_turns") {
     for (const h of step.wait.handles) add(store.sessionByRefOrId(h.session));
+  } else if (step.wait?.kind === "session_operation") {
+    add(store.sessionByOperation(step.wait.op, true));
   }
   if (step.resource?.kind === "session") {
     add(store.sessionByRefOrId(step.resource.ref));

@@ -35,6 +35,18 @@ export interface SessionPoolOptions {
 export interface SessionPoolDeps {
   /** Serialize eviction against concurrent attach/send/end for the same logical session. */
   readonly withSessionLock: <T>(ref: SessionRef, fn: () => Promise<T>) => Promise<T>;
+  /**
+   * Whether the logical session still has work that has not settled: a queued, admitted, running,
+   * waiting-to-retry, or cancelling operation. A warm process that such work is waiting on is never
+   * evicted automatically — the harness of a session that never ran a turn cannot be attached again,
+   * and the work it was waiting for would fail with "not found" instead of running.
+   */
+  readonly hasPendingWork?: (ref: SessionRef) => boolean;
+  /**
+   * Whether the logical session has ended. A session that ended while its process was being made is
+   * not registered: the harness closed it already, and an entry made for it would close it again.
+   */
+  readonly isEnded?: (ref: SessionRef) => boolean;
   /** Called right before closing an evicted process so the follower records the exact detach reason. */
   readonly onBeforeEvict?: (ref: SessionRef, reason: string) => void;
   /** Called after an idle process is closed by the pool (when no follower handled the detach). */
@@ -176,6 +188,9 @@ export class SessionProcessPool implements SessionProcessPoolView {
   /** Register or refresh a warm attached session in the pool. */
   register(input: PoolRegisterInput): void {
     if (this.#disposed) return;
+    // A session that ended while its process was being made is nobody's to hold warm: the harness
+    // has closed it, and an entry made here would only close it a second time when it went idle.
+    if (this.#deps.isEnded?.(input.ref) === true) return;
     const now = this.#clock();
     const existing = this.#entries.get(input.ref);
     if (existing !== undefined) {
@@ -283,6 +298,8 @@ export class SessionProcessPool implements SessionProcessPoolView {
     for (const candidate of candidates) {
       if (excess <= 0) break;
       if (candidate.activeTurns > 0) continue;
+      // A process that queued work is waiting on is not idle, whatever its turn refcount says.
+      if (this.#hasPendingWork(candidate.ref)) continue;
       if (candidate.control.close === undefined) continue;
       const ok = await this.evict(candidate.ref, "pool maxWarm LRU eviction");
       if (ok) {
@@ -295,18 +312,38 @@ export class SessionProcessPool implements SessionProcessPoolView {
 
   /**
    * Evict a single idle warm process (`activeTurns === 0`), keeping its logical session and grant open.
-   * Returns `false` if the session is not in the pool, has an active turn, or cannot be closed.
+   * Returns `false` if the session is not in the pool, has an active turn or pending work, or cannot
+   * be closed. An explicit eviction (`session.sleep`) asks for `ignorePendingWork`: it closes the
+   * process whether or not the session still has work queued.
    */
-  async evict(ref: SessionRef, reason = "idle timeout"): Promise<boolean> {
+  async evict(
+    ref: SessionRef,
+    reason = "idle timeout",
+    options?: {
+      readonly ignorePendingWork?: boolean;
+      /** Asked again under the session lock: whether something else now forbids the eviction. */
+      readonly blockIf?: () => boolean;
+    },
+  ): Promise<boolean> {
     if (this.#disposed) return false;
+    const blocking = (): boolean =>
+      options?.blockIf?.() === true || (options?.ignorePendingWork !== true && this.#hasPendingWork(ref));
     const peek = this.#entries.get(ref);
     if (peek === undefined || peek.activeTurns > 0 || peek.control.close === undefined) return false;
+    if (blocking()) return false;
 
     return await this.#deps.withSessionLock(ref, async () => {
       const entry = this.#entries.get(ref);
       if (entry === undefined || entry.activeTurns > 0 || entry.control.close === undefined) return false;
+      if (blocking()) return false;
       this.#removeEntry(entry);
       this.#deps.onBeforeEvict?.(ref, reason);
+      // A session that ended already had its process closed: an entry that outlived the end is
+      // dropped without closing the harness a second time.
+      if (this.#deps.isEnded?.(ref) === true) {
+        this.#deps.onEvicted?.(ref, reason);
+        return true;
+      }
       try {
         await entry.control.close(entry.id);
       } catch {
@@ -319,7 +356,9 @@ export class SessionProcessPool implements SessionProcessPoolView {
 
   /**
    * Evict all idle warm processes whose working directory is `cwd` (or inside `cwd`).
-   * Active turns are never interrupted or evicted.
+   * Active turns are never interrupted or evicted. A session whose worktree is gone keeps no process
+   * there: queued work is left to start a fresh process where the session is resumed, not to run in
+   * a directory that no longer exists.
    */
   async evictIdleForCwd(cwd: string, reason = "worktree removed"): Promise<SessionRef[]> {
     if (this.#disposed || cwd.length === 0) return [];
@@ -328,7 +367,7 @@ export class SessionProcessPool implements SessionProcessPoolView {
     );
     const evicted: SessionRef[] = [];
     for (const entry of matching) {
-      if (await this.evict(entry.ref, reason)) {
+      if (await this.evict(entry.ref, reason, { ignorePendingWork: true })) {
         evicted.push(entry.ref);
       }
     }
@@ -356,6 +395,16 @@ export class SessionProcessPool implements SessionProcessPoolView {
     this.#entries.clear();
     this.#pendingTurns.clear();
     this.#sharedTimers.clear();
+  }
+
+  /** Whether queued or in-flight work is waiting on the process of `ref`. */
+  #hasPendingWork(ref: SessionRef): boolean {
+    try {
+      return this.#deps.hasPendingWork?.(ref) === true;
+    } catch {
+      // A pool that cannot tell keeps the process: losing one to a failed lookup is the worse failure.
+      return true;
+    }
   }
 
   #limitFor(harness: string): number | undefined {
@@ -392,6 +441,12 @@ export class SessionProcessPool implements SessionProcessPoolView {
 
   #armTimer(entry: PoolEntry): void {
     if (this.#disposed || this.#idleTimeoutMs <= 0) return;
+    // The idle countdown of a session with work still queued does not run: it starts again when that
+    // work settles and the session is touched.
+    if (this.#hasPendingWork(entry.ref)) {
+      this.#clearTimer(entry);
+      return;
+    }
     if (entry.processModel === "shared") {
       this.#reconcileSharedTimer(entry.harness);
       return;
@@ -411,6 +466,13 @@ export class SessionProcessPool implements SessionProcessPoolView {
     if (this.#disposed) return;
     const entry = this.#entries.get(ref);
     if (entry === undefined || entry.activeTurns > 0) return;
+    // Whatever was queued for the session between the arm and the fire holds it warm, and counts as
+    // activity: the countdown starts over when that work is done.
+    if (this.#hasPendingWork(ref)) {
+      entry.lastUsedAt = this.#clock();
+      this.#armTimer(entry);
+      return;
+    }
     const elapsed = this.#clock() - entry.lastUsedAt;
     if (elapsed < this.#idleTimeoutMs) {
       this.#armTimer(entry);
@@ -428,8 +490,10 @@ export class SessionProcessPool implements SessionProcessPoolView {
     if (this.#disposed || this.#idleTimeoutMs <= 0) return;
     const peers = [...this.#entries.values()].filter((e) => e.harness === harness && e.processModel === "shared");
     if (peers.length === 0) return;
-    // Shared daemon stays alive as long as ANY session on this harness has an active turn.
+    // Shared daemon stays alive as long as ANY session on this harness has an active turn, or work
+    // still queued: the daemon of a session that never ran a turn cannot be attached again.
     if (peers.some((e) => e.activeTurns > 0)) return;
+    if (peers.some((e) => this.#hasPendingWork(e.ref))) return;
     const latestActivity = Math.max(...peers.map((e) => e.lastUsedAt));
     const elapsed = Math.max(0, this.#clock() - latestActivity);
     const delay = Math.max(1, this.#idleTimeoutMs - elapsed);
@@ -451,12 +515,24 @@ export class SessionProcessPool implements SessionProcessPoolView {
       const current = sharedPeers();
       if (current.length === 0) return;
       if (current.some((e) => e.activeTurns > 0)) return;
+      if (current.some((e) => this.#hasPendingWork(e.ref))) {
+        // Queued work holds the daemon warm; its countdown restarts once that work settles.
+        for (const peer of current) peer.lastUsedAt = this.#clock();
+        this.#reconcileSharedTimer(harness);
+        return;
+      }
       const latestActivity = Math.max(...current.map((e) => e.lastUsedAt));
       if (this.#clock() - latestActivity < this.#idleTimeoutMs) {
         this.#reconcileSharedTimer(harness);
         return;
       }
-      await this.evict(peer.ref, "shared harness idle timeout");
+      // The daemon is one process for every session of the harness: it goes only when every sibling
+      // is still idle and holds nothing queued, asked again under the lock this eviction takes.
+      const siblingBusy = (): boolean =>
+        [...this.#entries.values()].some(
+          (e) => e.harness === harness && e.processModel === "shared" && (e.activeTurns > 0 || this.#hasPendingWork(e.ref)),
+        );
+      await this.evict(peer.ref, "shared harness idle timeout", { blockIf: siblingBusy });
     }
   }
 }

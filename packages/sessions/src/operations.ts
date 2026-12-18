@@ -1926,6 +1926,9 @@ export class OperationsLedger {
     this.#deps.transaction((client) => {
       const op = client.select().from(sessionOperationTable).where(eq(sessionOperationTable.op, args.op)).get();
       if (op === undefined || TERMINAL_STATES.includes(op.state as OperationState)) return;
+      // An attempt that is not the operation's current one does not speak for it: a late attempt
+      // neither marks it running nor binds a session to it.
+      if (op.attempt !== args.attempt) return;
       const route = JSON.parse(op.route) as RouteSnapshot;
       touchedScopes.push(...route.scopes);
       const nextRev = op.rev + 1;
@@ -2160,6 +2163,10 @@ export class OperationsLedger {
     this.#deps.transaction((client) => {
       const row = client.select().from(sessionOperationTable).where(eq(sessionOperationTable.op, args.op)).get();
       if (row === undefined) return;
+      // A cancelled operation stays cancelled: an outcome that arrives after the stop is history,
+      // not a success. And an attempt that is no longer the operation's current one is history too.
+      if (row.state === "cancelled") return;
+      if (row.attempt !== args.attempt) return;
       const route = JSON.parse(row.route) as RouteSnapshot;
       touchedScopes.push(...route.scopes);
 
@@ -2275,6 +2282,8 @@ export class OperationsLedger {
     readonly hasCommittedSideEffects?: boolean;
     readonly adapterWaiting?: boolean;
     readonly errorMessage?: string;
+    /** The caller's own code for the failure, when it has one (a refusal kind the reader can trust). */
+    readonly errorCode?: string;
     readonly observedAt?: number;
     readonly randomUnit?: () => number;
   }): ResilienceDecision {
@@ -2725,7 +2734,9 @@ export class OperationsLedger {
 
       const milestone = row.untilMilestone as OperationMilestone | null;
       const errPayload: StoredOperationError = {
-        code: args.failure.kind === "quota" || args.failure.kind === "rate-limit" ? "LIMIT" : "UNAVAILABLE",
+        code:
+          args.errorCode ??
+          (args.failure.kind === "quota" || args.failure.kind === "rate-limit" ? "LIMIT" : "UNAVAILABLE"),
         message: reason,
         retryable: false,
         ...(args.failure.retryAfterMs === undefined ? {} : { retryAfterMs: args.failure.retryAfterMs }),
@@ -2921,6 +2932,9 @@ export class OperationsLedger {
       return { status: "missing", op };
     }
 
+    // The session the operation belongs to, when it named one: a composite's ask names the session
+    // it started, so whoever reads a failure knows which session it was for.
+    const owner = row.session === null ? {} : { session: row.session };
     const targetMilestone = until ?? (row.untilMilestone as OperationMilestone | null) ?? undefined;
     if (targetMilestone !== undefined) {
       const resultRow = db
@@ -2949,13 +2963,14 @@ export class OperationsLedger {
             ...(err.retryable === undefined ? {} : { retryable: err.retryable }),
             ...(err.retryAfterMs === undefined ? {} : { retryAfterMs: err.retryAfterMs }),
             ...(err.effectPossible === undefined ? {} : { effectPossible: err.effectPossible }),
+            ...owner,
           };
         }
         if (row.state === "uncertain") {
-          return { status: "uncertain", op, reason: row.reason ?? "delivery outcome uncertain" };
+          return { status: "uncertain", op, reason: row.reason ?? "delivery outcome uncertain", ...owner };
         }
         if (row.state === "cancelled") {
-          return { status: "cancelled", op, reason: row.reason ?? "operation cancelled" };
+          return { status: "cancelled", op, reason: row.reason ?? "operation cancelled", ...owner };
         }
         return {
           status: "ready",
@@ -2964,15 +2979,16 @@ export class OperationsLedger {
           resultRef: resultRow.resultRef,
           digest: resultRow.digest,
           result: payload,
+          ...owner,
         };
       }
     }
 
     if (row.state === "cancelled") {
-      return { status: "cancelled", op, reason: row.reason ?? "operation cancelled" };
+      return { status: "cancelled", op, reason: row.reason ?? "operation cancelled", ...owner };
     }
     if (row.state === "uncertain") {
-      return { status: "uncertain", op, reason: row.reason ?? "delivery outcome uncertain" };
+      return { status: "uncertain", op, reason: row.reason ?? "delivery outcome uncertain", ...owner };
     }
     if (row.state === "failed" || row.state === "expired") {
       return {
@@ -2982,6 +2998,7 @@ export class OperationsLedger {
         code: row.state === "expired" ? "LIMIT" : "UNAVAILABLE",
         message: row.reason ?? "operation failed",
         retryable: false,
+        ...owner,
       };
     }
 
@@ -2990,6 +3007,7 @@ export class OperationsLedger {
       op,
       state: row.state as OperationState,
       ...(row.due === null ? {} : { due: row.due }),
+      ...owner,
     };
   }
 
@@ -3479,6 +3497,30 @@ export class OperationsLedger {
 
   /** Check whether a session currently has an unresolved operation (queued, running, retrying, uncertain). */
   hasUnresolvedForSession(session: SessionRef): boolean {
+    const db = this.#deps.db();
+    if (db === undefined) return false;
+    const row = db
+      .select({ op: sessionOperationTable.op })
+      .from(sessionOperationTable)
+      .where(
+        and(
+          eq(sessionOperationTable.session, session),
+          inArray(sessionOperationTable.state, [...UNRESOLVED_STATES]),
+        ),
+      )
+      .get();
+    return row !== undefined;
+  }
+
+  /**
+   * Check whether a session has work that has not settled: prepared or queued intent, an admitted
+   * reservation, a dispatch or turn in flight, a scheduled retry (`retry_due`, the phase the ledger
+   * calls `waiting-retry` — there is no separate `waiting` state), a cancellation being confirmed,
+   * or an `uncertain` delivery still to be reconciled with the harness. A warm process that such
+   * work waits on is never evicted: the outcome of a queued or uncertain turn can only be settled
+   * against the process that holds it.
+   */
+  hasPendingWorkForSession(session: SessionRef): boolean {
     const db = this.#deps.db();
     if (db === undefined) return false;
     const row = db

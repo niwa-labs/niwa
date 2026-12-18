@@ -136,7 +136,7 @@ import { heldRule, inheritedLaunch, isLaunchRule, toolsOfGrant, toolsOfSession }
 import { plainWorkflow } from "./plain-child.ts";
 import { SessionRefusal } from "./refusal.ts";
 import { REVERSE_TYPES, installReverse } from "./reverse.ts";
-import { AskTurnEndedError, PendingTurnAsks, askNonNative, submitAnswerAction, SUBMIT_ANSWER_ACTION } from "./ask.ts";
+import { AskTurnEndedError, PendingTurnAsks, askNonNative, submitAnswerAction, isMissingSessionMessage, SESSION_NOT_FOUND_CODE, SUBMIT_ANSWER_ACTION, ZERO_TURN_MISSING_SESSION } from "./ask.ts";
 import { hasTurn, launchContext, SessionEnvironmentInput, SessionEnvironmentPrepared, SessionEnvironmentReady, withTurnContext } from "./environment.ts";
 import type { EnvironmentContextOptions, PreparedContext } from "./environment.ts";
 import { SessionCatalog } from "./catalog.ts";
@@ -1336,6 +1336,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
     };
     const pool = new SessionProcessPool(options.pool, {
       withSessionLock,
+      // A session with work queued, admitted, running, retrying, or being cancelled is not idle: its
+      // warm process is what that work will run in, and a session that never ran a turn cannot be
+      // attached again once the process is gone.
+      hasPendingWork: (ref) => ledger.hasPendingWorkForSession(ref),
+      isEnded: (ref) => ended(ref),
       onBeforeEvict: (ref, reason) => {
         evictionReasons.set(ref, reason);
       },
@@ -1360,6 +1365,15 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       },
     });
     activePool = pool;
+    // Every change to a session's operations is activity: it holds the warm process while work is
+    // queued, and starts the idle countdown over once that work has settled.
+    ledger.onChange((event) => {
+      for (const op of event.ops) {
+        const session = ledger.getOperation(op)?.session;
+        if (session === null || session === undefined) continue;
+        pool.touch(session as SessionRef);
+      }
+    });
     const openTracked = new Map<SessionRef, Set<string>>();
     let settleChain: Promise<void> = Promise.resolve();
     const settledInJournal = (journal: JournalReader, ref: SessionRef, operation: string): boolean =>
@@ -4623,15 +4637,19 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           ...(environmentRevision === undefined ? {} : { environmentRevision }),
         };
         if (first === undefined) {
-          pool.register({
-            ref,
-            id,
-            harness: instance.id,
-            processModel: processModelOf(instance.id),
-            ...(cwd === undefined ? {} : { cwd }),
-            control,
-          });
-          follow(control, ref, id);
+          // A session that ended while it was being made is not held warm and not followed: the
+          // harness has closed it, and holding it would only close it a second time.
+          if (!ended(ref)) {
+            pool.register({
+              ref,
+              id,
+              harness: instance.id,
+              processModel: processModelOf(instance.id),
+              ...(cwd === undefined ? {} : { cwd }),
+              control,
+            });
+            follow(control, ref, id);
+          }
           observedStart = true;
           observeLaunch({
             stage: "start",
@@ -4662,19 +4680,23 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           if (interrupting.get(ref)?.inputs.has(operation)) {
             await cancelRetry(ref, track, first.turn, (data) => ctx.emit(SessionRetryCancelled, data));
           }
-          pool.register({
-            ref,
-            id,
-            harness: instance.id,
-            processModel: processModelOf(instance.id),
-            ...(cwd === undefined ? {} : { cwd }),
-            control,
-          });
-          releasePendingStartLease(ref);
-          if (first.status !== "handled") {
-            pendingStartLeases.set(ref, pool.acquireTurn(ref));
+          if (ended(ref)) {
+            releasePendingStartLease(ref);
+          } else {
+            pool.register({
+              ref,
+              id,
+              harness: instance.id,
+              processModel: processModelOf(instance.id),
+              ...(cwd === undefined ? {} : { cwd }),
+              control,
+            });
+            releasePendingStartLease(ref);
+            if (first.status !== "handled") {
+              pendingStartLeases.set(ref, pool.acquireTurn(ref));
+            }
+            follow(control, ref, id);
           }
-          follow(control, ref, id);
         } finally {
           attaching.delete(ref);
           if (!followed.has(ref)) void settleTrackedFor([ref]);
@@ -4827,6 +4849,23 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         return callerOf(principalOf("run", ownerRun));
       }
       return caller.kind === "handler" ? restored?.parent ?? caller : caller;
+    };
+
+    /**
+     * A resume the harness cannot do because it never wrote the session down.
+     *
+     * A session that never ran a turn has nothing on disk: once its process is gone, the harness
+     * rightly answers that it knows no such session. That answer is not a transient failure — the
+     * session has to be started again, not attached — so the message says so, and a workflow
+     * composite reading the failure knows a fresh session may be started in its place. Every other
+     * failure, and every session that ran a turn, is passed on untouched.
+     */
+    const resumeFailureOf = (ref: SessionRef, error: unknown): unknown => {
+      const message = error instanceof Error ? error.message : String(error);
+      const count = countOf(ref);
+      if (count.last + count.offset > 0) return error;
+      if (!isMissingSessionMessage(message)) return error;
+      return new SessionRefusal(SESSION_NOT_FOUND_CODE, `the session "${ref}" ${ZERO_TURN_MISSING_SESSION}: ${message}`);
     };
 
     const attachLocked = async (params: {
@@ -5048,7 +5087,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             ...launchOptions(launch, mark),
             ...(tools === undefined ? {} : { tools }),
           };
-          return control.resume(id, resumeOpts);
+          return control.resume(id, resumeOpts).catch((error: unknown) => {
+            throw resumeFailureOf(ref, error);
+          });
         });
         const trackedTurnNumber = realPrompt && (gone || priorState === "idle")
           ? (gone
@@ -5126,15 +5167,17 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         if (realPrompt && receipt !== undefined && receipt.status !== "handled" && receipt.status !== "delivered") {
           bindTurnOp(ref, receipt.turn, slot?.lease);
         }
-        pool.register({
-          ref,
-          id,
-          harness: id.harness,
-          processModel: processModelOf(id.harness),
-          ...(startedIn === undefined ? {} : { cwd: startedIn }),
-          control,
-        });
-        follow(control, ref, id);
+        if (!ended(ref)) {
+          pool.register({
+            ref,
+            id,
+            harness: id.harness,
+            processModel: processModelOf(id.harness),
+            ...(startedIn === undefined ? {} : { cwd: startedIn }),
+            control,
+          });
+          follow(control, ref, id);
+        }
         issuedFreshMark = undefined;
         observedResume = true;
         observeLaunch({
@@ -6527,7 +6570,7 @@ ${message}`,
       run: async (input, ctx) => {
         const { ref } = controlOf(input.session, "resume", ctx.caller);
         if (!startedOf(ref) || ended(ref)) throw new ValidationError("sleep requires an open managed session");
-        return { evicted: await pool.evict(ref, "session.sleep") };
+        return { evicted: await pool.evict(ref, "session.sleep", { ignorePendingWork: true }) };
       },
     }));
 
@@ -7314,6 +7357,21 @@ ${message}`,
       }
     };
 
+    /**
+     * The start a composite ask carries, for a session that does not exist yet.
+     *
+     * A workflow composite that starts a harness and asks it a question does not spawn the harness
+     * while the question waits for a capacity slot: the start rides on the ask operation, and the
+     * process is made when that operation is admitted. The start is the same input an idle
+     * `session.start` takes, so the session it makes is the session that call would have made.
+     */
+    const deferredStartOf = (payload: unknown): (Start & { harness: string }) | undefined => {
+      if (payload === null || typeof payload !== "object") return undefined;
+      const raw = (payload as { start?: unknown }).start;
+      if (raw === undefined || raw === null) return undefined;
+      return resolveStart(sessionStart.input.parse(raw));
+    };
+
     const drivingOps = new Set<string>();
     const driveBackgroundOperation = async (lease: ReservedLease): Promise<void> => {
       const driveKey = `${lease.op}#${String(lease.attempt)}`;
@@ -7610,9 +7668,93 @@ ${message}`,
               }
             }
           } else if (opRow.action === sessionAsk.name) {
-            const parsedInput = sessionAsk.input.parse(payload);
+            // A composite ask carries the start of its session: the harness process is made only
+            // here, once this operation holds a capacity slot, so a queued ask waits with no process
+            // at all. A session that already exists is asked as it is.
+            const deferred = deferredStartOf(payload);
+            const bound = opRow.session === null ? undefined : (opRow.session as SessionRef);
+            const startOp = `${lease.op}-s`;
+            let started: z.output<typeof sessionStart.output> | undefined;
+            if (deferred !== undefined) {
+              if (bound !== undefined) {
+                // The session this operation already made is the one it asks: a retry re-drives the
+                // operation, never replaces its session. A session that ended is not replaced here
+                // either — that is the workflow's to decide, not a hidden second session.
+                if (ended(bound)) {
+                  throw new SessionRefusal("ended-session", `the session "${bound}" of this operation has ended`);
+                }
+                const known = startedOf(bound);
+                if (known === undefined) {
+                  throw new SessionRefusal("ended-session", `the session "${bound}" of this operation is not known`);
+                }
+                started = { session: known.id, ref: bound };
+              } else {
+                // A start cut off after it asked the harness is answered with the session that start
+                // named, if it named one: a start is never asked for a session twice.
+                const reserved = reservationOf(startOp);
+                const named = reserved !== undefined && !reserved.released ? reserved.named : undefined;
+                const known = named === undefined ? undefined : startedOf(named);
+                if (named !== undefined && known !== undefined) {
+                  started = { session: known.id, ref: named };
+                } else if (reserved !== undefined && !reserved.released) {
+                  throw new InputPossiblySent(
+                    instanceOf(bindings, deferred.harness).id,
+                    "start",
+                    "a start under this operation was cut off after it asked the harness for a session",
+                  );
+                } else {
+                  started = await starting(
+                    deferred,
+                    bgCtx,
+                    startOp,
+                    createHash("sha256").update(stableJson(deferred)).digest("hex"),
+                    borrowed,
+                  );
+                }
+              }
+              // The session the start made is bound to this operation before anything attaches to
+              // it: a failure of that attach is then read against the session it was for, and a
+              // run cancelled while the ask runs knows which session to end.
+              if (started !== undefined && bound !== started.ref) {
+                ledger.markRunning({ op: lease.op, attempt: lease.attempt, session: started.ref as SessionRef });
+              }
+            }
+            // The stop may have arrived while the harness was being asked for a session: the session
+            // just made is ended here, the operation is cancelled, and nothing is asked of it.
+            const afterStart = ledger.getOperation(lease.op);
+            if (afterStart?.state === "cancelling" || afterStart?.state === "cancelled") {
+              if (started !== undefined) {
+                await api
+                  .call(sessionEnd, {
+                    session: started.ref,
+                    reason: "the operation was cancelled while the harness was asked for a session",
+                    workflowCleanup: true,
+                  })
+                  .catch(() => undefined);
+              }
+              if (started !== undefined) pool.releaseSession(started.ref as SessionRef);
+              if (afterStart.state === "cancelling") ledger.confirmCancelled(lease.op, afterStart.reason ?? "cancelled");
+              return;
+            }
+            // An attempt that has been superseded does not go on to ask anything.
+            if (afterStart !== undefined && afterStart.attempt !== lease.attempt) return;
+            const target = started?.session ?? payload?.session;
+            const parsedInput = sessionAsk.input.parse({ ...payload, session: target });
             const out = await runAskImpl(parsedInput, bgCtx, { op: lease.op, borrowedSlot: borrowed });
-            ledger.recordSuccess({ op: lease.op, attempt: lease.attempt, ...(opRow.session === null ? {} : { session: opRow.session as SessionRef }), milestone: "answer", resultPayload: out });
+            // An outcome that arrives late never overwrites a cancellation, and an attempt that has
+            // been superseded does not speak for the operation.
+            const settled = ledger.getOperation(lease.op);
+            if (settled !== undefined && (settled.state === "cancelled" || settled.state === "cancelling")) return;
+            if (settled !== undefined && settled.attempt !== lease.attempt) return;
+            ledger.recordSuccess({
+              op: lease.op,
+              attempt: lease.attempt,
+              ...(started === undefined
+                ? opRow.session === null ? {} : { session: opRow.session as SessionRef }
+                : { session: started.ref as SessionRef }),
+              milestone: "answer",
+              resultPayload: started === undefined ? out : { ...out, session: started.session, ref: started.ref },
+            });
           } else if (opRow.action === sessionCompact.name) {
             const parsedInput = sessionCompact.input.parse(payload);
             const out = await runCompactImpl(parsedInput, bgCtx, borrowed);
@@ -7621,6 +7763,27 @@ ${message}`,
             throw new CallError({ code: "INVALID", retryable: false, message: `unsupported prepared session action "${opRow.action}"` });
           }
         } catch (error) {
+          // A stop that landed while the attempt was in flight is the outcome of the attempt: the
+          // operation is cancelled, and a session the start named is ended rather than left warm
+          // for a run that is gone.
+          const current = ledger.getOperation(lease.op);
+          if (current?.state === "cancelling" || current?.state === "cancelled") {
+            const named = reservationOf(`${lease.op}-s`)?.named;
+            if (named !== undefined && !ended(named)) {
+              await api
+                .call(sessionEnd, {
+                  session: named,
+                  reason: "the operation was cancelled while the harness was asked for a session",
+                  workflowCleanup: true,
+                })
+                .catch(() => undefined);
+            }
+            if (named !== undefined) pool.releaseSession(named);
+            if (current.state === "cancelling") ledger.confirmCancelled(lease.op, current.reason ?? "cancelled");
+            return;
+          }
+          // An attempt that has been superseded does not speak for the operation.
+          if (current !== undefined && current.attempt !== lease.attempt) return;
           const normalizedFail = normalizeDispatchError(error, retryNow());
           ledger.recordFailure({
             op: lease.op,
@@ -7628,6 +7791,7 @@ ${message}`,
             failure: normalizedFail ?? { kind: "harness", delivery: effectPossibleAfter(error) ? "unknown" : "not-sent" },
             delivery: normalizedFail?.delivery ?? (effectPossibleAfter(error) ? "unknown" : "not-sent"),
             errorMessage: error instanceof Error ? error.message : String(error),
+            ...(error instanceof SessionRefusal ? { errorCode: error.code } : {}),
           });
         }
       } finally {
@@ -7919,6 +8083,15 @@ ${message}`,
         const binding = bindings.find((b) => b.instance.id === harness);
         return { route: quotaPolicy.resolve(harness, model, binding?.instance.model) };
       }
+      // A composite ask names the harness of the session it will start: the session exists only
+      // once the operation is admitted, so the route is the harness's, not a session's. What the
+      // start will ask for — its harness and model — is what the admission is weighed against.
+      if (obj.session === undefined && typeof obj.harness === "string" && obj.harness.length > 0) {
+        const start = (typeof obj.start === "object" && obj.start !== null ? obj.start : {}) as Record<string, unknown>;
+        const model = typeof start.model === "string" ? start.model : typeof obj.model === "string" ? obj.model : undefined;
+        const binding = bindings.find((b) => b.instance.id === obj.harness);
+        return { route: quotaPolicy.resolve(obj.harness, model, binding?.instance.model) };
+      }
       const ref = refOf(obj.session as z.output<typeof SessionRefInput>);
       const id = sessionOf(ref);
       const binding = bindings.find((b) => b.instance.id === id.harness);
@@ -7999,25 +8172,46 @@ ${message}`,
         world: "local",
         run: async (input, ctx) => {
           requireInternalRunner(ctx.caller, sessionOperationStop.name);
-          const row = ledger.getOperation(input.op);
-          if (row !== undefined && input.run !== undefined && row.run !== null && row.run !== input.run) {
-            throw new CallError({ code: "FORBIDDEN", retryable: false, message: `operation "${input.op}" does not belong to run "${input.run}"` });
-          }
           const actor = input.run !== undefined ? `run:${input.run}` : actorKeyOf(ctx.caller);
-          const res = ledger.cancel(input.op, actor, input.reason);
-          if (res.state === "cancelling" && row?.session != null) {
-            const ref = row.session as SessionRef;
-            const id = sessionOf(ref);
+          const targets = [...new Set([input.op, ...(input.ops ?? [])])];
+          const rows = new Map<string, ReturnType<typeof ledger.getOperation>>();
+          for (const op of targets) {
+            const row = ledger.getOperation(op);
+            rows.set(op, row);
+            if (row !== undefined && input.run !== undefined && row.run !== null && row.run !== input.run) {
+              throw new CallError({ code: "FORBIDDEN", retryable: false, message: `operation "${op}" does not belong to run "${input.run}"` });
+            }
+          }
+          // Nothing that is still queued may be handed the slot a stopped operation gives back, so
+          // every operation waiting for admission is cancelled before any running one is released.
+          // Within each half the order of the caller is kept.
+          const queued = targets.filter((op) => {
+            const state = rows.get(op)?.state;
+            return state !== "dispatching" && state !== "running" && state !== "cancelling";
+          });
+          const live = targets.filter((op) => !queued.includes(op));
+          let result: { state: z.output<typeof OperationStateSchema>; stopped: boolean } = {
+            state: "cancelled",
+            stopped: true,
+          };
+          for (const op of [...queued, ...live]) {
+            const res = ledger.cancel(op, actor, input.reason);
+            if (op === input.op) result = { state: res.state, stopped: res.stopped };
+            if (res.state !== "cancelling") continue;
+            const ref = rows.get(op)?.session;
+            if (ref == null) continue;
+            const id = sessionOf(ref as SessionRef);
             const control = bindings.find((b) => b.instance.id === id.harness)?.control;
             if (control !== undefined && instanceOf(bindings, id.harness).sides.control?.interrupt === true) {
               await control.interrupt(id).catch(() => undefined);
             }
-            ledger.confirmCancelled(input.op, input.reason);
-            await ledger.flushOutbox();
-            return { op: input.op, state: "cancelled" as const, stopped: true };
+            ledger.confirmCancelled(op, input.reason);
+            // The operation is cancelled now, whatever it was a moment ago: the caller reads the
+            // state of the stop it asked for, not the state it passed through.
+            if (op === input.op) result = { state: "cancelled", stopped: true };
           }
           await ledger.flushOutbox();
-          return { op: input.op, state: res.state, stopped: res.stopped };
+          return { op: input.op, state: result.state, stopped: result.stopped };
         },
       }),
     );

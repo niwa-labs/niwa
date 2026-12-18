@@ -16,6 +16,7 @@ import type { RequestId } from "@niwa-labs/requests/records";
 import {
   SessionActivity,
   SessionEnded,
+  SessionInputSending,
   SessionMarked,
   SessionOperationCancelled,
   SessionOperationReady,
@@ -259,6 +260,7 @@ export const RUN_STORE_TYPES: readonly RecordTypeName[] = [
   RequestExpiredRecord.name,
   SessionStarted.name,
   SessionStartReserved.name,
+  SessionInputSending.name,
   SessionMarked.name,
   SessionTransferred.name,
   SessionEnded.name,
@@ -379,6 +381,7 @@ export class RunStore {
   private readonly requestAnswers = new Map<string, z.infer<typeof RequestAnswered.schema>>();
   private readonly sessions = new Map<string, SessionRecordState>();
   private readonly sessionRefById = new Map<string, string>();
+  private readonly startedSessionByOp = new Map<string, string>();
   private readonly reservedMarks = new Map<string, { mark: string; run?: string; operation: string }>();
   private readonly reservedStartOps = new Set<string>();
   private readonly sessionMarks = new Map<string, Set<string>>();
@@ -1003,6 +1006,15 @@ export class RunStore {
         return;
       }
 
+      case SessionInputSending.name: {
+        const parsed = SessionInputSending.schema.safeParse(row.data);
+        if (!parsed.success) return;
+        if (this.reservedStartOps.has(parsed.data.operation)) {
+          this.startedSessionByOp.set(parsed.data.operation, parsed.data.session);
+        }
+        return;
+      }
+
       case SessionOperationReady.name: {
         const parsed = SessionOperationReady.schema.safeParse(row.data);
         if (!parsed.success) return;
@@ -1396,7 +1408,11 @@ export class RunStore {
     for (const session of this.sessions.values()) {
       if (session.recordId.startsWith(prefix) && (includeEnded || !session.ended)) found = session;
     }
-    return found;
+    if (found !== undefined) return found;
+    const startedRef = this.startedSessionByOp.get(operationId) ?? this.startedSessionByOp.get(`${operationId}-s`);
+    if (startedRef === undefined) return undefined;
+    const mapped = this.sessions.get(startedRef);
+    return mapped !== undefined && (includeEnded || !mapped.ended) ? mapped : undefined;
   }
 
   /** Settled result of a tracked session turn, when `SessionTurnSettled` has been committed. */
@@ -1538,7 +1554,9 @@ export class RunStore {
         typeof attempt.input === "object" &&
         (attempt.input as { persistent?: unknown }).persistent === true;
       if (isPersistentStart) continue;
-      const byOp = this.sessionByOperation(attempt.operationId);
+      const byOp =
+        this.sessionByOperation(attempt.operationId) ??
+        (attempt.wait?.kind === "session_operation" ? this.sessionByOperation(attempt.wait.op) : undefined);
       if (byOp !== undefined && (!byOp.ended && (byOp.ownerRun === undefined || byOp.ownerRun === run))) {
         sessions.add(byOp.ref);
         for (const m of this.sessionMarks.get(byOp.ref) ?? []) marks.add(m);

@@ -1343,12 +1343,16 @@ export const sessionOperationPrepare = actionRef("session.operation.prepare", {
   }),
 });
 
+/** The session an operation belongs to, when it named one: a composite's ask names it once it started it. */
+const InspectSessionField = { session: z.string().min(1).optional() };
+
 export const OperationInspectResultSchema = z.discriminatedUnion("status", [
   z.object({
     status: z.literal("pending"),
     op: z.string().min(1),
     state: OperationStateSchema,
     due: z.number().int().nonnegative().optional(),
+    ...InspectSessionField,
   }),
   z.object({
     status: z.literal("ready"),
@@ -1357,6 +1361,7 @@ export const OperationInspectResultSchema = z.discriminatedUnion("status", [
     resultRef: z.string().min(1),
     digest: z.string().min(1),
     result: z.unknown(),
+    ...InspectSessionField,
   }),
   z.object({
     status: z.literal("failed"),
@@ -1367,20 +1372,24 @@ export const OperationInspectResultSchema = z.discriminatedUnion("status", [
     retryable: z.boolean().optional(),
     retryAfterMs: z.number().int().nonnegative().optional(),
     effectPossible: z.boolean().optional(),
+    ...InspectSessionField,
   }),
   z.object({
     status: z.literal("cancelled"),
     op: z.string().min(1),
     reason: z.string().min(1),
+    ...InspectSessionField,
   }),
   z.object({
     status: z.literal("uncertain"),
     op: z.string().min(1),
     reason: z.string().min(1),
+    ...InspectSessionField,
   }),
   z.object({
     status: z.literal("missing"),
     op: z.string().min(1),
+    ...InspectSessionField,
   }),
 ]);
 export type OperationInspectResult = z.output<typeof OperationInspectResultSchema>;
@@ -1401,6 +1410,11 @@ export const sessionOperationStop = actionRef("session.operation.stop", {
     op: z.string().min(1).max(256),
     reason: z.string().trim().min(1).max(240),
     run: z.string().min(1).optional(),
+    /**
+     * Further operations stopped with `op`. A cancelled run stops all of them in one call so the
+     * ones still queued are cancelled before a slot is handed to them.
+     */
+    ops: z.array(z.string().min(1).max(256)).max(1024).optional(),
   }),
   output: z.object({
     op: z.string().min(1),

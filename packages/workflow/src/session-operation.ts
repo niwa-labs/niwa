@@ -32,13 +32,14 @@ import {
 import type { OperationInspectResult, OperationMilestone } from "@niwa-labs/sessions/records";
 import { z } from "zod";
 
-import { ANSWER_SCHEMA } from "./agent.ts";
+import { ANSWER_SCHEMA, blocksOfCall, buildAgentStartInput } from "./agent.ts";
+import type { AgentInput } from "./agent.ts";
 import type { JsonSchemaValue, StepOutcome, StepResource, StepWaitSpec } from "./records.ts";
 import type { RunRecordState, RunStore, StepAttemptState } from "./run-store.ts";
 
 export type SessionOperationWaitSpec = Extract<StepWaitSpec, { kind: "session_operation" }>;
 
-export type AgentCompositePhase = "worktree" | "start" | "ask" | "end" | "wt-get" | "wt-rm";
+export type AgentCompositePhase = "worktree" | "start" | "ask" | "end" | "wt-get" | "wt-rm" | "recover";
 
 export interface ClassifiedSessionOperation {
   readonly action: string;
@@ -147,6 +148,15 @@ export function sessionOperationDigest(action: string, input: unknown): string {
 export function agentPhaseKey(key: string, attempt: number, phase: AgentCompositePhase): string {
   // Always place `~` directly after `key` so `keyUnder(subKey, key)` holds for stops & scopes.
   return `${key}~agent:${String(attempt)}:${phase}`;
+}
+
+/**
+ * The step key that marks a composite as having already replaced a session it lost before its first
+ * turn. It carries no attempt on purpose: the mark holds for the whole step, so a second failure is
+ * the owner's to decide however many attempts came between.
+ */
+export function agentRecoveryKey(key: string): string {
+  return `${key}~agent:recover`;
 }
 
 /** Deterministic child operation id for a lowered `session.start.<harness>` composite phase. */
@@ -267,13 +277,36 @@ export function rebuildPrepareInputForRecovery(
         : step.resource?.kind === "session"
           ? step.resource.id
           : undefined;
-    if (session === undefined) return undefined;
     const raw =
       step.input !== null && typeof step.input === "object" && !Array.isArray(step.input)
-        ? (step.input as { prompt?: unknown; schema?: unknown })
+        ? (step.input as { prompt?: unknown; schema?: unknown; cwd?: unknown })
         : {};
     if (raw.prompt === undefined) return undefined;
     const harness = step.action.slice("session.start.".length);
+    if (session === undefined) {
+      // The session is made by the operation itself: the start rides on the ask that is prepared
+      // here, so the input carries the start the composite would have prepared before it.
+      if (harness.length === 0) return undefined;
+      const wtSub = state.steps.get(agentPhaseKey(step.key, step.attempt, "worktree"));
+      const wtVal = readStoredCompletedValue(wtSub, artifacts) as { path?: unknown } | undefined;
+      const cwd = typeof wtVal?.path === "string" ? wtVal.path : typeof raw.cwd === "string" ? raw.cwd : undefined;
+      let start: ReturnType<typeof buildAgentStartInput>;
+      try {
+        start = buildAgentStartInput(harness, step.input as AgentInput, cwd, blocksOfCall(harness, step.input as object));
+      } catch {
+        return undefined;
+      }
+      return {
+        input: {
+          harness,
+          prompt: raw.prompt,
+          schema: (raw.schema as JsonSchemaValue | undefined) ?? ANSWER_SCHEMA,
+          start,
+        },
+        grantAction: step.action,
+        grantTarget: harness,
+      };
+    }
     return {
       input: {
         session,
@@ -382,10 +415,37 @@ export async function stopRunSessionOperations(
     return;
   }
   const seen = new Set<string>();
+  const ops: string[] = [];
   for (const { step, wait } of store.sessionOperationAttemptsOf(run)) {
     if (step.outcome?.status === "completed") continue;
     if (seen.has(wait.op)) continue;
     seen.add(wait.op);
-    await stopSessionOperation(api, wait.op, reason, run);
+    ops.push(wait.op);
   }
+  // One call, so an operation still queued for a slot is cancelled before the operation holding the
+  // slot is released: a slot handed out mid-cancellation would start a harness for a cancelled run.
+  for (let at = 0; at < ops.length; at += 1024) {
+    await stopSessionOperations(api, ops.slice(at, at + 1024), reason, run);
+  }
+}
+
+/** Stop several operations in one call of the port, in the order the caller names them. */
+export async function stopSessionOperations(
+  api: PluginApi,
+  ops: readonly string[],
+  reason: string,
+  run?: string,
+): Promise<void> {
+  if (!isSessionOperationPortAvailable(api)) return;
+  const [first, ...rest] = ops;
+  if (first === undefined) return;
+  const cleanReason = reason.trim().slice(0, 240) || "workflow stopped";
+  await api
+    .call(sessionOperationStop, {
+      op: first,
+      reason: cleanReason,
+      ...(run === undefined ? {} : { run }),
+      ...(rest.length === 0 ? {} : { ops: rest }),
+    })
+    .catch(() => undefined);
 }

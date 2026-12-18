@@ -42,6 +42,44 @@ export class AskTurnEndedError extends Error {
 /** The name of the action a session calls when the harness cannot answer natively. */
 export const SUBMIT_ANSWER_ACTION = "submit-answer";
 
+/**
+ * What a resume says when the harness never wrote the session down: the session ran no turn, so a
+ * process that is gone cannot be attached again. The refusal carries this code, which is what a
+ * workflow composite reads as the proof that the session was never persisted — a message is the
+ * harness's to word, the code is ours.
+ */
+export const ZERO_TURN_MISSING_SESSION = "never ran a turn, so the harness has nothing to attach";
+
+/** The refusal code a resume of a session that never ran a turn answers the operation with. */
+export const SESSION_NOT_FOUND_CODE = "session-not-found";
+
+/** A message naming something other than a session: a missing file or model says nothing of one. */
+const OTHER_MISSING = /\b(?:file|model|path|binary|command|tool|directory|script|module|route|variable|image|template)\b/i;
+
+/**
+ * Whether a harness message says it knows no such session. Narrow on purpose: a session's own
+ * message names a session, and a plain "resource not found" counts only when what follows it is not
+ * a path or a file name — a harness that cannot find its binary or a model file is saying something
+ * else, and no session is replaced on the strength of it.
+ */
+export function isMissingSessionMessage(message: string): boolean {
+  if (OTHER_MISSING.test(message)) return false;
+  if (/\bno\s+such\s+session\b|\bunknown\s+session\b/i.test(message)) return true;
+  if (
+    /\bsession\b[^,;]{0,60}\b(?:not\s+found|missing|does\s+not\s+exist|never\s+(?:created|started|persisted|written|stored))\b/i.test(
+      message,
+    )
+  ) {
+    return true;
+  }
+  const resource = /^\s*resource\s+not\s+found\b\s*[:(-]?\s*(\S*)/i.exec(message);
+  if (resource === null) return false;
+  const tail = resource[1] ?? "";
+  // A bare "resource not found" is how a harness with nothing to add says the same thing; what
+  // follows it only matters when it names something else.
+  return tail.length === 0 || !/[\\/]|\.\w{1,6}$/.test(tail);
+}
+
 /** Maximum settled question ids retained to distinguish stale/already-settled answers from unknown ones. */
 const MAX_SETTLED = 512;
 

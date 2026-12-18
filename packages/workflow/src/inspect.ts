@@ -46,7 +46,7 @@ import { diagnoseWorkflow } from "./diagnosis.ts";
 import type { RunId, StepOutcome } from "./records.ts";
 import type { RevisionReport } from "./revise.ts";
 import { runStoreOf } from "./run-store.ts";
-import type { RunRecordState, StepAttemptState } from "./run-store.ts";
+import type { RunRecordState, RunStore, StepAttemptState } from "./run-store.ts";
 import { phasesOf, statusCoreOf, statusOf } from "./status.ts";
 
 export { WorkflowInspection, WorkflowStep } from "./contracts.ts";
@@ -185,6 +185,7 @@ function buildStep(
   attempt: StepAttemptState,
   isLatest: boolean,
   state: RunRecordState,
+  store: RunStore,
   journal: JournalReader,
   identities: ReadonlyMap<string, WorkflowStep["session"]>,
   artifacts: ArtifactStore | undefined,
@@ -305,14 +306,24 @@ function buildStep(
     (attempt.action === "session.start" || attempt.action.startsWith("session.start."))
       ? sessionEmission(journal, attempt.operationId, attempt.startedSeq, SessionStarted.name)
       : undefined;
+  const deferredSession =
+    attempt.resource === undefined &&
+    exactTarget === undefined &&
+    startedRow === undefined &&
+    attempt.wait?.kind === "session_operation" &&
+    (attempt.action === "session.start" || attempt.action.startsWith("session.start."))
+      ? store.sessionByOperation(attempt.wait.op, true)
+      : undefined;
   const session =
     attempt.resource?.kind === "session"
       ? NiwaSessionIdSchema.safeParse(attempt.resource.id).data ?? identities.get(attempt.resource.ref)
       : exactTarget !== undefined
         ? NiwaSessionIdSchema.safeParse(exactTarget).data ?? identities.get(exactTarget)
-        : startedRow === undefined
-          ? undefined
-          : SessionStarted.schema.safeParse(startedRow.data).data?.id;
+        : startedRow !== undefined
+          ? SessionStarted.schema.safeParse(startedRow.data).data?.id
+          : deferredSession !== undefined && deferredSession.startedSeq > attempt.startedSeq
+            ? NiwaSessionIdSchema.safeParse(deferredSession.id).data ?? identities.get(deferredSession.ref)
+            : undefined;
   const sessionEndRecord =
     attempt.action === sessionEnd.name
       ? sessionEmission(journal, attempt.operationId, attempt.startedSeq, SessionEnded.name)?.id
@@ -618,7 +629,7 @@ export function inspectRun(
         offsetBytes: options.offsetBytes ?? 0,
         maxBytes,
       });
-      const step = buildStep(run, found, isLatest, state, journal, identities, artifacts, {
+      const step = buildStep(run, found, isLatest, state, store, journal, identities, artifacts, {
         includePrompt: false,
         includeArgs: false,
         includeResult: false,
@@ -626,7 +637,7 @@ export function inspectRun(
       });
       return { run, step, chunk };
     }
-    const step = buildStep(run, found, isLatest, state, journal, identities, artifacts, {
+    const step = buildStep(run, found, isLatest, state, store, journal, identities, artifacts, {
       includePrompt: options.includePrompt ?? true,
       includeArgs: options.includeArgs ?? true,
       includeResult: options.includeResult ?? true,
@@ -854,7 +865,7 @@ export function inspectRun(
   const hasMoreStepsByLimit = remainingAttempts.length > limit;
   const candidateAttempts = hasMoreStepsByLimit ? remainingAttempts.slice(0, limit) : remainingAttempts;
   const builtSteps = candidateAttempts.map((attempt) =>
-    buildStep(run, attempt, state.steps.get(attempt.key) === attempt, state, journal, identities, artifacts, {
+    buildStep(run, attempt, state.steps.get(attempt.key) === attempt, state, store, journal, identities, artifacts, {
       includePrompt,
       includeArgs,
       includeResult,

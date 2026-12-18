@@ -73,6 +73,7 @@ import {
   sessionStart,
   sessionTurnWait,
   sessionTurnWaitMany,
+  SESSION_NOT_FOUND_CODE,
 } from "@niwa-labs/sessions/records";
 import type { OperationInspectResult, SessionEventObservedPayload } from "@niwa-labs/sessions/records";
 import { scriptOn } from "@niwa-labs/script";
@@ -91,6 +92,7 @@ import { valueOf } from "./ask.ts";
 import {
   agentPhaseKey,
   agentPhaseOpId,
+  agentRecoveryKey,
   classifySessionOperation,
   deriveWorkflowSessionOpId,
   inspectResultToStepOutcome,
@@ -102,6 +104,7 @@ import {
   sessionOperationDigest,
   stopRunSessionOperations,
   stopSessionOperation,
+  stopSessionOperations,
 } from "./session-operation.ts";
 import type { ClassifiedSessionOperation, SessionOperationWaitSpec } from "./session-operation.ts";
 import { AskCancelled, AskExpired, REQUEST_WAIT_NAME, SLEEP_NAME, WAIT_ANY_NAME, WAIT_NAME, ofVersions, pausesRun, visibleOf } from "./bridge.ts";
@@ -141,7 +144,7 @@ import type { CurrentCall, RecordedCall, RevisionReport } from "./revise.ts";
 import { DEFAULT_PARK_AFTER_MS, hasLiveChild, parkRun, runScript, stopRunAndWait } from "./runner.ts";
 import type { CallRequest, RunnerResult, ScriptBox } from "./runner.ts";
 import { RunStore, stepInputHash, stopHolds } from "./run-store.ts";
-import type { RunRecordState, StepAttemptState } from "./run-store.ts";
+import type { PauseState, RunRecordState, StepAttemptState } from "./run-store.ts";
 import type { StoredVersion } from "./store.ts";
 
 const RECORDS_READ = actionName("niwa.records.read");
@@ -424,6 +427,12 @@ interface SessionMutationStats {
 
 const MAX_SESSION_STATS = 2000;
 
+/**
+ * Why a session was ended when the harness proved it never wrote it down: the same words the
+ * recovery uses, so a reader of the journal sees one reason for one situation.
+ */
+const ZERO_TURN_END_REASON = "the session never ran a turn and its process was gone";
+
 export class WorkflowRunner {
   private ctx: ServiceContext | undefined;
   private unsubCommit: (() => void) | undefined;
@@ -701,6 +710,12 @@ export class WorkflowRunner {
     const toWake: RunId[] = [];
     const editedOnBoot: Array<{ run: RunId; reason: string }> = [];
     const toStopOps: Array<{ run: RunId; op: string; reason: string }> = [];
+    const toRecoverPaused: Array<{
+      readonly run: RunId;
+      readonly key?: string | undefined;
+      readonly attempt?: number | undefined;
+      readonly reason: string;
+    }> = [];
 
     for (const state of this.deps.store.all()) {
       if (state.finished !== undefined) {
@@ -724,7 +739,12 @@ export class WorkflowRunner {
         }
       }
       this.deps.watchDeadline(state.run);
-      if (state.paused !== undefined) continue;
+      if (state.paused !== undefined) {
+        // A pause the runner could have recovered on its own, reached before a restart: the same
+        // proof is read from the run's own records, so a cold replay recovers it exactly once.
+        toRecoverPaused.push({ run: state.run, ...state.paused });
+        continue;
+      }
 
       // Detect script edits or corrupt stored copies on boot without spawning child.ts.
       const editProblem = this.checkScriptIntegrity(state);
@@ -760,14 +780,25 @@ export class WorkflowRunner {
       // Otherwise: waiting run with open waits armed — 0 child spawns!
     }
 
-    if (toStopOps.length > 0 || editedOnBoot.length > 0 || toRecover.length > 0 || toWake.length > 0) {
+    if (toStopOps.length > 0 || editedOnBoot.length > 0 || toRecover.length > 0 || toWake.length > 0 || toRecoverPaused.length > 0) {
       queueMicrotask(() => {
         if (this.closed) return;
+        for (const pause of toRecoverPaused) {
+          void this.recoverZeroTurnAgentComposite(pause);
+        }
+        // A run's operations are stopped in one call each, so a slot a stopped operation hands back
+        // is not taken by another operation of the same run that the same stop covers.
         const stopped = new Set<string>();
+        const byRun = new Map<string, { ops: string[]; reason: string }>();
         for (const { run, op, reason } of toStopOps) {
           if (stopped.has(op)) continue;
           stopped.add(op);
-          void stopSessionOperation(this.deps.api, op, reason, run);
+          const group = byRun.get(run) ?? { ops: [], reason };
+          group.ops.push(op);
+          byRun.set(run, group);
+        }
+        for (const [run, group] of byRun) {
+          void stopSessionOperations(this.deps.api, group.ops, group.reason, run);
         }
         for (const { run, reason } of editedOnBoot) {
           void this.emitPaused(run, reason, undefined, 0, ["cancel"]);
@@ -1161,6 +1192,7 @@ export class WorkflowRunner {
         }
         case RunPaused.name: {
           const data = RunPaused.schema.parse(row.data);
+          reactions.push(() => void this.recoverZeroTurnAgentComposite(data));
           const waiters = this.childRunWaiters.get(data.run);
           if (waiters !== undefined && waiters.size > 0) {
             this.childRunWaiters.delete(data.run);
@@ -1728,7 +1760,10 @@ export class WorkflowRunner {
             ? (this.deps.store.sessionByRefOrId(rawSession)?.ref ?? rawSession)
             : typeof rawSession === "object" && rawSession !== null && "harness" in rawSession && "native" in rawSession
               ? `${String((rawSession as { harness: unknown }).harness)} ${String((rawSession as { native: unknown }).native)}`
-              : this.deps.store.sessionByOperation(step.operationId, true)?.ref;
+              : (this.deps.store.sessionByOperation(step.operationId, true)?.ref ??
+                (step.wait?.kind === "session_operation"
+                  ? this.deps.store.sessionByOperation(step.wait.op, true)?.ref
+                  : undefined));
       const mutated =
         converted.outcome.status === "completed"
           ? this.isStepMutating({
@@ -1765,10 +1800,31 @@ export class WorkflowRunner {
       startSub?.outcome?.status === "completed"
         ? (storedStepValue(startSub.outcome, this.deps.api.artifacts) as { session?: string; ref?: string } | undefined)
         : undefined;
+    // The answer of the ask, which also names the session when the ask itself started it.
+    const askKey = agentPhaseKey(key, attempt, "ask");
+    const askSub = state.steps.get(askKey);
+    const askResultObj =
+      askSub?.outcome?.status === "completed"
+        ? (storedStepValue(askSub.outcome, this.deps.api.artifacts) as { value?: unknown; session?: unknown; ref?: unknown } | undefined)
+        : inspected.status === "ready"
+          ? (inspected.result as { value?: unknown; session?: unknown; ref?: unknown } | undefined)
+          : undefined;
+    // The session the operation was bound to: the composite that started it under its own ask keeps
+    // no resource on its step, so a failure or a cancel is answered by ending the session it names.
+    const inspectedRef =
+      "session" in inspected && typeof inspected.session === "string" ? inspected.session : undefined;
+    const inspectedSession =
+      inspectedRef === undefined ? undefined : this.deps.store.sessionByRefOrId(inspectedRef)?.id;
     const sessionId =
-      startVal?.session ?? (step.resource?.kind === "session" ? step.resource.id : undefined);
+      startVal?.session ??
+      (step.resource?.kind === "session" ? step.resource.id : undefined) ??
+      (typeof askResultObj?.session === "string" ? askResultObj.session : undefined) ??
+      inspectedSession;
     const sessionRef =
-      startVal?.ref ?? (step.resource?.kind === "session" ? step.resource.ref : undefined);
+      startVal?.ref ??
+      (step.resource?.kind === "session" ? step.resource.ref : undefined) ??
+      (typeof askResultObj?.ref === "string" ? askResultObj.ref : undefined) ??
+      inspectedRef;
 
     const wtSub = state.steps.get(agentPhaseKey(key, attempt, "worktree"));
     const worktree =
@@ -1791,7 +1847,9 @@ export class WorkflowRunner {
             ? inspected.reason
             : inspected.status === "uncertain"
               ? "workflow question uncertain"
-              : "workflow question failed";
+              : inspected.status === "failed" && inspected.code === SESSION_NOT_FOUND_CODE
+                ? ZERO_TURN_END_REASON
+                : "workflow question failed";
         await this.deps.api
           .call(delegatedAgentSubstep(sessionEnd, principal), { session: sessionId, reason: endReason }, { operationId: agentPhaseOpId(rootOp, "end") })
           .catch(() => undefined);
@@ -1804,12 +1862,6 @@ export class WorkflowRunner {
     }
 
     // Durable checkpoint of the ask answer before running cleanup phases.
-    const askKey = agentPhaseKey(key, attempt, "ask");
-    const askSub = state.steps.get(askKey);
-    const askResultObj =
-      askSub?.outcome?.status === "completed"
-        ? (storedStepValue(askSub.outcome, this.deps.api.artifacts) as { value?: unknown } | undefined)
-        : (inspected.result as { value?: unknown } | undefined);
     if (askSub?.outcome === undefined) {
       const askOp = agentPhaseOpId(rootOp, "ask");
       if (askSub === undefined) {
@@ -2650,6 +2702,23 @@ export class WorkflowRunner {
     await this.applyStepsStopped(run, prefixes, except, reason);
   }
 
+  /**
+   * The session a stopped lowered composite started under its own ask, as `session.end` takes it.
+   *
+   * Only a composite keeps its session on the operation rather than on its step: an operation of
+   * any other step — a direct `session.ask` or `session.send` on a session the script opened — names
+   * a session that is the script's, not one this stop may end. The session must also be this run's
+   * own and still open; anything else is left alone.
+   */
+  private async sessionOfStoppedOp(run: RunId, op: string): Promise<string | undefined> {
+    const inspected = await inspectSessionOperation(this.deps.api, op).catch(() => undefined);
+    const ref = inspected !== undefined && "session" in inspected && typeof inspected.session === "string" ? inspected.session : undefined;
+    if (ref === undefined) return undefined;
+    const known = this.deps.store.sessionByRefOrId(ref);
+    if (known === undefined || known.ended || known.ownerRun !== run) return undefined;
+    return known.id;
+  }
+
   private async applyStepsStopped(run: RunId, prefixes: readonly string[], except: readonly string[], reason: string): Promise<void> {
     const rule = { prefixes, ...(except.length === 0 ? {} : { except }) };
 
@@ -2661,33 +2730,56 @@ export class WorkflowRunner {
       }
     }
 
-    // Remove indexed waits & timers matching the stop rule and settle them as cancelled.
+    // The operations of the stop are stopped first and in one call, before any step settles: the
+    // ones still queued for admission are cancelled before the ones holding a slot are released, so
+    // no branch of the stop is handed a slot it would start a harness for.
     const state = this.deps.store.get(run);
     let wokeCold = false;
+    const stopOps: string[] = [];
+    const compositeOps: string[] = [];
+    const stopping: StepAttemptState[] = [];
     if (state !== undefined) {
       for (const step of state.steps.values()) {
         if (!stopHolds(rule, step.key)) continue;
         this.clearTimer(this.slotKey(run, step.key));
         this.removeWaitIndexFor(run, step.key);
         if (step.wait?.kind === "session_operation" && step.outcome === undefined) {
-          await stopSessionOperation(this.deps.api, step.wait.op, reason, run);
-        }
-        if (step.outcome === undefined) {
-          await this.emitStepSettled(run, step.key, step.attempt, { status: "cancelled", reason });
-          const warm = this.warmWaiters.get(this.slotKey(run, step.key));
-          if (warm !== undefined) {
-            this.warmWaiters.delete(this.slotKey(run, step.key));
-            warm.reject(new StepCancelled(step.key, reason));
-          } else {
-            wokeCold = true;
-          }
+          stopOps.push(step.wait.op);
+          // Only a lowered composite starts its session under the operation it waits on.
+          if (isLoweredAgentCompositeStep(step)) compositeOps.push(step.wait.op);
+          stopping.push(step);
+        } else if (step.outcome === undefined) {
+          stopping.push(step);
         }
       }
     }
+    for (let at = 0; at < stopOps.length; at += 1024) {
+      await stopSessionOperations(this.deps.api, stopOps.slice(at, at + 1024), reason, run);
+    }
 
-    // End resources held under the stopped prefixes.
+    // Remove the waits of the stopped steps and settle them as cancelled.
+    for (const step of stopping) {
+      if (step.outcome !== undefined) continue;
+      await this.emitStepSettled(run, step.key, step.attempt, { status: "cancelled", reason });
+      const warm = this.warmWaiters.get(this.slotKey(run, step.key));
+      if (warm !== undefined) {
+        this.warmWaiters.delete(this.slotKey(run, step.key));
+        warm.reject(new StepCancelled(step.key, reason));
+      } else {
+        wokeCold = true;
+      }
+    }
+
+    // End resources held under the stopped prefixes, and the sessions a stopped composite started:
+    // a composite whose session was made under its own ask carries no resource on its step, so the
+    // operation it was stopped on is what names the session to end.
     const held = this.deps.store.heldResourcesUnder(run, prefixes, except);
-    for (const session of held.sessions) {
+    const ending = new Set<string>(held.sessions);
+    for (const op of compositeOps) {
+      const started = await this.sessionOfStoppedOp(run, op);
+      if (started !== undefined) ending.add(started);
+    }
+    for (const session of ending) {
       await this.deps.api.call(sessionEnd, { session, reason, workflowCleanup: true }).catch(() => undefined);
     }
     for (const mark of held.marks) {
@@ -2814,6 +2906,101 @@ export class WorkflowRunner {
     });
     this.wakeRun(run);
     return { finished: false };
+  }
+
+  /**
+   * Recover a lowered composite whose session was lost before it ever ran a turn.
+   *
+   * A session the harness never wrote down cannot be attached again, so the ask fails with the one
+   * message that says the harness knows no such session beside a session that started no turn. Only
+   * that failure is recovered, and only when every part of it is proven: the operation itself
+   * reported `failed` (an uncertain delivery is never retried behind the script's back), its message
+   * carries the marker a zero-turn attach failure reports, and the session has no turn in the
+   * journal. The dead session is ended and the step runs once more, which starts a fresh session on
+   * a fresh process. The recovery is marked in the run durably, so it happens once for the step
+   * whatever attempts come after it; anything else is the owner's to decide.
+   */
+  private async recoverZeroTurnAgentComposite(data: {
+    readonly run: RunId;
+    readonly key?: string | undefined;
+    readonly attempt?: number | undefined;
+    readonly reason: string;
+  }): Promise<void> {
+    if (data.key === undefined) return;
+    const pauseOf = (): PauseState | undefined => this.deps.store.get(data.run)?.paused;
+    const state = this.deps.store.get(data.run);
+    if (state === undefined || state.finished !== undefined || state.paused === undefined) return;
+    // The pause this reaction is about, to compare against once the awaits are done: a run whose
+    // pause has moved on is not ours to answer any more.
+    const pause = state.paused;
+    if (pause.key !== data.key || pause.attempt !== data.attempt) return;
+    const step = state.steps.get(data.key);
+    if (step === undefined || !step.action.startsWith("session.start.")) return;
+    // One recovery for the step, marked in the run: a second failure is the owner's to decide.
+    const recoveryKey = agentRecoveryKey(data.key);
+    const pauseRef = String(pause.recordId);
+    const marked = state.steps.get(recoveryKey);
+    if (marked !== undefined) {
+      // The decision was taken before the host went down, on this very pause: finish what the crash
+      // interrupted. A pause of any other record — a later failure — is the owner's, and left alone.
+      const recorded = marked.input as { pause?: unknown } | undefined;
+      if (recorded?.pause !== pauseRef) return;
+      const still = pauseOf();
+      if (still === undefined || still.recordId !== pause.recordId) return;
+      await this.resolvePause(data.run, "retry").catch(() => undefined);
+      return;
+    }
+    const op = step.wait?.kind === "session_operation" ? step.wait.op : undefined;
+    if (op === undefined) return;
+    const inspected = await inspectSessionOperation(this.deps.api, op).catch(() => undefined);
+    // Only the refusal the sessions module raises for a session it never wrote down: the code is
+    // ours, the message is the harness's. An uncertain delivery, or any other failure, is not it.
+    if (inspected === undefined || inspected.status !== "failed") return;
+    if (inspected.code !== SESSION_NOT_FOUND_CODE) return;
+    const sessionRef = "session" in inspected && typeof inspected.session === "string" ? inspected.session : undefined;
+    if (sessionRef === undefined) return;
+    // Only a session that never started a turn: its harness has nothing on disk to attach to.
+    if (this.journal().find({ type: recordTypeName("session.turn-started"), field: "session", equals: sessionRef }).length > 0) return;
+    const known = this.deps.store.sessionByRefOrId(sessionRef);
+    const sessionId = known?.id;
+    if (sessionId === undefined) return;
+    // The composite ends the session of a failed ask on its own: a session already ended is not
+    // ended again, it is only replaced.
+    if (known?.ended !== true) {
+      const before = pauseOf();
+      if (before === undefined || before.recordId !== pause.recordId) return;
+      const ended = await this.deps.api
+        .call(sessionEnd, { session: sessionId, reason: ZERO_TURN_END_REASON, workflowCleanup: true })
+        .then(() => true)
+        .catch(() => false);
+      // A session that could not be ended is not replaced behind the script's back: the run stays
+      // paused with its failure, for the owner to decide.
+      if (!ended) return;
+    }
+    const still = pauseOf();
+    if (still === undefined || still.recordId !== pause.recordId) return;
+    // The marker names the pause it answers, so a restart between this record and the answer can
+    // complete it, and a later pause on the same step is never taken for it.
+    const markerInput = jsonOf({ session: sessionId, ref: sessionRef, pause: pauseRef });
+    await this.emitStepStarted({
+      run: data.run,
+      key: recoveryKey,
+      attempt: 1,
+      action: "workflow.agent.recover",
+      input: markerInput,
+      inputHash: stepInputHash("workflow.agent.recover", markerInput),
+      operationId: agentPhaseOpId((step.operationId ?? "") as OperationId, "recover"),
+      effect: "write",
+      recovery: "repeat",
+      ...(step.phase === undefined ? {} : { phase: step.phase }),
+      ...(step.branch === undefined ? {} : { branch: step.branch }),
+    });
+    await this.emitStepSettled(data.run, recoveryKey, 1, outcomeToRecord({ session: sessionId, ref: sessionRef }, this.deps.api.artifacts));
+    // The record of the decision is the last await before the answer: the pause is read once more,
+    // so a pause that moved on while the record was written is never answered for another one.
+    const answered = pauseOf();
+    if (answered === undefined || answered.recordId !== pause.recordId) return;
+    await this.resolvePause(data.run, "retry").catch(() => undefined);
   }
 
   /** Idempotently end live sessions, cancel open requests, stop pending operations, and close the run's grant. */
@@ -4002,13 +4189,20 @@ export class WorkflowRunner {
         }
 
         // Phase 2: idle session.start (`prompt: ""` consumes zero quota slots).
+        //
+        // A call that carries a prompt does not start its session here: the start rides on the
+        // quota-gated ask, and the harness process is made when that operation is admitted. Until
+        // then the branch holds no process at all, so a fan-out wider than the pool waits in the
+        // queue instead of keeping one idle harness per branch in memory.
+        const promptless = parsedInput.prompt === undefined;
+        const cwd = worktree?.path ?? parsedInput.cwd;
         const startKey = agentPhaseKey(key, attempt, "start");
         const startOp = agentPhaseOpId(operationId, "start");
         const existingStart = this.deps.store.get(run)?.steps.get(startKey);
-        let started: z.output<typeof sessionStart.output>;
+        let started: z.output<typeof sessionStart.output> | undefined;
         if (existingStart?.outcome?.status === "completed") {
           started = storedStepValue(existingStart.outcome, this.deps.api.artifacts) as z.output<typeof sessionStart.output>;
-        } else {
+        } else if (promptless) {
           // Crash recovery: do not replay an unknown session create.
           const recoveredSession = this.deps.store.sessionByOperation(startOp, true);
           if (recoveredSession !== undefined) {
@@ -4053,7 +4247,6 @@ export class WorkflowRunner {
             pausedStep ??= { key, attempt, reason: unknownReason, choices: ["retry", "skip", "cancel"] };
             throw pausesRun(new Error(unknownReason));
           } else {
-            const cwd = worktree?.path ?? parsedInput.cwd;
             const startInput = buildAgentStartInput(agentMeta.harness, parsedInput, cwd, blocks);
             if (existingStart === undefined) {
               await this.emitStepStarted({
@@ -4083,10 +4276,12 @@ export class WorkflowRunner {
           }
         }
 
-        const sessionResource: StepResource = { kind: "session", id: started.session, ref: started.ref };
+        const sessionResource: StepResource | undefined =
+          started === undefined ? undefined : { kind: "session", id: started.session, ref: started.ref };
 
         // Prompt-less branch: return the open session (and worktree if created) without quota wait.
         if (parsedInput.prompt === undefined) {
+          if (started === undefined) throw new Error(`the agent call "${name}" was not given a session to return`);
           const openResult = worktree === undefined ? started : { ...started, worktree };
           await this.emitStepStarted({
             run,
@@ -4107,11 +4302,21 @@ export class WorkflowRunner {
         }
 
         // Phase 3 (quota-gated, parkable): submit durable `session.ask` via runner port and cold-park.
-        const askInput = {
-          session: started.session,
-          prompt: parsedInput.prompt,
-          schema: answerSchema,
-        };
+        // The session the ask is for exists already when this attempt replayed a start; otherwise it
+        // is started by the operation itself, once the operation holds the capacity to run the turn.
+        const askInput =
+          started === undefined
+            ? {
+                harness: agentMeta.harness,
+                prompt: parsedInput.prompt,
+                schema: answerSchema,
+                start: buildAgentStartInput(agentMeta.harness, parsedInput, cwd, blocks),
+              }
+            : {
+                session: started.session,
+                prompt: parsedInput.prompt,
+                schema: answerSchema,
+              };
         const askOp = deriveWorkflowSessionOpId(run, key, operationId, "ask");
         const askDigest = sessionOperationDigest(sessionAsk.name, askInput);
         const curRunState = this.deps.store.get(run);
@@ -4125,7 +4330,7 @@ export class WorkflowRunner {
           ...(deadline === undefined ? {} : { deadline }),
         };
 
-        this.resetSessionObservation(started.ref);
+        if (started !== undefined) this.resetSessionObservation(started.ref);
 
         // Root wrapper step starts WITH the parkable wait descriptor (no non-repeatable outer frame spans the wait).
         await this.emitStepStarted({
@@ -4141,7 +4346,7 @@ export class WorkflowRunner {
           ...(phase === undefined ? {} : { phase }),
           ...(branch === undefined ? {} : { branch }),
           wait: waitSpec,
-          resource: sessionResource,
+          ...(sessionResource === undefined ? {} : { resource: sessionResource }),
         });
 
         const originLabel = curRunState?.requested.label ?? curRunState?.requested.workflow;

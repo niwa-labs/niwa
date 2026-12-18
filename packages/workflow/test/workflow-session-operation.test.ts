@@ -249,10 +249,14 @@ class MockSessionPortController {
           world: "niwa",
           run: async (input) => {
             ctrl.stopped.push(input);
-            const found = ctrl.ops.get(input.op);
-            if (found !== undefined && found.state === "queued") {
-              found.state = "cancelled";
-              found.inspectResult = { status: "cancelled", op: input.op, reason: input.reason };
+            // A run cancel names every operation of the run in one call: the ones still queued go
+            // first, so a slot handed back by a stopped one is not taken by another of the run.
+            for (const op of new Set([input.op, ...(input.ops ?? [])])) {
+              const found = ctrl.ops.get(op);
+              if (found !== undefined && (found.state === "queued" || found.state === "dispatching" || found.state === "running")) {
+                found.state = "cancelled";
+                found.inspectResult = { status: "cancelled", op, reason: input.reason };
+              }
             }
             return { op: input.op, state: "cancelled" as const, stopped: true };
           },
@@ -607,16 +611,26 @@ describe("workflow parkable session_operation bridge", () => {
 
     const { run } = await host1.call(workflowStart, { file });
 
-    // Idle session.start ran with empty prompt; session.ask was prepared via runner port with wrapper grantAction!
+    // The ask is prepared via the runner port with the wrapper grantAction, and the harness is NOT
+    // started while the ask waits for a slot: the idle start rides on the ask instead.
     await eventually(() => ctrl.prepared.length === 1, 10_000, "composite should prepare session.ask");
-    expect(ctrl.startedSessions).toHaveLength(1);
-    const idlePrompt = ctrl.startedSessions[0]!.prompt as { sections?: Array<{ text?: string }> };
-    expect(idlePrompt.sections?.every((s) => s.text === "")).toBe(true);
+    expect(ctrl.startedSessions).toHaveLength(0);
     const askPrep = ctrl.prepared[0]!;
     expect(askPrep.action).toBe("session.ask");
     expect(askPrep.until).toBe("answer");
     expect(askPrep.grantAction).toBe(`session.start.${HARNESS}`);
     expect(askPrep.grantTarget).toBe(HARNESS);
+    const askInput = askPrep.input as {
+      session?: string;
+      prompt?: string;
+      start?: { harness?: string; prompt?: unknown };
+    };
+    expect(askInput.session).toBeUndefined();
+    expect(askInput.prompt).toBe("Solve the puzzle");
+    // The deferred start is the raw idle start: an empty prompt, which the sessions module turns
+    // into its empty prompt sections when it admits the operation.
+    expect(askInput.start?.harness).toBe(HARNESS);
+    expect(askInput.start?.prompt).toBe("");
 
     // Child cold-parks cleanly at 0 MB RAM while ask waits in cooldown!
     await eventually(() => !hasLiveChild(run), 10_000, "composite ask should cold-park");
@@ -626,14 +640,22 @@ describe("workflow parkable session_operation bridge", () => {
     hosts.pop();
     const host2 = await bootHost(home.path, ctrl);
 
-    // Wait briefly to confirm boot stays cold-parked (0 duplicate starts, 0 pauses, 0 UNKNOWN_DELIVERY).
+    // Wait briefly to confirm boot stays cold-parked (0 starts, 0 pauses, 0 UNKNOWN_DELIVERY): the
+    // queued ask is prepared again with the same start, and still nothing has been started.
     await Bun.sleep(150);
-    expect(ctrl.startedSessions).toHaveLength(1);
+    expect(ctrl.startedSessions).toHaveLength(0);
+    expect(ctrl.prepared.length).toBeGreaterThanOrEqual(1);
+    expect(ctrl.prepared.at(-1)!.input).toEqual(askInput);
     expect(hasLiveChild(run)).toBe(false);
     expect((await host2.records.read()).filter((r) => r.type === "workflow.run.paused")).toEqual([]);
 
-    // Cooldown ends -> SessionOperationReady delivers answer -> composite runs Phase 4 (session.end) and returns answer!
-    await ctrl.resolveReady(askPrep.op, { value: { answer: "42" } });
+    // Cooldown ends -> SessionOperationReady delivers the answer, naming the session the ask started
+    // -> composite runs Phase 4 (session.end) and returns the answer!
+    await ctrl.resolveReady(askPrep.op, {
+      value: { answer: "42" },
+      session: "s-000001",
+      ref: `${HARNESS} native-1`,
+    });
     await eventually(
       async () => finishedOutcomeOf(await host2.records.read(), run) !== undefined,
       10_000,
@@ -643,7 +665,7 @@ describe("workflow parkable session_operation bridge", () => {
       status: "done",
       result: { answer: "42" },
     });
-    expect(ctrl.startedSessions).toHaveLength(1);
+    expect(ctrl.startedSessions).toHaveLength(0);
     expect(ctrl.endedSessions).toEqual([{ session: "s-000001", reason: "workflow question finished" }]);
   }, 30_000);
 
