@@ -836,43 +836,51 @@ test.each([
     "auth required (-32000)",
     `rpc-error:${JSON.stringify({ code: -32000, message: "Authentication required" })}`,
     { kind: "auth", code: "acp:-32000" },
+    undefined,
   ],
   [
     "structured 429 with retryAfterMs",
     `rpc-error:${JSON.stringify({ code: -32603, message: "Rate limited", data: { status: 429, retryAfterMs: 1500 } })}`,
     { kind: "rate-limit", retryAfterMs: 1500, code: "acp:-32603" },
+    undefined,
   ],
   [
     "structured dsh-llm RATE_LIMIT with providerRetryAfterMs",
     `rpc-error:${JSON.stringify({ code: -32603, message: "Internal error", data: { code: "RATE_LIMIT", providerRetryAfterMs: 2500 } })}`,
     { kind: "rate-limit", retryAfterMs: 2500, code: "RATE_LIMIT" },
+    undefined,
   ],
   [
     "dsh-acp -32603 turn failed insufficient balance",
     `rpc-error:${JSON.stringify({ code: -32603, message: "Internal error: turn failed: Insufficient Balance" })}`,
     { kind: "quota", code: "QUOTA" },
+    undefined,
   ],
   [
     "dsh-acp -32603 turn failed HTTP 429",
     `rpc-error:${JSON.stringify({ code: -32603, message: "Internal error: turn failed: DeepSeek Messages request failed (429)" })}`,
     { kind: "rate-limit", code: "http:429" },
+    undefined,
   ],
   [
     "internal error (-32603)",
     `rpc-error:${JSON.stringify({ code: -32603, message: "Internal error" })}`,
     { kind: "harness", code: "acp:-32603" },
+    undefined,
   ],
   [
     "stopReason max_tokens",
     "stop:max_tokens",
     { kind: "context-limit", code: "max_tokens" },
+    "delivered" as const,
   ],
   [
     "stopReason refusal",
     "stop:refusal",
     { kind: "provider", code: "refusal" },
+    "delivered" as const,
   ],
-] as const)("turn-ended carries structured failure for %s", async (_label, prompt, expectedFailure) => {
+] as const)("turn-ended carries structured failure for %s", async (_label, prompt, expectedFailure, delivery) => {
   control = await fakeControl();
   const { session } = await control.start({ prompt: promptFromText(""), cwd: dir });
   const events = firstTurnEnded(control.life(session));
@@ -883,6 +891,9 @@ test.each([
     kind: "turn-ended",
     turn: 1,
     outcome: "failed",
-    failure: expectedFailure,
+    // Only an answer naming a terminal stop reason settles the turn as failed: a bare RPC error
+    // answer leaves its delivery unsaid.
+    failure: { ...expectedFailure, ...(delivery === undefined ? {} : { delivery }) },
   });
+  expect(ended?.kind === "turn-ended" ? ended.failure?.delivery : "not a turn end").toBe(delivery);
 });

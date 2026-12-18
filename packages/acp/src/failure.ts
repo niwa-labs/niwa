@@ -6,6 +6,19 @@ import type { RpcOutcome } from "./client.ts";
 /** Standard ACP JSON-RPC error code for missing/expired authentication. */
 export const ACP_AUTH_REQUIRED = -32000;
 
+/** Stop reasons of a `session/prompt` answer that say the turn is over without an answer. */
+const SETTLED_STOP_REASONS: ReadonlySet<string> = new Set(["max_tokens", "max_turn_requests", "refusal", "cancelled"]);
+
+/**
+ * Whether a `session/prompt` result settles the turn as failed without an answer: it names one of
+ * the terminal stop reasons beside `end_turn`. An answer whose stop reason is `unknown`, missing
+ * or not recognized settled nothing a caller can trust, and a bare JSON-RPC error answer names no
+ * turn at all — an agent that rejects a prompt says nothing about whether a turn was run.
+ */
+export function acpSettledStopReason(stopReason: string | undefined): boolean {
+  return stopReason !== undefined && SETTLED_STOP_REASONS.has(stopReason);
+}
+
 /** Map an ACP `session/prompt` non-completion `stopReason` into a structured TurnFailure. */
 export function acpStopFailure(stopReason: string | undefined): TurnFailure {
   switch (stopReason) {

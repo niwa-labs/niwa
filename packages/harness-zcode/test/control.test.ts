@@ -592,7 +592,7 @@ test("a provider rate limit survives both direct and reconciled wire endings", a
   const check = async () => {
     const events = await signsOf(control(), "fail rate limit");
     expect(events.find((event) => event.kind === "turn-ended")).toMatchObject({
-      outcome: "failed", failure: { kind: "rate-limit", retryAfterMs: 725 },
+      outcome: "failed", failure: { kind: "rate-limit", retryAfterMs: 725, delivery: "delivered" },
     });
   };
   await check();
@@ -606,13 +606,13 @@ test("the confirmed projection decides retryability when an uncorrelated error h
   await writeFile(genericNotice, "");
   const typed = await signsOf(control(), "fail rate limit");
   expect(typed.find((event) => event.kind === "turn-ended")).toMatchObject({
-    outcome: "failed", failure: { kind: "rate-limit", retryAfterMs: 725 },
+    outcome: "failed", failure: { kind: "rate-limit", retryAfterMs: 725, delivery: "delivered" },
   });
   await rm(genericNotice);
   await writeFile(join(dir, "generic-projection-error"), "");
   const generic = await signsOf(control(), "fail rate limit");
   expect(generic.find((event) => event.kind === "turn-ended")).toMatchObject({
-    outcome: "failed", failure: { kind: "harness" },
+    outcome: "failed", failure: { kind: "harness", delivery: "delivered" },
   });
 });
 

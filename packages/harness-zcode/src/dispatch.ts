@@ -7,7 +7,7 @@
 
 import { assertNever, optionalJsonOf } from "@niwa-labs/core";
 import type { JsonValue } from "@niwa-labs/core";
-import { turnFailure } from "@niwa-labs/harness";
+import { deliveredFailure, turnFailure } from "@niwa-labs/harness";
 import type { CompactionTrigger, SubagentPhase, ToolCategory, TurnFailure, TurnUsage } from "@niwa-labs/harness";
 import { z } from "zod";
 
@@ -269,7 +269,8 @@ function turnEndOf(
         outcome: "failed",
         response: "",
         error: `the turn ended with ${resultType}`,
-        failure: turnFailure("quota", { code: resultType }),
+        // ZCode's own turn report named the error it ended with: the turn is settled.
+        failure: turnFailure("quota", { code: resultType, delivery: "delivered" }),
         ...withUsage,
       };
     case "error_max_turns":
@@ -279,7 +280,8 @@ function turnEndOf(
         outcome: "failed",
         response: "",
         error: `the turn ended with ${resultType}`,
-        failure: turnFailure("harness", { code: resultType }),
+        // ZCode's own turn report named the error it ended with: the turn is settled.
+        failure: turnFailure("harness", { code: resultType, delivery: "delivered" }),
         ...withUsage,
       };
     default:
@@ -465,7 +467,8 @@ export function sessionEventAction(event: SessionEvent): EventAction {
         end: turnEndOf(event.payload?.resultType, event.payload?.response ?? "", extractZcodeTurnUsage(event.payload)),
       };
     case "turn.failed":
-      return { do: "end-turn", end: { outcome: "failed", response: "", error: event.payload?.error.message ?? "the turn failed", failure: zcodeTurnFailure(event.payload?.error) } };
+      // The server reported the turn as failed itself: it ran and it is over.
+      return { do: "end-turn", end: { outcome: "failed", response: "", error: event.payload?.error.message ?? "the turn failed", failure: deliveredFailure(zcodeTurnFailure(event.payload?.error)) } };
     // The server says it no longer waits for a request when it resolves it, by whom or why: that is all niwa sees of a cancel.
     case "permission.resolved":
       return { do: "stop-asking", requestId: event.payload?.requestId, toolCallId: event.payload?.toolCallId, detail: event.type };

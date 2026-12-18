@@ -543,6 +543,8 @@ test("compaction_end errorMessage is preserved on failed turn and retry agent_st
       outcome: "failed",
       failure: { kind: "harness", code: "aborted" },
     });
+    // pi announced the abort without a message stop reason of its own: delivery is left unsaid.
+    expect(ended?.kind === "turn-ended" ? ended.failure?.delivery : "not a turn end").toBeUndefined();
   } finally {
     await side2.dispose();
   }

@@ -242,19 +242,19 @@ test("the result of a turn decides how it ended: only success completes, a stop 
   for (const failure of ["error_max_turns", "error_during_execution", "error_max_tool_calls"]) {
     expect(ended(failure)).toEqual({
       do: "end-turn",
-      end: { outcome: "failed", response: "", error: `the turn ended with ${failure}`, failure: { kind: "harness", code: failure } },
+      end: { outcome: "failed", response: "", error: `the turn ended with ${failure}`, failure: { kind: "harness", code: failure, delivery: "delivered" } },
     });
   }
   expect(ended("error_max_budget")).toEqual({
     do: "end-turn",
-    end: { outcome: "failed", response: "", error: "the turn ended with error_max_budget", failure: { kind: "quota", code: "error_max_budget" } },
+    end: { outcome: "failed", response: "", error: "the turn ended with error_max_budget", failure: { kind: "quota", code: "error_max_budget", delivery: "delivered" } },
   });
 });
 
 test("a failed turn says what the server said; a request that was resolved is named by the ids the server gave", () => {
   const failed = readNotification("session/event", envelope("turn.failed", EVENT_PAYLOADS["turn.failed"]));
   if (failed.kind !== "known" || failed.notification.method !== "session/event") throw new Error("not read");
-  expect(sessionEventAction(failed.notification.params)).toEqual({ do: "end-turn", end: { outcome: "failed", response: "", error: "boom", failure: { kind: "harness" } } });
+  expect(sessionEventAction(failed.notification.params)).toEqual({ do: "end-turn", end: { outcome: "failed", response: "", error: "boom", failure: { kind: "harness", delivery: "delivered" } } });
   const resolved = readNotification("session/event", envelope("permission.resolved", { requestId: "r1", toolCallId: "c1" }));
   if (resolved.kind !== "known" || resolved.notification.method !== "session/event") throw new Error("not read");
   expect(sessionEventAction(resolved.notification.params)).toEqual({ do: "stop-asking", requestId: "r1", toolCallId: "c1", detail: "permission.resolved" });
@@ -271,7 +271,11 @@ test("ZCode provider rate limits carry structured retry metadata", () => {
     if (read.kind !== "known" || read.notification.method !== "session/event") throw new Error("not read");
     const action = sessionEventAction(read.notification.params);
     if (action.do !== "end-turn") throw new Error("not ended");
-    return action.end.failure;
+    // ZCode's own report of the failed turn settles it: the failure is delivered. What is
+    // classified beside that is compared without it below.
+    expect(action.end.failure?.delivery).toBe("delivered");
+    const { delivery: _settled, ...classified } = action.end.failure ?? {};
+    return classified;
   };
   expect(classify({ attribution: { source: "provider", statusCode: 429, retryable: true }, data: { retryAfterMs: 725 } }))
     .toEqual({ kind: "rate-limit", retryAfterMs: 725, code: "http:429" });

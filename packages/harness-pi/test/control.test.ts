@@ -375,7 +375,8 @@ test("turn-ended emits structured failure and auto_retry_end finalError diagnost
       turn: 1,
       outcome: "failed",
       diagnostic: "provider rate limit exhausted",
-      failure: { kind: "rate-limit", retryAfterMs: 2500, code: "http:429" },
+      // pi ended the run itself and its own message names a terminal stop reason: delivered.
+      failure: { kind: "rate-limit", retryAfterMs: 2500, code: "http:429", delivery: "delivered" },
     });
   } finally {
     await pi.dispose();

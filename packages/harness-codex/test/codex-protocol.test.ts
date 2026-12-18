@@ -453,7 +453,7 @@ test("incomingOf and incomingOfDrifted preserve codexErrorInfo failure metadata 
       id: "turn-1",
       status: "failed",
       message: "rate limit hit",
-      failure: { kind: "rate-limit", code: "rateLimitExceeded" },
+      failure: { kind: "rate-limit", code: "rateLimitExceeded", delivery: "delivered" },
     },
   });
 
@@ -472,7 +472,7 @@ test("incomingOf and incomingOfDrifted preserve codexErrorInfo failure metadata 
       id: "t9",
       status: "failed",
       message: "limit hit",
-      failure: { kind: "rate-limit", code: "rateLimitExceeded" },
+      failure: { kind: "rate-limit", code: "rateLimitExceeded", delivery: "delivered" },
     },
   });
 
@@ -490,7 +490,7 @@ test("incomingOf and incomingOfDrifted preserve codexErrorInfo failure metadata 
       id: "t10",
       status: "failed",
       message: "upstream 503",
-      failure: { kind: "overloaded", code: "responseStreamDisconnected:503" },
+      failure: { kind: "overloaded", code: "responseStreamDisconnected:503", delivery: "delivered" },
     },
   });
 });

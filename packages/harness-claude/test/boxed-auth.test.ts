@@ -130,7 +130,8 @@ for (const [error, diagnostic] of [
       const { session } = await control.start({ prompt: promptFromText("test") });
       for await (const event of control.life(session)) {
         if (event.kind === "turn-ended") {
-          expect(event).toMatchObject({ outcome: "failed", diagnostic });
+          // The SDK's own result message settled the turn as failed: delivered.
+          expect(event).toMatchObject({ outcome: "failed", diagnostic, failure: { delivery: "delivered" } });
           expect(JSON.stringify(event)).not.toContain(SYNTHETIC);
           return;
         }

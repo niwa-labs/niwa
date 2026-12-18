@@ -26,6 +26,7 @@ import {
   Unavailable,
   Unsupported,
   describeToolsMode,
+  deliveredFailure,
   modeOf,
   modelName,
   readBoundedImageFile,
@@ -73,6 +74,7 @@ import type { AgentProcess } from "@niwa-labs/sandbox";
 import {
   ACP_AUTH_REQUIRED,
   acpRpcFailure,
+  acpSettledStopReason,
   acpStopFailure,
   acpToolCategory,
   acpVariant,
@@ -889,6 +891,7 @@ export class MinimaxAcpSession {
       ? turnFailure("rate-limit", {
           code: "subscription_exhausted",
           ...(this.subscriptionRetryAfterMs === undefined ? {} : { retryAfterMs: this.subscriptionRetryAfterMs }),
+          ...(fallback.delivery === undefined ? {} : { delivery: fallback.delivery }),
         })
       : fallback;
   }
@@ -929,12 +932,16 @@ export class MinimaxAcpSession {
         ...(usage === undefined ? {} : { usage }),
       });
     } else {
+      const stopFailure = this.resolveFailure(acpStopFailure(result.stopReason));
       this.settle("failed", {
         diagnostic:
           result.stopReason === "unknown"
             ? "ACP returned no recognized stop reason"
             : `ACP stopped the turn: ${result.stopReason}`,
-        failure: this.resolveFailure(acpStopFailure(result.stopReason)),
+        // Only a terminal stop reason the agent named itself settles the turn as failed, so only
+        // then was the prompt delivered. An answer naming no recognized stop reason settled
+        // nothing a caller can trust, and a timeout or a lost connection never reaches here.
+        failure: acpSettledStopReason(result.stopReason) ? deliveredFailure(stopFailure) : stopFailure,
         ...(usage === undefined ? {} : { usage }),
       });
     }
@@ -1097,6 +1104,9 @@ export class MinimaxAcpSession {
             ? "ACP did not answer the prompt in time"
             : "ACP could not deliver the prompt";
       const rpcFailure = this.dialect.classifyRpcError?.(outcome.data) ?? acpRpcFailure(outcome);
+      // A JSON-RPC error answer says the prompt was refused or the call failed, not that a turn
+      // was run and is over (`turn_failed` for this very turn is the dialect's to settle above), so
+      // it leaves delivery unsaid: an ambiguous error after tool calls stays for an owner to judge.
       const failure =
         outcome.code === ACP_AUTH_REQUIRED || rpcFailure.kind === "auth"
           ? rpcFailure

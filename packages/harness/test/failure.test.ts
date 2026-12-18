@@ -7,6 +7,7 @@ import {
   TurnFailureSchema,
   classifyHttpStatus,
   classifyStructuredError,
+  deliveredFailure,
   turnFailure,
 } from "@niwa-labs/harness";
 import type { TurnFailureKind } from "@niwa-labs/harness";
@@ -265,10 +266,10 @@ test("TurnFailureSchema validates additive limit and delivery metadata and rejec
     delivery: "rejected",
   });
 
-  for (const delivery of ["not-sent", "rejected", "checkpoint", "interrupted", "unknown"] as const) {
+  for (const delivery of ["not-sent", "rejected", "checkpoint", "delivered", "interrupted", "unknown"] as const) {
     expect(TurnFailureDeliverySchema.safeParse(delivery).success).toBe(true);
   }
-  expect(TurnFailureDeliverySchema.safeParse("delivered").success).toBe(false);
+  expect(TurnFailureDeliverySchema.safeParse("delivered-to-model").success).toBe(false);
 
   // Reject free-text / raw provider body strings in allowlisted source field.
   expect(
@@ -355,4 +356,20 @@ test("TurnFailureSchema validates additive limit and delivery metadata and rejec
     limit: validLimit,
     delivery: "rejected",
   });
+});
+
+test("deliveredFailure stamps a settled failed turn and keeps a more specific delivery", () => {
+  // A live harness protocol-confirmed failed turn says nothing else about how far it got.
+  expect(deliveredFailure(turnFailure("harness", { code: "turn_failed" }))).toEqual({
+    kind: "harness",
+    code: "turn_failed",
+    delivery: "delivered",
+  });
+  // A failure that already says it was never sent, refused or resumable keeps that word.
+  for (const delivery of ["not-sent", "rejected", "checkpoint", "interrupted", "unknown"] as const) {
+    expect(deliveredFailure(turnFailure("harness", { delivery })).delivery).toBe(delivery);
+  }
+  // Stamping twice changes nothing.
+  const once = deliveredFailure(turnFailure("provider", { code: "refusal" }));
+  expect(deliveredFailure(once)).toEqual(once);
 });

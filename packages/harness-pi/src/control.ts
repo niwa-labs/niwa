@@ -58,6 +58,7 @@ import {
   SystemAppendStore,
   classifyHttpStatus,
   classifyStructuredError,
+  deliveredFailure,
   describeToolsMode,
   modeOf,
   modelName,
@@ -1752,7 +1753,15 @@ export class PiControl implements PiSessionControl {
           : (content ?? []).flatMap((part) => part.type === "text" ? [part.text] : []).join("");
         if (session.runOutcome === "failed") {
           const parsedAnswer = answer.success ? answer.data : undefined;
-          session.runFailure = piTurnFailure(parsedAnswer);
+          // pi itself ended the run as failed with a terminal stop reason on the agent's message:
+          // the run was taken in and it is over. A message that did not read, or an abort pi
+          // announces later, is not a settled failed turn.
+          const settled =
+            parsedAnswer?.stopReason === "error" ||
+            parsedAnswer?.stopReason === "aborted" ||
+            parsedAnswer?.stopReason === "length";
+          const runFailure = piTurnFailure(parsedAnswer);
+          session.runFailure = settled ? deliveredFailure(runFailure) : runFailure;
           session.runDiagnostic = parsedAnswer?.errorMessage ?? session.lastAutoRetryError;
         }
         if (event.willRetry === true) {

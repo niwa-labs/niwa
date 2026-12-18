@@ -10,8 +10,9 @@
  * Enforces two strictly independent decisions per observation:
  * 1. Shared scope protection updated from trusted evidence even if this attempt cannot retry.
  * 2. Operation-local safety & retry disposition (clean resend only on `not-sent`/`rejected` with
- *    no committed side effects, verified checkpoint continuation, else `uncertain` requiring
- *    reconciliation or owner resolution; never automatic cross-provider failover).
+ *    no committed side effects, verified checkpoint continuation, never a resend of a turn a live
+ *    harness settled as `delivered`, else `uncertain` requiring reconciliation or owner
+ *    resolution; never automatic cross-provider failover).
  */
 
 import type { TurnFailure } from "@niwa-labs/harness";
@@ -567,6 +568,21 @@ export function decide(
     ...(fields.stopReason === undefined ? {} : { stopReason: fields.stopReason }),
     observation: baseObservation,
   });
+
+  // A live harness ran the turn and its own protocol settled it as failed: the prompt was delivered
+  // and the turn is over. Stop at once, never resending (its side effects are final) and never
+  // leaving the operation `uncertain` (nothing is left to reconcile), so the pool charge and the
+  // per-session FIFO queue release. A settled turn is over even if the adapter also asked to be
+  // waited for, so this stands before the adapter-owned wait. Scope gate updates from step 2 stand
+  // whatever the disposition.
+  if (delivery === "delivered") {
+    return makeResult({
+      disposition: "stop",
+      jitterMs: 0,
+      ordinal: 0,
+      stopReason: `delivered-failed-turn:${failure.kind}`,
+    });
+  }
 
   // Adapter-owned wait: stay charged and never race it with a host retry.
   if (attempt.adapterWaiting === true) {

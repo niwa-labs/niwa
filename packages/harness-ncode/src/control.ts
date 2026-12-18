@@ -10,7 +10,7 @@
  * - tool permission marks and structured busy/queue-paused error classification
  */
 
-import { Unsupported, describeToolsMode, turnFailure } from "@niwa-labs/harness";
+import { Unsupported, deliveredFailure, describeToolsMode, turnFailure } from "@niwa-labs/harness";
 import type {
   AttachmentCapabilities,
   LaunchCapabilities,
@@ -194,16 +194,20 @@ export function ncodeControl(options: NcodeControlOptions): NcodeSessionControl 
         // The query can fail while the original turn still runs.
       }
       if (!current()) return;
+      if (session.overdue !== undefined) {
+        // This side already gave up on the turn: the record is a timeout now, never a settled turn.
+        session.failTurn(session.overdue, "The turn timed out", "failed", undefined, turnFailure("harness", { code: "timeout" }));
+        return;
+      }
       if (result?.status === "completed") {
-        if (session.overdue !== undefined) {
-          session.failTurn(session.overdue, "The turn timed out", "failed", undefined, turnFailure("harness", { code: "timeout" }));
-        } else if (result.answer === null) {
+        if (result.answer === null) {
           session.failTurn(
             new Error("Ncode recorded no final answer"),
             "Ncode recorded no final answer",
             "failed",
             undefined,
-            session.resolveFailure(turnFailure("harness", { code: "missing_answer" })),
+            // Ncode answered the turn result and it holds no final answer: the turn is over.
+            session.resolveFailure(deliveredFailure(turnFailure("harness", { code: "missing_answer" }))),
           );
         } else {
           session.endTurn({ stopReason: STOP_TURN, text: result.answer, chunks: 1, messages: 1 });
@@ -218,7 +222,10 @@ export function ncodeControl(options: NcodeControlOptions): NcodeSessionControl 
           reason,
           "failed",
           undefined,
-          session.resolveFailure(turnFailure("harness", { code: result.status === "aborted" ? "aborted" : "turn_failed" })),
+          // Ncode's own turn result settled the turn as failed or aborted: it ran and it is over.
+          session.resolveFailure(
+            deliveredFailure(turnFailure("harness", { code: result.status === "aborted" ? "aborted" : "turn_failed" })),
+          ),
         );
         return;
       }
@@ -537,12 +544,20 @@ export function ncodeControl(options: NcodeControlOptions): NcodeSessionControl 
         const failure = NativeTurnFailure.safeParse(data);
         if (failure.success && failure.data.turnId === session.nativeTurnId) {
           const diagnostic = failure.data.reason ?? "Ncode recorded the turn as failed";
+          // An answer that arrives after this side gave up on the turn is the timeout it already
+          // reported, never a settled turn: only a turn that ended in time is delivered.
+          const timedOut = session.overdue !== undefined;
+          // The prompt's error answer names this turn's native failure (`terminal_empty` and the
+          // like): the turn ran and Ncode settled it, so nothing is left to reconcile.
+          const settled = timedOut
+            ? turnFailure("harness", { code: "timeout" })
+            : session.resolveFailure(deliveredFailure(turnFailure("harness", { code: "turn_failed" })));
           session.failTurn(
             new Error(diagnostic),
-            diagnostic,
+            timedOut ? "The turn timed out" : diagnostic,
             "failed",
             undefined,
-            session.resolveFailure(turnFailure("harness", { code: "turn_failed" })),
+            settled,
           );
           return true;
         }

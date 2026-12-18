@@ -37,6 +37,7 @@ import {
   DEFAULT_CONTEXT_MODE,
   InputNotSent,
   LifeEventHub,
+  deliveredFailure,
   modeOf,
   requireLaunch,
   AskAnswerValidationError,
@@ -479,7 +480,13 @@ class LiveSession {
     if (ran) {
       const outcome = result.subtype === "success" && !result.is_error ? "completed" : "failed";
       const diagnostic = resultAccessFailure(result);
-      const failure = outcome === "failed" ? (capturedFailure ?? claudeResultFailure(result, diagnostic)) : undefined;
+      // The SDK's own result message settled the turn: it ran, and a failure it names — the
+      // result's own or one its assistant and rate-limit messages reported during the turn — is
+      // final. A timeout or a lost session never reaches this message.
+      const failure =
+        outcome === "failed"
+          ? deliveredFailure(capturedFailure ?? claudeResultFailure(result, diagnostic))
+          : undefined;
       const extracted = claudeResultUsage(result, this.model, this.lastTotalCostUsd, outcome !== "completed");
       if (extracted !== undefined) this.lastTotalCostUsd = extracted.totalCostUsd;
       const usage = extracted?.usage;

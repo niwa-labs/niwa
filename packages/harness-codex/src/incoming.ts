@@ -12,7 +12,7 @@ import { z } from "zod";
 
 import { assertNever, optionalJsonOf } from "@niwa-labs/core";
 import type { JsonValue } from "@niwa-labs/core";
-import { classifyHttpStatus, classifyStructuredError, turnFailure } from "@niwa-labs/harness";
+import { classifyHttpStatus, classifyStructuredError, deliveredFailure, turnFailure } from "@niwa-labs/harness";
 import type { McpServerState, SubagentPhase, ToolCategory, TurnFailure, TurnUsage } from "@niwa-labs/harness";
 
 import type {
@@ -551,7 +551,10 @@ export function incomingOf(notification: ServerNotification): Incoming {
       return { kind: "turn-started", turnId: notification.params.turn.id };
     case "turn/completed": {
       const { id, status, error } = notification.params.turn;
-      const failure = codexTurnFailure(status, error);
+      // Codex itself reported how the turn ended: a failed or interrupted turn is settled, so
+      // the prompt was delivered and its effects, if any, are final.
+      const ended = codexTurnFailure(status, error);
+      const failure = ended === undefined ? undefined : deliveredFailure(ended);
       return {
         kind: "turn-ended",
         turn: {
@@ -823,7 +826,9 @@ export function incomingOfDrifted(method: string, params: JsonValue | undefined)
     case "turn/completed": {
       const turn = DriftedTurnSchema.safeParse(params);
       const read = turn.success ? turn.data.turn : undefined;
-      const failure = codexTurnFailure(read?.status, read?.error);
+      // A drifted frame that still names how the turn ended is Codex's own answer for it.
+      const ended = codexTurnFailure(read?.status, read?.error);
+      const failure = ended === undefined ? undefined : deliveredFailure(ended);
       return {
         kind: "turn-ended",
         turn: {

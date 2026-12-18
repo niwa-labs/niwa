@@ -262,7 +262,7 @@ process.stdin.on("end", () => process.exit(0));
       turn: 1,
       outcome: "failed",
       diagnostic: "too many requests",
-      failure: { kind: "rate-limit", code: "rateLimitExceeded" },
+      failure: { kind: "rate-limit", code: "rateLimitExceeded", delivery: "delivered" },
     });
   } finally {
     await control.dispose();

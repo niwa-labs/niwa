@@ -112,3 +112,16 @@ Nested Pi tools use the same path when they invoke the registered Niwa MCP
 server. This contract covers that authenticated transport. A host should
 keep the dedicated transport credential out of model-visible inputs and
 treat the Pi process and its installed extensions as trusted code.
+
+## A failed turn a live harness settled itself
+
+A harness reports `delivery: "delivered"` on a `TurnFailure` when its own process ran the turn
+and its protocol settled it as failed, such as Ncode's `turn_failed` with reason `terminal_empty`
+after tool calls. Only explicit terminal evidence counts — a named terminal stop reason, a native
+turn result, a result marked as an error — never a bare error answer, an unrecognized stop reason,
+a timeout or a dropped connection. That word means the prompt was taken in and the turn is over,
+so the operation stops at once: it is never resent over its own side effects and never left
+`uncertain`. The failure settles terminal, its `session_charge` rows are released, and the
+session's next queued turn is admitted in the same step. Provider gate and limit observations from
+the same failure still land on their scopes. A failure whose delivery is `unknown` — a crash, a
+disconnect, a timeout — keeps its charge and stays `uncertain` until an owner resolves it.

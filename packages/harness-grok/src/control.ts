@@ -17,7 +17,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
 
-import { AcpPermissionBridge, acpToolCategory } from "@niwa-labs/acp";
+import { AcpPermissionBridge, acpSettledStopReason, acpToolCategory } from "@niwa-labs/acp";
 import type { AcpToolCallInfo, AgentNotification, AgentRequest } from "@niwa-labs/acp";
 import { optionalJsonOf, timestamp } from "@niwa-labs/core";
 import {
@@ -28,6 +28,7 @@ import {
   SystemAppendStore,
   Unavailable,
   Unsupported,
+  deliveredFailure,
   inputFailure,
   modeOf,
   modelName,
@@ -825,10 +826,14 @@ export function grokControl(
         : lost && !outcome.ok && outcome.dispatch === "uncertain"
           ? "unknown"
           : "failed";
-      const failure =
+      const failed =
         turnOutcome === "failed"
           ? grokTurnFailure(outcome, stopReason, session.wire.stderr)
           : undefined;
+      // Only an answer naming a terminal stop reason settles the turn as failed: a bare error
+      // answer, an unrecognized stop reason, a timeout or a lost connection settle nothing.
+      const failure =
+        failed === undefined || !outcome.ok || !acpSettledStopReason(stopReason) ? failed : deliveredFailure(failed);
       session.emit({
         kind: "turn-ended",
         turn: turn.number,

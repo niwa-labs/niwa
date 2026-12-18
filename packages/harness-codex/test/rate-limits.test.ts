@@ -443,6 +443,6 @@ process.stdin.on("data", (chunk) => {
 
     // Turn 2: account/updated cleared cache, so 429 falls back cleanly without stale retryAfterMs/limit.
     expect(ended[1]!.outcome).toBe("failed");
-    expect(ended[1]!.failure).toEqual({ kind: "rate-limit", code: "httpConnectionFailed:429" });
+    expect(ended[1]!.failure).toEqual({ kind: "rate-limit", code: "httpConnectionFailed:429", delivery: "delivered" });
   });
 });

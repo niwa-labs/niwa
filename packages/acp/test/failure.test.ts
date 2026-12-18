@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { ACP_AUTH_REQUIRED, acpRpcFailure, acpStopFailure } from "../src/index.ts";
+import { ACP_AUTH_REQUIRED, acpRpcFailure, acpSettledStopReason, acpStopFailure } from "../src/index.ts";
 import type { RpcOutcome } from "../src/index.ts";
 
 type FailedRpcOutcome = Extract<RpcOutcome, { ok: false }>;
@@ -71,4 +71,24 @@ test("acpRpcFailure maps auth code, structured data, plain RPC codes, timeouts, 
     dispatch: "unsent",
   };
   expect(acpRpcFailure(transportOutcome)).toEqual({ kind: "harness", code: "transport" });
+});
+
+test("acpSettledStopReason knows a turn the agent ended without an answer from one that settled nothing", () => {
+  // Terminal stop reasons a `session/prompt` answer names itself.
+  for (const stopReason of ["max_tokens", "max_turn_requests", "refusal", "cancelled"]) {
+    expect(acpSettledStopReason(stopReason)).toBe(true);
+  }
+  // A completed turn, an unrecognized or missing stop reason, and a name that is not a stop reason
+  // at all settle nothing a caller can trust.
+  for (const stopReason of ["end_turn", "unknown", "", undefined, "invalid fixture"]) {
+    expect(acpSettledStopReason(stopReason)).toBe(false);
+  }
+});
+
+test("the ACP mappers never settle a turn: delivery is the dialect's to stamp only on terminal evidence", () => {
+  for (const stopReason of ["max_tokens", "max_turn_requests", "refusal", "cancelled", "unknown", undefined]) {
+    expect(acpStopFailure(stopReason).delivery).toBeUndefined();
+  }
+  expect(acpRpcFailure({ ok: false, error: "refused", dispatch: "refused", code: -32602 }).delivery).toBeUndefined();
+  expect(acpRpcFailure({ ok: false, error: "lost", dispatch: "uncertain", code: -32603 }).delivery).toBeUndefined();
 });

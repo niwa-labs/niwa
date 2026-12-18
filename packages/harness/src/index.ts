@@ -670,6 +670,7 @@ export {
   TurnFailureLimitScopeSchema,
   classifyHttpStatus,
   classifyStructuredError,
+  deliveredFailure,
   turnFailure,
 } from "./failure.ts";
 export type {

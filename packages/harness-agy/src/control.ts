@@ -3,7 +3,7 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
-import { AcpPermissionBridge, acpToolCategory } from "@niwa-labs/acp";
+import { AcpPermissionBridge, acpSettledStopReason, acpToolCategory } from "@niwa-labs/acp";
 import type { AcpToolCallInfo, AgentNotification, AgentRequest } from "@niwa-labs/acp";
 import { optionalJsonOf } from "@niwa-labs/core";
 import {
@@ -11,6 +11,7 @@ import {
   InputNotSent,
   LifeEventHub,
   SystemAppendStore,
+  deliveredFailure,
   modeOf,
   readBoundedImageFile,
   readSafeAttachmentFile,
@@ -605,6 +606,11 @@ export function agyControl(
       session.cancelPermissions();
       session.toolCalls.clear();
       const stderr = completed ? "" : session.wire.stderr;
+      const failed = turnOutcome === "failed" ? agyTurnFailure(outcome, reason) : undefined;
+      // Only an answer naming a terminal stop reason settles the turn as failed: a bare error
+      // answer, an unrecognized stop reason, a timeout or a lost connection settle nothing.
+      const failure =
+        failed === undefined || !outcome.ok || !acpSettledStopReason(reason) ? failed : deliveredFailure(failed);
       session.emit({
         kind: "turn-ended", turn: turn.number, at: Date.now(),
         outcome: turnOutcome,
@@ -612,7 +618,7 @@ export function agyControl(
         ...(session.wire.text || completed ? { answer: session.wire.text } : {}),
         ...(completed ? {} : { diagnostic: outcome.ok ? `Antigravity stopped the turn: ${reason ?? "unknown"}` : outcome.error }),
         ...(stderr ? { stderr } : {}),
-        ...(turnOutcome === "failed" ? { failure: agyTurnFailure(outcome, reason) } : {}),
+        ...(failure === undefined ? {} : { failure }),
       });
       session.active = undefined;
       const next = session.closing ? undefined : session.queue.shift();

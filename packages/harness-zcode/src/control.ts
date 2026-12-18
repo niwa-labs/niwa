@@ -36,6 +36,7 @@ import {
   AskAnswerValidationError,
   Unavailable,
   Unsupported,
+  deliveredFailure,
   modeOf,
   modelName,
   normalizeSystemAppend,
@@ -1164,7 +1165,8 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
         if (end.outcome === "completed" && last.info.error === undefined && last.info.finish !== "tool-calls"
           && (end.response === "" || end.response === response)) return { outcome: "completed", response };
         if (end.outcome === "failed" && end.error !== undefined && last.info.error?.["message"] === end.error) {
-          return { ...end, failure: zcodeTurnFailure(last.info.error) };
+          // The transcript ZCode wrote holds the error of this very turn: the turn is settled.
+          return { ...end, failure: deliveredFailure(zcodeTurnFailure(last.info.error)) };
         }
       }
     }
@@ -1194,7 +1196,7 @@ export function zcodeControl(options: ZcodeControlOptions): ZcodeSessionControl 
             const error = projection.lastError;
             // The projection identifies the failed turn. An uncorrelated notification can repeat
             // its error text even when its provider details belong to a different turn.
-            endTurn(session, { outcome: "failed", response: "", error: error.message, failure: zcodeTurnFailure(error) });
+            endTurn(session, { outcome: "failed", response: "", error: error.message, failure: deliveredFailure(zcodeTurnFailure(error)) });
             return;
           }
           if (start.messageId === undefined) break;

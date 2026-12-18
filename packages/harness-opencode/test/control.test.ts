@@ -393,14 +393,18 @@ test("classifies RPC and stopReason failures, handles mid-turn crash, interrupt 
   await control.send(session, "FAIL_AUTH");
   const authEnd = (await collectUntilTurnEnd(control, session, 1)).find((e) => e.kind === "turn-ended");
   expect(authEnd).toMatchObject({ outcome: "failed", failure: { kind: "auth" } });
+  // A bare JSON-RPC error answer says the prompt was refused, not that a turn ran and is over.
+  expect(authEnd?.kind === "turn-ended" ? authEnd.failure?.delivery : "not a turn end").toBeUndefined();
 
   await control.send(session, "FAIL_RATE_LIMIT");
   const rateEnd = (await collectUntilTurnEnd(control, session, 2)).find((e) => e.kind === "turn-ended");
   expect(rateEnd).toMatchObject({ outcome: "failed", failure: { kind: "rate-limit", retryAfterMs: 2500 } });
+  expect(rateEnd?.kind === "turn-ended" ? rateEnd.failure?.delivery : "not a turn end").toBeUndefined();
 
   await control.send(session, "FAIL_MAX_TOKENS");
   const maxEnd = (await collectUntilTurnEnd(control, session, 3)).find((e) => e.kind === "turn-ended");
-  expect(maxEnd).toMatchObject({ outcome: "failed", failure: { kind: "context-limit" } });
+  // The agent answered the prompt with a terminal stop reason: the turn is settled, delivered.
+  expect(maxEnd).toMatchObject({ outcome: "failed", failure: { kind: "context-limit", delivery: "delivered" } });
 
   // Mid-turn crash emits unknown outcome and closes session
   await control.send(session, "CRASH");

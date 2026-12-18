@@ -523,6 +523,69 @@ describe("Pure resilience transition engine decide(...)", () => {
     );
     expect(withEffects.disposition).toBe("uncertain");
 
+    // A live harness settled the failed turn itself (`delivered`): stop at once — never a resend of a
+    // turn whose effects are final, never uncertain — while the shared burst gate still stands.
+    const delivered = decide(
+      makeAttempt({ delivery: "delivered", hasCommittedSideEffects: true }),
+      { ...rateLimitObs, failure: { ...rateLimitObs.failure, delivery: "delivered" } },
+      route,
+      {},
+      NOW,
+    );
+    expect(delivered.disposition).toBe("stop");
+    expect(delivered.stopReason).toBe("delivered-failed-turn:rate-limit");
+    expect(delivered.nextDue).toBeUndefined();
+    expect(delivered.gateUpdates[0]).toMatchObject({ gate: "gated", untilMs: NOW + 10_000 });
+
+    // Delivered also wins over a verified reset it would otherwise wait for, and over the policy offer.
+    const deliveredQuota = decide(
+      makeAttempt({ delivery: "delivered" }),
+      {
+        failure: {
+          kind: "quota",
+          code: "usage_limit_reached",
+          delivery: "delivered",
+          limit: {
+            class: "quota",
+            scope: "account",
+            resetAtMs: NOW + 60_000,
+            observedAtMs: NOW,
+            source: "provider:usage",
+            confidence: "verified",
+          },
+        },
+        observedAt: NOW,
+      },
+      route,
+      { offer: { delay: () => ({ delayMs: 1 }) } },
+      NOW,
+    );
+    expect(deliveredQuota.disposition).toBe("stop");
+    expect(deliveredQuota.gateUpdates[0]).toMatchObject({ gate: "gated", untilMs: NOW + 61_000 });
+
+    // A turn the harness settled is over even when the adapter also asked to be waited for: a
+    // settled failure stops instead of parking the operation in an adapter-owned wait.
+    const deliveredWhileWaiting = decide(
+      makeAttempt({ delivery: "delivered", adapterWaiting: true, hasCommittedSideEffects: true }),
+      { ...rateLimitObs, failure: { ...rateLimitObs.failure, delivery: "delivered" } },
+      route,
+      {},
+      NOW,
+    );
+    expect(deliveredWhileWaiting.disposition).toBe("stop");
+    expect(deliveredWhileWaiting.stopReason).toBe("delivered-failed-turn:rate-limit");
+    expect(deliveredWhileWaiting.gateUpdates[0]).toMatchObject({ gate: "gated", untilMs: NOW + 10_000 });
+
+    // Without a settled delivery the adapter-owned wait still holds the charge as before.
+    const waiting = decide(
+      makeAttempt({ delivery: "unknown", adapterWaiting: true }),
+      { ...rateLimitObs, failure: { ...rateLimitObs.failure, delivery: "unknown" } },
+      route,
+      {},
+      NOW,
+    );
+    expect(waiting.disposition).toBe("adapter_wait");
+
     // Verified checkpoint + resumeRef -> retry_checkpoint!
     const checkpoint = decide(
       makeAttempt({ delivery: "checkpoint", resumeRef: "ckpt-42" }),

@@ -423,7 +423,8 @@ describe("grokControl", () => {
       const cancelEvents = await collectUntilTurnEnd(iter);
       expect(cancelEvents.find((e) => e.kind === "turn-ended")).toMatchObject({
         outcome: "failed",
-        failure: { kind: "harness", code: "cancelled" },
+        // Grok answered the cancel with a terminal stop reason of its own: delivered.
+        failure: { kind: "harness", code: "cancelled", delivery: "delivered" },
       });
 
       // 6. Cold resume refuses systemAppend, accepts ResumeOptions.effort

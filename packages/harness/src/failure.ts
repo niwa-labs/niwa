@@ -49,11 +49,18 @@ export const TurnFailureLimitSchema = z.object({
 });
 export type TurnFailureLimit = z.output<typeof TurnFailureLimitSchema>;
 
-/** Delivery progress provenance when a turn fails, used to determine safe resend/continuation. */
+/**
+ * Delivery progress provenance when a turn fails, used to determine safe resend/continuation.
+ *
+ * - `delivered`: a live harness ran the turn and its own protocol settled it as failed (a stop
+ *   reason that is not a completion, an error answer of the agent, a native turn marked failed or
+ *   aborted). The prompt was taken in and the turn is over: its side effects, if any, are final.
+ */
 export const TurnFailureDeliverySchema = z.enum([
   "not-sent",
   "rejected",
   "checkpoint",
+  "delivered",
   "interrupted",
   "unknown",
 ]);
@@ -129,6 +136,16 @@ export function turnFailure(
     ...(limit === undefined ? {} : { limit }),
     ...(delivery === undefined ? {} : { delivery }),
   };
+}
+
+/**
+ * Mark a failure as `delivered`: a live harness ran the turn and its own protocol settled it as
+ * failed. Only call this where the harness process itself said the turn was over; never for a
+ * timeout, a lost connection, a process that died or an answer nobody could read. A failure that
+ * already says how far it got (`not-sent`, `rejected`, `checkpoint`, ...) is left as it is.
+ */
+export function deliveredFailure(failure: TurnFailure): TurnFailure {
+  return failure.delivery === undefined ? { ...failure, delivery: "delivered" } : failure;
 }
 
 /** Classify a numeric HTTP status code into a structured TurnFailure. */

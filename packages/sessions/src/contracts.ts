@@ -177,6 +177,7 @@ export const TurnFailureDeliverySchema = z.enum([
   "not-sent",
   "rejected",
   "checkpoint",
+  "delivered",
   "interrupted",
   "unknown",
 ]);

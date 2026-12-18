@@ -819,6 +819,30 @@ test("a turn over its time is cancelled, and what waited behind it goes out only
   expect(await control.state(id)).toBe("idle");
 });
 
+test("a turn over its time stays a timeout when the agent answers the cancel afterwards", async () => {
+  // The grace outlasts the fake's own answer to the cancel, so the agent's stop reason reaches this
+  // side after the timeout already fired.
+  control = await fakeControl({ turnTimeoutMs: 100, cancelGraceMs: 2000 });
+  const { session: id } = await control.start({ prompt: promptFromText(""), cwd: dir });
+  const ended = (async () => {
+    for await (const event of control!.life(id)) {
+      if (event.kind === "turn-ended") return event;
+    }
+    throw new Error("the stream ended before the turn did");
+  })();
+  await control.send(id, "hang");
+  const end = await ended;
+  expect(end).toMatchObject({
+    kind: "turn-ended",
+    turn: 1,
+    outcome: "failed",
+    diagnostic: "The turn timed out",
+    failure: { kind: "harness", code: "timeout" },
+  });
+  // A turn this side gave up on is never delivered, whatever the agent says after the cancel.
+  expect(end.failure?.delivery).toBeUndefined();
+});
+
 test("an effort is the thinkingEffort option of that session, set after the model; the model is not an argument of the process", async () => {
   control = await fakeControl();
   await control.start({ prompt: promptFromText(""), cwd: dir, model: "minimax/MiniMax-M3.1-Flash", effort: "xhigh" });
@@ -1556,4 +1580,46 @@ for await (const chunk of Bun.stdin.stream()) {
     { spawnCwd: journalWorkspace, loadCwd: journalWorkspace, sessionId: legacyNative },
     { spawnCwd: overrideWorkspace, loadCwd: overrideWorkspace, sessionId: "mvs_external_ws" },
   ]);
+});
+
+test("an explicit terminal stop reason is delivered and a bare error answer or unknown stop reason is not", async () => {
+  control = await fakeControl();
+  const { session } = await control.start({ prompt: promptFromText(""), cwd: dir });
+  const endOf = (turn: number) =>
+    new Promise<Extract<LifeEvent, { kind: "turn-ended" }>>((resolve) => {
+      void (async () => {
+        for await (const event of control!.life(session)) {
+          if (event.kind === "turn-ended" && event.turn === turn) {
+            resolve(event);
+            return;
+          }
+        }
+      })();
+    });
+
+  // 1. The agent answered the prompt naming a terminal stop reason: the turn is settled, delivered.
+  await writeFile(join(dir, "structured-scenario"), JSON.stringify({ updates: [], stopReason: "refusal" }));
+  const first = endOf(1);
+  await control.send(session, "one");
+  expect((await first).failure).toEqual({ kind: "provider", code: "refusal", delivery: "delivered" });
+
+  // 2. A stop reason no one recognizes settled nothing a caller can trust.
+  await writeFile(join(dir, "structured-scenario"), JSON.stringify({ updates: [], stopReason: "invalid fixture" }));
+  const second = endOf(2);
+  await control.send(session, "two");
+  const secondEnd = await second;
+  expect(secondEnd).toMatchObject({ kind: "turn-ended", outcome: "failed", failure: { kind: "harness", code: "unknown" } });
+  expect(secondEnd.failure?.delivery).toBeUndefined();
+
+  // 3. A bare JSON-RPC error answer says the prompt was refused or the call failed, not that a turn
+  //    was run and is over: an ambiguous error after tool calls stays for an owner to judge.
+  await writeFile(
+    join(dir, "structured-scenario"),
+    JSON.stringify({ updates: [], error: { code: -32603, message: "Internal error" } }),
+  );
+  const third = endOf(3);
+  await control.send(session, "three");
+  const thirdEnd = await third;
+  expect(thirdEnd).toMatchObject({ kind: "turn-ended", outcome: "failed", failure: { kind: "harness", code: "acp:-32603" } });
+  expect(thirdEnd.failure?.delivery).toBeUndefined();
 });

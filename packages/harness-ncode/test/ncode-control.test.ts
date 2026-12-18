@@ -248,6 +248,8 @@ for await (const chunk of Bun.stdin.stream()) {
       const failurePath = ${JSON.stringify(join(dir, "failure-reason"))};
       const result = message.params.turnId !== detachedTurnId ? { status: "missing" }
         : !ready ? { status: "pending" }
+        : existsSync(${JSON.stringify(join(dir, "abort-turn"))}) ? { status: "aborted" }
+        : existsSync(${JSON.stringify(join(dir, "answerless"))}) ? { status: "completed", answer: null }
         : existsSync(failurePath) ? { status: "failed", reason: readFileSync(failurePath, "utf8") }
         : { status: "completed", answer: JSON.stringify({ word: "recovered" }) };
       send({ jsonrpc: "2.0", id: message.id, result });
@@ -306,8 +308,16 @@ for await (const chunk of Bun.stdin.stream()) {
     else if (message.method === "session/prompt") {
       appendFileSync(${JSON.stringify(join(dir, "prompts.log"))}, JSON.stringify(message.params) + "\\n");
       if (message.params.prompt[0].text.startsWith("fail-native")) {
+        if (existsSync(${JSON.stringify(join(dir, "hold-native"))})) {
+          while (!existsSync(${JSON.stringify(join(dir, "release"))})) await Bun.sleep(10);
+        }
         const turnId = message.params._meta["minimax-code/turnId"];
         const reason = readFileSync(${JSON.stringify(join(dir, "failure-reason"))}, "utf8");
+        if (message.params.prompt[0].text.includes("tools")) {
+          const update = (sessionUpdate, toolCallId) => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "fake-1", update: { sessionUpdate, toolCallId, ...(sessionUpdate === "tool_call" ? { title: "Read", kind: "read", status: "pending" } : { status: "completed" }) } } });
+          update("tool_call", "c1");
+          update("tool_call_update", "c1");
+        }
         send({ jsonrpc: "2.0", id: message.id, error: {
           code: -32603, message: "Raw RPC details", data: { code: "turn_failed", turnId, reason },
         } });
@@ -486,7 +496,7 @@ test.each(["fail-native", "detach"])("Ncode %s failure reaches the journal throu
       await writeFile(join(dir, "release"), "");
     }
     expect(await host.call(actionName("session.turn-wait"), { ...handle, timeoutMs: 5000 }))
-      .toEqual({ status: "ended", how: "failed", diagnostic: reason, failure: { kind: "harness", code: "turn_failed" } });
+      .toEqual({ status: "ended", how: "failed", diagnostic: reason, failure: { kind: "harness", code: "turn_failed", delivery: "delivered" } });
     await expect(host.call(actionName("session.ask"), {
       session, prompt, schema: { type: "string" },
     })).rejects.toThrow(reason);
@@ -498,11 +508,11 @@ test.each(["fail-native", "detach"])("Ncode %s failure reaches the journal throu
         turn,
         how: "failed",
         diagnostic: reason,
-        failure: { kind: "harness", code: "turn_failed" },
+        failure: { kind: "harness", code: "turn_failed", delivery: "delivered" },
         manifest: expect.any(String),
       })));
     expect(records.filter((row) => row.type === "session.turn-result").map((row) => row.data))
-      .toEqual([{ session: ref, turn: 1, how: "failed", diagnostic: reason, failure: { kind: "harness", code: "turn_failed" } }]);
+      .toEqual([{ session: ref, turn: 1, how: "failed", diagnostic: reason, failure: { kind: "harness", code: "turn_failed", delivery: "delivered" } }]);
   } finally {
     await host.close();
     await home.cleanup();
@@ -574,7 +584,9 @@ test("structured Ncode ask rejects a token limit even with schema-valid text", a
 });
 
 test.each([
-  [{ stopReason: "max_tokens" }, "ACP stopped the turn: max_tokens", { kind: "context-limit", code: "max_tokens" }],
+  [{ stopReason: "max_tokens" }, "ACP stopped the turn: max_tokens", { kind: "context-limit", code: "max_tokens", delivery: "delivered" }],
+  // An answer naming no recognized stop reason, and a bare JSON-RPC error answer, settle nothing
+  // a caller can trust: their delivery is left unsaid.
   [{ stopReason: "invalid fixture" }, "ACP returned no recognized stop reason", { kind: "harness", code: "unknown" }],
   [{ error: { code: -32603, message: "private fixture payload" } }, "ACP rejected the prompt (RPC code -32603)", { kind: "harness", code: "acp:-32603" }],
 ])("a failed Ncode turn exposes only a safe diagnostic (%p)", async (response, diagnostic, failure) => {
@@ -590,10 +602,148 @@ test.each([
   });
 });
 
+test("a tool-bearing turn Ncode settled as terminal_empty is delivered and the queued turn runs next", async () => {
+  control = await fakeControl({ files: ["turn-result"] });
+  await writeFile(join(dir, "failure-reason"), "terminal_empty");
+  // Turn 1 stays open until the test lets Ncode answer it, so turn 2 arrives while it runs.
+  await writeFile(join(dir, "hold-native"), "");
+  const { session } = await control.start({ prompt: promptFromText(""), cwd: dir });
+  const turns = control.life(session);
+
+  // Turn 1 called a tool and Ncode then settled the turn itself: `turn_failed` / `terminal_empty`.
+  const one = await control.send(session, "fail-native tools");
+  expect(one.status).toBe("started");
+  expect(one.turn).toBe(1);
+
+  // Turn 2 goes in on the same session while turn 1 is still running: Ncode queues it behind the
+  // running turn, and nothing has to drain that queue by hand.
+  const two = await control.send(session, "run a turn");
+  expect(two.status).toBe("queued");
+  expect(two.turn).toBe(2);
+
+  // Let turn 1's own answer through; both turns then end in order on the one stream.
+  await writeFile(join(dir, "release"), "");
+  const seen: LifeEvent[] = [];
+  for await (const event of turns) {
+    seen.push(event);
+    if (event.kind === "turn-ended" && event.turn === 2) break;
+  }
+  const ends = seen.flatMap((event, at) => (event.kind === "turn-ended" ? [{ event, at }] : []));
+  expect(ends.map(({ event }) => event.turn)).toEqual([1, 2]);
+  const firstEnd = ends[0]!;
+  expect(seen.slice(0, firstEnd.at + 1).some((event) => event.kind === "tool-call")).toBe(true);
+  expect(firstEnd.event).toEqual({
+    kind: "turn-ended",
+    turn: 1,
+    at: expect.any(Number),
+    outcome: "failed",
+    diagnostic: "terminal_empty",
+    // Settled by Ncode's own protocol answer: delivered, so nothing is left to reconcile.
+    failure: { kind: "harness", code: "turn_failed", delivery: "delivered" },
+  });
+  // Turn 2 began only after turn 1 had ended, and ended of itself.
+  expect(seen.slice(firstEnd.at + 1).some((event) => event.kind === "turn-started" && event.turn === 2)).toBe(true);
+  expect(seen.at(-1)).toMatchObject({ kind: "turn-ended", turn: 2, outcome: "completed" });
+  // One session throughout, and both prompts reached Ncode.
+  expect((await readFile(join(dir, "sessions.log"), "utf8")).trim().split("\n")).toHaveLength(1);
+  expect((await readFile(join(dir, "prompts.log"), "utf8")).trim().split("\n")).toHaveLength(2);
+});
+
+test("a turn Ncode ran out of time on is never stamped delivered", async () => {
+  control = await fakeControl({ turnTimeoutMs: 150, callTimeoutMs: 150, cancelGraceMs: 150 });
+  const { session } = await control.start({ prompt: promptFromText(""), cwd: dir });
+  const ended = firstTurnEnded(control.life(session));
+  await control.send(session, "hang");
+  const end = (await ended).at(-1);
+  expect(end).toMatchObject({
+    kind: "turn-ended",
+    turn: 1,
+    outcome: "failed",
+    failure: { kind: "harness", code: "timeout" },
+  });
+  // Nobody can say what became of a turn that was cut off, so its delivery is left unsaid.
+  expect(end?.kind === "turn-ended" ? end.failure?.delivery : "no-turn").toBeUndefined();
+});
+
+/** The turn-ended event of turn 1 on a fresh stream. */
+async function collectFirstTurnEnd(session: SessionId): Promise<Extract<LifeEvent, { kind: "turn-ended" }>> {
+  for await (const event of control!.life(session)) {
+    if (event.kind === "turn-ended") return event;
+  }
+  throw new Error("the stream ended before the turn did");
+}
+
 test.each([
-  [{ error: { code: -32603, message: "Internal error" } }, "ACP rejected the prompt (RPC code -32603)"],
-  [{ stopReason: "cancelled" }, "ACP stopped the turn: cancelled"],
-])("Ncode subscription exhausted informational chunk marks failed turn (%p) as rate-limit", async (response, diagnostic) => {
+  ["failed", "failure-reason", "terminal_empty", "terminal_empty", "turn_failed"],
+  ["aborted", "abort-turn", undefined, "Ncode recorded the turn as aborted", "aborted"],
+  ["missing_answer", "answerless", undefined, "Ncode recorded no final answer", "missing_answer"],
+] as const)("Ncode recovery %s settles the turn as delivered", async (_kase, marker, reason, diagnostic, code) => {
+  control = await fakeControl({ files: ["turn-result"] });
+  if (reason !== undefined) await writeFile(join(dir, "failure-reason"), reason);
+  if (marker !== "failure-reason") await writeFile(join(dir, marker), "");
+  const { session } = await control.start({ prompt: promptFromText(""), cwd: dir });
+  const ended = collectFirstTurnEnd(session);
+  await control.send(session, "detach");
+  await writeFile(join(dir, "release"), "");
+  expect(await ended).toMatchObject({
+    kind: "turn-ended",
+    turn: 1,
+    outcome: "failed",
+    diagnostic,
+    // Ncode's own record of this turn settled it: the turn ran and it is over.
+    failure: { kind: "harness", code, delivery: "delivered" },
+  });
+});
+
+test.each([
+  ["failed", "failure-reason", "terminal_empty"],
+  ["aborted", "abort-turn", undefined],
+] as const)("a turn Ncode records as %s after this side timed out is a timeout, never delivered", async (_kase, marker, reason) => {
+  control = await fakeControl({ files: ["turn-result"], turnTimeoutMs: 100, cancelGraceMs: 5000 });
+  if (reason !== undefined) await writeFile(join(dir, "failure-reason"), reason);
+  if (marker !== "failure-reason") await writeFile(join(dir, marker), "");
+  const { session } = await control.start({ prompt: promptFromText(""), cwd: dir });
+  const ended = collectFirstTurnEnd(session);
+  await control.send(session, "detach");
+  // The turn runs past its time here; the record is only asked for after this side gave up on it.
+  await Bun.sleep(300);
+  await writeFile(join(dir, "release"), "");
+  const end = await ended;
+  expect(end).toMatchObject({
+    kind: "turn-ended",
+    turn: 1,
+    outcome: "failed",
+    diagnostic: "The turn timed out",
+    failure: { kind: "harness", code: "timeout" },
+  });
+  expect(end.failure?.delivery).toBeUndefined();
+});
+
+test("a turn Ncode reports failed after this side timed out is a timeout, never delivered", async () => {
+  control = await fakeControl({ files: ["turn-result"], turnTimeoutMs: 100, cancelGraceMs: 5000 });
+  await writeFile(join(dir, "failure-reason"), "terminal_empty");
+  await writeFile(join(dir, "hold-native"), "");
+  const { session } = await control.start({ prompt: promptFromText(""), cwd: dir });
+  const ended = collectFirstTurnEnd(session);
+  await control.send(session, "fail-native tools");
+  // The prompt goes unanswered until this side gave up on the turn.
+  await Bun.sleep(300);
+  await writeFile(join(dir, "release"), "");
+  const end = await ended;
+  expect(end).toMatchObject({
+    kind: "turn-ended",
+    turn: 1,
+    outcome: "failed",
+    diagnostic: "The turn timed out",
+    failure: { kind: "harness", code: "timeout" },
+  });
+  expect(end.failure?.delivery).toBeUndefined();
+});
+
+test.each([
+  [{ error: { code: -32603, message: "Internal error" } }, "ACP rejected the prompt (RPC code -32603)", undefined],
+  [{ stopReason: "cancelled" }, "ACP stopped the turn: cancelled", "delivered" as const],
+])("Ncode subscription exhausted informational chunk marks failed turn (%p) as rate-limit", async (response, diagnostic, delivery) => {
   control = await fakeControl();
   await writeFile(join(dir, "structured-scenario"), JSON.stringify({
     ...response,
@@ -610,7 +760,12 @@ test.each([
     at: expect.any(Number),
     outcome: "failed",
     diagnostic,
-    failure: { kind: "rate-limit", code: "subscription_exhausted" },
+    // Only the answer naming the terminal stop reason was settled by the agent itself.
+    failure: {
+      kind: "rate-limit",
+      code: "subscription_exhausted",
+      ...(delivery === undefined ? {} : { delivery }),
+    },
   });
 });
 
@@ -647,7 +802,7 @@ test("Ncode subscription recovered clears the exhausted flag for subsequent fail
     kind: "turn-ended",
     turn: 2,
     outcome: "failed",
-    failure: { kind: "rate-limit", code: "subscription_exhausted" },
+    failure: { kind: "rate-limit", code: "subscription_exhausted", delivery: "delivered" },
   });
 
   await writeFile(join(dir, "structured-scenario"), JSON.stringify({

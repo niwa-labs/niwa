@@ -225,7 +225,8 @@ test("interrupt sends native cancel and closes the turn, and full mode sets its 
   const events = watch(control, session);
   await control.interrupt(session);
   expect((await events).find((event) => event.kind === "turn-ended")).toMatchObject({
-    outcome: "failed", failure: { code: "cancelled" },
+    // Antigravity answered the cancel with a terminal stop reason of its own: delivered.
+    outcome: "failed", failure: { code: "cancelled", delivery: "delivered" },
   });
   expect(await control.state(session)).toBe("idle");
   const incoming = await frames();
