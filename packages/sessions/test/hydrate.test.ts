@@ -10,7 +10,9 @@ import {
   keptAnswerFields,
   keptDiagnosticFields,
   keptSettledResult,
+  settledValueBytes,
   storedDiagnostic,
+  tooLargeNote,
 } from "../src/hydrate.ts";
 import { SessionTurnEnded, SessionTurnResult, SessionTurnSettled } from "../src/records.ts";
 
@@ -171,4 +173,16 @@ test("a settled ended diagnostic offloads and other settled statuses pass throug
   const noAnswer = keptSettledResult({ status: "no-answer" }, artifacts);
   expect(hydrateSettledResult(noAnswer, artifacts)).toEqual({ status: "no-answer" });
   expect(() => hydrateSettledResult(kept, undefined)).toThrow(ArtifactMissing);
+});
+
+test("a note for a payload past the limit names it with its size and the limit, and JSON size counts escapes", () => {
+  const limit = 16 * 1024 * 1024;
+  const note = tooLargeNote("turn answer", limit + 1, limit);
+  expect(note).toContain("turn answer");
+  expect(note).toContain(String(limit + 1));
+  expect(note).toContain(String(limit));
+  expect(note.length).toBeLessThan(200);
+  expect(settledValueBytes("plain")).toBe(Buffer.byteLength('"plain"', "utf8"));
+  expect(settledValueBytes('"'.repeat(9))).toBe(20);
+  expect(settledValueBytes(undefined)).toBeUndefined();
 });

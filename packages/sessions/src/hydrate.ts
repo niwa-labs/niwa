@@ -50,6 +50,20 @@ export function storedDiagnostic(
   return storedText(value, ref, artifacts);
 }
 
+/**
+ * The note a caller reads in place of a payload no artifact may hold. It is one bounded sentence
+ * that names the payload, its full size and the limit, so nothing is dropped without saying so.
+ */
+export function tooLargeNote(what: string, size: number, limit: number): string {
+  return `the ${what} is ${String(size)} bytes, more than the ${String(limit)} bytes an artifact may hold: it was not kept`;
+}
+
+/** The bytes of a value as an artifact of JSON would hold it; undefined when JSON has no text for it. */
+export function settledValueBytes(value: unknown): number | undefined {
+  const json = JSON.stringify(value);
+  return json === undefined ? undefined : Buffer.byteLength(json, "utf8");
+}
+
 /** A turn result with its answer and diagnostic read back, and its storage references removed. */
 export function hydrateTurnResult(
   result: StoredTurnResult,

@@ -67,7 +67,7 @@ import {
   specsOf,
   toolNameOf,
 } from "@niwa-labs/core";
-import { CORE_TYPES } from "@niwa-labs/core";
+import { ARTIFACT_MAX_BYTES, ArtifactTooLarge, CORE_TYPES } from "@niwa-labs/core";
 import { HISTORY_ACCELERATOR, MCP_TURN_SESSIONS, SIGNAL_HANDLER, plugin, bindingOf } from "@niwa-labs/plugin";
 import { GLANCE_SLICE, SURFACE_SOURCE, UI_MODULE } from "@niwa-labs/surface/contract";
 import { bindSignalOffers, createSignalBus } from "@niwa-labs/signal";
@@ -210,7 +210,9 @@ import {
   keptAnswerFields,
   keptDiagnosticFields,
   keptSettledResult,
+  settledValueBytes,
   storedDiagnostic,
+  tooLargeNote,
 } from "./hydrate.ts";
 import { ModelCatalog } from "./model-catalog.ts";
 import { defineProfiles, type SessionProfiles } from "./actions.ts";
@@ -1398,11 +1400,24 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 }
                 continue;
               }
-              ops.delete(operation);
               const id = `turn-settled:${createHash("sha256").update(stableJson([ref, operation])).digest("hex")}`;
-              await api
-                .emit(SessionTurnSettled, { session: ref, operation, result: keptSettledResult(result, api.artifacts) }, { id })
-                .catch(() => undefined);
+              try {
+                const kept = keptSettledResult(result, api.artifacts);
+                await api.emit(SessionTurnSettled, { session: ref, operation, result: kept }, { id });
+                // Only a standing record takes the operation out of tracking: a failed write leaves it
+                // for a later pass, and one operation's failure never drops the operations beside it.
+                ops.delete(operation);
+              } catch (error) {
+                if (!(error instanceof ArtifactTooLarge)) continue;
+                const note = tooLargeNote("settled turn result", error.size, error.limit);
+                try {
+                  const kept = keptSettledResult({ status: "ended", how: "failed", diagnostic: note }, api.artifacts);
+                  await api.emit(SessionTurnSettled, { session: ref, operation, result: kept }, { id });
+                  ops.delete(operation);
+                } catch {
+                  // Left tracked on purpose: the next pass tries again.
+                }
+              }
             }
             if (ops.size === 0) openTracked.delete(ref);
           }
@@ -1963,16 +1978,74 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 const going = interrupting.get(ref);
                 const interrupted = !discarded && going !== undefined && (tracked === undefined || wasGoing(ref, going, turn));
                 if (!discarded) interrupting.delete(ref);
-                const how: TurnEnding = discarded
+                const endedHow: TurnEnding = discarded
                   ? "failed"
                   : interrupted || cancelled
                     ? "interrupted"
                     : ((event.outcome ?? "completed") as TurnEnding);
-                const diagnostic = event.kind === "turn-ended" && (how === "failed" || how === "unknown")
+                let how: TurnEnding = endedHow;
+                let diagnostic = event.kind === "turn-ended" && (endedHow === "failed" || endedHow === "unknown")
                   ? event.diagnostic : undefined;
-                const failure = event.kind === "turn-ended" && how === "failed" ? event.failure : undefined;
+                let failure = event.kind === "turn-ended" && endedHow === "failed" ? event.failure : undefined;
                 const usage = event.kind === "turn-ended" ? event.usage : undefined;
-                const stderr = event.kind === "turn-ended" && (how === "failed" || how === "unknown") ? keptStderr(event) : {};
+                const stderr = event.kind === "turn-ended" && (endedHow === "failed" || endedHow === "unknown") ? keptStderr(event) : {};
+                // A diagnostic past the artifact limit is not kept: the record says so with its size and
+                // the limit instead, so the turn still settles and nothing is dropped in silence.
+                if (diagnostic !== undefined) {
+                  const size = Buffer.byteLength(diagnostic, "utf8");
+                  if (size > ARTIFACT_MAX_BYTES) diagnostic = tooLargeNote("turn diagnostic", size, ARTIFACT_MAX_BYTES);
+                }
+                let answer: string | undefined;
+                if (tracked !== undefined && event.kind === "turn-ended" && endedHow === "completed") {
+                  answer = event.answer;
+                  if (!answer?.trim() && event.readAnswer !== undefined) {
+                    answer = await event.readAnswer().catch(() => undefined);
+                  }
+                }
+                const usageObj = usage === undefined ? {} : { usage };
+                let settledPayload: z.output<typeof TurnSettledResult> | undefined;
+                if (tracked !== undefined && event.kind === "turn-ended" && endedHow === "completed") {
+                  if (answer === undefined || answer.trim() === "") {
+                    settledPayload = { status: "no-answer" };
+                  } else if (tracked.schema === undefined) {
+                    settledPayload = { status: "completed", value: answer, ...usageObj };
+                  } else {
+                    const text = answer.trim();
+                    const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(text);
+                    try {
+                      const parsedJson = JSON.parse(fenced?.[1] ?? text);
+                      const parsedSchema = z.fromJSONSchema(tracked.schema).safeParse(parsedJson);
+                      settledPayload = parsedSchema.success
+                        ? { status: "completed", value: z.json().parse(parsedSchema.data), ...usageObj }
+                        : { status: "invalid-answer" };
+                    } catch {
+                      settledPayload = { status: "invalid-answer" };
+                    }
+                  }
+                }
+                // An answer past what an artifact may hold is not kept either, whether its own text is
+                // too large or its JSON form is: the turn ends failed with the note, never completed.
+                let refused: string | undefined;
+                if (answer !== undefined) {
+                  const size = Buffer.byteLength(answer, "utf8");
+                  if (size > ARTIFACT_MAX_BYTES) refused = tooLargeNote("turn answer", size, ARTIFACT_MAX_BYTES);
+                }
+                if (refused === undefined && settledPayload?.status === "completed") {
+                  const size = settledValueBytes(settledPayload.value);
+                  if (size !== undefined && size > ARTIFACT_MAX_BYTES) {
+                    refused = tooLargeNote("turn answer as JSON", size, ARTIFACT_MAX_BYTES);
+                  }
+                }
+                const answerFields = refused === undefined && answer !== undefined
+                  ? keptAnswerFields(answer, api.artifacts)
+                  : {};
+                if (refused !== undefined) {
+                  how = "failed";
+                  diagnostic = refused;
+                  failure = { kind: "harness", delivery: "rejected", retryable: false };
+                  answer = undefined;
+                  settledPayload = undefined;
+                }
                 const explained = event.kind === "turn-ended" && (how === "failed" || how === "unknown")
                   ? (() => { const boxed = boxOfSession(ref); return diagnosis(boxed?.mark, boxed?.view, event, diagnostic); })()
                   : {};
@@ -1986,13 +2059,6 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                   ...stderr,
                   ...explained,
                 };
-                let answer: string | undefined;
-                if (tracked !== undefined && event.kind === "turn-ended" && how === "completed") {
-                  answer = event.answer;
-                  if (!answer?.trim() && event.readAnswer !== undefined) {
-                    answer = await event.readAnswer().catch(() => undefined);
-                  }
-                }
                 const boundOp = activeTurnOps.get(`${ref}\0${String(turn)}`) ?? pendingTurnOps.get(ref)?.shift();
                 activeTurnOps.delete(`${ref}\0${String(turn)}`);
                 const telemetryOpId = boundOp?.op ?? owner?.operation ?? `turn:${ref}:${String(turn)}`;
@@ -2017,34 +2083,14 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                     const backgroundAwaitsSettled =
                       !isTurnSubmit && opPolicy?.driverMode === "background" && milestone === "settled";
                     if (!backgroundAwaitsSettled) {
-                      let settledPayload: z.output<typeof TurnSettledResult> | undefined;
-                      if (isTurnSubmit && tracked !== undefined) {
-                        const usageObj = usage === undefined ? {} : { usage };
-                        if (answer === undefined || answer.trim() === "") {
-                          settledPayload = { status: "no-answer" };
-                        } else if (tracked.schema === undefined) {
-                          settledPayload = { status: "completed", value: answer, ...usageObj };
-                        } else {
-                          const text = answer.trim();
-                          const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(text);
-                          try {
-                            const parsedJson = JSON.parse(fenced?.[1] ?? text);
-                            const parsedSchema = z.fromJSONSchema(tracked.schema).safeParse(parsedJson);
-                            settledPayload = parsedSchema.success
-                              ? { status: "completed", value: z.json().parse(parsedSchema.data), ...usageObj }
-                              : { status: "invalid-answer" };
-                          } catch {
-                            settledPayload = { status: "invalid-answer" };
-                          }
-                        }
-                      }
+                      const payload = isTurnSubmit && tracked !== undefined ? settledPayload : undefined;
                       ledger.recordSuccess({
                         op: boundOp.op,
                         attempt: boundOp.attempt,
                         session: ref,
-                        ...(settledPayload === undefined
+                        ...(payload === undefined
                           ? {}
-                          : { milestone: "settled" as const, resultPayload: settledPayload }),
+                          : { milestone: "settled" as const, resultPayload: payload }),
                       });
                       if (isTurnSubmit) {
                         void ledger.flushOutbox();
@@ -2137,7 +2183,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 api.db.transaction((tx) => {
                   let at: number;
                   if (tracked !== undefined) {
-                    const result = { ...data, ...keptAnswerFields(answer, api.artifacts) };
+                    const result = { ...data, ...answerFields };
                     if (discarded) {
                       const rec = markSynced(tx.emit(SessionTurnResult, result));
                       at = rec.at;

@@ -419,6 +419,83 @@ test("a wait reads only its own turn artifact and ignores a missing one", async 
   }
 }, 20_000);
 
+test("answers and diagnostics past the artifact limit settle as bounded failures and turns go on", async () => {
+  const home = await tempHome();
+  const control = new TurnControl(sessionId(HARNESS, "overflow-1"));
+  const limit = 16 * 1024 * 1024;
+  const hugeAnswer = "a".repeat(limit + 1);
+  const hugeDiagnostic = "d".repeat(limit + 1);
+  const escapedAnswer = '"'.repeat(9 * 1024 * 1024); // 9 MiB of text, past 16 MiB once escaped as JSON
+  const escapedSize = Buffer.byteLength(JSON.stringify(escapedAnswer), "utf8");
+  control.onSend = (turn, message) => {
+    control.push({ kind: "turn-started", turn });
+    if (message === "huge-answer") control.push({ kind: "turn-ended", turn, outcome: "completed", answer: hugeAnswer });
+    else if (message === "escaped-answer") control.push({ kind: "turn-ended", turn, outcome: "completed", answer: escapedAnswer });
+    else if (message === "huge-diagnostic") {
+      control.push({ kind: "turn-ended", turn, outcome: "failed", diagnostic: hugeDiagnostic, failure: { kind: "harness" } });
+    } else control.push({ kind: "turn-ended", turn, outcome: "completed", answer: "small answer" });
+  };
+  const host = createNiwa({ home: home.path });
+  host.use(sessions({ sandbox: openBoxes(), harnesses: [{ instance: makeHarness(), control }] }));
+  try {
+    await host.serve();
+    const { session, ref } = await host.call(sessionStart, { harness: HARNESS, prompt: "" });
+    const refused = async (message: string, size: number, asJson: boolean): Promise<void> => {
+      const sent = await host.call(sessionTurnSend, { session, message });
+      const waited = await host.call(sessionTurnWait, { ...sent.handle, timeoutMs: 3000 });
+      expect(waited).toMatchObject({ status: "ended", how: "failed" });
+      const diagnostic = waited.status === "ended" ? waited.diagnostic ?? "" : "";
+      expect(diagnostic).toContain(String(size));
+      expect(diagnostic).toContain(String(limit));
+      expect(diagnostic).toContain(asJson ? "as JSON" : "turn");
+      expect(Buffer.byteLength(diagnostic, "utf8")).toBeLessThan(1024);
+    };
+    await refused("huge-answer", limit + 1, false);
+    await refused("escaped-answer", escapedSize, true);
+    await refused("huge-diagnostic", limit + 1, false);
+
+    // The session and its leases are free after every refusal: a normal turn still completes.
+    const ok = await host.call(sessionTurnSend, { session, message: "small" });
+    expect(await host.call(sessionTurnWait, { ...ok.handle, timeoutMs: 3000 })).toEqual({
+      status: "completed",
+      value: "small answer",
+    });
+
+    const results = (await host.records.read({ types: [SessionTurnResult] })).map((row) => row.data);
+    expect(results).toHaveLength(4);
+    for (const row of results.slice(0, 3)) {
+      expect(row.how).toBe("failed");
+      expect("answer" in row).toBe(false);
+      expect("answerArtifact" in row).toBe(false);
+      expect(row.diagnostic).toContain(String(limit));
+    }
+    expect(results[3]).toMatchObject({ turn: 4, how: "completed", answer: "small answer" });
+
+    const ended = (await host.records.read({ types: [SessionTurnEnded] })).map((row) => row.data);
+    expect(ended).toHaveLength(4);
+    for (const row of ended.slice(0, 3)) {
+      expect("diagnosticArtifact" in row).toBe(false);
+      expect(row.diagnostic).toContain(String(limit));
+    }
+
+    const settled = (await host.records.read({ types: [SessionTurnSettled] })).map((row) => row.data);
+    const refusedSettled = settled.slice(0, 3).map((row) => row.result);
+    for (const result of refusedSettled) {
+      expect(result.status).toBe("ended");
+      if (result.status !== "ended") throw new Error("ended expected");
+      expect(result.diagnostic).toContain(String(limit));
+    }
+
+    for (const row of [...results, ...ended, ...settled]) {
+      expect(Buffer.byteLength(JSON.stringify(row), "utf8")).toBeLessThan(64 * 1024);
+    }
+    expect(ref).toBeString();
+  } finally {
+    await host.close();
+    await home.cleanup();
+  }
+}, 30_000);
+
 test("512 KiB to 2 MiB prompts flow through start, send, ask and resume without journal overflow", async () => {
   const home = await tempHome();
   let nextNative = 0;
