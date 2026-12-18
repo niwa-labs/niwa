@@ -604,6 +604,39 @@ describe("bin/niwa.ts runtime import-graph guard and fast paths", () => {
       expect(tmuxLine.out).toContain("##(x)");
       assertNoHeavyModulesLoaded(tmuxLine.loaded);
 
+      // Existing formats keep working when a token is supplied via env and owner.token is malformed.
+      writeFileSync(join(server.home, "owner.token"), "bad token value");
+      const envWithToken = { [TOKEN_ENV]: "Tok12345" };
+      const claudeWithEnv = await runWithImportTrace(["--home", server.home, "statusline", "claude"], {
+        stdin: JSON.stringify({ worktree: { path: "/tmp/wt" }, context_window: { used_percentage: 55 } }),
+        env: envWithToken,
+      });
+      expect(claudeWithEnv.code, claudeWithEnv.err).toBe(0);
+      expect(claudeWithEnv.out).toContain("Approve");
+      assertNoHeavyModulesLoaded(claudeWithEnv.loaded);
+
+      const tmuxWithEnv = await runWithImportTrace(["--home", server.home, "statusline", "tmux"], {
+        env: envWithToken,
+      });
+      expect(tmuxWithEnv.code, tmuxWithEnv.err).toBe(0);
+      expect(tmuxWithEnv.out).toContain("##(x)");
+      assertNoHeavyModulesLoaded(tmuxWithEnv.loaded);
+
+      const zshWithEnv = await runWithImportTrace(["--home", server.home, "statusline", "zsh"], {
+        env: envWithToken,
+      });
+      expect(zshWithEnv.code, zshWithEnv.err).toBe(0);
+      expect(zshWithEnv.out).toContain("\\$(y)");
+      assertNoHeavyModulesLoaded(zshWithEnv.loaded);
+
+      const starshipWithEnv = await runWithImportTrace(["--home", server.home, "statusline", "starship"], {
+        env: envWithToken,
+      });
+      expect(starshipWithEnv.code, starshipWithEnv.err).toBe(0);
+      expect(starshipWithEnv.out).toContain("Approve");
+      assertNoHeavyModulesLoaded(starshipWithEnv.loaded);
+      rmSync(join(server.home, "owner.token"), { force: true });
+
       // Offline statusline exits 0 cleanly with empty output, or wrapped command output when --wrap is used.
       const offlineLine = await runWithImportTrace(["--home", offlineHome, "statusline", "claude"], {
         stdin: JSON.stringify({ cwd: "/tmp/demo" }),
@@ -681,6 +714,224 @@ describe("bin/niwa.ts runtime import-graph guard and fast paths", () => {
       assertNoHeavyModulesLoaded(glanceExplicitHuman.loaded);
 
       expect(server.received.filter((m) => m["op"] === "describe")).toEqual([]);
+    } finally {
+      rmSync(offlineHome, { recursive: true, force: true });
+      await server.close();
+    }
+  }, 40_000);
+
+  test("niwa statusline agy runs on the zero-Zod fast path with global progress scope, owner labels, flags, and offline silence", async () => {
+    const progressDoc = {
+      view: "progress",
+      audience: "owner",
+      scope: { kind: "project", root: "r-1", rootName: "repo", branch: "main" },
+      asOf: 1_700_000_000_000,
+      sections: [
+        {
+          id: "active",
+          title: "Active execution",
+          status: "fresh",
+          total: 2,
+          items: [
+            {
+              id: "mission/m-1",
+              subject: { kind: "mission", id: "m-1" },
+              severity: "act",
+              short: "repo",
+              title: "Repo rollout",
+              origin: "system",
+              measures: [{ kind: "count", value: 2, label: "activeWorkers" }],
+              open: { type: "entity", ref: { kind: "mission", id: "m-1" } },
+              commands: [],
+              progress: {
+                unit: "rounds",
+                criticalSteps: 6,
+                totalWork: 16,
+                parallelism: 2,
+                done: 4,
+                total: 6,
+                tree: [],
+              },
+            },
+            {
+              id: "mission/m-2",
+              subject: { kind: "mission", id: "m-2" },
+              severity: "act",
+              short: "web",
+              title: "Web rollout",
+              origin: "system",
+              measures: [{ kind: "count", value: 1, label: "activeWorkers" }],
+              open: { type: "entity", ref: { kind: "mission", id: "m-2" } },
+              commands: [],
+              progress: {
+                unit: "rounds",
+                criticalSteps: 2,
+                totalWork: 4,
+                parallelism: 1,
+                done: 1,
+                total: 4,
+                tree: [],
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const readInputs: Array<Record<string, unknown>> = [];
+    const server = await startMockHost((msg, socket) => {
+      const id = msg["id"] as number;
+      if (msg["op"] === "hello") {
+        socket.write(`${JSON.stringify({ id, ok: true, value: { client: { kind: "client", id: msg["client"] } } })}\n`);
+        return;
+      }
+      if (msg["op"] === "call" && msg["action"] === "surface.read") {
+        const input = (msg["input"] ?? {}) as Record<string, unknown>;
+        readInputs.push(input);
+        const value = input["view"] === "empty" ? { ...progressDoc, sections: [] } : progressDoc;
+        socket.write(
+          `${JSON.stringify({
+            id,
+            ok: true,
+            value: { state: "ok", value, stamp: { epoch: "e1", policy: "p1", rev: "r1" } },
+          })}\n`,
+        );
+        return;
+      }
+      socket.write(`${JSON.stringify({ id, ok: false, error: "unexpected", code: "Unexpected" })}\n`);
+    });
+    const offlineHome = mkdtempSync(join(tmpdir(), "niwa-cli-offline-agy-"));
+    try {
+      writeFileSync(join(server.home, "owner.token"), "owner123");
+      const ownerEnv = { [TOKEN_ENV]: "owner123" };
+
+      const agyLine = await runWithImportTrace(["--home", server.home, "statusline", "agy"], { env: ownerEnv });
+      expect(agyLine.code, agyLine.err).toBe(0);
+      expect(agyLine.out.trim()).toBe("Repo rollout [████░░] 4/6 · 2w +1");
+      assertNoHeavyModulesLoaded(agyLine.loaded);
+      expect(readInputs.at(-1)).toMatchObject({
+        view: "progress",
+        scope: { global: true },
+        audience: "owner",
+      });
+
+      const asciiFiltered = await runWithImportTrace(
+        ["--home", server.home, "statusline", "agy", "--ascii", "--mission", "m-2"],
+        { env: ownerEnv },
+      );
+      expect(asciiFiltered.code, asciiFiltered.err).toBe(0);
+      expect(asciiFiltered.out.trim()).toBe("Web rollout [##----] 1/4 · 1w");
+      assertNoHeavyModulesLoaded(asciiFiltered.loaded);
+
+      const focused = await runWithImportTrace(
+        ["--home", server.home, "statusline", "agy", "--focus", "m-1"],
+        { env: ownerEnv },
+      );
+      expect(focused.code, focused.err).toBe(0);
+      expect(focused.out.trim()).toBe("Repo rollout [████░░] 4/6 · 2w");
+      assertNoHeavyModulesLoaded(focused.loaded);
+
+      const hereLine = await runWithImportTrace(["--home", server.home, "statusline", "agy", "--here", "--width", "40"], {
+        env: ownerEnv,
+      });
+      expect(hereLine.code, hereLine.err).toBe(0);
+      const hereInput = readInputs.at(-1)!;
+      expect(hereInput["scope"]).toBeObject();
+      expect((hereInput["scope"] as Record<string, unknown>)["global"]).toBeUndefined();
+      expect(typeof (hereInput["scope"] as Record<string, unknown>)["cwd"]).toBe("string");
+
+      const colored = await runWithImportTrace(["--home", server.home, "statusline", "agy", "--color"], { env: ownerEnv });
+      expect(colored.code, colored.err).toBe(0);
+      expect(colored.out).toContain("\x1b[");
+      expect(colored.out.trimEnd().endsWith("\x1b[0m")).toBe(true);
+
+      const tinyLine = await runWithImportTrace(
+        ["--home", server.home, "statusline", "agy", "--width", "2"],
+        { env: ownerEnv },
+      );
+      expect(tinyLine.code, tinyLine.err).toBe(0);
+      expect(Bun.stringWidth(tinyLine.out.replace(/\r?\n$/, ""))).toBeLessThanOrEqual(2);
+
+      const wrappedLongPrefix = await runWithImportTrace(
+        [
+          "--home",
+          server.home,
+          "statusline",
+          "agy",
+          "--width",
+          "40",
+          "--wrap",
+          "printf 'PPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPPP'",
+        ],
+        { env: ownerEnv },
+      );
+      expect(wrappedLongPrefix.code, wrappedLongPrefix.err).toBe(0);
+      const wrappedLongText = wrappedLongPrefix.out.replace(/\r?\n$/, "");
+      expect(Bun.stringWidth(wrappedLongText)).toBeLessThanOrEqual(40);
+      expect(wrappedLongText).toContain("·");
+
+      const wrappedSanitized = await runWithImportTrace(
+        [
+          "--home",
+          server.home,
+          "statusline",
+          "agy",
+          "--wrap",
+          "printf '\x1b[31mred\x1b[0m\nsecond'",
+        ],
+        { env: ownerEnv },
+      );
+      expect(wrappedSanitized.code, wrappedSanitized.err).toBe(0);
+      expect(wrappedSanitized.out.startsWith("red second · ")).toBe(true);
+      expect(wrappedSanitized.out).not.toContain("\x1b");
+
+      const idleWrapped = await runWithImportTrace(
+        [
+          "--home",
+          server.home,
+          "statusline",
+          "agy",
+          "--view",
+          "empty",
+          "--wrap",
+          "printf 'custom-agy'",
+        ],
+        { env: ownerEnv },
+      );
+      expect(idleWrapped.code, idleWrapped.err).toBe(0);
+      expect(idleWrapped.out).toBe("");
+
+      writeFileSync(join(server.home, "owner.token"), "bad token value");
+      const malformedOwner = await runWithImportTrace(["--home", server.home, "statusline", "agy"], {
+        env: ownerEnv,
+      });
+      expect(malformedOwner.code, malformedOwner.err).toBe(0);
+      expect(readInputs.at(-1)).toMatchObject({ audience: "publicLine" });
+      expect(malformedOwner.out.trim()).toBe("Repo rollout [████░░] 4/6 · 2w +1");
+
+      rmSync(join(server.home, "owner.token"), { force: true });
+      const publicLine = await runWithImportTrace(["--home", server.home, "statusline", "agy"]);
+      expect(publicLine.code, publicLine.err).toBe(0);
+      expect(readInputs.at(-1)).toMatchObject({ audience: "publicLine" });
+      expect(publicLine.out.trim()).toBe("Repo rollout [████░░] 4/6 · 2w +1");
+      assertNoHeavyModulesLoaded(publicLine.loaded);
+
+      const offlineAgy = await runWithImportTrace(["--home", offlineHome, "statusline", "agy"]);
+      expect(offlineAgy.code).toBe(0);
+      expect(offlineAgy.out).toBe("");
+      assertNoHeavyModulesLoaded(offlineAgy.loaded);
+
+      const wrappedOfflineAgy = await runWithImportTrace([
+        "--home",
+        offlineHome,
+        "statusline",
+        "agy",
+        "--wrap",
+        "printf 'custom-agy'",
+      ]);
+      expect(wrappedOfflineAgy.code).toBe(0);
+      expect(wrappedOfflineAgy.out).toBe("");
+      assertNoHeavyModulesLoaded(wrappedOfflineAgy.loaded);
     } finally {
       rmSync(offlineHome, { recursive: true, force: true });
       await server.close();

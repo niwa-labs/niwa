@@ -1030,4 +1030,60 @@ describe("workflow surface sources, slices, and UI module", () => {
     expect(implNode.estimateSource).toBe("history");
     expect(implNode.toolCalls).toBe(10);
   });
+
+  test("workflows.runs exposes parentRun as a related run ref on child runs", () => {
+    const journal = new MemoryJournal();
+    const store = new RunStore();
+    const parentId = RunId.parse("run-aaaaaa");
+    const childId = RunId.parse("run-bbbbbb");
+    journal.append(RunRequested.name, {
+      run: childId,
+      file: "/workspace/child.ts",
+      args: {},
+      label: "Child run",
+      parent: { run: parentId, step: "execute" },
+    });
+    journal.append(RunStarted.name, {
+      run: childId,
+      file: "/workspace/child.ts",
+      args: {},
+      label: "Child run",
+    });
+    const reqId = RequestId.parse("req-abc123");
+    journal.append(RequestCreated.name, {
+      id: reqId,
+      to: { kind: "owner" },
+      from: { kind: "client", id: `run:${childId}` },
+      question: "deploy.confirm",
+      input: { kind: "text", title: "Approve child?" },
+    });
+    journal.append(StepStarted.name, {
+      run: childId,
+      key: "label:confirm",
+      attempt: 1,
+      action: "request.ask",
+      input: {},
+      inputHash: "h-child",
+      operationId: "op-child",
+      wait: { kind: "request", requestId: reqId, wakeAt: 1_700_000_500_000 },
+    });
+    const surface = createWorkflowSurface({ store, journal: () => journal });
+    const at: ReadSnapshot = { seq: journal.rows.length, at: 1_700_000_010_000, journal };
+    const snap = surface.runsSource.snapshot("default", at);
+    expect(snap.rows).toHaveLength(1);
+    const ownerAuth = makeAuth({ isOwner: true, audience: "owner" });
+    const safe = surface.runsSource.visible(ownerAuth, snap.rows[0]!)!;
+    expect(safe.parentRun).toBe(parentId);
+    const runsSlice = surface.slices.find((s) => s.id === "workflows.runs")!;
+    const item = runsSlice.project(safe, {
+      auth: ownerAuth,
+      scope: { kind: "global" },
+      audience: "owner",
+      now: 1_700_000_010_000,
+    })!;
+    expect(() => ItemSchema.parse(item)).not.toThrow();
+    expect(item.related).toContainEqual({ kind: "request", id: reqId });
+    expect(item.related).toContainEqual({ kind: "run", id: parentId });
+  });
+
 });

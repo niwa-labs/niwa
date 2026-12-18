@@ -400,11 +400,48 @@ export function formatGlance(
 // Unified Kimi Critical-Path Progress Tree — Human ASCII Encoder
 // ---------------------------------------------------------------------------
 
-function boundedAsciiBar(done: number, total: number, barWidth = 10): string {
-  if (total <= 0) return `[${"-".repeat(barWidth)}]`;
-  const ratio = Math.max(0, Math.min(1, done / total));
-  const filled = Math.round(ratio * barWidth);
-  return `[${"#".repeat(filled)}${"-".repeat(barWidth - filled)}]`;
+/** Render a bounded ASCII progress bar (`[####------]`) with width clamped to 1..40. */
+export function boundedAsciiBar(done: number, total: number, barWidth = 10): string {
+  const width = Number.isFinite(barWidth) ? Math.max(1, Math.min(40, Math.floor(barWidth))) : 10;
+  const safeTotal = Number.isFinite(total) ? total : 0;
+  const safeDone = Number.isFinite(done) ? done : 0;
+  if (safeTotal <= 0) return `[${"-".repeat(width)}]`;
+  const ratio = Math.max(0, Math.min(1, safeDone / safeTotal));
+  const filled = Math.round(ratio * width);
+  return `[${"#".repeat(filled)}${"-".repeat(width - filled)}]`;
+}
+
+export interface CompactBarOptions {
+  /** Number of visible bar cells (default 6, clamped to 1..40). */
+  readonly width?: number;
+  /** Use an ASCII `[####--]` bar instead of crisp Unicode blocks `[████░░]`. */
+  readonly ascii?: boolean;
+}
+
+const COMPACT_BAR_DEFAULT_WIDTH = 6;
+const COMPACT_BAR_MAX_WIDTH = 40;
+
+/**
+ * Render a width-bounded compact progress bar safe for single-line status bars.
+ *
+ * Supports both crisp Unicode blocks (`█░`) and ASCII (`#-`). Non-finite or
+ * non-positive totals render an empty bounded bar instead of throwing or overflowing.
+ */
+export function compactProgressBar(done: number, total: number, opts: CompactBarOptions = {}): string {
+  const rawWidth = opts.width ?? COMPACT_BAR_DEFAULT_WIDTH;
+  const width = Number.isFinite(rawWidth)
+    ? Math.max(1, Math.min(COMPACT_BAR_MAX_WIDTH, Math.floor(rawWidth)))
+    : COMPACT_BAR_DEFAULT_WIDTH;
+  const safeTotal = Number.isFinite(total) ? total : 0;
+  const safeDone = Number.isFinite(done) ? done : 0;
+  const filledChar = opts.ascii === true ? "#" : "█";
+  const emptyChar = opts.ascii === true ? "-" : "░";
+  let filled = 0;
+  if (safeTotal > 0) {
+    const ratio = Math.max(0, Math.min(1, safeDone / safeTotal));
+    filled = Math.min(width, Math.max(0, Math.round(ratio * width)));
+  }
+  return `[${filledChar.repeat(filled)}${emptyChar.repeat(width - filled)}]`;
 }
 
 /**
@@ -412,14 +449,16 @@ function boundedAsciiBar(done: number, total: number, barWidth = 10): string {
  * Enforces the hold-last-step rule: `min(max(0, estimate - 1), actual) / estimate`, so an
  * unfinished branch NEVER displays a full `[==========]` bar or fake `100%` / `99%`!
  */
-function forecastPrefillBar(actual: number, estimate: number, isDone: boolean, barWidth = 10): string {
-  if (estimate <= 0) return `[${"-".repeat(barWidth)}]`;
-  if (isDone) return `[${"#".repeat(barWidth)}]`;
-  const effective = Math.min(Math.max(0, estimate - 1), Math.max(0, actual));
+export function forecastPrefillBar(actual: number, estimate: number, isDone: boolean, barWidth = 10): string {
+  const width = Number.isFinite(barWidth) ? Math.max(1, Math.min(40, Math.floor(barWidth))) : 10;
+  if (!Number.isFinite(estimate) || estimate <= 0) return `[${"-".repeat(width)}]`;
+  if (isDone) return `[${"#".repeat(width)}]`;
+  const safeActual = Number.isFinite(actual) ? actual : 0;
+  const effective = Math.min(Math.max(0, estimate - 1), Math.max(0, safeActual));
   const ratio = effective / estimate;
   // Cap soft `=` cells strictly at `barWidth - 1` until `state === "done"`.
-  const filled = Math.min(barWidth - 1, Math.round(ratio * barWidth));
-  return `[${"=".repeat(filled)}${"-".repeat(barWidth - filled)}]`;
+  const filled = Math.min(width - 1, Math.round(ratio * width));
+  return `[${"=".repeat(filled)}${"-".repeat(width - filled)}]`;
 }
 
 /** Format fact-vs-forecast estimate text: `~12/14 calls` normally, `18/~14 calls` on overrun. */

@@ -132,6 +132,13 @@ test("renderOverview offline lists all core CLI commands including serve, web, a
   expect(builtinHelp("progress")).toContain("--human");
   expect(builtinHelp("progress")).toContain("--agent");
   expect(builtinHelp("progress")).toContain("--watch");
+  const statusline = builtinHelp("statusline") ?? "";
+  expect(statusline).toContain("claude|tmux|zsh|starship|agy");
+  expect(statusline).toContain("--mission <id>");
+  expect(statusline).toContain("--here");
+  expect(statusline).toContain("--global");
+  expect(statusline).toContain("--ascii");
+  expect(statusline).toContain("--color");
 });
 
 test("renderHelpTopic supports domains, exact actions, prefixes, keywords, --all, and explicit flow.<id>", () => {

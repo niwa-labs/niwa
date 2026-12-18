@@ -366,7 +366,7 @@ describe("progress view, audience redaction, and human vs agent compact encoders
             short: "Mission 1",
             title: "Mission 1",
             origin: "system",
-            measures: [],
+            measures: [{ kind: "count", value: 2, label: "activeWorkers" }],
             open: target.entity("mission", r.id),
             commands: [],
             progress: richProgress,
@@ -388,16 +388,29 @@ describe("progress view, audience redaction, and human vs agent compact encoders
       const ownerRes = await owner.call(SURFACE_READ_ACTION, { view: "progress" });
       expect(ownerRes.state).toBe("ok");
       if (ownerRes.state === "ok") {
-        expect(ownerRes.value.sections[0]!.items[0]!.progress?.tree.length).toBeGreaterThan(0);
+        const item = ownerRes.value.sections[0]!.items[0]!;
+        expect(item.id).toBe("mission/m-1");
+        expect(item.subject).toEqual({ kind: "mission", id: "m-1" });
+        expect(item.measures).toEqual([{ kind: "count", value: 2, label: "activeWorkers" }]);
+        expect(item.progress?.done).toBe(3);
+        expect(item.progress?.total).toBe(5);
+        expect(item.progress?.tree.length).toBeGreaterThan(0);
       }
 
       const pubRes = await owner.call(SURFACE_READ_ACTION, { view: "progress", audience: "publicLine" });
       expect(pubRes.state).toBe("ok");
       if (pubRes.state === "ok") {
-        const pr = pubRes.value.sections[0]!.items[0]!.progress!;
+        const pubItem = pubRes.value.sections[0]!.items[0]!;
+        expect(pubItem.id).toBe("mission/m-1");
+        expect(pubItem.subject).toEqual({ kind: "mission", id: "m-1" });
+        expect(pubItem.measures).toEqual([{ kind: "count", value: 2, label: "activeWorkers" }]);
+        const pr = pubItem.progress!;
+        expect(pr.done).toBe(3);
+        expect(pr.total).toBe(5);
         expect(pr.tree).toEqual([]);
         expect(pr.bottleneck).toBeUndefined();
         expect(pr.criticalSteps).toBe(14);
+        expect(JSON.stringify(pubRes.value.sections[0]!.items[0])).not.toContain("/secret/private/path.ts");
       }
 
       const modelRes = await modelClient.call(SURFACE_READ_ACTION, { view: "progress" });

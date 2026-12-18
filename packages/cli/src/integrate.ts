@@ -463,7 +463,13 @@ export function runIntegrate(args: readonly string[], context: IntegrateContext)
         "niwa",
         { command: "niwa", args: ["mcp", "--profile", "gui"] },
         "Antigravity MCP config",
-        ["", "# Companion terminal workspace alongside AGY CLI:", "#   niwa tui repo --here --compact"],
+        [
+          "",
+          "# Companion terminal workspace alongside AGY CLI:",
+          "#   niwa tui repo --here --compact",
+          "# Live activity progress status line (default 78 columns, safe for powerline exec):",
+          "#   niwa statusline agy",
+        ],
       );
     }
 

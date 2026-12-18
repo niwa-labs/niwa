@@ -359,6 +359,7 @@ export const DEFAULT_PLACEMENTS: PlacementSpec = {
   "terminal.pane": "repo",
   "claude.statusline": ({ scope }) => (scope.root ? "repo" : "line"),
   "codex.statusline": ({ scope }) => (scope.root ? "repo" : "line"),
+  "agy.statusline": "progress",
   "opencode.sidebar": "repo",
   "opencode.footer": "line",
   "hook.sessionStart": "brief",

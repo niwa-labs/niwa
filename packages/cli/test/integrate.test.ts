@@ -100,6 +100,7 @@ describe("niwa integrate", () => {
     try {
       expect(runIntegrate(["agy", "--install"], env.context).code).toBe(0);
       expect(runIntegrate(["agy", "--check"], env.context).output).toContain("installed");
+      expect(runIntegrate(["agy", "--print"], env.context).output).toContain("niwa statusline agy");
       expect(runIntegrate(["agy", "--uninstall"], env.context).code).toBe(0);
 
       expect(runIntegrate(["opencode", "--install"], env.context).code).toBe(0);

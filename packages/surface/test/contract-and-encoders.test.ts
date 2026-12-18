@@ -1,12 +1,16 @@
 import { describe, expect, test } from "bun:test";
 
 import {
+  boundedAsciiBar,
+  compactProgressBar,
+  DEFAULT_PLACEMENTS,
   displayWidth,
   escapeForMarkdown,
   escapeForStarship,
   escapeForTerminal,
   escapeForTmux,
   escapeForZsh,
+  forecastPrefillBar,
   formatGlance,
   formatTarget,
   parseTarget,
@@ -253,5 +257,36 @@ describe("text encoders & Unicode display width", () => {
 
     const md = formatGlance(sampleDoc, "md");
     expect(md).toContain("niwa://entity/request/req-1");
+  });
+
+  test("exports bounded, forecast, and compact Unicode/ASCII progress bars within width bounds", () => {
+    expect(boundedAsciiBar(4, 6, 6)).toBe("[####--]");
+    expect(boundedAsciiBar(0, 0, 4)).toBe("[----]");
+    expect(boundedAsciiBar(9, 6, 6)).toBe("[######]");
+    expect(boundedAsciiBar(1, 2, -3)).toMatch(/^\[[#-]+\]$/);
+    expect(displayWidth(boundedAsciiBar(1, 2, -3))).toBeLessThanOrEqual(42);
+    expect(displayWidth(boundedAsciiBar(1, 2, Number.NaN))).toBeLessThanOrEqual(42);
+    expect(displayWidth(boundedAsciiBar(Number.NaN, Number.NaN, 4))).toBe(6);
+
+    expect(forecastPrefillBar(12, 14, false, 10)).toBe("[=========-]");
+    expect(forecastPrefillBar(14, 14, false, 10)).toBe("[=========-]");
+    expect(forecastPrefillBar(14, 14, true, 10)).toBe("[##########]");
+    expect(displayWidth(forecastPrefillBar(1, 2, false, -3))).toBeLessThanOrEqual(42);
+    expect(displayWidth(forecastPrefillBar(Number.NaN, Number.NaN, false, 4))).toBe(6);
+
+    const unicodeBar = compactProgressBar(4, 6);
+    expect(unicodeBar).toBe("[████░░]");
+    expect(displayWidth(unicodeBar)).toBe(8);
+
+    const asciiBar = compactProgressBar(4, 6, { ascii: true });
+    expect(asciiBar).toBe("[####--]");
+    expect(displayWidth(asciiBar)).toBe(8);
+
+    expect(compactProgressBar(0, 0, { ascii: true, width: 3 })).toBe("[---]");
+    expect(displayWidth(compactProgressBar(2, 3, { width: 999 }))).toBeLessThanOrEqual(42);
+    expect(compactProgressBar(Number.NaN, Number.POSITIVE_INFINITY, { width: 0 })).toBe("[░]");
+    expect(compactProgressBar(1, 2, { ascii: true })).not.toContain("\n");
+
+    expect(DEFAULT_PLACEMENTS["agy.statusline"]).toBe("progress");
   });
 });

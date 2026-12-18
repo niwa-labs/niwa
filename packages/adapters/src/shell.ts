@@ -12,8 +12,16 @@
  *   measures and lower-priority items before truncating high-priority text.
  */
 
-import { niwaFrame, niwaSymbol } from "@niwa-labs/surface/encoders";
-import type { GlanceDoc, Item, Measure, ProgressSummary, SectionDoc, Severity } from "@niwa-labs/surface/contract";
+import { compactProgressBar, niwaFrame, niwaSymbol } from "@niwa-labs/surface/encoders";
+import type {
+  GlanceDoc,
+  Item,
+  Measure,
+  ProgressNode,
+  ProgressSummary,
+  SectionDoc,
+  Severity,
+} from "@niwa-labs/surface/contract";
 
 export type CallerMode = "agent" | "human";
 
@@ -119,6 +127,9 @@ const ANSI_RED_BOLD = "\x1b[1;31m";
 const ANSI_YELLOW_BOLD = "\x1b[1;33m";
 const ANSI_CYAN = "\x1b[36m";
 const ANSI_BLUE = "\x1b[34m";
+const ANSI_GREEN = "\x1b[32m";
+const ANSI_YELLOW = "\x1b[33m";
+const ANSI_BOLD_CYAN = "\x1b[1;36m";
 
 // Strip ANSI CSI/OSC sequences if any slipped into untrusted text.
 // eslint-disable-next-line no-control-regex
@@ -345,6 +356,560 @@ export interface SingleLineOptions {
   readonly includeScope?: boolean;
 }
 
+/** Extract the active worker count from a mission/run item worker-labelled count measure. */
+function activeWorkerCount(item: Item): number | undefined {
+  for (const measure of item.measures) {
+    if (measure.kind !== "count") continue;
+    const label = measure.label;
+    if (typeof label !== "string" || !/worker/i.test(label)) continue;
+    if (!Number.isFinite(measure.value)) return undefined;
+    return Math.max(0, Math.trunc(measure.value));
+  }
+  return undefined;
+}
+
+const UNIT_SUFFIX: Readonly<Record<ProgressSummary["unit"], string>> = {
+  rounds: "r",
+  turns: "t",
+  steps: "s",
+  items: "i",
+  "lower-bound": "u",
+};
+
+function leafRounds(nodes: readonly ProgressNode[]): number {
+  let total = 0;
+  for (const node of nodes) {
+    if (node.children !== undefined && node.children.length > 0) {
+      total += leafRounds(node.children);
+    } else {
+      total += node.rounds ?? 0;
+    }
+  }
+  return total;
+}
+
+function activityRoundCount(progress: ProgressSummary): number {
+  if (progress.criticalSteps > 0) return progress.criticalSteps;
+  return leafRounds(progress.tree);
+}
+
+/** Render one universal progress summary body (bounded bar, fraction percent, estimate, or counter). */
+function activityProgressText(progress: ProgressSummary, ascii: boolean, barWidth: number): string {
+  if (progress.done !== undefined && progress.total !== undefined && progress.total > 0) {
+    const bar = compactProgressBar(progress.done, progress.total, { ascii, width: barWidth });
+    return `${bar} ${String(progress.done)}/${String(progress.total)}`;
+  }
+  if (progress.fraction !== undefined && Number.isFinite(progress.fraction)) {
+    const ratio = Math.max(0, Math.min(1, progress.fraction));
+    const bar = compactProgressBar(ratio * 100, 100, { ascii, width: barWidth });
+    return `${bar} ${String(Math.round(ratio * 100))}%`;
+  }
+  const suffix = UNIT_SUFFIX[progress.unit] ?? "u";
+  const rounds = activityRoundCount(progress);
+  const calls = progress.toolCalls ?? 0;
+  if (progress.estimatedRounds !== undefined && progress.estimatedRounds > 0) {
+    const est = progress.estimatedRounds;
+    return rounds > est ? `${String(rounds)}/~${String(est)}${suffix}` : `~${String(rounds)}/${String(est)}${suffix}`;
+  }
+  if (progress.estimatedCalls !== undefined && progress.estimatedCalls > 0) {
+    const est = progress.estimatedCalls;
+    return calls > est ? `${String(calls)}/~${String(est)}c` : `~${String(calls)}/${String(est)}c`;
+  }
+  if (progress.unit === "rounds") return `${String(rounds)}r`;
+  if (calls > 0) return `${String(calls)}c`;
+  if (progress.criticalSteps > 0) return `${String(progress.criticalSteps)}${suffix}`;
+  if (progress.totalWork > 0) return `${String(progress.totalWork)}${suffix}`;
+  return `0${suffix}`;
+}
+
+interface ActivityProgressParts {
+  readonly text: string;
+  readonly workerCount: number | undefined;
+}
+
+function activityProgressParts(
+  item: Item,
+  opts: { readonly ascii?: boolean; readonly barWidth?: number } = {},
+): ActivityProgressParts | undefined {
+  const progress = item.progress;
+  if (progress === undefined) return undefined;
+  return {
+    text: activityProgressText(progress, opts.ascii === true, opts.barWidth ?? 6),
+    workerCount: activeWorkerCount(item),
+  };
+}
+
+function subjectIdOf(item: Item): string | undefined {
+  const subject = item.subject;
+  if ("id" in subject && subject.id !== undefined) return String(subject.id);
+  return undefined;
+}
+
+function relatedRefIds(item: Item, kind: string): string[] {
+  const out: string[] = [];
+  for (const ref of item.related ?? []) {
+    if (ref.kind === kind && "id" in ref && ref.id !== undefined) out.push(String(ref.id));
+  }
+  return out;
+}
+
+function missionIdOf(item: Item): string | undefined {
+  if (item.subject.kind === "mission") {
+    const subjectId = subjectIdOf(item);
+    if (subjectId !== undefined) return subjectId;
+  }
+  if (item.id.startsWith("mission/")) return item.id.slice("mission/".length);
+  const open = item.open;
+  if (open.type === "entity" && open.ref.kind === "mission" && "id" in open.ref) {
+    return String(open.ref.id);
+  }
+  return undefined;
+}
+
+function isMissionActivity(item: Item): boolean {
+  return missionIdOf(item) !== undefined;
+}
+
+function sessionIdOf(item: Item): string | undefined {
+  if (item.subject.kind === "session") {
+    const subjectId = subjectIdOf(item);
+    if (subjectId !== undefined) return subjectId;
+  }
+  if (item.session !== undefined && item.session.length > 0) return item.session;
+  if (item.id.startsWith("session/")) return item.id.slice("session/".length);
+  if (item.id.startsWith("session-tree/")) return item.id.slice("session-tree/".length);
+  return undefined;
+}
+
+function isSessionActivity(item: Item): boolean {
+  return item.subject.kind === "session" || item.id.startsWith("session/") || item.id.startsWith("session-tree/");
+}
+
+function isRunActivity(item: Item): boolean {
+  return item.subject.kind === "run" || item.id.startsWith("workflow-run/") || item.id.startsWith("run/");
+}
+
+function ownRunIds(item: Item): string[] {
+  const ids = new Set<string>();
+  if (item.run !== undefined && item.run.length > 0) ids.add(item.run);
+  if (item.subject.kind === "run") {
+    const subjectId = subjectIdOf(item);
+    if (subjectId !== undefined) ids.add(subjectId);
+  }
+  if (item.id.startsWith("workflow-run/")) ids.add(item.id.slice("workflow-run/".length));
+  if (item.id.startsWith("run/")) ids.add(item.id.slice("run/".length));
+  return [...ids];
+}
+
+const RAW_ID_TEXT_RE = /^(?:run-|s-|m_|mission-|session-|session\/|mission\/|workflow-run\/|op-|req-)[A-Za-z0-9._-]+$/i;
+
+function looksLikeRawId(raw: string, item: Item): boolean {
+  const text = raw.trim();
+  if (text.length === 0) return true;
+  if (text === item.id) return true;
+  const subjectId = subjectIdOf(item);
+  if (subjectId !== undefined && text === subjectId) return true;
+  if (item.run !== undefined && text === item.run) return true;
+  if (item.session !== undefined && text === item.session) return true;
+  return RAW_ID_TEXT_RE.test(text);
+}
+
+/** Prefer a clean activity title; fall back to short only when missing or a raw identifier. */
+function activityLabel(item: Item): string {
+  const rawTitle = (item.title ?? "").trim();
+  const rawShort = (item.short ?? "").trim();
+  const title = escapeForTerminal(rawTitle);
+  const short = escapeForTerminal(rawShort);
+  if (title.length > 0 && !looksLikeRawId(rawTitle, item)) return title;
+  if (short.length > 0 && !looksLikeRawId(rawShort, item)) return short;
+  if (title.length > 0) return title;
+  if (short.length > 0) return short;
+  const subjectId = subjectIdOf(item);
+  return subjectId !== undefined ? escapeForTerminal(subjectId) : "niwa";
+}
+
+const REDACTED_SESSION_TITLE_RE = /^(?:Дочерняя\s+)?Сессия(?:\s|$)/;
+
+/** Generic line labels keep activity titles except redacted session placeholders use the harness short. */
+function genericActivityLabel(item: Item): string {
+  if (item.progress === undefined) return item.short || item.title;
+  const rawTitle = (item.title ?? "").trim();
+  if (item.subject.kind === "session" && REDACTED_SESSION_TITLE_RE.test(rawTitle)) {
+    const rawShort = (item.short ?? "").trim();
+    if (rawShort.length > 0 && !looksLikeRawId(rawShort, item)) return escapeForTerminal(rawShort);
+  }
+  return activityLabel(item);
+}
+
+/** Exact subject/id matches outrank indirect run/session linkage when focusing. */
+function focusMatchRank(item: Item, focus: string): number | undefined {
+  const subjectId = subjectIdOf(item);
+  if (subjectId !== undefined && subjectId === focus) return 0;
+  if (item.id === focus) return 0;
+  for (const prefix of ["workflow-run/", "mission/", "session/", "session-tree/", "run/", "plan/"]) {
+    if (item.id === `${prefix}${focus}`) return 0;
+  }
+  if (item.run === focus || item.session === focus) return 1;
+  return undefined;
+}
+
+function isTerminalFailedRunItem(item: Item): boolean {
+  if (item.subject.kind !== "run" && !item.id.startsWith("workflow-run/")) return false;
+  if (item.short === "Ошибка") return true;
+  const commands = item.commands.map((command) => String(command));
+  const hasRevise = commands.some((command) => command === "workflow.revise" || command.endsWith(".revise"));
+  const hasResume = commands.some((command) => command === "workflow.resume" || command.endsWith(".resume"));
+  if (commands.length === 2 && hasRevise && hasResume) return true;
+  const tree = item.progress?.tree;
+  if (tree === undefined || tree.length === 0) return false;
+  let sawFailed = false;
+  let sawLive = false;
+  const walk = (nodes: readonly ProgressNode[]): void => {
+    for (const node of nodes) {
+      if (node.state === "failed") sawFailed = true;
+      if (node.state === "active" || node.state === "waiting" || node.state === "blocked") sawLive = true;
+      if (node.children !== undefined) walk(node.children);
+    }
+  };
+  walk(tree);
+  return sawFailed && !sawLive;
+}
+
+function isInactiveActivity(item: Item): boolean {
+  return item.severity === "quiet" || isTerminalFailedRunItem(item);
+}
+
+interface ProgressActivity {
+  readonly item: Item;
+  readonly label: string;
+  readonly progress: ProgressSummary;
+}
+
+interface Entry {
+  readonly item: Item;
+  readonly index: number;
+}
+
+function progressTreeTexts(nodes: readonly ProgressNode[]): string[] {
+  const out: string[] = [];
+  for (const node of nodes) {
+    out.push(node.id.toLowerCase(), node.title.toLowerCase());
+    if (node.children !== undefined) out.push(...progressTreeTexts(node.children));
+  }
+  return out;
+}
+
+function hasPhaseText(texts: readonly string[], phase: string): boolean {
+  const pattern = new RegExp(`(^|[^a-z0-9])${phase}([^a-z0-9]|$)`);
+  return texts.some((text) => pattern.test(text));
+}
+
+function isDevStartRun(item: Item): boolean {
+  const ownTexts = [item.id, item.title, item.short].filter((v): v is string => typeof v === "string").map((v) => v.toLowerCase());
+  if (ownTexts.some((text) => text.includes("dev.start") || text.includes("dev-start"))) return true;
+  const treeTexts = progressTreeTexts(item.progress?.tree ?? []);
+  return hasPhaseText(treeTexts, "route") && hasPhaseText(treeTexts, "execute") && hasPhaseText(treeTexts, "verify") && hasPhaseText(treeTexts, "deliver");
+}
+
+function devStartExecuteWaiting(item: Item): boolean {
+  const nodes = item.progress?.tree ?? [];
+  const walk = (list: readonly ProgressNode[]): boolean => {
+    for (const node of list) {
+      const text = `${node.id} ${node.title}`.toLowerCase();
+      if (hasPhaseText([text], "execute") && (node.state === "waiting" || node.state === "blocked")) return true;
+      if (node.children !== undefined && walk(node.children)) return true;
+    }
+    return false;
+  };
+  return walk(nodes);
+}
+
+function isSwarmSupervisorTitle(value: string | undefined): boolean {
+  return value !== undefined && /^swarm m_[a-z0-9_-]+$/i.test(value.trim());
+}
+
+function findProgressNode(nodes: readonly ProgressNode[], id: string): ProgressNode | undefined {
+  for (const node of nodes) {
+    if (node.id === id) return node;
+    if (node.children !== undefined) {
+      const found = findProgressNode(node.children, id);
+      if (found !== undefined) return found;
+    }
+  }
+  return undefined;
+}
+
+function progressFromNode(node: ProgressNode, parent: ProgressSummary): ProgressSummary {
+  const rounds = node.rounds ?? (node.children !== undefined ? leafRounds(node.children) : 0);
+  return {
+    unit: parent.unit,
+    criticalSteps: rounds,
+    totalWork: rounds,
+    parallelism: null,
+    ...(node.done === undefined ? {} : { done: node.done }),
+    ...(node.total === undefined ? {} : { total: node.total }),
+    ...(node.toolCalls === undefined ? {} : { toolCalls: node.toolCalls }),
+    ...(node.estimatedCalls === undefined ? {} : { estimatedCalls: node.estimatedCalls }),
+    ...(node.estimatedRounds === undefined ? {} : { estimatedRounds: node.estimatedRounds }),
+    ...(node.estimateSource === undefined ? {} : { estimateSource: node.estimateSource }),
+    tree: node.children ?? [node],
+  };
+}
+
+/**
+ * Shared universal activity selection for single-line status renderers.
+ *
+ * Every active item with progress is ranked uniformly in view order. Internal supervisor
+ * workflow runs, child runs, and worker/child sessions are suppressed, and inner missions
+ * linked to a present parent run collapse without double-counting. An explicit focus id
+ * selects a nested activity directly before suppression.
+ */
+function selectProgressActivities(doc: GlanceDoc, opts: { readonly focus?: string } = {}): ProgressActivity[] {
+  const all: Entry[] = [];
+  for (const section of doc.sections) {
+    if (section.status === "unavailable") continue;
+    for (const item of section.items) all.push({ item, index: all.length });
+  }
+  const withProgress = all.filter((entry) => entry.item.progress !== undefined);
+  const focus = opts.focus?.trim();
+  if (focus !== undefined && focus.length > 0) {
+    const focusable = withProgress.filter((entry) => !isInactiveActivity(entry.item));
+    const ranked: Array<{ readonly entry: Entry; readonly rank: number }> = [];
+    for (const entry of focusable) {
+      const rank = focusMatchRank(entry.item, focus);
+      if (rank !== undefined) ranked.push({ entry, rank });
+    }
+    if (ranked.length > 0) {
+      ranked.sort((a, b) => (a.rank !== b.rank ? a.rank - b.rank : a.entry.index - b.entry.index));
+      const best = ranked[0]!.entry;
+      return [{ item: best.item, label: activityLabel(best.item), progress: best.item.progress! }];
+    }
+    for (const entry of focusable) {
+      const parentProgress = entry.item.progress;
+      if (parentProgress === undefined) continue;
+      const node = findProgressNode(parentProgress.tree, focus);
+      if (node === undefined) continue;
+      const nodeProgress = progressFromNode(node, parentProgress);
+      const syntheticItem: Item = {
+        ...entry.item,
+        id: `focus/${node.id}`,
+        title: node.title,
+        short: node.title || node.id,
+        measures: [],
+        progress: nodeProgress,
+      };
+      const nodeLabel = escapeForTerminal(node.title.trim().length > 0 ? node.title : node.id);
+      return [{ item: syntheticItem, label: nodeLabel, progress: nodeProgress }];
+    }
+    return [];
+  }
+
+  let entries = withProgress.filter((entry) => !isInactiveActivity(entry.item));
+  const initialEntries = [...entries];
+
+  // Collect mission ids and supervisor run ids referenced by active missions.
+  const supervisorRunIds = new Set<string>();
+  for (const entry of initialEntries) {
+    if (!isMissionActivity(entry.item)) continue;
+    for (const id of ownRunIds(entry.item)) supervisorRunIds.add(id);
+    for (const id of relatedRefIds(entry.item, "run")) supervisorRunIds.add(id);
+  }
+
+  // Build parent/child run map from explicit related run refs and optional parentRun fields.
+  const parentRunMap = new Map<string, string>();
+  for (const entry of initialEntries) {
+    if (!isRunActivity(entry.item)) continue;
+    const own = ownRunIds(entry.item);
+    const ownSet = new Set(own);
+    const parentRefs = relatedRefIds(entry.item, "run").filter((id) => !ownSet.has(id));
+    const rawParent = (entry.item as Item & { readonly parentRun?: unknown }).parentRun;
+    if (typeof rawParent === "string" && rawParent.length > 0 && !ownSet.has(rawParent)) parentRefs.push(rawParent);
+    for (const id of own) {
+      const existing = parentRunMap.get(id);
+      if (existing === undefined && parentRefs.length > 0) parentRunMap.set(id, parentRefs[0]!);
+    }
+  }
+
+  // Run ids that belong to any active non-session run/mission supervisor (for session linkage).
+  const activeRunIds = new Set<string>();
+  for (const entry of initialEntries) {
+    if (isSessionActivity(entry.item) || isMissionActivity(entry.item)) continue;
+    if (!isRunActivity(entry.item)) continue;
+    for (const id of ownRunIds(entry.item)) activeRunIds.add(id);
+  }
+  for (const id of supervisorRunIds) activeRunIds.add(id);
+
+  // Suppress internal Swarm supervisor workflow runs.
+  entries = entries.filter((entry) => {
+    const item = entry.item;
+    if (isMissionActivity(item) || !isRunActivity(item)) return true;
+    if (isSwarmSupervisorTitle(item.title) || isSwarmSupervisorTitle(item.short)) return false;
+    return !ownRunIds(item).some((id) => supervisorRunIds.has(id));
+  });
+
+  // Suppress child runs whose parent run is already present in the document.
+  const presentRunIds = new Set<string>();
+  for (const entry of entries) {
+    if (!isRunActivity(entry.item)) continue;
+    for (const id of ownRunIds(entry.item)) presentRunIds.add(id);
+  }
+  entries = entries.filter((entry) => {
+    const item = entry.item;
+    if (!isRunActivity(item)) return true;
+    const own = new Set(ownRunIds(item));
+    const parentIds = relatedRefIds(item, "run").filter((id) => !own.has(id));
+    const rawParent = (item as Item & { readonly parentRun?: unknown }).parentRun;
+    if (typeof rawParent === "string" && rawParent.length > 0 && !own.has(rawParent)) parentIds.push(rawParent);
+    return !parentIds.some((id) => presentRunIds.has(id));
+  });
+
+  // Explicit run -> mission links count only from runs that survive suppression.
+  const runLinkedMissionIds = new Set<string>();
+  for (const entry of entries) {
+    if (isSessionActivity(entry.item) || isMissionActivity(entry.item) || !isRunActivity(entry.item)) continue;
+    for (const id of relatedRefIds(entry.item, "mission")) {
+      runLinkedMissionIds.add(id);
+      if (id.startsWith("mission/")) runLinkedMissionIds.add(id.slice("mission/".length));
+    }
+  }
+
+  // Collect session ownership from active non-session items and parent session trees.
+  const ownedSessionSources = new Map<string, Set<Item>>();
+  const sessionParentById = new Map<string, string>();
+  const addOwnedSession = (sessionId: string, source: Item): void => {
+    if (sessionId.length === 0) return;
+    let set = ownedSessionSources.get(sessionId);
+    if (set === undefined) {
+      set = new Set<Item>();
+      ownedSessionSources.set(sessionId, set);
+    }
+    set.add(source);
+  };
+  const walkOwners = (nodes: readonly ProgressNode[], source: Item): void => {
+    for (const node of nodes) {
+      if (node.owner !== undefined && node.owner.length > 0) addOwnedSession(node.owner, source);
+      if (node.id.length > 0) addOwnedSession(node.id, source);
+      if (node.children !== undefined) walkOwners(node.children, source);
+    }
+  };
+  for (const entry of initialEntries) {
+    const item = entry.item;
+    if (isSessionActivity(item)) {
+      const ownSessionId = sessionIdOf(item);
+      const rootNode = item.progress?.tree[0];
+      if (ownSessionId !== undefined && rootNode !== undefined) {
+        if (rootNode.id === ownSessionId && rootNode.children !== undefined) {
+          const walkChildren = (nodes: readonly ProgressNode[]): void => {
+            for (const node of nodes) {
+              addOwnedSession(node.id, item);
+              if (node.children !== undefined) walkChildren(node.children);
+            }
+          };
+          walkChildren(rootNode.children);
+        } else if (rootNode.id !== ownSessionId) {
+          sessionParentById.set(ownSessionId, rootNode.id);
+        }
+      }
+      continue;
+    }
+    if (item.session !== undefined && item.session.length > 0) addOwnedSession(item.session, item);
+    for (const id of relatedRefIds(item, "session")) addOwnedSession(id, item);
+    if (item.progress !== undefined) walkOwners(item.progress.tree, item);
+  }
+
+  // Deduplicate sessions by subject id, preferring sessions.running over sessions.tree.
+  const sessionGroups = new Map<string, Entry>();
+  const nonSessionEntries: Entry[] = [];
+  const sessionPriority = (item: Item): number => {
+    let score = 0;
+    if (item.slice === "sessions.running") score += 10;
+    if (item.slice === "sessions.tree") score -= 5;
+    if (item.id.startsWith("session/")) score += 2;
+    if (item.id.startsWith("session-tree/")) score -= 2;
+    if (item.severity !== "quiet") score += 5;
+    return score;
+  };
+  for (const entry of entries) {
+    if (!isSessionActivity(entry.item)) {
+      nonSessionEntries.push(entry);
+      continue;
+    }
+    const sessionId = sessionIdOf(entry.item) ?? `item:${entry.item.id}`;
+    const existing = sessionGroups.get(sessionId);
+    if (existing === undefined || sessionPriority(entry.item) > sessionPriority(existing.item)) {
+      sessionGroups.set(sessionId, entry);
+    }
+  }
+  const keptSessions: Entry[] = [];
+  const presentSessionIds = new Set<string>();
+  for (const entry of entries) {
+    if (!isSessionActivity(entry.item)) continue;
+    const id = sessionIdOf(entry.item);
+    if (id !== undefined) presentSessionIds.add(id);
+  }
+  for (const entry of sessionGroups.values()) {
+    const item = entry.item;
+    const sessionId = sessionIdOf(item);
+    if (sessionId !== undefined) {
+      const sources = ownedSessionSources.get(sessionId);
+      if (sources !== undefined && [...sources].some((source) => source !== item)) continue;
+      const parentSessionId = sessionParentById.get(sessionId);
+      if (parentSessionId !== undefined && presentSessionIds.has(parentSessionId)) continue;
+    }
+    if (item.run !== undefined && activeRunIds.has(item.run)) continue;
+    if (relatedRefIds(item, "run").some((id) => activeRunIds.has(id))) continue;
+    keptSessions.push(entry);
+  }
+  entries = [...nonSessionEntries, ...keptSessions];
+
+  // Collapse inner missions linked to an already-present parent run (directly or via parent chain).
+  const suppressedItems = new Set<Item>();
+  const topLevelRunIds = new Set<string>();
+  for (const entry of entries) {
+    if (!isRunActivity(entry.item)) continue;
+    for (const id of ownRunIds(entry.item)) topLevelRunIds.add(id);
+  }
+  const resolveRunChain = (runId: string): string => {
+    let current = runId;
+    const seen = new Set<string>();
+    while (parentRunMap.has(current) && !seen.has(current)) {
+      seen.add(current);
+      current = parentRunMap.get(current)!;
+    }
+    return current;
+  };
+  for (const entry of entries) {
+    if (!isMissionActivity(entry.item)) continue;
+    const missionId = missionIdOf(entry.item);
+    if (missionId !== undefined && runLinkedMissionIds.has(missionId)) {
+      suppressedItems.add(entry.item);
+      continue;
+    }
+    const linked = new Set<string>();
+    for (const id of ownRunIds(entry.item)) linked.add(id);
+    for (const id of relatedRefIds(entry.item, "run")) linked.add(id);
+    if ([...linked].some((id) => topLevelRunIds.has(id) || topLevelRunIds.has(resolveRunChain(id)))) {
+      suppressedItems.add(entry.item);
+    }
+  }
+
+  // Same-root dev.start heuristic: only when exactly one unlinked mission shares the root
+  // with a dev.start run whose Execute phase waits, never merely because roots match.
+  const remainingMissions = entries.filter((entry) => isMissionActivity(entry.item) && !suppressedItems.has(entry.item));
+  for (const entry of entries) {
+    const item = entry.item;
+    if (!isRunActivity(item) || suppressedItems.has(item)) continue;
+    if (!isDevStartRun(item) || !devStartExecuteWaiting(item) || item.root === undefined) continue;
+    const matches = remainingMissions.filter((m) => m.item.root === item.root);
+    if (matches.length === 1) suppressedItems.add(matches[0]!.item);
+  }
+
+  return entries
+    .filter((entry) => !suppressedItems.has(entry.item))
+    .sort((a, b) => a.index - b.index)
+    .map((entry) => ({ item: entry.item, label: activityLabel(entry.item), progress: entry.item.progress! }));
+}
+
 /**
  * Render a `GlanceDoc` into a single width-aware status line.
  *
@@ -385,21 +950,71 @@ export function formatGlanceSingleLine(doc: GlanceDoc, opts: SingleLineOptions =
   // Unavailable sections are explicitly distinguished from empty data.
   const unavailableCount = doc.sections.filter((s) => s.status === "unavailable").length;
   const staleCount = doc.sections.filter((s) => s.status === "stale").length;
-  const items = collectOrderedItems(doc).slice(0, maxItems);
+  const selectedActivityItems = new Set(selectProgressActivities(doc).map((activity) => activity.item));
+  const items = collectOrderedItems(doc)
+    .filter((item) => {
+      if (item.progress === undefined) return true;
+      if (item.severity === "act" || item.severity === "urgent") return true;
+      if (isInactiveActivity(item)) return false;
+      return selectedActivityItems.has(item);
+    })
+    .slice(0, maxItems);
 
   for (let i = 0; i < items.length; i += 1) {
     const item = items[i]!;
     const tag = severityTag(item.severity);
-    const label = escapeForFormat(item.short || item.title, format);
+    const tagPrefix = tag ? `${tag} ` : "";
+    const tagWidth = displayWidth(tagPrefix);
+    const prefixWidth =
+      segments.length === 0
+        ? 0
+        : segments.reduce((sum, segment) => sum + displayWidth(segment.plainText), 0) +
+          segments.length * displayWidth(sepPlain);
+    const rawLabel = genericActivityLabel(item);
+    const progressParts = activityProgressParts(item);
+
+    let chosenSecondary: string | undefined;
+    if (progressParts !== undefined) {
+      const withWorkers =
+        progressParts.workerCount !== undefined && progressParts.workerCount > 0
+          ? `${progressParts.text} · ${String(progressParts.workerCount)}w`
+          : progressParts.text;
+      const fullLabelWidth = displayWidth(escapeForFormat(rawLabel, format));
+      const withWorkersWidth = prefixWidth + tagWidth + fullLabelWidth + 1 + displayWidth(withWorkers) + 2;
+      chosenSecondary =
+        maxWidth !== undefined && withWorkersWidth > maxWidth && withWorkers !== progressParts.text
+          ? progressParts.text
+          : withWorkers;
+    } else if (item.measures[0] !== undefined) {
+      chosenSecondary = formatMeasure(item.measures[0], now);
+    }
+
+    let label: string;
+    if (progressParts !== undefined && maxWidth !== undefined && chosenSecondary !== undefined) {
+      const available = maxWidth - prefixWidth - tagWidth - 1 - (displayWidth(chosenSecondary) + 2);
+      const fullEscaped = escapeForFormat(rawLabel, format);
+      if (available >= 1 && displayWidth(fullEscaped) > available) {
+        let budget = available;
+        let fitted = escapeForFormat(truncateToWidth(rawLabel, budget), format);
+        let guard = 0;
+        while (displayWidth(fitted) > available && budget > 1 && guard < 32) {
+          budget = Math.max(1, budget - Math.max(1, displayWidth(fitted) - available));
+          fitted = escapeForFormat(truncateToWidth(rawLabel, budget), format);
+          guard += 1;
+        }
+        label = fitted;
+      } else {
+        label = fullEscaped;
+      }
+    } else {
+      label = escapeForFormat(rawLabel, format);
+    }
     const primaryPlain = tag ? `${tag} ${label}` : label;
     const primaryStyled = colorize(primaryPlain, item.severity, useAnsi);
-
     const firstMeasure =
-      item.measures[0] !== undefined
-        ? escapeForFormat(formatMeasure(item.measures[0], now), format)
-        : item.progress !== undefined
-          ? escapeForFormat(formatCompactProgressPill(item.progress), format)
-          : undefined;
+      chosenSecondary !== undefined && chosenSecondary.length > 0
+        ? escapeForFormat(chosenSecondary, format)
+        : undefined;
     const secondaryPlain = firstMeasure && firstMeasure.length > 0 ? `(${firstMeasure})` : undefined;
     const secondaryStyled = secondaryPlain
       ? useAnsi
@@ -628,6 +1243,112 @@ function formatSectionLines(
   return lines;
 }
 
+const AGY_STATUSLINE_DEFAULT_WIDTH = 78;
+const AGY_STATUSLINE_BAR_WIDTH = 6;
+
+export interface RenderAgyStatuslineOptions {
+  /** Visible column budget (default 78, clamped to 1..400). */
+  readonly width?: number;
+  /** Render the compact progress bar with ASCII characters instead of Unicode blocks. */
+  readonly ascii?: boolean;
+  /** Wrap the line in standard SGR ANSI styling terminated with a reset. */
+  readonly color?: boolean;
+  /** Restrict the status line to the mission with this id. */
+  readonly mission?: string;
+  /** Select one active or nested activity directly by id. */
+  readonly focus?: string;
+}
+
+interface AgyPiece {
+  readonly sep: string;
+  readonly text: string;
+  readonly sgr: string;
+}
+
+function activityMatchesMission(item: Item, missionId: string): boolean {
+  if (missionIdOf(item) === missionId) return true;
+  if (item.id === missionId || item.id === `mission/${missionId}` || item.id === `mission:${missionId}`) return true;
+  const subjectId = subjectIdOf(item);
+  if (subjectId === missionId) return true;
+  return relatedRefIds(item, "mission").includes(missionId);
+}
+
+function renderAgyCandidate(activity: ProgressActivity, opts: RenderAgyStatuslineOptions, extraActivities: number): string {
+  const rawWidth = opts.width ?? AGY_STATUSLINE_DEFAULT_WIDTH;
+  const width = Number.isFinite(rawWidth) ? Math.max(1, Math.min(400, Math.floor(rawWidth))) : AGY_STATUSLINE_DEFAULT_WIDTH;
+  const ascii = opts.ascii === true;
+  const item = activity.item;
+  const label = activity.label;
+  const progressPiece = activityProgressText(activity.progress, ascii, AGY_STATUSLINE_BAR_WIDTH);
+  const workers = activeWorkerCount(item);
+  const workerPiece = workers !== undefined && workers > 0 ? `${String(workers)}w` : undefined;
+  const badge = extraActivities > 0 ? `+${String(extraActivities)}` : undefined;
+
+  const assemble = (includeWorkers: boolean, labelValue: string): AgyPiece[] => {
+    const pieces: AgyPiece[] = [{ sep: "", text: labelValue, sgr: ANSI_BOLD_CYAN }];
+    if (progressPiece.length > 0) pieces.push({ sep: " ", text: progressPiece, sgr: ANSI_GREEN });
+    if (includeWorkers && workerPiece !== undefined) {
+      pieces.push({ sep: " · ", text: workerPiece, sgr: ANSI_DIM });
+    }
+    if (badge !== undefined) pieces.push({ sep: " ", text: badge, sgr: ANSI_YELLOW });
+    return pieces;
+  };
+  const plainOf = (pieces: readonly AgyPiece[]): string => pieces.map((p) => `${p.sep}${p.text}`).join("");
+
+  let pieces = assemble(true, label);
+  let plain = plainOf(pieces);
+  if (displayWidth(plain) > width && workerPiece !== undefined) {
+    pieces = assemble(false, label);
+    plain = plainOf(pieces);
+  }
+  if (displayWidth(plain) > width) {
+    const rest = plainOf(assemble(false, ""));
+    const available = Math.max(1, width - displayWidth(rest));
+    const clippedLabel = truncateToWidth(label, available);
+    pieces = assemble(false, clippedLabel);
+    plain = plainOf(pieces);
+  }
+  if (displayWidth(plain) > width) {
+    const clipped = truncateToWidth(plain, width);
+    return opts.color === true ? `${ANSI_CYAN}${clipped}${ANSI_RESET}` : clipped;
+  }
+  if (opts.color !== true) return plain;
+  let out = "";
+  for (const piece of pieces) out += `${piece.sep}${piece.sgr}${piece.text}${ANSI_RESET}`;
+  return out.endsWith(ANSI_RESET) ? out : `${out}${ANSI_RESET}`;
+}
+
+/**
+ * Render one compact, width-bounded status line for the Antigravity CLI (`agy`).
+ *
+ * Uses the universal Niwa activity selection: any active item carrying a progress summary
+ * (workflow/dev runs, Swarm missions, pstack/review runs, plans, or standalone sessions)
+ * competes uniformly. Returns `""` when the host is offline, nothing is active, or a
+ * mission/focus filter matches nothing so external widgets can hide.
+ */
+export function renderAgyStatusline(
+  doc: GlanceDoc | null,
+  opts: RenderAgyStatuslineOptions = {},
+): string {
+  if (doc === null) return "";
+  const focus = opts.focus?.trim();
+  let activities = selectProgressActivities(doc, focus !== undefined && focus.length > 0 ? { focus } : {});
+  const missionFilter = opts.mission?.trim();
+  if (missionFilter !== undefined && missionFilter.length > 0) {
+    const matches = activities.filter((activity) => activityMatchesMission(activity.item, missionFilter));
+    if (matches.length > 0) {
+      activities = matches;
+    } else if (focus === undefined || focus.length === 0) {
+      const direct = selectProgressActivities(doc, { focus: missionFilter });
+      const directMatches = direct.filter((activity) => activityMatchesMission(activity.item, missionFilter));
+      activities = directMatches.length > 0 ? directMatches : direct;
+    } else {
+      activities = [];
+    }
+  }
+  if (activities.length === 0) return "";
+  return renderAgyCandidate(activities[0]!, opts, activities.length - 1);
+}
 /** Format a resolved `GlanceDoc` into any supported CLI/surface output format. */
 export function formatGlanceDocument(
   doc: GlanceDoc,

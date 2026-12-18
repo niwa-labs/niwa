@@ -18,6 +18,7 @@ import {
   homeOfLite,
   isHostDownError,
   livingHolderPid,
+  readOwnerTokenLite,
   tokenOfLite,
   withWorkingDirectory,
 } from "@niwa-labs/client/lite";
@@ -788,14 +789,21 @@ async function runFastStatusline(home: string, cmdArgs: readonly string[]): Prom
     process.exit(0);
   }
   const kind = cmdArgs[0];
-  if (kind !== "claude" && kind !== "tmux" && kind !== "zsh" && kind !== "starship") {
-    console.error("usage: niwa statusline <claude|tmux|zsh|starship> [--wrap '<cmd>'] [--width N] [--view <name>]");
+  if (kind !== "claude" && kind !== "tmux" && kind !== "zsh" && kind !== "starship" && kind !== "agy") {
+    console.error(
+      "usage: niwa statusline <claude|tmux|zsh|starship|agy> [--wrap '<cmd>'] [--width N] [--view <name>] [--focus <id>] [--mission <id>] [--here] [--global] [--ascii] [--color]",
+    );
     process.exit(2);
   }
 
   let wrap: string | undefined;
   let width: number | undefined;
   let view: string | undefined;
+  let focus: string | undefined;
+  let here = false;
+  let globalScope = false;
+  let ascii = false;
+  let colorFlag = false;
   for (let i = 1; i < cmdArgs.length; i += 1) {
     const arg = cmdArgs[i]!;
     if (arg === "--wrap" || arg.startsWith("--wrap=")) {
@@ -806,7 +814,24 @@ async function runFastStatusline(home: string, cmdArgs: readonly string[]): Prom
       if (Number.isInteger(parsed) && parsed > 0) width = parsed;
     } else if (arg === "--view" || arg.startsWith("--view=")) {
       view = arg === "--view" ? cmdArgs[++i] : arg.slice("--view=".length);
+    } else if (arg === "--focus" || arg.startsWith("--focus=")) {
+      focus = arg === "--focus" ? cmdArgs[++i] : arg.slice("--focus=".length);
+    } else if (arg === "--mission" || arg.startsWith("--mission=")) {
+      // --mission is kept as an alias of --focus.
+      focus = arg === "--mission" ? cmdArgs[++i] : arg.slice("--mission=".length);
+    } else if (arg === "--here") {
+      here = true;
+    } else if (arg === "--global") {
+      globalScope = true;
+    } else if (arg === "--ascii") {
+      ascii = true;
+    } else if (arg === "--color") {
+      colorFlag = true;
     }
+  }
+  if (here && globalScope) {
+    console.error("cannot combine --here and --global");
+    process.exit(2);
   }
 
   const adapters = await import("@niwa-labs/adapters/lite");
@@ -823,16 +848,35 @@ async function runFastStatusline(home: string, cmdArgs: readonly string[]): Prom
   let doc: Parameters<typeof adapters.formatGlanceSingleLine>[0] | null = null;
   try {
     const token = tokenOfLite(home);
+    let ownerToken: string | undefined;
+    if (kind === "agy") {
+      try {
+        ownerToken = readOwnerTokenLite(home);
+      } catch {
+        ownerToken = undefined;
+      }
+    }
+    const isOwner = token !== undefined && ownerToken !== undefined && token === ownerToken;
     const res = await adapters.withLiteClient(
       { home, id: `statusline-${kind}`, ...(token === undefined ? {} : { token }), timeoutMs },
       (api) =>
-        adapters.fetchGlanceLite(api, {
-          placement: kind === "claude" ? "claude.statusline" : undefined,
-          view: view ?? (kind === "claude" ? "repo" : "line"),
-          scope: kind === "claude" ? claudeParsed?.scope : { cwd: process.cwd() },
-          audience: "publicLine",
-          timeoutMs,
-        }),
+        adapters.fetchGlanceLite(
+          api,
+          kind === "agy"
+            ? {
+                view: view ?? "progress",
+                scope: here ? { cwd: process.cwd() } : { global: true },
+                audience: isOwner ? "owner" : "publicLine",
+                timeoutMs,
+              }
+            : {
+                placement: kind === "claude" ? "claude.statusline" : undefined,
+                view: view ?? (kind === "claude" ? "repo" : "line"),
+                scope: kind === "claude" ? claudeParsed?.scope : { cwd: process.cwd() },
+                audience: "publicLine",
+                timeoutMs,
+              },
+        ),
     );
     if (res.state === "ok") doc = res.value;
   } catch {
@@ -849,6 +893,45 @@ async function runFastStatusline(home: string, cmdArgs: readonly string[]): Prom
       color: useColor,
       wrappedPrefix,
     });
+  } else if (kind === "agy") {
+    const totalWidth = width ?? 78;
+    const useColor =
+      colorFlag || (!Boolean(process.env["NO_COLOR"]) && Boolean(process.env["FORCE_COLOR"]));
+    const sanitizedPrefix = adapters.escapeForTerminal(wrappedPrefix);
+    const fullAgyPart =
+      doc === null
+        ? ""
+        : adapters.renderAgyStatusline(doc, {
+            width: totalWidth,
+            ascii,
+            color: useColor,
+            focus,
+          });
+    // Hide cleanly when offline, idle, or filtered out even when a wrapper is configured.
+    if (fullAgyPart.length === 0) {
+      output = "";
+    } else if (sanitizedPrefix.length === 0) {
+      output = fullAgyPart;
+    } else {
+      const separatorWidth = 3;
+      const maxPrefixWidth = Math.max(0, totalWidth - separatorWidth - 1);
+      const prefix = adapters.truncateToWidth(sanitizedPrefix, maxPrefixWidth);
+      if (prefix.length === 0) {
+        output = fullAgyPart;
+      } else {
+        const remainingWidth = Math.max(1, totalWidth - adapters.displayWidth(prefix) - separatorWidth);
+        const fittedAgy =
+          doc === null
+            ? ""
+            : adapters.renderAgyStatusline(doc, {
+                width: remainingWidth,
+                ascii,
+                color: useColor,
+                focus,
+              });
+        output = fittedAgy.length > 0 ? `${prefix} · ${fittedAgy}` : prefix;
+      }
+    }
   } else {
     const niwaPart =
       doc === null ? "" : adapters.formatGlanceSingleLine(doc, { format: kind, width, color: false });

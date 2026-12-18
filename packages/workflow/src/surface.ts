@@ -2142,6 +2142,14 @@ export function createWorkflowSurface(deps: WorkflowSurfaceDeps): {
           ? ctx.scope.root
           : undefined;
 
+      const relatedRefs: Ref[] = related === undefined ? [] : [...related];
+      if (
+        row.parentRun !== undefined &&
+        !relatedRefs.some((ref) => ref.kind === "run" && "id" in ref && String(ref.id) === row.parentRun)
+      ) {
+        relatedRefs.push({ kind: "run", id: row.parentRun });
+      }
+
       return {
         id: `workflow-run/${row.run}`,
         subject: { kind: "run", id: row.run },
@@ -2155,7 +2163,7 @@ export function createWorkflowSurface(deps: WorkflowSurfaceDeps): {
         ...(row.progress === undefined ? {} : { progress: row.progress }),
         open: target.entity("run", row.run),
         commands,
-        ...(related === undefined ? {} : { related }),
+        ...(relatedRefs.length === 0 ? {} : { related: relatedRefs }),
         ...(nextChangeAt === undefined ? {} : { nextChangeAt }),
         run: row.run,
         ...(matchedRoot === undefined ? {} : { root: matchedRoot }),

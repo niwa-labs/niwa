@@ -6,6 +6,8 @@
 export * from "./contract.ts";
 export { BUILTIN_VIEW_IDS, BUILTIN_VIEWS, DEFAULT_PLACEMENTS, type BuiltinViewId } from "./views.ts";
 export {
+  boundedAsciiBar,
+  compactProgressBar,
   displayWidth,
   encodeAgentCompact,
   encodeProgressHuman,
@@ -14,10 +16,12 @@ export {
   escapeForTerminal,
   escapeForTmux,
   escapeForZsh,
+  forecastPrefillBar,
   formatGlance,
   formatMeasure,
   formatRelativeTime,
   truncateToWidth,
+  type CompactBarOptions,
   type EncodeAgentCompactOptions,
   type EncodeProgressHumanOptions,
   type FormatGlanceOptions,

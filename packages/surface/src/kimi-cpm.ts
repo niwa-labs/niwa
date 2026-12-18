@@ -77,6 +77,8 @@ export interface ProgressSummary {
   readonly estimateSource?: EstimateSource;
   readonly done?: number;
   readonly total?: number;
+  /** Optional bounded completion ratio (0..1) for producers without done/total counts. */
+  readonly fraction?: number;
   readonly bottleneck?: ProgressBottleneck;
   readonly tree: readonly ProgressNode[];
 }
@@ -592,6 +594,7 @@ export function redactProgressForAudience(
       ...(estimateSource === undefined ? {} : { estimateSource }),
       ...(progress.done === undefined ? {} : { done: progress.done }),
       ...(progress.total === undefined ? {} : { total: progress.total }),
+      ...(progress.fraction === undefined ? {} : { fraction: progress.fraction }),
       tree: [],
     };
   }
@@ -619,6 +622,7 @@ export function redactProgressForAudience(
     ...(estimateSource === undefined ? {} : { estimateSource }),
     ...(progress.done === undefined ? {} : { done: progress.done }),
     ...(progress.total === undefined ? {} : { total: progress.total }),
+    ...(progress.fraction === undefined ? {} : { fraction: progress.fraction }),
     ...(bottleneck === undefined ? {} : { bottleneck }),
     tree: boundProgressTree(progress.tree, {
       maxDepth: MAX_PROGRESS_DEPTH,

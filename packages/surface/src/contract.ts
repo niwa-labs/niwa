@@ -1098,6 +1098,7 @@ export const ProgressSummarySchema: z.ZodType<ProgressSummary> = z.object({
   estimateSource: z.enum(ESTIMATE_SOURCES).optional(),
   done: z.number().nonnegative().optional(),
   total: z.number().nonnegative().optional(),
+  fraction: z.number().min(0).max(1).optional(),
   bottleneck: ProgressBottleneckSchema.optional(),
   tree: z.array(ProgressNodeSchema),
 });
