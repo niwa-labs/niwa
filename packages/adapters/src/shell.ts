@@ -1734,6 +1734,9 @@ function agyChildCell(node: ProgressNode, ascii: boolean, color: boolean): AgySt
   if (mark !== undefined) {
     if (!b.plain.endsWith("]") && b.plain.length > 0) agyAddPart(b, color, " ", undefined);
     agyAddPart(b, color, mark.text, mark.sgr);
+  } else if (node.state === "active" && (ticks === undefined || ticks <= 0)) {
+    if (b.plain.length > 0) agyAddPart(b, color, " ", undefined);
+    agyAddPart(b, color, "▶", ANSI_BLUE);
   }
   if (node.state === "active" && node.toolCalls !== undefined && node.toolCalls > 0) {
     if (b.plain.length > 0) agyAddPart(b, color, " ", undefined);
@@ -1983,7 +1986,7 @@ function agyRenderMultiActiveLine(
   const children = agyChildNodes(primary.progress).map((node) => agyChildCell(node, ascii, color));
   const prefix = "   ↳ ";
   const afterTitle = " " + phasePlain + " " + String(done) + "/" + String(total);
-  const remainingText = remainingTasks > 0 ? " +" + String(remainingTasks) : "";
+  const remainingText = remainingTasks > 0 ? " │ +" + String(remainingTasks) : "";
   const reservedForChildren = children.length > 0 ? 12 : 0;
   const titleBudget = Math.max(
     1,
