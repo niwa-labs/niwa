@@ -19,7 +19,7 @@ import type { ArtifactRef, ArtifactStore, StoredRecord } from "@niwa-labs/core";
 import { harnessId, machineId } from "@niwa-labs/harness";
 import type { AskAnswer, AskOptions, DeliveryReceipt, Harness, LifeEvent, SessionControl, SessionId, StartOptions } from "@niwa-labs/harness";
 import { SessionTurnResult, SessionTurnSettled } from "@niwa-labs/sessions/records";
-import { createNiwa, eventually, sessions, tempHome } from "@niwa-labs/testing";
+import { createNiwa, eventually, openBoxes, sessions, tempHome } from "@niwa-labs/testing";
 import type { Host } from "@niwa-labs/testing";
 
 import { workflow, workflowInspect, workflowResume, workflowRevise, workflowStart, workflowWait } from "../src/index.ts";
@@ -191,7 +191,7 @@ const instance: Harness = {
 
 async function boot(homePath: string, control: PayloadControl): Promise<Host> {
   const host = createNiwa({ home: homePath });
-  host.use(sessions({ harnesses: [{ instance, control }] }));
+  host.use(sessions({ sandbox: openBoxes(), harnesses: [{ instance, control }] }));
   host.use(workflow({ harnesses: [HARNESS] }));
   await host.serve();
   hosts.push(host);
