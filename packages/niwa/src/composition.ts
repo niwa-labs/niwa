@@ -108,7 +108,6 @@ export interface DefaultCompositionOptions {
  */
 export function defaultComposition(options: DefaultCompositionOptions): Plugin[] {
   const boxes = options.sandbox ?? sandbox();
-  const client = installedClient();
   const made = sessions({
     ...(options.profiles === undefined ? {} : { profiles: options.profiles }),
     harnesses: options.harnesses,
@@ -123,9 +122,7 @@ export function defaultComposition(options: DefaultCompositionOptions): Plugin[]
     ...(options.box?.sessions === undefined ? {} : { box: options.box.sessions }),
     ...(options.box?.sessionsByHarness === undefined ? {} : { boxByHarness: options.box.sessionsByHarness }),
     // The server declares what it reads in a box itself: a host needs no `niwa-mcp` profile for it.
-    niwaMcp: client
-      ? { command: client.bin, args: ["--home", options.home, "mcp"], box: niwaMcpProfile() }
-      : { command: process.execPath, args: [NIWA_CLI, "--home", options.home, "mcp"], box: niwaMcpProfile() },
+    niwaMcp: { ...niwaMcpLaunch(options.home), box: niwaMcpProfile() },
   });
   const agents = agentsModule({
     ...options.agents,
@@ -162,6 +159,38 @@ function installedClient(env: NodeJS.ProcessEnv = process.env): { readonly bin: 
   return bin && root ? { bin, root } : undefined;
 }
 
+/** Where the runtime of an installed client lives inside its own release root. */
+const CLIENT_RUNTIME = ["node_modules", "@niwa-labs", "niwa", "bin", "niwa.ts"] as const;
+
+/**
+ * The runtime entry of a client release root, when it holds one. The launcher wrapper a release
+ * installs is mutable: an update repoints it at a newer release the box was never opened to.
+ */
+function pinnedRuntime(root: string): string | undefined {
+  const entry = join(root, ...CLIENT_RUNTIME);
+  return existsSync(entry) ? entry : undefined;
+}
+
+/** The command that starts niwa's own MCP server, and the arguments it is given. */
+export interface NiwaMcpLaunch {
+  readonly command: string;
+  readonly args: readonly string[];
+}
+
+/**
+ * The MCP server of a host: this runtime, running the entry the host booted with.
+ *
+ * An installed client runs through the runtime entry inside its own release root, never through the
+ * launcher wrapper that names it: a wrapper an update repoints while the host runs would name a
+ * release the box of a session does not read, and every mcp server a sandboxed agent starts would
+ * be refused. A root whose entry is missing falls back to the CLI of this checkout.
+ */
+export function niwaMcpLaunch(home: string, env: NodeJS.ProcessEnv = process.env): NiwaMcpLaunch {
+  const client = installedClient(env);
+  const entry = client === undefined ? undefined : pinnedRuntime(client.root);
+  return { command: process.execPath, args: [entry ?? NIWA_CLI, "--home", home, "mcp"] };
+}
+
 /**
  * The box profile of niwa's own MCP server: what it reads inside a session's box, the installed
  * client the host runs it from, else this checkout. The server's spec carries it, and sessions add
@@ -170,7 +199,10 @@ function installedClient(env: NodeJS.ProcessEnv = process.env): { readonly bin: 
  */
 export function niwaMcpProfile(env: NodeJS.ProcessEnv = process.env): BoxProfile {
   const client = installedClient(env);
-  if (client !== undefined) return { read: [client.bin, client.root] };
+  if (client !== undefined) {
+    // What the server is started from, never the wrapper an update repoints.
+    return { read: [pinnedRuntime(client.root) ?? NIWA_CLI, client.root] };
+  }
   const pkgRoot = resolve(dirname(NIWA_CLI), "..");
   const checkout = resolve(pkgRoot, "../..");
   if (existsSync(join(checkout, "packages", "niwa", "package.json"))) {
