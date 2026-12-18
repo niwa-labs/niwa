@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 
 import {
   boundedAsciiBar,
+  brailleToolBar,
   compactProgressBar,
   DEFAULT_PLACEMENTS,
   displayWidth,
@@ -14,6 +15,7 @@ import {
   formatGlance,
   formatTarget,
   parseTarget,
+  phaseSegmentedBar,
   safeParseTarget,
   target,
   TargetError,
@@ -288,5 +290,55 @@ describe("text encoders & Unicode display width", () => {
     expect(compactProgressBar(1, 2, { ascii: true })).not.toContain("\n");
 
     expect(DEFAULT_PLACEMENTS["agy.statusline"]).toBe("progress");
+  });
+
+  test("renders 7-level Braille tool bars with 85% unfinished cap, cycle separator, done snap, and ASCII fallback", () => {
+    expect(brailleToolBar(0)).toBe("⣀⣀⣀⣀⣀⣀");
+    expect(brailleToolBar(1)).toBe("⣄⣀⣀⣀⣀⣀");
+    expect(brailleToolBar(2)).toBe("⣤⣀⣀⣀⣀⣀");
+    expect(brailleToolBar(6)).toBe("⣿⣀⣀⣀⣀⣀");
+    expect(brailleToolBar(41)).toBe("⣿⣿⣿⣿⣿⣿");
+    expect(brailleToolBar(42)).toBe("⢸⣀⣀⣀⣀⣀⣀");
+    expect(brailleToolBar(5, { completedCycles: 2 })).toBe("⢸⣷⣀⣀⣀⣀⣀");
+
+    const capped = brailleToolBar(100, { estimate: 100 });
+    expect(capped).toBe("⣿⣿⣿⣿⣿⣀");
+    expect(capped).not.toBe("⣿⣿⣿⣿⣿⣿");
+    expect(brailleToolBar(10, { estimate: 100, done: true })).toBe("⣿⣿⣿⣿⣿⣿");
+
+    expect(brailleToolBar(0, { ascii: true })).toBe("------");
+    expect(brailleToolBar(1, { ascii: true })).toBe("=-----");
+    expect(brailleToolBar(6, { ascii: true })).toBe("#-----");
+    expect(brailleToolBar(7, { ascii: true, completedCycles: 1 })).toBe("=#-----");
+    expect(brailleToolBar(100, { estimate: 100, ascii: true })).toBe("#####-");
+    expect(brailleToolBar(10, { estimate: 100, done: true, ascii: true })).toBe("######");
+    expect(brailleToolBar(1, { ascii: true })).not.toMatch(/[⣀⣄⣤⣦⣶⣷⣿⢸]/);
+
+    expect(displayWidth(brailleToolBar(99, { width: 999 }))).toBeLessThanOrEqual(40);
+    expect(displayWidth(brailleToolBar(0, { width: 0 }))).toBe(1);
+    expect(displayWidth(brailleToolBar(Number.NaN, { width: 8 }))).toBe(8);
+  });
+
+  test("renders largest-remainder phase-segmented bars with SGR colors and ASCII fallback", () => {
+    expect(phaseSegmentedBar([4, 2, 1, 1, 2], 10)).toBe("━━━━━━━━━━");
+    expect(phaseSegmentedBar([4, 2, 1, 1, 2], 10, { ascii: true })).toBe("####++!x--");
+    expect(phaseSegmentedBar([1, 1, 1, 0, 0], 10, { ascii: true })).toBe("####+++!!!");
+    expect(
+      phaseSegmentedBar({ completed: 2, working: 1, paused: 1, failed: 1, queued: 1 }, 6, { ascii: true }),
+    ).toBe("##+!x-");
+    expect(phaseSegmentedBar([0, 0, 0, 0, 0], 5, { ascii: true })).toBe("-----");
+
+    const colored = phaseSegmentedBar([2, 2, 1, 1, 1], 10, { color: true });
+    expect(colored).toContain("\x1b[32m");
+    expect(colored).toContain("\x1b[34m");
+    expect(colored).toContain("\x1b[33m");
+    expect(colored).toContain("\x1b[31m");
+    expect(colored.endsWith("\x1b[0m")).toBe(true);
+    expect(colored).not.toContain("\x1b]");
+    expect(colored.replace(/\x1b\[[0-9;]*m/g, "")).toBe("━━━━━━━━━━");
+    expect(phaseSegmentedBar([1, 1], 6, { ascii: true, color: true })).not.toContain("━");
+    expect(displayWidth(phaseSegmentedBar([1, 2, 3], 999))).toBeLessThanOrEqual(40);
+    expect(displayWidth(phaseSegmentedBar([1, 2, 3], 0, { ascii: true }))).toBe(1);
+    expect(phaseSegmentedBar([Number.NaN, 1], 4, { ascii: true })).toMatch(/^[#+!x-]{4}$/);
   });
 });

@@ -7,6 +7,7 @@ export * from "./contract.ts";
 export { BUILTIN_VIEW_IDS, BUILTIN_VIEWS, DEFAULT_PLACEMENTS, type BuiltinViewId } from "./views.ts";
 export {
   boundedAsciiBar,
+  brailleToolBar,
   compactProgressBar,
   displayWidth,
   encodeAgentCompact,
@@ -20,11 +21,15 @@ export {
   formatGlance,
   formatMeasure,
   formatRelativeTime,
+  phaseSegmentedBar,
   truncateToWidth,
+  type BrailleToolBarOptions,
   type CompactBarOptions,
   type EncodeAgentCompactOptions,
   type EncodeProgressHumanOptions,
   type FormatGlanceOptions,
+  type PhaseCounts,
+  type PhaseSegmentedBarOptions,
   type TextFormat,
 } from "./encoders.ts";
 export {

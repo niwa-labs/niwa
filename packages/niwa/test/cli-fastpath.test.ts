@@ -938,6 +938,334 @@ describe("bin/niwa.ts runtime import-graph guard and fast paths", () => {
     }
   }, 40_000);
 
+  test("niwa statusline agy --multiline renders adaptive rows, reads stdin JSON, and preserves wrapped lines offline and idle", async () => {
+    const multilineDoc = {
+      view: "progress",
+      audience: "owner",
+      scope: { kind: "global" },
+      asOf: 1_700_000_000_000,
+      sections: [
+        {
+          id: "active",
+          title: "Active execution",
+          status: "fresh",
+          total: 3,
+          items: [
+            {
+              id: "mission/m-1",
+              subject: { kind: "mission", id: "m-1" },
+              severity: "act",
+              short: "repo",
+              title: "Repo rollout",
+              origin: "system",
+              measures: [{ kind: "count", value: 2, label: "activeWorkers" }],
+              open: { type: "entity", ref: { kind: "mission", id: "m-1" } },
+              commands: [],
+              progress: {
+                unit: "steps",
+                criticalSteps: 4,
+                totalWork: 4,
+                parallelism: 2,
+                done: 2,
+                total: 4,
+                toolCalls: 18,
+                tree: [
+                  {
+                    id: "phase:build",
+                    title: "Build",
+                    state: "active",
+                    children: [
+                      { id: "w1", title: "Worker A", state: "done", toolCalls: 8 },
+                      { id: "w2", title: "Worker B", state: "active", toolCalls: 10 },
+                    ],
+                  },
+                ],
+              },
+            },
+            {
+              id: "mission/m-2",
+              subject: { kind: "mission", id: "m-2" },
+              severity: "act",
+              short: "web",
+              title: "Web rollout",
+              origin: "system",
+              measures: [{ kind: "count", value: 1, label: "activeWorkers" }],
+              open: { type: "entity", ref: { kind: "mission", id: "m-2" } },
+              commands: [],
+              progress: {
+                unit: "steps",
+                criticalSteps: 4,
+                totalWork: 4,
+                parallelism: 1,
+                done: 1,
+                total: 4,
+                toolCalls: 6,
+                tree: [],
+              },
+            },
+            {
+              id: "session/s-cur",
+              subject: { kind: "session", id: "s-cur" },
+              severity: "notice",
+              short: "claude",
+              title: "Current session work",
+              origin: "system",
+              measures: [],
+              open: { type: "entity", ref: { kind: "session", id: "s-cur" } },
+              commands: [],
+              slice: "sessions.running",
+              progress: {
+                unit: "rounds",
+                criticalSteps: 6,
+                totalWork: 6,
+                parallelism: 1,
+                toolCalls: 7,
+                estimatedRounds: 20,
+                tree: [{ id: "node-root", title: "Session", state: "active", rounds: 6, toolCalls: 7 }],
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const server = await startMockHost((msg, socket) => {
+      const id = msg["id"] as number;
+      if (msg["op"] === "hello") {
+        socket.write(`${JSON.stringify({ id, ok: true, value: { client: { kind: "client", id: msg["client"] } } })}\n`);
+        return;
+      }
+      if (msg["op"] === "call" && msg["action"] === "surface.read") {
+        const input = (msg["input"] ?? {}) as Record<string, unknown>;
+        const value = input["view"] === "empty" ? { ...multilineDoc, sections: [] } : multilineDoc;
+        socket.write(
+          `${JSON.stringify({
+            id,
+            ok: true,
+            value: { state: "ok", value, stamp: { epoch: "e1", policy: "p1", rev: "r1" } },
+          })}\n`,
+        );
+        return;
+      }
+      socket.write(`${JSON.stringify({ id, ok: false, error: "unexpected", code: "Unexpected" })}\n`);
+    });
+    const offlineHome = mkdtempSync(join(tmpdir(), "niwa-cli-offline-agy-multi-"));
+    try {
+      writeFileSync(join(server.home, "owner.token"), "owner123");
+      const ownerEnv = { [TOKEN_ENV]: "owner123" };
+      const stdinJson = JSON.stringify({ conversationId: "s-cur", terminal_width: 90 });
+
+      const multiline = await runWithImportTrace(["--home", server.home, "statusline", "agy", "--multiline"], {
+        env: ownerEnv,
+        stdin: stdinJson,
+      });
+      expect(multiline.code, multiline.err).toBe(0);
+      const rows = multiline.out.replace(/\n$/, "").split("\n");
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toContain("⚡ 3 active");
+      expect(rows[0]).toContain("━");
+      expect(rows[0]).toContain("│  Session [");
+      expect(rows[0]).toContain("7c");
+      expect(rows[1]).toContain("   ↳ Repo rollout");
+      expect(rows[1]).toContain("Worker A");
+      for (const row of rows) expect(Bun.stringWidth(row)).toBeLessThanOrEqual(90);
+      assertNoHeavyModulesLoaded(multiline.loaded);
+
+      const summaryRow = await runWithImportTrace(
+        ["--home", server.home, "statusline", "agy", "--row", "summary"],
+        { env: ownerEnv, stdin: stdinJson },
+      );
+      expect(summaryRow.code, summaryRow.err).toBe(0);
+      expect(summaryRow.out.trimEnd()).toBe(rows[0]!);
+      assertNoHeavyModulesLoaded(summaryRow.loaded);
+
+      const sessionRow = await runWithImportTrace(
+        ["--home", server.home, "statusline", "agy", "--row", "session"],
+        { env: ownerEnv, stdin: stdinJson },
+      );
+      expect(sessionRow.code, sessionRow.err).toBe(0);
+      expect(sessionRow.out).toContain("   ↳ Session [");
+      expect(sessionRow.out).toContain("7c");
+      expect(sessionRow.out).toContain("Current session work");
+      expect(Bun.stringWidth(sessionRow.out.trimEnd())).toBeLessThanOrEqual(90);
+      assertNoHeavyModulesLoaded(sessionRow.loaded);
+
+      const activeRow = await runWithImportTrace(
+        ["--home", server.home, "statusline", "agy", "--row=active"],
+        { env: ownerEnv, stdin: stdinJson },
+      );
+      expect(activeRow.code, activeRow.err).toBe(0);
+      expect(activeRow.out.trimEnd()).toBe(rows[1]!);
+
+      const narrowMulti = await runWithImportTrace(
+        ["--home", server.home, "statusline", "agy", "--multiline", "--width", "44"],
+        { env: ownerEnv, stdin: stdinJson },
+      );
+      expect(narrowMulti.code, narrowMulti.err).toBe(0);
+      const narrowRows = narrowMulti.out.replace(/\n$/, "").split("\n");
+      expect(narrowRows).toHaveLength(2);
+      expect(narrowRows[0]).not.toContain("│  Session");
+      for (const row of narrowRows) expect(Bun.stringWidth(row)).toBeLessThanOrEqual(44);
+
+      const wrappedRow = await runWithImportTrace(
+        [
+          "--home",
+          server.home,
+          "statusline",
+          "agy",
+          "--row",
+          "summary",
+          "--width",
+          "36",
+          "--wrap",
+          "printf '\\033[31mred\\033[0m\\033]0;evil\\007 prefix'",
+        ],
+        { env: ownerEnv, stdin: stdinJson },
+      );
+      expect(wrappedRow.code, wrappedRow.err).toBe(0);
+      expect(wrappedRow.out).not.toContain("\u001b");
+      expect(wrappedRow.out).not.toContain("evil");
+      expect(wrappedRow.out).toContain("prefix");
+      for (const row of wrappedRow.out.trimEnd().split("\n")) {
+        expect(Bun.stringWidth(row)).toBeLessThanOrEqual(36);
+      }
+
+      const badRow = await runWithImportTrace(
+        ["--home", server.home, "statusline", "agy", "--row", "bogus"],
+        { env: ownerEnv, stdin: stdinJson },
+      );
+      expect(badRow.code).toBe(2);
+      expect(badRow.err).toContain("--row");
+
+      const missingRow = await runWithImportTrace(
+        ["--home", server.home, "statusline", "agy", "--row"],
+        { env: ownerEnv, stdin: stdinJson },
+      );
+      expect(missingRow.code).toBe(2);
+      expect(missingRow.err).toContain("--row");
+
+      const forwarded = await runWithImportTrace(
+        ["--home", server.home, "statusline", "agy", "--multiline", "--wrap", "cat"],
+        { env: ownerEnv, stdin: stdinJson },
+      );
+      expect(forwarded.code, forwarded.err).toBe(0);
+      const forwardedLines = forwarded.out.replace(/\n$/, "").split("\n");
+      expect(forwardedLines[0]).toBe(stdinJson);
+      expect(forwardedLines).toHaveLength(3);
+      assertNoHeavyModulesLoaded(forwarded.loaded);
+
+      const wrappedActive = await runWithImportTrace(
+        [
+          "--home",
+          server.home,
+          "statusline",
+          "agy",
+          "--multiline",
+          "--wrap",
+          "printf 'first line\\nsecond line\\nthird line'",
+        ],
+        { env: ownerEnv, stdin: stdinJson },
+      );
+      expect(wrappedActive.code, wrappedActive.err).toBe(0);
+      const activeText = rows.join("\n");
+      expect(wrappedActive.out).toBe("first line\nsecond line\nthird line\n" + activeText + "\n");
+      assertNoHeavyModulesLoaded(wrappedActive.loaded);
+
+      const wrappedActiveTrailing = await runWithImportTrace(
+        [
+          "--home",
+          server.home,
+          "statusline",
+          "agy",
+          "--multiline",
+          "--wrap",
+          "printf 'first line\\nsecond line\\n\\n'",
+        ],
+        { env: ownerEnv, stdin: stdinJson },
+      );
+      expect(wrappedActiveTrailing.code, wrappedActiveTrailing.err).toBe(0);
+      expect(wrappedActiveTrailing.out).toBe("first line\nsecond line\n\n" + activeText + "\n");
+      assertNoHeavyModulesLoaded(wrappedActiveTrailing.loaded);
+
+      const wrappedIdle = await runWithImportTrace(
+        [
+          "--home",
+          server.home,
+          "statusline",
+          "agy",
+          "--view",
+          "empty",
+          "--multiline",
+          "--wrap",
+          "printf 'idle one\\n\\nidle three\\n\\n'",
+        ],
+        { env: ownerEnv, stdin: stdinJson },
+      );
+      expect(wrappedIdle.code, wrappedIdle.err).toBe(0);
+      expect(wrappedIdle.out).toBe("idle one\n\nidle three\n\n");
+      assertNoHeavyModulesLoaded(wrappedIdle.loaded);
+
+      const wrappedOffline = await runWithImportTrace(
+        [
+          "--home",
+          offlineHome,
+          "statusline",
+          "agy",
+          "--multiline",
+          "--wrap",
+          "printf 'offline one\\noffline two'",
+        ],
+        { env: ownerEnv, stdin: stdinJson },
+      );
+      expect(wrappedOffline.code, wrappedOffline.err).toBe(0);
+      expect(wrappedOffline.out).toBe("offline one\noffline two");
+      assertNoHeavyModulesLoaded(wrappedOffline.loaded);
+
+      const exactCases: ReadonlyArray<{ readonly command: string; readonly expected: string }> = [
+        { command: "printf 'crlf one\\r\\ncrlf two\\r\\n'", expected: "crlf one\r\ncrlf two\r\n" },
+        { command: "printf '\\n'", expected: "\n" },
+        { command: "printf 'trailing blank\\n\\n'", expected: "trailing blank\n\n" },
+      ];
+      for (const testCase of exactCases) {
+        const exact = await runWithImportTrace(
+          ["--home", offlineHome, "statusline", "agy", "--multiline", "--wrap", testCase.command],
+          { env: ownerEnv, stdin: stdinJson },
+        );
+        expect(exact.code, exact.err).toBe(0);
+        expect(exact.out).toBe(testCase.expected);
+        assertNoHeavyModulesLoaded(exact.loaded);
+      }
+
+      const startedAt = Date.now();
+      const timedOffline = await runWithImportTrace(
+        [
+          "--home",
+          offlineHome,
+          "statusline",
+          "agy",
+          "--multiline",
+          "--wrap",
+          "printf early; sleep 5 &",
+        ],
+        { env: { ...ownerEnv, NIWA_STATUSLINE_TIMEOUT_MS: "200" }, stdin: stdinJson },
+      );
+      expect(timedOffline.code, timedOffline.err).toBe(0);
+      expect(Date.now() - startedAt).toBeLessThan(3000);
+      expect(timedOffline.out === "" || timedOffline.out === "early").toBe(true);
+      assertNoHeavyModulesLoaded(timedOffline.loaded);
+
+      const silentOffline = await runWithImportTrace(
+        ["--home", offlineHome, "statusline", "agy", "--multiline"],
+        { env: ownerEnv, stdin: stdinJson },
+      );
+      expect(silentOffline.code, silentOffline.err).toBe(0);
+      expect(silentOffline.out).toBe("");
+      assertNoHeavyModulesLoaded(silentOffline.loaded);
+    } finally {
+      rmSync(offlineHome, { recursive: true, force: true });
+      await server.close();
+    }
+  }, 40_000);
+
   test("niwa progress runs zero-Zod fast path: compact agent default (>=5x smaller, zero ASCII art), --human ASCII tree, and --watch TTY-only guard", async () => {
     const progressDoc = {
       view: "progress",

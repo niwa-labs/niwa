@@ -139,6 +139,8 @@ test("renderOverview offline lists all core CLI commands including serve, web, a
   expect(statusline).toContain("--global");
   expect(statusline).toContain("--ascii");
   expect(statusline).toContain("--color");
+  expect(statusline).toContain("--multiline");
+  expect(statusline).toContain("--row <summary|active|session>");
 });
 
 test("renderHelpTopic supports domains, exact actions, prefixes, keywords, --all, and explicit flow.<id>", () => {

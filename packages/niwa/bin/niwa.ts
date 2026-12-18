@@ -791,7 +791,7 @@ async function runFastStatusline(home: string, cmdArgs: readonly string[]): Prom
   const kind = cmdArgs[0];
   if (kind !== "claude" && kind !== "tmux" && kind !== "zsh" && kind !== "starship" && kind !== "agy") {
     console.error(
-      "usage: niwa statusline <claude|tmux|zsh|starship|agy> [--wrap '<cmd>'] [--width N] [--view <name>] [--focus <id>] [--mission <id>] [--here] [--global] [--ascii] [--color]",
+      "usage: niwa statusline <claude|tmux|zsh|starship|agy> [--wrap '<cmd>'] [--width N] [--view <name>] [--focus <id>] [--mission <id>] [--here] [--global] [--ascii] [--color] [--multiline] [--row <summary|active|session>]",
     );
     process.exit(2);
   }
@@ -804,6 +804,9 @@ async function runFastStatusline(home: string, cmdArgs: readonly string[]): Prom
   let globalScope = false;
   let ascii = false;
   let colorFlag = false;
+  let multiline = false;
+  let rowRequested = false;
+  let rowRaw: string | undefined;
   for (let i = 1; i < cmdArgs.length; i += 1) {
     const arg = cmdArgs[i]!;
     if (arg === "--wrap" || arg.startsWith("--wrap=")) {
@@ -827,22 +830,44 @@ async function runFastStatusline(home: string, cmdArgs: readonly string[]): Prom
       ascii = true;
     } else if (arg === "--color") {
       colorFlag = true;
+    } else if (arg === "--multiline") {
+      multiline = true;
+    } else if (arg === "--row" || arg.startsWith("--row=")) {
+      rowRequested = true;
+      rowRaw = arg === "--row" ? cmdArgs[++i] : arg.slice("--row=".length);
     }
   }
   if (here && globalScope) {
     console.error("cannot combine --here and --global");
     process.exit(2);
   }
+  if (rowRequested && rowRaw === undefined) {
+    console.error("--row requires a value: summary, active, or session");
+    process.exit(2);
+  }
+  if (rowRequested && rowRaw !== "summary" && rowRaw !== "active" && rowRaw !== "session") {
+    console.error("--row must be summary, active, or session");
+    process.exit(2);
+  }
+  let row: "summary" | "active" | "session" | undefined;
+  if (rowRaw === "summary" || rowRaw === "active" || rowRaw === "session") row = rowRaw;
 
   const adapters = await import("@niwa-labs/adapters/lite");
   const envTimeout = Number(process.env["NIWA_STATUSLINE_TIMEOUT_MS"]);
   const timeoutMs = Number.isFinite(envTimeout) && envTimeout > 0 ? envTimeout : DEFAULT_STATUSLINE_TIMEOUT_MS;
-  const stdinText = kind === "claude" ? await readStdinWithTimeout(Math.min(250, timeoutMs)) : "";
+  const readsStdin = kind === "claude" || kind === "agy";
+  const stdinText = readsStdin ? await readStdinWithTimeout(Math.min(250, timeoutMs)) : "";
   const claudeParsed = kind === "claude" ? adapters.parseClaudeStatuslineStdin(stdinText) : undefined;
+  const agyParsed = kind === "agy" ? adapters.parseAgyStatuslineStdin(stdinText) : undefined;
 
   const wrappedPromise =
     wrap !== undefined && wrap.trim().length > 0
-      ? adapters.runWrappedStatuslineCommand(wrap, stdinText, timeoutMs)
+      ? adapters.runWrappedStatuslineCommand(
+          wrap,
+          stdinText,
+          timeoutMs,
+          kind === "agy" && multiline ? { preserveLines: true } : {},
+        )
       : Promise.resolve("");
 
   let doc: Parameters<typeof adapters.formatGlanceSingleLine>[0] | null = null;
@@ -886,6 +911,7 @@ async function runFastStatusline(home: string, cmdArgs: readonly string[]): Prom
 
   const wrappedPrefix = await wrappedPromise;
   let output = "";
+  let exactOutput = false;
   if (kind === "claude") {
     const useColor = !Boolean(process.env["NO_COLOR"]) && Boolean(process.env["FORCE_COLOR"]);
     output = adapters.renderClaudeStatusline(doc, claudeParsed?.ambient ?? {}, {
@@ -894,42 +920,92 @@ async function runFastStatusline(home: string, cmdArgs: readonly string[]): Prom
       wrappedPrefix,
     });
   } else if (kind === "agy") {
-    const totalWidth = width ?? 78;
     const useColor =
       colorFlag || (!Boolean(process.env["NO_COLOR"]) && Boolean(process.env["FORCE_COLOR"]));
-    const sanitizedPrefix = adapters.escapeForTerminal(wrappedPrefix);
-    const fullAgyPart =
-      doc === null
-        ? ""
-        : adapters.renderAgyStatusline(doc, {
-            width: totalWidth,
-            ascii,
-            color: useColor,
-            focus,
-          });
-    // Hide cleanly when offline, idle, or filtered out even when a wrapper is configured.
-    if (fullAgyPart.length === 0) {
-      output = "";
-    } else if (sanitizedPrefix.length === 0) {
-      output = fullAgyPart;
+    const layoutWidth = width ?? agyParsed?.terminalWidth;
+    const renderAgyLines = (renderWidth: number | undefined): string[] =>
+      adapters.renderAgyStatuslineMultiline(doc, {
+        ...(renderWidth === undefined ? {} : { width: renderWidth }),
+        ascii,
+        color: useColor,
+        ...(focus === undefined ? {} : { focus }),
+        ...(row === undefined ? {} : { row }),
+        ...(agyParsed === undefined ? {} : { stdin: agyParsed }),
+        ...(agyParsed?.conversationId !== undefined || agyParsed?.sessionId !== undefined
+          ? { currentSessionId: agyParsed.conversationId ?? agyParsed.sessionId }
+          : {}),
+        ...(agyParsed?.cwd === undefined ? {} : { currentCwd: agyParsed.cwd }),
+      });
+    if (multiline || row !== undefined) {
+      const lines = renderAgyLines(layoutWidth);
+      if (multiline) {
+        const niwaText = lines.join("\n");
+        if (wrappedPrefix.length === 0) {
+          output = niwaText;
+        } else if (niwaText.length === 0) {
+          output = wrappedPrefix;
+          exactOutput = true;
+        } else {
+          const separator = wrappedPrefix.endsWith("\n") ? "" : "\n";
+          output = `${wrappedPrefix}${separator}${niwaText}`;
+        }
+      } else {
+        const rowText = lines[0] ?? "";
+        if (rowText.length === 0) {
+          output = "";
+        } else if (wrappedPrefix.length === 0) {
+          output = rowText;
+        } else {
+          const totalWidth = layoutWidth ?? 78;
+          const sanitizedPrefix = adapters.escapeForTerminal(wrappedPrefix);
+          const separatorWidth = 3;
+          const maxPrefixWidth = Math.max(0, totalWidth - separatorWidth - 1);
+          const prefix = adapters.truncateToWidth(sanitizedPrefix, maxPrefixWidth);
+          if (prefix.length === 0) {
+            output = rowText;
+          } else {
+            const remainingWidth = Math.max(1, totalWidth - adapters.displayWidth(prefix) - separatorWidth);
+            const fittedRow = renderAgyLines(remainingWidth)[0] ?? "";
+            output = fittedRow.length > 0 ? `${prefix} · ${fittedRow}` : prefix;
+          }
+        }
+      }
     } else {
-      const separatorWidth = 3;
-      const maxPrefixWidth = Math.max(0, totalWidth - separatorWidth - 1);
-      const prefix = adapters.truncateToWidth(sanitizedPrefix, maxPrefixWidth);
-      if (prefix.length === 0) {
+      const totalWidth = layoutWidth ?? 78;
+      const sanitizedPrefix = adapters.escapeForTerminal(wrappedPrefix);
+      const fullAgyPart =
+        doc === null
+          ? ""
+          : adapters.renderAgyStatusline(doc, {
+              width: totalWidth,
+              ascii,
+              color: useColor,
+              focus,
+            });
+      // Hide cleanly when offline, idle, or filtered out even when a wrapper is configured.
+      if (fullAgyPart.length === 0) {
+        output = "";
+      } else if (sanitizedPrefix.length === 0) {
         output = fullAgyPart;
       } else {
-        const remainingWidth = Math.max(1, totalWidth - adapters.displayWidth(prefix) - separatorWidth);
-        const fittedAgy =
-          doc === null
-            ? ""
-            : adapters.renderAgyStatusline(doc, {
-                width: remainingWidth,
-                ascii,
-                color: useColor,
-                focus,
-              });
-        output = fittedAgy.length > 0 ? `${prefix} · ${fittedAgy}` : prefix;
+        const separatorWidth = 3;
+        const maxPrefixWidth = Math.max(0, totalWidth - separatorWidth - 1);
+        const prefix = adapters.truncateToWidth(sanitizedPrefix, maxPrefixWidth);
+        if (prefix.length === 0) {
+          output = fullAgyPart;
+        } else {
+          const remainingWidth = Math.max(1, totalWidth - adapters.displayWidth(prefix) - separatorWidth);
+          const fittedAgy =
+            doc === null
+              ? ""
+              : adapters.renderAgyStatusline(doc, {
+                  width: remainingWidth,
+                  ascii,
+                  color: useColor,
+                  focus,
+                });
+          output = fittedAgy.length > 0 ? `${prefix} · ${fittedAgy}` : prefix;
+        }
       }
     }
   } else {
@@ -943,7 +1019,7 @@ async function runFastStatusline(home: string, cmdArgs: readonly string[]): Prom
   }
 
   if (output.length > 0) {
-    process.stdout.write(`${output}\n`);
+    process.stdout.write(exactOutput ? output : `${output}\n`);
   }
   process.exit(0);
 }

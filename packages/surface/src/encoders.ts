@@ -444,6 +444,177 @@ export function compactProgressBar(done: number, total: number, opts: CompactBar
   return `[${filledChar.repeat(filled)}${emptyChar.repeat(width - filled)}]`;
 }
 
+const BRAILLE_LEVELS = ["⣀", "⣄", "⣤", "⣦", "⣶", "⣷", "⣿"] as const;
+const BRAILLE_CYCLE_SEPARATOR = "⢸";
+const BRAILLE_TICKS_PER_CELL = 7;
+const BRAILLE_UNFINISHED_RATIO_CAP = 0.85;
+const PHASE_GLYPHS_UNICODE = ["━", "━", "━", "━", "━"] as const;
+const PHASE_GLYPHS_ASCII = ["#", "+", "!", "x", "-"] as const;
+const PHASE_SGR = [
+  "\u001b[32m",
+  "\u001b[34m",
+  "\u001b[33m",
+  "\u001b[31m",
+  "\u001b[2m",
+] as const;
+const BAR_ANSI_RESET = "\u001b[0m";
+
+/** Options for the Kimi-style 7-level accumulating Braille tool-call progress bar. */
+export interface BrailleToolBarOptions {
+  /** Number of visible cells (default 6, clamped to 1..40). */
+  readonly width?: number;
+  /** Render an ASCII fallback using `#`, `-`, and `=` cells instead of Braille. */
+  readonly ascii?: boolean;
+  /** Expected total ticks; while unfinished the bar caps at 85% so it never reads full. */
+  readonly estimate?: number;
+  /** Snap every cell to full `⣿` when the work completed. */
+  readonly done?: boolean;
+  /** Completed 42-tick cycles, rendered with a leading wrap separator. */
+  readonly completedCycles?: number;
+}
+
+/**
+ * Render a bounded Kimi-style 7-level accumulating Braille tool-call progress bar.
+ *
+ * Each cell advances through the seven accumulating glyphs `⣀⣄⣤⣦⣶⣷⣿`; a default
+ * width of 6 cells equals 42 ticks per cycle. A cycle-wrap separator (`⢸`, or `=`
+ * in ASCII) prefixes the bar whenever `completedCycles > 0`. When an `estimate` is
+ * supplied the unfinished bar is capped at 85% of the estimate (Kimi's hold-last rule)
+ * and only `done: true` snaps the bar to a full `⣿` row.
+ */
+export function brailleToolBar(ticks: number, opts: BrailleToolBarOptions = {}): string {
+  const rawWidth = opts.width ?? COMPACT_BAR_DEFAULT_WIDTH;
+  const width = Number.isFinite(rawWidth)
+    ? Math.max(1, Math.min(COMPACT_BAR_MAX_WIDTH, Math.floor(rawWidth)))
+    : COMPACT_BAR_DEFAULT_WIDTH;
+  const cycleTicks = width * BRAILLE_TICKS_PER_CELL;
+  const safeTicks = Number.isFinite(ticks) ? Math.max(0, ticks) : 0;
+  const ascii = opts.ascii === true;
+  const done = opts.done === true;
+  let cycles = 0;
+  if (opts.completedCycles !== undefined && Number.isFinite(opts.completedCycles)) {
+    cycles = Math.max(0, Math.trunc(opts.completedCycles));
+  }
+  let units: number;
+  if (done) {
+    units = cycleTicks;
+  } else if (opts.estimate !== undefined && Number.isFinite(opts.estimate) && opts.estimate > 0) {
+    const ratio = Math.min(BRAILLE_UNFINISHED_RATIO_CAP, Math.max(0, safeTicks / opts.estimate));
+    units = Math.min(cycleTicks - 1, Math.floor(ratio * cycleTicks));
+  } else {
+    if (opts.completedCycles === undefined || !Number.isFinite(opts.completedCycles)) {
+      cycles = Math.floor(safeTicks / cycleTicks);
+    }
+    units = safeTicks >= cycleTicks ? safeTicks % cycleTicks : safeTicks;
+  }
+  let cells = "";
+  for (let index = 0; index < width; index += 1) {
+    const rawLevel = Math.max(0, Math.min(6, Math.floor(units) - index * BRAILLE_TICKS_PER_CELL));
+    if (ascii) {
+      cells += rawLevel <= 0 ? "-" : rawLevel >= 6 ? "#" : "=";
+    } else {
+      cells += BRAILLE_LEVELS[rawLevel] ?? BRAILLE_LEVELS[0];
+    }
+  }
+  const separator = cycles > 0 ? (ascii ? "=" : BRAILLE_CYCLE_SEPARATOR) : "";
+  return separator + cells;
+}
+
+/** Phase counts in fixed order: completed, working, attention/paused, failed, waiting/queued. */
+export type PhaseCounts =
+  | readonly number[]
+  | {
+      readonly completed?: number;
+      readonly done?: number;
+      readonly working?: number;
+      readonly active?: number;
+      readonly attention?: number;
+      readonly paused?: number;
+      readonly blocked?: number;
+      readonly failed?: number;
+      readonly waiting?: number;
+      readonly queued?: number;
+    };
+
+/** Options for the Kimi-style proportional phase-segmented bar. */
+export interface PhaseSegmentedBarOptions {
+  /** Emit SGR colors per phase (green/blue/yellow/red/dim), terminated with a reset. */
+  readonly color?: boolean;
+  /** Render an ASCII phase fallback (`#+!x-`) instead of proportional `━` cells. */
+  readonly ascii?: boolean;
+}
+
+function phaseNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.max(0, value) : 0;
+}
+
+function normalizePhaseCounts(counts: PhaseCounts): readonly [number, number, number, number, number] {
+  if (Array.isArray(counts)) {
+    const read = (index: number): number => phaseNumber((counts as readonly unknown[])[index]);
+    return [read(0), read(1), read(2), read(3), read(4)];
+  }
+  const record = counts as Readonly<Record<string, unknown>>;
+  return [
+    phaseNumber(record["completed"]) + phaseNumber(record["done"]),
+    phaseNumber(record["working"]) + phaseNumber(record["active"]),
+    phaseNumber(record["attention"]) + phaseNumber(record["paused"]) + phaseNumber(record["blocked"]),
+    phaseNumber(record["failed"]),
+    phaseNumber(record["waiting"]) + phaseNumber(record["queued"]),
+  ];
+}
+
+/**
+ * Render a Kimi-style proportional phase-segmented bar (`━`) allocated by the
+ * largest-remainder method across `[completed, working, attention/paused, failed,
+ * waiting/queued]`. Optional SGR coloring is reset-terminated; `ascii: true` uses
+ * distinct `# + ! x -` phase cells instead of Unicode.
+ */
+export function phaseSegmentedBar(
+  counts: PhaseCounts,
+  width: number,
+  opts: PhaseSegmentedBarOptions = {},
+): string {
+  const safeWidthRaw = Number.isFinite(width) ? Math.floor(width) : 10;
+  const cells = Math.max(1, Math.min(COMPACT_BAR_MAX_WIDTH, safeWidthRaw));
+  const ascii = opts.ascii === true;
+  const color = opts.color === true;
+  const normalized = normalizePhaseCounts(counts);
+  const total = normalized.reduce((sum, value) => sum + value, 0);
+  const glyphs = ascii ? PHASE_GLYPHS_ASCII : PHASE_GLYPHS_UNICODE;
+  if (!(total > 0)) {
+    const plain = (ascii ? PHASE_GLYPHS_ASCII[4] : PHASE_GLYPHS_UNICODE[4]).repeat(cells);
+    return color ? PHASE_SGR[4] + plain + BAR_ANSI_RESET : plain;
+  }
+  const raw = normalized.map((value) => (value / total) * cells);
+  const allocated = raw.map((value) => Math.floor(value));
+  let remaining = cells - allocated.reduce((sum, value) => sum + value, 0);
+  const order = raw
+    .map((value, index) => ({ index, remainder: value - Math.floor(value) }))
+    .sort((a, b) => (b.remainder !== a.remainder ? b.remainder - a.remainder : a.index - b.index));
+  let cursor = 0;
+  while (remaining > 0 && order.length > 0) {
+    const target = order[cursor % order.length]!;
+    allocated[target.index] = (allocated[target.index] ?? 0) + 1;
+    remaining -= 1;
+    cursor += 1;
+  }
+  let plain = "";
+  let styled = "";
+  for (let index = 0; index < allocated.length; index += 1) {
+    const count = allocated[index] ?? 0;
+    if (count <= 0) continue;
+    const glyph = glyphs[index] ?? glyphs[0]!;
+    const segment = glyph.repeat(count);
+    plain += segment;
+    if (color) {
+      const sgr = PHASE_SGR[index] ?? PHASE_SGR[4];
+      styled += sgr + segment + BAR_ANSI_RESET;
+    }
+  }
+  if (!color) return plain;
+  return styled.endsWith(BAR_ANSI_RESET) ? styled : styled + BAR_ANSI_RESET;
+}
+
 /**
  * Render an in-flight forecast prefill bar using soft `=` (distinct from solid fact `#`).
  * Enforces the hold-last-step rule: `min(max(0, estimate - 1), actual) / estimate`, so an

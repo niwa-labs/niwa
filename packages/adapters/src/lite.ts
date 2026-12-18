@@ -31,10 +31,15 @@ export * from "./claude.ts";
 export * from "./codex.ts";
 export * from "./hooks.ts";
 export {
+  brailleToolBar,
   encodeAgentCompact,
   encodeProgressHuman,
+  phaseSegmentedBar,
+  type BrailleToolBarOptions,
   type EncodeAgentCompactOptions,
   type EncodeProgressHumanOptions,
+  type PhaseCounts,
+  type PhaseSegmentedBarOptions,
 } from "@niwa-labs/surface/encoders";
 
 // ---------------------------------------------------------------------------
@@ -383,33 +388,92 @@ export async function withLiteClient<T>(
   }
 }
 
-/** Execute a user's wrapped statusLine command with bounded timeout and stdin forwarding. */
+function killWrappedProcess(
+  child: ReturnType<typeof Bun.spawn>,
+  pid: number | undefined,
+  killGroup: boolean,
+): void {
+  try {
+    child.kill("SIGKILL");
+  } catch {
+    // Already exited.
+  }
+  if (killGroup && typeof pid === "number" && pid > 0) {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      // Not a process-group leader or already gone.
+    }
+  }
+}
+
+/** Execute a user's wrapped statusLine command with a strict timeout and stdin forwarding. */
 export async function runWrappedStatuslineCommand(
   command: string,
   stdinText: string,
   timeoutMs = 1_500,
+  opts: { readonly preserveLines?: boolean } = {},
 ): Promise<string> {
+  const killGroup = opts.preserveLines === true;
+  let child: ReturnType<typeof Bun.spawn> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const child = Bun.spawn(["sh", "-c", command], {
+    child = Bun.spawn(["sh", "-c", command], {
       stdin: stdinText.length > 0 ? new TextEncoder().encode(stdinText) : "ignore",
       stdout: "pipe",
       stderr: "ignore",
+      detached: killGroup,
     });
-    const timer = setTimeout(() => {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // Already exited.
-      }
-    }, timeoutMs);
-    timer.unref?.();
-    try {
-      const [out] = await Promise.all([new Response(child.stdout).text(), child.exited]);
-      return out.replace(/\r?\n/g, " ").trim();
-    } finally {
-      clearTimeout(timer);
+    const pid = child.pid;
+    const stdout = child.stdout;
+    if (stdout === undefined || typeof stdout === "number") {
+      killWrappedProcess(child, pid, killGroup);
+      return "";
     }
+    const reader = stdout.getReader();
+    const decoder = new TextDecoder();
+    let out = "";
+    const readPromise = (async () => {
+      try {
+        for (;;) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          if (chunk.value !== undefined && chunk.value.length > 0) {
+            out += decoder.decode(chunk.value, { stream: true });
+          }
+        }
+        out += decoder.decode();
+      } catch {
+        // Cancelled at the deadline: keep whatever arrived before it.
+      }
+    })();
+    let settled = false;
+    const timeoutPromise = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        if (!settled) {
+          killWrappedProcess(child!, pid, killGroup);
+          try {
+            void reader.cancel().catch(() => undefined);
+          } catch {
+            // Stream already closed.
+          }
+        }
+        resolve();
+      }, timeoutMs);
+      timer.unref?.();
+    });
+    const completion = Promise.all([readPromise, child.exited.catch(() => undefined)]).then(() => undefined);
+    await Promise.race([completion, timeoutPromise]);
+    settled = true;
+    if (timer !== undefined) clearTimeout(timer);
+    out += decoder.decode();
+    if (opts.preserveLines === true) return out;
+    return out.replace(/\r?\n/g, " ").trim();
   } catch {
+    if (timer !== undefined) clearTimeout(timer);
+    if (child !== undefined) {
+      killWrappedProcess(child, child.pid, killGroup);
+    }
     return "";
   }
 }

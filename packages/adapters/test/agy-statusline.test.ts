@@ -7,7 +7,11 @@ import type { GlanceDoc, Item, ProgressSummary } from "@niwa-labs/surface/contra
 import {
   displayWidth,
   formatGlanceSingleLine,
+  parseAgyStatuslineStdin,
   renderAgyStatusline,
+  renderAgyStatuslineMultiline,
+  runWrappedStatuslineCommand,
+  truncateToWidth,
 } from "../src/lite.ts";
 
 const BASE_TIME = 1_700_000_000_000;
@@ -639,4 +643,452 @@ describe("renderAgyStatusline", () => {
     expect(renderAgyStatusline(makeDoc([childTree, parent]))).toBe("Parent session [███░░░] 2/4");
   });
 
+});
+
+describe("parseAgyStatuslineStdin", () => {
+  test("extracts validated conversation/session/cwd/width hints from camel, snake, and workspace fields", () => {
+    expect(
+      parseAgyStatuslineStdin(
+        JSON.stringify({
+          conversationId: "conv-1",
+          sessionId: "s-1",
+          cwd: "/work/repo",
+          terminal_width: 120.9,
+        }),
+      ),
+    ).toEqual({
+      valid: true,
+      conversationId: "conv-1",
+      sessionId: "s-1",
+      cwd: "/work/repo",
+      terminalWidth: 120,
+    });
+
+    expect(
+      parseAgyStatuslineStdin(
+        JSON.stringify({
+          conversation_id: "conv-2",
+          session_id: "s-2",
+          workspace: { current_dir: "/work/other" },
+          terminalWidth: 9999,
+        }),
+      ),
+    ).toEqual({
+      valid: true,
+      conversationId: "conv-2",
+      sessionId: "s-2",
+      cwd: "/work/other",
+      terminalWidth: 400,
+    });
+  });
+
+  test("never throws and rejects empty, malformed, or unsafe hint values", () => {
+    expect(parseAgyStatuslineStdin("")).toEqual({ valid: false });
+    expect(parseAgyStatuslineStdin("not json")).toEqual({ valid: false });
+    expect(parseAgyStatuslineStdin("[]")).toEqual({ valid: false });
+    expect(
+      parseAgyStatuslineStdin(
+        JSON.stringify({
+          conversationId: "bad\u202eid",
+          sessionId: "has space",
+          cwd: "/tmp/\u001b[31mbad",
+          terminal_width: -5,
+        }),
+      ),
+    ).toEqual({ valid: true });
+  });
+});
+
+describe("renderAgyStatusline live tool-call progress", () => {
+  test("shows a Braille tool bar and live call count instead of a dead bounded 0/6 bar", () => {
+    const active: ProgressSummary = {
+      ...boundedProgress(0, 6),
+      toolCalls: 12,
+      estimatedCalls: 20,
+    };
+    const doc = makeDoc([missionItem("m-live", "Deploy service", active, 2)]);
+    const line = renderAgyStatusline(doc);
+    expect(line).toContain("Deploy service");
+    expect(line).toContain("12c");
+    expect(line).toContain("0/6");
+    expect(line).toContain("⣿");
+    expect(line).not.toContain("[░░░░░░]");
+    expect(displayWidth(line)).toBeLessThanOrEqual(78);
+
+    const ascii = renderAgyStatusline(doc, { ascii: true });
+    expect(ascii).toContain("12c");
+    expect(ascii).not.toMatch(/[⣀⣄⣤⣦⣶⣷⣿⢸]/);
+    expect(ascii).toContain("#");
+  });
+});
+
+function swarmProgress(): ProgressSummary {
+  return {
+    unit: "steps",
+    criticalSteps: 4,
+    totalWork: 4,
+    parallelism: 2,
+    done: 2,
+    total: 4,
+    toolCalls: 18,
+    tree: [
+      {
+        id: "phase:build",
+        title: "Build",
+        state: "active",
+        children: [
+          { id: "w1", title: "Worker A", state: "done", toolCalls: 8, rounds: 2 },
+          { id: "w2", title: "Worker B", state: "active", toolCalls: 10, estimatedCalls: 14 },
+          { id: "w3", title: "Worker C", state: "waiting" },
+        ],
+      },
+    ],
+  };
+}
+
+describe("renderAgyStatuslineMultiline", () => {
+  test("hides completely when idle, offline, or filtered out", () => {
+    expect(renderAgyStatuslineMultiline(null)).toEqual([]);
+    expect(renderAgyStatuslineMultiline(makeDoc([]))).toEqual([]);
+    const idleDoc = makeDoc([
+      {
+        ...missionItem("m-idle", "Idle", undefined),
+        progress: undefined,
+      },
+    ]);
+    expect(renderAgyStatuslineMultiline(idleDoc)).toEqual([]);
+    expect(renderAgyStatuslineMultiline(makeDoc([missionItem("m-1", "Repo", boundedProgress(4, 6), 2)]), {
+      mission: "m-missing",
+    })).toEqual([]);
+  });
+
+  test("renders one standalone activity as one Braille line without an overall summary", () => {
+    const session = sessionItem(
+      "s-1",
+      "Fix renderer",
+      unboundedProgress(2, { toolCalls: 5, estimatedRounds: 20 }),
+    );
+    const lines = renderAgyStatuslineMultiline(makeDoc([session]));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("⚡ Fix renderer");
+    expect(lines[0]).toContain("[");
+    expect(lines[0]).toContain("5c");
+    expect(lines[0]).not.toContain("active");
+    expect(displayWidth(lines[0]!)).toBeLessThanOrEqual(100);
+  });
+
+  test("renders one swarm with nested children as a phase-segmented run line plus child cells", () => {
+    const doc = makeDoc([missionItem("m-swarm", "Ship feature", swarmProgress(), 2)]);
+    const lines = renderAgyStatuslineMultiline(doc);
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain("⚡ Ship feature");
+    expect(lines[0]).toContain("━");
+    expect(lines[0]).toContain("2/4");
+    expect(lines[0]).toContain("2w");
+    expect(lines[0]).toContain("18c");
+    expect(lines[1]).toContain("   ");
+    expect(lines[1]).toContain("Worker A");
+    expect(lines[1]).toContain("✓");
+    expect(lines[1]).toContain("Worker B");
+    expect(lines[1]).toContain("10c");
+    expect(lines[1]).toContain("Worker C");
+    expect(lines[1]).toContain("◷");
+    expect(lines.join("\n")).not.toContain("phase:build");
+    expect(lines.every((line) => displayWidth(line) <= 100)).toBe(true);
+
+    const asciiLines = renderAgyStatuslineMultiline(doc, { ascii: true });
+    expect(asciiLines[0]).not.toContain("━");
+    expect(asciiLines[0]).toMatch(/[#+!x-]+/);
+    expect(asciiLines[1]).not.toMatch(/[⣀⣄⣤⣦⣶⣷⣿⢸]/);
+  });
+
+  test("renders multi-task summary with an inline pinned session tail and focused active row in two lines", () => {
+    const missionA: Item = {
+      ...missionItem("m-a", "Ship feature", swarmProgress(), 2),
+      progress: {
+        ...swarmProgress(),
+        tree: [
+          {
+            id: "phase:build",
+            title: "Build",
+            state: "active",
+            children: [{ id: "w1", title: "Worker A", state: "active", toolCalls: 4, owner: "s-current" }],
+          },
+        ],
+      },
+    };
+    const missionB = missionItem("m-b", "Fix docs", boundedProgress(1, 4), 1);
+    const currentSession = sessionItem(
+      "s-current",
+      "Current session work",
+      unboundedProgress(6, { toolCalls: 7, estimatedRounds: 20 }),
+      { root: "/work/project" },
+    );
+    const doc = makeDoc([missionA, missionB, currentSession]);
+
+    const lines = renderAgyStatuslineMultiline(doc, { currentSessionId: "s-current" });
+    expect(lines).toHaveLength(2);
+    expect(lines[0]).toContain("⚡ 2 active");
+    expect(lines[0]).toContain("━");
+    expect(lines[0]).toContain("✓");
+    expect(lines[0]).toContain("▶");
+    expect(lines[0]).toContain("◷");
+    expect(lines[0]).toContain("c");
+    expect(lines[0]).toContain("│  Session [");
+    expect(lines[0]).toContain("7c");
+    expect(lines[1]).toContain("   ↳ Ship feature");
+    expect(lines[1]).toContain("Worker A");
+    expect(lines[1]).toContain("+1");
+
+    const byStdin = renderAgyStatuslineMultiline(doc, {
+      stdin: { valid: true, conversationId: "s-current" },
+    });
+    expect(byStdin).toHaveLength(2);
+    expect(byStdin[0]).toContain("│  Session [");
+    const byCwd = renderAgyStatuslineMultiline(doc, {
+      stdin: { valid: true, cwd: "/work/project" },
+    });
+    expect(byCwd).toHaveLength(2);
+    expect(byCwd[0]).toContain("│  Session [");
+    expect(byCwd[0]).toContain("7c");
+  });
+
+  test("highlights attention and failures with yellow/red SGR and keeps resets", () => {
+    const failing = missionItem("m-fail", "Broken run", {
+      ...boundedProgress(1, 4),
+      tree: [
+        { id: "a", title: "Blocked step", state: "blocked" },
+        { id: "b", title: "Failed step", state: "failed" },
+        { id: "c", title: "Working step", state: "active", toolCalls: 3 },
+      ],
+    }, 1);
+    const doc = makeDoc([failing, missionItem("m-ok", "Healthy run", boundedProgress(1, 2), 1)]);
+    const plain = renderAgyStatuslineMultiline(doc);
+    expect(plain[0]).toContain("!1");
+    expect(plain[0]).toContain("✗1");
+    expect(plain[0]).not.toContain("\x1b");
+
+    const colored = renderAgyStatuslineMultiline(doc, { color: true });
+    expect(colored[0]).toContain("\x1b[33m!1");
+    expect(colored[0]).toContain("\x1b[31m✗1");
+    expect(colored[0]!.endsWith("\x1b[0m")).toBe(true);
+    expect(colored.join("\n")).not.toContain("\x1b]");
+    expect(colored[0]!.replace(/\x1b\[[0-9;]*m/g, "")).toBe(plain[0]);
+  });
+
+  test("supports the row selector for single-line widgets", () => {
+    const doc = makeDoc([
+      missionItem("m-a", "Ship feature", swarmProgress(), 2),
+      missionItem("m-b", "Fix docs", boundedProgress(1, 4), 1),
+      sessionItem("s-pin", "Pinned session", unboundedProgress(3, { toolCalls: 4 })),
+    ]);
+    const all = renderAgyStatuslineMultiline(doc, { currentSessionId: "s-pin" });
+    expect(all).toHaveLength(2);
+    expect(renderAgyStatuslineMultiline(doc, { currentSessionId: "s-pin", row: "summary" })).toEqual([all[0]]);
+    expect(renderAgyStatuslineMultiline(doc, { currentSessionId: "s-pin", row: "active" })).toEqual([all[1]]);
+    const sessionRow = renderAgyStatuslineMultiline(doc, { currentSessionId: "s-pin", row: "session" });
+    expect(sessionRow).toHaveLength(1);
+    expect(sessionRow[0]).toContain("   ↳ Session [");
+    expect(sessionRow[0]).toContain("4c");
+    expect(sessionRow[0]).toContain("Pinned session");
+
+    const standalone = renderAgyStatuslineMultiline(
+      makeDoc([sessionItem("s-only", "Only task", unboundedProgress(2, { toolCalls: 3 }))]),
+    );
+    expect(standalone).toHaveLength(1);
+    expect(
+      renderAgyStatuslineMultiline(
+        makeDoc([sessionItem("s-only", "Only task", unboundedProgress(2, { toolCalls: 3 }))]),
+        { row: "session" },
+      ),
+    ).toEqual([]);
+  });
+
+  test("matches explicit pinned session ids before cwd fallback and excludes the actual primary", () => {
+    const first = sessionItem("s-first", "First session", unboundedProgress(2, { toolCalls: 3 }), {
+      root: "/work/project",
+    });
+    const explicit = sessionItem("s-explicit", "Explicit session", unboundedProgress(2, { toolCalls: 5 }), {
+      root: "/work/project",
+    });
+    const twoSessions = makeDoc([first, explicit]);
+
+    const byId = renderAgyStatuslineMultiline(twoSessions, {
+      currentSessionId: "s-explicit",
+      currentCwd: "/work/project",
+    });
+    expect(byId).toHaveLength(2);
+    expect(byId[0]).toContain("│  Session [");
+    expect(byId[0]).toContain("5c");
+    expect(byId[1]).toContain("First session");
+    expect(byId[1]).not.toContain("Explicit session");
+
+    const focused = renderAgyStatuslineMultiline(twoSessions, {
+      focus: "s-first",
+      currentSessionId: "s-explicit",
+      currentCwd: "/work/project",
+    });
+    expect(focused).toHaveLength(2);
+    expect(focused[0]).toContain("│  Session [");
+    expect(focused[0]).toContain("5c");
+    expect(focused[1]).toContain("First session");
+    expect(focused[1]).not.toContain("Explicit session");
+
+    const nestedMission = missionItem("m-nested", "Nested swarm", swarmProgress(), 1);
+    const selectedZeroFirst = makeDoc([first, nestedMission]);
+    const pinnedSelectedZero = renderAgyStatuslineMultiline(selectedZeroFirst, {
+      currentSessionId: "s-first",
+    });
+    expect(pinnedSelectedZero).toHaveLength(2);
+    expect(pinnedSelectedZero.filter((line) => line.includes("Nested swarm"))).toHaveLength(1);
+    expect(pinnedSelectedZero[0]).toContain("│  Session [");
+    expect(pinnedSelectedZero[0]).toContain("3c");
+    expect(pinnedSelectedZero[1]).toContain("Nested swarm");
+
+    const second = sessionItem("s-second", "Second session", unboundedProgress(1, { toolCalls: 2 }), {
+      root: "/work/project",
+    });
+    const noSwarm = makeDoc([first, second]);
+    const primaryPinned = renderAgyStatuslineMultiline(noSwarm, {
+      currentSessionId: "s-first",
+      currentCwd: "/work/project",
+    });
+    expect(primaryPinned).toHaveLength(2);
+    expect(primaryPinned[1]).toContain("First session");
+    expect(primaryPinned[0]).not.toContain("│  Session");
+    expect(primaryPinned.some((line) => line.includes("↳ Session"))).toBe(false);
+    expect(primaryPinned.join("\n")).not.toContain("Second session");
+  });
+
+  test("renders crisp multiline and single-line titles and keeps the inline session tail whole", () => {
+    const longTitle = "Extremely long deployment pipeline title that fills width";
+    const session = sessionItem("s-long", longTitle, unboundedProgress(2, { toolCalls: 5 }));
+    const standalone = renderAgyStatuslineMultiline(makeDoc([session]), { width: 120 })[0]!;
+    expect(standalone).toContain(truncateToWidth(longTitle, 22));
+    expect(standalone).not.toContain(longTitle);
+    expect(displayWidth(standalone)).toBeLessThanOrEqual(120);
+
+    const swarm = missionItem("m-long", longTitle, swarmProgress(), 2);
+    const runLine = renderAgyStatuslineMultiline(makeDoc([swarm]), { width: 120 })[0]!;
+    expect(runLine).toContain(truncateToWidth(longTitle, 22));
+    expect(runLine).not.toContain(longTitle);
+
+    const single = renderAgyStatusline(makeDoc([session]), { width: 120 });
+    expect(single).toContain(truncateToWidth(longTitle, 28));
+    expect(single).not.toContain(longTitle);
+    expect(displayWidth(single)).toBeLessThanOrEqual(120);
+
+    const missionA = missionItem("m-a", "Ship feature", swarmProgress(), 2);
+    const missionB = missionItem("m-b", "Fix docs", boundedProgress(1, 4), 1);
+    const current = sessionItem("s-wide", "Wide session", unboundedProgress(6, { toolCalls: 7 }), {
+      root: "/work/project",
+    });
+    const doc = makeDoc([missionA, missionB, current]);
+    const wide = renderAgyStatuslineMultiline(doc, { currentSessionId: "s-wide", width: 120 });
+    expect(wide).toHaveLength(2);
+    expect(wide[0]).toContain("│  Session [");
+    expect(wide[0]).toContain("7c");
+    expect(displayWidth(wide[0]!)).toBeLessThanOrEqual(120);
+
+    const narrow = renderAgyStatuslineMultiline(doc, { currentSessionId: "s-wide", width: 44 });
+    expect(narrow).toHaveLength(2);
+    expect(narrow[0]).not.toContain("│  Session");
+    expect(narrow.every((line) => displayWidth(line) <= 44)).toBe(true);
+
+    const narrowSessionRow = renderAgyStatuslineMultiline(doc, {
+      currentSessionId: "s-wide",
+      width: 44,
+      row: "session",
+    });
+    expect(narrowSessionRow).toHaveLength(1);
+    expect(narrowSessionRow[0]).toContain("Session [");
+    expect(displayWidth(narrowSessionRow[0]!)).toBeLessThanOrEqual(44);
+  });
+
+  test("does not treat child.total as work ticks for zero-work children", () => {
+    const tree: ProgressSummary["tree"] = [
+      {
+        id: "phase:zero",
+        title: "Phase",
+        state: "active",
+        children: [{ id: "w-zero", title: "Zero child", state: "active", total: 5 }],
+      },
+    ];
+    const doc = makeDoc([missionItem("m-zero", "Zero swarm", { ...swarmProgress(), tree }, 1)]);
+    const lines = renderAgyStatuslineMultiline(doc);
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toContain("Zero child");
+    expect(lines[1]).not.toContain("[");
+    expect(lines[1]).not.toContain("⣿");
+  });
+
+  test("clamps widths, uses stdin terminal width, and sanitizes hostile labels", () => {
+    const hostile = "bad\u001b[31mred\u202Ename\nnext 中文";
+    const item: Item = {
+      ...missionItem("m-hostile", hostile, {
+        ...swarmProgress(),
+        tree: [
+          {
+            id: "n-hostile",
+            title: hostile,
+            state: "active",
+            children: [
+              { id: "c-hostile", title: hostile, state: "active", toolCalls: 4 },
+              { id: "c-done", title: "Done worker", state: "done", toolCalls: 2 },
+            ],
+          },
+        ],
+      }, 1),
+    };
+    const doc = makeDoc([item, missionItem("m-2", "Second", boundedProgress(1, 2), 1)]);
+    const lines = renderAgyStatuslineMultiline(doc, { width: 28 });
+    expect(lines.length).toBeGreaterThan(0);
+    for (const line of lines) {
+      expect(displayWidth(line)).toBeLessThanOrEqual(28);
+      expect(line).not.toContain("\u001b");
+      expect(line).not.toContain("\u202E");
+      expect(line).not.toContain("\n");
+    }
+
+    const fromStdin = renderAgyStatuslineMultiline(makeDoc([missionItem("m-1", "Repo", boundedProgress(4, 6), 2)]), {
+      stdin: { valid: true, terminalWidth: 24 },
+    });
+    expect(fromStdin.every((line) => displayWidth(line) <= 24)).toBe(true);
+
+    const narrow = renderAgyStatuslineMultiline(doc, { width: 8 });
+    expect(narrow.every((line) => displayWidth(line) <= 8)).toBe(true);
+    const coloredNarrow = renderAgyStatuslineMultiline(doc, { width: 12, color: true });
+    for (const line of coloredNarrow) {
+      expect(displayWidth(line.replace(/\x1b\[[0-9;]*m/g, ""))).toBeLessThanOrEqual(12);
+      expect(line).not.toContain("\u001b]");
+    }
+  });
+});
+
+describe("runWrappedStatuslineCommand", () => {
+  test("preserves exact wrapped bytes, including missing LF, trailing blank lines, CRLF, and newline-only output", async () => {
+    expect(await runWrappedStatuslineCommand("printf 'no-lf'", "", 1000, { preserveLines: true })).toBe("no-lf");
+    expect(await runWrappedStatuslineCommand("printf 'one\\ntwo\\n\\n'", "", 1000, { preserveLines: true })).toBe(
+      "one\ntwo\n\n",
+    );
+    expect(
+      await runWrappedStatuslineCommand("printf 'crlf one\\r\\ncrlf two\\r\\n'", "", 1000, { preserveLines: true }),
+    ).toBe("crlf one\r\ncrlf two\r\n");
+    expect(await runWrappedStatuslineCommand("printf '\\n'", "", 1000, { preserveLines: true })).toBe("\n");
+    expect(await runWrappedStatuslineCommand("printf 'a\\nb'", "", 1000)).toBe("a b");
+  });
+
+  test("enforces a strict timeout even when a descendant keeps stdout open", async () => {
+    const started = performance.now();
+    const out = await runWrappedStatuslineCommand("printf early; sleep 5 &", "", 200, { preserveLines: true });
+    expect(performance.now() - started).toBeLessThan(2000);
+    expect(out === "" || out.startsWith("early")).toBe(true);
+  });
+
+  test("keeps the strict timeout for non-multiline clients without using a detached process group", async () => {
+    const started = performance.now();
+    const out = await runWrappedStatuslineCommand("printf early; sleep 1 &", "", 150);
+    expect(performance.now() - started).toBeLessThan(1500);
+    expect(out === "" || out === "early").toBe(true);
+  });
 });

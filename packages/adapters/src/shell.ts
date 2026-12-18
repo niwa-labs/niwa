@@ -12,7 +12,13 @@
  *   measures and lower-priority items before truncating high-priority text.
  */
 
-import { compactProgressBar, niwaFrame, niwaSymbol } from "@niwa-labs/surface/encoders";
+import {
+  brailleToolBar,
+  compactProgressBar,
+  niwaFrame,
+  niwaSymbol,
+  phaseSegmentedBar,
+} from "@niwa-labs/surface/encoders";
 import type {
   GlanceDoc,
   Item,
@@ -129,6 +135,7 @@ const ANSI_CYAN = "\x1b[36m";
 const ANSI_BLUE = "\x1b[34m";
 const ANSI_GREEN = "\x1b[32m";
 const ANSI_YELLOW = "\x1b[33m";
+const ANSI_RED = "\x1b[31m";
 const ANSI_BOLD_CYAN = "\x1b[1;36m";
 
 // Strip ANSI CSI/OSC sequences if any slipped into untrusted text.
@@ -396,6 +403,16 @@ function activityRoundCount(progress: ProgressSummary): number {
 /** Render one universal progress summary body (bounded bar, fraction percent, estimate, or counter). */
 function activityProgressText(progress: ProgressSummary, ascii: boolean, barWidth: number): string {
   if (progress.done !== undefined && progress.total !== undefined && progress.total > 0) {
+    if (progress.toolCalls !== undefined && progress.toolCalls > 0) {
+      const ticks = Math.max(0, progress.toolCalls);
+      const bar = brailleToolBar(ticks, {
+        width: barWidth,
+        ascii,
+        ...(progress.estimatedCalls === undefined ? {} : { estimate: progress.estimatedCalls }),
+        done: progress.done >= progress.total,
+      });
+      return `${bar} ${String(ticks)}c · ${String(progress.done)}/${String(progress.total)}`;
+    }
     const bar = compactProgressBar(progress.done, progress.total, { ascii, width: barWidth });
     return `${bar} ${String(progress.done)}/${String(progress.total)}`;
   }
@@ -1245,6 +1262,7 @@ function formatSectionLines(
 
 const AGY_STATUSLINE_DEFAULT_WIDTH = 78;
 const AGY_STATUSLINE_BAR_WIDTH = 6;
+const AGY_SINGLELINE_TITLE_MAX = 28;
 
 export interface RenderAgyStatuslineOptions {
   /** Visible column budget (default 78, clamped to 1..400). */
@@ -1278,7 +1296,7 @@ function renderAgyCandidate(activity: ProgressActivity, opts: RenderAgyStatuslin
   const width = Number.isFinite(rawWidth) ? Math.max(1, Math.min(400, Math.floor(rawWidth))) : AGY_STATUSLINE_DEFAULT_WIDTH;
   const ascii = opts.ascii === true;
   const item = activity.item;
-  const label = activity.label;
+  const label = agyFitText(activity.label, AGY_SINGLELINE_TITLE_MAX);
   const progressPiece = activityProgressText(activity.progress, ascii, AGY_STATUSLINE_BAR_WIDTH);
   const workers = activeWorkerCount(item);
   const workerPiece = workers !== undefined && workers > 0 ? `${String(workers)}w` : undefined;
@@ -1349,6 +1367,694 @@ export function renderAgyStatusline(
   if (activities.length === 0) return "";
   return renderAgyCandidate(activities[0]!, opts, activities.length - 1);
 }
+
+/** Validated hints supplied by Antigravity CLI on stdin for the agy status line. */
+export interface ParsedAgyStatusline {
+  readonly valid: boolean;
+  readonly conversationId?: string;
+  readonly sessionId?: string;
+  readonly cwd?: string;
+  readonly terminalWidth?: number;
+}
+
+// eslint-disable-next-line no-control-regex
+const AGY_UNSAFE_TEXT_RE = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
+const AGY_ANSI_SEQ_RE = /\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/;
+
+function agySafeToken(value: unknown, maxLen = 128): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > maxLen) return undefined;
+  if (AGY_UNSAFE_TEXT_RE.test(trimmed) || AGY_ANSI_SEQ_RE.test(trimmed)) return undefined;
+  if (/\s/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+function agySafePath(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  if (trimmed.length === 0 || trimmed.length > 1024) return undefined;
+  if (AGY_UNSAFE_TEXT_RE.test(trimmed) || AGY_ANSI_SEQ_RE.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+function agyObject(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+/**
+ * Parse Antigravity CLI status line stdin JSON into validated conversation/session hints.
+ * Never throws on empty, partial, or malformed input.
+ */
+export function parseAgyStatuslineStdin(raw: string): ParsedAgyStatusline {
+  if (typeof raw !== "string") return { valid: false };
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return { valid: false };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { valid: false };
+  }
+  const root = agyObject(parsed);
+  if (root === undefined) return { valid: false };
+  const workspace = agyObject(root["workspace"]);
+  const conversationId = agySafeToken(root["conversationId"] ?? root["conversation_id"]);
+  const sessionId = agySafeToken(root["sessionId"] ?? root["session_id"]);
+  const cwd = agySafePath(root["cwd"] ?? workspace?.["current_dir"] ?? workspace?.["cwd"]);
+  const rawWidth = root["terminal_width"] ?? root["terminalWidth"];
+  const terminalWidth =
+    typeof rawWidth === "number" && Number.isFinite(rawWidth) && rawWidth > 0
+      ? Math.max(1, Math.min(400, Math.floor(rawWidth)))
+      : undefined;
+  return {
+    valid: true,
+    ...(conversationId === undefined ? {} : { conversationId }),
+    ...(sessionId === undefined ? {} : { sessionId }),
+    ...(cwd === undefined ? {} : { cwd }),
+    ...(terminalWidth === undefined ? {} : { terminalWidth }),
+  };
+}
+
+const AGY_MULTILINE_DEFAULT_WIDTH = 100;
+const AGY_MULTILINE_PHASE_BAR_WIDTH = 10;
+const AGY_MULTILINE_MINI_BAR_WIDTH = 6;
+const AGY_MULTILINE_CHILD_BAR_WIDTH = 4;
+const AGY_MULTILINE_TITLE_MAX = 22;
+
+export type AgyStatuslineRow = "summary" | "active" | "session";
+
+export interface RenderAgyStatuslineMultilineOptions extends RenderAgyStatuslineOptions {
+  /** Pinned current session id; also taken from `stdin.conversationId` / `stdin.sessionId`. */
+  readonly currentSessionId?: string;
+  /** Current working directory used to match a pinned session. */
+  readonly currentCwd?: string;
+  /** Parsed Antigravity stdin hints (ids, cwd, width). */
+  readonly stdin?: ParsedAgyStatusline;
+  /** Emit only one adaptive row for single-line exec widgets. */
+  readonly row?: AgyStatuslineRow;
+}
+
+interface AgyPhaseTotals {
+  completed: number;
+  working: number;
+  attention: number;
+  failed: number;
+  waiting: number;
+}
+
+interface AgyLineBuilder {
+  plain: string;
+  styled: string;
+}
+
+function agyNewLine(): AgyLineBuilder {
+  return { plain: "", styled: "" };
+}
+
+function agyAddPart(builder: AgyLineBuilder, color: boolean, text: string, sgr?: string): void {
+  if (text.length === 0) return;
+  builder.plain += text;
+  builder.styled += color && sgr !== undefined ? sgr + text + ANSI_RESET : text;
+}
+
+function agyAddRawPart(builder: AgyLineBuilder, color: boolean, plain: string, styled: string): void {
+  if (plain.length === 0) return;
+  builder.plain += plain;
+  builder.styled += color ? styled : plain;
+}
+
+function agyFitText(text: string, available: number): string {
+  if (available <= 0) return "";
+  return displayWidth(text) <= available ? text : truncateToWidth(text, available);
+}
+
+function agyFitTitle(text: string, available: number, maxWidth = AGY_MULTILINE_TITLE_MAX): string {
+  return agyFitText(text, Math.max(0, Math.min(available, maxWidth)));
+}
+
+function agyFinalizeLine(builder: AgyLineBuilder, color: boolean, width: number): string {
+  if (displayWidth(builder.plain) <= width) return color ? builder.styled : builder.plain;
+  const clipped = truncateToWidth(builder.plain, width);
+  return color ? clipped + ANSI_RESET : clipped;
+}
+
+function agyEmptyPhaseTotals(): AgyPhaseTotals {
+  return { completed: 0, working: 0, attention: 0, failed: 0, waiting: 0 };
+}
+
+function agyLeafNodes(nodes: readonly ProgressNode[]): ProgressNode[] {
+  const leaves: ProgressNode[] = [];
+  const walk = (list: readonly ProgressNode[]): void => {
+    for (const node of list) {
+      if (node.children !== undefined && node.children.length > 0) walk(node.children);
+      else leaves.push(node);
+    }
+  };
+  walk(nodes);
+  return leaves;
+}
+
+function agyChildNodes(progress: ProgressSummary): readonly ProgressNode[] {
+  const tree = progress.tree;
+  if (tree.length === 0) return [];
+  const first = tree[0];
+  if (tree.length === 1 && first !== undefined && first.children !== undefined && first.children.length > 0) {
+    return first.children;
+  }
+  return tree;
+}
+
+function agyHasNestedChildren(activity: ProgressActivity): boolean {
+  const progress = activity.progress;
+  if (progress.tree.some((node) => node.children !== undefined && node.children.length > 0)) return true;
+  if (progress.tree.length > 1) return isMissionActivity(activity.item) || isRunActivity(activity.item);
+  return false;
+}
+
+function agyProgressToolCalls(progress: ProgressSummary): number {
+  if (progress.toolCalls !== undefined && Number.isFinite(progress.toolCalls)) {
+    return Math.max(0, Math.trunc(progress.toolCalls));
+  }
+  let sum = 0;
+  for (const leaf of agyLeafNodes(progress.tree)) {
+    if (leaf.toolCalls !== undefined && Number.isFinite(leaf.toolCalls)) {
+      sum += Math.max(0, Math.trunc(leaf.toolCalls));
+    }
+  }
+  return sum;
+}
+
+function agyPhaseTotals(progress: ProgressSummary): AgyPhaseTotals {
+  const totals = agyEmptyPhaseTotals();
+  const leaves = agyLeafNodes(progress.tree);
+  if (leaves.length > 0) {
+    for (const leaf of leaves) {
+      switch (leaf.state) {
+        case "done":
+          totals.completed += 1;
+          break;
+        case "active":
+          totals.working += 1;
+          break;
+        case "blocked":
+          totals.attention += 1;
+          break;
+        case "failed":
+          totals.failed += 1;
+          break;
+        case "waiting":
+        case "skipped":
+          totals.waiting += 1;
+          break;
+      }
+    }
+    return totals;
+  }
+  if (progress.done !== undefined && progress.total !== undefined && progress.total > 0) {
+    const total = Math.max(0, progress.total);
+    const done = Math.max(0, Math.min(total, progress.done));
+    totals.completed = done;
+    totals.working = Math.max(0, total - done);
+    return totals;
+  }
+  if (progress.fraction !== undefined && Number.isFinite(progress.fraction)) {
+    totals.completed = progress.fraction >= 1 ? 1 : 0;
+    totals.working = progress.fraction >= 1 ? 0 : 1;
+    return totals;
+  }
+  totals.working = 1;
+  return totals;
+}
+
+function agyAddPhaseTotals(target: AgyPhaseTotals, source: AgyPhaseTotals): void {
+  target.completed += source.completed;
+  target.working += source.working;
+  target.attention += source.attention;
+  target.failed += source.failed;
+  target.waiting += source.waiting;
+}
+
+function agyPhaseTuple(totals: AgyPhaseTotals): readonly [number, number, number, number, number] {
+  return [totals.completed, totals.working, totals.attention, totals.failed, totals.waiting];
+}
+
+function agyPhaseTotal(totals: AgyPhaseTotals): number {
+  return totals.completed + totals.working + totals.attention + totals.failed + totals.waiting;
+}
+
+function agyProgressDone(progress: ProgressSummary): boolean {
+  if (progress.done !== undefined && progress.total !== undefined && progress.total > 0) {
+    return progress.done >= progress.total;
+  }
+  const leaves = agyLeafNodes(progress.tree);
+  return leaves.length > 0 && leaves.every((leaf) => leaf.state === "done");
+}
+
+function agyChildMark(state: ProgressNode["state"]): string | undefined {
+  if (state === "done") return "✓";
+  if (state === "failed") return "✗";
+  if (state === "waiting" || state === "blocked" || state === "skipped") return "◷";
+  return undefined;
+}
+
+function agyChildCell(node: ProgressNode, ascii: boolean): string {
+  const title = agyFitTitle(escapeForTerminal(node.title ?? ""), AGY_MULTILINE_TITLE_MAX);
+  const ticksRaw = node.toolCalls ?? node.rounds;
+  const ticks =
+    ticksRaw !== undefined && Number.isFinite(ticksRaw) ? Math.max(0, Math.trunc(ticksRaw)) : undefined;
+  let cell = title;
+  if (ticks !== undefined && ticks > 0) {
+    const bar = brailleToolBar(ticks, {
+      width: AGY_MULTILINE_CHILD_BAR_WIDTH,
+      ascii,
+      done: node.state === "done",
+      ...(node.estimatedCalls === undefined ? {} : { estimate: node.estimatedCalls }),
+    });
+    cell += (cell.length > 0 ? " " : "") + "[" + bar + "]";
+  }
+  const mark = agyChildMark(node.state);
+  if (mark !== undefined) cell += cell.endsWith("]") ? mark : (cell.length > 0 ? " " : "") + mark;
+  if (node.state === "active" && node.toolCalls !== undefined && node.toolCalls > 0) {
+    cell += (cell.length > 0 ? " " : "") + String(node.toolCalls) + "c";
+  }
+  return cell.length > 0 ? cell : escapeForTerminal(node.id);
+}
+
+function agyFitChildCells(cells: readonly string[], maxWidth: number): string {
+  if (maxWidth <= 0 || cells.length === 0) return "";
+  const kept: string[] = [];
+  let used = 0;
+  for (const cell of cells) {
+    const sepWidth = kept.length === 0 ? 0 : 2;
+    const cellWidth = displayWidth(cell);
+    if (used + sepWidth + cellWidth > maxWidth) break;
+    kept.push(cell);
+    used += sepWidth + cellWidth;
+  }
+  let omitted = cells.length - kept.length;
+  if (omitted <= 0) return kept.join("  ");
+  let badge = "+" + String(omitted);
+  while (kept.length > 0 && displayWidth(kept.join("  ")) + 2 + displayWidth(badge) > maxWidth) {
+    kept.pop();
+    omitted += 1;
+    badge = "+" + String(omitted);
+  }
+  if (kept.length === 0) return truncateToWidth(badge, Math.max(1, maxWidth));
+  return kept.join("  ") + "  " + badge;
+}
+
+function agyRenderStandaloneLine(
+  activity: ProgressActivity,
+  width: number,
+  color: boolean,
+  ascii: boolean,
+): AgyLineBuilder {
+  const progress = activity.progress;
+  const calls = agyProgressToolCalls(progress);
+  const rounds = activityRoundCount(progress);
+  const suffix = UNIT_SUFFIX[progress.unit] ?? "u";
+  const ticks = calls > 0 ? calls : rounds > 0 ? rounds : (progress.done ?? 0);
+  const estimate = progress.estimatedCalls ?? progress.estimatedRounds;
+  const bar = brailleToolBar(ticks, {
+    width: AGY_STATUSLINE_BAR_WIDTH,
+    ascii,
+    done: agyProgressDone(progress),
+    ...(estimate === undefined ? {} : { estimate }),
+  });
+  const countText =
+    progress.toolCalls !== undefined && progress.toolCalls > 0
+      ? String(progress.toolCalls) + "c"
+      : calls > 0
+        ? String(calls) + "c"
+        : rounds > 0
+          ? String(rounds) + suffix
+          : String(ticks) + "c";
+  const metaParts: string[] = [];
+  const workers = activeWorkerCount(activity.item);
+  if (workers !== undefined && workers > 0) metaParts.push(String(workers) + "w");
+  if (progress.done !== undefined && progress.total !== undefined && progress.total > 0) {
+    metaParts.push(String(progress.done) + "/" + String(progress.total));
+  }
+  const meta = metaParts.join(" · ");
+  const prefix = "⚡ ";
+  const middle = " [" + bar + "] ";
+  const tail = countText + (meta.length > 0 ? " · " + meta : "");
+  const available = Math.max(1, width - displayWidth(prefix) - displayWidth(middle) - displayWidth(tail));
+  const label = agyFitTitle(activity.label, available);
+  const builder = agyNewLine();
+  agyAddPart(builder, color, prefix, ANSI_BOLD_CYAN);
+  agyAddPart(builder, color, label, ANSI_BOLD_CYAN);
+  agyAddPart(builder, color, middle, ANSI_GREEN);
+  agyAddPart(builder, color, tail, ANSI_DIM);
+  return builder;
+}
+
+function agyRenderRunLine(
+  activity: ProgressActivity,
+  width: number,
+  color: boolean,
+  ascii: boolean,
+): AgyLineBuilder {
+  const progress = activity.progress;
+  const totals = agyPhaseTotals(progress);
+  const phasePlain = phaseSegmentedBar(agyPhaseTuple(totals), AGY_MULTILINE_PHASE_BAR_WIDTH, {
+    ascii,
+    color: false,
+  });
+  const phaseStyled = phaseSegmentedBar(agyPhaseTuple(totals), AGY_MULTILINE_PHASE_BAR_WIDTH, {
+    ascii,
+    color,
+  });
+  const totalFromPhases = agyPhaseTotal(totals);
+  const done = progress.done ?? totals.completed;
+  const total = progress.total ?? (totalFromPhases > 0 ? totalFromPhases : done);
+  const metaParts: string[] = [];
+  const workers = activeWorkerCount(activity.item);
+  if (workers !== undefined && workers > 0) metaParts.push(String(workers) + "w");
+  const calls = agyProgressToolCalls(progress);
+  if (progress.toolCalls !== undefined || calls > 0) metaParts.push(String(calls) + "c");
+  const countsText = " " + String(done) + "/" + String(total);
+  const metaText = metaParts.length > 0 ? " · " + metaParts.join(" · ") : "";
+  const prefix = "⚡ ";
+  const spacing = " ";
+  const tailWidth =
+    displayWidth(spacing) + displayWidth(phasePlain) + displayWidth(countsText) + displayWidth(metaText);
+  const available = Math.max(1, width - displayWidth(prefix) - tailWidth);
+  const label = agyFitTitle(activity.label, available);
+  const builder = agyNewLine();
+  agyAddPart(builder, color, prefix, ANSI_BOLD_CYAN);
+  agyAddPart(builder, color, label, ANSI_BOLD_CYAN);
+  agyAddPart(builder, color, spacing, undefined);
+  agyAddRawPart(builder, color, phasePlain, phaseStyled);
+  agyAddPart(builder, color, countsText, ANSI_DIM);
+  agyAddPart(builder, color, metaText, ANSI_DIM);
+  return builder;
+}
+
+function agyRenderChildrenLine(
+  activity: ProgressActivity,
+  width: number,
+  color: boolean,
+  ascii: boolean,
+): AgyLineBuilder {
+  const cells = agyChildNodes(activity.progress).map((node) => agyChildCell(node, ascii));
+  const text = agyFitChildCells(cells, Math.max(1, width - 3));
+  const builder = agyNewLine();
+  if (text.length > 0) agyAddPart(builder, color, "   " + text, undefined);
+  return builder;
+}
+
+function agyRenderSummaryLine(
+  activities: readonly ProgressActivity[],
+  width: number,
+  color: boolean,
+  ascii: boolean,
+  pinned?: ProgressActivity,
+): AgyLineBuilder {
+  const totals = agyEmptyPhaseTotals();
+  let totalCalls = 0;
+  for (const activity of activities) {
+    const phase = agyPhaseTotals(activity.progress);
+    if (phase.attention === 0 && phase.failed === 0 && activity.item.severity === "urgent") {
+      phase.attention = 1;
+    }
+    agyAddPhaseTotals(totals, phase);
+    totalCalls += agyProgressToolCalls(activity.progress);
+  }
+  const phasePlain = phaseSegmentedBar(agyPhaseTuple(totals), AGY_MULTILINE_PHASE_BAR_WIDTH, {
+    ascii,
+    color: false,
+  });
+  const phaseStyled = phaseSegmentedBar(agyPhaseTuple(totals), AGY_MULTILINE_PHASE_BAR_WIDTH, {
+    ascii,
+    color,
+  });
+  const builder = agyNewLine();
+  agyAddPart(builder, color, "⚡ ", ANSI_BOLD_CYAN);
+  agyAddPart(builder, color, String(activities.length) + " active", ANSI_BOLD_CYAN);
+  agyAddPart(builder, color, " ", undefined);
+  agyAddRawPart(builder, color, phasePlain, phaseStyled);
+  agyAddPart(builder, color, " (", undefined);
+  agyAddPart(builder, color, "✓" + String(totals.completed), ANSI_GREEN);
+  agyAddPart(builder, color, " ▶" + String(totals.working), ANSI_BLUE);
+  agyAddPart(builder, color, " ◷" + String(totals.waiting), ANSI_DIM);
+  if (totals.attention > 0) {
+    agyAddPart(builder, color, " ", undefined);
+    agyAddPart(builder, color, "!" + String(totals.attention), ANSI_YELLOW);
+  }
+  if (totals.failed > 0) {
+    agyAddPart(builder, color, " ", undefined);
+    agyAddPart(builder, color, "✗" + String(totals.failed), ANSI_RED);
+  }
+  agyAddPart(builder, color, ") · " + String(totalCalls) + "c", ANSI_DIM);
+  if (pinned !== undefined) {
+    const { bar, countText } = agySessionBarParts(pinned, ascii);
+    const tailPlain = "  │  Session [" + bar + "] " + countText;
+    if (displayWidth(builder.plain) + displayWidth(tailPlain) <= width) {
+      agyAddPart(builder, color, "  │  ", ANSI_DIM);
+      agyAddPart(builder, color, "Session ", ANSI_BOLD_CYAN);
+      agyAddPart(builder, color, "[" + bar + "]", ANSI_GREEN);
+      agyAddPart(builder, color, " " + countText, ANSI_DIM);
+    }
+  }
+  return builder;
+}
+
+function agyPrimaryActivity(activities: readonly ProgressActivity[]): ProgressActivity {
+  for (const activity of activities) {
+    if (agyHasNestedChildren(activity)) return activity;
+  }
+  for (const activity of activities) {
+    if (isMissionActivity(activity.item) || isRunActivity(activity.item)) return activity;
+  }
+  return activities[0]!;
+}
+
+function agyRenderMultiActiveLine(
+  activities: readonly ProgressActivity[],
+  primary: ProgressActivity,
+  width: number,
+  color: boolean,
+  ascii: boolean,
+): AgyLineBuilder {
+  const totals = agyPhaseTotals(primary.progress);
+  const phasePlain = phaseSegmentedBar(agyPhaseTuple(totals), AGY_MULTILINE_MINI_BAR_WIDTH, {
+    ascii,
+    color: false,
+  });
+  const phaseStyled = phaseSegmentedBar(agyPhaseTuple(totals), AGY_MULTILINE_MINI_BAR_WIDTH, {
+    ascii,
+    color,
+  });
+  const totalFromPhases = agyPhaseTotal(totals);
+  const done = primary.progress.done ?? totals.completed;
+  const total = primary.progress.total ?? (totalFromPhases > 0 ? totalFromPhases : done);
+  const remainingTasks = Math.max(0, activities.length - 1);
+  const children = agyChildNodes(primary.progress).map((node) => agyChildCell(node, ascii));
+  const prefix = "   ↳ ";
+  const afterTitle = " " + phasePlain + " " + String(done) + "/" + String(total);
+  const remainingText = remainingTasks > 0 ? " +" + String(remainingTasks) : "";
+  const reservedForChildren = children.length > 0 ? 12 : 0;
+  const titleBudget = Math.max(
+    1,
+    width - displayWidth(prefix) - displayWidth(afterTitle) - displayWidth(remainingText) - reservedForChildren,
+  );
+  const title = agyFitTitle(primary.label, titleBudget);
+  const baseWidth =
+    displayWidth(prefix) + displayWidth(title) + displayWidth(afterTitle) + displayWidth(remainingText);
+  const childrenText =
+    children.length > 0 ? agyFitChildCells(children, Math.max(0, width - baseWidth - 2)) : "";
+  const builder = agyNewLine();
+  agyAddPart(builder, color, prefix, ANSI_DIM);
+  agyAddPart(builder, color, title, ANSI_BOLD_CYAN);
+  agyAddPart(builder, color, " ", undefined);
+  agyAddRawPart(builder, color, phasePlain, phaseStyled);
+  agyAddPart(builder, color, " " + String(done) + "/" + String(total), ANSI_DIM);
+  if (childrenText.length > 0) agyAddPart(builder, color, "  " + childrenText, undefined);
+  agyAddPart(builder, color, remainingText, ANSI_DIM);
+  return builder;
+}
+
+function agySessionBarParts(
+  activity: ProgressActivity,
+  ascii: boolean,
+): { readonly bar: string; readonly countText: string } {
+  const progress = activity.progress;
+  const calls = agyProgressToolCalls(progress);
+  const rounds = activityRoundCount(progress);
+  const suffix = UNIT_SUFFIX[progress.unit] ?? "u";
+  const ticks = calls > 0 ? calls : rounds > 0 ? rounds : (progress.done ?? 0);
+  const estimate = progress.estimatedCalls ?? progress.estimatedRounds;
+  const bar = brailleToolBar(ticks, {
+    width: AGY_STATUSLINE_BAR_WIDTH,
+    ascii,
+    done: agyProgressDone(progress),
+    ...(estimate === undefined ? {} : { estimate }),
+  });
+  const countText = calls > 0 ? String(calls) + "c" : String(rounds) + suffix;
+  return { bar, countText };
+}
+
+function agyRenderSessionLine(
+  activity: ProgressActivity,
+  width: number,
+  color: boolean,
+  ascii: boolean,
+): AgyLineBuilder {
+  const { bar, countText } = agySessionBarParts(activity, ascii);
+  const fixed = "   ↳ Session [" + bar + "] " + countText + " · ";
+  const available = Math.max(1, width - displayWidth(fixed));
+  const label = agyFitTitle(activity.label, available);
+  const builder = agyNewLine();
+  agyAddPart(builder, color, "   ", undefined);
+  agyAddPart(builder, color, "↳ ", ANSI_DIM);
+  agyAddPart(builder, color, "Session ", ANSI_BOLD_CYAN);
+  agyAddPart(builder, color, "[" + bar + "]", ANSI_GREEN);
+  agyAddPart(builder, color, " " + countText, ANSI_DIM);
+  agyAddPart(builder, color, " · " + label, ANSI_DIM);
+  return builder;
+}
+
+function agyCwdMatchesRoot(item: Item, cwd: string): boolean {
+  if (item.root === undefined || item.root.length === 0) return false;
+  const normalize = (value: string): string => value.replace(/\/+$/, "");
+  const a = normalize(cwd);
+  const b = normalize(item.root);
+  return a === b || a.startsWith(b + "/") || b.startsWith(a + "/");
+}
+
+function agyFindPinnedSession(
+  doc: GlanceDoc,
+  selected: readonly ProgressActivity[],
+  primary: ProgressActivity,
+  opts: RenderAgyStatuslineMultilineOptions,
+): ProgressActivity | undefined {
+  const stdin = opts.stdin;
+  const orderedIds: string[] = [];
+  for (const raw of [opts.currentSessionId, stdin?.conversationId, stdin?.sessionId]) {
+    if (typeof raw !== "string") continue;
+    const trimmed = raw.trim();
+    if (trimmed.length > 0 && !orderedIds.includes(trimmed)) orderedIds.push(trimmed);
+  }
+  const cwdRaw = opts.currentCwd ?? stdin?.cwd;
+  const cwd = typeof cwdRaw === "string" && cwdRaw.trim().length > 0 ? cwdRaw.trim() : undefined;
+  if (orderedIds.length === 0 && cwd === undefined) return undefined;
+  const primaryItem = primary.item;
+  const primarySessionId = sessionIdOf(primaryItem);
+  const seen = new Set<Item>();
+  const candidates: ProgressActivity[] = [];
+  const add = (item: Item): void => {
+    if (seen.has(item) || item.progress === undefined || isInactiveActivity(item) || !isSessionActivity(item)) return;
+    if (item === primaryItem) return;
+    const candidateSession = sessionIdOf(item);
+    if (primarySessionId !== undefined && candidateSession === primarySessionId) return;
+    seen.add(item);
+    candidates.push({ item, label: activityLabel(item), progress: item.progress });
+  };
+  for (const section of doc.sections) {
+    if (section.status === "unavailable") continue;
+    for (const item of section.items) add(item);
+  }
+  for (const activity of selected) add(activity.item);
+  const matchesId = (candidate: ProgressActivity, id: string): boolean => {
+    const sessionId = sessionIdOf(candidate.item);
+    const subject = subjectIdOf(candidate.item);
+    return (
+      sessionId === id ||
+      subject === id ||
+      candidate.item.session === id ||
+      candidate.item.id === "session/" + id ||
+      candidate.item.id === "session-tree/" + id
+    );
+  };
+  for (const id of orderedIds) {
+    if (matchesId(primary, id)) return undefined;
+    for (const candidate of candidates) {
+      if (matchesId(candidate, id)) return candidate;
+    }
+  }
+  if (cwd !== undefined) {
+    for (const candidate of candidates) {
+      if (agyCwdMatchesRoot(candidate.item, cwd)) return candidate;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Render the adaptive 0-2 line agy status layout.
+ *
+ * - 0 active activities -> `[]`
+ * - 1 standalone activity -> 1 line (Braille tool bar, never a redundant overall bar)
+ * - 1 swarm/run with nested children -> 2 lines (phase-segmented run bar + child cells)
+ * - 2+ activities or a pinned current session -> 2 lines (summary with an optional
+ *   whole inline `│ Session [...]` tail when it fits, plus the focused active row)
+ */
+export function renderAgyStatuslineMultiline(
+  doc: GlanceDoc | null,
+  opts: RenderAgyStatuslineMultilineOptions = {},
+): string[] {
+  if (doc === null) return [];
+  const rawWidth = opts.width ?? opts.stdin?.terminalWidth ?? AGY_MULTILINE_DEFAULT_WIDTH;
+  const width = Number.isFinite(rawWidth)
+    ? Math.max(1, Math.min(400, Math.floor(rawWidth)))
+    : AGY_MULTILINE_DEFAULT_WIDTH;
+  const ascii = opts.ascii === true;
+  const color = opts.color === true;
+  const focus = opts.focus?.trim();
+  let activities = selectProgressActivities(doc, focus !== undefined && focus.length > 0 ? { focus } : {});
+  const missionFilter = opts.mission?.trim();
+  if (missionFilter !== undefined && missionFilter.length > 0) {
+    const matches = activities.filter((activity) => activityMatchesMission(activity.item, missionFilter));
+    if (matches.length > 0) {
+      activities = matches;
+    } else if (focus === undefined || focus.length === 0) {
+      const direct = selectProgressActivities(doc, { focus: missionFilter });
+      const directMatches = direct.filter((activity) => activityMatchesMission(activity.item, missionFilter));
+      activities = directMatches.length > 0 ? directMatches : direct;
+    } else {
+      activities = [];
+    }
+  }
+  if (activities.length === 0) return [];
+
+  const primary = agyPrimaryActivity(activities);
+  const pinned = agyFindPinnedSession(doc, activities, primary, opts);
+  const hasNested = agyHasNestedChildren(primary);
+  const useMultiLayout = activities.length >= 2 || pinned !== undefined;
+
+  if (opts.row === "session") {
+    if (pinned === undefined) return [];
+    const text = agyFinalizeLine(agyRenderSessionLine(pinned, width, color, ascii), color, width);
+    return text.length > 0 ? [text] : [];
+  }
+
+  const tagged: Array<{ row: AgyStatuslineRow; builder: AgyLineBuilder }> = [];
+  if (!useMultiLayout) {
+    if (hasNested) {
+      tagged.push({ row: "summary", builder: agyRenderRunLine(primary, width, color, ascii) });
+      const children = agyRenderChildrenLine(primary, width, color, ascii);
+      if (children.plain.length > 0) tagged.push({ row: "active", builder: children });
+    } else {
+      tagged.push({ row: "active", builder: agyRenderStandaloneLine(primary, width, color, ascii) });
+    }
+  } else {
+    tagged.push({ row: "summary", builder: agyRenderSummaryLine(activities, width, color, ascii, pinned) });
+    tagged.push({ row: "active", builder: agyRenderMultiActiveLine(activities, primary, width, color, ascii) });
+  }
+
+  const wanted = opts.row === undefined ? tagged : tagged.filter((entry) => entry.row === opts.row);
+  const lines: string[] = [];
+  for (const entry of wanted) {
+    const text = agyFinalizeLine(entry.builder, color, width);
+    if (text.length > 0) lines.push(text);
+  }
+  return lines.slice(0, 2);
+}
+
 /** Format a resolved `GlanceDoc` into any supported CLI/surface output format. */
 export function formatGlanceDocument(
   doc: GlanceDoc,
