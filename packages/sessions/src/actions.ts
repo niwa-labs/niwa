@@ -383,6 +383,10 @@ const SessionStartFields = z.object({
   schema: JsonSchemaValue.optional().describe("JSON Schema validating the first turn's answer"),
   stuckAfter: z.number().int().positive().optional().describe("Inactivity threshold in ms before marking turn stuck"),
   goal: GoalRequestSchema.optional().describe("Optional operator one-shot goal the first prompt runs inside (objective inferred from the prompt)"),
+  background: z
+    .boolean()
+    .optional()
+    .describe("Opt internal host/handler sessions out of background work (sessions.running reports origin system only for background sessions)"),
   mcpTurnFence: z.literal(true).optional().describe("Enable per-turn MCP authorization for an idle managed Pi session"),
   persistent: z
     .boolean()

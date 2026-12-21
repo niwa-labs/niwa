@@ -207,6 +207,7 @@ import { createSessionsSurface } from "./surface.ts";
 import { normalizeDispatchError } from "./resilience.ts";
 import type { ExtendedTurnFailure } from "./resilience.ts";
 import { ToolFactsCollector } from "./tool-facts.ts";
+import { classifySessionBackground, originKindOfCaller } from "./classification.ts";
 import type { OriginKind } from "./contracts.ts";
 import { NiwaSessionIdSchema, TurnWaitResult } from "./contracts.ts";
 import {
@@ -1029,6 +1030,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               ...(d.disabledTools === undefined ? {} : { disabledTools: d.disabledTools }),
               ...(d.retry === undefined ? {} : { retry: d.retry }),
               ...(d.stuckAfter === undefined ? {} : { stuckAfter: d.stuckAfter }),
+              ...(d.originKind === undefined ? {} : { originKind: d.originKind }),
+              ...(d.background === undefined ? {} : { background: d.background }),
               startedAt: row.at,
             });
             break;
@@ -1162,17 +1165,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       }
       return "unknown";
     };
-    const originKindOf = (caller: Caller): OriginKind => {
-      if (caller.kind === "host") return "host";
-      if (caller.kind === "handler") return "handler";
-      if (caller.kind === "client") {
-        if (caller.principal?.kind === "owner") return "owner";
-        if (caller.principal?.kind === "run") return "workflow";
-        if (caller.principal?.kind === "session") return "session";
-        return "client";
-      }
-      return "client";
-    };
+    const originKindOf = (caller: Caller): OriginKind => originKindOfCaller(caller);
     const callerRunOf = (caller: Caller): string | undefined => {
       if (caller.kind !== "client") return undefined;
       if (caller.principal?.kind === "run") return runIdOfPrincipal(caller.principal.id);
@@ -4422,6 +4415,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             const ref = reserved.named;
             const issued = sessionIds.issue(ctx.operationId);
             const effectiveContext: ContextMode = reserved.context ?? input.context ?? DEFAULT_CONTEXT_MODE;
+            const reservedOriginKind = reserved.originKind ?? originKindOf(ctx.caller);
+            const reservedBackground = reserved.background ?? classifySessionBackground(reservedOriginKind, input.background);
             ctx.db.transaction((tx) => {
               const startedRec = markSynced(
                 tx.emit(SessionStarted, {
@@ -4442,6 +4437,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                   tools: reserved.tools,
                   ...(input.box === undefined ? {} : { box: input.box }),
                   ...(input.stuckAfter === undefined ? {} : { stuckAfter: input.stuckAfter }),
+                  originKind: reservedOriginKind,
+                  background: reservedBackground,
                 }),
               );
               dbInsertSession(tx.client, {
@@ -4462,6 +4459,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 ...(reserved.retry === undefined ? {} : { retry: reserved.retry }),
                 ...(input.stuckAfter === undefined ? {} : { stuckAfter: input.stuckAfter }),
                 ...(reserved.mark === undefined ? {} : { grantMark: reserved.mark }),
+                originKind: reservedOriginKind,
+                background: reservedBackground,
                 startedAt: startedRec.at,
               });
               if (reserved.mcpTurnFence) tx.emit(SessionMcpTurnProtected, { sessionId: issued });
@@ -4715,6 +4714,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         const boxed = launch.boxed;
         const boxAccess = boxed === undefined ? undefined : { only: boxed.plan.request.items.map(({ item }) => item) };
         const effectiveContext: ContextMode = input.context ?? DEFAULT_CONTEXT_MODE;
+        const originKind = originKindOf(ctx.caller);
+        const background = classifySessionBackground(originKind, input.background);
         const launchMeta = {
           profile: input.profile,
           requestedModel: input.model ?? instance.model,
@@ -4722,6 +4723,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           disabledTools: [...visible.disabledTools], boxAccess,
           tools: callingRun === undefined && parent === undefined ? input.tools : tools,
           context: effectiveContext,
+          originKind,
+          background,
         };
         // Gate ONLY turn-bearing starts (empty-prompt idle start consumes zero capacity!).
         const slot = realInput
@@ -4879,6 +4882,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             disabledTools: launchMeta.disabledTools,
             ...(launchMeta.retry === undefined ? {} : { retry: launchMeta.retry }),
             ...(input.stuckAfter === undefined ? {} : { stuckAfter: input.stuckAfter }),
+            ...(launchMeta.originKind === undefined ? {} : { originKind: launchMeta.originKind }),
+            ...(launchMeta.background === undefined ? {} : { background: launchMeta.background }),
             grantMark: mark,
             startedAt: startedRec.at,
           });

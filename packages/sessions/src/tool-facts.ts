@@ -26,6 +26,15 @@ export const MAX_TOOL_DELTA_ENTRIES = 64;
 /** Hard serialized UTF-8 byte budget per emitted `SessionToolDelta` record (16 KiB). */
 export const MAX_TOOL_DELTA_BYTES = 16_384;
 
+/** Maximum time a dirty buffer waits before a time-based flush (3 seconds). */
+export const MAX_TOOL_DELTA_FLUSH_DELAY_MS = 3_000;
+
+/** Smaller dirty batch that flushes without waiting for the hard cap or the time delay. */
+export const TOOL_DELTA_BATCH_ENTRIES = 16;
+
+/** Minimum spacing between batch-sized flushes, so a burst stays coalesced without journal spam. */
+export const TOOL_DELTA_MIN_FLUSH_INTERVAL_MS = 1_000;
+
 /** Optional round/response metadata attached to live harness events. */
 interface RoundHint {
   readonly roundId?: string;
@@ -46,12 +55,15 @@ interface PendingAttemptTelemetry {
   rev: number;
   readonly dirtyRounds: Map<string, ToolDeltaRound>;
   readonly dirtyEntries: Map<string, ToolDeltaEntry>;
+  lastFlushAt?: number;
+  cancelTimer?: () => void;
 }
 
 export interface ToolFactsCollectorDeps {
   readonly db: () => DrizzleDb | undefined;
   readonly transaction: <T>(fn: (client: DrizzleDb) => T & SyncResult<T>) => T;
   readonly now: () => number;
+  readonly schedule?: (at: number, fn: () => void | Promise<void>) => () => void;
   readonly emitDelta: (data: {
     readonly v: 1;
     readonly id: string;
@@ -108,9 +120,19 @@ function deltaRecordId(session: SessionRef, op: string, attempt: number, rev: nu
 export class ToolFactsCollector {
   readonly #deps: ToolFactsCollectorDeps;
   readonly #buffers = new Map<string, PendingAttemptTelemetry>();
+  readonly #schedule: (at: number, fn: () => void | Promise<void>) => () => void;
 
   constructor(deps: ToolFactsCollectorDeps) {
     this.#deps = deps;
+    this.#schedule =
+      deps.schedule ??
+      ((at, fn) => {
+        const timer = setTimeout(() => {
+          void fn();
+        }, Math.max(0, at - this.#deps.now()));
+        timer.unref?.();
+        return () => clearTimeout(timer);
+      });
   }
 
   #keyOf(session: SessionRef, op: string, attempt: number): string {
@@ -319,8 +341,10 @@ export class ToolFactsCollector {
       });
     }
 
-    if (this.#shouldFlush(buf)) {
+    if (this.#shouldFlush(buf, this.#deps.now())) {
       this.#flushBuffer(buf);
+    } else if (buf.dirtyEntries.size > 0 || buf.dirtyRounds.size > 0) {
+      this.#armFlushTimer(buf);
     }
   }
 
@@ -342,6 +366,7 @@ export class ToolFactsCollector {
 
     if (args.rejectedBeforeModel === true) {
       // Request rejected before any model response contributes ZERO rounds.
+      if (buf !== undefined) this.#cancelFlushTimer(buf);
       this.#buffers.delete(key);
       return;
     }
@@ -394,6 +419,7 @@ export class ToolFactsCollector {
 
   /** Clear in-memory buffers on host dispose. */
   dispose(): void {
+    for (const buf of this.#buffers.values()) this.#cancelFlushTimer(buf);
     this.#buffers.clear();
   }
 
@@ -463,11 +489,13 @@ export class ToolFactsCollector {
     }
   }
 
-  #shouldFlush(buf: PendingAttemptTelemetry): boolean {
-    if (buf.dirtyEntries.size >= MAX_TOOL_DELTA_ENTRIES || buf.dirtyRounds.size >= MAX_TOOL_DELTA_ENTRIES) {
+  #shouldFlush(buf: PendingAttemptTelemetry, now: number): boolean {
+    const entries = buf.dirtyEntries.size;
+    const rounds = buf.dirtyRounds.size;
+    if (entries === 0 && rounds === 0) return false;
+    if (entries >= MAX_TOOL_DELTA_ENTRIES || rounds >= MAX_TOOL_DELTA_ENTRIES) {
       return true;
     }
-    if (buf.dirtyEntries.size === 0 && buf.dirtyRounds.size === 0) return false;
     const approxBytes = Buffer.byteLength(
       JSON.stringify({
         rounds: [...buf.dirtyRounds.values()],
@@ -475,10 +503,33 @@ export class ToolFactsCollector {
       }),
       "utf8",
     );
-    return approxBytes >= MAX_TOOL_DELTA_BYTES - 1_024;
+    if (approxBytes >= MAX_TOOL_DELTA_BYTES - 1_024) return true;
+    if (entries < TOOL_DELTA_BATCH_ENTRIES) return false;
+    return buf.lastFlushAt === undefined || now - buf.lastFlushAt >= TOOL_DELTA_MIN_FLUSH_INTERVAL_MS;
+  }
+
+  #armFlushTimer(buf: PendingAttemptTelemetry): void {
+    if (buf.cancelTimer !== undefined) return;
+    if (buf.dirtyEntries.size === 0 && buf.dirtyRounds.size === 0) return;
+    const due = this.#deps.now() + MAX_TOOL_DELTA_FLUSH_DELAY_MS;
+    let fired = false;
+    const cancel = this.#schedule(due, () => {
+      fired = true;
+      buf.cancelTimer = undefined;
+      if (this.#buffers.get(this.#keyOf(buf.session, buf.op, buf.attempt)) !== buf) return;
+      this.#flushBuffer(buf);
+    });
+    if (!fired) buf.cancelTimer = cancel;
+  }
+
+  #cancelFlushTimer(buf: PendingAttemptTelemetry): void {
+    const cancel = buf.cancelTimer;
+    buf.cancelTimer = undefined;
+    cancel?.();
   }
 
   #flushBuffer(buf: PendingAttemptTelemetry): void {
+    this.#cancelFlushTimer(buf);
     if (buf.dirtyRounds.size === 0 && buf.dirtyEntries.size === 0) return;
     const allRounds = [...buf.dirtyRounds.values()].sort((a, b) => a.ordinal - b.ordinal);
     const allEntries = [...buf.dirtyEntries.values()].sort(
@@ -486,6 +537,7 @@ export class ToolFactsCollector {
     );
     buf.dirtyRounds.clear();
     buf.dirtyEntries.clear();
+    buf.lastFlushAt = this.#deps.now();
 
     // Chunk strictly within MAX_TOOL_DELTA_ENTRIES and MAX_TOOL_DELTA_BYTES.
     let roundIdx = 0;

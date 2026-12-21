@@ -212,6 +212,8 @@ export interface SessionSurfaceRow {
   readonly activeTool?: string;
   readonly treeChildren?: readonly SessionTelemetryNode[];
   readonly parentSummary?: SessionTelemetryNode;
+  /** Whether this session is internal background work (`sessions.running` reports origin system). */
+  readonly background?: boolean;
 }
 
 export interface SessionSafeRow {
@@ -238,6 +240,8 @@ export interface SessionSafeRow {
   readonly treeChildren?: readonly SessionTelemetryNode[];
   readonly parentSummary?: SessionTelemetryNode;
   readonly redacted: boolean;
+  /** Whether this session is internal background work (`sessions.running` reports origin system). */
+  readonly background?: boolean;
 }
 
 export interface SessionQuestionSurfaceRow {
@@ -819,6 +823,7 @@ export function createSessionsSurface(deps: SessionsSurfaceDeps): SessionsSurfac
         ...(decoded.state === "running" && fact?.activeTool !== undefined ? { activeTool: fact.activeTool } : {}),
         ...(treeChildren === undefined ? {} : { treeChildren }),
         ...(parentSummary === undefined ? {} : { parentSummary }),
+        ...(decoded.background === true ? { background: true } : {}),
       };
     });
   };
@@ -1091,6 +1096,7 @@ export function createSessionsSurface(deps: SessionsSurfaceDeps): SessionsSurfac
         ...(safeActiveTool === undefined ? {} : { activeTool: safeActiveTool }),
         ...(safeChildren !== undefined && safeChildren.length > 0 ? { treeChildren: safeChildren } : {}),
         ...(safeParent === undefined ? {} : { parentSummary: safeParent }),
+        ...(row.background === true ? { background: true } : {}),
         redacted,
       };
     },
@@ -1575,7 +1581,7 @@ export function createSessionsSurface(deps: SessionsSurfaceDeps): SessionsSurfac
         short: row.harness,
         title: row.redacted ? `Сессия ${row.id}` : label,
         ...(subtitle === undefined ? {} : { subtitle }),
-        origin: "agent",
+        origin: row.background === true ? "system" : "agent",
         measures,
         progress,
         open: target.entity("session", row.id),

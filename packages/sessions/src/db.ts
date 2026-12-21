@@ -31,7 +31,7 @@ import type { NiwaSessionId, SessionRef } from "./identity.ts";
 import { sessionOf } from "./identity.ts";
 import type { LifeState } from "./life.ts";
 import type { BelongingSource, TurnEnding } from "./records.ts";
-import type { SessionMessageStatus } from "./contracts.ts";
+import type { OriginKind, SessionMessageStatus } from "./contracts.ts";
 import { GoalProjectionSchema, goalReplaces } from "./goal.ts";
 import type { GoalProjection } from "./goal.ts";
 import type { RetryEffectSchema } from "./retry.ts";
@@ -60,6 +60,8 @@ export const sessionsTable = sqliteTable(
     disabledToolsJson: text("disabled_tools_json"),
     retryJson: text("retry_json"),
     stuckAfter: integer("stuck_after"),
+    originKind: text("origin_kind"),
+    background: integer("background").notNull().default(0),
     grantMark: text("grant_mark"),
     state: text("state").notNull(),
     activeTurn: integer("active_turn"),
@@ -775,6 +777,14 @@ CREATE INDEX IF NOT EXISTS idx_session_quota_outbox_sent ON session_quota_outbox
     name: "add_session_goal_projection",
     sql: `ALTER TABLE sessions ADD COLUMN goal_json TEXT;`,
   },
+  {
+    version: 5,
+    name: "add_session_classification_columns",
+    sql: `
+ALTER TABLE sessions ADD COLUMN origin_kind TEXT;
+ALTER TABLE sessions ADD COLUMN background INTEGER NOT NULL DEFAULT 0;
+`,
+  },
 ];
 
 export type SessionRow = typeof sessionsTable.$inferSelect;
@@ -801,6 +811,8 @@ export interface StoredSessionRecord {
   readonly disabledTools?: string[];
   readonly retry?: z.output<typeof RetryEffectSchema>;
   readonly stuckAfter?: number;
+  readonly originKind?: OriginKind;
+  readonly background?: boolean;
   readonly grantMark?: string;
   readonly state: LifeState;
   readonly activeTurn?: number;
@@ -872,6 +884,8 @@ export function decodeSessionRow(row: SessionRow, bootedAt: Timestamp): StoredSe
     ...(row.disabledToolsJson === null ? {} : { disabledTools: parseJson<string[]>(row.disabledToolsJson) }),
     ...(row.retryJson === null ? {} : { retry: parseJson<z.output<typeof RetryEffectSchema>>(row.retryJson) }),
     ...(row.stuckAfter === null ? {} : { stuckAfter: row.stuckAfter }),
+    ...(row.originKind === null ? {} : { originKind: row.originKind as OriginKind }),
+    ...(row.background === 0 ? {} : { background: true }),
     ...(row.grantMark === null ? {} : { grantMark: row.grantMark }),
     state: effectiveLifeState(row, bootedAt),
     ...(row.activeTurn === null ? {} : { activeTurn: row.activeTurn }),
@@ -926,6 +940,8 @@ export interface UpsertSessionInput {
   readonly disabledTools?: readonly string[];
   readonly retry?: z.output<typeof RetryEffectSchema>;
   readonly stuckAfter?: number;
+  readonly originKind?: OriginKind;
+  readonly background?: boolean;
   readonly grantMark?: string;
   readonly startedAt: number;
 }
@@ -957,6 +973,8 @@ export function dbInsertSession(client: DrizzleDb, input: UpsertSessionInput): v
       disabledToolsJson: input.disabledTools === undefined ? null : JSON.stringify(input.disabledTools),
       retryJson: input.retry === undefined ? null : JSON.stringify(input.retry),
       stuckAfter: input.stuckAfter ?? null,
+      originKind: input.originKind ?? null,
+      background: input.background === true ? 1 : 0,
       grantMark: input.grantMark ?? null,
       state: "idle",
       activeTurn: null,

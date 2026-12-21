@@ -90,6 +90,10 @@ const LaunchContext = {
   /** Effective access items, including defaults; the starting point for nested boxes. */
   boxAccess: BoxAccessSchema.optional(),
   disabledTools: z.array(z.string()).optional(),
+  /** Verified origin category of the caller that started the session. */
+  originKind: OriginKindSchema.optional(),
+  /** Whether the session is internal background work (hidden from user statusline rows). */
+  background: z.boolean().optional(),
 };
 
 /**

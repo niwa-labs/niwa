@@ -1129,4 +1129,85 @@ describe("sessions surface", () => {
       sqlite.close();
     }
   });
+
+  test("sessions.running reports origin system for background sessions only and keeps owner, run and interactive sessions as agent", () => {
+    const { sqlite, client, surface, ledger } = setupSurfaceEnv();
+    try {
+      const visibleRef = "claude visible-1" as SessionRef;
+      const backgroundRef = "claude background-1" as SessionRef;
+      const ownerRef = "claude owner-1" as SessionRef;
+      const workflowRef = "claude workflow-1" as SessionRef;
+      const sessionRef = "claude session-1" as SessionRef;
+
+      dbInsertSession(client, {
+        ref: visibleRef,
+        id: "s-vis001" as NiwaSessionId,
+        seed: "seed-v",
+        originKind: "client",
+        background: false,
+        startedAt: BASE_TIME,
+      });
+      dbRecordTurnStarted(client, visibleRef, 1, BASE_TIME + 1);
+
+      dbInsertSession(client, {
+        ref: backgroundRef,
+        id: "s-bg0001" as NiwaSessionId,
+        seed: "seed-b",
+        originKind: "handler",
+        background: true,
+        startedAt: BASE_TIME + 2,
+      });
+      dbRecordTurnStarted(client, backgroundRef, 1, BASE_TIME + 3);
+
+      dbInsertSession(client, {
+        ref: ownerRef,
+        id: "s-own001" as NiwaSessionId,
+        seed: "seed-o",
+        originKind: "owner",
+        background: false,
+        startedAt: BASE_TIME + 4,
+      });
+      dbRecordTurnStarted(client, ownerRef, 1, BASE_TIME + 5);
+
+      dbInsertSession(client, {
+        ref: workflowRef,
+        id: "s-wrk001" as NiwaSessionId,
+        seed: "seed-w",
+        originKind: "workflow",
+        background: false,
+        startedAt: BASE_TIME + 6,
+      });
+      dbRecordTurnStarted(client, workflowRef, 1, BASE_TIME + 7);
+
+      dbInsertSession(client, {
+        ref: sessionRef,
+        id: "s-ses001" as NiwaSessionId,
+        seed: "seed-s",
+        originKind: "session",
+        background: false,
+        startedAt: BASE_TIME + 8,
+      });
+      dbRecordTurnStarted(client, sessionRef, 1, BASE_TIME + 9);
+
+      const ownerAuth = makeAuth();
+      const snap = surface.sources.sessions.snapshot("default", { seq: 10, at: BASE_TIME + 100 });
+      const runningSlice = surface.slices.find((s) => s.id === "sessions.running")!;
+      const project = (id: string) => {
+        const row = snap.rows.find((r) => r.id === id)!;
+        const safe = surface.sources.sessions.visible(ownerAuth, row)!;
+        const item = runningSlice.project(safe, makeSliceCtx(ownerAuth))!;
+        expect(() => ItemSchema.parse(item)).not.toThrow();
+        return item;
+      };
+
+      expect(project("s-vis001").origin).toBe("agent");
+      expect(project("s-own001").origin).toBe("agent");
+      expect(project("s-wrk001").origin).toBe("agent");
+      expect(project("s-ses001").origin).toBe("agent");
+      expect(project("s-bg0001").origin).toBe("system");
+    } finally {
+      ledger.dispose();
+      sqlite.close();
+    }
+  });
 });
