@@ -5299,7 +5299,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
         if (gone) restart(ref);
         if (launches) resumeMark = mark;
         const contextPlan = gone ? await launchEnvironment.prepare(ctx, {
-          mark, harness: id.harness, stage: "coldResume", control, cwd: startedIn,
+          mark, session: ref, harness: id.harness, stage: "coldResume", control, cwd: startedIn,
           temp: launch?.boxed?.temp, request: launch?.boxed?.box, model: modelOf(ref), mode: owned?.mode,
           tools, disabled: visible.disabledTools, previous: launchEnvironment.current(ref),
         }).catch((error: unknown) => {
@@ -5393,7 +5393,7 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             // Bind the revision before dispatch so a restart can find an unsettled first input.
             await launchEnvironment.ready(ctx, ref, contextPlan);
             await withDispatchingTurnOp(ref, slot?.lease, () =>
-              launchEnvironment.first(ctx, contextPlan, ctx.operationId, realPrompt, resumeWith),
+              launchEnvironment.first(ctx, contextPlan, ctx.operationId, realPrompt, resumeWith, undefined, ref),
             );
           } else {
             await withDispatchingTurnOp(ref, slot?.lease, () =>
@@ -9376,8 +9376,8 @@ export type { InsertPluginOptions, InsertReportOutput } from "./insert-plugin.ts
 export { PermissionIdSchema, PermissionRouter, permissionId } from "./insert-routing.ts";
 export type { PermissionId } from "./insert-routing.ts";
 
-export { EnvironmentSnapshot, SESSION_ENVIRONMENT_CONTEXT, SessionEnvironmentInput, SessionEnvironmentPrepared, SessionEnvironmentReady } from "./environment.ts";
-export type { EnvironmentContextOptions, EnvironmentContextProvider, EnvironmentSection } from "./environment.ts";
+export { EnvironmentPhase, EnvironmentSnapshot, SESSION_ENVIRONMENT_CONTEXT, SessionEnvironmentInput, SessionEnvironmentPrepared, SessionEnvironmentReady } from "./environment.ts";
+export type { EnvironmentContextOptions, EnvironmentContextProvider, EnvironmentSection, PrepareInput } from "./environment.ts";
 
 export { DEFAULT_IDLE_TIMEOUT_MS, SessionProcessPool } from "./pool.ts";
 export type { PoolEntrySnapshot, PoolRegisterInput, SessionPoolDeps, SessionPoolOptions, SessionProcessPoolView } from "./pool.ts";

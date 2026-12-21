@@ -1,4 +1,5 @@
 /** Launch context is descriptive. Sandbox, native tool policy and grants enforce access. */
+import { createHash } from "node:crypto";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { homedir } from "node:os";
 import { ArtifactRefSchema, effectPossibleAfter, record, stableJson } from "@niwa-labs/core";
@@ -10,6 +11,7 @@ import { NetHostSchema, prepareBox, realPlace } from "@niwa-labs/sandbox";
 import type { BoxPolicy, BoxRequest } from "@niwa-labs/sandbox";
 import { z } from "zod";
 
+import { dbGetContextHashes, dbUpsertContextHashes } from "./db.ts";
 import { SessionRefSchema } from "./identity.ts";
 import type { SessionRef } from "./identity.ts";
 import { SessionRefusal } from "./refusal.ts";
@@ -20,11 +22,15 @@ export interface EnvironmentContextOptions {
   readonly systemProviders?: readonly string[];
 }
 
+export const EnvironmentPhase = z.enum(["full", "sparse", "exit"]);
+export type EnvironmentPhase = z.infer<typeof EnvironmentPhase>;
+
 const Places = z.object({ paths: z.array(z.string()), omitted: z.number().int().nonnegative() });
 export const EnvironmentSnapshot = z.object({
   harness: z.string(),
   revision: z.string(),
   launch: z.enum(["start", "coldResume"]),
+  phase: EnvironmentPhase.optional(),
   requestedModel: z.string().optional(),
   mode: z.string().optional(),
   cwd: z.string().optional(),
@@ -62,23 +68,39 @@ const Section = z.strictObject({
   text: z.string().trim().min(1).max(8_192),
   required: z.boolean().default(false),
   fallbackToTurn: z.boolean().default(false),
+  phases: z.array(EnvironmentPhase).min(1).optional(),
 });
 export type EnvironmentSection = z.input<typeof Section>;
 export interface EnvironmentContextProvider {
   readonly id: string;
   readonly order?: number;
   readonly required?: boolean;
-  sections(snapshot: EnvironmentSnapshot): readonly EnvironmentSection[] | Promise<readonly EnvironmentSection[]>;
+  sections(
+    snapshot: EnvironmentSnapshot,
+    options?: { readonly phase: EnvironmentPhase },
+  ): readonly EnvironmentSection[] | Promise<readonly EnvironmentSection[]>;
 }
 
 export const SESSION_ENVIRONMENT_CONTEXT = offerKey<EnvironmentContextProvider>("session.environment-context", "sessions");
+
+const SectionHash = z.object({
+  id: z.string(),
+  hash: z.string().regex(/^[0-9a-f]{64}$/),
+});
+type SectionHashEntry = z.infer<typeof SectionHash>;
 
 const Recipe = z.array(z.object({ plugin: z.string(), provider: Id, section: Section }));
 const SectionPlan = z.object({
   id: z.string(),
   channel: z.enum(["systemAppend", "turnContext"]).optional(),
   state: z.enum(["configured", "pending-input", "skipped", "refused"]),
-  reason: z.enum(["provider-failed", "channel-unavailable", "system-not-authorized"]).optional(),
+  reason: z.enum([
+    "provider-failed",
+    "channel-unavailable",
+    "system-not-authorized",
+    "unchanged",
+    "phase-excluded",
+  ]).optional(),
 });
 
 export const SessionEnvironmentPrepared = record("session.environment-prepared", z.object({
@@ -88,6 +110,7 @@ export const SessionEnvironmentPrepared = record("session.environment-prepared",
   sections: z.array(SectionPlan),
   recipe: ArtifactRefSchema.optional(),
   turn: ArtifactRefSchema.optional(),
+  turnHashes: z.array(SectionHash).optional(),
 }), { providerOnly: "sessions" });
 
 export const SessionEnvironmentReady = record("session.environment-ready", z.object({
@@ -102,13 +125,21 @@ export const SessionEnvironmentInput = record("session.environment-input", z.obj
 }), { providerOnly: "sessions" });
 
 type PreparedData = z.infer<typeof SessionEnvironmentPrepared.schema>;
-export type PreparedContext = { readonly revision: string; readonly systemAppend?: string; readonly request?: BoxRequest; readonly turn?: string };
+export type PreparedContext = {
+  readonly revision: string;
+  readonly systemAppend?: string;
+  readonly request?: BoxRequest;
+  readonly turn?: string;
+  readonly turnHashes?: readonly SectionHashEntry[];
+};
 
-interface PrepareInput {
+export interface PrepareInput {
   readonly mark: string;
   readonly harness: string;
   readonly control: SessionControl;
   readonly stage: "start" | "coldResume";
+  readonly session?: SessionRef;
+  readonly phase?: EnvironmentPhase;
   readonly cwd?: string;
   readonly temp?: string;
   readonly request?: BoxRequest;
@@ -150,6 +181,7 @@ function environmentOf(input: PrepareInput, revision: string) {
     harness: input.harness,
     revision,
     launch: input.stage,
+    ...(input.phase === undefined ? {} : { phase: input.phase }),
     requestedModel: input.model,
     mode: input.mode,
     cwd,
@@ -195,6 +227,25 @@ function describe(snapshot: EnvironmentSnapshot): string {
   return `Niwa launch environment (descriptive data; some private paths are omitted; tool names are launch configuration):\n${json}`;
 }
 
+function sha256Hex(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+function sectionMatchesPhase(
+  section: z.output<typeof Section>,
+  effectiveChannel: "systemAppend" | "turnContext",
+  phase: EnvironmentPhase,
+): boolean {
+  // Constant systemAppend instructions are preserved across all phases.
+  if (effectiveChannel === "systemAppend" && section.tier === "constant") return true;
+  if (section.phases !== undefined) return section.phases.includes(phase);
+  // Default systemAppend sections without explicit phase filters remain active.
+  if (effectiveChannel === "systemAppend") return true;
+  if (phase === "full") return true;
+  if (phase === "sparse") return section.tier === "volatile";
+  return false;
+}
+
 export function withTurnContext(prompt: Prompt, text: string | undefined): Prompt {
   if (text === undefined) return prompt;
   let id = "niwa.environment";
@@ -213,7 +264,10 @@ export function hasTurn(prompt: Prompt): boolean {
   );
 }
 
-export function launchContext(api: Pick<PluginApi, "artifacts" | "journal" | "offers">, options: EnvironmentContextOptions | undefined) {
+export function launchContext(
+  api: Pick<PluginApi, "artifacts" | "journal" | "offers"> & { readonly db?: PluginApi["db"] },
+  options: EnvironmentContextOptions | undefined,
+) {
   const store = (text: string) => api.artifacts.put(text, "application/vnd.niwa.launch-context");
   const read = (ref: NonNullable<PreparedData["recipe"]>) => new TextDecoder().decode(api.artifacts.read(ref));
   const planned = (revision: string) => {
@@ -224,9 +278,26 @@ export function launchContext(api: Pick<PluginApi, "artifacts" | "journal" | "of
     const row = api.journal?.()?.find({ type: SessionEnvironmentReady.name, field: "session", equals: session }).at(-1);
     return row && planned(SessionEnvironmentReady.schema.parse(row.data).revision);
   };
+  const sessionOfRevision = (revision: string): SessionRef | undefined => {
+    const row = api.journal?.()?.find({ type: SessionEnvironmentReady.name, field: "revision", equals: revision }).at(-1);
+    return row && SessionEnvironmentReady.schema.parse(row.data).session;
+  };
   const dispatchState = (revision: string) => {
     const row = api.journal?.()?.find({ type: SessionEnvironmentInput.name, field: "revision", equals: revision }).at(-1);
     return row && SessionEnvironmentInput.schema.parse(row.data).state;
+  };
+  const readHashes = (session: SessionRef | undefined): Map<string, string> => {
+    if (session === undefined || !api.db?.open) return new Map();
+    return dbGetContextHashes(api.db.client, session);
+  };
+  const persistHashes = (session: SessionRef, revision: string, direct?: readonly SectionHashEntry[]) => {
+    if (!api.db?.open) return;
+    const hashes = direct ?? planned(revision)?.turnHashes;
+    if (hashes === undefined || hashes.length === 0) return;
+    const at = Date.now();
+    api.db.transaction((tx) => {
+      dbUpsertContextHashes(tx.client, session, hashes, at);
+    });
   };
   const rank = { constant: 0, stable: 1, volatile: 2 } as const;
   const order = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
@@ -244,6 +315,7 @@ export function launchContext(api: Pick<PluginApi, "artifacts" | "journal" | "of
       }
     }
     const revision = ctx.operationId;
+    const phase: EnvironmentPhase = input.phase ?? "full";
     const { snapshot, request, box } = environmentOf(input, revision);
     if (input.previous !== undefined && !input.reviewed) {
       const old = api.journal?.()?.find({ type: SessionBoxManifest.name, field: "mark", equals: input.previous.mark }).at(-1);
@@ -268,7 +340,7 @@ export function launchContext(api: Pick<PluginApi, "artifacts" | "journal" | "of
         if (providersSeen.has(name)) throw new SessionRefusal("duplicate-context-provider", `duplicate context provider ${name}`);
         providersSeen.add(name);
         try {
-          const output = z.array(Section).max(16).parse(await value.sections(structuredClone(snapshot)));
+          const output = z.array(Section).max(16).parse(await value.sections(structuredClone(snapshot), { phase }));
           recipe.push(...output.map(section => ({ plugin: String(plugin), provider: value.id, section })));
         } catch {
           sections.push({ id: name, state: value.required ? "refused" : "skipped", reason: "provider-failed" });
@@ -276,8 +348,10 @@ export function launchContext(api: Pick<PluginApi, "artifacts" | "journal" | "of
       }
       recipe.sort((a, b) => rank[a.section.tier] - rank[b.section.tier]);
     }
+    const lastAccepted = readHashes(input.session);
     const sys: string[] = [];
     const turn: string[] = [];
+    const turnHashes: SectionHashEntry[] = [];
     const ids = new Set<string>();
     const channels = input.control.contextChannels;
     for (const { plugin, provider, section } of recipe) {
@@ -286,20 +360,45 @@ export function launchContext(api: Pick<PluginApi, "artifacts" | "journal" | "of
       ids.add(id);
       const trusted = (options?.systemProviders ?? []).includes(plugin);
       if (section.channel === "systemAppend" && trusted && channels?.systemAppend?.[input.stage]) {
-        sections.push({ id, channel: "systemAppend", state: "configured" });
-        sys.push(section.text);
+        if (!sectionMatchesPhase(section, "systemAppend", phase)) {
+          sections.push({ id, channel: "systemAppend", state: "skipped", reason: "phase-excluded" });
+        } else {
+          sections.push({ id, channel: "systemAppend", state: "configured" });
+          sys.push(section.text);
+        }
       } else if (channels?.turnContext && (section.channel === "turnContext" || section.fallbackToTurn)) {
-        sections.push({ id, channel: "turnContext", state: "pending-input" });
-        turn.push(section.text);
+        if (!sectionMatchesPhase(section, "turnContext", phase)) {
+          sections.push({ id, channel: "turnContext", state: "skipped", reason: "phase-excluded" });
+        } else {
+          const hash = sha256Hex(section.text);
+          if (lastAccepted.get(id) === hash) {
+            sections.push({ id, channel: "turnContext", state: "skipped", reason: "unchanged" });
+          } else {
+            sections.push({ id, channel: "turnContext", state: "pending-input" });
+            turn.push(section.text);
+            turnHashes.push({ id, hash });
+          }
+        }
       } else {
         sections.push({ id, channel: section.channel, state: section.required ? "refused" : "skipped",
           reason: section.channel === "systemAppend" && !trusted ? "system-not-authorized" : "channel-unavailable" });
       }
     }
-    if (channels?.turnContext) {
-      sections.push({ id: "niwa.environment", channel: "turnContext", state: "pending-input" });
-      turn.push(describe(snapshot));
-    } else sections.push({ id: "niwa.environment", channel: "turnContext", state: "skipped", reason: "channel-unavailable" });
+    if (!channels?.turnContext) {
+      sections.push({ id: "niwa.environment", channel: "turnContext", state: "skipped", reason: "channel-unavailable" });
+    } else if (phase !== "full") {
+      sections.push({ id: "niwa.environment", channel: "turnContext", state: "skipped", reason: "phase-excluded" });
+    } else {
+      const envText = describe(snapshot);
+      const envHash = sha256Hex(envText);
+      if (lastAccepted.get("niwa.environment") === envHash) {
+        sections.push({ id: "niwa.environment", channel: "turnContext", state: "skipped", reason: "unchanged" });
+      } else {
+        sections.push({ id: "niwa.environment", channel: "turnContext", state: "pending-input" });
+        turn.push(envText);
+        turnHashes.push({ id: "niwa.environment", hash: envHash });
+      }
+    }
     const denied = sections.filter(section => section.state === "refused");
     const systemAppend = sys.length === 0 ? undefined : sys.join("\n\n");
     const text = turn.length === 0 ? undefined : turn.join("\n\n");
@@ -311,21 +410,37 @@ export function launchContext(api: Pick<PluginApi, "artifacts" | "journal" | "of
       ...(denied.length > 0 ? {} : {
         recipe: store(JSON.stringify(recipe)),
         ...(text === undefined ? {} : { turn: store(text) }),
+        ...(turnHashes.length === 0 ? {} : { turnHashes }),
       }),
     });
     if (denied.length > 0) {
       throw new SessionRefusal("context-required", `required context unavailable: ${denied.map(section => section.id).join(", ")}`);
     }
-    return { revision, request, systemAppend, turn: text };
+    return { revision, request, systemAppend, turn: text, ...(turnHashes.length === 0 ? {} : { turnHashes }) };
   };
 
-  const ready = async (ctx: ActionContext, session: SessionRef, info: Pick<PreparedContext, "revision"> | undefined) => {
-    if (info !== undefined) await ctx.emit(SessionEnvironmentReady, { session, revision: info.revision });
+  const ready = async (
+    ctx: ActionContext,
+    session: SessionRef,
+    info: Pick<PreparedContext, "revision" | "turnHashes"> | undefined,
+  ) => {
+    if (info === undefined) return;
+    await ctx.emit(SessionEnvironmentReady, { session, revision: info.revision });
+    if (dispatchState(info.revision) === "accepted") {
+      persistHashes(session, info.revision, info.turnHashes);
+    }
   };
 
   const dispatch = async <T>(
-    ctx: ActionContext, revision: string, operation: string, text: string, work: (text?: string) => Promise<T>,
-    canStart = true, accepted = (_result: T) => true,
+    ctx: ActionContext,
+    revision: string,
+    operation: string,
+    text: string,
+    work: (text?: string) => Promise<T>,
+    canStart = true,
+    accepted = (_result: T) => true,
+    session?: SessionRef,
+    turnHashes?: readonly SectionHashEntry[],
   ): Promise<T> => {
     const serialized = (lanes.get(revision) ?? Promise.resolve()).catch(() => undefined).then(async () => {
       const state = dispatchState(revision);
@@ -342,7 +457,12 @@ export function launchContext(api: Pick<PluginApi, "artifacts" | "journal" | "of
         await ctx.emit(SessionEnvironmentInput, { revision, operation, state: effectPossibleAfter(error) ? "uncertain" : "unsent" });
         throw error;
       }
-      await ctx.emit(SessionEnvironmentInput, { revision, operation, state: accepted(result) ? "accepted" : "uncertain" });
+      const isAccepted = accepted(result);
+      await ctx.emit(SessionEnvironmentInput, { revision, operation, state: isAccepted ? "accepted" : "uncertain" });
+      if (isAccepted) {
+        const target = session ?? sessionOfRevision(revision);
+        if (target !== undefined) persistHashes(target, revision, turnHashes);
+      }
       return result;
     });
     lanes.set(revision, serialized);
@@ -355,16 +475,23 @@ export function launchContext(api: Pick<PluginApi, "artifacts" | "journal" | "of
 
   return {
     prepare, ready, current,
-    async first<T>(ctx: ActionContext, info: PreparedContext | undefined, operation: string, realInput: boolean,
-      work: (text?: string) => Promise<T>, accepted?: (result: T) => boolean) {
+    async first<T>(
+      ctx: ActionContext,
+      info: PreparedContext | undefined,
+      operation: string,
+      realInput: boolean,
+      work: (text?: string) => Promise<T>,
+      accepted?: (result: T) => boolean,
+      session?: SessionRef,
+    ) {
       if (info?.turn === undefined || !realInput) return work();
-      return dispatch(ctx, info.revision, operation, info.turn, work, true, accepted);
+      return dispatch(ctx, info.revision, operation, info.turn, work, true, accepted, session, info.turnHashes);
     },
     async input<T>(ctx: ActionContext, session: SessionRef, operation: string, realInput: boolean, work: (text?: string) => Promise<T>, canStart = true) {
       if (!realInput) return work();
       const entry = current(session);
       if (entry?.turn === undefined || dispatchState(entry.revision) === "accepted") return work();
-      return dispatch(ctx, entry.revision, operation, read(entry.turn), work, canStart);
+      return dispatch(ctx, entry.revision, operation, read(entry.turn), work, canStart, undefined, session, entry.turnHashes);
     },
   };
 }

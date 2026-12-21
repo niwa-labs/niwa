@@ -448,6 +448,18 @@ export const sessionQuotaOutboxTable = sqliteTable(
   (table) => [index("idx_session_quota_outbox_sent").on(table.sentAt, table.id)],
 );
 
+/** Last-accepted SHA-256 hash of each mutable `turnContext` section per logical session. */
+export const sessionContextHashesTable = sqliteTable(
+  "session_context_hashes",
+  {
+    sessionRef: text("session_ref").notNull(),
+    sectionId: text("section_id").notNull(),
+    sha256: text("sha256").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.sessionRef, table.sectionId] })],
+);
+
 /** Additive migrations owned by `@niwa-labs/sessions`. */
 export const SESSIONS_MIGRATIONS: readonly PluginMigration[] = [
   {
@@ -783,6 +795,19 @@ CREATE INDEX IF NOT EXISTS idx_session_quota_outbox_sent ON session_quota_outbox
     sql: `
 ALTER TABLE sessions ADD COLUMN origin_kind TEXT;
 ALTER TABLE sessions ADD COLUMN background INTEGER NOT NULL DEFAULT 0;
+`,
+  },
+  {
+    version: 6,
+    name: "create_session_context_hashes_table",
+    sql: `
+CREATE TABLE IF NOT EXISTS session_context_hashes (
+  session_ref TEXT    NOT NULL,
+  section_id  TEXT    NOT NULL,
+  sha256      TEXT    NOT NULL,
+  updated_at  INTEGER NOT NULL,
+  PRIMARY KEY (session_ref, section_id)
+) STRICT;
 `,
   },
 ];
@@ -1646,4 +1671,41 @@ export function dbSessionOverview(client: DrizzleDb, bootedAt: Timestamp, harnes
     .orderBy(desc(sql`coalesce(${sessionsTable.lastActivityAt}, ${sessionsTable.startedAt})`), sessionsTable.ref)
     .limit(limit).all().map(row => toSessionEntry(row, bootedAt));
   return { running: count(running), idle: count(idle), active };
+}
+
+/** Read all last-accepted mutable `turnContext` section SHA-256 hashes for a session. */
+export function dbGetContextHashes(client: DrizzleDb, ref: SessionRef): Map<string, string> {
+  const rows = client
+    .select({
+      sectionId: sessionContextHashesTable.sectionId,
+      sha256: sessionContextHashesTable.sha256,
+    })
+    .from(sessionContextHashesTable)
+    .where(eq(sessionContextHashesTable.sessionRef, ref))
+    .all();
+  return new Map(rows.map((row) => [row.sectionId, row.sha256]));
+}
+
+/** Upsert last-accepted mutable `turnContext` section SHA-256 hashes for a session. */
+export function dbUpsertContextHashes(
+  client: DrizzleDb,
+  ref: SessionRef,
+  entries: ReadonlyArray<{ readonly id: string; readonly hash: string }>,
+  at: number,
+): void {
+  for (const entry of entries) {
+    client
+      .insert(sessionContextHashesTable)
+      .values({
+        sessionRef: ref,
+        sectionId: entry.id,
+        sha256: entry.hash,
+        updatedAt: at,
+      })
+      .onConflictDoUpdate({
+        target: [sessionContextHashesTable.sessionRef, sessionContextHashesTable.sectionId],
+        set: { sha256: entry.hash, updatedAt: at },
+      })
+      .run();
+  }
 }

@@ -277,8 +277,8 @@ export type {
   TurnFailureLimit,
 } from "./contracts.ts";
 
-export { EnvironmentSnapshot, SESSION_ENVIRONMENT_CONTEXT, SessionEnvironmentInput, SessionEnvironmentPrepared, SessionEnvironmentReady } from "./environment.ts";
-export type { EnvironmentContextOptions, EnvironmentContextProvider, EnvironmentSection } from "./environment.ts";
+export { EnvironmentPhase, EnvironmentSnapshot, SESSION_ENVIRONMENT_CONTEXT, SessionEnvironmentInput, SessionEnvironmentPrepared, SessionEnvironmentReady } from "./environment.ts";
+export type { EnvironmentContextOptions, EnvironmentContextProvider, EnvironmentSection, PrepareInput } from "./environment.ts";
 
 export {
   SessionBeforeResume,
