@@ -2093,10 +2093,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
       // The latest decision seen since the last record: a record carries it, so a burst of marked
       // tool calls is throttled like the rest and says what was decided last.
       let pending: PermissionMark | undefined;
-      // The latest tool name seen since the last record, when it is a short identifier.
-      let pendingTool: string | undefined;
-      // The signature of the latest tool call's arguments seen since the last record.
-      let pendingSig: string | undefined;
+      // The latest tool seen since the last record, when its name is a short identifier: the name
+      // and the signature of its arguments stay paired, from the same call.
+      let pendingTool: { tool: string; callId?: string; sig?: string } | undefined;
       // The model the session is known to run: the harness says it again on every launch, and a
       // record says it once.
       let named = modelOf(ref);
@@ -2182,7 +2181,6 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                 activeAt = -Infinity;
                 pending = undefined;
                 pendingTool = undefined;
-                pendingSig = undefined;
                 // An interrupt that ended no turn says nothing about the turn that begins now. One that was
                 // confirmed while this turn was going ends it, even when the start of the turn is what
                 // reaches the host after the confirmation.
@@ -2521,22 +2519,61 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
                     : event.kind === "tool-call" || event.kind === "tool-result"
                       ? event.name
                       : undefined;
-                if (toolName !== undefined) {
-                  const tool = ActivityToolSchema.safeParse(toolName);
-                  if (tool.success) pendingTool = tool.data;
-                }
+                const parsedTool = toolName === undefined ? undefined : ActivityToolSchema.safeParse(toolName);
                 if (event.kind === "tool-call") {
-                  pendingSig = event.input === undefined ? undefined : activitySignature(event.input);
+                  // A tool call with an invalid name is dropped whole, its digest included: it
+                  // belongs to no tool, and never to the tool of an earlier call.
+                  if (parsedTool?.success === true) {
+                    const sig = event.input === undefined ? undefined : activitySignature(event.input);
+                    pendingTool = {
+                      tool: parsedTool.data,
+                      ...(event.callId === undefined ? {} : { callId: event.callId }),
+                      ...(sig === undefined ? {} : { sig }),
+                    };
+                  }
+                } else if (event.kind === "tool-result") {
+                  const sameCall = event.callId !== undefined && pendingTool?.callId === event.callId;
+                  const callConflict =
+                    event.callId !== undefined &&
+                    pendingTool?.callId !== undefined &&
+                    pendingTool.callId !== event.callId;
+                  if (sameCall) {
+                    // The result of the pending call keeps its signature.
+                  } else if (callConflict) {
+                    // The result of another call keeps no signature of the pending one.
+                    pendingTool =
+                      parsedTool?.success === true
+                        ? {
+                            tool: parsedTool.data,
+                            ...(event.callId === undefined ? {} : { callId: event.callId }),
+                          }
+                        : undefined;
+                  } else if (parsedTool?.success === true) {
+                    if (pendingTool?.tool === parsedTool.data) {
+                      // A matching result keeps the signature of its tool's call.
+                      if (pendingTool.callId === undefined && event.callId !== undefined) {
+                        pendingTool = { ...pendingTool, callId: event.callId };
+                      }
+                    } else {
+                      pendingTool = {
+                        tool: parsedTool.data,
+                        ...(event.callId === undefined ? {} : { callId: event.callId }),
+                      };
+                    }
+                  }
+                } else if (parsedTool?.success === true) {
+                  // An activity or permission mark names a tool but carries no arguments: a
+                  // different tool cannot keep the signature of the pending call.
+                  if (pendingTool?.tool !== parsedTool.data) pendingTool = { tool: parsedTool.data };
                 }
                 if (Date.now() - activeAt >= ACTIVITY_EVERY_MS) {
                   activeAt = Date.now();
                   pool.touch(ref);
                   const permission = pending;
-                  const tool = pendingTool;
-                  const sig = pendingSig;
+                  const tool = pendingTool?.tool;
+                  const sig = pendingTool?.sig;
                   pending = undefined;
                   pendingTool = undefined;
-                  pendingSig = undefined;
                   api.db.transaction((tx) => {
                     const rec = markSynced(
                       tx.emit(SessionActivity, {
