@@ -42,7 +42,7 @@ export function gitRunSync(dir: string, args: readonly string[], input?: string)
     env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_EDITOR: "true" },
   });
   return {
-    code: result.exitCode,
+    code: result.exitCode ?? 1,
     stdout: result.stdout.toString(),
     stderr: result.stderr.toString(),
   };
