@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.10.9 — 2026-12-21
+
+- Add optional session goals across harness contracts, session projections,
+  workflow script APIs, CLI/MCP actions, and Mcode/Ncode ACP, with a Cockpit
+  goal panel that stays collapsed until opened or active.
+- Give each statusline phase bar a distinct glyph, switch multiline session
+  rows to bracketless waterline bars with clean badge endings, persist session
+  origin kind and background flags across `sessions.running` and
+  `sessions.tree` (suppressing background sessions unless explicitly focused),
+  and bound `ToolFactsCollector` dirty tool delta flushes.
+- Sign `SessionActivity` records with a canonical `sig` tool-argument digest
+  paired with the tool name (dropping stale signatures on conflicting
+  permission calls), and diff-gate and phase `EnvironmentContextProvider`
+  `turnContext` sections (`full`, `sparse`, `exit`) via atomic SQLite
+  `session_context_hashes` writes.
+- Add optional native `SessionControl.fork()` support for Pi and Codex with
+  pool-room and caller-ceiling enforcement while marking ZCode fork
+  unsupported.
+- Auto-approve bound `niwa` MCP server tools in Codex across start, resume,
+  and fork while leaving third-party servers unchanged, and classify usage and
+  subscription limits as delivered account quota failures (carrying
+  `resetAtMs` and `retryAfterMs` when provided) in Ncode and shared ACP
+  handling.
+
 ## 0.10.8 — 2026-12-18
 
 - Offload oversized workflow inputs and arguments, session turn answers and
