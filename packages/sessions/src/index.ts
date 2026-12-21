@@ -4417,6 +4417,9 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             const effectiveContext: ContextMode = reserved.context ?? input.context ?? DEFAULT_CONTEXT_MODE;
             const reservedOriginKind = reserved.originKind ?? originKindOf(ctx.caller);
             const reservedBackground = reserved.background ?? classifySessionBackground(reservedOriginKind, input.background);
+            const preparedRow = reserved.mark === undefined ? undefined
+              : api.journal?.()?.find({ type: SessionEnvironmentPrepared.name, field: "mark", equals: reserved.mark }).at(-1);
+            const preparedForMark = preparedRow === undefined ? undefined : SessionEnvironmentPrepared.schema.parse(preparedRow.data);
             ctx.db.transaction((tx) => {
               const startedRec = markSynced(
                 tx.emit(SessionStarted, {
@@ -4467,14 +4470,11 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
               if (reserved.mark !== undefined) {
                 const markedRec = markSynced(tx.emit(SessionMarked, { session: ref, mark: reserved.mark }));
                 dbRecordMark(tx.client, ref, reserved.mark, markedRec.at);
+                if (preparedForMark !== undefined) {
+                  launchEnvironment.readyInTx(tx, ref, preparedForMark);
+                }
               }
             });
-            if (reserved.mark !== undefined) {
-              const row = api.journal?.()?.find({ type: SessionEnvironmentPrepared.name, field: "mark", equals: reserved.mark }).at(-1);
-              if (row !== undefined) {
-                await launchEnvironment.ready(ctx, ref, SessionEnvironmentPrepared.schema.parse(row.data));
-              }
-            }
             await ctx.emit(SessionInputSending, { session: ref, operation, digest });
             const reason = "the start was cut off after its harness named the session, while its prompt was going";
             await ctx.emit(SessionInputSettled, { session: ref, operation, outcome: { status: "possibly-sent", reason } });
@@ -4800,7 +4800,10 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
             named: async (named) => {
               await ctx.emit(SessionStartNamed, { operation, session: sessionRef(named) });
             },
-          })), (started) => started.first !== undefined,
+          })),
+          (started) => started.first !== undefined,
+          undefined,
+          (started) => sessionRef(started.session),
         );
         const { session: id, first, mode } = await asking.catch(async (error: unknown) => {
           const normalizedFail = normalizeDispatchError(error, retryNow());
@@ -4890,8 +4893,8 @@ export function sessions(options: SessionsOptions = {}): SessionsPlugin {
           if (fenced) tx.emit(SessionMcpTurnProtected, { sessionId: issued });
           const markedRec = markSynced(tx.emit(SessionMarked, { session: ref, mark }));
           dbRecordMark(tx.client, ref, mark, markedRec.at);
+          launchEnvironment.readyInTx(tx, ref, contextPlan);
         });
-        await launchEnvironment.ready(ctx, ref, contextPlan);
         // The session has a name only now, so the input of its prompt is written once the harness took it; a start
         // without a prompt is written too, so a retry of it finds the session it made. A prompt the harness took
         // as a turn is a tracked turn, so the handle of the first turn is answered and can be waited for.
